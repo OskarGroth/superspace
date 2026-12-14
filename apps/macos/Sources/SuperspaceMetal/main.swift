@@ -138,6 +138,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             wsState.ambientOrbPositionsByDisplay = savedPrefs.ambientOrbPositionsByDisplay ?? [:]
             wsState.fiveFingerSpaceGesture = savedPrefs.fiveFingerSpaceGesture
             wsState.autoCheckUpdates = savedPrefs.autoCheckUpdates
+            wsState.preferencesParked = AppPreferences.hasParkedPreferences()
             wsState.wakeWordEnabled = savedPrefs.wakeWordEnabled
             wsState.wakePhrase = savedPrefs.wakePhrase
             wsState.voiceAutoSend = savedPrefs.voiceAutoSend

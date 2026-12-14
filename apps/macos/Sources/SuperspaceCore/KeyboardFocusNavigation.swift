@@ -566,6 +566,7 @@ public enum KeyboardFocusNavigator {
         case .installReadyUpdate: return "update-install"
         case .openUpdateReleaseNotes: return "update-notes"
         case .toggleAutoCheckUpdates: return "update-auto-check"
+        case .toggleParkPreferences: return "debug-park-prefs"
         }
     }
 

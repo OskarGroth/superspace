@@ -3169,6 +3169,29 @@ public final class WorkspaceController {
 
         case .toggleAutoCheckUpdates:
             handle(action: .toggleAutoCheckUpdates)
+
+        case .toggleParkPreferences:
+            if AppPreferences.hasParkedPreferences(for: preferencesURL) {
+                if let restored = AppPreferences.unpark(at: preferencesURL) {
+                    state.applyPreferences(restored, immediate: false)
+                    state.preferencesParked = false
+                    hostDelegate?.syncPresentationMode(summoning: state.presentationMode == .osPlane)
+                    hostDelegate?.syncAutoCheckUpdatesPreference()
+                    state.onGesturePreferencesChanged?()
+                    state.onVoicePreferencesChanged?()
+                    state.markDirty()
+                }
+            } else {
+                if AppPreferences.park(current: state.currentPreferences, at: preferencesURL) {
+                    state.applyPreferences(AppPreferences(), immediate: false)
+                    state.preferencesParked = true
+                    hostDelegate?.syncPresentationMode(summoning: state.presentationMode == .osPlane)
+                    hostDelegate?.syncAutoCheckUpdatesPreference()
+                    state.onGesturePreferencesChanged?()
+                    state.onVoicePreferencesChanged?()
+                    state.markDirty()
+                }
+            }
         }
     }
 

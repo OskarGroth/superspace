@@ -66,6 +66,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case installReadyUpdate
     case openUpdateReleaseNotes
     case toggleAutoCheckUpdates
+    case toggleParkPreferences
 }
 
 /// Hit-testable interactive region emitted by `SettingsSurfaceView.render(...)`.
@@ -114,6 +115,7 @@ public enum SettingsRowID: String, Equatable, Sendable {
     case advancedHud
     case advancedOSR
     case advancedStressTest
+    case debugParkPreferences
 }
 
 public struct SettingsRowDescriptor: Equatable, Sendable {
@@ -351,6 +353,14 @@ public enum SettingsSurfaceView {
             title: "Load Stress Test (200t)",
             subtitle: "Loads a synthetic 200-turn conversation to verify scroll smoothness",
             keywords: ["stress", "benchmark", "200t", "synthetic", "test", "scroll"]
+        ),
+        SettingsRowDescriptor(
+            id: .debugParkPreferences,
+            category: .advanced,
+            group: "Debug",
+            title: "Preferences",
+            subtitle: "Temporarily park preferences.json to test fresh first-run defaults",
+            keywords: ["debug", "park", "unpark", "preferences", "reset", "fresh", "defaults", "backup"]
         )
     ]
 
@@ -1132,6 +1142,8 @@ public enum SettingsSurfaceView {
             return (min(116, innerW), 28)
         case .advancedStressTest:
             return (min(104, innerW), 28)
+        case .debugParkPreferences:
+            return (min(148, innerW), 28)
         }
     }
 
@@ -1201,6 +1213,10 @@ public enum SettingsSurfaceView {
                 return note.isEmpty ? "Active · IOSurface bridge ready" : "Active · \(note)"
             }
             return note.isEmpty ? "Asleep · 0 MB on-demand" : "Asleep · \(note)"
+        case .debugParkPreferences:
+            return state.preferencesParked
+                ? "Preferences parked — restore your saved preferences anytime"
+                : desc.subtitle
         default:
             return desc.subtitle
         }
@@ -1942,6 +1958,33 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             appendHit(stressRect, .loadStressTest, clipBounds, .button, btnLabel)
+
+        case .debugParkPreferences:
+            let isParked = state.preferencesParked
+            let btnLabel = isParked ? "Unpark preferences" : "Park preferences"
+            let btnCandidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch))
+            let parkRect: CGRect
+            if isParked {
+                parkRect = UIPrimitives.drawPrimaryButton(
+                    ctx: ctx,
+                    label: btnLabel,
+                    x: cx, y: cy, w: cw, h: ch,
+                    enabled: true,
+                    opacity: isHovered(btnCandidate) ? min(1.0, alpha * 1.0) : alpha * 0.94,
+                    clipPx: clipPx
+                )
+            } else {
+                parkRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: btnLabel,
+                    x: cx, y: cy, w: cw, h: ch,
+                    tone: .neutral,
+                    hovered: isHovered(btnCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+            }
+            appendHit(parkRect, .toggleParkPreferences, clipBounds, .button, btnLabel)
         }
     }
 

@@ -255,6 +255,60 @@ public struct AppPreferences: Codable, Equatable, Sendable {
             try? FileManager.default.removeItem(at: tmp)
         }
     }
+
+    public static func parkedFileURL(for preferencesURL: URL? = nil) -> URL {
+        let base = (preferencesURL ?? defaultFileURL).deletingLastPathComponent()
+        return base.appendingPathComponent("preferences.parked.json")
+    }
+
+    public static func hasParkedPreferences(for preferencesURL: URL? = nil) -> Bool {
+        let parked = parkedFileURL(for: preferencesURL)
+        var st = stat()
+        return lstat(parked.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    /// Parks current preferences into `preferences.parked.json` (refusing to overwrite an existing parked backup)
+    /// and removes `preferences.json` so the app can run with clean first-run defaults until unparked.
+    @discardableResult
+    public static func park(current preferences: AppPreferences, at preferencesURL: URL? = nil) -> Bool {
+        let target = preferencesURL ?? defaultFileURL
+        let parked = parkedFileURL(for: preferencesURL)
+        var st = stat()
+        if lstat(parked.path, &st) == 0 {
+            return false
+        }
+        preferences.save(to: parked)
+        guard hasParkedPreferences(for: preferencesURL) else { return false }
+        var targetStat = stat()
+        if lstat(target.path, &targetStat) == 0 && (targetStat.st_mode & S_IFMT) == S_IFREG {
+            try? FileManager.default.removeItem(at: target)
+        }
+        return true
+    }
+
+    /// Atomically restores `preferences.parked.json` back to `preferences.json` and returns the restored preferences.
+    @discardableResult
+    public static func unpark(at preferencesURL: URL? = nil) -> AppPreferences? {
+        let target = preferencesURL ?? defaultFileURL
+        let parked = parkedFileURL(for: preferencesURL)
+        var st = stat()
+        guard lstat(parked.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              let data = try? Data(contentsOf: parked),
+              let decoded = try? JSONDecoder().decode(AppPreferences.self, from: data) else {
+            return nil
+        }
+        let dir = target.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            _ = try FileManager.default.replaceItemAt(target, withItemAt: parked)
+        } catch {
+            // Fallback: write atomically to target then remove parked backup
+            decoded.save(to: target)
+            try? FileManager.default.removeItem(at: parked)
+        }
+        return decoded
+    }
 }
 
 public enum ArtifactSceneMode: Int, CaseIterable, Sendable {
@@ -3004,6 +3058,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onGesturePreferencesChanged: (() -> Void)?
     /// Native macOS self-updater state (background checks/downloads stay calm; installing ALWAYS requires user click).
     public var autoCheckUpdates: Bool = true
+    public var preferencesParked: Bool = false
     public var updateStatus: UpdateStatus = .idle
     public var appVersionString: String = "0.2.0"
     public var appBuildNumber: Int = 0
@@ -4221,6 +4276,35 @@ public final class WorkspaceState: @unchecked Sendable {
         if skyOrbAnimator.recordPointerSample(normX: normX, normY: normY, time: elapsedTime, nearOrb: nearOrb) {
             markDirty()
         }
+    }
+
+    /// Applies a full `AppPreferences` snapshot onto live `WorkspaceState` (used on launch and Debug Park/Unpark).
+    public func applyPreferences(_ prefs: AppPreferences, immediate: Bool = false) {
+        ambientAutoTuck = prefs.ambientAutoTuck
+        ambientAnchorNormX = prefs.ambientAnchorNormX
+        ambientAnchorNormY = prefs.ambientAnchorNormY
+        ambientOrbPositionsByDisplay = prefs.ambientOrbPositionsByDisplay ?? [:]
+        fiveFingerSpaceGesture = prefs.fiveFingerSpaceGesture
+        autoCheckUpdates = prefs.autoCheckUpdates
+        wakeWordEnabled = prefs.wakeWordEnabled
+        wakePhrase = prefs.wakePhrase
+        voiceAutoSend = prefs.voiceAutoSend
+        voiceHoldToTalkEnabled = prefs.voiceHoldToTalkEnabled
+        voiceReplyMode = prefs.voiceReplyMode
+        voiceReplyPersona = prefs.voiceReplyPersona
+        setLightMode(prefs.lightMode, immediate: immediate)
+        setCompanionEyeColor(prefs.companionEyeColor)
+        companionExpressivity = prefs.companionExpressivity
+        companionIdleStyle = prefs.companionIdleStyle
+        backdropConfig.style = prefs.backdropStyle
+        if let savedEnv = prefs.backdropEnvironment {
+            backdropConfig.environment = savedEnv
+            hasLocalEnvironmentPreference = true
+        } else {
+            hasLocalEnvironmentPreference = false
+            backdropConfig.environment = .obsidian
+        }
+        setPresentationMode(prefs.presentationMode, summoned: true, immediate: immediate)
     }
 
     public var currentPreferences: AppPreferences {

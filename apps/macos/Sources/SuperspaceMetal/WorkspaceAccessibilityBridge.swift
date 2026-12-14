@@ -1425,6 +1425,7 @@ final class WorkspaceAccessibilityBridge {
         case .installReadyUpdate: return "Restart to Update"
         case .openUpdateReleaseNotes: return "Release Notes"
         case .toggleAutoCheckUpdates: return "Check for Updates Automatically"
+        case .toggleParkPreferences: return state.preferencesParked ? "Unpark Preferences" : "Park Preferences"
         }
     }
 }

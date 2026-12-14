@@ -6529,14 +6529,14 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(activeModeDesc.subtitle, "Applies to the current session only")
         XCTAssertFalse(activeModeDesc.title.lowercased().contains("default"))
 
-        // Diagnostics strictly isolated in Advanced
+        // Diagnostics & debug controls strictly isolated in Advanced
         for cat in SettingsCategory.allCases where cat != .advanced {
             let rows = SettingsSurfaceView.filteredRows(category: cat, query: "")
-            XCTAssertFalse(rows.contains(where: { $0.id == .advancedHud || $0.id == .advancedOSR || $0.id == .advancedStressTest }),
-                           "Diagnostics must never leak into \(cat.label)")
+            XCTAssertFalse(rows.contains(where: { $0.id == .advancedHud || $0.id == .advancedOSR || $0.id == .advancedStressTest || $0.id == .debugParkPreferences }),
+                           "Diagnostics/Debug must never leak into \(cat.label)")
         }
         let advRows = SettingsSurfaceView.filteredRows(category: .advanced, query: "")
-        XCTAssertEqual(Set(advRows.map(\.id)), Set([.advancedHud, .advancedOSR, .advancedStressTest]))
+        XCTAssertEqual(Set(advRows.map(\.id)), Set([.advancedHud, .advancedOSR, .advancedStressTest, .debugParkPreferences]))
 
         // Cross-category instant search finds rows regardless of currently selected category
         XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .general, query: "ari").contains(where: { $0.id == .companionEyeColor }))
@@ -14207,5 +14207,60 @@ final class SuperspaceCoreTests: XCTestCase {
             accuracy: 0.5,
             "Initial scroll after resize prewarm must not incur a sudden height jump from unmaterialized blocks above the fold"
         )
+    }
+
+    func testDebugParkAndUnparkPreferencesRoundTrip() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superspace-park-prefs-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let prefsURL = tmpDir.appendingPathComponent("preferences.json")
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let client = try SuperspaceClient(baseURL: URL(string: "http://127.0.0.1:4317")!, stateDir: nil, state: state, offlineOnly: true)
+        let controller = WorkspaceController(state: state, client: client)
+        controller.preferencesURL = prefsURL
+
+        // Customize preferences and save
+        state.setLightMode(true, immediate: true)
+        state.setCompanionEyeColor(.violet)
+        state.backdropConfig.style = .caustics
+        state.autoCheckUpdates = false
+        state.currentPreferences.save(to: prefsURL)
+        XCTAssertFalse(AppPreferences.hasParkedPreferences(for: prefsURL))
+
+        // Verify Settings search finds Debug -> Preferences
+        let matches = SettingsSurfaceView.filteredRows(category: .advanced, query: "park")
+        XCTAssertEqual(matches.map(\.id), [.debugParkPreferences])
+        XCTAssertEqual(matches.first?.group, "Debug")
+
+        // 1. Park preferences via Settings action -> resets live state to fresh defaults & keeps backup
+        controller.handle(action: .settingsSurfaceAction(.toggleParkPreferences))
+        XCTAssertTrue(state.preferencesParked)
+        XCTAssertTrue(AppPreferences.hasParkedPreferences(for: prefsURL))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: prefsURL.path))
+        XCTAssertFalse(state.lightModeTarget)
+        XCTAssertEqual(state.companionEyeColor, .glacier)
+        XCTAssertTrue(state.autoCheckUpdates)
+
+        // Mutate temporary test prefs while parked — parked backup must stay untouched
+        state.setCompanionEyeColor(.rose)
+        state.currentPreferences.save(to: prefsURL)
+        XCTAssertFalse(AppPreferences.park(current: state.currentPreferences, at: prefsURL), "Must refuse to overwrite an existing parked backup")
+
+        // 2. Unpark preferences -> atomically restores original saved preferences & removes parked file
+        controller.handle(action: .settingsSurfaceAction(.toggleParkPreferences))
+        XCTAssertFalse(state.preferencesParked)
+        XCTAssertFalse(AppPreferences.hasParkedPreferences(for: prefsURL))
+        XCTAssertTrue(state.lightModeTarget)
+        XCTAssertEqual(state.companionEyeColor, .violet)
+        XCTAssertEqual(state.backdropConfig.style, .caustics)
+        XCTAssertFalse(state.autoCheckUpdates)
+
+        let reloaded = AppPreferences.load(from: prefsURL)
+        XCTAssertTrue(reloaded.lightMode)
+        XCTAssertEqual(reloaded.companionEyeColor, .violet)
+        XCTAssertEqual(reloaded.backdropStyle, .caustics)
+        XCTAssertFalse(reloaded.autoCheckUpdates)
     }
 }
