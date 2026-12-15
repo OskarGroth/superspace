@@ -10,6 +10,7 @@ import { createSdkMcpServer, tool, type McpSdkServerConfigWithInstance } from '@
 import { z } from 'zod';
 import {
   BACKENDS,
+  DESKTOP_CALLOUT_KINDS,
   EFFORTS,
   MISSION_TASK_STATUSES,
   PERMISSION_MODES,
@@ -65,6 +66,8 @@ export interface ToolAnswer {
   error?: boolean;
   images?: ToolAnswerImage[];
   omittedImages?: OmittedToolAnswerImage[];
+  /** True when the stored receipt represents an external non-replayable mutation (e.g. `desktop_act`). */
+  nonReplayableMutation?: boolean;
 }
 
 function sanitizeFrameId(raw: unknown): string | undefined {
@@ -157,6 +160,7 @@ export function stripToolAnswerImagesForStorage(answer: ToolAnswer): ToolAnswer 
     text: typeof answer.text === 'string' ? answer.text : String(answer.text ?? ''),
     ...(answer.error ? { error: true } : {}),
     ...(finalOmitted.length > 0 ? { omittedImages: finalOmitted } : {}),
+    ...(answer.nonReplayableMutation ? { nonReplayableMutation: true } : {}),
   };
 }
 
@@ -182,7 +186,8 @@ Living Generative Surface Guide:
 - Connected Client Mac apps: the user may connect from another Mac (e.g. a MacBook Pro while you run on a Mac Studio). When asked to open, show, or work with a desktop app (Signal, Messages, Safari, Linear, Notes, Slack, etc.), call list_client_apps first to see what is open or installed on their connected Mac, and call present_client_app to stream that live app window into their Space. Never assume an app is missing just because it is not installed on this host machine. present_client_app is strictly visual presentation (it never clicks, types, or sends messages on the user's behalf).
 - Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.
 - Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 11 Living Glass modes and all 13 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:ferrofluid], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], [orb:eureka], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:proud], [orb:surprised], [orb:love], [orb:thinking], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").
-- Embodied iOS Simulator tools (ios_simulator_list, ios_simulator_snapshot, ios_simulator_screenshot, ios_simulator_act): ios_simulator_list is read-only and shows which simulators currently have an explicit human grant for your session. Snapshot, screenshot, and act are strictly fail-closed on the host unless the user explicitly granted your session time-bounded access to that simulator UDID; never attempt to bypass grants or touch host pasteboard.`;
+- Embodied iOS Simulator tools (ios_simulator_list, ios_simulator_snapshot, ios_simulator_screenshot, ios_simulator_act): ios_simulator_list is read-only and shows which simulators currently have an explicit human grant for your session. Snapshot, screenshot, and act are strictly fail-closed on the host unless the user explicitly granted your session time-bounded access to that simulator UDID; never attempt to bypass grants or touch host pasteboard.
+- Embodied Desktop tools (desktop_targets, desktop_observe, desktop_act): desktop_targets is read-only and lists allowed desktop targets and active human-issued grants for your session (permanently excluding Superspace, Claude Desktop, password managers, Keychain, System Settings, and Powerbox). desktop_observe and desktop_act are strictly fail-closed unless the user issued an active time-bounded grantId for that window/app. Plan mode caps posture at "guide" (visual callouts/waits only); high-consequence actions (delete, pay, send, quit, credentials) are refused so you ask the user directly.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
 export const TOOL_SPECS: ToolSpec[] = [
@@ -912,6 +917,93 @@ export const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'desktop_targets',
+    description:
+      'List connected desktop execution devices, allowed macOS application windows, and active human-issued desktop grants for this session. Read-only; permanently excluded apps (Superspace, Claude Desktop, password managers, Keychain, System Settings, Powerbox) are never listed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deviceId: {
+          type: 'string',
+          description: 'Optional exact target deviceId (zero cross-device fallback)',
+        },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
+  {
+    name: 'desktop_observe',
+    description:
+      'Capture a fresh frame fence, accessibility element refs, and optional ephemeral screenshot for a desktop app/window covered by an active human-issued grantId. Strictly fail-closed without an active grant for this session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        grantId: { type: 'string', description: 'Active human-issued desktop grantId (from desktop_targets)' },
+        includeScreenshot: { type: 'boolean', description: 'Include an ephemeral native screenshot frame (default true)' },
+        includeElements: { type: 'boolean', description: 'Include compact accessibility element refs (default true)' },
+      },
+      required: ['grantId'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
+  {
+    name: 'desktop_act',
+    description:
+      'Execute a bounded batch (1–5) of Embodied Desktop actions under an active human-issued grantId. "guide" posture (and Plan mode) only permits non-mutating callout and wait actions; "app" posture permits el_press, el_type (<= 500 chars), el_focus, scroll, wait_for_change, and assert_text. Each action MUST include a non-empty 1-line summary (<= 120 chars). High-consequence actions (delete, pay, send, quit, credentials) are refused so you ask the user directly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        grantId: { type: 'string', description: 'Active human-issued desktop grantId (from desktop_targets)' },
+        frameId: { type: 'string', description: 'Optional frameId from desktop_observe for element ref grounding' },
+        actions: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 5,
+          description: '1 to 5 ordered desktop actions',
+          items: {
+            type: 'object',
+            properties: {
+              type: {
+                type: 'string',
+                enum: ['callout', 'wait', 'el_press', 'el_type', 'el_focus', 'scroll', 'wait_for_change', 'assert_text'],
+                description: 'Desktop action type',
+              },
+              summary: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 120,
+                description: 'Mandatory 1-line human-readable description of this action (<= 120 chars)',
+              },
+              kind: {
+                type: 'string',
+                enum: [...DESKTOP_CALLOUT_KINDS],
+                description: 'For callout: visual overlay kind (ring, arrow, label, ghost_cursor)',
+              },
+              x: { type: 'number', minimum: 0, description: 'For callout or scroll: x coordinate in window points' },
+              y: { type: 'number', minimum: 0, description: 'For callout or scroll: y coordinate in window points' },
+              w: { type: 'number', minimum: 1, description: 'For callout: optional width in points' },
+              h: { type: 'number', minimum: 1, description: 'For callout: optional height in points' },
+              label: { type: 'string', maxLength: 120, description: 'For callout: optional short label (<= 120 chars)' },
+              ms: { type: 'integer', minimum: 1, maximum: 10000, description: 'For wait: duration in ms (1..10000)' },
+              ref: { type: 'integer', minimum: 1, description: 'For el_press/el_type/el_focus/assert_text: element ref number from desktop_observe' },
+              text: { type: 'string', minLength: 1, maxLength: 500, description: 'For el_type: text to enter (<= 500 chars)' },
+              dx: { type: 'number', minimum: -5000, maximum: 5000, description: 'For scroll: horizontal delta' },
+              dy: { type: 'number', minimum: -5000, maximum: 5000, description: 'For scroll: vertical delta' },
+              timeoutMs: { type: 'integer', minimum: 100, maximum: 10000, description: 'For wait_for_change: timeout in ms (100..10000)' },
+              contains: { type: 'string', minLength: 1, maxLength: 240, description: 'For assert_text: expected substring (<= 240 chars)' },
+            },
+            required: ['type', 'summary'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['grantId', 'actions'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function superspaceTools(call: (tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolAnswer>): McpSdkServerConfigWithInstance {
@@ -1423,6 +1515,60 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .describe('1 to 10 ordered simulator actions'),
         },
         async (args, extra) => run('ios_simulator_act', args, extra),
+      ),
+      tool(
+        'desktop_targets',
+        TOOL_SPECS.find((t) => t.name === 'desktop_targets')!.description,
+        {
+          deviceId: z.string().optional().describe('Optional exact target deviceId (zero cross-device fallback)'),
+        },
+        async (args, extra) => run('desktop_targets', args, extra),
+        { annotations: { readOnlyHint: true } },
+      ),
+      tool(
+        'desktop_observe',
+        TOOL_SPECS.find((t) => t.name === 'desktop_observe')!.description,
+        {
+          grantId: z.string().describe('Active human-issued desktop grantId (from desktop_targets)'),
+          includeScreenshot: z.boolean().optional().describe('Include an ephemeral native screenshot frame (default true)'),
+          includeElements: z.boolean().optional().describe('Include compact accessibility element refs (default true)'),
+        },
+        async (args, extra) => run('desktop_observe', args, extra),
+        { annotations: { readOnlyHint: true } },
+      ),
+      tool(
+        'desktop_act',
+        TOOL_SPECS.find((t) => t.name === 'desktop_act')!.description,
+        {
+          grantId: z.string().describe('Active human-issued desktop grantId (from desktop_targets)'),
+          frameId: z.string().optional().describe('Optional frameId from desktop_observe for element ref grounding'),
+          actions: z
+            .array(
+              z.object({
+                type: z
+                  .enum(['callout', 'wait', 'el_press', 'el_type', 'el_focus', 'scroll', 'wait_for_change', 'assert_text'])
+                  .describe('Desktop action type'),
+                summary: z.string().min(1).max(120).describe('Mandatory 1-line human-readable summary (<= 120 chars)'),
+                kind: z.enum(DESKTOP_CALLOUT_KINDS).optional().describe('For callout: visual overlay kind'),
+                x: z.number().min(0).optional().describe('For callout or scroll: x coordinate'),
+                y: z.number().min(0).optional().describe('For callout or scroll: y coordinate'),
+                w: z.number().min(1).optional().describe('For callout: optional width'),
+                h: z.number().min(1).optional().describe('For callout: optional height'),
+                label: z.string().max(120).optional().describe('For callout: optional short label'),
+                ms: z.number().int().min(1).max(10000).optional().describe('For wait: duration in ms'),
+                ref: z.number().int().min(1).optional().describe('For el_press/el_type/el_focus/assert_text: element ref'),
+                text: z.string().min(1).max(500).optional().describe('For el_type: text to enter (<= 500 chars)'),
+                dx: z.number().min(-5000).max(5000).optional().describe('For scroll: horizontal delta'),
+                dy: z.number().min(-5000).max(5000).optional().describe('For scroll: vertical delta'),
+                timeoutMs: z.number().int().min(100).max(10000).optional().describe('For wait_for_change: timeout in ms'),
+                contains: z.string().min(1).max(240).optional().describe('For assert_text: expected substring'),
+              }),
+            )
+            .min(1)
+            .max(5)
+            .describe('1 to 5 ordered desktop actions'),
+        },
+        async (args, extra) => run('desktop_act', args, extra),
       ),
     ],
   });

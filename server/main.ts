@@ -48,6 +48,8 @@ import { getTranscribeStatus, MAX_AUDIO_BYTES, TranscribeError, transcribeAudio 
 import { TtsBridge, TtsError } from './tts.ts';
 import { BriefStore } from './briefs.ts';
 import { Archive } from './archive.ts';
+import { DesktopAgentController, DesktopBridgeServer } from './desktopBridge.ts';
+import { DesktopControlError, DesktopGrantStore } from './desktopGrants.ts';
 import { listDelta } from './listDelta.ts';
 import { Db, MigrationError, clearStopped, recordStopped } from './db.ts';
 import { changesIn } from './changes.ts';
@@ -358,10 +360,19 @@ const simAgent = new SimAgentController({
     return { screenshotBase64: res.screenshotBase64 ?? '' };
   },
 });
+// Host-owned Embodied Desktop grants + dedicated token-authenticated Unix socket execution bridge
+// (strictly separate from clientDevices.ts presentation broadcast).
+const desktopGrants = new DesktopGrantStore();
+const desktopBridge = new DesktopBridgeServer({ stateDir: STATE_DIR });
+const desktopAgent = new DesktopAgentController({
+  grants: desktopGrants,
+  bridge: desktopBridge,
+});
 process.on('exit', () => {
   swiftuiHostPreviews.stopAll(true);
   simStreams.stopAll(true);
   simLifecycle.stop();
+  desktopBridge.closeSync();
 });
 const widgets = new WidgetRegistry(db);
 let widgetBroadcastTimer: NodeJS.Timeout | undefined;
@@ -517,6 +528,7 @@ const messaging = new Messaging(driver, {
     return res;
   },
   simAgent,
+  desktopAgent,
 });
 /** A session's live state, with anything its agent's requests to other sessions need Oskar for. */
 function liveOf(id: string): LiveState | null {
@@ -1030,6 +1042,7 @@ const liveChanged = (id: string) => {
     }
   } else if (current?.phase === 'exited') {
     simGrants.revokeForSession(id);
+    desktopGrants.revokeSession(id);
     const meta = driver.meta(id);
     if (meta?.reviewOf) {
       goals.onAuditorExited(id);
@@ -1062,6 +1075,7 @@ driver.on('change', liveChanged);
 driver.on('session-stopped', (id: string) => {
   goals.onSessionStopped(id);
   simGrants.revokeForSession(id);
+  desktopGrants.revokeSession(id);
 });
 messaging.on('attention', liveChanged);
 driver.on('sessions', () => scheduleList(0));
@@ -1885,6 +1899,47 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     oplog('swiftui-sim-grant-create', { id: grant.id, sessionId, udid, expiresAt: grant.expiresAt, by });
     return json(res, { grant });
   }
+  if (parts[1] === 'desktop' && parts[2] === 'grants' && parts.length === 3) {
+    const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+    const isSessionEligible = (sid: string): boolean => {
+      if (!sid || !SESSION_ID.test(sid) || !driver.has(sid) || archive.has(sid)) return false;
+      const live = driver.live(sid);
+      return live?.phase !== 'exited';
+    };
+    if (!isSessionEligible(sessionId)) {
+      throw new DriveError(409, 'Session is not active or has been archived/exited.');
+    }
+    try {
+      const grant = desktopGrants.grant({
+        sessionId,
+        deviceId: typeof body?.deviceId === 'string' ? body.deviceId : '',
+        posture: body?.posture,
+        appName: typeof body?.appName === 'string' ? body.appName : '',
+        bundleId: typeof body?.bundleId === 'string' ? body.bundleId : undefined,
+        pid: typeof body?.pid === 'number' ? body.pid : undefined,
+        windowId: typeof body?.windowId === 'number' ? body.windowId : undefined,
+        ttlMs: typeof body?.ttlMs === 'number' && Number.isFinite(body.ttlMs) ? body.ttlMs : undefined,
+      });
+      oplog('desktop-grant-create', {
+        id: grant.id,
+        sessionId: grant.sessionId,
+        deviceId: grant.deviceId,
+        posture: grant.posture,
+        appName: grant.appName,
+        expiresAt: grant.expiresAt,
+        by,
+      });
+      return json(res, { grant });
+    } catch (err) {
+      if (err instanceof DesktopControlError) throw new DriveError(err.status, err.message);
+      throw err;
+    }
+  }
+  if (parts[1] === 'desktop' && parts[2] === 'stop' && parts.length === 3) {
+    const revoked = desktopGrants.revokeAll();
+    oplog('desktop-emergency-stop', { revoked, by });
+    return json(res, { ok: true, revoked });
+  }
   if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'action' && parts.length === 4) {
     const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
     const action =
@@ -2702,7 +2757,10 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (!driver.has(id)) throw new DriveError(404, 'Not found');
     if (typeof body.archived !== 'boolean') throw new DriveError(400, 'Say whether to archive');
     await archive.set(id, body.archived, by);
-    if (body.archived) simGrants.revokeForSession(id);
+    if (body.archived) {
+      simGrants.revokeForSession(id);
+      desktopGrants.revokeSession(id);
+    }
     scheduleList(0);
     return json(res, { ok: true });
   }
@@ -2723,6 +2781,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const parentOrTarget = deletedMeta?.parent ?? deletedMeta?.reviewOf;
     swiftuiHostPreviews.stopSession(id);
     simGrants.revokeForSession(id);
+    desktopGrants.revokeSession(id);
     orchestration.deleteForSession(id);
     await driver.remove(id, by);
     scheduleList(0);
@@ -2781,6 +2840,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
   if (action === 'stop') {
     briefs.markInterrupted(id);
     simGrants.revokeForSession(id);
+    desktopGrants.revokeSession(id);
     await driver.stop(id, by);
     return json(res, { ok: true });
   }
@@ -2955,6 +3015,25 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         return notFound(res);
       }
       oplog('swiftui-sim-grant-revoke', { id: grantId });
+      return json(res, { ok: true });
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  if (req.method === 'DELETE' && parts[1] === 'desktop' && parts[2] === 'grants' && parts.length === 4) {
+    try {
+      assertWriteAuth(req);
+      let grantId = '';
+      try {
+        grantId = decodeURIComponent(parts[3] ?? '');
+      } catch {
+        return json(res, { error: 'Invalid grant id' }, 400);
+      }
+      if (!grantId || !desktopGrants.revoke(grantId)) {
+        return notFound(res);
+      }
+      oplog('desktop-grant-revoke', { id: grantId });
       return json(res, { ok: true });
     } catch (err) {
       if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
@@ -3334,6 +3413,18 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     const sessionId = (url.searchParams.get('sessionId') ?? '').trim() || undefined;
     return json(res, { grants: simGrants.listActive(sessionId ? { sessionId } : undefined) });
+  }
+  if (parts[1] === 'desktop' && parts[2] === 'status' && parts.length === 3) {
+    if (!matches(SECRET, req.headers['x-superspace-key'])) {
+      return json(res, { error: 'This browser isn’t paired with Superspace yet' }, 401);
+    }
+    const sessionId = (url.searchParams.get('sessionId') ?? '').trim() || undefined;
+    const clients = desktopBridge.connectedClients();
+    return json(res, {
+      connected: clients.length > 0,
+      clients,
+      grants: desktopGrants.list(sessionId),
+    });
   }
   if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'stream' && parts.length === 6 && parts[5] === 'events') {
     const runId = parts[4] ?? '';
@@ -3779,6 +3870,10 @@ listenServeSocket().then(
     if (SERVICE) process.exit(1);
   },
 );
+desktopBridge.start().catch((err) => {
+  oplog('desktop-bridge-failed', { error: errorCode(err) });
+  console.error(`Could not start desktop execution socket: ${(err as Error).message}`);
+});
 if (previewProxy) {
   previewProxy.start().then(
     () => {
