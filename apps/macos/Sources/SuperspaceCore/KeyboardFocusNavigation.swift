@@ -216,8 +216,8 @@ public enum KeyboardFocusNavigator {
             return "toggle-palette"
         case .selectSession(let sid):
             return "session:\(sid)"
-        case .carryOverActiveThread(let backend, let profile):
-            return "carry-over:\(backend):\(profile ?? "main")"
+        case .carryOverActiveThread(let sourceSid, let backend, let profile):
+            return "carry-over:\(sourceSid):\(backend):\(profile ?? "main")"
         case .selectArtifact(let aid):
             return "artifact:\(aid)"
         case .toggleSidebarSubtree(let rootId):

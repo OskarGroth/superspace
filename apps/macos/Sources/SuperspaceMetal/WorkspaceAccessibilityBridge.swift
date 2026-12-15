@@ -964,9 +964,9 @@ final class WorkspaceAccessibilityBridge {
         case .selectSession(let targetSid):
             let title = explicit ?? (state.sessions.first(where: { $0.id == targetSid })?.title ?? "Session")
             return ButtonDescriptor(key: "session:\(targetSid)", title: "Session: \(title)", approvalSnapshot: nil)
-        case .carryOverActiveThread(let backend, let profile):
+        case .carryOverActiveThread(let sourceSid, let backend, let profile):
             let label = explicit ?? "Continue thread in \(backend)\(profile.map { " (\($0))" } ?? "")"
-            return ButtonDescriptor(key: "carry-over:\(sid):\(backend):\(profile ?? "main")", title: label, approvalSnapshot: nil)
+            return ButtonDescriptor(key: "carry-over:\(sourceSid):\(backend):\(profile ?? "main")", title: label, approvalSnapshot: nil)
         case .selectArtifact(let aid):
             return ButtonDescriptor(key: "artifact:\(sid):\(aid)", title: explicit ?? "Artifact", approvalSnapshot: nil)
         case .selectScene(let mode):

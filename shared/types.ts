@@ -1076,6 +1076,8 @@ export interface ThreadSwitchRequest {
   model?: string;
   effort?: Effort;
   note?: string;
+  /** Optional optimistic-lock guard: reject with 409 if the thread's active segment changed. */
+  expectedActiveSessionId?: string;
   clientId: string;
 }
 

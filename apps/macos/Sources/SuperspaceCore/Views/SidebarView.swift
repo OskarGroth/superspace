@@ -445,11 +445,15 @@ public enum SidebarView {
                     width: max(0, rowRectPt.maxX - chevronHitMaxX),
                     height: rowRectPt.height
                 )
+                let hasExplicitProfile = (session.profile?.isEmpty == false && session.profile != "main")
+                let axRowLabel = (showMainProf || hasExplicitProfile)
+                    ? "\(session.title), \(badgeWithProf)"
+                    : session.title
                 appendClippedHit(
                     selectRect,
                     clipTo: sidebarViewportRect,
                     action: .selectSession(session.id),
-                    label: session.title,
+                    label: axRowLabel,
                     semantics: .tab(selected: isActive, groupId: "sidebar-sessions")
                 )
             }

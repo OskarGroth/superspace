@@ -1247,8 +1247,12 @@ public final class WorkspaceController {
         case .selectSession(let sid):
             selectSessionInternal(sid, dismissStandalonePostures: true)
 
-        case .carryOverActiveThread(let targetBackend, let profile):
-            guard let sid = state.activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") else { break }
+        case .carryOverActiveThread(let sourceSid, let targetBackend, let profile):
+            guard let sid = state.activeSessionId,
+                  !sid.isEmpty,
+                  sid == sourceSid,
+                  !sid.hasPrefix("offline-") else { break }
+            guard let limitMsg = state.liveLimit, !limitMsg.isEmpty else { break }
             if let rev = state.activeSession?.reviewOf, !rev.isEmpty { break }
             guard !state.threadSwitchInFlightSessionIds.contains(sid) else { break }
             guard state.livePhase != "working" && state.livePhase != "starting" && state.pendingRequests.isEmpty else {
@@ -1257,12 +1261,25 @@ public final class WorkspaceController {
                 state.markDirty()
                 break
             }
-            guard client?.tryReserveThreadSwitch(sessionId: sid) == true else { break }
+            // Revalidate that the requested destination is still a valid, ready carry-over target for this session.
+            let normReqProf = (profile?.isEmpty == false && profile != "main") ? profile : nil
+            guard let candidate = state.bestCarryOverCandidate(for: state.activeSession),
+                  candidate.backend.lowercased() == targetBackend.lowercased(),
+                  ((candidate.profile?.isEmpty == false && candidate.profile != "main") ? candidate.profile : nil) == normReqProf else {
+                break
+            }
+            guard let reservation = client?.tryReserveThreadSwitch(sessionId: sid), reservation.reserved else { break }
             state.threadSwitchInFlightSessionIds.insert(sid)
             state.markDirty()
             let apiClient = self.client
             Task {
-                _ = await apiClient?.switchThread(sessionId: sid, targetBackend: targetBackend, profile: profile)
+                _ = await apiClient?.switchThread(
+                    sessionId: sid,
+                    targetBackend: targetBackend,
+                    profile: profile,
+                    expectedHostGen: reservation.hostGen,
+                    expectedSelectionGen: reservation.selectionGen
+                )
             }
 
         case .selectArtifact(let aid):

@@ -791,7 +791,7 @@ export class Driver extends EventEmitter {
         opts.assertBeforeWrite?.();
         await mkdir(dir, { recursive: true });
         await writeFile(join(dir, 'meta.json'), JSON.stringify(meta, null, 2));
-        await this.launch(dir, meta, this.firstMode(meta), spawned);
+        await this.launch(dir, meta, this.firstMode(meta), spawned, opts.assertBeforeWrite);
       } catch (err) {
         // Never delete a session dir or worktree while any runner or descendant in its process group is alive.
         const runnerLive =
@@ -894,14 +894,13 @@ export class Driver extends EventEmitter {
   }
 
   /**
-   * Returns true if session `id` is actively running, starting, waiting on an approval, has
-   * queued/unconfirmed user turns, is mid-send, or has an in-flight checkpoint capture/barrier
-   * release — used inside checkout reservations before destructive git revert/commit.
+   * Synchronous snapshot of whether session `id` is busy (working, starting, open prompts,
+   * queued/unconfirmed turns, mid-send, or pending checkpoint) — used inside synchronous
+   * `assertBeforeWrite` / pre-spawn hooks right before process launch or socket dispatch.
    */
-  async isBusy(id: string): Promise<boolean> {
+  isBusySync(id: string): boolean {
     const d = this.sessions.get(id);
     if (!d) return false;
-    await this.catchUp(d).catch(() => {});
     const s = d.state;
     return (
       s.phase === 'working' ||
@@ -912,6 +911,18 @@ export class Driver extends EventEmitter {
       d.sending.size > 0 ||
       d.pendingCheckpoints !== undefined
     );
+  }
+
+  /**
+   * Returns true if session `id` is actively running, starting, waiting on an approval, has
+   * queued/unconfirmed user turns, is mid-send, or has an in-flight checkpoint capture/barrier
+   * release — used inside checkout reservations before destructive git revert/commit.
+   */
+  async isBusy(id: string): Promise<boolean> {
+    const d = this.sessions.get(id);
+    if (!d) return false;
+    await this.catchUp(d).catch(() => {});
+    return this.isBusySync(id);
   }
 
   private serializeSessionOp<T>(d: Driven, fn: () => Promise<T>): Promise<T> {
@@ -1034,7 +1045,7 @@ export class Driver extends EventEmitter {
             }
           }
           opts?.assertBeforeWrite?.();
-          await this.ensureRunning(d);
+          await this.ensureRunning(d, opts?.assertBeforeWrite);
           check = await revalidateBeforeWrite();
         } catch (err) {
           tagPreWrite(err);
@@ -1049,7 +1060,7 @@ export class Driver extends EventEmitter {
             if (clientId && d.state.sent.has(clientId)) return;
             // The runner went away before any bytes were written: start it again once (only if still authorized).
             opts?.assertBeforeWrite?.();
-            await this.ensureRunning(d);
+            await this.ensureRunning(d, opts?.assertBeforeWrite);
             check = await revalidateBeforeWrite();
           } catch (retryPrepErr) {
             tagPreWrite(retryPrepErr);
@@ -1400,7 +1411,7 @@ export class Driver extends EventEmitter {
    * Starts the session's runner if it isn't running. One start at a time: the check and the
    * start are one step, so two messages arriving together can't both start one.
    */
-  private ensureRunning(d: Driven): Promise<void> {
+  private ensureRunning(d: Driven, assertBeforeSpawn?: () => void): Promise<void> {
     // Being tidied or deleted right now: "try again" (the outbox does), never a start in the middle of it.
     if (d.maintaining) return Promise.reject(new DriveError(503, 'Superspace is tidying this session; try again in a moment', { beforeWrite: true }));
     d.launching ??= (async () => {
@@ -1424,7 +1435,7 @@ export class Driver extends EventEmitter {
           // A copy that never got going forks its original again: same rules as the first time.
           if (mode.kind === 'fork' && d.meta.forkOf) await this.checkFork(d.meta);
         }
-        await this.launch(d.dir, d.meta, mode);
+        await this.launch(d.dir, d.meta, mode, undefined, assertBeforeSpawn);
         d.outdated = undefined;
         d.protocolVerified = true;
         this.stopping.delete(d.meta.id);
@@ -1436,7 +1447,13 @@ export class Driver extends EventEmitter {
     return d.launching;
   }
 
-  private async launch(dir: string, meta: DrivenMeta, mode: LaunchMode, spawned?: { pid?: number }): Promise<void> {
+  private async launch(
+    dir: string,
+    meta: DrivenMeta,
+    mode: LaunchMode,
+    spawned?: { pid?: number },
+    assertBeforeSpawn?: () => void,
+  ): Promise<void> {
     // Only a start before the worktree exists makes one; later starts run inside it.
     const makeWorktree = mode.kind === 'new' && !!meta.worktree && meta.cwd === meta.origin;
     const configDir = meta.profile ? this.profile(meta.profile)?.dir : undefined;
@@ -1457,6 +1474,9 @@ export class Driver extends EventEmitter {
       backend: backend.id,
     };
     await writeFile(join(dir, 'launch.json'), JSON.stringify(launch, null, 2));
+    // Re-check caller pre-spawn invariants synchronously right before process launch so no
+    // concurrent source turn or permission downgrade can slip through the async prep window.
+    assertBeforeSpawn?.();
     // A stable node path (not the versioned one this host runs on), so Homebrew upgrades and cleanups don't strand runners.
     const node = stableNode();
     const wtPortEnv = worktreePortEnvForSession(meta);

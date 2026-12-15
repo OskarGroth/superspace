@@ -1479,7 +1479,7 @@ public struct SkyTurnCardModel: Equatable, Sendable {
 /// Hit-testable interactive UI regions emitted by the Metal layout pass each frame.
 public enum HitAction: Equatable {
     case selectSession(String)
-    case carryOverActiveThread(backend: String, profile: String?)
+    case carryOverActiveThread(sourceSessionId: String, backend: String, profile: String?)
     case selectArtifact(String)
     case focusComposer
     case selectScene(ArtifactSceneMode)
@@ -3134,22 +3134,22 @@ public final class WorkspaceState: @unchecked Sendable {
             return true
         }
 
-        func effectiveScore(_ q: ProviderQuotaModel?) -> (score: Double, isFreshKnown: Bool) {
-            guard let q else { return (50.0, false) }
+        // Freshness strictly outranks stale/unknown observations (tier 2 = fresh known %, tier 1 = unknown, tier 0 = stale).
+        func effectiveRank(_ q: ProviderQuotaModel?) -> (freshnessTier: Int, score: Double) {
+            guard let q else { return (1, 50.0) }
             if q.stale {
-                // Discount stale observations so a stale 99% never beats a fresh observation.
-                return (45.0, false)
+                return (0, q.remainingPercent ?? 0.0)
             }
             if let resetsAt = q.resetsAt, resetsAt > 0, resetsAt <= nowMs, q.status == "limited" {
-                return (50.0, false)
+                return (1, 50.0)
             }
             if let rem = q.remainingPercent {
-                return (rem, true)
+                return (2, rem)
             }
-            return (50.0, false)
+            return (1, 50.0)
         }
 
-        var candidates: [(candidate: CarryOverCandidateModel, score: Double, isFreshKnown: Bool, sameFamily: Bool)] = []
+        var candidates: [(candidate: CarryOverCandidateModel, freshnessTier: Int, score: Double, sameFamily: Bool)] = []
 
         // 1. Alternate ready Claude profiles (only when Claude backend itself is not explicitly unready)
         let claudeBackendOption = startOptions.backends.first(where: { $0.id == "claude" })
@@ -3159,12 +3159,12 @@ public final class WorkspaceState: @unchecked Sendable {
                 if currentBackend == "claude" && prof.name == currentProfile { continue }
                 let q = quota(for: "claude", profile: prof.name)
                 if isCurrentlyLimited(q) { continue }
-                let ranked = effectiveScore(q)
+                let ranked = effectiveRank(q)
                 let label = startOptions.profiles.count > 1 ? "Claude (\(prof.displayLabel))" : "Claude"
                 candidates.append((
                     CarryOverCandidateModel(backend: "claude", profile: prof.name, label: label, remainingPercent: q?.stale == true ? nil : q?.remainingPercent),
+                    ranked.freshnessTier,
                     ranked.score,
-                    ranked.isFreshKnown,
                     currentBackend == "claude"
                 ))
             }
@@ -3181,7 +3181,7 @@ public final class WorkspaceState: @unchecked Sendable {
             }
             let q = quota(for: bid, profile: nil)
             if isCurrentlyLimited(q) { continue }
-            let ranked = effectiveScore(q)
+            let ranked = effectiveRank(q)
             let label: String
             switch bid {
             case "codex": label = "Codex"
@@ -3190,15 +3190,15 @@ public final class WorkspaceState: @unchecked Sendable {
             }
             candidates.append((
                 CarryOverCandidateModel(backend: bid, profile: nil, label: label, remainingPercent: q?.stale == true ? nil : q?.remainingPercent),
+                ranked.freshnessTier,
                 ranked.score,
-                ranked.isFreshKnown,
                 false
             ))
         }
 
         candidates.sort { a, b in
+            if a.freshnessTier != b.freshnessTier { return a.freshnessTier > b.freshnessTier }
             if abs(a.score - b.score) > 0.01 { return a.score > b.score }
-            if a.isFreshKnown != b.isFreshKnown { return a.isFreshKnown }
             if a.sameFamily != b.sameFamily { return a.sameFamily }
             return a.candidate.label < b.candidate.label
         }

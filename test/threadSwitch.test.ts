@@ -53,6 +53,7 @@ interface MockSession {
   meta: DrivenMeta;
   live: LiveState;
   configuring: boolean;
+  busySync: boolean;
   entries: Entry[];
   checklist?: ChecklistItem[];
 }
@@ -70,6 +71,7 @@ class MockDriver implements ThreadSwitchDriver {
   readonly sendCalls: SentCall[] = [];
   private seq = 1;
   startDelayMs = 0;
+  sendDelayMs = 0;
 
   seed(opts: {
     id: string;
@@ -101,6 +103,7 @@ class MockDriver implements ThreadSwitchDriver {
         settings: opts.live?.settings ?? opts.settings ?? {},
       },
       configuring: false,
+      busySync: false,
       entries: [...(opts.entries ?? [])],
       checklist: opts.checklist,
     };
@@ -124,6 +127,10 @@ class MockDriver implements ThreadSwitchDriver {
     return this.sessions.get(id)?.configuring ?? false;
   }
 
+  isBusySync(id: string): boolean {
+    return this.sessions.get(id)?.busySync ?? false;
+  }
+
   checklist(id: string): ChecklistItem[] | undefined {
     return this.sessions.get(id)?.checklist;
   }
@@ -132,6 +139,7 @@ class MockDriver implements ThreadSwitchDriver {
     if (this.startDelayMs > 0) {
       await new Promise((r) => setTimeout(r, this.startDelayMs));
     }
+    opts.assertBeforeWrite?.();
     this.startCalls.push(opts);
     const id = `sess-${opts.backend ?? 'claude'}-${this.seq++}`;
     const entries: Entry[] = [];
@@ -152,9 +160,20 @@ class MockDriver implements ThreadSwitchDriver {
     return id;
   }
 
-  async send(id: string, text: string, by?: string, clientId?: string): Promise<void> {
+  async send(
+    id: string,
+    text: string,
+    by?: string,
+    clientId?: string,
+    _attachments?: unknown[],
+    opts?: { assertBeforeWrite?: () => void },
+  ): Promise<void> {
     const s = this.sessions.get(id);
     if (!s) throw new DriveError(404, 'Not found');
+    if (this.sendDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, this.sendDelayMs));
+    }
+    opts?.assertBeforeWrite?.();
     this.sendCalls.push({ sessionId: id, text, by, clientId });
     // Simulate real runner transcripts recording the sent delta brief into the resumed session.
     s.entries.push({ id: `${id}-delta-${s.entries.length}`, kind: 'user', text, images: 0 });
@@ -951,5 +970,115 @@ describe('ThreadSwitchService', () => {
     assert.equal(configureCalls[0].id, 's-claude');
     assert.deepEqual(configureCalls[0].settings, { permissionMode: 'plan', model: 'opus', effort: 'high' });
     assert.equal(configureCalls[0].by, 'oskar');
+  });
+
+  it('rejects stale expectedActiveSessionId with 409 inside the thread-switch lock', async () => {
+    const { driver, service } = createHarness();
+    driver.seed({
+      id: 's-root',
+      cwd: '/repo/stale',
+      backend: 'claude',
+      title: 'Stale segment guard',
+    });
+
+    const hop1 = await service.switchBackend({
+      sessionId: 's-root',
+      targetBackend: 'codex',
+      expectedActiveSessionId: 's-root',
+      clientId: 'stale-1',
+      by: 'oskar',
+    });
+    assert.notEqual(hop1.activeSessionId, 's-root');
+
+    // Another device still viewing s-root tries to switch with expectedActiveSessionId='s-root' -> 409!
+    await assert.rejects(
+      () =>
+        service.switchBackend({
+          sessionId: 's-root',
+          targetBackend: 'antigravity',
+          expectedActiveSessionId: 's-root',
+          clientId: 'stale-2',
+          by: 'oskar',
+        }),
+      (err: unknown) => err instanceof DriveError && err.status === 409,
+    );
+    assert.equal(driver.startCalls.length, 1);
+  });
+
+  it('aborts new-segment start and existing-segment send via assertBeforeWrite when source becomes busy or downgrades mid-flight', async () => {
+    const { driver, service } = createHarness();
+    const root = driver.seed({
+      id: 's-race',
+      cwd: '/repo/race',
+      backend: 'claude',
+      settings: { permissionMode: 'acceptEdits' },
+      live: { permissionMode: 'acceptEdits' },
+      entries: [{ id: 'u1', kind: 'user', text: 'Initial work', images: 0 }],
+    });
+
+    // 1. Source becomes busy (queued/checkpoint) during startDelayMs -> assertBeforeWrite aborts spawn.
+    driver.startDelayMs = 25;
+    const p1 = service.switchBackend({
+      sessionId: 's-race',
+      targetBackend: 'codex',
+      expectedActiveSessionId: 's-race',
+      clientId: 'race-busy-1',
+      by: 'oskar',
+    });
+    setTimeout(() => {
+      root.busySync = true;
+    }, 5);
+    await assert.rejects(
+      () => p1,
+      (err: unknown) => err instanceof DriveError && err.status === 409,
+    );
+    assert.equal(driver.startCalls.length, 0);
+    root.busySync = false;
+
+    // 2. Source permission mode downgrades to 'plan' during startDelayMs -> assertBeforeWrite aborts spawn.
+    const p2 = service.switchBackend({
+      sessionId: 's-race',
+      targetBackend: 'codex',
+      expectedActiveSessionId: 's-race',
+      clientId: 'race-perm-2',
+      by: 'oskar',
+    });
+    setTimeout(() => {
+      root.live.permissionMode = 'plan';
+      root.meta.settings = { permissionMode: 'plan' };
+    }, 5);
+    await assert.rejects(
+      () => p2,
+      (err: unknown) => err instanceof DriveError && err.status === 409,
+    );
+    assert.equal(driver.startCalls.length, 0);
+
+    // 3. Succeed into Codex under 'plan', then switch back to s-race while codex becomes busy during sendDelayMs -> abort send!
+    driver.startDelayMs = 0;
+    const hop1 = await service.switchBackend({
+      sessionId: 's-race',
+      targetBackend: 'codex',
+      expectedActiveSessionId: 's-race',
+      clientId: 'race-ok-3',
+      by: 'oskar',
+    });
+    const codexSess = driver.sessions.get(hop1.activeSessionId)!;
+    driver.sendDelayMs = 25;
+    const p3 = service.switchBackend({
+      sessionId: hop1.activeSessionId,
+      targetBackend: 'claude',
+      expectedActiveSessionId: hop1.activeSessionId,
+      clientId: 'race-reuse-4',
+      by: 'oskar',
+    });
+    setTimeout(() => {
+      codexSess.busySync = true;
+    }, 5);
+    await assert.rejects(
+      () => p3,
+      (err: unknown) => err instanceof DriveError && err.status === 409,
+    );
+    assert.equal(driver.sendCalls.length, 0);
+    assert.equal(service.getState('s-race')?.activeSessionId, hop1.activeSessionId);
   });
 });

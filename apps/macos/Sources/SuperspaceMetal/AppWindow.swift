@@ -5885,10 +5885,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.composerStatusExpiry = state.elapsedTime + 2.0
             state.markDirty()
         case .openProfileLogin(let name):
+            let loginEpoch = state.modalInstanceEpoch
+            let pinnedHostGen = client.currentHostSwitchGen
             Task { [weak self] in
                 guard let self else { return }
-                let res = await self.client.openProfileLogin(name: name)
+                let res = await self.client.openProfileLogin(name: name, expectedHostGen: pinnedHostGen)
                 DispatchQueue.main.async {
+                    guard self.state.modalInstanceEpoch == loginEpoch,
+                          self.client.currentHostSwitchGen == pinnedHostGen else { return }
                     if !res.ok {
                         self.state.newSessionSheet.errorMessage = res.message
                     }
@@ -5946,6 +5950,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let mode = state.newSessionSheet.selectedModeId
 
         let submitEpoch = state.modalInstanceEpoch
+        let pinnedHostGen = client.currentHostSwitchGen
         state.newSessionSheet.isSubmitting = true
         state.newSessionSheet.errorMessage = nil
         state.markDirty()
@@ -5957,10 +5962,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 backend: backend,
                 prompt: prompt,
                 permissionMode: mode,
-                profile: profile
+                profile: profile,
+                expectedHostGen: pinnedHostGen
             )
             DispatchQueue.main.async {
-                guard self.state.modalInstanceEpoch == submitEpoch else { return }
+                guard self.state.modalInstanceEpoch == submitEpoch,
+                      self.client.currentHostSwitchGen == pinnedHostGen else { return }
                 self.state.newSessionSheet.isSubmitting = false
                 if result.ok {
                     self.state.newSessionSheet.promptText = ""
