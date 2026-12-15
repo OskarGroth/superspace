@@ -211,6 +211,9 @@ final class DesktopInterruptGuard: @unchecked Sendable {
         }
         if triggered {
             triggerEmergencyStop(reason: "double_esc")
+        } else {
+            // Single Esc smoothly dismisses any active Guide visual callouts without revoking the grant.
+            actionExecutor?.calloutOverlay.dismissAll(animated: true)
         }
     }
 }

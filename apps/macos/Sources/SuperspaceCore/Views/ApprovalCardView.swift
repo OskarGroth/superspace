@@ -75,7 +75,7 @@ public enum ApprovalCardView {
             maxLines: 2
         )
 
-        let hasBadges = (req.mcpBadge != nil || req.networkBadge != nil)
+        let hasBadges = (req.mcpBadge != nil || req.networkBadge != nil || req.requiresBiometric)
         let blockedPath = req.blockedPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         let showBlockedPath = (blockedPath?.isEmpty == false)
         let effectiveCwd = req.inputCwd ?? state.activeSessionCwd
@@ -213,6 +213,19 @@ public enum ApprovalCardView {
                     atlas.truncateSingleLine(text: net, role: .medium, sizePt: 10.5, maxWidthPt: CGFloat(max(20, bw - 14))),
                     x: bx + 7, y: cy + 3.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: 1.0, clipPx: cardClip
                 )
+                bx += bw + 6
+            }
+            if req.requiresBiometric {
+                let bioLabel = "Touch ID"
+                let bw = min(max(40, cardX + cardW - 16 - bx), Float(atlas.measureWidth(text: bioLabel, role: .medium, sizePt: 10.5)) + 14)
+                if bx + bw <= cardX + cardW - 16 {
+                    ctx.addSolidRect(
+                        x: bx, y: cy, w: bw, h: 19, radius: 6,
+                        fill: pal.activePillFill, border: .zero, borderWidth: 0,
+                        opacity: 1.0, clipPx: cardClip
+                    )
+                    ctx.drawLine(bioLabel, x: bx + 7, y: cy + 3.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: 1.0, clipPx: cardClip)
+                }
             }
             cy += 24
         }
@@ -409,7 +422,7 @@ public enum ApprovalCardView {
             maxLines: 2
         )
 
-        let hasBadges = (req.mcpBadge != nil || req.networkBadge != nil)
+        let hasBadges = (req.mcpBadge != nil || req.networkBadge != nil || req.requiresBiometric)
         let blockedPath = req.blockedPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         let showBlockedPath = (blockedPath?.isEmpty == false)
         let effectiveCwd = req.inputCwd ?? state.activeSessionCwd
@@ -585,6 +598,15 @@ public enum ApprovalCardView {
                     atlas.truncateSingleLine(text: net, role: .medium, sizePt: 10.5, maxWidthPt: CGFloat(max(20, bw - 14))),
                     x: bx + 7, y: cy + 3.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx
                 )
+                bx += bw + 6
+            }
+            if req.requiresBiometric {
+                let bioLabel = "Touch ID"
+                let bw = min(max(40, x + width - padX - bx), Float(atlas.measureWidth(text: bioLabel, role: .medium, sizePt: 10.5)) + 14)
+                if bx + bw <= x + width - padX {
+                    ctx.addSolidRect(x: bx, y: cy, w: bw, h: 19, radius: 6, fill: pal.activePillFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
+                    ctx.drawLine(bioLabel, x: bx + 7, y: cy + 3.5, role: .medium, sizePt: 10.5, color: pal.textSecondary, opacity: alpha, clipPx: clipPx)
+                }
             }
             cy += 24
         }

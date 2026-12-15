@@ -595,4 +595,477 @@ final class DesktopElementTableTests: XCTestCase {
         let decoded = try JSONDecoder().decode(DesktopFrameFence.self, from: data)
         XCTAssertEqual(decoded, fence)
     }
+
+    // MARK: - 7. Phase 2: Guide Posture DesktopCalloutState
+
+    func testCalloutStateAddCapWindowLocalConversionExpiryAndDismissAll() {
+        var state = DesktopCalloutState()
+        let windowFrame = CGRect(x: 200, y: 100, width: 900, height: 600)
+
+        // 1. Valid window-local -> global Quartz screen rect conversion
+        let first = state.addWindowLocalCallout(
+            id: "c-1",
+            kind: .ring,
+            x: 40,
+            y: 60,
+            w: 120,
+            h: 36,
+            windowFrame: windowFrame,
+            label: "Click Save\nNow",
+            nowSec: 10.0,
+            ttlSec: 4.0
+        )
+        XCTAssertNotNil(first)
+        XCTAssertEqual(first?.globalRectPt, CGRect(x: 240, y: 160, width: 120, height: 36))
+        XCTAssertEqual(first?.label, "Click Save Now")
+        XCTAssertEqual(state.items.count, 1)
+
+        // 1b. Clamps width/height against remaining window space so callouts NEVER bleed outside windowFrame!
+        let nearEdge = DesktopCalloutState.windowLocalRectToGlobal(
+            x: 880,
+            y: 580,
+            w: 200,
+            h: 120,
+            windowFrame: windowFrame
+        )
+        XCTAssertEqual(nearEdge, CGRect(x: 1080, y: 680, width: 20, height: 20))
+        XCTAssertLessThanOrEqual(nearEdge?.maxX ?? .infinity, windowFrame.maxX)
+        XCTAssertLessThanOrEqual(nearEdge?.maxY ?? .infinity, windowFrame.maxY)
+
+        let defaultSizeNearEdge = DesktopCalloutState.windowLocalRectToGlobal(
+            x: 890,
+            y: 590,
+            w: nil,
+            h: nil,
+            windowFrame: windowFrame
+        )
+        XCTAssertEqual(defaultSizeNearEdge, CGRect(x: 1090, y: 690, width: 10, height: 10))
+        XCTAssertLessThanOrEqual(defaultSizeNearEdge?.maxX ?? .infinity, windowFrame.maxX)
+        XCTAssertLessThanOrEqual(defaultSizeNearEdge?.maxY ?? .infinity, windowFrame.maxY)
+
+        // 2. Out-of-window-bounds & invalid dimensions rejected cleanly
+        XCTAssertNil(state.addWindowLocalCallout(
+            id: "bad-x", kind: .arrow, x: -5, y: 20, w: 40, h: 40, windowFrame: windowFrame, nowSec: 10.0
+        ))
+        XCTAssertNil(state.addWindowLocalCallout(
+            id: "bad-oob", kind: .arrow, x: 950, y: 20, w: 40, h: 40, windowFrame: windowFrame, nowSec: 10.0
+        ))
+        XCTAssertNil(state.addWindowLocalCallout(
+            id: "bad-w", kind: .ring, x: 20, y: 20, w: 0, h: 40, windowFrame: windowFrame, nowSec: 10.0
+        ))
+        XCTAssertNil(state.addWindowLocalCallout(
+            id: "bad-nan", kind: .label, x: .nan, y: 20, w: 40, h: 40, windowFrame: windowFrame, nowSec: 10.0
+        ))
+
+        // 3. Upserting an existing ID updates in-place without duplicating
+        let updated = state.addWindowLocalCallout(
+            id: "c-1",
+            kind: .ghostCursor,
+            x: 50,
+            y: 70,
+            w: nil,
+            h: nil,
+            windowFrame: windowFrame,
+            label: "Updated",
+            nowSec: 11.0,
+            ttlSec: 5.0
+        )
+        XCTAssertEqual(updated?.kind, .ghostCursor)
+        XCTAssertEqual(state.items.count, 1)
+        XCTAssertEqual(state.items.first?.globalRectPt, CGRect(x: 250, y: 170, width: 44, height: 44))
+
+        // 4. Bounded max 12 active callouts (FIFO eviction of oldest)
+        for idx in 2...16 {
+            let added = state.addWindowLocalCallout(
+                id: "c-\(idx)",
+                kind: .ring,
+                x: Double(idx * 10),
+                y: 20,
+                w: 30,
+                h: 30,
+                windowFrame: windowFrame,
+                label: "Step \(idx)",
+                nowSec: 11.0 + Double(idx) * 0.1,
+                ttlSec: 6.0
+            )
+            XCTAssertNotNil(added)
+        }
+        XCTAssertEqual(state.items.count, DesktopCalloutState.maxActiveCallouts)
+        XCTAssertEqual(state.items.first?.id, "c-5")
+        XCTAssertEqual(state.items.last?.id, "c-16")
+
+        // 5. Expiry pruning removes expired items and keeps fresh ones
+        XCTAssertFalse(state.pruneExpired(at: 12.0))
+        XCTAssertEqual(state.items.count, 12)
+        // c-5 was created at 11.5 with ttl 6.0 -> expires at 17.5
+        XCTAssertTrue(state.pruneExpired(at: 17.55))
+        XCTAssertFalse(state.items.contains(where: { $0.id == "c-5" }))
+        XCTAssertTrue(state.items.contains(where: { $0.id == "c-16" }))
+
+        // 6. 1-click / Esc dismissAll clears immediately
+        state.dismissAll()
+        XCTAssertTrue(state.isEmpty)
+        XCTAssertEqual(state.items.count, 0)
+    }
+
+    // MARK: - 8. Phase 2: DesktopPeriodSubstitutionGuard
+
+    func testPeriodSubstitutionGuardSpacesNullRejectionAnd500CharCap() {
+        // 1. Single spaces remain intact
+        let normal = DesktopPeriodSubstitutionGuard.chunkTextForUnicodeTyping("Hello world!")
+        XCTAssertEqual(normal.joined(), "Hello world!")
+        XCTAssertFalse(normal.isEmpty)
+
+        // 2. Consecutive spaces ("  ", "   ") never appear inside any single chunk, yet join losslessly!
+        let twoSpaces = DesktopPeriodSubstitutionGuard.chunkTextForUnicodeTyping("alpha  beta")
+        XCTAssertEqual(twoSpaces.joined(), "alpha  beta")
+        XCTAssertTrue(twoSpaces.count >= 2)
+        for chunk in twoSpaces {
+            XCTAssertFalse(chunk.contains("  "), "Chunk must never contain consecutive spaces: \(chunk)")
+            XCTAssertLessThanOrEqual(chunk.utf16.count, DesktopPeriodSubstitutionGuard.maxChunkUTF16Units)
+        }
+
+        let threeSpaces = DesktopPeriodSubstitutionGuard.chunkTextForUnicodeTyping("   ")
+        XCTAssertEqual(threeSpaces, [" ", " ", " "])
+        XCTAssertEqual(threeSpaces.joined(), "   ")
+
+        // 3. Rejects empty string and NUL bytes cleanly
+        XCTAssertEqual(DesktopPeriodSubstitutionGuard.chunkTextForUnicodeTyping(""), [])
+        XCTAssertEqual(DesktopPeriodSubstitutionGuard.chunkTextForUnicodeTyping("hello\0world"), [])
+        XCTAssertThrowsError(try DesktopPeriodSubstitutionGuard.validatedChunksForUnicodeTyping("a\0b")) { err in
+            XCTAssertEqual(err as? DesktopTypingValidationError, .containsNullByte)
+        }
+
+        // 4. Enforces exact 500-character limit (500 passes, 501 rejected)
+        let exact500 = String(repeating: "x", count: 500)
+        let chunks500 = DesktopPeriodSubstitutionGuard.chunkTextForUnicodeTyping(exact500)
+        XCTAssertEqual(chunks500.joined(), exact500)
+        XCTAssertFalse(chunks500.isEmpty)
+        for chunk in chunks500 {
+            XCTAssertLessThanOrEqual(chunk.utf16.count, DesktopPeriodSubstitutionGuard.maxChunkUTF16Units)
+        }
+
+        let over501 = String(repeating: "x", count: 501)
+        XCTAssertEqual(DesktopPeriodSubstitutionGuard.chunkTextForUnicodeTyping(over501), [])
+        XCTAssertThrowsError(try DesktopPeriodSubstitutionGuard.validatedChunksForUnicodeTyping(over501)) { err in
+            XCTAssertEqual(err as? DesktopTypingValidationError, .exceedsMaxLength(501, limit: 500))
+        }
+
+        // 5. Emoji / multi-UTF16 grapheme clusters stay lossless and bounded
+        let emojiText = "Ship 🚀🚀  now!"
+        let emojiChunks = DesktopPeriodSubstitutionGuard.chunkTextForUnicodeTyping(emojiText)
+        XCTAssertEqual(emojiChunks.joined(), emojiText)
+        for chunk in emojiChunks {
+            XCTAssertFalse(chunk.contains("  "))
+            XCTAssertLessThanOrEqual(chunk.utf16.count, DesktopPeriodSubstitutionGuard.maxChunkUTF16Units)
+        }
+    }
+
+    // MARK: - 9. Phase 2: DesktopScriptingAllowlist
+
+    func testScriptingAllowlistExactOpAndBundleMatchingAndRejection() {
+        // Exact 4 allowlisted Tier-0 ops succeed ONLY with their exact bundle ID
+        XCTAssertEqual(
+            DesktopScriptingAllowlist.validate(op: "finder_selection", grantedBundleId: "com.apple.finder"),
+            .allowed(.finderSelection)
+        )
+        XCTAssertEqual(
+            DesktopScriptingAllowlist.validate(op: "safari_current_tab", grantedBundleId: "com.apple.Safari"),
+            .allowed(.safariCurrentTab)
+        )
+        XCTAssertEqual(
+            DesktopScriptingAllowlist.validate(op: "notes_list", grantedBundleId: "com.apple.Notes"),
+            .allowed(.notesList)
+        )
+        XCTAssertEqual(
+            DesktopScriptingAllowlist.validate(op: "calendar_today", grantedBundleId: "com.apple.iCal"),
+            .allowed(.calendarToday)
+        )
+        // Case-insensitive bundle match
+        XCTAssertEqual(
+            DesktopScriptingAllowlist.validate(op: "safari_current_tab", grantedBundleId: "com.apple.safari"),
+            .allowed(.safariCurrentTab)
+        )
+
+        // Mismatched bundle ID -> fail closed
+        if case .rejected(let code, _) = DesktopScriptingAllowlist.validate(
+            op: "finder_selection",
+            grantedBundleId: "com.apple.Safari"
+        ) {
+            XCTAssertEqual(code, "scripting_bundle_mismatch")
+        } else {
+            XCTFail("Expected mismatched bundleId to be rejected")
+        }
+
+        // Arbitrary / unknown op -> fail closed
+        for badOp in ["do_shell_script", "delete_all_notes", "", "tell application \"Finder\""] {
+            if case .rejected(let code, _) = DesktopScriptingAllowlist.validate(
+                op: badOp,
+                grantedBundleId: "com.apple.finder"
+            ) {
+                XCTAssertEqual(code, "scripting_op_denied")
+            } else {
+                XCTFail("Expected arbitrary op '\(badOp)' to be rejected")
+            }
+        }
+
+        // Missing bundleId -> fail closed
+        if case .rejected(let code, _) = DesktopScriptingAllowlist.validate(op: "notes_list", grantedBundleId: nil) {
+            XCTAssertEqual(code, "scripting_bundle_missing")
+        } else {
+            XCTFail("Expected nil bundleId to be rejected")
+        }
+
+        // Denylisted app -> fail closed
+        if case .rejected(let code, _) = DesktopScriptingAllowlist.validate(
+            op: "finder_selection",
+            grantedBundleId: "com.1password.1password"
+        ) {
+            XCTAssertEqual(code, "target_denied")
+        } else {
+            XCTFail("Expected denylisted bundleId to be rejected")
+        }
+
+        // Verify exact `scriptingOutput` wire shapes matching PR #16 (`server/desktopBridge.ts`):
+        // - string[] for finder_selection / notes_list / calendar_today
+        // - { title, url } for safari_current_tab
+        let finderOut = DesktopScriptingAllowlist.formatBoundedOutput(
+            op: .finderSelection,
+            rawStdout: "/Users/me/Desktop/spec.md\n\n/Users/me/Desktop/notes.txt\n"
+        )
+        XCTAssertEqual(finderOut, .list(["/Users/me/Desktop/spec.md", "/Users/me/Desktop/notes.txt"]))
+        XCTAssertEqual(finderOut.wireValue as? [String], ["/Users/me/Desktop/spec.md", "/Users/me/Desktop/notes.txt"])
+
+        let safariOut = DesktopScriptingAllowlist.formatBoundedOutput(
+            op: .safariCurrentTab,
+            rawStdout: "Superspace Docs\thttps://superspace.sh/docs\n"
+        )
+        XCTAssertEqual(safariOut, .safariTab(title: "Superspace Docs", url: "https://superspace.sh/docs"))
+        let safariDict = safariOut.wireValue as? [String: String]
+        XCTAssertEqual(safariDict?["title"], "Superspace Docs")
+        XCTAssertEqual(safariDict?["url"], "https://superspace.sh/docs")
+
+        let safariEmpty = DesktopScriptingAllowlist.formatBoundedOutput(op: .safariCurrentTab, rawStdout: "")
+        XCTAssertEqual(safariEmpty, .safariTab(title: "", url: ""))
+
+        // Bounding caps list at maxItems (50)
+        let manyLines = (1...75).map { "Note \($0)" }.joined(separator: "\n")
+        let notesOut = DesktopScriptingAllowlist.formatBoundedOutput(op: .notesList, rawStdout: manyLines)
+        if case .list(let items) = notesOut {
+            XCTAssertEqual(items.count, 50)
+            XCTAssertEqual(items.first, "Note 1")
+            XCTAssertEqual(items.last, "Note 50")
+        } else {
+            XCTFail("Expected .list output for notes_list")
+        }
+    }
+
+    // MARK: - 10. Phase 2: PermissionCoachModel
+
+    func testPermissionCoachDiagnosticsSettingsURLsAndRelaunchArgs() {
+        let partial = PermissionCoachModel.diagnose(PermissionCoachStatusSnapshot(
+            screenRecording: true,
+            accessibility: false,
+            microphone: true,
+            inputMonitoring: false
+        ))
+        XCTAssertFalse(partial.allGranted)
+        XCTAssertEqual(partial.grantedCount, 2)
+        XCTAssertEqual(partial.totalCount, 4)
+        XCTAssertEqual(partial.items.count, 4)
+        XCTAssertTrue(partial.summary.contains("2 of 4"))
+        XCTAssertTrue(partial.summary.contains("Accessibility"))
+        XCTAssertTrue(partial.summary.contains("Input Monitoring"))
+
+        let byKind = Dictionary(uniqueKeysWithValues: partial.items.map { ($0.kind, $0) })
+        XCTAssertEqual(byKind[.screenRecording]?.granted, true)
+        XCTAssertEqual(
+            byKind[.screenRecording]?.settingsURLString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        )
+        XCTAssertEqual(
+            byKind[.accessibility]?.settingsURLString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        )
+        XCTAssertEqual(
+            byKind[.microphone]?.settingsURLString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        )
+        XCTAssertEqual(
+            byKind[.inputMonitoring]?.settingsURLString,
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        )
+
+        let allReady = PermissionCoachModel.diagnose(PermissionCoachStatusSnapshot(
+            screenRecording: true,
+            accessibility: true,
+            microphone: true,
+            inputMonitoring: true
+        ))
+        XCTAssertTrue(allReady.allGranted)
+        XCTAssertEqual(allReady.grantedCount, 4)
+        XCTAssertTrue(allReady.summary.contains("All 4"))
+
+        // Relaunch args strip binary, deduplicate --after-tcc-restart, and strip one-time --pair secrets
+        let args = PermissionCoachModel.relaunchArguments(from: [
+            "/Applications/Superspace.app/Contents/MacOS/Superspace",
+            "--url", "http://localhost:4317",
+            "--pair", "secret-code",
+            "--after-tcc-restart",
+            "--os-space"
+        ])
+        XCTAssertEqual(args, ["--url", "http://localhost:4317", "--os-space", "--after-tcc-restart"])
+        XCTAssertTrue(PermissionCoachModel.isAfterTCCRestart(arguments: args))
+        XCTAssertFalse(PermissionCoachModel.isAfterTCCRestart(arguments: ["--os-space"]))
+    }
+
+    // MARK: - 11. Phase 2: PendingRequestModel requiresBiometric JSON Decoding
+
+    func testPendingRequestModelRequiresBiometricJSONDecoding() throws {
+        let jsonTrue = """
+        {
+          "requestId": "req-bio-1",
+          "kind": "permission",
+          "toolName": "desktop_act",
+          "requiresBiometric": true
+        }
+        """
+        let decodedTrue = try JSONDecoder().decode(PendingRequestModel.self, from: Data(jsonTrue.utf8))
+        XCTAssertEqual(decodedTrue.requestId, "req-bio-1")
+        XCTAssertTrue(decodedTrue.requiresBiometric)
+
+        let jsonFalse = """
+        {
+          "requestId": "req-bio-2",
+          "kind": "permission",
+          "toolName": "Bash",
+          "requiresBiometric": false
+        }
+        """
+        let decodedFalse = try JSONDecoder().decode(PendingRequestModel.self, from: Data(jsonFalse.utf8))
+        XCTAssertEqual(decodedFalse.requestId, "req-bio-2")
+        XCTAssertFalse(decodedFalse.requiresBiometric)
+
+        // Omitted requiresBiometric MUST default to false for 100% backwards compatibility!
+        let jsonOmitted = """
+        {
+          "requestId": "req-bio-3",
+          "kind": "permission",
+          "toolName": "Read"
+        }
+        """
+        let decodedOmitted = try JSONDecoder().decode(PendingRequestModel.self, from: Data(jsonOmitted.utf8))
+        XCTAssertEqual(decodedOmitted.requestId, "req-bio-3")
+        XCTAssertFalse(decodedOmitted.requiresBiometric)
+    }
+
+    // MARK: - 12. Phase 2: Biometric Fail-Closed & Post-Auth Stale Revision Rejection
+
+    private final class MockBiometricHostDelegate: WorkspaceHostDelegate {
+        var pendingCompletion: ((Bool) -> Void)?
+        var callCount: Int = 0
+
+        func focusComposer() {}
+        func blurComposer() {}
+        func copyToClipboard(_ text: String) {}
+        func openExternalURL(_ url: URL) {}
+        func toggleVoiceRecording() {}
+        func syncOSRLifecycle() {}
+        func shutdownOSR() {}
+        func selectPreviewURL(_ url: URL) {}
+        func notifyWebSlotResized(_ size: CGSize) {}
+        func notifyTerminalGridResized(cols: Int, rows: Int) {}
+        func resetTerminalSession() {}
+        func openPairingSheet() {}
+        func openNewSessionSheet() {}
+
+        func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
+            callCount += 1
+            pendingCompletion = completion
+        }
+    }
+
+    func testBiometricApprovalFailsClosedWithoutDelegateAndRejectsStalePostAuthRevision() throws {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: true)
+        state.activeSessionId = "offline-session-bio-1"
+        let client = try SuperspaceClient(baseURL: hostURL, stateDir: nil, state: state, offlineOnly: true)
+
+        let reqV1 = PendingRequestModel(
+            requestId: "req-bio-gate",
+            kind: "permission",
+            toolName: "desktop_act",
+            revision: "rev-1",
+            requiresBiometric: true
+        )
+        state.pendingRequests = [reqV1]
+
+        // 1. Fail closed when hostDelegate == nil: MUST NOT silently approve!
+        let controllerNoDelegate = WorkspaceController(state: state, client: client, hostDelegate: nil)
+        controllerNoDelegate.handle(action: .approveRequest(
+            requestId: "req-bio-gate",
+            remember: nil,
+            mode: nil,
+            revision: "rev-1",
+            ended: false
+        ))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(state.pendingRequests.count, 1)
+        XCTAssertTrue(state.composerStatusNote?.localizedCaseInsensitiveContains("biometric") == true)
+
+        // 2. Post-auth staleness check: revision mutates while Touch ID sheet is open -> MUST abort silently!
+        let delegate = MockBiometricHostDelegate()
+        let controller = WorkspaceController(state: state, client: client, hostDelegate: delegate)
+        controller.handle(action: .approveRequest(
+            requestId: "req-bio-gate",
+            remember: nil,
+            mode: nil,
+            revision: "rev-1",
+            ended: false
+        ))
+        XCTAssertEqual(delegate.callCount, 1)
+        XCTAssertNotNil(delegate.pendingCompletion)
+
+        // Supersede pending request with rev-2 BEFORE Touch ID completes
+        let reqV2 = PendingRequestModel(
+            requestId: "req-bio-gate",
+            kind: "permission",
+            toolName: "desktop_act",
+            revision: "rev-2",
+            requiresBiometric: true
+        )
+        state.pendingRequests = [reqV2]
+        delegate.pendingCompletion?(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        // Stale rev-1 auth MUST NOT approve rev-2!
+        XCTAssertEqual(state.pendingRequests.first?.revision, "rev-2")
+
+        // 3. Post-auth session-switch check: switching active session while Touch ID is open -> MUST abort!
+        controller.handle(action: .approveRequest(
+            requestId: "req-bio-gate",
+            remember: nil,
+            mode: nil,
+            revision: "rev-2",
+            ended: false
+        ))
+        XCTAssertEqual(delegate.callCount, 2)
+        state.activeSessionId = "offline-session-bio-other"
+        delegate.pendingCompletion?(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(state.pendingRequests.count, 1)
+
+        // 4. Exact matching (sessionId, requestId, revision) + Touch ID success -> approves cleanly!
+        state.activeSessionId = "offline-session-bio-1"
+        controller.handle(action: .approveRequest(
+            requestId: "req-bio-gate",
+            remember: nil,
+            mode: nil,
+            revision: "rev-2",
+            ended: false
+        ))
+        XCTAssertEqual(delegate.callCount, 3)
+        delegate.pendingCompletion?(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(state.pendingRequests.isEmpty)
+    }
 }

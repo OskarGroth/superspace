@@ -38,16 +38,19 @@ private actor DesktopActionSerialLock {
 }
 
 /// Executes Host-authorized Embodied Desktop actions (`el_press`, `el_type`, `el_focus`, `scroll`,
-/// `wait_for_change`, `assert_text`, `wait`) with strict FIFO serialization, `(grantId, frameId)` binding,
-/// queued RPC deadline enforcement, connection-generation checks, airtight `DesktopEmergencyStopMachine`,
-/// `.osPlane`-safe self-immunity, centralized `IsSecureEventInputEnabled()` propagation, and mandatory
-/// `Type-Then-Verify` readback.
+/// `wait_for_change`, `assert_text`, `wait`, `callout`, `request_focus_escalation`, `scripting`)
+/// with strict FIFO serialization, `(grantId, frameId)` binding, queued RPC deadline enforcement,
+/// connection-generation checks, airtight `DesktopEmergencyStopMachine`, `.osPlane`-safe self-immunity,
+/// centralized `IsSecureEventInputEnabled()` propagation, and mandatory `Type-Then-Verify` readback.
 final class DesktopActionExecutor: @unchecked Sendable {
     static let defaultActDeadlineSeconds: TimeInterval = 14.0
+    static let focusEscalationPollLimitSeconds: TimeInterval = 0.25
 
     private let inspector: DesktopAXInspector
     private let observer: DesktopObserver
     private let selfImmunityProvider: () -> DesktopSelfImmunitySnapshot
+    let calloutOverlay: DesktopCalloutOverlayWindow
+    let scriptingBridge: DesktopScriptingBridge
     private let serialLock = DesktopActionSerialLock()
     private let lock = NSLock()
 
@@ -55,15 +58,31 @@ final class DesktopActionExecutor: @unchecked Sendable {
     private var stopMachine = DesktopEmergencyStopMachine()
     /// Tracks ONLY synthetic modifier keycodes actually pressed by this executor (never physical user keys).
     private var ownedSyntheticModifierKeyCodes: Set<CGKeyCode> = []
+    /// Session-rotated private `CGEventSourceSetUserData` magic tag for synthetic focus-escalation events.
+    private var syntheticEventMagicTag: Int64 = DesktopActionExecutor.generateSyntheticEventTag()
 
     init(
         inspector: DesktopAXInspector,
         observer: DesktopObserver,
-        selfImmunityProvider: @escaping () -> DesktopSelfImmunitySnapshot
+        selfImmunityProvider: @escaping () -> DesktopSelfImmunitySnapshot,
+        calloutOverlay: DesktopCalloutOverlayWindow = DesktopCalloutOverlayWindow(),
+        scriptingBridge: DesktopScriptingBridge = DesktopScriptingBridge()
     ) {
         self.inspector = inspector
         self.observer = observer
         self.selfImmunityProvider = selfImmunityProvider
+        self.calloutOverlay = calloutOverlay
+        self.scriptingBridge = scriptingBridge
+    }
+
+    private static func generateSyntheticEventTag() -> Int64 {
+        let rand = UInt64.random(in: 1...UInt64(Int64.max))
+        let tagged = (rand & 0x0000_FFFF_FFFF_FFFF) | 0x5353_0000_0000_0000
+        return Int64(bitPattern: tagged)
+    }
+
+    private func currentSyntheticEventTag() -> Int64 {
+        lock.withLock { syntheticEventMagicTag }
     }
 
     /// Cancels any in-flight actions (e.g. on socket disconnect) without altering emergency-stop state.
@@ -71,17 +90,21 @@ final class DesktopActionExecutor: @unchecked Sendable {
         lock.withLock {
             cancelGeneration &+= 1
         }
+        calloutOverlay.dismissAll(animated: false)
         releaseOwnedSyntheticModifiers()
     }
 
     /// Immediately transitions to `.pendingHostConfirm`, aborts in-flight actions, permanently blocks all
-    /// seen grants, releases strictly owned synthetic modifiers, and returns the monotonic `(stopGen, hostOrigin)` token.
+    /// seen grants, dismisses all visual callouts, releases strictly owned synthetic modifiers, and
+    /// returns the monotonic `(stopGen, hostOrigin)` token.
     @discardableResult
     func suspendForEmergencyStop(hostOrigin: String) -> DesktopEmergencyStopToken {
         let token = lock.withLock { () -> DesktopEmergencyStopToken in
             cancelGeneration &+= 1
+            syntheticEventMagicTag = Self.generateSyntheticEventTag()
             return stopMachine.triggerEmergencyStop(forHostOrigin: hostOrigin)
         }
+        calloutOverlay.dismissAll(animated: false)
         releaseOwnedSyntheticModifiers()
         return token
     }
@@ -99,8 +122,10 @@ final class DesktopActionExecutor: @unchecked Sendable {
     func handleHostSwitch(from previousURL: URL?, to newURL: URL?) {
         lock.withLock {
             cancelGeneration &+= 1
+            syntheticEventMagicTag = Self.generateSyntheticEventTag()
             _ = stopMachine.resetIfHostSwitched(from: previousURL, to: newURL)
         }
+        calloutOverlay.dismissAll(animated: false)
         releaseOwnedSyntheticModifiers()
     }
 
@@ -220,7 +245,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         params: [String: Any],
         deviceId: String,
         deadlineUptime: TimeInterval,
-        connectionValid: () -> Bool
+        connectionValid: @escaping @Sendable () -> Bool
     ) async throws -> [String: Any] {
         guard let rawGrantId = params["grantId"] as? String else {
             throw DesktopAXError(status: 400, code: "invalid_grant", message: "Action requires a valid grantId.")
@@ -257,6 +282,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         var summaries: [String] = []
         var changedResult: Bool? = nil
         var assertionPassedResult: Bool? = nil
+        var scriptingOutputResult: Any? = nil
 
         for action in actions {
             try assertNotCancelledOrExpired(
@@ -415,12 +441,64 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 summaries.append(summary)
 
             case "callout":
-                // Phase 1 does not yet render DesktopCalloutLayer; never fake executedCount > 0.
-                throw DesktopAXError(
-                    status: 501,
-                    code: "callout_unsupported",
-                    message: "Visual callout overlay is not implemented in Phase 1 (executedCount: 0)."
+                try performCallout(
+                    action: action,
+                    grantId: grantId,
+                    pid: pid,
+                    windowId: windowId,
+                    startGen: startGen,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
                 )
+                executedCount += 1
+                summaries.append(summary)
+
+            case "request_focus_escalation":
+                try await performFocusEscalation(
+                    action: action,
+                    grantId: grantId,
+                    frameId: frameId,
+                    pid: pid,
+                    windowId: windowId,
+                    bundleId: bundleId,
+                    appName: appName,
+                    startGen: startGen,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
+                )
+                executedCount += 1
+                summaries.append(summary)
+
+            case "scripting":
+                let op = action["op"] as? String
+                try assertNotCancelledOrExpired(
+                    startGen: startGen,
+                    grantId: grantId,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
+                )
+                let scriptRes = try await scriptingBridge.execute(
+                    op: op,
+                    grantedBundleId: bundleId,
+                    pid: pid,
+                    checkStillAllowed: { [self] in
+                        try self.assertNotCancelledOrExpired(
+                            startGen: startGen,
+                            grantId: grantId,
+                            deadlineUptime: deadlineUptime,
+                            connectionValid: connectionValid
+                        )
+                    }
+                )
+                try assertNotCancelledOrExpired(
+                    startGen: startGen,
+                    grantId: grantId,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
+                )
+                scriptingOutputResult = scriptRes.output.wireValue
+                executedCount += 1
+                summaries.append(summary)
 
             default:
                 throw DesktopAXError(status: 400, code: "unsupported_action", message: "Unsupported desktop action type: \(type)")
@@ -443,6 +521,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
         }
         if let assertionPassedResult {
             result["assertionPassed"] = assertionPassedResult
+        }
+        if let scriptingOutputResult {
+            result["scriptingOutput"] = scriptingOutputResult
         }
 
         // For intermediate steps in a Host multi-step batch (`includePostObserve == false`), skip
@@ -919,6 +1000,558 @@ final class DesktopActionExecutor: @unchecked Sendable {
         // Revalidate Secure Event Input immediately before returning assertion result.
         try DesktopAXInspector.assertNotSecureInput()
         return matched
+    }
+
+    private func performCallout(
+        action: [String: Any],
+        grantId: String,
+        pid: Int32,
+        windowId: UInt32?,
+        startGen: UInt64,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
+    ) throws {
+        try DesktopAXInspector.assertNotSecureInput()
+
+        guard let rawKind = action["kind"] as? String,
+              let kind = DesktopCalloutKind(wireValue: rawKind) else {
+            throw DesktopAXError(
+                status: 400,
+                code: "invalid_callout",
+                message: "callout requires kind in (ring, arrow, label, ghost_cursor)."
+            )
+        }
+
+        guard let x = DesktopIntegerParsing.parseFiniteDouble(action["x"]),
+              let y = DesktopIntegerParsing.parseFiniteDouble(action["y"]) else {
+            throw DesktopAXError(
+                status: 400,
+                code: "invalid_coordinates",
+                message: "callout requires finite numeric x and y coordinates."
+            )
+        }
+
+        let w: Double?
+        if action["w"] != nil {
+            guard let parsedW = DesktopIntegerParsing.parseFiniteDouble(action["w"]), parsedW >= 1.0 else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_coordinates",
+                    message: "callout w must be a finite number >= 1."
+                )
+            }
+            w = parsedW
+        } else {
+            w = nil
+        }
+
+        let h: Double?
+        if action["h"] != nil {
+            guard let parsedH = DesktopIntegerParsing.parseFiniteDouble(action["h"]), parsedH >= 1.0 else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_coordinates",
+                    message: "callout h must be a finite number >= 1."
+                )
+            }
+            h = parsedH
+        } else {
+            h = nil
+        }
+
+        let label: String?
+        if let rawLabel = action["label"] {
+            guard let str = rawLabel as? String else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_callout",
+                    message: "callout label must be a string."
+                )
+            }
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count > DesktopCalloutState.maxLabelChars {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_callout",
+                    message: "callout label exceeds \(DesktopCalloutState.maxLabelChars) characters."
+                )
+            }
+            label = trimmed.isEmpty ? nil : trimmed
+        } else {
+            label = nil
+        }
+
+        let ttlSec: Double
+        if action["ttlSec"] != nil {
+            guard let parsedTTL = DesktopIntegerParsing.parseFiniteDouble(action["ttlSec"]), parsedTTL > 0 else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_callout",
+                    message: "callout ttlSec must be a positive finite number."
+                )
+            }
+            ttlSec = parsedTTL
+        } else {
+            ttlSec = DesktopCalloutState.defaultTTLSec
+        }
+
+        guard let winBounds = inspector.resolveWindowBounds(pid: pid, windowId: windowId),
+              winBounds.width > 1, winBounds.height > 1 else {
+            throw DesktopAXError(
+                status: 404,
+                code: "window_not_found",
+                message: "Cannot resolve target window bounds for callout."
+            )
+        }
+
+        try assertNotCancelledOrExpired(
+            startGen: startGen,
+            grantId: grantId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
+        try DesktopAXInspector.assertNotSecureInput()
+
+        let calloutId = (action["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedId = (calloutId?.isEmpty == false)
+            ? calloutId!
+            : "callout-\(UUID().uuidString.lowercased().prefix(8))"
+
+        guard calloutOverlay.showWindowLocalCallout(
+            id: resolvedId,
+            kind: kind,
+            x: x,
+            y: y,
+            w: w,
+            h: h,
+            windowFrame: winBounds,
+            label: label,
+            ttlSec: ttlSec
+        ) != nil else {
+            throw DesktopAXError(
+                status: 400,
+                code: "out_of_window_bounds",
+                message: "Window-local callout coordinates lie outside the granted target window bounds."
+            )
+        }
+    }
+
+    private func performFocusEscalation(
+        action: [String: Any],
+        grantId: String,
+        frameId: String?,
+        pid: Int32,
+        windowId: UInt32?,
+        bundleId: String?,
+        appName: String?,
+        startGen: UInt64,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
+    ) async throws {
+        try assertNotCancelledOrExpired(
+            startGen: startGen,
+            grantId: grantId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
+        try DesktopAXInspector.assertNotSecureInput()
+        _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
+        guard DesktopAXInspector.isAccessibilityTrusted() else {
+            throw DesktopAXError(
+                status: 403,
+                code: "accessibility_denied",
+                message: "Accessibility permission required for focus escalation."
+            )
+        }
+
+        guard let escalationAction = (action["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              escalationAction == "click" || escalationAction == "type" else {
+            throw DesktopAXError(
+                status: 400,
+                code: "invalid_action",
+                message: "request_focus_escalation requires action \"click\" or \"type\"."
+            )
+        }
+
+        let ref: Int?
+        if action["ref"] != nil {
+            guard let parsedRef = DesktopIntegerParsing.parseElementRef(action["ref"]) else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_ref",
+                    message: "request_focus_escalation ref must be integer >= 1."
+                )
+            }
+            ref = parsedRef
+        } else {
+            ref = nil
+        }
+
+        let localX = DesktopIntegerParsing.parseFiniteDouble(action["x"])
+        let localY = DesktopIntegerParsing.parseFiniteDouble(action["y"])
+        if action["x"] != nil && localX == nil {
+            throw DesktopAXError(status: 400, code: "invalid_coordinates", message: "request_focus_escalation x must be a finite number.")
+        }
+        if action["y"] != nil && localY == nil {
+            throw DesktopAXError(status: 400, code: "invalid_coordinates", message: "request_focus_escalation y must be a finite number.")
+        }
+
+        let typingChunks: [String]
+        if escalationAction == "type" {
+            guard let text = action["text"] as? String else {
+                throw DesktopAXError(status: 400, code: "invalid_text", message: "request_focus_escalation type requires string text.")
+            }
+            do {
+                typingChunks = try DesktopPeriodSubstitutionGuard.validatedChunksForUnicodeTyping(text)
+            } catch DesktopTypingValidationError.empty {
+                throw DesktopAXError(status: 400, code: "invalid_text", message: "request_focus_escalation text must not be empty.")
+            } catch DesktopTypingValidationError.containsNullByte {
+                throw DesktopAXError(status: 400, code: "invalid_text", message: "request_focus_escalation text must not contain NUL bytes.")
+            } catch DesktopTypingValidationError.exceedsMaxLength(let actual, let limit) {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_text",
+                    message: "request_focus_escalation text length \(actual) exceeds limit of \(limit) characters."
+                )
+            }
+        } else {
+            typingChunks = []
+        }
+
+        // Resolve target element or window-local coordinates BEFORE focusing.
+        var resolvedAXElement: AXUIElement? = nil
+        var targetGlobalPt: CGPoint? = nil
+        if let ref {
+            let (axEl, snap) = try resolveAndVerifyElement(
+                grantId: grantId,
+                ref: ref,
+                frameId: frameId,
+                pid: pid,
+                windowId: windowId
+            )
+            if escalationAction == "type" && DesktopTargetDenylist.isSecureRole(snap.role) {
+                throw DesktopAXError(
+                    status: 403,
+                    code: "secure_field_denied",
+                    message: "Refusing focus-escalated typing into secure password field."
+                )
+            }
+            resolvedAXElement = axEl
+            targetGlobalPt = CGPoint(x: snap.rect.midX, y: snap.rect.midY)
+        } else if localX != nil || localY != nil {
+            guard let winBounds = inspector.resolveWindowBounds(pid: pid, windowId: windowId),
+                  winBounds.width > 1, winBounds.height > 1 else {
+                throw DesktopAXError(
+                    status: 404,
+                    code: "window_not_found",
+                    message: "Cannot resolve target window bounds for focus escalation."
+                )
+            }
+            guard let globalPt = DesktopScrollGeometry.windowLocalToGlobal(
+                localX: localX,
+                localY: localY,
+                windowFrame: winBounds
+            ) else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "out_of_window_bounds",
+                    message: "Window-local focus-escalation coordinates lie outside the granted target window bounds."
+                )
+            }
+            try assertPointNotBlockedBySelfImmunity(pointPt: globalPt, targetPid: pid)
+            targetGlobalPt = globalPt
+        } else if escalationAction == "click" {
+            throw DesktopAXError(
+                status: 400,
+                code: "invalid_coordinates",
+                message: "request_focus_escalation click requires either ref or window-local (x, y)."
+            )
+        }
+
+        guard let targetApp = NSRunningApplication(processIdentifier: pid), !targetApp.isTerminated else {
+            throw DesktopAXError(
+                status: 404,
+                code: "target_not_running",
+                message: "Target process \(pid) is no longer running."
+            )
+        }
+        if let reason = DesktopTargetDenylist.denialReason(bundleId: targetApp.bundleIdentifier, appName: targetApp.localizedName) {
+            throw DesktopAXError(status: 403, code: "target_denied", message: reason)
+        }
+
+        // Snapshot previous frontmost application on the main actor so we ALWAYS restore it cleanly
+        // — ONLY if the granted target app is still frontmost (never yank focus from a human switch!).
+        let previousFrontPid: Int32? = await MainActor.run {
+            let front = NSWorkspace.shared.frontmostApplication
+            return (front != nil && front?.processIdentifier != pid) ? front?.processIdentifier : nil
+        }
+
+        let restorePreviousFrontApp: () async -> Void = {
+            guard let prevPid = previousFrontPid else { return }
+            await MainActor.run {
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                if let prevApp = NSRunningApplication(processIdentifier: prevPid), !prevApp.isTerminated {
+                    _ = prevApp.activate()
+                }
+            }
+        }
+
+        // Helper resolving live coordinates against the currently raised granted window right before dispatch.
+        func resolveLiveTargetBeforeDispatch() throws -> (axEl: AXUIElement?, pointPt: CGPoint?) {
+            if let ref {
+                let (verifiedEl, verifiedSnap) = try resolveAndVerifyElement(
+                    grantId: grantId,
+                    ref: ref,
+                    frameId: frameId,
+                    pid: pid,
+                    windowId: windowId
+                )
+                if escalationAction == "type" && DesktopTargetDenylist.isSecureRole(verifiedSnap.role) {
+                    throw DesktopAXError(
+                        status: 403,
+                        code: "secure_field_denied",
+                        message: "Refusing focus-escalated typing into secure password field."
+                    )
+                }
+                let pt = CGPoint(x: verifiedSnap.rect.midX, y: verifiedSnap.rect.midY)
+                try assertPointNotBlockedBySelfImmunity(pointPt: pt, targetPid: pid)
+                return (verifiedEl, pt)
+            }
+            if localX != nil || localY != nil {
+                guard let winBounds = inspector.resolveWindowBounds(pid: pid, windowId: windowId),
+                      winBounds.width > 1, winBounds.height > 1 else {
+                    throw DesktopAXError(
+                        status: 404,
+                        code: "window_not_found",
+                        message: "Cannot resolve raised target window bounds for focus escalation."
+                    )
+                }
+                guard let globalPt = DesktopScrollGeometry.windowLocalToGlobal(
+                    localX: localX,
+                    localY: localY,
+                    windowFrame: winBounds
+                ) else {
+                    throw DesktopAXError(
+                        status: 400,
+                        code: "out_of_window_bounds",
+                        message: "Window-local focus-escalation coordinates lie outside the raised granted window bounds."
+                    )
+                }
+                try assertPointNotBlockedBySelfImmunity(pointPt: globalPt, targetPid: pid)
+                return (nil, globalPt)
+            }
+            return (nil, nil)
+        }
+
+        do {
+            // Briefly activate the granted target PID.
+            let activated: Bool = await MainActor.run {
+                targetApp.activate()
+            }
+            guard activated else {
+                throw DesktopAXError(
+                    status: 409,
+                    code: "focus_escalation_failed",
+                    message: "Failed to activate granted target application PID \(pid)."
+                )
+            }
+
+            // FocusStealPreventer: poll <= 250ms until target PID is verifiably frontmost; fail closed otherwise!
+            let pollStart = ProcessInfo.processInfo.systemUptime
+            var targetIsFrontmost = false
+            while ProcessInfo.processInfo.systemUptime - pollStart <= Self.focusEscalationPollLimitSeconds {
+                try assertNotCancelledOrExpired(
+                    startGen: startGen,
+                    grantId: grantId,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
+                )
+                try DesktopAXInspector.assertNotSecureInput()
+                let currentFrontPid: Int32? = await MainActor.run {
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier
+                }
+                if currentFrontPid == pid {
+                    targetIsFrontmost = true
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            }
+
+            guard targetIsFrontmost else {
+                throw DesktopAXError(
+                    status: 409,
+                    code: "focus_escalation_stolen",
+                    message: "Target application PID \(pid) did not become frontmost within 250ms (focus stolen or blocked)."
+                )
+            }
+
+            // Raise the granted window (`kAXRaiseAction`) and verify focused window identity when window-scoped!
+            try inspector.raiseGrantedWindow(pid: pid, windowId: windowId)
+            if windowId != nil {
+                let raisePollStart = ProcessInfo.processInfo.systemUptime
+                var windowMatched = false
+                while ProcessInfo.processInfo.systemUptime - raisePollStart <= 0.15 {
+                    try assertNotCancelledOrExpired(
+                        startGen: startGen,
+                        grantId: grantId,
+                        deadlineUptime: deadlineUptime,
+                        connectionValid: connectionValid
+                    )
+                    try DesktopAXInspector.assertNotSecureInput()
+                    let frontPid: Int32? = await MainActor.run {
+                        NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    }
+                    guard frontPid == pid else {
+                        throw DesktopAXError(
+                            status: 409,
+                            code: "focus_escalation_stolen",
+                            message: "Focus moved away from target PID \(pid) while raising granted window."
+                        )
+                    }
+                    if (try? inspector.assertFocusedWindowMatches(pid: pid, expectedWindowId: windowId)) != nil {
+                        windowMatched = true
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 15_000_000)
+                }
+                if !windowMatched {
+                    // Fail closed with exact window_focus_mismatch / window_identity_unverified error!
+                    try inspector.assertFocusedWindowMatches(pid: pid, expectedWindowId: windowId)
+                }
+            }
+
+            // Revalidate ALL invariants AFTER focusing & raising the granted window!
+            try assertNotCancelledOrExpired(
+                startGen: startGen,
+                grantId: grantId,
+                deadlineUptime: deadlineUptime,
+                connectionValid: connectionValid
+            )
+            try DesktopAXInspector.assertNotSecureInput()
+            _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
+
+            guard let eventSource = CGEventSource(stateID: .privateState) else {
+                throw DesktopAXError(
+                    status: 502,
+                    code: "event_source_failed",
+                    message: "Failed to allocate private CGEventSource for focus escalation."
+                )
+            }
+            let magicTag = currentSyntheticEventTag()
+            eventSource.userData = magicTag
+
+            func assertStillFrontmostAndSafe() async throws {
+                try self.assertNotCancelledOrExpired(
+                    startGen: startGen,
+                    grantId: grantId,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
+                )
+                try DesktopAXInspector.assertNotSecureInput()
+                let frontPid: Int32? = await MainActor.run {
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier
+                }
+                guard frontPid == pid else {
+                    throw DesktopAXError(
+                        status: 409,
+                        code: "focus_escalation_stolen",
+                        message: "Focus moved away from target PID \(pid) before synthetic input completed."
+                    )
+                }
+                try self.inspector.assertFocusedWindowMatches(pid: pid, expectedWindowId: windowId)
+            }
+
+            if escalationAction == "click" {
+                try await assertStillFrontmostAndSafe()
+                let (_, liveClickPt) = try resolveLiveTargetBeforeDispatch()
+                guard let clickPt = liveClickPt else {
+                    throw DesktopAXError(status: 400, code: "invalid_coordinates", message: "Missing click target coordinate.")
+                }
+                try postTaggedLeftClick(at: clickPt, source: eventSource, magicTag: magicTag)
+            } else {
+                // Re-resolve live element/window coordinates right before focus click.
+                try await assertStillFrontmostAndSafe()
+                let (liveAxEl, liveClickPt) = try resolveLiveTargetBeforeDispatch()
+                resolvedAXElement = liveAxEl
+                targetGlobalPt = liveClickPt
+
+                if let axEl = resolvedAXElement {
+                    _ = AXUIElementSetAttributeValue(axEl, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                }
+                if let clickPt = targetGlobalPt {
+                    try await assertStillFrontmostAndSafe()
+                    try postTaggedLeftClick(at: clickPt, source: eventSource, magicTag: magicTag)
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+
+                // After focus click + suspension, re-verify frontmost PID, granted window, Secure Event Input,
+                // AND live focused AXUIElement role/subrole before posting ANY unicode keystrokes!
+                try await assertStillFrontmostAndSafe()
+                try inspector.assertFocusedElementNotSecure(pid: pid)
+                if ref != nil {
+                    _ = try resolveLiveTargetBeforeDispatch()
+                }
+
+                var prevEndedWithSpace = false
+                for chunk in typingChunks {
+                    try await assertStillFrontmostAndSafe()
+                    try inspector.assertFocusedElementNotSecure(pid: pid)
+                    if prevEndedWithSpace && chunk.hasPrefix(" ") {
+                        // Brief pause between isolated consecutive spaces prevents macOS auto-period substitution.
+                        try? await Task.sleep(nanoseconds: 15_000_000)
+                        try await assertStillFrontmostAndSafe()
+                        try inspector.assertFocusedElementNotSecure(pid: pid)
+                    }
+                    try postTaggedUnicodeChunk(chunk, source: eventSource, magicTag: magicTag)
+                    prevEndedWithSpace = chunk.hasSuffix(" ")
+                }
+            }
+
+            // Tiny settle window so the target app ingests the synthetic event before focus restores.
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            await restorePreviousFrontApp()
+        } catch {
+            await restorePreviousFrontApp()
+            throw error
+        }
+    }
+
+    private func postTaggedLeftClick(at point: CGPoint, source: CGEventSource, magicTag: Int64) throws {
+        guard let mouseDown = CGEvent(
+            mouseEventSource: source,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        ), let mouseUp = CGEvent(
+            mouseEventSource: source,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        ) else {
+            throw DesktopAXError(status: 502, code: "click_event_failed", message: "Failed to construct synthetic mouse events.")
+        }
+        mouseDown.setIntegerValueField(.eventSourceUserData, value: magicTag)
+        mouseUp.setIntegerValueField(.eventSourceUserData, value: magicTag)
+        mouseDown.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.012)
+        mouseUp.post(tap: .cghidEventTap)
+    }
+
+    private func postTaggedUnicodeChunk(_ chunk: String, source: CGEventSource, magicTag: Int64) throws {
+        var utf16 = Array(chunk.utf16)
+        guard !utf16.isEmpty else { return }
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+            throw DesktopAXError(status: 502, code: "type_event_failed", message: "Failed to construct synthetic keyboard events.")
+        }
+        keyDown.flags = []
+        keyUp.flags = []
+        keyDown.setIntegerValueField(.eventSourceUserData, value: magicTag)
+        keyUp.setIntegerValueField(.eventSourceUserData, value: magicTag)
+        keyDown.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+        keyUp.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
     }
 
     private func sleepInterruptibly(

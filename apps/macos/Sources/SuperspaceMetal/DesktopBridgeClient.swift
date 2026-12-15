@@ -83,7 +83,8 @@ final class DesktopBridgeClient: @unchecked Sendable {
         explicitStateDir: String?,
         hostURLProvider: @escaping () -> URL,
         selfImmunityProvider: @escaping () -> DesktopSelfImmunitySnapshot,
-        interruptGuard: DesktopInterruptGuard
+        interruptGuard: DesktopInterruptGuard,
+        calloutOverlay: DesktopCalloutOverlayWindow = DesktopCalloutOverlayWindow()
     ) {
         self.deviceId = deviceId
         self.explicitStateDir = explicitStateDir
@@ -94,7 +95,8 @@ final class DesktopBridgeClient: @unchecked Sendable {
         self.executor = DesktopActionExecutor(
             inspector: self.inspector,
             observer: self.observer,
-            selfImmunityProvider: selfImmunityProvider
+            selfImmunityProvider: selfImmunityProvider,
+            calloutOverlay: calloutOverlay
         )
         self.interruptGuard = interruptGuard
         self.interruptGuard.actionExecutor = self.executor

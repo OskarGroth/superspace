@@ -5329,6 +5329,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         let suppressAlwaysAllowRule = (dict["suppressAlwaysAllowRule"] as? Bool) ?? false
         let canCancelTurn = (dict["canCancelTurn"] as? Bool) ?? false
         let ended = (dict["ended"] as? Bool) ?? false
+        let requiresBiometric = DesktopIntegerParsing.parseJSONBoolean(dict["requiresBiometric"]) ?? false
         let revision = dict["revision"] as? String
         let plan = dict["plan"] as? String
         let sessionRule = dict["session"] as? String
@@ -5389,7 +5390,8 @@ public final class SuperspaceClient: @unchecked Sendable {
             mcpBadge: mcpBadge,
             mcpUntrusted: mcpUntrusted,
             networkBadge: networkBadge,
-            inputCwd: (inputCwd?.isEmpty == false) ? inputCwd : nil
+            inputCwd: (inputCwd?.isEmpty == false) ? inputCwd : nil,
+            requiresBiometric: requiresBiometric
         )
     }
 

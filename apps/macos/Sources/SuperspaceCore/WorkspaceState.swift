@@ -737,7 +737,7 @@ public enum ProofSignalKind: String, CaseIterable, Equatable, Sendable {
 
 // MARK: - Pending Approval / Question / Plan Models (Matches shared/types.ts PendingRequest)
 
-public struct PendingQuestionOption: Equatable, Sendable {
+public struct PendingQuestionOption: Equatable, Sendable, Codable {
     public let label: String
     public let description: String?
 
@@ -747,7 +747,7 @@ public struct PendingQuestionOption: Equatable, Sendable {
     }
 }
 
-public struct PendingQuestion: Equatable, Sendable {
+public struct PendingQuestion: Equatable, Sendable, Codable {
     public let question: String
     public let header: String?
     public let multiSelect: Bool
@@ -761,7 +761,7 @@ public struct PendingQuestion: Equatable, Sendable {
     }
 }
 
-public struct PendingRequestModel: Identifiable, Equatable, Sendable {
+public struct PendingRequestModel: Identifiable, Equatable, Sendable, Codable {
     public let id: String
     public let requestId: String
     public let kind: String // "permission", "question", "plan"
@@ -784,6 +784,7 @@ public struct PendingRequestModel: Identifiable, Equatable, Sendable {
     public let mcpUntrusted: Bool
     public let networkBadge: String?
     public let inputCwd: String?
+    public var requiresBiometric: Bool = false
 
     public init(
         id: String? = nil,
@@ -807,7 +808,8 @@ public struct PendingRequestModel: Identifiable, Equatable, Sendable {
         mcpBadge: String? = nil,
         mcpUntrusted: Bool = false,
         networkBadge: String? = nil,
-        inputCwd: String? = nil
+        inputCwd: String? = nil,
+        requiresBiometric: Bool = false
     ) {
         self.id = id ?? requestId
         self.requestId = requestId
@@ -831,6 +833,61 @@ public struct PendingRequestModel: Identifiable, Equatable, Sendable {
         self.mcpUntrusted = mcpUntrusted
         self.networkBadge = networkBadge
         self.inputCwd = inputCwd
+        self.requiresBiometric = requiresBiometric
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case requestId
+        case kind
+        case toolName
+        case title
+        case description
+        case blockedPath
+        case decisionReason
+        case defaultToNo
+        case suppressAlwaysAllowRule
+        case canCancelTurn
+        case ended
+        case revision
+        case plan
+        case sessionRule
+        case alwaysRule
+        case inputSummary
+        case questions
+        case mcpBadge
+        case mcpUntrusted
+        case networkBadge
+        case inputCwd
+        case requiresBiometric
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let reqId = try c.decode(String.self, forKey: .requestId)
+        self.requestId = reqId
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? reqId
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "permission"
+        self.toolName = try c.decodeIfPresent(String.self, forKey: .toolName) ?? "Tool"
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.description = try c.decodeIfPresent(String.self, forKey: .description)
+        self.blockedPath = try c.decodeIfPresent(String.self, forKey: .blockedPath)
+        self.decisionReason = try c.decodeIfPresent(String.self, forKey: .decisionReason)
+        self.defaultToNo = try c.decodeIfPresent(Bool.self, forKey: .defaultToNo) ?? false
+        self.suppressAlwaysAllowRule = try c.decodeIfPresent(Bool.self, forKey: .suppressAlwaysAllowRule) ?? false
+        self.canCancelTurn = try c.decodeIfPresent(Bool.self, forKey: .canCancelTurn) ?? false
+        self.ended = try c.decodeIfPresent(Bool.self, forKey: .ended) ?? false
+        self.revision = try c.decodeIfPresent(String.self, forKey: .revision)
+        self.plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        self.sessionRule = try c.decodeIfPresent(String.self, forKey: .sessionRule)
+        self.alwaysRule = try c.decodeIfPresent(String.self, forKey: .alwaysRule)
+        self.inputSummary = try c.decodeIfPresent(String.self, forKey: .inputSummary) ?? ""
+        self.questions = try c.decodeIfPresent([PendingQuestion].self, forKey: .questions) ?? []
+        self.mcpBadge = try c.decodeIfPresent(String.self, forKey: .mcpBadge)
+        self.mcpUntrusted = try c.decodeIfPresent(Bool.self, forKey: .mcpUntrusted) ?? false
+        self.networkBadge = try c.decodeIfPresent(String.self, forKey: .networkBadge)
+        self.inputCwd = try c.decodeIfPresent(String.self, forKey: .inputCwd)
+        self.requiresBiometric = try c.decodeIfPresent(Bool.self, forKey: .requiresBiometric) ?? false
     }
 }
 

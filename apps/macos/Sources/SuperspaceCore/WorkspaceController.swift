@@ -51,6 +51,8 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func downloadAvailableUpdate()
     func installReadyUpdate()
     func syncAutoCheckUpdatesPreference()
+    func openDesktopPermissionsCoach()
+    func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void)
 }
 
 public extension WorkspaceHostDelegate {
@@ -86,6 +88,11 @@ public extension WorkspaceHostDelegate {
     func downloadAvailableUpdate() {}
     func installReadyUpdate() {}
     func syncAutoCheckUpdatesPreference() {}
+    func openDesktopPermissionsCoach() {}
+    func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
+        // Fail closed by default if a host shell does not implement biometric confirmation.
+        completion(false)
+    }
 }
 
 /// Keyboard navigation commands routed to the Adaptive Flow Surface when open and no text input is focused.
@@ -1422,7 +1429,8 @@ public final class WorkspaceController {
             hostDelegate?.syncTerminalLifecycle()
 
         case .approveRequest(let reqId, let remember, let mode, let revision, let ended):
-            let isEnded = ended || (state.pendingRequests.first(where: { $0.requestId == reqId })?.ended ?? false)
+            let liveReq = state.pendingRequests.first(where: { $0.requestId == reqId })
+            let isEnded = ended || (liveReq?.ended ?? false)
             guard !isEnded else {
                 state.composerStatusNote = "Request ended — can only dismiss"
                 state.composerStatusExpiry = state.elapsedTime + 3.0
@@ -1430,15 +1438,52 @@ public final class WorkspaceController {
                 return
             }
             guard let sid = activeSessionId else { return }
-            client?.answerRequest(
-                sessionId: sid,
-                requestId: reqId,
-                behavior: "allow",
-                remember: remember,
-                mode: mode,
-                expectedRevision: revision,
-                ended: ended
-            )
+            let dispatchAllow = { [weak self] in
+                guard let self else { return }
+                if let current = self.state.pendingRequests.first(where: { $0.requestId == reqId }), current.ended {
+                    return
+                }
+                self.client?.answerRequest(
+                    sessionId: sid,
+                    requestId: reqId,
+                    behavior: "allow",
+                    remember: remember,
+                    mode: mode,
+                    expectedRevision: revision,
+                    ended: ended
+                )
+            }
+            if liveReq?.requiresBiometric == true {
+                // Fail closed if no biometric confirmation delegate is wired — NEVER silently bypass Touch ID!
+                guard let delegate = hostDelegate else {
+                    state.composerStatusNote = "Biometric confirmation unavailable — approval blocked"
+                    state.composerStatusExpiry = state.elapsedTime + 3.0
+                    state.markDirty()
+                    return
+                }
+                let expectedSessionId = sid
+                let expectedRevision = revision ?? liveReq?.revision
+                delegate.confirmBiometricApproval(reason: "Approve sensitive Superspace action") { [weak self] allowed in
+                    guard let self else { return }
+                    guard allowed else {
+                        self.state.composerStatusNote = "Biometric confirmation cancelled"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
+                        self.state.markDirty()
+                        return
+                    }
+                    // Post-auth staleness check: re-verify the EXACT same sessionId, requestId, and revision
+                    // are STILL the active non-ended pending request before dispatching allow!
+                    guard self.activeSessionId == expectedSessionId,
+                          let currentReq = self.state.pendingRequests.first(where: { $0.requestId == reqId }),
+                          !currentReq.ended,
+                          currentReq.revision == expectedRevision else {
+                        return
+                    }
+                    dispatchAllow()
+                }
+            } else {
+                dispatchAllow()
+            }
 
         case .denyRequest(let reqId, let cancel, let revision, let ended):
             guard let sid = activeSessionId else { return }
@@ -3193,6 +3238,9 @@ public final class WorkspaceController {
 
         case .openPairing:
             openPairHostSheet()
+
+        case .openDesktopPermissions:
+            hostDelegate?.openDesktopPermissionsCoach()
 
         case .toggleSlot(let kind):
             handle(action: .toggleSlot(kind))

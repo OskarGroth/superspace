@@ -1024,3 +1024,188 @@ public enum DesktopBridgePaths {
         return true
     }
 }
+
+// MARK: - Synthetic Typing Guard (Double-Space Period Substitution & Length/NUL Safety)
+
+public enum DesktopTypingValidationError: Error, Equatable, Sendable {
+    case empty
+    case containsNullByte
+    case exceedsMaxLength(Int, limit: Int)
+}
+
+/// Pure-Swift typing sanitizer preventing macOS's double-space auto-period substitution,
+/// rejecting NUL bytes, enforcing the 500-character limit, and keeping every chunk safely
+/// within Quartz's 20 UTF-16 code-unit `CGEventKeyboardSetUnicodeString` bound.
+public enum DesktopPeriodSubstitutionGuard {
+    public static let maxCharacters: Int = 500
+    public static let maxChunkUTF16Units: Int = 16
+
+    /// Validates `text` and splits it into lossless unicode chunks where NO chunk contains
+    /// consecutive ASCII spaces (`"  "`) and every chunk fits within `maxChunkUTF16Units`.
+    public static func validatedChunksForUnicodeTyping(_ text: String) throws -> [String] {
+        guard !text.isEmpty else {
+            throw DesktopTypingValidationError.empty
+        }
+        if text.unicodeScalars.contains(where: { $0.value == 0 }) {
+            throw DesktopTypingValidationError.containsNullByte
+        }
+        let charCount = text.count
+        if charCount > maxCharacters {
+            throw DesktopTypingValidationError.exceedsMaxLength(charCount, limit: maxCharacters)
+        }
+
+        var chunks: [String] = []
+        var current = ""
+        var currentUTF16 = 0
+        var previousWasSpace = false
+
+        for ch in text {
+            let chUTF16 = ch.utf16.count
+            let isSpace = (ch == " ")
+
+            // Split consecutive spaces across separate chunks so `"  "` never appears in a single
+            // synthetic keyboard event and callers can insert a period-substitution-safe gap.
+            if isSpace && previousWasSpace {
+                if !current.isEmpty {
+                    chunks.append(current)
+                    current = ""
+                    currentUTF16 = 0
+                }
+                chunks.append(" ")
+                previousWasSpace = true
+                continue
+            }
+
+            if currentUTF16 > 0 && currentUTF16 + chUTF16 > maxChunkUTF16Units {
+                chunks.append(current)
+                current = ""
+                currentUTF16 = 0
+            }
+
+            current.append(ch)
+            currentUTF16 += chUTF16
+            previousWasSpace = isSpace
+        }
+
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
+    /// Convenience non-throwing wrapper returning `[]` when input is empty, contains NUL bytes,
+    /// or exceeds `maxCharacters` (500).
+    public static func chunkTextForUnicodeTyping(_ text: String) -> [String] {
+        (try? validatedChunksForUnicodeTyping(text)) ?? []
+    }
+}
+
+// MARK: - Strict Tier-0 Read-Only Scripting Allowlist
+
+/// Strictly enumerated Tier-0 read-only AppleEvents operations.
+/// Arbitrary AppleScript or dynamic string interpolation is NEVER permitted.
+public enum DesktopScriptingOp: String, CaseIterable, Equatable, Sendable, Codable {
+    case finderSelection = "finder_selection"
+    case safariCurrentTab = "safari_current_tab"
+    case notesList = "notes_list"
+    case calendarToday = "calendar_today"
+
+    public var requiredBundleId: String {
+        switch self {
+        case .finderSelection: return "com.apple.finder"
+        case .safariCurrentTab: return "com.apple.Safari"
+        case .notesList: return "com.apple.Notes"
+        case .calendarToday: return "com.apple.iCal"
+        }
+    }
+}
+
+public enum DesktopScriptingValidationResult: Equatable, Sendable {
+    case allowed(DesktopScriptingOp)
+    case rejected(code: String, message: String)
+}
+
+/// Structured output matching `server/desktopBridge.ts` (`scriptingOutput`):
+/// - `string[]` for `finder_selection`, `notes_list`, `calendar_today`
+/// - `{ title: string, url: string }` for `safari_current_tab`
+public enum DesktopScriptingOutput: Equatable, Sendable {
+    case list([String])
+    case safariTab(title: String, url: String)
+
+    public var wireValue: Any {
+        switch self {
+        case .list(let items):
+            return items
+        case .safariTab(let title, let url):
+            return ["title": title, "url": url]
+        }
+    }
+}
+
+/// Fail-closed allowlist validating both the exact Tier-0 scripting op and the granted app's bundle ID.
+public enum DesktopScriptingAllowlist {
+    public static let maxOutputChars: Int = 8_192
+    public static let maxItems: Int = 50
+
+    public static func validate(op: String?, grantedBundleId: String?) -> DesktopScriptingValidationResult {
+        guard let rawOp = op?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOp.isEmpty,
+              let allowedOp = DesktopScriptingOp(rawValue: rawOp) else {
+            return .rejected(
+                code: "scripting_op_denied",
+                message: "Scripting operation is not on the strict Tier-0 read-only allowlist."
+            )
+        }
+
+        guard let rawBundle = grantedBundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawBundle.isEmpty else {
+            return .rejected(
+                code: "scripting_bundle_missing",
+                message: "Scripting operation \"\(allowedOp.rawValue)\" requires an explicit granted bundleId."
+            )
+        }
+
+        if let denial = DesktopTargetDenylist.denialReason(bundleId: rawBundle, appName: nil) {
+            return .rejected(code: "target_denied", message: denial)
+        }
+
+        guard rawBundle.lowercased() == allowedOp.requiredBundleId.lowercased() else {
+            return .rejected(
+                code: "scripting_bundle_mismatch",
+                message: "Scripting operation \"\(allowedOp.rawValue)\" is only permitted for \(allowedOp.requiredBundleId), not \(rawBundle)."
+            )
+        }
+
+        return .allowed(allowedOp)
+    }
+
+    /// Formats bounded stdout from an allowlisted Tier-0 AppleEvents template into the exact
+    /// JSON-friendly `scriptingOutput` wire shape expected by `server/desktopBridge.ts`.
+    public static func formatBoundedOutput(
+        op: DesktopScriptingOp,
+        rawStdout: String,
+        maxChars: Int = maxOutputChars,
+        maxItems: Int = maxItems
+    ) -> DesktopScriptingOutput {
+        let bounded = rawStdout.count > maxChars ? String(rawStdout.prefix(maxChars)) : rawStdout
+        switch op {
+        case .safariCurrentTab:
+            let firstLine = bounded
+                .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+                .first
+                .map(String.init) ?? ""
+            if let tabIdx = firstLine.firstIndex(of: "\t") {
+                let title = String(firstLine[..<tabIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let url = String(firstLine[firstLine.index(after: tabIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return .safariTab(title: title, url: url)
+            }
+            let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .safariTab(title: trimmed, url: "")
+
+        case .finderSelection, .notesList, .calendarToday:
+            let lines = bounded
+                .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return .list(Array(lines.prefix(max(0, maxItems))))
+        }
+    }
+}
