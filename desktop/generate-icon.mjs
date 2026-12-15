@@ -160,7 +160,7 @@ func renderAppIcon(source: CGImage, size: Int) -> CGImage {
   ctx.saveGState()
   ctx.addPath(squircle)
   ctx.clip()
-  let zoom: CGFloat = 1.21
+  let zoom: CGFloat = 1.20
   let dw = rect.width * zoom
   let dh = rect.height * zoom
   ctx.draw(source, in: CGRect(x: rect.midX - dw * 0.5, y: rect.midY - dh * 0.5, width: dw, height: dh))
