@@ -322,7 +322,7 @@ final class DesktopElementTableTests: XCTestCase {
         XCTAssertEqual(devCandidates, ["\(appSupport)/Superspace Dev/port-4399"])
         XCTAssertFalse(devCandidates.contains("\(appSupport)/Superspace"))
 
-        // 2. Production port 4317 resolves production first, then dev-4317.
+        // 2. Only explicit `:4317` resolves production; missing port on `http://localhost` is port 80 (NEVER 4317!).
         let prodURL = URL(string: "http://127.0.0.1:4317")!
         let prodCandidates = DesktopBridgeHostBinding.candidateStateDirs(
             hostURL: prodURL,
@@ -333,6 +333,16 @@ final class DesktopElementTableTests: XCTestCase {
             "\(appSupport)/Superspace",
             "\(appSupport)/Superspace Dev/port-4317"
         ])
+
+        let noPortHTTP = URL(string: "http://localhost")!
+        XCTAssertEqual(DesktopBridgeHostBinding.effectivePort(noPortHTTP), 80)
+        let noPortCandidates = DesktopBridgeHostBinding.candidateStateDirs(
+            hostURL: noPortHTTP,
+            explicitStateDir: nil,
+            appSupportDir: appSupport
+        )
+        XCTAssertEqual(noPortCandidates, ["\(appSupport)/Superspace Dev/port-80"])
+        XCTAssertFalse(noPortCandidates.contains("\(appSupport)/Superspace"))
 
         // 3. Non-loopback / remote Tailscale host MUST be rejected EVEN WHEN explicitStateDir is set!
         let remoteURL = URL(string: "https://mac-studio.tailnet-abc.ts.net:4317")!
@@ -389,10 +399,12 @@ final class DesktopElementTableTests: XCTestCase {
         XCTAssertNil(DesktopScrollGeometry.windowLocalToGlobal(localX: 50, localY: nil, windowFrame: winFrame))
     }
 
-    func testCheckedIntegerParsingRejectsOverflowBooleansAndFloats() {
+    func testCheckedIntegerParsingRejectsOverflowBooleansAndFloats() throws {
         XCTAssertEqual(DesktopIntegerParsing.parsePID(42), 42)
         XCTAssertEqual(DesktopIntegerParsing.parseWindowID(12345), 12345)
         XCTAssertEqual(DesktopIntegerParsing.parseElementRef(1), 1)
+        XCTAssertEqual(DesktopIntegerParsing.parseFiniteDouble(0), 0.0)
+        XCTAssertEqual(DesktopIntegerParsing.parseFiniteDouble(1), 1.0)
 
         // Reject zero/negative, overflow, booleans, fractional floats without trapping!
         XCTAssertNil(DesktopIntegerParsing.parsePID(0))
@@ -409,6 +421,96 @@ final class DesktopElementTableTests: XCTestCase {
         XCTAssertNil(DesktopIntegerParsing.parseElementRef(0))
         XCTAssertNil(DesktopIntegerParsing.parseElementRef(-3))
         XCTAssertNil(DesktopIntegerParsing.parseElementRef(true))
+        XCTAssertNil(DesktopIntegerParsing.parseFiniteDouble(true))
+        XCTAssertNil(DesktopIntegerParsing.parseFiniteDouble(false))
+
+        // Critical regression test: real `JSONSerialization` bridges JSON `0` and `1` as `NSNumber`
+        // where `raw is Bool` would falsely return `true`! Verify JSON `0`, `1`, `2`, `true`, `false`, `1.5`, overflow.
+        let jsonText = """
+        {
+          "zero": 0,
+          "one": 1,
+          "two": 2,
+          "boolTrue": true,
+          "boolFalse": false,
+          "frac": 1.5,
+          "overflow": 9999999999999
+        }
+        """
+        let parsed = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(jsonText.utf8)) as? [String: Any]
+        )
+
+        XCTAssertFalse(DesktopIntegerParsing.isJSONBoolean(parsed["zero"]!))
+        XCTAssertFalse(DesktopIntegerParsing.isJSONBoolean(parsed["one"]!))
+        XCTAssertFalse(DesktopIntegerParsing.isJSONBoolean(parsed["two"]!))
+        XCTAssertTrue(DesktopIntegerParsing.isJSONBoolean(parsed["boolTrue"]!))
+        XCTAssertTrue(DesktopIntegerParsing.isJSONBoolean(parsed["boolFalse"]!))
+
+        // Element #1 and PID 1 MUST succeed from deserialized JSON!
+        XCTAssertEqual(DesktopIntegerParsing.parseElementRef(parsed["one"]), 1)
+        XCTAssertEqual(DesktopIntegerParsing.parseElementRef(parsed["two"]), 2)
+        XCTAssertEqual(DesktopIntegerParsing.parsePID(parsed["one"]), 1)
+        XCTAssertEqual(DesktopIntegerParsing.parseWindowID(parsed["one"]), 1)
+        XCTAssertNil(DesktopIntegerParsing.parseElementRef(parsed["zero"]))
+        XCTAssertNil(DesktopIntegerParsing.parseElementRef(parsed["boolTrue"]))
+        XCTAssertNil(DesktopIntegerParsing.parseElementRef(parsed["boolFalse"]))
+        XCTAssertNil(DesktopIntegerParsing.parseElementRef(parsed["frac"]))
+        XCTAssertNil(DesktopIntegerParsing.parsePID(parsed["overflow"]))
+        XCTAssertNil(DesktopIntegerParsing.parseWindowID(parsed["overflow"]))
+
+        // Scroll coordinates (0, 0) and (1, 1) and 1.5 MUST succeed from deserialized JSON while booleans fail!
+        XCTAssertEqual(DesktopIntegerParsing.parseFiniteDouble(parsed["zero"]), 0.0)
+        XCTAssertEqual(DesktopIntegerParsing.parseFiniteDouble(parsed["one"]), 1.0)
+        XCTAssertEqual(DesktopIntegerParsing.parseFiniteDouble(parsed["two"]), 2.0)
+        XCTAssertEqual(DesktopIntegerParsing.parseFiniteDouble(parsed["frac"]), 1.5)
+        XCTAssertNil(DesktopIntegerParsing.parseFiniteDouble(parsed["boolTrue"]))
+        XCTAssertNil(DesktopIntegerParsing.parseFiniteDouble(parsed["boolFalse"]))
+    }
+
+    func testEmergencyStopStateMachineAllTransitionsAndHostSwitchReset() {
+        var machine = DesktopEmergencyStopMachine()
+        XCTAssertEqual(machine.state, .active)
+
+        // 1. Active state allows grants and tracks seenGrantIds.
+        XCTAssertNil(machine.checkAndTrackGrant("grant-1"))
+        XCTAssertFalse(machine.isGrantBlocked("grant-1"))
+
+        // 2. triggerEmergencyStop -> .pendingHostConfirm: blocks BOTH seen AND unseen grants!
+        machine.triggerEmergencyStop()
+        XCTAssertEqual(machine.state, .pendingHostConfirm(stoppedGrantIds: ["grant-1"]))
+        XCTAssertNotNil(machine.checkAndTrackGrant("grant-1"))
+        XCTAssertNotNil(machine.checkAndTrackGrant("grant-brand-new"))
+        XCTAssertTrue(machine.isGrantBlocked("grant-brand-new"))
+
+        // 3. POST /api/desktop/stop fails -> .hostStopFailed: STILL blocks BOTH seen AND unseen grants!
+        machine.recordHostStopResult(ok: false)
+        XCTAssertEqual(machine.state, .hostStopFailed(stoppedGrantIds: ["grant-1"]))
+        XCTAssertNotNil(machine.checkAndTrackGrant("grant-1"))
+        XCTAssertNotNil(machine.checkAndTrackGrant("grant-brand-new"))
+
+        // Same-host reconnect MUST NOT clear .hostStopFailed!
+        let sameHost = URL(string: "http://localhost:4317")!
+        XCTAssertFalse(machine.resetIfHostSwitched(from: sameHost, to: URL(string: "http://LOCALHOST:4317")!))
+        XCTAssertEqual(machine.state, .hostStopFailed(stoppedGrantIds: ["grant-1"]))
+
+        // 4. Retry of POST /api/desktop/stop succeeds (2xx) -> .confirmedStopped (clears failed-stop latch!).
+        machine.recordHostStopResult(ok: true)
+        XCTAssertEqual(machine.state, .confirmedStopped(stoppedGrantIds: ["grant-1"]))
+
+        // Previously seen grant remains permanently rejected, while a brand-new unseen grant transitions -> .active!
+        XCTAssertNotNil(machine.checkAndTrackGrant("grant-1"))
+        XCTAssertNil(machine.checkAndTrackGrant("grant-2"))
+        XCTAssertEqual(machine.state, .active)
+
+        // 5. Genuine host switch DOES reset .hostStopFailed cleanly.
+        machine.triggerEmergencyStop()
+        machine.recordHostStopResult(ok: false)
+        XCTAssertEqual(machine.state, .hostStopFailed(stoppedGrantIds: ["grant-1", "grant-2"]))
+        let otherHost = URL(string: "http://localhost:4399")!
+        XCTAssertTrue(machine.resetIfHostSwitched(from: sameHost, to: otherHost))
+        XCTAssertEqual(machine.state, .active)
+        XCTAssertNil(machine.checkAndTrackGrant("grant-3"))
     }
 
     func testFrameFenceCodableRoundTrip() throws {

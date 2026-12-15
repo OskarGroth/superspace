@@ -38,10 +38,13 @@ private actor DesktopActionSerialLock {
 }
 
 /// Executes Host-authorized Embodied Desktop actions (`el_press`, `el_type`, `el_focus`, `scroll`,
-/// `wait_for_change`, `assert_text`, `wait`) with strict serialization, `(grantId, frameId)` binding,
-/// stale-target checks, `.osPlane`-safe self-immunity, centralized `IsSecureEventInputEnabled()` checks,
-/// emergency-stop suspension latching, and mandatory `Type-Then-Verify` readback.
+/// `wait_for_change`, `assert_text`, `wait`) with strict FIFO serialization, `(grantId, frameId)` binding,
+/// queued RPC deadline enforcement, connection-generation checks, airtight `DesktopEmergencyStopMachine`,
+/// `.osPlane`-safe self-immunity, centralized `IsSecureEventInputEnabled()` propagation, and mandatory
+/// `Type-Then-Verify` readback.
 final class DesktopActionExecutor: @unchecked Sendable {
+    static let defaultActDeadlineSeconds: TimeInterval = 14.0
+
     private let inspector: DesktopAXInspector
     private let observer: DesktopObserver
     private let selfImmunityProvider: () -> DesktopSelfImmunitySnapshot
@@ -49,10 +52,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
     private let lock = NSLock()
 
     private var cancelGeneration: UInt64 = 0
-    private var emergencySuspended: Bool = false
-    private var hostStopFailedLatch: Bool = false
-    private var seenGrantIds: Set<String> = []
-    private var revokedGrantIds: Set<String> = []
+    private var stopMachine = DesktopEmergencyStopMachine()
     /// Tracks ONLY synthetic modifier keycodes actually pressed by this executor (never physical user keys).
     private var ownedSyntheticModifierKeyCodes: Set<CGKeyCode> = []
 
@@ -66,7 +66,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         self.selfImmunityProvider = selfImmunityProvider
     }
 
-    /// Cancels any in-flight actions (e.g. on socket disconnect or host switch) without latching emergency stop.
+    /// Cancels any in-flight actions (e.g. on socket disconnect) without altering emergency-stop state.
     func cancelInFlightActions() {
         lock.withLock {
             cancelGeneration &+= 1
@@ -74,33 +74,42 @@ final class DesktopActionExecutor: @unchecked Sendable {
         releaseOwnedSyntheticModifiers()
     }
 
-    /// Immediately aborts in-flight actions, marks all known grants locally revoked, suspends execution,
-    /// and releases strictly synthetic modifiers owned by this executor.
+    /// Immediately transitions to `.pendingHostConfirm`, aborts in-flight actions, marks all seen grants
+    /// revoked, and releases strictly synthetic modifiers owned by this executor.
     func suspendForEmergencyStop() {
         lock.withLock {
             cancelGeneration &+= 1
-            emergencySuspended = true
-            revokedGrantIds.formUnion(seenGrantIds)
+            stopMachine.triggerEmergencyStop()
         }
         releaseOwnedSyntheticModifiers()
     }
 
-    /// Records the outcome of `POST /api/desktop/stop`. If the host stop failed, keeps local execution
-    /// permanently latched suspended until an explicit resume or fresh successful host stop!
+    /// Records the HTTP outcome of `POST /api/desktop/stop`:
+    /// - `ok == true` transitions `.pendingHostConfirm` OR `.hostStopFailed` -> `.confirmedStopped`.
+    /// - `ok == false` transitions to `.hostStopFailed` (blocking BOTH `observe` and `act`).
     func recordHostEmergencyStopResult(ok: Bool) {
         lock.withLock {
-            if !ok {
-                emergencySuspended = true
-                hostStopFailedLatch = true
-            }
+            stopMachine.recordHostStopResult(ok: ok)
         }
     }
 
-    /// Explicitly clears the local suspension latch (e.g. after a fresh human grant or host reconnect).
-    func clearEmergencySuspensionLatch() {
+    /// Resets `.hostStopFailed` ONLY when the normalized host URL actually switched to a different host
+    /// (NEVER on same-host reconnect!).
+    func handleHostSwitch(from previousURL: URL?, to newURL: URL?) {
         lock.withLock {
-            emergencySuspended = false
-            hostStopFailedLatch = false
+            cancelGeneration &+= 1
+            _ = stopMachine.resetIfHostSwitched(from: previousURL, to: newURL)
+        }
+        releaseOwnedSyntheticModifiers()
+    }
+
+    /// Shared fail-closed gate for `observe` RPCs using the exact same `DesktopEmergencyStopMachine` as `act`.
+    func assertGrantAllowedForObserve(_ grantId: String) throws {
+        let errorMessage: String? = lock.withLock {
+            stopMachine.checkAndTrackGrant(grantId)
+        }
+        if let errorMessage {
+            throw DesktopAXError(status: 409, code: "emergency_stopped", message: errorMessage)
         }
     }
 
@@ -122,46 +131,35 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
     private func beginExecutionCheck(grantId: String) throws -> UInt64 {
         try lock.withLock {
-            if hostStopFailedLatch {
-                throw DesktopAXError(
-                    status: 409,
-                    code: "emergency_stopped",
-                    message: "Desktop control remains suspended locally because host stop confirmation failed."
-                )
+            if let errMsg = stopMachine.checkAndTrackGrant(grantId) {
+                throw DesktopAXError(status: 409, code: "emergency_stopped", message: errMsg)
             }
-            if revokedGrantIds.contains(grantId) {
-                throw DesktopAXError(
-                    status: 409,
-                    code: "emergency_stopped",
-                    message: "Grant \(grantId) was revoked by human emergency stop."
-                )
-            }
-            if emergencySuspended {
-                // Only resume automatically for a genuinely brand-new grant issued after a confirmed host stop.
-                if seenGrantIds.contains(grantId) {
-                    throw DesktopAXError(
-                        status: 409,
-                        code: "emergency_stopped",
-                        message: "Desktop control is paused after human emergency stop."
-                    )
-                }
-                emergencySuspended = false
-            }
-            seenGrantIds.insert(grantId)
             return cancelGeneration
         }
     }
 
-    private func assertNotCancelled(startGen: UInt64, grantId: String) throws {
-        if Task.isCancelled {
+    private func assertNotCancelledOrExpired(
+        startGen: UInt64,
+        grantId: String,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
+    ) throws {
+        if Task.isCancelled || !connectionValid() {
             throw DesktopAXError(
                 status: 409,
                 code: "emergency_stopped",
-                message: "Desktop action cancelled."
+                message: "Desktop action cancelled because client disconnected or stopped."
+            )
+        }
+        if ProcessInfo.processInfo.systemUptime > deadlineUptime {
+            throw DesktopAXError(
+                status: 408,
+                code: "rpc_deadline_expired",
+                message: "Desktop action exceeded queued execution deadline before dispatch."
             )
         }
         let blocked: Bool = lock.withLock {
-            cancelGeneration != startGen || hostStopFailedLatch || revokedGrantIds.contains(grantId) || emergencySuspended
+            cancelGeneration != startGen || stopMachine.isGrantBlocked(grantId)
         }
         if blocked {
             throw DesktopAXError(
@@ -176,18 +174,52 @@ final class DesktopActionExecutor: @unchecked Sendable {
     /// expected by `server/desktopBridge.ts`.
     func execute(
         params: [String: Any],
-        deviceId: String
+        deviceId: String,
+        deadlineUptime: TimeInterval = ProcessInfo.processInfo.systemUptime + defaultActDeadlineSeconds,
+        connectionValid: @escaping @Sendable () -> Bool = { true }
     ) async throws -> [String: Any] {
+        // Fast-fail before waiting on the mutex if already expired or disconnected.
+        if Task.isCancelled || !connectionValid() {
+            throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Desktop action cancelled.")
+        }
+        if ProcessInfo.processInfo.systemUptime > deadlineUptime {
+            throw DesktopAXError(
+                status: 408,
+                code: "rpc_deadline_expired",
+                message: "Desktop action deadline expired before execution (executedCount: 0)."
+            )
+        }
+
         await serialLock.acquire()
         defer {
             Task { await serialLock.release() }
         }
-        return try await executeSerialized(params: params, deviceId: deviceId)
+
+        // Immediately re-check queued deadline & connection generation upon acquiring the serial lock!
+        if Task.isCancelled || !connectionValid() {
+            throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Desktop action cancelled while queued.")
+        }
+        if ProcessInfo.processInfo.systemUptime > deadlineUptime {
+            throw DesktopAXError(
+                status: 408,
+                code: "rpc_deadline_expired",
+                message: "Desktop action timed out while queued before execution (executedCount: 0)."
+            )
+        }
+
+        return try await executeSerialized(
+            params: params,
+            deviceId: deviceId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
     }
 
     private func executeSerialized(
         params: [String: Any],
-        deviceId: String
+        deviceId: String,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
     ) async throws -> [String: Any] {
         guard let rawGrantId = params["grantId"] as? String else {
             throw DesktopAXError(status: 400, code: "invalid_grant", message: "Action requires a valid grantId.")
@@ -225,7 +257,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
         var assertionPassedResult: Bool? = nil
 
         for action in actions {
-            try assertNotCancelled(startGen: startGen, grantId: grantId)
+            try assertNotCancelledOrExpired(
+                startGen: startGen,
+                grantId: grantId,
+                deadlineUptime: deadlineUptime,
+                connectionValid: connectionValid
+            )
 
             guard let type = action["type"] as? String else {
                 throw DesktopAXError(status: 400, code: "invalid_action", message: "Action is missing 'type'.")
@@ -243,7 +280,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     frameId: frameId,
                     pid: pid,
                     windowId: windowId,
-                    startGen: startGen
+                    startGen: startGen,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
                 )
                 executedCount += 1
                 summaries.append(summary)
@@ -262,7 +301,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     frameId: frameId,
                     pid: pid,
                     windowId: windowId,
-                    startGen: startGen
+                    startGen: startGen,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
                 )
                 executedCount += 1
                 summaries.append(summary)
@@ -277,16 +318,24 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     frameId: frameId,
                     pid: pid,
                     windowId: windowId,
-                    startGen: startGen
+                    startGen: startGen,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
                 )
                 executedCount += 1
                 summaries.append(summary)
 
             case "scroll":
-                let dx = Self.doubleValue(action["dx"]) ?? 0
-                let dy = Self.doubleValue(action["dy"]) ?? 0
-                let x = Self.doubleValue(action["x"])
-                let y = Self.doubleValue(action["y"])
+                let dx = DesktopIntegerParsing.parseFiniteDouble(action["dx"]) ?? 0
+                let dy = DesktopIntegerParsing.parseFiniteDouble(action["dy"]) ?? 0
+                let x = DesktopIntegerParsing.parseFiniteDouble(action["x"])
+                let y = DesktopIntegerParsing.parseFiniteDouble(action["y"])
+                if action["x"] != nil && x == nil {
+                    throw DesktopAXError(status: 400, code: "invalid_coordinates", message: "scroll x must be a finite number.")
+                }
+                if action["y"] != nil && y == nil {
+                    throw DesktopAXError(status: 400, code: "invalid_coordinates", message: "scroll y must be a finite number.")
+                }
                 try performScroll(
                     grantId: grantId,
                     dx: dx,
@@ -295,13 +344,15 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     localY: y,
                     pid: pid,
                     windowId: windowId,
-                    startGen: startGen
+                    startGen: startGen,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
                 )
                 executedCount += 1
                 summaries.append(summary)
 
             case "wait_for_change":
-                let rawTimeout = Self.doubleValue(action["timeoutMs"]) ?? 2_000
+                let rawTimeout = DesktopIntegerParsing.parseFiniteDouble(action["timeoutMs"]) ?? 2_000
                 let timeoutMs = max(100, min(10_000, rawTimeout))
                 let didChange = try await performWaitForChange(
                     grantId: grantId,
@@ -312,7 +363,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     deviceId: deviceId,
                     bundleId: bundleId,
                     appName: appName,
-                    startGen: startGen
+                    startGen: startGen,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
                 )
                 changedResult = didChange
                 executedCount += 1
@@ -338,16 +391,24 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     frameId: frameId,
                     pid: pid,
                     windowId: windowId,
-                    startGen: startGen
+                    startGen: startGen,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
                 )
                 assertionPassedResult = passed
                 executedCount += 1
                 summaries.append(summary)
 
             case "wait":
-                let rawMs = Self.doubleValue(action["ms"]) ?? 250
+                let rawMs = DesktopIntegerParsing.parseFiniteDouble(action["ms"]) ?? 250
                 let clampedMs = max(0, min(10_000, rawMs))
-                try await sleepInterruptibly(ms: clampedMs, startGen: startGen, grantId: grantId)
+                try await sleepInterruptibly(
+                    ms: clampedMs,
+                    startGen: startGen,
+                    grantId: grantId,
+                    deadlineUptime: deadlineUptime,
+                    connectionValid: connectionValid
+                )
                 executedCount += 1
                 summaries.append(summary)
 
@@ -363,10 +424,15 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 throw DesktopAXError(status: 400, code: "unsupported_action", message: "Unsupported desktop action type: \(type)")
             }
 
-            try assertNotCancelled(startGen: startGen, grantId: grantId)
+            try assertNotCancelledOrExpired(
+                startGen: startGen,
+                grantId: grantId,
+                deadlineUptime: deadlineUptime,
+                connectionValid: connectionValid
+            )
         }
 
-        // Capture fresh post-action AX frame fence + elements + optional overview image.
+        // Capture fresh post-action overview image + AX frame fence; NEVER swallow secure_input_active!
         var result: [String: Any] = [
             "executedCount": executedCount,
             "summaries": summaries
@@ -378,15 +444,31 @@ final class DesktopActionExecutor: @unchecked Sendable {
             result["assertionPassed"] = assertionPassedResult
         }
 
-        let capturedImage = try? await observer.captureImage(
-            pid: pid,
-            windowId: windowId,
-            bundleId: bundleId,
-            appName: appName,
-            cropRectPt: nil
-        )
+        var capturedImage: DesktopCapturedImageFile? = nil
         do {
-            try assertNotCancelled(startGen: startGen, grantId: grantId)
+            capturedImage = try await observer.captureImage(
+                pid: pid,
+                windowId: windowId,
+                bundleId: bundleId,
+                appName: appName,
+                cropRectPt: nil
+            )
+        } catch let err as DesktopAXError {
+            if err.code == "secure_input_active" || err.code == "target_denied" {
+                throw err
+            }
+        } catch {
+            // Non-security screenshot failure does not erase the completed action summary.
+        }
+
+        do {
+            try assertNotCancelledOrExpired(
+                startGen: startGen,
+                grantId: grantId,
+                deadlineUptime: deadlineUptime,
+                connectionValid: connectionValid
+            )
+            try DesktopAXInspector.assertNotSecureInput()
         } catch {
             DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
             throw error
@@ -394,15 +476,34 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
         let scale = capturedImage?.scaleFactor ?? 2.0
 
-        if let postAX = try? inspector.observe(
-            grantId: grantId,
-            pid: pid,
-            windowId: capturedImage?.windowId ?? windowId,
-            deviceId: deviceId,
-            bundleId: bundleId,
-            appName: appName,
-            scaleFactor: scale
-        ) {
+        var postAX: DesktopAXObservedFrame? = nil
+        do {
+            postAX = try inspector.observe(
+                grantId: grantId,
+                pid: pid,
+                windowId: windowId ?? capturedImage?.windowId,
+                deviceId: deviceId,
+                bundleId: bundleId,
+                appName: appName,
+                scaleFactor: scale
+            )
+        } catch let err as DesktopAXError {
+            if err.code == "secure_input_active" || err.code == "target_denied" {
+                DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
+                throw err
+            }
+        } catch {
+            // Non-security AX observation failure leaves completed action summary intact.
+        }
+
+        do {
+            try DesktopAXInspector.assertNotSecureInput()
+        } catch {
+            DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
+            throw error
+        }
+
+        if let postAX {
             result["fence"] = Self.encodeFence(postAX.fence)
             result["elements"] = postAX.elements.map(Self.encodeElement)
         } else if let img = capturedImage {
@@ -486,7 +587,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
         frameId: String?,
         pid: Int32,
         windowId: UInt32?,
-        startGen: UInt64
+        startGen: UInt64,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
     ) throws {
         try DesktopAXInspector.assertNotSecureInput()
         guard DesktopAXInspector.isAccessibilityTrusted() else {
@@ -499,8 +602,13 @@ final class DesktopActionExecutor: @unchecked Sendable {
             pid: pid,
             windowId: windowId
         )
-        // Revalidate cancellation and secure input IMMEDIATELY before dispatching AXPress!
-        try assertNotCancelled(startGen: startGen, grantId: grantId)
+        // Revalidate cancellation, deadline, connection, and secure input IMMEDIATELY before AXPress!
+        try assertNotCancelledOrExpired(
+            startGen: startGen,
+            grantId: grantId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
         try DesktopAXInspector.assertNotSecureInput()
 
         let err = AXUIElementPerformAction(axEl, kAXPressAction as CFString)
@@ -520,7 +628,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
         frameId: String?,
         pid: Int32,
         windowId: UInt32?,
-        startGen: UInt64
+        startGen: UInt64,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
     ) throws {
         try DesktopAXInspector.assertNotSecureInput()
         guard DesktopAXInspector.isAccessibilityTrusted() else {
@@ -542,12 +652,22 @@ final class DesktopActionExecutor: @unchecked Sendable {
             )
         }
 
-        // Revalidate BOTH cancellation and Secure Event Input right before focus AND right before value write!
-        try assertNotCancelled(startGen: startGen, grantId: grantId)
+        // Revalidate cancellation, deadline, connection, and Secure Event Input right before focus AND right before value write!
+        try assertNotCancelledOrExpired(
+            startGen: startGen,
+            grantId: grantId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
         try DesktopAXInspector.assertNotSecureInput()
         _ = AXUIElementSetAttributeValue(axEl, kAXFocusedAttribute as CFString, kCFBooleanTrue)
 
-        try assertNotCancelled(startGen: startGen, grantId: grantId)
+        try assertNotCancelledOrExpired(
+            startGen: startGen,
+            grantId: grantId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
         try DesktopAXInspector.assertNotSecureInput()
         let writeErr = AXUIElementSetAttributeValue(axEl, kAXValueAttribute as CFString, text as CFTypeRef)
         guard writeErr == .success else {
@@ -562,7 +682,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
         var readback = try inspector.readNonSecureTextValue(of: axEl)
         if readback != text {
             Thread.sleep(forTimeInterval: 0.015)
-            try assertNotCancelled(startGen: startGen, grantId: grantId)
+            try assertNotCancelledOrExpired(
+                startGen: startGen,
+                grantId: grantId,
+                deadlineUptime: deadlineUptime,
+                connectionValid: connectionValid
+            )
             readback = try inspector.readNonSecureTextValue(of: axEl)
         }
         guard readback == text else {
@@ -580,7 +705,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
         frameId: String?,
         pid: Int32,
         windowId: UInt32?,
-        startGen: UInt64
+        startGen: UInt64,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
     ) throws {
         try DesktopAXInspector.assertNotSecureInput()
         guard DesktopAXInspector.isAccessibilityTrusted() else {
@@ -593,7 +720,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
             pid: pid,
             windowId: windowId
         )
-        try assertNotCancelled(startGen: startGen, grantId: grantId)
+        try assertNotCancelledOrExpired(
+            startGen: startGen,
+            grantId: grantId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
         try DesktopAXInspector.assertNotSecureInput()
 
         let err = AXUIElementSetAttributeValue(axEl, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -614,7 +746,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
         localY: Double?,
         pid: Int32,
         windowId: UInt32?,
-        startGen: UInt64
+        startGen: UInt64,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
     ) throws {
         try DesktopAXInspector.assertNotSecureInput()
 
@@ -658,7 +792,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
         }
         ev.location = globalPt
 
-        try assertNotCancelled(startGen: startGen, grantId: grantId)
+        try assertNotCancelledOrExpired(
+            startGen: startGen,
+            grantId: grantId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
         try DesktopAXInspector.assertNotSecureInput()
         ev.postToPid(pid)
     }
@@ -672,7 +811,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
         deviceId: String,
         bundleId: String?,
         appName: String?,
-        startGen: UInt64
+        startGen: UInt64,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
     ) async throws -> Bool {
         try DesktopAXInspector.assertNotSecureInput()
 
@@ -693,8 +834,19 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
         let deadline = Date().addingTimeInterval(timeoutMs / 1000.0)
         while Date() < deadline {
-            try assertNotCancelled(startGen: startGen, grantId: grantId)
-            try await sleepInterruptibly(ms: 120, startGen: startGen, grantId: grantId)
+            try assertNotCancelledOrExpired(
+                startGen: startGen,
+                grantId: grantId,
+                deadlineUptime: deadlineUptime,
+                connectionValid: connectionValid
+            )
+            try await sleepInterruptibly(
+                ms: 120,
+                startGen: startGen,
+                grantId: grantId,
+                deadlineUptime: deadlineUptime,
+                connectionValid: connectionValid
+            )
             try DesktopAXInspector.assertNotSecureInput()
             let current = try inspector.observe(
                 grantId: grantId,
@@ -710,6 +862,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 return true
             }
         }
+        try DesktopAXInspector.assertNotSecureInput()
         return false
     }
 
@@ -720,11 +873,19 @@ final class DesktopActionExecutor: @unchecked Sendable {
         frameId: String?,
         pid: Int32,
         windowId: UInt32?,
-        startGen: UInt64
+        startGen: UInt64,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
     ) throws -> Bool {
-        try assertNotCancelled(startGen: startGen, grantId: grantId)
+        try assertNotCancelledOrExpired(
+            startGen: startGen,
+            grantId: grantId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
         try DesktopAXInspector.assertNotSecureInput()
 
+        let matched: Bool
         if let ref {
             let (entry, _) = try inspector.lookupElement(
                 grantId: grantId,
@@ -735,27 +896,47 @@ final class DesktopActionExecutor: @unchecked Sendable {
             )
             let liveSnap = try inspector.readLiveSnapshot(of: entry.element)
             if let name = liveSnap?.name, name.contains(contains) {
-                return true
+                matched = true
+            } else if let val = try inspector.readNonSecureTextValue(of: entry.element), val.contains(contains) {
+                matched = true
+            } else {
+                matched = false
             }
-            if let val = try inspector.readNonSecureTextValue(of: entry.element), val.contains(contains) {
-                return true
-            }
-            return false
         } else {
             let texts = try inspector.collectVisibleText(pid: pid, windowId: windowId)
-            return texts.contains(where: { $0.contains(contains) })
+            matched = texts.contains(where: { $0.contains(contains) })
         }
+
+        // Revalidate Secure Event Input immediately before returning assertion result.
+        try DesktopAXInspector.assertNotSecureInput()
+        return matched
     }
 
-    private func sleepInterruptibly(ms: Double, startGen: UInt64, grantId: String) async throws {
+    private func sleepInterruptibly(
+        ms: Double,
+        startGen: UInt64,
+        grantId: String,
+        deadlineUptime: TimeInterval,
+        connectionValid: () -> Bool
+    ) async throws {
         var remainingMs = ms
         while remainingMs > 0 {
-            try assertNotCancelled(startGen: startGen, grantId: grantId)
+            try assertNotCancelledOrExpired(
+                startGen: startGen,
+                grantId: grantId,
+                deadlineUptime: deadlineUptime,
+                connectionValid: connectionValid
+            )
             let sliceMs = min(50.0, remainingMs)
             try? await Task.sleep(nanoseconds: UInt64(sliceMs * 1_000_000))
             remainingMs -= sliceMs
         }
-        try assertNotCancelled(startGen: startGen, grantId: grantId)
+        try assertNotCancelledOrExpired(
+            startGen: startGen,
+            grantId: grantId,
+            deadlineUptime: deadlineUptime,
+            connectionValid: connectionValid
+        )
     }
 
     // MARK: - Wire Serialization Helpers
@@ -792,17 +973,5 @@ final class DesktopActionExecutor: @unchecked Sendable {
             dict["focused"] = focused
         }
         return dict
-    }
-
-    private static func doubleValue(_ raw: Any?) -> Double? {
-        if raw is Bool { return nil }
-        if let n = raw as? NSNumber {
-            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
-            let d = n.doubleValue
-            return d.isFinite ? d : nil
-        }
-        if let d = raw as? Double, d.isFinite { return d }
-        if let i = raw as? Int { return Double(i) }
-        return nil
     }
 }

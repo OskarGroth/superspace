@@ -606,11 +606,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 }
             }
         }
-        client.onHostURLChanged = { [weak self] _ in
+        client.onHostURLChanged = { [weak self] newURL in
             guard let self else { return }
             self.state.desktopControlActive = false
             self.state.activeDesktopGrantSummary = nil
-            self.desktopBridgeClient?.rebindForHostChange()
+            self.desktopBridgeClient?.rebindForHostChange(newHostURL: newURL)
         }
         let desktopBridge = DesktopBridgeClient(
             deviceId: self.localClientDeviceId,

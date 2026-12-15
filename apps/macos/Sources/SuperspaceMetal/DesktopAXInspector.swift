@@ -287,6 +287,13 @@ final class DesktopAXInspector: @unchecked Sendable {
         let revision: Int = lock.withLock {
             axRevisionCounter += 1
             let rev = axRevisionCounter
+            // Enforce at most 1 latest authoritative frame per grantId so Host and Swift stay 1:1.
+            let staleGrantKeys = frameRingOrder.filter { $0.grantId == cleanGrantId }
+            for staleKey in staleGrantKeys {
+                framesByKey.removeValue(forKey: staleKey)
+            }
+            frameRingOrder.removeAll(where: { $0.grantId == cleanGrantId })
+
             let cached = CachedFrame(
                 key: cacheKey,
                 pid: pid,
@@ -380,6 +387,29 @@ final class DesktopAXInspector: @unchecked Sendable {
                 message: "stale_target: element #\(ref) not found in frame \(cacheKey.frameId)"
             )
         }
+
+        // Verify live window membership via `kAXWindowAttribute` + `_AXUIElementGetWindow` when window-scoped.
+        if let expWin = expectedWindowId {
+            guard Self.axUIElementGetWindow != nil else {
+                throw DesktopAXError(
+                    status: 404,
+                    code: "window_identity_unverified",
+                    message: "Cannot verify live Accessibility window identity for window \(expWin)."
+                )
+            }
+            let liveWindowEl: AXUIElement? = Self.copyElementAttribute(entry.element, kAXWindowAttribute)
+                ?? ((Self.copyStringAttribute(entry.element, kAXRoleAttribute) == kAXWindowRole) ? entry.element : nil)
+            guard let liveWin = liveWindowEl,
+                  let liveWid = Self.windowID(of: liveWin),
+                  liveWid == expWin else {
+                throw DesktopAXError(
+                    status: 409,
+                    code: "stale_target",
+                    message: "stale_target: window_changed"
+                )
+            }
+        }
+
         return (entry, frame.windowFramePt)
     }
 
@@ -510,8 +540,15 @@ final class DesktopAXInspector: @unchecked Sendable {
             if let desc = Self.copyStringAttribute(el, kAXDescriptionAttribute), !desc.isEmpty {
                 texts.append(desc)
             }
-            if let val = try? readNonSecureTextValue(of: el), !val.isEmpty {
-                texts.append(val)
+            do {
+                if let val = try readNonSecureTextValue(of: el), !val.isEmpty {
+                    texts.append(val)
+                }
+            } catch let err as DesktopAXError {
+                if err.code == "secure_input_active" {
+                    throw err
+                }
+                // Individual secure fields inside a normal window are skipped cleanly.
             }
 
             if depth < maxWalkDepth, let children = Self.copyChildren(el) {
@@ -520,6 +557,7 @@ final class DesktopAXInspector: @unchecked Sendable {
                 }
             }
         }
+        try Self.assertNotSecureInput()
         return texts
     }
 
@@ -535,31 +573,24 @@ final class DesktopAXInspector: @unchecked Sendable {
         let windows = Self.copyWindows(appEl)
 
         if let targetWid = requestedWindowId {
-            // 1. Primary exact match via `_AXUIElementGetWindow`.
+            guard Self.axUIElementGetWindow != nil else {
+                throw DesktopAXError(
+                    status: 404,
+                    code: "window_identity_unverified",
+                    message: "Cannot verify granted window \(targetWid) identity because _AXUIElementGetWindow is unavailable."
+                )
+            }
             for win in windows {
                 if let wid = Self.windowID(of: win), wid == targetWid {
                     let frame = Self.copyFrame(win) ?? Self.cgWindowBounds(windowId: targetWid, pid: pid)
                     return (win, targetWid, frame)
                 }
             }
-            // 2. Fallback only when `_AXUIElementGetWindow` is unavailable: match exact CGWindow bounds for targetWid owned by pid.
-            if Self.axUIElementGetWindow == nil,
-               let cgRect = Self.cgWindowBounds(windowId: targetWid, pid: pid) {
-                for win in windows {
-                    if let f = Self.copyFrame(win),
-                       abs(f.origin.x - cgRect.origin.x) <= 4,
-                       abs(f.origin.y - cgRect.origin.y) <= 4,
-                       abs(f.size.width - cgRect.size.width) <= 4,
-                       abs(f.size.height - cgRect.size.height) <= 4 {
-                        return (win, targetWid, f)
-                    }
-                }
-            }
-            // Fail closed: granted windowId could not be matched in the AX tree.
+            // Fail closed: never guess an overlapping window by geometry or fall back to focused/main window!
             throw DesktopAXError(
                 status: 404,
-                code: "window_not_found",
-                message: "Granted window \(targetWid) for PID \(pid) could not be resolved in Accessibility tree."
+                code: "window_identity_unverified",
+                message: "Granted window \(targetWid) for PID \(pid) could not be verified in Accessibility tree."
             )
         }
 

@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import CoreGraphics
 import CryptoKit
 
@@ -650,8 +651,23 @@ public struct DesktopElementCacheKey: Hashable, Sendable {
     }
 }
 
-/// Pure-Swift checked integer parsing for JSON bridge payloads (never traps on out-of-range values).
+/// Pure-Swift checked integer and finite-double parsing for JSON bridge payloads.
+///
+/// Crucially avoids Swift's `raw is Bool` trap on Foundation-bridged `NSNumber` (where `JSONSerialization`
+/// numbers `0` and `1` bridge as `Bool` under `is Bool`), using exact `Bool.self` and `CFBooleanGetTypeID()`.
 public enum DesktopIntegerParsing {
+    /// Returns `true` ONLY for real Swift `Bool` values or `CFBoolean` (`JSONSerialization` `true`/`false`),
+    /// returning `false` for JSON numeric `0` and `1`.
+    public static func isJSONBoolean(_ raw: Any) -> Bool {
+        if type(of: raw) == Bool.self {
+            return true
+        }
+        if let n = raw as? NSNumber {
+            return CFGetTypeID(n) == CFBooleanGetTypeID()
+        }
+        return false
+    }
+
     /// Parses a strictly positive `Int32` PID from an integer JSON value (rejects booleans, floats, `<= 0`, overflow).
     public static func parsePID(_ raw: Any?) -> Int32? {
         guard let int64 = extractExactInt64(raw), int64 > 0 else { return nil }
@@ -670,22 +686,148 @@ public enum DesktopIntegerParsing {
         return Int(exactly: int64)
     }
 
-    private static func extractExactInt64(_ raw: Any?) -> Int64? {
-        guard let raw else { return nil }
-        if raw is Bool { return nil }
+    /// Parses a finite `Double` from a JSON numeric value (accepting `0` and `1`, rejecting JSON booleans/NaN/Inf).
+    public static func parseFiniteDouble(_ raw: Any?) -> Double? {
+        guard let raw, !isJSONBoolean(raw) else { return nil }
+        if let d = raw as? Double {
+            return d.isFinite ? d : nil
+        }
+        if let i = raw as? Int { return Double(i) }
+        if let i64 = raw as? Int64 { return Double(i64) }
+        if let i32 = raw as? Int32 { return Double(i32) }
+        if let u32 = raw as? UInt32 { return Double(u32) }
         if let n = raw as? NSNumber {
-            // Distinguish CFBoolean from numeric NSNumber.
-            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        return nil
+    }
+
+    private static func extractExactInt64(_ raw: Any?) -> Int64? {
+        guard let raw, !isJSONBoolean(raw) else { return nil }
+        if let i = raw as? Int { return Int64(i) }
+        if let i64 = raw as? Int64 { return i64 }
+        if let i32 = raw as? Int32 { return Int64(i32) }
+        if let u32 = raw as? UInt32 { return Int64(u32) }
+        if let n = raw as? NSNumber {
             let d = n.doubleValue
             guard d.isFinite, d.rounded(.towardZero) == d else { return nil }
             guard d >= Double(Int64.min) && d < Double(Int64.max) else { return nil }
             return Int64(exactly: n)
         }
-        if let i = raw as? Int { return Int64(i) }
-        if let i64 = raw as? Int64 { return i64 }
-        if let i32 = raw as? Int32 { return Int64(i32) }
-        if let u32 = raw as? UInt32 { return Int64(u32) }
         return nil
+    }
+}
+
+// MARK: - Airtight Emergency Suspension State Machine
+
+/// Explicit emergency-stop lifecycle covering both `observe` and `act`.
+public enum DesktopEmergencyStopState: Equatable, Sendable {
+    case active
+    case pendingHostConfirm(stoppedGrantIds: Set<String>)
+    case confirmedStopped(stoppedGrantIds: Set<String>)
+    case hostStopFailed(stoppedGrantIds: Set<String>)
+}
+
+/// Pure, deterministic emergency-stop state machine shared across `observe` and `act`.
+///
+/// Transitions:
+/// 1. `triggerEmergencyStop()` -> `.pendingHostConfirm` (blocks BOTH `observe` and `act`, even for unseen grants).
+/// 2. `recordHostStopResult(ok: true)` -> `.confirmedStopped` (from `.pendingHostConfirm` OR `.hostStopFailed`).
+/// 3. `recordHostStopResult(ok: false)` -> `.hostStopFailed` (blocks BOTH `observe` and `act`, even for unseen grants).
+/// 4. While `.confirmedStopped`, a brand-new unseen `grantId` transitions cleanly to `.active`
+///    (while previously seen/stopped `grantId`s remain permanently rejected).
+/// 5. `resetIfHostSwitched(from:to:)` resets `.hostStopFailed` ONLY when the normalized host origin actually changed.
+public struct DesktopEmergencyStopMachine: Equatable, Sendable {
+    public private(set) var state: DesktopEmergencyStopState = .active
+    public private(set) var seenGrantIds: Set<String> = []
+
+    public init() {}
+
+    public var isSuspendedForAllGrants: Bool {
+        switch state {
+        case .pendingHostConfirm, .hostStopFailed:
+            return true
+        case .active, .confirmedStopped:
+            return false
+        }
+    }
+
+    private func currentStoppedGrantIds() -> Set<String> {
+        switch state {
+        case .active:
+            return []
+        case .pendingHostConfirm(let ids),
+             .confirmedStopped(let ids),
+             .hostStopFailed(let ids):
+            return ids
+        }
+    }
+
+    public mutating func triggerEmergencyStop() {
+        let allStopped = currentStoppedGrantIds().union(seenGrantIds)
+        state = .pendingHostConfirm(stoppedGrantIds: allStopped)
+    }
+
+    public mutating func recordHostStopResult(ok: Bool) {
+        let allStopped = currentStoppedGrantIds().union(seenGrantIds)
+        if ok {
+            switch state {
+            case .pendingHostConfirm, .hostStopFailed, .confirmedStopped:
+                state = .confirmedStopped(stoppedGrantIds: allStopped)
+            case .active:
+                break
+            }
+        } else {
+            state = .hostStopFailed(stoppedGrantIds: allStopped)
+        }
+    }
+
+    /// Evaluates whether `grantId` may proceed for `observe` or `act`, updating state & seen grants atomically.
+    /// Returns `nil` when allowed, or a human-readable rejection message when blocked.
+    public mutating func checkAndTrackGrant(_ grantId: String) -> String? {
+        switch state {
+        case .pendingHostConfirm:
+            return "Desktop control is paused while awaiting host emergency stop confirmation."
+        case .hostStopFailed:
+            return "Desktop control remains suspended locally because host emergency stop confirmation failed."
+        case .confirmedStopped(let stopped):
+            if stopped.contains(grantId) || seenGrantIds.contains(grantId) {
+                return "Grant \(grantId) was revoked by human emergency stop."
+            }
+            seenGrantIds.insert(grantId)
+            state = .active
+            return nil
+        case .active:
+            seenGrantIds.insert(grantId)
+            return nil
+        }
+    }
+
+    /// Non-mutating check used immediately before dispatching AX or CGEvent mutations.
+    public func isGrantBlocked(_ grantId: String) -> Bool {
+        switch state {
+        case .pendingHostConfirm, .hostStopFailed:
+            return true
+        case .confirmedStopped(let stopped):
+            return stopped.contains(grantId) || seenGrantIds.contains(grantId)
+        case .active:
+            return false
+        }
+    }
+
+    /// Resets suspension state ONLY when the normalized host origin actually switched to a different host
+    /// (never on a same-host reconnect).
+    @discardableResult
+    public mutating func resetIfHostSwitched(from previousURL: URL?, to newURL: URL?) -> Bool {
+        guard let prev = previousURL.map(DesktopBridgeHostBinding.normalizedOrigin),
+              let next = newURL.map(DesktopBridgeHostBinding.normalizedOrigin),
+              prev != next else {
+            return false
+        }
+        state = .active
+        seenGrantIds.removeAll()
+        return true
     }
 }
 
@@ -724,6 +866,23 @@ public enum DesktopScrollGeometry {
 public enum DesktopBridgeHostBinding {
     public static let defaultProductionPort: Int = 4317
 
+    /// Normalizes scheme + lowercase host + effective port (defaulting `http` -> 80, `https` -> 443).
+    public static func normalizedOrigin(_ url: URL) -> String {
+        let scheme = (url.scheme ?? "http").lowercased()
+        let host = (url.host ?? "").lowercased()
+        let port = effectivePort(url)
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    /// Returns the URL's explicit port, or standard scheme default (`443` for https, `80` for http).
+    /// Missing port on `http://localhost` resolves to `80`, NEVER `4317`!
+    public static func effectivePort(_ url: URL) -> Int {
+        if let explicit = url.port {
+            return explicit
+        }
+        return (url.scheme?.lowercased() == "https") ? 443 : 80
+    }
+
     /// Returns `true` ONLY when `url` targets a loopback address (`localhost`, `127.0.0.1`, `::1`).
     public static func isLoopbackHost(_ url: URL) -> Bool {
         guard let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHost.isEmpty else {
@@ -737,7 +896,8 @@ public enum DesktopBridgeHostBinding {
     ///
     /// Security invariants:
     /// - ALWAYS refuses non-loopback / remote Tailscale hosts (even when `explicitStateDir` is set).
-    /// - NEVER falls back from a dev port (`port != 4317`) to the production `Superspace` directory!
+    /// - Only explicit `:4317` is treated as the production port (`http://localhost` without port is port `80`).
+    /// - NEVER falls back from a non-4317 port to the production `Superspace` directory!
     public static func candidateStateDirs(
         hostURL: URL,
         explicitStateDir: String?,
@@ -751,14 +911,14 @@ public enum DesktopBridgeHostBinding {
         }
 
         let appSupportURL = URL(fileURLWithPath: appSupportDir, isDirectory: true)
-        let port = hostURL.port ?? defaultProductionPort
+        let port = effectivePort(hostURL)
         let devDir = appSupportURL
             .appendingPathComponent("Superspace Dev", isDirectory: true)
             .appendingPathComponent("port-\(port)", isDirectory: true)
             .path
 
         if port != defaultProductionPort {
-            // Strict isolation: dev port MUST NEVER fall back to production LaunchAgent stateDir.
+            // Strict isolation: dev / non-4317 port MUST NEVER fall back to production LaunchAgent stateDir.
             return [devDir]
         }
 
