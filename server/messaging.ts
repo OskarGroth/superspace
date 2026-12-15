@@ -57,6 +57,7 @@ import {
   type WorkspaceSlot,
 } from '../shared/types.ts';
 import type { SimAgentController } from './simHost.ts';
+import type { DesktopAgentController } from './desktopBridge.ts';
 import { wrapAll, type Envelope, type NoticeEvent } from '../shared/envelope.ts';
 import { computeReplyDigest, type BriefStore } from './briefs.ts';
 import type { Db } from './db.ts';
@@ -259,6 +260,8 @@ export interface MessagingOptions {
   briefStore?: Pick<BriefStore, 'latestForSession'>;
   /** Optional host-grant-gated embodied iOS Simulator agent controller. */
   simAgent?: SimAgentController;
+  /** Optional host-grant-gated Embodied Desktop agent controller. */
+  desktopAgent?: DesktopAgentController;
 }
 
 const MIN = 60_000;
@@ -298,6 +301,7 @@ export class Messaging extends EventEmitter {
   private getSystemStatus?: MessagingOptions['getSystemStatus'];
   private briefStore?: MessagingOptions['briefStore'];
   private simAgent?: SimAgentController;
+  private desktopAgent?: DesktopAgentController;
   private handling = new Set<string>();
   private pumping = new Set<string>();
   /** Per target: when to try delivering again after a failure, and since when it has been failing. */
@@ -361,6 +365,7 @@ export class Messaging extends EventEmitter {
     this.getSystemStatus = opts.getSystemStatus;
     this.briefStore = opts.briefStore;
     this.simAgent = opts.simAgent;
+    this.desktopAgent = opts.desktopAgent;
   }
 
   /** Plain error code if the latest mailbox write failed, for /api/health. */
@@ -754,7 +759,12 @@ export class Messaging extends EventEmitter {
         (this.db.sql.prepare('SELECT answer_json FROM agent_answers WHERE call_key = ?').get(key) as { answer_json: string } | undefined) ??
         (this.db.sql.prepare('SELECT answer_json FROM agent_answers WHERE call_key = ?').get(call.id) as { answer_json: string } | undefined);
       let answer: ToolAnswer | undefined = existing ? (JSON.parse(existing.answer_json) as ToolAnswer) : undefined;
-      if (answer && Array.isArray(answer.omittedImages) && answer.omittedImages.length > 0) {
+      if (answer?.nonReplayableMutation) {
+        answer = {
+          text: 'Desktop action call was interrupted by a host restart and was not re-executed; call desktop_observe to inspect current window state before continuing.',
+          error: true,
+        };
+      } else if (answer && Array.isArray(answer.omittedImages) && answer.omittedImages.length > 0) {
         answer = {
           text: 'Ephemeral image payload is no longer available after host restart; call the tool again to capture a fresh frame.',
           error: true,
@@ -775,21 +785,46 @@ export class Messaging extends EventEmitter {
           );
         } else {
           const prevErr = this.lastPersistError;
-          answer = await this.run(caller, call, key).catch((err) => ({ text: `Superspace couldn’t do that: ${err instanceof Error ? err.message : String(err)}`, error: true }));
-          if (loopDecision.action === 'warn') {
-            answer = { ...answer, text: `${answer.text}\n\n[Host loop warning: ${loopDecision.message}]` };
-          }
-          const persistFailedNow = this.lastPersistError !== undefined && this.lastPersistError !== prevErr;
-          if (!persistFailedNow && !this.closed) {
+          // Crash-safety barrier: persist a durable non-replayable marker BEFORE executing external desktop mutations
+          // so even a mid-flight host crash can never re-execute `desktop_act` on restart.
+          if (call.tool === 'desktop_act' && !this.closed) {
+            const preflight: ToolAnswer = {
+              text: 'Desktop action call was interrupted by a host restart and was not re-executed; call desktop_observe to inspect current window state before continuing.',
+              error: true,
+              nonReplayableMutation: true,
+            };
             try {
-              const storedAnswer = stripToolAnswerImagesForStorage(answer);
               this.tx(() => {
                 this.db.sql
                   .prepare('INSERT OR REPLACE INTO agent_answers (call_key, answer_json, at) VALUES (?, ?, ?)')
-                  .run(key, JSON.stringify(storedAnswer), Date.now());
+                  .run(key, JSON.stringify(preflight), Date.now());
               });
             } catch {
-              // Persist failure already logged and surfaced in /api/health; still return the answer to the runner.
+              answer = {
+                text: 'Refused desktop_act because Superspace could not persist a crash-safe non-replayable receipt before execution.',
+                error: true,
+              };
+            }
+          }
+          if (!answer) {
+            answer = await this.run(caller, call, key).catch((err) => ({ text: `Superspace couldn’t do that: ${err instanceof Error ? err.message : String(err)}`, error: true }));
+            if (loopDecision.action === 'warn') {
+              answer = { ...answer, text: `${answer.text}\n\n[Host loop warning: ${loopDecision.message}]` };
+            }
+            const persistFailedNow = this.lastPersistError !== undefined && this.lastPersistError !== prevErr;
+            if (!persistFailedNow && !this.closed) {
+              try {
+                const storedAnswer = stripToolAnswerImagesForStorage(
+                  call.tool === 'desktop_act' ? { ...answer, nonReplayableMutation: true } : answer,
+                );
+                this.tx(() => {
+                  this.db.sql
+                    .prepare('INSERT OR REPLACE INTO agent_answers (call_key, answer_json, at) VALUES (?, ?, ?)')
+                    .run(key, JSON.stringify(storedAnswer), Date.now());
+                });
+              } catch {
+                // Persist failure already logged and surfaced in /api/health; still return the answer to the runner.
+              }
             }
           }
         }
@@ -1332,6 +1367,83 @@ export class Messaging extends EventEmitter {
         try {
           const res = await this.simAgent.act(caller, { udid, snapshotId, actions: args.actions });
           return { text: JSON.stringify(res, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'desktop_targets': {
+        if (!this.desktopAgent) {
+          return { text: 'Embodied Desktop tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'desktop_targets', 'bad arg', 'Arguments for desktop_targets must be an object.');
+        }
+        for (const k of Object.keys(args)) {
+          if (k !== 'deviceId') {
+            return this.refuse(caller, 'desktop_targets', 'bad arg', `Unexpected argument for desktop_targets: ${k}.`);
+          }
+        }
+        let deviceId: string | undefined;
+        if (args.deviceId !== undefined) {
+          if (typeof args.deviceId !== 'string' || !args.deviceId.trim()) {
+            return this.refuse(caller, 'desktop_targets', 'bad arg', 'deviceId must be a non-empty string.');
+          }
+          deviceId = args.deviceId.trim();
+        }
+        try {
+          const result = await this.desktopAgent.targets(caller, deviceId ? { deviceId } : undefined);
+          return { text: JSON.stringify(result, null, 2) };
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'desktop_observe': {
+        if (!this.desktopAgent) {
+          return { text: 'Embodied Desktop tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'desktop_observe', 'bad arg', 'Arguments for desktop_observe must be an object.');
+        }
+        for (const k of Object.keys(args)) {
+          if (k !== 'grantId' && k !== 'includeScreenshot' && k !== 'includeElements') {
+            return this.refuse(caller, 'desktop_observe', 'bad arg', `Unexpected argument for desktop_observe: ${k}.`);
+          }
+        }
+        const grantId = typeof args.grantId === 'string' ? args.grantId.trim() : '';
+        if (!grantId) {
+          return { text: 'Provide a valid human-issued desktop grantId.', error: true };
+        }
+        const includeScreenshot = typeof args.includeScreenshot === 'boolean' ? args.includeScreenshot : undefined;
+        const includeElements = typeof args.includeElements === 'boolean' ? args.includeElements : undefined;
+        try {
+          return await this.desktopAgent.observe(caller, { grantId, includeScreenshot, includeElements });
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'desktop_act': {
+        if (!this.desktopAgent) {
+          return { text: 'Embodied Desktop tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'desktop_act', 'bad arg', 'Arguments for desktop_act must be an object.');
+        }
+        for (const k of Object.keys(args)) {
+          if (k !== 'grantId' && k !== 'frameId' && k !== 'actions') {
+            return this.refuse(caller, 'desktop_act', 'bad arg', `Unexpected argument for desktop_act: ${k}.`);
+          }
+        }
+        const grantId = typeof args.grantId === 'string' ? args.grantId.trim() : '';
+        if (!grantId) {
+          return { text: 'Provide a valid human-issued desktop grantId.', error: true };
+        }
+        const frameId = typeof args.frameId === 'string' && args.frameId.trim() ? args.frameId.trim() : undefined;
+        try {
+          return await this.desktopAgent.act(caller, this.callerModeOf(caller), {
+            grantId,
+            frameId,
+            actions: args.actions,
+          });
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }

@@ -31,6 +31,9 @@ export const SUPERSPACE_TOOLS = [
   'ios_simulator_snapshot',
   'ios_simulator_screenshot',
   'ios_simulator_act',
+  'desktop_targets',
+  'desktop_observe',
+  'desktop_act',
 ] as const;
 export type SuperspaceToolName = (typeof SUPERSPACE_TOOLS)[number];
 
@@ -1557,4 +1560,127 @@ export interface SimGrantRecord {
   createdAt: number;
   expiresAt: number;
   revokedAt?: number;
+}
+
+// ---- Superspace Embodied Desktop (Time-Bounded Human Grants & Multimodal Control) ------
+
+export const DESKTOP_POSTURES = ['guide', 'app', 'desktop'] as const;
+export type DesktopPosture = (typeof DESKTOP_POSTURES)[number];
+
+export const DESKTOP_CALLOUT_KINDS = ['ring', 'arrow', 'label', 'ghost_cursor'] as const;
+export type DesktopCalloutKind = (typeof DESKTOP_CALLOUT_KINDS)[number];
+
+export interface DesktopGrantRecord {
+  id: string;
+  sessionId: string;
+  deviceId: string;
+  posture: DesktopPosture;
+  appName: string;
+  bundleId?: string;
+  pid?: number;
+  windowId?: number;
+  grantedBy: 'human';
+  createdAt: number;
+  expiresAt: number;
+  revokedAt?: number;
+}
+
+export interface DesktopTargetInfo {
+  deviceId: string;
+  appName: string;
+  bundleId?: string;
+  pid: number;
+  windowId?: number;
+  windowTitle?: string;
+  isLiveRunnerChild?: boolean;
+}
+
+export interface DesktopElementRef {
+  n: number;
+  role: string;
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  enabled?: boolean;
+  focused?: boolean;
+}
+
+export interface DesktopFrameFence {
+  frameId: string;
+  displayTimeMs: number;
+  deviceId: string;
+  pid: number;
+  windowId?: number;
+  axRevision: number;
+  scaleFactor: number;
+}
+
+export type DesktopGuideActionSpec =
+  | {
+      type: 'callout';
+      kind: DesktopCalloutKind;
+      x: number;
+      y: number;
+      w?: number;
+      h?: number;
+      label?: string;
+      summary: string;
+    }
+  | {
+      type: 'wait';
+      ms: number;
+      summary: string;
+    };
+
+export type DesktopAppActionSpec =
+  | {
+      type: 'el_press';
+      ref: number;
+      summary: string;
+    }
+  | {
+      type: 'el_type';
+      ref: number;
+      text: string;
+      summary: string;
+    }
+  | {
+      type: 'el_focus';
+      ref: number;
+      summary: string;
+    }
+  | {
+      type: 'scroll';
+      dx: number;
+      dy: number;
+      x?: number;
+      y?: number;
+      summary: string;
+    }
+  | {
+      type: 'wait_for_change';
+      timeoutMs?: number;
+      summary: string;
+    }
+  | {
+      type: 'assert_text';
+      ref?: number;
+      contains: string;
+      summary: string;
+    };
+
+export type DesktopActionSpec = DesktopGuideActionSpec | DesktopAppActionSpec;
+
+export interface DesktopBridgeCapabilities {
+  screenRecording: boolean;
+  accessibility: boolean;
+  inputMonitoring: boolean;
+}
+
+export interface DesktopConnectedClientInfo {
+  deviceId: string;
+  connectedAt: number;
+  capabilities: DesktopBridgeCapabilities;
 }

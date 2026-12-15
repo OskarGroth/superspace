@@ -1,0 +1,1328 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { connect, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  SUPERSPACE_TOOLS,
+  type DesktopActionSpec,
+  type DesktopElementRef,
+  type DesktopFrameFence,
+  type DesktopTargetInfo,
+  type PermissionMode,
+} from '../shared/types.ts';
+import {
+  stripToolAnswerImagesForStorage,
+  superspaceTools,
+  TOOL_SPECS,
+  type ToolAnswer,
+} from '../server/agentTools.ts';
+import { Db } from '../server/db.ts';
+import {
+  consumeEphemeralImageFile,
+  DesktopAgentController,
+  DesktopBridgeServer,
+  desktopExecSocketPath,
+  type DesktopBridgeActParams,
+  type DesktopBridgeActResult,
+  type DesktopBridgeDriver,
+  type DesktopBridgeObserveParams,
+  type DesktopBridgeObserveResult,
+} from '../server/desktopBridge.ts';
+import {
+  classifyAlwaysConfirmAction,
+  DEFAULT_DESKTOP_GRANT_TTL_MS,
+  DesktopControlError,
+  DesktopGrantStore,
+  DesktopSafetyGate,
+  isDeniedDesktopTarget,
+  MAX_DESKTOP_GRANT_TTL_MS,
+  MIN_DESKTOP_GRANT_TTL_MS,
+  PERMANENT_DESKTOP_DENYLIST_BUNDLES,
+} from '../server/desktopGrants.ts';
+import type { Driver } from '../server/driver.ts';
+import { Messaging } from '../server/messaging.ts';
+
+const dirs: string[] = [];
+const bridges: DesktopBridgeServer[] = [];
+const sockets: Socket[] = [];
+
+afterEach(async () => {
+  while (sockets.length) {
+    try {
+      sockets.pop()!.destroy();
+    } catch {
+      // Ignore.
+    }
+  }
+  while (bridges.length) {
+    await bridges.pop()!.close();
+  }
+  while (dirs.length) {
+    rmSync(dirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function mkTmp(prefix: string): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  dirs.push(dir);
+  return dir;
+}
+
+function makeFakePngBuffer(width = 640, height = 480, extraBytes = 32): Buffer {
+  const buf = Buffer.alloc(24 + extraBytes, 0xcd);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(13, 8);
+  buf.write('IHDR', 12, 'ascii');
+  buf.writeUInt32BE(width, 16);
+  buf.writeUInt32BE(height, 20);
+  return buf;
+}
+
+const PNG_BUF = makeFakePngBuffer(800, 600, 48);
+const PNG_B64 = PNG_BUF.toString('base64');
+
+describe('Embodied Desktop tool registration & MCP multimodal surface', () => {
+  it('registers desktop_targets, desktop_observe, and desktop_act in SUPERSPACE_TOOLS, TOOL_SPECS, and Claude MCP adapter', async () => {
+    for (const name of ['desktop_targets', 'desktop_observe', 'desktop_act'] as const) {
+      expect(SUPERSPACE_TOOLS).toContain(name);
+      expect(TOOL_SPECS.find((t) => t.name === name)).toBeDefined();
+    }
+    expect(TOOL_SPECS.find((t) => t.name === 'desktop_targets')?.readOnly).toBe(true);
+    expect(TOOL_SPECS.find((t) => t.name === 'desktop_observe')?.readOnly).toBe(true);
+    expect(TOOL_SPECS.find((t) => t.name === 'desktop_act')?.readOnly).toBeUndefined();
+
+    const server = superspaceTools(async (tool) => ({
+      text: JSON.stringify({ tool, ok: true }),
+      images: [{ mimeType: 'image/png', data: PNG_B64, width: 800, height: 600 }],
+    }));
+    const registered = (
+      server.instance as unknown as {
+        _registeredTools: Record<string, { handler: (args: Record<string, unknown>, extra: unknown) => Promise<unknown> }>;
+      }
+    )._registeredTools;
+
+    expect(typeof registered['desktop_targets']?.handler).toBe('function');
+    expect(typeof registered['desktop_observe']?.handler).toBe('function');
+    expect(typeof registered['desktop_act']?.handler).toBe('function');
+
+    const res = (await registered['desktop_observe']!.handler({ grantId: 'dgrant-1' }, {})) as {
+      content: Array<Record<string, unknown>>;
+    };
+    expect(res.content).toEqual([
+      { type: 'text', text: '{"tool":"desktop_observe","ok":true}' },
+      { type: 'image', data: PNG_B64, mimeType: 'image/png' },
+    ]);
+  });
+});
+
+describe('Permanent Non-Interference Denylist & DesktopGrantStore', () => {
+  it('blocks every permanently denied bundle ID (case-insensitively) and excluded app name', () => {
+    for (const bundleId of PERMANENT_DESKTOP_DENYLIST_BUNDLES) {
+      expect(isDeniedDesktopTarget(bundleId, 'Normal App')).not.toBeNull();
+      expect(isDeniedDesktopTarget(bundleId.toUpperCase(), 'Normal App')).not.toBeNull();
+    }
+
+    for (const appName of [
+      'Superspace',
+      'Claude',
+      'Claude.app',
+      '1Password',
+      '1Password 8',
+      'Passwords',
+      'Keychain Access',
+      'Bitwarden',
+      'System Settings',
+      'System Preferences',
+      'Powerbox',
+    ]) {
+      expect(isDeniedDesktopTarget(undefined, appName)).not.toBeNull();
+    }
+
+    expect(isDeniedDesktopTarget('com.apple.Safari', 'Safari')).toBeNull();
+    expect(isDeniedDesktopTarget('com.linear', 'Linear')).toBeNull();
+    expect(isDeniedDesktopTarget('com.apple.Notes', 'Notes')).toBeNull();
+  });
+
+  it('enforces TTL bounds, rejects desktop posture in Phase 1, requires pid/windowId, and supports instant revoke & revokeAll', () => {
+    const store = new DesktopGrantStore();
+    const t0 = 1_700_000_000_000;
+
+    // Permanently denied target rejected on grant issuance
+    expect(() =>
+      store.grant({
+        sessionId: 'sess-1',
+        deviceId: 'mac-studio',
+        posture: 'app',
+        appName: 'Claude',
+        bundleId: 'com.anthropic.claudefordesktop',
+        pid: 4242,
+        now: t0,
+      }),
+    ).toThrow(DesktopControlError);
+
+    // Phase 1 rejects 'desktop' posture
+    expect(() =>
+      store.grant({
+        sessionId: 'sess-1',
+        deviceId: 'mac-studio',
+        posture: 'desktop',
+        appName: 'Safari',
+        bundleId: 'com.apple.Safari',
+        pid: 1234,
+        now: t0,
+      }),
+    ).toThrow(/Phase 1/);
+
+    // Requires pid or windowId binding
+    expect(() =>
+      store.grant({
+        sessionId: 'sess-1',
+        deviceId: 'mac-studio',
+        posture: 'app',
+        appName: 'Safari',
+        bundleId: 'com.apple.Safari',
+        now: t0,
+      }),
+    ).toThrow(/pid or windowId/);
+
+    // Default TTL = 15 min
+    const gDefault = store.grant({
+      sessionId: 'sess-1',
+      deviceId: 'mac-studio',
+      posture: 'guide',
+      appName: 'Safari',
+      bundleId: 'com.apple.Safari',
+      pid: 100,
+      windowId: 501,
+      now: t0,
+    });
+    expect(gDefault.expiresAt - gDefault.createdAt).toBe(DEFAULT_DESKTOP_GRANT_TTL_MS);
+
+    // Lower clamp = 60s
+    const gMin = store.grant({
+      sessionId: 'sess-1',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 200,
+      ttlMs: 1_000,
+      now: t0,
+    });
+    expect(gMin.expiresAt - gMin.createdAt).toBe(MIN_DESKTOP_GRANT_TTL_MS);
+
+    // Upper clamp = 60m
+    const gMax = store.grant({
+      sessionId: 'sess-2',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Linear',
+      bundleId: 'com.linear',
+      windowId: 900,
+      ttlMs: 999_999_999,
+      now: t0,
+    });
+    expect(gMax.expiresAt - gMax.createdAt).toBe(MAX_DESKTOP_GRANT_TTL_MS);
+
+    // Cross-session grant use fails closed
+    expect(() => store.assertGrantById(gMin.id, 'sess-2', t0 + 1000)).toThrow(DesktopControlError);
+    // Expiry fails closed
+    expect(() => store.assertGrantById(gMin.id, 'sess-1', gMin.expiresAt)).toThrow(DesktopControlError);
+    // Valid before expiry
+    expect(store.assertGrantById(gMin.id, 'sess-1', gMin.expiresAt - 1).id).toBe(gMin.id);
+
+    // Instant revoke by id
+    expect(store.revoke(gMin.id, t0 + 5_000)).toBe(true);
+    expect(store.revoke(gMin.id, t0 + 5_000)).toBe(false);
+    expect(() => store.assertGrantById(gMin.id, 'sess-1', t0 + 5_001)).toThrow(DesktopControlError);
+
+    // Emergency revokeAll
+    expect(store.list(undefined, t0 + 5_001)).toHaveLength(2);
+    expect(store.revokeAll(t0 + 6_000)).toBe(2);
+    expect(store.list(undefined, t0 + 6_001)).toHaveLength(0);
+  });
+});
+
+describe('Permission Mode × Posture Safety Gate + Always-Confirm / Hard-Deny', () => {
+  const gate = new DesktopSafetyGate();
+
+  it('Plan mode ALWAYS caps app posture at guide (allows callout/wait, rejects mutating actions)', () => {
+    const allowed = gate.validateAndGateActions({
+      permissionMode: 'plan',
+      grantPosture: 'app',
+      actions: [
+        { type: 'callout', kind: 'ring', x: 100, y: 120, label: 'Click here', summary: 'Highlight toolbar button' },
+        { type: 'wait', ms: 500, summary: 'Wait half a second' },
+      ],
+    });
+    expect(allowed.effectivePosture).toBe('guide');
+    expect(allowed.actions).toHaveLength(2);
+
+    const blockedInPlan: DesktopActionSpec[] = [
+      { type: 'el_press', ref: 1, summary: 'Click Filter button' },
+      { type: 'el_type', ref: 2, text: 'hello', summary: 'Type filter query' },
+      { type: 'el_focus', ref: 2, summary: 'Focus search field' },
+      { type: 'scroll', dx: 0, dy: -120, summary: 'Scroll document down' },
+      { type: 'wait_for_change', timeoutMs: 1000, summary: 'Wait for panel change' },
+      { type: 'assert_text', ref: 1, contains: 'Ready', summary: 'Check ready status' },
+    ];
+    for (const act of blockedInPlan) {
+      expect(() =>
+        gate.validateAndGateActions({
+          permissionMode: 'plan',
+          grantPosture: 'app',
+          actions: [act],
+        }),
+      ).toThrow(/Plan permission mode caps desktop posture at "guide"/);
+    }
+  });
+
+  it('guide posture rejects input actions across every permission mode including super', () => {
+    for (const mode of ['plan', 'default', 'acceptEdits', 'auto', 'super'] as PermissionMode[]) {
+      expect(() =>
+        gate.validateAndGateActions({
+          permissionMode: mode,
+          grantPosture: 'guide',
+          actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter' }],
+        }),
+      ).toThrow(/guide/);
+    }
+  });
+
+  it('enforces max 5 actions, text <= 500 chars, mandatory 1-line summary <= 120 chars, and forbids clipboard', () => {
+    const sixActions = Array.from({ length: 6 }, (_, i) => ({
+      type: 'el_press',
+      ref: i + 1,
+      summary: `Click benign item ${i + 1}`,
+    }));
+    expect(() =>
+      gate.validateAndGateActions({ permissionMode: 'default', grantPosture: 'app', actions: sixActions }),
+    ).toThrow(/maximum 5/);
+
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'default',
+        grantPosture: 'app',
+        actions: [{ type: 'el_type', ref: 1, text: 'x'.repeat(501), summary: 'Type long string' }],
+      }),
+    ).toThrow(/500/);
+
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'default',
+        grantPosture: 'app',
+        actions: [{ type: 'el_press', ref: 1, summary: 'line1\nline2' }],
+      }),
+    ).toThrow(/single line/);
+
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'default',
+        grantPosture: 'app',
+        actions: [{ type: 'el_press', ref: 1, summary: 'a'.repeat(121) }],
+      }),
+    ).toThrow(/120/);
+
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'default',
+        grantPosture: 'app',
+        actions: [{ type: 'paste_clipboard', summary: 'Paste text' }],
+      }),
+    ).toThrow(/Pasteboard/);
+  });
+
+  it('Super mode NEVER bypasses Always-Confirm or Hard-Deny (including AX element context grounding)', () => {
+    const alwaysConfirmCases: Array<{ action: DesktopActionSpec; ctx?: { role?: string; name?: string } }> = [
+      { action: { type: 'el_press', ref: 1, summary: 'Click Submit Payment button' } },
+      { action: { type: 'el_press', ref: 2, summary: 'Delete selected project' } },
+      { action: { type: 'el_press', ref: 3, summary: 'Send email reply' } },
+      { action: { type: 'el_press', ref: 4, summary: 'Quit application' } },
+      { action: { type: 'el_press', ref: 5, summary: 'Confirm purchase' } },
+      // Benign summary, dangerous AX target element name!
+      {
+        action: { type: 'el_press', ref: 6, summary: 'Click primary button' },
+        ctx: { role: 'AXButton', name: 'Pay $199 Now' },
+      },
+    ];
+
+    for (const c of alwaysConfirmCases) {
+      expect(classifyAlwaysConfirmAction(c.action, c.ctx).decision).toBe('confirm');
+      expect(() =>
+        gate.validateAndGateActions({
+          permissionMode: 'super',
+          grantPosture: 'app',
+          actions: [c.action],
+          resolveElement: () => c.ctx,
+        }),
+      ).toThrow(/Always-Confirm/);
+    }
+
+    const hardDenyCases: Array<{ action: DesktopActionSpec; ctx?: { role?: string; name?: string } }> = [
+      {
+        action: { type: 'el_type', ref: 1, text: 'secret', summary: 'Type into field' },
+        ctx: { role: 'AXSecureTextField', name: '[redacted]' },
+      },
+      {
+        action: { type: 'el_press', ref: 2, summary: 'Open Keychain password prompt' },
+      },
+      {
+        action: { type: 'el_press', ref: 3, summary: 'Allow Accessibility in System Settings' },
+      },
+    ];
+
+    for (const c of hardDenyCases) {
+      expect(classifyAlwaysConfirmAction(c.action, c.ctx).decision).toBe('deny');
+      expect(() =>
+        gate.validateAndGateActions({
+          permissionMode: 'super',
+          grantPosture: 'app',
+          actions: [c.action],
+          resolveElement: () => c.ctx,
+        }),
+      ).toThrow(/Hard-denied/);
+    }
+
+    // Benign app interaction passes in app posture
+    const ok = gate.validateAndGateActions({
+      permissionMode: 'super',
+      grantPosture: 'app',
+      actions: [
+        { type: 'el_focus', ref: 1, summary: 'Focus search input' },
+        { type: 'el_type', ref: 1, text: 'quarterly notes', summary: 'Type search query' },
+        { type: 'el_press', ref: 2, summary: 'Toggle sidebar filter' },
+      ],
+      resolveElement: () => ({ role: 'AXButton', name: 'Filter' }),
+    });
+    expect(ok.effectivePosture).toBe('app');
+    expect(ok.actions).toHaveLength(3);
+  });
+});
+
+describe('DesktopAgentController per-step revocation & zero cross-device fallback', () => {
+  it('enforces per-step grant revocation mid-call and mid-observe, filters denied targets, and refuses cross-device fallback', async () => {
+    const grants = new DesktopGrantStore();
+    let now = 1_700_000_100_000;
+    const executedSteps: string[] = [];
+    let connectedDevice = 'mac-studio';
+    let revokeOnStep1 = false;
+    let revokeDuringObserve = false;
+    let overrideFenceDevice: string | undefined;
+
+    const fakeBridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: connectedDevice,
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (deviceId) => deviceId === connectedDevice,
+      listTargets: async (deviceId) => {
+        if (deviceId && deviceId !== connectedDevice) {
+          throw new DesktopControlError(503, `Device ${deviceId} offline`);
+        }
+        const targets: DesktopTargetInfo[] = [
+          { deviceId: connectedDevice, appName: 'Notes', bundleId: 'com.apple.Notes', pid: 500, windowId: 77, windowTitle: 'Sprint Plan' },
+          { deviceId: connectedDevice, appName: '1Password', bundleId: 'com.1password.1password', pid: 501, windowId: 78, windowTitle: 'Vault' },
+          { deviceId: connectedDevice, appName: 'Claude', bundleId: 'com.anthropic.claudefordesktop', pid: 502, windowId: 79, windowTitle: 'Private Chat' },
+        ];
+        return targets;
+      },
+      observe: async (params: DesktopBridgeObserveParams): Promise<DesktopBridgeObserveResult> => {
+        if (revokeDuringObserve) {
+          grants.revoke(params.grantId, now);
+        }
+        return {
+          fence: {
+            frameId: 'fr-obs-1',
+            displayTimeMs: now,
+            deviceId: overrideFenceDevice ?? params.deviceId,
+            pid: params.pid ?? 500,
+            windowId: params.windowId,
+            axRevision: 12,
+            scaleFactor: 2,
+          },
+          elements: [
+            { n: 1, role: 'AXButton', name: 'New Note', x: 10, y: 20, w: 80, h: 28, enabled: true },
+            { n: 2, role: 'AXSecureTextField', name: 'super-secret-value', x: 10, y: 60, w: 180, h: 28, enabled: true },
+          ],
+          image: { mimeType: 'image/png', data: PNG_B64, frameId: 'fr-obs-1', width: 800, height: 600 },
+        };
+      },
+      act: async (params: DesktopBridgeActParams): Promise<DesktopBridgeActResult> => {
+        for (const a of params.actions) {
+          executedSteps.push(a.summary);
+        }
+        if (revokeOnStep1) {
+          grants.revoke(params.grantId, now);
+        }
+        return {
+          executedCount: params.actions.length,
+          summaries: params.actions.map((a) => a.summary),
+          fence: {
+            frameId: 'fr-act-1',
+            displayTimeMs: now,
+            deviceId: params.deviceId,
+            pid: params.pid ?? 500,
+            windowId: params.windowId,
+            axRevision: 13,
+            scaleFactor: 2,
+          },
+          image: { mimeType: 'image/png', data: PNG_B64, frameId: 'fr-act-1', width: 800, height: 600 },
+        };
+      },
+    };
+
+    const controller = new DesktopAgentController({ grants, bridge: fakeBridge, nowFn: () => now });
+
+    // 1. desktop_targets strips permanently denied apps (1Password, Claude)
+    const listed = await controller.targets('sess-a');
+    expect(listed.targets.map((t) => t.appName)).toEqual(['Notes']);
+    expect(listed.targets[0]?.granted).toBe(false);
+
+    // 2. Grant Notes on mac-studio
+    const g = grants.grant({
+      sessionId: 'sess-a',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 500,
+      windowId: 77,
+      now,
+    });
+
+    // 3. Observe redacts AXSecureTextField name and caches elements
+    const obs = await controller.observe('sess-a', { grantId: g.id });
+    expect(obs.images).toHaveLength(1);
+    const parsedObs = JSON.parse(obs.text) as { elements: DesktopElementRef[] };
+    expect(parsedObs.elements[1]).toMatchObject({ n: 2, role: 'AXSecureTextField', name: '[redacted]' });
+
+    // Grounded safety check: targeting cached ref 2 (AXSecureTextField) is Hard-Denied even in super mode!
+    await expect(
+      controller.act('sess-a', 'super', {
+        grantId: g.id,
+        frameId: 'fr-obs-1',
+        actions: [{ type: 'el_type', ref: 2, text: 'abc', summary: 'Type into field' }],
+      }),
+    ).rejects.toThrow(/Hard-denied/);
+
+    // 4. Mid-call revocation during step 1 blocks step 2 from ever executing!
+    revokeOnStep1 = true;
+    await expect(
+      controller.act('sess-a', 'default', {
+        grantId: g.id,
+        actions: [
+          { type: 'el_press', ref: 1, summary: 'Step 1: open note' },
+          { type: 'el_press', ref: 1, summary: 'Step 2: should never run' },
+        ],
+      }),
+    ).rejects.toThrow(/revoked/);
+    expect(executedSteps).toEqual(['Step 1: open note']);
+    revokeOnStep1 = false;
+
+    // 5. Mid-capture revocation during observe blocks returning screenshot bytes!
+    const g2 = grants.grant({
+      sessionId: 'sess-a',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 500,
+      windowId: 77,
+      now,
+    });
+    revokeDuringObserve = true;
+    await expect(controller.observe('sess-a', { grantId: g2.id })).rejects.toThrow(/revoked/);
+    revokeDuringObserve = false;
+
+    // 6. Zero cross-device fallback (grant bound to mac-laptop while only mac-studio is connected)
+    const gOtherDevice = grants.grant({
+      sessionId: 'sess-a',
+      deviceId: 'mac-laptop',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 500,
+      windowId: 77,
+      now,
+    });
+    await expect(controller.observe('sess-a', { grantId: gOtherDevice.id })).rejects.toThrow(/not connected/);
+
+    // 7. Fence device mismatch is refused (zero cross-device disclosure)
+    const g3 = grants.grant({
+      sessionId: 'sess-a',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 500,
+      windowId: 77,
+      now,
+    });
+    overrideFenceDevice = 'mac-evil';
+    await expect(controller.observe('sess-a', { grantId: g3.id })).rejects.toThrow(/deviceId mismatch/);
+    overrideFenceDevice = undefined;
+  });
+});
+
+describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
+  it('enforces 0700 dir / 0600 socket & token, rejects bad tokens, executes RPCs, and atomically unlinks 0600 image handoff files', async () => {
+    const stateDir = mkTmp('ss-desk-bridge-');
+    const bridge = new DesktopBridgeServer({ stateDir, handshakeTimeoutMs: 500, rpcTimeoutMs: 3000 });
+    bridges.push(bridge);
+    await bridge.start();
+
+    // Check 0700 directory, 0600 socket, 0600 token
+    expect(statSync(dirname(bridge.socketPath)).mode & 0o777).toBe(0o700);
+    expect(statSync(bridge.socketPath).mode & 0o777).toBe(0o600);
+    expect(statSync(bridge.tokenPath).mode & 0o777).toBe(0o600);
+    const token = readFileSync(bridge.tokenPath, 'utf8').trim();
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+
+    // Long stateDir > 96 bytes falls back to <= 96-byte short path
+    const longPath = `/tmp/${'a'.repeat(110)}/state`;
+    const fallback = desktopExecSocketPath(longPath);
+    expect(fallback.isFallbackDir).toBe(true);
+    expect(Buffer.byteLength(fallback.path)).toBeLessThanOrEqual(96);
+
+    // 1. Unauthenticated socket with wrong token is immediately destroyed
+    const badSock = connect(bridge.socketPath);
+    sockets.push(badSock);
+    const badClosed = new Promise<void>((resolve) => badSock.once('close', () => resolve()));
+    badSock.write(JSON.stringify({ op: 'hello', token: '0'.repeat(64), deviceId: 'mac-bad' }) + '\n');
+    await badClosed;
+    expect(bridge.connectedClients()).toHaveLength(0);
+
+    // 2. Unauthenticated socket with missing token is immediately destroyed
+    const noTokSock = connect(bridge.socketPath);
+    sockets.push(noTokSock);
+    const noTokClosed = new Promise<void>((resolve) => noTokSock.once('close', () => resolve()));
+    noTokSock.write(JSON.stringify({ op: 'hello', deviceId: 'mac-notok' }) + '\n');
+    await noTokClosed;
+    expect(bridge.connectedClients()).toHaveLength(0);
+
+    // 3. Authenticated local macOS client connects with exact deviceId and handles RPCs
+    const tempImgDir = mkTmp('ss-desk-img-');
+    const tempImgPath = join(tempImgDir, 'frame-1.png');
+    writeFileSync(tempImgPath, PNG_BUF, { mode: 0o600 });
+    chmodSync(tempImgPath, 0o600);
+
+    const clientSock = connect(bridge.socketPath);
+    sockets.push(clientSock);
+    clientSock.setEncoding('utf8');
+
+    let clientBuf = '';
+    const helloAck = new Promise<Record<string, unknown>>((resolve) => {
+      const onData = (chunk: string) => {
+        clientBuf += chunk;
+        let nl = clientBuf.indexOf('\n');
+        while (nl !== -1) {
+          const line = clientBuf.slice(0, nl).trim();
+          clientBuf = clientBuf.slice(nl + 1);
+          nl = clientBuf.indexOf('\n');
+          if (!line) continue;
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          if (msg.op === 'hello_ack') {
+            resolve(msg);
+          } else if (msg.op === 'req') {
+            const reqId = String(msg.reqId);
+            if (msg.method === 'list_targets') {
+              clientSock.write(
+                JSON.stringify({
+                  op: 'res',
+                  reqId,
+                  ok: true,
+                  result: {
+                    targets: [
+                      { appName: 'Safari', bundleId: 'com.apple.Safari', pid: 9001, windowId: 42, windowTitle: 'Docs' },
+                    ],
+                  },
+                }) + '\n',
+              );
+            } else if (msg.method === 'observe') {
+              const fence: DesktopFrameFence = {
+                frameId: 'fr-sock-1',
+                displayTimeMs: 1_700_000_200_000,
+                deviceId: 'mac-studio-local',
+                pid: 9001,
+                windowId: 42,
+                axRevision: 7,
+                scaleFactor: 2,
+              };
+              clientSock.write(
+                JSON.stringify({
+                  op: 'res',
+                  reqId,
+                  ok: true,
+                  result: {
+                    fence,
+                    elements: [{ n: 1, role: 'AXButton', name: 'Reload', x: 40, y: 12, w: 24, h: 24, enabled: true }],
+                    imagePath: tempImgPath,
+                    imageMimeType: 'image/png',
+                    imageWidth: 800,
+                    imageHeight: 600,
+                  },
+                }) + '\n',
+              );
+            } else if (msg.method === 'act') {
+              const params = msg.params as DesktopBridgeActParams;
+              clientSock.write(
+                JSON.stringify({
+                  op: 'res',
+                  reqId,
+                  ok: true,
+                  result: {
+                    executedCount: params.actions.length,
+                    summaries: params.actions.map((a) => a.summary),
+                    changed: true,
+                  },
+                }) + '\n',
+              );
+            }
+          }
+        }
+      };
+      clientSock.on('data', onData);
+    });
+
+    clientSock.write(
+      JSON.stringify({
+        op: 'hello',
+        token,
+        deviceId: 'mac-studio-local',
+        capabilities: { screenRecording: true, accessibility: true, inputMonitoring: false },
+      }) + '\n',
+    );
+    const ack = await helloAck;
+    expect(ack).toEqual({ op: 'hello_ack', ok: true, deviceId: 'mac-studio-local' });
+    expect(bridge.connectedClients()).toHaveLength(1);
+    expect(bridge.connectedClients()[0]?.capabilities).toEqual({
+      screenRecording: true,
+      accessibility: true,
+      inputMonitoring: false,
+    });
+
+    // RPC: list_targets
+    const targets = await bridge.listTargets('mac-studio-local');
+    expect(targets).toEqual([
+      {
+        deviceId: 'mac-studio-local',
+        appName: 'Safari',
+        bundleId: 'com.apple.Safari',
+        pid: 9001,
+        windowId: 42,
+        windowTitle: 'Docs',
+      },
+    ]);
+
+    // Zero cross-device fallback on listTargets
+    await expect(bridge.listTargets('other-mac')).rejects.toThrow(/not connected/);
+
+    // RPC: observe with atomic 0600 temp image file handoff (file is read AND immediately deleted!)
+    expect(existsSync(tempImgPath)).toBe(true);
+    const observed = await bridge.observe({
+      grantId: 'dgrant-sock',
+      deviceId: 'mac-studio-local',
+      posture: 'app',
+      appName: 'Safari',
+      bundleId: 'com.apple.Safari',
+      pid: 9001,
+      windowId: 42,
+    });
+    expect(existsSync(tempImgPath)).toBe(false);
+    expect(observed.image).toEqual({
+      mimeType: 'image/png',
+      data: PNG_B64,
+      frameId: 'fr-sock-1',
+      width: 800,
+      height: 600,
+    });
+    expect(observed.elements).toHaveLength(1);
+
+    // RPC: act
+    const acted = await bridge.act({
+      grantId: 'dgrant-sock',
+      deviceId: 'mac-studio-local',
+      posture: 'app',
+      appName: 'Safari',
+      pid: 9001,
+      windowId: 42,
+      actions: [{ type: 'el_press', ref: 1, summary: 'Click Reload' }],
+    });
+    expect(acted.executedCount).toBe(1);
+    expect(acted.changed).toBe(true);
+  });
+
+  it('rejects symlinks and non-0600 files on ephemeral image handoff without unlinking symlink targets', () => {
+    const dir = mkTmp('ss-desk-img-sec-');
+    const targetFile = join(dir, 'important.png');
+    writeFileSync(targetFile, PNG_BUF, { mode: 0o600 });
+    const linkPath = join(dir, 'symlink.png');
+    symlinkSync(targetFile, linkPath);
+
+    expect(() => consumeEphemeralImageFile(linkPath, 'image/png')).toThrow(/regular file/);
+    expect(existsSync(targetFile)).toBe(true);
+
+    const worldReadable = join(dir, 'insecure.png');
+    writeFileSync(worldReadable, PNG_BUF, { mode: 0o644 });
+    chmodSync(worldReadable, 0o644);
+    expect(() => consumeEphemeralImageFile(worldReadable, 'image/png')).toThrow(/0600/);
+    // Temp file still unlinked in finally to avoid leaking screenshots!
+    expect(existsSync(worldReadable)).toBe(false);
+  });
+});
+
+describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non-replayable desktop_act', () => {
+  class MiniDriver extends EventEmitter {
+    private sessions = new Map<
+      string,
+      {
+        meta: { id: string; cwd: string; backend: string; settings: { permissionMode: PermissionMode } };
+        live: { phase: string; pending: unknown[]; permissionMode?: PermissionMode };
+      }
+    >();
+    waitingCalls = new Map<string, Set<string>>();
+
+    add(id: string, cwd: string, permissionMode: PermissionMode = 'default') {
+      this.sessions.set(id, {
+        meta: { id, cwd, backend: 'claude', settings: { permissionMode } },
+        live: { phase: 'working', pending: [], permissionMode },
+      });
+    }
+    ids() {
+      return [...this.sessions.keys()];
+    }
+    has(id: string) {
+      return this.sessions.has(id);
+    }
+    meta(id: string) {
+      return this.sessions.get(id)?.meta;
+    }
+    live(id: string) {
+      return this.sessions.get(id)?.live;
+    }
+    worktrees() {
+      return [];
+    }
+    lastTurn() {
+      return {};
+    }
+    delivery(): 'read' {
+      return 'read';
+    }
+    startedBy() {
+      return undefined;
+    }
+    toolCallWaiting(caller: string, callId: string) {
+      return this.waitingCalls.get(caller)?.has(callId) ?? true;
+    }
+    toolCalls() {
+      return [];
+    }
+    async toolResult(caller: string, callId: string, answer: ToolAnswer) {
+      this.waitingCalls.get(caller)?.delete(callId);
+      this.emit(`ans:${callId}`, answer);
+    }
+  }
+
+  it('delivers native images to runner, stores ZERO binary bytes in SQLite, and NEVER replays desktop_act after host restart', async () => {
+    const dir = mkTmp('ss-msg-desk-');
+    const db = new Db(join(dir, 'superspace.db'));
+    const grants = new DesktopGrantStore();
+    let actDispatchCount = 0;
+    let observeDispatchCount = 0;
+
+    const mockBridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: Date.now(),
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (deviceId) => deviceId === 'mac-studio',
+      listTargets: async () => [
+        { deviceId: 'mac-studio', appName: 'Linear', bundleId: 'com.linear', pid: 333, windowId: 88, windowTitle: 'Inbox' },
+      ],
+      observe: async (params) => {
+        observeDispatchCount += 1;
+        return {
+          fence: {
+            frameId: `fr-obs-${observeDispatchCount}`,
+            displayTimeMs: Date.now(),
+            deviceId: params.deviceId,
+            pid: params.pid ?? 333,
+            windowId: params.windowId,
+            axRevision: observeDispatchCount,
+            scaleFactor: 2,
+          },
+          elements: [{ n: 1, role: 'AXButton', name: 'Filter', x: 20, y: 30, w: 70, h: 24, enabled: true }],
+          image: { mimeType: 'image/png', data: PNG_B64, frameId: `fr-obs-${observeDispatchCount}`, width: 800, height: 600 },
+        };
+      },
+      act: async (params) => {
+        actDispatchCount += 1;
+        return {
+          executedCount: params.actions.length,
+          summaries: params.actions.map((a) => a.summary),
+          fence: {
+            frameId: `fr-act-${actDispatchCount}`,
+            displayTimeMs: Date.now(),
+            deviceId: params.deviceId,
+            pid: params.pid ?? 333,
+            windowId: params.windowId,
+            axRevision: 100 + actDispatchCount,
+            scaleFactor: 2,
+          },
+          image: { mimeType: 'image/png', data: PNG_B64, frameId: `fr-act-${actDispatchCount}`, width: 800, height: 600 },
+          changed: true,
+        };
+      },
+    };
+
+    const desktopAgent = new DesktopAgentController({ grants, bridge: mockBridge });
+    const driver = new MiniDriver();
+    driver.add('s-desk', dir, 'default');
+    driver.add('s-plan', dir, 'plan');
+
+    const messaging = new Messaging(driver as unknown as Driver, { db, desktopAgent });
+    await messaging.load();
+    messaging.start();
+
+    const grant = grants.grant({
+      sessionId: 's-desk',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Linear',
+      bundleId: 'com.linear',
+      pid: 333,
+      windowId: 88,
+    });
+
+    const planGrant = grants.grant({
+      sessionId: 's-plan',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Linear',
+      bundleId: 'com.linear',
+      pid: 333,
+      windowId: 88,
+    });
+
+    let seq = 0;
+    const callTool = (sessionId: string, tool: string, args: Record<string, unknown>, fixedCallId?: string) =>
+      new Promise<{ callId: string; answer: ToolAnswer }>((resolve) => {
+        const callId = fixedCallId ?? `desk-${++seq}`;
+        if (!driver.waitingCalls.has(sessionId)) driver.waitingCalls.set(sessionId, new Set());
+        driver.waitingCalls.get(sessionId)!.add(callId);
+        driver.once(`ans:${callId}`, (answer: ToolAnswer) => resolve({ callId, answer }));
+        driver.emit('tool-call', sessionId, { id: callId, tool, args, t: Date.now() });
+      });
+
+    // 1. desktop_targets
+    const targetsRes = await callTool('s-desk', 'desktop_targets', {});
+    expect(targetsRes.answer.error).toBeUndefined();
+    const parsedTargets = JSON.parse(targetsRes.answer.text) as { targets: Array<{ granted: boolean; grantId?: string }> };
+    expect(parsedTargets.targets[0]?.granted).toBe(true);
+    expect(parsedTargets.targets[0]?.grantId).toBe(grant.id);
+
+    // 2. desktop_observe -> returns native image, stores ZERO base64 bytes in SQLite
+    const obsRes = await callTool('s-desk', 'desktop_observe', { grantId: grant.id });
+    expect(obsRes.answer.error).toBeUndefined();
+    expect(obsRes.answer.text).not.toContain(PNG_B64);
+    expect(obsRes.answer.images).toEqual([
+      { mimeType: 'image/png', data: PNG_B64, frameId: 'fr-obs-1', width: 800, height: 600 },
+    ]);
+    const obsRow = db.sql
+      .prepare('SELECT answer_json FROM agent_answers WHERE call_key = ?')
+      .get(`s-desk:${obsRes.callId}`) as { answer_json: string } | undefined;
+    expect(obsRow).toBeDefined();
+    expect(obsRow!.answer_json).not.toContain(PNG_B64);
+
+    // 3. Plan-mode session calling desktop_act with an 'app' grant is capped at 'guide'
+    const planAct = await callTool('s-plan', 'desktop_act', {
+      grantId: planGrant.id,
+      actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter' }],
+    });
+    expect(planAct.answer.error).toBe(true);
+    expect(planAct.answer.text).toMatch(/Plan permission mode/);
+    expect(actDispatchCount).toBe(0);
+
+    // 4. desktop_act executes once, returns native image, stores stripped nonReplayableMutation receipt in SQLite
+    const actRes = await callTool('s-desk', 'desktop_act', {
+      grantId: grant.id,
+      frameId: 'fr-obs-1',
+      actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter button' }],
+    });
+    expect(actRes.answer.error).toBeUndefined();
+    expect(actDispatchCount).toBe(1);
+    expect(actRes.answer.text).not.toContain(PNG_B64);
+    expect(actRes.answer.images).toEqual([
+      { mimeType: 'image/png', data: PNG_B64, frameId: 'fr-act-1', width: 800, height: 600 },
+    ]);
+
+    const actRow = db.sql
+      .prepare('SELECT answer_json FROM agent_answers WHERE call_key = ?')
+      .get(`s-desk:${actRes.callId}`) as { answer_json: string } | undefined;
+    expect(actRow).toBeDefined();
+    expect(actRow!.answer_json).not.toContain(PNG_B64);
+    const storedAct = JSON.parse(actRow!.answer_json) as ToolAnswer;
+    expect(storedAct.images).toBeUndefined();
+    expect(storedAct.nonReplayableMutation).toBe(true);
+    expect(storedAct.omittedImages).toHaveLength(1);
+    expect(stripToolAnswerImagesForStorage(storedAct).nonReplayableMutation).toBe(true);
+
+    // 5. Simulate host restart and replay the EXACT SAME desktop_act callId:
+    //    MUST NOT re-execute the external mutation AND MUST NOT falsely return success!
+    messaging.close();
+    const restarted = new Messaging(driver as unknown as Driver, { db, desktopAgent });
+    await restarted.load();
+    restarted.start();
+
+    const replayedAct = await callTool(
+      's-desk',
+      'desktop_act',
+      {
+        grantId: grant.id,
+        frameId: 'fr-obs-1',
+        actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter button' }],
+      },
+      actRes.callId,
+    );
+    expect(actDispatchCount).toBe(1); // ZERO re-execution!
+    expect(replayedAct.answer).toEqual({
+      text: 'Desktop action call was interrupted by a host restart and was not re-executed; call desktop_observe to inspect current window state before continuing.',
+      error: true,
+    });
+
+    restarted.close();
+    db.close();
+  });
+
+  it('prevents re-execution even when the host crashes MID-FLIGHT during desktop_act', async () => {
+    const dir = mkTmp('ss-msg-desk-crash-');
+    const db = new Db(join(dir, 'superspace.db'));
+    const grants = new DesktopGrantStore();
+    let actDispatchCount = 0;
+    let releaseFirstAct!: () => void;
+    let firstActStarted!: () => void;
+    const firstActStartedPromise = new Promise<void>((r) => {
+      firstActStarted = r;
+    });
+
+    const slowBridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: Date.now(),
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (deviceId) => deviceId === 'mac-studio',
+      listTargets: async () => [],
+      observe: async () => {
+        throw new Error('unused');
+      },
+      act: async (params) => {
+        actDispatchCount += 1;
+        if (actDispatchCount === 1) {
+          firstActStarted();
+          await new Promise<void>((r) => {
+            releaseFirstAct = r;
+          });
+        }
+        return {
+          executedCount: params.actions.length,
+          summaries: params.actions.map((a) => a.summary),
+        };
+      },
+    };
+
+    const desktopAgent = new DesktopAgentController({ grants, bridge: slowBridge });
+    const driver = new MiniDriver();
+    driver.add('s-crash', dir, 'default');
+    const grant = grants.grant({
+      sessionId: 's-crash',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Linear',
+      pid: 444,
+    });
+
+    const firstHost = new Messaging(driver as unknown as Driver, { db, desktopAgent });
+    await firstHost.load();
+    firstHost.start();
+
+    const callId = 'inflight-act-1';
+    driver.waitingCalls.set('s-crash', new Set([callId]));
+    driver.emit('tool-call', 's-crash', {
+      id: callId,
+      tool: 'desktop_act',
+      args: { grantId: grant.id, actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter' }] },
+      t: Date.now(),
+    });
+
+    // Wait until the external act is in-flight, then crash/close the first host BEFORE act resolves!
+    await firstActStartedPromise;
+    expect(actDispatchCount).toBe(1);
+    firstHost.close();
+    releaseFirstAct();
+
+    // Fresh host restarts on the same SQLite DB and replays the waiting tool call:
+    const recoveredHost = new Messaging(driver as unknown as Driver, { db, desktopAgent });
+    await recoveredHost.load();
+    recoveredHost.start();
+
+    const replayed = await new Promise<ToolAnswer>((resolve) => {
+      driver.once(`ans:${callId}`, resolve);
+      driver.emit('tool-call', 's-crash', {
+        id: callId,
+        tool: 'desktop_act',
+        args: { grantId: grant.id, actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter' }] },
+        t: Date.now(),
+      });
+    });
+
+    expect(actDispatchCount).toBe(1); // NEVER executed a second time!
+    expect(replayed).toEqual({
+      text: 'Desktop action call was interrupted by a host restart and was not re-executed; call desktop_observe to inspect current window state before continuing.',
+      error: true,
+    });
+
+    recoveredHost.close();
+    db.close();
+  });
+});
+
+describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolation', () => {
+  it('enforces pairing-key auth, grant issuance/denylist, DELETE revoke, POST /api/desktop/stop, and isolated desktop-exec.sock', async () => {
+    const ROOT = fileURLToPath(new URL('..', import.meta.url));
+    const FAKE = join(ROOT, 'tools', 'fake-claude.ts');
+    const root = mkTmp('ss-desk-http-');
+    const stateDir = join(root, 'state');
+    const claudeDir = join(root, 'claude');
+    mkdirSync(join(claudeDir, 'projects'), { recursive: true });
+    writeFileSync(
+      join(claudeDir, '.claude.json'),
+      JSON.stringify({ projects: { [root]: { hasTrustDialogAccepted: true } } }),
+    );
+    const port = 5200 + Math.floor(Math.random() * 400);
+    const origin = `http://127.0.0.1:${port}`;
+
+    const host: ChildProcess = spawn(process.execPath, [join(ROOT, 'server', 'main.ts')], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        SUPERSPACE_CLAUDE_DIR: claudeDir,
+        SUPERSPACE_STATE_DIR: stateDir,
+        SUPERSPACE_CLAUDE_BIN: FAKE,
+        SUPERSPACE_SERVE_SOCKET: 'off',
+        SUPERSPACE_DISABLE_TTS: '1',
+      },
+      stdio: 'ignore',
+    });
+
+    try {
+      // Wait for host readiness
+      let ready = false;
+      for (let i = 0; i < 150 && !ready; i++) {
+        await new Promise((r) => setTimeout(r, 80));
+        const h = await fetch(`${origin}/api/health`).then((r) => r.json(), () => undefined);
+        if (h?.ready) ready = true;
+      }
+      expect(ready).toBe(true);
+
+      const secret = readFileSync(join(stateDir, 'secret'), 'utf8').trim();
+      const execToken = readFileSync(join(stateDir, 'desktop-exec.token'), 'utf8').trim();
+      const sock = desktopExecSocketPath(stateDir).path;
+      expect(existsSync(sock)).toBe(true);
+
+      // 1. Unauthenticated GET /api/desktop/status fails closed (401)
+      const unauth = await fetch(`${origin}/api/desktop/status`);
+      expect(unauth.status).toBe(401);
+
+      // 2. Authenticated GET /api/desktop/status succeeds and NEVER leaks execToken
+      const status1Res = await fetch(`${origin}/api/desktop/status`, {
+        headers: { 'x-superspace-key': secret },
+      });
+      expect(status1Res.status).toBe(200);
+      const status1Text = await status1Res.text();
+      expect(status1Text).not.toContain(execToken);
+      const status1 = JSON.parse(status1Text) as { connected: boolean; clients: unknown[]; grants: unknown[] };
+      expect(status1).toEqual({ connected: false, clients: [], grants: [] });
+
+      // 3. Connect an authenticated local macOS execution client on isolated desktop-exec.sock
+      const clientSock = connect(sock);
+      sockets.push(clientSock);
+      clientSock.setEncoding('utf8');
+      const acked = new Promise<void>((resolve) => {
+        clientSock.on('data', (chunk: string) => {
+          if (chunk.includes('"hello_ack"')) resolve();
+        });
+      });
+      clientSock.write(
+        JSON.stringify({
+          op: 'hello',
+          token: execToken,
+          deviceId: 'mac-test-host',
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: false },
+        }) + '\n',
+      );
+      await acked;
+
+      const status2 = (await fetch(`${origin}/api/desktop/status`, {
+        headers: { 'x-superspace-key': secret },
+      }).then((r) => r.json())) as {
+        connected: boolean;
+        clients: Array<{ deviceId: string; capabilities: { screenRecording: boolean; accessibility: boolean; inputMonitoring: boolean } }>;
+        grants: unknown[];
+      };
+      expect(status2.connected).toBe(true);
+      expect(status2.clients).toHaveLength(1);
+      expect(status2.clients[0]).toMatchObject({
+        deviceId: 'mac-test-host',
+        capabilities: { screenRecording: true, accessibility: true, inputMonitoring: false },
+      });
+
+      // 4. Start a throwaway fake session so we can issue human-only grants against it
+      const headers = {
+        'content-type': 'application/json',
+        origin,
+        'x-superspace-key': secret,
+      };
+      const created = (await fetch(`${origin}/api/sessions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cwd: root, prompt: 'hello' }),
+      }).then((r) => r.json())) as { id: string };
+      expect(typeof created.id).toBe('string');
+
+      // 5. Permanently denied target rejected (403)
+      const deniedGrant = await fetch(`${origin}/api/desktop/grants`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: created.id,
+          deviceId: 'mac-test-host',
+          posture: 'app',
+          appName: '1Password',
+          bundleId: 'com.1password.1password',
+          pid: 1234,
+        }),
+      });
+      expect(deniedGrant.status).toBe(403);
+
+      // 6. Phase 1 desktop posture rejected (403)
+      const desktopPosture = await fetch(`${origin}/api/desktop/grants`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: created.id,
+          deviceId: 'mac-test-host',
+          posture: 'desktop',
+          appName: 'Safari',
+          bundleId: 'com.apple.Safari',
+          pid: 1234,
+        }),
+      });
+      expect(desktopPosture.status).toBe(403);
+
+      // 7. Valid grant creation succeeds (200) and appears in /api/desktop/status
+      const issuedRes = await fetch(`${origin}/api/desktop/grants`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: created.id,
+          deviceId: 'mac-test-host',
+          posture: 'app',
+          appName: 'Safari',
+          bundleId: 'com.apple.Safari',
+          pid: 1234,
+          windowId: 55,
+        }),
+      });
+      expect(issuedRes.status).toBe(200);
+      const { grant } = (await issuedRes.json()) as { grant: { id: string; posture: string } };
+      expect(grant.id).toMatch(/^dgrant-/);
+      expect(grant.posture).toBe('app');
+
+      // 8. Instant revoke via DELETE /api/desktop/grants/:id
+      const delRes = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
+        method: 'DELETE',
+        headers: { origin, 'x-superspace-key': secret },
+      });
+      expect(delRes.status).toBe(200);
+      const delAgain = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
+        method: 'DELETE',
+        headers: { origin, 'x-superspace-key': secret },
+      });
+      expect(delAgain.status).toBe(404);
+
+      // 9. Emergency stop via POST /api/desktop/stop revokes all active grants immediately
+      await fetch(`${origin}/api/desktop/grants`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: created.id,
+          deviceId: 'mac-test-host',
+          posture: 'guide',
+          appName: 'Notes',
+          bundleId: 'com.apple.Notes',
+          pid: 2222,
+        }),
+      });
+      const stopRes = await fetch(`${origin}/api/desktop/stop`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      expect(stopRes.status).toBe(200);
+      expect(await stopRes.json()).toEqual({ ok: true, revoked: 1 });
+
+      const statusAfterStop = (await fetch(`${origin}/api/desktop/status`, {
+        headers: { 'x-superspace-key': secret },
+      }).then((r) => r.json())) as { grants: unknown[] };
+      expect(statusAfterStop.grants).toHaveLength(0);
+
+      // Stop throwaway session cleanly
+      await fetch(`${origin}/api/sessions/${created.id}/stop`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+    } finally {
+      host.kill('SIGTERM');
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(() => {
+          try {
+            host.kill('SIGKILL');
+          } catch {
+            // Ignore.
+          }
+          resolve();
+        }, 1500);
+        host.once('exit', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    }
+  }, 30_000);
+});
