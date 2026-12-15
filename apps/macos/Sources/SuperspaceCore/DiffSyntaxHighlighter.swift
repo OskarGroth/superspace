@@ -27,7 +27,7 @@ public struct SyntaxSpan: Equatable, Sendable {
 /// for the Metal GPU Diff Viewer and Markdown code blocks.
 public enum DiffSyntaxHighlighter {
 
-    private enum Language {
+    private enum Language: Hashable {
         case swift
         case tsJs
         case cCppMetal
@@ -38,16 +38,127 @@ public enum DiffSyntaxHighlighter {
         case generic
     }
 
+    private struct TokenCacheKey: Hashable {
+        let lang: Language
+        let lineKey: UTF16ExactStringKey
+    }
+
+    private final class CachedTokens {
+        let spans: [SyntaxSpan]
+        let estimatedBytes: Int
+        var lastUsedTick: UInt64
+
+        init(spans: [SyntaxSpan], estimatedBytes: Int, tick: UInt64) {
+            self.spans = spans
+            self.estimatedBytes = estimatedBytes
+            self.lastUsedTick = tick
+        }
+    }
+
+    private static let tokenCacheLock = NSLock()
+    private static var tokenCache: [TokenCacheKey: CachedTokens] = [:]
+    private static var tokenCacheTick: UInt64 = 0
+    private static var tokenCacheRetainedBytes: Int = 0
+    public static let maxCachedTokenLines: Int = 2048
+    /// Lines longer than this UTF-8 byte length (e.g. minified JSON or huge streaming code lines)
+    /// bypass the global token cache to prevent quadratic prefix memory retention.
+    public static let maxCachedLineUTF8Bytes: Int = 512
+    /// Hard global byte budget across cached keys and `SyntaxSpan` arrays (~512 KiB).
+    public static let maxCachedTokenBytes: Int = 512 * 1024
+
+    public static var cachedTokenBytes: Int {
+        tokenCacheLock.lock()
+        defer { tokenCacheLock.unlock() }
+        return tokenCacheRetainedBytes
+    }
+
     // MARK: - Public API
 
     /// Tokenizes a single line of code for `fileExtension` (accepts `.swift`, `swift`, `tsx`, `metal`, `bash`, etc.).
     public static func tokenize(line: String, fileExtension: String) -> [SyntaxSpan] {
         guard !line.isEmpty else { return [] }
         let lang = resolveLanguage(fileExtension)
+        let lineBytes = line.utf8.count
+        let shouldCache = lineBytes <= maxCachedLineUTF8Bytes
 
-        if lang == .json {
-            return tokenizeJSON(line)
+        let cacheKey: TokenCacheKey?
+        if shouldCache {
+            let key = TokenCacheKey(lang: lang, lineKey: UTF16ExactStringKey(line))
+            tokenCacheLock.lock()
+            if let hit = tokenCache[key] {
+                tokenCacheTick &+= 1
+                hit.lastUsedTick = tokenCacheTick
+                let spans = hit.spans
+                tokenCacheLock.unlock()
+                return spans
+            }
+            tokenCacheLock.unlock()
+            cacheKey = key
+        } else {
+            cacheKey = nil
         }
+
+        let rawResult: [SyntaxSpan]
+        if lang == .json {
+            rawResult = tokenizeJSON(line)
+        } else {
+            rawResult = tokenizeGeneral(line, lang: lang)
+        }
+
+        guard let key = cacheKey else {
+            return rawResult
+        }
+
+        // Compact over-allocated backing storage with a fresh tight allocation (`Array(rawResult)` shares CoW capacity).
+        let storedSpans: [SyntaxSpan]
+        if rawResult.capacity > rawResult.count + 4 {
+            var tight: [SyntaxSpan] = []
+            tight.reserveCapacity(rawResult.count)
+            tight.append(contentsOf: rawResult)
+            storedSpans = tight
+        } else {
+            storedSpans = rawResult
+        }
+        let spanTextBytes = storedSpans.reduce(0) { $0 + $1.text.utf8.count }
+        let entryBytes = lineBytes
+            + spanTextBytes
+            + storedSpans.capacity * MemoryLayout<SyntaxSpan>.stride
+            + 96
+        guard entryBytes <= maxCachedTokenBytes / 4 else {
+            return storedSpans
+        }
+
+        tokenCacheLock.lock()
+        if let existing = tokenCache[key] {
+            tokenCacheRetainedBytes = max(0, tokenCacheRetainedBytes - existing.estimatedBytes)
+            tokenCache.removeValue(forKey: key)
+        }
+        if tokenCache.count >= maxCachedTokenLines || tokenCacheRetainedBytes + entryBytes > maxCachedTokenBytes {
+            let targetBytes = (maxCachedTokenBytes * 3) / 4
+            let targetCount = (maxCachedTokenLines * 3) / 4
+            var entries: [(TokenCacheKey, UInt64, Int)] = []
+            entries.reserveCapacity(tokenCache.count)
+            for (k, v) in tokenCache {
+                entries.append((k, v.lastUsedTick, v.estimatedBytes))
+            }
+            entries.sort { $0.1 < $1.1 }
+            for (k, _, b) in entries {
+                if tokenCache.count < targetCount && tokenCacheRetainedBytes + entryBytes <= targetBytes {
+                    break
+                }
+                if tokenCache.removeValue(forKey: k) != nil {
+                    tokenCacheRetainedBytes = max(0, tokenCacheRetainedBytes - b)
+                }
+            }
+        }
+        tokenCacheTick &+= 1
+        tokenCache[key] = CachedTokens(spans: storedSpans, estimatedBytes: entryBytes, tick: tokenCacheTick)
+        tokenCacheRetainedBytes += entryBytes
+        tokenCacheLock.unlock()
+        return storedSpans
+    }
+
+    private static func tokenizeGeneral(_ line: String, lang: Language) -> [SyntaxSpan] {
 
         let keywords = keywordSet(for: lang)
         let builtinTypes = typeSet(for: lang)
@@ -474,10 +585,12 @@ public enum DiffSyntaxHighlighter {
     // MARK: - Language Resolution & Tables
 
     private static func resolveLanguage(_ rawExt: String) -> Language {
-        let normalized = rawExt
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let trimmedWS = rawExt.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = trimmedWS[...]
+        while s.first == "." { s = s.dropFirst() }
+        while s.last == "." { s = s.dropLast() }
+        guard !s.isEmpty else { return .generic }
+        let normalized = s.lowercased()
 
         switch normalized {
         case "swift":

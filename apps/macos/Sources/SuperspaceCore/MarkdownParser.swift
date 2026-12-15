@@ -165,6 +165,225 @@ public enum MarkdownParser {
         return blocks
     }
 
+    /// Result of scanning a streaming Markdown string for a safe top-level block split point.
+    public enum StableStreamingSplitResult: Equatable {
+        /// Safe top-level blank-line UTF-8 byte offset (`>= fromUTF8Offset`), proven outside any
+        /// open code fence, `<thinking>`/`<think>` block, GFM table, or blockquote.
+        case split(utf8Offset: Int)
+        /// Input requires an unsplit `parseRich` pass (for example, contains `\r` / CRLF).
+        case fallbackFullParse
+    }
+
+    /// Scans `source` starting at a previously verified top-level UTF-8 byte offset (`fromUTF8Offset`)
+    /// using the exact block-consumption rules of `parseRich` (fences, `<thinking>`/`<think>`, GFM pipe
+    /// tables, blockquotes, horizontal rules, and Foundation `.whitespaces` trimming) and returns the
+    /// latest blank-line split offset where `parseRich(prefix) + parseRich(suffix) == parseRich(source)`.
+    public static func findStableStreamingSplitUTF8Offset(
+        _ source: String,
+        fromUTF8Offset startOffset: Int = 0
+    ) -> StableStreamingSplitResult {
+        let utf8 = source.utf8
+        guard startOffset >= 0, startOffset <= utf8.count else {
+            return .fallbackFullParse
+        }
+        guard startOffset < utf8.count else {
+            return .split(utf8Offset: startOffset)
+        }
+
+        // Collect line spans in the suffix; bail out to full parse if any CR (`\r`) appears
+        // so `parseRich`'s `\r\n -> \n` normalization can never diverge from byte slicing.
+        struct LineSpan {
+            let start: String.Index
+            let end: String.Index
+            let hasNewline: Bool
+            let nextUTF8Offset: Int
+        }
+
+        let startIdx = utf8.index(utf8.startIndex, offsetBy: startOffset)
+        var lines: [LineSpan] = []
+        lines.reserveCapacity(32)
+
+        var curIdx = startIdx
+        var curOffset = startOffset
+        let endIdx = utf8.endIndex
+        while curIdx < endIdx {
+            let lineStart = curIdx
+            var scanIdx = curIdx
+            var scanOffset = curOffset
+            var foundNewline = false
+            while scanIdx < endIdx {
+                let b = utf8[scanIdx]
+                if b == 0x0D {
+                    return .fallbackFullParse
+                }
+                if b == 0x0A {
+                    foundNewline = true
+                    break
+                }
+                scanIdx = utf8.index(after: scanIdx)
+                scanOffset += 1
+            }
+            let lineEnd = scanIdx
+            let nextOffset: Int
+            let nextIdx: String.Index
+            if foundNewline {
+                nextIdx = utf8.index(after: lineEnd)
+                nextOffset = scanOffset + 1
+            } else {
+                nextIdx = endIdx
+                nextOffset = scanOffset
+            }
+            lines.append(LineSpan(
+                start: lineStart,
+                end: lineEnd,
+                hasNewline: foundNewline,
+                nextUTF8Offset: nextOffset
+            ))
+            curIdx = nextIdx
+            curOffset = nextOffset
+        }
+
+        @inline(__always)
+        func trimHorizontalWS(_ sub: Substring) -> Substring {
+            var s = sub.startIndex
+            var e = sub.endIndex
+            let u = source.utf8
+            while s < e {
+                let b = u[s]
+                if b == 0x20 || b == 0x09 {
+                    s = u.index(after: s)
+                } else {
+                    break
+                }
+            }
+            while e > s {
+                let prev = u.index(before: e)
+                let b = u[prev]
+                if b == 0x20 || b == 0x09 {
+                    e = prev
+                } else {
+                    break
+                }
+            }
+            let asciiTrimmed = source[s..<e]
+            if asciiTrimmed.isEmpty { return asciiTrimmed }
+            let firstB = u[s]
+            let lastB = u[u.index(before: e)]
+            if firstB >= 0x80 || lastB >= 0x80 {
+                // Match Foundation `CharacterSet.whitespaces` identically for NBSP and Unicode spaces.
+                return Substring(String(asciiTrimmed).trimmingCharacters(in: .whitespaces))
+            }
+            return asciiTrimmed
+        }
+
+        @inline(__always)
+        func thinkingOpenTag(in trimmed: Substring) -> String? {
+            if trimmed.hasPrefix("<thinking>") { return "<thinking>" }
+            if trimmed.hasPrefix("<think>") { return "<think>" }
+            return nil
+        }
+
+        var seenNonEmpty = (startOffset > 0)
+        var lastSafeSplitOffset = startOffset
+        var i = 0
+        while i < lines.count {
+            let span = lines[i]
+            let lineSub = source[span.start..<span.end]
+            let trimmed = trimHorizontalWS(lineSub)
+
+            // 1. Fenced code block (exact `parseRich` priority & close condition)
+            if trimmed.hasPrefix("```") {
+                seenNonEmpty = true
+                i += 1
+                while i < lines.count {
+                    let cl = source[lines[i].start..<lines[i].end]
+                    if trimHorizontalWS(cl).hasPrefix("```") {
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+
+            // 2. Thinking block (`<thinking>...</thinking>` or `<think>...</think>`)
+            if let openTag = thinkingOpenTag(in: trimmed) {
+                seenNonEmpty = true
+                let closeTag = (openTag == "<thinking>") ? "</thinking>" : "</think>"
+                let afterOpen = trimmed.dropFirst(openTag.count)
+                if afterOpen.range(of: closeTag) != nil {
+                    i += 1
+                } else {
+                    i += 1
+                    while i < lines.count {
+                        let tl = source[lines[i].start..<lines[i].end]
+                        if tl.range(of: closeTag) != nil {
+                            i += 1
+                            break
+                        }
+                        i += 1
+                    }
+                }
+                continue
+            }
+
+            // 3. Empty line at top level breaks any paragraph and resets parser state completely
+            if trimmed.isEmpty {
+                if seenNonEmpty && span.hasNewline {
+                    lastSafeSplitOffset = span.nextUTF8Offset
+                }
+                i += 1
+                continue
+            }
+
+            // 4. Horizontal rule (`---`, `***`, `___`)
+            if isHorizontalRule(String(trimmed)) {
+                seenNonEmpty = true
+                i += 1
+                continue
+            }
+
+            // 5. GFM pipe table (consumes up to 32 rows, including rows starting with ``` that contain `|`)
+            if trimmed.contains("|"),
+               i + 1 < lines.count,
+               parseTableDelimiterRow(String(source[lines[i + 1].start..<lines[i + 1].end])) != nil,
+               !splitTableRow(String(trimmed)).isEmpty {
+                seenNonEmpty = true
+                i += 2
+                var rowCount = 0
+                while i < lines.count && rowCount < 32 {
+                    let rowTrimmed = trimHorizontalWS(source[lines[i].start..<lines[i].end])
+                    if rowTrimmed.isEmpty || !rowTrimmed.contains("|") { break }
+                    if splitTableRow(String(rowTrimmed)).isEmpty { break }
+                    rowCount += 1
+                    i += 1
+                }
+                continue
+            }
+
+            // 6. Blockquote (`> ...`)
+            if trimmed.hasPrefix("> ") || trimmed == ">" {
+                seenNonEmpty = true
+                i += 1
+                while i < lines.count {
+                    let qt = trimHorizontalWS(source[lines[i].start..<lines[i].end])
+                    if qt.hasPrefix("> ") || qt == ">" {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                continue
+            }
+
+            // 7. Headings, task items, bullets, ordered lists, or paragraph lines
+            seenNonEmpty = true
+            i += 1
+        }
+
+        return .split(utf8Offset: lastSafeSplitOffset)
+    }
+
     /// Parses Markdown into rich semantic blocks preserving structured inline runs
     /// (`bold`, `italic`, `code`, `link`) and `<thinking>` / `<think>` blocks.
     public static func parseRich(_ source: String) -> [RichMarkdownBlock] {

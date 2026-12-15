@@ -625,38 +625,48 @@ public enum DiffsView {
                     let logicalLineOrd = fileLineOrdinal
                     fileLineOrdinal += 1
 
-                    let firstChar = rawLine.first
-                    let isAdd = (firstChar == "+")
-                    let isRem = (firstChar == "-")
-                    let isCtx = (firstChar == " ")
-                    let codeText: String = (isAdd || isRem || isCtx) ? String(rawLine.dropFirst()) : rawLine
+                    let firstByte = rawLine.utf8.first
+                    let isAdd = (firstByte == 0x2B) // '+'
+                    let isRem = (firstByte == 0x2D) // '-'
+                    let isCtx = (firstByte == 0x20) // ' '
 
-                    let oldStr: String
-                    let newStr: String
-                    let pinSide: String
-                    let pinLineNo: Int
+                    let curOldLineNo = oldLineNo
+                    let curNewLineNo = newLineNo
                     if isAdd {
-                        oldStr = ""
-                        newStr = "\(newLineNo)"
-                        pinSide = "+"
-                        pinLineNo = newLineNo
                         newLineNo += 1
                     } else if isRem {
-                        oldStr = "\(oldLineNo)"
-                        newStr = ""
-                        pinSide = "-"
-                        pinLineNo = oldLineNo
                         oldLineNo += 1
                     } else {
-                        oldStr = "\(oldLineNo)"
-                        newStr = "\(newLineNo)"
-                        pinSide = " "
-                        pinLineNo = newLineNo
                         oldLineNo += 1
                         newLineNo += 1
                     }
 
                     if scrollVP.isVisible(y: contentCursor, height: lineH) {
+                        // Drop exactly one ASCII marker scalar (`+`, `-`, or ` `) without eating a following combining mark.
+                        let codeText: String = (isAdd || isRem || isCtx)
+                            ? String(rawLine.unicodeScalars.dropFirst())
+                            : rawLine
+                        let oldStr: String
+                        let newStr: String
+                        let pinSide: String
+                        let pinLineNo: Int
+                        if isAdd {
+                            oldStr = ""
+                            newStr = "\(curNewLineNo)"
+                            pinSide = "+"
+                            pinLineNo = curNewLineNo
+                        } else if isRem {
+                            oldStr = "\(curOldLineNo)"
+                            newStr = ""
+                            pinSide = "-"
+                            pinLineNo = curOldLineNo
+                        } else {
+                            oldStr = "\(curOldLineNo)"
+                            newStr = "\(curNewLineNo)"
+                            pinSide = " "
+                            pinLineNo = curNewLineNo
+                        }
+
                         let drawY = bodyTop + contentCursor - scrollVP.scrollOffset
                         let gutterRect = CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(gutterW - 4), height: CGFloat(lineH))
                         let clippedGutterRect = gutterRect.intersection(bodyRect)
@@ -721,7 +731,9 @@ public enum DiffsView {
 
                         let codeX = innerX + gutterW + 14
                         let codeMaxW = max(60, innerW - gutterW - 18)
-                        let expandedCode = codeText.replacingOccurrences(of: "\t", with: "    ")
+                        let expandedCode = codeText.utf8.contains(0x09)
+                            ? codeText.replacingOccurrences(of: "\t", with: "    ")
+                            : codeText
                         let leadingSpaces = expandedCode.prefix(while: { $0 == " " }).count
                         let indentStr = leadingSpaces > 0 ? String(repeating: " ", count: leadingSpaces) : ""
                         let indentW = leadingSpaces > 0

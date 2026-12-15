@@ -135,32 +135,37 @@ public enum SceneBuilder {
             ]
         )
         let resolved = FlexLayout.compute(rootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
-        let standaloneRootBox = LayoutBox(
-            id: "standalone-root",
-            axis: .horizontal,
-            gap: 0,
-            align: .stretch,
-            children: [
-                LayoutBox(id: "sidebar", width: sidebarW, minWidth: 168, flexGrow: 0, flexShrink: 0),
-                LayoutBox(
-                    id: "companions",
-                    axis: .horizontal,
-                    gap: 16,
-                    padding: EdgeInsets(
-                        top: 14 + workspaceTopOffset + nonNotchMenuPush,
-                        right: 18,
-                        bottom: standaloneBottomClearance,
-                        left: 16
-                    ),
-                    align: .stretch,
-                    minWidth: 260,
-                    flexGrow: 1.0,
-                    flexShrink: 1.0,
-                    children: companionBoxes
-                )
-            ]
-        )
-        let standaloneResolved = FlexLayout.compute(standaloneRootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
+        let standaloneResolved: ResolvedRect?
+        if standaloneCanvasT > 0.001 {
+            let standaloneRootBox = LayoutBox(
+                id: "standalone-root",
+                axis: .horizontal,
+                gap: 0,
+                align: .stretch,
+                children: [
+                    LayoutBox(id: "sidebar", width: sidebarW, minWidth: 168, flexGrow: 0, flexShrink: 0),
+                    LayoutBox(
+                        id: "companions",
+                        axis: .horizontal,
+                        gap: 16,
+                        padding: EdgeInsets(
+                            top: 14 + workspaceTopOffset + nonNotchMenuPush,
+                            right: 18,
+                            bottom: standaloneBottomClearance,
+                            left: 16
+                        ),
+                        align: .stretch,
+                        minWidth: 260,
+                        flexGrow: 1.0,
+                        flexShrink: 1.0,
+                        children: companionBoxes
+                    )
+                ]
+            )
+            standaloneResolved = FlexLayout.compute(standaloneRootBox, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H)))
+        } else {
+            standaloneResolved = nil
+        }
         let sidebarRect = resolved.rect(for: "sidebar") ?? CGRect(x: 0, y: 0, width: CGFloat(sidebarW), height: CGFloat(H))
         let splitChatRect = resolved.rect(for: "chat") ?? CGRect(x: CGFloat(sidebarW), y: 0, width: 380, height: CGFloat(H))
         // When no companion slots are open, center Chat calmly on the open obsidian canvas;
@@ -210,7 +215,7 @@ public enum SceneBuilder {
             let kind = displaySlots[i]
             let p = state.slotPresence(kind)
             let splitSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: splitChatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
-            let fullStageSlotRect = standaloneResolved.rect(for: "slot-\(i)") ?? splitSlotRect
+            let fullStageSlotRect = standaloneResolved?.rect(for: "slot-\(i)") ?? splitSlotRect
             let baseSlotRect = (standaloneCanvasT > 0.001)
                 ? lerpRect(splitSlotRect, fullStageSlotRect, t: CGFloat(standaloneCanvasT))
                 : splitSlotRect
