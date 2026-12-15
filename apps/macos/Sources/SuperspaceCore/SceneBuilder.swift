@@ -1135,6 +1135,7 @@ public enum SceneBuilder {
             appWindowSlotGeo: appWindowSlotGeo,
             swiftuiSlotGeo: swiftuiSlotGeo,
             glassBandsPx: glassBandsPx,
+            cloudRegions: ctx.cloudRegions,
             fullyCoveredByOpaqueSlot: fullyCoveredByOpaqueSlot,
             webSlotSizePt: desiredWebSlotSizePt,
             terminalGridSize: desiredTerminalGrid,

@@ -642,11 +642,27 @@ public final class SuperspaceClient: @unchecked Sendable {
         stateLock.lock()
         let prevEvents = eventsTask
         let prevSpaces = spacesTask
+        let allowDemo = _allowDemoFallback
+        let expectedHostGen = hostSwitchGen
         eventsTask = nil
         spacesTask = nil
         stateLock.unlock()
         prevEvents?.cancel()
         prevSpaces?.cancel()
+
+        if !offlineOnly && !allowDemo {
+            let markInitialLoading = { [weak self] in
+                guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
+                if s.sessions.isEmpty && s.entries.isEmpty && !s.needsPairing {
+                    s.loadingInitialSessions = true
+                }
+            }
+            if Thread.isMainThread {
+                markInitialLoading()
+            } else {
+                DispatchQueue.main.async(execute: markInitialLoading)
+            }
+        }
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -790,6 +806,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.currentStreamId = nil
             s.earlierCursor = nil
             s.loadingEarlier = false
+            s.loadingInitialSessions = false
             s.loadingSessionHistory = false
             s.entries = []
             s.flowSnapshot = nil
@@ -3824,6 +3841,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             guard let self else { return }
             if let expected = expectedHostGen, self.currentHostSwitchGen != expected { return }
             self.state?.needsPairing = true
+            self.state?.loadingInitialSessions = false
             self.state?.markDirty()
         }
     }
@@ -4307,6 +4325,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.currentHostSwitchGen == expectedHostGen, self.originString == currentOrigin else { return }
                 self.state?.needsPairing = true
+                self.state?.loadingInitialSessions = false
                 self.state?.markDirty()
             }
         }
@@ -5492,6 +5511,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                         guard let self, self.originString == currentOrigin, let s = self.state else { return }
                         s.connected = false
                         s.needsPairing = true
+                        s.loadingInitialSessions = false
                         s.statusLabel = "Pairing required (⌘,)"
                         if allowDemo {
                             s.populateOfflineFallbackIfEmpty()
@@ -5533,6 +5553,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.originString == currentOrigin, let s = self.state else { return }
                     s.connected = false
+                    s.loadingInitialSessions = false
                     if allowDemo {
                         s.statusLabel = "Demo Mode (offline)"
                         if currentFails >= 1 {
@@ -5648,6 +5669,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                             s.activeSessionCwd = nil
                         }
                     }
+                }
+                if s.loadingInitialSessions {
+                    s.loadingInitialSessions = false
                 }
                 s.markDirty()
                 self.onAttentionChanged?()

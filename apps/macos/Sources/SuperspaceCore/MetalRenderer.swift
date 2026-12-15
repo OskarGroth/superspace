@@ -39,8 +39,7 @@ public final class MetalRenderer {
     private let artifactTexturePipeline: MTLRenderPipelineState
     private let kawaseDownPipeline: MTLRenderPipelineState
     private let kawaseUpPipeline: MTLRenderPipelineState
-    private let cloudMaskTextPipeline: MTLRenderPipelineState
-    private let cloudMaskUIPipeline: MTLRenderPipelineState
+    private let cloudMaskRegionPipeline: MTLRenderPipelineState
     private let cloudMaskBlurPipeline: MTLRenderPipelineState
     private let contentCloudCompositePipeline: MTLRenderPipelineState
     private let blitPipeline: MTLRenderPipelineState
@@ -108,11 +107,9 @@ public final class MetalRenderer {
         var pad: Float = 0
     }
 
-    private struct CloudMaskUniformsGPU {
+    private struct CloudMaskRegionUniformsGPU {
         var resolution: SIMD2<Float>
-        var expandPx: Float
-        var pad: Float = 0
-        var excludeRect: SIMD4<Float>
+        var pad: SIMD2<Float> = .zero
     }
 
     // Cached Contours state (GPU-private, never mutates WorkspaceState)
@@ -233,8 +230,7 @@ public final class MetalRenderer {
         self.artifactTexturePipeline = try makePipe(vertex: "artifactVertex", fragment: "artifactTextureFragment", blending: true)
         self.kawaseDownPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "kawaseDownFragment", blending: false)
         self.kawaseUpPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "kawaseUpFragment", blending: false)
-        self.cloudMaskTextPipeline = try makeMaxMaskPipe(vertex: "cloudMaskTextVertex", fragment: "cloudMaskCoverageFragment")
-        self.cloudMaskUIPipeline = try makeMaxMaskPipe(vertex: "cloudMaskUIVertex", fragment: "cloudMaskCoverageFragment")
+        self.cloudMaskRegionPipeline = try makeMaxMaskPipe(vertex: "cloudMaskRegionVertex", fragment: "cloudMaskRegionFragment")
         self.cloudMaskBlurPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "cloudMaskBlurFragment", pixelFormat: .r8Unorm, blending: false)
         self.contentCloudCompositePipeline = try makePipe(vertex: "fullscreenVertex", fragment: "contentCloudCompositeFragment", blending: true)
         self.blitPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "blitSceneFragment", blending: true)
@@ -752,7 +748,7 @@ public final class MetalRenderer {
         // === PASS 0A: Living Atmospheric Backdrop ===
         // Skipped completely when collapsed into transparent Ambient Floating Sky (`backdropAlpha < 0.005`).
         // Only sharp-silhouette styles (`.fold`, `.horizon`) lazily allocate/render at half-res (w/2 × h/2);
-        // smooth volumetric styles (`.void`, `.aurora`, `.caustics`, `.contours`) stay at quarter-res (w/4 × h/4).
+        // smooth volumetric styles (`.void`, `.aurora`, `.caustics`) stay at quarter-res (w/4 × h/4).
         let needsSharpBackdrop = (scene.backdropConfig.style == .fold || scene.backdropConfig.style == .horizon)
         if needsSharpBackdrop, backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot {
             let sw = max(pxW / 2, 2)
@@ -863,16 +859,13 @@ public final class MetalRenderer {
             }
         }
 
-        // === PASS 2.5: Automatic Open-Canvas Coverage Raster + Unclipped 1/8-Res Soft-Cloud Blur ===
-        // Rasterizes visible `.nativeArtifact` (excluding bounded Terminal PTY) + `.base` text & solid UI quads
-        // into a tiny 1/8-res `R8Unorm` mask, then runs 4 unclipped Kawase passes so optical depth-of-field
-        // clouds flow organically behind all open-flow content with zero scissor edges or per-row staircases.
+        // === PASS 2.5: Unified Content-Column Mist Raster + Unclipped 1/8-Res Wide Kawase Cloud ===
+        // Rasterizes semantic open-canvas content-column regions (`scene.cloudRegions`) into a single 1/8-res
+        // `R8Unorm` field with `.max` blending, then runs 4 wide unclipped Kawase passes so adjacent columns melt
+        // into one serene atmospheric cloud — zero scissor walls, zero per-word staggering, and zero hover bulging.
         var activeCloudMaskTex: MTLTexture? = nil
-        let nativeRange = batchRanges[RenderLayer.nativeArtifact.rawValue]
-        let baseRange = batchRanges[RenderLayer.base.rawValue]
-        let hasOpenCanvasContent = (nativeRange.uiCount > 0 || nativeRange.textCount > 0
-            || baseRange.uiCount > 0 || baseRange.textCount > 0)
-        if backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot, contoursBlurTex != nil, hasOpenCanvasContent,
+        let cloudRegions = scene.cloudRegions
+        if backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot, contoursBlurTex != nil, !cloudRegions.isEmpty,
            let (maskA, maskB) = ensureContentCloudMasks(pxW: pxW, pxH: pxH) {
             let mrp = MTLRenderPassDescriptor()
             mrp.colorAttachments[0].texture = maskA
@@ -881,26 +874,15 @@ public final class MetalRenderer {
             mrp.colorAttachments[0].storeAction = .store
             var maskEncoded = false
             if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: mrp) {
-                let excludeRectPx: SIMD4<Float> = scene.terminalSlotRectPt.map {
-                    SIMD4<Float>(Float($0.minX) * scale, Float($0.minY) * scale, Float($0.width) * scale, Float($0.height) * scale)
-                } ?? .zero
-                var maskU = CloudMaskUniformsGPU(
-                    resolution: SIMD2<Float>(Float(pxW), Float(pxH)),
-                    expandPx: 7.0 * scale,
-                    excludeRect: excludeRectPx
-                )
-                for layerRange in [nativeRange, baseRange] {
-                    if layerRange.uiCount > 0 {
-                        enc.setRenderPipelineState(cloudMaskUIPipeline)
-                        enc.setVertexBuffer(uiBuffers[currentSlot], offset: layerRange.uiOffset * MemoryLayout<UIInstanceGPU>.stride, index: 0)
-                        enc.setVertexBytes(&maskU, length: MemoryLayout<CloudMaskUniformsGPU>.stride, index: 1)
-                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: layerRange.uiCount)
-                    }
-                    if layerRange.textCount > 0 {
-                        enc.setRenderPipelineState(cloudMaskTextPipeline)
-                        enc.setVertexBuffer(textBuffers[currentSlot], offset: layerRange.textOffset * MemoryLayout<TextVertexGPU>.stride, index: 0)
-                        enc.setVertexBytes(&maskU, length: MemoryLayout<CloudMaskUniformsGPU>.stride, index: 1)
-                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: layerRange.textCount)
+                var maskU = CloudMaskRegionUniformsGPU(resolution: SIMD2<Float>(Float(pxW), Float(pxH)))
+                // Cap batch size cleanly under Metal's 4 KiB `setVertexBytes` limit (64 * 32B = 2048B)
+                let count = min(cloudRegions.count, 64)
+                enc.setRenderPipelineState(cloudMaskRegionPipeline)
+                cloudRegions.withUnsafeBufferPointer { ptr in
+                    if let base = ptr.baseAddress, count > 0 {
+                        enc.setVertexBytes(base, length: count * MemoryLayout<CloudRegionGPU>.stride, index: 0)
+                        enc.setVertexBytes(&maskU, length: MemoryLayout<CloudMaskRegionUniformsGPU>.stride, index: 1)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: count)
                     }
                 }
                 enc.endEncoding()
@@ -909,7 +891,7 @@ public final class MetalRenderer {
 
             if maskEncoded {
                 let offsetScale = max(0.5, min(1.25, scale * 0.5))
-                let blurOffsets: [Float] = [1.2 * offsetScale, 2.2 * offsetScale, 3.4 * offsetScale, 4.6 * offsetScale]
+                let blurOffsets: [Float] = [1.6 * offsetScale, 3.0 * offsetScale, 4.6 * offsetScale, 6.4 * offsetScale]
                 var srcTex = maskA
                 var dstTex = maskB
                 var blurOK = true

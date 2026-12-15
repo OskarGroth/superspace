@@ -4,7 +4,7 @@
 import { Store } from './state/store.ts';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
-export type BackgroundStyle = 'contours' | 'depth' | 'quiet' | 'solid';
+export type BackgroundStyle = 'depth' | 'quiet' | 'solid';
 export type CompanionEyeColor =
   | 'glacier'
   | 'emerald'
@@ -133,7 +133,7 @@ const EXPRESSIVITY_KEY = 'superspace.expressivity';
 const IDLE_STYLE_KEY = 'superspace.idleStyle';
 
 export const themeStore = new Store<ThemePreference>('system');
-export const backgroundStore = new Store<BackgroundStyle>('contours');
+export const backgroundStore = new Store<BackgroundStyle>('quiet');
 export const eyeColorStore = new Store<CompanionEyeColor>('glacier');
 export const vesselFinishStore = new Store<CompanionVesselFinish>('obsidian');
 export const expressivityStore = new Store<CompanionExpressivity>('balanced');
@@ -212,11 +212,11 @@ function readStoredTheme(): ThemePreference {
 function readStoredBackground(): BackgroundStyle {
   try {
     const raw = localStorage.getItem(BG_KEY);
-    if (raw === 'contours' || raw === 'depth' || raw === 'quiet' || raw === 'solid') return raw;
+    if (raw === 'depth' || raw === 'quiet' || raw === 'solid') return raw;
   } catch {
-    // Private mode: default to contours.
+    // Private mode: default to quiet.
   }
-  return 'contours';
+  return 'quiet';
 }
 
 function applyToDocument(pref: ThemePreference): void {
@@ -375,8 +375,10 @@ export function applyTheme(): void {
   }
 
   const askedBg = params.get('bg');
-  if (askedBg === 'contours' || askedBg === 'depth' || askedBg === 'quiet' || askedBg === 'solid') {
+  if (askedBg === 'depth' || askedBg === 'quiet' || askedBg === 'solid') {
     setBackgroundStyle(askedBg);
+  } else if (askedBg === 'contours') {
+    setBackgroundStyle('quiet');
   } else {
     backgroundStore.set(readStoredBackground());
   }

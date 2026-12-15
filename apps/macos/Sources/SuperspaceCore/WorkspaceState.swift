@@ -2289,6 +2289,7 @@ public struct RenderScene {
     public let appWindowSlotGeo: Pass0SlotGeometry?
     public let swiftuiSlotGeo: Pass0SlotGeometry?
     public let glassBandsPx: [CGRect]
+    public let cloudRegions: [CloudRegionGPU]
     public let fullyCoveredByOpaqueSlot: Bool
     public let webSlotSizePt: CGSize?
     public let terminalGridSize: (cols: Int, rows: Int)?
@@ -2356,6 +2357,7 @@ public struct RenderScene {
         appWindowSlotGeo: Pass0SlotGeometry? = nil,
         swiftuiSlotGeo: Pass0SlotGeometry? = nil,
         glassBandsPx: [CGRect],
+        cloudRegions: [CloudRegionGPU] = [],
         fullyCoveredByOpaqueSlot: Bool,
         webSlotSizePt: CGSize?,
         terminalGridSize: (cols: Int, rows: Int)?,
@@ -2422,6 +2424,7 @@ public struct RenderScene {
         self.appWindowSlotGeo = appWindowSlotGeo
         self.swiftuiSlotGeo = swiftuiSlotGeo
         self.glassBandsPx = glassBandsPx
+        self.cloudRegions = cloudRegions
         self.fullyCoveredByOpaqueSlot = fullyCoveredByOpaqueSlot
         self.webSlotSizePt = webSlotSizePt
         self.terminalGridSize = terminalGridSize
@@ -2568,6 +2571,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var currentStreamId: String? = nil
     public var earlierCursor: String? = nil
     public var loadingEarlier: Bool = false
+    /// True from `SuperspaceClient.start` / host switch until the initial `sessions` SSE list arrives (or pairing/offline resolves).
+    public var loadingInitialSessions: Bool = false
     /// True from `selectSession` until the newly selected thread's initial SSE transcript snapshot (`reset` / `missing`) arrives.
     public var loadingSessionHistory: Bool = false
     public var entries: [ChatEntry] = []

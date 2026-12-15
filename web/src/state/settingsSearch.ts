@@ -139,7 +139,7 @@ export const SETTINGS_ITEMS: readonly SettingsItemDescriptor[] = [
     group: 'Living backdrop',
     title: 'Backdrop style',
     subtitle: 'Ambient shader atmosphere rendered behind the open workspace canvas',
-    keywords: ['backdrop', 'background', 'contours', 'depth', 'quiet', 'solid', 'canvas', 'shader', 'aurora'],
+    keywords: ['backdrop', 'background', 'depth', 'quiet', 'solid', 'canvas', 'shader', 'aurora'],
   },
 
   // Companion

@@ -91,7 +91,7 @@ public enum DiffsView {
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.86
             let washBg = mixColor(SIMD4<Float>(0.032, 0.033, 0.036, 1.0), SIMD4<Float>(0.968, 0.968, 0.972, 1.0), pal.light)
-            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
+            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
         let topPad: Float = (isFullscreenSlot && expClamped > 0.4) ? (14 + safeTopInset) : 6
@@ -107,6 +107,8 @@ public enum DiffsView {
 
         guard let changes = resolvedChanges else {
             // Normal daily-driver mode while awaiting GET /api/sessions/:id/changes
+            let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+            ctx.addCloudRegion(x: innerX - 6, y: headerY - 4, w: innerW + 12, h: 40, radius: 22, opacity: cloudOpacity)
             ctx.addSolidRect(
                 x: Float(refreshRect.minX), y: Float(refreshRect.minY), w: refreshW, h: 22,
                 radius: 11, fill: pal.activePillFill, border: .zero, borderWidth: 0,
@@ -140,6 +142,12 @@ public enum DiffsView {
         let selectedFile = selectedPath.flatMap { sel in
             changes.files.first(where: { $0.path == sel })
         } ?? changes.files.first
+        let estLines = selectedFile?.hunks.reduce(0) { $0 + 1 + $1.lines.count } ?? 0
+        let estBodyH = changes.files.isEmpty
+            ? 40.0
+            : min(max(64, ah - topPad - 10), Float(estLines) * diffLineHeightPt + 152.0)
+        let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+        ctx.addCloudRegion(x: innerX - 6, y: ay + topPad - 4, w: innerW + 12, h: estBodyH, radius: 28, opacity: cloudOpacity)
 
         let totalAdded = changes.files.reduce(0) { $0 + $1.added }
         let totalRemoved = changes.files.reduce(0) { $0 + $1.removed }

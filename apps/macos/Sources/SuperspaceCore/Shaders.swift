@@ -4,11 +4,12 @@ import Foundation
 /// Compiled via `MTLDevice.makeLibrary(source:options:)` and also validated offline with `xcrun metal`.
 ///
 /// Pipeline passes:
-/// - Pass 0A: `contoursFragment` — Multi-style calm living atmospheric backdrop (Contours, Void, Aurora; dark & light parity, zero mouse parallax).
+/// - Pass 0A: `contoursFragment` — Multi-style calm living atmospheric backdrop (Void, Aurora, Fold, Caustics, Horizon; dark & light parity, zero mouse parallax).
 /// - Pass 0B: `artifactSceneFragment` — 4 live 120Hz animated GPU stress scenes (Vivid Prism, Stark White Studio, Obsidian Void, Quad Split)
 ///            rendered inside an exact Apple-continuous squircle SDF clipping rect (16pt -> 0pt morph).
 /// - Pass 1/2: `kawaseDownFragment` & `kawaseUpFragment` — Multi-pass Dual-Kawase blur pyramid sampling the ACTUAL rendered Pass 0 framebuffer.
-/// - Pass 2.5: `cloudMaskTextVertex` / `cloudMaskUIVertex` / `cloudMaskCoverageFragment` / `cloudMaskBlurFragment` / `contentCloudCompositeFragment` —
+/// - Pass 2.5: `cloudMaskRegionVertex` / `cloudMaskRegionFragment` / `cloudMaskBlurFragment` / `contentCloudCompositeFragment` —
+///   Unified Content-Column Mist (`1/8-res R8Unorm` unclipped rounded-region mask + wide isotropic Kawase cloud).
 ///            Renderer-level 1/8-res `R8Unorm` unified soft-cloud compositing blur strictly between Living Backdrop and foreground/foreign viewports.
 /// - Pass 3A: `blitSceneFragment` — Crisp full-resolution presentation of Pass 0 scene texture.
 /// - Pass 3B: `uiSurfaceFragment` — Unified SDF rounded-rect / squircle surface renderer supporting:
@@ -70,16 +71,22 @@ struct BlurUniforms {
     float pad;
 };
 
-struct CloudMaskUniforms {
-    float2 resolution;      // full framebuffer size in pixels
-    float expandPx;         // glyph/UI screen-space expansion in full-res pixels
-    float pad;
-    float4 excludeRect;     // optional full-res pixel rect to exclude (bounded Terminal viewport); z<=0 disables
+struct CloudRegion {
+    float4 rect;            // x, y, w, h in framebuffer pixels (top-left origin, unclipped)
+    float4 params;          // x: cornerRadiusPx, y: opacity, z: 0, w: 0
 };
 
-struct CloudMaskVertexOut {
+struct CloudMaskRegionUniforms {
+    float2 resolution;      // full framebuffer size in pixels
+    float2 pad;
+};
+
+struct CloudMaskRegionOut {
     float4 position [[position]];
-    float coverage;
+    float2 localPos;        // offset from region center in full-res pixels
+    float2 halfSize;        // half width/height in full-res pixels
+    float radius;           // corner radius in full-res pixels
+    float opacity;          // region mist opacity 0..1
 };
 
 // Per-instance UI primitive (aligned to 16-byte boundaries)
@@ -89,7 +96,7 @@ struct UIInstance {
     float4 fillColor;       // rgba (base tint/solid color; mode 2: x=projA, y=packedEmote, z=headYaw, w=headPitch)
     float4 borderColor;     // rgba (rim/hairline color; mode 2: x=headRoll, y=blink[<0 auto], z=eyeGazeX, w=eyeGazeY)
     float4 params0;         // x: radius, y: borderWidth (mode 2: morph 0..1), z: mode (0=solid, 1=skyGlass, 2=livingOrb, 3=shadow), w: opacity
-    float4 params1;         // mode 0: w>0.5 excludes from Pass 2.5 cloud mask; x: lightMode, y: glassStrength (mode 1) or audioLevel (mode 2), z: time, w: projB (mode 2)
+    float4 params1;         // x: lightMode, y: glassStrength (mode 1) or audioLevel (mode 2), z: time, w: projB (mode 2)
 };
 
 struct UIVertexOut {
@@ -190,52 +197,6 @@ inline float fbm3C2(float2 p) {
         amp *= 0.48;
     }
     return v;
-}
-
-inline float terrainHeight(float2 p, float t) {
-    float2 w = float2(
-        fbm2(p * 0.95 + float2(t * 0.08, -t * 0.05)),
-        fbm2(p * 0.95 + float2(-t * 0.06 + 3.7, t * 0.07 + 1.4))
-    );
-    float2 q = p + (w - 0.5) * 0.72;
-    float ridge1 = sin(q.x * 2.25 + q.y * 1.45 + t * 0.24) * 0.36;
-    float ridge2 = cos(q.x * 1.35 - q.y * 2.15 - t * 0.19) * 0.28;
-    float swell = fbm(q * 1.65 + float2(-t * 0.05, t * 0.04)) * 0.52;
-    return ridge1 + ridge2 + swell;
-}
-
-inline float2 bokehPlane(
-    float2 p,
-    float scale,
-    float t,
-    float2 drift,
-    float density,
-    float minR,
-    float maxR,
-    float softness,
-    float ringStrength
-) {
-    float2 sp = p * scale + drift * t;
-    float2 cell = floor(sp);
-    float2 f = fract(sp);
-    float rnd = hash21(cell + scale * 13.7);
-    if (rnd < density) return float2(0.0);
-
-    float2 jitter = hash22(cell + float2(scale * 3.1, 19.4));
-    float2 center = 0.25 + 0.50 * jitter + 0.03 * float2(
-        sin(t * 0.42 + jitter.x * 6.2831),
-        cos(t * 0.36 + jitter.y * 6.2831)
-    );
-    float d = length(f - center);
-    float r = mix(minR, maxR, fract(rnd * 17.31));
-    float twinkle = 0.68 + 0.32 * sin(t * 1.05 + rnd * 29.0);
-    float disc = smoothstep(r, r * softness, d);
-    float rimDelta = (d - r * 0.84) / max(r * 0.19, 0.001);
-    float rim = exp(-(rimDelta * rimDelta)) * ringStrength * smoothstep(r * 1.18, r * 0.88, d);
-    float halo = exp(-(d * d) / max(r * r * 1.05, 0.0001)) * 0.42;
-    float intensity = (disc * 0.62 + rim + halo * 0.46) * twinkle * smoothstep(density, 1.0, rnd);
-    float warmMask = step(0.45, fract(rnd * 43.17));
-    return float2(intensity * (1.0 - warmMask), intensity * warmMask);
 }
 
 // Apple-style continuous squircle / superellipse rounded-rectangle SDF.
@@ -957,77 +918,6 @@ inline float3 shadeAuroraLight(
     return mix(mix(u_bg, u_primary, 0.14), lightCol, 0.88 + 0.12 * vignette);
 }
 
-inline float3 shadeContoursDark(
-    float2 uv,
-    float aspect,
-    float hC,
-    float diffKey,
-    float diffRim,
-    float specKey,
-    float specRim,
-    float fresnel,
-    float fineContour,
-    float majorContour,
-    float glassRibbon,
-    float ribbonStrength,
-    float2 bokehFar,
-    float2 bokehMid,
-    float horizonGlow,
-    float horizonBand,
-    float pulse,
-    float3 u_bg,
-    float3 u_primary,
-    float3 u_secondary,
-    float3 u_accent
-) {
-    float3 darkCol = mix(u_bg * 0.68, u_bg * 1.25, horizonBand * 0.58);
-    darkCol += u_primary * (0.30 + diffKey * 0.72 + fresnel * 0.34);
-    darkCol += u_secondary * (diffRim * 0.62 + horizonGlow * 0.28 + smoothstep(-0.25, 0.55, hC) * 0.24);
-    darkCol += u_accent * (specKey * 0.52 + specRim * 0.68 + horizonGlow * (0.20 + 0.08 * pulse));
-    float3 darkContourCol = mix(u_primary * 1.9 + float3(0.18, 0.22, 0.30), u_accent * 1.65 + float3(0.24, 0.22, 0.26), 0.52);
-    darkCol += darkContourCol * ((fineContour * 0.22 + majorContour * 0.28 + glassRibbon * 0.24) * ribbonStrength);
-    float3 darkCoolOrb = mix(u_primary * 2.3 + float3(0.24, 0.30, 0.42), float3(0.84, 0.92, 1.0), 0.52);
-    float3 darkWarmOrb = mix(u_accent * 2.0 + float3(0.28, 0.22, 0.16), float3(1.0, 0.88, 0.74), 0.50);
-    darkCol += darkCoolOrb * (bokehFar.x * 0.38 + bokehMid.x * 0.20);
-    darkCol += darkWarmOrb * (bokehFar.y * 0.38 + bokehMid.y * 0.20);
-    float vignette = 1.0 - smoothstep(0.54, 1.48, length((uv - 0.5) * float2(aspect * 0.68, 1.0)));
-    return mix(u_bg * 0.54, darkCol, 0.78 + 0.22 * vignette);
-}
-
-inline float3 shadeContoursLight(
-    float hC,
-    float diffKey,
-    float diffRim,
-    float specKey,
-    float specRim,
-    float fresnel,
-    float fineContour,
-    float majorContour,
-    float glassRibbon,
-    float ribbonStrength,
-    float2 bokehFar,
-    float2 bokehMid,
-    float horizonGlow,
-    float horizonBand,
-    float3 u_bg,
-    float3 u_primary,
-    float3 u_secondary,
-    float3 u_accent
-) {
-    float3 lightShadow = mix(u_primary, u_secondary, 0.42);
-    float3 lightHighlight = mix(u_accent, float3(1.0, 0.995, 0.99), 0.55);
-    float3 lightCol = mix(u_bg, lightShadow, clamp((1.0 - diffKey) * 0.62 + smoothstep(0.45, -0.35, hC) * 0.26, 0.0, 0.72));
-    lightCol = mix(lightCol, u_secondary, clamp(diffRim * 0.38 + fresnel * 0.24, 0.0, 0.52));
-    lightCol = mix(lightCol, lightHighlight, clamp(specKey * 0.58 + specRim * 0.52 + horizonGlow * 0.42 + horizonBand * 0.16, 0.0, 0.82));
-    float3 lightContourDark = mix(u_primary * 0.68, float3(0.32, 0.38, 0.48), 0.38);
-    float contourMax = min(0.42 * max(ribbonStrength, 1.0), 0.72);
-    float ribbonMax = min(0.40 * max(ribbonStrength, 1.0), 0.64);
-    lightCol = mix(lightCol, lightContourDark, clamp((fineContour * 0.22 + majorContour * 0.26) * ribbonStrength, 0.0, contourMax));
-    lightCol = mix(lightCol, float3(1.0), clamp(glassRibbon * 0.34 * ribbonStrength, 0.0, ribbonMax));
-    float lightDust = (bokehFar.x + bokehFar.y) * 0.22 + (bokehMid.x + bokehMid.y) * 0.16;
-    return mix(lightCol, float3(1.0, 0.995, 0.985), clamp(lightDust, 0.0, 0.34));
-}
-
 fragment float4 contoursFragment(
     FullscreenOut in [[stage_in]],
     constant ContoursUniforms &u [[buffer(0)]]
@@ -1040,7 +930,7 @@ fragment float4 contoursFragment(
     float t = u.time;
 
     // Uniform-encoded backdrop parameters (100% ABI-compatible with existing ContoursUniformsGPU):
-    // - u.bg.a: style selector (<= 1 = Contours, 2 = Void, 3 = Aurora, 4 = Fold, 5 = Caustics, 6 = Horizon)
+    // - u.bg.a: style selector (2/default = Void, 3 = Aurora, 4 = Fold, 5 = Caustics, 6 = Horizon)
     // - u.primary.a: ribbon / atmosphere intensity (0.0..2.0, default 1.0)
     int style = int(round(u.bg.a));
     float ribbonStrength = clamp(u.primary.a, 0.0, 2.0);
@@ -1055,31 +945,7 @@ fragment float4 contoursFragment(
 
     float3 col;
 
-    if (style == 2) {
-        // Style 2: Void — Ultra-calm minimal obsidian / alabaster horizon atmosphere
-        float glowStrength = mix(0.65, 1.35, clamp(ribbonStrength * 0.5, 0.0, 1.0));
-        float breath = 1.0 + 0.045 * sin(t * 0.28) + u.pulse * (0.08 * sin(t * 1.4) + 0.06);
-        float2 driftA = float2(sin(t * 0.07) * 0.09, cos(t * 0.05) * 0.035);
-        float2 driftB = float2(cos(t * 0.06 + 1.4) * 0.11, sin(t * 0.045 + 0.8) * 0.045);
-
-        float2 dPrimary = (uv - float2(0.50, 0.14) - driftA) * float2(aspect * 0.58, 1.15);
-        float primaryGlow = exp(-dot(dPrimary, dPrimary) * 1.65) * breath;
-
-        float2 dSecondary = (uv - float2(0.64, 0.78) - driftB) * float2(aspect * 0.52, 1.05);
-        float secondaryGlow = exp(-dot(dSecondary, dSecondary) * 1.45) * (0.92 + 0.08 * cos(t * 0.21));
-
-        float vertGrad = smoothstep(0.0, 1.0, uv.y);
-
-        if (u.lightMode <= 0.001) {
-            col = shadeVoidDark(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
-        } else if (u.lightMode >= 0.999) {
-            col = shadeVoidLight(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
-        } else {
-            float3 darkCol = shadeVoidDark(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
-            float3 lightCol = shadeVoidLight(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
-            col = mix(darkCol, lightCol, u.lightMode);
-        }
-    } else if (style == 3) {
+    if (style == 3) {
         // Style 3: Aurora — Slow sculptural volumetric silk aurora curtains
         float2 flow1 = float2(p.x * 0.85 + t * 0.045, p.y * 0.55 - t * 0.025);
         float warpA = fbm(flow1 * 1.15) - 0.5;
@@ -1138,81 +1004,27 @@ fragment float4 contoursFragment(
         col = renderOpalHorizon(zUv, aspect, livingTime, u.lightMode, activePulse, ribbonStrength);
         col = applyBackdropPaletteTint(col, u.lightMode, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
     } else {
-        // Style 1 (default): Contours — 3D sculpted topographic glass-ribbon terrain
-        float persp = mix(1.55, 0.78, smoothstep(0.0, 1.0, uv.y));
-        float2 p3d = float2(p.x * persp, (uv.y - 0.35) * persp * 1.35);
+        // Style 2 (default): Void — Ultra-calm minimal obsidian / alabaster horizon atmosphere
+        float glowStrength = mix(0.65, 1.35, clamp(ribbonStrength * 0.5, 0.0, 1.0));
+        float breath = 1.0 + 0.045 * sin(t * 0.28) + u.pulse * (0.08 * sin(t * 1.4) + 0.06);
+        float2 driftA = float2(sin(t * 0.07) * 0.09, cos(t * 0.05) * 0.035);
+        float2 driftB = float2(cos(t * 0.06 + 1.4) * 0.11, sin(t * 0.045 + 0.8) * 0.045);
 
-        // Hardware screen-space derivatives with full perspective Jacobian chain rule
-        float hC = terrainHeight(p3d, t);
-        float dpx = dfdx(p3d.x);
-        float dpy = dfdy(p3d.y);
-        float dpx_dy = dfdy(p3d.x);
-        float dh_dpx = dfdx(hC) / (abs(dpx) > 1e-4 ? dpx : (dpx >= 0.0 ? 1e-4 : -1e-4));
-        float dh_dpy = (dfdy(hC) - dh_dpx * dpx_dy) / (abs(dpy) > 1e-4 ? dpy : (dpy >= 0.0 ? 1e-4 : -1e-4));
-        float3 normal = normalize(float3(-dh_dpx * 0.52, -dh_dpy * 0.52, 1.0));
+        float2 dPrimary = (uv - float2(0.50, 0.14) - driftA) * float2(aspect * 0.58, 1.15);
+        float primaryGlow = exp(-dot(dPrimary, dPrimary) * 1.65) * breath;
 
-        float3 keyDir = normalize(float3(-0.48, 0.56, 0.68));
-        float3 rimDir = normalize(float3(0.62, -0.44, 0.42));
-        float3 viewDir = normalize(float3(-p.x * 0.22, -p.y * 0.22, 1.0));
+        float2 dSecondary = (uv - float2(0.64, 0.78) - driftB) * float2(aspect * 0.52, 1.05);
+        float secondaryGlow = exp(-dot(dSecondary, dSecondary) * 1.45) * (0.92 + 0.08 * cos(t * 0.21));
 
-        float diffKey = max(dot(normal, keyDir), 0.0);
-        float diffRim = max(dot(normal, rimDir), 0.0);
-        float3 halfKey = normalize(keyDir + viewDir);
-        float3 halfRim = normalize(rimDir + viewDir);
-        float specKey = pow(max(dot(normal, halfKey), 0.0), 22.0);
-        float specRim = pow(max(dot(normal, halfRim), 0.0), 34.0);
-        float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 2.8);
-
-        // Anti-aliased 1px topographic contours via hardware derivatives (fwidth)
-        float contourFreq = 11.5;
-        float contourVal = hC * contourFreq;
-        float contourDist = abs(fract(contourVal - 0.5) - 0.5) / max(fwidth(contourVal), 0.001);
-        float fineContour = 1.0 - smoothstep(0.35, 1.45, contourDist);
-
-        float majorVal = hC * (contourFreq * 0.25);
-        float majorDist = abs(fract(majorVal - 0.5) - 0.5) / max(fwidth(majorVal), 0.001);
-        float majorContour = 1.0 - smoothstep(0.45, 1.85, majorDist);
-
-        float ribbonCoord = p3d.y * 3.8 + hC * 3.2 + sin(p3d.x * 1.6 + t * 0.22) * 0.65;
-        float ribbonLine = abs(fract(ribbonCoord - 0.5) - 0.5) / max(fwidth(ribbonCoord), 0.001);
-        float glassRibbon = (1.0 - smoothstep(0.6, 2.6, ribbonLine)) * (0.35 + 0.65 * fresnel);
-
-        float2 bokehFar = bokehPlane(p, 8.2, t, float2(0.015, -0.045), 0.56, 0.018, 0.042, 0.42, 0.0);
-        float2 bokehMid = bokehPlane(p, 3.9, t, float2(0.026, -0.075), 0.62, 0.045, 0.095, 0.28, 0.18);
-
-        float2 horizonCenter = float2(0.0, -0.36);
-        float horizonDist = length((uv - 0.5 - horizonCenter) * float2(aspect * 0.62, 1.08));
-        float breath = 1.0 + u.pulse * (0.12 * sin(t * 1.6) + 0.10);
-        float horizonGlow = exp(-horizonDist * horizonDist * 2.3) * breath;
-        float horizonBand = smoothstep(0.76, 0.0, uv.y);
+        float vertGrad = smoothstep(0.0, 1.0, uv.y);
 
         if (u.lightMode <= 0.001) {
-            col = shadeContoursDark(
-                uv, aspect, hC, diffKey, diffRim, specKey, specRim, fresnel,
-                fineContour, majorContour, glassRibbon, ribbonStrength,
-                bokehFar, bokehMid, horizonGlow, horizonBand, u.pulse,
-                u_bg, u_primary, u_secondary, u_accent
-            );
+            col = shadeVoidDark(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
         } else if (u.lightMode >= 0.999) {
-            col = shadeContoursLight(
-                hC, diffKey, diffRim, specKey, specRim, fresnel,
-                fineContour, majorContour, glassRibbon, ribbonStrength,
-                bokehFar, bokehMid, horizonGlow, horizonBand,
-                u_bg, u_primary, u_secondary, u_accent
-            );
+            col = shadeVoidLight(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
         } else {
-            float3 darkCol = shadeContoursDark(
-                uv, aspect, hC, diffKey, diffRim, specKey, specRim, fresnel,
-                fineContour, majorContour, glassRibbon, ribbonStrength,
-                bokehFar, bokehMid, horizonGlow, horizonBand, u.pulse,
-                u_bg, u_primary, u_secondary, u_accent
-            );
-            float3 lightCol = shadeContoursLight(
-                hC, diffKey, diffRim, specKey, specRim, fresnel,
-                fineContour, majorContour, glassRibbon, ribbonStrength,
-                bokehFar, bokehMid, horizonGlow, horizonBand,
-                u_bg, u_primary, u_secondary, u_accent
-            );
+            float3 darkCol = shadeVoidDark(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
+            float3 lightCol = shadeVoidLight(uv, aspect, t, primaryGlow, secondaryGlow, vertGrad, glowStrength, u.secondary.a, u_bg, u_primary, u_secondary, u_accent);
             col = mix(darkCol, lightCol, u.lightMode);
         }
     }
@@ -1549,149 +1361,40 @@ fragment float4 kawaseUpFragment(
 }
 
 // ============================================================================
-// Pass 2.5 — Renderer-Level Unified Soft-Cloud Compositing Blur (`R8Unorm`)
+// Pass 2.5 — Unified Content-Column Mist Compositing Blur (`R8Unorm`)
 // ============================================================================
 
-vertex CloudMaskVertexOut cloudMaskTextVertex(
-    uint vid [[vertex_id]],
-    const device TextVertex *verts [[buffer(0)]],
-    constant CloudMaskUniforms &u [[buffer(1)]]
-) {
-    CloudMaskVertexOut out;
-    uint base = (vid / 6) * 6;
-    uint localVid = vid - base;
-
-    TextVertex v0 = verts[base + 0];
-    TextVertex v4 = verts[base + 4];
-
-    float alpha = v0.color.a;
-    if (alpha <= 0.02) {
-        out.position = float4(-2.0, -2.0, 0.0, 1.0);
-        out.coverage = 0.0;
-        return out;
-    }
-
-    float2 pMin = min(v0.pos, v4.pos);
-    float2 pMax = max(v0.pos, v4.pos);
-
-    // Respect per-glyph clipRect so clipped scrolled-off text never creates ghost clouds
-    if (v0.clipRect.z > 0.0 && v0.clipRect.w > 0.0) {
-        pMin = max(pMin, v0.clipRect.xy);
-        pMax = min(pMax, v0.clipRect.xy + v0.clipRect.zw);
-        if (pMin.x >= pMax.x || pMin.y >= pMax.y) {
-            out.position = float4(-2.0, -2.0, 0.0, 1.0);
-            out.coverage = 0.0;
-            return out;
-        }
-    }
-
-    // Exclude bounded foreign viewports (e.g. Terminal PTY) so opaque viewports stay halo-free
-    if (u.excludeRect.z > 0.0 && u.excludeRect.w > 0.0) {
-        float2 center = (pMin + pMax) * 0.5;
-        if (center.x >= u.excludeRect.x && center.x <= u.excludeRect.x + u.excludeRect.z &&
-            center.y >= u.excludeRect.y && center.y <= u.excludeRect.y + u.excludeRect.w) {
-            out.position = float4(-2.0, -2.0, 0.0, 1.0);
-            out.coverage = 0.0;
-            return out;
-        }
-    }
-
-    // Expand slightly (~6-8pt) so adjacent glyphs & text rows merge smoothly into one organic cloud
-    float2 expMin = pMin - float2(u.expandPx, u.expandPx * 1.15);
-    float2 expMax = pMax + float2(u.expandPx, u.expandPx * 1.15);
-
-    float2 px;
-    switch (localVid) {
-        case 0: px = float2(expMin.x, expMin.y); break;
-        case 1: px = float2(expMax.x, expMin.y); break;
-        case 2: px = float2(expMin.x, expMax.y); break;
-        case 3: px = float2(expMax.x, expMin.y); break;
-        case 4: px = float2(expMax.x, expMax.y); break;
-        default: px = float2(expMin.x, expMax.y); break;
-    }
-
-    float2 ndc = float2(
-        (px.x / max(u.resolution.x, 1.0)) * 2.0 - 1.0,
-        1.0 - (px.y / max(u.resolution.y, 1.0)) * 2.0
-    );
-    out.position = float4(ndc, 0.0, 1.0);
-    out.coverage = smoothstep(0.02, 0.35, alpha);
-    return out;
-}
-
-vertex CloudMaskVertexOut cloudMaskUIVertex(
+vertex CloudMaskRegionOut cloudMaskRegionVertex(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
-    const device UIInstance *instances [[buffer(0)]],
-    constant CloudMaskUniforms &u [[buffer(1)]]
+    const device CloudRegion *regions [[buffer(0)]],
+    constant CloudMaskRegionUniforms &u [[buffer(1)]]
 ) {
-    CloudMaskVertexOut out;
-    UIInstance inst = instances[iid];
-
-    int mode = int(round(inst.params0.z));
-    float opacity = inst.params0.w;
-
-    // Skip legacy Mode 5 content blur, Mode 3 shadows, Mode 4 smoke halos, and explicitly opted-out backdrop washes
-    if (mode == 5 || mode == 3 || mode == 4 || (mode == 0 && inst.params1.w > 0.5)) {
+    CloudMaskRegionOut out;
+    CloudRegion r = regions[iid];
+    float opacity = clamp(r.params.y, 0.0, 1.0);
+    if (opacity <= 0.01 || r.rect.z <= 1.0 || r.rect.w <= 1.0) {
         out.position = float4(-2.0, -2.0, 0.0, 1.0);
-        out.coverage = 0.0;
-        return out;
-    }
-    if (opacity <= 0.02 || (mode == 0 && inst.fillColor.a <= 0.02)) {
-        out.position = float4(-2.0, -2.0, 0.0, 1.0);
-        out.coverage = 0.0;
-        return out;
-    }
-    // Skip full-viewport dimming / fullscreen wash rects (>92% of viewport)
-    if (inst.rect.z > u.resolution.x * 0.92 && inst.rect.w > u.resolution.y * 0.92) {
-        out.position = float4(-2.0, -2.0, 0.0, 1.0);
-        out.coverage = 0.0;
-        return out;
-    }
-    // Skip whisper hairlines (<= 2px thick)
-    if (inst.rect.z <= 2.0 || inst.rect.w <= 2.0) {
-        out.position = float4(-2.0, -2.0, 0.0, 1.0);
-        out.coverage = 0.0;
+        out.localPos = float2(0.0);
+        out.halfSize = float2(1.0);
+        out.radius = 0.0;
+        out.opacity = 0.0;
         return out;
     }
 
-    float2 pMin = inst.rect.xy;
-    float2 pMax = inst.rect.xy + inst.rect.zw;
-
-    // Respect clipRect so scrolled-off UI panels never create ghost clouds
-    if (inst.clipRect.z > 0.0 && inst.clipRect.w > 0.0) {
-        pMin = max(pMin, inst.clipRect.xy);
-        pMax = min(pMax, inst.clipRect.xy + inst.clipRect.zw);
-        if (pMin.x >= pMax.x || pMin.y >= pMax.y) {
-            out.position = float4(-2.0, -2.0, 0.0, 1.0);
-            out.coverage = 0.0;
-            return out;
-        }
-    }
-
-    // Exclude bounded foreign viewports (e.g. Terminal PTY)
-    if (u.excludeRect.z > 0.0 && u.excludeRect.w > 0.0) {
-        float2 center = (pMin + pMax) * 0.5;
-        if (center.x >= u.excludeRect.x && center.x <= u.excludeRect.x + u.excludeRect.z &&
-            center.y >= u.excludeRect.y && center.y <= u.excludeRect.y + u.excludeRect.w) {
-            out.position = float4(-2.0, -2.0, 0.0, 1.0);
-            out.coverage = 0.0;
-            return out;
-        }
-    }
-
-    float pad = u.expandPx * 0.65;
-    float2 expMin = pMin - float2(pad);
-    float2 expMax = pMax + float2(pad);
+    float2 pMin = r.rect.xy;
+    float2 pMax = r.rect.xy + r.rect.zw;
+    float2 center = (pMin + pMax) * 0.5;
+    float2 halfSize = r.rect.zw * 0.5;
 
     float2 px;
     switch (vid) {
-        case 0: px = float2(expMin.x, expMin.y); break;
-        case 1: px = float2(expMax.x, expMin.y); break;
-        case 2: px = float2(expMin.x, expMax.y); break;
-        case 3: px = float2(expMax.x, expMin.y); break;
-        case 4: px = float2(expMax.x, expMax.y); break;
-        default: px = float2(expMin.x, expMax.y); break;
+        case 0: px = float2(pMin.x, pMin.y); break;
+        case 1: px = float2(pMax.x, pMin.y); break;
+        case 2: px = float2(pMin.x, pMax.y); break;
+        case 3: px = float2(pMax.x, pMin.y); break;
+        case 4: px = float2(pMax.x, pMax.y); break;
+        default: px = float2(pMin.x, pMax.y); break;
     }
 
     float2 ndc = float2(
@@ -1699,14 +1402,19 @@ vertex CloudMaskVertexOut cloudMaskUIVertex(
         1.0 - (px.y / max(u.resolution.y, 1.0)) * 2.0
     );
     out.position = float4(ndc, 0.0, 1.0);
-    out.coverage = smoothstep(0.02, 0.25, opacity);
+    out.localPos = px - center;
+    out.halfSize = halfSize;
+    out.radius = min(r.params.x, min(halfSize.x, halfSize.y));
+    out.opacity = opacity;
     return out;
 }
 
-fragment float cloudMaskCoverageFragment(
-    CloudMaskVertexOut in [[stage_in]]
+fragment float cloudMaskRegionFragment(
+    CloudMaskRegionOut in [[stage_in]]
 ) {
-    return in.coverage;
+    float d = sdSquircle(in.localPos, in.halfSize, in.radius);
+    float cov = smoothstep(4.0, -4.0, d) * in.opacity;
+    return cov;
 }
 
 fragment float cloudMaskBlurFragment(
@@ -1738,7 +1446,8 @@ fragment float4 contentCloudCompositeFragment(
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float2 uv = in.uv;
     float maskVal = maskTex.sample(s, uv).r;
-    float alpha = smoothstep(0.03, 0.36, maskVal) * clamp(cloudOpacity, 0.0, 1.0);
+    // Wide, velvety atmospheric mist falloff (zero sharp rectangle edges or stair-steps)
+    float alpha = smoothstep(0.02, 0.78, maskVal) * clamp(cloudOpacity, 0.0, 1.0);
     if (alpha <= 0.002) discard_fragment();
 
     float2 dUV = float2(0.0028, 0.0044);

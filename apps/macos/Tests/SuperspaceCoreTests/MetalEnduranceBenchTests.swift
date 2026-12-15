@@ -255,7 +255,7 @@ final class MetalEnduranceBenchTests: XCTestCase {
         state.themeSpring.snap(to: 0.0)
         state.expansionSpring.snap(to: 0.0)
         state.spaceSummonSpring.snap(to: 1.0)
-        state.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian, speed: 1.0, zoom: 1.55, ribbonIntensity: 1.0)
+        state.backdropConfig = BackdropConfig(style: .caustics, environment: .obsidian, speed: 1.0, zoom: 1.55, ribbonIntensity: 1.0)
 
         let startMem = MemorySnapshot.capture(device: device)
         var peakPhysMB = startMem.physFootprintMB
@@ -904,7 +904,7 @@ final class MetalEnduranceBenchTests: XCTestCase {
         state.themeSpring.snap(to: 0.0)
         state.expansionSpring.snap(to: 0.0)
         state.spaceSummonSpring.snap(to: 1.0)
-        state.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian, speed: 1.0, zoom: 1.55, ribbonIntensity: 1.0)
+        state.backdropConfig = BackdropConfig(style: .caustics, environment: .obsidian, speed: 1.0, zoom: 1.55, ribbonIntensity: 1.0)
         state.entries = [
             ChatEntry(id: "u1", kind: "user", text: "Hello", toolName: nil, isError: false),
             ChatEntry(id: "a1", kind: "assistant", text: "World", toolName: nil, isError: false)
@@ -977,7 +977,7 @@ final class MetalEnduranceBenchTests: XCTestCase {
         )
 
         // Small nonzero speed (0.0005 > 0) must still advance when dt >= 1/20
-        state.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian, speed: 0.0005, zoom: 1.55, ribbonIntensity: 1.0)
+        state.backdropConfig = BackdropConfig(style: .caustics, environment: .obsidian, speed: 0.0005, zoom: 1.55, ribbonIntensity: 1.0)
         stepAndEncode(dt: 0.0)
         let afterTinySpeed = renderer.contoursPassRenderCount
         stepAndEncode(dt: 0.1)

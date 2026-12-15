@@ -149,13 +149,15 @@ public enum FileViewerView {
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.86
             let washBg = mixColor(SIMD4<Float>(0.032, 0.033, 0.036, 1.0), SIMD4<Float>(0.968, 0.968, 0.972, 1.0), pal.light)
-            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
+            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
         let topPad: Float = (isFullscreenSlot && expClamped > 0.4) ? (14 + safeTopInset) : 8
         let innerX = ax + 14
         let innerW = max(120, aw - 28)
         let headerY = ay + topPad
+        let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+        ctx.addCloudRegion(x: innerX - 6, y: headerY - 4, w: innerW + 12, h: max(64, ah - topPad - 10), radius: 28, opacity: cloudOpacity)
 
         let subtleChipFill = mixColor(
             SIMD4<Float>(1, 1, 1, 0.062),

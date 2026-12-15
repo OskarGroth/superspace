@@ -94,6 +94,12 @@ public enum ChatView {
 
         // Positioned cleanly at `y = 14 + topInset` so it never collides with the top-edge whisper cue.
         let headerY = 14 + topInset + driftY * 0.25
+        let hasParentCrumb = (state.activeSession?.parentOrReviewId != nil)
+        ctx.addCloudRegion(
+            x: cx + 10, y: headerY - 6,
+            w: max(60, cw - 20), h: hasParentCrumb ? 48 : 34,
+            radius: 22, opacity: splitChatAlpha
+        )
 
         // Chat header right-side controls: Archive, Stop (when working), Permission Mode pill
         var headerRightX = cx + cw - 14
@@ -963,14 +969,28 @@ public enum ChatView {
         let startY = threadTop + max(0, threadH - totalContentH) - Float(max(0, totalContentH - threadH)) + effectiveScrollY + driftY
         let visibleBlocks = resolvedVisible.blocks
 
+        // Unified content-column mist behind the visible chat stream (empty-stage Ari hero stays over sharp backdrop)
+        if splitChatAlpha > 0.02, let firstBlk = visibleBlocks.first, let lastBlk = visibleBlocks.last {
+            let firstY = max(threadTop - 4, startY + firstBlk.yOffset - ChatVirtualizer.topPaddingPt - 4)
+            let lastBottom = min(threadBottom, startY + lastBlk.yOffset + lastBlk.height - ChatVirtualizer.topPaddingPt + 6)
+            if lastBottom > firstY + 8 {
+                ctx.addCloudRegion(
+                    x: cx + 12, y: firstY,
+                    w: max(60, cw - 24), h: lastBottom - firstY,
+                    radius: 28, opacity: splitChatAlpha
+                )
+            }
+        }
+
         // Empty-Stage Living Glass Companion Hero anchor: ChatView computes the centered 116pt anchor
         // while SkyOverlayView flies the ONE unified Living Glass sphere smoothly between Hero & Sky Capsule!
         // Never float above an active approval card (keeps approval buttons unobstructed & clickable).
-        // While switching threads (`loadingSessionHistory` with empty transient buffer), preserve the current
-        // hero state until the initial snapshot arrives so Ari never jumps out of the composer and snaps back.
+        // While cold-bootstrapping initial sessions (`loadingInitialSessions`) or switching threads
+        // (`loadingSessionHistory`) with an empty transient buffer, preserve the current hero state
+        // until the snapshot arrives so Ari never jumps out of the composer toward center and snaps back.
         let canShowHero = state.pendingRequests.isEmpty && state.livePendingCount == 0
             && splitChatAlpha > 0.05 && threadH >= 190
-        if state.loadingSessionHistory && state.entries.isEmpty && canShowHero {
+        if (state.loadingInitialSessions || state.loadingSessionHistory) && state.entries.isEmpty && canShowHero {
             if state.heroCompanionVisible {
                 let heroSize: Float = min(124, max(84, min(cw * 0.28, threadH * 0.34)))
                 let heroX = cx + (cw - heroSize) * 0.5

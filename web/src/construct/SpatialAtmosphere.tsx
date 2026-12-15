@@ -31,7 +31,6 @@ export interface SpatialAtmosphereProps {
 }
 
 const STYLE_INDEX: Record<BackgroundStyle, number> = {
-  contours: 0,
   depth: 1,
   quiet: 2,
   solid: 2,
@@ -819,7 +818,7 @@ export function SpatialAtmosphere(props: SpatialAtmosphereProps) {
   let explicitTheme: 'dark' | 'light' | undefined;
   let activeMood: AtmosphereMood = 'calm';
   let activeEnv: WorkspaceEnvironment = 'obsidian';
-  let activeStyle: BackgroundStyle = 'contours';
+  let activeStyle: BackgroundStyle = 'quiet';
 
   const applyTargetPalette = (mood: AtmosphereMood, theme: 'dark' | 'light', env: WorkspaceEnvironment = activeEnv) => {
     const pal = resolveEnvironmentPalette(mood, theme, env);
@@ -846,7 +845,7 @@ export function SpatialAtmosphere(props: SpatialAtmosphereProps) {
       depth: props.depth,
       spaceIndex: props.spaceIndex,
       environment: props.environment ?? 'obsidian',
-      backgroundStyle: props.backgroundStyle ?? 'contours',
+      backgroundStyle: props.backgroundStyle ?? 'quiet',
       theme: props.theme,
       recessed: Boolean(props.recessed),
     }),
@@ -874,7 +873,7 @@ export function SpatialAtmosphere(props: SpatialAtmosphereProps) {
       depth: props.depth,
       spaceIndex: props.spaceIndex,
       environment: props.environment ?? 'obsidian',
-      backgroundStyle: props.backgroundStyle ?? 'contours',
+      backgroundStyle: props.backgroundStyle ?? 'quiet',
       theme: props.theme,
       recessed: Boolean(props.recessed),
     }));

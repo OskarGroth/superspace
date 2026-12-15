@@ -70,6 +70,7 @@ public enum AppWindowSlotView {
 
             let leftX = ax + (aw - blockW) * 0.5
             let startY = ay + max(24, (ah - totalH) * 0.44)
+            ctx.addCloudRegion(x: leftX - 16, y: startY - 16, w: blockW + 32, h: totalH + 32, radius: 28, opacity: alpha)
 
             var y = startY
             ctx.addAXStaticText(id: "appwin:perm-title", region: .slot, text: titleText, rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(blockW), height: CGFloat(titleH)), isHeading: true)
@@ -297,6 +298,7 @@ public enum AppWindowSlotView {
             : 0
         let stopX = refreshX - (stopW > 0 ? (stopW + 8) : 0)
         let titleMaxW = CGFloat(max(60, (stopW > 0 ? stopX : refreshX) - leftX - 12))
+        ctx.addCloudRegion(x: leftX - 10, y: headerY - 6, w: contentW + 20, h: max(84, ah - (headerY - ay) - 10), radius: 28, opacity: alpha)
 
         ctx.drawLine(
             atlas.truncateSingleLine(text: "Live macOS Apps", role: .semibold, sizePt: 17, maxWidthPt: titleMaxW),

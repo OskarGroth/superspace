@@ -313,6 +313,14 @@ public enum SidebarView {
         let maxScrollY = Double(max(0, totalContentH - viewportH + 8))
         let scrollY = Float(max(0, min(maxScrollY, state.sidebarScrollY)))
 
+        // Unified content-column mist region (uniform sidebar column width, tight vertically to actual items)
+        let cloudTopY = headerBaseY - 10
+        let cloudH = min(max(44, windowH - cloudTopY - 8), max(44, (listTopY - cloudTopY) + totalContentH + 12))
+        ctx.addCloudRegion(
+            x: 8 + sideShift, y: cloudTopY, w: max(48, sW - 16), h: cloudH,
+            radius: 28, opacity: splitChromeAlpha
+        )
+
         let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.065), pal.light)
         let childWhisperColor = mixColor(SIMD4<Float>(1, 1, 1, 0.62), SIMD4<Float>(0.10, 0.11, 0.14, 0.62), pal.light)
 

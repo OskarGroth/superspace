@@ -886,18 +886,6 @@
   justify-content: center;
 }
 
-.smodal-swatch-preview.swatch-bg-contours {
-  background:
-    repeating-radial-gradient(
-      ellipse 130% 85% at 22% 85%,
-      transparent 0px,
-      transparent 6px,
-      rgb(185 212 255 / 0.24) 6.5px,
-      transparent 7.5px
-    ),
-    radial-gradient(ellipse 100% 90% at 75% 20%, #2a395c 0%, #101524 62%, #080a12 100%);
-}
-
 .smodal-swatch-preview.swatch-bg-depth {
   background:
     radial-gradient(circle at 22% 28%, rgb(196 220 255 / 0.55) 0%, transparent 11%),

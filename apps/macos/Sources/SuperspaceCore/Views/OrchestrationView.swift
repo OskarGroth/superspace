@@ -384,12 +384,14 @@ public enum OrchestrationView {
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.88
             let washBg = mixColor(SIMD4<Float>(0.032, 0.040, 0.066, 1.0), SIMD4<Float>(0.962, 0.974, 0.992, 1.0), pal.light)
-            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
+            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
         let contentW = min(max(120, aw - 44), min(max(120, aw), 880))
         let leftX = ax + (aw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : 10
+        let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+        ctx.addCloudRegion(x: leftX - 10, y: ay + topOffset - 4, w: contentW + 20, h: max(84, ah - topOffset - 12), radius: 28, opacity: cloudOpacity)
         var curY = ay + topOffset
 
         // Resolve live snapshot or demo fixture (production solo chat gets calm empty state).
