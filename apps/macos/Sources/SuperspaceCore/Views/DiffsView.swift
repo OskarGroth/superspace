@@ -110,7 +110,7 @@ public enum DiffsView {
             if !(isFullscreenSlot && expClamped > 0.55) {
                 ctx.addContentBlur(
                     x: innerX - 4, y: headerY, w: innerW + 8, h: 32,
-                    radius: 14, falloff: 22, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+                    radius: 14, falloff: 32, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
                 )
             }
             ctx.addSolidRect(
@@ -154,7 +154,7 @@ public enum DiffsView {
         if !(isFullscreenSlot && expClamped > 0.55) {
             ctx.addContentBlur(
                 x: innerX - 4, y: ay + topPad, w: innerW + 8, h: estBodyH,
-                radius: 16, falloff: 28, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+                radius: 16, falloff: 32, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
             )
         }
 

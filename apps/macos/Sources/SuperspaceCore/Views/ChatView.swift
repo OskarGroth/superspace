@@ -92,48 +92,14 @@ public enum ChatView {
         let cx = chatX + driftX
         let cw = chatW
 
-        // Snug ContentBlurLayer behind Chat header clusters (leaves empty middle between title & controls sharp!)
+        // Unified soft-cloud ContentBlurLayer (`falloff: 32`) behind Chat header
         // Positioned cleanly at `y = 14 + topInset` so it never collides with the top-edge whisper cue.
         let headerY = 14 + topInset + driftY * 0.25
-        let headerRightClusterStart: Float = {
-            var rx = cx + cw - 14 - (52 + 6)
-            if state.livePhase == "working" { rx -= (44 + 6) }
-            let mLbl = permissionModeLabel(state.activePermissionMode)
-            rx -= (Float(atlas.measureWidth(text: mLbl, role: .medium, sizePt: 10.5)) + 16 + 8)
-            if state.activeSessionHasConstellation {
-                let needsC = state.orchestrationSnapshot?.needsYouCount ?? 0
-                let workC = state.orchestrationSnapshot?.activeCount ?? 0
-                let cW = Float(atlas.measureWidth(text: "Constellation", role: .medium, sizePt: 10.5)) + ((needsC > 0 || workC > 0) ? 24 : 16)
-                if rx - cW > cx + 148 { rx -= (cW + 8) }
-            }
-            if let activeSess = state.activeSession {
-                let activeBadge = activeSess.backendBadgeWithProfile(showMainProfile: state.startOptions.profiles.count > 1)
-                var tag = (state.liveModel?.isEmpty == false) ? "\(activeBadge) · \(state.liveModel!)" : activeBadge
-                if !state.liveMcpServers.isEmpty { tag += " · \(state.liveMcpServers.count) MCP" }
-                let mMaxW = CGFloat(max(40, min(160, (rx - (cx + 150)))))
-                if mMaxW > 46 {
-                    let fitted = atlas.truncateSingleLine(text: tag, role: .regular, sizePt: 10.5, maxWidthPt: mMaxW)
-                    rx -= (Float(atlas.measureWidth(text: fitted, role: .regular, sizePt: 10.5)) + 10)
-                }
-            }
-            return rx
-        }()
-        let activeHeaderTitle = state.activeSession?.title ?? "Superspace Thread"
-        let estTitleMaxW = CGFloat(max(60, headerRightClusterStart - (cx + 20)))
-        let estFittedTitle = atlas.truncateSingleLine(text: activeHeaderTitle, role: .semibold, sizePt: 14, maxWidthPt: estTitleMaxW)
-        let estTitleW = Float(atlas.measureWidth(text: estFittedTitle, role: .semibold, sizePt: 14))
         let hasParentCrumb = (state.activeSession?.parentOrReviewId != nil)
         ctx.addContentBlur(
-            x: cx + 16, y: headerY - 3,
-            w: min(max(44, estTitleW + 12), max(44, cw - 32)),
-            h: hasParentCrumb ? 42 : 26,
-            radius: 10, falloff: 14, opacity: splitChatAlpha
-        )
-        let rightBlurW = max(44, (cx + cw - 12) - max(cx + 16, headerRightClusterStart + 4))
-        ctx.addContentBlur(
-            x: max(cx + 16, headerRightClusterStart + 4), y: headerY - 3,
-            w: rightBlurW, h: 28,
-            radius: 10, falloff: 14, opacity: splitChatAlpha
+            x: cx + 14, y: headerY - 4,
+            w: max(40, cw - 28), h: hasParentCrumb ? 44 : 30,
+            radius: 14, falloff: 32, opacity: splitChatAlpha
         )
 
         // Chat header right-side controls: Archive, Stop (when working), Permission Mode pill
@@ -1018,118 +984,16 @@ public enum ChatView {
         let startY = threadTop + max(0, threadH - totalContentH) - Float(max(0, totalContentH - threadH)) + effectiveScrollY + driftY
         let visibleBlocks = resolvedVisible.blocks
 
-        // Per-block silhouette ContentBlurLayer: hugs each visible message's actual width & alignment
-        // (e.g. compact right-aligned user pills, short 1-line replies) so open backdrop space stays sharp!
-        if splitChatAlpha > 0.02 {
-            for blk in visibleBlocks {
-                let rawTop = startY + blk.yOffset - ChatVirtualizer.topPaddingPt
-                let rawBot = rawTop + blk.height
-                let visTop = max(threadTop, rawTop)
-                let visBot = min(threadBottom - 8, rawBot)
-                guard visBot > visTop + 4 else { continue }
-
-                let midY = (visTop + visBot) * 0.5
-                let topF = smoothstep(threadTop - 2, threadTop + 20, midY)
-                let botF = 1.0 - smoothstep(threadBottom - 26, threadBottom + 2, midY)
-                let blkOpacity = splitChatAlpha * topF * botF
-                guard blkOpacity > 0.02 else { continue }
-
-                var bx: Float = cx + 18
-                var bw: Float = max(40, cw - 36)
-                var by: Float = visTop
-                var bh: Float = visBot - visTop
-
-                switch blk.kind {
-                case .horizontalRule:
-                    continue
-                case .user(_, _, let maxLineWidthPt, let fromAgent, _, _, _, _, _):
-                    if fromAgent != nil {
-                        bx = cx + 18
-                        bw = max(60, cw - 36)
-                    } else {
-                        let maxBubbleW = max(80, (cw - 40) * 0.74)
-                        let bubbleW = min(maxBubbleW, max(48, maxLineWidthPt + 24))
-                        bx = cx + cw - 20 - bubbleW
-                        bw = bubbleW
-                    }
-                case .paragraph(let lines):
-                    let maxW = lines.reduce(Float(0)) { acc, line in
-                        max(acc, line.segments.last.map { $0.xOffsetPt + $0.widthPt } ?? 0)
-                    }
-                    bx = cx + 18
-                    bw = min(max(48, cw - 36), max(48, maxW + 14))
-                case .bullet(_, let indentLevel, let lines), .taskItem(_, let indentLevel, let lines):
-                    let indentX = Float(min(indentLevel, 3)) * 16.0
-                    let maxW = lines.reduce(Float(0)) { acc, line in
-                        max(acc, line.segments.last.map { $0.xOffsetPt + $0.widthPt } ?? 0)
-                    }
-                    bx = cx + 18 + indentX
-                    bw = min(max(48, cw - 36 - indentX), max(48, maxW + 26))
-                case .blockquote(let lines):
-                    let maxW = lines.reduce(Float(0)) { acc, line in
-                        max(acc, line.segments.last.map { $0.xOffsetPt + $0.widthPt } ?? 0)
-                    }
-                    bx = cx + 18
-                    bw = min(max(48, cw - 36), max(48, maxW + 22))
-                case .heading(let lvl, let lines, _):
-                    let hSize: CGFloat = lvl == 1 ? 16.5 : (lvl == 2 ? 15.0 : 13.8)
-                    let maxW = lines.reduce(Float(0)) { acc, line in
-                        max(acc, Float(atlas.measureWidth(text: line, role: .semibold, sizePt: hSize)))
-                    }
-                    bx = cx + 18
-                    bw = min(max(48, cw - 36), max(48, maxW + 14))
-                case .activityGroup(_, let summaryTitle, _, let isExpanded, _, _):
-                    if !isExpanded {
-                        let sw = Float(atlas.measureWidth(text: summaryTitle, role: .medium, sizePt: ChatVirtualizer.toolFontSizePt))
-                        bx = cx + 18
-                        bw = min(max(48, cw - 36), max(72, sw + 42))
-                    } else {
-                        bx = cx + 18
-                        bw = max(60, cw - 36)
-                    }
-                case .tool(let lineText, _, let isExpanded, _):
-                    if !isExpanded {
-                        let tw = Float(atlas.measureWidth(text: lineText, role: .medium, sizePt: ChatVirtualizer.toolFontSizePt))
-                        bx = cx + 18
-                        bw = min(max(48, cw - 36), max(64, tw + 28))
-                    } else {
-                        bx = cx + 18
-                        bw = max(60, cw - 36)
-                    }
-                case .turnFooter:
-                    bx = cx + 18
-                    bw = min(max(48, cw - 36), 172)
-                    bh = min(bh, 20)
-                case .image(let sid, let imageKey):
-                    let maxBoxW = max(48, min(cw - 40, 320))
-                    if let cached = imageCache?.texture(forKey: "\(sid)/\(imageKey)") {
-                        let imgW = Float(max(1, cached.width))
-                        let imgH = Float(max(1, cached.height))
-                        let fitScale = min(maxBoxW / imgW, 156.0 / imgH)
-                        bx = cx + 20
-                        bw = max(24, imgW * fitScale)
-                    } else {
-                        bx = cx + 20
-                        bw = min(maxBoxW, 220)
-                    }
-                case .liveStatus(let label, _, _, let isThoughtExpanded, _, let activeTools, _):
-                    if isThoughtExpanded || !activeTools.isEmpty {
-                        bx = cx + 18
-                        bw = max(60, cw - 36)
-                    } else {
-                        let lw = Float(atlas.measureWidth(text: label, role: .medium, sizePt: 11.5))
-                        bx = cx + 18
-                        bw = min(max(48, cw - 36), max(72, lw + 36))
-                    }
-                case .codeBlock, .table, .notice, .childWorker:
-                    bx = cx + 18
-                    bw = max(60, cw - 36)
-                }
-
-                by = max(threadTop, by)
+        // Unified soft-cloud ContentBlurLayer (`falloff: 32`) bounded strictly to visible message height
+        // so thread content floats gently forward in 3D space without boxy per-block blur panels.
+        if splitChatAlpha > 0.02, let firstBlk = visibleBlocks.first, let lastBlk = visibleBlocks.last {
+            let firstY = max(threadTop, startY + firstBlk.yOffset - ChatVirtualizer.topPaddingPt)
+            let lastBottom = min(threadBottom - 8, startY + lastBlk.yOffset + lastBlk.height - ChatVirtualizer.topPaddingPt)
+            if lastBottom > firstY + 8 {
                 ctx.addContentBlur(
-                    x: bx, y: by, w: bw, h: bh,
-                    radius: 12, falloff: 14, opacity: blkOpacity, clipPx: threadClipPx
+                    x: cx + 16, y: firstY,
+                    w: max(40, cw - 32), h: lastBottom - firstY,
+                    radius: 16, falloff: 32, opacity: splitChatAlpha, clipPx: threadClipPx
                 )
             }
         }

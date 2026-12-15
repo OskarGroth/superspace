@@ -469,7 +469,7 @@ public enum SettingsSurfaceView {
                     w: usableW + 16,
                     h: initialBlurH,
                     radius: 16,
-                    falloff: 28,
+                    falloff: 32,
                     opacity: alpha
                 )
             }

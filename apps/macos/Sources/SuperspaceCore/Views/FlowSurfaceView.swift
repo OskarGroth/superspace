@@ -59,7 +59,7 @@ public enum FlowSurfaceView {
                 blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
                 ctx.addContentBlur(
                     x: leftX - 6, y: fy + topOffset, w: contentW + 12, h: initialBlurH,
-                    radius: 16, falloff: 28, opacity: blurOpacity
+                    radius: 16, falloff: 32, opacity: blurOpacity
                 )
             }
         }
