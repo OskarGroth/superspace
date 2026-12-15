@@ -1191,9 +1191,9 @@ export class Driver extends EventEmitter {
   }
 
   /** The host's answer to one of Superspace's tool calls; dropped when the runner is gone (the call ended with it). */
-  async toolResult(id: string, callId: string, answer: ToolAnswer): Promise<void> {
+  async toolResult(id: string, callId: string, answer: ToolAnswer, beforeWrite?: () => void): Promise<void> {
     const d = this.need(id);
-    await this.command(d, { op: 'tool_result', id: callId, answer }).catch(() => {});
+    await this.command(d, { op: 'tool_result', id: callId, answer }, undefined, beforeWrite).catch(() => {});
   }
 
   /** Whether one of Superspace's tool calls is still waiting for its answer (not given up on, its runner still there). */

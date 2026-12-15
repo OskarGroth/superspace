@@ -778,13 +778,23 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
         }
 
         if (msg.op === 'res' && typeof msg.reqId === 'string') {
+          const discardResponseImages = () => {
+            discardEphemeralImageFile(msg.imagePath);
+            if (msg.result && typeof msg.result === 'object' && !Array.isArray(msg.result)) {
+              discardEphemeralImageFile((msg.result as Record<string, unknown>).imagePath);
+            }
+          };
           const waiter = authenticatedClient.pending.get(msg.reqId);
-          if (!waiter) continue;
+          if (!waiter) {
+            discardResponseImages();
+            continue;
+          }
           clearTimeout(waiter.timer);
           authenticatedClient.pending.delete(msg.reqId);
           if (msg.ok === true) {
             waiter.resolve(msg.result);
           } else {
+            discardResponseImages();
             const errMsg = typeof msg.error === 'string' && msg.error.trim() ? msg.error.trim() : 'Desktop client RPC failed.';
             const status = typeof msg.status === 'number' && Number.isInteger(msg.status) && msg.status >= 400 && msg.status < 600
               ? msg.status

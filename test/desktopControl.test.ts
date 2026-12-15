@@ -960,6 +960,111 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
     expect(JSON.parse(midBatchErr.text).reason).toMatch(/omitted a valid non-negative integer executedCount/);
   });
 
+  it('unlinks ephemeral imagePath on ok:false RPC responses and late post-timeout RPC responses', async () => {
+    const stateDir = mkTmp('ss-desk-late-');
+    const imgDir = mkTmp('ss-desk-late-img-');
+    const errImgPath = join(imgDir, 'error-res.png');
+    const lateImgPath = join(imgDir, 'late-res.png');
+    writeFileSync(errImgPath, PNG_BUF, { mode: 0o600 });
+    chmodSync(errImgPath, 0o600);
+    writeFileSync(lateImgPath, PNG_BUF, { mode: 0o600 });
+    chmodSync(lateImgPath, 0o600);
+
+    const bridge = new DesktopBridgeServer({ stateDir, handshakeTimeoutMs: 500, rpcTimeoutMs: 80, actTimeoutMs: 80 });
+    bridges.push(bridge);
+    await bridge.start();
+    const token = readFileSync(bridge.tokenPath, 'utf8').trim();
+
+    const sock = connect(bridge.socketPath);
+    sockets.push(sock);
+    sock.setEncoding('utf8');
+
+    let lateReqId = '';
+    let buf = '';
+    const acked = new Promise<void>((resolve) => {
+      sock.on('data', (chunk: string) => {
+        buf += chunk;
+        let nl = buf.indexOf('\n');
+        while (nl !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          nl = buf.indexOf('\n');
+          if (!line) continue;
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          if (msg.op === 'hello_ack') {
+            resolve();
+          } else if (msg.op === 'req') {
+            const reqId = String(msg.reqId);
+            const params = msg.params as { appName?: string };
+            if (params.appName === 'FailApp') {
+              sock.write(
+                JSON.stringify({
+                  op: 'res',
+                  reqId,
+                  ok: false,
+                  error: 'capture failed',
+                  result: { imagePath: errImgPath },
+                }) + '\n',
+              );
+            } else if (params.appName === 'SlowApp') {
+              lateReqId = reqId;
+            }
+          }
+        }
+      });
+    });
+
+    sock.write(
+      JSON.stringify({
+        op: 'hello',
+        token,
+        deviceId: 'mac-late',
+        capabilities: { screenRecording: true, accessibility: true, inputMonitoring: false },
+      }) + '\n',
+    );
+    await acked;
+
+    // 1. ok: false RPC response with imagePath -> rejects AND unlinks errImgPath
+    expect(existsSync(errImgPath)).toBe(true);
+    await expect(
+      bridge.observe({
+        grantId: 'g-1',
+        deviceId: 'mac-late',
+        posture: 'app',
+        appName: 'FailApp',
+        pid: 101,
+      }),
+    ).rejects.toThrow(/capture failed/);
+    expect(existsSync(errImgPath)).toBe(false);
+
+    // 2. Timed-out RPC whose late response arrives afterwards -> lateImgPath is unlinked!
+    expect(existsSync(lateImgPath)).toBe(true);
+    await expect(
+      bridge.observe({
+        grantId: 'g-2',
+        deviceId: 'mac-late',
+        posture: 'app',
+        appName: 'SlowApp',
+        pid: 102,
+      }),
+    ).rejects.toThrow(/timed out/);
+    expect(lateReqId).toBeTruthy();
+
+    sock.write(
+      JSON.stringify({
+        op: 'res',
+        reqId: lateReqId,
+        ok: true,
+        result: { imagePath: lateImgPath },
+      }) + '\n',
+    );
+    // Poll briefly for socket data handler to process late response
+    for (let i = 0; i < 40 && existsSync(lateImgPath); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(existsSync(lateImgPath)).toBe(false);
+  });
+
   it('rejects symlinks and non-0600 files on ephemeral image handoff without unlinking symlink targets', () => {
     const dir = mkTmp('ss-desk-img-sec-');
     const targetFile = join(dir, 'important.png');
@@ -1034,10 +1139,21 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
     toolCalls() {
       return [];
     }
-    async toolResult(caller: string, callId: string, answer: ToolAnswer) {
+    async toolResult(caller: string, callId: string, answer: ToolAnswer, beforeWrite?: () => void) {
+      if (this.beforeWriteHook) {
+        await this.beforeWriteHook(caller, callId, answer);
+      }
+      if (beforeWrite) {
+        try {
+          beforeWrite();
+        } catch {
+          return;
+        }
+      }
       this.waitingCalls.get(caller)?.delete(callId);
       this.emit(`ans:${callId}`, answer);
     }
+    beforeWriteHook?: (caller: string, callId: string, answer: ToolAnswer) => Promise<void> | void;
   }
 
   it('delivers native images to runner, stores ZERO binary bytes in SQLite, and NEVER replays desktop_act after host restart', async () => {
@@ -1457,7 +1573,57 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
     expect(obsAnswer.images).toBeUndefined();
     expect(JSON.parse(obsAnswer.text)).toMatchObject({ ok: false, cancelled: true });
 
+    // 3. Interrupt arriving right before driver.toolResult writes the image to the runner socket
+    //    MUST abort inside beforeWrite and prevent writing any image!
+    let writtenImageCount = 0;
+    const fastObsBridge: DesktopBridgeDriver = {
+      ...slowBridge,
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-before-write',
+          displayTimeMs: Date.now(),
+          deviceId: params.deviceId,
+          pid: params.pid ?? 777,
+          axRevision: 2,
+          scaleFactor: 2,
+        },
+        elements: [],
+        image: { mimeType: 'image/png', data: PNG_B64, frameId: 'fr-before-write', width: 800, height: 600 },
+      }),
+    };
+    const bwMessaging = new Messaging(driver as unknown as Driver, {
+      db,
+      desktopAgent: new DesktopAgentController({ grants, bridge: fastObsBridge }),
+    });
     obsMessaging.close();
+    await bwMessaging.load();
+    bwMessaging.start();
+
+    const bwCallId = 'cancel-before-write-1';
+    driver.waitingCalls.set('s-cancel', new Set([bwCallId]));
+    driver.once(`ans:${bwCallId}`, (ans: ToolAnswer) => {
+      if (ans.images?.length) writtenImageCount += ans.images.length;
+    });
+    let hookRan = false;
+    driver.beforeWriteHook = async (c) => {
+      hookRan = true;
+      await driver.interrupt(c);
+    };
+    driver.emit('tool-call', 's-cancel', {
+      id: bwCallId,
+      tool: 'desktop_observe',
+      args: { grantId: grant.id },
+      t: Date.now(),
+    });
+    for (let i = 0; i < 40 && !hookRan; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await new Promise((r) => setTimeout(r, 25));
+    driver.beforeWriteHook = undefined;
+    expect(hookRan).toBe(true);
+    expect(writtenImageCount).toBe(0);
+
+    bwMessaging.close();
     db.close();
   });
 

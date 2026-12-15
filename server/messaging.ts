@@ -771,6 +771,12 @@ export class Messaging extends EventEmitter {
       return;
     }
     this.handling.add(key);
+    const startInterruptEpoch = this.driver.interruptEpoch?.(caller) ?? 0;
+    const isDesktopCallCancelled = () =>
+      this.closed ||
+      !this.driver.toolCallWaiting(caller, call.id) ||
+      (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
+      Boolean(this.driver.isTurnInterrupted?.(caller));
     try {
       const existing =
         (this.db.sql.prepare('SELECT answer_json FROM agent_answers WHERE call_key = ?').get(key) as { answer_json: string } | undefined) ??
@@ -824,7 +830,7 @@ export class Messaging extends EventEmitter {
             }
           }
           if (!answer) {
-            answer = await this.run(caller, call, key).catch((err) => ({ text: `Superspace couldn’t do that: ${err instanceof Error ? err.message : String(err)}`, error: true }));
+            answer = await this.run(caller, call, key, isDesktopCallCancelled).catch((err) => ({ text: `Superspace couldn’t do that: ${err instanceof Error ? err.message : String(err)}`, error: true }));
             if (loopDecision.action === 'warn') {
               answer = { ...answer, text: `${answer.text}\n\n[Host loop warning: ${loopDecision.message}]` };
             }
@@ -846,7 +852,17 @@ export class Messaging extends EventEmitter {
           }
         }
       }
-      if (!this.closed) await this.driver.toolResult(caller, call.id, answer);
+      if (!this.closed) {
+        const beforeWrite =
+          (call.tool === 'desktop_observe' || call.tool === 'desktop_act') &&
+          Array.isArray(answer.images) &&
+          answer.images.length > 0
+            ? () => {
+                if (isDesktopCallCancelled()) throw new Error('cancelled');
+              }
+            : undefined;
+        await this.driver.toolResult(caller, call.id, answer, beforeWrite);
+      }
     } catch (err) {
       // Gone meanwhile (ended and deleted), say: nobody waits for the answer. Never take the host down.
       if (!this.closed) oplog('agent-call-failed', { session: caller, tool: call.tool, error: errorCode(err) });
@@ -934,7 +950,12 @@ export class Messaging extends EventEmitter {
     return this.livePermissionMode(id) ?? this.driver.meta(id)?.settings?.permissionMode ?? 'default';
   }
 
-  private async run(caller: string, call: ToolCall, key: string): Promise<ToolAnswer> {
+  private async run(
+    caller: string,
+    call: ToolCall,
+    key: string,
+    isDesktopCancelled?: () => boolean,
+  ): Promise<ToolAnswer> {
     if (!this.driver.has(caller)) return { text: 'Only Superspace’s own sessions can use these tools.', error: true };
     // Defense-in-depth: read-only second-opinion sessions can never invoke any host tool.
     if (this.driver.meta(caller)?.reviewOf) {
@@ -1433,11 +1454,13 @@ export class Messaging extends EventEmitter {
         const includeScreenshot = typeof args.includeScreenshot === 'boolean' ? args.includeScreenshot : undefined;
         const includeElements = typeof args.includeElements === 'boolean' ? args.includeElements : undefined;
         const startInterruptEpoch = this.driver.interruptEpoch?.(caller) ?? 0;
-        const isCancelled = () =>
-          this.closed ||
-          !this.driver.toolCallWaiting(caller, call.id) ||
-          (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
-          Boolean(this.driver.isTurnInterrupted?.(caller));
+        const isCancelled =
+          isDesktopCancelled ??
+          (() =>
+            this.closed ||
+            !this.driver.toolCallWaiting(caller, call.id) ||
+            (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
+            Boolean(this.driver.isTurnInterrupted?.(caller)));
         try {
           return await this.desktopAgent.observe(caller, { grantId, includeScreenshot, includeElements, isCancelled });
         } catch (err) {
@@ -1462,11 +1485,13 @@ export class Messaging extends EventEmitter {
         }
         const frameId = typeof args.frameId === 'string' && args.frameId.trim() ? args.frameId.trim() : undefined;
         const startInterruptEpoch = this.driver.interruptEpoch?.(caller) ?? 0;
-        const isCancelled = () =>
-          this.closed ||
-          !this.driver.toolCallWaiting(caller, call.id) ||
-          (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
-          Boolean(this.driver.isTurnInterrupted?.(caller));
+        const isCancelled =
+          isDesktopCancelled ??
+          (() =>
+            this.closed ||
+            !this.driver.toolCallWaiting(caller, call.id) ||
+            (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
+            Boolean(this.driver.isTurnInterrupted?.(caller)));
         try {
           return await this.desktopAgent.act(caller, this.callerModeOf(caller), {
             grantId,
