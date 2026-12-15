@@ -204,7 +204,23 @@ public enum DesktopToolReceiptFormatter {
 
     /// Returns the canonical Embodied Desktop tool name after stripping an optional
     /// `mcp__superspace__` (or `superspace__`) prefix, or `nil` for non-desktop / external MCP tools.
+    /// Zero-allocation fast path rejects non-desktop tool names before any Foundation/String bridging.
     public static func canonicalToolName(_ rawName: String) -> String? {
+        // Shortest valid name is "desktop_act" (11 UTF-8 bytes); reject short names ("Read", "Edit", "Bash", …) in O(1).
+        let utf8 = rawName.utf8
+        guard utf8.count >= 11 else { return nil }
+
+        // Exact zero-allocation fast match for canonical bare names.
+        switch rawName {
+        case "desktop_targets", "desktop_request_grant", "desktop_observe", "desktop_point", "desktop_act":
+            return rawName
+        default:
+            break
+        }
+
+        // Zero-allocation ASCII case-insensitive scan for "desktop_" before touching Foundation/lowercased().
+        guard containsDesktopPrefixASCII(utf8) else { return nil }
+
         var name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if name.hasPrefix("mcp__superspace__") {
             name = String(name.dropFirst("mcp__superspace__".count))
@@ -220,6 +236,29 @@ public enum DesktopToolReceiptFormatter {
         default:
             return nil
         }
+    }
+
+    private static func containsDesktopPrefixASCII(_ utf8: String.UTF8View) -> Bool {
+        // ASCII "desktop_" bytes
+        var state = 0
+        for byte in utf8 {
+            let lower = (byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte
+            switch state {
+            case 0: state = (lower == 0x64) ? 1 : 0 // d
+            case 1: state = (lower == 0x65) ? 2 : (lower == 0x64 ? 1 : 0) // e
+            case 2: state = (lower == 0x73) ? 3 : (lower == 0x64 ? 1 : 0) // s
+            case 3: state = (lower == 0x6B) ? 4 : (lower == 0x64 ? 1 : 0) // k
+            case 4: state = (lower == 0x74) ? 5 : (lower == 0x64 ? 1 : 0) // t
+            case 5: state = (lower == 0x6F) ? 6 : (lower == 0x64 ? 1 : 0) // o
+            case 6: state = (lower == 0x70) ? 7 : (lower == 0x64 ? 1 : 0) // p
+            case 7:
+                if lower == 0x5F { return true } // _
+                state = (lower == 0x64) ? 1 : 0
+            default:
+                state = 0
+            }
+        }
+        return false
     }
 
     /// Formats a clean 1-line receipt for an Embodied Desktop tool call, or `nil` if `toolName`
@@ -498,9 +537,9 @@ public final class ChatVirtualizer {
             if let verb = single.toolVerb, let target = single.toolTarget, !target.isEmpty {
                 return "\(verb) \(target)"
             }
-            if let toolName = single.toolName,
-               let receipt = DesktopToolReceiptFormatter.format(toolName: toolName, input: nil),
-               single.toolVerb == nil {
+            if single.toolVerb == nil,
+               let toolName = single.toolName,
+               let receipt = DesktopToolReceiptFormatter.format(toolName: toolName, input: nil) {
                 return receipt.displayText
             }
             return single.text
