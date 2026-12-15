@@ -15317,4 +15317,56 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(state.heroCompanionVisible)
         XCTAssertEqual(state.heroOrbFlightSpring.target, 1.0, accuracy: 0.0001)
     }
+
+    func testSummonFromTuckedMedallionKeepsOrbAnchoredLeftWithoutCenterSwing() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.activeSessionId = "thread-1"
+        state.entries = [
+            ChatEntry(id: "e1", kind: "user", text: "Hello", toolName: nil, isError: false)
+        ]
+        state.ambientAutoTuck = true
+        state.setPresentationMode(.osPlane, summoned: false, immediate: true)
+        state.ambientPillSpring.snap(to: 0.0)
+
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let virt = ChatVirtualizer()
+        let palette = CommandPaletteController()
+        let web = StubWebProvider()
+        let term = StubTerminalProvider()
+        let imgCache = ChatImageTextureCache(device: device)
+
+        // Start summoning from tucked 44pt medallion -> full composer capsule
+        state.setPresentationMode(.osPlane, summoned: true, immediate: false)
+        for _ in 0..<45 {
+            let ctx = RenderContext(atlas: atlas, selection: sel)
+            let scene = SceneBuilder.build(
+                ctx: ctx,
+                state: state,
+                chatVirtualizer: virt,
+                commandPalette: palette,
+                webProvider: web,
+                terminalProvider: term,
+                imageCache: imgCache,
+                isRemoteTerminalConnected: false,
+                remoteTerminalStatusLabel: nil,
+                windowW: 1280,
+                windowH: 820,
+                scale: 2.0,
+                useNativeOverlayComposer: false,
+                onRequestSessionImage: nil
+            )
+            if let orbCenter = state.lastSkyOrbCenterPt {
+                let orbRadius = CGFloat(state.lastSkyOrbSizePt * 0.5)
+                let orbLeftInset = (orbCenter.x - orbRadius) - scene.capsuleRectPt.minX
+                XCTAssertGreaterThanOrEqual(orbLeftInset, 4.5, "Orb must stay inside capsule left edge")
+                XCTAssertLessThanOrEqual(
+                    orbLeftInset, 12.5,
+                    "Orb must stay anchored to left inset (5..12pt) while capsule widens during summon — never swing into the center!"
+                )
+            }
+            state.stepSprings(dt: 1.0 / 60.0)
+        }
+    }
 }

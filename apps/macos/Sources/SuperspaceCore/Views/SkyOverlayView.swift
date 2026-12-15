@@ -1149,7 +1149,10 @@ public enum SkyOverlayView {
             // and yields ownership cleanly to VoiceModeView during Voice Mode entrance.
             let orbTuckT = ambientBlend * (1.0 - smoothstep(0.0, 0.75, ambientPillExpand))
             let baseCapsuleOrbSize = mixFloat(20, 34, orbTuckT)
-            let baseCapsuleOrbX = cx + mixFloat(12, max(5, (cw - baseCapsuleOrbSize) * 0.5), orbTuckT)
+            // Keep the orb anchored to the fixed 44pt tucked medallion inset (5pt -> 12pt) rather than
+            // `(cw - size) * 0.5` against the dynamically widening capsule, which swung the orb into the center during summon.
+            let tuckedOrbInsetX: Float = max(5.0, (44.0 - baseCapsuleOrbSize) * 0.5)
+            let baseCapsuleOrbX = cx + mixFloat(12, tuckedOrbInsetX, orbTuckT)
             let baseCapsuleOrbY = cy + mixFloat(ch - 32, (ch - baseCapsuleOrbSize) * 0.5, orbTuckT)
 
             let voiceT = Float(clamp01(state.voiceModeSpring.position)) * (1.0 - ambientBlend)
