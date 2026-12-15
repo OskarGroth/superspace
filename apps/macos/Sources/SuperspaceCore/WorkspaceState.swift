@@ -88,6 +88,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var companionExpressivity: LivingOrbExpressivity
     public var companionIdleStyle: LivingOrbIdleStyle
     public var autoCheckUpdates: Bool
+    public var allowDesktopMode: Bool
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -109,7 +110,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         companionVesselFinish: LivingOrbVesselFinish = .obsidian,
         companionExpressivity: LivingOrbExpressivity = .balanced,
         companionIdleStyle: LivingOrbIdleStyle = .eyes,
-        autoCheckUpdates: Bool = true
+        autoCheckUpdates: Bool = true,
+        allowDesktopMode: Bool = false
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -141,6 +143,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.companionExpressivity = companionExpressivity
         self.companionIdleStyle = companionIdleStyle
         self.autoCheckUpdates = autoCheckUpdates
+        self.allowDesktopMode = allowDesktopMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -164,6 +167,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case companionExpressivity
         case companionIdleStyle
         case autoCheckUpdates
+        case allowDesktopMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -202,6 +206,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.companionExpressivity = try container.decodeIfPresent(LivingOrbExpressivity.self, forKey: .companionExpressivity) ?? .balanced
         self.companionIdleStyle = try container.decodeIfPresent(LivingOrbIdleStyle.self, forKey: .companionIdleStyle) ?? .eyes
         self.autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
+        self.allowDesktopMode = try container.decodeIfPresent(Bool.self, forKey: .allowDesktopMode) ?? false
     }
 
     public static var defaultFileURL: URL {
@@ -3663,10 +3668,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onStopAppWindowCapture: (() -> Void)?
     public var onSnapCapturedAppWindow: (() -> Void)?
 
-    // Embodied Desktop active grant & emergency revoke state
+    // Embodied Desktop active grant, Phase 3 opt-in & emergency revoke state
     public var desktopControlActive: Bool = false
     public var activeDesktopGrantSummary: String? = nil
+    public var allowDesktopMode: Bool = false
     public var onRevokeDesktopControl: (() -> Void)?
+    public var onDesktopSettingsChanged: ((Bool) -> Void)?
 
     // Frame telemetry (for live HUD & benchmark report)
     public var lastFrameIntervalMs: Double = 8.33
@@ -4609,6 +4616,7 @@ public final class WorkspaceState: @unchecked Sendable {
         ambientOrbPositionsByDisplay = prefs.ambientOrbPositionsByDisplay ?? [:]
         fiveFingerSpaceGesture = prefs.fiveFingerSpaceGesture
         autoCheckUpdates = prefs.autoCheckUpdates
+        allowDesktopMode = prefs.allowDesktopMode
         wakeWordEnabled = prefs.wakeWordEnabled
         wakePhrase = prefs.wakePhrase
         voiceAutoSend = prefs.voiceAutoSend
@@ -4651,7 +4659,8 @@ public final class WorkspaceState: @unchecked Sendable {
             companionVesselFinish: companionVesselFinish,
             companionExpressivity: companionExpressivity,
             companionIdleStyle: companionIdleStyle,
-            autoCheckUpdates: autoCheckUpdates
+            autoCheckUpdates: autoCheckUpdates,
+            allowDesktopMode: allowDesktopMode
         )
     }
 

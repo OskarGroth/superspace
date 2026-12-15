@@ -84,7 +84,10 @@ final class DesktopBridgeClient: @unchecked Sendable {
         hostURLProvider: @escaping () -> URL,
         selfImmunityProvider: @escaping () -> DesktopSelfImmunitySnapshot,
         interruptGuard: DesktopInterruptGuard,
-        calloutOverlay: DesktopCalloutOverlayWindow = DesktopCalloutOverlayWindow()
+        calloutOverlay: DesktopCalloutOverlayWindow = DesktopCalloutOverlayWindow(),
+        ariCursor: DesktopAriCursorWindow = DesktopAriCursorWindow(),
+        inkOverlay: DesktopInkOverlayWindow = DesktopInkOverlayWindow(),
+        clockLogger: DesktopClockLogger = DesktopClockLogger()
     ) {
         self.deviceId = deviceId
         self.explicitStateDir = explicitStateDir
@@ -96,9 +99,13 @@ final class DesktopBridgeClient: @unchecked Sendable {
             inspector: self.inspector,
             observer: self.observer,
             selfImmunityProvider: selfImmunityProvider,
-            calloutOverlay: calloutOverlay
+            calloutOverlay: calloutOverlay,
+            ariCursor: ariCursor,
+            inkOverlay: inkOverlay,
+            clockLogger: clockLogger
         )
         self.interruptGuard = interruptGuard
+        self.executor.interruptGuard = interruptGuard
         self.interruptGuard.actionExecutor = self.executor
         self.interruptGuard.onCancelActiveBridgeTasks = { [weak self] in
             self?.cancelAllActiveRPCTasks()
@@ -402,6 +409,15 @@ final class DesktopBridgeClient: @unchecked Sendable {
             return
         }
 
+        // Host-initiated control events (`{ op: "event", event: "release_all" }`) on pointer lease expiry/revocation/disable:
+        if op == "event",
+           let eventName = obj["event"] as? String,
+           eventName == "release_all" {
+            executor.ariCursor.hide(animated: false)
+            executor.releaseAll()
+            return
+        }
+
         // Canonical Host RPC envelope (`server/desktopBridge.ts`):
         // { op: "req", reqId: "dreq-...", method: "list_targets" | "observe" | "act", params: {...} }
         if op == "req",
@@ -543,6 +559,17 @@ final class DesktopBridgeClient: @unchecked Sendable {
         // Enforce emergency-stop suspension state machine for `observe` identically to `act`!
         try executor.assertGrantAllowedForObserve(grantId)
 
+        let posture = ((params["posture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? "app"
+        let isDesktopDisplayObserve = (posture == "desktop")
+        let isDisplayWideGuideObserve = (posture == "guide")
+        if isDesktopDisplayObserve && !executor.isAllowDesktopModeEnabled {
+            throw DesktopAXError(
+                status: 403,
+                code: "desktop_mode_disabled",
+                message: "Desktop Mode is disabled locally. Enable \"Allow Desktop Mode\" in Superspace Settings first."
+            )
+        }
+
         let explicitPid = DesktopIntegerParsing.parsePID(params["pid"])
         let windowId = DesktopIntegerParsing.parseWindowID(params["windowId"])
         if params["pid"] != nil && explicitPid == nil {
@@ -552,33 +579,55 @@ final class DesktopBridgeClient: @unchecked Sendable {
             throw DesktopAXError(status: 400, code: "invalid_window_id", message: "observe received out-of-range or invalid windowId.")
         }
 
-        let pid = try DesktopAXInspector.resolveTargetPID(explicitPid: explicitPid, windowId: windowId)
         let bundleId = params["bundleId"] as? String
         let appName = params["appName"] as? String
         let includeScreenshot = DesktopIntegerParsing.parseJSONBoolean(params["includeScreenshot"]) ?? true
         let includeElements = DesktopIntegerParsing.parseJSONBoolean(params["includeElements"]) ?? true
 
-        _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
+        let pid: Int32
+        if (isDesktopDisplayObserve || isDisplayWideGuideObserve) && explicitPid == nil && windowId == nil {
+            pid = 0
+        } else {
+            pid = try DesktopAXInspector.resolveTargetPID(explicitPid: explicitPid, windowId: windowId)
+            _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
+        }
         try DesktopAXInspector.assertNotSecureInput()
 
-        let cropRectPt = Self.parseCropRect(params["cropRect"])
+        let cropRectPt: CGRect?
+        if let rawCrop = params["cropRect"], !(rawCrop is NSNull) {
+            guard let parsedCrop = Self.parseCropRect(rawCrop) else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_crop_rect",
+                    message: "cropRect must specify finite x, y and positive w, h."
+                )
+            }
+            cropRectPt = parsedCrop
+        } else {
+            cropRectPt = nil
+        }
 
         var capturedImage: DesktopCapturedImageFile? = nil
         var screenshotError: DesktopAXError? = nil
         if includeScreenshot {
             do {
-                capturedImage = try await observer.captureImage(
-                    pid: pid,
-                    windowId: windowId,
-                    bundleId: bundleId,
-                    appName: appName,
-                    cropRectPt: cropRectPt
-                )
+                if (isDesktopDisplayObserve || isDisplayWideGuideObserve) && pid == 0 {
+                    capturedImage = try await observer.captureDesktopDisplayImage(cropRectPt: cropRectPt)
+                } else {
+                    capturedImage = try await observer.captureImage(
+                        pid: pid,
+                        windowId: windowId,
+                        bundleId: bundleId,
+                        appName: appName,
+                        cropRectPt: cropRectPt
+                    )
+                }
             } catch let err as DesktopAXError {
                 if err.code == "target_denied"
                     || err.code == "secure_input_active"
                     || err.code == "window_not_found"
-                    || err.code == "window_identity_unverified" {
+                    || err.code == "window_identity_unverified"
+                    || err.code == "invalid_crop_rect" {
                     throw err
                 }
                 screenshotError = err
@@ -587,7 +636,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
 
         var axFrame: DesktopAXObservedFrame? = nil
         var axError: DesktopAXError? = nil
-        if includeElements {
+        if includeElements && pid > 0 {
             do {
                 axFrame = try inspector.observe(
                     grantId: grantId,
@@ -643,6 +692,15 @@ final class DesktopBridgeClient: @unchecked Sendable {
             "fence": DesktopActionExecutor.encodeFence(fence),
             "elements": (axFrame?.elements ?? []).map(DesktopActionExecutor.encodeElement)
         ]
+
+        if let deictic = executor.inkOverlay.deicticContextMatching(
+            posture: posture,
+            pid: pid,
+            windowId: windowId,
+            bundleId: bundleId
+        ) {
+            payload["deicticContext"] = deictic
+        }
 
         if let img = capturedImage {
             payload["imagePath"] = img.imagePath

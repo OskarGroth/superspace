@@ -21,17 +21,22 @@ struct DesktopTCCCapabilities: Equatable, Sendable {
     }
 }
 
-/// Global emergency-stop guard & independent macOS TCC capability monitor for Embodied Desktop.
+/// Global emergency-stop & Phase 3 physical-human-yield guard + independent macOS TCC monitor.
 ///
-/// - Installs a lightweight listen-only `CGEventTap` monitoring `keyDown` for **Double-Esc** (`<= 450ms`)
-///   via the pure-Swift `DesktopDoubleEscDetector`, auto-re-enabling on timeout/user-input disable.
-/// - Exposes `triggerEmergencyStop(reason:)` (used by both Double-Esc and the visible Stop/Revoke UI button)
-///   which immediately suspends `DesktopActionExecutor`, releases ONLY synthetic modifiers owned by
-///   `DesktopActionExecutor` (never synthesizing key-ups for physical user modifiers), cancels active bridge
-///   RPC tasks, and notifies the host callback (`POST /api/desktop/stop`).
+/// - Installs a lightweight listen-only `CGEventTap` monitoring `keyDown`, mouse move/drag, and
+///   mouse clicks:
+///   - **Double-Esc** (`<= 450ms`) via pure-Swift `DesktopDoubleEscDetector` triggers immediate
+///     emergency stop (`POST /api/desktop/stop` + `releaseAll()`).
+///   - **Single-Esc** smoothly dismisses Guide callouts and Desktop Ink overlays.
+///   - **Physical Human Yield** via pure-Swift `DesktopPhysicalYieldGuard`: compares every event's
+///     `CGEventSource.userData` against `DesktopActionExecutor`'s session-rotated synthetic tag so
+///     any physical mouse move (`>= 6pt`), click, or keydown while `Desktop` posture is active
+///     yields control immediately with a `2.5s` cooldown and calls `releaseAll()`.
+///   - Auto-re-enables on `tapDisabledByTimeout` / `tapDisabledByUserInput`.
 final class DesktopInterruptGuard: @unchecked Sendable {
     private let lock = NSLock()
     private var detector = DesktopDoubleEscDetector()
+    private var physicalYieldGuard = DesktopPhysicalYieldGuard(syntheticEventTag: 0)
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var isStarted: Bool = false
@@ -41,8 +46,10 @@ final class DesktopInterruptGuard: @unchecked Sendable {
     var hostOriginProvider: (() -> String)?
     /// Invoked immediately (off-main-safe) to cancel in-flight bridge RPC tasks.
     var onCancelActiveBridgeTasks: (() -> Void)?
-    /// Invoked on the main queue whenever an emergency stop triggers (Double-Esc or Stop/Revoke UI).
+    /// Invoked on the main queue whenever an emergency stop triggers (Double-Esc, Stop/Revoke UI, or voice reflex).
     var onEmergencyStop: ((_ reason: String, _ token: DesktopEmergencyStopToken?) -> Void)?
+    /// Invoked on the main queue whenever physical human input yields active `Desktop` posture control.
+    var onPhysicalYield: ((_ reason: String, _ cooldownMs: Int) -> Void)?
 
     // MARK: - Live Independent TCC Readiness Checks
 
@@ -70,9 +77,38 @@ final class DesktopInterruptGuard: @unchecked Sendable {
         stop()
     }
 
-    // MARK: - Listen-Only Double-Esc CGEventTap Lifecycle
+    // MARK: - Physical Yield Coordination
 
-    /// Starts the listen-only Double-Esc `CGEventTap` on the main run loop if permissions allow.
+    func syncSyntheticEventTag(_ tag: Int64) {
+        lock.withLock {
+            physicalYieldGuard.rotateSyntheticEventTag(tag)
+        }
+    }
+
+    func recordSyntheticPointerLocation(_ point: CGPoint) {
+        lock.withLock {
+            physicalYieldGuard.recordSyntheticPointerLocation(point)
+        }
+    }
+
+    func physicalYieldStatus() -> (yielded: Bool, cooldownMs: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        return lock.withLock {
+            let yielded = physicalYieldGuard.isYielded(at: now)
+            let rem = physicalYieldGuard.remainingCooldownMs(at: now)
+            return (yielded, rem)
+        }
+    }
+
+    func resetPhysicalYield() {
+        lock.withLock {
+            physicalYieldGuard.reset()
+        }
+    }
+
+    // MARK: - Listen-Only Double-Esc & Physical Yield CGEventTap Lifecycle
+
+    /// Starts the listen-only `CGEventTap` on the main run loop if permissions allow.
     /// Safe to call repeatedly (idempotent; fails gracefully without crashing if Input Monitoring is absent).
     @discardableResult
     func start() -> Bool {
@@ -96,7 +132,15 @@ final class DesktopInterruptGuard: @unchecked Sendable {
             return false
         }
 
-        let mask = CGEventMask(1) << CGEventType.keyDown.rawValue
+        let mask: CGEventMask =
+            (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.mouseMoved.rawValue)
+            | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
+            | (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)
+            | (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
+            | (CGEventMask(1) << CGEventType.leftMouseDragged.rawValue)
+            | (CGEventMask(1) << CGEventType.rightMouseDragged.rawValue)
+
         let refcon = Unmanaged.passUnretained(self).toOpaque()
 
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
@@ -108,11 +152,18 @@ final class DesktopInterruptGuard: @unchecked Sendable {
                 guardObj.reenableTap()
                 return Unmanaged.passUnretained(event)
             }
-            if type == .keyDown {
+
+            let userData = event.getIntegerValueField(.eventSourceUserData)
+            switch type {
+            case .keyDown:
                 let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-                if keyCode == Int64(kVK_Escape) {
-                    guardObj.handleEscapeKeyDown()
-                }
+                guardObj.handleKeyDown(keyCode: keyCode, userData: userData)
+            case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
+                guardObj.handleMouseMove(to: event.location, userData: userData)
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                guardObj.handleMouseClick(userData: userData)
+            default:
+                break
             }
             return Unmanaged.passUnretained(event)
         }
@@ -154,6 +205,7 @@ final class DesktopInterruptGuard: @unchecked Sendable {
         let (tap, source): (CFMachPort?, CFRunLoopSource?) = lock.withLock {
             isStarted = false
             detector.reset()
+            physicalYieldGuard.reset()
             let t = eventTap
             let s = runLoopSource
             eventTap = nil
@@ -179,12 +231,13 @@ final class DesktopInterruptGuard: @unchecked Sendable {
 
     // MARK: - Emergency Stop
 
-    /// Immediately suspends `DesktopActionExecutor` (releasing strictly synthetic modifiers owned by it),
-    /// captures the monotonic `(stopGen, hostOrigin)` token atomically, cancels in-flight bridge RPC tasks,
-    /// and fires `onEmergencyStop` (`POST /api/desktop/stop`).
+    /// Immediately suspends `DesktopActionExecutor` (calling `releaseAll()` for strictly owned synthetic
+    /// keys/modifiers/buttons), captures the monotonic `(stopGen, hostOrigin)` token atomically, cancels
+    /// in-flight bridge RPC tasks, and fires `onEmergencyStop` (`POST /api/desktop/stop`).
     func triggerEmergencyStop(reason: String = "human_emergency_stop") {
         lock.withLock {
             detector.reset()
+            physicalYieldGuard.reset()
         }
         let origin = hostOriginProvider?() ?? "http://localhost:4317"
         let token = actionExecutor?.suspendForEmergencyStop(hostOrigin: origin)
@@ -195,12 +248,74 @@ final class DesktopInterruptGuard: @unchecked Sendable {
         }
     }
 
-    // MARK: - Private
+    // MARK: - Private Event Handlers
 
     private func reenableTap() {
         let tap: CFMachPort? = lock.withLock { eventTap }
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: true)
+        }
+    }
+
+    private func handleKeyDown(keyCode: Int64, userData: Int64) {
+        let isSynthetic: Bool = lock.withLock {
+            physicalYieldGuard.isSyntheticEvent(userData: userData)
+        }
+        if isSynthetic {
+            return
+        }
+
+        if keyCode == Int64(kVK_Escape) {
+            handleEscapeKeyDown()
+            return
+        }
+
+        guard let executor = actionExecutor, executor.shouldMonitorPhysicalYield else {
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let (yielded, cooldownMs): (Bool, Int) = lock.withLock {
+            let hit = physicalYieldGuard.observeKeyDown(userData: userData, at: now)
+            return (hit, physicalYieldGuard.remainingCooldownMs(at: now))
+        }
+        if yielded {
+            notifyPhysicalYield(reason: "physical_key_down", cooldownMs: cooldownMs, executor: executor)
+        }
+    }
+
+    private func handleMouseMove(to point: CGPoint, userData: Int64) {
+        guard let executor = actionExecutor, executor.shouldMonitorPhysicalYield else {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let (yielded, cooldownMs): (Bool, Int) = lock.withLock {
+            let hit = physicalYieldGuard.observeMouseMove(to: point, userData: userData, at: now)
+            return (hit, physicalYieldGuard.remainingCooldownMs(at: now))
+        }
+        if yielded {
+            notifyPhysicalYield(reason: "physical_mouse_move", cooldownMs: cooldownMs, executor: executor)
+        }
+    }
+
+    private func handleMouseClick(userData: Int64) {
+        guard let executor = actionExecutor, executor.shouldMonitorPhysicalYield else {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let (yielded, cooldownMs): (Bool, Int) = lock.withLock {
+            let hit = physicalYieldGuard.observeMouseClick(userData: userData, at: now)
+            return (hit, physicalYieldGuard.remainingCooldownMs(at: now))
+        }
+        if yielded {
+            notifyPhysicalYield(reason: "physical_mouse_click", cooldownMs: cooldownMs, executor: executor)
+        }
+    }
+
+    private func notifyPhysicalYield(reason: String, cooldownMs: Int, executor: DesktopActionExecutor) {
+        executor.handlePhysicalYield(reason: reason)
+        DispatchQueue.main.async { [weak self] in
+            self?.onPhysicalYield?(reason, cooldownMs)
         }
     }
 
@@ -212,8 +327,9 @@ final class DesktopInterruptGuard: @unchecked Sendable {
         if triggered {
             triggerEmergencyStop(reason: "double_esc")
         } else {
-            // Single Esc smoothly dismisses any active Guide visual callouts without revoking the grant.
+            // Single Esc smoothly dismisses any active Guide visual callouts & Desktop Ink without revoking the grant.
             actionExecutor?.calloutOverlay.dismissAll(animated: true)
+            actionExecutor?.inkOverlay.clear(animated: true)
         }
     }
 }
