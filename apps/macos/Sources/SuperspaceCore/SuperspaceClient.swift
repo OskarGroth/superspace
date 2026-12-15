@@ -3594,12 +3594,15 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    /// Pushes the user's explicit `"Allow Desktop Mode"` opt-in toggle to the Superspace Host
-    /// (`PATCH /api/desktop/settings` with `{ "allowDesktopMode": Bool }`).
+    /// Pushes the user's explicit Embodied Desktop settings (`allowDesktopMode`, `mlxPointerEnabled`,
+    /// loopback-validated `mlxPointerURL`) to the Superspace Host (`PATCH /api/desktop/settings`).
     public func updateDesktopSettings(
         allowDesktopMode: Bool,
+        mlxPointerEnabled: Bool = false,
+        mlxPointerURL: String = "",
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
+        let sanitizedURL = DesktopLoopbackURLValidator.normalizedURLString(mlxPointerURL) ?? ""
         Task { [weak self] in
             guard let self else {
                 completion?(false)
@@ -3613,7 +3616,12 @@ public final class SuperspaceClient: @unchecked Sendable {
                 completion?(false)
                 return
             }
-            let req = self.makeAuthenticatedPatch(url: url, body: ["allowDesktopMode": allowDesktopMode])
+            let body: [String: Any] = [
+                "allowDesktopMode": allowDesktopMode,
+                "mlxPointerEnabled": mlxPointerEnabled,
+                "mlxPointerURL": sanitizedURL
+            ]
+            let req = self.makeAuthenticatedPatch(url: url, body: body)
             do {
                 let (_, response) = try await reqSession.data(for: req)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0

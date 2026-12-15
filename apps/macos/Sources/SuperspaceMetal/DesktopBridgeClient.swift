@@ -56,9 +56,12 @@ final class DesktopBridgeClient: @unchecked Sendable {
     let observer: DesktopObserver
     let executor: DesktopActionExecutor
     let interruptGuard: DesktopInterruptGuard
+    let visionPointer: DesktopVisionPointer
 
     /// Supplies any active human-launched `LiveMacAppRunner` child process for `list_targets`.
     var liveRunnerTargetProvider: (() -> DesktopLiveRunnerTarget?)?
+    /// Supplies the verified host pairing secret for authenticated remote Tailscale supervision.
+    var secretProvider: (() -> String?)?
     /// Notified on the main queue when an Embodied Desktop grant observes or acts on a target app.
     var onDesktopActivity: ((_ grantId: String, _ appName: String, _ posture: String) -> Void)?
     /// Notified on the main queue when bridge connectivity changes.
@@ -72,7 +75,10 @@ final class DesktopBridgeClient: @unchecked Sendable {
     private var connectionGeneration: UInt64 = 0
     private var lastKnownHostURL: URL?
     private var lastSentCapabilities: DesktopTCCCapabilities?
+    private var mlxPointerEnabled: Bool = false
+    private var mlxPointerURL: String = ""
     private var workerThread: Thread?
+    private var remoteTransport: DesktopRemoteBridgeTransport?
     private var activeRPCSlots: [UUID: PendingRPCSlot] = [:]
     private var orphanSweepTimer: DispatchSourceTimer?
     private let sweepQueue = DispatchQueue(label: "dev.superspace.desktop-bridge.orphan-sweep", qos: .utility)
@@ -95,6 +101,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
         self.lastKnownHostURL = hostURLProvider()
         self.inspector = DesktopAXInspector()
         self.observer = DesktopObserver()
+        self.visionPointer = DesktopVisionPointer()
         self.executor = DesktopActionExecutor(
             inspector: self.inspector,
             observer: self.observer,
@@ -120,6 +127,14 @@ final class DesktopBridgeClient: @unchecked Sendable {
         lock.withLock { connected }
     }
 
+    func setMLXPointerConfig(enabled: Bool, url: String) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.withLock {
+            mlxPointerEnabled = enabled
+            mlxPointerURL = trimmed
+        }
+    }
+
     func start() {
         DesktopObserver.sweepOrphanedTempImages(force: true)
 
@@ -133,6 +148,67 @@ final class DesktopBridgeClient: @unchecked Sendable {
 
         startOrphanSweepTimer()
 
+        let remote = DesktopRemoteBridgeTransport(
+            deviceId: deviceId,
+            hostURLProvider: hostURLProvider,
+            secretProvider: { [weak self] in
+                self?.secretProvider?()
+            },
+            capabilitiesProvider: { [weak self] in
+                self?.interruptGuard.currentCapabilities ?? DesktopTCCCapabilities(
+                    screenRecording: false,
+                    accessibility: false,
+                    inputMonitoring: false
+                )
+            },
+            onReleaseAllEvent: { [weak self] _ in
+                guard let self else { return }
+                self.executor.ariCursor.hide(animated: false)
+                self.executor.releaseAll()
+            },
+            onRPCRequest: { [weak self] reqId, method, params, connGen, respond in
+                self?.dispatchRemoteRPC(reqId: reqId, method: method, params: params, connGen: connGen, respond: respond)
+            },
+            onSessionConnected: { [weak self] in
+                guard let self else { return 0 }
+                let connGen: UInt64 = self.lock.withLock {
+                    self.connectionGeneration &+= 1
+                    self.connected = true
+                    self.lastSentCapabilities = self.interruptGuard.currentCapabilities
+                    return self.connectionGeneration
+                }
+                DispatchQueue.main.async { [weak self] in
+                    self?.onConnectionChanged?(true)
+                }
+                return connGen
+            },
+            onSessionDisconnected: { [weak self] connGen in
+                guard let self else { return }
+                let shouldNotify: Bool = self.lock.withLock {
+                    guard self.connectionGeneration == connGen else { return false }
+                    self.connectionGeneration &+= 1
+                    self.connected = false
+                    self.lastSentCapabilities = nil
+                    return true
+                }
+                if shouldNotify {
+                    self.cancelAllActiveRPCTasks()
+                    self.executor.cancelInFlightActions()
+                    self.inspector.invalidateAllCachedFrames()
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onConnectionChanged?(false)
+                    }
+                }
+            },
+            isConnectionValid: { [weak self] connGen in
+                self?.isConnectionGenerationValid(connGen) ?? false
+            }
+        )
+        lock.withLock {
+            remoteTransport = remote
+        }
+        remote.start()
+
         let thread = Thread { [weak self] in
             self?.runLoop()
         }
@@ -145,7 +221,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
     }
 
     func stop() {
-        let (fdToClose, timerToCancel): (Int32, DispatchSourceTimer?) = lock.withLock {
+        let (fdToClose, timerToCancel, remoteToStop): (Int32, DispatchSourceTimer?, DesktopRemoteBridgeTransport?) = lock.withLock {
             running = false
             connected = false
             hostGeneration &+= 1
@@ -155,8 +231,11 @@ final class DesktopBridgeClient: @unchecked Sendable {
             workerThread = nil
             let timer = orphanSweepTimer
             orphanSweepTimer = nil
-            return (fd, timer)
+            let remote = remoteTransport
+            remoteTransport = nil
+            return (fd, timer, remote)
         }
+        remoteToStop?.stop()
         timerToCancel?.cancel()
         cancelAllActiveRPCTasks()
         executor.cancelInFlightActions()
@@ -175,7 +254,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
     /// Only clears `.hostStopFailed` if the normalized host origin actually changed!
     func rebindForHostChange(newHostURL: URL? = nil) {
         let resolvedNewURL = newHostURL ?? hostURLProvider()
-        let (fdToClose, prevURL): (Int32, URL?) = lock.withLock {
+        let (fdToClose, prevURL, remoteToRestart): (Int32, URL?, DesktopRemoteBridgeTransport?) = lock.withLock {
             hostGeneration &+= 1
             connectionGeneration &+= 1
             connected = false
@@ -184,7 +263,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
             lastKnownHostURL = resolvedNewURL
             let fd = socketFD
             socketFD = -1
-            return (fd, prev)
+            return (fd, prev, remoteTransport)
         }
         cancelAllActiveRPCTasks()
         executor.handleHostSwitch(from: prevURL, to: resolvedNewURL)
@@ -193,6 +272,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
             _ = Darwin.shutdown(fdToClose, SHUT_RDWR)
             _ = Darwin.close(fdToClose)
         }
+        remoteToRestart?.restartForHostChange()
         DispatchQueue.main.async { [weak self] in
             self?.onConnectionChanged?(false)
         }
@@ -428,9 +508,9 @@ final class DesktopBridgeClient: @unchecked Sendable {
             return
         }
 
-        // Direct fallback envelope: { id: "...", op: "list_targets" | "observe" | "act", params: {...} }
+        // Direct fallback envelope: { id: "...", op: "list_targets" | "observe" | "act" | "point" | "peek", params: {...} }
         if let legacyId = obj["id"] as? String,
-           ["list_targets", "observe", "act"].contains(op) {
+           ["list_targets", "observe", "act", "point", "peek"].contains(op) {
             let params = (obj["params"] as? [String: Any]) ?? [:]
             dispatchRPC(fd: fd, connGen: connGen, replyEnvelope: .legacy(id: legacyId), method: op, params: params)
         }
@@ -471,38 +551,13 @@ final class DesktopBridgeClient: @unchecked Sendable {
             }
 
             do {
-                let result: Any
-                switch method {
-                case "list_targets":
-                    let runnerTarget = self.liveRunnerTargetProvider?()
-                    let targets = await self.observer.listTargets(
-                        deviceId: self.deviceId,
-                        liveRunnerTarget: runnerTarget
-                    )
-                    guard !slot.isCancelled, !Task.isCancelled, self.isConnectionGenerationValid(connGen) else {
-                        return
-                    }
-                    result = ["targets": targets]
-
-                case "observe":
-                    self.notifyActivityIfPresent(params: params)
-                    result = try await self.handleObserve(params: params, connGen: connGen, slot: slot)
-
-                case "act":
-                    self.notifyActivityIfPresent(params: params)
-                    result = try await self.executor.execute(
-                        params: params,
-                        deviceId: self.deviceId,
-                        deadlineUptime: actDeadlineUptime,
-                        connectionValid: { [weak self] in
-                            guard let self else { return false }
-                            return !slot.isCancelled && self.isConnectionGenerationValid(connGen)
-                        }
-                    )
-
-                default:
-                    throw DesktopAXError(status: 400, code: "unknown_method", message: "Unsupported desktop RPC method: \(method)")
-                }
+                let result = try await self.executeRPCMethod(
+                    method: method,
+                    params: params,
+                    connGen: connGen,
+                    slot: slot,
+                    actDeadlineUptime: actDeadlineUptime
+                )
 
                 if slot.isCancelled || Task.isCancelled || !self.isConnectionGenerationValid(connGen) {
                     if let dict = result as? [String: Any] {
@@ -526,6 +581,116 @@ final class DesktopBridgeClient: @unchecked Sendable {
         }
 
         slot.attach(task: task)
+    }
+
+    /// Dispatches a remote Tailscale supervision RPC through the EXACT same serialized handler pipeline
+    /// as the local Unix socket bridge.
+    private func dispatchRemoteRPC(
+        reqId: String,
+        method: String,
+        params: [String: Any],
+        connGen: UInt64,
+        respond: @escaping @Sendable (_ ok: Bool, _ result: Any?, _ error: DesktopAXError?) -> Void
+    ) {
+        _ = reqId
+        let taskId = UUID()
+        let slot = PendingRPCSlot()
+
+        let registered: Bool = lock.withLock {
+            guard running, connected, connectionGeneration == connGen else { return false }
+            activeRPCSlots[taskId] = slot
+            return true
+        }
+        guard registered else { return }
+
+        let actDeadlineUptime = ProcessInfo.processInfo.systemUptime + DesktopActionExecutor.defaultActDeadlineSeconds
+
+        let task = Task<Void, Never> { [weak self] in
+            defer {
+                self?.removeActiveSlot(taskId)
+            }
+            guard let self else { return }
+            guard !slot.isCancelled, !Task.isCancelled, self.isConnectionGenerationValid(connGen) else {
+                return
+            }
+
+            do {
+                let result = try await self.executeRPCMethod(
+                    method: method,
+                    params: params,
+                    connGen: connGen,
+                    slot: slot,
+                    actDeadlineUptime: actDeadlineUptime
+                )
+                if slot.isCancelled || Task.isCancelled || !self.isConnectionGenerationValid(connGen) {
+                    if let dict = result as? [String: Any] {
+                        DesktopObserver.unlinkTempImageIfPresent(dict["imagePath"] as? String)
+                    }
+                    return
+                }
+                respond(true, result, nil)
+            } catch is CancellationError {
+                return
+            } catch let axErr as DesktopAXError {
+                if !slot.isCancelled && self.isConnectionGenerationValid(connGen) {
+                    respond(false, nil, axErr)
+                }
+            } catch {
+                if !slot.isCancelled && self.isConnectionGenerationValid(connGen) {
+                    respond(false, nil, DesktopAXError(status: 502, code: "desktop_rpc_failed", message: error.localizedDescription))
+                }
+            }
+        }
+
+        slot.attach(task: task)
+    }
+
+    private func executeRPCMethod(
+        method: String,
+        params: [String: Any],
+        connGen: UInt64,
+        slot: PendingRPCSlot,
+        actDeadlineUptime: TimeInterval
+    ) async throws -> Any {
+        switch method {
+        case "list_targets":
+            let runnerTarget = self.liveRunnerTargetProvider?()
+            let targets = await self.observer.listTargets(
+                deviceId: self.deviceId,
+                liveRunnerTarget: runnerTarget
+            )
+            guard !slot.isCancelled, !Task.isCancelled, self.isConnectionGenerationValid(connGen) else {
+                throw CancellationError()
+            }
+            return ["targets": targets]
+
+        case "observe":
+            self.notifyActivityIfPresent(params: params)
+            return try await self.handleObserve(params: params, connGen: connGen, slot: slot)
+
+        case "act":
+            self.notifyActivityIfPresent(params: params)
+            return try await self.executor.execute(
+                params: params,
+                deviceId: self.deviceId,
+                deadlineUptime: actDeadlineUptime,
+                connectionValid: { [weak self] in
+                    guard let self else { return false }
+                    return !slot.isCancelled && self.isConnectionGenerationValid(connGen)
+                }
+            )
+
+        case "point":
+            self.notifyActivityIfPresent(params: params)
+            return try await self.handlePoint(params: params, connGen: connGen, slot: slot)
+
+        case "peek":
+            self.notifyActivityIfPresent(params: params)
+            return try await self.handlePeek(params: params, connGen: connGen, slot: slot)
+
+        default:
+            throw DesktopAXError(status: 400, code: "unknown_method", message: "Unsupported desktop RPC method: \(method)")
+        }
     }
 
     private func removeActiveSlot(_ id: UUID) {
@@ -717,6 +882,266 @@ final class DesktopBridgeClient: @unchecked Sendable {
         }
 
         return payload
+    }
+
+    /// Phase 4 `point` RPC handler: resolves a target coordinate from a masked frame via optional
+    /// loopback MLX pointer / on-device Apple Vision OCR (`DesktopVisionPointer`) with `16pt` AX
+    /// verification (`DesktopPointerGrounding`), honoring denylist, Secure Input, and grant scope.
+    private func handlePoint(
+        params: [String: Any],
+        connGen: UInt64,
+        slot: PendingRPCSlot
+    ) async throws -> [String: Any] {
+        guard let rawGrantId = params["grantId"] as? String else {
+            throw DesktopAXError(status: 400, code: "invalid_grant", message: "point requires a valid grantId.")
+        }
+        let grantId = rawGrantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !grantId.isEmpty else {
+            throw DesktopAXError(status: 400, code: "invalid_grant", message: "point requires a non-empty grantId.")
+        }
+
+        guard let rawInstruction = params["instruction"] as? String else {
+            throw DesktopAXError(status: 400, code: "invalid_instruction", message: "point requires a non-empty instruction string.")
+        }
+        let instruction = rawInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !instruction.isEmpty, instruction.count <= 512 else {
+            throw DesktopAXError(status: 400, code: "invalid_instruction", message: "point instruction must be 1..512 characters.")
+        }
+
+        try executor.assertGrantAllowedForObserve(grantId)
+
+        let posture = ((params["posture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? "app"
+        let isDesktopPosture = (posture == "desktop")
+        let isDisplayWideGuide = (posture == "guide")
+        if isDesktopPosture && !executor.isAllowDesktopModeEnabled {
+            throw DesktopAXError(
+                status: 403,
+                code: "desktop_mode_disabled",
+                message: "Desktop Mode is disabled locally. Enable \"Allow Desktop Mode\" in Superspace Settings first."
+            )
+        }
+
+        let explicitPid = DesktopIntegerParsing.parsePID(params["pid"])
+        let windowId = DesktopIntegerParsing.parseWindowID(params["windowId"])
+        if params["pid"] != nil && explicitPid == nil {
+            throw DesktopAXError(status: 400, code: "invalid_pid", message: "point received out-of-range or invalid PID.")
+        }
+        if params["windowId"] != nil && windowId == nil {
+            throw DesktopAXError(status: 400, code: "invalid_window_id", message: "point received out-of-range or invalid windowId.")
+        }
+
+        let bundleId = params["bundleId"] as? String
+        let appName = params["appName"] as? String
+        let requestedFrameId = (params["frameId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let pid: Int32
+        if (isDesktopPosture || isDisplayWideGuide) && explicitPid == nil && windowId == nil {
+            pid = 0
+        } else {
+            pid = try DesktopAXInspector.resolveTargetPID(explicitPid: explicitPid, windowId: windowId)
+            _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
+        }
+        try DesktopAXInspector.assertNotSecureInput()
+
+        var rawCapture: DesktopRawCapturedFrame? = nil
+        var captureError: DesktopAXError? = nil
+        do {
+            rawCapture = try await observer.captureMaskedCGImage(
+                pid: pid > 0 ? pid : nil,
+                windowId: windowId,
+                bundleId: bundleId,
+                appName: appName,
+                posture: posture,
+                maxWidthPx: DesktopObserver.maxOverviewWidthPx
+            )
+        } catch let err as DesktopAXError {
+            if err.code == "target_denied"
+                || err.code == "secure_input_active"
+                || err.code == "window_not_found"
+                || err.code == "window_identity_unverified" {
+                throw err
+            }
+            captureError = err
+        }
+
+        var elements: [DesktopElementInfo] = []
+        var resolvedFrameId = (requestedFrameId?.isEmpty == false)
+            ? requestedFrameId!
+            : "frame-\(UUID().uuidString.lowercased().prefix(12))"
+
+        if pid > 0 {
+            if let cached = inspector.cachedElements(
+                grantId: grantId,
+                frameId: requestedFrameId,
+                pid: pid,
+                windowId: windowId ?? rawCapture?.windowId
+            ) {
+                elements = cached
+            } else {
+                do {
+                    let observed = try inspector.observe(
+                        grantId: grantId,
+                        pid: pid,
+                        windowId: windowId ?? rawCapture?.windowId,
+                        deviceId: deviceId,
+                        bundleId: bundleId,
+                        appName: appName,
+                        scaleFactor: rawCapture?.scaleFactor ?? 2.0
+                    )
+                    elements = observed.elements
+                    resolvedFrameId = observed.fence.frameId
+                } catch let err as DesktopAXError {
+                    if err.code == "target_denied"
+                        || err.code == "secure_input_active"
+                        || err.code == "window_not_found"
+                        || err.code == "window_identity_unverified" {
+                        throw err
+                    }
+                }
+            }
+        }
+
+        if slot.isCancelled || Task.isCancelled || !isConnectionGenerationValid(connGen) {
+            throw CancellationError()
+        }
+
+        if rawCapture == nil && elements.isEmpty, let captureError {
+            throw captureError
+        }
+
+        let mlxCfg: (enabled: Bool, url: String) = lock.withLock {
+            (mlxPointerEnabled, mlxPointerURL)
+        }
+        guard let pointer = await visionPointer.locateTarget(
+            instruction: instruction,
+            frameId: resolvedFrameId,
+            cgImage: rawCapture?.cgImage,
+            targetFramePt: rawCapture?.targetFramePt,
+            elements: elements,
+            mlxPointerEnabled: mlxCfg.enabled,
+            mlxPointerURLString: mlxCfg.url
+        ) else {
+            throw DesktopAXError(
+                status: 404,
+                code: "point_not_found",
+                message: "Could not locate a target matching \"\(instruction.prefix(80))\"."
+            )
+        }
+
+        if slot.isCancelled || Task.isCancelled || !isConnectionGenerationValid(connGen) {
+            throw CancellationError()
+        }
+
+        // Revalidate emergency stop & Secure Event Input immediately before returning coordinates.
+        try executor.assertGrantAllowedForObserve(grantId)
+        try DesktopAXInspector.assertNotSecureInput()
+
+        var payload: [String: Any] = [
+            "ok": true,
+            "frameId": pointer.frameId,
+            "x": pointer.x,
+            "y": pointer.y,
+            "confidence": pointer.confidence,
+            "verifiedWithinPt": pointer.verifiedWithinPt,
+            "source": pointer.source
+        ]
+        if let matchedText = pointer.matchedText {
+            payload["matchedText"] = matchedText
+        }
+        return payload
+    }
+
+    /// Phase 4 `peek` RPC handler: captures a masked, mobile-bounded JPEG (`<= 256 KB` default) and
+    /// writes an atomic `0600` ephemeral file for host handoff (or remote Tailscale relay).
+    private func handlePeek(
+        params: [String: Any],
+        connGen: UInt64,
+        slot: PendingRPCSlot
+    ) async throws -> [String: Any] {
+        guard let rawGrantId = params["grantId"] as? String else {
+            throw DesktopAXError(status: 400, code: "invalid_grant", message: "peek requires a valid grantId.")
+        }
+        let grantId = rawGrantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !grantId.isEmpty else {
+            throw DesktopAXError(status: 400, code: "invalid_grant", message: "peek requires a non-empty grantId.")
+        }
+
+        try executor.assertGrantAllowedForObserve(grantId)
+
+        let posture = ((params["posture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? "app"
+        let isDesktopPosture = (posture == "desktop")
+        let isDisplayWideGuide = (posture == "guide")
+        if isDesktopPosture && !executor.isAllowDesktopModeEnabled {
+            throw DesktopAXError(
+                status: 403,
+                code: "desktop_mode_disabled",
+                message: "Desktop Mode is disabled locally. Enable \"Allow Desktop Mode\" in Superspace Settings first."
+            )
+        }
+
+        let explicitPid = DesktopIntegerParsing.parsePID(params["pid"])
+        let windowId = DesktopIntegerParsing.parseWindowID(params["windowId"])
+        if params["pid"] != nil && explicitPid == nil {
+            throw DesktopAXError(status: 400, code: "invalid_pid", message: "peek received out-of-range or invalid PID.")
+        }
+        if params["windowId"] != nil && windowId == nil {
+            throw DesktopAXError(status: 400, code: "invalid_window_id", message: "peek received out-of-range or invalid windowId.")
+        }
+
+        let requestedMaxBytes: Int?
+        if let rawMax = params["maxBytes"], !(rawMax is NSNull) {
+            guard let parsedMax = DesktopIntegerParsing.parseElementRef(rawMax) else {
+                throw DesktopAXError(status: 400, code: "invalid_max_bytes", message: "peek maxBytes must be a positive integer.")
+            }
+            requestedMaxBytes = parsedMax
+        } else {
+            requestedMaxBytes = nil
+        }
+
+        let bundleId = params["bundleId"] as? String
+        let appName = params["appName"] as? String
+
+        let pid: Int32?
+        if (isDesktopPosture || isDisplayWideGuide) && explicitPid == nil && windowId == nil {
+            pid = nil
+        } else {
+            let resolved = try DesktopAXInspector.resolveTargetPID(explicitPid: explicitPid, windowId: windowId)
+            _ = try DesktopAXInspector.validateTargetAllowed(pid: resolved, bundleId: bundleId, appName: appName)
+            pid = resolved
+        }
+        try DesktopAXInspector.assertNotSecureInput()
+
+        let peekFile = try await observer.capturePeekJPEG(
+            pid: pid,
+            windowId: windowId,
+            bundleId: bundleId,
+            appName: appName,
+            posture: posture,
+            maxBytes: requestedMaxBytes
+        )
+
+        if slot.isCancelled || Task.isCancelled || !isConnectionGenerationValid(connGen) {
+            DesktopObserver.unlinkTempImageIfPresent(peekFile.imagePath)
+            throw CancellationError()
+        }
+
+        do {
+            try executor.assertGrantAllowedForObserve(grantId)
+            try DesktopAXInspector.assertNotSecureInput()
+        } catch {
+            DesktopObserver.unlinkTempImageIfPresent(peekFile.imagePath)
+            throw error
+        }
+
+        return [
+            "ok": true,
+            "frameId": peekFile.frameId,
+            "mimeType": peekFile.mimeType,
+            "imagePath": peekFile.imagePath,
+            "bytes": peekFile.bytes,
+            "width": peekFile.width,
+            "height": peekFile.height
+        ]
     }
 
     private func sendRPCSuccess(fd: Int32, connGen: UInt64, envelope: ReplyEnvelope, result: Any) {

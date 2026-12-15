@@ -53,7 +53,8 @@ let package = Package(
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("ImageIO"),
-                .linkedFramework("UniformTypeIdentifiers")
+                .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("Vision")
             ]
         ),
         .executableTarget(

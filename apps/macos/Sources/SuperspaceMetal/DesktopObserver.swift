@@ -18,6 +18,26 @@ struct DesktopCapturedImageFile: Sendable {
     let windowFramePt: CGRect?
 }
 
+/// In-memory masked frame captured for on-device Vision OCR pointing or mobile peek JPEG encoding.
+struct DesktopRawCapturedFrame: @unchecked Sendable {
+    let cgImage: CGImage
+    let targetFramePt: CGRect
+    let windowId: UInt32?
+    let scaleFactor: Double
+}
+
+/// Ephemeral mobile-bounded (`<= 256 KB` default) peek JPEG file handed off for `"Peek Live"` / mobile approvals.
+struct DesktopPeekCapturedFile: Sendable {
+    let frameId: String
+    let imagePath: String
+    let mimeType: String
+    let bytes: Int
+    let width: Int
+    let height: Int
+    let windowId: UInt32?
+    let scaleFactor: Double
+}
+
 /// `LiveMacAppRunner` child snapshot returned by `AppWindow` so `list_targets` highlights the user's running Mac app.
 struct DesktopLiveRunnerTarget: Sendable {
     let pid: Int32
@@ -499,6 +519,229 @@ final class DesktopObserver: @unchecked Sendable {
         )
     }
 
+    // MARK: - Phase 4: Masked Raw Capture (Vision OCR) & Mobile Peek JPEG (`<= 256 KB`)
+
+    /// Captures a masked in-memory `CGImage` for either a scoped window/app or the primary display,
+    /// enforcing `DesktopTargetDenylist`, `SCContentFilter` exclusion of Superspace & denied apps,
+    /// and pre-/post-capture `IsSecureEventInputEnabled()` fail-closed checks.
+    func captureMaskedCGImage(
+        pid: Int32?,
+        windowId: UInt32?,
+        bundleId: String?,
+        appName: String?,
+        posture: String,
+        maxWidthPx: Int = DesktopObserver.maxOverviewWidthPx
+    ) async throws -> DesktopRawCapturedFrame {
+        try DesktopAXInspector.assertNotSecureInput()
+        guard CGPreflightScreenCaptureAccess() else {
+            throw DesktopAXError(
+                status: 403,
+                code: "screen_recording_denied",
+                message: "Screen Recording permission is required to capture macOS windows or displays."
+            )
+        }
+
+        let normPosture = posture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isDisplayScope = (normPosture == "desktop" || normPosture == "guide")
+            && (pid == nil || pid == 0)
+            && windowId == nil
+
+        let filter: SCContentFilter
+        let targetFramePt: CGRect
+        let resolvedWindowId: UInt32?
+
+        if isDisplayScope {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let primaryDisplay = content.displays.first else {
+                throw DesktopAXError(
+                    status: 404,
+                    code: "display_not_found",
+                    message: "No active display available for capture."
+                )
+            }
+            let ownPid = ProcessInfo.processInfo.processIdentifier
+            let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+            let excludedApps = content.applications.filter { app in
+                if app.processID == ownPid { return true }
+                if let ownBundle, !ownBundle.isEmpty, app.bundleIdentifier.lowercased() == ownBundle { return true }
+                return DesktopTargetDenylist.isDenied(bundleId: app.bundleIdentifier, appName: app.applicationName)
+            }
+            filter = SCContentFilter(
+                display: primaryDisplay,
+                excludingApplications: excludedApps,
+                exceptingWindows: []
+            )
+            targetFramePt = primaryDisplay.frame
+            resolvedWindowId = nil
+        } else {
+            let resolvedPid = try DesktopAXInspector.resolveTargetPID(explicitPid: pid, windowId: windowId)
+            _ = try DesktopAXInspector.validateTargetAllowed(pid: resolvedPid, bundleId: bundleId, appName: appName)
+
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+            let pidWindows = content.windows.filter { win in
+                win.owningApplication?.processID == resolvedPid && win.windowLayer == 0 && win.frame.width >= 32 && win.frame.height >= 32
+            }
+
+            let selectedWindow: SCWindow?
+            if let requestedWid = windowId {
+                selectedWindow = pidWindows.first(where: { $0.windowID == requestedWid })
+                if selectedWindow == nil {
+                    throw DesktopAXError(
+                        status: 404,
+                        code: "window_not_found",
+                        message: "Granted window \(requestedWid) for PID \(resolvedPid) is no longer available."
+                    )
+                }
+            } else {
+                selectedWindow = pidWindows.sorted { lhs, rhs in
+                    if lhs.isOnScreen != rhs.isOnScreen { return lhs.isOnScreen }
+                    return (lhs.frame.width * lhs.frame.height) > (rhs.frame.width * rhs.frame.height)
+                }.first
+            }
+
+            if let scWin = selectedWindow {
+                if let owner = scWin.owningApplication,
+                   DesktopTargetDenylist.isDenied(bundleId: owner.bundleIdentifier, appName: owner.applicationName) {
+                    throw DesktopAXError(status: 403, code: "target_denied", message: "Target app is permanently denied.")
+                }
+                filter = SCContentFilter(desktopIndependentWindow: scWin)
+                targetFramePt = scWin.frame
+                resolvedWindowId = scWin.windowID
+            } else if let scApp = content.applications.first(where: { $0.processID == resolvedPid }),
+                      let primaryDisplay = content.displays.first {
+                if DesktopTargetDenylist.isDenied(bundleId: scApp.bundleIdentifier, appName: scApp.applicationName) {
+                    throw DesktopAXError(status: 403, code: "target_denied", message: "Target app is permanently denied.")
+                }
+                filter = SCContentFilter(display: primaryDisplay, including: [scApp], exceptingWindows: [])
+                targetFramePt = primaryDisplay.frame
+                resolvedWindowId = nil
+            } else {
+                throw DesktopAXError(
+                    status: 404,
+                    code: "target_not_found",
+                    message: "No capturable window or running application found for PID \(resolvedPid)."
+                )
+            }
+        }
+
+        let backingScale = Self.backingScaleForRect(targetFramePt)
+        let config = SCStreamConfiguration()
+        config.showsCursor = false
+        config.scalesToFit = true
+
+        let nativeW = max(1, Int((targetFramePt.width * backingScale).rounded()))
+        let nativeH = max(1, Int((targetFramePt.height * backingScale).rounded()))
+        let scaled = DesktopPeekSizing.scaledDimensions(
+            sourceWidthPx: nativeW,
+            sourceHeightPx: nativeH,
+            maxWidthPx: max(64, maxWidthPx)
+        )
+        config.width = scaled.widthPx
+        config.height = scaled.heightPx
+
+        try DesktopAXInspector.assertNotSecureInput()
+        let capturedCG: CGImage
+        do {
+            capturedCG = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        } catch {
+            throw DesktopAXError(
+                status: 502,
+                code: "capture_failed",
+                message: "ScreenCaptureKit capture failed: \(error.localizedDescription)"
+            )
+        }
+        try DesktopAXInspector.assertNotSecureInput()
+
+        return DesktopRawCapturedFrame(
+            cgImage: capturedCG,
+            targetFramePt: targetFramePt,
+            windowId: resolvedWindowId,
+            scaleFactor: Double(backingScale)
+        )
+    }
+
+    /// Captures a masked, mobile-friendly JPEG strictly bounded to `<= maxBytes` (default `256 KB` /
+    /// `262_144` bytes) via `DesktopPeekSizing`, honoring `SCContentFilter` exclusions of Superspace &
+    /// denied apps and `IsSecureEventInputEnabled()` fail-closed checks, and writes it atomically to an
+    /// owner-only `0600` ephemeral temp file.
+    func capturePeekJPEG(
+        pid: Int32?,
+        windowId: UInt32?,
+        bundleId: String?,
+        appName: String?,
+        posture: String,
+        maxBytes: Int? = nil
+    ) async throws -> DesktopPeekCapturedFile {
+        let budget = DesktopPeekSizing.clampMaxBytes(maxBytes)
+        let raw = try await captureMaskedCGImage(
+            pid: pid,
+            windowId: windowId,
+            bundleId: bundleId,
+            appName: appName,
+            posture: posture,
+            maxWidthPx: DesktopPeekSizing.defaultMaxWidthPx
+        )
+
+        let plan = DesktopPeekSizing.planEncoding(
+            sourceWidthPx: raw.cgImage.width,
+            sourceHeightPx: raw.cgImage.height,
+            maxBytes: budget
+        )
+
+        var lastDimKey: String? = nil
+        var cachedScaled: CGImage = raw.cgImage
+        var encoded: EncodedImageResult? = nil
+
+        for step in plan.steps {
+            let dimKey = "\(step.widthPx)x\(step.heightPx)"
+            if dimKey != lastDimKey {
+                if step.widthPx == raw.cgImage.width && step.heightPx == raw.cgImage.height {
+                    cachedScaled = raw.cgImage
+                } else if let resized = Self.resizeImage(raw.cgImage, width: step.widthPx, height: step.heightPx) {
+                    cachedScaled = resized
+                } else {
+                    continue
+                }
+                lastDimKey = dimKey
+            }
+            if let jpg = Self.encodeImage(cachedScaled, type: UTType.jpeg.identifier, quality: step.jpegQuality),
+               jpg.count <= plan.maxBytes {
+                encoded = EncodedImageResult(
+                    data: jpg,
+                    mimeType: "image/jpeg",
+                    ext: "jpg",
+                    width: cachedScaled.width,
+                    height: cachedScaled.height
+                )
+                break
+            }
+        }
+
+        guard let finalEncoded = encoded else {
+            throw DesktopAXError(
+                status: 413,
+                code: "image_too_large",
+                message: "Peek frame exceeded mobile JPEG budget (\(plan.maxBytes) bytes)."
+            )
+        }
+
+        // Revalidate Secure Event Input immediately before writing ephemeral file.
+        try DesktopAXInspector.assertNotSecureInput()
+        let path = try Self.writeOwnerOnlyTempImage(data: finalEncoded.data, ext: "jpg")
+        let frameId = "peek-\(UUID().uuidString.lowercased().prefix(12))"
+
+        return DesktopPeekCapturedFile(
+            frameId: frameId,
+            imagePath: path,
+            mimeType: "image/jpeg",
+            bytes: finalEncoded.data.count,
+            width: finalEncoded.width,
+            height: finalEncoded.height,
+            windowId: raw.windowId,
+            scaleFactor: raw.scaleFactor
+        )
+    }
+
     // MARK: - Ephemeral Temp File Cleanup & Orphan Sweep
 
     /// Safely unlinks an ephemeral screenshot file if it resides inside `ss-desktop-frames/`.
@@ -616,6 +859,12 @@ final class DesktopObserver: @unchecked Sendable {
     private static func downscaleImage(_ image: CGImage, factor: Double) -> CGImage? {
         let newW = max(64, Int((Double(image.width) * factor).rounded()))
         let newH = max(64, Int((Double(image.height) * factor).rounded()))
+        return resizeImage(image, width: newW, height: newH)
+    }
+
+    private static func resizeImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        let newW = max(1, width)
+        let newH = max(1, height)
         let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
