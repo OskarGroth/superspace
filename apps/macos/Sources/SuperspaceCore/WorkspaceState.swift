@@ -5584,34 +5584,51 @@ public final class WorkspaceState: @unchecked Sendable {
         flowScrollY = max(0, min(flowMaxScrollY, flowScrollSpring.position))
     }
 
-    /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck.
+    /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck in O(recent entries)
+    /// without running Markdown regex normalization across historical turns.
     public func skyTurnCards() -> [SkyTurnCardModel] {
+        // Scan backwards to find the start of the last 2 user turns so long conversations stay O(1) per frame!
+        var userTurnsFound = 0
+        var startIdx = 0
+        for idx in stride(from: entries.count - 1, through: 0, by: -1) {
+            if entries[idx].kind == "user" {
+                userTurnsFound += 1
+                startIdx = idx
+                if userTurnsFound >= 2 {
+                    break
+                }
+            }
+        }
+
         var turns: [SkyTurnCardModel] = []
         var currentPrompt: String? = nil
         var currentReplyParts: [String] = []
         var currentTools: [String] = []
         var currentId = "turn-0"
 
-        for entry in entries {
-            if entry.kind == "user" {
-                if let p = currentPrompt {
-                    turns.append(SkyTurnCardModel(
-                        id: currentId,
-                        prompt: SuperspaceClient.stripVoiceContextTag(p),
-                        reply: MarkdownParser.cleanInlineMarkdown(currentReplyParts.joined(separator: "\n\n")),
-                        tools: currentTools,
-                        streaming: false
-                    ))
-                }
-                currentPrompt = entry.text
-                currentReplyParts = []
-                currentTools = []
-                currentId = entry.id
-            } else if entry.kind == "assistant" {
-                currentReplyParts.append(entry.text)
-            } else if entry.kind == "tool", let tName = entry.toolName {
-                if !currentTools.contains(tName) {
-                    currentTools.append(tName)
+        if userTurnsFound > 0 {
+            for idx in startIdx..<entries.count {
+                let entry = entries[idx]
+                if entry.kind == "user" {
+                    if let p = currentPrompt {
+                        turns.append(SkyTurnCardModel(
+                            id: currentId,
+                            prompt: SuperspaceClient.stripVoiceContextTag(p),
+                            reply: MarkdownParser.cleanInlineMarkdown(currentReplyParts.joined(separator: "\n\n")),
+                            tools: currentTools,
+                            streaming: false
+                        ))
+                    }
+                    currentPrompt = entry.text
+                    currentReplyParts = []
+                    currentTools = []
+                    currentId = entry.id
+                } else if entry.kind == "assistant" {
+                    currentReplyParts.append(entry.text)
+                } else if entry.kind == "tool", let tName = entry.toolName {
+                    if !currentTools.contains(tName) {
+                        currentTools.append(tName)
+                    }
                 }
             }
         }

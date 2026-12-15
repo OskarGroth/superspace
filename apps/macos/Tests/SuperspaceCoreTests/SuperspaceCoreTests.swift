@@ -15972,6 +15972,70 @@ final class SuperspaceCoreTests: XCTestCase {
             XCTAssertTrue(ctx.axStaticTexts.contains(where: { $0.id == "voice:status" && $0.text == "Allow Microphone in System Settings" }))
         }
 
+        // Persistent mic permission error stays visible even during an active working/speaking turn (never buried behind "Talk to interrupt")
+        state.voiceModeErrorMessage = "Allow Microphone in System Settings"
+        state.voiceModeNeedsMicPermission = true
+        state.livePhase = "working"
+        let errDuringWorking = VoiceModeView.resolvedStatusLine(state: state)
+        XCTAssertEqual(errDuringWorking.text, "Allow Microphone in System Settings")
+        XCTAssertTrue(errDuringWorking.isError)
+        XCTAssertTrue(errDuringWorking.showsOpenSettingsAction)
+        state.livePhase = "idle"
+
+        // Decision card must NEVER overlap the Open Settings pill (even with captions off and 2-option decision at 1280×850)
+        state.voiceModeShowCaptions = false
+        let overlapDec = FlowItemModel(
+            id: "decision:overlap",
+            kind: .decision,
+            sessionId: "sess-1",
+            sessionTitle: "Audio",
+            projectName: "superspace",
+            backend: "claude",
+            revision: "1",
+            title: "Choose strategy",
+            summary: "Pick one.",
+            createdAt: 1_760_000_240_000,
+            artifactId: "art-overlap"
+        )
+        state.spaceArtifacts = [
+            SpaceArtifact(
+                id: "art-overlap",
+                kind: "decision",
+                title: "Choose strategy",
+                content: #"{"question":"Choose strategy","options":[{"id":"a","label":"Option A","recommended":true},{"id":"b","label":"Option B","recommended":false}]}"#,
+                sessionId: "sess-1",
+                updatedAt: 1_760_000_240_000,
+                surfacePayload: nil,
+                revision: 1
+            )
+        ]
+        state.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1_760_000_240_000,
+            focus: overlapDec,
+            decisions: [overlapDec],
+            digest: FlowDigestModel(readyCount: 0, distinctProjects: ["superspace"], highlights: [], spokenBrief: "")
+        )
+        state.selectedFlowItemId = overlapDec.id
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        VoiceModeView.render(
+            ctx: ctx, state: state,
+            windowW: 1280, windowH: 850,
+            safeTopPt: 0, safeBottomPt: 0,
+            voiceT: 1.0, hasApprovalCard: false, peekT: 0.0
+        )
+        let settingsHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .openMicrophoneSettings }))
+        if let firstOptHit = ctx.hitRegions.first(where: {
+            if case .submitDecisionChoice = $0.action { return true }
+            return false
+        }) {
+            XCTAssertGreaterThan(firstOptHit.rectPt.minY, settingsHit.rectPt.maxY + 8,
+                                 "Decision card options must stay strictly below the Open Settings pill with zero overlap")
+        }
+        state.flowSnapshot = nil
+        state.spaceArtifacts = []
+        state.voiceModeShowCaptions = true
+
         // Non-permission error shows error text cleanly WITHOUT Open Settings pill
         state.voiceModeErrorMessage = "Audio device kept changing — tap mic to retry"
         state.voiceModeNeedsMicPermission = false
@@ -16178,6 +16242,32 @@ final class SuperspaceCoreTests: XCTestCase {
             scene.ambientInteractiveRectsPt.contains(where: { $0.contains(CGPoint(x: dismissHit.rectPt.midX, y: dismissHit.rectPt.midY)) }),
             "ambientInteractiveRectsPt must include the Sky turn deck bounds so clicking × / Stack works without click-through"
         )
+
+        // Also verify top-parked capsule with fanned back card keeps BOTH cards strictly inside viewport (y >= 16)
+        state.commitAmbientAnchor(normX: 0.5, normY: 0.05)
+        state.skyDeckFanned = true
+        state.deckFanSpring.snap(to: 1.0)
+        let topScene = SceneBuilder.build(
+            ctx: ctx,
+            state: state,
+            chatVirtualizer: virtualizer,
+            commandPalette: palette,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1280,
+            windowH: 800,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let topBackHit = try XCTUnwrap(topScene.hitRegions.first(where: { $0.action == .toggleDeckFan }))
+        XCTAssertGreaterThanOrEqual(topBackHit.rectPt.minY, 15.5, "Top-parked fanned back turn card must stay >= 16pt inside viewport")
+        XCTAssertLessThanOrEqual(topBackHit.rectPt.maxY, 800 - 15.5, "Top-parked fanned back turn card must stay inside bottom viewport edge")
+        state.skyDeckFanned = false
+        state.deckFanSpring.snap(to: 0.0)
 
         // Dismissing via .dismissAmbientDialogue closes the deck cleanly
         controller.handle(action: .dismissAmbientDialogue)

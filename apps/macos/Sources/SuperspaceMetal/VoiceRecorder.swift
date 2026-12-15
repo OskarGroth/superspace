@@ -417,9 +417,12 @@ final class NativeVoiceRecorder: @unchecked Sendable {
             do {
                 let engine = AVAudioEngine()
                 let inputNode = engine.inputNode
+                let hardwareInputFormat = inputNode.inputFormat(forBus: 0)
                 let hardwareFormat = inputNode.outputFormat(forBus: 0)
 
-                guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
+                guard hardwareInputFormat.sampleRate > 0, hardwareInputFormat.channelCount > 0,
+                      hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
+                    engine.reset()
                     throw VoiceRecorderError.audioEngineUnavailable("No audio input device available")
                 }
 

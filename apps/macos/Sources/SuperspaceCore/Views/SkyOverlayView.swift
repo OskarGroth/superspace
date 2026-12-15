@@ -209,29 +209,46 @@ public enum SkyOverlayView {
         let hasTools = !frontTurn.tools.isEmpty
         let frontH: Float = 36 + (hasTools ? 28 : 0) + Float(max(1, frontReplyLines.count)) * 18.5 + 14
 
+        // Pre-compute back turn card geometry so total stack height (including fanned back card)
+        // governs above vs. below placement and keeps both cards strictly onscreen!
+        let fanT = Float(clamp01(state.deckFanSpring.position))
+        let backReplyLines: [String] = backTurn.map {
+            atlas.wrapLines(text: $0.reply, role: .regular, sizePt: 12.5, maxWidthPt: replyMaxW, maxLines: 3)
+        } ?? []
+        let backFullH: Float = 34 + Float(max(1, backReplyLines.count)) * 17.5 + 12
+        let backH: Float = mixFloat(42, backFullH, fanT)
+        let backAboveSpan: Float = (backTurn != nil) ? mixFloat(28, backH + 10, fanT) : 0
+        let backBelowExtraH: Float = (backTurn != nil) ? mixFloat(28, backH + 10, fanT) : 0
+
         let morphLift = (1.0 - cardsReveal) * 28.0
         let preferredAboveY = approvalTopY - 10 - frontH + morphLift
         let minTopY = max(16, safeTopPt + 16)
-        let flipBelowCapsule = isAmbientSky && windowH > 0 && preferredAboveY < minTopY
-        let frontY: Float = flipBelowCapsule
-            ? min(max(minTopY, windowH - frontH - 16), Float(capsuleRect.maxY) + 10 - morphLift)
-            : preferredAboveY
+        let totalStackAboveTopY = preferredAboveY - backAboveSpan
+        let flipBelowCapsule = isAmbientSky && windowH > 0 && totalStackAboveTopY < minTopY
+        let frontY: Float
+        if flipBelowCapsule {
+            let maxFrontY = max(minTopY, windowH - 16 - frontH - backBelowExtraH)
+            frontY = min(maxFrontY, max(minTopY, Float(capsuleRect.maxY) + 10 - morphLift))
+        } else if isAmbientSky && windowH > 0 {
+            frontY = max(minTopY + backAboveSpan, preferredAboveY)
+        } else {
+            frontY = preferredAboveY
+        }
 
         var boundsRect = CGRect(x: CGFloat(cardX), y: CGFloat(frontY), width: CGFloat(cardW), height: CGFloat(frontH))
 
         // Layer `.skyBack`: Peeking / Fanned Back Turn Card
         if let back = backTurn {
             ctx.activeLayer = .skyBack
-            let fanT = Float(clamp01(state.deckFanSpring.position))
-            let backReplyLines = atlas.wrapLines(text: back.reply, role: .regular, sizePt: 12.5, maxWidthPt: replyMaxW, maxLines: 3)
-            let backFullH: Float = 34 + Float(max(1, backReplyLines.count)) * 17.5 + 12
-            let backH = mixFloat(42, backFullH, fanT)
             let backScale = mixFloat(0.945, 1.0, fanT)
             let backW = cardW * backScale
             let backX = cardX + (cardW - backW) * 0.5
-            let backY: Float = flipBelowCapsule
-                ? (frontY + frontH + mixFloat(10 - backH + 28, 10, fanT))
+            let rawBackY: Float = flipBelowCapsule
+                ? (frontY + frontH + mixFloat(28 - backH, 10, fanT))
                 : (frontY - mixFloat(28, backH + 10, fanT))
+            let backY: Float = (isAmbientSky && windowH > 0)
+                ? max(minTopY, min(max(minTopY, windowH - 16 - backH), rawBackY))
+                : rawBackY
             let backOpacity = cardsReveal * mixFloat(0.88, 1.0, fanT)
             let backClip = SIMD4<Float>(backX * scale, backY * scale, backW * scale, backH * scale)
 

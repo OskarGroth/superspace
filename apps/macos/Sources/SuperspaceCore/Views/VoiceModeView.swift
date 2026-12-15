@@ -614,10 +614,10 @@ public enum VoiceModeView {
                 let maxCardY = dockY - companionCardH - companionMinBottomGap
                 let preferredCardY: Float = {
                     if let capBottom = drawnCaptionBottomY {
-                        return min(maxCardY, max(statusY + 34, capBottom + 18))
+                        return min(maxCardY, max(effectiveStatusBottomY + 24, capBottom + 18))
                     }
-                    let freeSpace = max(0, dockY - statusY - companionCardH - companionMinBottomGap)
-                    return min(maxCardY, statusY + min(68, max(32, freeSpace * 0.34)))
+                    let freeSpace = max(0, dockY - effectiveStatusBottomY - companionCardH - companionMinBottomGap)
+                    return min(maxCardY, effectiveStatusBottomY + min(68, max(24, freeSpace * 0.34)))
                 }()
                 renderCompanionFocusCard(
                     ctx: ctx,
@@ -1374,10 +1374,21 @@ public enum VoiceModeView {
         if let beatLabel = state.skyOrbAnimator.activeBeatLabel, !beatLabel.isEmpty {
             return StatusLine(text: beatLabel)
         }
-        let interruptHint = state.voiceModeMuted ? "Tap mic to interrupt" : "Talk to interrupt"
+        // Persistent capture errors (including Microphone permission denied) take precedence over
+        // speaking/working hints so `Open Settings` is never hidden and we never tell the user "Talk to interrupt" without a mic!
+        if let errorMsg = state.voiceModeErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !errorMsg.isEmpty {
+            return StatusLine(
+                text: errorMsg,
+                isError: true,
+                showsOpenSettingsAction: state.voiceModeNeedsMicPermission
+            )
+        }
+        let canSpeakToInterrupt = !state.voiceModeMuted && state.voiceCaptureActive
+        let interruptHint = canSpeakToInterrupt ? "Talk to interrupt" : "Tap orb to interrupt"
         if state.isSpeakingReply {
             return StatusLine(
-                text: state.voiceModeMuted ? "Speaking · Tap mic to interrupt" : "Speaking · Just talk to interrupt"
+                text: canSpeakToInterrupt ? "Speaking · Just talk to interrupt" : "Speaking · Tap orb to interrupt"
             )
         }
         if state.livePhase == "working" || state.livePhase == "starting" {
@@ -1389,14 +1400,6 @@ public enum VoiceModeView {
                 return StatusLine(text: "\(humanizeToolName(firstActive)) · \(interruptHint)")
             }
             return StatusLine(text: "Thinking… · \(interruptHint)")
-        }
-        if let errorMsg = state.voiceModeErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !errorMsg.isEmpty {
-            return StatusLine(
-                text: errorMsg,
-                isError: true,
-                showsOpenSettingsAction: state.voiceModeNeedsMicPermission
-            )
         }
         if state.voiceModeMuted {
             return StatusLine(text: "Muted · Tap mic to talk")

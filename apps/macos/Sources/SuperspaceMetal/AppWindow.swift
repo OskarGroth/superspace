@@ -1179,6 +1179,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        realtimeVoice.onCaptureLost = { [weak self] in
+            guard let self else { return }
+            self.state.voiceCaptureActive = false
+            if self.state.voiceModeActive && self.state.voiceModeErrorMessage == nil {
+                self.state.voiceModeSetupStatus = "Connecting…"
+            }
+            self.state.markDirty()
+            self.requestRender()
+        }
         realtimeVoice.onError = { [weak self] message, isMicDenied in
             guard let self else { return }
             self.state.voiceCaptureActive = false
