@@ -2331,7 +2331,13 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
         body: JSON.stringify({}),
       });
       expect(stopRes.status).toBe(200);
-      expect(await stopRes.json()).toEqual({ ok: true, revoked: 1, notifiedClients: 1, clearedCrops: 0 });
+      expect(await stopRes.json()).toEqual({
+        ok: true,
+        revoked: 1,
+        cancelledApprovals: 0,
+        notifiedClients: 1,
+        clearedCrops: 0,
+      });
 
       const statusAfterStop = (await fetch(`${origin}/api/desktop/status`, {
         headers: { 'x-superspace-key': secret },
@@ -3401,7 +3407,7 @@ describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth
     const hiddenSpecs = getToolSpecsForSession({ includeDesktopTools: false });
     expect(hiddenSpecs.some((t) => t.name.startsWith('desktop_'))).toBe(false);
     const exposedSpecs = getToolSpecsForSession({ includeDesktopTools: true });
-    expect(exposedSpecs.filter((t) => t.name.startsWith('desktop_'))).toHaveLength(4);
+    expect(exposedSpecs.filter((t) => t.name.startsWith('desktop_'))).toHaveLength(5);
 
     const hiddenMcp = superspaceTools(async () => ({ text: 'ok' }), { includeDesktopTools: false });
     const hiddenRegistered = (hiddenMcp.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
@@ -3409,6 +3415,7 @@ describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth
     expect(hiddenRegistered['desktop_observe']).toBeUndefined();
     expect(hiddenRegistered['desktop_act']).toBeUndefined();
     expect(hiddenRegistered['desktop_point']).toBeUndefined();
+    expect(hiddenRegistered['desktop_request_grant']).toBeUndefined();
 
     // Grandchild (depth = 2) is NEVER authorized!
     expect(store.list('grandchild', now)).toHaveLength(0);

@@ -792,6 +792,23 @@ export class Messaging extends EventEmitter {
           text: 'Ephemeral image payload is no longer available after host restart; call the tool again to capture a fresh frame.',
           error: true,
         };
+      } else if (call.tool === 'desktop_request_grant' && answer && !answer.error) {
+        // Grants live strictly in memory and do not survive host restarts; never replay a stale `granted: true` with a dead grantId.
+        try {
+          const parsed = JSON.parse(answer.text) as { granted?: boolean; grant?: { id?: string } };
+          const grantId = typeof parsed?.grant?.id === 'string' ? parsed.grant.id : '';
+          if (parsed?.granted === true && (!grantId || !this.desktopAgent?.grants.hasGrantAccess(grantId, caller))) {
+            answer = {
+              text: JSON.stringify(
+                { granted: false, reason: 'host_restarted_grant_expired' },
+                null,
+                2,
+              ),
+            };
+          }
+        } catch {
+          // Leave non-JSON cached answers untouched.
+        }
       }
       if (!answer) {
         // Deterministic tool-loop guard: 3 consecutive identical non-repeatable calls warn; 20 interrupt + escalate.
@@ -1534,6 +1551,80 @@ export class Messaging extends EventEmitter {
             Boolean(this.driver.isTurnInterrupted?.(caller)));
         try {
           return await this.desktopAgent.point(caller, { grantId, instruction, frameId, isCancelled });
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
+      case 'desktop_request_grant': {
+        if (!this.desktopAgent) {
+          return { text: 'Embodied Desktop tools are not enabled on this host.', error: true };
+        }
+        if (typeof this.driver.requestHostApproval !== 'function') {
+          return { text: 'Host approval queue is not available for desktop grant requests.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'desktop_request_grant', 'bad arg', 'Arguments for desktop_request_grant must be an object.');
+        }
+        const allowedKeys = new Set([
+          'posture',
+          'reason',
+          'deviceId',
+          'appName',
+          'bundleId',
+          'pid',
+          'windowId',
+          'ttlMinutes',
+          'delegatable',
+        ]);
+        for (const k of Object.keys(args)) {
+          if (!allowedKeys.has(k)) {
+            return this.refuse(caller, 'desktop_request_grant', 'bad arg', `Unexpected argument for desktop_request_grant: ${k}.`);
+          }
+        }
+        const callerMeta = this.driver.meta(caller);
+        const startInterruptEpoch = this.driver.interruptEpoch?.(caller) ?? 0;
+        const isCancelled =
+          isDesktopCancelled ??
+          (() =>
+            this.closed ||
+            !this.driver.toolCallWaiting(caller, call.id) ||
+            (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
+            Boolean(this.driver.isTurnInterrupted?.(caller)));
+        const isSessionActive = () =>
+          !this.closed &&
+          this.driver.has(caller) &&
+          !this.hidden(caller) &&
+          this.driver.live(caller)?.phase !== 'exited' &&
+          !this.driver.isStopping?.(caller);
+        try {
+          return await this.desktopAgent.requestGrant(
+            {
+              sessionId: caller,
+              permissionMode: this.callerModeOf(caller),
+              agentLabel: 'Ari',
+              parentSessionId: callerMeta?.parent,
+              isReviewSession: Boolean(callerMeta?.reviewOf),
+              toolUseId: call.id,
+              isSessionActive,
+              isCancelled,
+              resolvePermissionMode: () => this.callerModeOf(caller),
+              requestApproval: (req, opts) => this.driver.requestHostApproval(caller, req, opts),
+              onGrantMinted: (grant, by) => {
+                oplog('desktop-grant-create', {
+                  id: grant.id,
+                  sessionId: grant.sessionId,
+                  deviceId: grant.deviceId,
+                  posture: grant.posture,
+                  appName: grant.appName,
+                  delegatable: grant.delegatable,
+                  expiresAt: grant.expiresAt,
+                  via: 'desktop_request_grant',
+                  by,
+                });
+              },
+            },
+            args,
+          );
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }

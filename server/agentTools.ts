@@ -14,6 +14,7 @@ import {
   DESKTOP_CALLOUT_KINDS,
   DESKTOP_KEY_MODIFIERS,
   DESKTOP_MOUSE_BUTTONS,
+  DESKTOP_POSTURES,
   DESKTOP_SCRIPTING_OPS,
   EFFORTS,
   MISSION_TASK_STATUSES,
@@ -37,7 +38,13 @@ import {
 export const SERVER = 'superspace';
 export const TOOLS = SUPERSPACE_TOOLS;
 export type ToolName = SuperspaceToolName;
-export const DESKTOP_TOOL_NAMES = ['desktop_targets', 'desktop_observe', 'desktop_act', 'desktop_point'] as const;
+export const DESKTOP_TOOL_NAMES = [
+  'desktop_targets',
+  'desktop_observe',
+  'desktop_act',
+  'desktop_point',
+  'desktop_request_grant',
+] as const;
 export type DesktopToolName = (typeof DESKTOP_TOOL_NAMES)[number];
 const DESKTOP_TOOL_NAME_SET = new Set<string>(DESKTOP_TOOL_NAMES);
 /** The names Claude Code knows them by; they are allowed without asking (they never approve anything). */
@@ -195,7 +202,7 @@ Living Generative Surface Guide:
 - Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.
 - Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 11 Living Glass modes and all 13 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:ferrofluid], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], [orb:eureka], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:proud], [orb:surprised], [orb:love], [orb:thinking], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").
 - Embodied iOS Simulator tools (ios_simulator_list, ios_simulator_snapshot, ios_simulator_screenshot, ios_simulator_act): ios_simulator_list is read-only and shows which simulators currently have an explicit human grant for your session. Snapshot, screenshot, and act are strictly fail-closed on the host unless the user explicitly granted your session time-bounded access to that simulator UDID; never attempt to bypass grants or touch host pasteboard.
-- Embodied Desktop tools (desktop_targets, desktop_observe, desktop_act, desktop_point): desktop_targets is read-only and lists allowed desktop targets and active human-issued grants for your session (including depth-1 delegated App/Guide grants from your direct parent marked with delegatedFromSessionId, and permanently excluding Superspace, Claude Desktop, password managers, Keychain, System Settings, and Powerbox). desktop_observe, desktop_point, and desktop_act are strictly fail-closed unless an active time-bounded grantId covers your session. desktop_point is read-only coordinate grounding (allowed in guide, app, and desktop postures; never injects clicks) using an optional loopback-only local MLX pointer server with 16pt AX verification and seamless fallback to native macOS Vision OCR / AX grounding. Plan mode caps posture at "guide" (visual callouts/waits only); "app" posture supports AX element actions, Tier-0 read-only Apple scripting queries ("scripting"), and explicit "request_focus_escalation"; "desktop" posture requires explicit host opt-in (Allow Desktop Mode) plus an exclusive per-device PhysicalPointerLease and adds raw HID actions (move, click, double, drag, type, press, hold, release, confirm) up to 10 actions per batch. High-consequence actions (delete, pay, send, quit, confirm gates, destructive shortcuts, credentials) are always refused so you ask the user directly.`;
+- Embodied Desktop tools (desktop_targets, desktop_request_grant, desktop_observe, desktop_act, desktop_point): Call desktop_targets first to see connected desktop devices, allowed targets, and active grants for your session (including depth-1 delegated App/Guide grants from your direct parent marked with delegatedFromSessionId, and permanently excluding Superspace, Claude Desktop, password managers, Keychain, System Settings, and Powerbox). If no active grant covers the target you need, call desktop_request_grant with a clear 1-line reason so the user receives an Approval Card (Touch ID on Mac or tap on iPhone); never fabricate or bypass grants. desktop_observe, desktop_point, and desktop_act are strictly fail-closed unless an active time-bounded grantId covers your session. desktop_point is read-only coordinate grounding (allowed in guide, app, and desktop postures; never injects clicks) using an optional loopback-only local MLX pointer server with 16pt AX verification and seamless fallback to native macOS Vision OCR / AX grounding. Plan mode caps posture at "guide" (visual callouts/waits only); "app" posture supports AX element actions, Tier-0 read-only Apple scripting queries ("scripting"), and explicit "request_focus_escalation"; "desktop" posture requires explicit host opt-in (Allow Desktop Mode) plus an exclusive per-device PhysicalPointerLease and adds raw HID actions (move, click, double, drag, type, press, hold, release, confirm) up to 10 actions per batch. High-consequence actions (delete, pay, send, quit, confirm gates, destructive shortcuts, credentials) are always refused so you ask the user directly.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
 export const TOOL_SPECS: ToolSpec[] = [
@@ -1082,6 +1089,61 @@ export const TOOL_SPECS: ToolSpec[] = [
     },
     readOnly: true,
   },
+  {
+    name: 'desktop_request_grant',
+    description:
+      'Request a time-bounded Embodied Desktop grant ("guide", "app", or "desktop") from the user via Superspace’s Approval Card (Touch ID on Mac or tap on iPhone). Call desktop_targets first; if no active grant covers the target you need, call desktop_request_grant with a clear 1-line reason. Never auto-approved; child worker sessions cannot request new grants; Plan mode allows "guide" only; "desktop" posture requires Allow Desktop Mode in Settings → Safety & Host; permanently excluded apps (Superspace, Claude Desktop, password managers, Keychain, System Settings, Powerbox) are always refused.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        posture: {
+          type: 'string',
+          enum: [...DESKTOP_POSTURES],
+          description: 'Requested desktop posture: "guide" (visual callouts only), "app" (AX control of one app/window), or "desktop" (full screen HID control, requires Allow Desktop Mode)',
+        },
+        reason: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 200,
+          description: 'Plain-English 1-line explanation shown to the user on the Approval Card (1..200 chars)',
+        },
+        deviceId: {
+          type: 'string',
+          description: 'Optional exact target deviceId (defaults to the single connected desktop client if unambiguous)',
+        },
+        appName: {
+          type: 'string',
+          description: 'Target application name (required for "app" or "guide" posture unless windowId or pid is provided)',
+        },
+        bundleId: {
+          type: 'string',
+          description: 'Optional macOS bundle identifier for the target app (e.g. "com.apple.Safari")',
+        },
+        pid: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional target process id (from desktop_targets)',
+        },
+        windowId: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional target window id (from desktop_targets)',
+        },
+        ttlMinutes: {
+          type: 'number',
+          minimum: 1,
+          maximum: 30,
+          description: 'Optional requested grant duration in minutes (clamped 1..30, default 15)',
+        },
+        delegatable: {
+          type: 'boolean',
+          description: 'Optional: allow depth-1 child workers to inherit this grant (default false; strictly forbidden for "desktop" posture)',
+        },
+      },
+      required: ['posture', 'reason'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /**
@@ -1744,6 +1806,28 @@ export function superspaceTools(
               },
               async (args, extra) => run('desktop_point', args, extra),
               { annotations: { readOnlyHint: true } },
+            ),
+            tool(
+              'desktop_request_grant',
+              TOOL_SPECS.find((t) => t.name === 'desktop_request_grant')!.description,
+              {
+                posture: z
+                  .enum(DESKTOP_POSTURES)
+                  .describe('Requested posture: "guide", "app", or "desktop"'),
+                reason: z
+                  .string()
+                  .min(1)
+                  .max(200)
+                  .describe('Plain-English 1-line explanation shown to the user on the Approval Card (1..200 chars)'),
+                deviceId: z.string().optional().describe('Optional exact target deviceId'),
+                appName: z.string().optional().describe('Target app name (required for "app" or "guide" unless windowId/pid is provided)'),
+                bundleId: z.string().optional().describe('Optional macOS bundle id'),
+                pid: z.number().int().min(1).optional().describe('Optional target process id'),
+                windowId: z.number().int().min(1).optional().describe('Optional target window id'),
+                ttlMinutes: z.number().min(1).max(30).optional().describe('Optional grant duration in minutes (1..30, default 15)'),
+                delegatable: z.boolean().optional().describe('Allow depth-1 child workers to inherit this grant (default false; forbidden for "desktop")'),
+              },
+              async (args, extra) => run('desktop_request_grant', args, extra),
             ),
           ]),
     ],

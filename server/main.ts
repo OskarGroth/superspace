@@ -1143,6 +1143,7 @@ const liveChanged = (id: string) => {
     simGrants.revokeForSession(id);
     desktopGrants.revokeSession(id);
     desktopApprovalCrops.clearSession(id);
+    driver.cancelHostApprovals(id, 'session_exited');
     const meta = driver.meta(id);
     if (meta?.reviewOf) {
       goals.onAuditorExited(id);
@@ -1177,6 +1178,7 @@ driver.on('session-stopped', (id: string) => {
   simGrants.revokeForSession(id);
   desktopGrants.revokeSession(id);
   desktopApprovalCrops.clearSession(id);
+  driver.cancelHostApprovals(id, 'session_stopped');
 });
 messaging.on('attention', liveChanged);
 driver.on('sessions', () => scheduleList(0));
@@ -2209,10 +2211,11 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
   }
   if (parts[1] === 'desktop' && (parts[2] === 'stop' || parts[2] === 'emergency-stop') && parts.length === 3) {
     const revoked = desktopGrants.revokeAll();
+    const cancelledApprovals = driver.cancelHostApprovals(undefined, 'emergency_stop');
     const notifiedClients = desktopBridge.notifyReleaseAllConnected('emergency_stop');
     const clearedCrops = desktopApprovalCrops.clearAll();
-    oplog('desktop-emergency-stop', { revoked, notifiedClients, clearedCrops, by });
-    return json(res, { ok: true, revoked, notifiedClients, clearedCrops });
+    oplog('desktop-emergency-stop', { revoked, cancelledApprovals, notifiedClients, clearedCrops, by });
+    return json(res, { ok: true, revoked, cancelledApprovals, notifiedClients, clearedCrops });
   }
   if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'action' && parts.length === 4) {
     const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
@@ -3046,6 +3049,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       simGrants.revokeForSession(id);
       desktopGrants.revokeSession(id);
       desktopApprovalCrops.clearSession(id);
+      driver.cancelHostApprovals(id, 'session_archived');
     }
     scheduleList(0);
     return json(res, { ok: true });
@@ -3070,6 +3074,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     desktopGrants.revokeSession(id);
     desktopAgent.clearSession(id);
     desktopApprovalCrops.clearSession(id);
+    driver.cancelHostApprovals(id, 'session_deleted');
     orchestration.deleteForSession(id);
     await driver.remove(id, by);
     scheduleList(0);
@@ -3130,6 +3135,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     simGrants.revokeForSession(id);
     desktopGrants.revokeSession(id);
     desktopApprovalCrops.clearSession(id);
+    driver.cancelHostApprovals(id, 'session_stopped');
     await driver.stop(id, by);
     return json(res, { ok: true });
   }

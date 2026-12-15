@@ -35,6 +35,7 @@ export const SUPERSPACE_TOOLS = [
   'desktop_observe',
   'desktop_act',
   'desktop_point',
+  'desktop_request_grant',
 ] as const;
 export type SuperspaceToolName = (typeof SUPERSPACE_TOOLS)[number];
 
