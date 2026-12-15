@@ -774,6 +774,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         let updateMain = { [weak self] in
             guard let self, let s = self.state else { return }
             s.hostURL = newURL
+            s.desktopControlActive = false
+            s.activeDesktopGrantSummary = nil
+            self.onHostURLChanged?(newURL)
             s.approvedSwiftPMPackageTargets = []
             s.swiftuiProjectPreviews = []
             s.selectedSwiftUIProjectPreviewId = nil
@@ -3497,6 +3500,80 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
             let req = self.makeAuthenticatedPost(url: url, body: body)
             _ = try? await self.session.data(for: req)
+        }
+    }
+
+    /// Optional hook invoked on the main queue whenever the active host URL switches cleanly.
+    public var onHostURLChanged: ((URL) -> Void)?
+
+    /// Verifies that `currentBaseURL` still matches `expectedHostOrigin` before dispatching an
+    /// emergency-stop HTTP request (failing closed on host switch or malformed origin).
+    public static func desktopStopTargetMatchesExpectedHost(
+        currentBaseURL: URL,
+        expectedHostOrigin: String?
+    ) -> Bool {
+        guard let rawExpected = expectedHostOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawExpected.isEmpty else {
+            return true
+        }
+        guard let expectedURL = URL(string: rawExpected), expectedURL.host != nil else {
+            return false
+        }
+        return DesktopBridgeHostBinding.normalizedOrigin(currentBaseURL)
+            == DesktopBridgeHostBinding.normalizedOrigin(expectedURL)
+    }
+
+    /// Triggers an immediate host-side Embodied Desktop emergency stop (`POST /api/desktop/stop`),
+    /// revoking all active desktop grants across sessions. When `expectedHostOrigin` is supplied,
+    /// aborts without sending any HTTP request if the client has already switched to a different host.
+    public func triggerDesktopEmergencyStop(
+        reason: String = "human_emergency_stop",
+        expectedHostOrigin: String? = nil,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        Task { [weak self] in
+            guard let self else {
+                completion?(false)
+                return
+            }
+            let initialBase: URL = self.stateLock.withLock { self._baseURL }
+            guard Self.desktopStopTargetMatchesExpectedHost(
+                currentBaseURL: initialBase,
+                expectedHostOrigin: expectedHostOrigin
+            ) else {
+                completion?(false)
+                return
+            }
+
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+
+            let (base, reqSession): (URL, URLSession) = self.stateLock.withLock { (self._baseURL, self._session) }
+            guard Self.desktopStopTargetMatchesExpectedHost(
+                currentBaseURL: base,
+                expectedHostOrigin: expectedHostOrigin
+            ) else {
+                completion?(false)
+                return
+            }
+            guard let url = URL(string: "/api/desktop/stop", relativeTo: base) else {
+                completion?(false)
+                return
+            }
+            let req = self.makeAuthenticatedPost(url: url, body: ["reason": reason])
+            do {
+                let (_, response) = try await reqSession.data(for: req)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let ok = (200..<300).contains(status)
+                if !ok {
+                    fputs("[Superspace] POST /api/desktop/stop returned HTTP \(status); keeping local emergency suspension latched.\n", stderr)
+                }
+                completion?(ok)
+            } catch {
+                fputs("[Superspace] POST /api/desktop/stop failed (\(error.localizedDescription)); keeping local emergency suspension latched.\n", stderr)
+                completion?(false)
+            }
         }
     }
 

@@ -310,7 +310,13 @@ public enum AppWindowSlotView {
         let refreshH: Float = 28
         let refreshX = leftX + contentW - refreshW
         let refreshY = headerY + 2
-        let titleMaxW = CGFloat(max(60, refreshX - leftX - 12))
+
+        let stopLabel = "Stop"
+        let stopW: Float = state.desktopControlActive
+            ? max(58, Float(atlas.measureWidth(text: stopLabel, role: .semibold, sizePt: 12)) + 20)
+            : 0
+        let stopX = refreshX - (stopW > 0 ? (stopW + 8) : 0)
+        let titleMaxW = CGFloat(max(60, (stopW > 0 ? stopX : refreshX) - leftX - 12))
 
         ctx.addContentBlur(
             x: leftX - 8,
@@ -339,6 +345,20 @@ public enum AppWindowSlotView {
             rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(headerY), width: titleMaxW, height: 26),
             isHeading: true
         )
+
+        if state.desktopControlActive && stopW > 0 {
+            let stopRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: stopLabel,
+                x: stopX,
+                y: refreshY,
+                w: stopW,
+                h: refreshH,
+                tone: .danger,
+                clipPx: slotClip
+            )
+            appendHit(stopRect, action: .revokeDesktopControl)
+        }
 
         let refreshRect = UIPrimitives.drawQuietButton(
             ctx: ctx,

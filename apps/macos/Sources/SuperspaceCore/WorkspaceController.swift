@@ -1958,6 +1958,12 @@ public final class WorkspaceController {
             state.appWindowScrollY = 0
             state.markDirty()
 
+        case .revokeDesktopControl:
+            state.desktopControlActive = false
+            state.activeDesktopGrantSummary = nil
+            state.onRevokeDesktopControl?()
+            state.markDirty()
+
         case .focusSlot(let idx):
             pauseFollowIfUserNavigated(reason: "focusSlot")
             if idx >= 0 && idx < state.companionSlots.count {

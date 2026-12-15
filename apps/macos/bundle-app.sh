@@ -216,7 +216,7 @@ ${ICON_NAME_XML}    <key>CFBundleIdentifier</key>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Superspace uses on-device Apple Neural Engine speech recognition for realtime voice dictation and optional local wake-phrase listening. Audio never leaves your Mac.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Superspace uses ScreenCaptureKit to stream live macOS app windows directly inside your local Space canvas. Video frames stay strictly in local GPU memory and never leave your Mac.</string>
+    <string>Superspace uses ScreenCaptureKit to display live macOS app windows inside your Space and, only when you explicitly grant a session access, sends window frames strictly to your chosen local BYOS model provider (never to any Superspace server).</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>SuperspaceUpdaterPublicEDKey</key>

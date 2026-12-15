@@ -145,6 +145,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private let attentionNotifier = AttentionNotifier()
     private let spaceSurfaceController = SpaceSurfaceController()
     private let multitouchGesture = MultitouchSpaceGestureController()
+    private let desktopInterruptGuard = DesktopInterruptGuard()
+    private var desktopBridgeClient: DesktopBridgeClient?
     private var fiveFingerScrubActive: Bool = false
     private var fiveFingerStartSummon: Double = 1.0
     private let localClientDeviceId: String = {
@@ -216,6 +218,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         didSet {
             attentionNotifier.suppressNotifications = inHarnessMode
             if inHarnessMode {
+                desktopBridgeClient?.stop()
+                desktopInterruptGuard.stop()
                 teardownHoldToTalkMonitors()
                 realtimeVoice.stopStandbyWake()
                 clientHeartbeatTimer?.invalidate()
@@ -587,6 +591,85 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        state.onRevokeDesktopControl = { [weak self] in
+            self?.desktopInterruptGuard.triggerEmergencyStop(reason: "ui_revoke")
+        }
+        desktopInterruptGuard.hostOriginProvider = { [weak self] in
+            let url = self?.client.baseURL ?? URL(string: "http://localhost:4317")!
+            return DesktopBridgeHostBinding.normalizedOrigin(url)
+        }
+        desktopInterruptGuard.onEmergencyStop = { [weak self] reason, token in
+            guard let self else { return }
+            self.state.desktopControlActive = false
+            self.state.activeDesktopGrantSummary = nil
+            self.state.markDirty()
+            self.requestRender()
+            if !self.inHarnessMode {
+                let executor = self.desktopBridgeClient?.executor
+                let stopToken = token ?? executor?.suspendForEmergencyStop(
+                    hostOrigin: DesktopBridgeHostBinding.normalizedOrigin(self.client.baseURL)
+                )
+                self.client.triggerDesktopEmergencyStop(
+                    reason: reason,
+                    expectedHostOrigin: stopToken?.hostOrigin
+                ) { ok in
+                    guard let stopToken else { return }
+                    executor?.recordHostEmergencyStopResult(
+                        ok: ok,
+                        stopGen: stopToken.stopGen,
+                        hostOrigin: stopToken.hostOrigin
+                    )
+                }
+            }
+        }
+        client.onHostURLChanged = { [weak self] newURL in
+            guard let self else { return }
+            self.state.desktopControlActive = false
+            self.state.activeDesktopGrantSummary = nil
+            self.desktopBridgeClient?.rebindForHostChange(newHostURL: newURL)
+        }
+        let desktopBridge = DesktopBridgeClient(
+            deviceId: self.localClientDeviceId,
+            explicitStateDir: client.stateDir,
+            hostURLProvider: { [weak self] in
+                self?.client.baseURL ?? URL(string: "http://localhost:4317")!
+            },
+            selfImmunityProvider: { [weak self] in
+                self?.currentDesktopSelfImmunitySnapshot() ?? DesktopSelfImmunitySnapshot(
+                    ownPid: ProcessInfo.processInfo.processIdentifier,
+                    ambientInteractiveRectsPt: [],
+                    approvalCardRectsPt: [],
+                    visibleStandardWindowFramePt: nil
+                )
+            },
+            interruptGuard: self.desktopInterruptGuard
+        )
+        desktopBridge.liveRunnerTargetProvider = { [weak self] in
+            guard let self else { return nil }
+            guard self.swiftuiBridge.liveMacAppRunner.buildPhase == .running,
+                  let pid = self.swiftuiBridge.liveMacAppRunner.runningPID,
+                  pid > 0 else {
+                return nil
+            }
+            let captured = self.swiftuiBridge.liveMacAppRunner.captureBridge.capturedWindow
+            let appName = captured?.appName
+                ?? NSRunningApplication(processIdentifier: pid)?.localizedName
+                ?? "Mac App"
+            return DesktopLiveRunnerTarget(
+                pid: pid,
+                appName: appName,
+                windowId: captured?.windowID,
+                windowTitle: captured?.windowTitle
+            )
+        }
+        desktopBridge.onDesktopActivity = { [weak self] _, appName, posture in
+            guard let self, !self.inHarnessMode else { return }
+            self.state.desktopControlActive = true
+            self.state.activeDesktopGrantSummary = "\(appName) · \(posture)"
+            self.state.markDirty()
+            self.requestRender()
+        }
+        self.desktopBridgeClient = desktopBridge
         state.onSnapWebPreviewToChat = { [weak self] in
             guard let self else { return }
             let initiatingSessionId = self.state.activeSessionId
@@ -2879,6 +2962,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             syncWakeWordStandby()
             syncFiveFingerGestureController()
             startClientDeviceHeartbeatLoop()
+            desktopInterruptGuard.start()
+            desktopBridgeClient?.start()
             appUpdater.cleanupPreviousBackupIfHealthy()
             appUpdater.syncAutoCheckSchedule(enabled: state.autoCheckUpdates, inHarnessMode: inHarnessMode)
             // Quietly pre-populate capturable macOS windows ONLY if permission is already granted
@@ -3074,6 +3159,51 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         trackingAreaRef = area
     }
 
+    private func currentDesktopSelfImmunitySnapshot() -> DesktopSelfImmunitySnapshot {
+        let capture: () -> DesktopSelfImmunitySnapshot = {
+            let ownPid = ProcessInfo.processInfo.processIdentifier
+            guard let win = self.window, win.isVisible else {
+                return DesktopSelfImmunitySnapshot(
+                    ownPid: ownPid,
+                    ambientInteractiveRectsPt: [],
+                    approvalCardRectsPt: [],
+                    visibleStandardWindowFramePt: nil
+                )
+            }
+            let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? win.frame.maxY
+            let winFrame = win.frame
+            let winTopLeftCG = CGPoint(x: winFrame.minX, y: primaryMaxY - winFrame.maxY)
+
+            func viewTopLeftToCGScreen(_ rectPt: CGRect) -> CGRect {
+                CGRect(
+                    x: winTopLeftCG.x + rectPt.origin.x,
+                    y: winTopLeftCG.y + rectPt.origin.y,
+                    width: rectPt.size.width,
+                    height: rectPt.size.height
+                )
+            }
+
+            let scene = self.renderer.lastScene
+            let ambientCG = (scene?.ambientInteractiveRectsPt ?? []).map(viewTopLeftToCGScreen)
+            let approvalCG: [CGRect] = scene?.approvalCardRectPt.map { [viewTopLeftToCGScreen($0)] } ?? []
+            // Only protect the standard `.window` frame; NEVER block full `.osPlane` `screen.frame`.
+            let standardFrameCG: CGRect? = (self.state.presentationMode == .window)
+                ? CGRect(origin: winTopLeftCG, size: winFrame.size)
+                : nil
+
+            return DesktopSelfImmunitySnapshot(
+                ownPid: ownPid,
+                ambientInteractiveRectsPt: ambientCG,
+                approvalCardRectsPt: approvalCG,
+                visibleStandardWindowFramePt: standardFrameCG
+            )
+        }
+        if Thread.isMainThread {
+            return capture()
+        }
+        return DispatchQueue.main.sync(execute: capture)
+    }
+
     func shutdown() {
         state.affectDirector.shutdown()
         multitouchGesture.stop(restoreSystemGestures: !inHarnessMode)
@@ -3120,6 +3250,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         menuBarClockTimer = nil
         clientHeartbeatTimer?.invalidate()
         clientHeartbeatTimer = nil
+        desktopBridgeClient?.stop()
+        desktopInterruptGuard.stop()
         appUpdater.shutdown()
         spaceSurfaceController.shutdown()
         stopDisplayLink()
