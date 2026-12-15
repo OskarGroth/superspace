@@ -674,7 +674,82 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
     ).rejects.toMatchObject({ status: 409, code: 'stale_target' });
     expect(seenFrameIds).toEqual([undefined, 'fr-obs-99']);
 
-    // 5. Expired observation cache (> 60s) fails closed on omitted frameId too!
+    // 5. Multi-step el_focus -> el_type batch sends includePostObserve: false on step 1
+    //    (preserving effectiveFrameId) and includePostObserve: true on step 2 (caching the new post-action frameId)!
+    const batchCalls: Array<{ type: string; frameId?: string; includePostObserve?: boolean }> = [];
+    const batchBridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (deviceId) => deviceId === 'mac-studio',
+      listTargets: async () => [],
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-batch-init',
+          displayTimeMs: now,
+          deviceId: params.deviceId,
+          pid: params.pid ?? 555,
+          windowId: params.windowId,
+          axRevision: 10,
+          scaleFactor: 2,
+        },
+        elements: [{ n: 4, role: 'AXTextField', name: 'Search', x: 10, y: 10, w: 180, h: 24, enabled: true }],
+      }),
+      act: async (params) => {
+        batchCalls.push({
+          type: params.actions[0]!.type,
+          frameId: params.frameId,
+          includePostObserve: params.includePostObserve,
+        });
+        if (params.includePostObserve) {
+          return {
+            executedCount: 1,
+            summaries: params.actions.map((a) => a.summary),
+            fence: {
+              frameId: 'fr-batch-post',
+              displayTimeMs: now,
+              deviceId: params.deviceId,
+              pid: params.pid ?? 555,
+              windowId: params.windowId,
+              axRevision: 11,
+              scaleFactor: 2,
+            },
+            elements: [{ n: 4, role: 'AXTextField', name: 'Search', x: 10, y: 10, w: 180, h: 24, enabled: true, focused: true }],
+          };
+        }
+        return {
+          executedCount: 1,
+          summaries: params.actions.map((a) => a.summary),
+        };
+      },
+    };
+    const batchController = new DesktopAgentController({ grants, bridge: batchBridge, nowFn: () => now });
+    await batchController.observe('sess-frame', { grantId: g.id });
+    const twoStep = await batchController.act('sess-frame', 'default', {
+      grantId: g.id,
+      actions: [
+        { type: 'el_focus', ref: 4, summary: 'Focus search field' },
+        { type: 'el_type', ref: 4, text: 'hello', summary: 'Type hello into search' },
+      ],
+    });
+    expect(twoStep.error).toBeUndefined();
+    expect(batchCalls).toEqual([
+      { type: 'el_focus', frameId: 'fr-batch-init', includePostObserve: false },
+      { type: 'el_type', frameId: 'fr-batch-init', includePostObserve: true },
+    ]);
+    // Follow-up act with omitted frameId now resolves & forwards the newly cached post-action frameId!
+    const followUp = await batchController.act('sess-frame', 'default', {
+      grantId: g.id,
+      actions: [{ type: 'el_focus', ref: 4, summary: 'Refocus search field' }],
+    });
+    expect(followUp.error).toBeUndefined();
+    expect(batchCalls[2]).toEqual({ type: 'el_focus', frameId: 'fr-batch-post', includePostObserve: true });
+
+    // 6. Expired observation cache (> 60s) fails closed on omitted frameId too!
     now += 61_000;
     await expect(
       controller.act('sess-frame', 'default', {

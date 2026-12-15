@@ -239,6 +239,8 @@ export interface DesktopBridgeActParams {
   pid?: number;
   windowId?: number;
   frameId?: string;
+  /** When false on intermediate steps of a multi-step batch, skips post-action capture so the batch's `frameId` stays valid. */
+  includePostObserve?: boolean;
   actions: DesktopActionSpec[];
 }
 
@@ -1087,6 +1089,7 @@ export class DesktopAgentController {
         );
       }
       this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
+      const isLastStep = i === actions.length - 1;
       let stepResult: DesktopBridgeActResult;
       try {
         stepResult = await this.bridge.act({
@@ -1098,6 +1101,7 @@ export class DesktopAgentController {
           pid: grant.pid,
           windowId: grant.windowId,
           ...(effectiveFrameId !== undefined ? { frameId: effectiveFrameId } : {}),
+          includePostObserve: isLastStep,
           actions: [step],
         });
       } catch (err) {
