@@ -299,6 +299,47 @@ final class DesktopCalloutOverlayWindow: @unchecked Sendable {
         lock.withLock { !calloutState.isEmpty }
     }
 
+    /// Adds a canonical global Quartz callout validated against `boundingFrame` (supporting negative
+    /// secondary-display Quartz coordinates) and renders it on every intersecting screen.
+    @discardableResult
+    func showGlobalCallout(
+        id: String = "callout-\(UUID().uuidString.lowercased().prefix(8))",
+        kind: DesktopCalloutKind,
+        x: Double,
+        y: Double,
+        w: Double?,
+        h: Double?,
+        boundingFrame: CGRect,
+        label: String?,
+        ttlSec: Double = DesktopCalloutState.defaultTTLSec
+    ) -> DesktopCalloutItem? {
+        let now = ProcessInfo.processInfo.systemUptime
+        let created: DesktopCalloutItem? = lock.withLock {
+            calloutState.addGlobalCallout(
+                id: id,
+                kind: kind,
+                x: x,
+                y: y,
+                w: w,
+                h: h,
+                boundingFrame: boundingFrame,
+                label: label,
+                nowSec: now,
+                ttlSec: ttlSec
+            )
+        }
+        guard let created else { return nil }
+        let suppressed = lock.withLock { suppressPresentation }
+        if !suppressed {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isFadingOut = false
+                self.syncScreensAndContentOnMain(forceRebuildEntries: false)
+            }
+        }
+        return created
+    }
+
     /// Adds a window-local callout converted via `DesktopScrollGeometry` and renders it on every intersecting screen.
     @discardableResult
     func showWindowLocalCallout(

@@ -336,6 +336,28 @@ public struct DesktopPhysicalYieldGuard: Equatable, Sendable {
         return true
     }
 
+    /// Observes a modifier key (`flagsChanged`) event. Any non-synthetic modifier press yields immediately.
+    @discardableResult
+    public mutating func observeFlagsChanged(userData: Int64, at nowSec: Double) -> Bool {
+        guard nowSec.isFinite else { return false }
+        if isSyntheticEvent(userData: userData) {
+            return false
+        }
+        triggerYield(reason: "physical_flags_changed", at: nowSec)
+        return true
+    }
+
+    /// Observes a physical trackpad/mouse scroll wheel event. Any non-synthetic scroll yields immediately.
+    @discardableResult
+    public mutating func observeScrollWheel(userData: Int64, at nowSec: Double) -> Bool {
+        guard nowSec.isFinite else { return false }
+        if isSyntheticEvent(userData: userData) {
+            return false
+        }
+        triggerYield(reason: "physical_scroll_wheel", at: nowSec)
+        return true
+    }
+
     /// Explicitly clears any active yield cooldown and resets pointer anchors so execution can resume.
     public mutating func reset() {
         yieldedUntilSec = nil

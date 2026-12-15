@@ -75,6 +75,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
     private let lock = NSLock()
 
     private var allowDesktopMode: Bool = false
+    private var activeDesktopGrantActive: Bool = false
     private var desktopPostureExecuting: Bool = false
     private var physicalYieldFlagged: Bool = false
     private var cancelGeneration: UInt64 = 0
@@ -83,10 +84,17 @@ final class DesktopActionExecutor: @unchecked Sendable {
     private var ownedSyntheticModifierKeyCodes: Set<CGKeyCode> = []
     /// Tracks ONLY synthetic regular keycodes held via `hold` by this executor.
     private var ownedSyntheticHeldKeyCodes: Set<CGKeyCode> = []
+    /// Tracks the exact physical `CGKeyCode` pressed for each normalized logical key name during `hold`
+    /// so `release` always releases the exact held keycode even if the keyboard layout changes mid-hold!
+    private var ownedSyntheticHeldKeyCodeByName: [String: CGKeyCode] = [:]
     /// Tracks ONLY synthetic mouse buttons held via `drag` or `hold` by this executor.
     private var ownedSyntheticHeldMouseButtons: [CGMouseButton: CGPoint] = [:]
     /// Session-rotated private `CGEventSourceSetUserData` magic tag for all synthetic events.
     private var syntheticEventMagicTag: Int64 = DesktopActionExecutor.generateSyntheticEventTag()
+
+    private static let keyboardLayoutLock = NSLock()
+    private static var cachedKeyboardInputSourceId: String? = nil
+    private static var cachedKeyboardLayoutMap: [String: DesktopResolvedKeyStroke] = [:]
 
     init(
         inspector: DesktopAXInspector,
@@ -116,11 +124,24 @@ final class DesktopActionExecutor: @unchecked Sendable {
         let disabledNow: Bool = lock.withLock {
             let wasEnabled = allowDesktopMode
             allowDesktopMode = enabled
+            if !enabled {
+                activeDesktopGrantActive = false
+            }
             return wasEnabled && !enabled
         }
         if disabledNow {
             ariCursor.hide(animated: false)
             releaseAll()
+        }
+    }
+
+    var hasActiveDesktopGrant: Bool {
+        lock.withLock { activeDesktopGrantActive }
+    }
+
+    func setHasActiveDesktopGrant(_ active: Bool) {
+        lock.withLock {
+            activeDesktopGrantActive = active
         }
     }
 
@@ -138,7 +159,8 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
     var shouldMonitorPhysicalYield: Bool {
         lock.withLock {
-            desktopPostureExecuting
+            activeDesktopGrantActive
+                || desktopPostureExecuting
                 || !ownedSyntheticHeldMouseButtons.isEmpty
                 || !ownedSyntheticHeldKeyCodes.isEmpty
                 || !ownedSyntheticModifierKeyCodes.isEmpty
@@ -168,10 +190,13 @@ final class DesktopActionExecutor: @unchecked Sendable {
         lock.withLock { syntheticEventMagicTag }
     }
 
-    /// Cancels any in-flight actions (e.g. on socket disconnect) without altering emergency-stop state.
-    func cancelInFlightActions() {
+    /// Cancels any in-flight actions (e.g. on socket disconnect or `release_all`) without altering emergency-stop state.
+    func cancelInFlightActions(clearDesktopGrant: Bool = true) {
         lock.withLock {
             cancelGeneration &+= 1
+            if clearDesktopGrant {
+                activeDesktopGrantActive = false
+            }
         }
         calloutOverlay.dismissAll(animated: false)
         ariCursor.hide(animated: false)
@@ -180,17 +205,19 @@ final class DesktopActionExecutor: @unchecked Sendable {
     }
 
     /// Immediately transitions to `.pendingHostConfirm`, aborts in-flight actions, permanently blocks all
-    /// seen grants, dismisses all visual callouts/cursor/ink, releases strictly owned synthetic keys/buttons,
-    /// and returns the monotonic `(stopGen, hostOrigin)` token.
+    /// seen grants, dismisses all visual callouts/cursor/ink, stops stream caches, releases strictly owned
+    /// synthetic keys/buttons, and returns the monotonic `(stopGen, hostOrigin)` token.
     @discardableResult
     func suspendForEmergencyStop(hostOrigin: String) -> DesktopEmergencyStopToken {
         let (token, newTag): (DesktopEmergencyStopToken, Int64) = lock.withLock {
             cancelGeneration &+= 1
+            activeDesktopGrantActive = false
             let freshTag = Self.generateSyntheticEventTag()
             syntheticEventMagicTag = freshTag
             return (stopMachine.triggerEmergencyStop(forHostOrigin: hostOrigin), freshTag)
         }
         interruptGuard?.syncSyntheticEventTag(newTag)
+        observer.stopStreamCache()
         calloutOverlay.dismissAll(animated: false)
         ariCursor.hide(animated: false)
         inkOverlay.clear(animated: false)
@@ -211,6 +238,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
     func handleHostSwitch(from previousURL: URL?, to newURL: URL?) {
         let newTag: Int64 = lock.withLock {
             cancelGeneration &+= 1
+            activeDesktopGrantActive = false
             let freshTag = Self.generateSyntheticEventTag()
             syntheticEventMagicTag = freshTag
             _ = stopMachine.resetIfHostSwitched(from: previousURL, to: newURL)
@@ -243,6 +271,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
             ownedSyntheticHeldMouseButtons.removeAll()
             let heldKeys = Array(ownedSyntheticHeldKeyCodes)
             ownedSyntheticHeldKeyCodes.removeAll()
+            ownedSyntheticHeldKeyCodeByName.removeAll()
             let modKeys = Array(ownedSyntheticModifierKeyCodes)
             ownedSyntheticModifierKeyCodes.removeAll()
             let tag = syntheticEventMagicTag
@@ -393,10 +422,10 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
         let startGen = try beginExecutionCheck(grantId: grantId)
         let actionStartMs = Date().timeIntervalSince1970 * 1000.0
-        let observeStartMs = DesktopIntegerParsing.parseFiniteDouble(params["observeStartMs"]) ?? actionStartMs
-        let frameCapturedMs = DesktopIntegerParsing.parseFiniteDouble(params["frameCapturedMs"]) ?? actionStartMs
-        let axSnapshotMs = DesktopIntegerParsing.parseFiniteDouble(params["axSnapshotMs"]) ?? actionStartMs
-        let rpcSentMs = DesktopIntegerParsing.parseFiniteDouble(params["rpcSentMs"]) ?? actionStartMs
+        let rawObserveStartMs = DesktopIntegerParsing.parseFiniteDouble(params["observeStartMs"])
+        let rawFrameCapturedMs = DesktopIntegerParsing.parseFiniteDouble(params["frameCapturedMs"])
+        let rawAxSnapshotMs = DesktopIntegerParsing.parseFiniteDouble(params["axSnapshotMs"])
+        let rawRpcSentMs = DesktopIntegerParsing.parseFiniteDouble(params["rpcSentMs"])
 
         let posture = ((params["posture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             .flatMap { $0.isEmpty ? nil : $0 } ?? "app"
@@ -436,6 +465,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         let includePostObserve = DesktopIntegerParsing.parseJSONBoolean(params["includePostObserve"]) ?? true
 
         let isDisplayWideGuide = (posture == "guide" && explicitPid == nil && windowId == nil)
+        let isDisplayWideScope = (requiresDesktopMode || isDisplayWideGuide) && explicitPid == nil && windowId == nil
         let pid: Int32
         if requiresDesktopMode && explicitPid == nil && windowId == nil {
             pid = resolveFrontmostSafePIDOrZero()
@@ -462,6 +492,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         if requiresDesktopMode {
             interruptGuard?.syncSyntheticEventTag(currentSyntheticEventTag())
             lock.withLock {
+                activeDesktopGrantActive = true
                 desktopPostureExecuting = true
                 physicalYieldFlagged = false
             }
@@ -480,11 +511,11 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 releaseAll()
             }
             let actionEndMs = Date().timeIntervalSince1970 * 1000.0
-            clockLogger.record(DesktopClockTelemetry(
-                observeStartMs: observeStartMs,
-                frameCapturedMs: frameCapturedMs,
-                axSnapshotMs: axSnapshotMs,
-                rpcSentMs: rpcSentMs,
+            clockLogger.record(DesktopClockTelemetry.resolveFromRPC(
+                observeStartMs: rawObserveStartMs,
+                frameCapturedMs: rawFrameCapturedMs,
+                axSnapshotMs: rawAxSnapshotMs,
+                rpcSentMs: rawRpcSentMs,
                 actionStartMs: actionStartMs,
                 actionEndMs: actionEndMs,
                 posture: posture,
@@ -570,7 +601,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 guard let text = action["text"] as? String else {
                     throw DesktopAXError(status: 400, code: "invalid_text", message: "el_type requires string text.")
                 }
-                try performTypeWithVerify(
+                try await performTypeWithVerify(
                     grantId: grantId,
                     ref: ref,
                     text: text,
@@ -612,14 +643,16 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 if action["y"] != nil && y == nil {
                     throw DesktopAXError(status: 400, code: "invalid_coordinates", message: "scroll y must be a finite number.")
                 }
-                try performScroll(
+                try await performScroll(
                     grantId: grantId,
                     dx: dx,
                     dy: dy,
-                    localX: x,
-                    localY: y,
+                    globalX: x,
+                    globalY: y,
                     pid: pid,
                     windowId: windowId,
+                    isDisplayWideScope: isDisplayWideScope,
+                    requiresDesktopMode: requiresDesktopMode,
                     startGen: startGen,
                     deadlineUptime: deadlineUptime,
                     connectionValid: connectionValid
@@ -694,6 +727,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     grantId: grantId,
                     pid: pid,
                     windowId: windowId,
+                    isDisplayWideScope: isDisplayWideScope,
                     startGen: startGen,
                     deadlineUptime: deadlineUptime,
                     connectionValid: connectionValid
@@ -902,65 +936,146 @@ final class DesktopActionExecutor: @unchecked Sendable {
             return result
         }
 
-        // Capture fresh post-action overview image + AX frame fence; NEVER swallow secure_input_active!
-        var capturedImage: DesktopCapturedImageFile? = nil
-        do {
-            if (requiresDesktopMode || isDisplayWideGuide) && explicitPid == nil && windowId == nil {
-                capturedImage = try await observer.captureDesktopDisplayImage(cropRectPt: nil)
-            } else if pid > 0 {
-                capturedImage = try await observer.captureImage(
-                    pid: pid,
-                    windowId: windowId,
-                    bundleId: bundleId,
-                    appName: appName,
-                    cropRectPt: nil
-                )
-            }
-        } catch let err as DesktopAXError {
-            if err.code == "secure_input_active" || err.code == "target_denied" {
-                throw err
-            }
-        } catch {
-            // Non-security screenshot failure does not erase the completed action summary.
-        }
+        // Record exact post-action uptime so post-observe NEVER returns pre-action stream pixels!
+        let actionCompletedUptime = ProcessInfo.processInfo.systemUptime
+        let postObserveStartMs = Date().timeIntervalSince1970 * 1000.0
 
-        do {
-            try assertNotCancelledOrExpired(
-                startGen: startGen,
-                grantId: grantId,
-                deadlineUptime: deadlineUptime,
-                connectionValid: connectionValid
-            )
+        // Give optional post-observation a separate bounded budget (<= 3.0s) so an already-executed
+        // action NEVER throws `rpc_deadline_expired` and gets mistakenly retried by the Host!
+        let remainingRpcSec = deadlineUptime - ProcessInfo.processInfo.systemUptime
+        guard remainingRpcSec >= 0.15 else {
             try DesktopAXInspector.assertNotSecureInput()
-        } catch {
-            DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
-            throw error
+            telemetryOk = true
+            return result
+        }
+        let postBudgetSec = min(3.0, remainingRpcSec)
+
+        // Resolve ONE authoritative window ID for PID-only grants before launching parallel capture + AX.
+        let effectivePostWindowId: UInt32? = windowId ?? (pid > 0 && !isDisplayWideScope ? DesktopAXInspector.resolveAuthoritativeWindowID(pid: pid) : nil)
+
+        struct PostObserveBundle: @unchecked Sendable {
+            let capturedImage: DesktopCapturedImageFile?
+            let capFatal: DesktopAXError?
+            let capCompletedMs: Double
+            let axUnpublished: DesktopAXUnpublishedObservation?
+            let axFatal: DesktopAXError?
+            let axCompletedMs: Double
         }
 
-        let scale = capturedImage?.scaleFactor ?? 2.0
+        let postBundle: PostObserveBundle? = await withTaskGroup(of: PostObserveBundle?.self) { group in
+            group.addTask { [self] in
+                async let postCaptureOutcome: (image: DesktopCapturedImageFile?, fatal: DesktopAXError?, completedMs: Double) = {
+                    do {
+                        let img: DesktopCapturedImageFile?
+                        if isDisplayWideScope {
+                            img = try await observer.captureDesktopDisplayImage(
+                                cropRectPt: nil,
+                                minFrameUptime: actionCompletedUptime
+                            )
+                        } else if pid > 0 {
+                            img = try await observer.captureImage(
+                                pid: pid,
+                                windowId: effectivePostWindowId,
+                                bundleId: bundleId,
+                                appName: appName,
+                                cropRectPt: nil,
+                                minFrameUptime: actionCompletedUptime
+                            )
+                        } else {
+                            img = nil
+                        }
+                        return (img, nil, img?.capturedAtMs ?? Date().timeIntervalSince1970 * 1000.0)
+                    } catch let err as DesktopAXError {
+                        let doneMs = Date().timeIntervalSince1970 * 1000.0
+                        if err.code == "secure_input_active" || err.code == "target_denied" {
+                            return (nil, err, doneMs)
+                        }
+                        return (nil, nil, doneMs)
+                    } catch {
+                        return (nil, nil, Date().timeIntervalSince1970 * 1000.0)
+                    }
+                }()
 
-        var postAX: DesktopAXObservedFrame? = nil
-        if pid > 0 {
-            do {
-                postAX = try inspector.observe(
-                    grantId: grantId,
-                    pid: pid,
-                    windowId: windowId ?? capturedImage?.windowId,
-                    deviceId: deviceId,
-                    bundleId: bundleId,
-                    appName: appName,
-                    scaleFactor: scale
-                )
-            } catch let err as DesktopAXError {
-                if err.code == "secure_input_active" || err.code == "target_denied" {
-                    DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
-                    throw err
+                async let postAXOutcome: (unpublished: DesktopAXUnpublishedObservation?, fatal: DesktopAXError?, completedMs: Double) = {
+                    guard pid > 0 else {
+                        return (nil, nil, postObserveStartMs)
+                    }
+                    do {
+                        let ax = try await inspector.observeUnpublishedAsync(
+                            grantId: grantId,
+                            pid: pid,
+                            windowId: effectivePostWindowId,
+                            deviceId: deviceId,
+                            bundleId: bundleId,
+                            appName: appName,
+                            scaleFactor: 2.0
+                        )
+                        return (ax, nil, Date().timeIntervalSince1970 * 1000.0)
+                    } catch let err as DesktopAXError {
+                        let doneMs = Date().timeIntervalSince1970 * 1000.0
+                        if err.code == "secure_input_active" || err.code == "target_denied" {
+                            return (nil, err, doneMs)
+                        }
+                        return (nil, nil, doneMs)
+                    } catch {
+                        return (nil, nil, Date().timeIntervalSince1970 * 1000.0)
+                    }
+                }()
+
+                let (cRes, aRes) = await (postCaptureOutcome, postAXOutcome)
+                if Task.isCancelled {
+                    DesktopObserver.unlinkTempImageIfPresent(cRes.image?.imagePath)
+                    return nil
                 }
-            } catch {
-                // Non-security AX observation failure leaves completed action summary intact.
+                return PostObserveBundle(
+                    capturedImage: cRes.image,
+                    capFatal: cRes.fatal,
+                    capCompletedMs: cRes.completedMs,
+                    axUnpublished: aRes.unpublished,
+                    axFatal: aRes.fatal,
+                    axCompletedMs: aRes.completedMs
+                )
             }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(postBudgetSec * 1_000_000_000.0))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
 
+        guard let postBundle else {
+            // Post-observe budget elapsed after action succeeded: preserve executedCount & summaries cleanly!
+            try DesktopAXInspector.assertNotSecureInput()
+            telemetryOk = true
+            return result
+        }
+
+        let capturedImage = postBundle.capturedImage
+        var postAXUnpublished = postBundle.axUnpublished
+
+        if let fatalCap = postBundle.capFatal {
+            DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
+            throw fatalCap
+        }
+        if let fatalAX = postBundle.axFatal {
+            DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
+            throw fatalAX
+        }
+
+        // Check cancellation / emergency stop / Secure Input WITHOUT failing on deadline (action already ran!).
+        let emergencyAborted: Bool = lock.withLock {
+            cancelGeneration != startGen || stopMachine.isGrantBlocked(grantId)
+        }
+        if Task.isCancelled || !connectionValid() || emergencyAborted {
+            DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
+            throw DesktopAXError(
+                status: 409,
+                code: "emergency_stopped",
+                message: "Desktop action aborted by emergency stop or disconnect."
+            )
+        }
         do {
             try DesktopAXInspector.assertNotSecureInput()
         } catch {
@@ -968,20 +1083,73 @@ final class DesktopActionExecutor: @unchecked Sendable {
             throw error
         }
 
+        // Discard mismatched window AX if capture & AX somehow disagreed.
+        if let capWid = capturedImage?.windowId, let axWid = postAXUnpublished?.windowId, capWid != axWid {
+            postAXUnpublished = nil
+        }
+
+        let resolvedPostScale = capturedImage?.scaleFactor ?? postAXUnpublished?.scaleFactor ?? 2.0
+        let postAX: DesktopAXObservedFrame?
+        if let unpublished = postAXUnpublished {
+            postAX = try? inspector.publishObservation(
+                unpublished,
+                overrideScaleFactor: resolvedPostScale,
+                overrideWindowId: capturedImage?.windowId
+            )
+        } else {
+            postAX = nil
+        }
+
+        let resolvedPostFence: DesktopFrameFence?
         if let postAX {
+            resolvedPostFence = postAX.fence
             result["fence"] = Self.encodeFence(postAX.fence)
             result["elements"] = postAX.elements.map(Self.encodeElement)
         } else if let img = capturedImage {
             let fallbackFence = DesktopFrameFence(
                 frameId: "frame-\(UUID().uuidString.lowercased().prefix(12))",
-                displayTimeMs: Date().timeIntervalSince1970 * 1000.0,
+                displayTimeMs: postBundle.capCompletedMs,
                 deviceId: deviceId,
                 pid: pid,
-                windowId: img.windowId ?? windowId,
+                windowId: img.windowId ?? effectivePostWindowId,
                 axRevision: 0,
                 scaleFactor: img.scaleFactor
             )
+            resolvedPostFence = fallbackFence
             result["fence"] = Self.encodeFence(fallbackFence)
+        } else {
+            resolvedPostFence = nil
+        }
+
+        let resolvedPostWindowFrame = capturedImage?.windowFramePt ?? postAX?.windowFramePt
+        if let wf = resolvedPostWindowFrame, !wf.isNull, wf.width > 0, wf.height > 0 {
+            result["windowFrame"] = [
+                "x": Double(wf.origin.x),
+                "y": Double(wf.origin.y),
+                "width": Double(wf.size.width),
+                "height": Double(wf.size.height)
+            ]
+        }
+        if let displayId = capturedImage?.displayId, displayId >= 1 {
+            result["displayId"] = Int(displayId)
+        }
+        if let fence = resolvedPostFence,
+           let img = capturedImage,
+           let rawCG = img.rawCGImage,
+           let wf = resolvedPostWindowFrame {
+            observer.cacheObservedFrame(
+                grantId: grantId,
+                frameId: fence.frameId,
+                pid: pid,
+                frame: DesktopRawCapturedFrame(
+                    cgImage: rawCG,
+                    targetFramePt: wf,
+                    windowId: img.windowId ?? fence.windowId,
+                    displayId: img.displayId,
+                    scaleFactor: img.scaleFactor,
+                    capturedAtMs: img.capturedAtMs
+                )
+            )
         }
 
         if let img = capturedImage {
@@ -989,7 +1157,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
             result["imageMimeType"] = img.mimeType
             result["imageWidth"] = img.width
             result["imageHeight"] = img.height
+            result["capturedWidth"] = img.width
+            result["capturedHeight"] = img.height
         }
+        result["observeStartMs"] = postObserveStartMs
+        result["frameCapturedMs"] = postBundle.capCompletedMs
+        result["axSnapshotMs"] = postBundle.axCompletedMs
 
         telemetryOk = true
         return result
@@ -1097,7 +1270,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         startGen: UInt64,
         deadlineUptime: TimeInterval,
         connectionValid: () -> Bool
-    ) throws {
+    ) async throws {
         try DesktopAXInspector.assertNotSecureInput()
         guard DesktopAXInspector.isAccessibilityTrusted() else {
             throw DesktopAXError(status: 403, code: "accessibility_denied", message: "Accessibility permission required.")
@@ -1147,7 +1320,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         // MANDATORY Type-Then-Verify readback: never report success unless the written text committed.
         var readback = try inspector.readNonSecureTextValue(of: axEl)
         if readback != text {
-            Thread.sleep(forTimeInterval: 0.015)
+            try? await Task.sleep(nanoseconds: 15_000_000)
             try assertNotCancelledOrExpired(
                 startGen: startGen,
                 grantId: grantId,
@@ -1208,64 +1381,103 @@ final class DesktopActionExecutor: @unchecked Sendable {
         grantId: String,
         dx: Double,
         dy: Double,
-        localX: Double?,
-        localY: Double?,
+        globalX: Double?,
+        globalY: Double?,
         pid: Int32,
         windowId: UInt32?,
+        isDisplayWideScope: Bool,
+        requiresDesktopMode: Bool,
         startGen: UInt64,
         deadlineUptime: TimeInterval,
         connectionValid: () -> Bool
-    ) throws {
+    ) async throws {
         try DesktopAXInspector.assertNotSecureInput()
 
-        guard let winBounds = inspector.resolveWindowBounds(pid: pid, windowId: windowId),
-              winBounds.width > 1, winBounds.height > 1 else {
-            throw DesktopAXError(
-                status: 404,
-                code: "window_not_found",
-                message: "Cannot resolve target window bounds for scroll."
+        let globalPt: CGPoint
+        if isDisplayWideScope {
+            // Display-wide Desktop posture scroll accepts canonical global Quartz coords across ALL monitors
+            // (or current pointer when omitted) — NEVER clamped to whichever app happens to be frontmost!
+            if let gx = globalX, let gy = globalY {
+                globalPt = CGPoint(x: gx, y: gy)
+            } else if globalX == nil && globalY == nil {
+                globalPt = CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).origin
+            } else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_coordinates",
+                    message: "scroll requires both x and y when specifying coordinates."
+                )
+            }
+            try assertDesktopPointSafe(point: globalPt)
+        } else {
+            guard let winBounds = inspector.resolveWindowBounds(pid: pid, windowId: windowId),
+                  winBounds.width > 1, winBounds.height > 1 else {
+                throw DesktopAXError(
+                    status: 404,
+                    code: "window_not_found",
+                    message: "Cannot resolve target window bounds for scroll."
+                )
+            }
+
+            // Accept canonical global Quartz coordinates directly (supporting negative secondary displays)
+            // and validate containment inside `winBounds` without adding `winBounds.origin`.
+            guard let resolvedPt = DesktopScrollGeometry.resolveGlobalPoint(
+                x: globalX,
+                y: globalY,
+                windowFrame: winBounds
+            ) else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "out_of_window_bounds",
+                    message: "Global Quartz scroll coordinates lie outside the granted target window bounds."
+                )
+            }
+            try assertPointNotBlockedBySelfImmunity(pointPt: resolvedPt, targetPid: pid)
+            globalPt = resolvedPt
+        }
+
+        let ticks = DesktopScrollPlanner.planPixelTicks(dx: dx, dy: dy)
+        guard !ticks.isEmpty else { return }
+
+        let (source, magicTag) = try makeTaggedEventSource()
+
+        for tick in ticks {
+            try assertNotCancelledOrExpired(
+                startGen: startGen,
+                grantId: grantId,
+                deadlineUptime: deadlineUptime,
+                connectionValid: connectionValid
             )
+            if requiresDesktopMode {
+                try assertNotPhysicallyYielded()
+            }
+            try DesktopAXInspector.assertNotSecureInput()
+
+            guard let ev = CGEvent(
+                scrollWheelEvent2Source: source,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: tick.dy,
+                wheel2: tick.dx,
+                wheel3: 0
+            ) else {
+                throw DesktopAXError(status: 502, code: "scroll_event_failed", message: "Failed to create CGEvent scroll event.")
+            }
+            ev.location = globalPt
+            ev.setIntegerValueField(.eventSourceUserData, value: magicTag)
+            ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(tick.phase.rawValue))
+
+            if !isDisplayWideScope && pid > 0 {
+                ev.postToPid(pid)
+            } else {
+                ev.post(tap: .cghidEventTap)
+            }
+
+            if tick.delayMs >= 1.0 {
+                try? await Task.sleep(nanoseconds: UInt64(tick.delayMs * 1_000_000.0))
+            }
         }
-
-        // Convert window-local coordinates (from `server/agentTools.ts`) to global Quartz screen points
-        // BEFORE checking window bounds and `DesktopSelfImmunity`!
-        guard let globalPt = DesktopScrollGeometry.windowLocalToGlobal(
-            localX: localX,
-            localY: localY,
-            windowFrame: winBounds
-        ) else {
-            throw DesktopAXError(
-                status: 400,
-                code: "out_of_window_bounds",
-                message: "Window-local scroll coordinates lie outside the granted target window bounds."
-            )
-        }
-
-        try assertPointNotBlockedBySelfImmunity(pointPt: globalPt, targetPid: pid)
-
-        let clampedDX = Int32(clamping: Int(max(-5000, min(5000, dx)).rounded()))
-        let clampedDY = Int32(clamping: Int(max(-5000, min(5000, dy)).rounded()))
-
-        guard let ev = CGEvent(
-            scrollWheelEvent2Source: nil,
-            units: .pixel,
-            wheelCount: 2,
-            wheel1: clampedDY,
-            wheel2: clampedDX,
-            wheel3: 0
-        ) else {
-            throw DesktopAXError(status: 502, code: "scroll_event_failed", message: "Failed to create CGEvent scroll event.")
-        }
-        ev.location = globalPt
-
-        try assertNotCancelledOrExpired(
-            startGen: startGen,
-            grantId: grantId,
-            deadlineUptime: deadlineUptime,
-            connectionValid: connectionValid
-        )
-        try DesktopAXInspector.assertNotSecureInput()
-        ev.postToPid(pid)
     }
 
     private func performWaitForChange(
@@ -1287,7 +1499,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         if let cached = inspector.cachedElements(grantId: grantId, frameId: frameId, pid: pid, windowId: windowId) {
             baseline = cached
         } else {
-            baseline = (try inspector.observe(
+            baseline = (try await inspector.observeAsync(
                 grantId: grantId,
                 pid: pid,
                 windowId: windowId,
@@ -1314,7 +1526,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 connectionValid: connectionValid
             )
             try DesktopAXInspector.assertNotSecureInput()
-            let current = try inspector.observe(
+            let current = try await inspector.observeAsync(
                 grantId: grantId,
                 pid: pid,
                 windowId: windowId,
@@ -1383,6 +1595,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         grantId: String,
         pid: Int32,
         windowId: UInt32?,
+        isDisplayWideScope: Bool,
         startGen: UInt64,
         deadlineUptime: TimeInterval,
         connectionValid: () -> Bool
@@ -1472,14 +1685,23 @@ final class DesktopActionExecutor: @unchecked Sendable {
         }
 
         let winBounds: CGRect
-        if pid == 0 && windowId == nil {
-            // Display-wide Plan-capped `guide` callout using global Quartz display bounds.
-            let displayBounds = CGDisplayBounds(CGMainDisplayID())
-            guard !displayBounds.isEmpty, displayBounds.width > 1, displayBounds.height > 1 else {
+        if isDisplayWideScope {
+            // Display-wide `guide` or `desktop` callout: resolve the active display containing global Quartz `(x, y)`
+            // across ALL connected monitors (including negative secondary displays!) without clamping to frontmost app.
+            let displays = Self.activeDisplayBoundsList()
+            let selected = DesktopDisplayResolver.selectDisplay(
+                displays: displays,
+                requestedDisplayId: nil,
+                preferredRectPt: CGRect(x: x, y: y, width: 1, height: 1),
+                cursorGlobalPt: CGPoint(x: x, y: y),
+                mainDisplayId: CGMainDisplayID()
+            )
+            guard let displayBounds = selected?.framePt,
+                  !displayBounds.isEmpty, displayBounds.width > 1, displayBounds.height > 1 else {
                 throw DesktopAXError(
                     status: 404,
                     code: "display_not_found",
-                    message: "Cannot resolve main display bounds for display-wide callout."
+                    message: "Cannot resolve active display bounds for display-wide callout."
                 )
             }
             winBounds = displayBounds
@@ -1508,21 +1730,21 @@ final class DesktopActionExecutor: @unchecked Sendable {
             ? calloutId!
             : "callout-\(UUID().uuidString.lowercased().prefix(8))"
 
-        guard calloutOverlay.showWindowLocalCallout(
+        guard calloutOverlay.showGlobalCallout(
             id: resolvedId,
             kind: kind,
             x: x,
             y: y,
             w: w,
             h: h,
-            windowFrame: winBounds,
+            boundingFrame: winBounds,
             label: label,
             ttlSec: ttlSec
         ) != nil else {
             throw DesktopAXError(
                 status: 400,
                 code: "out_of_window_bounds",
-                message: "Window-local callout coordinates lie outside the granted target window bounds."
+                message: "Global Quartz callout coordinates lie outside the granted target bounds."
             )
         }
     }
@@ -1578,22 +1800,22 @@ final class DesktopActionExecutor: @unchecked Sendable {
             ref = nil
         }
 
-        let localX = DesktopIntegerParsing.parseFiniteDouble(action["x"])
-        let localY = DesktopIntegerParsing.parseFiniteDouble(action["y"])
-        if action["x"] != nil && localX == nil {
+        let globalX = DesktopIntegerParsing.parseFiniteDouble(action["x"])
+        let globalY = DesktopIntegerParsing.parseFiniteDouble(action["y"])
+        if action["x"] != nil && globalX == nil {
             throw DesktopAXError(status: 400, code: "invalid_coordinates", message: "request_focus_escalation x must be a finite number.")
         }
-        if action["y"] != nil && localY == nil {
+        if action["y"] != nil && globalY == nil {
             throw DesktopAXError(status: 400, code: "invalid_coordinates", message: "request_focus_escalation y must be a finite number.")
         }
 
-        let typingChunks: [String]
+        let typingSteps: [DesktopTypingStep]
         if escalationAction == "type" {
             guard let text = action["text"] as? String else {
                 throw DesktopAXError(status: 400, code: "invalid_text", message: "request_focus_escalation type requires string text.")
             }
             do {
-                typingChunks = try DesktopPeriodSubstitutionGuard.validatedChunksForUnicodeTyping(text)
+                typingSteps = try DesktopTypingPlanner.planSteps(text)
             } catch DesktopTypingValidationError.empty {
                 throw DesktopAXError(status: 400, code: "invalid_text", message: "request_focus_escalation text must not be empty.")
             } catch DesktopTypingValidationError.containsNullByte {
@@ -1606,10 +1828,10 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 )
             }
         } else {
-            typingChunks = []
+            typingSteps = []
         }
 
-        // Resolve target element or window-local coordinates BEFORE focusing.
+        // Resolve target element or canonical global Quartz coordinates BEFORE focusing.
         var resolvedAXElement: AXUIElement? = nil
         var targetGlobalPt: CGPoint? = nil
         if let ref {
@@ -1629,7 +1851,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
             }
             resolvedAXElement = axEl
             targetGlobalPt = CGPoint(x: snap.rect.midX, y: snap.rect.midY)
-        } else if localX != nil || localY != nil {
+        } else if globalX != nil || globalY != nil {
             guard let winBounds = inspector.resolveWindowBounds(pid: pid, windowId: windowId),
                   winBounds.width > 1, winBounds.height > 1 else {
                 throw DesktopAXError(
@@ -1638,15 +1860,15 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     message: "Cannot resolve target window bounds for focus escalation."
                 )
             }
-            guard let globalPt = DesktopScrollGeometry.windowLocalToGlobal(
-                localX: localX,
-                localY: localY,
+            guard let globalPt = DesktopScrollGeometry.resolveGlobalPoint(
+                x: globalX,
+                y: globalY,
                 windowFrame: winBounds
             ) else {
                 throw DesktopAXError(
                     status: 400,
                     code: "out_of_window_bounds",
-                    message: "Window-local focus-escalation coordinates lie outside the granted target window bounds."
+                    message: "Global Quartz focus-escalation coordinates lie outside the granted target window bounds."
                 )
             }
             try assertPointNotBlockedBySelfImmunity(pointPt: globalPt, targetPid: pid)
@@ -1655,7 +1877,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
             throw DesktopAXError(
                 status: 400,
                 code: "invalid_coordinates",
-                message: "request_focus_escalation click requires either ref or window-local (x, y)."
+                message: "request_focus_escalation click requires either ref or global Quartz (x, y)."
             )
         }
 
@@ -1708,7 +1930,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 try assertPointNotBlockedBySelfImmunity(pointPt: pt, targetPid: pid)
                 return (verifiedEl, pt)
             }
-            if localX != nil || localY != nil {
+            if globalX != nil || globalY != nil {
                 guard let winBounds = inspector.resolveWindowBounds(pid: pid, windowId: windowId),
                       winBounds.width > 1, winBounds.height > 1 else {
                     throw DesktopAXError(
@@ -1717,15 +1939,15 @@ final class DesktopActionExecutor: @unchecked Sendable {
                         message: "Cannot resolve raised target window bounds for focus escalation."
                     )
                 }
-                guard let globalPt = DesktopScrollGeometry.windowLocalToGlobal(
-                    localX: localX,
-                    localY: localY,
+                guard let globalPt = DesktopScrollGeometry.resolveGlobalPoint(
+                    x: globalX,
+                    y: globalY,
                     windowFrame: winBounds
                 ) else {
                     throw DesktopAXError(
                         status: 400,
                         code: "out_of_window_bounds",
-                        message: "Window-local focus-escalation coordinates lie outside the raised granted window bounds."
+                        message: "Global Quartz focus-escalation coordinates lie outside the raised granted window bounds."
                     )
                 }
                 try assertPointNotBlockedBySelfImmunity(pointPt: globalPt, targetPid: pid)
@@ -1858,7 +2080,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 guard let clickPt = liveClickPt else {
                     throw DesktopAXError(status: 400, code: "invalid_coordinates", message: "Missing click target coordinate.")
                 }
-                try postTaggedLeftClick(at: clickPt, source: eventSource, magicTag: magicTag)
+                try await postTaggedLeftClick(at: clickPt, source: eventSource, magicTag: magicTag)
             } else {
                 // Re-resolve live element/window coordinates right before focus click.
                 try await assertStillFrontmostAndSafe()
@@ -1871,12 +2093,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 }
                 if let clickPt = targetGlobalPt {
                     try await assertStillFrontmostAndSafe()
-                    try postTaggedLeftClick(at: clickPt, source: eventSource, magicTag: magicTag)
+                    try await postTaggedLeftClick(at: clickPt, source: eventSource, magicTag: magicTag)
                     try? await Task.sleep(nanoseconds: 20_000_000)
                 }
 
                 // After focus click + suspension, re-verify frontmost PID, granted window, Secure Event Input,
-                // AND live focused AXUIElement role/subrole before posting ANY unicode keystrokes!
+                // AND live focused AXUIElement role/subrole before posting ANY keystrokes!
                 try await assertStillFrontmostAndSafe()
                 try inspector.assertFocusedElementNotSecure(pid: pid)
                 if ref != nil {
@@ -1884,17 +2106,20 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 }
 
                 var prevEndedWithSpace = false
-                for chunk in typingChunks {
+                for step in typingSteps {
                     try await assertStillFrontmostAndSafe()
                     try inspector.assertFocusedElementNotSecure(pid: pid)
-                    if prevEndedWithSpace && chunk.hasPrefix(" ") {
-                        // Brief pause between isolated consecutive spaces prevents macOS auto-period substitution.
+                    if case .unicodeChunk(let chunk) = step, prevEndedWithSpace && chunk.hasPrefix(" ") {
                         try? await Task.sleep(nanoseconds: 15_000_000)
                         try await assertStillFrontmostAndSafe()
                         try inspector.assertFocusedElementNotSecure(pid: pid)
                     }
-                    try postTaggedUnicodeChunk(chunk, source: eventSource, magicTag: magicTag)
-                    prevEndedWithSpace = chunk.hasSuffix(" ")
+                    try await postTaggedTypingStep(step, source: eventSource, magicTag: magicTag)
+                    if case .unicodeChunk(let chunk) = step {
+                        prevEndedWithSpace = chunk.hasSuffix(" ")
+                    } else {
+                        prevEndedWithSpace = false
+                    }
                 }
             }
 
@@ -1907,7 +2132,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         }
     }
 
-    private func postTaggedLeftClick(at point: CGPoint, source: CGEventSource, magicTag: Int64) throws {
+    private func postTaggedLeftClick(at point: CGPoint, source: CGEventSource, magicTag: Int64) async throws {
         guard let mouseDown = CGEvent(
             mouseEventSource: source,
             mouseType: .leftMouseDown,
@@ -1924,8 +2149,33 @@ final class DesktopActionExecutor: @unchecked Sendable {
         mouseDown.setIntegerValueField(.eventSourceUserData, value: magicTag)
         mouseUp.setIntegerValueField(.eventSourceUserData, value: magicTag)
         mouseDown.post(tap: .cghidEventTap)
-        Thread.sleep(forTimeInterval: 0.012)
+        try? await Task.sleep(nanoseconds: 12_000_000)
         mouseUp.post(tap: .cghidEventTap)
+    }
+
+    private func postTaggedTypingStep(_ step: DesktopTypingStep, source: CGEventSource, magicTag: Int64) async throws {
+        switch step {
+        case .returnKey:
+            try await postTaggedVirtualKeyTap(CGKeyCode(kVK_Return), source: source, magicTag: magicTag)
+        case .tabKey:
+            try await postTaggedVirtualKeyTap(CGKeyCode(kVK_Tab), source: source, magicTag: magicTag)
+        case .unicodeChunk(let chunk):
+            try postTaggedUnicodeChunk(chunk, source: source, magicTag: magicTag)
+        }
+    }
+
+    private func postTaggedVirtualKeyTap(_ keyCode: CGKeyCode, source: CGEventSource, magicTag: Int64) async throws {
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            throw DesktopAXError(status: 502, code: "type_event_failed", message: "Failed to construct synthetic special key events.")
+        }
+        keyDown.flags = []
+        keyUp.flags = []
+        keyDown.setIntegerValueField(.eventSourceUserData, value: magicTag)
+        keyUp.setIntegerValueField(.eventSourceUserData, value: magicTag)
+        keyDown.post(tap: .cghidEventTap)
+        try? await Task.sleep(nanoseconds: 6_000_000)
+        keyUp.post(tap: .cghidEventTap)
     }
 
     private func postTaggedUnicodeChunk(_ chunk: String, source: CGEventSource, magicTag: Int64) throws {
@@ -1939,8 +2189,8 @@ final class DesktopActionExecutor: @unchecked Sendable {
         keyUp.flags = []
         keyDown.setIntegerValueField(.eventSourceUserData, value: magicTag)
         keyUp.setIntegerValueField(.eventSourceUserData, value: magicTag)
+        // Attach Unicode string strictly to `keyDown` (never redundantly to `keyUp`).
         keyDown.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-        keyUp.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
     }
@@ -2147,6 +2397,28 @@ final class DesktopActionExecutor: @unchecked Sendable {
         return (source, tag)
     }
 
+    /// Fast `<1µs` lock-cached self-immunity & Secure Input check used on intermediate pointer waypoints
+    /// between throttled WindowServer (`CGWindowListCopyWindowInfo`) samples.
+    private func assertDesktopPointSelfImmunityFast(point: CGPoint) throws {
+        try DesktopAXInspector.assertNotSecureInput()
+        let imm = selfImmunityProvider()
+        let probeExternalPid: Int32 = (imm.ownPid == 1) ? 2 : 1
+        if DesktopSelfImmunity.isPointBlockedBySuperspace(
+            pointPt: point,
+            ownPid: imm.ownPid,
+            targetPid: probeExternalPid,
+            ambientInteractiveRectsPt: imm.ambientInteractiveRectsPt,
+            approvalCardRectsPt: imm.approvalCardRectsPt,
+            visibleStandardWindowFramePt: imm.visibleStandardWindowFramePt
+        ) {
+            throw DesktopAXError(
+                status: 409,
+                code: "self_immunity_blocked",
+                message: "Refused desktop action overlapping Superspace UI or own process."
+            )
+        }
+    }
+
     private func movePointerPaced(
         to targetPt: CGPoint,
         paced: Bool,
@@ -2185,7 +2457,10 @@ final class DesktopActionExecutor: @unchecked Sendable {
             ? DesktopClickPacing.planDragTrajectory(from: currentPt, to: targetPt, durationMs: durationMs)
             : DesktopClickPacing.planTrajectory(from: currentPt, to: targetPt, durationMs: durationMs)
         var prevOffsetMs: Double = 0.0
-        for wp in waypoints {
+        var lastWindowServerSampleUptime: TimeInterval = 0.0
+        let windowServerSampleIntervalSec: TimeInterval = 0.050
+
+        for (idx, wp) in waypoints.enumerated() {
             let deltaMs = max(0.0, wp.offsetMs - prevOffsetMs)
             prevOffsetMs = wp.offsetMs
             if deltaMs >= 1.0 {
@@ -2197,8 +2472,16 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 deadlineUptime: deadlineUptime,
                 connectionValid: connectionValid
             )
-            // Validate EVERY posted waypoint against self-immunity, floating denied windows, and Secure Input!
-            try assertDesktopPointSafe(point: wp.point)
+            // Always verify lock-cached self-immunity (<1µs) + physical yield on EVERY waypoint, while
+            // sampling WindowServer `CGWindowListCopyWindowInfo` at start, end, and throttled every 50ms!
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let isStartOrEnd = (idx == 0 || idx == waypoints.count - 1)
+            if isStartOrEnd || (nowUptime - lastWindowServerSampleUptime) >= windowServerSampleIntervalSec {
+                try assertDesktopPointSafe(point: wp.point)
+                lastWindowServerSampleUptime = nowUptime
+            } else {
+                try assertDesktopPointSelfImmunityFast(point: wp.point)
+            }
             ariCursor.moveTo(globalQuartzPt: wp.point, autoHideAfterIdle: !asDrag)
             interruptGuard?.recordSyntheticPointerLocation(wp.point)
             if let ev = CGEvent(mouseEventSource: source, mouseType: eventType, mouseCursorPosition: wp.point, mouseButton: button) {
@@ -2397,9 +2680,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
             throw DesktopAXError(status: 400, code: "invalid_text", message: "type requires string text.")
         }
         let paced = DesktopIntegerParsing.parseJSONBoolean(action["paced"]) ?? false
-        let chunks: [String]
+        let steps: [DesktopTypingStep]
         do {
-            chunks = try DesktopPeriodSubstitutionGuard.validatedChunksForUnicodeTyping(text)
+            steps = try DesktopTypingPlanner.planSteps(text)
         } catch DesktopTypingValidationError.empty {
             throw DesktopAXError(status: 400, code: "invalid_text", message: "type text must not be empty.")
         } catch DesktopTypingValidationError.containsNullByte {
@@ -2410,7 +2693,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
         let (source, tag) = try makeTaggedEventSource()
         var prevEndedWithSpace = false
-        for chunk in chunks {
+        for step in steps {
             try assertDesktopModeAndGuards(
                 startGen: startGen,
                 grantId: grantId,
@@ -2419,7 +2702,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
             )
             _ = try await assertFrontmostAppSafeForKeyboard()
 
-            if prevEndedWithSpace && chunk.hasPrefix(" ") {
+            if case .unicodeChunk(let chunk) = step, prevEndedWithSpace && chunk.hasPrefix(" ") {
                 try? await Task.sleep(nanoseconds: 16_000_000)
                 try assertDesktopModeAndGuards(
                     startGen: startGen,
@@ -2429,8 +2712,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 )
                 _ = try await assertFrontmostAppSafeForKeyboard()
             }
-            try postTaggedUnicodeChunk(chunk, source: source, magicTag: tag)
-            prevEndedWithSpace = chunk.hasSuffix(" ")
+            try await postTaggedTypingStep(step, source: source, magicTag: tag)
+            if case .unicodeChunk(let chunk) = step {
+                prevEndedWithSpace = chunk.hasSuffix(" ")
+            } else {
+                prevEndedWithSpace = false
+            }
             if paced {
                 try? await Task.sleep(nanoseconds: 12_000_000)
             }
@@ -2444,11 +2731,16 @@ final class DesktopActionExecutor: @unchecked Sendable {
         deadlineUptime: TimeInterval,
         connectionValid: () -> Bool
     ) async throws {
+        await MainActor.run { Self.refreshKeyboardLayoutCacheIfNeeded() }
         guard let rawKey = action["key"] as? String,
-              let keyCode = Self.resolveVirtualKeyCode(rawKey) else {
+              let stroke = Self.resolveVirtualKeyStroke(rawKey) else {
             throw DesktopAXError(status: 400, code: "invalid_key", message: "press requires a recognized key name.")
         }
-        let modifierSpecs = try Self.parseModifiers(action["modifiers"])
+        let keyCode = CGKeyCode(stroke.keyCode)
+        var modifierSpecs = try Self.parseModifiers(action["modifiers"])
+        if stroke.requiresShift && !modifierSpecs.contains(where: { $0.flag == .maskShift }) {
+            modifierSpecs.append(ModifierSpec(keyCode: CGKeyCode(kVK_Shift), flag: .maskShift))
+        }
         try assertDesktopModeAndGuards(
             startGen: startGen,
             grantId: grantId,
@@ -2503,13 +2795,17 @@ final class DesktopActionExecutor: @unchecked Sendable {
         let (source, tag) = try makeTaggedEventSource()
 
         if let rawKey {
+            await MainActor.run { Self.refreshKeyboardLayoutCacheIfNeeded() }
             _ = try await assertFrontmostAppSafeForKeyboard()
-            guard let keyCode = Self.resolveVirtualKeyCode(rawKey) else {
+            guard let stroke = Self.resolveVirtualKeyStroke(rawKey) else {
                 throw DesktopAXError(status: 400, code: "invalid_key", message: "hold received unrecognized key \"\(rawKey)\".")
             }
+            let keyCode = CGKeyCode(stroke.keyCode)
+            let normLogical = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             try postHeldKeyDownLocked(
                 keyCode: keyCode,
-                flags: [],
+                logicalKeyName: normLogical,
+                flags: stroke.requiresShift ? .maskShift : [],
                 source: source,
                 magicTag: tag,
                 startGen: startGen,
@@ -2552,7 +2848,11 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
         let (source, tag) = try makeTaggedEventSource()
         if let rawKey {
-            guard let keyCode = Self.resolveVirtualKeyCode(rawKey) else {
+            let normLogical = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let recordedKeyCode: CGKeyCode? = lock.withLock {
+                ownedSyntheticHeldKeyCodeByName.removeValue(forKey: normLogical)
+            }
+            guard let keyCode = recordedKeyCode ?? Self.resolveVirtualKeyStroke(rawKey).map({ CGKeyCode($0.keyCode) }) else {
                 throw DesktopAXError(status: 400, code: "invalid_key", message: "release received unrecognized key \"\(rawKey)\".")
             }
             lock.withLock {
@@ -2611,6 +2911,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
     private func postHeldKeyDownLocked(
         keyCode: CGKeyCode,
+        logicalKeyName: String? = nil,
         flags: CGEventFlags,
         source: CGEventSource,
         magicTag: Int64,
@@ -2633,6 +2934,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 _ = ownedSyntheticModifierKeyCodes.insert(keyCode)
             } else {
                 _ = ownedSyntheticHeldKeyCodes.insert(keyCode)
+            }
+            if let logical = logicalKeyName, !logical.isEmpty {
+                ownedSyntheticHeldKeyCodeByName[logical] = keyCode
             }
             down.post(tap: .cghidEventTap)
         }
@@ -2750,87 +3054,99 @@ final class DesktopActionExecutor: @unchecked Sendable {
             || keyCode == CGKeyCode(kVK_RightControl)
     }
 
-    private static func resolveVirtualKeyCode(_ raw: String) -> CGKeyCode? {
-        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch norm {
-        case "return", "enter": return CGKeyCode(kVK_Return)
-        case "tab": return CGKeyCode(kVK_Tab)
-        case "space", " ": return CGKeyCode(kVK_Space)
-        case "escape", "esc": return CGKeyCode(kVK_Escape)
-        case "backspace", "delete": return CGKeyCode(kVK_Delete)
-        case "forwarddelete", "del": return CGKeyCode(kVK_ForwardDelete)
-        case "up", "arrowup": return CGKeyCode(kVK_UpArrow)
-        case "down", "arrowdown": return CGKeyCode(kVK_DownArrow)
-        case "left", "arrowleft": return CGKeyCode(kVK_LeftArrow)
-        case "right", "arrowright": return CGKeyCode(kVK_RightArrow)
-        case "home": return CGKeyCode(kVK_Home)
-        case "end": return CGKeyCode(kVK_End)
-        case "pageup": return CGKeyCode(kVK_PageUp)
-        case "pagedown": return CGKeyCode(kVK_PageDown)
-        case "cmd", "command", "meta": return CGKeyCode(kVK_Command)
-        case "shift": return CGKeyCode(kVK_Shift)
-        case "opt", "option", "alt": return CGKeyCode(kVK_Option)
-        case "ctrl", "control": return CGKeyCode(kVK_Control)
-        case "f1": return CGKeyCode(kVK_F1)
-        case "f2": return CGKeyCode(kVK_F2)
-        case "f3": return CGKeyCode(kVK_F3)
-        case "f4": return CGKeyCode(kVK_F4)
-        case "f5": return CGKeyCode(kVK_F5)
-        case "f6": return CGKeyCode(kVK_F6)
-        case "f7": return CGKeyCode(kVK_F7)
-        case "f8": return CGKeyCode(kVK_F8)
-        case "f9": return CGKeyCode(kVK_F9)
-        case "f10": return CGKeyCode(kVK_F10)
-        case "f11": return CGKeyCode(kVK_F11)
-        case "f12": return CGKeyCode(kVK_F12)
-        case "a": return CGKeyCode(kVK_ANSI_A)
-        case "b": return CGKeyCode(kVK_ANSI_B)
-        case "c": return CGKeyCode(kVK_ANSI_C)
-        case "d": return CGKeyCode(kVK_ANSI_D)
-        case "e": return CGKeyCode(kVK_ANSI_E)
-        case "f": return CGKeyCode(kVK_ANSI_F)
-        case "g": return CGKeyCode(kVK_ANSI_G)
-        case "h": return CGKeyCode(kVK_ANSI_H)
-        case "i": return CGKeyCode(kVK_ANSI_I)
-        case "j": return CGKeyCode(kVK_ANSI_J)
-        case "k": return CGKeyCode(kVK_ANSI_K)
-        case "l": return CGKeyCode(kVK_ANSI_L)
-        case "m": return CGKeyCode(kVK_ANSI_M)
-        case "n": return CGKeyCode(kVK_ANSI_N)
-        case "o": return CGKeyCode(kVK_ANSI_O)
-        case "p": return CGKeyCode(kVK_ANSI_P)
-        case "q": return CGKeyCode(kVK_ANSI_Q)
-        case "r": return CGKeyCode(kVK_ANSI_R)
-        case "s": return CGKeyCode(kVK_ANSI_S)
-        case "t": return CGKeyCode(kVK_ANSI_T)
-        case "u": return CGKeyCode(kVK_ANSI_U)
-        case "v": return CGKeyCode(kVK_ANSI_V)
-        case "w": return CGKeyCode(kVK_ANSI_W)
-        case "x": return CGKeyCode(kVK_ANSI_X)
-        case "y": return CGKeyCode(kVK_ANSI_Y)
-        case "z": return CGKeyCode(kVK_ANSI_Z)
-        case "0": return CGKeyCode(kVK_ANSI_0)
-        case "1": return CGKeyCode(kVK_ANSI_1)
-        case "2": return CGKeyCode(kVK_ANSI_2)
-        case "3": return CGKeyCode(kVK_ANSI_3)
-        case "4": return CGKeyCode(kVK_ANSI_4)
-        case "5": return CGKeyCode(kVK_ANSI_5)
-        case "6": return CGKeyCode(kVK_ANSI_6)
-        case "7": return CGKeyCode(kVK_ANSI_7)
-        case "8": return CGKeyCode(kVK_ANSI_8)
-        case "9": return CGKeyCode(kVK_ANSI_9)
-        case "-": return CGKeyCode(kVK_ANSI_Minus)
-        case "=": return CGKeyCode(kVK_ANSI_Equal)
-        case "[": return CGKeyCode(kVK_ANSI_LeftBracket)
-        case "]": return CGKeyCode(kVK_ANSI_RightBracket)
-        case "\\": return CGKeyCode(kVK_ANSI_Backslash)
-        case ";": return CGKeyCode(kVK_ANSI_Semicolon)
-        case "'": return CGKeyCode(kVK_ANSI_Quote)
-        case ",": return CGKeyCode(kVK_ANSI_Comma)
-        case ".": return CGKeyCode(kVK_ANSI_Period)
-        case "/": return CGKeyCode(kVK_ANSI_Slash)
-        case "`": return CGKeyCode(kVK_ANSI_Grave)
-        default: return nil
+    /// Refreshes the cached character -> CGKeyCode table from the user's active macOS keyboard layout
+    /// (`TISCopyCurrentKeyboardLayoutInputSource` + `UCKeyTranslate`) on the main actor so Nordic, ISO,
+    /// AZERTY, QWERTZ, and Dvorak layouts resolve shortcut keycodes accurately.
+    @MainActor
+    private static func refreshKeyboardLayoutCacheIfNeeded() {
+        guard let inputSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+                ?? TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+            return
+        }
+        let sourceId: String
+        if let rawIdPtr = TISGetInputSourceProperty(inputSource, kTISPropertyInputSourceID) {
+            sourceId = Unmanaged<CFString>.fromOpaque(rawIdPtr).takeUnretainedValue() as String
+        } else {
+            sourceId = "unknown"
+        }
+
+        let alreadyFresh: Bool = keyboardLayoutLock.withLock {
+            cachedKeyboardInputSourceId == sourceId && !cachedKeyboardLayoutMap.isEmpty
+        }
+        if alreadyFresh {
+            return
+        }
+
+        guard let rawLayoutPtr = TISGetInputSourceProperty(inputSource, kTISPropertyUnicodeKeyLayoutData) else {
+            return
+        }
+        let layoutData = Unmanaged<CFData>.fromOpaque(rawLayoutPtr).takeUnretainedValue() as Data
+        guard !layoutData.isEmpty else { return }
+
+        let kbdType = UInt32(LMGetKbdType())
+        var builtMap: [String: DesktopResolvedKeyStroke] = [:]
+        builtMap.reserveCapacity(96)
+
+        layoutData.withUnsafeBytes { rawBuf in
+            guard let layoutPtr = rawBuf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else {
+                return
+            }
+
+            // Pass 1: unshifted keycodes (primary bindings on active layout -> requiresShift: false)
+            // Pass 2: shifted keycodes (only when character wasn't bound unshifted -> requiresShift: true!)
+            let modifierPasses: [(modState: UInt32, requiresShift: Bool)] = [
+                (0, false),
+                (UInt32(shiftKey >> 8) & 0xFF, true)
+            ]
+            for pass in modifierPasses {
+                for code in UInt16(0)..<UInt16(128) {
+                    var deadKeyState: UInt32 = 0
+                    var chars = [UniChar](repeating: 0, count: 4)
+                    var actualLen: Int = 0
+                    let status = UCKeyTranslate(
+                        layoutPtr,
+                        code,
+                        UInt16(kUCKeyActionDisplay),
+                        pass.modState,
+                        kbdType,
+                        OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                        &deadKeyState,
+                        chars.count,
+                        &actualLen,
+                        &chars
+                    )
+                    guard status == noErr, actualLen > 0 else { continue }
+                    let rendered = String(utf16CodeUnits: chars, count: actualLen).lowercased()
+                    guard rendered.count == 1, builtMap[rendered] == nil else { continue }
+                    builtMap[rendered] = DesktopResolvedKeyStroke(keyCode: code, requiresShift: pass.requiresShift)
+                }
+            }
+        }
+
+        keyboardLayoutLock.withLock {
+            cachedKeyboardInputSourceId = sourceId
+            cachedKeyboardLayoutMap = builtMap
+        }
+    }
+
+    private static func resolveVirtualKeyStroke(_ raw: String) -> DesktopResolvedKeyStroke? {
+        let activeMap = keyboardLayoutLock.withLock { cachedKeyboardLayoutMap }
+        return DesktopKeyboardLayoutMapping.resolveKeyStroke(raw, activeLayoutMap: activeMap)
+    }
+
+    private static func activeDisplayBoundsList() -> [DesktopDisplayBoundsInfo] {
+        var displayCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
+            let mainId = CGMainDisplayID()
+            return [DesktopDisplayBoundsInfo(displayId: mainId, framePt: CGDisplayBounds(mainId))]
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetActiveDisplayList(displayCount, &ids, &displayCount) == .success else {
+            let mainId = CGMainDisplayID()
+            return [DesktopDisplayBoundsInfo(displayId: mainId, framePt: CGDisplayBounds(mainId))]
+        }
+        return ids.prefix(Int(displayCount)).map { id in
+            DesktopDisplayBoundsInfo(displayId: id, framePt: CGDisplayBounds(id))
         }
     }
 

@@ -83,6 +83,10 @@ final class DesktopAriCursorWindow: @unchecked Sendable {
         }
     }
 
+    var isVisible: Bool {
+        lock.withLock { isVisibleRequested && !suppressPresentation }
+    }
+
     func setSuppressPresentation(_ suppress: Bool) {
         lock.withLock {
             suppressPresentation = suppress
