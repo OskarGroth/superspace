@@ -495,13 +495,21 @@ export class Driver extends EventEmitter {
   requestHostApproval(
     sessionId: string,
     req: HostApprovalRequestInput,
-    opts?: { timeoutMs?: number },
+    opts?: { timeoutMs?: number; requestId?: string },
   ): Promise<HostApprovalResult> {
     const d = this.sessions.get(sessionId);
     if (!d || d.state.phase === 'exited' || d.maintaining || this.isStopping(sessionId)) {
       return Promise.resolve({ behavior: 'deny', reason: 'session_inactive' });
     }
-    const requestId = `${HOST_APPROVAL_PREFIX}${randomUUID()}`;
+    const requestedId =
+      typeof opts?.requestId === 'string' &&
+      opts.requestId.startsWith(HOST_APPROVAL_PREFIX) &&
+      opts.requestId.length > HOST_APPROVAL_PREFIX.length &&
+      opts.requestId.length <= 128 &&
+      !this.hostApprovals.get(sessionId)?.has(opts.requestId)
+        ? opts.requestId
+        : undefined;
+    const requestId = requestedId ?? `${HOST_APPROVAL_PREFIX}${randomUUID()}`;
     const since = typeof req.since === 'number' && Number.isFinite(req.since) ? req.since : Date.now();
     const base: PendingRequest = {
       ...req,

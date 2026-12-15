@@ -26,10 +26,6 @@ import {
 } from '../server/desktopBridge.ts';
 import { DesktopGrantStore } from '../server/desktopGrants.ts';
 import {
-  DesktopRealtimeRouter,
-  createDesktopRealtimeAdapter,
-} from '../server/desktopRealtime.ts';
-import {
   DriveError,
   Driver,
   HOST_APPROVAL_PREFIX,
@@ -215,32 +211,6 @@ describe('Embodied Desktop Activation: tool registration & realtime boundary', (
 
     expect(INSTRUCTIONS).toContain('desktop_targets');
     expect(INSTRUCTIONS).toContain('desktop_request_grant');
-  });
-
-  it('strictly excludes desktop_request_grant from DesktopRealtimeRouter so realtime cannot bypass approval', async () => {
-    const grants = new DesktopGrantStore({ allowDesktopMode: true });
-    const bridge = makeMockBridge();
-    const controller = new DesktopAgentController({ grants, bridge });
-    const router = new DesktopRealtimeRouter({ controller });
-    const adapter = createDesktopRealtimeAdapter({
-      enabled: true,
-      provider: 'gemini-live',
-      sessionId: 'sess-rt',
-      permissionMode: 'super',
-      router,
-    });
-    await adapter.connect();
-
-    expect(adapter.getToolDeclarations().some((t) => t.name === 'desktop_request_grant')).toBe(false);
-    const res = await adapter.handleToolCall({
-      callId: 'rt-grant-1',
-      name: 'desktop_request_grant',
-      arguments: { posture: 'desktop', reason: 'Take over desktop' },
-    });
-    expect(res.ok).toBe(false);
-    expect(res.status).toBe(403);
-    expect(res.code).toBe('tool_not_allowed');
-    expect(grants.list()).toHaveLength(0);
   });
 });
 

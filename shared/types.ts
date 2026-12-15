@@ -1730,6 +1730,19 @@ export interface DesktopElementRef {
   focused?: boolean;
 }
 
+export const MIN_DESKTOP_COORD_PT = -32768;
+export const MAX_DESKTOP_COORD_PT = 32768;
+export const MIN_DESKTOP_CROP_DIM_PT = 16;
+export const MAX_DESKTOP_CROP_DIM_PT = 4096;
+export const MAX_DESKTOP_DISPLAY_ID = 0xffffffff;
+
+export interface DesktopRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface DesktopFrameFence {
   frameId: string;
   displayTimeMs: number;

@@ -1460,7 +1460,13 @@ export class Messaging extends EventEmitter {
           return this.refuse(caller, 'desktop_observe', 'bad arg', 'Arguments for desktop_observe must be an object.');
         }
         for (const k of Object.keys(args)) {
-          if (k !== 'grantId' && k !== 'includeScreenshot' && k !== 'includeElements') {
+          if (
+            k !== 'grantId' &&
+            k !== 'includeScreenshot' &&
+            k !== 'includeElements' &&
+            k !== 'cropRect' &&
+            k !== 'displayId'
+          ) {
             return this.refuse(caller, 'desktop_observe', 'bad arg', `Unexpected argument for desktop_observe: ${k}.`);
           }
         }
@@ -1479,7 +1485,14 @@ export class Messaging extends EventEmitter {
             (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
             Boolean(this.driver.isTurnInterrupted?.(caller)));
         try {
-          return await this.desktopAgent.observe(caller, { grantId, includeScreenshot, includeElements, isCancelled });
+          return await this.desktopAgent.observe(caller, {
+            grantId,
+            includeScreenshot,
+            includeElements,
+            ...(args.cropRect !== undefined ? { cropRect: args.cropRect } : {}),
+            ...(args.displayId !== undefined ? { displayId: args.displayId } : {}),
+            isCancelled,
+          });
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }
@@ -1514,6 +1527,12 @@ export class Messaging extends EventEmitter {
             grantId,
             frameId,
             actions: args.actions,
+            toolUseId: call.id,
+            ...(typeof this.driver.requestHostApproval === 'function'
+              ? {
+                  requestApproval: (req, opts) => this.driver.requestHostApproval(caller, req, opts),
+                }
+              : {}),
             isCancelled,
           });
         } catch (err) {

@@ -461,12 +461,13 @@ const desktopBridge = new DesktopBridgeServer({
 desktopGrants.setOnPointerLeaseReleased((lease, reason) => {
   desktopBridge.notifyReleaseAll(lease.deviceId, reason);
 });
+// In-memory ephemeral approval crop cache (max 16 entries, 5m TTL, ZERO disk/JSONL/SQLite persistence).
+const desktopApprovalCrops = new DesktopApprovalCropCache();
 const desktopAgent = new DesktopAgentController({
   grants: desktopGrants,
   bridge: desktopBridge,
+  approvalCrops: desktopApprovalCrops,
 });
-// In-memory ephemeral approval crop cache (max 16 entries, 5m TTL, ZERO disk/JSONL/SQLite persistence).
-const desktopApprovalCrops = new DesktopApprovalCropCache();
 process.on('exit', () => {
   swiftuiHostPreviews.stopAll(true);
   simStreams.stopAll(true);
@@ -1388,6 +1389,8 @@ const MAX_BODY = 256 * 1024;
 // Accommodates worst-case JSON escaping (\n, \uXXXX) for a valid 256 KiB UTF-8 artifact payload + envelope metadata;
 // decoded UTF-8 byte length is enforced strictly at 256 KiB by Spaces.
 const MAX_ARTIFACT_BODY = 2 * 1024 * 1024;
+// Remote desktop RPC responses may carry a <= 1.5 MiB image (~2.0 MiB base64) + JSON envelope + AX elements.
+const MAX_DESKTOP_REMOTE_RESPOND_BODY = 4 * 1024 * 1024;
 // A message with attachments, base64-encoded (a third larger than the files).
 const MAX_MESSAGE_BODY = 34 * 1024 * 1024;
 
@@ -1951,7 +1954,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
   // Dedicated device-bound Tailscale/localhost remote desktop execution channel (NEVER clientDevices.ts broadcast!).
   if (parts[1] === 'desktop' && parts[2] === 'remote' && parts.length === 4) {
     const action = parts[3];
-    const maxBytes = action === 'respond' ? MAX_ARTIFACT_BODY : MAX_BODY;
+    const maxBytes = action === 'respond' ? MAX_DESKTOP_REMOTE_RESPOND_BODY : MAX_BODY;
     const remoteBody = await readPairedDesktopRemoteJson(req, maxBytes);
     const remoteBy = contextOf(req).by;
     try {

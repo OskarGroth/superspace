@@ -2642,7 +2642,7 @@ describe('Embodied Desktop Phase 2: Focus escalation, Tier-0 scripting & Honest 
         grantPosture: 'app',
         actions: [{ type: 'request_focus_escalation', action: 'click', summary: 'Missing coordinates and ref' }],
       }),
-    ).toThrow(/valid ref or finite non-negative x and y/);
+    ).toThrow(/valid ref or finite x and y/);
 
     // End-to-end controller: ref requires prior observe, forwards effectiveFrameId, and records external_action
     const grants = new DesktopGrantStore();
