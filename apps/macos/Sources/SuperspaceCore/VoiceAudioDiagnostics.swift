@@ -582,15 +582,16 @@ public enum VoicePendingApprovalClassifier {
 
 /// Pure-Swift watchdog policy for dead/stalled microphone taps and AEC-silent-ASR self-healing (2.0s cumulative >= 0.08).
 public enum VoiceAudioWatchdogPolicy {
-    public static let deadTapTimeoutSeconds: Double = 2.0
-    public static let stalledTapTimeoutSeconds: Double = 1.5
-    public static let deadTapErrorMessage: String = "No microphone input detected — check input device"
+    public static let deadTapTimeoutSeconds: Double = 4.0
+    public static let stalledTapTimeoutSeconds: Double = 3.5
+    public static let deadTapErrorMessage: String = "No mic input · tap to retry"
     public static let aecSilentSpeechLevelThreshold: Float = 0.08
     public static let aecSilentASRTimeoutSeconds: Double = 2.0
 
     public enum DeadTapAction: Equatable, Sendable {
         case none
         case fallbackDisableAEC
+        case recycleEngine
         case failNoInput(message: String)
     }
 
@@ -598,24 +599,28 @@ public enum VoiceAudioWatchdogPolicy {
         elapsedSinceEngineStart: Double,
         buffersReceivedCount: Int,
         isHardwareAECActive: Bool,
-        aecDisabledForSession: Bool
+        aecDisabledForSession: Bool,
+        plainRetryAttemptedForSession: Bool = true
     ) -> DeadTapAction {
         evaluateTapHealth(
             elapsedSinceEngineStart: elapsedSinceEngineStart,
             buffersReceivedCount: buffersReceivedCount,
             elapsedSinceLastBuffer: nil,
             isHardwareAECActive: isHardwareAECActive,
-            aecDisabledForSession: aecDisabledForSession
+            aecDisabledForSession: aecDisabledForSession,
+            plainRetryAttemptedForSession: plainRetryAttemptedForSession
         )
     }
 
-    /// Evaluates both initial dead-tap (0 buffers after 2.0s) AND post-start tap stall (> 1.5s since last buffer).
+    /// Evaluates both initial dead-tap (0 buffers after 4.0s) AND post-start tap stall (> 3.5s since last buffer).
+    /// Attempts hardware-AEC fallback first, then one clean plain-engine restart, before surfacing a concise error.
     public static func evaluateTapHealth(
         elapsedSinceEngineStart: Double,
         buffersReceivedCount: Int,
         elapsedSinceLastBuffer: Double?,
         isHardwareAECActive: Bool,
-        aecDisabledForSession: Bool
+        aecDisabledForSession: Bool,
+        plainRetryAttemptedForSession: Bool = false
     ) -> DeadTapAction {
         let initialDead = (buffersReceivedCount == 0 && elapsedSinceEngineStart >= deadTapTimeoutSeconds)
         let postStartStalled: Bool = {
@@ -627,6 +632,9 @@ public enum VoiceAudioWatchdogPolicy {
         }
         if isHardwareAECActive && !aecDisabledForSession {
             return .fallbackDisableAEC
+        }
+        if !plainRetryAttemptedForSession {
+            return .recycleEngine
         }
         return .failNoInput(message: deadTapErrorMessage)
     }

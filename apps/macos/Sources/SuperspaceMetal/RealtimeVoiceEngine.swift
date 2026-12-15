@@ -162,6 +162,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _receivedAnyTranscriptInSession: Bool = false
     private var _aecLoudWithoutTranscriptSeconds: Double = 0
     private var _aecDisabledFallbackForSession: Bool = false
+    private var _plainEngineRetryAttemptedForSession: Bool = false
     private var _configChangeGuard = VoiceConfigChangeGuard()
     private var _engineStartedAt: CFAbsoluteTime = 0
     private var _lastAudioBufferTime: CFAbsoluteTime = 0
@@ -499,6 +500,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _wakeTriggerPhrase = nil
             _isCommitting = false
             _aecDisabledFallbackForSession = false
+            _plainEngineRetryAttemptedForSession = false
             _configChangeGuard.reset()
             _transcriberRecoveryAttemptedForSession = false
             resetTranscriptTrackingLocked()
@@ -1904,13 +1906,25 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         buffersReceivedCount: _audioBuffersReceivedCount,
                         elapsedSinceLastBuffer: sinceLastBuf,
                         isHardwareAECActive: _isHardwareAECActive,
-                        aecDisabledForSession: _aecDisabledFallbackForSession
+                        aecDisabledForSession: _aecDisabledFallbackForSession,
+                        plainRetryAttemptedForSession: _plainEngineRetryAttemptedForSession
                     )
                     switch tapHealth {
                     case .none:
                         break
                     case .fallbackDisableAEC:
                         _aecDisabledFallbackForSession = true
+                        _generation &+= 1
+                        resetTranscriptTrackingLocked()
+                        _bargeInFiredForUtterance = false
+                        _utteranceStartTime = 0
+                        return .recycleContinuous(
+                            generation: _generation,
+                            vocabulary: _continuousVocabulary,
+                            continuous: _continuousMode
+                        )
+                    case .recycleEngine:
+                        _plainEngineRetryAttemptedForSession = true
                         _generation &+= 1
                         resetTranscriptTrackingLocked()
                         _bargeInFiredForUtterance = false
@@ -2305,6 +2319,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         self._sharedPlaybackNodes = sharedNodes
                         self._isHardwareAECActive = (sharedNodes != nil)
                         self._engineStartedAt = startedNow
+                        self._lastAudioBufferTime = 0
                         self._audioBuffersReceivedCount = 0
                         self._didFireCaptureReadyForGeneration = false
                     }
@@ -2457,6 +2472,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             active = true
             _audioBuffersReceivedCount += 1
             _lastAudioBufferTime = now
+            if _audioBuffersReceivedCount >= 10 {
+                _plainEngineRetryAttemptedForSession = false
+            }
             let chCount = max(1, Int(buffer.format.channelCount))
             if isHardwareAEC {
                 _lastActiveChannel = 0

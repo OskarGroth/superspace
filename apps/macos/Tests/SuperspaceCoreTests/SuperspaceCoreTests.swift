@@ -16168,17 +16168,21 @@ final class SuperspaceCoreTests: XCTestCase {
         let r6 = guardState.evaluateRecycle(at: 25.0, isHardwareAECActive: false, aecDisabledForSession: true)
         XCTAssertEqual(r6.decision, .recycle(enableHardwareAEC: false))
 
-        // 6. Dead-tap 2.0s watchdog & cumulative 2.0s (>= 0.08) AEC-silent-ASR self-healing
+        // 6. Dead-tap 4.0s watchdog & cumulative 2.0s (>= 0.08) AEC-silent-ASR self-healing
         XCTAssertEqual(
-            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 1.5, buffersReceivedCount: 0, isHardwareAECActive: true, aecDisabledForSession: false),
+            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 3.5, buffersReceivedCount: 0, isHardwareAECActive: true, aecDisabledForSession: false),
             .none
         )
         XCTAssertEqual(
-            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 2.0, buffersReceivedCount: 0, isHardwareAECActive: true, aecDisabledForSession: false),
+            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 4.0, buffersReceivedCount: 0, isHardwareAECActive: true, aecDisabledForSession: false),
             .fallbackDisableAEC
         )
         XCTAssertEqual(
-            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 2.0, buffersReceivedCount: 0, isHardwareAECActive: false, aecDisabledForSession: true),
+            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 4.0, buffersReceivedCount: 0, isHardwareAECActive: false, aecDisabledForSession: true, plainRetryAttemptedForSession: false),
+            .recycleEngine
+        )
+        XCTAssertEqual(
+            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 4.0, buffersReceivedCount: 0, isHardwareAECActive: false, aecDisabledForSession: true, plainRetryAttemptedForSession: true),
             .failNoInput(message: VoiceAudioWatchdogPolicy.deadTapErrorMessage)
         )
         XCTAssertEqual(
@@ -16598,7 +16602,7 @@ final class SuperspaceCoreTests: XCTestCase {
             accuracy: 0.001
         )
 
-        // 3. Post-start dead-tap stall detection (> 1.5s without buffers while running)
+        // 3. Post-start dead-tap stall detection (> 3.5s without buffers while running) + clean 1x plain engine recycle
         XCTAssertEqual(
             VoiceAudioWatchdogPolicy.evaluateTapHealth(
                 elapsedSinceEngineStart: 10.0,
@@ -16619,28 +16623,41 @@ final class SuperspaceCoreTests: XCTestCase {
             VoiceAudioWatchdogPolicy.evaluateTapHealth(
                 elapsedSinceEngineStart: 10.0,
                 buffersReceivedCount: 42,
-                elapsedSinceLastBuffer: 1.8,
+                elapsedSinceLastBuffer: 3.8,
                 isHardwareAECActive: true,
                 aecDisabledForSession: false
             ),
             .fallbackDisableAEC,
-            "Post-start tap stall >1.5s under Hardware AEC must trigger AEC fallback"
+            "Post-start tap stall >3.5s under Hardware AEC must trigger AEC fallback"
         )
         XCTAssertEqual(
             VoiceAudioWatchdogPolicy.evaluateTapHealth(
                 elapsedSinceEngineStart: 10.0,
                 buffersReceivedCount: 42,
-                elapsedSinceLastBuffer: 1.8,
+                elapsedSinceLastBuffer: 3.8,
                 isHardwareAECActive: false,
-                aecDisabledForSession: true
+                aecDisabledForSession: true,
+                plainRetryAttemptedForSession: false
+            ),
+            .recycleEngine,
+            "First post-start tap stall >3.5s without AEC must cleanly recycle AVAudioEngine before failing"
+        )
+        XCTAssertEqual(
+            VoiceAudioWatchdogPolicy.evaluateTapHealth(
+                elapsedSinceEngineStart: 10.0,
+                buffersReceivedCount: 42,
+                elapsedSinceLastBuffer: 3.8,
+                isHardwareAECActive: false,
+                aecDisabledForSession: true,
+                plainRetryAttemptedForSession: true
             ),
             .failNoInput(message: VoiceAudioWatchdogPolicy.deadTapErrorMessage),
-            "Post-start tap stall >1.5s without AEC must surface honest no-input failure"
+            "Repeated post-start tap stall >3.5s after plain-engine recycle must surface concise no-input failure"
         )
         XCTAssertFalse(
             VoiceAudioWatchdogPolicy.isCaptureBufferFresh(
                 buffersReceivedCount: 42,
-                elapsedSinceLastBuffer: 1.8
+                elapsedSinceLastBuffer: 3.8
             )
         )
 
