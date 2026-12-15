@@ -1327,4 +1327,261 @@ describe('Skydive-style Embodied Desktop permissions & Apple-quiet approval copy
       grantedBy: 'super_session',
     });
   });
+
+  it('shares the exact same grantId across super-mode desktop_observe -> desktop_point -> desktop_act (whole desktop & app-targeted) and rejects cross-grant frameIds', async () => {
+    const { deviceId, grants, invokeTool, actCalls } = await setupSkydiveHost();
+
+    // 1. Whole-desktop super loop: observe -> point -> act (el_press by ref) all share one super_session grantId.
+    const obsRes = await invokeTool('s-super', 'desktop_observe', {}).promise;
+    expect(obsRes.error).toBeUndefined();
+    const obsJson = JSON.parse(obsRes.text) as { grantId?: string; readOnly?: boolean; fence: { frameId: string } };
+    expect(obsJson.grantId).toMatch(/^dgrant-/);
+    expect(obsJson.readOnly).toBeUndefined();
+
+    const ptRes = await invokeTool('s-super', 'desktop_point', {
+      instruction: 'Open button',
+      frameId: obsJson.fence.frameId,
+    }).promise;
+    expect(ptRes.error).toBeUndefined();
+    const ptJson = JSON.parse(ptRes.text) as { grantId?: string; readOnly?: boolean };
+    expect(ptJson.grantId).toBe(obsJson.grantId);
+    expect(ptJson.readOnly).toBeUndefined();
+
+    const actRes = await invokeTool('s-super', 'desktop_act', {
+      frameId: obsJson.fence.frameId,
+      actions: [{ type: 'el_press', ref: 1, summary: 'Press Open button' }],
+    }).promise;
+    expect(actRes.error).toBeUndefined();
+    const actJson = JSON.parse(actRes.text) as { ok: boolean; grantId: string };
+    expect(actJson.ok).toBe(true);
+    expect(actJson.grantId).toBe(obsJson.grantId);
+    expect(actCalls[0]?.grantId).toBe(obsJson.grantId);
+    expect(actCalls[0]?.frameId).toBe(obsJson.fence.frameId);
+
+    // 2. App-targeted super loop (Safari): observe -> act share exact same Safari app grantId even when act omits appName & grantId.
+    const safariObs = await invokeTool('s-super', 'desktop_observe', { appName: 'Safari' }).promise;
+    expect(safariObs.error).toBeUndefined();
+    const safariObsJson = JSON.parse(safariObs.text) as { grantId?: string; appName: string; fence: { frameId: string } };
+    expect(safariObsJson.grantId).toMatch(/^dgrant-/);
+    expect(safariObsJson.grantId).not.toBe(obsJson.grantId);
+    expect(safariObsJson.appName).toBe('Safari');
+
+    const safariAct = await invokeTool('s-super', 'desktop_act', {
+      appName: 'Safari',
+      frameId: safariObsJson.fence.frameId,
+      actions: [{ type: 'el_press', ref: 1, summary: 'Press Open in Safari' }],
+    }).promise;
+    expect(safariAct.error).toBeUndefined();
+    const safariActJson = JSON.parse(safariAct.text) as { ok: boolean; grantId: string };
+    expect(safariActJson.grantId).toBe(safariObsJson.grantId);
+    expect(actCalls[1]?.grantId).toBe(safariObsJson.grantId);
+
+    // 3. Cross-grant frameId isolation: a frameId observed under read-only scope in default mode is NEVER accepted under a different grantId!
+    const roObs = await invokeTool('s-default', 'desktop_observe', {}).promise;
+    expect(roObs.error).toBeUndefined();
+    const roJson = JSON.parse(roObs.text) as { readOnly?: boolean; fence: { frameId: string } };
+    expect(roJson.readOnly).toBe(true);
+
+    const humanGrant = grants.grant({
+      sessionId: 's-default',
+      deviceId,
+      posture: 'app',
+      appName: 'Safari',
+      bundleId: 'com.apple.Safari',
+      pid: 9151,
+      windowId: 1437,
+    });
+    const staleCrossGrant = await invokeTool('s-default', 'desktop_act', {
+      grantId: humanGrant.id,
+      frameId: roJson.fence.frameId,
+      actions: [{ type: 'el_press', ref: 1, summary: 'Reuse read-only frameId under new grant' }],
+    }).promise;
+    expect(staleCrossGrant.error).toBe(true);
+    expect(staleCrossGrant.text).toMatch(/Stale or unknown frameId/i);
+
+    // 4. Child session in super mode under default parent still stays strictly read-only on observe (never auto-mints!).
+    const childObs = await invokeTool('s-child-super', 'desktop_observe', {}).promise;
+    expect(childObs.error).toBeUndefined();
+    expect(JSON.parse(childObs.text)).toMatchObject({ readOnly: true, appName: 'Screen' });
+    expect(grants.list('s-child-super')).toHaveLength(0);
+  });
+
+  it('uses consistent resolvePreferredDeviceId and ambiguous_device policy across observe, point, act, and requestGrant', async () => {
+    const macStudioId = 'mac-studio-local';
+    const mbpId = 'mac-620d7549-6cc5-42';
+    const { driver, stateDir } = await createAttachedDriver([
+      { id: 's-ambig', permissionMode: 'super' },
+      { id: 's-pref', permissionMode: 'super' },
+      { id: 's-pref-default', permissionMode: 'default' },
+    ]);
+    const db = new Db(join(stateDir, 'superspace.db'));
+    cleanups.push(() => db.close());
+
+    const grants = new DesktopGrantStore({
+      resolveSessionLineage: (sid) => {
+        const meta = driver.meta(sid);
+        return meta ? { permissionMode: meta.settings?.permissionMode ?? 'default' } : null;
+      },
+    });
+    const clients: DesktopConnectedClientInfo[] = [
+      {
+        deviceId: macStudioId,
+        label: 'Mac Studio',
+        connectedAt: Date.now(),
+        capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        transport: 'unix',
+      },
+      {
+        deviceId: mbpId,
+        label: 'oskars-mbp-2',
+        connectedAt: Date.now(),
+        capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        transport: 'remote',
+      },
+    ];
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => clients.map((c) => ({ ...c, capabilities: { ...c.capabilities } })),
+      isConnected: (id) => clients.some((c) => c.deviceId === id),
+      listTargets: async (id) => [
+        {
+          deviceId: id ?? mbpId,
+          appName: 'Safari',
+          bundleId: 'com.apple.Safari',
+          pid: 9151,
+          windowId: 1437,
+          windowTitle: 'Dashboard',
+        },
+      ],
+      observe: async (params) => ({
+        fence: {
+          frameId: `frame-${params.deviceId}`,
+          displayTimeMs: Date.now(),
+          deviceId: params.deviceId,
+          pid: params.pid ?? 0,
+          axRevision: 1,
+          scaleFactor: 2,
+        },
+        elements: [],
+      }),
+      act: async (params) => ({
+        ok: true,
+        executedCount: params.actions.length,
+        summaries: params.actions.map((a) => a.summary),
+      }),
+      point: async (params) => ({
+        ok: true,
+        frameId: `frame-${params.deviceId}`,
+        x: 50,
+        y: 60,
+        confidence: 0.9,
+        source: 'vision_ocr',
+      }),
+    };
+
+    const desktopAgent = new DesktopAgentController({
+      grants,
+      bridge,
+      resolvePreferredDeviceId: (sid) => (sid === 's-pref' || sid === 's-pref-default' ? mbpId : undefined),
+    });
+
+    const waitingCalls = new Map<string, Set<string>>();
+    const toolAnswers = new Map<string, ToolAnswer>();
+    vi.spyOn(driver, 'toolCallWaiting').mockImplementation((sid, cid) => Boolean(waitingCalls.get(sid)?.has(cid)));
+    vi.spyOn(driver, 'toolResult').mockImplementation(async (sid, cid, answer) => {
+      waitingCalls.get(sid)?.delete(cid);
+      toolAnswers.set(`${sid}:${cid}`, answer);
+    });
+    const messaging = new Messaging(driver, { db, desktopAgent });
+    await messaging.load();
+    messaging.start();
+    cleanups.push(() => messaging.close());
+
+    let seq = 0;
+    const invoke = (sid: string, tool: string, args: Record<string, unknown>) => {
+      const callId = `dev-${++seq}`;
+      let set = waitingCalls.get(sid);
+      if (!set) {
+        set = new Set();
+        waitingCalls.set(sid, set);
+      }
+      set.add(callId);
+      driver.emit('tool-call', sid, { id: callId, tool, args, t: Date.now() });
+      return waitFor(() => toolAnswers.get(`${sid}:${callId}`), 4000);
+    };
+
+    // 1. Without a preferred device, ALL 4 tools throw the same crisp ambiguous_device error listing friendly names + deviceIds.
+    const ambigObs = await invoke('s-ambig', 'desktop_observe', {});
+    const ambigPt = await invoke('s-ambig', 'desktop_point', { instruction: 'Search' });
+    const ambigAct = await invoke('s-ambig', 'desktop_act', {
+      actions: [{ type: 'move', x: 10, y: 20, summary: 'Move cursor' }],
+    });
+    const ambigReq = await invoke('s-ambig', 'desktop_request_grant', {
+      posture: 'desktop',
+      reason: 'Control desktop',
+    });
+    for (const res of [ambigObs, ambigPt, ambigAct, ambigReq]) {
+      expect(res.error).toBe(true);
+      expect(res.text).toContain('Mac Studio (mac-studio-local)');
+      expect(res.text).toContain('oskars-mbp-2 (mac-620d7549-6cc5-42)');
+    }
+
+    // 2. With resolvePreferredDeviceId returning oskars-mbp-2, ALL 4 tools consistently pick oskars-mbp-2!
+    const prefObs = await invoke('s-pref', 'desktop_observe', {});
+    expect(prefObs.error).toBeUndefined();
+    expect(JSON.parse(prefObs.text)).toMatchObject({ deviceId: mbpId });
+
+    const prefPt = await invoke('s-pref', 'desktop_point', { instruction: 'Search' });
+    expect(prefPt.error).toBeUndefined();
+    expect(JSON.parse(prefPt.text)).toMatchObject({ ok: true, frameId: `frame-${mbpId}` });
+
+    const prefAct = await invoke('s-pref', 'desktop_act', {
+      actions: [{ type: 'move', x: 10, y: 20, summary: 'Move cursor' }],
+    });
+    expect(prefAct.error).toBeUndefined();
+    expect(JSON.parse(prefAct.text)).toMatchObject({ ok: true, deviceId: mbpId });
+
+    const prefReqPromise = invoke('s-pref-default', 'desktop_request_grant', {
+      posture: 'desktop',
+      reason: 'Help in Safari',
+    });
+    const prefCard = await waitFor<PendingRequest>(() => driver.live('s-pref-default')?.pending[0]);
+    expect(prefCard.title).toBe('Allow Ari to control oskars-mbp-2?');
+    expect(prefCard.decisionReason).toBe('oskars-mbp-2 · Control apps · 1 hr');
+    await driver.answer('s-pref-default', prefCard.requestId, { behavior: 'deny' }, 'oskars-mbp-2');
+    await prefReqPromise;
+  });
+
+  it('surfaces "Shared with sub-agents" on Approval Cards only when delegatable: true is requested', async () => {
+    const { driver, invokeTool } = await setupSkydiveHost();
+
+    // Default delegatable: false -> completely quiet (no delegation wording).
+    const { promise: p1 } = invokeTool('s-default', 'desktop_request_grant', {
+      posture: 'app',
+      appName: 'Safari',
+      reason: 'Inspect page layout',
+      ttlMinutes: 15,
+    });
+    const req1 = await waitFor<PendingRequest>(() => driver.live('s-default')?.pending[0]);
+    expect(req1.decisionReason).toBe('oskars-mbp-2 · Safari · 15 min');
+    expect(req1.decisionReason).not.toMatch(/sub-agent|delegat/i);
+    await driver.answer('s-default', req1.requestId, { behavior: 'deny' }, 'oskars-mbp-2');
+    await p1;
+
+    // Explicit delegatable: true -> appends "· Shared with sub-agents" cleanly.
+    const { promise: p2 } = invokeTool('s-default', 'desktop_request_grant', {
+      posture: 'app',
+      appName: 'Safari',
+      reason: 'Let helper verify UI in Safari',
+      ttlMinutes: 15,
+      delegatable: true,
+    });
+    const req2 = await waitFor<PendingRequest>(() => driver.live('s-default')?.pending[0]);
+    expect(req2.decisionReason).toBe('oskars-mbp-2 · Safari · 15 min · Shared with sub-agents');
+    await driver.answer('s-default', req2.requestId, { behavior: 'allow' }, 'oskars-mbp-2');
+    const ans2 = await p2;
+    expect(JSON.parse(ans2.text)).toMatchObject({
+      granted: true,
+      grant: { appName: 'Safari', delegatable: true },
+    });
+  });
 });

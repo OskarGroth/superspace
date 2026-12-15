@@ -2226,6 +2226,8 @@ interface DesktopObserveScope {
   delegatedFromSessionId?: string;
   /** True when backed by an ephemeral read-only screen observation scope (never grants mutation capability). */
   readOnly: boolean;
+  /** True when the scope was auto-resolved/minted for a root `super` session without an explicit grantId. */
+  checkFenceDenylist?: boolean;
   verifiedTargets?: DesktopTargetInfo[];
 }
 
@@ -2595,10 +2597,18 @@ export class DesktopAgentController {
     return clean || 'this Mac';
   }
 
+  private formatConnectedDeviceList(connected: DesktopConnectedClientInfo[]): string {
+    return connected
+      .map((c) => {
+        const label = this.friendlyDeviceName(c.deviceId);
+        return label !== c.deviceId ? `${label} (${c.deviceId})` : c.deviceId;
+      })
+      .join(', ');
+  }
+
   private resolveTargetDevice(
     requestedDeviceId: string | undefined,
     sessionId: string,
-    opts?: { preferUnambiguousRemote?: boolean },
   ): DesktopConnectedClientInfo {
     const connected = this.bridge.connectedClients();
     if (requestedDeviceId) {
@@ -2608,9 +2618,10 @@ export class DesktopAgentController {
       }
       const exact = connected.find((c) => c.deviceId === cleanReq);
       if (!exact || !this.bridge.isConnected(cleanReq)) {
-        const available = connected.map((c) => c.deviceId);
         const suffix =
-          available.length > 0 ? ` Connected deviceId(s): ${available.join(', ')}.` : ' No desktop clients are connected.';
+          connected.length > 0
+            ? ` Connected devices: ${this.formatConnectedDeviceList(connected)}.`
+            : ' No desktop clients are connected.';
         throw new DesktopControlError(
           503,
           `Desktop execution client "${cleanReq}" is not connected.${suffix}`,
@@ -2637,20 +2648,9 @@ export class DesktopAgentController {
       if (preferred) return preferred;
     }
 
-    if (opts?.preferUnambiguousRemote) {
-      const withScreenRecording = connected.filter((c) => c.capabilities.screenRecording);
-      if (withScreenRecording.length === 1) {
-        return withScreenRecording[0]!;
-      }
-      const remotes = connected.filter((c) => c.transport === 'remote');
-      if (remotes.length === 1) {
-        return remotes[0]!;
-      }
-    }
-
     throw new DesktopControlError(
       400,
-      `Multiple desktop clients are connected (${connected.map((c) => c.deviceId).join(', ')}). Specify deviceId explicitly.`,
+      `Multiple desktop clients are connected (${this.formatConnectedDeviceList(connected)}). Specify deviceId explicitly.`,
       'ambiguous_device',
     );
   }
@@ -2758,6 +2758,7 @@ export class DesktopAgentController {
     sessionId: string,
     input: {
       grantId?: string;
+      permissionMode?: PermissionMode;
       deviceId?: string;
       appName?: string;
       pid?: number;
@@ -2806,7 +2807,7 @@ export class DesktopAgentController {
       windowId = input.windowId;
     }
 
-    const client = this.resolveTargetDevice(input.deviceId, sessionId, { preferUnambiguousRemote: true });
+    const client = this.resolveTargetDevice(input.deviceId, sessionId);
     if (!client.capabilities.screenRecording) {
       const deviceLabel = this.friendlyDeviceName(client.deviceId);
       throw new DesktopControlError(
@@ -2816,6 +2817,25 @@ export class DesktopAgentController {
       );
     }
 
+    const now = this.nowFn();
+    const activeGrants = this.grants.list(sessionId, now);
+    const ownLineage = this.grants.getSessionLineage(sessionId);
+    const isChildSession = Boolean(ownLineage?.parentSessionId?.trim());
+    const baseMode: PermissionMode = input.permissionMode ?? ownLineage?.permissionMode ?? 'default';
+    const effectiveMode = this.grants.resolveSessionEffectivePermissionMode(sessionId, baseMode);
+    const isRootSuper = effectiveMode === 'super' && !isChildSession;
+
+    const findActiveDesktopGrant = () =>
+      activeGrants.find(
+        (g) =>
+          g.sessionId === sessionId &&
+          !g.delegatedFromSessionId &&
+          g.deviceId === client.deviceId &&
+          g.posture === 'desktop' &&
+          g.pid === undefined &&
+          g.windowId === undefined,
+      );
+
     const hasExplicitTarget = Boolean(cleanAppName || pid !== undefined || windowId !== undefined);
     if (hasExplicitTarget) {
       const resolved = await this.resolveExplicitTargetOnDevice(client.deviceId, {
@@ -2823,6 +2843,84 @@ export class DesktopAgentController {
         pid,
         windowId,
       });
+
+      // 1. Reuse an existing active direct grant covering this explicit target (app > guide).
+      const matchingAppOrGuide = activeGrants
+        .filter(
+          (g) =>
+            g.sessionId === sessionId &&
+            !g.delegatedFromSessionId &&
+            g.deviceId === client.deviceId &&
+            (g.posture === 'app' || g.posture === 'guide') &&
+            (g.windowId !== undefined
+              ? resolved.windowId !== undefined &&
+                g.windowId === resolved.windowId &&
+                (g.pid === undefined || resolved.pid === undefined || g.pid === resolved.pid)
+              : g.pid !== undefined && resolved.pid !== undefined && g.pid === resolved.pid),
+        )
+        .sort((a, b) => POSTURE_RANK[b.posture] - POSTURE_RANK[a.posture])[0];
+      if (matchingAppOrGuide) {
+        return {
+          id: matchingAppOrGuide.id,
+          deviceId: matchingAppOrGuide.deviceId,
+          posture: matchingAppOrGuide.posture,
+          appName: matchingAppOrGuide.appName,
+          bundleId: matchingAppOrGuide.bundleId,
+          pid: matchingAppOrGuide.pid,
+          windowId: matchingAppOrGuide.windowId,
+          readOnly: false,
+          verifiedTargets: resolved.rawTargets,
+        };
+      }
+
+      // 2. For root `super` sessions, auto-mint an app-scoped `super_session` grant so
+      //    `desktop_observe` -> `desktop_point` -> `desktop_act` share the exact same grantId
+      //    and `DesktopAXInspector` `(grantId, frameId)` element refs never go stale.
+      if (isRootSuper) {
+        const superAppGrant = this.grants.grant({
+          sessionId,
+          deviceId: client.deviceId,
+          posture: 'app',
+          appName: resolved.appName,
+          bundleId: resolved.bundleId,
+          pid: resolved.pid,
+          windowId: resolved.windowId,
+          grantedBy: 'super_session',
+          ttlMs: DEFAULT_GRANT_TTL_MINUTES * 60_000,
+          now,
+        });
+        return {
+          id: superAppGrant.id,
+          deviceId: superAppGrant.deviceId,
+          posture: superAppGrant.posture,
+          appName: superAppGrant.appName,
+          bundleId: superAppGrant.bundleId,
+          pid: superAppGrant.pid,
+          windowId: superAppGrant.windowId,
+          readOnly: false,
+          checkFenceDenylist: true,
+          verifiedTargets: resolved.rawTargets,
+        };
+      }
+
+      // 3. Otherwise, if the session already holds a whole-desktop grant on this device, reuse its grantId
+      //    while keeping the explicit target window/app scope.
+      const existingDesktopGrant = findActiveDesktopGrant();
+      if (existingDesktopGrant) {
+        return {
+          id: existingDesktopGrant.id,
+          deviceId: existingDesktopGrant.deviceId,
+          posture: existingDesktopGrant.posture,
+          appName: resolved.appName,
+          bundleId: resolved.bundleId,
+          pid: resolved.pid,
+          windowId: resolved.windowId,
+          readOnly: false,
+          verifiedTargets: resolved.rawTargets,
+        };
+      }
+
+      // 4. Non-super session with no matching grant: ephemeral read-only observation scope.
       return {
         id: readOnlyObserveScopeId(sessionId, client.deviceId),
         deviceId: client.deviceId,
@@ -2832,23 +2930,14 @@ export class DesktopAgentController {
         pid: resolved.pid,
         windowId: resolved.windowId,
         readOnly: true,
+        checkFenceDenylist: true,
         verifiedTargets: resolved.rawTargets,
       };
     }
 
-    // If this session already holds an active direct whole-desktop grant on this device,
-    // reuse its grantId so subsequent `desktop_act` calls share the same frameId cache.
-    const existingDesktopGrant = this.grants
-      .list(sessionId, this.nowFn())
-      .find(
-        (g) =>
-          g.sessionId === sessionId &&
-          !g.delegatedFromSessionId &&
-          g.deviceId === client.deviceId &&
-          g.posture === 'desktop' &&
-          g.pid === undefined &&
-          g.windowId === undefined,
-      );
+    // No explicit target (whole-screen observation):
+    // 1. Reuse existing active direct whole-desktop grant if present.
+    const existingDesktopGrant = findActiveDesktopGrant();
     if (existingDesktopGrant) {
       return {
         id: existingDesktopGrant.id,
@@ -2862,12 +2951,37 @@ export class DesktopAgentController {
       };
     }
 
+    // 2. For root `super` sessions when Desktop Mode is enabled, auto-mint the session's
+    //    60m `super_session` desktop grant immediately so `observe` -> `point` -> `act`
+    //    all share the exact same `grantId` and `(grantId, frameId)` ref table!
+    if (isRootSuper && this.grants.isDesktopModeAllowed()) {
+      const superDesktopGrant = this.grants.grant({
+        sessionId,
+        deviceId: client.deviceId,
+        posture: 'desktop',
+        appName: 'Desktop',
+        grantedBy: 'super_session',
+        ttlMs: DEFAULT_GRANT_TTL_MINUTES * 60_000,
+        now,
+      });
+      return {
+        id: superDesktopGrant.id,
+        deviceId: superDesktopGrant.deviceId,
+        posture: superDesktopGrant.posture,
+        appName: superDesktopGrant.appName,
+        readOnly: false,
+        checkFenceDenylist: true,
+      };
+    }
+
+    // 3. Non-super sessions (or `allowDesktopMode === false` without explicit app): ephemeral read-only scope.
     return {
       id: readOnlyObserveScopeId(sessionId, client.deviceId),
       deviceId: client.deviceId,
       posture: 'guide',
       appName: 'Screen',
       readOnly: true,
+      checkFenceDenylist: true,
     };
   }
 
@@ -2875,7 +2989,7 @@ export class DesktopAgentController {
     scope: DesktopObserveScope,
     fence: DesktopFrameFence,
   ): Promise<void> {
-    if (!scope.readOnly) return;
+    if (!scope.readOnly && !scope.checkFenceDenylist) return;
     if (fence.pid <= 0 && fence.windowId === undefined) return;
     const targets = scope.verifiedTargets ?? (await this.bridge.listTargets(scope.deviceId));
     for (const t of targets) {
@@ -2900,6 +3014,7 @@ export class DesktopAgentController {
       appName?: string;
       pid?: number;
       windowId?: number;
+      frameId?: string;
       actions: unknown;
     },
   ): Promise<DesktopGrantRecord> {
@@ -2954,7 +3069,7 @@ export class DesktopAgentController {
       windowId = input.windowId;
     }
 
-    const client = this.resolveTargetDevice(input.deviceId, sessionId, { preferUnambiguousRemote: true });
+    const client = this.resolveTargetDevice(input.deviceId, sessionId);
     const hasExplicitTarget = Boolean(cleanAppName || pid !== undefined || windowId !== undefined);
     let resolvedTarget:
       | {
@@ -2995,6 +3110,22 @@ export class DesktopAgentController {
 
     const now = this.nowFn();
     const activeGrants = this.grants.list(sessionId, now);
+
+    // If caller passed a specific frameId without grantId/appName, prefer the active direct grant
+    // whose cached observation owns that exact frameId (when its posture supports the requested actions).
+    const requestedFrameId =
+      typeof input.frameId === 'string' && input.frameId.trim() ? input.frameId.trim() : undefined;
+    if (requestedFrameId && !hasExplicitTarget) {
+      const frameOwnerGrant = activeGrants.find(
+        (g) =>
+          g.sessionId === sessionId &&
+          !g.delegatedFromSessionId &&
+          g.deviceId === client.deviceId &&
+          (!hasRawAction || g.posture === 'desktop') &&
+          this.getCachedObservation(sessionId, g.id)?.frameId === requestedFrameId,
+      );
+      if (frameOwnerGrant) return frameOwnerGrant;
+    }
 
     if (allowDesktopMode && (!hasExplicitTarget || hasRawAction)) {
       const existingDesktop = activeGrants.find(
@@ -3144,6 +3275,7 @@ export class DesktopAgentController {
     sessionId: string,
     input: {
       grantId?: string;
+      permissionMode?: PermissionMode;
       deviceId?: string;
       appName?: string;
       pid?: number;
@@ -3321,11 +3453,9 @@ export class DesktopAgentController {
     const effectivePermissionMode = this.grants.resolveEffectivePermissionMode(sessionId, permissionMode, grant);
     const requestedFrameId =
       typeof input.frameId === 'string' && input.frameId.trim() ? input.frameId.trim() : undefined;
-    const cachedObservation =
-      this.getCachedObservation(sessionId, grant.id) ??
-      (grant.grantedBy === 'super_session'
-        ? this.getCachedObservation(sessionId, readOnlyObserveScopeId(sessionId, grant.deviceId))
-        : undefined);
+    // Strictly match cached observations to THIS exact grant.id so DesktopAXInspector `(grantId, frameId)`
+    // element ref tables never diverge from the host cache.
+    const cachedObservation = this.getCachedObservation(sessionId, grant.id);
     const matchedObservation =
       cachedObservation && (!requestedFrameId || cachedObservation.frameId === requestedFrameId)
         ? cachedObservation
@@ -3928,6 +4058,7 @@ export class DesktopAgentController {
     sessionId: string,
     input: {
       grantId?: string;
+      permissionMode?: PermissionMode;
       deviceId?: string;
       appName?: string;
       pid?: number;
@@ -4629,7 +4760,12 @@ export class DesktopAgentController {
           ? resolvedAppName
           : `Guide ${resolvedAppName}`;
 
-    const decisionReason = `${deviceLabel} · ${postureHuman} · ${ttlHuman}`;
+    const decisionReason = [
+      deviceLabel,
+      postureHuman,
+      ttlHuman,
+      ...(delegatable ? ['Shared with sub-agents'] : []),
+    ].join(' · ');
 
     const approvalInput: Record<string, unknown> = {
       target:

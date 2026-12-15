@@ -1510,6 +1510,7 @@ export class Messaging extends EventEmitter {
         try {
           return await this.desktopAgent.observe(caller, {
             ...(grantId !== undefined ? { grantId } : {}),
+            permissionMode: this.callerModeOf(caller),
             ...(deviceId !== undefined ? { deviceId } : {}),
             ...(appName !== undefined ? { appName } : {}),
             ...(pid !== undefined ? { pid } : {}),
@@ -1656,6 +1657,7 @@ export class Messaging extends EventEmitter {
         try {
           return await this.desktopAgent.point(caller, {
             ...(grantId !== undefined ? { grantId } : {}),
+            permissionMode: this.callerModeOf(caller),
             ...(deviceId !== undefined ? { deviceId } : {}),
             ...(appName !== undefined ? { appName } : {}),
             ...(pid !== undefined ? { pid } : {}),
