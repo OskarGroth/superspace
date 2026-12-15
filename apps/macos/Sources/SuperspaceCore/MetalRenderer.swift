@@ -665,7 +665,12 @@ public final class MetalRenderer {
         }
 
         var pendingSwiftUICompletions: [() -> Void] = []
+        var pendingContoursCommit: (renderW: Int, renderH: Int)? = nil
+        var consumedGPUErrorInvalidation = false
         func abortFrame() -> (Bool, Bool) {
+            if pendingContoursCommit != nil || consumedGPUErrorInvalidation {
+                lastContoursTargetGeneration = 0
+            }
             for done in pendingSwiftUICompletions { done() }
             pendingSwiftUICompletions.removeAll(keepingCapacity: false)
             return (false, false)
@@ -705,7 +710,6 @@ public final class MetalRenderer {
             lastContoursTargetGeneration = 0
         }
 
-        var renderedContoursThisFrame = false
         let activeBackdropTex: MTLTexture? = needsSharpBackdrop ? (contoursSharpTex ?? contoursHalfTex) : contoursHalfTex
         let canDrawContours = backdropAlpha >= 0.005 && !fullyCoveredByOpaqueSlot && activeBackdropTex != nil && contoursHalfTex != nil
         if canDrawContours, let renderTex = activeBackdropTex, let quarterTex = contoursHalfTex {
@@ -714,6 +718,9 @@ public final class MetalRenderer {
             let timeNeedsRefresh = scene.backdropConfig.speed > 0.0
                 && (timeDelta < 0 || timeDelta >= backdropRefreshInterval)
             let gpuErrorInvalidated = consumeContoursGPUError()
+            if gpuErrorInvalidated {
+                consumedGPUErrorInvalidation = true
+            }
             let needsContoursRefresh = forceContoursRefresh
                 || gpuErrorInvalidated
                 || lastContoursTargetGeneration != contoursTargetGeneration
@@ -781,15 +788,8 @@ public final class MetalRenderer {
                 }
 
                 if allBackdropEncodersSucceeded {
-                    lastContoursRenderTime = scene.elapsedTime
-                    lastContoursLightMode = lightMode
-                    lastContoursSize = (renderTex.width, renderTex.height)
-                    lastContoursDrawableSize = (pxW, pxH)
-                    lastContoursBackdropConfig = scene.backdropConfig
-                    lastContoursIsWorking = scene.isWorking
-                    lastContoursTargetGeneration = contoursTargetGeneration
-                    contoursPassRenderCount &+= 1
-                    renderedContoursThisFrame = true
+                    // Defer publishing Pass 0A cache metadata until every required pass in this command buffer succeeds.
+                    pendingContoursCommit = (renderTex.width, renderTex.height)
                 } else {
                     lastContoursTargetGeneration = 0
                     return abortFrame()
@@ -1006,6 +1006,16 @@ public final class MetalRenderer {
             }
         }
 
+        if let committed = pendingContoursCommit {
+            lastContoursRenderTime = scene.elapsedTime
+            lastContoursLightMode = lightMode
+            lastContoursSize = (committed.renderW, committed.renderH)
+            lastContoursDrawableSize = (pxW, pxH)
+            lastContoursBackdropConfig = scene.backdropConfig
+            lastContoursIsWorking = scene.isWorking
+            lastContoursTargetGeneration = contoursTargetGeneration
+            contoursPassRenderCount &+= 1
+        }
         if !pendingSwiftUICompletions.isEmpty {
             let completions = pendingSwiftUICompletions
             cmdBuf.addCompletedHandler { _ in
@@ -1013,7 +1023,7 @@ public final class MetalRenderer {
             }
         }
         ringSlot = (ringSlot + 1) % 3
-        return (true, renderedContoursThisFrame)
+        return (true, pendingContoursCommit != nil)
     }
 
     // MARK: - Triple-Buffered GPU Ring Upload & Encoding
