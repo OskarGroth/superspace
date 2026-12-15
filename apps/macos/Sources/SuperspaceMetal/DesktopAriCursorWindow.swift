@@ -227,7 +227,7 @@ final class DesktopAriCursorWindow: @unchecked Sendable {
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
-        p.level = .statusBar
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 4)
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         p.ignoresMouseEvents = true
         p.hidesOnDeactivate = false

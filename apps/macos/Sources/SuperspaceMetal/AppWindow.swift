@@ -2858,6 +2858,21 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 _ = self.desktopInterruptGuard.installTapIfPermitted()
                 self.desktopBridgeClient?.pushCapabilitiesIfChanged()
             }
+            created.onPanelVisibilityChanged = { [weak self] windowNumber, visible in
+                guard let self else { return }
+                if visible {
+                    self.spaceSurfaceController.registerAuxiliaryOverlayWindow(windowNumber)
+                } else {
+                    self.spaceSurfaceController.unregisterAuxiliaryOverlayWindow(windowNumber)
+                }
+            }
+            created.onWillOpenSystemSettings = { [weak self] in
+                guard let self else { return }
+                // Collapse OS Space to Ambient Sky so System Settings + docked Permission Coach sit side-by-side in full view.
+                if self.state.presentationMode == .osPlane && self.state.isSummonedTarget {
+                    self.controller.handle(action: .toggleSpaceSummon)
+                }
+            }
             permissionCoachWindow = created
             coach = created
         }

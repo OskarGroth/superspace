@@ -34,6 +34,7 @@ final class SkyLightSpaceBridge {
 
     private var activeSpaceID: UInt64 = 0
     private var attachedWindowNumber: Int = 0
+    private var auxiliaryWindowNumbers: Set<Int> = []
     private var currentLevel: Int32 = 0
     private var currentBlurRadius: Int32 = -1
     private var blurWindowNumber: Int = 0
@@ -103,12 +104,38 @@ final class SkyLightSpaceBridge {
         let winArr = [NSNumber(value: windowNumber)] as CFArray
         let spaceArr = [NSNumber(value: sid)] as CFArray
         _ = addWindowsToSpaces?(cid, winArr, spaceArr)
+        if !auxiliaryWindowNumbers.isEmpty {
+            let auxArr = auxiliaryWindowNumbers.filter { $0 > 0 && $0 != windowNumber }.map { NSNumber(value: $0) } as CFArray
+            if CFArrayGetCount(auxArr) > 0 {
+                _ = addWindowsToSpaces?(cid, auxArr, spaceArr)
+            }
+        }
         _ = showSpaces?(cid, spaceArr)
 
         activeSpaceID = sid
         attachedWindowNumber = windowNumber
         currentLevel = absoluteLevel
         return true
+    }
+
+    func addAuxiliaryWindow(_ windowNumber: Int) {
+        guard windowNumber > 0 else { return }
+        auxiliaryWindowNumbers.insert(windowNumber)
+        guard activeSpaceID != 0, windowNumber != attachedWindowNumber else { return }
+        guard let cid = mainConnectionID?(), cid != 0 else { return }
+        let winArr = [NSNumber(value: windowNumber)] as CFArray
+        let spaceArr = [NSNumber(value: activeSpaceID)] as CFArray
+        _ = addWindowsToSpaces?(cid, winArr, spaceArr)
+    }
+
+    func removeAuxiliaryWindow(_ windowNumber: Int) {
+        guard windowNumber > 0 else { return }
+        auxiliaryWindowNumbers.remove(windowNumber)
+        guard activeSpaceID != 0, windowNumber != attachedWindowNumber else { return }
+        guard let cid = mainConnectionID?(), cid != 0 else { return }
+        let winArr = [NSNumber(value: windowNumber)] as CFArray
+        let spaceArr = [NSNumber(value: activeSpaceID)] as CFArray
+        _ = removeWindowsFromSpaces?(cid, winArr, spaceArr)
     }
 
     func setLevel(_ absoluteLevel: Int32) {
@@ -136,9 +163,15 @@ final class SkyLightSpaceBridge {
         guard activeSpaceID != 0 else { return }
         if let cid = mainConnectionID?(), cid != 0 {
             let spaceArr = [NSNumber(value: activeSpaceID)] as CFArray
+            var windowsToRemove: [NSNumber] = []
             if attachedWindowNumber > 0 {
-                let winArr = [NSNumber(value: attachedWindowNumber)] as CFArray
-                _ = removeWindowsFromSpaces?(cid, winArr, spaceArr)
+                windowsToRemove.append(NSNumber(value: attachedWindowNumber))
+            }
+            for aux in auxiliaryWindowNumbers where aux > 0 && aux != attachedWindowNumber {
+                windowsToRemove.append(NSNumber(value: aux))
+            }
+            if !windowsToRemove.isEmpty {
+                _ = removeWindowsFromSpaces?(cid, windowsToRemove as CFArray, spaceArr)
             }
             _ = hideSpaces?(cid, spaceArr)
             _ = spaceDestroy?(cid, activeSpaceID)
@@ -326,6 +359,14 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
 
     var isUsingSkyLightSpace: Bool { skyLight.isAttached }
     var isInkHotKeyRegistered: Bool { globalHotkey.isInkHotKeyRegistered }
+
+    func registerAuxiliaryOverlayWindow(_ windowNumber: Int) {
+        skyLight.addAuxiliaryWindow(windowNumber)
+    }
+
+    func unregisterAuxiliaryOverlayWindow(_ windowNumber: Int) {
+        skyLight.removeAuxiliaryWindow(windowNumber)
+    }
 
     func attach(
         window: NSWindow,

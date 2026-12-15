@@ -108,13 +108,28 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
     private var lastSnapshot: PermissionCoachStatusSnapshot?
     private var lastAutomationStatus: DesktopAutomationPermissionStatus = .promptOnUse
 
-    // Sidecar docking state (off-main CGWindowList query to keep main thread 100% responsive)
-    private let sidecarQueue = DispatchQueue(label: "dev.superspace.coach.sidecar", qos: .utility)
+    // Sidecar docking state (off-main 60Hz CGWindowList + live AXObserver when Accessibility is granted)
+    private let sidecarQueue = DispatchQueue(label: "dev.superspace.coach.sidecar", qos: .userInteractive)
+    private var sidecarTrackTimer: DispatchSourceTimer?
+    private var sidecarTrackFast: Bool = false
     private var sidecarPollInFlight: Bool = false
     private var isProgrammaticReposition: Bool = false
     private var userManuallyPositioned: Bool = false
+    private var wasDockedToSettings: Bool = false
     private var lastDockedFrame: CGRect?
+    private var lastSettingsQuartzFrame: CGRect?
     private var screenObserver: NSObjectProtocol?
+    private var settingsAXObserver: AXObserver?
+    private var settingsAXObservedPid: pid_t = 0
+    private var registeredWindowNumber: Int = 0
+
+    /// Fired on main queue whenever live TCC permissions change while the coach is open.
+    var onPermissionsChanged: ((PermissionCoachStatusSnapshot) -> Void)?
+    /// Fired on main queue when the panel shows (`true`) or closes (`false`) with its `windowNumber`,
+    /// allowing `SpaceSurfaceController` to attach it into Superspace's active SkyLight `SLSSpace`.
+    var onPanelVisibilityChanged: ((Int, Bool) -> Void)?
+    /// Fired on main queue right before launching System Settings so OS Space can collapse cleanly to Ambient Sky.
+    var onWillOpenSystemSettings: (() -> Void)?
 
     // UI references updated on live poll & theme change
     private var glassEffectView: NSVisualEffectView?
@@ -130,9 +145,6 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
     private var closeButton: NSButton?
     private var rowViews: [TCCPermissionKind: RowWidgets] = [:]
     private var automationRow: RowWidgets?
-
-    /// Fired on main queue whenever live TCC permissions change while the coach is open.
-    var onPermissionsChanged: ((PermissionCoachStatusSnapshot) -> Void)?
 
     private struct RowWidgets {
         let card: NSView
@@ -151,7 +163,9 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
     func show(lightMode: Bool) {
         self.lightMode = lightMode
         self.userManuallyPositioned = false
+        self.wasDockedToSettings = false
         self.lastDockedFrame = nil
+        self.lastSettingsQuartzFrame = nil
         if panel == nil {
             buildPanel()
         }
@@ -161,18 +175,26 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
 
         // Position centered initially, then immediately dock beside System Settings if open
         if let panel {
+            panel.level = Self.elevatedPanelLevel
             let initialPlacement = DesktopSettingsSidecarLayout.computeSettingsSidecarFrame(
                 coachSize: Self.panelSize,
                 settingsWindowQuartzFrame: nil,
                 screens: Self.currentScreenDescriptors()
             )
             applyPanelFrame(initialPlacement.appKitFrame, animated: false)
+            panel.orderFrontRegardless()
             panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            let winNum = panel.windowNumber
+            if winNum > 0 {
+                registeredWindowNumber = winNum
+                onPanelVisibilityChanged?(winNum, true)
+            }
         }
 
         pollSidecarDockingAsync(animated: false)
         startPolling()
+        startSidecarTracking()
     }
 
     func setLightMode(_ light: Bool) {
@@ -184,9 +206,15 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
 
     func close() {
         stopPolling()
+        stopSidecarTracking()
         if let obs = screenObserver {
             NotificationCenter.default.removeObserver(obs)
             screenObserver = nil
+        }
+        if registeredWindowNumber > 0 {
+            let winNum = registeredWindowNumber
+            registeredWindowNumber = 0
+            onPanelVisibilityChanged?(winNum, false)
         }
         panel?.orderOut(nil)
         panel?.close()
@@ -197,6 +225,8 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
         rowViews.removeAll()
         automationRow = nil
         lastDockedFrame = nil
+        lastSettingsQuartzFrame = nil
+        wasDockedToSettings = false
         userManuallyPositioned = false
     }
 
@@ -246,7 +276,7 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
         let timer = Timer(timeInterval: 1.2, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.refreshNow()
-            self.pollSidecarDockingAsync(animated: true)
+            self.syncSettingsAXObserverIfNeeded()
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
@@ -259,6 +289,12 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         stopPolling()
+        stopSidecarTracking()
+        if registeredWindowNumber > 0 {
+            let winNum = registeredWindowNumber
+            registeredWindowNumber = 0
+            onPanelVisibilityChanged?(winNum, false)
+        }
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -384,6 +420,135 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
         return nil
     }
 
+    private static var elevatedPanelLevel: NSWindow.Level {
+        // Strictly above Superspace's summoned OS Space (`mainMenuWindow + 1`), keeping the coach
+        // visible both above OS Space and sidecar-docked beside System Settings when OS Space collapses.
+        NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+    }
+
+    private func startSidecarTracking() {
+        stopSidecarTracking()
+        syncSettingsAXObserverIfNeeded()
+        scheduleSidecarTrackTimer(fast: !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").isEmpty)
+    }
+
+    private func stopSidecarTracking() {
+        sidecarTrackTimer?.cancel()
+        sidecarTrackTimer = nil
+        sidecarTrackFast = false
+        detachSettingsAXObserver()
+    }
+
+    private func scheduleSidecarTrackTimer(fast: Bool) {
+        if sidecarTrackTimer != nil && sidecarTrackFast == fast { return }
+        sidecarTrackTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: sidecarQueue)
+        // 60Hz (~16ms) magnetic tracking while System Settings is open; slow 500ms idle check when closed; 0Hz when panel is closed.
+        let intervalMs = fast ? 16 : 500
+        let leewayMs = fast ? 4 : 100
+        timer.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(leewayMs))
+        timer.setEventHandler { [weak self] in
+            self?.tickSidecarOnBackgroundQueue()
+        }
+        sidecarTrackTimer = timer
+        sidecarTrackFast = fast
+        timer.resume()
+    }
+
+    private func tickSidecarOnBackgroundQueue() {
+        let settingsRect = Self.detectSystemSettingsQuartzFrame()
+        let isSettingsRunning = (settingsRect != nil)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let panel = self.panel, panel.isVisible else { return }
+            if self.sidecarTrackFast != isSettingsRunning {
+                self.scheduleSidecarTrackTimer(fast: isSettingsRunning)
+                self.syncSettingsAXObserverIfNeeded()
+            }
+            guard !self.userManuallyPositioned else { return }
+            self.applyDetectedSettingsFrameOnMain(settingsRect)
+        }
+    }
+
+    private func syncSettingsAXObserverIfNeeded() {
+        guard AXIsProcessTrusted() else {
+            detachSettingsAXObserver()
+            return
+        }
+        guard let settingsApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").first else {
+            detachSettingsAXObserver()
+            return
+        }
+        let pid = settingsApp.processIdentifier
+        if settingsAXObserver != nil && settingsAXObservedPid == pid {
+            return
+        }
+        detachSettingsAXObserver()
+        var observer: AXObserver?
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let coach = Unmanaged<PermissionCoachWindow>.fromOpaque(refcon).takeUnretainedValue()
+            coach.handleSystemSettingsAXNotification()
+        }
+        guard AXObserverCreate(pid, callback, &observer) == .success, let obs = observer else { return }
+        let appEl = AXUIElementCreateApplication(pid)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let notifications: [String] = [
+            kAXMovedNotification,
+            kAXResizedNotification,
+            kAXWindowMovedNotification,
+            kAXWindowResizedNotification,
+            kAXFocusedWindowChangedNotification,
+            kAXUIElementDestroyedNotification
+        ]
+        for notif in notifications {
+            _ = AXObserverAddNotification(obs, appEl, notif as CFString, refcon)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        settingsAXObserver = obs
+        settingsAXObservedPid = pid
+    }
+
+    private func detachSettingsAXObserver() {
+        if let obs = settingsAXObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        }
+        settingsAXObserver = nil
+        settingsAXObservedPid = 0
+    }
+
+    private func handleSystemSettingsAXNotification() {
+        guard !userManuallyPositioned, let panel, panel.isVisible else { return }
+        let settingsRect = Self.detectSystemSettingsQuartzFrame()
+        applyDetectedSettingsFrameOnMain(settingsRect)
+    }
+
+    private func applyDetectedSettingsFrameOnMain(_ settingsRect: CGRect?) {
+        guard !userManuallyPositioned, let panel, panel.isVisible else { return }
+        if let prev = lastSettingsQuartzFrame, let cur = settingsRect,
+           abs(prev.origin.x - cur.origin.x) < 0.5,
+           abs(prev.origin.y - cur.origin.y) < 0.5,
+           abs(prev.size.width - cur.size.width) < 0.5,
+           abs(prev.size.height - cur.size.height) < 0.5 {
+            return
+        }
+        lastSettingsQuartzFrame = settingsRect
+        let screens = Self.currentScreenDescriptors()
+        let placement = DesktopSettingsSidecarLayout.computeSettingsSidecarFrame(
+            coachSize: Self.panelSize,
+            settingsWindowQuartzFrame: settingsRect,
+            screens: screens
+        )
+        let liveFrame = panel.frame
+        let shouldAnimate = (!wasDockedToSettings && settingsRect != nil)
+        wasDockedToSettings = (settingsRect != nil)
+        if abs(liveFrame.origin.x - placement.appKitFrame.origin.x) < 0.5 &&
+           abs(liveFrame.origin.y - placement.appKitFrame.origin.y) < 0.5 {
+            self.lastDockedFrame = placement.appKitFrame
+            return
+        }
+        applyPanelFrame(placement.appKitFrame, animated: shouldAnimate)
+    }
+
     private func pollSidecarDockingAsync(animated: Bool) {
         guard panel != nil, !userManuallyPositioned, !sidecarPollInFlight else { return }
         sidecarPollInFlight = true
@@ -400,13 +565,16 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
                 guard let self else { return }
                 self.sidecarPollInFlight = false
                 guard !self.userManuallyPositioned, let panel = self.panel, panel.isVisible else { return }
+                self.lastSettingsQuartzFrame = settingsRect
                 let liveFrame = panel.frame
-                if abs(liveFrame.origin.x - placement.appKitFrame.origin.x) < 2.0 &&
-                   abs(liveFrame.origin.y - placement.appKitFrame.origin.y) < 2.0 {
+                let snapAnimated = animated && (!self.wasDockedToSettings && settingsRect != nil)
+                self.wasDockedToSettings = (settingsRect != nil)
+                if abs(liveFrame.origin.x - placement.appKitFrame.origin.x) < 0.5 &&
+                   abs(liveFrame.origin.y - placement.appKitFrame.origin.y) < 0.5 {
                     self.lastDockedFrame = placement.appKitFrame
                     return
                 }
-                self.applyPanelFrame(placement.appKitFrame, animated: animated)
+                self.applyPanelFrame(placement.appKitFrame, animated: snapAnimated)
             }
         }
     }
@@ -448,7 +616,7 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
         p.hasShadow = true
         p.isFloatingPanel = true
         p.hidesOnDeactivate = false
-        p.level = .floating
+        p.level = Self.elevatedPanelLevel
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isMovableByWindowBackground = true
         p.isReleasedWhenClosed = false
@@ -771,17 +939,53 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
         } else {
             let kinds = TCCPermissionKind.allCases
             guard sender.tag >= 0 && sender.tag < kinds.count else { return }
-            urlStr = PermissionCoachModel.settingsURLString(for: kinds[sender.tag])
+            let kind = kinds[sender.tag]
+            // Trigger native macOS TCC registration so Superspace.app appears directly in System Settings
+            // (zero manual dragging required — the user just flips the toggle!).
+            Self.registerAppInTCCIfNeeded(for: kind)
+            urlStr = PermissionCoachModel.settingsURLString(for: kind)
         }
+        onWillOpenSystemSettings?()
         if let url = URL(string: urlStr) {
             NSWorkspace.shared.open(url)
-            // Re-arm sidecar docking so opening System Settings smoothly docks the coach right beside it
+            // Re-arm magnetic sidecar docking at 60Hz so opening System Settings snaps the coach right beside it
             userManuallyPositioned = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            wasDockedToSettings = false
+            scheduleSidecarTrackTimer(fast: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.pollSidecarDockingAsync(animated: true)
+                self?.syncSettingsAXObserverIfNeeded()
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) { [weak self] in
-                self?.pollSidecarDockingAsync(animated: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.90) { [weak self] in
+                self?.pollSidecarDockingAsync(animated: false)
+                self?.syncSettingsAXObserverIfNeeded()
+            }
+        }
+    }
+
+    /// Calls Apple's public per-service TCC registration API when not yet granted so macOS inserts
+    /// `Superspace.app` directly into the corresponding System Settings Privacy & Security list.
+    private static func registerAppInTCCIfNeeded(for kind: TCCPermissionKind) {
+        switch kind {
+        case .screenRecording:
+            if !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+            }
+        case .accessibility:
+            if !AXIsProcessTrusted() {
+                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(opts)
+            }
+        case .microphone:
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            }
+        case .inputMonitoring:
+            if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
+                // `IOHIDRequestAccess` registers the app bundle in System Settings -> Privacy & Security -> Input Monitoring.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+                }
             }
         }
     }
