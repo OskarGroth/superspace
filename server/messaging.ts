@@ -505,9 +505,26 @@ export class Messaging extends EventEmitter {
 
   private prune(now = Date.now()): void {
     this.db.sql.prepare('DELETE FROM agent_sends WHERE at < ?').run(now - HOUR);
-    this.db.sql.prepare('DELETE FROM agent_answers WHERE at < ?').run(now - 24 * HOUR);
+    // Retain nonReplayableMutation receipts (e.g. desktop_act) for 7 days and exempt them from
+    // the 300-row ordinary cap so high tool volume can never evict a crash-replay barrier.
     this.db.sql
-      .prepare('DELETE FROM agent_answers WHERE call_key NOT IN (SELECT call_key FROM agent_answers ORDER BY at DESC LIMIT 300)')
+      .prepare(
+        `DELETE FROM agent_answers
+         WHERE (answer_json NOT LIKE '%"nonReplayableMutation":true%' AND at < ?)
+            OR (answer_json LIKE '%"nonReplayableMutation":true%' AND at < ?)`,
+      )
+      .run(now - 24 * HOUR, now - 7 * 24 * HOUR);
+    this.db.sql
+      .prepare(
+        `DELETE FROM agent_answers
+         WHERE answer_json NOT LIKE '%"nonReplayableMutation":true%'
+           AND call_key NOT IN (
+             SELECT call_key FROM agent_answers
+             WHERE answer_json NOT LIKE '%"nonReplayableMutation":true%'
+             ORDER BY at DESC
+             LIMIT 300
+           )`,
+      )
       .run();
     this.db.sql.prepare('DELETE FROM agent_watches WHERE since < ?').run(now - 7 * 24 * HOUR);
     this.db.sql.prepare('DELETE FROM agent_wakes WHERE at < ?').run(now - 7 * 24 * HOUR);
@@ -1415,8 +1432,9 @@ export class Messaging extends EventEmitter {
         }
         const includeScreenshot = typeof args.includeScreenshot === 'boolean' ? args.includeScreenshot : undefined;
         const includeElements = typeof args.includeElements === 'boolean' ? args.includeElements : undefined;
+        const isCancelled = () => this.closed || !this.driver.toolCallWaiting(caller, call.id);
         try {
-          return await this.desktopAgent.observe(caller, { grantId, includeScreenshot, includeElements });
+          return await this.desktopAgent.observe(caller, { grantId, includeScreenshot, includeElements, isCancelled });
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }
@@ -1438,11 +1456,13 @@ export class Messaging extends EventEmitter {
           return { text: 'Provide a valid human-issued desktop grantId.', error: true };
         }
         const frameId = typeof args.frameId === 'string' && args.frameId.trim() ? args.frameId.trim() : undefined;
+        const isCancelled = () => this.closed || !this.driver.toolCallWaiting(caller, call.id);
         try {
           return await this.desktopAgent.act(caller, this.callerModeOf(caller), {
             grantId,
             frameId,
             actions: args.actions,
+            isCancelled,
           });
         } catch (err) {
           return { text: (err as Error).message, error: true };

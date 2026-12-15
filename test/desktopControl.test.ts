@@ -580,6 +580,147 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
     await expect(controller.observe('sess-a', { grantId: g3.id })).rejects.toThrow(/deviceId mismatch/);
     overrideFenceDevice = undefined;
   });
+
+  it('stops batch immediately on failed assert_text and fails closed when bridge reports executedCount: 0 or ok: false', async () => {
+    const grants = new DesktopGrantStore();
+    const now = 1_700_000_150_000;
+    const dispatched: string[] = [];
+    let mode: 'assert_fail' | 'executed_zero' | 'ok_false' = 'assert_fail';
+
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (deviceId) => deviceId === 'mac-studio',
+      listTargets: async () => [],
+      observe: async () => {
+        throw new Error('unused');
+      },
+      act: async (params) => {
+        const step = params.actions[0]!;
+        dispatched.push(step.summary);
+        if (mode === 'assert_fail' && step.type === 'assert_text') {
+          return {
+            executedCount: 1,
+            summaries: [step.summary],
+            assertionPassed: false,
+          };
+        }
+        if (mode === 'executed_zero') {
+          return {
+            executedCount: 0,
+            summaries: [],
+          };
+        }
+        if (mode === 'ok_false') {
+          return {
+            ok: false,
+            executedCount: 1,
+            summaries: [],
+            error: 'Target window closed before click',
+          };
+        }
+        return {
+          executedCount: 1,
+          summaries: [step.summary],
+        };
+      },
+    };
+
+    const controller = new DesktopAgentController({ grants, bridge, nowFn: () => now });
+    const g = grants.grant({
+      sessionId: 'sess-ack',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 600,
+      windowId: 80,
+      now,
+    });
+
+    // (a) Failed assert_text at step 1 stops step 2 immediately and returns ok: false
+    mode = 'assert_fail';
+    const failAt1 = await controller.act('sess-ack', 'default', {
+      grantId: g.id,
+      actions: [
+        { type: 'assert_text', ref: 1, contains: 'Saved', summary: 'Verify Saved badge' },
+        { type: 'el_press', ref: 2, summary: 'Click Archive (must not run)' },
+      ],
+    });
+    expect(failAt1.error).toBe(true);
+    expect(dispatched).toEqual(['Verify Saved badge']);
+    expect(JSON.parse(failAt1.text)).toMatchObject({
+      ok: false,
+      executedCount: 0,
+      completedSummaries: [],
+      failedStep: 1,
+      assertionPassed: false,
+    });
+
+    // Step 1 succeeds, step 2 assert_text fails -> step 3 never runs, exact prefix preserved
+    dispatched.length = 0;
+    const failAt2 = await controller.act('sess-ack', 'default', {
+      grantId: g.id,
+      actions: [
+        { type: 'el_focus', ref: 1, summary: 'Focus editor' },
+        { type: 'assert_text', ref: 1, contains: 'Draft Ready', summary: 'Verify Draft Ready' },
+        { type: 'el_press', ref: 2, summary: 'Step 3 must not run' },
+      ],
+    });
+    expect(failAt2.error).toBe(true);
+    expect(dispatched).toEqual(['Focus editor', 'Verify Draft Ready']);
+    expect(JSON.parse(failAt2.text)).toMatchObject({
+      ok: false,
+      executedCount: 1,
+      completedSummaries: ['Focus editor'],
+      failedStep: 2,
+      assertionPassed: false,
+    });
+
+    // (b) Bridge returning executedCount: 0 fails closed and halts remaining steps
+    dispatched.length = 0;
+    mode = 'executed_zero';
+    const zeroRes = await controller.act('sess-ack', 'default', {
+      grantId: g.id,
+      actions: [
+        { type: 'el_press', ref: 1, summary: 'Click button' },
+        { type: 'el_press', ref: 2, summary: 'Second step must not run' },
+      ],
+    });
+    expect(zeroRes.error).toBe(true);
+    expect(dispatched).toEqual(['Click button']);
+    expect(JSON.parse(zeroRes.text)).toMatchObject({
+      ok: false,
+      executedCount: 0,
+      completedSummaries: [],
+      failedStep: 1,
+    });
+
+    // (c) Bridge returning ok: false stops batch immediately and surfaces failure reason
+    dispatched.length = 0;
+    mode = 'ok_false';
+    const falseRes = await controller.act('sess-ack', 'default', {
+      grantId: g.id,
+      actions: [
+        { type: 'el_press', ref: 1, summary: 'Click button' },
+        { type: 'el_press', ref: 2, summary: 'Never run' },
+      ],
+    });
+    expect(falseRes.error).toBe(true);
+    expect(dispatched).toEqual(['Click button']);
+    expect(JSON.parse(falseRes.text)).toMatchObject({
+      ok: false,
+      executedCount: 0,
+      completedSummaries: [],
+      failedStep: 1,
+      reason: 'Target window closed before click',
+    });
+  });
 });
 
 describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
@@ -683,18 +824,29 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
               );
             } else if (msg.method === 'act') {
               const params = msg.params as DesktopBridgeActParams;
-              clientSock.write(
-                JSON.stringify({
-                  op: 'res',
-                  reqId,
-                  ok: true,
-                  result: {
-                    executedCount: params.actions.length,
-                    summaries: params.actions.map((a) => a.summary),
-                    changed: true,
-                  },
-                }) + '\n',
-              );
+              if (params.actions[0]?.summary === 'OMIT_EXECUTED') {
+                clientSock.write(
+                  JSON.stringify({
+                    op: 'res',
+                    reqId,
+                    ok: true,
+                    result: { changed: true },
+                  }) + '\n',
+                );
+              } else {
+                clientSock.write(
+                  JSON.stringify({
+                    op: 'res',
+                    reqId,
+                    ok: true,
+                    result: {
+                      executedCount: params.actions.length,
+                      summaries: params.actions.map((a) => a.summary),
+                      changed: true,
+                    },
+                  }) + '\n',
+                );
+              }
             }
           }
         }
@@ -768,6 +920,19 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
     });
     expect(acted.executedCount).toBe(1);
     expect(acted.changed).toBe(true);
+
+    // RPC: act response omitting executedCount/executed MUST fail closed (never default to actions.length!)
+    await expect(
+      bridge.act({
+        grantId: 'dgrant-sock',
+        deviceId: 'mac-studio-local',
+        posture: 'app',
+        appName: 'Safari',
+        pid: 9001,
+        windowId: 42,
+        actions: [{ type: 'el_press', ref: 1, summary: 'OMIT_EXECUTED' }],
+      }),
+    ).rejects.toThrow(/omitted a valid non-negative integer executedCount/);
   });
 
   it('rejects symlinks and non-0600 files on ephemeral image handoff without unlinking symlink targets', () => {
@@ -1107,6 +1272,204 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
     });
 
     recoveredHost.close();
+    db.close();
+  });
+
+  it('aborts remaining desktop_act batch steps immediately when the pending turn/tool call is cancelled mid-flight', async () => {
+    const dir = mkTmp('ss-msg-desk-cancel-');
+    const db = new Db(join(dir, 'superspace.db'));
+    const grants = new DesktopGrantStore();
+    const dispatchedSteps: string[] = [];
+    let releaseStep1!: () => void;
+    let step1Started!: () => void;
+    const step1StartedPromise = new Promise<void>((r) => {
+      step1Started = r;
+    });
+
+    const slowBridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: Date.now(),
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (deviceId) => deviceId === 'mac-studio',
+      listTargets: async () => [],
+      observe: async () => {
+        throw new Error('unused');
+      },
+      act: async (params) => {
+        const step = params.actions[0]!;
+        dispatchedSteps.push(step.summary);
+        if (dispatchedSteps.length === 1) {
+          step1Started();
+          await new Promise<void>((r) => {
+            releaseStep1 = r;
+          });
+        }
+        return {
+          executedCount: 1,
+          summaries: [step.summary],
+        };
+      },
+    };
+
+    const desktopAgent = new DesktopAgentController({ grants, bridge: slowBridge });
+    const driver = new MiniDriver();
+    driver.add('s-cancel', dir, 'default');
+    const grant = grants.grant({
+      sessionId: 's-cancel',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Linear',
+      pid: 777,
+    });
+
+    const messaging = new Messaging(driver as unknown as Driver, { db, desktopAgent });
+    await messaging.load();
+    messaging.start();
+
+    const callId = 'cancel-act-1';
+    driver.waitingCalls.set('s-cancel', new Set([callId]));
+    const answerPromise = new Promise<ToolAnswer>((resolve) => {
+      driver.once(`ans:${callId}`, resolve);
+    });
+    driver.emit('tool-call', 's-cancel', {
+      id: callId,
+      tool: 'desktop_act',
+      args: {
+        grantId: grant.id,
+        actions: [
+          { type: 'el_focus', ref: 1, summary: 'Step 1: focus search' },
+          { type: 'el_type', ref: 1, text: 'bugs', summary: 'Step 2: must NOT dispatch after cancel' },
+        ],
+      },
+      t: Date.now(),
+    });
+
+    // Wait until step 1 is in flight, then cancel/retire the waiting tool call!
+    await step1StartedPromise;
+    driver.waitingCalls.get('s-cancel')!.delete(callId);
+    releaseStep1();
+
+    const answer = await answerPromise;
+    expect(dispatchedSteps).toEqual(['Step 1: focus search']);
+    expect(answer.error).toBe(true);
+    expect(answer.images).toBeUndefined();
+    expect(JSON.parse(answer.text)).toMatchObject({
+      ok: false,
+      cancelled: true,
+      executedCount: 1,
+      completedSummaries: ['Step 1: focus search'],
+    });
+
+    messaging.close();
+    db.close();
+  });
+
+  it('retains nonReplayableMutation receipts across >300 ordinary answers and restart pruning', async () => {
+    const dir = mkTmp('ss-msg-desk-prune-');
+    const db = new Db(join(dir, 'superspace.db'));
+    const grants = new DesktopGrantStore();
+    let actDispatchCount = 0;
+
+    const mockBridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: Date.now(),
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (deviceId) => deviceId === 'mac-studio',
+      listTargets: async () => [],
+      observe: async () => {
+        throw new Error('unused');
+      },
+      act: async (params) => {
+        actDispatchCount += 1;
+        return {
+          executedCount: params.actions.length,
+          summaries: params.actions.map((a) => a.summary),
+        };
+      },
+    };
+
+    const desktopAgent = new DesktopAgentController({ grants, bridge: mockBridge });
+    const driver = new MiniDriver();
+    driver.add('s-prune', dir, 'default');
+    const grant = grants.grant({
+      sessionId: 's-prune',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Linear',
+      pid: 888,
+    });
+
+    const firstHost = new Messaging(driver as unknown as Driver, { db, desktopAgent });
+    await firstHost.load();
+    firstHost.start();
+
+    const actCallId = 'prune-protected-act-1';
+    driver.waitingCalls.set('s-prune', new Set([actCallId]));
+    const firstRes = await new Promise<ToolAnswer>((resolve) => {
+      driver.once(`ans:${actCallId}`, resolve);
+      driver.emit('tool-call', 's-prune', {
+        id: actCallId,
+        tool: 'desktop_act',
+        args: { grantId: grant.id, actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter' }] },
+        t: Date.now(),
+      });
+    });
+    expect(firstRes.error).toBeUndefined();
+    expect(actDispatchCount).toBe(1);
+
+    // Insert 350 newer ordinary answers (> 300 cap) after the desktop_act receipt
+    const baseAt = Date.now() + 1_000;
+    const insert = db.sql.prepare('INSERT OR REPLACE INTO agent_answers (call_key, answer_json, at) VALUES (?, ?, ?)');
+    for (let i = 0; i < 350; i++) {
+      insert.run(`s-prune:ordinary-${i}`, JSON.stringify({ text: `ordinary ${i}` }), baseAt + i);
+    }
+
+    // Restart Messaging (load() invokes prune())
+    firstHost.close();
+    const restarted = new Messaging(driver as unknown as Driver, { db, desktopAgent });
+    await restarted.load();
+    restarted.start();
+
+    // Ordinary rows are capped at 300, while the nonReplayableMutation receipt is preserved!
+    const ordinaryCount = (
+      db.sql
+        .prepare(`SELECT COUNT(*) AS cnt FROM agent_answers WHERE answer_json NOT LIKE '%"nonReplayableMutation":true%'`)
+        .get() as { cnt: number }
+    ).cnt;
+    expect(ordinaryCount).toBe(300);
+
+    const savedReceipt = db.sql
+      .prepare('SELECT answer_json FROM agent_answers WHERE call_key = ?')
+      .get(`s-prune:${actCallId}`) as { answer_json: string } | undefined;
+    expect(savedReceipt).toBeDefined();
+    expect(JSON.parse(savedReceipt!.answer_json)).toMatchObject({ nonReplayableMutation: true });
+
+    // Replaying the original desktop_act callId MUST refuse replay and NEVER re-execute!
+    driver.waitingCalls.get('s-prune')!.add(actCallId);
+    const replayed = await new Promise<ToolAnswer>((resolve) => {
+      driver.once(`ans:${actCallId}`, resolve);
+      driver.emit('tool-call', 's-prune', {
+        id: actCallId,
+        tool: 'desktop_act',
+        args: { grantId: grant.id, actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter' }] },
+        t: Date.now(),
+      });
+    });
+    expect(actDispatchCount).toBe(1);
+    expect(replayed).toEqual({
+      text: 'Desktop action call was interrupted by a host restart and was not re-executed; call desktop_observe to inspect current window state before continuing.',
+      error: true,
+    });
+
+    restarted.close();
     db.close();
   });
 });

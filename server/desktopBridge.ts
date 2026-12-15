@@ -226,8 +226,10 @@ export interface DesktopBridgeActParams {
 }
 
 export interface DesktopBridgeActResult {
+  ok?: boolean;
   executedCount: number;
   summaries: string[];
+  error?: string;
   fence?: DesktopFrameFence;
   elements?: DesktopElementRef[];
   image?: ToolAnswerImage;
@@ -549,20 +551,30 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
   async act(params: DesktopBridgeActParams): Promise<DesktopBridgeActResult> {
     const client = this.requireClient(params.deviceId);
     const raw = await this.rpc(client, 'act', params, this.actTimeoutMs);
-    const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new DesktopControlError(502, 'Desktop client returned an invalid act response.', 'invalid_act_ack');
+    }
+    const obj = raw as Record<string, unknown>;
+    const rawExecuted = obj.executedCount !== undefined ? obj.executedCount : obj.executed;
+    if (typeof rawExecuted !== 'number' || !Number.isInteger(rawExecuted) || rawExecuted < 0) {
+      throw new DesktopControlError(
+        502,
+        'Desktop client act response omitted a valid non-negative integer executedCount acknowledgement.',
+        'invalid_act_ack',
+      );
+    }
     const fence = obj.fence !== undefined ? parseFence(obj.fence, client.deviceId) : undefined;
     const elements = obj.elements !== undefined ? parseElements(obj.elements) : undefined;
     const image = resolveResultImage(obj, fence);
-    const executedCount =
-      typeof obj.executedCount === 'number' && Number.isInteger(obj.executedCount) && obj.executedCount >= 0
-        ? obj.executedCount
-        : params.actions.length;
     const summaries = Array.isArray(obj.summaries)
       ? obj.summaries.filter((s): s is string => typeof s === 'string')
-      : params.actions.map((a) => a.summary);
+      : [];
+    const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : undefined;
     return {
-      executedCount,
+      ...(typeof obj.ok === 'boolean' ? { ok: obj.ok } : {}),
+      executedCount: rawExecuted,
       summaries,
+      ...(error ? { error } : {}),
       ...(fence ? { fence } : {}),
       ...(elements ? { elements } : {}),
       ...(image ? { image } : {}),
@@ -865,9 +877,25 @@ export class DesktopAgentController {
 
   async observe(
     sessionId: string,
-    input: { grantId: string; includeScreenshot?: boolean; includeElements?: boolean },
+    input: { grantId: string; includeScreenshot?: boolean; includeElements?: boolean; isCancelled?: () => boolean },
   ): Promise<ToolAnswer> {
     const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
+    if (input.isCancelled?.()) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: false,
+            cancelled: true,
+            grantId: grant.id,
+            deviceId: grant.deviceId,
+            reason: 'Desktop observe cancelled because the turn or tool call is no longer active.',
+          },
+          null,
+          2,
+        ),
+        error: true,
+      };
+    }
     if (!this.bridge.isConnected(grant.deviceId)) {
       throw new DesktopControlError(
         503,
@@ -887,6 +915,23 @@ export class DesktopAgentController {
       includeScreenshot: input.includeScreenshot !== false,
       includeElements: input.includeElements !== false,
     });
+
+    if (input.isCancelled?.()) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: false,
+            cancelled: true,
+            grantId: grant.id,
+            deviceId: grant.deviceId,
+            reason: 'Desktop observe cancelled before returning captured frame.',
+          },
+          null,
+          2,
+        ),
+        error: true,
+      };
+    }
 
     // Fail-closed per-step revalidation RIGHT BEFORE returning screenshots or AX tree!
     this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
@@ -914,7 +959,7 @@ export class DesktopAgentController {
   async act(
     sessionId: string,
     permissionMode: PermissionMode,
-    input: { grantId: string; frameId?: string; actions: unknown },
+    input: { grantId: string; frameId?: string; actions: unknown; isCancelled?: () => boolean },
   ): Promise<ToolAnswer> {
     const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
     const cached = this.getCachedElements(grant.id, input.frameId);
@@ -938,12 +983,38 @@ export class DesktopAgentController {
     }
 
     let lastResult: DesktopBridgeActResult | undefined;
-    const executedSummaries: string[] = [];
+    const completedSummaries: string[] = [];
 
-    // Execute step-by-step with strict per-step grant revalidation BEFORE every step!
-    for (const step of actions) {
+    const buildCancelledAnswer = (reason: string): ToolAnswer => ({
+      text: JSON.stringify(
+        {
+          ok: false,
+          cancelled: true,
+          grantId: grant.id,
+          deviceId: grant.deviceId,
+          posture: effectivePosture,
+          appName: grant.appName,
+          executedCount: completedSummaries.length,
+          completedSummaries,
+          summaries: completedSummaries,
+          reason,
+        },
+        null,
+        2,
+      ),
+      error: true,
+    });
+
+    // Execute step-by-step with strict per-step cancellation + grant + acknowledgement checks!
+    for (let i = 0; i < actions.length; i++) {
+      const step = actions[i]!;
+      if (input.isCancelled?.()) {
+        return buildCancelledAnswer(
+          `Desktop action batch cancelled before step #${i + 1} because the turn or tool call is no longer active.`,
+        );
+      }
       this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
-      lastResult = await this.bridge.act({
+      const stepResult = await this.bridge.act({
         grantId: grant.id,
         deviceId: grant.deviceId,
         posture: effectivePosture,
@@ -954,7 +1025,76 @@ export class DesktopAgentController {
         frameId: input.frameId,
         actions: [step],
       });
-      executedSummaries.push(step.summary);
+      lastResult = stepResult;
+
+      const rawExecuted = stepResult?.executedCount;
+      const validSingleStepAck =
+        typeof rawExecuted === 'number' && Number.isInteger(rawExecuted) && rawExecuted === 1;
+      const assertionFailed =
+        step.type === 'assert_text' && stepResult?.assertionPassed !== true;
+      const stepFailed = stepResult?.ok === false || !validSingleStepAck || assertionFailed;
+
+      if (stepFailed) {
+        let reason: string;
+        if (assertionFailed) {
+          reason =
+            stepResult?.error ??
+            `Assertion failed at step #${i + 1} ("${step.summary}"): expected text containing "${step.contains}".`;
+        } else if (typeof rawExecuted !== 'number' || !Number.isInteger(rawExecuted) || rawExecuted < 0) {
+          reason = `Desktop client omitted a valid executedCount acknowledgement for step #${i + 1}.`;
+        } else if (rawExecuted !== 1) {
+          reason =
+            stepResult?.error ??
+            `Desktop client reported executedCount=${rawExecuted} (expected 1) for step #${i + 1} ("${step.summary}").`;
+        } else {
+          reason = stepResult?.error ?? `Desktop client reported failure at step #${i + 1} ("${step.summary}").`;
+        }
+
+        let failureFence: DesktopFrameFence | undefined;
+        let failureElements: DesktopElementRef[] | undefined;
+        let failureImages: ToolAnswer['images'] | undefined;
+        if (!input.isCancelled?.() && this.grants.getById(grant.id, this.nowFn())?.sessionId === sessionId) {
+          if (stepResult?.fence) {
+            this.assertFenceMatchesGrant(stepResult.fence, grant);
+            failureFence = stepResult.fence;
+          }
+          failureElements = stepResult?.elements ? parseElements(stepResult.elements) : undefined;
+          if (failureFence && failureElements) {
+            this.cacheObservedElements(grant.id, failureFence.frameId, failureElements);
+          }
+          const imgs = stepResult?.image ? sanitizeToolAnswerImages([stepResult.image]) : [];
+          if (imgs.length > 0) failureImages = imgs;
+        }
+
+        const failurePayload: Record<string, unknown> = {
+          ok: false,
+          grantId: grant.id,
+          deviceId: grant.deviceId,
+          posture: effectivePosture,
+          appName: grant.appName,
+          executedCount: completedSummaries.length,
+          completedSummaries,
+          summaries: completedSummaries,
+          failedStep: i + 1,
+          reason,
+          ...(assertionFailed ? { assertionPassed: false } : {}),
+          ...(failureFence ? { fence: failureFence } : {}),
+          ...(failureElements ? { elements: failureElements } : {}),
+        };
+        return {
+          text: JSON.stringify(failurePayload, null, 2),
+          error: true,
+          ...(failureImages ? { images: failureImages } : {}),
+        };
+      }
+
+      completedSummaries.push(step.summary);
+    }
+
+    if (input.isCancelled?.()) {
+      return buildCancelledAnswer(
+        'Desktop action batch cancelled before returning post-action frame.',
+      );
     }
 
     // Revalidate grant RIGHT BEFORE returning post-action screenshots / AX state!
@@ -975,8 +1115,9 @@ export class DesktopAgentController {
       deviceId: grant.deviceId,
       posture: effectivePosture,
       appName: grant.appName,
-      executedCount: executedSummaries.length,
-      summaries: executedSummaries,
+      executedCount: completedSummaries.length,
+      completedSummaries,
+      summaries: completedSummaries,
       ...(lastResult?.fence ? { fence: lastResult.fence } : {}),
       ...(elements ? { elements } : {}),
       ...(lastResult?.changed !== undefined ? { changed: lastResult.changed } : {}),
