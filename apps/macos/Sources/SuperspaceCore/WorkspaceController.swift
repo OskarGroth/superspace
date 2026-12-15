@@ -52,6 +52,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func installReadyUpdate()
     func syncAutoCheckUpdatesPreference()
     func openDesktopPermissionsCoach()
+    func openMicrophoneSettings()
     func toggleDesktopInk()
     func grantFrontmostExternalApp()
     func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void)
@@ -91,6 +92,7 @@ public extension WorkspaceHostDelegate {
     func installReadyUpdate() {}
     func syncAutoCheckUpdatesPreference() {}
     func openDesktopPermissionsCoach() {}
+    func openMicrophoneSettings() {}
     func toggleDesktopInk() {}
     func grantFrontmostExternalApp() {}
     func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
@@ -1751,9 +1753,14 @@ public final class WorkspaceController {
             state.voiceModeActive = true
             state.voiceModeMuted = false
             state.voiceModePeekVisible = false
+            state.voiceCaptureActive = false
+            state.voiceModeSetupStatus = nil
+            state.voiceModeErrorMessage = nil
+            state.voiceModeNeedsMicPermission = false
             state.bumpModalInstanceEpoch()
             state.voiceModeSpring.target = 1.0
             state.syncVoiceModePeekSpring()
+            state.syncAmbientPillSpring()
             setFocus(.none)
             hostDelegate?.enterVoiceMode()
             state.markDirty()
@@ -1762,13 +1769,29 @@ public final class WorkspaceController {
             state.voiceModeActive = false
             state.voiceModeMuted = false
             state.voiceModePeekVisible = false
+            state.voiceCaptureActive = false
+            state.voiceModeSetupStatus = nil
+            state.voiceModeErrorMessage = nil
+            state.voiceModeNeedsMicPermission = false
             state.bumpModalInstanceEpoch()
             state.voiceModeSpring.target = 0.0
             state.voiceModePeekSpring.target = 0.0
+            state.syncAmbientPillSpring()
             hostDelegate?.exitVoiceMode()
             if !popAndRestoreFocus() {
                 state.clearKeyboardFocus()
             }
+            state.markDirty()
+
+        case .openMicrophoneSettings:
+            hostDelegate?.openMicrophoneSettings()
+            state.markDirty()
+
+        case .dismissAmbientDialogue:
+            state.ambientDialogueOpen = false
+            state.skyDeckFanned = false
+            state.deckFanSpring.animate(to: 0.0)
+            state.syncAmbientPillSpring()
             state.markDirty()
 
         case .voiceModeToggleMute:
@@ -2602,8 +2625,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .voiceModeNextFlowItem:
-            guard let snap = state.effectiveFlowSnapshot else { return }
-            let eligible = snap.decisions.filter { $0.kind == .decision || $0.kind == .outcome }
+            let eligible = VoiceModeView.eligibleCompanionDecisions(state: state)
             guard eligible.count > 1 else { return }
             let currentId = state.currentFocusedFlowItem?.id ?? state.selectedFlowItemId
             let curIdx = currentId.flatMap { id in eligible.firstIndex(where: { $0.id == id }) } ?? 0
@@ -3266,24 +3288,18 @@ public final class WorkspaceController {
             hostDelegate?.openDesktopPermissionsCoach()
 
         case .setAllowDesktopMode(let enabled):
+            state.desktopSettingsMutationGen &+= 1
             state.allowDesktopMode = enabled
             state.currentPreferences.save(to: preferencesURL)
-            client?.updateDesktopSettings(
-                allowDesktopMode: enabled,
-                mlxPointerEnabled: state.mlxPointerEnabled,
-                mlxPointerURL: state.mlxPointerURL
-            )
+            client?.updateDesktopSettings(allowDesktopMode: enabled)
             state.onDesktopSettingsChanged?(enabled)
             state.markDirty()
 
         case .setMLXPointerEnabled(let enabled):
+            state.desktopSettingsMutationGen &+= 1
             state.mlxPointerEnabled = enabled
             state.currentPreferences.save(to: preferencesURL)
-            client?.updateDesktopSettings(
-                allowDesktopMode: state.allowDesktopMode,
-                mlxPointerEnabled: enabled,
-                mlxPointerURL: state.mlxPointerURL
-            )
+            client?.updateDesktopSettings(mlxPointerEnabled: enabled)
             state.onDesktopSettingsChanged?(state.allowDesktopMode)
             state.markDirty()
 

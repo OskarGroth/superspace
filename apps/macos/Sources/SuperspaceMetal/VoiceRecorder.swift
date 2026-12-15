@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CryptoKit
+import SuperspaceCore
 
 /// Errors produced by `NativeVoiceRecorder` during audio capture or local Whisper upload.
 enum VoiceRecorderError: LocalizedError, Sendable {
@@ -95,8 +96,11 @@ final class NativeVoiceRecorder: @unchecked Sendable {
     private var _hitCap: Bool = false
     private var _smoothedLevel: Float = 0
     private var _lastMeterTime: CFAbsoluteTime = 0
+    private var _didFireCaptureReady: Bool = false
+    private var _lastActiveChannel: Int = 0
     private var _onAudioLevel: ((Float) -> Void)?
     private var _onStateChange: ((Bool, String?) -> Void)?
+    private var _onCaptureReady: (() -> Void)?
     private var _activeSession: URLSession?
     private var _activeTask: URLSessionDataTask?
 
@@ -156,6 +160,20 @@ final class NativeVoiceRecorder: @unchecked Sendable {
         set {
             lock.lock()
             _onStateChange = newValue
+            lock.unlock()
+        }
+    }
+
+    /// Invoked on the main queue strictly once `AVAudioEngine.start()` succeeds and the first audio tap buffer arrives.
+    var onCaptureReady: (() -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onCaptureReady
+        }
+        set {
+            lock.lock()
+            _onCaptureReady = newValue
             lock.unlock()
         }
     }
@@ -229,9 +247,11 @@ final class NativeVoiceRecorder: @unchecked Sendable {
             _hitCap = false
             _smoothedLevel = 0
             _lastMeterTime = 0
+            _didFireCaptureReady = false
+            _lastActiveChannel = 0
             lock.unlock()
 
-            notifyStateChange(isRecording: true, statusNote: "Listening…")
+            notifyStateChange(isRecording: true, statusNote: "Connecting…")
             beginAudioCapture(generation: gen, onError: onError)
 
         case .notDetermined:
@@ -261,9 +281,11 @@ final class NativeVoiceRecorder: @unchecked Sendable {
                 self._hitCap = false
                 self._smoothedLevel = 0
                 self._lastMeterTime = 0
+                self._didFireCaptureReady = false
+                self._lastActiveChannel = 0
                 self.lock.unlock()
 
-                self.notifyStateChange(isRecording: true, statusNote: "Listening…")
+                self.notifyStateChange(isRecording: true, statusNote: "Connecting…")
                 self.beginAudioCapture(generation: gen, onError: onError)
             }
 
@@ -395,9 +417,12 @@ final class NativeVoiceRecorder: @unchecked Sendable {
             do {
                 let engine = AVAudioEngine()
                 let inputNode = engine.inputNode
+                let hardwareInputFormat = inputNode.inputFormat(forBus: 0)
                 let hardwareFormat = inputNode.outputFormat(forBus: 0)
 
-                guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
+                guard hardwareInputFormat.sampleRate > 0, hardwareInputFormat.channelCount > 0,
+                      hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
+                    engine.reset()
                     throw VoiceRecorderError.audioEngineUnavailable("No audio input device available")
                 }
 
@@ -412,21 +437,33 @@ final class NativeVoiceRecorder: @unchecked Sendable {
 
                 let converter: AVAudioConverter
                 let fallbackMonoFormat: AVAudioFormat?
-                if let direct = AVAudioConverter(from: hardwareFormat, to: targetFormat) {
-                    converter = direct
-                    fallbackMonoFormat = nil
-                } else {
-                    // Fallback for multi-channel USB audio interfaces lacking an explicit channel layout.
-                    guard let monoFormat = AVAudioFormat(
-                        commonFormat: .pcmFormatFloat32,
-                        sampleRate: hardwareFormat.sampleRate,
-                        channels: 1,
-                        interleaved: false
-                    ), let monoConverter = AVAudioConverter(from: monoFormat, to: targetFormat) else {
-                        throw VoiceRecorderError.audioEngineUnavailable("Could not initialize audio resampler")
-                    }
+                let directFallbackConverter = AVAudioConverter(from: hardwareFormat, to: targetFormat)
+                // CRITICAL: On MacBook Pro / multi-channel audio interfaces, `AVAudioConverter` from
+                // discrete multi-channel -> 1ch Int16 can silently output all zeros.
+                // ALWAYS extract the active channel into a clean 1-channel Float32 mono buffer whenever `channelCount > 1`!
+                if hardwareFormat.channelCount > 1,
+                   let monoFormat = AVAudioFormat(
+                       commonFormat: .pcmFormatFloat32,
+                       sampleRate: hardwareFormat.sampleRate,
+                       channels: 1,
+                       interleaved: false
+                   ),
+                   let monoConverter = AVAudioConverter(from: monoFormat, to: targetFormat) {
                     converter = monoConverter
                     fallbackMonoFormat = monoFormat
+                } else if let direct = directFallbackConverter {
+                    converter = direct
+                    fallbackMonoFormat = nil
+                } else if let monoFormat = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: hardwareFormat.sampleRate,
+                    channels: 1,
+                    interleaved: false
+                ), let monoConverter = AVAudioConverter(from: monoFormat, to: targetFormat) {
+                    converter = monoConverter
+                    fallbackMonoFormat = monoFormat
+                } else {
+                    throw VoiceRecorderError.audioEngineUnavailable("Could not initialize audio resampler")
                 }
 
                 // 1024 frames @ 48 kHz yields ~47 Hz metering callbacks for the Metal Pearl Sky Orb.
@@ -435,6 +472,7 @@ final class NativeVoiceRecorder: @unchecked Sendable {
                     self?.handleAudioTap(
                         buffer: buffer,
                         converter: converter,
+                        directFallbackConverter: directFallbackConverter,
                         targetFormat: targetFormat,
                         fallbackMonoFormat: fallbackMonoFormat,
                         generation: generation
@@ -493,22 +531,52 @@ final class NativeVoiceRecorder: @unchecked Sendable {
     private func handleAudioTap(
         buffer: AVAudioPCMBuffer,
         converter: AVAudioConverter,
+        directFallbackConverter: AVAudioConverter?,
         targetFormat: AVAudioFormat,
         fallbackMonoFormat: AVAudioFormat?,
         generation: UInt64
     ) {
         guard buffer.frameLength > 0 else { return }
 
+        let analysis = Self.analyzeInputChannel(buffer: buffer)
+        var fireCaptureReady = false
+        var chosenChannel = analysis.activeChannel
+        lock.lock()
+        let isCurrent = (_generation == generation && _isRecording)
+        if isCurrent {
+            if !_didFireCaptureReady {
+                _didFireCaptureReady = true
+                fireCaptureReady = true
+            }
+            let chCount = max(1, Int(buffer.format.channelCount))
+            if analysis.normalizedRMS > 0.005 {
+                _lastActiveChannel = min(analysis.activeChannel, chCount - 1)
+                chosenChannel = _lastActiveChannel
+            } else {
+                chosenChannel = min(_lastActiveChannel, chCount - 1)
+            }
+        }
+        lock.unlock()
+        guard isCurrent else { return }
+        if fireCaptureReady {
+            notifyCaptureReady()
+        }
+
+        var activeConverter = converter
         let sourceBuffer: AVAudioPCMBuffer
         if let monoFormat = fallbackMonoFormat {
-            guard let srcChannels = buffer.floatChannelData,
-                  let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength),
-                  let dstChannels = monoBuffer.floatChannelData else {
+            if let monoBuffer = Self.extractMonoFloat32Buffer(
+                from: buffer,
+                channel: chosenChannel,
+                monoFormat: monoFormat
+            ) {
+                sourceBuffer = monoBuffer
+            } else if let direct = directFallbackConverter ?? AVAudioConverter(from: buffer.format, to: targetFormat) {
+                activeConverter = direct
+                sourceBuffer = buffer
+            } else {
                 return
             }
-            monoBuffer.frameLength = buffer.frameLength
-            dstChannels[0].update(from: srcChannels[0], count: Int(buffer.frameLength))
-            sourceBuffer = monoBuffer
         } else {
             sourceBuffer = buffer
         }
@@ -521,7 +589,7 @@ final class NativeVoiceRecorder: @unchecked Sendable {
 
         var didProvideInput = false
         var conversionError: NSError?
-        let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+        let status = activeConverter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
             if didProvideInput {
                 outStatus.pointee = .noDataNow
                 return nil
@@ -747,6 +815,95 @@ final class NativeVoiceRecorder: @unchecked Sendable {
             self.lock.unlock()
             callback?(isRecording, statusNote)
         }
+    }
+
+    private func notifyCaptureReady() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let callback = self._onCaptureReady
+            self.lock.unlock()
+            callback?()
+        }
+    }
+
+    private static func analyzeInputChannel(buffer: AVAudioPCMBuffer) -> VoiceAudioDSP.ChannelEnergyAnalysis {
+        let count = Int(buffer.frameLength)
+        let chCount = Int(buffer.format.channelCount)
+        guard count > 0, chCount > 0 else {
+            return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
+        }
+        switch buffer.format.commonFormat {
+        case .pcmFormatFloat32:
+            guard let data = buffer.floatChannelData else { return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0) }
+            if buffer.format.isInterleaved {
+                return VoiceAudioDSP.analyzeInterleavedFloat32(data[0], frameCount: count, channelCount: chCount)
+            }
+            return VoiceAudioDSP.analyzeFloat32(channelPointers: (0..<chCount).map { UnsafePointer(data[$0]) }, frameCount: count)
+        case .pcmFormatInt16:
+            guard let data = buffer.int16ChannelData else { return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0) }
+            if buffer.format.isInterleaved {
+                return VoiceAudioDSP.analyzeInterleavedInt16(data[0], frameCount: count, channelCount: chCount)
+            }
+            return VoiceAudioDSP.analyzeInt16(channelPointers: (0..<chCount).map { UnsafePointer(data[$0]) }, frameCount: count)
+        case .pcmFormatInt32:
+            guard let data = buffer.int32ChannelData else { return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0) }
+            if buffer.format.isInterleaved {
+                return VoiceAudioDSP.analyzeInterleavedInt32(data[0], frameCount: count, channelCount: chCount)
+            }
+            return VoiceAudioDSP.analyzeInt32(channelPointers: (0..<chCount).map { UnsafePointer(data[$0]) }, frameCount: count)
+        default:
+            return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
+        }
+    }
+
+    private static func extractMonoFloat32Buffer(
+        from buffer: AVAudioPCMBuffer,
+        channel: Int,
+        monoFormat: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
+        let frameCount = Int(buffer.frameLength)
+        let chCount = max(1, Int(buffer.format.channelCount))
+        let safeChannel = max(0, min(channel, chCount - 1))
+        guard frameCount > 0,
+              let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength),
+              let dst = monoBuffer.floatChannelData?[0] else {
+            return nil
+        }
+        switch buffer.format.commonFormat {
+        case .pcmFormatFloat32:
+            guard let srcChannels = buffer.floatChannelData else { return nil }
+            if buffer.format.isInterleaved {
+                let src = srcChannels[0]
+                for i in 0..<frameCount { dst[i] = src[i * chCount + safeChannel] }
+            } else {
+                dst.update(from: srcChannels[safeChannel], count: frameCount)
+            }
+        case .pcmFormatInt16:
+            guard let srcChannels = buffer.int16ChannelData else { return nil }
+            let invScale: Float = 1.0 / 32768.0
+            if buffer.format.isInterleaved {
+                let src = srcChannels[0]
+                for i in 0..<frameCount { dst[i] = Float(src[i * chCount + safeChannel]) * invScale }
+            } else {
+                let src = srcChannels[safeChannel]
+                for i in 0..<frameCount { dst[i] = Float(src[i]) * invScale }
+            }
+        case .pcmFormatInt32:
+            guard let srcChannels = buffer.int32ChannelData else { return nil }
+            let invScale: Float = 1.0 / 2_147_483_648.0
+            if buffer.format.isInterleaved {
+                let src = srcChannels[0]
+                for i in 0..<frameCount { dst[i] = Float(src[i * chCount + safeChannel]) * invScale }
+            } else {
+                let src = srcChannels[safeChannel]
+                for i in 0..<frameCount { dst[i] = Float(src[i]) * invScale }
+            }
+        default:
+            return nil
+        }
+        monoBuffer.frameLength = buffer.frameLength
+        return monoBuffer
     }
 
     /// Computes a perceptually normalized `[0, 1]` RMS level from 16-bit signed PCM samples.

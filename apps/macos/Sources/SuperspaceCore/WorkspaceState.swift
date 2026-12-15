@@ -136,7 +136,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         companionExpressivity: LivingOrbExpressivity = .balanced,
         companionIdleStyle: LivingOrbIdleStyle = .eyes,
         autoCheckUpdates: Bool = true,
-        allowDesktopMode: Bool = false,
+        allowDesktopMode: Bool = true,
         mlxPointerEnabled: Bool = false,
         mlxPointerURL: String = ""
     ) {
@@ -244,7 +244,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.companionExpressivity = try container.decodeIfPresent(LivingOrbExpressivity.self, forKey: .companionExpressivity) ?? .balanced
         self.companionIdleStyle = try container.decodeIfPresent(LivingOrbIdleStyle.self, forKey: .companionIdleStyle) ?? .eyes
         self.autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
-        self.allowDesktopMode = try container.decodeIfPresent(Bool.self, forKey: .allowDesktopMode) ?? false
+        self.allowDesktopMode = try container.decodeIfPresent(Bool.self, forKey: .allowDesktopMode) ?? true
         self.mlxPointerEnabled = try container.decodeIfPresent(Bool.self, forKey: .mlxPointerEnabled) ?? false
         self.mlxPointerURL = (try container.decodeIfPresent(String.self, forKey: .mlxPointerURL) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1673,6 +1673,8 @@ public enum HitAction: Equatable {
     case voiceModeTogglePeek
     case voiceModeCyclePersona
     case triggerVoicePulse
+    case openMicrophoneSettings
+    case dismissAmbientDialogue
     case toggleSettings
     case closeSettings
     case shutdownOSR
@@ -2681,6 +2683,8 @@ public final class WorkspaceState: @unchecked Sendable {
 
     // Voice, Settings, Expandable Tools, Modal Sheets, Attachments & Column Split Ratios
     public var voiceRecording: Bool = false
+    /// True strictly once `AVAudioEngine` has started and delivered real audio tap frames for the active capture.
+    public var voiceCaptureActive: Bool = false
     public var voiceAudioLevel: Float = 0
     public var voiceLiveFinalText: String = ""
     public var voiceLiveVolatileText: String = ""
@@ -2702,6 +2706,14 @@ public final class WorkspaceState: @unchecked Sendable {
     public var voiceModeLastSpokenText: String? = nil
     /// Displays the user's just-committed spoken prompt while awaiting interrupt settlement before the user turn entry lands.
     public var voiceModePendingPromptCaption: String? = nil
+    /// Calm setup progress whisper shown in Voice Mode while connecting or preparing the on-device speech model.
+    public var voiceModeSetupStatus: String? = nil
+    /// Persistent honest error message shown directly in Voice Mode (never auto-expires after 2.5s).
+    public var voiceModeErrorMessage: String? = nil
+    /// True when microphone permission is denied/restricted and Voice Mode should offer `Open Settings`.
+    public var voiceModeNeedsMicPermission: Bool = false
+    /// True while the stacking Apple-Wallet-style Sky Dialogue cards are unfolded above the floating Ambient Sky bar.
+    public var ambientDialogueOpen: Bool = false
     public var voiceModeSpring: Spring1D = Spring1D(position: 0, target: 0, stiffness: 280, damping: 28)
     public var voiceModePeekSpring: Spring1D = Spring1D(position: 0, target: 0, stiffness: 220, damping: 26)
 
@@ -3766,9 +3778,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var activeDesktopGrantPosture: String? = nil
     public var activeDesktopGrantSummary: String? = nil
     public var desktopInkDrawingActive: Bool = false
-    public var allowDesktopMode: Bool = false
+    public var allowDesktopMode: Bool = true
     public var mlxPointerEnabled: Bool = false
     public var mlxPointerURL: String = ""
+    /// Monotonic generation counter incremented on every local Settings toggle for Embodied Desktop,
+    /// so stale in-flight `GET /api/desktop/settings` responses can never overwrite a user's opt-out.
+    public var desktopSettingsMutationGen: UInt64 = 0
     public var onGrantCapturedAppWindow: (() -> Void)?
     public var onRevokeDesktopControl: (() -> Void)?
     public var onDesktopSettingsChanged: ((Bool) -> Void)?
@@ -4176,7 +4191,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if livePhase == "working" || livePhase == "starting" {
                 return resolveWorkingOrbState(promptOverride: voiceModePendingPromptCaption)
             }
-            if voiceRecording && !voiceModeMuted {
+            if voiceRecording && voiceCaptureActive && !voiceModeMuted && voiceModeErrorMessage == nil {
                 return (.listening, voiceAudioLevel)
             }
             switch companionIdleStyle {
@@ -4268,7 +4283,7 @@ public final class WorkspaceState: @unchecked Sendable {
             if isSpeakingReply {
                 return max(0.20, speakingAudioLevel)
             }
-            if voiceModeActive && voiceRecording && !voiceModeMuted {
+            if voiceModeActive && voiceRecording && voiceCaptureActive && !voiceModeMuted && voiceModeErrorMessage == nil {
                 return voiceAudioLevel
             }
             return 0
@@ -5171,11 +5186,12 @@ public final class WorkspaceState: @unchecked Sendable {
         let hoverExpands = (ambientOrbMode == .autoTuck) && ambientPointerHovering
         return ambientOrbMode == .alwaysBar
             || hoverExpands
+            || ambientDialogueOpen
             || composerFocused
             || !composerEditor.isEmpty
             || !pendingAttachments.isEmpty
             || !pendingRequests.isEmpty
-            || (voiceModeActive ? (hasLiveVoiceTranscript || isSpeakingReply) : voiceRecording)
+            || (voiceModeActive ? (hasLiveVoiceTranscript || isSpeakingReply || voiceModeErrorMessage != nil) : voiceRecording)
     }
 
     public func syncAmbientPillSpring(immediate: Bool = false) {
@@ -5245,6 +5261,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public func setPresentationMode(_ mode: WindowPresentationMode, summoned: Bool = true, immediate: Bool = false) {
         presentationMode = mode
         let target: Double = (mode == .window || summoned) ? 1.0 : 0.0
+        if target > 0.5 {
+            ambientDialogueOpen = false
+        }
         if immediate {
             spaceSummonSpring.snap(to: target)
         } else {
@@ -5260,6 +5279,9 @@ public final class WorkspaceState: @unchecked Sendable {
             return
         }
         let nextTarget: Double = spaceSummonSpring.target > 0.5 ? 0.0 : 1.0
+        if nextTarget > 0.5 {
+            ambientDialogueOpen = false
+        }
         if immediate {
             spaceSummonSpring.snap(to: nextTarget)
         } else {
@@ -5565,60 +5587,142 @@ public final class WorkspaceState: @unchecked Sendable {
         flowScrollY = max(0, min(flowMaxScrollY, flowScrollSpring.position))
     }
 
-    /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck.
+    /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck in O(recent entries)
+    /// without running Markdown regex normalization across historical turns.
     public func skyTurnCards() -> [SkyTurnCardModel] {
+        // Scan backwards to find the start of the last 2 user turns so long conversations stay O(1) per frame!
+        var userTurnsFound = 0
+        var startIdx = 0
+        for idx in stride(from: entries.count - 1, through: 0, by: -1) {
+            if entries[idx].kind == "user" {
+                userTurnsFound += 1
+                startIdx = idx
+                if userTurnsFound >= 2 {
+                    break
+                }
+            }
+        }
+
         var turns: [SkyTurnCardModel] = []
         var currentPrompt: String? = nil
         var currentReplyParts: [String] = []
         var currentTools: [String] = []
         var currentId = "turn-0"
 
-        for entry in entries {
-            if entry.kind == "user" {
-                if let p = currentPrompt {
-                    turns.append(SkyTurnCardModel(
-                        id: currentId,
-                        prompt: p,
-                        reply: currentReplyParts.joined(separator: "\n\n"),
-                        tools: currentTools,
-                        streaming: false
-                    ))
-                }
-                currentPrompt = entry.text
-                currentReplyParts = []
-                currentTools = []
-                currentId = entry.id
-            } else if entry.kind == "assistant" {
-                currentReplyParts.append(entry.text)
-            } else if entry.kind == "tool", let tName = entry.toolName {
-                if !currentTools.contains(tName) {
-                    currentTools.append(tName)
+        if userTurnsFound > 0 {
+            for idx in startIdx..<entries.count {
+                let entry = entries[idx]
+                if entry.kind == "user" {
+                    if let p = currentPrompt {
+                        turns.append(SkyTurnCardModel(
+                            id: currentId,
+                            prompt: SuperspaceClient.stripVoiceContextTag(p),
+                            reply: MarkdownParser.cleanInlineMarkdown(currentReplyParts.joined(separator: "\n\n")),
+                            tools: currentTools,
+                            streaming: false
+                        ))
+                    }
+                    currentPrompt = entry.text
+                    currentReplyParts = []
+                    currentTools = []
+                    currentId = entry.id
+                } else if entry.kind == "assistant" {
+                    currentReplyParts.append(entry.text)
+                } else if entry.kind == "tool", let tName = entry.toolName {
+                    if !currentTools.contains(tName) {
+                        currentTools.append(tName)
+                    }
                 }
             }
         }
 
-        let liveStreaming = (livePartialText != nil && !(livePartialText ?? "").isEmpty) || livePhase == "working"
-        if let p = currentPrompt {
-            var reply = currentReplyParts.joined(separator: "\n\n")
-            if let partial = livePartialText, !partial.isEmpty {
-                reply = reply.isEmpty ? partial : "\(reply)\n\n\(partial)"
-            } else if reply.isEmpty && livePhase == "working" {
-                reply = activeSession?.glance ?? "Thinking & inspecting workspace…"
+        let isTurnWorking = (livePhase == "working" || livePhase == "starting")
+        let pendingVoicePrompt = voiceModePendingPromptCaption?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasPendingVoicePrompt = (pendingVoicePrompt?.isEmpty == false)
+        let liveStreaming = (livePartialText != nil && !(livePartialText ?? "").isEmpty) || isTurnWorking || hasPendingVoicePrompt
+        let liveToolNames = liveActiveTools.map(\.name)
+        let combinedActiveTools = Array(Set(activeToolNames + liveToolNames)).sorted()
+        let activeToolSummary: String? = {
+            if let lastTool = liveActiveTools.last {
+                if let summary = lastTool.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                    return summary
+                }
+                let clean = lastTool.name
+                    .replacingOccurrences(of: "mcp__superspace__", with: "")
+                    .replacingOccurrences(of: "_", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    return "Running \(clean)…"
+                }
             }
-            let mergedTools = Array(Set(currentTools + activeToolNames)).sorted()
+            return nil
+        }()
+
+        if let p = currentPrompt {
+            let cleanPrompt = SuperspaceClient.stripVoiceContextTag(p)
+            if hasPendingVoicePrompt, let pendingPrompt = pendingVoicePrompt {
+                turns.append(SkyTurnCardModel(
+                    id: currentId,
+                    prompt: cleanPrompt,
+                    reply: MarkdownParser.cleanInlineMarkdown(currentReplyParts.joined(separator: "\n\n")),
+                    tools: currentTools,
+                    streaming: false
+                ))
+                turns.append(SkyTurnCardModel(
+                    id: "pending-voice-turn",
+                    prompt: pendingPrompt,
+                    reply: activeToolSummary ?? "Thinking…",
+                    tools: combinedActiveTools,
+                    streaming: true
+                ))
+            } else {
+                var reply = currentReplyParts.joined(separator: "\n\n")
+                if let partial = livePartialText, !partial.isEmpty {
+                    reply = reply.isEmpty ? partial : "\(reply)\n\n\(partial)"
+                } else if reply.isEmpty && isTurnWorking {
+                    if let toolDesc = activeToolSummary {
+                        reply = toolDesc
+                    } else if let thought = liveThoughtPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !thought.isEmpty {
+                        reply = thought
+                    } else if livePhase == "working",
+                              let glance = activeSession?.glance?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !glance.isEmpty {
+                        reply = glance
+                    } else {
+                        reply = "Thinking…"
+                    }
+                }
+                let mergedTools = Array(Set(currentTools + combinedActiveTools)).sorted()
+                turns.append(SkyTurnCardModel(
+                    id: currentId,
+                    prompt: cleanPrompt,
+                    reply: MarkdownParser.cleanInlineMarkdown(reply),
+                    tools: mergedTools,
+                    streaming: liveStreaming
+                ))
+            }
+        } else if hasPendingVoicePrompt, let pendingPrompt = pendingVoicePrompt {
             turns.append(SkyTurnCardModel(
-                id: currentId,
-                prompt: p,
-                reply: MarkdownParser.cleanInlineMarkdown(reply),
-                tools: mergedTools,
-                streaming: liveStreaming
+                id: "pending-voice-turn",
+                prompt: pendingPrompt,
+                reply: activeToolSummary ?? "Thinking…",
+                tools: combinedActiveTools,
+                streaming: true
             ))
         } else if let s = activeSession {
+            let fallbackReply: String
+            if let partial = livePartialText, !partial.isEmpty {
+                fallbackReply = partial
+            } else if isTurnWorking {
+                fallbackReply = activeToolSummary ?? "Thinking…"
+            } else {
+                fallbackReply = s.outcome ?? s.glance ?? "Connected to Superspace session."
+            }
             turns.append(SkyTurnCardModel(
                 id: s.id,
                 prompt: s.title,
-                reply: MarkdownParser.cleanInlineMarkdown(livePartialText ?? s.outcome ?? s.glance ?? "Connected to Superspace session."),
-                tools: activeToolNames,
+                reply: MarkdownParser.cleanInlineMarkdown(fallbackReply),
+                tools: combinedActiveTools,
                 streaming: liveStreaming
             ))
         }

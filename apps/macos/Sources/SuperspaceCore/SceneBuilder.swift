@@ -719,13 +719,24 @@ public enum SceneBuilder {
                 ))
             }
         }
-        SkyOverlayView.renderTurnDeck(
+        let isAmbientDialogueMode = (state.presentationMode == .osPlane && !state.isSummonedTarget && state.ambientDialogueOpen)
+        let ambientDeckReveal: Float = isAmbientDialogueMode ? Float(clamp01(state.ambientPillSpring.position)) : 0.0
+        let turnDeckReveal: Float = max(expClamped * workspaceAlpha, ambientDeckReveal)
+        if let deckBounds = SkyOverlayView.renderTurnDeck(
             ctx: ctx,
             state: state,
             capsuleRect: capsuleRect,
             approvalTopY: approvalTopY,
-            expClamped: expClamped * workspaceAlpha
-        )
+            expClamped: turnDeckReveal,
+            windowW: W,
+            windowH: H,
+            safeTopPt: safeTopPt,
+            isAmbientSky: isAmbientDialogueMode
+        ) {
+            if isAmbientDialogueMode {
+                ambientInteractiveRectsPt.append(deckBounds.insetBy(dx: -8, dy: -8))
+            }
+        }
 
         // 5. Top Chrome, Stage Bar, Port/Shader Pills, Search Bar, Morphing Sky Capsule & HUD (`.skyTop`)
         let composerOut: SkyOverlayView.ComposerRenderOutput

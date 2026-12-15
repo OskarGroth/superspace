@@ -1086,6 +1086,10 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "voice-mode-persona", title: explicit ?? "Voice: \(state.voiceReplyPersona.displayName)", approvalSnapshot: nil)
         case .triggerVoicePulse:
             return ButtonDescriptor(key: "voice-pulse", title: explicit ?? "Voice Pulse", approvalSnapshot: nil)
+        case .openMicrophoneSettings:
+            return ButtonDescriptor(key: "open-microphone-settings", title: explicit ?? "Open Settings", approvalSnapshot: nil)
+        case .dismissAmbientDialogue:
+            return ButtonDescriptor(key: "dismiss-ambient-dialogue", title: explicit ?? "Dismiss Dialogue", approvalSnapshot: nil)
         case .toggleSettings:
             return ButtonDescriptor(key: "toggle-settings", title: explicit ?? "Settings", approvalSnapshot: nil)
         case .closeSettings:

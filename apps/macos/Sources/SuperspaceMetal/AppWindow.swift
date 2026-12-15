@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import LocalAuthentication
 import Metal
 import QuartzCore
@@ -211,9 +212,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         guard let hit else { return false }
         switch hit.action {
         case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute,
+             .openMicrophoneSettings, .dismissAmbientDialogue, .toggleDeckFan, .toggleSkyCards,
              .removePendingAttachment, .toggleSlot, .stageClipboardContext, .snapFrontmostExternalApp:
             return true
         case .toggleSpaceSummon:
+            let midPt = CGPoint(x: hit.rectPt.midX, y: hit.rectPt.midY)
+            if !capRect.contains(midPt) {
+                return true
+            }
             return state.ambientPillSpring.position >= 0.45 && hit.rectPt.midX > capRect.minX + 64
         default:
             return false
@@ -767,11 +773,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 enabled: self.state.mlxPointerEnabled,
                 url: self.state.mlxPointerURL
             )
-            self.client.updateDesktopSettings(
-                allowDesktopMode: self.state.allowDesktopMode,
-                mlxPointerEnabled: self.state.mlxPointerEnabled,
-                mlxPointerURL: self.state.mlxPointerURL
-            )
+            // Sync host-owned desktop settings FROM the host on connect instead of overwriting them!
+            // Explicit user toggles in Settings still push via `client.updateDesktopSettings(...)`.
+            self.syncDesktopSettingsFromHost()
             self.syncDesktopGrantStatus()
         }
         desktopBridge.onRequestGrantStatusSync = { [weak self] in
@@ -1111,18 +1115,44 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.voiceAudioLevel = level
             self.requestRender()
         }
+        voiceRecorder.onCaptureReady = { [weak self] in
+            guard let self else { return }
+            self.state.voiceCaptureActive = true
+            self.state.voiceModeErrorMessage = nil
+            self.state.voiceModeNeedsMicPermission = false
+            if self.state.voiceModeActive {
+                self.state.voiceModeSetupStatus = "Tap orb when done speaking"
+            } else {
+                self.state.voiceModeSetupStatus = nil
+            }
+            self.state.markDirty()
+            self.requestRender()
+        }
         voiceRecorder.onStateChange = { [weak self] recording, note in
             guard let self else { return }
+            let wasRecording = self.state.voiceRecording
             self.state.voiceRecording = recording
             self.state.voiceListeningMode = recording ? .streaming : .idle
+            if recording && !wasRecording {
+                self.state.voiceCaptureActive = false
+                self.state.voiceModeErrorMessage = nil
+                self.state.voiceModeNeedsMicPermission = false
+                if self.state.voiceModeActive {
+                    self.state.voiceModeSetupStatus = "Connecting…"
+                }
+            }
             if !recording {
+                self.state.voiceCaptureActive = false
                 self.state.voiceAudioLevel = 0
                 self.holdToTalkUsingFallbackRecorder = false
+                if self.state.voiceModeActive {
+                    self.state.voiceModeSetupStatus = (note == "Transcribing…") ? "Transcribing…" : nil
+                }
             }
             if let note, !note.isEmpty {
                 self.state.composerStatusNote = note
                 self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
-            } else if !recording && self.state.composerStatusNote == "Listening…" {
+            } else if !recording && (self.state.composerStatusNote == "Listening…" || self.state.composerStatusNote == "Connecting…") {
                 self.state.composerStatusNote = nil
             }
             self.state.syncAmbientPillSpring()
@@ -1137,17 +1167,57 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        realtimeVoice.onCaptureReady = { [weak self] in
+            guard let self else { return }
+            self.state.voiceCaptureActive = true
+            self.state.voiceModeSetupStatus = nil
+            self.state.voiceModeErrorMessage = nil
+            self.state.voiceModeNeedsMicPermission = false
+            self.state.syncAmbientPillSpring()
+            self.state.markDirty()
+            self.requestRender()
+        }
+        realtimeVoice.onCaptureLost = { [weak self] in
+            guard let self else { return }
+            self.state.voiceCaptureActive = false
+            if self.state.voiceModeActive && self.state.voiceModeErrorMessage == nil {
+                self.state.voiceModeSetupStatus = "Connecting…"
+            }
+            self.state.markDirty()
+            self.requestRender()
+        }
+        realtimeVoice.onError = { [weak self] message, isMicDenied in
+            guard let self else { return }
+            self.state.voiceCaptureActive = false
+            self.state.voiceModeSetupStatus = nil
+            if self.state.voiceModeActive {
+                self.state.voiceModeErrorMessage = message
+                self.state.voiceModeNeedsMicPermission = isMicDenied
+            }
+            self.state.composerStatusNote = message
+            self.state.composerStatusExpiry = self.state.elapsedTime + 3.5
+            self.state.syncAmbientPillSpring()
+            self.state.markDirty()
+            self.requestRender()
+        }
         realtimeVoice.onModeChange = { [weak self] mode in
             guard let self else { return }
             let wasStreaming = (self.state.voiceListeningMode == .streaming)
             self.state.voiceListeningMode = mode
             self.state.voiceRecording = (mode == .streaming)
+            if mode == .streaming && !wasStreaming {
+                self.state.voiceCaptureActive = false
+                self.state.voiceModeErrorMessage = nil
+                self.state.voiceModeNeedsMicPermission = false
+            }
             if mode == .streaming && !wasStreaming && !self.inHarnessMode
                 && (self.state.desktopControlActive || self.desktopInkOverlay.isDrawingModeActive) {
                 // Freeze exact deictic pointer + AX target ONLY when Desktop control or Ink is active!
                 _ = self.desktopInkOverlay.freezeDeicticSnapshotNow()
             }
             if mode != .streaming {
+                self.state.voiceCaptureActive = false
+                self.state.voiceModeSetupStatus = nil
                 self.state.voiceAudioLevel = 0
                 if self.voiceExpandedAmbientPill {
                     self.voiceExpandedAmbientPill = false
@@ -1181,11 +1251,20 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         realtimeVoice.onStatusChange = { [weak self] note in
             guard let self else { return }
             if let note, !note.isEmpty {
+                if self.state.voiceModeActive && !self.state.voiceCaptureActive && self.state.voiceModeErrorMessage == nil {
+                    self.state.voiceModeSetupStatus = note
+                }
                 self.state.composerStatusNote = note
                 self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
-            } else if self.state.composerStatusNote == "Preparing on-device voice model…"
-                        || self.state.composerStatusNote == "Allow Microphone access…" {
-                self.state.composerStatusNote = nil
+            } else {
+                if self.state.voiceModeActive {
+                    self.state.voiceModeSetupStatus = nil
+                }
+                if self.state.composerStatusNote == "Preparing on-device voice model…"
+                    || self.state.composerStatusNote == "Allow Microphone access…"
+                    || self.state.composerStatusNote == "Connecting…" {
+                    self.state.composerStatusNote = nil
+                }
             }
             self.state.markDirty()
             self.requestRender()
@@ -1304,6 +1383,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 using: self.client
             )
         }
+        voiceOutput.onPlaybackAECModeChanged = { [weak self] usingSharedAEC in
+            self?.realtimeVoice.setTTSUsingSharedAEC(usingSharedAEC)
+        }
         voiceOutput.onSpeakingStateChanged = { [weak self] isSpeaking, entryId, spokenText in
             guard let self else { return }
             self.state.isSpeakingReply = isSpeaking
@@ -1324,12 +1406,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.state.speakingAudioLevel = 0
                 self.state.skyOrbAnimator.clearSyncedSpeechCue()
                 if self.state.voiceModeActive && !self.state.voiceModeMuted
-                    && self.state.livePhase != "working" && self.state.livePhase != "starting"
-                    && self.state.pendingRequests.isEmpty {
+                    && self.state.livePhase != "working" && self.state.livePhase != "starting" {
                     self.scheduleVoiceModeAutoResume(delay: 0.32)
                 }
             }
-            self.realtimeVoice.setTTSPlaybackActive(isSpeaking, spokenText: spokenText)
+            self.realtimeVoice.setTTSPlaybackActive(
+                isSpeaking,
+                spokenText: spokenText,
+                usingSharedAEC: isSpeaking ? self.voiceOutput.isUsingSharedAECEngine : nil
+            )
             self.state.markDirty()
             self.requestRender()
         }
@@ -1342,7 +1427,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.state.voiceModeLastSpokenText = clean
             }
             if self.voiceOutput.isSpeaking {
-                self.realtimeVoice.setTTSPlaybackActive(true, spokenText: actualSpoken)
+                self.realtimeVoice.setTTSPlaybackActive(
+                    true,
+                    spokenText: actualSpoken,
+                    usingSharedAEC: self.voiceOutput.isUsingSharedAECEngine
+                )
             }
             self.state.markDirty()
             self.requestRender()
@@ -1526,6 +1615,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.composerEditor.clear()
         state.composerContainsRepoCode = false
         state.composerHeightPt = 44
+        if state.presentationMode == .osPlane && !state.isSummonedTarget {
+            state.ambientDialogueOpen = true
+            state.skyCardsVisible = true
+            state.skyCardsSpring.animate(to: 1.0)
+            state.syncAmbientPillSpring()
+        }
         resetCaretBlinkTimer()
         state.markDirty()
         return true
@@ -1829,6 +1924,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.voiceModeLastSpokenText = nil
         state.voiceModePendingPromptCaption = nil
         state.voiceModeMuted = false
+        state.voiceCaptureActive = false
+        state.voiceModeSetupStatus = nil
+        state.voiceModeErrorMessage = nil
+        state.voiceModeNeedsMicPermission = false
         voiceModeInterruptSessionId = nil
         voiceModeInterruptPendingSettlementSessionId = nil
         voiceModeInterruptCompletions.removeAll(keepingCapacity: true)
@@ -1846,20 +1945,22 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         for e in state.entries where e.kind == "assistant" {
             voiceModeSpokenEntryIds.insert(e.id)
         }
-        if !inHarnessMode && state.presentationMode == .osPlane && !state.isSummonedTarget {
-            controller.handle(action: .toggleSpaceSummon)
-        }
+        // Keep Voice Mode floating over the desktop when started from collapsed Ambient Sky (Skydive-style)!
+        // Users who want full-screen Voice Mode can click `Space` anytime.
         guard !inHarnessMode else {
+            state.syncAmbientPillSpring()
             state.markDirty()
             requestRender()
             return
         }
+        state.voiceModeSetupStatus = "Connecting…"
         // Start continuous full-duplex listening immediately (even if a query is already running so user can speak to interrupt!)
         if !startRealtimeVoiceStreaming(autoCommitOnSilence: true, continuousMode: true) {
             if !voiceOutput.isSpeaking && !legacyVoiceTranscribing {
                 toggleLegacyVoiceDictation()
             }
         }
+        state.syncAmbientPillSpring()
         state.markDirty()
         requestRender()
     }
@@ -1889,7 +1990,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         voiceOutput.stop(fadeMs: 40)
         state.voiceLiveFinalText = ""
         state.voiceLiveVolatileText = ""
+        state.voiceCaptureActive = false
+        state.voiceModeSetupStatus = nil
+        state.voiceModeErrorMessage = nil
+        state.voiceModeNeedsMicPermission = false
         syncWakeWordStandby()
+        state.syncAmbientPillSpring()
         state.markDirty()
         requestRender()
     }
@@ -1921,8 +2027,27 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             requestRender()
             return
         }
+        // If Voice Mode stopped on a capture error, tapping the mic button retries cleanly instead of muting!
+        if state.voiceModeErrorMessage != nil && realtimeVoice.mode != .streaming && !voiceRecorder.isRecording {
+            state.voiceModeMuted = false
+            state.voiceCaptureActive = false
+            state.voiceModeErrorMessage = nil
+            state.voiceModeNeedsMicPermission = false
+            state.voiceModeSetupStatus = "Connecting…"
+            if !startRealtimeVoiceStreaming(autoCommitOnSilence: true, continuousMode: true) {
+                if !voiceRecorder.isRecording && !legacyVoiceTranscribing {
+                    toggleLegacyVoiceDictation()
+                }
+            }
+            state.syncAmbientPillSpring()
+            state.markDirty()
+            requestRender()
+            return
+        }
         if !state.voiceModeMuted {
             state.voiceModeMuted = true
+            state.voiceCaptureActive = false
+            state.voiceModeSetupStatus = nil
             if realtimeVoice.mode == .streaming {
                 // Always finalize & commit on mute so a short query spoken right before muting
                 // (even before the first transcript callback hits main) is NEVER discarded!
@@ -1932,16 +2057,22 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 // Stop & finalize legacy fallback recorder (result routes to Voice Mode commit)
                 toggleLegacyVoiceDictation()
             }
+            state.syncAmbientPillSpring()
             state.markDirty()
             requestRender()
             return
         }
         state.voiceModeMuted = false
+        state.voiceCaptureActive = false
+        state.voiceModeErrorMessage = nil
+        state.voiceModeNeedsMicPermission = false
+        state.voiceModeSetupStatus = "Connecting…"
         if !startRealtimeVoiceStreaming(autoCommitOnSilence: true, continuousMode: true) {
             if !voiceRecorder.isRecording {
                 toggleLegacyVoiceDictation()
             }
         }
+        state.syncAmbientPillSpring()
         state.markDirty()
         requestRender()
     }
@@ -1994,8 +2125,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             requestRender()
             return
         }
-        if state.voiceModeMuted {
+        if state.voiceModeMuted || state.voiceModeErrorMessage != nil {
             state.voiceModeMuted = false
+            state.voiceCaptureActive = false
+            state.voiceModeErrorMessage = nil
+            state.voiceModeNeedsMicPermission = false
+            state.voiceModeSetupStatus = "Connecting…"
             if !startRealtimeVoiceStreaming(autoCommitOnSilence: true, continuousMode: true) {
                 if !voiceRecorder.isRecording {
                     toggleLegacyVoiceDictation()
@@ -2003,16 +2138,22 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
         } else if realtimeVoice.mode == .streaming {
             state.voiceModeMuted = true
+            state.voiceCaptureActive = false
+            state.voiceModeSetupStatus = nil
             realtimeVoice.stopAndCommit()
         } else if voiceRecorder.isRecording {
-            state.voiceModeMuted = true
+            // Legacy push-to-finish Whisper fallback: tapping the orb finishes & submits the spoken utterance cleanly.
+            state.voiceModeSetupStatus = "Transcribing…"
             toggleLegacyVoiceDictation()
         } else {
             state.voiceModeMuted = false
+            state.voiceCaptureActive = false
+            state.voiceModeSetupStatus = "Connecting…"
             if !startRealtimeVoiceStreaming(autoCommitOnSilence: true, continuousMode: true) {
                 toggleLegacyVoiceDictation()
             }
         }
+        state.syncAmbientPillSpring()
         state.markDirty()
         requestRender()
     }
@@ -2118,9 +2259,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                   !self.inHarnessMode,
                   self.state.voiceModeActive,
                   !self.state.voiceModeMuted,
+                  self.state.voiceModeErrorMessage == nil,
+                  !self.state.voiceModeNeedsMicPermission,
                   self.realtimeVoice.mode != .streaming,
-                  !self.voiceRecorder.isRecording,
-                  self.state.pendingRequests.isEmpty else { return }
+                  !self.voiceRecorder.isRecording else { return }
             self.voiceModeUtteranceSessionId = self.state.activeSessionId
             if !self.startRealtimeVoiceStreaming(autoCommitOnSilence: true, continuousMode: true) {
                 if !self.voiceOutput.isSpeaking && !self.legacyVoiceTranscribing {
@@ -2204,6 +2346,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         activeVoiceTurnSessionId = targetSessionId
         voiceModeUserPromptAwaitingStartSessionId = targetSessionId
+        if state.presentationMode == .osPlane && !state.isSummonedTarget {
+            state.ambientDialogueOpen = true
+            state.skyCardsVisible = true
+            state.skyCardsSpring.animate(to: 1.0)
+            state.syncAmbientPillSpring()
+        }
         state.markDirty()
         requestRender()
     }
@@ -2265,7 +2413,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let streamGen = voiceModeStreamTurnGen
         if !voiceModeStreamSpokeThisTurn, let firstText = items.first?.text, !firstText.isEmpty {
             state.voiceModeLastSpokenText = firstText
-            realtimeVoice.setTTSPlaybackActive(true, spokenText: firstText)
+            realtimeVoice.setTTSPlaybackActive(true, spokenText: firstText, usingSharedAEC: voiceOutput.isUsingSharedAECEngine)
         }
         voiceModeStreamSpokeThisTurn = true
         voiceModeFallbackSpeakWorkItem?.cancel()
@@ -2288,7 +2436,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.voiceModeCurrentItemText = item.text
                 self.voiceModeCurrentItemStartedAt = now
                 self.state.voiceModeLastSpokenText = item.text
-                self.realtimeVoice.setTTSPlaybackActive(true, spokenText: item.text)
+                self.realtimeVoice.setTTSPlaybackActive(true, spokenText: item.text, usingSharedAEC: self.voiceOutput.isUsingSharedAECEngine)
                 if let cue = item.cue {
                     self.state.skyOrbAnimator.setSyncedSpeechCue(cue)
                 } else if !self.voiceModeLastPromptWasShowcase {
@@ -2369,7 +2517,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             if let firstText = items.first?.text, !firstText.isEmpty {
                 state.voiceModeLastSpokenText = firstText
-                realtimeVoice.setTTSPlaybackActive(true, spokenText: firstText)
+                realtimeVoice.setTTSPlaybackActive(true, spokenText: firstText, usingSharedAEC: voiceOutput.isUsingSharedAECEngine)
             }
             voiceOutput.speakSequence(
                 items: items,
@@ -2379,7 +2527,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 onItemStart: { [weak self] _, item in
                     guard let self else { return }
                     self.state.voiceModeLastSpokenText = item.text
-                    self.realtimeVoice.setTTSPlaybackActive(true, spokenText: item.text)
+                    self.realtimeVoice.setTTSPlaybackActive(true, spokenText: item.text, usingSharedAEC: self.voiceOutput.isUsingSharedAECEngine)
                     if let cue = item.cue {
                         self.state.skyOrbAnimator.setSyncedSpeechCue(cue)
                     }
@@ -2879,18 +3027,47 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         coach.show(lightMode: state.lightModeTarget)
     }
 
+    func openMicrophoneSettings() {
+        guard !inHarnessMode else { return }
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if granted {
+                    self.state.voiceModeErrorMessage = nil
+                    self.state.voiceModeNeedsMicPermission = false
+                    if self.state.voiceModeActive && !self.state.voiceModeMuted {
+                        self.state.voiceCaptureActive = false
+                        self.state.voiceModeSetupStatus = "Connecting…"
+                        if !self.startRealtimeVoiceStreaming(autoCommitOnSilence: true, continuousMode: true) {
+                            if !self.voiceRecorder.isRecording && !self.legacyVoiceTranscribing {
+                                self.toggleLegacyVoiceDictation()
+                            }
+                        }
+                    }
+                    self.state.syncAmbientPillSpring()
+                    self.state.markDirty()
+                    self.requestRender()
+                    return
+                }
+                if self.state.presentationMode == .osPlane && self.state.isSummonedTarget {
+                    self.controller.handle(action: .toggleSpaceSummon)
+                }
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
+
     func toggleDesktopInk() {
         guard !inHarnessMode else { return }
         let armed = desktopInkOverlay.toggleDrawingMode()
         state.desktopInkDrawingActive = armed
-        if armed {
-            state.composerStatusNote = "Draw on screen · Esc to cancel"
-            state.composerStatusExpiry = state.elapsedTime + 3.0
-        } else {
+        if !armed {
             desktopInkOverlay.clear(animated: true)
-            if state.composerStatusNote == "Draw on screen · Esc to cancel" {
-                state.composerStatusNote = nil
-            }
+        }
+        if state.composerStatusNote == "Draw on screen · Esc to cancel" {
+            state.composerStatusNote = nil
         }
         state.markDirty()
         requestRender()
@@ -3082,6 +3259,32 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// Synchronizes active desktop grants for THIS Mac (`localClientDeviceId`) across all sessions
     /// from `GET /api/desktop/status` (so background-session grants never hide Stop controls, while
     /// grants belonging to other Macs never activate local reflexes) and manages the lightweight 5s
+    /// Syncs host-owned Embodied Desktop settings (`allowDesktopMode`, `mlxPointerEnabled`, `mlxPointerURL`)
+    /// FROM the host on connect so launching the app never overwrites the host's persisted settings.
+    private func syncDesktopSettingsFromHost() {
+        guard !inHarnessMode else { return }
+        let expectedOrigin = DesktopBridgeHostBinding.normalizedOrigin(client.baseURL)
+        let capturedMutationGen = state.desktopSettingsMutationGen
+        client.fetchDesktopSettings(expectedHostOrigin: expectedOrigin) { [weak self] settings in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let settings else { return }
+                guard DesktopBridgeHostBinding.normalizedOrigin(self.client.baseURL) == expectedOrigin else { return }
+                // Discard stale in-flight GET if the user explicitly toggled a Desktop setting locally.
+                guard self.state.desktopSettingsMutationGen == capturedMutationGen else { return }
+                self.state.allowDesktopMode = settings.allowDesktopMode
+                self.state.mlxPointerEnabled = settings.mlxPointerEnabled
+                self.state.mlxPointerURL = settings.mlxPointerURL ?? ""
+                self.desktopBridgeClient?.executor.setAllowDesktopMode(settings.allowDesktopMode)
+                self.desktopBridgeClient?.setMLXPointerConfig(
+                    enabled: settings.mlxPointerEnabled,
+                    url: self.state.mlxPointerURL
+                )
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
+    }
+
     /// refresh timer strictly while a desktop grant is active (0Hz idle when inactive).
     private func syncDesktopGrantStatus() {
         guard !inHarnessMode else { return }
@@ -6214,7 +6417,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             voiceModeFallbackSpeakWorkItem = nil
             state.voiceModeLastSpokenText = brief.text
             // Seed echo-guard words before playback starts (0ms echo protection on built-in speakers)
-            realtimeVoice.setTTSPlaybackActive(true, spokenText: brief.text)
+            realtimeVoice.setTTSPlaybackActive(true, spokenText: brief.text, usingSharedAEC: voiceOutput.isUsingSharedAECEngine)
         }
         briefPlaybackStatus[brief.id] = .speaking
         // Match only via strict turn-interval + digest lookup (never speculatively bind to an earlier entry if transcript B is still in flight).
@@ -6309,6 +6512,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             activeVoiceTurnSessionId = nil
         }
 
+        if state.voiceModeActive && !state.voiceModeMuted && state.pendingRequests.isEmpty
+            && !voiceOutput.isSpeaking && realtimeVoice.mode != .streaming && !voiceRecorder.isRecording {
+            scheduleVoiceModeAutoResume(delay: 0.25)
+        }
+
         // Dedicated Voice Mode turn-completion & async child-wakeup handling:
         let prevPhase = prevLivePhaseForVoiceMode
         prevLivePhaseForVoiceMode = state.livePhase
@@ -6386,7 +6594,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         let caption = VoiceModeView.sanitizeCaptionText(latest.text)
                         if !caption.isEmpty {
                             self.state.voiceModeLastSpokenText = caption
-                            self.realtimeVoice.setTTSPlaybackActive(true, spokenText: caption)
+                            self.realtimeVoice.setTTSPlaybackActive(true, spokenText: caption, usingSharedAEC: self.voiceOutput.isUsingSharedAECEngine)
                         }
                         let preferShowcase = self.voiceModeLastPromptWasShowcase
                         self.speakAssistantTextWithSyncedCues(
@@ -6450,7 +6658,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             cue = "An item needs your attention."
         }
         if state.voiceModeActive {
-            realtimeVoice.setTTSPlaybackActive(true, spokenText: cue)
+            realtimeVoice.setTTSPlaybackActive(true, spokenText: cue, usingSharedAEC: voiceOutput.isUsingSharedAECEngine)
         }
         voiceOutput.speak(
             text: cue,
@@ -6581,7 +6789,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         if trimmed.isEmpty {
             if state.voiceModeActive {
-                if !state.voiceModeMuted && state.pendingRequests.isEmpty {
+                if !state.voiceModeMuted {
                     scheduleVoiceModeAutoResume(delay: 0.25)
                 }
                 state.markDirty()
@@ -6597,7 +6805,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Phase 3 <30ms local Swift desktop reflexes (zero LLM round-trip)
         if handleDesktopLocalReflexIfMatched(trimmed) {
-            if state.voiceModeActive && !state.voiceModeMuted && state.pendingRequests.isEmpty && realtimeVoice.mode != .streaming {
+            if state.voiceModeActive && !state.voiceModeMuted && realtimeVoice.mode != .streaming {
                 scheduleVoiceModeAutoResume(delay: 0.25)
             }
             state.markDirty()
@@ -6643,11 +6851,94 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         // HARD SECURITY INVARIANT: While a runtime approval/question/plan request is pending in Voice Mode,
-        // NEVER execute approval automatically by voice — keep the visual approval card visible and require an explicit human tap!
-        if state.voiceModeActive, state.pendingRequests.first != nil {
+        // NEVER auto-approve by voice! Fail-closed handling:
+        // - `.approvalAttempt`: keep the card open, remind user to tap Allow on screen, keep listening.
+        // - `.decline`: fail-closed deny immediately via `answerRequest(behavior: "deny", message: ...)`.
+        // - `.followUpMessage`: fail-closed deny WITH the user's exact utterance as feedback so the agent
+        //   unblocks and answers their question/redirect immediately without ever executing the unapproved action!
+        if state.voiceModeActive, let pending = state.pendingRequests.first {
+            let capturedTarget = voiceModeApprovalTarget
             voiceModeApprovalTarget = nil
-            state.composerStatusNote = "Tap Allow or Deny on screen to confirm"
-            state.composerStatusExpiry = state.elapsedTime + 3.0
+            let sid = state.activeSessionId ?? ""
+            let matchesSpeechStartCard: Bool = {
+                guard let target = capturedTarget else { return false }
+                return target.sessionId == sid
+                    && target.requestId == pending.requestId
+                    && target.revision == pending.revision
+            }()
+            if !matchesSpeechStartCard {
+                // Speech started before this approval card appeared (or while a different card/revision was visible):
+                // never auto-deny a newly arrived card from unrelated mid-sentence speech!
+                state.composerStatusNote = "Tap Allow or Deny on screen"
+                state.composerStatusExpiry = state.elapsedTime + 3.5
+            } else if pending.kind == "question" {
+                // Multi-option question cards must be answered explicitly on screen, never auto-denied by arbitrary speech.
+                state.composerStatusNote = "Tap an option on screen"
+                state.composerStatusExpiry = state.elapsedTime + 3.5
+            } else if pending.ended {
+                switch VoicePendingApprovalClassifier.classify(trimmed) {
+                case .decline:
+                    voiceOutput.stop(fadeMs: 20)
+                    if !sid.isEmpty {
+                        client.answerRequest(
+                            sessionId: sid,
+                            requestId: pending.requestId,
+                            behavior: "deny",
+                            message: "Declined by user via voice",
+                            expectedRevision: pending.revision,
+                            ended: true
+                        )
+                    }
+                    state.composerStatusNote = "Dismissed"
+                    state.composerStatusExpiry = state.elapsedTime + 2.5
+                case .approvalAttempt, .followUpMessage:
+                    state.composerStatusNote = "Request ended — tap Dismiss"
+                    state.composerStatusExpiry = state.elapsedTime + 3.0
+                }
+            } else {
+                switch VoicePendingApprovalClassifier.classify(trimmed) {
+                case .approvalAttempt:
+                    state.composerStatusNote = "Tap Allow on screen to confirm"
+                    state.composerStatusExpiry = state.elapsedTime + 3.5
+                case .decline:
+                    voiceOutput.stop(fadeMs: 20)
+                    if !sid.isEmpty {
+                        client.answerRequest(
+                            sessionId: sid,
+                            requestId: pending.requestId,
+                            behavior: "deny",
+                            message: "Declined by user via voice",
+                            expectedRevision: pending.revision,
+                            ended: false
+                        )
+                    }
+                    state.composerStatusNote = "Declined"
+                    state.composerStatusExpiry = state.elapsedTime + 2.5
+                case .followUpMessage(let userReply):
+                    voiceOutput.stop(fadeMs: 20)
+                    if !sid.isEmpty {
+                        client.answerRequest(
+                            sessionId: sid,
+                            requestId: pending.requestId,
+                            behavior: "deny",
+                            message: "User replied instead of approving: \(userReply)",
+                            expectedRevision: pending.revision,
+                            ended: false
+                        )
+                    }
+                    if state.presentationMode == .osPlane && !state.isSummonedTarget {
+                        state.ambientDialogueOpen = true
+                        state.skyCardsVisible = true
+                        state.skyCardsSpring.animate(to: 1.0)
+                        state.syncAmbientPillSpring()
+                    }
+                    state.composerStatusNote = "Sent reply to Ari"
+                    state.composerStatusExpiry = state.elapsedTime + 2.5
+                }
+            }
+            if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
+                scheduleVoiceModeAutoResume(delay: 0.25)
+            }
             state.markDirty()
             requestRender()
             return
@@ -6682,7 +6973,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                    let sid = state.activeSessionId, !sid.isEmpty {
                     interruptOngoingVoiceModeTurn(sessionId: sid)
                 }
-                if !state.voiceModeMuted && state.pendingRequests.isEmpty {
+                if !state.voiceModeMuted {
                     scheduleVoiceModeAutoResume(delay: 0.30)
                 }
             }
@@ -6737,6 +7028,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if needsInterrupt {
                 voiceModePendingSend = (gen: sendGen, sessionId: targetSid, text: trimmed)
                 state.voiceModePendingPromptCaption = trimmed
+                if state.presentationMode == .osPlane && !state.isSummonedTarget {
+                    state.ambientDialogueOpen = true
+                    state.skyCardsVisible = true
+                    state.skyCardsSpring.animate(to: 1.0)
+                    state.syncAmbientPillSpring()
+                }
                 interruptOngoingVoiceModeTurn(sessionId: targetSid) { [weak self] ok in
                     guard let self,
                           self.voiceModeActionGen == sendGen,
@@ -6848,11 +7145,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let hint = state.activeSession?.title
         let wasRecording = voiceRecorder.isRecording
         if !wasRecording {
-            // Starting a fresh legacy capture: bind session identity now so mid-upload switches never misroute!
+            // Starting a fresh legacy capture: bind session & approval card identity now so mid-upload switches never misroute!
             if state.voiceModeActive && voiceOutput.isSpeaking {
                 return
             }
             legacyVoiceCaptureSessionId = state.activeSessionId
+            if state.voiceModeActive, let sid = state.activeSessionId, let pending = state.pendingRequests.first {
+                voiceModeApprovalTarget = (sessionId: sid, requestId: pending.requestId, revision: pending.revision)
+            } else {
+                voiceModeApprovalTarget = nil
+            }
         } else {
             legacyVoiceTranscribing = true
         }
@@ -6872,7 +7174,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         if let captured = capturedSessionId,
                            let current = self.state.activeSessionId,
                            captured != current {
-                            if !self.state.voiceModeMuted && self.state.pendingRequests.isEmpty {
+                            if !self.state.voiceModeMuted {
                                 self.scheduleVoiceModeAutoResume(delay: 0.25)
                             }
                             return
@@ -6906,12 +7208,27 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
                 case .failure(let err):
                     let msg = err.localizedDescription.isEmpty ? "Voice dictation unavailable" : err.localizedDescription
+                    let isMicDenied: Bool = {
+                        if case .microphoneDenied = err as? VoiceRecorderError { return true }
+                        let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+                        return auth == .denied || auth == .restricted
+                    }()
+                    let isCancelled: Bool = {
+                        if case .cancelled = err as? VoiceRecorderError { return true }
+                        return false
+                    }()
+                    self.state.voiceCaptureActive = false
+                    self.state.voiceModeSetupStatus = nil
                     self.state.composerStatusNote = msg
                     self.state.composerStatusExpiry = self.state.elapsedTime + 3.5
-                    if self.state.voiceModeActive && !self.state.voiceModeMuted && self.state.pendingRequests.isEmpty {
-                        self.scheduleVoiceModeAutoResume(delay: 0.45)
+                    if self.state.voiceModeActive && !isCancelled {
+                        // Never trigger a 450ms infinite retry storm on permission denial or capture failure!
+                        self.state.voiceModeErrorMessage = msg
+                        self.state.voiceModeNeedsMicPermission = isMicDenied
                     }
+                    self.state.syncAmbientPillSpring()
                     self.state.markDirty()
+                    self.requestRender()
                 }
             }
         }

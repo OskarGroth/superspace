@@ -825,6 +825,10 @@ public enum KeyEventRouter {
             controller.handle(action: .toggleSpaceSummon)
             return .handled(resetCaret: false)
         }
+        if state.presentationMode == .osPlane && !state.isSummonedTarget && state.ambientDialogueOpen {
+            controller.handle(action: .dismissAmbientDialogue)
+            return .handled(resetCaret: false)
+        }
         return .handled(resetCaret: false)
     }
 

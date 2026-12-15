@@ -76,6 +76,26 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         set { withLock { _onVoiceBargeIn = newValue } }
     }
 
+    /// Invoked on main queue strictly after `AVAudioEngine.start()` succeeds AND the first live
+    /// audio tap buffer arrives, guaranteeing `● Listening` never appears prematurely.
+    var onCaptureReady: (() -> Void)? {
+        get { withLock { _onCaptureReady } }
+        set { withLock { _onCaptureReady = newValue } }
+    }
+
+    /// Invoked on main queue whenever an active capture stream disconnects to recycle/recover,
+    /// so UI indicators drop `● Listening` back to `Connecting…` until the replacement stream flows.
+    var onCaptureLost: (() -> Void)? {
+        get { withLock { _onCaptureLost } }
+        set { withLock { _onCaptureLost = newValue } }
+    }
+
+    /// Invoked on main queue on unrecoverable session failure (`(message, isMicrophonePermissionDenied)`).
+    var onError: ((String, Bool) -> Void)? {
+        get { withLock { _onError } }
+        set { withLock { _onError = newValue } }
+    }
+
     /// Invoked on main queue if `SpeechAnalyzer` becomes unavailable asynchronously while starting
     /// active streaming so the caller can fall back to `NativeVoiceRecorder` (`POST /api/transcribe`).
     var onFallbackRequired: ((String) -> Void)? {
@@ -142,6 +162,13 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _receivedAnyTranscriptInSession: Bool = false
     private var _aecLoudWithoutTranscriptSeconds: Double = 0
     private var _aecDisabledFallbackForSession: Bool = false
+    private var _configChangeGuard = VoiceConfigChangeGuard()
+    private var _engineStartedAt: CFAbsoluteTime = 0
+    private var _lastAudioBufferTime: CFAbsoluteTime = 0
+    private var _audioBuffersReceivedCount: Int = 0
+    private var _didFireCaptureReadyForGeneration: Bool = false
+    private var _transcriberRecoveryAttemptedForSession: Bool = false
+    private var _lastActiveChannel: Int = 0
 
     // Perceptual RMS meter
     private var _smoothedLevel: Float = 0
@@ -156,6 +183,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _onCommitTranscript: ((String, Bool) -> Void)?
     private var _onVoiceBargeIn: (() -> Void)?
     private var _onAcousticSoftDuckChanged: ((Bool) -> Void)?
+    private var _onCaptureReady: (() -> Void)?
+    private var _onCaptureLost: (() -> Void)?
+    private var _onError: ((String, Bool) -> Void)?
     private var _onFallbackRequired: ((String) -> Void)?
 
     // Clean-AEC 60Hz acoustic onset soft-duck state (protected by `lock`)
@@ -179,6 +209,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
     // Audio engine owned exclusively by `audioQueue` (and torn down in `deinit`)
     private var _engine: AVAudioEngine?
+    private var _engineGeneration: UInt64 = 0
     private var _tapInstalled: Bool = false
     private var _engineUsingBuiltInOverride: Bool = false
     private var _engineConfigObserver: NSObjectProtocol?
@@ -225,6 +256,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
     // TTS voice-back echo guard: prevents built-in speakers from triggering our own passive wake word
     private var _isTTSPlaybackActive: Bool = false
+    private var _ttsUsingSharedAEC: Bool = false
+    private var _ttsHardGateWasActive: Bool = false
     private var _ttsAcousticTailUntil: CFAbsoluteTime = 0
     private var _ttsRecentWords: Set<String> = []
     private var _hasUnconfirmedEchoCandidate: Bool = false
@@ -260,26 +293,56 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
     // MARK: - Public Controls
 
-    /// Coordinates voice-back TTS playback with passive wake-word listening:
-    /// - Restores system audio before Jarvis speaks (never ducks our own output).
-    /// - Suppresses built-in speaker self-triggering during TTS + a 450ms acoustic tail.
-    /// - Drops echo hypotheses matching recently spoken words while preserving AirPods Hi-Fi.
-    func setTTSPlaybackActive(_ active: Bool, spokenText: String?) {
+    /// Coordinates voice-back TTS playback with passive wake-word listening and Voice Mode echo gating:
+    /// - Restores system audio before Ari speaks (never ducks our own output).
+    /// - Suppresses built-in speaker self-triggering during TTS + a 650ms acoustic tail.
+    /// - Tracks whether TTS is routed through `SharedAECPlaybackNodes` (`usingSharedAEC`) so non-AEC
+    ///   playback hard-gates `SpeechAnalyzer` input and makes self-hearing echo physically impossible.
+    func setTTSPlaybackActive(_ active: Bool, spokenText: String?, usingSharedAEC: Bool? = nil) {
         if active {
             restoreSystemAudio()
         }
         let now = CFAbsoluteTimeGetCurrent()
         withLock {
             _isTTSPlaybackActive = active
+            if let usingSharedAEC {
+                _ttsUsingSharedAEC = usingSharedAEC
+            }
             if active {
-                _ttsAcousticTailUntil = now + 0.45
+                _ttsAcousticTailUntil = now + VoiceEchoGatePolicy.acousticTailSeconds
                 if let spokenText, !spokenText.isEmpty {
                     let words = VoiceBargeInFilter.words(in: spokenText, minLength: 2)
                     _ttsRecentWords = Set(words)
                 }
             } else {
-                _ttsAcousticTailUntil = now + 0.45
+                // Preserve `_ttsUsingSharedAEC` for the ending playback and skip the 650ms tail
+                // on genuine Shared-AEC barge-in so zero milliseconds of the user's interrupting sentence are muted!
+                _ttsAcousticTailUntil = VoiceEchoGatePolicy.tailExpiryOnPlaybackEnd(
+                    now: now,
+                    bargeInFiredForUtterance: _bargeInFiredForUtterance,
+                    isHardwareAECActive: _isHardwareAECActive,
+                    ttsUsingSharedAEC: _ttsUsingSharedAEC
+                )
             }
+        }
+    }
+
+    private func isNonAECHardGateActiveLocked(now: CFAbsoluteTime) -> Bool {
+        VoiceEchoGatePolicy.isNonAECHardGateActive(
+            continuousMode: _continuousMode,
+            isTTSPlaybackActive: _isTTSPlaybackActive,
+            now: now,
+            ttsAcousticTailUntil: _ttsAcousticTailUntil,
+            isHardwareAECActive: _isHardwareAECActive,
+            ttsUsingSharedAEC: _ttsUsingSharedAEC
+        )
+    }
+
+    /// Synchronously updates whether the active TTS playback graph is attached to `SharedAECPlaybackNodes`.
+    /// Called by `VoiceOutputEngine` before `node.play()` so non-AEC playback hard-gates immediately with zero race window.
+    func setTTSUsingSharedAEC(_ usingSharedAEC: Bool) {
+        withLock {
+            _ttsUsingSharedAEC = usingSharedAEC
         }
     }
 
@@ -371,9 +434,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
 
         enum Action {
-            case promoteWarm(AnyObject?)
+            case promoteWarm(AnyObject?, captureAlreadyFlowing: Bool)
             case startFresh(UInt64)
-            case alreadyStreaming(restoreAudio: Bool)
+            case alreadyStreaming(restoreAudio: Bool, captureAlreadyFlowing: Bool)
             case queuedBehindCommit
             case unavailable
         }
@@ -393,7 +456,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 _continuousMode = continuousMode
                 _continuousVocabulary = vocabulary
                 _bargeInFiredForUtterance = false
-                return .alreadyStreaming(restoreAudio: continuousMode && wasNonContinuous)
+                let flowing = _audioBuffersReceivedCount > 0 && _didFireCaptureReadyForGeneration
+                return .alreadyStreaming(
+                    restoreAudio: continuousMode && wasNonContinuous,
+                    captureAlreadyFlowing: flowing
+                )
             }
 
             // Warm promotion from active standby session (<20ms latency!)
@@ -417,7 +484,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 _lastTranscriptChangeTime = 0
                 _smoothedLevel = 0
                 _lastMeterTime = 0
-                return .promoteWarm(existing)
+                let flowing = _audioBuffersReceivedCount > 0
+                _didFireCaptureReadyForGeneration = flowing
+                return .promoteWarm(existing, captureAlreadyFlowing: flowing)
             }
 
             _generation &+= 1
@@ -430,6 +499,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _wakeTriggerPhrase = nil
             _isCommitting = false
             _aecDisabledFallbackForSession = false
+            _configChangeGuard.reset()
+            _transcriberRecoveryAttemptedForSession = false
             resetTranscriptTrackingLocked()
             _streamingStartTime = now
             _lastVoiceActivityTime = now
@@ -441,11 +512,16 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             return false
         case .queuedBehindCommit:
             return true
-        case .alreadyStreaming(let restoreAudio):
+        case .alreadyStreaming(let restoreAudio, let captureAlreadyFlowing):
             if restoreAudio { restoreSystemAudio() }
+            if captureAlreadyFlowing {
+                emitCaptureReady()
+            } else {
+                emitStatusChange("Connecting…")
+            }
             ensureWatchdogRunning()
             return true
-        case .promoteWarm(let box):
+        case .promoteWarm(let box, let captureAlreadyFlowing):
             if !continuousMode {
                 playChime(.start)
                 duckSystemAudio()
@@ -454,6 +530,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             }
             emitModeChange(.streaming)
             emitLiveTranscript("", "")
+            if captureAlreadyFlowing {
+                emitCaptureReady()
+            } else {
+                emitStatusChange("Connecting…")
+            }
             ensureWatchdogRunning()
             if let handle = box as? AnalyzerSessionHandle {
                 Task {
@@ -469,6 +550,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 restoreSystemAudio()
             }
             emitModeChange(.streaming)
+            emitStatusChange("Connecting…")
             emitLiveTranscript("", "")
             launchSession(
                 generation: gen,
@@ -627,6 +709,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 self._analyzerSessionBox = nil
                 self._startupTask?.cancel()
                 self._startupTask = nil
+                self._configChangeGuard.reset()
+                self._transcriberRecoveryAttemptedForSession = false
                 self.resetTranscriptTrackingLocked()
 
                 return FinalizedCommit(
@@ -673,6 +757,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _bargeInFiredForUtterance = false
             _utteranceStartTime = 0
             _isCommitting = false
+            _configChangeGuard.reset()
+            _transcriberRecoveryAttemptedForSession = false
             resetTranscriptTrackingLocked()
             return (_standbyDesired && !_isShuttingDown, _standbyPhrase, _standbyVocabulary)
         }
@@ -700,6 +786,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _bargeInFiredForUtterance = false
             _utteranceStartTime = 0
             _isCommitting = false
+            _configChangeGuard.reset()
+            _transcriberRecoveryAttemptedForSession = false
             resetTranscriptTrackingLocked()
         }
         restoreSystemAudio()
@@ -863,7 +951,26 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         preferBuiltInMicForBluetooth: Bool,
         enableHardwareAEC: Bool = false
     ) {
-        tearDownActiveSession(cancelAnalyzer: true)
+        // Atomically validate generation + detach previous session resources under lock so a stale
+        // recovery can NEVER tear down a newer recording session!
+        let detached: (startupTask: Task<Void, Never>?, box: AnyObject?)? = withLock {
+            guard _generation == generation, !_isShuttingDown else { return nil }
+            let t = _startupTask
+            let b = _analyzerSessionBox
+            _startupTask = nil
+            _analyzerSessionBox = nil
+            return (t, b)
+        }
+        guard let detached else { return }
+
+        stopWatchdog()
+        detached.startupTask?.cancel()
+        if let handle = detached.box as? AnalyzerSessionHandle {
+            handle.cancelImmediately()
+        }
+        audioQueue.async { [weak self] in
+            self?.tearDownEngineOnAudioQueue(ifGenerationLessThan: generation)
+        }
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -876,7 +983,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             )
         }
         withLock {
-            if _generation == generation {
+            if _generation == generation && !_isShuttingDown {
                 _startupTask = task
             } else {
                 task.cancel()
@@ -899,7 +1006,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 generation: generation,
                 targetMode: targetMode,
                 message: "Allow Microphone in System Settings",
-                triggerFallback: false
+                triggerFallback: false,
+                isMicrophonePermissionDenied: true
             )
             return
         }
@@ -917,12 +1025,18 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             return
         }
 
-        let resolvedLocale: Locale
-        if let current = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) {
+        let supportedLocales = await SpeechTranscriber.supportedLocales
+        var resolvedLocale: Locale
+        if let deterministic = VoiceAudioDSP.resolveDeterministicSpeechLocale(
+            preferred: Locale.current,
+            supported: supportedLocales
+        ) {
+            resolvedLocale = deterministic
+        } else if let current = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) {
             resolvedLocale = current
         } else if let enUS = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en_US")) {
             resolvedLocale = enUS
-        } else if let first = await SpeechTranscriber.supportedLocales.first {
+        } else if let first = supportedLocales.sorted(by: { $0.identifier < $1.identifier }).first {
             resolvedLocale = first
         } else {
             withLock { _markedUnavailable = true }
@@ -936,10 +1050,24 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
         guard isGenerationCurrent(generation) else { return }
 
-        // Ensure locale asset slot is reserved cleanly if not already reserved
+        // Ensure locale asset slot is reserved cleanly if not already reserved.
+        // If `AssetInventory.reserve(locale:)` throws (e.g. macOS 5-locale cap reached),
+        // fall back cleanly to an already-reserved or already-installed locale (preferring en_US / en_GB).
         let reserved = await AssetInventory.reservedLocales
         if !reserved.contains(resolvedLocale) {
-            _ = try? await AssetInventory.reserve(locale: resolvedLocale)
+            do {
+                try await AssetInventory.reserve(locale: resolvedLocale)
+            } catch {
+                fputs("[Superspace] AssetInventory.reserve(\(resolvedLocale.identifier)) failed: \(error.localizedDescription)\n", stderr)
+                let installed = await SpeechTranscriber.installedLocales
+                let fallbackCandidates = reserved + installed.filter { !reserved.contains($0) }
+                if let fallbackLocale = VoiceAudioDSP.pickPreferredFallbackLocale(
+                    from: fallbackCandidates,
+                    preferred: resolvedLocale
+                ) {
+                    resolvedLocale = fallbackLocale
+                }
+            }
         }
         guard isGenerationCurrent(generation) else { return }
 
@@ -1093,8 +1221,15 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         generation: generation
                     )
                 }
+                self?.handleTranscriberStreamEndedUnexpectedly(generation: generation, error: nil)
+            } catch is CancellationError {
+                // Only treat CancellationError as expected teardown when OUR task was cancelled.
+                // SpeechAnalyzer can propagate internal failures as CancellationError to result streams!
+                if !Task.isCancelled {
+                    self?.handleTranscriberStreamEndedUnexpectedly(generation: generation, error: CancellationError())
+                }
             } catch {
-                // Cancellation or stream completion ends the consumer loop cleanly.
+                self?.handleTranscriberStreamEndedUnexpectedly(generation: generation, error: error)
             }
         }
 
@@ -1155,17 +1290,114 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         } catch {
             if preparedAudio.sharedNodes != nil, isGenerationCurrent(generation) {
                 // Retry once without VoiceProcessingIO so unusual CoreAudio setups never fail to capture mic!
+                withLock { _aecDisabledFallbackForSession = true }
                 do {
                     let plainAudio = try await prepareAudioEngine(
                         preferBuiltInMicForBluetooth: preferBuiltInMicForBluetooth,
                         enableHardwareAEC: false
                     )
+                    guard isGenerationCurrent(generation) else {
+                        let engineBox = AudioSendableBox(value: plainAudio.engine)
+                        audioQueue.async {
+                            engineBox.value.stop()
+                            engineBox.value.reset()
+                        }
+                        handle.cancelImmediately()
+                        return
+                    }
+                    let retryBest = await SpeechAnalyzer.bestAvailableAudioFormat(
+                        compatibleWith: modules,
+                        considering: plainAudio.hardwareFormat
+                    )
+                    var activeTargetFormat = targetFormat
+                    var activeContinuation = continuation
+
+                    if let retryTarget = retryBest, retryTarget != targetFormat {
+                        // Re-prepare a fresh SpeechAnalyzer for the plain-audio hardware format so sample rate/channels align cleanly.
+                        handle.cancelImmediately()
+                        let retryTranscriber = SpeechTranscriber(locale: resolvedLocale, preset: preset)
+                        let retryDetector = SpeechDetector(
+                            detectionOptions: .init(sensitivityLevel: .medium),
+                            reportResults: true
+                        )
+                        let retryModules: [any SpeechModule] = [retryTranscriber, retryDetector]
+                        let retryAnalyzer = SpeechAnalyzer(
+                            modules: retryModules,
+                            options: .init(priority: .userInitiated, modelRetention: .lingering)
+                        )
+                        if !vocabulary.isEmpty {
+                            let context = AnalysisContext()
+                            context.contextualStrings[.general] = vocabulary
+                            try? await retryAnalyzer.setContext(context)
+                        }
+                        try await retryAnalyzer.prepareToAnalyze(in: retryTarget)
+                        let (retrySeq, retryCont) = AsyncStream<AnalyzerInput>.makeStream(
+                            bufferingPolicy: .bufferingNewest(64)
+                        )
+                        let newHandle = AnalyzerSessionHandle(
+                            analyzer: retryAnalyzer,
+                            transcriber: retryTranscriber,
+                            detector: retryDetector,
+                            continuation: retryCont
+                        )
+                        let retryTranscriberTask = Task { [weak self] in
+                            do {
+                                for try await result in retryTranscriber.results {
+                                    guard let self else { break }
+                                    self.handleTranscriberResult(
+                                        text: String(result.text.characters),
+                                        isFinal: result.isFinal,
+                                        generation: generation
+                                    )
+                                }
+                                self?.handleTranscriberStreamEndedUnexpectedly(generation: generation, error: nil)
+                            } catch is CancellationError {
+                                if !Task.isCancelled {
+                                    self?.handleTranscriberStreamEndedUnexpectedly(generation: generation, error: CancellationError())
+                                }
+                            } catch {
+                                self?.handleTranscriberStreamEndedUnexpectedly(generation: generation, error: error)
+                            }
+                        }
+                        let retryDetectorTask = Task { [weak self] in
+                            do {
+                                for try await result in retryDetector.results {
+                                    guard let self else { break }
+                                    self.handleDetectorResult(
+                                        speechDetected: result.speechDetected,
+                                        generation: generation
+                                    )
+                                }
+                            } catch {
+                                // Cancellation or completion
+                            }
+                        }
+                        newHandle.setTasks(transcriberTask: retryTranscriberTask, detectorTask: retryDetectorTask)
+                        do {
+                            try await retryAnalyzer.start(inputSequence: retrySeq)
+                        } catch {
+                            newHandle.cancelImmediately()
+                            throw error
+                        }
+                        let swapped = withLock { () -> Bool in
+                            guard _generation == generation, !_isShuttingDown else { return false }
+                            _analyzerSessionBox = newHandle
+                            return true
+                        }
+                        guard swapped else {
+                            newHandle.cancelImmediately()
+                            return
+                        }
+                        activeTargetFormat = retryTarget
+                        activeContinuation = retryCont
+                    }
+
                     try await startAudioCaptureTap(
                         engine: plainAudio.engine,
                         hardwareFormat: plainAudio.hardwareFormat,
                         sharedNodes: nil,
-                        targetFormat: targetFormat,
-                        continuation: continuation,
+                        targetFormat: activeTargetFormat,
+                        continuation: activeContinuation,
                         generation: generation
                     )
                 } catch {
@@ -1194,6 +1426,78 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     }
 
     // MARK: - Transcriber & Detector Result Handling
+
+    @available(macOS 26.0, *)
+    private func handleTranscriberStreamEndedUnexpectedly(generation: UInt64, error: Error?) {
+        enum RecoveryAction {
+            case ignore
+            case recoverOnce(nextGen: UInt64, vocab: [String], continuous: Bool, pendingText: String)
+            case fail(message: String)
+        }
+
+        let action: RecoveryAction = withLock {
+            guard _generation == generation,
+                  _mode == .streaming,
+                  !_isCommitting,
+                  !_isShuttingDown else {
+                return .ignore
+            }
+            if !_transcriberRecoveryAttemptedForSession {
+                _transcriberRecoveryAttemptedForSession = true
+                if _isHardwareAECActive {
+                    _aecDisabledFallbackForSession = true
+                }
+                let projected = projectCurrentDisplayTranscriptLocked()
+                var pendingText = Self.joinTranscript(projected.finalText, projected.volatileText)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if _hasUnconfirmedEchoCandidate || pendingText.rangeOfCharacter(from: .alphanumerics) == nil {
+                    pendingText = ""
+                }
+                _generation &+= 1
+                resetTranscriptTrackingLocked()
+                _bargeInFiredForUtterance = false
+                _utteranceStartTime = 0
+                return .recoverOnce(
+                    nextGen: _generation,
+                    vocab: _continuousVocabulary,
+                    continuous: _continuousMode,
+                    pendingText: pendingText
+                )
+            }
+            return .fail(message: "Speech recognition interrupted — tap mic to retry")
+        }
+
+        switch action {
+        case .ignore:
+            return
+        case .recoverOnce(let nextGen, let vocab, let continuous, let pendingText):
+            let detail = error?.localizedDescription ?? "unexpected EOF"
+            fputs("[Superspace] SpeechTranscriber stream ended unexpectedly (\(detail)); recovering once without Hardware AEC\n", stderr)
+            emitCaptureLost()
+            emitLiveTranscript("", "")
+            if !pendingText.isEmpty {
+                let isCancel = WakePhraseMatcher.isCancelPhrase(pendingText)
+                emitCommitTranscript(pendingText, autoSendEligible: !isCancel)
+            }
+            emitStatusChange("Connecting…")
+            launchSession(
+                generation: nextGen,
+                targetMode: .streaming,
+                vocabulary: vocab,
+                preferBuiltInMicForBluetooth: continuous,
+                enableHardwareAEC: false
+            )
+        case .fail(let message):
+            let detail = error?.localizedDescription ?? "unexpected EOF"
+            fputs("[Superspace] SpeechTranscriber stream failed after recovery (\(detail))\n", stderr)
+            handleSessionFailure(
+                generation: generation,
+                targetMode: .streaming,
+                message: message,
+                triggerFallback: false
+            )
+        }
+    }
 
     private func handleTranscriberResult(text: String, isFinal: Bool, generation: UInt64) {
         enum Event {
@@ -1316,6 +1620,16 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
                 var shouldBargeIn = false
                 if _continuousMode {
+                    // Hard fail-safe echo gate: suppress ALL delayed ASR callbacks while non-AEC TTS
+                    // (or its 650ms acoustic tail) is active — NEVER call VoiceBargeInFilter or clear `_isTTSPlaybackActive`!
+                    if isNonAECHardGateActiveLocked(now: now) {
+                        _consumedCommittedCount = _rawCommitted.count
+                        _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                        _hasUnconfirmedEchoCandidate = false
+                        _lastDisplayFinal = ""
+                        _lastDisplayVolatile = ""
+                        return .none
+                    }
                     let ttsGuarded = _isTTSPlaybackActive || now < _ttsAcousticTailUntil
                     if ttsGuarded {
                         if _isHardwareAECActive {
@@ -1525,6 +1839,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         _lastTranscriptChangeTime = 0
         _receivedAnyTranscriptInSession = false
         _aecLoudWithoutTranscriptSeconds = 0
+        _engineStartedAt = 0
+        _lastAudioBufferTime = 0
+        _audioBuffersReceivedCount = 0
+        _didFireCaptureReadyForGeneration = false
+        _lastActiveChannel = 0
         _smoothedLevel = 0
         _lastMeterTime = 0
     }
@@ -1560,7 +1879,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             case softCommitContinuous
             case cancelEmptyWake
             case recycleStandby(generation: UInt64, phrase: String, vocabulary: [String])
-            case recycleContinuous(generation: UInt64, vocabulary: [String])
+            case recycleContinuous(generation: UInt64, vocabulary: [String], continuous: Bool)
+            case failNoInput(generation: UInt64, message: String)
             case stopTimer
         }
 
@@ -1575,6 +1895,36 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 return .stopTimer
 
             case .streaming:
+                if !_isCommitting && _engineStartedAt > 0 {
+                    let sinceLastBuf: Double? = (_audioBuffersReceivedCount > 0 && _lastAudioBufferTime > 0)
+                        ? (now - _lastAudioBufferTime)
+                        : nil
+                    let tapHealth = VoiceAudioWatchdogPolicy.evaluateTapHealth(
+                        elapsedSinceEngineStart: now - _engineStartedAt,
+                        buffersReceivedCount: _audioBuffersReceivedCount,
+                        elapsedSinceLastBuffer: sinceLastBuf,
+                        isHardwareAECActive: _isHardwareAECActive,
+                        aecDisabledForSession: _aecDisabledFallbackForSession
+                    )
+                    switch tapHealth {
+                    case .none:
+                        break
+                    case .fallbackDisableAEC:
+                        _aecDisabledFallbackForSession = true
+                        _generation &+= 1
+                        resetTranscriptTrackingLocked()
+                        _bargeInFiredForUtterance = false
+                        _utteranceStartTime = 0
+                        return .recycleContinuous(
+                            generation: _generation,
+                            vocabulary: _continuousVocabulary,
+                            continuous: _continuousMode
+                        )
+                    case .failNoInput(let message):
+                        return .failNoInput(generation: _generation, message: message)
+                    }
+                }
+
                 guard _autoCommitOnSilence, !_isCommitting else { return .none }
                 let projected = projectCurrentDisplayTranscriptLocked()
                 let hasPromptText = !Self.joinTranscript(projected.finalText, projected.volatileText)
@@ -1582,6 +1932,10 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     .isEmpty
 
                 if _continuousMode {
+                    // Block watchdog auto-commit while non-AEC TTS hard gate is active
+                    if isNonAECHardGateActiveLocked(now: now) {
+                        return .none
+                    }
                     if _hasUnconfirmedEchoCandidate {
                         if !_isTTSPlaybackActive && now >= _ttsAcousticTailUntil {
                             // Unconfirmed single-word echo artifact after TTS ended — discard silently instead of sending!
@@ -1614,20 +1968,23 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                               !_aecDisabledFallbackForSession,
                               !_isTTSPlaybackActive,
                               now >= _ttsAcousticTailUntil {
-                        // Self-healing guard: if Hardware AEC receives > 3.5s of strong human voice energy with
-                        // ZERO SpeechTranscriber output, transparently retry without VoiceProcessingIO!
-                        if _smoothedLevel >= 0.14 {
-                            _aecLoudWithoutTranscriptSeconds += 0.15
-                            if _aecLoudWithoutTranscriptSeconds >= 3.5 {
-                                _aecDisabledFallbackForSession = true
-                                _generation &+= 1
-                                resetTranscriptTrackingLocked()
-                                _bargeInFiredForUtterance = false
-                                _utteranceStartTime = 0
-                                return .recycleContinuous(generation: _generation, vocabulary: _continuousVocabulary)
-                            }
-                        } else {
-                            _aecLoudWithoutTranscriptSeconds = max(0, _aecLoudWithoutTranscriptSeconds - 0.05)
+                        // Self-healing guard: if Hardware AEC receives 2.0s cumulative speech energy (>= 0.08)
+                        // with ZERO SpeechTranscriber output, transparently retry without VoiceProcessingIO!
+                        if VoiceAudioWatchdogPolicy.accumulateAECSilentSpeech(
+                            currentCumulativeSeconds: &_aecLoudWithoutTranscriptSeconds,
+                            smoothedLevel: _smoothedLevel,
+                            tickSeconds: 0.15
+                        ) {
+                            _aecDisabledFallbackForSession = true
+                            _generation &+= 1
+                            resetTranscriptTrackingLocked()
+                            _bargeInFiredForUtterance = false
+                            _utteranceStartTime = 0
+                            return .recycleContinuous(
+                                generation: _generation,
+                                vocabulary: _continuousVocabulary,
+                                continuous: true
+                            )
                         }
                     } else if _sessionStartTime > 0,
                               !_speechDetected,
@@ -1638,7 +1995,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         resetTranscriptTrackingLocked()
                         _bargeInFiredForUtterance = false
                         _utteranceStartTime = 0
-                        return .recycleContinuous(generation: _generation, vocabulary: _continuousVocabulary)
+                        return .recycleContinuous(
+                            generation: _generation,
+                            vocabulary: _continuousVocabulary,
+                            continuous: true
+                        )
                     }
                     return .none
                 }
@@ -1687,17 +2048,26 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         case .cancelEmptyWake:
             playChime(.stop)
             cancelStreaming()
-        case .recycleContinuous(let gen, let vocab):
+        case .recycleContinuous(let gen, let vocab, let continuous):
             if #available(macOS 26.0, *) {
                 let allowAEC = withLock { !_aecDisabledFallbackForSession }
+                emitCaptureLost()
+                emitStatusChange("Connecting…")
                 launchSession(
                     generation: gen,
                     targetMode: .streaming,
                     vocabulary: vocab,
-                    preferBuiltInMicForBluetooth: true,
-                    enableHardwareAEC: allowAEC
+                    preferBuiltInMicForBluetooth: continuous,
+                    enableHardwareAEC: continuous && allowAEC
                 )
             }
+        case .failNoInput(let gen, let message):
+            handleSessionFailure(
+                generation: gen,
+                targetMode: .streaming,
+                message: message,
+                triggerFallback: false
+            )
         case .recycleStandby(let gen, _, let vocab):
             if #available(macOS 26.0, *) {
                 launchSession(
@@ -1857,26 +2227,46 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     return
                 }
 
-                let needsConversion = (hardwareFormat != targetFormat)
+                let inputNode = engine.inputNode
+                // Strictly validate live hardware input AND output formats right before `installTap`.
+                // Never substitute a stale cached format if a microphone disconnected mid-setup!
+                let liveInputFormat = inputNode.inputFormat(forBus: 0)
+                let liveBusFormat = inputNode.outputFormat(forBus: 0)
+                guard liveInputFormat.sampleRate > 0, liveInputFormat.channelCount > 0,
+                      liveBusFormat.sampleRate > 0, liveBusFormat.channelCount > 0 else {
+                    engine.reset()
+                    cont.resume(throwing: VoiceRecorderError.audioEngineUnavailable("No audio input device available"))
+                    return
+                }
+                let tapFormat = liveBusFormat
+                _ = hardwareFormat
+
+                let isHardwareAEC = (sharedNodes != nil)
+                let needsConversion = (tapFormat != targetFormat)
                 var converter: AVAudioConverter? = nil
                 var fallbackMonoFormat: AVAudioFormat? = nil
+                // Under Hardware AEC with multi-channel VPIO (9ch), NEVER allow a direct multichannel fallback converter
+                // that could leak uncancelled channels 1..8 into SpeechAnalyzer!
+                let directFallbackConverter: AVAudioConverter? = (needsConversion && !(isHardwareAEC && tapFormat.channelCount > 1))
+                    ? AVAudioConverter(from: tapFormat, to: targetFormat)
+                    : nil
 
                 // CRITICAL: On macOS, `VoiceProcessingIO` exposes a 9-channel discrete aggregate format
                 // (`kAudioChannelLayoutTag_DiscreteInOrder | 9`) and MacBook/Studio mics expose 2-3 channels.
                 // `AVAudioConverter` from discrete multi-channel -> 1ch Int16 silently outputs ALL ZEROS (`maxAbsInt16=0`)!
-                // ALWAYS extract channel 0 into a clean 1-channel Float32 mono buffer whenever `channelCount > 1`!
+                // ALWAYS extract the active mono channel into a clean 1-channel Float32 buffer whenever `channelCount > 1`!
                 if needsConversion {
-                    if hardwareFormat.channelCount > 1,
+                    if tapFormat.channelCount > 1,
                        let monoFormat = AVAudioFormat(
                            commonFormat: .pcmFormatFloat32,
-                           sampleRate: hardwareFormat.sampleRate,
+                           sampleRate: tapFormat.sampleRate,
                            channels: 1,
                            interleaved: false
                        ),
                        let monoConv = AVAudioConverter(from: monoFormat, to: targetFormat) {
                         converter = monoConv
                         fallbackMonoFormat = monoFormat
-                    } else if let direct = AVAudioConverter(from: hardwareFormat, to: targetFormat) {
+                    } else if let direct = directFallbackConverter {
                         converter = direct
                     } else {
                         engine.reset()
@@ -1885,19 +2275,21 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     }
                 }
 
-                let inputNode = engine.inputNode
                 let tapBufferSize: AVAudioFrameCount = 1024
-                inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: hardwareFormat) { [weak self] buffer, _ in
+                inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: tapFormat) { [weak self] buffer, _ in
                     self?.handleAudioTap(
                         buffer: buffer,
                         converter: converter,
+                        directFallbackConverter: directFallbackConverter,
                         targetFormat: targetFormat,
                         fallbackMonoFormat: fallbackMonoFormat,
+                        isHardwareAEC: isHardwareAEC,
                         continuation: continuation,
                         generation: generation
                     )
                 }
                 self._engine = engine
+                self._engineGeneration = generation
                 self._tapInstalled = true
 
                 do {
@@ -1908,16 +2300,20 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         cont.resume(throwing: VoiceRecorderError.cancelled)
                         return
                     }
+                    let startedNow = CFAbsoluteTimeGetCurrent()
                     self.withLock {
                         self._sharedPlaybackNodes = sharedNodes
                         self._isHardwareAECActive = (sharedNodes != nil)
+                        self._engineStartedAt = startedNow
+                        self._audioBuffersReceivedCount = 0
+                        self._didFireCaptureReadyForGeneration = false
                     }
                     self._engineConfigObserver = NotificationCenter.default.addObserver(
                         forName: .AVAudioEngineConfigurationChange,
                         object: engine,
                         queue: nil
-                    ) { [weak self] _ in
-                        self?.handleAudioEngineConfigurationChange(expectedGeneration: generation)
+                    ) { [weak self, weak engine] _ in
+                        self?.handleAudioEngineConfigurationChange(expectedGeneration: generation, engine: engine)
                     }
                     cont.resume(returning: ())
                 } catch {
@@ -1929,45 +2325,100 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     }
 
     @available(macOS 26.0, *)
-    private func handleAudioEngineConfigurationChange(expectedGeneration: UInt64) {
-        // Coalesce rapid CoreAudio route changes (e.g. AirPods connect/disconnect flaps) onto a single
-        // 0.35s debounced recycle so we NEVER drop the final route notification and stall the mic!
+    private func handleAudioEngineConfigurationChange(expectedGeneration: UInt64, engine: AVAudioEngine?) {
+        // Coalesce rapid CoreAudio route changes onto a 0.35s debounced check:
+        // - Ignore benign startup VPIO notifications when the engine stayed running and is actively delivering buffers.
+        // - Tolerate 1–2 benign VPIO bring-up recycles via `VoiceConfigChangeGuard`, breaking rapid loops (>= 3 in 4s).
+        let engineBox = AudioSendableBox(value: engine)
         audioQueue.async { [weak self] in
             guard let self else { return }
             self._pendingConfigRecycleWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                let recycle: (gen: UInt64, vocab: [String], pendingText: String)? = self.withLock {
+                let nowCheck = CFAbsoluteTimeGetCurrent()
+                if let activeEngine = engineBox.value,
+                   self._engine === activeEngine,
+                   activeEngine.isRunning,
+                   self.withLock({
+                       self._generation == expectedGeneration
+                           && VoiceAudioWatchdogPolicy.isCaptureBufferFresh(
+                               buffersReceivedCount: self._audioBuffersReceivedCount,
+                               elapsedSinceLastBuffer: self._lastAudioBufferTime > 0 ? (nowCheck - self._lastAudioBufferTime) : .infinity
+                           )
+                   }) {
+                    // Engine stayed running and delivered a fresh audio buffer within 1.5s — benign CoreAudio notification.
+                    return
+                }
+                enum RecycleOutcome {
+                    case ignore
+                    case recycle(gen: UInt64, vocab: [String], pendingText: String, enableAEC: Bool)
+                    case abort(message: String)
+                }
+                let now = CFAbsoluteTimeGetCurrent()
+                let outcome: RecycleOutcome = self.withLock {
                     guard self._generation == expectedGeneration,
                           self._mode == .streaming,
                           self._continuousMode,
                           !self._isCommitting,
-                          !self._isShuttingDown else { return nil }
-                    let projected = self.projectCurrentDisplayTranscriptLocked()
-                    var combined = Self.joinTranscript(projected.finalText, projected.volatileText)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if self._hasUnconfirmedEchoCandidate || combined.rangeOfCharacter(from: .alphanumerics) == nil {
-                        combined = ""
+                          !self._isShuttingDown else { return .ignore }
+
+                    let evaluation = self._configChangeGuard.evaluateRecycle(
+                        at: now,
+                        isHardwareAECActive: self._isHardwareAECActive,
+                        aecDisabledForSession: self._aecDisabledFallbackForSession
+                    )
+                    if evaluation.disableAECForSession {
+                        self._aecDisabledFallbackForSession = true
                     }
-                    self._generation &+= 1
-                    self.resetTranscriptTrackingLocked()
-                    self._bargeInFiredForUtterance = false
-                    self._utteranceStartTime = 0
-                    return (self._generation, self._continuousVocabulary, combined)
+
+                    switch evaluation.decision {
+                    case .abort(let message):
+                        return .abort(message: message)
+                    case .recycle(let enableAEC):
+                        let projected = self.projectCurrentDisplayTranscriptLocked()
+                        var combined = Self.joinTranscript(projected.finalText, projected.volatileText)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if self._hasUnconfirmedEchoCandidate || combined.rangeOfCharacter(from: .alphanumerics) == nil {
+                            combined = ""
+                        }
+                        self._generation &+= 1
+                        self.resetTranscriptTrackingLocked()
+                        self._bargeInFiredForUtterance = false
+                        self._utteranceStartTime = 0
+                        return .recycle(
+                            gen: self._generation,
+                            vocab: self._continuousVocabulary,
+                            pendingText: combined,
+                            enableAEC: enableAEC && !self._aecDisabledFallbackForSession
+                        )
+                    }
                 }
-                guard let recycle else { return }
-                self.emitLiveTranscript("", "")
-                if !recycle.pendingText.isEmpty {
-                    let isCancel = WakePhraseMatcher.isCancelPhrase(recycle.pendingText)
-                    self.emitCommitTranscript(recycle.pendingText, autoSendEligible: !isCancel)
+                switch outcome {
+                case .ignore:
+                    return
+                case .abort(let message):
+                    self.handleSessionFailure(
+                        generation: expectedGeneration,
+                        targetMode: .streaming,
+                        message: message,
+                        triggerFallback: false
+                    )
+                case .recycle(let gen, let vocab, let pendingText, let enableAEC):
+                    self.emitCaptureLost()
+                    self.emitLiveTranscript("", "")
+                    if !pendingText.isEmpty {
+                        let isCancel = WakePhraseMatcher.isCancelPhrase(pendingText)
+                        self.emitCommitTranscript(pendingText, autoSendEligible: !isCancel)
+                    }
+                    self.emitStatusChange("Connecting…")
+                    self.launchSession(
+                        generation: gen,
+                        targetMode: .streaming,
+                        vocabulary: vocab,
+                        preferBuiltInMicForBluetooth: true,
+                        enableHardwareAEC: enableAEC
+                    )
                 }
-                self.launchSession(
-                    generation: recycle.gen,
-                    targetMode: .streaming,
-                    vocabulary: recycle.vocab,
-                    preferBuiltInMicForBluetooth: true,
-                    enableHardwareAEC: true
-                )
             }
             self._pendingConfigRecycleWork = work
             self.audioQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
@@ -1978,66 +2429,120 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private func handleAudioTap(
         buffer: AVAudioPCMBuffer,
         converter: AVAudioConverter?,
+        directFallbackConverter: AVAudioConverter?,
         targetFormat: AVAudioFormat,
         fallbackMonoFormat: AVAudioFormat?,
+        isHardwareAEC: Bool,
         continuation: AsyncStream<AnalyzerInput>.Continuation,
         generation: UInt64
     ) {
         guard buffer.frameLength > 0 else { return }
 
-        // 1. Compute perceptual RMS amplitude for the Liquid Glass Pearl Orb (~47-60 Hz)
-        //    and drive <80ms clean-AEC acoustic soft-ducking with false-interrupt recovery!
-        let rawLevel = Self.normalizedRMSLevel(buffer: buffer)
+        // 1. Compute perceptual RMS amplitude:
+        //    - When Hardware AEC (VoiceProcessingIO) is active on 9-channel MBP mic, STRICTLY pin RMS & capture
+        //      to Channel 0 (the AEC-cleaned mic channel) so channels 1..8 (raw/reference) NEVER cause Ari to hear itself!
+        //    - Only scan multiple channels when Hardware AEC is NOT active.
+        let analysis = Self.analyzeBufferRMSAndChannel(buffer: buffer, pinToChannelZero: isHardwareAEC)
+        let rawLevel = analysis.normalizedRMS
         let now = CFAbsoluteTimeGetCurrent()
         var emitLevel: Float? = nil
         var softDuckEvent: Bool? = nil
+        var fireCaptureReady = false
         var active = false
+        var hardGatedForNonAECTTS = false
+        var chosenChannel = isHardwareAEC ? 0 : analysis.activeChannel
 
         lock.lock()
         if _generation == generation && !_isShuttingDown && !_isCommitting {
             active = true
+            _audioBuffersReceivedCount += 1
+            _lastAudioBufferTime = now
+            let chCount = max(1, Int(buffer.format.channelCount))
+            if isHardwareAEC {
+                _lastActiveChannel = 0
+                chosenChannel = 0
+            } else if rawLevel > 0.005 {
+                _lastActiveChannel = min(analysis.activeChannel, chCount - 1)
+                chosenChannel = _lastActiveChannel
+            } else {
+                chosenChannel = min(_lastActiveChannel, chCount - 1)
+            }
             if _mode == .streaming {
-                let alpha: Float = rawLevel > _smoothedLevel ? 0.45 : 0.22
-                _smoothedLevel += (rawLevel - _smoothedLevel) * alpha
-                if now - _lastMeterTime >= Self.minMeterInterval {
-                    _lastMeterTime = now
-                    emitLevel = _smoothedLevel
+                if !_didFireCaptureReadyForGeneration {
+                    _didFireCaptureReadyForGeneration = true
+                    fireCaptureReady = true
                 }
 
-                // When Hardware AEC is stripping Ari's speakers in CoreAudio, raw mic energy above 0.14
-                // for ~65ms (3 buffers) is genuine human acoustic onset -> immediately soft-duck Ari to 18%!
-                // If no real speech confirms within 480ms of quiet (cough / desk bump / "mhm"), smoothly swell back to 100%!
-                if _continuousMode && _isHardwareAECActive && _isTTSPlaybackActive && !_bargeInFiredForUtterance {
-                    if rawLevel >= 0.14 {
-                        _aecOnsetFrames += 1
-                        _aecQuietSince = 0
-                        if !_aecSoftDuckActive && _aecOnsetFrames >= 3 {
-                            _aecSoftDuckActive = true
-                            softDuckEvent = true
-                        }
-                    } else if rawLevel < 0.08 {
+                // Hard fail-safe echo gate: whenever TTS is speaking (plus 650ms acoustic tail) AND
+                // either Hardware AEC is inactive OR TTS is playing outside `SharedAECPlaybackNodes`,
+                // DO NOT feed mic buffers to `SpeechAnalyzer` and hold meter level at 0 so self-hearing is impossible!
+                if isNonAECHardGateActiveLocked(now: now) {
+                    hardGatedForNonAECTTS = true
+                    _ttsHardGateWasActive = true
+                    if _smoothedLevel > 0.001 {
+                        _smoothedLevel = 0
+                        emitLevel = 0
+                    }
+                    if _aecSoftDuckActive {
+                        _aecSoftDuckActive = false
                         _aecOnsetFrames = 0
-                        if _aecSoftDuckActive {
-                            if _aecQuietSince == 0 {
-                                _aecQuietSince = now
-                            } else if (now - _aecQuietSince) >= 0.48 {
-                                _aecSoftDuckActive = false
-                                _aecQuietSince = 0
-                                softDuckEvent = false
+                        _aecQuietSince = 0
+                        softDuckEvent = false
+                    }
+                } else {
+                    if _ttsHardGateWasActive {
+                        _ttsHardGateWasActive = false
+                        _consumedCommittedCount = _rawCommitted.count
+                        _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                        _hasUnconfirmedEchoCandidate = false
+                        _lastDisplayFinal = ""
+                        _lastDisplayVolatile = ""
+                    }
+                    let alpha: Float = rawLevel > _smoothedLevel ? 0.45 : 0.22
+                    _smoothedLevel += (rawLevel - _smoothedLevel) * alpha
+                    if now - _lastMeterTime >= Self.minMeterInterval {
+                        _lastMeterTime = now
+                        emitLevel = _smoothedLevel
+                    }
+
+                    // When Hardware AEC is stripping Ari's speakers in CoreAudio, Channel 0 energy above 0.14
+                    // for ~65ms (3 buffers) is genuine human acoustic onset -> immediately soft-duck Ari to 18%!
+                    // If no real speech confirms within 480ms of quiet (cough / desk bump / "mhm"), smoothly swell back to 100%!
+                    if _continuousMode && _isHardwareAECActive && _ttsUsingSharedAEC && _isTTSPlaybackActive && !_bargeInFiredForUtterance {
+                        if rawLevel >= 0.14 {
+                            _aecOnsetFrames += 1
+                            _aecQuietSince = 0
+                            if !_aecSoftDuckActive && _aecOnsetFrames >= 3 {
+                                _aecSoftDuckActive = true
+                                softDuckEvent = true
+                            }
+                        } else if rawLevel < 0.08 {
+                            _aecOnsetFrames = 0
+                            if _aecSoftDuckActive {
+                                if _aecQuietSince == 0 {
+                                    _aecQuietSince = now
+                                } else if (now - _aecQuietSince) >= 0.48 {
+                                    _aecSoftDuckActive = false
+                                    _aecQuietSince = 0
+                                    softDuckEvent = false
+                                }
                             }
                         }
+                    } else if _aecSoftDuckActive {
+                        _aecSoftDuckActive = false
+                        _aecOnsetFrames = 0
+                        _aecQuietSince = 0
+                        softDuckEvent = false
                     }
-                } else if _aecSoftDuckActive {
-                    _aecSoftDuckActive = false
-                    _aecOnsetFrames = 0
-                    _aecQuietSince = 0
-                    softDuckEvent = false
                 }
             }
         }
         lock.unlock()
 
         guard active else { return }
+        if fireCaptureReady {
+            emitCaptureReady()
+        }
         if let duck = softDuckEvent {
             let cb = withLock { _onAcousticSoftDuckChanged }
             DispatchQueue.main.async { cb?(duck) }
@@ -2045,31 +2550,35 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         if let level = emitLevel {
             emitAudioLevel(level)
         }
+        if hardGatedForNonAECTTS {
+            return
+        }
 
         // 2. Convert (or copy) buffer cleanly into `targetFormat` and feed `SpeechAnalyzer`
         let outputBuffer: AVAudioPCMBuffer
         if let converter {
+            var activeConverter = converter
             let sourceBuffer: AVAudioPCMBuffer
             if let monoFormat = fallbackMonoFormat {
-                guard let srcChannels = buffer.floatChannelData,
-                      let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength),
-                      let dstChannels = monoBuffer.floatChannelData else {
+                if let extracted = Self.extractMonoFloat32Buffer(
+                    from: buffer,
+                    channel: chosenChannel,
+                    monoFormat: monoFormat
+                ) {
+                    sourceBuffer = extracted
+                } else if !isHardwareAEC,
+                          let direct = directFallbackConverter ?? AVAudioConverter(from: buffer.format, to: targetFormat) {
+                    // Clean fallback for exotic PCM formats ONLY when Hardware AEC is inactive.
+                    // Under Hardware AEC, NEVER feed multichannel buffer directly (would leak channels 1..8 echo!).
+                    activeConverter = direct
+                    sourceBuffer = buffer
+                } else {
                     return
                 }
-                let frameCount = Int(buffer.frameLength)
-                monoBuffer.frameLength = buffer.frameLength
-                if buffer.format.isInterleaved {
-                    let stride = max(1, Int(buffer.format.channelCount))
-                    let src = srcChannels[0]
-                    let dst = dstChannels[0]
-                    for idx in 0..<frameCount {
-                        dst[idx] = src[idx * stride]
-                    }
-                } else {
-                    dstChannels[0].update(from: srcChannels[0], count: frameCount)
-                }
-                sourceBuffer = monoBuffer
             } else {
+                if isHardwareAEC && buffer.format.channelCount > 1 {
+                    return
+                }
                 sourceBuffer = buffer
             }
 
@@ -2084,7 +2593,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
             var provided = false
             var conversionError: NSError?
-            let status = converter.convert(to: converted, error: &conversionError) { _, outStatus in
+            let status = activeConverter.convert(to: converted, error: &conversionError) { _, outStatus in
                 if provided {
                     outStatus.pointee = .noDataNow
                     return nil
@@ -2129,7 +2638,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
     }
 
-    private func tearDownEngineOnAudioQueue() {
+    private func tearDownEngineOnAudioQueue(ifGenerationLessThan minKeepGeneration: UInt64? = nil) {
+        if let minKeep = minKeepGeneration, _engine != nil, _engineGeneration >= minKeep {
+            // A newer generation's engine is already installed — never tear it down from a stale cleanup!
+            return
+        }
         _pendingConfigRecycleWork?.cancel()
         _pendingConfigRecycleWork = nil
         if let obs = _engineConfigObserver {
@@ -2154,6 +2667,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
         engine.reset()
         _engine = nil
+        _engineGeneration = 0
         _engineUsingBuiltInOverride = false
     }
 
@@ -2161,10 +2675,13 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         generation: UInt64,
         targetMode: VoiceListeningMode,
         message: String,
-        triggerFallback: Bool
+        triggerFallback: Bool,
+        isMicrophonePermissionDenied: Bool = false
     ) {
-        let wasCurrent = withLock { () -> Bool in
-            guard _generation == generation else { return false }
+        let detached: (startupTask: Task<Void, Never>?, box: AnyObject?)? = withLock {
+            guard _generation == generation else { return nil }
+            let oldTask = _startupTask
+            let oldBox = _analyzerSessionBox
             _pendingRestartAfterCommit = nil
             _generation &+= 1
             _mode = .idle
@@ -2174,16 +2691,24 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _isCommitting = false
             _analyzerSessionBox = nil
             _startupTask = nil
+            _configChangeGuard.reset()
+            _transcriberRecoveryAttemptedForSession = false
             resetTranscriptTrackingLocked()
-            return true
+            return (oldTask, oldBox)
         }
-        guard wasCurrent else { return }
+        guard let detached else { return }
+
+        detached.startupTask?.cancel()
+        if #available(macOS 26.0, *), let handle = detached.box as? AnalyzerSessionHandle {
+            handle.cancelImmediately()
+        }
 
         if targetMode == .streaming {
             restoreSystemAudio()
         }
+        let nextGeneration = generation &+ 1
         audioQueue.async { [weak self] in
-            self?.tearDownEngineOnAudioQueue()
+            self?.tearDownEngineOnAudioQueue(ifGenerationLessThan: nextGeneration)
         }
         stopWatchdog()
         emitAudioLevel(0)
@@ -2193,6 +2718,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         if triggerFallback {
             emitFallbackRequired(message)
         } else if !message.isEmpty {
+            emitError(message, isMicrophonePermissionDenied: isMicrophonePermissionDenied)
             emitStatusChange(message)
         }
     }
@@ -2266,6 +2792,30 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
     }
 
+    private func emitCaptureReady() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onCaptureReady }
+            cb?()
+        }
+    }
+
+    private func emitCaptureLost() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onCaptureLost }
+            cb?()
+        }
+    }
+
+    private func emitError(_ message: String, isMicrophonePermissionDenied: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let cb = self.withLock { self._onError }
+            cb?(message, isMicrophonePermissionDenied)
+        }
+    }
+
     private func emitFallbackRequired(_ reason: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -2305,31 +2855,141 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         return copy
     }
 
-    private static func normalizedRMSLevel(buffer: AVAudioPCMBuffer) -> Float {
+    private static func analyzeBufferRMSAndChannel(
+        buffer: AVAudioPCMBuffer,
+        pinToChannelZero: Bool
+    ) -> VoiceAudioDSP.ChannelEnergyAnalysis {
         let count = Int(buffer.frameLength)
-        guard count > 0 else { return 0 }
-
-        var sumSquares: Double = 0
-        if let floatPtr = buffer.floatChannelData?[0] {
-            for i in 0..<count {
-                let s = Double(floatPtr[i])
-                sumSquares += s * s
-            }
-        } else if let int16Ptr = buffer.int16ChannelData?[0] {
-            let invScale = 1.0 / 32768.0
-            for i in 0..<count {
-                let s = Double(int16Ptr[i]) * invScale
-                sumSquares += s * s
-            }
-        } else {
-            return 0
+        let chCount = Int(buffer.format.channelCount)
+        guard count > 0, chCount > 0 else {
+            return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
         }
 
-        let rms = sqrt(sumSquares / Double(count))
-        guard rms > 1e-5 else { return 0 }
-        let db = 20.0 * log10(rms)
-        let normalized = (db + 50.0) / 44.0
-        return Float(min(max(normalized, 0.0), 1.0))
+        switch buffer.format.commonFormat {
+        case .pcmFormatFloat32:
+            guard let floatData = buffer.floatChannelData else {
+                return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
+            }
+            if buffer.format.isInterleaved {
+                return VoiceAudioDSP.analyzeInterleavedFloat32(
+                    floatData[0],
+                    frameCount: count,
+                    channelCount: chCount,
+                    pinToChannelZero: pinToChannelZero
+                )
+            }
+            var ptrs: [UnsafePointer<Float>] = []
+            let limit = pinToChannelZero ? 1 : chCount
+            ptrs.reserveCapacity(limit)
+            for ch in 0..<limit {
+                ptrs.append(UnsafePointer(floatData[ch]))
+            }
+            return VoiceAudioDSP.analyzeFloat32(channelPointers: ptrs, frameCount: count, pinToChannelZero: pinToChannelZero)
+
+        case .pcmFormatInt16:
+            guard let int16Data = buffer.int16ChannelData else {
+                return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
+            }
+            if buffer.format.isInterleaved {
+                return VoiceAudioDSP.analyzeInterleavedInt16(
+                    int16Data[0],
+                    frameCount: count,
+                    channelCount: chCount,
+                    pinToChannelZero: pinToChannelZero
+                )
+            }
+            var ptrs: [UnsafePointer<Int16>] = []
+            let limit = pinToChannelZero ? 1 : chCount
+            ptrs.reserveCapacity(limit)
+            for ch in 0..<limit {
+                ptrs.append(UnsafePointer(int16Data[ch]))
+            }
+            return VoiceAudioDSP.analyzeInt16(channelPointers: ptrs, frameCount: count, pinToChannelZero: pinToChannelZero)
+
+        case .pcmFormatInt32:
+            guard let int32Data = buffer.int32ChannelData else {
+                return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
+            }
+            if buffer.format.isInterleaved {
+                return VoiceAudioDSP.analyzeInterleavedInt32(
+                    int32Data[0],
+                    frameCount: count,
+                    channelCount: chCount,
+                    pinToChannelZero: pinToChannelZero
+                )
+            }
+            var ptrs: [UnsafePointer<Int32>] = []
+            let limit = pinToChannelZero ? 1 : chCount
+            ptrs.reserveCapacity(limit)
+            for ch in 0..<limit {
+                ptrs.append(UnsafePointer(int32Data[ch]))
+            }
+            return VoiceAudioDSP.analyzeInt32(channelPointers: ptrs, frameCount: count, pinToChannelZero: pinToChannelZero)
+
+        default:
+            return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
+        }
+    }
+
+    private static func extractMonoFloat32Buffer(
+        from buffer: AVAudioPCMBuffer,
+        channel: Int,
+        monoFormat: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
+        let frameCount = Int(buffer.frameLength)
+        let chCount = max(1, Int(buffer.format.channelCount))
+        let safeChannel = max(0, min(channel, chCount - 1))
+        guard frameCount > 0,
+              let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: buffer.frameLength),
+              let dst = monoBuffer.floatChannelData?[0] else {
+            return nil
+        }
+
+        switch buffer.format.commonFormat {
+        case .pcmFormatFloat32:
+            guard let srcChannels = buffer.floatChannelData else { return nil }
+            if buffer.format.isInterleaved {
+                let src = srcChannels[0]
+                for i in 0..<frameCount {
+                    dst[i] = src[i * chCount + safeChannel]
+                }
+            } else {
+                dst.update(from: srcChannels[safeChannel], count: frameCount)
+            }
+        case .pcmFormatInt16:
+            guard let srcChannels = buffer.int16ChannelData else { return nil }
+            let invScale: Float = 1.0 / 32768.0
+            if buffer.format.isInterleaved {
+                let src = srcChannels[0]
+                for i in 0..<frameCount {
+                    dst[i] = Float(src[i * chCount + safeChannel]) * invScale
+                }
+            } else {
+                let src = srcChannels[safeChannel]
+                for i in 0..<frameCount {
+                    dst[i] = Float(src[i]) * invScale
+                }
+            }
+        case .pcmFormatInt32:
+            guard let srcChannels = buffer.int32ChannelData else { return nil }
+            let invScale: Float = 1.0 / 2_147_483_648.0
+            if buffer.format.isInterleaved {
+                let src = srcChannels[0]
+                for i in 0..<frameCount {
+                    dst[i] = Float(src[i * chCount + safeChannel]) * invScale
+                }
+            } else {
+                let src = srcChannels[safeChannel]
+                for i in 0..<frameCount {
+                    dst[i] = Float(src[i]) * invScale
+                }
+            }
+        default:
+            return nil
+        }
+
+        monoBuffer.frameLength = buffer.frameLength
+        return monoBuffer
     }
 
     /// Synthesizes a crisp 45ms 48 kHz mono 16-bit PCM glassy harmonic chime in memory.

@@ -242,6 +242,10 @@ public enum KeyboardFocusNavigator {
             return "voice-mode-mute"
         case .voiceModeOrbTap:
             return "voice-mode-orb"
+        case .openMicrophoneSettings:
+            return "open-microphone-settings"
+        case .dismissAmbientDialogue:
+            return "dismiss-ambient-dialogue"
         case .tapCompanionOrb:
             return "companion-orb"
         case .toggleOrbQuickMenu:
@@ -616,6 +620,9 @@ public enum KeyboardFocusNavigator {
                  .voiceModeTogglePeek,
                  .voiceModeCyclePersona,
                  .triggerVoicePulse,
+                 .openMicrophoneSettings,
+                 .dismissAmbientDialogue,
+                 .toggleDeckFan,
                  .voiceModeOpenFlowItem,
                  .voiceModeNextFlowItem,
                  .snoozeFlowItem,

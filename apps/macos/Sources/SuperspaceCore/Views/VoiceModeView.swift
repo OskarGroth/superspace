@@ -122,70 +122,80 @@ public enum VoiceModeView {
         return nil
     }
 
+    private struct ResolvedDecisionArtifact {
+        let artifactId: String
+        let artifactRevision: Int
+        let title: String
+        let summary: String
+        let options: [VoiceDecisionOptionChoice]
+    }
+
+    private static func resolvedOpenDecisionArtifact(
+        for item: FlowItemModel,
+        state: WorkspaceState
+    ) -> ResolvedDecisionArtifact? {
+        guard item.kind == .decision,
+              let artId = item.artifactId,
+              let art = state.resolvedSpaceArtifact(id: artId),
+              String(art.revision) == item.revision,
+              let payload = DecisionPayloadModel.parse(from: art.content),
+              payload.resolvedAt == nil && payload.withdrawnAt == nil else {
+            return nil
+        }
+        let resolvedOptions = payload.options.prefix(3).map {
+            VoiceDecisionOptionChoice(id: $0.id, label: $0.label, recommended: $0.recommended)
+        }
+        guard !resolvedOptions.isEmpty else { return nil }
+        var resolvedTitle = item.title.isEmpty ? item.sessionTitle : item.title
+        var resolvedSummary = item.summary.isEmpty ? item.sessionTitle : item.summary
+        if !payload.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedTitle = payload.question
+        }
+        if let reason = payload.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            resolvedSummary = reason
+        }
+        return ResolvedDecisionArtifact(
+            artifactId: art.id,
+            artifactRevision: art.revision,
+            title: resolvedTitle,
+            summary: resolvedSummary,
+            options: resolvedOptions
+        )
+    }
+
+    /// Returns strictly the genuinely open `.decision` flow items backed by an unresolved decision artifact
+    /// with concrete selectable options (`!options.isEmpty`). Never includes `.outcome` or passive chat replies.
+    public static func eligibleCompanionDecisions(state: WorkspaceState) -> [FlowItemModel] {
+        guard let snap = state.effectiveFlowSnapshot else { return [] }
+        return snap.decisions.filter { resolvedOpenDecisionArtifact(for: $0, state: state) != nil }
+    }
+
     /// Resolves the calm, single-focus Companion Card target for Voice Mode.
-    /// Priority 1: `state.currentFocusedFlowItem` ONLY when `.decision` or `.outcome`
-    ///             (runtime approvals use full `ApprovalCardView` and NEVER surface here).
-    /// Priority 2: First `"ready"` highlight in `digest.highlights`.
+    /// Surfaces STRICTLY genuinely open `.decision` items with concrete unresolved `options`
+    /// (`!resolvedOptions.isEmpty`). NEVER surfaces `.outcome` items, `"ready"` highlights,
+    /// passive chat replies, or runtime tool approvals (which use `ApprovalCardView`).
     public static func resolveCompanionTarget(state: WorkspaceState) -> VoiceModeCompanionTarget? {
-        guard let snap = state.effectiveFlowSnapshot else { return nil }
-        let eligibleFlowItems = snap.decisions.filter { $0.kind == .decision || $0.kind == .outcome }
-        if let focused = state.currentFocusedFlowItem,
-           (focused.kind == .decision || focused.kind == .outcome) {
-            let tag = (focused.kind == .decision) ? "Open decision" : "Ready to review"
-            var resolvedArtId: String? = nil
-            var resolvedArtRev: Int? = nil
-            var resolvedOptions: [VoiceDecisionOptionChoice] = []
-            var resolvedTitle = focused.title.isEmpty ? focused.sessionTitle : focused.title
-            var resolvedSummary = focused.summary.isEmpty ? focused.sessionTitle : focused.summary
-            if focused.kind == .decision,
-               let artId = focused.artifactId,
-               let art = state.resolvedSpaceArtifact(id: artId),
-               String(art.revision) == focused.revision,
-               let payload = DecisionPayloadModel.parse(from: art.content),
-               payload.resolvedAt == nil && payload.withdrawnAt == nil {
-                resolvedArtId = art.id
-                resolvedArtRev = art.revision
-                resolvedOptions = payload.options.prefix(3).map {
-                    VoiceDecisionOptionChoice(id: $0.id, label: $0.label, recommended: $0.recommended)
-                }
-                if !payload.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    resolvedTitle = payload.question
-                }
-                if let reason = payload.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
-                    resolvedSummary = reason
-                }
-            }
-            return VoiceModeCompanionTarget(
-                id: focused.id,
-                sessionId: focused.sessionId,
-                kindTag: tag,
-                isReadyTone: focused.kind == .outcome,
-                projectName: focused.projectName,
-                title: resolvedTitle,
-                summary: resolvedSummary,
-                revision: focused.revision,
-                isActionableFlowItem: true,
-                canCycleNext: eligibleFlowItems.count > 1,
-                artifactId: resolvedArtId,
-                artifactRevision: resolvedArtRev,
-                options: resolvedOptions
-            )
+        let eligibleFlowItems = eligibleCompanionDecisions(state: state)
+        guard !eligibleFlowItems.isEmpty else { return nil }
+        guard let focused = state.currentFocusedFlowItem,
+              let resolved = resolvedOpenDecisionArtifact(for: focused, state: state) else {
+            return nil
         }
-        if let readyHighlight = snap.digest?.highlights.first(where: { $0.kind == "ready" }) {
-            return VoiceModeCompanionTarget(
-                id: readyHighlight.id,
-                sessionId: readyHighlight.sessionId,
-                kindTag: "Ready to review",
-                isReadyTone: true,
-                projectName: readyHighlight.projectName,
-                title: readyHighlight.title,
-                summary: readyHighlight.summary,
-                revision: nil,
-                isActionableFlowItem: false,
-                canCycleNext: false
-            )
-        }
-        return nil
+        return VoiceModeCompanionTarget(
+            id: focused.id,
+            sessionId: focused.sessionId,
+            kindTag: "Open decision",
+            isReadyTone: false,
+            projectName: focused.projectName,
+            title: resolved.title,
+            summary: resolved.summary,
+            revision: focused.revision,
+            isActionableFlowItem: true,
+            canCycleNext: eligibleFlowItems.count > 1,
+            artifactId: resolved.artifactId,
+            artifactRevision: resolved.artifactRevision,
+            options: resolved.options
+        )
     }
 
     public static func render(
@@ -399,8 +409,12 @@ public enum VoiceModeView {
             : min(244, max(148, min(stageW * (peekT > 0.2 ? 0.50 : 0.30), clampedOrbH * 0.44)))
         let entranceScale: Float = 0.86 + 0.14 * smoothstep(0.25, 1.0, voiceT)
         let effectiveAudio = state.effectiveAudioLevelForDisplayedOrb()
-        // Subtle organic breath swell when speaking or listening (kept calm during showcase beats)
-        let activelyVoicing = !state.skyOrbAnimator.isShowcaseRunning && (state.hasLiveVoiceTranscript || state.isSpeakingReply || (state.voiceRecording && !state.voiceModeMuted && state.livePhase != "working"))
+        // Subtle organic breath swell when speaking or listening live (kept calm during connecting/error/showcase beats)
+        let activelyVoicing = !state.skyOrbAnimator.isShowcaseRunning && (
+            state.hasLiveVoiceTranscript
+                || state.isSpeakingReply
+                || (state.voiceRecording && state.voiceCaptureActive && !state.voiceModeMuted && state.voiceModeErrorMessage == nil && state.livePhase != "working")
+        )
         let audioSwell: Float = activelyVoicing ? (1.0 + min(0.055, effectiveAudio * 0.055)) : 1.0
         let tapRecoil: Float = max(0.88, min(1.10, 1.0 + Float(state.orbTapRecoilSpring.position) * 0.075))
         let orbSize = min(clampedOrbH * 0.90, baseOrbSize * entranceScale * audioSwell * tapRecoil)
@@ -455,14 +469,28 @@ public enum VoiceModeView {
             ? (drawVoiceOrb ? (orbY + orbSize + 10) : (usableTop + 6))
             : (orbY + orbSize + 24)
         let hasRoomForStatus = !hasApprovalCard || (rawAvailableH >= 24 && (statusY + 18 <= orbRegionBottom))
+        var statusExtraBottomH: Float = 0
         if hasRoomForStatus {
-            let statusInfo = currentStatusLine(state: state)
-            let statusW = Float(atlas.measureWidth(text: statusInfo.text, role: .medium, sizePt: 13.0))
-            let hasDot = statusInfo.dotColor != nil
-            let dotSpan: Float = hasDot ? 13 : 0
+            let statusInfo = resolvedStatusLine(state: state)
+            let maxStatusW = max(120, stageW - 56)
+            let clippedStatus = truncateText(statusInfo.text, maxWidth: maxStatusW - 16, role: .medium, sizePt: 13.0, atlas: atlas)
+            let statusW = Float(atlas.measureWidth(text: clippedStatus, role: .medium, sizePt: 13.0))
+            let dotColor: SIMD4<Float>? = {
+                if statusInfo.isAmber {
+                    return SIMD4<Float>(0.98, 0.68, 0.24, 1.0)
+                }
+                if statusInfo.isError {
+                    return mixColor(SIMD4<Float>(1.00, 0.52, 0.42, 1.0), SIMD4<Float>(0.84, 0.24, 0.18, 1.0), light)
+                }
+                if statusInfo.hasListeningDot {
+                    return SIMD4<Float>(0.98, 0.44, 0.36, 1.0)
+                }
+                return nil
+            }()
+            let dotSpan: Float = (dotColor != nil) ? 13 : 0
             let totalStatusW = statusW + dotSpan
             let statusX = orbCenterX - totalStatusW * 0.5
-            if let dotCol = statusInfo.dotColor {
+            if let dotCol = dotColor {
                 ctx.addSolidRect(
                     x: statusX,
                     y: statusY + 5.5,
@@ -475,15 +503,72 @@ public enum VoiceModeView {
                     opacity: 0.92 * alpha
                 )
             }
+            let statusTextColor: SIMD4<Float> = {
+                if statusInfo.isAmber { return pal.warnAmber }
+                if statusInfo.isError {
+                    return mixColor(SIMD4<Float>(1.00, 0.64, 0.54, 1.0), SIMD4<Float>(0.78, 0.22, 0.16, 1.0), light)
+                }
+                return pal.textMuted
+            }()
             ctx.drawLine(
-                statusInfo.text,
+                clippedStatus,
                 x: statusX + dotSpan,
                 y: statusY,
                 role: .medium,
                 sizePt: 13.0,
-                color: statusInfo.isAmber ? pal.warnAmber : pal.textMuted,
-                opacity: (statusInfo.isAmber ? 0.96 : 0.90) * alpha
+                color: statusTextColor,
+                opacity: (statusInfo.isAmber || statusInfo.isError ? 0.96 : 0.90) * alpha
             )
+            ctx.addAXStaticText(
+                id: "voice:status",
+                region: .voiceMode,
+                text: statusInfo.text,
+                rectPt: CGRect(x: CGFloat(statusX), y: CGFloat(statusY), width: CGFloat(totalStatusW), height: 18),
+                isHeading: false
+            )
+
+            // Quiet borderless "Open Settings" pill right below status when microphone permission is denied
+            if statusInfo.showsOpenSettingsAction && !hasApprovalCard && (statusY + 54 <= dockY) {
+                let settingsLabel = "Open Settings"
+                let pillW = Float(atlas.measureWidth(text: settingsLabel, role: .medium, sizePt: 12.0)) + 24
+                let pillH: Float = 26
+                let pillX = orbCenterX - pillW * 0.5
+                let pillY = statusY + 24
+                let pillFill = mixColor(
+                    SIMD4<Float>(1.0, 1.0, 1.0, 0.12),
+                    SIMD4<Float>(0.07, 0.07, 0.08, 0.09),
+                    light
+                )
+                ctx.addSolidRect(
+                    x: pillX,
+                    y: pillY,
+                    w: pillW,
+                    h: pillH,
+                    radius: 13,
+                    fill: pillFill,
+                    border: .zero,
+                    borderWidth: 0,
+                    opacity: 0.95 * alpha
+                )
+                ctx.drawLine(
+                    settingsLabel,
+                    x: pillX + 12,
+                    y: pillY + 6,
+                    role: .medium,
+                    sizePt: 12.0,
+                    color: pal.textPrimary,
+                    opacity: 0.94 * alpha
+                )
+                if interactive {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: CGRect(x: CGFloat(pillX), y: CGFloat(pillY), width: CGFloat(pillW), height: CGFloat(pillH)),
+                        action: .openMicrophoneSettings,
+                        accessibilityLabel: "Open Settings",
+                        region: .voiceMode
+                    ))
+                }
+                statusExtraBottomH = 34
+            }
         }
 
         // 4. Live Dictation, Subtle Editorial Captions & Floating Liquid Glass Companion Focus Card
@@ -492,8 +577,9 @@ public enum VoiceModeView {
         let hasDirectOptions = (companionCandidate?.artifactId != nil && !(companionCandidate?.options.isEmpty ?? true))
         let directOptionCount = hasDirectOptions ? min(3, companionCandidate?.options.count ?? 0) : 0
         let companionCardH: Float = hasDirectOptions ? (96 + Float(directOptionCount) * 38 + 38) : 106
-        let showCompanionCard = (companionCandidate != nil) && (dockY - statusY >= (companionCardH + 32))
-        let captionTopY = statusY + 28
+        let effectiveStatusBottomY = statusY + statusExtraBottomH
+        let showCompanionCard = (companionCandidate != nil) && (dockY - effectiveStatusBottomY >= (companionCardH + 32))
+        let captionTopY = effectiveStatusBottomY + 28
         let companionMinBottomGap: Float = 22
         let maxCaptionBottomY = showCompanionCard ? (dockY - companionCardH - companionMinBottomGap - 16) : (dockY - 20)
         var drawnCaptionBottomY: Float? = nil
@@ -528,10 +614,10 @@ public enum VoiceModeView {
                 let maxCardY = dockY - companionCardH - companionMinBottomGap
                 let preferredCardY: Float = {
                     if let capBottom = drawnCaptionBottomY {
-                        return min(maxCardY, max(statusY + 34, capBottom + 18))
+                        return min(maxCardY, max(effectiveStatusBottomY + 24, capBottom + 18))
                     }
-                    let freeSpace = max(0, dockY - statusY - companionCardH - companionMinBottomGap)
-                    return min(maxCardY, statusY + min(68, max(32, freeSpace * 0.34)))
+                    let freeSpace = max(0, dockY - effectiveStatusBottomY - companionCardH - companionMinBottomGap)
+                    return min(maxCardY, effectiveStatusBottomY + min(68, max(24, freeSpace * 0.34)))
                 }()
                 renderCompanionFocusCard(
                     ctx: ctx,
@@ -555,7 +641,7 @@ public enum VoiceModeView {
 
         // Left button: Mic / Mute / Interrupt
         let micRect = CGRect(x: CGFloat(dockLeft), y: CGFloat(dockY), width: CGFloat(btnSize), height: CGFloat(btnSize))
-        let isHotMic = state.voiceRecording && !state.voiceModeMuted
+        let isHotMic = state.voiceRecording && state.voiceCaptureActive && !state.voiceModeMuted && state.voiceModeErrorMessage == nil
         let showCoralMic = state.hasLiveVoiceTranscript || (isHotMic && !state.isSpeakingReply && state.livePhase != "working" && state.livePhase != "starting")
         let micBg: SIMD4<Float>
         if showCoralMic {
@@ -1122,6 +1208,30 @@ public enum VoiceModeView {
 
     // MARK: - Pure-Metal Vector Glyphs
 
+    /// Computes the 3 acoustic bar heights for a given perceptual audio level `[0, 1]` and time.
+    /// When `level <= 0.015`, returns calm flat static dot-bars (~2.6–3.0pt) with ZERO fake sine-wave motion.
+    public static func acousticBarHeights(
+        level: Float,
+        time: Float,
+        barWidth: Float = 2.6,
+        maxBarHeight: Float = 18.0
+    ) -> [Float] {
+        let clamped = max(0.0, min(1.0, level))
+        let flatH = max(barWidth, min(3.0, maxBarHeight * 0.17))
+        if clamped <= 0.015 {
+            return [flatH, flatH, flatH]
+        }
+        let active = min(1.0, (clamped - 0.015) / 0.985)
+        let p0 = 0.5 + 0.5 * sin(time * 7.2)
+        let p1 = 0.5 + 0.5 * sin(time * 8.6 + 1.4)
+        let p2 = 0.5 + 0.5 * sin(time * 6.8 + 2.7)
+        let minActiveH = max(flatH, maxBarHeight * 0.24)
+        let h0 = minActiveH + (maxBarHeight * 0.68 - minActiveH) * active * (0.55 + 0.45 * p0)
+        let h1 = minActiveH + (maxBarHeight - minActiveH) * active * (0.58 + 0.42 * p1)
+        let h2 = minActiveH + (maxBarHeight * 0.68 - minActiveH) * active * (0.55 + 0.45 * p2)
+        return [h0, h1, h2]
+    }
+
     /// Draws 3 minimalist rounded acoustic bars (shared aesthetic for Voice Mode button & active mic).
     public static func drawAcousticBars(
         ctx: RenderContext,
@@ -1135,15 +1245,12 @@ public enum VoiceModeView {
         barSpacing: Float = 5.6,
         maxBarHeight: Float = 18.0
     ) {
-        let clamped = max(0.0, min(1.0, level))
-        let p0 = 0.5 + 0.5 * sin(time * 7.2)
-        let p1 = 0.5 + 0.5 * sin(time * 8.6 + 1.4)
-        let p2 = 0.5 + 0.5 * sin(time * 6.8 + 2.7)
-        let minH = max(4.5, maxBarHeight * 0.28)
-        let h0 = minH + (maxBarHeight * 0.68 - minH) * (0.28 + 0.72 * clamped) * (0.55 + 0.45 * p0)
-        let h1 = minH + (maxBarHeight - minH) * (0.35 + 0.65 * clamped) * (0.58 + 0.42 * p1)
-        let h2 = minH + (maxBarHeight * 0.68 - minH) * (0.28 + 0.72 * clamped) * (0.55 + 0.45 * p2)
-        let heights = [h0, h1, h2]
+        let heights = acousticBarHeights(
+            level: level,
+            time: time,
+            barWidth: barWidth,
+            maxBarHeight: maxBarHeight
+        )
         let r = barWidth * 0.5
         for i in 0..<3 {
             let h = heights[i]
@@ -1232,59 +1339,86 @@ public enum VoiceModeView {
 
     // MARK: - Helpers
 
-    private struct StatusLine {
-        let text: String
-        let dotColor: SIMD4<Float>?
-        let isAmber: Bool
+    public struct StatusLine: Equatable, Sendable {
+        public let text: String
+        public let hasListeningDot: Bool
+        public let isAmber: Bool
+        public let isError: Bool
+        public let showsOpenSettingsAction: Bool
+
+        public init(
+            text: String,
+            hasListeningDot: Bool = false,
+            isAmber: Bool = false,
+            isError: Bool = false,
+            showsOpenSettingsAction: Bool = false
+        ) {
+            self.text = text
+            self.hasListeningDot = hasListeningDot
+            self.isAmber = isAmber
+            self.isError = isError
+            self.showsOpenSettingsAction = showsOpenSettingsAction
+        }
     }
 
-    private static func currentStatusLine(state: WorkspaceState) -> StatusLine {
+    /// Resolves the honest Voice Mode status line:
+    /// - Never claims red `● Listening` until `voiceCaptureActive == true` (real mic frames flowing) or live dictation arrived.
+    /// - Surfaces setup progress (`Connecting…`, `Preparing on-device voice model…`) and persistent errors directly.
+    public static func resolvedStatusLine(state: WorkspaceState) -> StatusLine {
         if !state.pendingRequests.isEmpty || state.livePendingCount > 0 {
-            return StatusLine(
-                text: "Needs your input",
-                dotColor: SIMD4<Float>(0.98, 0.68, 0.24, 1.0),
-                isAmber: true
-            )
+            return StatusLine(text: "Needs your input", isAmber: true)
         }
         if state.hasLiveVoiceTranscript {
-            return StatusLine(
-                text: "Listening · Tap orb to send",
-                dotColor: SIMD4<Float>(0.98, 0.44, 0.36, 1.0),
-                isAmber: false
-            )
+            return StatusLine(text: "Listening · Tap orb to send", hasListeningDot: true)
         }
         if let beatLabel = state.skyOrbAnimator.activeBeatLabel, !beatLabel.isEmpty {
-            return StatusLine(text: beatLabel, dotColor: nil, isAmber: false)
+            return StatusLine(text: beatLabel)
         }
-        let interruptHint = state.voiceModeMuted ? "Tap mic to interrupt" : "Talk to interrupt"
+        // Persistent capture errors (including Microphone permission denied) take precedence over
+        // speaking/working hints so `Open Settings` is never hidden and we never tell the user "Talk to interrupt" without a mic!
+        if let errorMsg = state.voiceModeErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !errorMsg.isEmpty {
+            return StatusLine(
+                text: errorMsg,
+                isError: true,
+                showsOpenSettingsAction: state.voiceModeNeedsMicPermission
+            )
+        }
+        let canSpeakToInterrupt = !state.voiceModeMuted && state.voiceCaptureActive
+        let interruptHint = canSpeakToInterrupt ? "Talk to interrupt" : "Tap orb to interrupt"
         if state.isSpeakingReply {
             return StatusLine(
-                text: state.voiceModeMuted ? "Speaking · Tap mic to interrupt" : "Speaking · Just talk to interrupt",
-                dotColor: nil,
-                isAmber: false
+                text: canSpeakToInterrupt ? "Speaking · Just talk to interrupt" : "Speaking · Tap orb to interrupt"
             )
         }
         if state.livePhase == "working" || state.livePhase == "starting" {
             if let tool = state.liveActiveTools.last {
                 let label = humanizeToolName(tool.name)
-                return StatusLine(text: "\(label) · \(interruptHint)", dotColor: nil, isAmber: false)
+                return StatusLine(text: "\(label) · \(interruptHint)")
             }
             if let firstActive = state.activeToolNames.last {
-                return StatusLine(text: "\(humanizeToolName(firstActive)) · \(interruptHint)", dotColor: nil, isAmber: false)
+                return StatusLine(text: "\(humanizeToolName(firstActive)) · \(interruptHint)")
             }
-            return StatusLine(text: "Thinking… · \(interruptHint)", dotColor: nil, isAmber: false)
+            return StatusLine(text: "Thinking… · \(interruptHint)")
         }
         if state.voiceModeMuted {
-            return StatusLine(text: "Muted · Tap mic to talk", dotColor: nil, isAmber: false)
+            return StatusLine(text: "Muted · Tap mic to talk")
         }
+        let setupNote = state.voiceModeSetupStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
         if state.voiceRecording {
-            return StatusLine(
-                text: "Listening",
-                dotColor: SIMD4<Float>(0.98, 0.44, 0.36, 1.0),
-                isAmber: false
-            )
+            if !state.voiceCaptureActive {
+                let connectingText = (setupNote?.isEmpty == false) ? setupNote! : "Connecting…"
+                return StatusLine(text: connectingText, hasListeningDot: false)
+            }
+            if let note = setupNote, !note.isEmpty {
+                return StatusLine(text: "Listening · \(note)", hasListeningDot: true)
+            }
+            return StatusLine(text: "Listening", hasListeningDot: true)
         }
-        return StatusLine(text: "Ready · Tap orb or mic", dotColor: nil, isAmber: false)
+        if let note = setupNote, !note.isEmpty {
+            return StatusLine(text: note)
+        }
+        return StatusLine(text: "Ready · Tap orb or mic")
     }
 
     private static func humanizeToolName(_ raw: String) -> String {
