@@ -34,6 +34,7 @@ export const SUPERSPACE_TOOLS = [
   'desktop_targets',
   'desktop_observe',
   'desktop_act',
+  'desktop_point',
 ] as const;
 export type SuperspaceToolName = (typeof SUPERSPACE_TOOLS)[number];
 
@@ -1595,6 +1596,43 @@ export type DesktopAllowedKey = (typeof DESKTOP_ALLOWED_KEYS)[number];
 
 export interface DesktopControlSettings {
   allowDesktopMode: boolean;
+  mlxPointerEnabled: boolean;
+  mlxPointerURL?: string;
+}
+
+export type DesktopPointSource = 'mlx_pointer' | 'vision_ocr' | 'ax_fallback';
+
+export interface DesktopPointResult {
+  ok: boolean;
+  grantId: string;
+  frameId: string;
+  x: number;
+  y: number;
+  confidence: number;
+  source: DesktopPointSource;
+  matchedText?: string;
+  label?: string;
+  verifiedWithinPt?: boolean;
+  matchedRef?: number;
+  distancePt?: number;
+}
+
+export interface DesktopPeekResult {
+  ok: boolean;
+  frameId: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  bytes: number;
+  width?: number;
+  height?: number;
+}
+
+export interface DesktopRemoteRpcEnvelope {
+  op: 'req' | 'event';
+  reqId?: string;
+  method?: 'list_targets' | 'observe' | 'act' | 'point' | 'peek';
+  params?: unknown;
+  event?: 'release_all';
+  reason?: string;
 }
 
 export interface PhysicalPointerLeaseRecord {
@@ -1849,4 +1887,5 @@ export interface DesktopConnectedClientInfo {
   deviceId: string;
   connectedAt: number;
   capabilities: DesktopBridgeCapabilities;
+  transport?: 'unix' | 'remote';
 }

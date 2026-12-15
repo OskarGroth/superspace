@@ -1503,6 +1503,41 @@ export class Messaging extends EventEmitter {
           return { text: (err as Error).message, error: true };
         }
       }
+      case 'desktop_point': {
+        if (!this.desktopAgent) {
+          return { text: 'Embodied Desktop tools are not enabled on this host.', error: true };
+        }
+        if (!isPlainObj) {
+          return this.refuse(caller, 'desktop_point', 'bad arg', 'Arguments for desktop_point must be an object.');
+        }
+        for (const k of Object.keys(args)) {
+          if (k !== 'grantId' && k !== 'instruction' && k !== 'frameId') {
+            return this.refuse(caller, 'desktop_point', 'bad arg', `Unexpected argument for desktop_point: ${k}.`);
+          }
+        }
+        const grantId = typeof args.grantId === 'string' ? args.grantId.trim() : '';
+        if (!grantId) {
+          return { text: 'Provide a valid human-issued desktop grantId.', error: true };
+        }
+        const instruction = typeof args.instruction === 'string' ? args.instruction.trim() : '';
+        if (!instruction) {
+          return this.refuse(caller, 'desktop_point', 'bad arg', 'Provide a non-empty instruction string for desktop_point.');
+        }
+        const frameId = typeof args.frameId === 'string' && args.frameId.trim() ? args.frameId.trim() : undefined;
+        const startInterruptEpoch = this.driver.interruptEpoch?.(caller) ?? 0;
+        const isCancelled =
+          isDesktopCancelled ??
+          (() =>
+            this.closed ||
+            !this.driver.toolCallWaiting(caller, call.id) ||
+            (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
+            Boolean(this.driver.isTurnInterrupted?.(caller)));
+        try {
+          return await this.desktopAgent.point(caller, { grantId, instruction, frameId, isCancelled });
+        } catch (err) {
+          return { text: (err as Error).message, error: true };
+        }
+      }
       default:
         return { text: `Superspace has no tool called ${call.tool}.`, error: true };
     }

@@ -48,8 +48,14 @@ import { getTranscribeStatus, MAX_AUDIO_BYTES, TranscribeError, transcribeAudio 
 import { TtsBridge, TtsError } from './tts.ts';
 import { BriefStore } from './briefs.ts';
 import { Archive } from './archive.ts';
-import { DesktopAgentController, DesktopBridgeServer } from './desktopBridge.ts';
+import {
+  DesktopAgentController,
+  DesktopApprovalCropCache,
+  DesktopBridgeServer,
+  MAX_EPHEMERAL_CROP_BYTES,
+} from './desktopBridge.ts';
 import { DESKTOP_DEVICE_ID_RE, DesktopControlError, DesktopGrantStore } from './desktopGrants.ts';
+import { validateLoopbackPointerURL } from './desktopPointer.ts';
 import { listDelta } from './listDelta.ts';
 import { Db, MigrationError, clearStopped, recordStopped } from './db.ts';
 import { changesIn } from './changes.ts';
@@ -360,21 +366,72 @@ const simAgent = new SimAgentController({
     return { screenshotBase64: res.screenshotBase64 ?? '' };
   },
 });
-// Host-owned Embodied Desktop grants + dedicated token-authenticated Unix socket execution bridge
-// (strictly separate from clientDevices.ts presentation broadcast).
+// Host-owned Embodied Desktop grants + dedicated token-authenticated Unix socket & remote Tailscale
+// execution bridge (strictly separate from clientDevices.ts presentation broadcast).
 const DESKTOP_ALLOW_MODE_KEY = 'desktop_allow_desktop_mode';
-function readAllowDesktopMode(): boolean {
-  const row = db.sql.prepare('SELECT value FROM agent_meta WHERE key = ?').get(DESKTOP_ALLOW_MODE_KEY) as { value?: unknown } | undefined;
-  return row?.value === 'true';
-}
-function writeAllowDesktopMode(allow: boolean, by: string): boolean {
-  db.sql.prepare('INSERT OR REPLACE INTO agent_meta (key, value) VALUES (?, ?)').run(DESKTOP_ALLOW_MODE_KEY, allow ? 'true' : 'false');
-  oplog('desktop-settings-update', { allowDesktopMode: allow, by });
-  return allow;
+const DESKTOP_MLX_POINTER_ENABLED_KEY = 'desktop_mlx_pointer_enabled';
+const DESKTOP_MLX_POINTER_URL_KEY = 'desktop_mlx_pointer_url';
+
+function readDesktopSettings(): {
+  allowDesktopMode: boolean;
+  mlxPointerEnabled: boolean;
+  mlxPointerURL?: string;
+} {
+  const allowRow = db.sql.prepare('SELECT value FROM agent_meta WHERE key = ?').get(DESKTOP_ALLOW_MODE_KEY) as
+    | { value?: unknown }
+    | undefined;
+  const mlxEnabledRow = db.sql
+    .prepare('SELECT value FROM agent_meta WHERE key = ?')
+    .get(DESKTOP_MLX_POINTER_ENABLED_KEY) as { value?: unknown } | undefined;
+  const mlxUrlRow = db.sql
+    .prepare('SELECT value FROM agent_meta WHERE key = ?')
+    .get(DESKTOP_MLX_POINTER_URL_KEY) as { value?: unknown } | undefined;
+
+  let mlxPointerURL: string | undefined;
+  if (typeof mlxUrlRow?.value === 'string' && mlxUrlRow.value.trim()) {
+    try {
+      mlxPointerURL = validateLoopbackPointerURL(mlxUrlRow.value);
+    } catch {
+      mlxPointerURL = undefined;
+    }
+  }
+  return {
+    allowDesktopMode: allowRow?.value === 'true',
+    mlxPointerEnabled: mlxEnabledRow?.value === 'true',
+    ...(mlxPointerURL ? { mlxPointerURL } : {}),
+  };
 }
 
+function writeDesktopSettings(
+  settings: { allowDesktopMode: boolean; mlxPointerEnabled: boolean; mlxPointerURL?: string },
+  by: string,
+): void {
+  db.sql
+    .prepare('INSERT OR REPLACE INTO agent_meta (key, value) VALUES (?, ?)')
+    .run(DESKTOP_ALLOW_MODE_KEY, settings.allowDesktopMode ? 'true' : 'false');
+  db.sql
+    .prepare('INSERT OR REPLACE INTO agent_meta (key, value) VALUES (?, ?)')
+    .run(DESKTOP_MLX_POINTER_ENABLED_KEY, settings.mlxPointerEnabled ? 'true' : 'false');
+  if (settings.mlxPointerURL) {
+    db.sql
+      .prepare('INSERT OR REPLACE INTO agent_meta (key, value) VALUES (?, ?)')
+      .run(DESKTOP_MLX_POINTER_URL_KEY, settings.mlxPointerURL);
+  } else {
+    db.sql.prepare('DELETE FROM agent_meta WHERE key = ?').run(DESKTOP_MLX_POINTER_URL_KEY);
+  }
+  oplog('desktop-settings-update', {
+    allowDesktopMode: settings.allowDesktopMode,
+    mlxPointerEnabled: settings.mlxPointerEnabled,
+    hasMlxPointerURL: Boolean(settings.mlxPointerURL),
+    by,
+  });
+}
+
+const initialDesktopSettings = readDesktopSettings();
 const desktopGrants = new DesktopGrantStore({
-  allowDesktopMode: readAllowDesktopMode(),
+  allowDesktopMode: initialDesktopSettings.allowDesktopMode,
+  mlxPointerEnabled: initialDesktopSettings.mlxPointerEnabled,
+  mlxPointerURL: initialDesktopSettings.mlxPointerURL,
   resolveSessionLineage: (sid) => {
     if (!sid || !driver.has(sid) || archive.has(sid)) return null;
     const meta = driver.meta(sid);
@@ -408,6 +465,8 @@ const desktopAgent = new DesktopAgentController({
   grants: desktopGrants,
   bridge: desktopBridge,
 });
+// In-memory ephemeral approval crop cache (max 16 entries, 5m TTL, ZERO disk/JSONL/SQLite persistence).
+const desktopApprovalCrops = new DesktopApprovalCropCache();
 process.on('exit', () => {
   swiftuiHostPreviews.stopAll(true);
   simStreams.stopAll(true);
@@ -1083,6 +1142,7 @@ const liveChanged = (id: string) => {
   } else if (current?.phase === 'exited') {
     simGrants.revokeForSession(id);
     desktopGrants.revokeSession(id);
+    desktopApprovalCrops.clearSession(id);
     const meta = driver.meta(id);
     if (meta?.reviewOf) {
       goals.onAuditorExited(id);
@@ -1116,6 +1176,7 @@ driver.on('session-stopped', (id: string) => {
   goals.onSessionStopped(id);
   simGrants.revokeForSession(id);
   desktopGrants.revokeSession(id);
+  desktopApprovalCrops.clearSession(id);
 });
 messaging.on('attention', liveChanged);
 driver.on('sessions', () => scheduleList(0));
@@ -1367,6 +1428,44 @@ async function readOriginCheckedJson(req: IncomingMessage, max = 4096): Promise<
 async function readJson(req: IncomingMessage, max = MAX_BODY): Promise<any> {
   assertWriteAuth(req);
   if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) throw new DriveError(415, 'Expected JSON');
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > max) throw new DriveError(413, 'Too large');
+    chunks.push(chunk as Buffer);
+  }
+  try {
+    return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+  } catch {
+    throw new DriveError(400, 'Invalid JSON');
+  }
+}
+
+/**
+ * Paired + private-network (localhost or Tailscale Serve) JSON reader for native remote macOS
+ * desktop execution bridge clients (`POST /api/desktop/remote/*`).
+ * Requires the pairing key (`x-superspace-key`), strictly enforces same-origin if a browser Origin
+ * or Sec-Fetch-Site header is present, and never allows public-internet callers.
+ */
+async function readPairedDesktopRemoteJson(req: IncomingMessage, max = MAX_BODY): Promise<any> {
+  const ctx = contextOf(req);
+  if (ctx.via !== 'local' && ctx.via !== 'tailnet') {
+    throw new DriveError(403, 'Desktop remote execution requires localhost or Tailscale.');
+  }
+  if (req.headers.origin !== undefined && String(req.headers.origin) !== ctx.origin) {
+    throw new DriveError(403, 'Forbidden origin');
+  }
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    throw new DriveError(403, 'Forbidden cross-site request');
+  }
+  if (!matches(SECRET, req.headers['x-superspace-key'])) {
+    throw new DriveError(401, 'This device isn’t paired with Superspace yet');
+  }
+  if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) {
+    throw new DriveError(415, 'Expected JSON');
+  }
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
@@ -1847,6 +1946,104 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       throw err;
     }
   }
+  // Dedicated device-bound Tailscale/localhost remote desktop execution channel (NEVER clientDevices.ts broadcast!).
+  if (parts[1] === 'desktop' && parts[2] === 'remote' && parts.length === 4) {
+    const action = parts[3];
+    const maxBytes = action === 'respond' ? MAX_ARTIFACT_BODY : MAX_BODY;
+    const remoteBody = await readPairedDesktopRemoteJson(req, maxBytes);
+    const remoteBy = contextOf(req).by;
+    try {
+      if (action === 'register') {
+        const reg = desktopBridge.registerRemoteClient({
+          deviceId: typeof remoteBody?.deviceId === 'string' ? remoteBody.deviceId : '',
+          capabilities: remoteBody?.capabilities,
+          idleTimeoutMs:
+            typeof remoteBody?.idleTimeoutMs === 'number' && Number.isFinite(remoteBody.idleTimeoutMs)
+              ? remoteBody.idleTimeoutMs
+              : undefined,
+        });
+        oplog('desktop-remote-register', { deviceId: reg.deviceId, by: remoteBy });
+        return json(res, reg);
+      }
+      if (action === 'poll') {
+        const polled = await desktopBridge.pollRemoteClient({
+          deviceId: typeof remoteBody?.deviceId === 'string' ? remoteBody.deviceId : '',
+          remoteToken: typeof remoteBody?.remoteToken === 'string' ? remoteBody.remoteToken : '',
+          timeoutMs:
+            typeof remoteBody?.timeoutMs === 'number' && Number.isFinite(remoteBody.timeoutMs)
+              ? remoteBody.timeoutMs
+              : undefined,
+          capabilities: remoteBody?.capabilities,
+        });
+        return json(res, polled);
+      }
+      if (action === 'respond') {
+        const ack = desktopBridge.respondRemoteClient({
+          deviceId: typeof remoteBody?.deviceId === 'string' ? remoteBody.deviceId : '',
+          remoteToken: typeof remoteBody?.remoteToken === 'string' ? remoteBody.remoteToken : '',
+          reqId: typeof remoteBody?.reqId === 'string' ? remoteBody.reqId : '',
+          ok: remoteBody?.ok === true,
+          result: remoteBody?.result,
+          error: typeof remoteBody?.error === 'string' ? remoteBody.error : undefined,
+          status: typeof remoteBody?.status === 'number' ? remoteBody.status : undefined,
+          code: typeof remoteBody?.code === 'string' ? remoteBody.code : undefined,
+        });
+        return json(res, ack);
+      }
+      return notFound(res);
+    } catch (err) {
+      if (err instanceof DesktopControlError) {
+        return json(res, { error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
+      }
+      throw err;
+    }
+  }
+  // Ephemeral in-memory mobile/web approval crop upload (paired local/Tailscale client only; ZERO disk persistence).
+  if (parts[1] === 'desktop' && parts[2] === 'approvals' && parts[4] === 'crop' && parts.length === 5) {
+    const cropBody = await readPairedDesktopRemoteJson(req, MAX_ARTIFACT_BODY);
+    let requestId = '';
+    try {
+      requestId = decodeURIComponent(parts[3] ?? '');
+    } catch {
+      return json(res, { error: 'Invalid requestId' }, 400);
+    }
+    const mimeType =
+      cropBody?.mimeType === 'image/jpeg' ||
+      cropBody?.mimeType === 'image/png' ||
+      cropBody?.mimeType === 'image/webp'
+        ? cropBody.mimeType
+        : 'image/jpeg';
+    const imageBase64 = typeof cropBody?.imageBase64 === 'string' ? cropBody.imageBase64.trim() : '';
+    if (!imageBase64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(imageBase64)) {
+      return json(res, { error: 'Provide a valid base64 imageBase64 string.' }, 400);
+    }
+    const decoded = Buffer.from(imageBase64, 'base64');
+    if (decoded.byteLength <= 0 || decoded.byteLength > MAX_EPHEMERAL_CROP_BYTES) {
+      return json(res, { error: `Approval crop must be between 1 and ${MAX_EPHEMERAL_CROP_BYTES} bytes.` }, 413);
+    }
+    try {
+      const saved = desktopApprovalCrops.set({
+        requestId,
+        sessionId: typeof cropBody?.sessionId === 'string' ? cropBody.sessionId : undefined,
+        grantId: typeof cropBody?.grantId === 'string' ? cropBody.grantId : undefined,
+        mimeType,
+        data: decoded,
+        width: typeof cropBody?.width === 'number' ? cropBody.width : undefined,
+        height: typeof cropBody?.height === 'number' ? cropBody.height : undefined,
+      });
+      return json(res, {
+        ok: true,
+        requestId: saved.requestId,
+        bytes: saved.data.byteLength,
+        expiresAt: saved.expiresAt,
+      });
+    } catch (err) {
+      if (err instanceof DesktopControlError) {
+        return json(res, { error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
+      }
+      throw err;
+    }
+  }
   // Messages may carry attachments; artifact content may be up to 256 KiB plus JSON overhead.
   const withFiles = parts[1] === 'sessions' && (parts.length === 2 || (parts.length === 4 && parts[3] === 'messages'));
   const isArtifactWrite =
@@ -2010,10 +2207,12 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     });
     return json(res, { ok: true, released });
   }
-  if (parts[1] === 'desktop' && parts[2] === 'stop' && parts.length === 3) {
+  if (parts[1] === 'desktop' && (parts[2] === 'stop' || parts[2] === 'emergency-stop') && parts.length === 3) {
     const revoked = desktopGrants.revokeAll();
-    oplog('desktop-emergency-stop', { revoked, by });
-    return json(res, { ok: true, revoked });
+    const notifiedClients = desktopBridge.notifyReleaseAllConnected('emergency_stop');
+    const clearedCrops = desktopApprovalCrops.clearAll();
+    oplog('desktop-emergency-stop', { revoked, notifiedClients, clearedCrops, by });
+    return json(res, { ok: true, revoked, notifiedClients, clearedCrops });
   }
   if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'action' && parts.length === 4) {
     const udid = typeof body?.udid === 'string' ? body.udid.trim() : '';
@@ -2846,6 +3045,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (body.archived) {
       simGrants.revokeForSession(id);
       desktopGrants.revokeSession(id);
+      desktopApprovalCrops.clearSession(id);
     }
     scheduleList(0);
     return json(res, { ok: true });
@@ -2869,6 +3069,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     simGrants.revokeForSession(id);
     desktopGrants.revokeSession(id);
     desktopAgent.clearSession(id);
+    desktopApprovalCrops.clearSession(id);
     orchestration.deleteForSession(id);
     await driver.remove(id, by);
     scheduleList(0);
@@ -2928,6 +3129,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     briefs.markInterrupted(id);
     simGrants.revokeForSession(id);
     desktopGrants.revokeSession(id);
+    desktopApprovalCrops.clearSession(id);
     await driver.stop(id, by);
     return json(res, { ok: true });
   }
@@ -3043,6 +3245,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (!requestId) throw new DriveError(400, 'Invalid request id');
     const expectedRevision = typeof body.expectedRevision === 'string' && body.expectedRevision.trim() ? body.expectedRevision.trim() : undefined;
     const outcome = await driver.answer(id, requestId, answer, by, { expectedRevision });
+    desktopApprovalCrops.delete(requestId);
     return json(res, { ok: true, confirmed: outcome.confirmed }, outcome.confirmed ? 200 : 202);
   }
   throw new DriveError(404, 'Not found');
@@ -3115,11 +3318,31 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     try {
       const body = await readJson(req);
-      if (typeof body?.allowDesktopMode !== 'boolean') {
+      const hasAllowDesktop = body?.allowDesktopMode !== undefined;
+      const hasMlxEnabled = body?.mlxPointerEnabled !== undefined;
+      const hasMlxUrl = body?.mlxPointerURL !== undefined;
+      if (!hasAllowDesktop && !hasMlxEnabled && !hasMlxUrl) {
+        return json(
+          res,
+          { error: 'Provide at least one setting: allowDesktopMode, mlxPointerEnabled, or mlxPointerURL.' },
+          400,
+        );
+      }
+      if (hasAllowDesktop && typeof body.allowDesktopMode !== 'boolean') {
         return json(res, { error: 'Provide boolean allowDesktopMode.' }, 400);
       }
-      const settings = desktopGrants.setAllowDesktopMode(body.allowDesktopMode);
-      writeAllowDesktopMode(settings.allowDesktopMode, contextOf(req).by);
+      if (hasMlxEnabled && typeof body.mlxPointerEnabled !== 'boolean') {
+        return json(res, { error: 'Provide boolean mlxPointerEnabled.' }, 400);
+      }
+      if (hasMlxUrl && body.mlxPointerURL !== null && typeof body.mlxPointerURL !== 'string') {
+        return json(res, { error: 'Provide string or null mlxPointerURL.' }, 400);
+      }
+      const settings = desktopGrants.updateSettings({
+        ...(hasAllowDesktop ? { allowDesktopMode: body.allowDesktopMode } : {}),
+        ...(hasMlxEnabled ? { mlxPointerEnabled: body.mlxPointerEnabled } : {}),
+        ...(hasMlxUrl ? { mlxPointerURL: body.mlxPointerURL } : {}),
+      });
+      writeDesktopSettings(settings, contextOf(req).by);
       return json(res, settings);
     } catch (err) {
       if (err instanceof DriveError || err instanceof DesktopControlError) {
@@ -3200,6 +3423,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       if (!grantId || !desktopGrants.revoke(grantId)) {
         return notFound(res);
       }
+      desktopApprovalCrops.clearGrant(grantId);
       oplog('desktop-grant-revoke', { id: grantId });
       return json(res, { ok: true });
     } catch (err) {
@@ -3611,6 +3835,61 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       clients,
       grants: desktopGrants.list(sessionId),
     });
+  }
+  if (parts[1] === 'desktop' && parts[2] === 'approvals' && parts[4] === 'crop' && parts.length === 5) {
+    if (!matches(SECRET, req.headers['x-superspace-key'])) {
+      return json(res, { error: 'This browser isn’t paired with Superspace yet' }, 401);
+    }
+    let requestId = '';
+    try {
+      requestId = decodeURIComponent(parts[3] ?? '');
+    } catch {
+      return json(res, { error: 'Invalid requestId' }, 400);
+    }
+    const crop = desktopApprovalCrops.get(requestId);
+    if (!crop) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return json(res, { error: 'Approval crop preview is not available or has expired.' }, 404);
+    }
+    res.writeHead(200, {
+      'Content-Type': crop.mimeType,
+      'Content-Length': String(crop.data.byteLength),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(crop.data);
+    return;
+  }
+  if (parts[1] === 'desktop' && parts[2] === 'peek' && parts.length === 4) {
+    if (!matches(SECRET, req.headers['x-superspace-key'])) {
+      return json(res, { error: 'This browser isn’t paired with Superspace yet' }, 401);
+    }
+    let grantId = '';
+    try {
+      grantId = decodeURIComponent(parts[3] ?? '');
+    } catch {
+      return json(res, { error: 'Invalid grantId' }, 400);
+    }
+    try {
+      const snapshot = await desktopAgent.peek(grantId);
+      res.writeHead(200, {
+        'Content-Type': snapshot.mimeType,
+        'Content-Length': String(snapshot.data.byteLength),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Desktop-Frame-Id': snapshot.frameId,
+      });
+      res.end(snapshot.data);
+      return;
+    } catch (err) {
+      if (err instanceof DesktopControlError) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        return json(res, { error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
+      }
+      throw err;
+    }
   }
   if (parts[1] === 'desktop' && parts[2] === 'storyboard' && parts.length === 3) {
     if (!matches(SECRET, req.headers['x-superspace-key'])) {

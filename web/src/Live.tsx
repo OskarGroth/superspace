@@ -45,6 +45,8 @@ import {
   type CarryDraft,
 } from './state/drafts.ts';
 import { formatFullPendingInput } from './state/triage.ts';
+import { DesktopApprovalCrop } from './DesktopSupervisionBar.tsx';
+import { isDesktopApprovalRequest } from './state/desktopSupervision.ts';
 import './approvalSafety.css';
 
 export function StreamingRow(props: { live: LiveState }) {
@@ -247,6 +249,7 @@ function PermissionCard(props: PendingCardProps) {
   });
   const networkContext = createMemo(() => props.request.networkContext);
   const isShellTool = createMemo(() => /^(bash|shell|exec|terminal|run_command|execute)/i.test(props.request.toolName));
+  const isDesktopRequest = createMemo(() => isDesktopApprovalRequest(props.request));
   const showCwdRow = createMemo(() => {
     if (!props.cwd) return false;
     if (!isTriage() && !isShellTool()) return false;
@@ -359,6 +362,9 @@ function PermissionCard(props: PendingCardProps) {
             {(reason) => <div class="approval-reason muted small">{reason()}</div>}
           </Show>
         </div>
+      </Show>
+      <Show when={isDesktopRequest()}>
+        <DesktopApprovalCrop requestId={props.request.requestId} />
       </Show>
       <Show
         when={

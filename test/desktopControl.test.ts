@@ -2118,7 +2118,7 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
         headers: { 'x-superspace-key': secret },
       });
       expect(settingsDefault.status).toBe(200);
-      expect(await settingsDefault.json()).toEqual({ allowDesktopMode: false });
+      expect(await settingsDefault.json()).toEqual({ allowDesktopMode: false, mlxPointerEnabled: false });
 
       const desktopPosture = await fetch(`${origin}/api/desktop/grants`, {
         method: 'POST',
@@ -2150,7 +2150,7 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
         body: JSON.stringify({ allowDesktopMode: true }),
       });
       expect(enableDesktopRes.status).toBe(200);
-      expect(await enableDesktopRes.json()).toEqual({ allowDesktopMode: true });
+      expect(await enableDesktopRes.json()).toEqual({ allowDesktopMode: true, mlxPointerEnabled: false });
 
       const desktopDelegatable = await fetch(`${origin}/api/desktop/grants`, {
         method: 'POST',
@@ -2209,7 +2209,7 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
         body: JSON.stringify({ allowDesktopMode: false }),
       });
       expect(disableDesktopRes.status).toBe(200);
-      expect(await disableDesktopRes.json()).toEqual({ allowDesktopMode: false });
+      expect(await disableDesktopRes.json()).toEqual({ allowDesktopMode: false, mlxPointerEnabled: false });
       const statusAfterDisable = (await fetch(`${origin}/api/desktop/status?sessionId=${encodeURIComponent(created.id)}`, {
         headers: { 'x-superspace-key': secret },
       }).then((r) => r.json())) as { grants: Array<{ id: string }> };
@@ -2331,7 +2331,7 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
         body: JSON.stringify({}),
       });
       expect(stopRes.status).toBe(200);
-      expect(await stopRes.json()).toEqual({ ok: true, revoked: 1 });
+      expect(await stopRes.json()).toEqual({ ok: true, revoked: 1, notifiedClients: 1, clearedCrops: 0 });
 
       const statusAfterStop = (await fetch(`${origin}/api/desktop/status`, {
         headers: { 'x-superspace-key': secret },
@@ -2999,7 +2999,7 @@ describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth
     const t0 = 1_700_001_000_000;
 
     expect(store.isDesktopModeAllowed()).toBe(false);
-    expect(store.getSettings()).toEqual({ allowDesktopMode: false });
+    expect(store.getSettings()).toEqual({ allowDesktopMode: false, mlxPointerEnabled: false });
 
     // Rejected while disabled (403 / desktop_mode_disabled)
     expect(() =>
@@ -3012,7 +3012,7 @@ describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth
     ).toThrow(expect.objectContaining({ status: 403, code: 'desktop_mode_disabled' }));
 
     // Enable host-level opt-in
-    expect(store.setAllowDesktopMode(true, t0)).toEqual({ allowDesktopMode: true });
+    expect(store.setAllowDesktopMode(true, t0)).toEqual({ allowDesktopMode: true, mlxPointerEnabled: false });
 
     // Denylist STILL applies even for Desktop posture!
     expect(() =>
@@ -3056,7 +3056,7 @@ describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth
     // Acquiring pointer lease succeeds, then disabling allowDesktopMode immediately revokes desktop grant & releases lease
     const lease = store.acquirePointerLease('mac-studio', 'sess-d1', g.id, 30_000, t0 + 1000);
     expect(lease.sessionId).toBe('sess-d1');
-    expect(store.setAllowDesktopMode(false, t0 + 2000)).toEqual({ allowDesktopMode: false });
+    expect(store.setAllowDesktopMode(false, t0 + 2000)).toEqual({ allowDesktopMode: false, mlxPointerEnabled: false });
     expect(store.getPointerLease('mac-studio', t0 + 2001)).toBeUndefined();
     expect(() => store.assertGrantById(g.id, 'sess-d1', t0 + 2001)).toThrow(DesktopControlError);
   });
@@ -3401,13 +3401,14 @@ describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth
     const hiddenSpecs = getToolSpecsForSession({ includeDesktopTools: false });
     expect(hiddenSpecs.some((t) => t.name.startsWith('desktop_'))).toBe(false);
     const exposedSpecs = getToolSpecsForSession({ includeDesktopTools: true });
-    expect(exposedSpecs.filter((t) => t.name.startsWith('desktop_'))).toHaveLength(3);
+    expect(exposedSpecs.filter((t) => t.name.startsWith('desktop_'))).toHaveLength(4);
 
     const hiddenMcp = superspaceTools(async () => ({ text: 'ok' }), { includeDesktopTools: false });
     const hiddenRegistered = (hiddenMcp.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
     expect(hiddenRegistered['desktop_targets']).toBeUndefined();
     expect(hiddenRegistered['desktop_observe']).toBeUndefined();
     expect(hiddenRegistered['desktop_act']).toBeUndefined();
+    expect(hiddenRegistered['desktop_point']).toBeUndefined();
 
     // Grandchild (depth = 2) is NEVER authorized!
     expect(store.list('grandchild', now)).toHaveLength(0);

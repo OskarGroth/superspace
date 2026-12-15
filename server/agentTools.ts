@@ -37,7 +37,7 @@ import {
 export const SERVER = 'superspace';
 export const TOOLS = SUPERSPACE_TOOLS;
 export type ToolName = SuperspaceToolName;
-export const DESKTOP_TOOL_NAMES = ['desktop_targets', 'desktop_observe', 'desktop_act'] as const;
+export const DESKTOP_TOOL_NAMES = ['desktop_targets', 'desktop_observe', 'desktop_act', 'desktop_point'] as const;
 export type DesktopToolName = (typeof DESKTOP_TOOL_NAMES)[number];
 const DESKTOP_TOOL_NAME_SET = new Set<string>(DESKTOP_TOOL_NAMES);
 /** The names Claude Code knows them by; they are allowed without asking (they never approve anything). */
@@ -195,7 +195,7 @@ Living Generative Surface Guide:
 - Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.
 - Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 11 Living Glass modes and all 13 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:ferrofluid], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], [orb:eureka], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:proud], [orb:surprised], [orb:love], [orb:thinking], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").
 - Embodied iOS Simulator tools (ios_simulator_list, ios_simulator_snapshot, ios_simulator_screenshot, ios_simulator_act): ios_simulator_list is read-only and shows which simulators currently have an explicit human grant for your session. Snapshot, screenshot, and act are strictly fail-closed on the host unless the user explicitly granted your session time-bounded access to that simulator UDID; never attempt to bypass grants or touch host pasteboard.
-- Embodied Desktop tools (desktop_targets, desktop_observe, desktop_act): desktop_targets is read-only and lists allowed desktop targets and active human-issued grants for your session (including depth-1 delegated App/Guide grants from your direct parent marked with delegatedFromSessionId, and permanently excluding Superspace, Claude Desktop, password managers, Keychain, System Settings, and Powerbox). desktop_observe and desktop_act are strictly fail-closed unless an active time-bounded grantId covers your session. Plan mode caps posture at "guide" (visual callouts/waits only); "app" posture supports AX element actions, Tier-0 read-only Apple scripting queries ("scripting"), and explicit "request_focus_escalation"; "desktop" posture requires explicit host opt-in (Allow Desktop Mode) plus an exclusive per-device PhysicalPointerLease and adds raw HID actions (move, click, double, drag, type, press, hold, release, confirm) up to 10 actions per batch. High-consequence actions (delete, pay, send, quit, confirm gates, destructive shortcuts, credentials) are always refused so you ask the user directly.`;
+- Embodied Desktop tools (desktop_targets, desktop_observe, desktop_act, desktop_point): desktop_targets is read-only and lists allowed desktop targets and active human-issued grants for your session (including depth-1 delegated App/Guide grants from your direct parent marked with delegatedFromSessionId, and permanently excluding Superspace, Claude Desktop, password managers, Keychain, System Settings, and Powerbox). desktop_observe, desktop_point, and desktop_act are strictly fail-closed unless an active time-bounded grantId covers your session. desktop_point is read-only coordinate grounding (allowed in guide, app, and desktop postures; never injects clicks) using an optional loopback-only local MLX pointer server with 16pt AX verification and seamless fallback to native macOS Vision OCR / AX grounding. Plan mode caps posture at "guide" (visual callouts/waits only); "app" posture supports AX element actions, Tier-0 read-only Apple scripting queries ("scripting"), and explicit "request_focus_escalation"; "desktop" posture requires explicit host opt-in (Allow Desktop Mode) plus an exclusive per-device PhysicalPointerLease and adds raw HID actions (move, click, double, drag, type, press, hold, release, confirm) up to 10 actions per batch. High-consequence actions (delete, pay, send, quit, confirm gates, destructive shortcuts, credentials) are always refused so you ask the user directly.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
 export const TOOL_SPECS: ToolSpec[] = [
@@ -1058,6 +1058,30 @@ export const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'desktop_point',
+    description:
+      'Locate UI coordinates for a natural-language instruction inside a desktop window covered by an active human-issued grantId. Strictly read-only (allowed in guide, app, and desktop postures; never injects clicks). Uses an optional local loopback-only MLX pointer server with 16pt AX verification, falling back seamlessly to native macOS Vision OCR / AX grounding. Returns compact grounding JSON only (zero binary images persisted).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        grantId: { type: 'string', description: 'Active human-issued desktop grantId (from desktop_targets)' },
+        instruction: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 300,
+          description: 'Concise natural-language description of the UI control or text to locate (<= 300 chars)',
+        },
+        frameId: {
+          type: 'string',
+          description: 'Optional frameId from a recent desktop_observe call',
+        },
+      },
+      required: ['grantId', 'instruction'],
+      additionalProperties: false,
+    },
+    readOnly: true,
+  },
 ];
 
 /**
@@ -1705,6 +1729,21 @@ export function superspaceTools(
                   .describe('1 to 10 ordered desktop actions'),
               },
               async (args, extra) => run('desktop_act', args, extra),
+            ),
+            tool(
+              'desktop_point',
+              TOOL_SPECS.find((t) => t.name === 'desktop_point')!.description,
+              {
+                grantId: z.string().describe('Active human-issued desktop grantId (from desktop_targets)'),
+                instruction: z
+                  .string()
+                  .min(1)
+                  .max(300)
+                  .describe('Concise description of the UI element or text to locate (<= 300 chars)'),
+                frameId: z.string().optional().describe('Optional frameId from desktop_observe'),
+              },
+              async (args, extra) => run('desktop_point', args, extra),
+              { annotations: { readOnlyHint: true } },
             ),
           ]),
     ],
