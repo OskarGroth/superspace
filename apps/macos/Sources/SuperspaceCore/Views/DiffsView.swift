@@ -642,7 +642,10 @@ public enum DiffsView {
                     }
 
                     if scrollVP.isVisible(y: contentCursor, height: lineH) {
-                        let codeText: String = (isAdd || isRem || isCtx) ? String(rawLine.dropFirst()) : rawLine
+                        // Drop exactly one ASCII marker scalar (`+`, `-`, or ` `) without eating a following combining mark.
+                        let codeText: String = (isAdd || isRem || isCtx)
+                            ? String(rawLine.unicodeScalars.dropFirst())
+                            : rawLine
                         let oldStr: String
                         let newStr: String
                         let pinSide: String

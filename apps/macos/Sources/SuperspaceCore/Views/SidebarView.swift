@@ -121,38 +121,46 @@ public enum SidebarView {
             markReachable(s.id)
         }
 
-        // Memoized O(N) subtree aggregation (with cycle guard via active stack).
+        // Memoized O(N) subtree aggregation (breaks cyclic edges BEFORE counting and skips caching cyclic frames).
         typealias SubtreeStat = (anyAttention: Bool, runningDescendants: Int, totalDescendants: Int)
         var statsMemo: [String: SubtreeStat] = [:]
         statsMemo.reserveCapacity(sessions.count)
         var visiting = Set<String>()
 
-        func subtreeStats(_ id: String) -> SubtreeStat {
-            if let cached = statsMemo[id] { return cached }
-            guard visiting.insert(id).inserted else { return (false, 0, 0) }
+        func subtreeStats(_ id: String) -> (stat: SubtreeStat, hitCycle: Bool) {
+            if let cached = statsMemo[id] { return (cached, false) }
+            guard visiting.insert(id).inserted else { return ((false, 0, 0), true) }
             let node = byId[id]
             var anyAttn = node?.needsAttention ?? false
             var running = 0
             var total = 0
+            var sawCycle = false
             for child in childrenByParent[id] ?? [] {
+                if visiting.contains(child.id) {
+                    sawCycle = true
+                    continue
+                }
                 total += 1
                 if child.status == "working" { running += 1 }
-                let sub = subtreeStats(child.id)
+                let (sub, childCycle) = subtreeStats(child.id)
+                if childCycle { sawCycle = true }
                 if sub.anyAttention { anyAttn = true }
                 running += sub.runningDescendants
                 total += sub.totalDescendants
             }
             visiting.remove(id)
             let result: SubtreeStat = (anyAttn, running, total)
-            statsMemo[id] = result
-            return result
+            if !sawCycle {
+                statsMemo[id] = result
+            }
+            return (result, sawCycle)
         }
 
         var urgentRoots: [(SessionItem, Int, Int, Bool)] = []
         var normalRoots: [(SessionItem, Int, Int, Bool)] = []
         normalRoots.reserveCapacity(roots.count)
         for root in roots {
-            let stats = subtreeStats(root.id)
+            let stats = subtreeStats(root.id).stat
             if stats.anyAttention {
                 urgentRoots.append((root, stats.runningDescendants, stats.totalDescendants, stats.anyAttention))
             } else {
@@ -169,7 +177,7 @@ public enum SidebarView {
             let kids = childrenByParent[parentId] ?? []
             for (idx, child) in kids.enumerated() {
                 guard emitted.insert(child.id).inserted else { continue }
-                let childStats = subtreeStats(child.id)
+                let childStats = subtreeStats(child.id).stat
                 rows.append(SidebarSessionRow(
                     session: child,
                     depth: depth,

@@ -80,6 +80,63 @@ public struct GlyphEntry {
     public let isColorEmoji: Bool
 }
 
+/// Zero-allocation UTF-16-exact string key: canonically equivalent strings with different
+/// UTF-16 code units (e.g. precomposed "éXYZ" vs decomposed "e\u{0301}XYZ") NEVER alias.
+internal struct UTF16ExactStringKey: Hashable {
+    let text: String
+    let utf16Hash: UInt64
+    let utf16Count: Int
+
+    init(_ text: String) {
+        self.text = text
+        let (h, cnt) = Self.hashUTF16(text)
+        self.utf16Hash = h
+        self.utf16Count = cnt
+    }
+
+    @inline(__always)
+    static func hashUTF16(_ text: String) -> (hash: UInt64, count: Int) {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        // Contiguous ASCII fast path (every UTF-8 byte < 0x80 is an identical UTF-16 code unit).
+        let asciiResult: (UInt64, Int)? = text.utf8.withContiguousStorageIfAvailable { buf in
+            var h: UInt64 = 0xcbf29ce484222325
+            let n = buf.count
+            for i in 0..<n {
+                let b = buf[i]
+                if b >= 0x80 {
+                    return nil
+                }
+                h ^= UInt64(b)
+                h = h &* prime
+            }
+            return (h, n)
+        } ?? nil
+        if let fast = asciiResult {
+            return fast
+        }
+        var count = 0
+        for unit in text.utf16 {
+            hash ^= UInt64(unit)
+            hash = hash &* prime
+            count += 1
+        }
+        return (hash, count)
+    }
+
+    static func == (lhs: UTF16ExactStringKey, rhs: UTF16ExactStringKey) -> Bool {
+        guard lhs.utf16Count == rhs.utf16Count, lhs.utf16Hash == rhs.utf16Hash else {
+            return false
+        }
+        return lhs.text.utf16.elementsEqual(rhs.text.utf16)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(utf16Hash)
+        hasher.combine(utf16Count)
+    }
+}
+
 /// Retina-crisp CoreText shaped `(CTFont, CGGlyph)` glyph-ID atlas backed by a single 2048x2048 RGBA8 Metal texture.
 /// Rasterizes each unique `(font, glyph, size, scale)` ONCE (SF Pro, SF Mono, Apple Color Emoji, CJK fallback)
 /// so 80 tok/s LLM streaming, 120Hz animations, and fast terminal output reuse glyphs with zero atlas churn.
@@ -110,6 +167,9 @@ public final class CoreTextAtlas {
     public static let maxLineCacheEntries: Int = 2048
     public static let maxWrapCacheEntries: Int = 1024
     public static let maxTruncateCacheEntries: Int = 2048
+    public static let maxBakedQuadsPerLine: Int = 256
+    public static let maxTotalBakedQuads: Int = 32_768
+    private var totalBakedQuadCount: Int = 0
 
     private let deviceRGBColorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
     private let whiteCGColor: CGColor = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
@@ -126,6 +186,7 @@ public final class CoreTextAtlas {
     public var cachedLineCount: Int { lineCache.count }
     public var cachedWrapCount: Int { wrapCache.count }
     public var cachedTruncateCount: Int { truncateCache.count }
+    public var bakedQuadCount: Int { totalBakedQuadCount }
 
     private struct BakedGlyphQuad {
         let offsetXPt: Float
@@ -184,71 +245,19 @@ public final class CoreTextAtlas {
     /// Zero-allocation UTF-16-exact cache key: canonically equivalent strings with different
     /// UTF-16 code units (e.g. precomposed "éXYZ" vs decomposed "e\u{0301}XYZ") NEVER alias.
     struct LineCacheKey: Hashable {
-        let text: String
+        let textKey: UTF16ExactStringKey
         let role: FontRole
         let sizeTenths: Int
-        let utf16Hash: UInt64
-        let utf16Count: Int
 
         init(text: String, role: FontRole, sizeTenths: Int) {
-            self.text = text
+            self.textKey = UTF16ExactStringKey(text)
             self.role = role
             self.sizeTenths = sizeTenths
-            let (h, cnt) = Self.hashUTF16(text)
-            self.utf16Hash = h
-            self.utf16Count = cnt
-        }
-
-        @inline(__always)
-        static func hashUTF16(_ text: String) -> (hash: UInt64, count: Int) {
-            var hash: UInt64 = 0xcbf29ce484222325
-            let prime: UInt64 = 0x100000001b3
-            // Contiguous ASCII fast path (every UTF-8 byte < 0x80 is an identical UTF-16 code unit).
-            let asciiResult: (UInt64, Int)? = text.utf8.withContiguousStorageIfAvailable { buf in
-                var h: UInt64 = 0xcbf29ce484222325
-                let n = buf.count
-                for i in 0..<n {
-                    let b = buf[i]
-                    if b >= 0x80 {
-                        return nil
-                    }
-                    h ^= UInt64(b)
-                    h = h &* prime
-                }
-                return (h, n)
-            } ?? nil
-            if let fast = asciiResult {
-                return fast
-            }
-            var count = 0
-            for unit in text.utf16 {
-                hash ^= UInt64(unit)
-                hash = hash &* prime
-                count += 1
-            }
-            return (hash, count)
-        }
-
-        static func == (lhs: LineCacheKey, rhs: LineCacheKey) -> Bool {
-            guard lhs.role == rhs.role,
-                  lhs.sizeTenths == rhs.sizeTenths,
-                  lhs.utf16Count == rhs.utf16Count,
-                  lhs.utf16Hash == rhs.utf16Hash else {
-                return false
-            }
-            return lhs.text.utf16.elementsEqual(rhs.text.utf16)
-        }
-
-        func hash(into hasher: inout Hasher) {
-            hasher.combine(utf16Hash)
-            hasher.combine(utf16Count)
-            hasher.combine(role)
-            hasher.combine(sizeTenths)
         }
     }
 
     struct WrapCacheKey: Hashable {
-        let text: String
+        let textKey: UTF16ExactStringKey
         let role: FontRole
         let sizeTenths: Int
         let maxWidthInt: Int
@@ -257,10 +266,10 @@ public final class CoreTextAtlas {
     }
 
     struct TruncateCacheKey: Hashable {
-        let text: String
+        let textKey: UTF16ExactStringKey
         let role: FontRole
         let sizeTenths: Int
-        let maxWidthTenths: Int
+        let maxWidthBitPattern: UInt64
     }
 
     private func nextTick() -> UInt64 {
@@ -268,7 +277,12 @@ public final class CoreTextAtlas {
         return cacheTick
     }
 
-    private static func evictOldestQuarter<K: Hashable, V>(_ dict: inout [K: V], maxEntries: Int, tickOf: (V) -> UInt64) {
+    private static func evictOldestQuarter<K: Hashable, V>(
+        _ dict: inout [K: V],
+        maxEntries: Int,
+        tickOf: (V) -> UInt64,
+        onEvict: ((V) -> Void)? = nil
+    ) {
         guard dict.count >= maxEntries else { return }
         let removeTarget = max(1, dict.count - ((maxEntries * 3) / 4))
         var ticks: [UInt64] = []
@@ -289,7 +303,9 @@ public final class CoreTextAtlas {
             }
         }
         for k in keysToRemove {
-            dict.removeValue(forKey: k)
+            if let removedVal = dict.removeValue(forKey: k) {
+                onEvict?(removedVal)
+            }
         }
     }
 
@@ -329,6 +345,12 @@ public final class CoreTextAtlas {
     public func clearAtlas() {
         entries.removeAll(keepingCapacity: true)
         glyphEntries.removeAll(keepingCapacity: true)
+        for cached in lineCache.values where !cached.bakedQuads.isEmpty || cached.bakedScaleTenths != -1 {
+            cached.bakedQuads.removeAll(keepingCapacity: false)
+            cached.bakedScaleTenths = -1
+            cached.bakedAtlasGeneration = .max
+        }
+        totalBakedQuadCount = 0
         cursorX = 2
         cursorY = 2
         shelfHeight = 0
@@ -428,7 +450,7 @@ public final class CoreTextAtlas {
         guard maxLines > 0 else { return [] }
         let cleanMaxW = max(24, Int(maxWidthPt.rounded(.down)))
         let key = WrapCacheKey(
-            text: text,
+            textKey: UTF16ExactStringKey(text),
             role: role,
             sizeTenths: Int((sizePt * 10).rounded()),
             maxWidthInt: cleanMaxW,
@@ -532,10 +554,10 @@ public final class CoreTextAtlas {
     public func truncateSingleLine(text: String, role: FontRole, sizePt: CGFloat, maxWidthPt: CGFloat) -> String {
         if text.isEmpty { return "" }
         let key = TruncateCacheKey(
-            text: text,
+            textKey: UTF16ExactStringKey(text),
             role: role,
             sizeTenths: Int((sizePt * 10).rounded()),
-            maxWidthTenths: Int((maxWidthPt * 10).rounded())
+            maxWidthBitPattern: Double(maxWidthPt).bitPattern
         )
         if let cached = truncateCache[key] {
             cached.lastUsedTick = nextTick()
@@ -725,7 +747,14 @@ public final class CoreTextAtlas {
             return cached
         }
         if lineCache.count >= Self.maxLineCacheEntries {
-            Self.evictOldestQuarter(&lineCache, maxEntries: Self.maxLineCacheEntries) { $0.lastUsedTick }
+            Self.evictOldestQuarter(
+                &lineCache,
+                maxEntries: Self.maxLineCacheEntries,
+                tickOf: { $0.lastUsedTick },
+                onEvict: { evicted in
+                    self.totalBakedQuadCount = max(0, self.totalBakedQuadCount - evicted.bakedQuads.count)
+                }
+            )
         }
         let ctFont = font(role: role, sizePt: sizePt)
         let attr = NSAttributedString(
@@ -817,13 +846,84 @@ public final class CoreTextAtlas {
         let backingScale = CGFloat(scale)
         let scaleTenths = Int((backingScale * 10).rounded())
 
-        if cached.bakedScaleTenths != scaleTenths || cached.bakedAtlasGeneration != resetCount {
-            bakeGlyphQuads(for: cached, role: role, sizePt: sizePt, backingScale: backingScale, scaleTenths: scaleTenths)
+        if cached.bakedScaleTenths == scaleTenths && cached.bakedAtlasGeneration == resetCount {
+            emitBakedQuads(
+                cached.bakedQuads,
+                xPt: xPt,
+                yPt: yPt,
+                color: color,
+                clipPx: clipPx,
+                scale: scale,
+                into: &verts
+            )
+            return advanceW
         }
 
-        let quads = cached.bakedQuads
-        guard !quads.isEmpty else { return advanceW }
-        verts.reserveCapacity(verts.count + quads.count * 6)
+        let lineGlyphCount = Int(CTLineGetGlyphCount(cached.line))
+        let existingBakedCount = cached.bakedQuads.count
+        let canBake = lineGlyphCount <= Self.maxBakedQuadsPerLine
+            && (totalBakedQuadCount - existingBakedCount + lineGlyphCount) <= Self.maxTotalBakedQuads
+
+        if canBake {
+            let quads = bakeGlyphQuads(
+                for: cached,
+                role: role,
+                sizePt: sizePt,
+                backingScale: backingScale,
+                scaleTenths: scaleTenths
+            )
+            emitBakedQuads(
+                quads,
+                xPt: xPt,
+                yPt: yPt,
+                color: color,
+                clipPx: clipPx,
+                scale: scale,
+                into: &verts
+            )
+        } else {
+            if existingBakedCount > 0 {
+                totalBakedQuadCount = max(0, totalBakedQuadCount - existingBakedCount)
+                cached.bakedQuads.removeAll(keepingCapacity: false)
+            }
+            cached.bakedScaleTenths = -1
+            cached.bakedAtlasGeneration = .max
+            emitGlyphQuadsDirect(
+                for: cached,
+                xPt: xPt,
+                yPt: yPt,
+                role: role,
+                sizePt: sizePt,
+                color: color,
+                clipPx: clipPx,
+                scale: scale,
+                backingScale: backingScale,
+                scaleTenths: scaleTenths,
+                into: &verts
+            )
+        }
+        return advanceW
+    }
+
+    @inline(__always)
+    private func growVertsGeometrically(_ verts: inout [TextVertexGPU], adding additionalCount: Int) {
+        let needed = verts.count + additionalCount
+        if verts.capacity < needed {
+            verts.reserveCapacity(max(needed, max(256, verts.capacity * 2)))
+        }
+    }
+
+    private func emitBakedQuads(
+        _ quads: [BakedGlyphQuad],
+        xPt: Float,
+        yPt: Float,
+        color: SIMD4<Float>,
+        clipPx: SIMD4<Float>,
+        scale: Float,
+        into verts: inout [TextVertexGPU]
+    ) {
+        guard !quads.isEmpty else { return }
+        growVertsGeometrically(&verts, adding: quads.count * 6)
         let emojiColor = SIMD4<Float>(-1.0, -1.0, -1.0, color.w)
 
         for q in quads {
@@ -841,7 +941,6 @@ public final class CoreTextAtlas {
             verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(q.u1, q.v1), color: vertColor, clipRect: clipPx))
             verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(q.u0, q.v1), color: vertColor, clipRect: clipPx))
         }
-        return advanceW
     }
 
     private func bakeGlyphQuads(
@@ -850,7 +949,7 @@ public final class CoreTextAtlas {
         sizePt: CGFloat,
         backingScale: CGFloat,
         scaleTenths: Int
-    ) {
+    ) -> [BakedGlyphQuad] {
         let genBefore = resetCount
         let primaryFont = font(role: role, sizePt: sizePt)
         let ascent = cached.ascent
@@ -877,31 +976,7 @@ public final class CoreTextAtlas {
                 runFont = primaryFont
             }
 
-            let fontPtr = UInt(bitPattern: Unmanaged.passUnretained(runFont).toOpaque())
-            let meta: CachedFontMeta
-            if let existing = fontMetaByPtr[fontPtr] {
-                meta = existing
-            } else {
-                let psName = CTFontCopyPostScriptName(runFont) as String
-                let fid: UInt32
-                if let existingId = fontIdByName[psName] {
-                    fid = existingId
-                } else {
-                    fid = nextFontId
-                    nextFontId &+= 1
-                    fontIdByName[psName] = fid
-                }
-                let created = CachedFontMeta(
-                    font: runFont,
-                    fontId: fid,
-                    sizeTenths: Int((CTFontGetSize(runFont) * 10).rounded()),
-                    isColorEmoji: CTFontGetSymbolicTraits(runFont).contains(.traitColorGlyphs)
-                )
-                if fontMetaByPtr.count < 256 {
-                    fontMetaByPtr[fontPtr] = created
-                }
-                meta = created
-            }
+            let meta = fontMeta(for: runFont)
             let fontId = meta.fontId
             let runSizeTenths = meta.sizeTenths
             let isColorEmoji = meta.isColorEmoji
@@ -961,15 +1036,146 @@ public final class CoreTextAtlas {
             }
         }
 
-        cached.bakedQuads = baked
+        let oldCount = cached.bakedQuads.count
         if resetCount == genBefore {
+            cached.bakedQuads = baked
             cached.bakedScaleTenths = scaleTenths
             cached.bakedAtlasGeneration = resetCount
+            totalBakedQuadCount = max(0, totalBakedQuadCount - oldCount) + baked.count
         } else {
-            // An emergency mid-line atlas reset occurred; force re-bake on the fresh atlas rebuild pass.
+            // An emergency mid-line atlas reset occurred; drop stale quads and force re-bake on the fresh rebuild pass.
+            totalBakedQuadCount = max(0, totalBakedQuadCount - oldCount)
+            cached.bakedQuads.removeAll(keepingCapacity: false)
             cached.bakedScaleTenths = -1
             cached.bakedAtlasGeneration = .max
         }
+        return baked
+    }
+
+    private func emitGlyphQuadsDirect(
+        for cached: CachedLine,
+        xPt: Float,
+        yPt: Float,
+        role: FontRole,
+        sizePt: CGFloat,
+        color: SIMD4<Float>,
+        clipPx: SIMD4<Float>,
+        scale: Float,
+        backingScale: CGFloat,
+        scaleTenths: Int,
+        into verts: inout [TextVertexGPU]
+    ) {
+        let primaryFont = font(role: role, sizePt: sizePt)
+        let ascent = cached.ascent
+        let runsArray = CTLineGetGlyphRuns(cached.line)
+        let runCount = CFArrayGetCount(runsArray)
+        guard runCount > 0 else { return }
+
+        let totalGlyphs = Int(CTLineGetGlyphCount(cached.line))
+        growVertsGeometrically(&verts, adding: totalGlyphs * 6)
+        let emojiColor = SIMD4<Float>(-1.0, -1.0, -1.0, color.w)
+        let fontKeyPtr = Unmanaged.passUnretained(kCTFontAttributeName).toOpaque()
+
+        for rIdx in 0..<runCount {
+            let run = unsafeBitCast(CFArrayGetValueAtIndex(runsArray, rIdx), to: CTRun.self)
+            let glyphCount = CTRunGetGlyphCount(run)
+            guard glyphCount > 0 else { continue }
+
+            let runAttrs = CTRunGetAttributes(run)
+            let runFont: CTFont
+            if let rawVal = CFDictionaryGetValue(runAttrs, fontKeyPtr) {
+                runFont = Unmanaged<CTFont>.fromOpaque(rawVal).takeUnretainedValue()
+            } else {
+                runFont = primaryFont
+            }
+
+            let meta = fontMeta(for: runFont)
+            let fontId = meta.fontId
+            let runSizeTenths = meta.sizeTenths
+            let isColorEmoji = meta.isColorEmoji
+
+            let glyphsPtr = CTRunGetGlyphsPtr(run)
+            let positionsPtr = CTRunGetPositionsPtr(run)
+
+            if glyphsPtr == nil {
+                if glyphScratch.count < glyphCount {
+                    glyphScratch = [CGGlyph](repeating: 0, count: max(glyphCount, 128))
+                }
+                CTRunGetGlyphs(run, CFRangeMake(0, glyphCount), &glyphScratch)
+            }
+            if positionsPtr == nil {
+                if posScratch.count < glyphCount {
+                    posScratch = [CGPoint](repeating: .zero, count: max(glyphCount, 128))
+                }
+                CTRunGetPositions(run, CFRangeMake(0, glyphCount), &posScratch)
+            }
+
+            for i in 0..<glyphCount {
+                let glyph = glyphsPtr != nil ? glyphsPtr![i] : glyphScratch[i]
+                let pos = positionsPtr != nil ? positionsPtr![i] : posScratch[i]
+
+                let key = GlyphKey(
+                    fontId: fontId,
+                    sizeTenths: runSizeTenths,
+                    scaleTenths: scaleTenths,
+                    glyph: glyph
+                )
+                let entry: GlyphEntry
+                if let existing = glyphEntries[key] {
+                    entry = existing
+                } else {
+                    entry = rasterizeGlyph(
+                        key: key,
+                        font: runFont,
+                        glyph: glyph,
+                        isColorEmoji: isColorEmoji,
+                        backingScale: backingScale
+                    )
+                }
+
+                guard entry.widthPt > 0 && entry.heightPt > 0 else { continue }
+
+                let x0 = (xPt + Float(pos.x) + entry.offsetXPt) * scale
+                let y0 = (yPt + (ascent - Float(pos.y)) + entry.offsetYPt) * scale
+                let x1 = x0 + entry.widthPt * scale
+                let y1 = y0 + entry.heightPt * scale
+                let vertColor = entry.isColorEmoji ? emojiColor : color
+
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y0), uv: SIMD2<Float>(entry.u0, entry.v0), color: vertColor, clipRect: clipPx))
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(entry.u1, entry.v0), color: vertColor, clipRect: clipPx))
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(entry.u0, entry.v1), color: vertColor, clipRect: clipPx))
+
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(entry.u1, entry.v0), color: vertColor, clipRect: clipPx))
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(entry.u1, entry.v1), color: vertColor, clipRect: clipPx))
+                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(entry.u0, entry.v1), color: vertColor, clipRect: clipPx))
+            }
+        }
+    }
+
+    private func fontMeta(for runFont: CTFont) -> CachedFontMeta {
+        let fontPtr = UInt(bitPattern: Unmanaged.passUnretained(runFont).toOpaque())
+        if let existing = fontMetaByPtr[fontPtr] {
+            return existing
+        }
+        let psName = CTFontCopyPostScriptName(runFont) as String
+        let fid: UInt32
+        if let existingId = fontIdByName[psName] {
+            fid = existingId
+        } else {
+            fid = nextFontId
+            nextFontId &+= 1
+            fontIdByName[psName] = fid
+        }
+        let created = CachedFontMeta(
+            font: runFont,
+            fontId: fid,
+            sizeTenths: Int((CTFontGetSize(runFont) * 10).rounded()),
+            isColorEmoji: CTFontGetSymbolicTraits(runFont).contains(.traitColorGlyphs)
+        )
+        if fontMetaByPtr.count < 256 {
+            fontMetaByPtr[fontPtr] = created
+        }
+        return created
     }
 
     private func rasterizeGlyph(

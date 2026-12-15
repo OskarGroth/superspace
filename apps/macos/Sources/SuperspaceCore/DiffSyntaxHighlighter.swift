@@ -40,7 +40,7 @@ public enum DiffSyntaxHighlighter {
 
     private struct TokenCacheKey: Hashable {
         let lang: Language
-        let line: String
+        let lineKey: UTF16ExactStringKey
     }
 
     private final class CachedTokens {
@@ -65,7 +65,7 @@ public enum DiffSyntaxHighlighter {
         guard !line.isEmpty else { return [] }
         let lang = resolveLanguage(fileExtension)
 
-        let cacheKey = TokenCacheKey(lang: lang, line: line)
+        let cacheKey = TokenCacheKey(lang: lang, lineKey: UTF16ExactStringKey(line))
         tokenCacheLock.lock()
         if let hit = tokenCache[cacheKey] {
             tokenCacheTick &+= 1
@@ -532,13 +532,10 @@ public enum DiffSyntaxHighlighter {
     // MARK: - Language Resolution & Tables
 
     private static func resolveLanguage(_ rawExt: String) -> Language {
-        var s = rawExt[...]
-        while let first = s.first, first == " " || first == "\t" || first == "\n" || first == "\r" || first == "." {
-            s = s.dropFirst()
-        }
-        while let last = s.last, last == " " || last == "\t" || last == "\n" || last == "\r" || last == "." {
-            s = s.dropLast()
-        }
+        let trimmedWS = rawExt.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = trimmedWS[...]
+        while s.first == "." { s = s.dropFirst() }
+        while s.last == "." { s = s.dropLast() }
         guard !s.isEmpty else { return .generic }
         let normalized = s.lowercased()
 

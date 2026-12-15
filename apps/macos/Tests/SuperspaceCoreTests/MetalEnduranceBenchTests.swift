@@ -561,7 +561,7 @@ final class MetalEnduranceBenchTests: XCTestCase {
         }
         let atlas = CoreTextAtlas(device: device)
 
-        // 1. Precomposed vs decomposed UTF-16 strings must NEVER alias in lineCache.
+        // 1. Precomposed vs decomposed UTF-16 strings must NEVER alias in lineCache, wrapCache, or truncateCache.
         let precomposed = "éXYZ"
         let decomposed = "e\u{0301}XYZ"
         XCTAssertEqual(precomposed, decomposed, "Swift String equality treats canonical forms as equal")
@@ -576,7 +576,25 @@ final class MetalEnduranceBenchTests: XCTestCase {
         XCTAssertEqual(idxPre, 4)
         XCTAssertEqual(idxDec, 5)
 
-        // 2. Bounded LRU eviction in lineCache, wrapCache, and truncateCache (never wholesale-wipes to 0).
+        let truncPre = atlas.truncateSingleLine(text: precomposed, role: .regular, sizePt: 13, maxWidthPt: 200)
+        let truncDec = atlas.truncateSingleLine(text: decomposed, role: .regular, sizePt: 13, maxWidthPt: 200)
+        XCTAssertEqual(truncPre.utf16.count, 4, "truncateCache must preserve precomposed UTF-16 code units")
+        XCTAssertEqual(truncDec.utf16.count, 5, "truncateCache must NOT alias decomposed UTF-16 onto precomposed")
+
+        let wrapPre = atlas.wrapLinesDetailed(text: precomposed, role: .regular, sizePt: 13, maxWidthPt: 200)
+        let wrapDec = atlas.wrapLinesDetailed(text: decomposed, role: .regular, sizePt: 13, maxWidthPt: 200)
+        XCTAssertEqual(wrapPre.first?.text.utf16.count, 4)
+        XCTAssertEqual(wrapDec.first?.text.utf16.count, 5, "wrapCache must NOT alias decomposed UTF-16 onto precomposed")
+
+        // Exact width precision in truncateCache (no 0.1pt rounding collision)
+        let tightText = "ExactWidthTruncationBoundaryCheck"
+        let exactW = atlas.measureWidth(text: tightText, role: .regular, sizePt: 13)
+        let fitsExact = atlas.truncateSingleLine(text: tightText, role: .regular, sizePt: 13, maxWidthPt: exactW + 0.01)
+        let tightTrunc = atlas.truncateSingleLine(text: tightText, role: .regular, sizePt: 13, maxWidthPt: exactW - 0.01)
+        XCTAssertEqual(fitsExact, tightText)
+        XCTAssertTrue(tightTrunc.hasSuffix("…"), "Sub-0.1pt narrower maxWidthPt must NOT alias fitting cached truncation")
+
+        // 2. Bounded LRU eviction in lineCache, wrapCache, and truncateCache (hot entries survive eviction).
         let hotLine = "Hot visible anchor line"
         _ = atlas.measureWidth(text: hotLine, role: .regular, sizePt: 13)
         for i in 0..<(CoreTextAtlas.maxLineCacheEntries + 400) {
@@ -591,6 +609,9 @@ final class MetalEnduranceBenchTests: XCTestCase {
             CoreTextAtlas.maxLineCacheEntries / 2,
             "LRU eviction must trim oldest slice instead of wholesale-wiping lineCache"
         )
+        let countBeforeHotLookup = atlas.cachedLineCount
+        _ = atlas.measureWidth(text: hotLine, role: .regular, sizePt: 13)
+        XCTAssertEqual(atlas.cachedLineCount, countBeforeHotLookup, "Hot frequently accessed line must survive LRU eviction")
 
         for i in 0..<(CoreTextAtlas.maxWrapCacheEntries + 200) {
             _ = atlas.wrapLinesDetailed(
@@ -615,7 +636,30 @@ final class MetalEnduranceBenchTests: XCTestCase {
         XCTAssertLessThanOrEqual(atlas.cachedTruncateCount, CoreTextAtlas.maxTruncateCacheEntries)
         XCTAssertGreaterThan(atlas.cachedTruncateCount, CoreTextAtlas.maxTruncateCacheEntries / 2)
 
-        // 3. Pre-baked glyph quads re-bake cleanly after clearAtlas() and scale transitions.
+        // 3. Baked glyph quad memory stays strictly bounded on long streaming prefixes and clears to 0 on reset.
+        var streamVerts: [TextVertexGPU] = []
+        for n in 1...120 {
+            let longPrefix = String(repeating: "x", count: CoreTextAtlas.maxBakedQuadsPerLine + n)
+            streamVerts.removeAll(keepingCapacity: true)
+            _ = atlas.appendGlyphQuads(
+                text: longPrefix,
+                xPt: 0, yPt: 0,
+                role: .mono, sizePt: 12,
+                color: SIMD4<Float>(1, 1, 1, 1),
+                clipPx: .zero, scale: 2.0,
+                into: &streamVerts
+            )
+        }
+        XCTAssertLessThanOrEqual(
+            atlas.bakedQuadCount,
+            CoreTextAtlas.maxTotalBakedQuads,
+            "Long streaming lines must bypass baking and stay within the global baked-quad budget"
+        )
+
+        // 4. Pre-baked glyph quads re-bake with fresh UVs after clearAtlas() + repacking and scale transitions.
+        atlas.clearAtlas()
+        XCTAssertEqual(atlas.bakedQuadCount, 0, "clearAtlas() must immediately release all baked quad arrays")
+
         var vertsBefore: [TextVertexGPU] = []
         let adv1 = atlas.appendGlyphQuads(
             text: "Hello 🚀 日本語",
@@ -629,7 +673,18 @@ final class MetalEnduranceBenchTests: XCTestCase {
         XCTAssertGreaterThan(vertsBefore.count, 0)
         XCTAssertEqual(vertsBefore.count % 6, 0)
 
+        // Reset atlas and rasterize a different wide glyph string FIRST so "Hello 🚀 日本語" packs at different UVs!
         atlas.clearAtlas()
+        XCTAssertEqual(atlas.bakedQuadCount, 0)
+        var spacerVerts: [TextVertexGPU] = []
+        _ = atlas.appendGlyphQuads(
+            text: "WWWWMMMMQQQQ",
+            xPt: 0, yPt: 0,
+            role: .bold, sizePt: 28,
+            color: SIMD4<Float>(1, 1, 1, 1),
+            clipPx: .zero, scale: 2.0,
+            into: &spacerVerts
+        )
         var vertsAfterReset: [TextVertexGPU] = []
         let adv2 = atlas.appendGlyphQuads(
             text: "Hello 🚀 日本語",
@@ -641,6 +696,11 @@ final class MetalEnduranceBenchTests: XCTestCase {
         )
         XCTAssertEqual(adv1, adv2, accuracy: 0.001)
         XCTAssertEqual(vertsBefore.count, vertsAfterReset.count)
+        XCTAssertNotEqual(
+            vertsBefore.first?.uv,
+            vertsAfterReset.first?.uv,
+            "Re-baked quads after clearAtlas() + different packing order must emit updated atlas UVs"
+        )
 
         var vertsScale1: [TextVertexGPU] = []
         _ = atlas.appendGlyphQuads(
@@ -652,6 +712,11 @@ final class MetalEnduranceBenchTests: XCTestCase {
             into: &vertsScale1
         )
         XCTAssertEqual(vertsBefore.count, vertsScale1.count)
+        XCTAssertLessThan(
+            vertsScale1[0].pos.x,
+            vertsAfterReset[0].pos.x,
+            "1x scale vertex positions must differ cleanly from 2x scale positions"
+        )
     }
 
     func testChatVirtualizerIncrementalStreamingMatchesFreshFullParseExactly() throws {
@@ -664,6 +729,52 @@ final class MetalEnduranceBenchTests: XCTestCase {
         let baseEntries = [
             ChatEntry(id: "u-1", kind: "user", text: "Stream a rich multi-block answer.", toolName: nil, isError: false)
         ]
+
+        func assertMatchesUnsplitReference(_ partial: String, maxWidthPt: CGFloat = 460, label: String) {
+            incrementalVirt.update(
+                entries: baseEntries,
+                livePartialText: partial,
+                maxWidthPt: maxWidthPt,
+                atlas: atlas,
+                sessionId: "inc-stream-test",
+                isWorking: true,
+                liveStatusLabel: "Streaming…"
+            )
+
+            // Independent reference with incremental prefix splitting explicitly disabled!
+            let referenceVirt = ChatVirtualizer()
+            referenceVirt.incrementalStreamingSplitEnabled = false
+            referenceVirt.update(
+                entries: baseEntries,
+                livePartialText: partial,
+                maxWidthPt: maxWidthPt,
+                atlas: atlas,
+                sessionId: "inc-stream-test",
+                isWorking: true,
+                liveStatusLabel: "Streaming…"
+            )
+
+            XCTAssertEqual(
+                incrementalVirt.blocks,
+                referenceVirt.blocks,
+                "Incremental blocks must match unsplit reference exactly (\(label))"
+            )
+            XCTAssertEqual(
+                incrementalVirt.totalContentHeight,
+                referenceVirt.totalContentHeight,
+                accuracy: 0.01,
+                "Incremental height must match unsplit reference (\(label))"
+            )
+            let incSel = incrementalVirt.blocks.flatMap { incrementalVirt.selectableLines(for: $0) }
+            let refSel = referenceVirt.blocks.flatMap { referenceVirt.selectableLines(for: $0) }
+            XCTAssertEqual(incSel.count, refSel.count, "Selectable line count mismatch (\(label))")
+            for (a, b) in zip(incSel, refSel) {
+                XCTAssertTrue(
+                    a.text.utf16.elementsEqual(b.text.utf16),
+                    "Exact UTF-16 selectable text mismatch (\(label)): '\(a.text)' vs '\(b.text)'"
+                )
+            }
+        }
 
         let fullMarkdown = """
         # Streaming Heading 1 🚀
@@ -694,8 +805,14 @@ final class MetalEnduranceBenchTests: XCTestCase {
 
         | Key | Value |
         | --- | ---: |
-        | p50 | 0.22ms |
+        | ```fence-in-table | ok |
         | p99 | 0.91ms |
+
+        ```swift
+        let afterTable = 1
+
+        let stillInFence = 2
+        ```
 
         ### Final Section
 
@@ -704,65 +821,31 @@ final class MetalEnduranceBenchTests: XCTestCase {
 
         let chars = Array(fullMarkdown)
         let checkpoints = stride(from: 17, through: chars.count, by: 23).map { $0 } + [chars.count]
-
         for len in checkpoints {
-            let partial = String(chars.prefix(len))
-            incrementalVirt.update(
-                entries: baseEntries,
-                livePartialText: partial,
-                maxWidthPt: 460,
-                atlas: atlas,
-                sessionId: "inc-stream-test",
-                isWorking: true,
-                liveStatusLabel: "Streaming…"
-            )
-
-            let freshVirt = ChatVirtualizer()
-            freshVirt.update(
-                entries: baseEntries,
-                livePartialText: partial,
-                maxWidthPt: 460,
-                atlas: atlas,
-                sessionId: "inc-stream-test",
-                isWorking: true,
-                liveStatusLabel: "Streaming…"
-            )
-
-            XCTAssertEqual(
-                incrementalVirt.blocks,
-                freshVirt.blocks,
-                "Incremental live-tail blocks must match fresh full parse exactly at prefix len=\(len)"
-            )
-            XCTAssertEqual(
-                incrementalVirt.totalContentHeight,
-                freshVirt.totalContentHeight,
-                accuracy: 0.01,
-                "Incremental live-tail total height must match fresh full parse at prefix len=\(len)"
-            )
+            assertMatchesUnsplitReference(String(chars.prefix(len)), label: "prefix len=\(len)")
         }
 
-        // Also verify mid-stream width change and full replacement produce exact parity
-        let replacement = "## Replaced Reply\n\nDifferent content after rewrite."
-        incrementalVirt.update(
-            entries: baseEntries,
-            livePartialText: replacement,
+        // Adversarial regression cases: NBSP before <thinking>, CRLF fences, and canonically equivalent prefix rewrite
+        let adversarialCases: [(String, String)] = [
+            ("nbsp-thinking-step1", "\u{00A0}<thinking>first\n\n"),
+            ("nbsp-thinking-step2", "\u{00A0}<thinking>first\n\nsecret\n</thinking>"),
+            ("crlf-fence-step1", "intro\r\n```swift\na\n\n"),
+            ("crlf-fence-step2", "intro\r\n```swift\na\n\nb\n```"),
+            ("canonical-prefix-1", "e\u{0301}\n\nb"),
+            ("canonical-prefix-2", "é\n\nHELLO\n\nworld"),
+            ("canonical-noop-check", "e\u{0301}\n\nHELLO\n\nworld"),
+            ("table-fence-row", "| A | B |\n| --- | --- |\n| ```x | y |\n\n```swift\nline1\n\nline2\n```"),
+        ]
+        for (name, sample) in adversarialCases {
+            assertMatchesUnsplitReference(sample, label: name)
+        }
+
+        // Mid-stream width change and full replacement
+        assertMatchesUnsplitReference(
+            "## Replaced Reply\n\nDifferent content after rewrite.",
             maxWidthPt: 340,
-            atlas: atlas,
-            sessionId: "inc-stream-test",
-            isWorking: true,
-            liveStatusLabel: "Streaming…"
+            label: "width-change-replacement"
         )
-        let freshReplaced = ChatVirtualizer()
-        freshReplaced.update(
-            entries: baseEntries,
-            livePartialText: replacement,
-            maxWidthPt: 340,
-            atlas: atlas,
-            sessionId: "inc-stream-test",
-            isWorking: true,
-            liveStatusLabel: "Streaming…"
-        )
-        XCTAssertEqual(incrementalVirt.blocks, freshReplaced.blocks)
 
         // Verify bounded LRU eviction on ChatVirtualizer caches
         let bigPayload = StressTestFixtures.makeHeavyChatThread(turnCount: 220)
@@ -802,7 +885,7 @@ final class MetalEnduranceBenchTests: XCTestCase {
 
         let initialRingBytes = renderer.totalRingBufferBytes
 
-        // 1. Pass 0A caches within 20Hz window (50ms) and refreshes on time, theme, config, working, or resize.
+        // 1. Pass 0A caches within 20Hz window (50ms) and refreshes on time, theme, config, working, resize, or target change.
         func stepAndEncode(dt: Double, w: Float = 1000, h: Float = 700, forceContours: Bool = false) {
             state.elapsedTime += dt
             let sc = renderer.prepareScene(state: state, windowW: w, windowH: h, scale: 2.0)
@@ -827,16 +910,56 @@ final class MetalEnduranceBenchTests: XCTestCase {
         stepAndEncode(dt: 0.0)
         XCTAssertEqual(renderer.contoursPassRenderCount, 3, "Theme transition must immediately refresh Pass 0A")
 
+        // Working state toggle immediately refreshes Pass 0A
+        state.livePhase = "working"
+        stepAndEncode(dt: 0.0)
+        XCTAssertEqual(renderer.contoursPassRenderCount, 4, "Working state toggle must immediately refresh Pass 0A")
+        state.livePhase = "idle"
+        stepAndEncode(dt: 0.0)
+        XCTAssertEqual(renderer.contoursPassRenderCount, 5)
+
         // Backdrop config with speed=0 renders once and stays cached indefinitely across time
         state.backdropConfig = BackdropConfig(style: .void, environment: .obsidian, speed: 0.0, zoom: 1.55, ribbonIntensity: 1.0)
         stepAndEncode(dt: 0.0)
-        XCTAssertEqual(renderer.contoursPassRenderCount, 4, "Backdrop config change must immediately refresh Pass 0A")
+        XCTAssertEqual(renderer.contoursPassRenderCount, 6, "Backdrop config change must immediately refresh Pass 0A")
         stepAndEncode(dt: 10.0)
-        XCTAssertEqual(renderer.contoursPassRenderCount, 4, "Zero-speed backdrop must stay cached across time advances")
+        XCTAssertEqual(renderer.contoursPassRenderCount, 6, "Zero-speed backdrop must stay cached across time advances")
+
+        // Same-bucket resize (2000px -> 2002px keeps 500px quarter-res target, but aspect ratio changed -> MUST refresh!)
+        stepAndEncode(dt: 0.0, w: 1001, h: 700)
+        XCTAssertEqual(renderer.contoursPassRenderCount, 7, "Same-bucket drawable resize must invalidate Pass 0A aspect ratio")
+
+        // Sharp `.fold` backdrop hidden -> resized -> restored to original size must re-render freshly allocated sharp target
+        state.backdropConfig = BackdropConfig(style: .fold, environment: .obsidian, speed: 0.0, zoom: 1.55, ribbonIntensity: 1.0)
+        stepAndEncode(dt: 0.0, w: 1000, h: 700)
+        let afterFold = renderer.contoursPassRenderCount
+        // Collapse backdrop via transparent OS-plane mode (backdropAlpha == 0) and resize away + back so sharp target is discarded
+        state.presentationMode = .osPlane
+        state.spaceSummonSpring.snap(to: 0.0)
+        stepAndEncode(dt: 0.0, w: 1001, h: 700)
+        stepAndEncode(dt: 0.0, w: 1000, h: 700)
+        XCTAssertEqual(renderer.contoursPassRenderCount, afterFold, "Hidden OS-plane frames must skip Pass 0A")
+        // Reveal backdrop again at original 1000x700 -> MUST render newly allocated sharp texture
+        state.presentationMode = .window
+        state.spaceSummonSpring.snap(to: 1.0)
+        stepAndEncode(dt: 0.0, w: 1000, h: 700)
+        XCTAssertEqual(
+            renderer.contoursPassRenderCount,
+            afterFold + 1,
+            "Restoring a sharp `.fold` backdrop after hidden resize must render the newly allocated sharp texture"
+        )
+
+        // Small nonzero speed (0.0005 > 0) must still advance when dt >= 1/20
+        state.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian, speed: 0.0005, zoom: 1.55, ribbonIntensity: 1.0)
+        stepAndEncode(dt: 0.0)
+        let afterTinySpeed = renderer.contoursPassRenderCount
+        stepAndEncode(dt: 0.1)
+        XCTAssertEqual(renderer.contoursPassRenderCount, afterTinySpeed + 1, "Any speed > 0 must refresh past 50ms")
 
         // forceContoursRefresh=true always renders immediately
+        let beforeForce = renderer.contoursPassRenderCount
         stepAndEncode(dt: 0.0, forceContours: true)
-        XCTAssertEqual(renderer.contoursPassRenderCount, 5, "forceContoursRefresh must force Pass 0A render")
+        XCTAssertEqual(renderer.contoursPassRenderCount, beforeForce + 1, "forceContoursRefresh must force Pass 0A render")
 
         // 2. Post-burst GPU ring buffer growth and automatic calm hysteresis shrink
         let burstVerts = [TextVertexGPU](
@@ -862,7 +985,7 @@ final class MetalEnduranceBenchTests: XCTestCase {
         )
     }
 
-    func testSidebarLineageMemoizationAndDiffSyntaxHighlighterCacheParity() {
+    func testSidebarLineageMemoizationAndDiffSyntaxHighlighterCacheParity() throws {
         let sessions = Self.makeSyntheticSessions(count: 60, activeId: "root-0")
         let first = SidebarView.orderedLineageRows(from: sessions, collapsedRootIds: [])
         let second = SidebarView.orderedLineageRows(from: sessions, collapsedRootIds: [])
@@ -872,7 +995,21 @@ final class MetalEnduranceBenchTests: XCTestCase {
         let collapsed = SidebarView.orderedLineageRows(from: sessions, collapsedRootIds: ["root-0"])
         XCTAssertLessThan(collapsed.count, first.count)
 
-        // Verify syntax highlighter returns consistent spans across repeated & high-volume calls
+        // Mutually parented cyclic sessions must not over-count themselves as descendants or running children
+        let cyclicSessions = [
+            SessionItem(id: "A", title: "Root A", projectName: "p", cwd: "/tmp", backend: "claude", status: "working", attention: nil, outcome: nil, glance: nil, lastActivity: 1000, pendingCount: 0, parent: "B"),
+            SessionItem(id: "B", title: "Node B", projectName: "p", cwd: "/tmp", backend: "codex", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 999, pendingCount: 0, parent: "A"),
+            SessionItem(id: "C", title: "Child C", projectName: "p", cwd: "/tmp", backend: "gemini", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 998, pendingCount: 0, parent: "A")
+        ]
+        let cyclicRows = SidebarView.orderedLineageRows(from: cyclicSessions, collapsedRootIds: [])
+        if let rowA = cyclicRows.first(where: { $0.session.id == "A" }) {
+            XCTAssertEqual(rowA.totalChildCount, 2, "Cyclic back-edge B->A must not count A as its own descendant")
+            XCTAssertEqual(rowA.runningChildCount, 0, "A must not count itself as a running descendant")
+        } else {
+            XCTFail("Expected row A in cyclic lineage output")
+        }
+
+        // Verify syntax highlighter returns consistent spans, handles CRLF/NBSP extensions, and preserves exact UTF-16
         let swiftLine = "public func render(frame: Int) -> Bool { return frame > 0 } // comment"
         let s1 = DiffSyntaxHighlighter.tokenize(line: swiftLine, fileExtension: ".swift")
         let s2 = DiffSyntaxHighlighter.tokenize(line: swiftLine, fileExtension: "swift")
@@ -880,9 +1017,61 @@ final class MetalEnduranceBenchTests: XCTestCase {
         XCTAssertTrue(s1.contains { $0.kind == .keyword && $0.text == "func" })
         XCTAssertTrue(s1.contains { $0.kind == .comment })
 
+        let actorCRLF = DiffSyntaxHighlighter.tokenize(line: "actor Coordinator {}", fileExtension: "swift\r\n")
+        let actorNBSP = DiffSyntaxHighlighter.tokenize(line: "actor Coordinator {}", fileExtension: "swift\u{00A0}")
+        XCTAssertTrue(actorCRLF.contains { $0.kind == .keyword && $0.text == "actor" })
+        XCTAssertTrue(actorNBSP.contains { $0.kind == .keyword && $0.text == "actor" })
+
+        let tokPre = DiffSyntaxHighlighter.tokenize(line: "let s = \"é\"", fileExtension: "swift")
+        let tokDec = DiffSyntaxHighlighter.tokenize(line: "let s = \"e\u{0301}\"", fileExtension: "swift")
+        XCTAssertEqual(tokPre.map(\.text).joined().utf16.count, 11)
+        XCTAssertEqual(
+            tokDec.map(\.text).joined().utf16.count,
+            12,
+            "DiffSyntaxHighlighter tokenCache must NOT alias decomposed UTF-16 onto precomposed"
+        )
+
         for i in 0..<(DiffSyntaxHighlighter.maxCachedTokenLines + 300) {
             let spans = DiffSyntaxHighlighter.tokenize(line: "let v\(i) = \(i) + \"str_\(i)\"", fileExtension: "swift")
             XCTAssertFalse(spans.isEmpty)
+        }
+
+        // Verify DiffsView strips exactly one ASCII marker scalar without discarding a following combining mark
+        if let device = MTLCreateSystemDefaultDevice() {
+            let atlas = CoreTextAtlas(device: device)
+            let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4319")!, demoMode: false)
+            state.sessionChanges = SessionChangesModel(
+                git: true,
+                branch: "perf/metal-endurance",
+                files: [
+                    ChangedFileModel(
+                        path: "Sources/Combining.swift",
+                        oldPath: nil,
+                        status: "M",
+                        hunks: [DiffHunkModel(oldStart: 1, oldLines: 0, newStart: 1, newLines: 1, lines: ["+\u{0301}value"])],
+                        added: 1,
+                        removed: 0,
+                        binary: false,
+                        tier: "core"
+                    )
+                ],
+                note: nil
+            )
+            ctx.clearFrameLists()
+            _ = DiffsView.render(
+                ctx: ctx,
+                state: state,
+                rectPt: CGRect(x: 0, y: 0, width: 500, height: 300),
+                isFullscreenSlot: false,
+                expClamped: 0,
+                alpha: 1.0
+            )
+            let diffLines = ctx.selection.lines.filter { $0.surface == "diff" }
+            XCTAssertTrue(
+                diffLines.contains { $0.text.unicodeScalars.first == "\u{0301}" && $0.text.hasSuffix("value") },
+                "DiffsView must preserve combining mark after '+' marker instead of dropping the whole grapheme cluster"
+            )
         }
     }
 }

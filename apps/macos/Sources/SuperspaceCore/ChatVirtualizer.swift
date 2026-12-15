@@ -1232,7 +1232,7 @@ public final class ChatVirtualizer {
         }
 
         let liveTailUnchanged = (
-            normalizedPartial == lastLivePartialText &&
+            Self.utf8ExactEqual(normalizedPartial, lastLivePartialText) &&
             effectiveLiveLabel == lastLiveStatusLabel &&
             liveTurnStartedAt == lastLiveTurnStartedAt &&
             effectiveThought == lastLiveThoughtPreview &&
@@ -2743,12 +2743,30 @@ public final class ChatVirtualizer {
         }
     }
 
+    /// Controls whether streaming `livePartialText` incrementally reuses settled prefix blocks.
+    /// Defaults to `true`; tests can disable it on a reference instance to verify byte-exact parity
+    /// against an unsplit `MarkdownParser.parseRich` pass.
+    public var incrementalStreamingSplitEnabled: Bool = true
+
+    @inline(__always)
+    private static func utf8ExactEqual(_ a: String?, _ b: String?) -> Bool {
+        switch (a, b) {
+        case (nil, nil): return true
+        case let (x?, y?): return x.utf8.count == y.utf8.count && x.utf8.elementsEqual(y.utf8)
+        default: return false
+        }
+    }
+
+    @inline(__always)
+    private static func isASCIIWhitespace(_ b: UInt8) -> Bool {
+        b == 0x20 || (b >= 0x09 && b <= 0x0D)
+    }
+
     @inline(__always)
     private static func hasNonASCIIWhitespace(_ text: String) -> Bool {
         if let fast: Bool = text.utf8.withContiguousStorageIfAvailable({ buf in
             for i in 0..<buf.count {
-                let b = buf[i]
-                if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+                if !isASCIIWhitespace(buf[i]) {
                     return true
                 }
             }
@@ -2756,7 +2774,7 @@ public final class ChatVirtualizer {
         }) {
             return fast
         }
-        return text.utf8.contains { $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D }
+        return text.utf8.contains { !isASCIIWhitespace($0) }
     }
 
     @inline(__always)
@@ -2764,8 +2782,8 @@ public final class ChatVirtualizer {
         guard !text.isEmpty else { return "" }
         let needsTrim: Bool = text.utf8.withContiguousStorageIfAvailable { buf in
             guard let first = buf.first, let last = buf.last else { return false }
-            let isFirstWS = (first == 0x20 || first == 0x09 || first == 0x0A || first == 0x0D || first >= 0x80)
-            let isLastWS = (last == 0x20 || last == 0x09 || last == 0x0A || last == 0x0D || last >= 0x80)
+            let isFirstWS = (isASCIIWhitespace(first) || first >= 0x80)
+            let isLastWS = (isASCIIWhitespace(last) || last >= 0x80)
             return isFirstWS || isLastWS
         } ?? true
         return needsTrim ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
@@ -2901,82 +2919,6 @@ public final class ChatVirtualizer {
         return (fixedH, wrapH)
     }
 
-    /// Finds the latest safe top-level block split point (immediately after a blank line outside
-    /// any open fenced code block or `<thinking>`/`<think>` block) so streaming `livePartialText`
-    /// can incrementally reuse all already-settled blocks with 100% parity to `MarkdownParser.parseRich`.
-    private static func findStableStreamingPrefixEnd(in text: String) -> String.Index? {
-        var inCodeFence = false
-        var thinkingCloseTag: String? = nil
-        var seenNonEmptyLine = false
-        var lastSafeSplit: String.Index? = nil
-
-        var lineStart = text.startIndex
-        let end = text.endIndex
-        while lineStart < end {
-            var lineEnd = lineStart
-            while lineEnd < end && text[lineEnd] != "\n" {
-                lineEnd = text.index(after: lineEnd)
-            }
-            let hasNewline = (lineEnd < end)
-            let nextLineStart = hasNewline ? text.index(after: lineEnd) : end
-
-            // Trim ASCII whitespace & trailing \r without allocating a String
-            var tStart = lineStart
-            var tEnd = lineEnd
-            while tStart < tEnd {
-                let ch = text[tStart]
-                if ch == " " || ch == "\t" || ch == "\r" {
-                    tStart = text.index(after: tStart)
-                } else {
-                    break
-                }
-            }
-            while tEnd > tStart {
-                let prev = text.index(before: tEnd)
-                let ch = text[prev]
-                if ch == " " || ch == "\t" || ch == "\r" {
-                    tEnd = prev
-                } else {
-                    break
-                }
-            }
-            let trimmed = text[tStart..<tEnd]
-
-            if inCodeFence {
-                if trimmed.hasPrefix("```") {
-                    inCodeFence = false
-                }
-                seenNonEmptyLine = true
-            } else if let closeTag = thinkingCloseTag {
-                if text[lineStart..<lineEnd].contains(closeTag) {
-                    thinkingCloseTag = nil
-                }
-                seenNonEmptyLine = true
-            } else if trimmed.hasPrefix("```") {
-                inCodeFence = true
-                seenNonEmptyLine = true
-            } else if trimmed.hasPrefix("<thinking>") || trimmed.hasPrefix("<think>") {
-                let openLen = trimmed.hasPrefix("<thinking>") ? 10 : 7
-                let closeTag = (openLen == 10) ? "</thinking>" : "</think>"
-                let afterOpen = trimmed.dropFirst(openLen)
-                if !afterOpen.contains(closeTag) {
-                    thinkingCloseTag = closeTag
-                }
-                seenNonEmptyLine = true
-            } else if trimmed.isEmpty {
-                if seenNonEmptyLine && hasNewline {
-                    lastSafeSplit = nextLineStart
-                }
-            } else {
-                seenNonEmptyLine = true
-            }
-
-            lineStart = nextLineStart
-        }
-
-        return lastSafeSplit
-    }
-
     // MARK: - Internal Layout & Cache Management
 
     private func rebuildLiveTail(
@@ -2997,52 +2939,66 @@ public final class ChatVirtualizer {
         if let partial, !partial.isEmpty {
             // Parse live streaming text cleanly WITHOUT appending synthetic `" ▍"` so copy, selection,
             // VoiceOver, and open Markdown constructs stay 100% pure (ChatView renders the cursor visually).
-            // Incrementally reuse already-settled prefix blocks above the active tail so streaming stays O(1) amortized.
+            // Incrementally scan only the newly appended suffix past the verified UTF-8 prefix boundary,
+            // reusing all settled prefix blocks and reparsing only the mutable tail.
             let widthBucket = max(1, Int(maxWidthPt / 4))
             var assembledBlocks: [MeasuredBlock] = []
             var assembledHeight: Float = 0
 
-            if let splitIdx = Self.findStableStreamingPrefixEnd(in: partial) {
+            let canReusePrefix = incrementalStreamingSplitEnabled
+                && cachedLivePrefixWidthBucket == widthBucket
+                && !cachedLivePrefixText.isEmpty
+                && partial.utf8.starts(with: cachedLivePrefixText.utf8)
+
+            if !canReusePrefix {
+                cachedLivePrefixText = ""
+                cachedLivePrefixWidthBucket = widthBucket
+                cachedLivePrefixBlocks.removeAll(keepingCapacity: true)
+                cachedLivePrefixHeight = 0
+                cachedLivePrefixItemCount = 0
+            }
+
+            let scanStartOffset = canReusePrefix ? cachedLivePrefixText.utf8.count : 0
+            let splitResult: MarkdownParser.StableStreamingSplitResult = incrementalStreamingSplitEnabled
+                ? MarkdownParser.findStableStreamingSplitUTF8Offset(partial, fromUTF8Offset: scanStartOffset)
+                : .fallbackFullParse
+
+            if case let .split(splitUTF8Offset) = splitResult, splitUTF8Offset > 0 {
+                let splitIdx = partial.utf8.index(partial.startIndex, offsetBy: splitUTF8Offset)
                 let stablePrefixSub = partial[..<splitIdx]
                 let activeTailSub = partial[splitIdx...]
 
-                if cachedLivePrefixWidthBucket != widthBucket || !stablePrefixSub.hasPrefix(cachedLivePrefixText) {
-                    cachedLivePrefixText = ""
-                    cachedLivePrefixWidthBucket = widthBucket
-                    cachedLivePrefixBlocks.removeAll(keepingCapacity: true)
-                    cachedLivePrefixHeight = 0
-                    cachedLivePrefixItemCount = 0
-                }
-
-                if stablePrefixSub.utf8.count > cachedLivePrefixText.utf8.count {
-                    let deltaStart = stablePrefixSub.utf8.index(
-                        stablePrefixSub.startIndex,
+                if splitUTF8Offset > cachedLivePrefixText.utf8.count {
+                    let deltaStart = partial.utf8.index(
+                        partial.startIndex,
                         offsetBy: cachedLivePrefixText.utf8.count
                     )
-                    let deltaStr = String(stablePrefixSub[deltaStart...])
+                    let deltaStr = String(partial[deltaStart..<splitIdx])
                     let deltaMd = MarkdownParser.parseRich(deltaStr)
                     let deltaItems = Self.buildParsedAssistantItems(from: deltaMd)
-                    let deltaBuilt = buildAssistantLayout(
-                        entryId: "live-partial",
-                        items: deltaItems,
-                        maxWidthPt: maxWidthPt,
-                        atlas: atlas,
-                        trailingEntryGap: 0,
-                        blockIndexOffset: cachedLivePrefixItemCount,
-                        hasPrecedingBlocks: !cachedLivePrefixBlocks.isEmpty
-                    )
-                    for b in deltaBuilt.blocks {
-                        cachedLivePrefixBlocks.append(MeasuredBlock(
-                            id: b.id,
-                            entryId: b.entryId,
-                            kind: b.kind,
-                            yOffset: cachedLivePrefixHeight + b.yOffset,
-                            height: b.height,
-                            bottomSpacing: b.bottomSpacing
-                        ))
+                    if !deltaItems.isEmpty {
+                        let deltaBuilt = buildAssistantLayout(
+                            entryId: "live-partial",
+                            items: deltaItems,
+                            maxWidthPt: maxWidthPt,
+                            atlas: atlas,
+                            trailingEntryGap: 0,
+                            blockIndexOffset: cachedLivePrefixItemCount,
+                            hasPrecedingBlocks: !cachedLivePrefixBlocks.isEmpty
+                        )
+                        for b in deltaBuilt.blocks {
+                            cachedLivePrefixBlocks.append(MeasuredBlock(
+                                id: b.id,
+                                entryId: b.entryId,
+                                kind: b.kind,
+                                yOffset: cachedLivePrefixHeight + b.yOffset,
+                                height: b.height,
+                                bottomSpacing: b.bottomSpacing
+                            ))
+                        }
+                        cachedLivePrefixHeight += deltaBuilt.totalHeight
+                        cachedLivePrefixItemCount += deltaItems.count
                     }
-                    cachedLivePrefixHeight += deltaBuilt.totalHeight
-                    cachedLivePrefixItemCount += deltaItems.count
                     cachedLivePrefixText = String(stablePrefixSub)
                 }
 
@@ -3052,26 +3008,28 @@ public final class ChatVirtualizer {
                 if !activeTailSub.isEmpty {
                     let tailMd = MarkdownParser.parseRich(String(activeTailSub))
                     let tailItems = Self.buildParsedAssistantItems(from: tailMd)
-                    let tailBuilt = buildAssistantLayout(
-                        entryId: "live-partial",
-                        items: tailItems,
-                        maxWidthPt: maxWidthPt,
-                        atlas: atlas,
-                        trailingEntryGap: 0,
-                        blockIndexOffset: cachedLivePrefixItemCount,
-                        hasPrecedingBlocks: !assembledBlocks.isEmpty
-                    )
-                    for b in tailBuilt.blocks {
-                        assembledBlocks.append(MeasuredBlock(
-                            id: b.id,
-                            entryId: b.entryId,
-                            kind: b.kind,
-                            yOffset: assembledHeight + b.yOffset,
-                            height: b.height,
-                            bottomSpacing: b.bottomSpacing
-                        ))
+                    if !tailItems.isEmpty {
+                        let tailBuilt = buildAssistantLayout(
+                            entryId: "live-partial",
+                            items: tailItems,
+                            maxWidthPt: maxWidthPt,
+                            atlas: atlas,
+                            trailingEntryGap: 0,
+                            blockIndexOffset: cachedLivePrefixItemCount,
+                            hasPrecedingBlocks: !assembledBlocks.isEmpty
+                        )
+                        for b in tailBuilt.blocks {
+                            assembledBlocks.append(MeasuredBlock(
+                                id: b.id,
+                                entryId: b.entryId,
+                                kind: b.kind,
+                                yOffset: assembledHeight + b.yOffset,
+                                height: b.height,
+                                bottomSpacing: b.bottomSpacing
+                            ))
+                        }
+                        assembledHeight += tailBuilt.totalHeight
                     }
-                    assembledHeight += tailBuilt.totalHeight
                 }
 
                 if let lastIdx = assembledBlocks.indices.last {

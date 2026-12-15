@@ -101,10 +101,29 @@ public final class MetalRenderer {
     private var lastContoursRenderTime: Double = -10.0
     private var lastContoursLightMode: Float = -1.0
     private var lastContoursSize: (Int, Int) = (0, 0)
+    private var lastContoursDrawableSize: (Int, Int) = (0, 0)
     private var lastContoursBackdropConfig: BackdropConfig? = nil
     private var lastContoursIsWorking: Bool = false
+    private var contoursTargetGeneration: UInt64 = 1
+    private var lastContoursTargetGeneration: UInt64 = 0
+    private let contoursErrorLock = NSLock()
+    private var contoursInvalidatedByGPUError: Bool = false
     /// Count of Pass 0A backdrop render passes actually executed (for telemetry & caching tests).
     public private(set) var contoursPassRenderCount: UInt64 = 0
+
+    private func markContoursGPUError() {
+        contoursErrorLock.lock()
+        contoursInvalidatedByGPUError = true
+        contoursErrorLock.unlock()
+    }
+
+    private func consumeContoursGPUError() -> Bool {
+        contoursErrorLock.lock()
+        let wasInvalid = contoursInvalidatedByGPUError
+        contoursInvalidatedByGPUError = false
+        contoursErrorLock.unlock()
+        return wasInvalid
+    }
 
     /// Releases the shared CPU-readable `captureTex` when no longer needed for PNG readback.
     public func releaseTransientCaptureTexture() {
@@ -274,12 +293,17 @@ public final class MetalRenderer {
             nextCapture = nil
         }
 
-        let contoursTargetChanged = (contoursHalfTex !== nextContoursHalf) || (contoursBlurTex !== nextContoursBlur)
+        var contoursTargetChanged = (contoursHalfTex !== nextContoursHalf)
+            || (contoursBlurTex !== nextContoursBlur)
+            || (blurEighth !== nextBlurEighth)
+            || (blurSixteenth !== nextBlurSixteenth)
+            || (blur32nd !== nextBlur32nd)
         cachedTexSize = (w, h)
         sceneTex = nextScene
         contoursHalfTex = nextContoursHalf
         if contoursSharpTex != nil, (contoursSharpTex!.width != max(w / 2, 2) || contoursSharpTex!.height != max(h / 2, 2)) {
             contoursSharpTex = nil
+            contoursTargetChanged = true
         }
         contoursBlurTex = nextContoursBlur
         blurQuarter = nextBlurQuarter
@@ -288,7 +312,10 @@ public final class MetalRenderer {
         blur32nd = nextBlur32nd
         captureTex = nextCapture
         if contoursTargetChanged {
+            contoursTargetGeneration &+= 1
+            lastContoursTargetGeneration = 0
             lastContoursSize = (0, 0)
+            lastContoursDrawableSize = (0, 0)
         }
         return true
     }
@@ -353,6 +380,7 @@ public final class MetalRenderer {
                 useNativeOverlayComposer: useNativeOverlayComposer,
                 onRequestSessionImage: onRequestSessionImage,
                 appWindowProvider: effectiveAppWindowProvider,
+                swiftuiProvider: self.swiftuiProvider,
                 selectionDragUpdatePt: selectionDragUpdatePt
             )
         }
@@ -397,7 +425,7 @@ public final class MetalRenderer {
 
         let targetTex: MTLTexture = (wantCapture ? captureTex : nil) ?? drawable.texture
 
-        encodeAllPasses(
+        let encodeResult = encodeAllPasses(
             cmdBuf: cmdBuf,
             scene: scene,
             pxW: pxW,
@@ -408,6 +436,10 @@ public final class MetalRenderer {
             forceContoursRefresh: wantCapture,
             appWindowProvider: appWindowProvider ?? self.appWindowProvider
         )
+        guard encodeResult.succeeded else {
+            inflightSemaphore.signal()
+            return false
+        }
 
         let presentedCb = self.onFramePresented
         drawable.addPresentedHandler { [weak self] presentedDrawable in
@@ -425,7 +457,11 @@ public final class MetalRenderer {
 
         let sem = inflightSemaphore
         let gpuCb = self.onGpuCompleted
-        cmdBuf.addCompletedHandler { cb in
+        let didRenderContours = encodeResult.renderedContours
+        cmdBuf.addCompletedHandler { [weak self] cb in
+            if didRenderContours && cb.status == .error {
+                self?.markContoursGPUError()
+            }
             let gpuMs = (cb.gpuEndTime > cb.gpuStartTime) ? (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 : 0.0
             if let gpuCb {
                 DispatchQueue.main.async {
@@ -481,7 +517,7 @@ public final class MetalRenderer {
             return nil
         }
 
-        encodeAllPasses(
+        let encodeResult = encodeAllPasses(
             cmdBuf: cmdBuf,
             scene: scene,
             pxW: pxW,
@@ -492,9 +528,17 @@ public final class MetalRenderer {
             forceContoursRefresh: forceContoursRefresh,
             appWindowProvider: appWindowProvider ?? self.appWindowProvider
         )
+        guard encodeResult.succeeded else {
+            inflightSemaphore.signal()
+            return nil
+        }
 
         let sem = inflightSemaphore
-        cmdBuf.addCompletedHandler { _ in
+        let didRenderContours = encodeResult.renderedContours
+        cmdBuf.addCompletedHandler { [weak self] cb in
+            if didRenderContours && cb.status == .error {
+                self?.markContoursGPUError()
+            }
             sem.signal()
         }
 
@@ -607,11 +651,13 @@ public final class MetalRenderer {
         secondaryPresentTex: MTLTexture?,
         forceContoursRefresh: Bool,
         appWindowProvider: AppWindowTextureProvider?
-    ) {
+    ) -> (succeeded: Bool, renderedContours: Bool) {
         let currentSlot = ringSlot
+        guard let batchRanges = uploadLayerBuffers(slot: currentSlot) else {
+            return (false, false)
+        }
         ringSlot = (ringSlot + 1) % 3
 
-        let batchRanges = uploadLayerBuffers(slot: currentSlot)
         let glassBandsPx = scene.glassBandsPx
         let scale = scene.scale
         let expClamped = scene.expansion
@@ -637,19 +683,28 @@ public final class MetalRenderer {
                 d.usage = [.renderTarget, .shaderRead]
                 d.storageMode = .private
                 contoursSharpTex = device.makeTexture(descriptor: d)
+                contoursTargetGeneration &+= 1
+                lastContoursTargetGeneration = 0
             }
         } else if !needsSharpBackdrop && contoursSharpTex != nil {
             contoursSharpTex = nil
+            contoursTargetGeneration &+= 1
+            lastContoursTargetGeneration = 0
         }
 
+        var renderedContoursThisFrame = false
         let activeBackdropTex: MTLTexture? = needsSharpBackdrop ? (contoursSharpTex ?? contoursHalfTex) : contoursHalfTex
         let canDrawContours = backdropAlpha >= 0.005 && !fullyCoveredByOpaqueSlot && activeBackdropTex != nil && contoursHalfTex != nil
         if canDrawContours, let renderTex = activeBackdropTex, let quarterTex = contoursHalfTex {
             let backdropRefreshInterval: Double = 1.0 / 20.0
             let timeDelta = scene.elapsedTime - lastContoursRenderTime
-            let timeNeedsRefresh = scene.backdropConfig.speed > 0.001
+            let timeNeedsRefresh = scene.backdropConfig.speed > 0.0
                 && (timeDelta < 0 || timeDelta >= backdropRefreshInterval)
+            let gpuErrorInvalidated = consumeContoursGPUError()
             let needsContoursRefresh = forceContoursRefresh
+                || gpuErrorInvalidated
+                || lastContoursTargetGeneration != contoursTargetGeneration
+                || lastContoursDrawableSize != (pxW, pxH)
                 || lastContoursSize != (renderTex.width, renderTex.height)
                 || abs(lightMode - lastContoursLightMode) > 0.0005
                 || lastContoursBackdropConfig != scene.backdropConfig
@@ -657,6 +712,7 @@ public final class MetalRenderer {
                 || timeNeedsRefresh
 
             if needsContoursRefresh {
+                var allBackdropEncodersSucceeded = false
                 let crp = MTLRenderPassDescriptor()
                 crp.colorAttachments[0].texture = renderTex
                 crp.colorAttachments[0].loadAction = .dontCare
@@ -673,22 +729,19 @@ public final class MetalRenderer {
                     enc.setFragmentBytes(&contoursU, length: MemoryLayout<ContoursUniformsGPU>.stride, index: 0)
                     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                     enc.endEncoding()
+                    allBackdropEncodersSucceeded = true
                 }
-                lastContoursRenderTime = scene.elapsedTime
-                lastContoursLightMode = lightMode
-                lastContoursSize = (renderTex.width, renderTex.height)
-                lastContoursBackdropConfig = scene.backdropConfig
-                lastContoursIsWorking = scene.isWorking
-                contoursPassRenderCount &+= 1
 
                 // Pre-blur backdrop into `contoursBlurTex` via Dual-Kawase pyramid (~28pt / 56px Retina).
-                if let cBlur = contoursBlurTex, let b8 = blurEighth, let b16 = blurSixteenth, let b32 = blur32nd {
-                    func encodeFullKawase(pipeline: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float) {
+                if allBackdropEncodersSucceeded,
+                   let cBlur = contoursBlurTex, let b8 = blurEighth, let b16 = blurSixteenth, let b32 = blur32nd {
+                    @discardableResult
+                    func encodeFullKawase(pipeline: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float) -> Bool {
                         let krp = MTLRenderPassDescriptor()
                         krp.colorAttachments[0].texture = dst
                         krp.colorAttachments[0].loadAction = .dontCare
                         krp.colorAttachments[0].storeAction = .store
-                        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: krp) else { return }
+                        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: krp) else { return false }
                         var u = BlurUniformsGPU(
                             texelSize: SIMD2<Float>(1.0 / Float(max(1, src.width)), 1.0 / Float(max(1, src.height))),
                             offset: offset
@@ -698,17 +751,34 @@ public final class MetalRenderer {
                         enc.setFragmentBytes(&u, length: MemoryLayout<BlurUniformsGPU>.stride, index: 0)
                         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                         enc.endEncoding()
+                        return true
                     }
                     if renderTex !== quarterTex {
                         // Clean 2x step from half-res sharp backdrop into quarter-res before 8th-res Kawase pyramid
-                        encodeFullKawase(pipeline: kawaseDownPipeline, src: renderTex, dst: quarterTex, offset: 1.5)
+                        allBackdropEncodersSucceeded = allBackdropEncodersSucceeded
+                            && encodeFullKawase(pipeline: kawaseDownPipeline, src: renderTex, dst: quarterTex, offset: 1.5)
                     }
-                    encodeFullKawase(pipeline: kawaseDownPipeline, src: quarterTex, dst: b8, offset: 2.4)
-                    encodeFullKawase(pipeline: kawaseDownPipeline, src: b8, dst: b16, offset: 2.8)
-                    encodeFullKawase(pipeline: kawaseDownPipeline, src: b16, dst: b32, offset: 3.2)
-                    encodeFullKawase(pipeline: kawaseUpPipeline, src: b32, dst: b16, offset: 2.8)
-                    encodeFullKawase(pipeline: kawaseUpPipeline, src: b16, dst: b8, offset: 2.4)
-                    encodeFullKawase(pipeline: kawaseUpPipeline, src: b8, dst: cBlur, offset: 2.2)
+                    allBackdropEncodersSucceeded = allBackdropEncodersSucceeded
+                        && encodeFullKawase(pipeline: kawaseDownPipeline, src: quarterTex, dst: b8, offset: 2.4)
+                        && encodeFullKawase(pipeline: kawaseDownPipeline, src: b8, dst: b16, offset: 2.8)
+                        && encodeFullKawase(pipeline: kawaseDownPipeline, src: b16, dst: b32, offset: 3.2)
+                        && encodeFullKawase(pipeline: kawaseUpPipeline, src: b32, dst: b16, offset: 2.8)
+                        && encodeFullKawase(pipeline: kawaseUpPipeline, src: b16, dst: b8, offset: 2.4)
+                        && encodeFullKawase(pipeline: kawaseUpPipeline, src: b8, dst: cBlur, offset: 2.2)
+                }
+
+                if allBackdropEncodersSucceeded {
+                    lastContoursRenderTime = scene.elapsedTime
+                    lastContoursLightMode = lightMode
+                    lastContoursSize = (renderTex.width, renderTex.height)
+                    lastContoursDrawableSize = (pxW, pxH)
+                    lastContoursBackdropConfig = scene.backdropConfig
+                    lastContoursIsWorking = scene.isWorking
+                    lastContoursTargetGeneration = contoursTargetGeneration
+                    contoursPassRenderCount &+= 1
+                    renderedContoursThisFrame = true
+                } else {
+                    lastContoursTargetGeneration = 0
                 }
             }
         }
@@ -796,7 +866,8 @@ public final class MetalRenderer {
             let isFullResScene = (sceneTex != nil)
             let brp = MTLRenderPassDescriptor()
             brp.colorAttachments[0].texture = sharpTarget
-            let opaqueBackdropCoversBand = (backdropAlpha >= 0.999 && !fullyCoveredByOpaqueSlot && activeBackdropTex != nil)
+            // Only skip clearing when the full-screen blit writes exact alpha == 1.0 (`oneMinusSourceAlpha == 0`).
+            let opaqueBackdropCoversBand = (backdropAlpha >= 1.0 && !fullyCoveredByOpaqueSlot && activeBackdropTex != nil)
             brp.colorAttachments[0].loadAction = opaqueBackdropCoversBand ? .dontCare : .clear
             brp.colorAttachments[0].clearColor = lightMode > 0.5
                 ? MTLClearColor(red: 0.90, green: 0.93, blue: 0.97, alpha: 1.0)
@@ -916,6 +987,7 @@ public final class MetalRenderer {
                 encodeBackdrop: encodeBackdropContent
             )
         }
+        return (true, renderedContoursThisFrame)
     }
 
     // MARK: - Triple-Buffered GPU Ring Upload & Encoding
@@ -927,8 +999,8 @@ public final class MetalRenderer {
         let textCount: Int
     }
 
-    private func uploadLayerBuffers(slot: Int) -> [LayerRange] {
-        guard slot < uiBuffers.count, slot < textBuffers.count else { return [] }
+    private func uploadLayerBuffers(slot: Int) -> [LayerRange]? {
+        guard slot < uiBuffers.count, slot < textBuffers.count else { return nil }
         let uiStride = MemoryLayout<UIInstanceGPU>.stride
         let textStride = MemoryLayout<TextVertexGPU>.stride
 
@@ -1002,6 +1074,9 @@ public final class MetalRenderer {
 
         let uiCap = uiBufferCapacities[slot]
         let textCap = (textBufferCapacities[slot] / 6) * 6
+        guard uiCap >= neededUI && textCap >= neededText else {
+            return nil
+        }
         let uiDst = uiBuffers[slot].contents()
         let textDst = textBuffers[slot].contents()
 
@@ -1139,7 +1214,7 @@ public final class MetalRenderer {
     ) {
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = dstTex
-        let needsTransparentClear = backdropAlpha < 0.999
+        let needsTransparentClear = backdropAlpha < 1.0
         rp.colorAttachments[0].loadAction = (needsTransparentClear || fullyCovered) ? .clear : .dontCare
         if needsTransparentClear {
             rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
