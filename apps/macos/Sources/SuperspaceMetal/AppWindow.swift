@@ -73,6 +73,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var isWindowLiveResizing: Bool = false
     private var hasActivated: Bool = false
     private var needsSynchronousResizeDraw: Bool = false
+    private var syncPresentRestoreGen: UInt64 = 0
     private var lastSynchronousResizeSizePx: (Int, Int) = (0, 0)
     private var lastSynchronousRenderTime: CFTimeInterval = 0
     private var lastCommittedExpansionTarget: Double = 0
@@ -2971,28 +2972,62 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         inputContext?.invalidateCharacterCoordinates()
     }
 
+    /// Atomically synchronizes `contentsScale` + `drawableSize` and presents a matching-scale
+    /// drawable inside the exact same `CATransaction` so WindowServer never composites an
+    /// old-scale IOSurface at the new `contentsScale` (eliminating the 1-frame 2x/0.5x flash
+    /// when dragging across mixed-DPI displays).
+    @discardableResult
+    private func presentScaleChangeAtomically(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.presentsWithTransaction = true
+        syncMetalLayerGeometry()
+        let presented = renderSingleFrame(now: now, synchronousTransaction: true)
+        CATransaction.commit()
+        syncPresentRestoreGen &+= 1
+        let restoreGen = syncPresentRestoreGen
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.syncPresentRestoreGen == restoreGen,
+                  !self.isWindowLiveResizing,
+                  !self.inLiveResize else { return }
+            self.metalLayer.presentsWithTransaction = false
+        }
+        return presented
+    }
+
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        if window != nil {
-            syncMetalLayerGeometry()
-            if !inHarnessMode && bounds.width >= 1 && bounds.height >= 1 {
+        guard window != nil else { return }
+        if !inHarnessMode && bounds.width >= 1 && bounds.height >= 1 {
+            let presented = presentScaleChangeAtomically()
+            if presented {
+                needsSynchronousResizeDraw = false
+            } else {
                 needsSynchronousResizeDraw = true
                 needsDisplay = true
             }
-            preSizeOSRForTargetLayout(immediate: true)
-            syncAppWindowTargetSize()
-            invalidateIMECoordinatesIfComposing()
-            state.markDirty()
-            requestRender()
+        } else {
+            syncMetalLayerGeometry()
         }
+        preSizeOSRForTargetLayout(immediate: true)
+        syncAppWindowTargetSize()
+        invalidateIMECoordinatesIfComposing()
+        state.markDirty()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         let oldSize = frame.size
         super.setFrameSize(newSize)
-        syncMetalLayerGeometry()
+        let targetScale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+        let scaleChanged = abs(metalLayer.contentsScale - targetScale) > 0.0001
+        if scaleChanged && !inHarnessMode && window != nil && newSize.width >= 1 && newSize.height >= 1 {
+            _ = presentScaleChangeAtomically()
+        } else {
+            syncMetalLayerGeometry()
+        }
         let sizeChanged = abs(newSize.width - oldSize.width) > 0.01 || abs(newSize.height - oldSize.height) > 0.01
-        if sizeChanged && !inHarnessMode && window != nil && newSize.width >= 1 && newSize.height >= 1 {
+        if sizeChanged && !scaleChanged && !inHarnessMode && window != nil && newSize.width >= 1 && newSize.height >= 1 {
             needsSynchronousResizeDraw = true
             needsDisplay = true
         }
@@ -3007,7 +3042,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     override func layout() {
         super.layout()
-        syncMetalLayerGeometry()
+        let targetScale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+        let scaleChanged = abs(metalLayer.contentsScale - targetScale) > 0.0001
+        if scaleChanged && !inHarnessMode && window != nil && bounds.width >= 1 && bounds.height >= 1 {
+            _ = presentScaleChangeAtomically()
+        } else {
+            syncMetalLayerGeometry()
+        }
     }
 
     override func updateLayer() {
@@ -3015,14 +3056,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let resizingLive = isWindowLiveResizing || inLiveResize
         guard resizingLive || needsSynchronousResizeDraw else { return }
         needsSynchronousResizeDraw = false
-        let prevTransaction = metalLayer.presentsWithTransaction
-        if !prevTransaction {
-            metalLayer.presentsWithTransaction = true
-        }
-        renderSingleFrame(now: CACurrentMediaTime(), synchronousTransaction: true)
-        if !resizingLive && !prevTransaction {
-            metalLayer.presentsWithTransaction = false
-        }
+        _ = presentScaleChangeAtomically()
     }
 
     override func updateTrackingAreas() {
@@ -3472,19 +3506,25 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// 4. `renderer.encode(scene: ...)` submits read-only Metal commands (transaction-synchronized during resize).
     func drawFrame(_ link: CADisplayLink) {
         let now = CACurrentMediaTime()
-        let geom = syncMetalLayerGeometry()
-        // If `updateLayer()` just presented an exact synchronous resize frame inside AppKit's resize
-        // `CATransaction` for this exact pixel size, skip a redundant duplicate encode on the same tick
-        // without perturbing `lastFrameTimestamp`.
-        if !inHarnessMode && onTick == nil && (inLiveResize || isWindowLiveResizing)
-            && lastSynchronousResizeSizePx == (geom.pxW, geom.pxH)
-            && (now - lastSynchronousRenderTime) < 0.006 {
+        let targetScale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+        let scaleChanged = abs(metalLayer.contentsScale - targetScale) > 0.0001
+        if scaleChanged && !inHarnessMode && bounds.width >= 1 && bounds.height >= 1 {
+            _ = presentScaleChangeAtomically(now: now)
             return
         }
-        renderSingleFrame(now: now, synchronousTransaction: metalLayer.presentsWithTransaction)
+        let geom = syncMetalLayerGeometry()
+        // If `viewDidChangeBackingProperties()` or `updateLayer()` just presented an exact synchronous
+        // transaction frame for this pixel size, skip a redundant duplicate encode on the same tick.
+        if !inHarnessMode && onTick == nil
+            && lastSynchronousResizeSizePx == (geom.pxW, geom.pxH)
+            && (now - lastSynchronousRenderTime) < 0.008 {
+            return
+        }
+        _ = renderSingleFrame(now: now, synchronousTransaction: metalLayer.presentsWithTransaction)
     }
 
-    private func renderSingleFrame(now: CFTimeInterval, synchronousTransaction: Bool) {
+    @discardableResult
+    private func renderSingleFrame(now: CFTimeInterval, synchronousTransaction: Bool) -> Bool {
         let rawDt = lastFrameTimestamp > 0 ? max(0.0, now - lastFrameTimestamp) : (1.0 / 120.0)
         if now > lastFrameTimestamp {
             lastFrameTimestamp = now
@@ -3671,6 +3711,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.isDisplaySuspended = true
             state.idleSuspensionCount += 1
         }
+        return presented
     }
 
     /// Smoothly auto-scrolls the chat thread at 120Hz when actively dragging a text selection
