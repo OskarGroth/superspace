@@ -594,15 +594,27 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.onRevokeDesktopControl = { [weak self] in
             self?.desktopInterruptGuard.triggerEmergencyStop(reason: "ui_revoke")
         }
-        desktopInterruptGuard.onEmergencyStop = { [weak self] reason in
+        desktopInterruptGuard.hostOriginProvider = { [weak self] in
+            let url = self?.client.baseURL ?? URL(string: "http://localhost:4317")!
+            return DesktopBridgeHostBinding.normalizedOrigin(url)
+        }
+        desktopInterruptGuard.onEmergencyStop = { [weak self] reason, token in
             guard let self else { return }
             self.state.desktopControlActive = false
             self.state.activeDesktopGrantSummary = nil
             self.state.markDirty()
             self.requestRender()
             if !self.inHarnessMode {
+                let stopToken = token ?? self.desktopBridgeClient?.executor.suspendForEmergencyStop(
+                    hostOrigin: DesktopBridgeHostBinding.normalizedOrigin(self.client.baseURL)
+                )
                 self.client.triggerDesktopEmergencyStop(reason: reason) { [weak self] ok in
-                    self?.desktopBridgeClient?.executor.recordHostEmergencyStopResult(ok: ok)
+                    guard let stopToken else { return }
+                    self?.desktopBridgeClient?.executor.recordHostEmergencyStopResult(
+                        ok: ok,
+                        stopGen: stopToken.stopGen,
+                        hostOrigin: stopToken.hostOrigin
+                    )
                 }
             }
         }

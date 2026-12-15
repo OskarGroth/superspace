@@ -74,22 +74,23 @@ final class DesktopActionExecutor: @unchecked Sendable {
         releaseOwnedSyntheticModifiers()
     }
 
-    /// Immediately transitions to `.pendingHostConfirm`, aborts in-flight actions, marks all seen grants
-    /// revoked, and releases strictly synthetic modifiers owned by this executor.
-    func suspendForEmergencyStop() {
-        lock.withLock {
+    /// Immediately transitions to `.pendingHostConfirm`, aborts in-flight actions, permanently blocks all
+    /// seen grants, releases strictly owned synthetic modifiers, and returns the monotonic `(stopGen, hostOrigin)` token.
+    @discardableResult
+    func suspendForEmergencyStop(hostOrigin: String) -> DesktopEmergencyStopToken {
+        let token = lock.withLock { () -> DesktopEmergencyStopToken in
             cancelGeneration &+= 1
-            stopMachine.triggerEmergencyStop()
+            return stopMachine.triggerEmergencyStop(forHostOrigin: hostOrigin)
         }
         releaseOwnedSyntheticModifiers()
+        return token
     }
 
-    /// Records the HTTP outcome of `POST /api/desktop/stop`:
-    /// - `ok == true` transitions `.pendingHostConfirm` OR `.hostStopFailed` -> `.confirmedStopped`.
-    /// - `ok == false` transitions to `.hostStopFailed` (blocking BOTH `observe` and `act`).
-    func recordHostEmergencyStopResult(ok: Bool) {
+    /// Records the HTTP outcome of `POST /api/desktop/stop` bound strictly to `(stopGen, hostOrigin)`.
+    /// Stale/reversed or wrong-host completions are ignored cleanly.
+    func recordHostEmergencyStopResult(ok: Bool, stopGen: UInt64, hostOrigin: String) {
         lock.withLock {
-            stopMachine.recordHostStopResult(ok: ok)
+            _ = stopMachine.recordHostStopResult(ok: ok, stopGen: stopGen, hostOrigin: hostOrigin)
         }
     }
 
@@ -244,6 +245,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         let bundleId = params["bundleId"] as? String
         let appName = params["appName"] as? String
         let frameId = params["frameId"] as? String
+        let includePostObserve = DesktopIntegerParsing.parseJSONBoolean(params["includePostObserve"]) ?? true
 
         _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
 
@@ -432,7 +434,6 @@ final class DesktopActionExecutor: @unchecked Sendable {
             )
         }
 
-        // Capture fresh post-action overview image + AX frame fence; NEVER swallow secure_input_active!
         var result: [String: Any] = [
             "executedCount": executedCount,
             "summaries": summaries
@@ -444,6 +445,14 @@ final class DesktopActionExecutor: @unchecked Sendable {
             result["assertionPassed"] = assertionPassedResult
         }
 
+        // For intermediate steps in a Host multi-step batch (`includePostObserve == false`), skip
+        // post-action screenshot & AX re-observe so the batch's authoritative `(grantId, frameId)` stays alive!
+        guard includePostObserve else {
+            try DesktopAXInspector.assertNotSecureInput()
+            return result
+        }
+
+        // Capture fresh post-action overview image + AX frame fence; NEVER swallow secure_input_active!
         var capturedImage: DesktopCapturedImageFile? = nil
         do {
             capturedImage = try await observer.captureImage(

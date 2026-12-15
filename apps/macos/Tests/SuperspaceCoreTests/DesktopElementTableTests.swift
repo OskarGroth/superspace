@@ -446,6 +446,10 @@ final class DesktopElementTableTests: XCTestCase {
         XCTAssertFalse(DesktopIntegerParsing.isJSONBoolean(parsed["two"]!))
         XCTAssertTrue(DesktopIntegerParsing.isJSONBoolean(parsed["boolTrue"]!))
         XCTAssertTrue(DesktopIntegerParsing.isJSONBoolean(parsed["boolFalse"]!))
+        XCTAssertEqual(DesktopIntegerParsing.parseJSONBoolean(parsed["boolTrue"]), true)
+        XCTAssertEqual(DesktopIntegerParsing.parseJSONBoolean(parsed["boolFalse"]), false)
+        XCTAssertNil(DesktopIntegerParsing.parseJSONBoolean(parsed["zero"]))
+        XCTAssertNil(DesktopIntegerParsing.parseJSONBoolean(parsed["one"]))
 
         // Element #1 and PID 1 MUST succeed from deserialized JSON!
         XCTAssertEqual(DesktopIntegerParsing.parseElementRef(parsed["one"]), 1)
@@ -468,8 +472,11 @@ final class DesktopElementTableTests: XCTestCase {
         XCTAssertNil(DesktopIntegerParsing.parseFiniteDouble(parsed["boolFalse"]))
     }
 
-    func testEmergencyStopStateMachineAllTransitionsAndHostSwitchReset() {
+    func testEmergencyStopStateMachineAllTransitionsPermanentRevocationAndStopGenBinding() {
         var machine = DesktopEmergencyStopMachine()
+        let hostA = "http://localhost:4317"
+        let hostAURL = URL(string: hostA)!
+        let hostBURL = URL(string: "http://localhost:4399")!
         XCTAssertEqual(machine.state, .active)
 
         // 1. Active state allows grants and tracks seenGrantIds.
@@ -477,38 +484,62 @@ final class DesktopElementTableTests: XCTestCase {
         XCTAssertFalse(machine.isGrantBlocked("grant-1"))
 
         // 2. triggerEmergencyStop -> .pendingHostConfirm: blocks BOTH seen AND unseen grants!
-        machine.triggerEmergencyStop()
+        let tok1 = machine.triggerEmergencyStop(forHostOrigin: hostA)
+        XCTAssertEqual(tok1.stopGen, 1)
         XCTAssertEqual(machine.state, .pendingHostConfirm(stoppedGrantIds: ["grant-1"]))
         XCTAssertNotNil(machine.checkAndTrackGrant("grant-1"))
         XCTAssertNotNil(machine.checkAndTrackGrant("grant-brand-new"))
         XCTAssertTrue(machine.isGrantBlocked("grant-brand-new"))
 
         // 3. POST /api/desktop/stop fails -> .hostStopFailed: STILL blocks BOTH seen AND unseen grants!
-        machine.recordHostStopResult(ok: false)
+        XCTAssertTrue(machine.recordHostStopResult(ok: false, stopGen: tok1.stopGen, hostOrigin: tok1.hostOrigin))
         XCTAssertEqual(machine.state, .hostStopFailed(stoppedGrantIds: ["grant-1"]))
         XCTAssertNotNil(machine.checkAndTrackGrant("grant-1"))
         XCTAssertNotNil(machine.checkAndTrackGrant("grant-brand-new"))
 
         // Same-host reconnect MUST NOT clear .hostStopFailed!
-        let sameHost = URL(string: "http://localhost:4317")!
-        XCTAssertFalse(machine.resetIfHostSwitched(from: sameHost, to: URL(string: "http://LOCALHOST:4317")!))
+        XCTAssertFalse(machine.resetIfHostSwitched(from: hostAURL, to: URL(string: "http://LOCALHOST:4317")!))
         XCTAssertEqual(machine.state, .hostStopFailed(stoppedGrantIds: ["grant-1"]))
 
         // 4. Retry of POST /api/desktop/stop succeeds (2xx) -> .confirmedStopped (clears failed-stop latch!).
-        machine.recordHostStopResult(ok: true)
+        XCTAssertTrue(machine.recordHostStopResult(ok: true, stopGen: tok1.stopGen, hostOrigin: tok1.hostOrigin))
         XCTAssertEqual(machine.state, .confirmedStopped(stoppedGrantIds: ["grant-1"]))
 
-        // Previously seen grant remains permanently rejected, while a brand-new unseen grant transitions -> .active!
+        // Previously seen grant remains rejected; brand-new unseen grant-2 transitions -> .active!
         XCTAssertNotNil(machine.checkAndTrackGrant("grant-1"))
         XCTAssertNil(machine.checkAndTrackGrant("grant-2"))
         XCTAssertEqual(machine.state, .active)
 
-        // 5. Genuine host switch DOES reset .hostStopFailed cleanly.
-        machine.triggerEmergencyStop()
-        machine.recordHostStopResult(ok: false)
-        XCTAssertEqual(machine.state, .hostStopFailed(stoppedGrantIds: ["grant-1", "grant-2"]))
-        let otherHost = URL(string: "http://localhost:4399")!
-        XCTAssertTrue(machine.resetIfHostSwitched(from: sameHost, to: otherHost))
+        // PERMANENT REVOCATION INVARIANT: Even after returning to `.active` on grant-2,
+        // `grant-1` MUST STILL be rejected forever by both checkAndTrackGrant and isGrantBlocked!
+        XCTAssertTrue(machine.isGrantBlocked("grant-1"))
+        XCTAssertNotNil(machine.checkAndTrackGrant("grant-1"))
+        XCTAssertFalse(machine.isGrantBlocked("grant-2"))
+
+        // 5. Reversed HTTP stop completion order: stop #1 finishing AFTER stop #2 started MUST be ignored!
+        let stop2First = machine.triggerEmergencyStop(forHostOrigin: hostA)
+        let stop2Second = machine.triggerEmergencyStop(forHostOrigin: hostA)
+        XCTAssertEqual(stop2Second.stopGen, stop2First.stopGen + 1)
+
+        // Stale completion from stop2First (even ok: true!) is IGNORED — stays in .pendingHostConfirm!
+        XCTAssertFalse(machine.recordHostStopResult(ok: true, stopGen: stop2First.stopGen, hostOrigin: stop2First.hostOrigin))
+        XCTAssertEqual(machine.state, .pendingHostConfirm(stoppedGrantIds: ["grant-1", "grant-2"]))
+
+        // Wrong hostOrigin completion for current stopGen is ALSO ignored!
+        XCTAssertFalse(machine.recordHostStopResult(ok: true, stopGen: stop2Second.stopGen, hostOrigin: "http://localhost:4399"))
+        XCTAssertEqual(machine.state, .pendingHostConfirm(stoppedGrantIds: ["grant-1", "grant-2"]))
+
+        // Matching latest stop2Second completion applies cleanly!
+        XCTAssertTrue(machine.recordHostStopResult(ok: true, stopGen: stop2Second.stopGen, hostOrigin: stop2Second.hostOrigin))
+        XCTAssertEqual(machine.state, .confirmedStopped(stoppedGrantIds: ["grant-1", "grant-2"]))
+
+        // 6. Delayed HTTP stop failure from previous host after switching hosts MUST be ignored!
+        let stopBeforeSwitch = machine.triggerEmergencyStop(forHostOrigin: hostA)
+        XCTAssertTrue(machine.resetIfHostSwitched(from: hostAURL, to: hostBURL))
+        XCTAssertEqual(machine.state, .active)
+
+        // Delayed failure from hostA arrives after switching to hostB -> ignored! HostB remains .active!
+        XCTAssertFalse(machine.recordHostStopResult(ok: false, stopGen: stopBeforeSwitch.stopGen, hostOrigin: stopBeforeSwitch.hostOrigin))
         XCTAssertEqual(machine.state, .active)
         XCTAssertNil(machine.checkAndTrackGrant("grant-3"))
     }

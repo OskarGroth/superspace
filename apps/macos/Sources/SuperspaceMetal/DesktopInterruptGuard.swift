@@ -37,10 +37,12 @@ final class DesktopInterruptGuard: @unchecked Sendable {
     private var isStarted: Bool = false
 
     weak var actionExecutor: DesktopActionExecutor?
+    /// Returns the current normalized host origin synchronously so emergency stop tokens bind atomically.
+    var hostOriginProvider: (() -> String)?
     /// Invoked immediately (off-main-safe) to cancel in-flight bridge RPC tasks.
     var onCancelActiveBridgeTasks: (() -> Void)?
     /// Invoked on the main queue whenever an emergency stop triggers (Double-Esc or Stop/Revoke UI).
-    var onEmergencyStop: ((_ reason: String) -> Void)?
+    var onEmergencyStop: ((_ reason: String, _ token: DesktopEmergencyStopToken?) -> Void)?
 
     // MARK: - Live Independent TCC Readiness Checks
 
@@ -178,16 +180,18 @@ final class DesktopInterruptGuard: @unchecked Sendable {
     // MARK: - Emergency Stop
 
     /// Immediately suspends `DesktopActionExecutor` (releasing strictly synthetic modifiers owned by it),
-    /// cancels in-flight bridge RPC tasks, and fires `onEmergencyStop` (`POST /api/desktop/stop`).
+    /// captures the monotonic `(stopGen, hostOrigin)` token atomically, cancels in-flight bridge RPC tasks,
+    /// and fires `onEmergencyStop` (`POST /api/desktop/stop`).
     func triggerEmergencyStop(reason: String = "human_emergency_stop") {
         lock.withLock {
             detector.reset()
         }
-        actionExecutor?.suspendForEmergencyStop()
+        let origin = hostOriginProvider?() ?? "http://localhost:4317"
+        let token = actionExecutor?.suspendForEmergencyStop(hostOrigin: origin)
         onCancelActiveBridgeTasks?()
 
         DispatchQueue.main.async { [weak self] in
-            self?.onEmergencyStop?(reason)
+            self?.onEmergencyStop?(reason, token)
         }
     }
 

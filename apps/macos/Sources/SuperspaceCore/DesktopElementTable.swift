@@ -686,6 +686,14 @@ public enum DesktopIntegerParsing {
         return Int(exactly: int64)
     }
 
+    /// Parses a strict JSON boolean (`true` / `false`), rejecting numeric `0` / `1`.
+    public static func parseJSONBoolean(_ raw: Any?) -> Bool? {
+        guard let raw, isJSONBoolean(raw) else { return nil }
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        return nil
+    }
+
     /// Parses a finite `Double` from a JSON numeric value (accepting `0` and `1`, rejecting JSON booleans/NaN/Inf).
     public static func parseFiniteDouble(_ raw: Any?) -> Double? {
         guard let raw, !isJSONBoolean(raw) else { return nil }
@@ -729,18 +737,36 @@ public enum DesktopEmergencyStopState: Equatable, Sendable {
     case hostStopFailed(stoppedGrantIds: Set<String>)
 }
 
+/// Monotonic token binding an in-flight `POST /api/desktop/stop` request to its exact stop generation and host origin.
+public struct DesktopEmergencyStopToken: Equatable, Sendable {
+    public let stopGen: UInt64
+    public let hostOrigin: String
+
+    public init(stopGen: UInt64, hostOrigin: String) {
+        self.stopGen = stopGen
+        self.hostOrigin = hostOrigin
+    }
+}
+
 /// Pure, deterministic emergency-stop state machine shared across `observe` and `act`.
 ///
-/// Transitions:
-/// 1. `triggerEmergencyStop()` -> `.pendingHostConfirm` (blocks BOTH `observe` and `act`, even for unseen grants).
-/// 2. `recordHostStopResult(ok: true)` -> `.confirmedStopped` (from `.pendingHostConfirm` OR `.hostStopFailed`).
-/// 3. `recordHostStopResult(ok: false)` -> `.hostStopFailed` (blocks BOTH `observe` and `act`, even for unseen grants).
-/// 4. While `.confirmedStopped`, a brand-new unseen `grantId` transitions cleanly to `.active`
-///    (while previously seen/stopped `grantId`s remain permanently rejected).
-/// 5. `resetIfHostSwitched(from:to:)` resets `.hostStopFailed` ONLY when the normalized host origin actually changed.
+/// Transitions & invariants:
+/// 1. `triggerEmergencyStop(forHostOrigin:)` increments `currentStopGen`, records `currentStopHostOrigin`,
+///    permanently blocks all currently seen `grantId`s in `permanentlyBlockedGrantIds`, and transitions to
+///    `.pendingHostConfirm` (blocking BOTH `observe` and `act`, even for unseen grants).
+/// 2. `recordHostStopResult(ok:stopGen:hostOrigin:)` ignores stale completions whose `stopGen` or normalized
+///    `hostOrigin` no longer matches; when matching, `ok == true` transitions `.pendingHostConfirm` OR
+///    `.hostStopFailed` -> `.confirmedStopped`, while `ok == false` transitions -> `.hostStopFailed`.
+/// 3. While `.confirmedStopped`, a brand-new unseen `grantId` transitions cleanly to `.active`, while
+///    any `grantId` in `permanentlyBlockedGrantIds` remains permanently rejected even after returning to `.active`.
+/// 4. `resetIfHostSwitched(from:to:)` resets state, clears `permanentlyBlockedGrantIds`, and bumps `currentStopGen`
+///    ONLY when the normalized host origin actually changed (never on same-host reconnect).
 public struct DesktopEmergencyStopMachine: Equatable, Sendable {
     public private(set) var state: DesktopEmergencyStopState = .active
     public private(set) var seenGrantIds: Set<String> = []
+    public private(set) var permanentlyBlockedGrantIds: Set<String> = []
+    public private(set) var currentStopGen: UInt64 = 0
+    public private(set) var currentStopHostOrigin: String? = nil
 
     public init() {}
 
@@ -753,39 +779,54 @@ public struct DesktopEmergencyStopMachine: Equatable, Sendable {
         }
     }
 
-    private func currentStoppedGrantIds() -> Set<String> {
-        switch state {
-        case .active:
-            return []
-        case .pendingHostConfirm(let ids),
-             .confirmedStopped(let ids),
-             .hostStopFailed(let ids):
-            return ids
+    private static func normalizeOriginString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: trimmed), url.host != nil {
+            return DesktopBridgeHostBinding.normalizedOrigin(url)
         }
+        return trimmed.lowercased()
     }
 
-    public mutating func triggerEmergencyStop() {
-        let allStopped = currentStoppedGrantIds().union(seenGrantIds)
-        state = .pendingHostConfirm(stoppedGrantIds: allStopped)
+    @discardableResult
+    public mutating func triggerEmergencyStop(forHostOrigin hostOrigin: String = "http://localhost:4317") -> DesktopEmergencyStopToken {
+        let normOrigin = Self.normalizeOriginString(hostOrigin)
+        currentStopGen &+= 1
+        currentStopHostOrigin = normOrigin
+        permanentlyBlockedGrantIds.formUnion(seenGrantIds)
+        state = .pendingHostConfirm(stoppedGrantIds: permanentlyBlockedGrantIds)
+        return DesktopEmergencyStopToken(stopGen: currentStopGen, hostOrigin: normOrigin)
     }
 
-    public mutating func recordHostStopResult(ok: Bool) {
-        let allStopped = currentStoppedGrantIds().union(seenGrantIds)
+    /// Applies a `POST /api/desktop/stop` completion ONLY if `(stopGen, hostOrigin)` matches the latest stop.
+    /// Returns `true` if applied, or `false` if ignored as stale/out-of-order/wrong-host.
+    @discardableResult
+    public mutating func recordHostStopResult(ok: Bool, stopGen: UInt64, hostOrigin: String) -> Bool {
+        let normOrigin = Self.normalizeOriginString(hostOrigin)
+        guard stopGen == currentStopGen,
+              let expectedOrigin = currentStopHostOrigin,
+              normOrigin == expectedOrigin else {
+            return false
+        }
+        permanentlyBlockedGrantIds.formUnion(seenGrantIds)
         if ok {
             switch state {
             case .pendingHostConfirm, .hostStopFailed, .confirmedStopped:
-                state = .confirmedStopped(stoppedGrantIds: allStopped)
+                state = .confirmedStopped(stoppedGrantIds: permanentlyBlockedGrantIds)
             case .active:
                 break
             }
         } else {
-            state = .hostStopFailed(stoppedGrantIds: allStopped)
+            state = .hostStopFailed(stoppedGrantIds: permanentlyBlockedGrantIds)
         }
+        return true
     }
 
     /// Evaluates whether `grantId` may proceed for `observe` or `act`, updating state & seen grants atomically.
     /// Returns `nil` when allowed, or a human-readable rejection message when blocked.
     public mutating func checkAndTrackGrant(_ grantId: String) -> String? {
+        if permanentlyBlockedGrantIds.contains(grantId) {
+            return "Grant \(grantId) was permanently revoked by human emergency stop."
+        }
         switch state {
         case .pendingHostConfirm:
             return "Desktop control is paused while awaiting host emergency stop confirmation."
@@ -793,6 +834,7 @@ public struct DesktopEmergencyStopMachine: Equatable, Sendable {
             return "Desktop control remains suspended locally because host emergency stop confirmation failed."
         case .confirmedStopped(let stopped):
             if stopped.contains(grantId) || seenGrantIds.contains(grantId) {
+                permanentlyBlockedGrantIds.insert(grantId)
                 return "Grant \(grantId) was revoked by human emergency stop."
             }
             seenGrantIds.insert(grantId)
@@ -806,6 +848,9 @@ public struct DesktopEmergencyStopMachine: Equatable, Sendable {
 
     /// Non-mutating check used immediately before dispatching AX or CGEvent mutations.
     public func isGrantBlocked(_ grantId: String) -> Bool {
+        if permanentlyBlockedGrantIds.contains(grantId) {
+            return true
+        }
         switch state {
         case .pendingHostConfirm, .hostStopFailed:
             return true
@@ -817,7 +862,8 @@ public struct DesktopEmergencyStopMachine: Equatable, Sendable {
     }
 
     /// Resets suspension state ONLY when the normalized host origin actually switched to a different host
-    /// (never on a same-host reconnect).
+    /// (never on a same-host reconnect), bumping `currentStopGen` so delayed stop completions from the
+    /// previous host are ignored.
     @discardableResult
     public mutating func resetIfHostSwitched(from previousURL: URL?, to newURL: URL?) -> Bool {
         guard let prev = previousURL.map(DesktopBridgeHostBinding.normalizedOrigin),
@@ -825,8 +871,11 @@ public struct DesktopEmergencyStopMachine: Equatable, Sendable {
               prev != next else {
             return false
         }
+        currentStopGen &+= 1
+        currentStopHostOrigin = nil
         state = .active
         seenGrantIds.removeAll()
+        permanentlyBlockedGrantIds.removeAll()
         return true
     }
 }

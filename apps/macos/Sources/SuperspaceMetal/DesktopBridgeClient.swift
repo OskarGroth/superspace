@@ -553,8 +553,8 @@ final class DesktopBridgeClient: @unchecked Sendable {
         let pid = try DesktopAXInspector.resolveTargetPID(explicitPid: explicitPid, windowId: windowId)
         let bundleId = params["bundleId"] as? String
         let appName = params["appName"] as? String
-        let includeScreenshot = (params["includeScreenshot"] as? Bool) ?? true
-        let includeElements = (params["includeElements"] as? Bool) ?? true
+        let includeScreenshot = DesktopIntegerParsing.parseJSONBoolean(params["includeScreenshot"]) ?? true
+        let includeElements = DesktopIntegerParsing.parseJSONBoolean(params["includeElements"]) ?? true
 
         _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
         try DesktopAXInspector.assertNotSecureInput()
