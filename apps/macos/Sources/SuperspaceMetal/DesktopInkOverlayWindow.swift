@@ -2,13 +2,28 @@ import Foundation
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Metal
 import QuartzCore
+import simd
 import SuperspaceCore
 
-/// Strictly non-activating full-display floating panel for bidirectional Liquid Desktop Ink.
+/// Strictly non-activating full-display floating panel for bidirectional Liquid Desktop Ink (one per `NSScreen`).
 private final class NonActivatingInkPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+/// Breaks `CADisplayLink`'s strong target retention so `DesktopInkOverlayWindow.deinit` always runs cleanly.
+private final class WeakInkDisplayLinkProxy: NSObject {
+    weak var owner: DesktopInkOverlayWindow?
+
+    init(owner: DesktopInkOverlayWindow) {
+        self.owner = owner
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        owner?.stepFrameOnMain(link)
+    }
 }
 
 /// Transparent canvas NSView forwarding freehand mouse strokes only while drawing mode is armed.
@@ -41,15 +56,392 @@ private final class DesktopInkCanvasView: NSView {
     }
 }
 
-/// Native full-display bidirectional Liquid Ink overlay & deictic pointer/AX freezer.
+/// Shared Metal pipeline compiling a lightweight analytic antialiased Liquid Ink ribbon & orb-ripple shader.
+/// Falls back cleanly to `nil` in headless CI environments where `MTLCreateSystemDefaultDevice()` is unavailable.
+private final class DesktopInkMetalEngine {
+    struct Uniforms {
+        var coreColor: SIMD4<Float>
+        var glowColor: SIMD4<Float>
+        var haloColor: SIMD4<Float>
+        var viewportSize: SIMD2<Float>
+        var pad0: SIMD2<Float>
+    }
+
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+    let pipelineState: MTLRenderPipelineState
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct InkVertex {
+        float2 position;
+        float2 uv;
+        float alpha;
+        float mode; // 0 = ribbon, 1 = rounded cap/dot, 2 = orb ripple ring
+    };
+
+    struct InkUniforms {
+        float4 coreColor;
+        float4 glowColor;
+        float4 haloColor;
+        float2 viewportSize;
+        float2 pad0;
+    };
+
+    struct VertexOut {
+        float4 position [[position]];
+        float2 uv;
+        float alpha;
+        float mode;
+    };
+
+    vertex VertexOut ink_ribbon_vertex(
+        const device InkVertex* vertices [[buffer(0)]],
+        constant InkUniforms& u [[buffer(1)]],
+        uint vid [[vertex_id]]
+    ) {
+        InkVertex v = vertices[vid];
+        float2 safeSize = max(u.viewportSize, float2(1.0, 1.0));
+        float ndcX = (v.position.x / safeSize.x) * 2.0 - 1.0;
+        float ndcY = 1.0 - (v.position.y / safeSize.y) * 2.0;
+
+        VertexOut out;
+        out.position = float4(ndcX, ndcY, 0.0, 1.0);
+        out.uv = v.uv;
+        out.alpha = v.alpha;
+        out.mode = v.mode;
+        return out;
+    }
+
+    fragment float4 ink_ribbon_fragment(
+        VertexOut in [[stage_in]],
+        constant InkUniforms& u [[buffer(1)]]
+    ) {
+        if (in.mode > 1.5) {
+            // Analytic luminous orb-absorption ripple ring
+            float r = length(in.uv);
+            float ringDist = abs(r - 0.72);
+            float ringCore = 1.0 - smoothstep(0.035, 0.085, ringDist);
+            float ringGlow = exp(-ringDist * ringDist * 42.0) * 0.42;
+            float a = saturate((ringCore * 0.90 + ringGlow) * in.alpha);
+            float3 rgb = mix(u.glowColor.rgb, u.coreColor.rgb, ringCore);
+            return float4(rgb * a, a);
+        }
+
+        // Ribbon (mode == 0) uses transverse |uv.y|; rounded cap (mode == 1) uses radial length(uv)
+        float d = (in.mode > 0.5) ? length(in.uv) : abs(in.uv.y);
+        if (d >= 1.0) {
+            discard_fragment();
+        }
+
+        // Crisp antialiased calligraphic core + subtle contrast halo + luminous monochrome mist
+        float core = 1.0 - smoothstep(0.27, 0.41, d);
+        float contrastRing = (1.0 - smoothstep(0.38, 0.62, d)) * (1.0 - core);
+        float mist = exp(-d * d * 4.6) * 0.36;
+
+        float3 rgb = u.haloColor.rgb * contrastRing * u.haloColor.a
+                   + u.glowColor.rgb * mist * u.glowColor.a
+                   + u.coreColor.rgb * core * u.coreColor.a;
+        float a = saturate((core * u.coreColor.a + contrastRing * u.haloColor.a * 0.72 + mist * u.glowColor.a) * in.alpha);
+        return float4(rgb * in.alpha, a);
+    }
+    """
+
+    static let shared: DesktopInkMetalEngine? = DesktopInkMetalEngine()
+
+    private init?() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue(),
+              let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
+              let vertexFn = library.makeFunction(name: "ink_ribbon_vertex"),
+              let fragmentFn = library.makeFunction(name: "ink_ribbon_fragment") else {
+            return nil
+        }
+
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vertexFn
+        desc.fragmentFunction = fragmentFn
+        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        desc.colorAttachments[0].isBlendingEnabled = true
+        desc.colorAttachments[0].rgbBlendOperation = .add
+        desc.colorAttachments[0].alphaBlendOperation = .add
+        desc.colorAttachments[0].sourceRGBBlendFactor = .one
+        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
+        guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc) else {
+            return nil
+        }
+
+        self.device = device
+        self.commandQueue = queue
+        self.pipelineState = pipeline
+    }
+}
+
+/// Per-screen `NSPanel` ink canvas backed by a transparent `CAMetalLayer` (with automatic CoreGraphics fallback).
+private final class ScreenInkSlot {
+    var descriptor: DesktopScreenDescriptor
+    let panel: NonActivatingInkPanel
+    let canvasView: DesktopInkCanvasView
+    let metalLayer: CAMetalLayer?
+    let fallbackLayer: CALayer?
+    var hasRenderedInk: Bool = false
+
+    init(
+        descriptor: DesktopScreenDescriptor,
+        metalEngine: DesktopInkMetalEngine?,
+        onDown: @escaping (CGPoint) -> Void,
+        onDrag: @escaping (CGPoint) -> Void,
+        onUp: @escaping (CGPoint) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.descriptor = descriptor
+        let p = NonActivatingInkPanel(
+            contentRect: descriptor.appKitFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        p.ignoresMouseEvents = true
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+
+        let localBounds = CGRect(origin: .zero, size: descriptor.appKitFrame.size)
+        let view = DesktopInkCanvasView(frame: localBounds)
+        view.wantsLayer = true
+        let root = CALayer()
+        root.frame = localBounds
+        root.isGeometryFlipped = true
+        root.contentsScale = descriptor.backingScaleFactor
+        root.backgroundColor = NSColor.clear.cgColor
+
+        if let engine = metalEngine {
+            let mLayer = CAMetalLayer()
+            mLayer.device = engine.device
+            mLayer.pixelFormat = .bgra8Unorm
+            mLayer.isOpaque = false
+            mLayer.framebufferOnly = true
+            mLayer.displaySyncEnabled = false
+            mLayer.frame = localBounds
+            mLayer.contentsScale = descriptor.backingScaleFactor
+            mLayer.drawableSize = CGSize(
+                width: max(1, (localBounds.width * descriptor.backingScaleFactor).rounded()),
+                height: max(1, (localBounds.height * descriptor.backingScaleFactor).rounded())
+            )
+            root.addSublayer(mLayer)
+            self.metalLayer = mLayer
+            self.fallbackLayer = nil
+        } else {
+            let fb = CALayer()
+            fb.frame = localBounds
+            fb.contentsScale = descriptor.backingScaleFactor
+            root.addSublayer(fb)
+            self.metalLayer = nil
+            self.fallbackLayer = fb
+        }
+
+        view.layer = root
+        view.onPointerDown = onDown
+        view.onPointerDrag = onDrag
+        view.onPointerUp = onUp
+        view.onCancelDrawing = onCancel
+        p.contentView = view
+
+        self.panel = p
+        self.canvasView = view
+    }
+
+    func updateGeometry(_ newDescriptor: DesktopScreenDescriptor) {
+        descriptor = newDescriptor
+        if panel.frame != newDescriptor.appKitFrame {
+            panel.setFrame(newDescriptor.appKitFrame, display: false)
+        }
+        let localBounds = CGRect(origin: .zero, size: newDescriptor.appKitFrame.size)
+        canvasView.frame = localBounds
+        canvasView.layer?.frame = localBounds
+        canvasView.layer?.contentsScale = newDescriptor.backingScaleFactor
+        if let mLayer = metalLayer {
+            mLayer.frame = localBounds
+            mLayer.contentsScale = newDescriptor.backingScaleFactor
+            mLayer.drawableSize = CGSize(
+                width: max(1, (localBounds.width * newDescriptor.backingScaleFactor).rounded()),
+                height: max(1, (localBounds.height * newDescriptor.backingScaleFactor).rounded())
+            )
+        }
+        if let fb = fallbackLayer {
+            fb.frame = localBounds
+            fb.contentsScale = newDescriptor.backingScaleFactor
+        }
+    }
+
+    @discardableResult
+    func renderMetal(
+        vertices: [DesktopInkRibbonVertex],
+        engine: DesktopInkMetalEngine,
+        lightMode: Bool
+    ) -> Bool {
+        guard let mLayer = metalLayer else { return true }
+        if vertices.isEmpty && !hasRenderedInk {
+            return true
+        }
+        guard let drawable = mLayer.nextDrawable(),
+              let cmdBuffer = engine.commandQueue.makeCommandBuffer() else {
+            return false
+        }
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = drawable.texture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        guard let encoder = cmdBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
+            return false
+        }
+
+        if !vertices.isEmpty {
+            let core: SIMD4<Float>
+            let glow: SIMD4<Float>
+            let halo: SIMD4<Float>
+            if lightMode {
+                // Deep obsidian ink with soft crisp highlight separation in Light Opal
+                core = SIMD4<Float>(0.07, 0.075, 0.09, 0.94)
+                glow = SIMD4<Float>(0.14, 0.15, 0.18, 0.45)
+                halo = SIMD4<Float>(1.0, 1.0, 1.0, 0.65)
+            } else {
+                // Luminous platinum/white mist ink with subtle obsidian contrast rim in Dark Obsidian
+                core = SIMD4<Float>(0.97, 0.98, 1.0, 0.95)
+                glow = SIMD4<Float>(0.88, 0.91, 0.98, 0.56)
+                halo = SIMD4<Float>(0.04, 0.04, 0.06, 0.58)
+            }
+            var uniforms = DesktopInkMetalEngine.Uniforms(
+                coreColor: core,
+                glowColor: glow,
+                haloColor: halo,
+                viewportSize: SIMD2<Float>(Float(descriptor.appKitFrame.width), Float(descriptor.appKitFrame.height)),
+                pad0: .zero
+            )
+            encoder.setRenderPipelineState(engine.pipelineState)
+            let byteLength = vertices.count * MemoryLayout<DesktopInkRibbonVertex>.stride
+            if let vBuf = engine.device.makeBuffer(bytes: vertices, length: byteLength, options: .storageModeShared) {
+                encoder.setVertexBuffer(vBuf, offset: 0, index: 0)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<DesktopInkMetalEngine.Uniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<DesktopInkMetalEngine.Uniforms>.stride, index: 1)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
+            }
+            hasRenderedInk = true
+        } else {
+            hasRenderedInk = false
+        }
+
+        encoder.endEncoding()
+        cmdBuffer.present(drawable)
+        cmdBuffer.commit()
+        return true
+    }
+
+    func renderCoreGraphicsFallback(
+        paths: [CGPath],
+        rippleCenter: CGPoint?,
+        rippleRadius: CGFloat,
+        easedProgress: Double,
+        lightMode: Bool
+    ) {
+        guard let container = fallbackLayer else { return }
+        let scale = descriptor.backingScaleFactor
+        let primaryColor = (lightMode
+            ? NSColor(calibratedWhite: 0.08, alpha: CGFloat(0.92 * (1.0 - easedProgress * 0.85)))
+            : NSColor(calibratedWhite: 0.97, alpha: CGFloat(0.94 * (1.0 - easedProgress * 0.85)))).cgColor
+        let haloColor = (lightMode
+            ? NSColor(calibratedWhite: 1.0, alpha: CGFloat(0.58 * (1.0 - easedProgress)))
+            : NSColor(calibratedWhite: 0.04, alpha: CGFloat(0.55 * (1.0 - easedProgress)))).cgColor
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        container.sublayers?.forEach { $0.removeFromSuperlayer() }
+
+        for path in paths {
+            let halo = CAShapeLayer()
+            halo.path = path
+            halo.fillColor = nil
+            halo.strokeColor = haloColor
+            halo.lineWidth = CGFloat(max(1.5, 6.4 * (1.0 - easedProgress * 0.55)))
+            halo.lineCap = .round
+            halo.lineJoin = .round
+            halo.contentsScale = scale
+            container.addSublayer(halo)
+
+            let main = CAShapeLayer()
+            main.path = path
+            main.fillColor = nil
+            main.strokeColor = primaryColor
+            main.lineWidth = CGFloat(max(1.0, 2.9 * (1.0 - easedProgress * 0.55)))
+            main.lineCap = .round
+            main.lineJoin = .round
+            main.contentsScale = scale
+            container.addSublayer(main)
+        }
+
+        if let orb = rippleCenter, easedProgress > 0.02 && easedProgress < 0.98 {
+            let rect = CGRect(
+                x: orb.x - rippleRadius,
+                y: orb.y - rippleRadius,
+                width: rippleRadius * 2.0,
+                height: rippleRadius * 2.0
+            )
+            let ring = CAShapeLayer()
+            ring.path = CGPath(ellipseIn: rect, transform: nil)
+            ring.fillColor = nil
+            ring.strokeColor = primaryColor
+            ring.lineWidth = 1.6
+            ring.contentsScale = scale
+            container.addSublayer(ring)
+        }
+
+        CATransaction.commit()
+        hasRenderedInk = !paths.isEmpty || rippleCenter != nil
+    }
+
+    func clearRenderedContent(engine: DesktopInkMetalEngine?) {
+        if let engine, metalLayer != nil {
+            renderMetal(vertices: [], engine: engine, lightMode: false)
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            fallbackLayer?.sublayers?.forEach { $0.removeFromSuperlayer() }
+            CATransaction.commit()
+            hasRenderedInk = false
+        }
+    }
+
+    func teardown() {
+        panel.ignoresMouseEvents = true
+        panel.orderOut(nil)
+        panel.close()
+    }
+}
+
+/// Native per-screen bidirectional Liquid Ink overlay & deictic pointer/AX freezer powered by
+/// GPU-accelerated Metal (`CAMetalLayer`) + 120Hz ProMotion `CADisplayLink` (with CoreGraphics fallback
+/// and strict 0Hz idle suspension).
 ///
 /// Invariants:
+/// - One borderless `.nonactivatingPanel` `NSPanel` per `NSScreen` (works seamlessly across negative
+///   secondary displays, Separate Spaces, and mixed Retina / non-Retina DPI).
 /// - `ignoresMouseEvents = true` whenever NOT actively drawing so the user's desktop stays 100% pass-through.
-/// - Non-activating (`canBecomeKey = false`, `hidesOnDeactivate = false`, `.canJoinAllSpaces`).
-/// - Captures smooth freehand strokes into pure `DesktopInkState`, renders crisp monochrome strokes,
-///   freezes `DesktopDeicticSnapshot` (`windowId`, `AXUIElementCopyElementAtPosition`, role/title) on
-///   stroke start or speech onset (respecting `DesktopTargetDenylist` and `IsSecureEventInputEnabled()`),
-///   and supports ripple absorption animation toward Ari's orb center.
+/// - Captures smooth freehand strokes into pure `DesktopInkState`, renders velocity-tapered Catmull-Rom
+///   luminous monochrome ink ribbons, freezes `DesktopDeicticSnapshot` on stroke start or speech onset
+///   (respecting `DesktopTargetDenylist` and `IsSecureEventInputEnabled()`), and animates fluid 120Hz
+///   curved orb ripple absorption into Ari's orb center.
 final class DesktopInkOverlayWindow: @unchecked Sendable {
     private let lock = NSLock()
     private var inkState = DesktopInkState()
@@ -58,14 +450,22 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
     private var suppressPresentation: Bool = false
     private var lightMode: Bool = false
 
-    // Main-thread UI resources
-    private var panel: NonActivatingInkPanel?
-    private var canvasView: DesktopInkCanvasView?
-    private var rootLayer: CALayer?
-    private var strokeLayer: CALayer?
-    private var absorptionTimer: Timer?
-    private var cachedUnionFrame: CGRect = .zero
-    private var cachedPrimaryHeight: CGFloat = 0
+    // Main-thread per-screen panel pool & 120Hz CADisplayLink
+    private var screenSlots: [String: ScreenInkSlot] = [:]
+    private var cachedScreenSpace = DesktopScreenSpace(screens: [])
+    private var displayLink: CADisplayLink?
+    private var screenObserver: NSObjectProtocol?
+
+    private var needsRender: Bool = false
+    private var consecutiveDrawableRetryCount: Int = 0
+    private var isAbsorbing: Bool = false
+    private var absorptionStartSec: CFTimeInterval = 0
+    private var absorptionDurationSec: CFTimeInterval = 0.34
+    private var absorptionTargetGlobalPt: CGPoint = .zero
+    private var absorptionCompletion: (() -> Void)?
+    private var isFadingOut: Bool = false
+    private var fadeStartSec: CFTimeInterval = 0
+    private let fadeDurationSec: CFTimeInterval = 0.16
 
     /// Optional callback invoked on the main queue whenever a freehand stroke finishes.
     var onStrokeCommitted: ((_ snapshot: DesktopDeicticSnapshot?, _ inkRevision: UInt64) -> Void)?
@@ -79,12 +479,17 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
     }
 
     deinit {
-        let panelRef = panel
-        let timerRef = absorptionTimer
+        let slotsRef = screenSlots
+        let linkRef = displayLink
+        let obsRef = screenObserver
         DispatchQueue.main.async {
-            timerRef?.invalidate()
-            panelRef?.orderOut(nil)
-            panelRef?.close()
+            linkRef?.invalidate()
+            if let obsRef {
+                NotificationCenter.default.removeObserver(obsRef)
+            }
+            for slot in slotsRef.values {
+                slot.teardown()
+            }
         }
     }
 
@@ -102,6 +507,15 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
 
     var latestDeicticSnapshot: DesktopDeicticSnapshot? {
         lock.withLock { deicticFreeze.latestSnapshot }
+    }
+
+    /// Denylist-safe wire dictionary for the most recent frozen deictic snapshot.
+    var latestFrozenDeicticSnapshotWire: [String: Any]? {
+        guard let snap = latestDeicticSnapshot else { return nil }
+        if DesktopTargetDenylist.isDenied(bundleId: snap.bundleId, appName: snap.appName) {
+            return nil
+        }
+        return snap.wireDictionary
     }
 
     /// Returns the frozen `deicticContext` wire dictionary ONLY when its target matches the active
@@ -160,11 +574,11 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         }
         guard changed else { return }
         DispatchQueue.main.async { [weak self] in
-            self?.redrawOnMain()
+            self?.requestRedrawOnMain()
         }
     }
 
-    /// Arms or disarms freehand ink capture. Whenever disarmed, `ignoresMouseEvents = true` is enforced.
+    /// Arms or disarms freehand ink capture. Whenever disarmed, `ignoresMouseEvents = true` is enforced on every screen.
     func setDrawingModeActive(_ active: Bool) {
         let (suppressed, effectiveActive): (Bool, Bool) = lock.withLock {
             drawingModeActive = active && !suppressPresentation
@@ -172,7 +586,7 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         }
         guard !suppressed else { return }
         DispatchQueue.main.async { [weak self] in
-            self?.syncPanelInteractivityOnMain()
+            self?.syncPanelsInteractivityOnMain()
             self?.onDrawingModeChanged?(effectiveActive)
         }
     }
@@ -188,7 +602,7 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
             return drawingModeActive
         }
         DispatchQueue.main.async { [weak self] in
-            self?.syncPanelInteractivityOnMain()
+            self?.syncPanelsInteractivityOnMain()
             self?.onDrawingModeChanged?(next)
         }
         return next
@@ -213,7 +627,7 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         return snapshot
     }
 
-    /// Animates existing ink strokes rippling into Ari's orb center and clears them cleanly on completion.
+    /// Animates existing ink strokes curving smoothly into Ari's orb center at 120Hz and clears cleanly on completion.
     func absorbIntoOrb(targetOrbCenterGlobalPt: CGPoint, completion: (() -> Void)? = nil) {
         let hasStrokes: Bool = lock.withLock { !inkState.isEmpty && !suppressPresentation }
         guard hasStrokes else {
@@ -227,41 +641,31 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
                 completion?()
                 return
             }
-            self.absorptionTimer?.invalidate()
-            self.absorptionTimer = nil
+            self.isFadingOut = false
             self.lock.withLock {
                 self.drawingModeActive = false
                 self.inkState.setAbsorption(progress: 0.0, targetOrbCenter: targetOrbCenterGlobalPt)
             }
             self.onDrawingModeChanged?(false)
-            self.panel?.ignoresMouseEvents = true
-
-            let startTime = ProcessInfo.processInfo.systemUptime
-            let duration: TimeInterval = 0.28
-            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
-                guard let self else {
-                    t.invalidate()
-                    return
-                }
-                let elapsed = ProcessInfo.processInfo.systemUptime - startTime
-                let progress = min(1.0, max(0.0, elapsed / duration))
-                self.lock.withLock {
-                    self.inkState.setAbsorption(progress: progress, targetOrbCenter: targetOrbCenterGlobalPt)
-                }
-                self.redrawOnMain()
-                if progress >= 1.0 {
-                    t.invalidate()
-                    self.absorptionTimer = nil
-                    self.clear(animated: false, preserveDeicticSnapshot: true)
-                    completion?()
+            self.ensureScreenSlotsUpToDateOnMain()
+            for slot in self.screenSlots.values {
+                slot.panel.ignoresMouseEvents = true
+                slot.panel.alphaValue = 1.0
+                if !slot.panel.isVisible {
+                    slot.panel.orderFrontRegardless()
                 }
             }
-            RunLoop.main.add(timer, forMode: .common)
-            self.absorptionTimer = timer
+
+            self.isAbsorbing = true
+            self.absorptionStartSec = CACurrentMediaTime()
+            self.absorptionTargetGlobalPt = targetOrbCenterGlobalPt
+            self.absorptionCompletion = completion
+            self.needsRender = true
+            self.wakeDisplayLinkOnMain()
         }
     }
 
-    /// Immediately clears all strokes, disarms mouse capture, and hides the ink panel.
+    /// Immediately clears all strokes, disarms mouse capture across all screens, and suspends `CADisplayLink` to 0Hz.
     /// Pass `preserveDeicticSnapshot: true` after absorption so the frozen AX context stays
     /// available for the upcoming prompt turn.
     func clear(animated: Bool = false, preserveDeicticSnapshot: Bool = false) {
@@ -274,164 +678,177 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.isAbsorbing = false
+            self.absorptionCompletion = nil
             self.onDrawingModeChanged?(false)
-            self.absorptionTimer?.invalidate()
-            self.absorptionTimer = nil
-            guard let panel = self.panel else { return }
-            panel.ignoresMouseEvents = true
-            if animated && panel.isVisible {
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.16
-                    panel.animator().alphaValue = 0.0
-                }, completionHandler: { [weak self] in
-                    guard let self else { return }
-                    let stillEmpty = self.lock.withLock { self.inkState.isEmpty && !self.drawingModeActive }
-                    if stillEmpty {
-                        self.strokeLayer?.sublayers?.forEach { $0.removeFromSuperlayer() }
-                        panel.orderOut(nil)
-                        panel.alphaValue = 1.0
-                    }
-                })
+
+            for slot in self.screenSlots.values {
+                slot.panel.ignoresMouseEvents = true
+            }
+
+            let anyVisible = self.screenSlots.values.contains(where: { $0.panel.isVisible })
+            if animated && anyVisible {
+                self.isFadingOut = true
+                self.fadeStartSec = CACurrentMediaTime()
+                self.wakeDisplayLinkOnMain()
             } else {
-                self.strokeLayer?.sublayers?.forEach { $0.removeFromSuperlayer() }
-                panel.orderOut(nil)
-                panel.alphaValue = 1.0
+                self.finishHideAllOnMain()
             }
         }
     }
 
-    // MARK: - Main-Thread Panel & Drawing
+    // MARK: - Per-Screen Panel Pool & Display Topology
 
-    private func ensurePanelOnMain() -> (NonActivatingInkPanel, CALayer)? {
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else { return nil }
-
-        let primaryScreen = screens.first(where: { $0.frame.origin == .zero }) ?? screens[0]
-        cachedPrimaryHeight = primaryScreen.frame.height
-
-        var unionRect = screens[0].frame
-        for screen in screens.dropFirst() {
-            unionRect = unionRect.union(screen.frame)
+    private static func currentScreenDescriptors() -> [DesktopScreenDescriptor] {
+        NSScreen.screens.enumerated().map { idx, screen in
+            let num = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            let id = num.map(String.init) ?? "screen-\(idx)"
+            return DesktopScreenDescriptor(
+                id: id,
+                appKitFrame: screen.frame,
+                appKitVisibleFrame: screen.visibleFrame,
+                backingScaleFactor: screen.backingScaleFactor
+            )
         }
-        cachedUnionFrame = unionRect
-
-        if let existingPanel = panel, let existingStrokeLayer = strokeLayer {
-            if existingPanel.frame != unionRect {
-                existingPanel.setFrame(unionRect, display: false)
-                canvasView?.frame = CGRect(origin: .zero, size: unionRect.size)
-                rootLayer?.frame = CGRect(origin: .zero, size: unionRect.size)
-                existingStrokeLayer.frame = CGRect(origin: .zero, size: unionRect.size)
-            }
-            return (existingPanel, existingStrokeLayer)
-        }
-
-        let p = NonActivatingInkPanel(
-            contentRect: unionRect,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.hasShadow = false
-        p.level = .floating
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        p.ignoresMouseEvents = true
-        p.hidesOnDeactivate = false
-        p.isReleasedWhenClosed = false
-
-        let view = DesktopInkCanvasView(frame: CGRect(origin: .zero, size: unionRect.size))
-        view.wantsLayer = true
-        let root = CALayer()
-        root.frame = CGRect(origin: .zero, size: unionRect.size)
-        root.isGeometryFlipped = true
-        root.backgroundColor = NSColor.clear.cgColor
-
-        let strokesContainer = CALayer()
-        strokesContainer.frame = root.bounds
-        strokesContainer.isGeometryFlipped = false
-        root.addSublayer(strokesContainer)
-        view.layer = root
-        p.contentView = view
-
-        view.onPointerDown = { [weak self] localPt in
-            self?.handleCanvasDownOnMain(localPt: localPt)
-        }
-        view.onPointerDrag = { [weak self] localPt in
-            self?.handleCanvasDragOnMain(localPt: localPt)
-        }
-        view.onPointerUp = { [weak self] localPt in
-            self?.handleCanvasUpOnMain(localPt: localPt)
-        }
-        view.onCancelDrawing = { [weak self] in
-            self?.clear(animated: true)
-        }
-
-        self.panel = p
-        self.canvasView = view
-        self.rootLayer = root
-        self.strokeLayer = strokesContainer
-        return (p, strokesContainer)
     }
 
-    private func syncPanelInteractivityOnMain() {
+    private func ensureScreenObserverOnMain() {
+        guard screenObserver == nil else { return }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleScreenParametersChangedOnMain()
+        }
+    }
+
+    private func handleScreenParametersChangedOnMain() {
+        ensureScreenSlotsUpToDateOnMain(forceRebuild: true)
+        syncPanelsInteractivityOnMain()
+    }
+
+    private func ensureScreenSlotsUpToDateOnMain(forceRebuild: Bool = false) {
+        ensureScreenObserverOnMain()
+        let descriptors = Self.currentScreenDescriptors()
+        let nextSpace = DesktopScreenSpace(screens: descriptors)
+        guard forceRebuild || nextSpace != cachedScreenSpace || screenSlots.count != descriptors.count else {
+            return
+        }
+        cachedScreenSpace = nextSpace
+        let activeIds = Set(descriptors.map(\.id))
+
+        for (id, slot) in screenSlots where !activeIds.contains(id) {
+            slot.teardown()
+            screenSlots.removeValue(forKey: id)
+        }
+
+        let engine = DesktopInkMetalEngine.shared
+        for desc in descriptors {
+            if let existing = screenSlots[desc.id] {
+                existing.updateGeometry(desc)
+            } else {
+                let screenId = desc.id
+                let slot = ScreenInkSlot(
+                    descriptor: desc,
+                    metalEngine: engine,
+                    onDown: { [weak self] localPt in
+                        self?.handleCanvasDownOnMain(localPt: localPt, screenId: screenId)
+                    },
+                    onDrag: { [weak self] localPt in
+                        self?.handleCanvasDragOnMain(localPt: localPt, screenId: screenId)
+                    },
+                    onUp: { [weak self] localPt in
+                        self?.handleCanvasUpOnMain(localPt: localPt, screenId: screenId)
+                    },
+                    onCancel: { [weak self] in
+                        self?.clear(animated: true)
+                    }
+                )
+                screenSlots[screenId] = slot
+            }
+        }
+
+        if displayLink != nil {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+    }
+
+    private func syncPanelsInteractivityOnMain() {
         let (isDrawing, hasStrokes, suppressed): (Bool, Bool, Bool) = lock.withLock {
             (drawingModeActive, !inkState.isEmpty, suppressPresentation)
         }
         guard !suppressed else {
-            panel?.ignoresMouseEvents = true
-            panel?.orderOut(nil)
+            finishHideAllOnMain()
             return
         }
-        if !isDrawing && !hasStrokes {
-            panel?.ignoresMouseEvents = true
-            panel?.orderOut(nil)
+        if !isDrawing && !hasStrokes && !isAbsorbing {
+            finishHideAllOnMain()
             return
         }
-        guard let (panel, _) = ensurePanelOnMain() else { return }
-        panel.ignoresMouseEvents = !isDrawing
-        panel.alphaValue = 1.0
-        panel.orderFrontRegardless()
-        redrawOnMain()
+
+        isFadingOut = false
+        if isDrawing && isAbsorbing {
+            cancelActiveAbsorptionOnMain()
+        }
+        ensureScreenSlotsUpToDateOnMain()
+        for slot in screenSlots.values {
+            slot.panel.ignoresMouseEvents = !isDrawing
+            slot.panel.alphaValue = 1.0
+            if !slot.panel.isVisible {
+                slot.panel.orderFrontRegardless()
+            }
+        }
+        requestRedrawOnMain()
     }
 
-    private func overlayLocalToQuartz(_ localPt: CGPoint) -> CGPoint {
-        let qX = localPt.x + cachedUnionFrame.minX
-        let qY = cachedPrimaryHeight - (cachedUnionFrame.maxY - localPt.y)
-        return CGPoint(x: qX, y: qY)
+    // MARK: - Pointer Handling (Multi-Screen Exact Quartz Coordinates)
+
+    private func globalQuartzPoint(fromLocal localPt: CGPoint, screenId: String) -> CGPoint {
+        if let slot = screenSlots[screenId] {
+            return cachedScreenSpace.screenLocalFlippedToQuartz(localPt, on: slot.descriptor)
+        }
+        return Self.currentGlobalQuartzPointer()
     }
 
-    private func quartzToOverlayLocal(_ qPt: CGPoint) -> CGPoint {
-        let localX = qPt.x - cachedUnionFrame.minX
-        let localY = cachedUnionFrame.maxY - (cachedPrimaryHeight - qPt.y)
-        return CGPoint(x: localX, y: localY)
+    private func cancelActiveAbsorptionOnMain() {
+        guard isAbsorbing else { return }
+        isAbsorbing = false
+        let done = absorptionCompletion
+        absorptionCompletion = nil
+        lock.withLock {
+            inkState.setAbsorption(progress: 0.0, targetOrbCenter: nil)
+        }
+        done?()
     }
 
-    private func handleCanvasDownOnMain(localPt: CGPoint) {
+    private func handleCanvasDownOnMain(localPt: CGPoint, screenId: String) {
         guard lock.withLock({ drawingModeActive && !suppressPresentation }) else { return }
-        let globalPt = overlayLocalToQuartz(localPt)
+        cancelActiveAbsorptionOnMain()
+        let globalPt = globalQuartzPoint(fromLocal: localPt, screenId: screenId)
         let tsMs = Date().timeIntervalSince1970 * 1000.0
         lock.withLock {
             _ = inkState.beginStroke(at: globalPt, timestampMs: tsMs)
         }
         // Freeze exact deictic AX target at the millisecond the user touches ink to screen!
         _ = freezeDeicticSnapshotNow(explicitPointerGlobalPt: globalPt)
-        redrawOnMain()
+        requestRedrawOnMain()
     }
 
-    private func handleCanvasDragOnMain(localPt: CGPoint) {
+    private func handleCanvasDragOnMain(localPt: CGPoint, screenId: String) {
         guard lock.withLock({ drawingModeActive && !suppressPresentation }) else { return }
-        let globalPt = overlayLocalToQuartz(localPt)
+        let globalPt = globalQuartzPoint(fromLocal: localPt, screenId: screenId)
         let tsMs = Date().timeIntervalSince1970 * 1000.0
         lock.withLock {
             inkState.appendPoint(globalPt, timestampMs: tsMs)
         }
-        redrawOnMain()
+        requestRedrawOnMain()
     }
 
-    private func handleCanvasUpOnMain(localPt: CGPoint) {
+    private func handleCanvasUpOnMain(localPt: CGPoint, screenId: String) {
         guard lock.withLock({ !suppressPresentation }) else { return }
-        let globalPt = overlayLocalToQuartz(localPt)
+        let globalPt = globalQuartzPoint(fromLocal: localPt, screenId: screenId)
         let tsMs = Date().timeIntervalSince1970 * 1000.0
         let (finishedStroke, rev, bounds): (DesktopInkStroke?, UInt64, CGRect?) = lock.withLock {
             inkState.appendPoint(globalPt, timestampMs: tsMs)
@@ -445,7 +862,7 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
             return (finished, inkState.inkRevision, finished?.boundingRectPt ?? inkState.combinedBoundsGlobalPt)
         }
         guard let finishedStroke else {
-            redrawOnMain()
+            requestRedrawOnMain()
             return
         }
         // Update frozen snapshot with finalized stroke bounds + bumped inkRevision
@@ -467,14 +884,112 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
             let fresh = Self.captureDeicticSnapshot(at: globalPt, inkRevision: rev, strokeBoundsGlobalPt: bounds)
             return deicticFreeze.freeze(fresh)
         }
-        redrawOnMain()
+        requestRedrawOnMain()
         onStrokeCommitted?(updatedSnapshot, rev)
         let pts = (finishedStroke.smoothedPoints.isEmpty ? finishedStroke.rawPoints : finishedStroke.smoothedPoints).map(\.cgPoint)
         let globalBounds = finishedStroke.boundingRectPt
         onStrokeCompleted?(updatedSnapshot, pts, globalBounds)
     }
 
-    private func redrawOnMain() {
+    // MARK: - 120Hz ProMotion CADisplayLink & Metal / CG Rendering (Strictly 0Hz When Idle)
+
+    private func requestRedrawOnMain() {
+        needsRender = true
+        let hasActiveVisuals = lock.withLock { !suppressPresentation && (drawingModeActive || !inkState.isEmpty) }
+        if !hasActiveVisuals && !isAbsorbing && !isFadingOut {
+            finishHideAllOnMain()
+            return
+        }
+        ensureScreenSlotsUpToDateOnMain()
+        wakeDisplayLinkOnMain()
+    }
+
+    private func wakeDisplayLinkOnMain() {
+        if let link = displayLink {
+            if link.isPaused {
+                link.isPaused = false
+            }
+            return
+        }
+        // Attach to NSScreen so ordering out or changing an individual screen panel never stalls rendering
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let proxy = WeakInkDisplayLinkProxy(owner: self)
+        let link = screen.displayLink(target: proxy, selector: #selector(WeakInkDisplayLinkProxy.tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+    }
+
+    private func pauseDisplayLinkOnMain() {
+        displayLink?.isPaused = true
+    }
+
+    private func finishHideAllOnMain() {
+        isAbsorbing = false
+        isFadingOut = false
+        needsRender = false
+        displayLink?.invalidate()
+        displayLink = nil
+        let engine = DesktopInkMetalEngine.shared
+        for slot in screenSlots.values {
+            slot.panel.ignoresMouseEvents = true
+            slot.clearRenderedContent(engine: engine)
+            slot.panel.orderOut(nil)
+            slot.panel.alphaValue = 1.0
+        }
+    }
+
+    fileprivate func stepFrameOnMain(_ link: CADisplayLink) {
+        let now = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime()
+
+        if isFadingOut {
+            let progress = min(1.0, max(0.0, (now - fadeStartSec) / fadeDurationSec))
+            let alpha = CGFloat(1.0 - DesktopClickPacing.cubicEaseInOut(progress))
+            for slot in screenSlots.values where slot.panel.isVisible {
+                slot.panel.alphaValue = alpha
+            }
+            if progress >= 1.0 {
+                finishHideAllOnMain()
+            }
+            return
+        }
+
+        if isAbsorbing {
+            let elapsed = now - absorptionStartSec
+            let progress = min(1.0, max(0.0, elapsed / absorptionDurationSec))
+            lock.withLock {
+                inkState.setAbsorption(progress: progress, targetOrbCenter: absorptionTargetGlobalPt)
+            }
+            renderAllScreensOnMain()
+            if progress >= 1.0 {
+                let done = absorptionCompletion
+                absorptionCompletion = nil
+                isAbsorbing = false
+                clear(animated: false, preserveDeicticSnapshot: true)
+                done?()
+            }
+            return
+        }
+
+        if needsRender {
+            needsRender = false
+            let allPresented = renderAllScreensOnMain()
+            if !allPresented && consecutiveDrawableRetryCount < 6 {
+                consecutiveDrawableRetryCount += 1
+                needsRender = true
+            } else {
+                consecutiveDrawableRetryCount = 0
+            }
+        }
+
+        // Suspend strictly to 0Hz whenever not actively absorbing or fading!
+        if !needsRender && !isAbsorbing && !isFadingOut {
+            pauseDisplayLinkOnMain()
+        }
+    }
+
+    @discardableResult
+    private func renderAllScreensOnMain() -> Bool {
         let (strokes, progress, targetOrb, isLight, isDrawing, suppressed): ([DesktopInkStroke], Double, CGPoint?, Bool, Bool, Bool) = lock.withLock {
             (
                 inkState.allRenderableStrokes,
@@ -487,94 +1002,117 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         }
 
         guard !suppressed else {
-            panel?.ignoresMouseEvents = true
-            panel?.orderOut(nil)
-            return
+            finishHideAllOnMain()
+            return true
         }
-        if strokes.isEmpty && !isDrawing {
-            strokeLayer?.sublayers?.forEach { $0.removeFromSuperlayer() }
-            panel?.ignoresMouseEvents = true
-            panel?.orderOut(nil)
-            return
+        if strokes.isEmpty && !isDrawing && !isAbsorbing {
+            finishHideAllOnMain()
+            return true
         }
 
-        guard let (panel, container) = ensurePanelOnMain() else { return }
-        panel.ignoresMouseEvents = !isDrawing
-        let scale = panel.backingScaleFactor > 0 ? panel.backingScaleFactor : 2.0
-
+        ensureScreenSlotsUpToDateOnMain()
+        let engine = DesktopInkMetalEngine.shared
         let eased = DesktopClickPacing.cubicEaseInOut(progress)
-        let localOrbPt = targetOrb.map(quartzToOverlayLocal)
+        let strokeAlpha = Float(max(0.0, 1.0 - eased * 0.88))
+        var allPresented = true
 
-        let primaryStrokeColor = (isLight
-            ? NSColor(calibratedWhite: 0.08, alpha: CGFloat(0.90 * (1.0 - eased * 0.85)))
-            : NSColor(calibratedWhite: 0.96, alpha: CGFloat(0.92 * (1.0 - eased * 0.85)))).cgColor
-        let haloStrokeColor = (isLight
-            ? NSColor(calibratedWhite: 1.0, alpha: CGFloat(0.55 * (1.0 - eased)))
-            : NSColor(calibratedWhite: 0.04, alpha: CGFloat(0.55 * (1.0 - eased)))).cgColor
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        container.sublayers?.forEach { $0.removeFromSuperlayer() }
-
-        for stroke in strokes {
-            let pts = stroke.smoothedPoints.isEmpty ? stroke.rawPoints : stroke.smoothedPoints
-            guard !pts.isEmpty else { continue }
-
-            let path = CGMutablePath()
-            for (idx, p) in pts.enumerated() {
-                var lp = quartzToOverlayLocal(p.cgPoint)
-                if let orb = localOrbPt, eased > 0 {
-                    lp = CGPoint(
-                        x: lp.x + (orb.x - lp.x) * CGFloat(eased),
-                        y: lp.y + (orb.y - lp.y) * CGFloat(eased)
+        // Pre-smooth & absorb strokes once in global Quartz coordinates so multi-monitor strokes are seamless
+        let transformedStrokes: [[DesktopInkPoint]] = strokes.compactMap { stroke in
+            let base = stroke.smoothedPoints.isEmpty ? stroke.rawPoints : stroke.smoothedPoints
+            guard !base.isEmpty else { return nil }
+            let dense = DesktopInkRibbonBuilder.catmullRomPoints(from: base, subdivisionsPerSegment: 3)
+            if let orb = targetOrb, progress > 0.0 {
+                let count = dense.count
+                return dense.enumerated().map { idx, pt in
+                    let pulled = DesktopInkRibbonBuilder.absorbPoint(
+                        pt.cgPoint,
+                        toward: orb,
+                        progress: progress,
+                        pointIndex: idx,
+                        totalPoints: count
                     )
-                }
-                if idx == 0 {
-                    path.move(to: lp)
-                } else {
-                    path.addLine(to: lp)
+                    return DesktopInkPoint(point: pulled, timestampMs: pt.timestampMs)
                 }
             }
-            if pts.count == 1 {
-                let lp = quartzToOverlayLocal(pts[0].cgPoint)
-                path.addEllipse(in: CGRect(x: lp.x - 2.0, y: lp.y - 2.0, width: 4.0, height: 4.0))
+            return dense
+        }
+
+        let rippleRadius = CGFloat(14.0 + 38.0 * (1.0 - eased))
+
+        for slot in screenSlots.values {
+            slot.panel.ignoresMouseEvents = !isDrawing
+            let qFrame = cachedScreenSpace.quartzFrame(for: slot.descriptor)
+            let paddedQFrame = qFrame.insetBy(dx: -48.0, dy: -48.0)
+
+            // Filter strokes intersecting this display
+            var localStrokes: [[DesktopInkPoint]] = []
+            for globalPts in transformedStrokes {
+                guard globalPts.contains(where: { paddedQFrame.contains($0.cgPoint) }) else { continue }
+                let mapped = globalPts.map { pt -> DesktopInkPoint in
+                    let local = cachedScreenSpace.quartzPointToScreenLocalFlipped(pt.cgPoint, on: slot.descriptor)
+                    return DesktopInkPoint(point: local, timestampMs: pt.timestampMs)
+                }
+                localStrokes.append(mapped)
             }
 
-            let halo = CAShapeLayer()
-            halo.path = path
-            halo.fillColor = nil
-            halo.strokeColor = haloStrokeColor
-            halo.lineWidth = CGFloat(max(1.5, 6.2 * (1.0 - eased * 0.55)))
-            halo.lineCap = .round
-            halo.lineJoin = .round
-            halo.contentsScale = scale
-            container.addSublayer(halo)
+            let localOrb: CGPoint?
+            if let orb = targetOrb, eased > 0.02 && eased < 0.98, paddedQFrame.insetBy(dx: -rippleRadius, dy: -rippleRadius).contains(orb) {
+                localOrb = cachedScreenSpace.quartzPointToScreenLocalFlipped(orb, on: slot.descriptor)
+            } else {
+                localOrb = nil
+            }
 
-            let main = CAShapeLayer()
-            main.path = path
-            main.fillColor = nil
-            main.strokeColor = primaryStrokeColor
-            main.lineWidth = CGFloat(max(1.0, 2.8 * (1.0 - eased * 0.55)))
-            main.lineCap = .round
-            main.lineJoin = .round
-            main.contentsScale = scale
-            container.addSublayer(main)
+            if let engine, slot.metalLayer != nil {
+                var allVertices: [DesktopInkRibbonVertex] = []
+                for pts in localStrokes {
+                    let tris = DesktopInkRibbonBuilder.tessellateRibbonTriangles(
+                        screenLocalPoints: pts,
+                        absorptionProgress: progress,
+                        alphaMultiplier: strokeAlpha
+                    )
+                    allVertices.append(contentsOf: tris)
+                }
+
+                if let orb = localOrb {
+                    let r = Float(rippleRadius / 0.72)
+                    let c = SIMD2<Float>(Float(orb.x), Float(orb.y))
+                    let a = Float(max(0.0, (1.0 - eased) * 0.92))
+                    var tl = DesktopInkRibbonVertex(position: c + SIMD2<Float>(-r, -r), uv: SIMD2<Float>(-1, -1), alpha: a)
+                    var tr = DesktopInkRibbonVertex(position: c + SIMD2<Float>(r, -r), uv: SIMD2<Float>(1, -1), alpha: a)
+                    var bl = DesktopInkRibbonVertex(position: c + SIMD2<Float>(-r, r), uv: SIMD2<Float>(-1, 1), alpha: a)
+                    var br = DesktopInkRibbonVertex(position: c + SIMD2<Float>(r, r), uv: SIMD2<Float>(1, 1), alpha: a)
+                    tl.pad = 2.0; tr.pad = 2.0; bl.pad = 2.0; br.pad = 2.0
+                    allVertices.append(contentsOf: [tl, tr, bl, tr, br, bl])
+                }
+
+                if !slot.renderMetal(vertices: allVertices, engine: engine, lightMode: isLight) {
+                    allPresented = false
+                }
+            } else {
+                let paths: [CGPath] = localStrokes.compactMap { pts in
+                    guard !pts.isEmpty else { return nil }
+                    let path = CGMutablePath()
+                    if pts.count == 1 {
+                        let p = pts[0].cgPoint
+                        path.addEllipse(in: CGRect(x: p.x - 2.0, y: p.y - 2.0, width: 4.0, height: 4.0))
+                    } else {
+                        path.move(to: pts[0].cgPoint)
+                        for p in pts.dropFirst() {
+                            path.addLine(to: p.cgPoint)
+                        }
+                    }
+                    return path
+                }
+                slot.renderCoreGraphicsFallback(
+                    paths: paths,
+                    rippleCenter: localOrb,
+                    rippleRadius: rippleRadius,
+                    easedProgress: eased,
+                    lightMode: isLight
+                )
+            }
         }
-
-        // Subtle monochrome ripple ring around Ari's orb during absorption
-        if let orb = localOrbPt, eased > 0.02 && eased < 0.98 {
-            let radius = CGFloat(14.0 + 36.0 * (1.0 - eased))
-            let rippleRect = CGRect(x: orb.x - radius, y: orb.y - radius, width: radius * 2.0, height: radius * 2.0)
-            let ring = CAShapeLayer()
-            ring.path = CGPath(ellipseIn: rippleRect, transform: nil)
-            ring.fillColor = nil
-            ring.strokeColor = primaryStrokeColor
-            ring.lineWidth = 1.6
-            ring.contentsScale = scale
-            container.addSublayer(ring)
-        }
-
-        CATransaction.commit()
+        return allPresented
     }
 
     // MARK: - Deictic AX Hit-Test Snapshot (Safe, Non-Interfering, Redacted)
