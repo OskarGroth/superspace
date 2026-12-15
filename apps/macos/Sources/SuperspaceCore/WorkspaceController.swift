@@ -1249,14 +1249,16 @@ public final class WorkspaceController {
 
         case .carryOverActiveThread(let targetBackend, let profile):
             guard let sid = state.activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") else { break }
-            guard state.threadSwitchInFlightSessionId != sid else { break }
+            if let rev = state.activeSession?.reviewOf, !rev.isEmpty { break }
+            guard !state.threadSwitchInFlightSessionIds.contains(sid) else { break }
             guard state.livePhase != "working" && state.livePhase != "starting" && state.pendingRequests.isEmpty else {
                 state.composerStatusNote = "Finish current turn or pending approvals before switching"
                 state.composerStatusExpiry = state.elapsedTime + 3.0
                 state.markDirty()
                 break
             }
-            state.threadSwitchInFlightSessionId = sid
+            guard client?.tryReserveThreadSwitch(sessionId: sid) == true else { break }
+            state.threadSwitchInFlightSessionIds.insert(sid)
             state.markDirty()
             let apiClient = self.client
             Task {

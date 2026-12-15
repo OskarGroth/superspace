@@ -687,14 +687,16 @@ public enum ChatView {
                 opacity: splitChatAlpha
             )
             let isTurnActive = (state.livePhase == "working" || state.livePhase == "starting")
-            let canOfferCarryOver = !isTurnActive && state.pendingRequests.isEmpty
+            let isReadOnlyReview = (state.activeSession?.reviewOf?.isEmpty == false)
+            let canOfferCarryOver = !isTurnActive && !isReadOnlyReview && state.pendingRequests.isEmpty
             let carryCandidate = canOfferCarryOver ? state.bestCarryOverCandidate() : nil
-            let isSwitching = (state.threadSwitchInFlightSessionId != nil && state.threadSwitchInFlightSessionId == state.activeSessionId)
+            let isSwitching = state.activeSessionId.map { state.threadSwitchInFlightSessionIds.contains($0) } ?? false
             var textMaxW = max(40, dockW - 20)
             if let carry = carryCandidate, dockW >= 240 {
                 let btnLabel = isSwitching ? "Switching…" : "Continue in \(carry.label)"
-                let btnTextW = Float(atlas.measureWidth(text: btnLabel, role: .medium, sizePt: 10.5))
-                let btnW = min(max(84, btnTextW + 18), dockW * 0.48)
+                // Measure at UIPrimitives.drawQuietButton's exact 12pt medium font so target account names never truncate needlessly.
+                let btnTextW = Float(atlas.measureWidth(text: btnLabel, role: .medium, sizePt: 12.0))
+                let btnW = min(max(92, btnTextW + 22), dockW * 0.56)
                 let btnX = dockX + dockW - btnW - 4
                 let btnRect = UIPrimitives.drawQuietButton(
                     ctx: ctx,
@@ -718,6 +720,13 @@ public enum ChatView {
                 x: dockX + 10, y: bY + 7,
                 role: .medium, sizePt: 11.0,
                 color: pal.warnAmber, opacity: splitChatAlpha * 0.96
+            )
+            ctx.addAXStaticText(
+                id: "chat-live-limit",
+                region: .chatBody,
+                text: limitMsg,
+                rectPt: CGRect(x: CGFloat(dockX + 10), y: CGFloat(bY), width: CGFloat(textMaxW), height: CGFloat(banH)),
+                isHeading: false
             )
             dockCursorY = bY - 6
         } else if let errMsg = state.liveError, !errMsg.isEmpty {

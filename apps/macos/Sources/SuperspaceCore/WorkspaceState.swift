@@ -3070,12 +3070,47 @@ public final class WorkspaceState: @unchecked Sendable {
     public var previewStatus: PreviewStatusModel = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
     public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [], profiles: [])
     public var providerQuotas: [ProviderQuotaModel] = []
-    /// Tracks an in-flight `/api/threads/:id/switch` carry-over call for the active session to prevent duplicate submits.
-    public var threadSwitchInFlightSessionId: String? = nil
+    /// Tracks in-flight `/api/threads/:id/switch` carry-over calls per session to prevent A->B->A re-entrancy.
+    public var threadSwitchInFlightSessionIds: Set<String> = []
 
-    /// Selects the highest-headroom ready carry-over target for `session` (excluding current backend/profile and any limited providers).
-    public func bestCarryOverCandidate(for session: SessionItem? = nil) -> CarryOverCandidateModel? {
+    /// Atomically transfers an unsent composer draft (text + pending attachments) from `sourceSid` to `targetSid`
+    /// ONLY when `targetSid` has neither existing draft text nor staged attachments (never merges unrelated drafts).
+    /// Returns `true` if the draft was transferred, `false` if skipped or empty.
+    @discardableResult
+    public func transferCarryOverDraft(from sourceSid: String, to targetSid: String) -> Bool {
+        guard sourceSid != targetSid, activeSessionId == sourceSid else { return false }
+        let sourceText = composerEditor.text
+        let hasSourceText = !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let sourceAttachments = pendingAttachments
+        let hasSourceAttachments = !sourceAttachments.isEmpty
+        guard hasSourceText || hasSourceAttachments else { return false }
+
+        let targetHasText = !(composerDraftBySession[targetSid]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let targetHasAttachments = !(pendingAttachmentsBySession[targetSid]?.isEmpty ?? true)
+        guard !targetHasText && !targetHasAttachments else { return false }
+
+        if hasSourceText {
+            composerDraftBySession[targetSid] = sourceText
+            composerDraftContainsRepoCodeBySession[targetSid] = composerContainsRepoCode
+            composerEditor.reset(text: "")
+            composerContainsRepoCode = false
+        }
+        if hasSourceAttachments {
+            pendingAttachmentsBySession[targetSid] = sourceAttachments
+            pendingAttachments = []
+        }
+        return true
+    }
+
+    /// Selects the highest-headroom ready carry-over target for `session` (excluding current backend/profile and fresh limited providers).
+    /// Respects `resetsAt` expiration and discounts `stale` quota readings so stale observations never outrank fresh headroom.
+    public func bestCarryOverCandidate(
+        for session: SessionItem? = nil,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000.0
+    ) -> CarryOverCandidateModel? {
         guard let sess = session ?? activeSession else { return nil }
+        // Read-only second-opinion / blind review sessions cannot be switched on the host.
+        if let rev = sess.reviewOf, !rev.isEmpty { return nil }
         let currentBackend = sess.backend.lowercased()
         let currentProfile: String = {
             let p = sess.profile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -3090,12 +3125,31 @@ public final class WorkspaceState: @unchecked Sendable {
             }
         }
 
-        func isLimited(_ q: ProviderQuotaModel?) -> Bool {
+        func isCurrentlyLimited(_ q: ProviderQuotaModel?) -> Bool {
             guard let q else { return false }
-            return q.status == "limited" && !q.stale
+            guard q.status == "limited" && !q.stale else { return false }
+            if let resetsAt = q.resetsAt, resetsAt > 0, resetsAt <= nowMs {
+                return false
+            }
+            return true
         }
 
-        var candidates: [(candidate: CarryOverCandidateModel, score: Double, sameFamily: Bool)] = []
+        func effectiveScore(_ q: ProviderQuotaModel?) -> (score: Double, isFreshKnown: Bool) {
+            guard let q else { return (50.0, false) }
+            if q.stale {
+                // Discount stale observations so a stale 99% never beats a fresh observation.
+                return (45.0, false)
+            }
+            if let resetsAt = q.resetsAt, resetsAt > 0, resetsAt <= nowMs, q.status == "limited" {
+                return (50.0, false)
+            }
+            if let rem = q.remainingPercent {
+                return (rem, true)
+            }
+            return (50.0, false)
+        }
+
+        var candidates: [(candidate: CarryOverCandidateModel, score: Double, isFreshKnown: Bool, sameFamily: Bool)] = []
 
         // 1. Alternate ready Claude profiles (only when Claude backend itself is not explicitly unready)
         let claudeBackendOption = startOptions.backends.first(where: { $0.id == "claude" })
@@ -3104,13 +3158,13 @@ public final class WorkspaceState: @unchecked Sendable {
             for prof in startOptions.profiles where prof.ready {
                 if currentBackend == "claude" && prof.name == currentProfile { continue }
                 let q = quota(for: "claude", profile: prof.name)
-                if isLimited(q) { continue }
-                let rem = q?.remainingPercent
-                let score = rem ?? 50.0
+                if isCurrentlyLimited(q) { continue }
+                let ranked = effectiveScore(q)
                 let label = startOptions.profiles.count > 1 ? "Claude (\(prof.displayLabel))" : "Claude"
                 candidates.append((
-                    CarryOverCandidateModel(backend: "claude", profile: prof.name, label: label, remainingPercent: rem),
-                    score,
+                    CarryOverCandidateModel(backend: "claude", profile: prof.name, label: label, remainingPercent: q?.stale == true ? nil : q?.remainingPercent),
+                    ranked.score,
+                    ranked.isFreshKnown,
                     currentBackend == "claude"
                 ))
             }
@@ -3126,9 +3180,8 @@ public final class WorkspaceState: @unchecked Sendable {
                 continue
             }
             let q = quota(for: bid, profile: nil)
-            if isLimited(q) { continue }
-            let rem = q?.remainingPercent
-            let score = rem ?? 50.0
+            if isCurrentlyLimited(q) { continue }
+            let ranked = effectiveScore(q)
             let label: String
             switch bid {
             case "codex": label = "Codex"
@@ -3136,14 +3189,16 @@ public final class WorkspaceState: @unchecked Sendable {
             default: label = "Claude"
             }
             candidates.append((
-                CarryOverCandidateModel(backend: bid, profile: nil, label: label, remainingPercent: rem),
-                score,
+                CarryOverCandidateModel(backend: bid, profile: nil, label: label, remainingPercent: q?.stale == true ? nil : q?.remainingPercent),
+                ranked.score,
+                ranked.isFreshKnown,
                 false
             ))
         }
 
         candidates.sort { a, b in
             if abs(a.score - b.score) > 0.01 { return a.score > b.score }
+            if a.isFreshKnown != b.isFreshKnown { return a.isFreshKnown }
             if a.sameFamily != b.sameFamily { return a.sameFamily }
             return a.candidate.label < b.candidate.label
         }

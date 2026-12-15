@@ -13,6 +13,7 @@ public struct NewSessionSheetState {
     public var selectedBackendIndex: Int
     public var profiles: [ProfileOptionModel]
     public var selectedProfileIndex: Int
+    public var missingProfileNotice: String?
     public var backendReadinessById: [String: BackendOptionModel]
     public var modes: [(label: String, id: String)]
     public var selectedModeIndex: Int
@@ -90,6 +91,7 @@ public struct NewSessionSheetState {
         self.selectedBackendIndex = selectedBackendIndex
         self.profiles = profiles
         self.selectedProfileIndex = selectedProfileIndex
+        self.missingProfileNotice = nil
         self.backendReadinessById = backendReadinessById
         self.modes = modes
         self.selectedModeIndex = selectedModeIndex
@@ -135,6 +137,9 @@ public struct NewSessionSheetState {
 
     /// Returns an actionable readiness blocker when the currently selected backend or Claude profile is not logged in / ready.
     public var selectedReadinessBlocker: (message: String, loginCommand: String?, profileName: String?)? {
+        if selectedBackendId == "claude", let missing = missingProfileNotice, !missing.isEmpty {
+            return (missing, nil, nil)
+        }
         if selectedBackendId == "claude", let prof = selectedProfile, !prof.ready {
             let reason = prof.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
             let msg = (reason?.isEmpty == false) ? reason! : "\(prof.displayLabel) isn't logged in"
@@ -332,6 +337,7 @@ public struct NewSessionSheetState {
             return
         }
         selectedBackendIndex = max(0, min(backends.count - 1, index))
+        missingProfileNotice = nil
         errorMessage = nil
     }
 
@@ -341,6 +347,7 @@ public struct NewSessionSheetState {
             return
         }
         selectedProfileIndex = max(0, min(profiles.count - 1, index))
+        missingProfileNotice = nil
         errorMessage = nil
     }
 
@@ -349,13 +356,21 @@ public struct NewSessionSheetState {
         for b in hostBackends { map[b.id] = b }
         self.backendReadinessById = map
         let prevName = selectedProfile?.name
+        let hadTypedPrompt = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.profiles = hostProfiles
         if let prevName, let matchIdx = hostProfiles.firstIndex(where: { $0.name == prevName }) {
             self.selectedProfileIndex = matchIdx
+            self.missingProfileNotice = nil
+        } else if let prevName, hadTypedPrompt, !hostProfiles.isEmpty {
+            // Never silently switch to a different account when the user already composed a prompt!
+            self.selectedProfileIndex = 0
+            self.missingProfileNotice = "Profile '\(prevName)' is no longer available — pick a profile to continue"
         } else if let readyIdx = hostProfiles.firstIndex(where: \.ready) {
             self.selectedProfileIndex = readyIdx
+            self.missingProfileNotice = nil
         } else {
             self.selectedProfileIndex = 0
+            self.missingProfileNotice = nil
         }
     }
 
@@ -1285,26 +1300,30 @@ public enum ModalSheetsView {
 
         // 1. Sheet geometry
         let sheetW: Float = min(540, max(364, windowW - 72))
-        let hasQuickFolderChips = sheet.folders.count > 1
         let hasError = !(sheet.errorMessage ?? "").isEmpty
         let subtitle: String? = hostLabel.isEmpty ? nil : hostLabel
 
-        let headerH: Float = subtitle != nil ? 62 : 52
-        let bodyPadTop: Float = 14
-        let folderBarH: Float = 34
-        let browserListH: Float = sheet.folderBrowserOpen ? 196 : 0
-        let folderBlockH: Float = 20 + folderBarH + (sheet.folderBrowserOpen ? (8 + browserListH) : (hasQuickFolderChips ? 32 : 0))
-        let sectionGap: Float = 14
-        let backendBlockH: Float = 20 + 32
         let showProfileRow = (sheet.selectedBackendId == "claude" && sheet.profiles.count > 1)
-        let profileBlockH: Float = showProfileRow ? (20 + 32) : 0
         let readinessBlocker = sheet.selectedReadinessBlocker
-        let readinessBlockH: Float = (readinessBlocker != nil) ? ((readinessBlocker?.loginCommand != nil) ? 54 : 30) : 0
+        let compactForHeight = (windowH < 640 && (showProfileRow || readinessBlocker != nil))
+        let hasQuickFolderChips = sheet.folders.count > 1 && !compactForHeight
+        let headerH: Float = subtitle != nil ? (compactForHeight ? 48 : 62) : (compactForHeight ? 42 : 52)
+        let bodyPadTop: Float = compactForHeight ? 8 : 14
+        let folderBarH: Float = compactForHeight ? 28 : 34
+        let browserListH: Float = sheet.folderBrowserOpen ? (compactForHeight ? 116 : 196) : 0
+        let folderBlockH: Float = 20 + folderBarH + (sheet.folderBrowserOpen ? (8 + browserListH) : (hasQuickFolderChips ? 32 : 0))
+        let sectionGap: Float = compactForHeight ? 6 : 14
+        let backendBlockH: Float = 20 + 32
+        // Multi-row chip height when >4 profiles so no overflow profile is ever dropped
+        let profileRows: Int = (showProfileRow && sheet.profiles.count > 4) ? min(3, (sheet.profiles.count + 3) / 4) : 1
+        let profileContentH: Float = (profileRows > 1) ? Float(profileRows) * 26 + Float(profileRows - 1) * 4 : 32
+        let profileBlockH: Float = showProfileRow ? (20 + profileContentH) : 0
+        let readinessBlockH: Float = (readinessBlocker != nil) ? ((readinessBlocker?.loginCommand != nil) ? (compactForHeight ? 44 : 54) : 28) : 0
         let modeBlockH: Float = 20 + 32
-        let promptWellH: Float = 74
-        let promptBlockH: Float = 20 + promptWellH + 12
-        let errorBlockH: Float = hasError ? 24 : 0
-        let footerH: Float = 54
+        let promptWellH: Float = compactForHeight ? 40 : 74
+        let promptBlockH: Float = 20 + promptWellH + (compactForHeight ? 6 : 12)
+        let errorBlockH: Float = hasError ? 20 : 0
+        let footerH: Float = compactForHeight ? 44 : 54
 
         let sheetH: Float = headerH
             + bodyPadTop
@@ -1621,7 +1640,7 @@ public enum ModalSheetsView {
             }
             ux = innerX
             _ = ux
-        } else if sheet.folders.count > 1 {
+        } else if hasQuickFolderChips {
             // Quiet borderless quick-pick folder chips row when browser is collapsed
             let chipY = cy + folderBarH + 8
             var chipX = innerX
@@ -1710,17 +1729,24 @@ public enum ModalSheetsView {
                     ))
                 }
             } else {
+                // Multi-row chip wrap so >4 profiles are ALWAYS reachable via pointer, keyboard, and AX
                 var px = innerX
+                var py = cy + 2
+                let maxRowX = innerX + innerW
                 for (idx, p) in sheet.profiles.enumerated() {
-                    let remW = (innerX + innerW) - px
-                    if remW < 46 { break }
+                    let chipLabel = p.ready ? p.displayLabel : "\(p.displayLabel)!"
+                    let estW = min(116, max(48, Float(atlas.measureWidth(text: chipLabel, role: .medium, sizePt: 11.2)) + 20))
+                    if px > innerX && (px + estW) > maxRowX {
+                        px = innerX
+                        py += 30
+                    }
                     let isSelected = (idx == sheet.selectedProfileIndex)
                     let chipRect = UIPrimitives.drawQuietChip(
                         ctx: ctx,
-                        label: p.ready ? p.displayLabel : "\(p.displayLabel)!",
+                        label: chipLabel,
                         x: px,
-                        y: cy + 3,
-                        maxW: min(110, remW),
+                        y: py,
+                        maxW: min(116, max(44, maxRowX - px)),
                         selected: isSelected,
                         amberAccent: !p.ready,
                         clipPx: sheetClip
@@ -1735,7 +1761,7 @@ public enum ModalSheetsView {
                     px += Float(chipRect.width) + 6
                 }
             }
-            cy += 32 + sectionGap
+            cy += profileContentH + sectionGap
         }
 
         // 4c. Inline readiness / login strip when selected profile or backend is not ready
@@ -1818,10 +1844,17 @@ public enum ModalSheetsView {
                 role: .medium, sizePt: 11.0,
                 color: pal.warnAmber, opacity: 0.96, clipPx: sheetClip
             )
+            ctx.addAXStaticText(
+                id: "modal-ns-readiness",
+                region: .modal,
+                text: blocker.loginCommand.map { "\(blocker.message). Run: \($0)" } ?? blocker.message,
+                rectPt: CGRect(x: CGFloat(innerX + 10), y: CGFloat(cy), width: CGFloat(max(60, innerW - 20)), height: CGFloat(stripH)),
+                isHeading: false
+            )
             if let loginCmd = blocker.loginCommand, !loginCmd.isEmpty {
                 ctx.drawLine(
                     atlas.truncateSingleLine(text: loginCmd, role: .mono, sizePt: 10.2, maxWidthPt: CGFloat(max(60, innerW - 20))),
-                    x: innerX + 10, y: cy + 31,
+                    x: innerX + 10, y: cy + (compactForHeight ? 27 : 31),
                     role: .mono, sizePt: 10.2,
                     color: pal.skyTextMuted, opacity: 0.86, clipPx: sheetClip
                 )

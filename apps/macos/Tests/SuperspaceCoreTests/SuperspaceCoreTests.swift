@@ -14566,5 +14566,82 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(modalHits.contains { if case .selectNewSessionProfile(1) = $0.action { return true }; return false })
         XCTAssertTrue(modalHits.contains { if case .openProfileLogin("work") = $0.action { return true }; return false })
         XCTAssertTrue(modalHits.contains { if case .refreshNewSessionOptions = $0.action { return true }; return false })
+        XCTAssertTrue(modalCtx.axStaticTexts.contains { $0.id == "modal-ns-readiness" })
+        XCTAssertTrue(ctx.axStaticTexts.contains { $0.id == "chat-live-limit" })
+
+        // 5. Stale 99% never beats fresh 80%; expired resetsAt is no longer limited; reviewOf returns nil
+        let nowMs = 1_700_000_000_000.0
+        state.providerQuotas = [
+            ProviderQuotaModel(backend: "claude", profile: nil, status: "limited", remainingPercent: 0, resetsAt: nowMs + 3_600_000),
+            ProviderQuotaModel(backend: "claude", profile: "work", status: "ok", remainingPercent: 99, stale: true),
+            ProviderQuotaModel(backend: "codex", profile: nil, status: "ok", remainingPercent: 80, stale: false),
+            ProviderQuotaModel(backend: "antigravity", profile: nil, status: "limited", remainingPercent: 0, resetsAt: nowMs - 10_000)
+        ]
+        let freshWinner = state.bestCarryOverCandidate(nowMs: nowMs)
+        XCTAssertEqual(freshWinner?.backend, "codex", "Fresh 80% Codex must outrank stale 99% Claude (work)")
+
+        let reviewSess = SessionItem(
+            id: "s-rev", title: "Review", projectName: "superspace", cwd: "/tmp/ss",
+            backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 3, pendingCount: 0, reviewOf: "s-main"
+        )
+        XCTAssertNil(state.bestCarryOverCandidate(for: reviewSess, nowMs: nowMs), "Read-only review sessions must never suggest carry-over")
+
+        // 6. Atomic draft transfer moves text+attachments together and refuses to merge into a target with existing attachments
+        let att1 = PendingAttachment(id: "a1", name: "shot.png", mimeType: "image/png", rawData: Data([0, 1]), base64Data: "AAE=", byteSize: 2, pixelWidth: 1, pixelHeight: 1, isImage: true)
+        let att2 = PendingAttachment(id: "a2", name: "existing.png", mimeType: "image/png", rawData: Data([2, 3]), base64Data: "AgM=", byteSize: 2, pixelWidth: 1, pixelHeight: 1, isImage: true)
+        state.activeSessionId = "s-main"
+        state.composerEditor.reset(text: "Please continue")
+        state.pendingAttachments = [att1]
+        state.pendingAttachmentsBySession["s-work"] = [att2]
+        XCTAssertFalse(state.transferCarryOverDraft(from: "s-main", to: "s-work"), "Must never merge source text into target that already has staged attachments")
+        XCTAssertEqual(state.composerEditor.text, "Please continue")
+        XCTAssertEqual(state.pendingAttachments.count, 1)
+
+        state.pendingAttachmentsBySession.removeValue(forKey: "s-work")
+        XCTAssertTrue(state.transferCarryOverDraft(from: "s-main", to: "s-work"))
+        XCTAssertEqual(state.composerDraftBySession["s-work"], "Please continue")
+        XCTAssertEqual(state.pendingAttachmentsBySession["s-work"]?.map(\.id), ["a1"])
+        XCTAssertEqual(state.composerEditor.text, "")
+        XCTAssertTrue(state.pendingAttachments.isEmpty)
+
+        // 7. Disappearing selected profile with typed prompt must block submit rather than silently switching accounts
+        var warnSheet = NewSessionSheetState(isOpen: true, folders: ["/tmp/ss"], promptText: "Important prompt")
+        warnSheet.syncHostReadiness(backends: backends, profiles: profiles)
+        warnSheet.selectProfile(at: 1) // "work"
+        warnSheet.syncHostReadiness(backends: backends, profiles: [ProfileOptionModel(name: "main", ready: true)])
+        XCTAssertFalse(warnSheet.canSubmit, "Must refuse silent account switch when selected profile vanishes mid-compose")
+        XCTAssertNotNil(warnSheet.missingProfileNotice)
+
+        // 8. 6 profiles wrap cleanly so all 6 are reachable AND 540pt min height keeps Submit inside viewport
+        let sixProfiles = ["main", "work", "personal", "team", "oss", "backup"].map {
+            ProfileOptionModel(name: $0, ready: $0 != "backup", reason: $0 == "backup" ? "not logged in" : nil, login: $0 == "backup" ? "claude auth login" : nil)
+        }
+        state.newSessionSheet.reset(folders: ["/tmp/ss", "/tmp/other"], activeCwd: "/tmp/ss", backends: backends, profiles: sixProfiles)
+        state.newSessionSheet.isOpen = true
+        state.newSessionSheet.selectProfile(at: 5) // unready "backup" + 6 profiles at 540pt min window height
+        let compactCtx = RenderContext(atlas: atlas, selection: sel)
+        let compactHits = ModalSheetsView.renderNewSessionSheet(
+            ctx: compactCtx,
+            sheet: state.newSessionSheet,
+            hostLabel: "localhost:4317",
+            elapsedTime: 0,
+            windowW: 960,
+            windowH: 540,
+            caretBlinkVisible: true,
+            promptFocused: true,
+            folderSearchFocused: false
+        ).hitRegions
+        for i in 0..<6 {
+            XCTAssertTrue(
+                compactHits.contains { if case .selectNewSessionProfile(i) = $0.action { return true }; return false },
+                "Profile index \(i) must remain reachable with >4 profiles"
+            )
+        }
+        if let submitHit = compactHits.first(where: { if case .submitNewSession = $0.action { return true }; return false }) {
+            XCTAssertLessThanOrEqual(submitHit.rectPt.maxY, 540.0, "Submit button must remain inside 540pt minimum window height")
+        } else {
+            XCTFail("Expected submitNewSession hit region")
+        }
     }
 }

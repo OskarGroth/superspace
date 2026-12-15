@@ -917,6 +917,7 @@ export class ThreadSwitchService {
       by: req.by,
       clientId: req.clientId,
       handoffFrom: activeSessionId,
+      assertBeforeWrite: () => this.assertQuiescent(activeSessionId),
     };
     const newSessionId = await this.driver.start(startOpts);
 
