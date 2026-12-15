@@ -15,6 +15,24 @@ public enum WindowPresentationMode: String, CaseIterable, Codable, Equatable, Se
     }
 }
 
+/// Controls how the collapsed Ambient Floating Desktop Orb behaves when OS Space is hidden.
+public enum AmbientOrbMode: String, Codable, Equatable, Sendable, CaseIterable {
+    /// Pure 44pt floating Pearl Orb; never expands on hover (expands only for active voice, pending approval, or explicit staging).
+    case orbOnly
+    /// 44pt floating Pearl Orb that expands on intentional hover dwell into a compact 320pt bar and tucks back when idle.
+    case autoTuck
+    /// Always-visible compact 320pt floating desktop bar.
+    case alwaysBar
+
+    public var label: String {
+        switch self {
+        case .orbOnly: return "Orb only"
+        case .autoTuck: return "Auto-tuck"
+        case .alwaysBar: return "Bar"
+        }
+    }
+}
+
 /// Persisted lightweight local UI preferences (`~/Library/Application Support/Superspace/preferences.json`,
 /// with seamless read-fallback from legacy `SuperspaceMetal/preferences.json`).
 /// Controls when Superspace automatically speaks concise agent replies aloud.
@@ -69,7 +87,11 @@ public struct AmbientAnchorPoint: Codable, Equatable, Sendable {
 
 public struct AppPreferences: Codable, Equatable, Sendable {
     public var presentationMode: WindowPresentationMode
-    public var ambientAutoTuck: Bool
+    public var ambientOrbMode: AmbientOrbMode
+    public var ambientAutoTuck: Bool {
+        get { ambientOrbMode != .alwaysBar }
+        set { ambientOrbMode = newValue ? (ambientOrbMode == .orbOnly ? .orbOnly : .autoTuck) : .alwaysBar }
+    }
     public var wakeWordEnabled: Bool
     public var wakePhrase: String
     public var voiceAutoSend: Bool
@@ -95,6 +117,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public init(
         presentationMode: WindowPresentationMode = .window,
         ambientAutoTuck: Bool = true,
+        ambientOrbMode: AmbientOrbMode? = nil,
         wakeWordEnabled: Bool = false,
         wakePhrase: String = "Hey Space",
         voiceAutoSend: Bool = true,
@@ -118,7 +141,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         mlxPointerURL: String = ""
     ) {
         self.presentationMode = presentationMode
-        self.ambientAutoTuck = ambientAutoTuck
+        self.ambientOrbMode = ambientOrbMode ?? (ambientAutoTuck ? .autoTuck : .alwaysBar)
         self.wakeWordEnabled = wakeWordEnabled
         self.wakePhrase = wakePhrase
         self.voiceAutoSend = voiceAutoSend
@@ -154,6 +177,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case presentationMode
+        case ambientOrbMode
         case ambientAutoTuck
         case wakeWordEnabled
         case wakePhrase
@@ -181,7 +205,12 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.presentationMode = try container.decodeIfPresent(WindowPresentationMode.self, forKey: .presentationMode) ?? .window
-        self.ambientAutoTuck = try container.decodeIfPresent(Bool.self, forKey: .ambientAutoTuck) ?? true
+        if let decodedOrbMode = try container.decodeIfPresent(AmbientOrbMode.self, forKey: .ambientOrbMode) {
+            self.ambientOrbMode = decodedOrbMode
+        } else {
+            let legacyAutoTuck = try container.decodeIfPresent(Bool.self, forKey: .ambientAutoTuck) ?? true
+            self.ambientOrbMode = legacyAutoTuck ? .autoTuck : .alwaysBar
+        }
         self.wakeWordEnabled = try container.decodeIfPresent(Bool.self, forKey: .wakeWordEnabled) ?? false
         let decodedPhrase = try container.decodeIfPresent(String.self, forKey: .wakePhrase)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -218,6 +247,34 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.mlxPointerEnabled = try container.decodeIfPresent(Bool.self, forKey: .mlxPointerEnabled) ?? false
         self.mlxPointerURL = (try container.decodeIfPresent(String.self, forKey: .mlxPointerURL) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(presentationMode, forKey: .presentationMode)
+        try container.encode(ambientOrbMode, forKey: .ambientOrbMode)
+        try container.encode(ambientOrbMode != .alwaysBar, forKey: .ambientAutoTuck)
+        try container.encode(wakeWordEnabled, forKey: .wakeWordEnabled)
+        try container.encode(wakePhrase, forKey: .wakePhrase)
+        try container.encode(voiceAutoSend, forKey: .voiceAutoSend)
+        try container.encode(voiceHoldToTalkEnabled, forKey: .voiceHoldToTalkEnabled)
+        try container.encode(fiveFingerSpaceGesture, forKey: .fiveFingerSpaceGesture)
+        try container.encode(voiceReplyMode, forKey: .voiceReplyMode)
+        try container.encode(voiceReplyPersona, forKey: .voiceReplyPersona)
+        try container.encode(lightMode, forKey: .lightMode)
+        try container.encode(backdropStyle, forKey: .backdropStyle)
+        try container.encodeIfPresent(backdropEnvironment, forKey: .backdropEnvironment)
+        try container.encodeIfPresent(ambientAnchorNormX, forKey: .ambientAnchorNormX)
+        try container.encodeIfPresent(ambientAnchorNormY, forKey: .ambientAnchorNormY)
+        try container.encodeIfPresent(ambientOrbPositionsByDisplay, forKey: .ambientOrbPositionsByDisplay)
+        try container.encode(companionEyeColor, forKey: .companionEyeColor)
+        try container.encode(companionVesselFinish, forKey: .companionVesselFinish)
+        try container.encode(companionExpressivity, forKey: .companionExpressivity)
+        try container.encode(companionIdleStyle, forKey: .companionIdleStyle)
+        try container.encode(autoCheckUpdates, forKey: .autoCheckUpdates)
+        try container.encode(allowDesktopMode, forKey: .allowDesktopMode)
+        try container.encode(mlxPointerEnabled, forKey: .mlxPointerEnabled)
+        try container.encode(mlxPointerURL, forKey: .mlxPointerURL)
     }
 
     public static var defaultFileURL: URL {
@@ -1626,6 +1683,8 @@ public enum HitAction: Equatable {
     case setPresentationMode(WindowPresentationMode)
     case toggleSpaceSummon
     case toggleAmbientAutoTuck
+    case setAmbientOrbMode(AmbientOrbMode)
+    case resetAmbientAnchor
     case toggleCommandPalette
     case exitPaletteActionPanel
     case toggleSidebarSubtree(String)
@@ -3385,8 +3444,15 @@ public final class WorkspaceState: @unchecked Sendable {
         get { safeArea.top }
         set { safeArea.top = max(0, newValue) }
     }
-    /// When true, collapsed Ambient Floating Sky tucks smoothly into a quiet `44×44` Pearl Orb medallion until hovered, typing, or needs-you.
-    public var ambientAutoTuck: Bool = true
+    /// Controls collapsed Ambient Floating Sky behavior (`orbOnly`, `autoTuck`, or `alwaysBar`).
+    public var ambientOrbMode: AmbientOrbMode = .autoTuck
+    /// True while actively dragging/repositioning the floating desktop orb (keeps it tucked to 44pt so all screen corners are reachable).
+    public var isRepositioningAmbientOrb: Bool = false
+    /// Backwards-compatible computed bridge to `ambientOrbMode` (`true` when `.orbOnly` or `.autoTuck`; `false` when `.alwaysBar`).
+    public var ambientAutoTuck: Bool {
+        get { ambientOrbMode != .alwaysBar }
+        set { ambientOrbMode = newValue ? (ambientOrbMode == .orbOnly ? .orbOnly : .autoTuck) : .alwaysBar }
+    }
     /// When true, global 5-finger trackpad Exposé pinch-in / spread-out swaps smoothly into and out of OS Space.
     public var fiveFingerSpaceGesture: Bool = true
     public var onGesturePreferencesChanged: (() -> Void)?
@@ -3417,6 +3483,17 @@ public final class WorkspaceState: @unchecked Sendable {
         if !key.isEmpty {
             ambientOrbPositionsByDisplay[key] = pt
         }
+    }
+
+    /// Resets the floating desktop orb anchor for the active display back to default bottom-center.
+    public func resetAmbientAnchor() {
+        ambientAnchorNormX = nil
+        ambientAnchorNormY = nil
+        let key = activeDisplayKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty {
+            ambientOrbPositionsByDisplay.removeValue(forKey: key)
+        }
+        markDirty()
     }
 
     /// Updates `activeDisplayKey` and restores that display's saved ambient orb anchor (if any).
@@ -4623,7 +4700,7 @@ public final class WorkspaceState: @unchecked Sendable {
 
     /// Applies a full `AppPreferences` snapshot onto live `WorkspaceState` (used on launch and Debug Park/Unpark).
     public func applyPreferences(_ prefs: AppPreferences, immediate: Bool = false) {
-        ambientAutoTuck = prefs.ambientAutoTuck
+        ambientOrbMode = prefs.ambientOrbMode
         ambientAnchorNormX = prefs.ambientAnchorNormX
         ambientAnchorNormY = prefs.ambientAnchorNormY
         ambientOrbPositionsByDisplay = prefs.ambientOrbPositionsByDisplay ?? [:]
@@ -4657,6 +4734,7 @@ public final class WorkspaceState: @unchecked Sendable {
         AppPreferences(
             presentationMode: presentationMode,
             ambientAutoTuck: ambientAutoTuck,
+            ambientOrbMode: ambientOrbMode,
             wakeWordEnabled: wakeWordEnabled,
             wakePhrase: wakePhrase,
             voiceAutoSend: voiceAutoSend,
@@ -5008,10 +5086,15 @@ public final class WorkspaceState: @unchecked Sendable {
     }
 
     public var wantsAmbientPillExpanded: Bool {
-        presentationMode == .window
-            || isSummonedTarget
-            || !ambientAutoTuck
-            || ambientPointerHovering
+        if presentationMode == .window || isSummonedTarget {
+            return true
+        }
+        if isRepositioningAmbientOrb && ambientOrbMode != .alwaysBar {
+            return false
+        }
+        let hoverExpands = (ambientOrbMode == .autoTuck) && ambientPointerHovering
+        return ambientOrbMode == .alwaysBar
+            || hoverExpands
             || composerFocused
             || !composerEditor.isEmpty
             || !pendingAttachments.isEmpty

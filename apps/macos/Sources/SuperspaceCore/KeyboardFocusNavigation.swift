@@ -386,6 +386,10 @@ public enum KeyboardFocusNavigator {
             return "toggle-summon"
         case .toggleAmbientAutoTuck:
             return "toggle-autotuck"
+        case .setAmbientOrbMode(let mode):
+            return "ambient-orb-mode:\(mode.rawValue)"
+        case .resetAmbientAnchor:
+            return "ambient-anchor-reset"
         case .openReviewForwardPanel:
             return "review-forward-open"
         case .closeReviewForwardPanel:
@@ -549,6 +553,7 @@ public enum KeyboardFocusNavigator {
         case .setPresentationMode(let m): return "pres:\(m.rawValue)"
         case .toggleSpaceSummon: return "summon"
         case .toggleAmbientAutoTuck: return "autotuck"
+        case .setAmbientOrbMode(let m): return "orb-mode:\(m.rawValue)"
         case .toggleFiveFingerSpaceGesture: return "five-finger"
         case .setBackdropStyle(let s): return "bg-style:\(s.rawValue)"
         case .setBackdropEnvironment(let e): return "bg-env:\(e.rawValue)"

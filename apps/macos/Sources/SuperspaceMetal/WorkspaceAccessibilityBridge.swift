@@ -1109,6 +1109,10 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "toggle-summon", title: explicit ?? "Toggle Superspace", approvalSnapshot: nil)
         case .toggleAmbientAutoTuck:
             return ButtonDescriptor(key: "toggle-autotuck", title: explicit ?? "Toggle Auto-Tuck", approvalSnapshot: nil)
+        case .setAmbientOrbMode(let mode):
+            return ButtonDescriptor(key: "ambient-orb-mode:\(mode.rawValue)", title: explicit ?? "Floating Desktop Orb: \(mode.label)", approvalSnapshot: nil)
+        case .resetAmbientAnchor:
+            return ButtonDescriptor(key: "ambient-anchor-reset", title: explicit ?? "Reset Orb Position", approvalSnapshot: nil)
         case .toggleCommandPalette:
             return ButtonDescriptor(key: "toggle-palette", title: explicit ?? "Command Palette", approvalSnapshot: nil)
         case .exitPaletteActionPanel:
@@ -1416,6 +1420,7 @@ final class WorkspaceAccessibilityBridge {
         case .setPresentationMode(let mode): return "Presentation Mode: \(mode.label)"
         case .toggleSpaceSummon: return "Toggle OS Space Summon"
         case .toggleAmbientAutoTuck: return "Auto-tuck Floating Orb"
+        case .setAmbientOrbMode(let mode): return "Floating Desktop Orb: \(mode.label)"
         case .toggleFiveFingerSpaceGesture: return "5-finger Exposé"
         case .setBackdropStyle(let style): return "Backdrop Atmosphere: \(style.label)"
         case .setBackdropEnvironment(let env): return "Backdrop Palette: \(env.label)"

@@ -643,7 +643,7 @@ public enum SceneBuilder {
             height: CGFloat(composerH)
         )
         let workspaceCompRect = lerpRect(baseSplitCompRect, skyCompRect, t: CGFloat(expClamped))
-        let fullAmbientW: CGFloat = min(580, CGFloat(W) - 48)
+        let fullAmbientW: CGFloat = min(320, CGFloat(W) - 48)
         let tuckedOrbSize: CGFloat = 44
         let ambientCapsuleW: CGFloat = tuckedOrbSize + (fullAmbientW - tuckedOrbSize) * CGFloat(ambientPillExpand)
         let ambientCapsuleH: CGFloat = tuckedOrbSize + (CGFloat(composerH) - tuckedOrbSize) * CGFloat(ambientPillExpand)
@@ -662,7 +662,7 @@ public enum SceneBuilder {
             : workspaceCompRect
 
         // 4. Approval Card & Wallet Turn Deck (`.skyBack` / `.skyFront`)
-        let ambientHitPad: CGFloat = (ambientPillExpand < 0.5) ? 20 : 12
+        let ambientHitPad: CGFloat = (ambientPillExpand < 0.5) ? 8 : 12
         var ambientInteractiveRectsPt: [CGRect] = [capsuleRect.insetBy(dx: -ambientHitPad, dy: -ambientHitPad)]
         if !state.pendingAttachments.isEmpty {
             ambientInteractiveRectsPt.append(CGRect(

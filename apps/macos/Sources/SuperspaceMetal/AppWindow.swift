@@ -4291,6 +4291,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        isCollapsedAmbientSky ? true : super.acceptsFirstMouse(for: event)
+    }
+
     override func mouseDragged(with event: NSEvent) {
         if hasMarkedText(), inputContext?.handleEvent(event) == true {
             return
@@ -4303,17 +4307,28 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 ambientDragMoved = true
                 ambientDragDeferredAction = nil
                 ambientDragFocusComposerOnTap = false
+                if state.ambientOrbMode != .alwaysBar {
+                    state.isRepositioningAmbientOrb = true
+                    state.ambientPointerHovering = false
+                    if state.composerFocused && state.composerEditor.isEmpty {
+                        controller.setFocus(.none)
+                    }
+                    ambientDragCenterOffset = .zero
+                    state.syncAmbientPillSpring()
+                }
                 NSCursor.closedHand.set()
             }
             if ambientDragMoved {
                 let W = max(1.0, bounds.width)
                 let H = max(1.0, bounds.height)
-                let capSize = renderer.lastScene?.capsuleRectPt.size ?? CGSize(width: 44, height: 44)
+                let dragCapSize: CGSize = (state.ambientOrbMode != .alwaysBar)
+                    ? CGSize(width: 44, height: 44)
+                    : (renderer.lastScene?.capsuleRectPt.size ?? CGSize(width: 320, height: 44))
                 let edgePad: CGFloat = 16
-                let minCenterX = edgePad + capSize.width * 0.5
-                let maxCenterX = max(minCenterX, W - edgePad - capSize.width * 0.5)
-                let minCenterY = max(edgePad, CGFloat(state.safeArea.top) + 12) + capSize.height * 0.5
-                let maxCenterY = max(minCenterY, H - max(edgePad, CGFloat(state.safeArea.bottom) + 12) - capSize.height * 0.5)
+                let minCenterX = edgePad + dragCapSize.width * 0.5
+                let maxCenterX = max(minCenterX, W - edgePad - dragCapSize.width * 0.5)
+                let minCenterY = max(edgePad, CGFloat(state.safeArea.top) + 12) + dragCapSize.height * 0.5
+                let maxCenterY = max(minCenterY, H - max(edgePad, CGFloat(state.safeArea.bottom) + 12) - dragCapSize.height * 0.5)
                 let desiredCenterX = max(minCenterX, min(maxCenterX, pt.x - ambientDragCenterOffset.x))
                 let desiredCenterY = max(minCenterY, min(maxCenterY, pt.y - ambientDragCenterOffset.y))
                 state.commitAmbientAnchor(normX: Double(desiredCenterX / W), normY: Double(desiredCenterY / H))
@@ -4436,6 +4451,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return !state.voiceModeActive && !state.composerEditor.isEmpty
             }()
             if !isExplicitButton && !isEditingExistingDraft {
+                spaceSurfaceController.cancelPendingAmbientHoverIntent(suppressUntilExit: false)
                 ambientDragArmed = true
                 ambientDragMoved = false
                 ambientDragDownPt = pt
@@ -4767,8 +4783,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             ambientDragDeferredAction = nil
             ambientDragFocusComposerOnTap = false
             state.isDraggingAmbientCapsule = false
+            state.isRepositioningAmbientOrb = false
             NSCursor.arrow.set()
             if didMove {
+                spaceSurfaceController.cancelPendingAmbientHoverIntent(suppressUntilExit: true)
+                state.syncAmbientPillSpring()
                 state.currentPreferences.save(to: controller.preferencesURL)
             } else if let action = deferredAction {
                 updatePreviewIntent(forAction: action)
@@ -4854,6 +4873,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        if isCollapsedAmbientSky,
+           !renderer.commandPalette.isOpen,
+           let capRect = renderer.lastScene?.capsuleRectPt,
+           capRect.insetBy(dx: -8, dy: -8).contains(pt) {
+            spaceSurfaceController.cancelPendingAmbientHoverIntent(suppressUntilExit: false)
+            presentAmbientOrbContextMenu(event: event)
+            return
+        }
         if let webRect = webSlotRectPt(), webRect.contains(pt),
            let hit = topHitRegion(at: pt) {
             switch hit.action {
@@ -4929,6 +4956,89 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         NSMenu.popUpContextMenu(menu, with: event, for: self)
         pendingContextMenuMarkdown = nil
+    }
+
+    private func presentAmbientOrbContextMenu(event: NSEvent) {
+        let menu = NSMenu(title: "Floating Desktop Orb")
+        menu.autoenablesItems = false
+
+        let openSpaceItem = NSMenuItem(title: "Open Space", action: #selector(contextMenuOpenSpace(_:)), keyEquivalent: "")
+        openSpaceItem.target = self
+        menu.addItem(openSpaceItem)
+
+        menu.addItem(.separator())
+
+        let orbOnlyItem = NSMenuItem(title: "Orb Only", action: #selector(contextMenuSetAmbientOrbOnly(_:)), keyEquivalent: "")
+        orbOnlyItem.target = self
+        orbOnlyItem.state = (state.ambientOrbMode == .orbOnly) ? .on : .off
+        menu.addItem(orbOnlyItem)
+
+        let autoTuckItem = NSMenuItem(title: "Auto-Tuck Bar", action: #selector(contextMenuSetAmbientAutoTuck(_:)), keyEquivalent: "")
+        autoTuckItem.target = self
+        autoTuckItem.state = (state.ambientOrbMode == .autoTuck) ? .on : .off
+        menu.addItem(autoTuckItem)
+
+        let alwaysBarItem = NSMenuItem(title: "Always Show Bar", action: #selector(contextMenuSetAmbientAlwaysBar(_:)), keyEquivalent: "")
+        alwaysBarItem.target = self
+        alwaysBarItem.state = (state.ambientOrbMode == .alwaysBar) ? .on : .off
+        menu.addItem(alwaysBarItem)
+
+        menu.addItem(.separator())
+
+        let clipboardItem = NSMenuItem(title: "Stage Clipboard", action: #selector(contextMenuStageClipboard(_:)), keyEquivalent: "")
+        clipboardItem.target = self
+        menu.addItem(clipboardItem)
+
+        let snapAppItem = NSMenuItem(title: "Snap Frontmost App", action: #selector(contextMenuSnapFrontmostApp(_:)), keyEquivalent: "")
+        snapAppItem.target = self
+        menu.addItem(snapAppItem)
+
+        menu.addItem(.separator())
+
+        let resetItem = NSMenuItem(title: "Reset Position", action: #selector(contextMenuResetAmbientAnchor(_:)), keyEquivalent: "")
+        resetItem.target = self
+        resetItem.isEnabled = (state.ambientAnchorNormX != nil || state.ambientAnchorNormY != nil)
+        menu.addItem(resetItem)
+
+        spaceSurfaceController.setAmbientContextMenuOpen(true)
+        defer { spaceSurfaceController.setAmbientContextMenuOpen(false) }
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func contextMenuOpenSpace(_ sender: Any?) {
+        controller.handle(action: .toggleSpaceSummon)
+        requestRender()
+    }
+
+    @objc private func contextMenuSetAmbientOrbOnly(_ sender: Any?) {
+        spaceSurfaceController.cancelPendingAmbientHoverIntent(suppressUntilExit: false)
+        controller.handle(action: .setAmbientOrbMode(.orbOnly))
+        requestRender()
+    }
+
+    @objc private func contextMenuSetAmbientAutoTuck(_ sender: Any?) {
+        controller.handle(action: .setAmbientOrbMode(.autoTuck))
+        requestRender()
+    }
+
+    @objc private func contextMenuSetAmbientAlwaysBar(_ sender: Any?) {
+        controller.handle(action: .setAmbientOrbMode(.alwaysBar))
+        requestRender()
+    }
+
+    @objc private func contextMenuStageClipboard(_ sender: Any?) {
+        controller.handle(action: .stageClipboardContext)
+        requestRender()
+    }
+
+    @objc private func contextMenuSnapFrontmostApp(_ sender: Any?) {
+        controller.handle(action: .snapFrontmostExternalApp)
+        requestRender()
+    }
+
+    @objc private func contextMenuResetAmbientAnchor(_ sender: Any?) {
+        controller.handle(action: .resetAmbientAnchor)
+        requestRender()
     }
 
     @objc private func contextMenuCopySelection(_ sender: Any?) {

@@ -247,6 +247,9 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var ambientTuckTimer: Timer?
+    private var ambientHoverIntentTimer: Timer?
+    private var suppressAmbientHoverUntilExit: Bool = false
+    private var isAmbientContextMenuOpen: Bool = false
     private var windowLifecycleObservers: [NSObjectProtocol] = []
     private var isInNativeFullScreenTransition: Bool = false
     private var isDeminiaturizing: Bool = false
@@ -455,6 +458,9 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
         guard state.presentationMode == .osPlane && activeMode == .osPlane else {
             state.isSkyLightSpaceActive = false
             skyLight.setWindowBlurRadius(0, windowNumber: win.windowNumber)
+            ambientHoverIntentTimer?.invalidate()
+            ambientHoverIntentTimer = nil
+            suppressAmbientHoverUntilExit = false
             if state.ambientPointerHovering {
                 state.ambientPointerHovering = false
                 state.syncAmbientPillSpring()
@@ -631,6 +637,29 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
 
     // MARK: - Ambient Click-Through Hit-Testing
 
+    func cancelPendingAmbientHoverIntent(suppressUntilExit: Bool = false) {
+        ambientHoverIntentTimer?.invalidate()
+        ambientHoverIntentTimer = nil
+        if suppressUntilExit {
+            suppressAmbientHoverUntilExit = true
+        }
+    }
+
+    func setAmbientContextMenuOpen(_ open: Bool) {
+        isAmbientContextMenuOpen = open
+        if open {
+            ambientTuckTimer?.invalidate()
+            ambientTuckTimer = nil
+            ambientHoverIntentTimer?.invalidate()
+            ambientHoverIntentTimer = nil
+            if let win = window, win.ignoresMouseEvents {
+                win.ignoresMouseEvents = false
+            }
+        } else {
+            updateClickThroughForCurrentPointer()
+        }
+    }
+
     private func ensureAmbientMouseMonitors() {
         guard globalMouseMonitor == nil else { return }
         isAmbientClickThroughActive = true
@@ -646,6 +675,9 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
     private func stopAmbientMouseMonitors() {
         ambientTuckTimer?.invalidate()
         ambientTuckTimer = nil
+        ambientHoverIntentTimer?.invalidate()
+        ambientHoverIntentTimer = nil
+        suppressAmbientHoverUntilExit = false
         if let g = globalMouseMonitor {
             NSEvent.removeMonitor(g)
             globalMouseMonitor = nil
@@ -659,9 +691,11 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
 
     private func updateClickThroughForCurrentPointer() {
         guard isAmbientClickThroughActive, let win = window, let view = contentView else { return }
-        if let st = latestState, st.isDraggingAmbientCapsule {
+        if isAmbientContextMenuOpen || (latestState?.isDraggingAmbientCapsule == true) {
             ambientTuckTimer?.invalidate()
             ambientTuckTimer = nil
+            ambientHoverIntentTimer?.invalidate()
+            ambientHoverIntentTimer = nil
             if win.ignoresMouseEvents {
                 win.ignoresMouseEvents = false
             }
@@ -676,22 +710,62 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
             win.ignoresMouseEvents = shouldIgnore
         }
 
-        // Smooth hover-to-bloom for Auto-Tuck Pearl Orb (instant expand on hover, gentle 0.45s grace before tucking)
+        // Intentional hover-dwell (0.32s) for Auto-Tuck Pearl Orb, silent in Orb-Only mode,
+        // and gentle 0.45s grace before tucking once the cursor exits.
         guard let st = latestState else { return }
         if hitInteractive {
             ambientTuckTimer?.invalidate()
             ambientTuckTimer = nil
-            if !st.ambientPointerHovering {
-                st.ambientPointerHovering = true
-                st.syncAmbientPillSpring()
+            switch st.ambientOrbMode {
+            case .autoTuck:
+                if !st.ambientPointerHovering && !suppressAmbientHoverUntilExit && ambientHoverIntentTimer == nil {
+                    ambientHoverIntentTimer = Timer.scheduledTimer(withTimeInterval: 0.32, repeats: false) { [weak self] _ in
+                        guard let self else { return }
+                        self.ambientHoverIntentTimer = nil
+                        guard self.isAmbientClickThroughActive,
+                              !self.isAmbientContextMenuOpen,
+                              let win = self.window,
+                              let view = self.contentView,
+                              let s = self.latestState,
+                              s.ambientOrbMode == .autoTuck,
+                              !s.isDraggingAmbientCapsule,
+                              !s.isRepositioningAmbientOrb,
+                              !self.suppressAmbientHoverUntilExit else {
+                            return
+                        }
+                        let curScreenPt = NSEvent.mouseLocation
+                        let curWinPt = win.convertPoint(fromScreen: curScreenPt)
+                        let curViewPt = view.convert(curWinPt, from: nil)
+                        let stillInside = self.ambientInteractiveRectsViewPt.contains(where: { $0.contains(curViewPt) })
+                        if stillInside && !s.ambientPointerHovering {
+                            s.ambientPointerHovering = true
+                            s.syncAmbientPillSpring()
+                        }
+                    }
+                }
+            case .orbOnly:
+                ambientHoverIntentTimer?.invalidate()
+                ambientHoverIntentTimer = nil
+                if st.ambientPointerHovering {
+                    st.ambientPointerHovering = false
+                    st.syncAmbientPillSpring()
+                }
+            case .alwaysBar:
+                ambientHoverIntentTimer?.invalidate()
+                ambientHoverIntentTimer = nil
             }
-        } else if st.ambientPointerHovering && ambientTuckTimer == nil {
-            ambientTuckTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
-                guard let self else { return }
-                self.ambientTuckTimer = nil
-                if let s = self.latestState, s.ambientPointerHovering {
-                    s.ambientPointerHovering = false
-                    s.syncAmbientPillSpring()
+        } else {
+            suppressAmbientHoverUntilExit = false
+            ambientHoverIntentTimer?.invalidate()
+            ambientHoverIntentTimer = nil
+            if st.ambientPointerHovering && ambientTuckTimer == nil {
+                ambientTuckTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+                    guard let self else { return }
+                    self.ambientTuckTimer = nil
+                    if let s = self.latestState, s.ambientPointerHovering {
+                        s.ambientPointerHovering = false
+                        s.syncAmbientPillSpring()
+                    }
                 }
             }
         }

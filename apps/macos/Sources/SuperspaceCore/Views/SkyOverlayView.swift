@@ -1237,6 +1237,7 @@ public enum SkyOverlayView {
                let hoverPt = state.hoverPointPt,
                let activeOrbHitRect = orbHitRect,
                activeOrbHitRect.contains(hoverPt),
+               !state.isRepositioningAmbientOrb,
                !state.showOrbQuickMenu,
                !state.voiceModeActive,
                !state.newSessionSheet.isOpen,
@@ -1376,16 +1377,18 @@ public enum SkyOverlayView {
                     }
                     rightEdge -= 32
                 } else {
-                    let badge = state.activeSession?.backendBadge ?? "Claude"
-                    let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 11.0)) + 10
-                    let badgeX = rightEdge - badgeW
-                    ctx.drawLine(
-                        badge,
-                        x: badgeX + 5, y: cy + ch - 29,
-                        role: .medium, sizePt: 11.0,
-                        color: pal.skyTextMuted, opacity: 0.78 * pillContentReveal
-                    )
-                    rightEdge -= (badgeW + 4)
+                    if ambientBlend <= 0.5 {
+                        let badge = state.activeSession?.backendBadge ?? "Claude"
+                        let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 11.0)) + 10
+                        let badgeX = rightEdge - badgeW
+                        ctx.drawLine(
+                            badge,
+                            x: badgeX + 5, y: cy + ch - 29,
+                            role: .medium, sizePt: 11.0,
+                            color: pal.skyTextMuted, opacity: 0.78 * pillContentReveal
+                        )
+                        rightEdge -= (badgeW + 4)
+                    }
 
                     if ambientBlend > 0.5 {
                         let spaceLbl = "Space"
@@ -1429,7 +1432,9 @@ public enum SkyOverlayView {
                     ]
                     for chip in ambientChips {
                         let chipW = Float(atlas.measureWidth(text: chip.label, role: .medium, sizePt: 10.5)) + 16
-                        if rightEdge - chipW <= cx + 150 { break }
+                        // Reserve room for Orb + text input + Voice + Mic so compact 320pt pills stay uncluttered
+                        // while wider ambient capsules (>= 420pt) still surface Snap app & Clipboard chips.
+                        if cw < 420 || rightEdge - chipW <= cx + 150 { break }
                         let chipRect = CGRect(
                             x: CGFloat(rightEdge - chipW),
                             y: CGFloat(cy + ch - 33),
