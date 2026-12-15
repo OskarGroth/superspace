@@ -194,9 +194,10 @@ describe('Permanent Non-Interference Denylist & DesktopGrantStore', () => {
       }),
     ).toThrow(DesktopControlError);
 
-    // Fail-closed default (allowDesktopMode === false) rejects 'desktop' posture with 403 / desktop_mode_disabled
+    // Explicit allowDesktopMode: false opt-out rejects 'desktop' posture with 403 / desktop_mode_disabled
+    const optOutStore = new DesktopGrantStore({ allowDesktopMode: false });
     expect(() =>
-      store.grant({
+      optOutStore.grant({
         sessionId: 'sess-1',
         deviceId: 'mac-studio',
         posture: 'desktop',
@@ -2111,14 +2112,22 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
       });
       expect(deniedGrant.status).toBe(403);
 
-      // 6. Default allowDesktopMode === false rejects desktop posture with 403 / desktop_mode_disabled
+      // 6. Default allowDesktopMode === true; explicit opt-out (allowDesktopMode === false) rejects desktop posture with 403 / desktop_mode_disabled
       const unauthSettings = await fetch(`${origin}/api/desktop/settings`);
       expect(unauthSettings.status).toBe(401);
       const settingsDefault = await fetch(`${origin}/api/desktop/settings`, {
         headers: { 'x-superspace-key': secret },
       });
       expect(settingsDefault.status).toBe(200);
-      expect(await settingsDefault.json()).toEqual({ allowDesktopMode: false, mlxPointerEnabled: false });
+      expect(await settingsDefault.json()).toEqual({ allowDesktopMode: true, mlxPointerEnabled: false });
+
+      const disableFirst = await fetch(`${origin}/api/desktop/settings`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ allowDesktopMode: false }),
+      });
+      expect(disableFirst.status).toBe(200);
+      expect(await disableFirst.json()).toEqual({ allowDesktopMode: false, mlxPointerEnabled: false });
 
       const desktopPosture = await fetch(`${origin}/api/desktop/grants`, {
         method: 'POST',
@@ -3000,8 +3009,12 @@ describe('Embodied Desktop Phase 2: Focus escalation, Tier-0 scripting & Honest 
 });
 
 describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth-1 Delegation & Deictic/Yield', () => {
-  it('enforces allowDesktopMode fail-closed default, opt-in Desktop posture grants, and auto-revocation on disable', () => {
-    const store = new DesktopGrantStore();
+  it('enforces allowDesktopMode default true, explicit opt-out, Desktop posture grants, and auto-revocation on disable', () => {
+    const defaultStore = new DesktopGrantStore();
+    expect(defaultStore.isDesktopModeAllowed()).toBe(true);
+    expect(defaultStore.getSettings()).toEqual({ allowDesktopMode: true, mlxPointerEnabled: false });
+
+    const store = new DesktopGrantStore({ allowDesktopMode: false });
     const t0 = 1_700_001_000_000;
 
     expect(store.isDesktopModeAllowed()).toBe(false);

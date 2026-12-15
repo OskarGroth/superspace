@@ -1560,7 +1560,7 @@ export interface SimGrantRecord {
   sessionId: string;
   udid: string;
   deviceName?: string;
-  grantedBy: 'human';
+  grantedBy: 'human' | 'super_session';
   createdAt: number;
   expiresAt: number;
   revokedAt?: number;
@@ -1605,7 +1605,9 @@ export type DesktopPointSource = 'mlx_pointer' | 'vision_ocr' | 'ax_fallback';
 
 export interface DesktopPointResult {
   ok: boolean;
-  grantId: string;
+  grantId?: string;
+  deviceId?: string;
+  readOnly?: boolean;
   frameId: string;
   x: number;
   y: number;
@@ -1701,7 +1703,7 @@ export interface DesktopGrantRecord {
   delegatable?: boolean;
   /** Present on projected child views of an inherited parent grant (never stored as a separate mutable copy). */
   delegatedFromSessionId?: string;
-  grantedBy: 'human';
+  grantedBy: 'human' | 'super_session';
   createdAt: number;
   expiresAt: number;
   revokedAt?: number;
@@ -1899,6 +1901,8 @@ export interface DesktopBridgeCapabilities {
 
 export interface DesktopConnectedClientInfo {
   deviceId: string;
+  label?: string;
+  deviceName?: string;
   connectedAt: number;
   capabilities: DesktopBridgeCapabilities;
   transport?: 'unix' | 'remote';

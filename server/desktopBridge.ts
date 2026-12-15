@@ -66,6 +66,7 @@ import {
   DesktopGrantStore,
   DesktopSafetyGate,
   isDeniedDesktopTarget,
+  isDesktopRawActionType,
   minPermissionMode,
   validateDesktopCropRect,
   validateDesktopDisplayId,
@@ -399,6 +400,8 @@ interface PendingRpc {
 interface ConnectedDesktopClient {
   transport: 'unix';
   deviceId: string;
+  label?: string;
+  deviceName?: string;
   socket: Socket;
   connectedAt: number;
   capabilities: DesktopBridgeCapabilities;
@@ -409,6 +412,8 @@ interface ConnectedDesktopClient {
 interface ConnectedRemoteClient {
   transport: 'remote';
   deviceId: string;
+  label?: string;
+  deviceName?: string;
   remoteToken: string;
   connectedAt: number;
   lastSeenAt: number;
@@ -428,6 +433,8 @@ type AnyDesktopClient = ConnectedDesktopClient | ConnectedRemoteClient;
 
 export interface RegisterRemoteDesktopClientInput {
   deviceId: string;
+  label?: string;
+  deviceName?: string;
   capabilities?: unknown;
   idleTimeoutMs?: number;
 }
@@ -825,6 +832,8 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       if (c.socket.destroyed || c.socket.writableEnded) continue;
       out.push({
         deviceId: c.deviceId,
+        ...(c.label ? { label: c.label } : {}),
+        ...(c.deviceName ? { deviceName: c.deviceName } : {}),
         connectedAt: c.connectedAt,
         capabilities: { ...c.capabilities },
         transport: 'unix',
@@ -833,6 +842,8 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     for (const r of this.remoteClients.values()) {
       out.push({
         deviceId: r.deviceId,
+        ...(r.label ? { label: r.label } : {}),
+        ...(r.deviceName ? { deviceName: r.deviceName } : {}),
         connectedAt: r.connectedAt,
         capabilities: { ...r.capabilities },
         transport: 'remote',
@@ -882,9 +893,20 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
         : this.remoteIdleTimeoutMs;
     const remoteToken = randomBytes(32).toString('hex');
 
+    const label =
+      typeof input.label === 'string' && stripGrantControlChars(input.label)
+        ? stripGrantControlChars(input.label).slice(0, 80)
+        : undefined;
+    const deviceName =
+      typeof input.deviceName === 'string' && stripGrantControlChars(input.deviceName)
+        ? stripGrantControlChars(input.deviceName).slice(0, 80)
+        : undefined;
+
     const remote: ConnectedRemoteClient = {
       transport: 'remote',
       deviceId,
+      ...(label ? { label } : {}),
+      ...(deviceName ? { deviceName } : {}),
       remoteToken,
       connectedAt: now,
       lastSeenAt: now,
@@ -1528,9 +1550,19 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
               new DesktopControlError(409, `Remote desktop execution client "${deviceId}" was superseded by a local socket connection.`),
             );
           }
+          const unixLabel =
+            typeof msg.label === 'string' && stripGrantControlChars(msg.label)
+              ? stripGrantControlChars(msg.label).slice(0, 80)
+              : undefined;
+          const unixDeviceName =
+            typeof msg.deviceName === 'string' && stripGrantControlChars(msg.deviceName)
+              ? stripGrantControlChars(msg.deviceName).slice(0, 80)
+              : undefined;
           authenticatedClient = {
             transport: 'unix',
             deviceId,
+            ...(unixLabel ? { label: unixLabel } : {}),
+            ...(unixDeviceName ? { deviceName: unixDeviceName } : {}),
             socket,
             connectedAt: Date.now(),
             capabilities: parseCapabilities(msg.capabilities),
@@ -2177,6 +2209,24 @@ export interface DesktopAgentControllerOptions {
   approvalCrops?: DesktopApprovalCropCache;
   nowFn?: () => number;
   fetchImpl?: typeof fetch;
+  /** Optional resolver returning a friendly human-readable device name (e.g. "oskars-mbp-2") for `deviceId`. */
+  resolveDeviceLabel?: (deviceId: string) => string | undefined;
+  /** Optional resolver returning the preferred connected deviceId for `sessionId`. */
+  resolvePreferredDeviceId?: (sessionId: string) => string | undefined;
+}
+
+interface DesktopObserveScope {
+  id: string;
+  deviceId: string;
+  posture: DesktopPosture;
+  appName: string;
+  bundleId?: string;
+  pid?: number;
+  windowId?: number;
+  delegatedFromSessionId?: string;
+  /** True when backed by an ephemeral read-only screen observation scope (never grants mutation capability). */
+  readOnly: boolean;
+  verifiedTargets?: DesktopTargetInfo[];
 }
 
 export interface DesktopGrantRequestInput {
@@ -2213,8 +2263,54 @@ const POSTURE_RANK: Record<DesktopPosture, number> = {
 
 const MAX_GRANT_REASON_CHARS = 200;
 const MIN_GRANT_TTL_MINUTES = 1;
-const MAX_GRANT_TTL_MINUTES = 30;
-const DEFAULT_GRANT_TTL_MINUTES = 15;
+const MAX_GRANT_TTL_MINUTES = 60;
+const DEFAULT_GRANT_TTL_MINUTES = 60;
+
+const SYSTEM_DENY_REASONS = new Set([
+  'cancelled',
+  'denied_by_user',
+  'timed_out',
+  'emergency_stop',
+  'session_exited',
+  'session_deleted',
+  'session_archived',
+  'session_stopped',
+  'host_closed',
+  'interrupted',
+  'tool_call_ended',
+  'desktop_mode_disabled',
+  'plan_mode_guide_only',
+  'device_offline',
+  'denied_target',
+  'session_inactive',
+]);
+
+const USER_REPLIED_PREFIX_RE = /^user\s+replied\s+instead\s+of\s+approving\s*:\s*/i;
+
+function formatGrantDuration(ttlMinutes: number): string {
+  if (ttlMinutes === 60) return '1 hr';
+  if (ttlMinutes > 60 && ttlMinutes % 60 === 0) return `${ttlMinutes / 60} hr`;
+  return `${ttlMinutes} min`;
+}
+
+function extractUserDenyMessage(rawReason?: string): string | undefined {
+  if (typeof rawReason !== 'string') return undefined;
+  const cleaned = stripGrantControlChars(rawReason);
+  if (!cleaned) return undefined;
+  if (SYSTEM_DENY_REASONS.has(cleaned.toLowerCase())) return undefined;
+  const stripped = cleaned.replace(USER_REPLIED_PREFIX_RE, '').trim();
+  return stripped || cleaned;
+}
+
+function readOnlyObserveScopeId(sessionId: string, deviceId: string): string {
+  return `obs-ro-${sessionId}-${deviceId}`;
+}
+
+function isAutoGrantId(grantId?: string): boolean {
+  if (typeof grantId !== 'string') return true;
+  const trimmed = grantId.trim();
+  return !trimmed || trimmed.toLowerCase() === 'auto';
+}
 
 function stripGrantControlChars(raw: string): string {
   let out = '';
@@ -2464,6 +2560,8 @@ export class DesktopAgentController {
   readonly approvalCrops?: DesktopApprovalCropCache;
   private readonly nowFn: () => number;
   private readonly fetchImpl?: typeof fetch;
+  private readonly resolveDeviceLabel?: (deviceId: string) => string | undefined;
+  private readonly resolvePreferredDeviceId?: (sessionId: string) => string | undefined;
   private readonly observedElements = new Map<string, CachedObserveElements>();
   private readonly previousElementsByGrant = new Map<string, TrackedGrantElements>();
   private readonly observeClocksByGrant = new Map<string, TrackedGrantClocks>();
@@ -2477,6 +2575,492 @@ export class DesktopAgentController {
     this.approvalCrops = opts.approvalCrops;
     this.nowFn = opts.nowFn ?? (() => Date.now());
     this.fetchImpl = opts.fetchImpl;
+    this.resolveDeviceLabel = opts.resolveDeviceLabel;
+    this.resolvePreferredDeviceId = opts.resolvePreferredDeviceId;
+  }
+
+  private friendlyDeviceName(deviceId: string): string {
+    const clean = typeof deviceId === 'string' ? deviceId.trim() : '';
+    const client = this.bridge.connectedClients().find((c) => c.deviceId === clean);
+    const fromClient =
+      (client?.label && stripGrantControlChars(client.label)) ||
+      (client?.deviceName && stripGrantControlChars(client.deviceName));
+    if (fromClient) return fromClient;
+    const fromResolver = this.resolveDeviceLabel?.(clean);
+    if (fromResolver) {
+      const cleaned = stripGrantControlChars(fromResolver);
+      if (cleaned) return cleaned;
+    }
+    if (clean === 'local') return 'this Mac';
+    return clean || 'this Mac';
+  }
+
+  private resolveTargetDevice(
+    requestedDeviceId: string | undefined,
+    sessionId: string,
+    opts?: { preferUnambiguousRemote?: boolean },
+  ): DesktopConnectedClientInfo {
+    const connected = this.bridge.connectedClients();
+    if (requestedDeviceId) {
+      const cleanReq = requestedDeviceId.trim();
+      if (!DESKTOP_DEVICE_ID_RE.test(cleanReq)) {
+        throw new DesktopControlError(400, 'Provide a valid deviceId.', 'invalid_device');
+      }
+      const exact = connected.find((c) => c.deviceId === cleanReq);
+      if (!exact || !this.bridge.isConnected(cleanReq)) {
+        const available = connected.map((c) => c.deviceId);
+        const suffix =
+          available.length > 0 ? ` Connected deviceId(s): ${available.join(', ')}.` : ' No desktop clients are connected.';
+        throw new DesktopControlError(
+          503,
+          `Desktop execution client "${cleanReq}" is not connected.${suffix}`,
+          'device_offline',
+        );
+      }
+      return exact;
+    }
+
+    if (connected.length === 0) {
+      throw new DesktopControlError(
+        503,
+        'No Superspace desktop client is connected to the execution bridge. Open the Superspace Mac app first.',
+        'device_offline',
+      );
+    }
+    if (connected.length === 1) {
+      return connected[0]!;
+    }
+
+    const preferredId = this.resolvePreferredDeviceId?.(sessionId)?.trim();
+    if (preferredId) {
+      const preferred = connected.find((c) => c.deviceId === preferredId);
+      if (preferred) return preferred;
+    }
+
+    if (opts?.preferUnambiguousRemote) {
+      const withScreenRecording = connected.filter((c) => c.capabilities.screenRecording);
+      if (withScreenRecording.length === 1) {
+        return withScreenRecording[0]!;
+      }
+      const remotes = connected.filter((c) => c.transport === 'remote');
+      if (remotes.length === 1) {
+        return remotes[0]!;
+      }
+    }
+
+    throw new DesktopControlError(
+      400,
+      `Multiple desktop clients are connected (${connected.map((c) => c.deviceId).join(', ')}). Specify deviceId explicitly.`,
+      'ambiguous_device',
+    );
+  }
+
+  private async resolveExplicitTargetOnDevice(
+    deviceId: string,
+    opts: {
+      appName?: string;
+      bundleId?: string;
+      pid?: number;
+      windowId?: number;
+    },
+  ): Promise<{
+    appName: string;
+    bundleId?: string;
+    pid?: number;
+    windowId?: number;
+    windowTitle?: string;
+    rawTargets: DesktopTargetInfo[];
+  }> {
+    const preDenied = isDeniedDesktopTarget(opts.bundleId, opts.appName);
+    if (preDenied) {
+      throw new DesktopControlError(403, preDenied, 'denied_target');
+    }
+
+    const rawTargets = await this.bridge.listTargets(deviceId);
+    const normReqApp = opts.appName ? normalizeTargetAppName(opts.appName) : undefined;
+    const normReqBundle = opts.bundleId ? opts.bundleId.toLowerCase() : undefined;
+
+    const matches = rawTargets.filter((t) => {
+      if (t.deviceId !== deviceId) return false;
+      if (opts.windowId !== undefined) {
+        return t.windowId === opts.windowId && (opts.pid === undefined || t.pid === opts.pid);
+      }
+      if (opts.pid !== undefined) {
+        return t.pid === opts.pid;
+      }
+      if (normReqBundle && t.bundleId?.toLowerCase() !== normReqBundle) return false;
+      if (normReqApp && normalizeTargetAppName(t.appName) !== normReqApp) return false;
+      return Boolean(normReqBundle || normReqApp);
+    });
+
+    for (const m of matches) {
+      const denied = isDeniedDesktopTarget(m.bundleId, m.appName);
+      if (denied) {
+        throw new DesktopControlError(403, denied, 'denied_target');
+      }
+    }
+
+    let resolvedAppName = opts.appName ?? '';
+    let resolvedBundleId = opts.bundleId;
+    let resolvedPid = opts.pid;
+    let resolvedWindowId = opts.windowId;
+    let resolvedWindowTitle: string | undefined;
+
+    if (matches.length > 0) {
+      const primary = matches[0]!;
+      resolvedAppName = primary.appName;
+      resolvedBundleId = primary.bundleId ?? opts.bundleId;
+      resolvedPid = primary.pid;
+      resolvedWindowId =
+        opts.windowId !== undefined
+          ? primary.windowId
+          : matches.length === 1
+            ? primary.windowId
+            : undefined;
+      resolvedWindowTitle =
+        opts.windowId !== undefined || matches.length === 1 ? primary.windowTitle : undefined;
+    } else if (opts.pid === undefined && opts.windowId === undefined) {
+      throw new DesktopControlError(
+        404,
+        `Target "${opts.appName ?? opts.bundleId}" was not found among open windows on device "${deviceId}". Call desktop_targets first to inspect available targets.`,
+        'target_not_found',
+      );
+    } else if (rawTargets.length > 0) {
+      throw new DesktopControlError(
+        404,
+        `Requested target (${opts.windowId !== undefined ? `windowId=${opts.windowId}` : `pid=${opts.pid}`}) was not found on device "${deviceId}". Call desktop_targets to refresh targets.`,
+        'target_not_found',
+      );
+    } else if (!resolvedAppName) {
+      throw new DesktopControlError(
+        404,
+        `No open targets were found on device "${deviceId}" and appName was not provided.`,
+        'target_not_found',
+      );
+    }
+
+    const postDenied = isDeniedDesktopTarget(resolvedBundleId, resolvedAppName);
+    if (postDenied) {
+      throw new DesktopControlError(403, postDenied, 'denied_target');
+    }
+
+    return {
+      appName: resolvedAppName,
+      bundleId: resolvedBundleId,
+      pid: resolvedPid,
+      windowId: resolvedWindowId,
+      windowTitle: resolvedWindowTitle,
+      rawTargets,
+    };
+  }
+
+  private async resolveObserveScope(
+    sessionId: string,
+    input: {
+      grantId?: string;
+      deviceId?: string;
+      appName?: string;
+      pid?: number;
+      windowId?: number;
+    },
+  ): Promise<DesktopObserveScope> {
+    if (!isAutoGrantId(input.grantId)) {
+      const grant = this.grants.assertGrantById(input.grantId!, sessionId, this.nowFn());
+      return {
+        id: grant.id,
+        deviceId: grant.deviceId,
+        posture: grant.posture,
+        appName: grant.appName,
+        bundleId: grant.bundleId,
+        pid: grant.pid,
+        windowId: grant.windowId,
+        delegatedFromSessionId: grant.delegatedFromSessionId,
+        readOnly: false,
+      };
+    }
+
+    const cleanAppName =
+      typeof input.appName === 'string' && stripGrantControlChars(input.appName)
+        ? stripGrantControlChars(input.appName).slice(0, 120)
+        : undefined;
+    if (cleanAppName) {
+      const preDenied = isDeniedDesktopTarget(undefined, cleanAppName);
+      if (preDenied) {
+        throw new DesktopControlError(403, preDenied, 'denied_target');
+      }
+    }
+
+    let pid: number | undefined;
+    if (input.pid !== undefined) {
+      if (typeof input.pid !== 'number' || !Number.isInteger(input.pid) || input.pid <= 0) {
+        throw new DesktopControlError(400, 'pid must be a positive integer.', 'invalid_pid');
+      }
+      pid = input.pid;
+    }
+
+    let windowId: number | undefined;
+    if (input.windowId !== undefined) {
+      if (typeof input.windowId !== 'number' || !Number.isInteger(input.windowId) || input.windowId <= 0) {
+        throw new DesktopControlError(400, 'windowId must be a positive integer.', 'invalid_window_id');
+      }
+      windowId = input.windowId;
+    }
+
+    const client = this.resolveTargetDevice(input.deviceId, sessionId, { preferUnambiguousRemote: true });
+    if (!client.capabilities.screenRecording) {
+      const deviceLabel = this.friendlyDeviceName(client.deviceId);
+      throw new DesktopControlError(
+        403,
+        `Screen Recording permission is required on ${deviceLabel} before observing the screen. Grant Screen Recording in Superspace on ${deviceLabel} first.`,
+        'screen_recording_required',
+      );
+    }
+
+    const hasExplicitTarget = Boolean(cleanAppName || pid !== undefined || windowId !== undefined);
+    if (hasExplicitTarget) {
+      const resolved = await this.resolveExplicitTargetOnDevice(client.deviceId, {
+        appName: cleanAppName,
+        pid,
+        windowId,
+      });
+      return {
+        id: readOnlyObserveScopeId(sessionId, client.deviceId),
+        deviceId: client.deviceId,
+        posture: 'guide',
+        appName: resolved.appName,
+        bundleId: resolved.bundleId,
+        pid: resolved.pid,
+        windowId: resolved.windowId,
+        readOnly: true,
+        verifiedTargets: resolved.rawTargets,
+      };
+    }
+
+    // If this session already holds an active direct whole-desktop grant on this device,
+    // reuse its grantId so subsequent `desktop_act` calls share the same frameId cache.
+    const existingDesktopGrant = this.grants
+      .list(sessionId, this.nowFn())
+      .find(
+        (g) =>
+          g.sessionId === sessionId &&
+          !g.delegatedFromSessionId &&
+          g.deviceId === client.deviceId &&
+          g.posture === 'desktop' &&
+          g.pid === undefined &&
+          g.windowId === undefined,
+      );
+    if (existingDesktopGrant) {
+      return {
+        id: existingDesktopGrant.id,
+        deviceId: existingDesktopGrant.deviceId,
+        posture: existingDesktopGrant.posture,
+        appName: existingDesktopGrant.appName,
+        bundleId: existingDesktopGrant.bundleId,
+        pid: existingDesktopGrant.pid,
+        windowId: existingDesktopGrant.windowId,
+        readOnly: false,
+      };
+    }
+
+    return {
+      id: readOnlyObserveScopeId(sessionId, client.deviceId),
+      deviceId: client.deviceId,
+      posture: 'guide',
+      appName: 'Screen',
+      readOnly: true,
+    };
+  }
+
+  private async assertReadOnlyFenceNotDenied(
+    scope: DesktopObserveScope,
+    fence: DesktopFrameFence,
+  ): Promise<void> {
+    if (!scope.readOnly) return;
+    if (fence.pid <= 0 && fence.windowId === undefined) return;
+    const targets = scope.verifiedTargets ?? (await this.bridge.listTargets(scope.deviceId));
+    for (const t of targets) {
+      if (t.deviceId !== scope.deviceId) continue;
+      const matchesWindow = fence.windowId !== undefined && t.windowId === fence.windowId;
+      const matchesPid = fence.pid > 0 && t.pid === fence.pid;
+      if (matchesWindow || matchesPid) {
+        const denied = isDeniedDesktopTarget(t.bundleId, t.appName);
+        if (denied) {
+          throw new DesktopControlError(403, denied, 'denied_target');
+        }
+      }
+    }
+  }
+
+  private async resolveGrantForAct(
+    sessionId: string,
+    permissionMode: PermissionMode,
+    input: {
+      grantId?: string;
+      deviceId?: string;
+      appName?: string;
+      pid?: number;
+      windowId?: number;
+      actions: unknown;
+    },
+  ): Promise<DesktopGrantRecord> {
+    if (!isAutoGrantId(input.grantId)) {
+      return this.grants.assertGrantById(input.grantId!, sessionId, this.nowFn());
+    }
+
+    const effectiveMode = this.grants.resolveSessionEffectivePermissionMode(sessionId, permissionMode);
+    const ownLineage = this.grants.getSessionLineage(sessionId);
+    const isChildSession = Boolean(ownLineage?.parentSessionId?.trim());
+
+    if (effectiveMode === 'plan') {
+      throw new DesktopControlError(
+        403,
+        'Session is in Plan mode: desktop_act cannot mutate the desktop (Plan mode caps posture at "guide").',
+        'plan_caps_guide',
+      );
+    }
+
+    if (effectiveMode !== 'super' || isChildSession) {
+      throw new DesktopControlError(
+        403,
+        'Desktop access denied: call desktop_request_grant first to get user approval before acting on the desktop.',
+        'grant_missing',
+      );
+    }
+
+    const cleanAppName =
+      typeof input.appName === 'string' && stripGrantControlChars(input.appName)
+        ? stripGrantControlChars(input.appName).slice(0, 120)
+        : undefined;
+    if (cleanAppName) {
+      const preDenied = isDeniedDesktopTarget(undefined, cleanAppName);
+      if (preDenied) {
+        throw new DesktopControlError(403, preDenied, 'denied_target');
+      }
+    }
+
+    let pid: number | undefined;
+    if (input.pid !== undefined) {
+      if (typeof input.pid !== 'number' || !Number.isInteger(input.pid) || input.pid <= 0) {
+        throw new DesktopControlError(400, 'pid must be a positive integer.', 'invalid_pid');
+      }
+      pid = input.pid;
+    }
+
+    let windowId: number | undefined;
+    if (input.windowId !== undefined) {
+      if (typeof input.windowId !== 'number' || !Number.isInteger(input.windowId) || input.windowId <= 0) {
+        throw new DesktopControlError(400, 'windowId must be a positive integer.', 'invalid_window_id');
+      }
+      windowId = input.windowId;
+    }
+
+    const client = this.resolveTargetDevice(input.deviceId, sessionId, { preferUnambiguousRemote: true });
+    const hasExplicitTarget = Boolean(cleanAppName || pid !== undefined || windowId !== undefined);
+    let resolvedTarget:
+      | {
+          appName: string;
+          bundleId?: string;
+          pid?: number;
+          windowId?: number;
+        }
+      | undefined;
+
+    if (hasExplicitTarget) {
+      resolvedTarget = await this.resolveExplicitTargetOnDevice(client.deviceId, {
+        appName: cleanAppName,
+        pid,
+        windowId,
+      });
+    }
+
+    const hasRawAction =
+      Array.isArray(input.actions) &&
+      input.actions.some(
+        (a) =>
+          a &&
+          typeof a === 'object' &&
+          !Array.isArray(a) &&
+          typeof (a as Record<string, unknown>).type === 'string' &&
+          isDesktopRawActionType(((a as Record<string, unknown>).type as string).trim()),
+      );
+
+    const allowDesktopMode = this.grants.isDesktopModeAllowed();
+    if (!allowDesktopMode && hasRawAction) {
+      throw new DesktopControlError(
+        403,
+        'Desktop-wide posture ("desktop") is disabled. Enable Allow Desktop Mode in Superspace Settings first.',
+        'desktop_mode_disabled',
+      );
+    }
+
+    const now = this.nowFn();
+    const activeGrants = this.grants.list(sessionId, now);
+
+    if (allowDesktopMode && (!hasExplicitTarget || hasRawAction)) {
+      const existingDesktop = activeGrants.find(
+        (g) =>
+          g.sessionId === sessionId &&
+          !g.delegatedFromSessionId &&
+          g.deviceId === client.deviceId &&
+          g.posture === 'desktop' &&
+          g.pid === undefined &&
+          g.windowId === undefined,
+      );
+      if (existingDesktop) return existingDesktop;
+      return this.grants.grant({
+        sessionId,
+        deviceId: client.deviceId,
+        posture: 'desktop',
+        appName: 'Desktop',
+        grantedBy: 'super_session',
+        ttlMs: DEFAULT_GRANT_TTL_MINUTES * 60_000,
+        now,
+      });
+    }
+
+    // App-scoped super session grant (when allowDesktopMode === false, or explicit app target with non-raw actions).
+    if (!resolvedTarget) {
+      const existingApp = activeGrants.find(
+        (g) =>
+          g.sessionId === sessionId &&
+          !g.delegatedFromSessionId &&
+          g.deviceId === client.deviceId &&
+          g.posture === 'app',
+      );
+      if (existingApp) return existingApp;
+      throw new DesktopControlError(
+        400,
+        'Desktop-wide mode is disabled on this host. Specify appName, windowId, or pid to target an app.',
+        'target_required',
+      );
+    }
+
+    const existingMatching = activeGrants.find(
+      (g) =>
+        g.sessionId === sessionId &&
+        !g.delegatedFromSessionId &&
+        g.deviceId === client.deviceId &&
+        g.posture === 'app' &&
+        (g.windowId !== undefined
+          ? resolvedTarget.windowId !== undefined &&
+            g.windowId === resolvedTarget.windowId &&
+            (g.pid === undefined || resolvedTarget.pid === undefined || g.pid === resolvedTarget.pid)
+          : g.pid !== undefined && resolvedTarget.pid !== undefined && g.pid === resolvedTarget.pid),
+    );
+    if (existingMatching) return existingMatching;
+
+    return this.grants.grant({
+      sessionId,
+      deviceId: client.deviceId,
+      posture: 'app',
+      appName: resolvedTarget.appName,
+      bundleId: resolvedTarget.bundleId,
+      pid: resolvedTarget.pid,
+      windowId: resolvedTarget.windowId,
+      grantedBy: 'super_session',
+      ttlMs: DEFAULT_GRANT_TTL_MINUTES * 60_000,
+      now,
+    });
   }
 
   /**
@@ -2559,7 +3143,11 @@ export class DesktopAgentController {
   async observe(
     sessionId: string,
     input: {
-      grantId: string;
+      grantId?: string;
+      deviceId?: string;
+      appName?: string;
+      pid?: number;
+      windowId?: number;
       includeScreenshot?: boolean;
       includeElements?: boolean;
       cropRect?: unknown;
@@ -2567,7 +3155,7 @@ export class DesktopAgentController {
       isCancelled?: () => boolean;
     },
   ): Promise<ToolAnswer> {
-    const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
+    const scope = await this.resolveObserveScope(sessionId, input);
     const cropRect = input.cropRect !== undefined ? validateDesktopCropRect(input.cropRect) : undefined;
     const displayId = input.displayId !== undefined ? validateDesktopDisplayId(input.displayId) : undefined;
     if (input.isCancelled?.()) {
@@ -2576,8 +3164,8 @@ export class DesktopAgentController {
           {
             ok: false,
             cancelled: true,
-            grantId: grant.id,
-            deviceId: grant.deviceId,
+            ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true }),
+            deviceId: scope.deviceId,
             reason: 'Desktop observe cancelled because the turn or tool call is no longer active.',
           },
           null,
@@ -2586,23 +3174,23 @@ export class DesktopAgentController {
         error: true,
       };
     }
-    if (!this.bridge.isConnected(grant.deviceId)) {
+    if (!this.bridge.isConnected(scope.deviceId)) {
       throw new DesktopControlError(
         503,
-        `Desktop execution client for device "${grant.deviceId}" is not connected.`,
+        `Desktop execution client for device "${scope.deviceId}" is not connected.`,
         'device_offline',
       );
     }
 
     const hostObserveStartMs = this.nowFn();
     const res = await this.bridge.observe({
-      grantId: grant.id,
-      deviceId: grant.deviceId,
-      posture: grant.posture,
-      appName: grant.appName,
-      bundleId: grant.bundleId,
-      pid: grant.pid,
-      windowId: grant.windowId,
+      grantId: scope.id,
+      deviceId: scope.deviceId,
+      posture: scope.posture,
+      appName: scope.appName,
+      bundleId: scope.bundleId,
+      pid: scope.pid,
+      windowId: scope.windowId,
       includeScreenshot: input.includeScreenshot !== false,
       includeElements: input.includeElements !== false,
       ...(cropRect ? { cropRect } : {}),
@@ -2616,8 +3204,8 @@ export class DesktopAgentController {
           {
             ok: false,
             cancelled: true,
-            grantId: grant.id,
-            deviceId: grant.deviceId,
+            ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true }),
+            deviceId: scope.deviceId,
             reason: 'Desktop observe cancelled before returning captured frame.',
           },
           null,
@@ -2628,25 +3216,34 @@ export class DesktopAgentController {
     }
 
     // Fail-closed per-step revalidation RIGHT BEFORE returning screenshots or AX tree!
-    this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
-    this.assertFenceMatchesGrant(res.fence, grant);
+    if (!scope.readOnly) {
+      this.grants.assertGrantById(scope.id, sessionId, this.nowFn());
+    } else if (!this.bridge.isConnected(scope.deviceId)) {
+      throw new DesktopControlError(
+        503,
+        `Desktop execution client for device "${scope.deviceId}" disconnected while observing.`,
+        'device_offline',
+      );
+    }
+    this.assertFenceMatchesGrant(res.fence, scope);
+    await this.assertReadOnlyFenceNotDenied(scope, res.fence);
 
     const deicticContext = sanitizeDeicticContext(res.deicticContext);
     const yieldFields = parsePhysicalYieldFields(res as unknown as Record<string, unknown>);
-    if (yieldFields.physicalYielded === true && grant.posture === 'desktop') {
-      this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id, 'physical_yield');
+    if (!scope.readOnly && yieldFields.physicalYielded === true && scope.posture === 'desktop') {
+      this.grants.releasePointerLease(scope.deviceId, sessionId, scope.id, 'physical_yield');
     }
 
     const elements = parseElements(res.elements);
     const includeElements = input.includeElements !== false;
-    const prevElements = includeElements ? this.previousElementsByGrant.get(this.cacheKey(sessionId, grant.id))?.elements : undefined;
+    const prevElements = includeElements ? this.previousElementsByGrant.get(this.cacheKey(sessionId, scope.id))?.elements : undefined;
     const axDiffSummary = includeElements ? computeAxDiffSummary(prevElements, elements) : undefined;
     if (includeElements) {
-      this.rememberElementsForDiff(sessionId, grant.id, elements);
+      this.rememberElementsForDiff(sessionId, scope.id, elements);
     }
     const windowFrame = parseWindowFrame(res.windowFrame);
-    this.cacheObservedElements(sessionId, grant.id, res.fence.frameId, elements, windowFrame);
-    this.recordObserveClocks(sessionId, grant.id, res.fence.frameId, {
+    this.cacheObservedElements(sessionId, scope.id, res.fence.frameId, elements, windowFrame);
+    this.recordObserveClocks(sessionId, scope.id, res.fence.frameId, {
       observeStartMs: parseOptionalTimestamp(res.observeStartMs) ?? hostObserveStartMs,
       frameCapturedMs: parseOptionalTimestamp(res.frameCapturedMs) ?? res.fence.displayTimeMs,
       axSnapshotMs: parseOptionalTimestamp(res.axSnapshotMs) ?? hostObserveEndMs,
@@ -2664,30 +3261,30 @@ export class DesktopAgentController {
 
     this.storyboard.record({
       sessionId,
-      grantId: grant.id,
+      grantId: scope.id,
       at: this.nowFn(),
       kind: 'observation',
       reversibility: 'none',
       classification: 'observation',
-      appName: grant.appName,
-      ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
-      posture: grant.posture,
+      appName: scope.appName,
+      ...(scope.bundleId ? { bundleId: scope.bundleId } : {}),
+      posture: scope.posture,
       actionType: 'observe',
       executedCount: 0,
       elementCount: elements.length,
       hasScreenshot: images.length > 0,
       imageBytes,
-      summary: `Observed ${grant.appName} (${elements.length} elements)`,
+      summary: `Observed ${scope.appName} (${elements.length} elements)`,
       frameId: res.fence.frameId,
       ...(axDiffSummary ? { axDiffSummary } : {}),
       ok: true,
     });
     const payload: Record<string, unknown> = {
-      grantId: grant.id,
-      deviceId: grant.deviceId,
-      posture: grant.posture,
-      appName: grant.appName,
-      ...(grant.delegatedFromSessionId ? { delegatedFromSessionId: grant.delegatedFromSessionId } : {}),
+      ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true }),
+      deviceId: scope.deviceId,
+      posture: scope.posture,
+      appName: scope.appName,
+      ...(scope.delegatedFromSessionId ? { delegatedFromSessionId: scope.delegatedFromSessionId } : {}),
       fence: res.fence,
       ...(windowFrame ? { windowFrame } : {}),
       ...(capturedWidth !== undefined ? { capturedWidth } : {}),
@@ -2708,7 +3305,11 @@ export class DesktopAgentController {
     sessionId: string,
     permissionMode: PermissionMode,
     input: {
-      grantId: string;
+      grantId?: string;
+      deviceId?: string;
+      appName?: string;
+      pid?: number;
+      windowId?: number;
       frameId?: string;
       actions: unknown;
       toolUseId?: string;
@@ -2716,11 +3317,15 @@ export class DesktopAgentController {
       isCancelled?: () => boolean;
     },
   ): Promise<ToolAnswer> {
-    const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
+    const grant = await this.resolveGrantForAct(sessionId, permissionMode, input);
     const effectivePermissionMode = this.grants.resolveEffectivePermissionMode(sessionId, permissionMode, grant);
     const requestedFrameId =
       typeof input.frameId === 'string' && input.frameId.trim() ? input.frameId.trim() : undefined;
-    const cachedObservation = this.getCachedObservation(sessionId, grant.id);
+    const cachedObservation =
+      this.getCachedObservation(sessionId, grant.id) ??
+      (grant.grantedBy === 'super_session'
+        ? this.getCachedObservation(sessionId, readOnlyObserveScopeId(sessionId, grant.deviceId))
+        : undefined);
     const matchedObservation =
       cachedObservation && (!requestedFrameId || cachedObservation.frameId === requestedFrameId)
         ? cachedObservation
@@ -2874,14 +3479,19 @@ export class DesktopAgentController {
               `Desktop action batch cancelled before approval for step #${i + 1} because the turn or tool call is no longer active.`,
             );
           }
+          const deviceLabel = this.friendlyDeviceName(grant.deviceId);
           const approvalTitle =
-            step.type === 'confirm'
-              ? 'Confirm Desktop Action'
-              : `Confirm ${freshGrant.appName} Action`;
+            step.type === 'confirm' || freshGrant.posture === 'desktop'
+              ? `Confirm action on ${deviceLabel}?`
+              : `Confirm action in ${freshGrant.appName}?`;
           const approvalDescription =
             step.type === 'confirm'
               ? step.prompt
-              : `${step.summary} (${freshGrant.appName})`;
+              : step.summary;
+          const approvalDecisionReason =
+            freshGrant.posture === 'desktop'
+              ? `${deviceLabel} · Requires confirmation`
+              : `${deviceLabel} · ${freshGrant.appName} · Requires confirmation`;
           decision = await input.requestApproval(
             {
               kind: 'permission',
@@ -2889,20 +3499,14 @@ export class DesktopAgentController {
               ...(input.toolUseId ? { toolUseId: input.toolUseId } : {}),
               title: approvalTitle,
               description: approvalDescription,
-              decisionReason: confirmReason,
+              decisionReason: approvalDecisionReason,
               requiresBiometric: true,
               defaultToNo: true,
               suppressAlwaysAllowRule: true,
               input: {
-                grantId: grant.id,
-                deviceId: grant.deviceId,
-                posture: effectivePosture,
-                appName: freshGrant.appName,
-                stepIndex: i,
-                actionType: step.type,
-                summary: step.summary,
-                ...(step.type === 'confirm' ? { prompt: step.prompt } : {}),
-                ...(targetCenter ? { target: targetCenter } : {}),
+                action: step.type === 'confirm' ? step.prompt : step.summary,
+                target: freshGrant.posture === 'desktop' ? deviceLabel : freshGrant.appName,
+                device: deviceLabel,
               },
               since: this.nowFn(),
             },
@@ -2916,6 +3520,7 @@ export class DesktopAgentController {
           const denyReason =
             decision.reason ??
             (input.isCancelled?.() ? 'cancelled' : 'denied_by_user');
+          const userMessage = extractUserDenyMessage(decision.reason);
           if (effectivePosture === 'desktop') {
             this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id, denyReason);
           }
@@ -2953,6 +3558,7 @@ export class DesktopAgentController {
                 summaries: completedSummaries,
                 deniedStep: i,
                 reason: denyReason,
+                ...(userMessage ? { userMessage } : {}),
               },
               null,
               2,
@@ -3320,10 +3926,19 @@ export class DesktopAgentController {
    */
   async point(
     sessionId: string,
-    input: { grantId: string; instruction: string; frameId?: string; isCancelled?: () => boolean },
+    input: {
+      grantId?: string;
+      deviceId?: string;
+      appName?: string;
+      pid?: number;
+      windowId?: number;
+      instruction: string;
+      frameId?: string;
+      isCancelled?: () => boolean;
+    },
   ): Promise<ToolAnswer> {
     const instruction = sanitizePointInstruction(input.instruction);
-    const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
+    const scope = await this.resolveObserveScope(sessionId, input);
 
     if (input.isCancelled?.()) {
       return {
@@ -3331,7 +3946,7 @@ export class DesktopAgentController {
           {
             ok: false,
             cancelled: true,
-            grantId: grant.id,
+            ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true, deviceId: scope.deviceId }),
             reason: 'Desktop point cancelled because the turn or tool call is no longer active.',
           },
           null,
@@ -3341,10 +3956,10 @@ export class DesktopAgentController {
       };
     }
 
-    if (!this.bridge.isConnected(grant.deviceId)) {
+    if (!this.bridge.isConnected(scope.deviceId)) {
       throw new DesktopControlError(
         503,
-        `Desktop execution client for device "${grant.deviceId}" is not connected.`,
+        `Desktop execution client for device "${scope.deviceId}" is not connected.`,
         'device_offline',
       );
     }
@@ -3358,13 +3973,13 @@ export class DesktopAgentController {
       try {
         const hostObserveStartMs = this.nowFn();
         const obs = await this.bridge.observe({
-          grantId: grant.id,
-          deviceId: grant.deviceId,
-          posture: grant.posture,
-          appName: grant.appName,
-          bundleId: grant.bundleId,
-          pid: grant.pid,
-          windowId: grant.windowId,
+          grantId: scope.id,
+          deviceId: scope.deviceId,
+          posture: scope.posture,
+          appName: scope.appName,
+          bundleId: scope.bundleId,
+          pid: scope.pid,
+          windowId: scope.windowId,
           includeScreenshot: true,
           includeElements: true,
         });
@@ -3376,7 +3991,7 @@ export class DesktopAgentController {
               {
                 ok: false,
                 cancelled: true,
-                grantId: grant.id,
+                ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true, deviceId: scope.deviceId }),
                 reason: 'Desktop point cancelled before querying local MLX pointer.',
               },
               null,
@@ -3386,13 +4001,22 @@ export class DesktopAgentController {
           };
         }
 
-        this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
-        this.assertFenceMatchesGrant(obs.fence, grant);
+        if (!scope.readOnly) {
+          this.grants.assertGrantById(scope.id, sessionId, this.nowFn());
+        } else if (!this.bridge.isConnected(scope.deviceId)) {
+          throw new DesktopControlError(
+            503,
+            `Desktop execution client for device "${scope.deviceId}" disconnected while grounding.`,
+            'device_offline',
+          );
+        }
+        this.assertFenceMatchesGrant(obs.fence, scope);
+        await this.assertReadOnlyFenceNotDenied(scope, obs.fence);
         observedFrameId = obs.fence.frameId;
         observedElements = parseElements(obs.elements);
         const obsWindowFrame = parseWindowFrame(obs.windowFrame);
-        this.cacheObservedElements(sessionId, grant.id, obs.fence.frameId, observedElements, obsWindowFrame);
-        this.recordObserveClocks(sessionId, grant.id, obs.fence.frameId, {
+        this.cacheObservedElements(sessionId, scope.id, obs.fence.frameId, observedElements, obsWindowFrame);
+        this.recordObserveClocks(sessionId, scope.id, obs.fence.frameId, {
           observeStartMs: parseOptionalTimestamp(obs.observeStartMs) ?? hostObserveStartMs,
           frameCapturedMs: parseOptionalTimestamp(obs.frameCapturedMs) ?? obs.fence.displayTimeMs,
           axSnapshotMs: parseOptionalTimestamp(obs.axSnapshotMs) ?? hostObserveEndMs,
@@ -3420,7 +4044,7 @@ export class DesktopAgentController {
                 {
                   ok: false,
                   cancelled: true,
-                  grantId: grant.id,
+                  ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true, deviceId: scope.deviceId }),
                   reason: 'Desktop point cancelled before returning grounding result.',
                 },
                 null,
@@ -3430,7 +4054,9 @@ export class DesktopAgentController {
             };
           }
 
-          this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
+          if (!scope.readOnly) {
+            this.grants.assertGrantById(scope.id, sessionId, this.nowFn());
+          }
           // Map MLX image pixel coordinates into canonical global Quartz points using actual
           // captured image dimensions + windowFrame (falling back to scaleFactor only when absent).
           const pointCoords = convertImageCoordsToPointSpace(predicted, {
@@ -3447,7 +4073,7 @@ export class DesktopAgentController {
 
           const result: DesktopPointResult = {
             ok: true,
-            grantId: grant.id,
+            ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true, deviceId: scope.deviceId }),
             frameId: obs.fence.frameId,
             x: pointCoords.x,
             y: pointCoords.y,
@@ -3461,20 +4087,20 @@ export class DesktopAgentController {
 
           this.storyboard.record({
             sessionId,
-            grantId: grant.id,
+            grantId: scope.id,
             at: this.nowFn(),
             kind: 'observation',
             reversibility: 'none',
             classification: 'observation',
-            appName: grant.appName,
-            ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
-            posture: grant.posture,
+            appName: scope.appName,
+            ...(scope.bundleId ? { bundleId: scope.bundleId } : {}),
+            posture: scope.posture,
             actionType: 'point',
             operation: 'mlx_pointer',
             executedCount: 0,
             hasScreenshot: false,
             imageBytes: 0,
-            summary: `Grounded point in ${grant.appName} via mlx_pointer`,
+            summary: `Grounded point in ${scope.appName} via mlx_pointer`,
             frameId: result.frameId,
             ok: true,
           });
@@ -3509,13 +4135,13 @@ export class DesktopAgentController {
     }
 
     const nativeRes = await this.bridge.point({
-      grantId: grant.id,
-      deviceId: grant.deviceId,
+      grantId: scope.id,
+      deviceId: scope.deviceId,
       instruction,
       ...(observedFrameId ? { frameId: observedFrameId } : {}),
-      ...(grant.windowId !== undefined ? { windowId: grant.windowId } : {}),
-      ...(grant.pid !== undefined ? { pid: grant.pid } : {}),
-      posture: grant.posture,
+      ...(scope.windowId !== undefined ? { windowId: scope.windowId } : {}),
+      ...(scope.pid !== undefined ? { pid: scope.pid } : {}),
+      posture: scope.posture,
     });
 
     if (input.isCancelled?.()) {
@@ -3524,7 +4150,7 @@ export class DesktopAgentController {
           {
             ok: false,
             cancelled: true,
-            grantId: grant.id,
+            ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true, deviceId: scope.deviceId }),
             reason: 'Desktop point cancelled before returning native grounding result.',
           },
           null,
@@ -3534,14 +4160,22 @@ export class DesktopAgentController {
       };
     }
 
-    this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
+    if (!scope.readOnly) {
+      this.grants.assertGrantById(scope.id, sessionId, this.nowFn());
+    } else if (!this.bridge.isConnected(scope.deviceId)) {
+      throw new DesktopControlError(
+        503,
+        `Desktop execution client for device "${scope.deviceId}" disconnected while grounding.`,
+        'device_offline',
+      );
+    }
 
     // Strictly match cached AX elements to the exact frameId returned by native point grounding!
     const matchedFrameElements = (() => {
       if (observedElements && observedFrameId === nativeRes.frameId) {
         return observedElements;
       }
-      const cached = this.getCachedObservation(sessionId, grant.id);
+      const cached = this.getCachedObservation(sessionId, scope.id);
       if (cached && cached.frameId === nativeRes.frameId) {
         return [...cached.byN.values()];
       }
@@ -3562,7 +4196,7 @@ export class DesktopAgentController {
 
     const result: DesktopPointResult = {
       ok: nativeRes.ok,
-      grantId: grant.id,
+      ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true, deviceId: scope.deviceId }),
       frameId: nativeRes.frameId,
       x: nativeRes.x,
       y: nativeRes.y,
@@ -3576,20 +4210,20 @@ export class DesktopAgentController {
 
     this.storyboard.record({
       sessionId,
-      grantId: grant.id,
+      grantId: scope.id,
       at: this.nowFn(),
       kind: 'observation',
       reversibility: 'none',
       classification: 'observation',
-      appName: grant.appName,
-      ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
-      posture: grant.posture,
+      appName: scope.appName,
+      ...(scope.bundleId ? { bundleId: scope.bundleId } : {}),
+      posture: scope.posture,
       actionType: 'point',
       operation: source,
       executedCount: 0,
       hasScreenshot: false,
       imageBytes: 0,
-      summary: `Grounded point in ${grant.appName} via ${source}`,
+      summary: `Grounded point in ${scope.appName} via ${source}`,
       frameId: result.frameId,
       ok: result.ok,
     });
@@ -3723,7 +4357,7 @@ export class DesktopAgentController {
     let ttlMinutes = DEFAULT_GRANT_TTL_MINUTES;
     if (rawInput.ttlMinutes !== undefined) {
       if (typeof rawInput.ttlMinutes !== 'number' || !Number.isFinite(rawInput.ttlMinutes)) {
-        throw new DesktopControlError(400, 'ttlMinutes must be a finite number between 1 and 30.', 'invalid_ttl');
+        throw new DesktopControlError(400, 'ttlMinutes must be a finite number between 1 and 60.', 'invalid_ttl');
       }
       ttlMinutes = Math.max(MIN_GRANT_TTL_MINUTES, Math.min(MAX_GRANT_TTL_MINUTES, Math.round(rawInput.ttlMinutes)));
     }
@@ -3785,10 +4419,12 @@ export class DesktopAgentController {
       requestedWindowId = rawInput.windowId;
     }
 
-    const resolveEffectiveMode = (): PermissionMode =>
-      ctx.resolvePermissionMode
+    const resolveEffectiveMode = (): PermissionMode => {
+      const baseMode = ctx.resolvePermissionMode
         ? minPermissionMode(ctx.permissionMode, ctx.resolvePermissionMode())
         : ctx.permissionMode;
+      return this.grants.resolveSessionEffectivePermissionMode(sessionId, baseMode);
+    };
 
     if (resolveEffectiveMode() === 'plan' && posture !== 'guide') {
       throw new DesktopControlError(
@@ -3820,36 +4456,8 @@ export class DesktopAgentController {
       );
     }
 
-    // Resolve target connected device cleanly (never fall back silently when ambiguous).
-    const connected = this.bridge.connectedClients();
-    let resolvedDeviceId: string;
-    if (requestedDeviceId) {
-      if (!this.bridge.isConnected(requestedDeviceId)) {
-        const available = connected.map((c) => c.deviceId);
-        const suffix =
-          available.length > 0 ? ` Connected deviceId(s): ${available.join(', ')}.` : ' No desktop clients are connected.';
-        throw new DesktopControlError(
-          503,
-          `Desktop execution client "${requestedDeviceId}" is not connected.${suffix}`,
-          'device_offline',
-        );
-      }
-      resolvedDeviceId = requestedDeviceId;
-    } else if (connected.length === 0) {
-      throw new DesktopControlError(
-        503,
-        'No Superspace desktop client is connected to the execution bridge. Open the Superspace Mac app first.',
-        'device_offline',
-      );
-    } else if (connected.length === 1) {
-      resolvedDeviceId = connected[0]!.deviceId;
-    } else {
-      throw new DesktopControlError(
-        400,
-        `Multiple desktop clients are connected (${connected.map((c) => c.deviceId).join(', ')}). Specify deviceId explicitly.`,
-        'ambiguous_device',
-      );
-    }
+    // Resolve target connected device cleanly (uses active session device if wired, never falls back silently when ambiguous).
+    const resolvedDeviceId = this.resolveTargetDevice(requestedDeviceId, sessionId).deviceId;
 
     // Cross-check target against live desktop targets so the approval card shows real app/window details
     // and enforces the permanent denylist against real bundleId/appName even when requested by pid/windowId.
@@ -3971,59 +4579,67 @@ export class DesktopAgentController {
       };
     }
 
-    // Build human-facing Approval Card (NEVER auto-approved).
+    // In explicit root `super` mode (never downgraded by lineage, never bypassed for Hard-Deny or
+    // `allowDesktopMode === false`), mint the session grant cleanly without blocking on a redundant popup.
+    if (resolveEffectiveMode() === 'super') {
+      const superGrant = this.grants.grant({
+        sessionId,
+        deviceId: resolvedDeviceId,
+        posture,
+        appName: resolvedAppName,
+        bundleId: resolvedBundleId,
+        pid: resolvedPid,
+        windowId: resolvedWindowId,
+        delegatable,
+        grantedBy: 'super_session',
+        ttlMs: ttlMinutes * 60_000,
+        now: this.nowFn(),
+      });
+      ctx.onGrantMinted?.(superGrant, 'super_session');
+      return {
+        text: JSON.stringify({ granted: true, autoGranted: true, grant: superGrant }, null, 2),
+      };
+    }
+
+    // Build calm, Apple-quiet human-facing Approval Card (NEVER auto-approved in normal mode).
     const actor = stripGrantControlChars(ctx.agentLabel ?? '') || 'Ari';
-    const postureLabel = posture === 'desktop' ? 'Desktop' : posture === 'app' ? 'App' : 'Guide';
+    const deviceLabel = this.friendlyDeviceName(resolvedDeviceId);
+    const ttlHuman = formatGrantDuration(ttlMinutes);
     const shortWindowTitle = resolvedWindowTitle ? truncateLabel(resolvedWindowTitle, 60) : undefined;
-    const targetDisplay =
-      posture === 'desktop'
-        ? 'Desktop'
-        : shortWindowTitle
-          ? `${resolvedAppName} (${shortWindowTitle})`
-          : resolvedAppName;
 
     const title =
       posture === 'desktop'
-        ? 'Allow Desktop Control'
+        ? `Allow ${actor} to control ${deviceLabel}?`
         : posture === 'app'
-          ? `Allow ${resolvedAppName} Control`
-          : `Allow ${resolvedAppName} Guide`;
+          ? `Allow ${actor} in ${resolvedAppName}?`
+          : `Allow ${actor} to guide ${resolvedAppName}?`;
 
     const description =
-      posture === 'desktop'
-        ? `Allow ${actor} to drive your Desktop (${ttlMinutes}m) — ${reason}`
+      reason ||
+      (posture === 'desktop'
+        ? `Control apps on ${deviceLabel} for this chat`
         : posture === 'app'
-          ? `Allow ${actor} to control ${targetDisplay} (App · ${ttlMinutes}m) — ${reason}`
-          : `Allow ${actor} to guide on ${targetDisplay} (${ttlMinutes}m) — ${reason}`;
+          ? `Control ${resolvedAppName} on ${deviceLabel} for this chat`
+          : `Highlight elements in ${resolvedAppName} on ${deviceLabel}`);
 
-    const targetScopeParts =
+    const postureHuman =
       posture === 'desktop'
-        ? ['Full Desktop']
-        : [
-            resolvedAppName,
-            ...(shortWindowTitle ? [`"${shortWindowTitle}"`] : []),
-            ...(resolvedWindowId !== undefined ? [`window #${resolvedWindowId}`] : []),
-            ...(resolvedPid !== undefined ? [`pid ${resolvedPid}`] : []),
-          ];
+        ? 'Control apps'
+        : posture === 'app'
+          ? resolvedAppName
+          : `Guide ${resolvedAppName}`;
 
-    const decisionReason = [
-      `Device: ${resolvedDeviceId}`,
-      `Posture: ${postureLabel}`,
-      `Target: ${targetScopeParts.join(' · ')}`,
-      `Duration: ${ttlMinutes}m`,
-      `Delegatable: ${delegatable ? 'Yes (depth-1)' : 'No'}`,
-    ].join(' · ');
+    const decisionReason = `${deviceLabel} · ${postureHuman} · ${ttlHuman}`;
 
     const approvalInput: Record<string, unknown> = {
-      posture,
-      deviceId: resolvedDeviceId,
-      ...(resolvedAppName ? { appName: resolvedAppName } : {}),
-      ...(resolvedBundleId ? { bundleId: resolvedBundleId } : {}),
-      ...(resolvedPid !== undefined ? { pid: resolvedPid } : {}),
-      ...(resolvedWindowId !== undefined ? { windowId: resolvedWindowId } : {}),
-      ...(shortWindowTitle ? { windowTitle: shortWindowTitle } : {}),
-      ttlMinutes,
-      delegatable,
+      target:
+        posture === 'desktop'
+          ? 'All apps'
+          : shortWindowTitle
+            ? `${resolvedAppName} — ${shortWindowTitle}`
+            : resolvedAppName,
+      device: deviceLabel,
+      duration: ttlHuman,
       reason,
     };
 
@@ -4042,11 +4658,20 @@ export class DesktopAgentController {
     });
 
     if (decision.behavior !== 'allow') {
+      const rawReason = decision.reason ?? (ctx.isCancelled?.() ? 'cancelled' : 'denied_by_user');
+      const userMessage = extractUserDenyMessage(decision.reason);
       return {
         text: JSON.stringify(
           {
             granted: false,
-            reason: decision.reason ?? (ctx.isCancelled?.() ? 'cancelled' : 'denied_by_user'),
+            reason: rawReason,
+            ...(userMessage
+              ? {
+                  userMessage,
+                  instruction:
+                    'The user responded with a message instead of approving. Answer their message directly rather than retrying the grant request.',
+                }
+              : {}),
           },
           null,
           2,

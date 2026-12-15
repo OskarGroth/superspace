@@ -1462,6 +1462,10 @@ export class Messaging extends EventEmitter {
         for (const k of Object.keys(args)) {
           if (
             k !== 'grantId' &&
+            k !== 'deviceId' &&
+            k !== 'appName' &&
+            k !== 'pid' &&
+            k !== 'windowId' &&
             k !== 'includeScreenshot' &&
             k !== 'includeElements' &&
             k !== 'cropRect' &&
@@ -1470,10 +1474,29 @@ export class Messaging extends EventEmitter {
             return this.refuse(caller, 'desktop_observe', 'bad arg', `Unexpected argument for desktop_observe: ${k}.`);
           }
         }
-        const grantId = typeof args.grantId === 'string' ? args.grantId.trim() : '';
-        if (!grantId) {
-          return { text: 'Provide a valid human-issued desktop grantId.', error: true };
+        if (args.grantId !== undefined && typeof args.grantId !== 'string') {
+          return this.refuse(caller, 'desktop_observe', 'bad arg', 'grantId must be a string when provided.');
         }
+        if (args.deviceId !== undefined && (typeof args.deviceId !== 'string' || !args.deviceId.trim())) {
+          return this.refuse(caller, 'desktop_observe', 'bad arg', 'deviceId must be a non-empty string.');
+        }
+        if (args.appName !== undefined && typeof args.appName !== 'string') {
+          return this.refuse(caller, 'desktop_observe', 'bad arg', 'appName must be a string.');
+        }
+        if (args.pid !== undefined && (typeof args.pid !== 'number' || !Number.isInteger(args.pid) || args.pid <= 0)) {
+          return this.refuse(caller, 'desktop_observe', 'bad arg', 'pid must be a positive integer.');
+        }
+        if (
+          args.windowId !== undefined &&
+          (typeof args.windowId !== 'number' || !Number.isInteger(args.windowId) || args.windowId <= 0)
+        ) {
+          return this.refuse(caller, 'desktop_observe', 'bad arg', 'windowId must be a positive integer.');
+        }
+        const grantId = typeof args.grantId === 'string' && args.grantId.trim() ? args.grantId.trim() : undefined;
+        const deviceId = typeof args.deviceId === 'string' && args.deviceId.trim() ? args.deviceId.trim() : undefined;
+        const appName = typeof args.appName === 'string' && args.appName.trim() ? args.appName.trim() : undefined;
+        const pid = typeof args.pid === 'number' ? args.pid : undefined;
+        const windowId = typeof args.windowId === 'number' ? args.windowId : undefined;
         const includeScreenshot = typeof args.includeScreenshot === 'boolean' ? args.includeScreenshot : undefined;
         const includeElements = typeof args.includeElements === 'boolean' ? args.includeElements : undefined;
         const startInterruptEpoch = this.driver.interruptEpoch?.(caller) ?? 0;
@@ -1486,7 +1509,11 @@ export class Messaging extends EventEmitter {
             Boolean(this.driver.isTurnInterrupted?.(caller)));
         try {
           return await this.desktopAgent.observe(caller, {
-            grantId,
+            ...(grantId !== undefined ? { grantId } : {}),
+            ...(deviceId !== undefined ? { deviceId } : {}),
+            ...(appName !== undefined ? { appName } : {}),
+            ...(pid !== undefined ? { pid } : {}),
+            ...(windowId !== undefined ? { windowId } : {}),
             includeScreenshot,
             includeElements,
             ...(args.cropRect !== undefined ? { cropRect: args.cropRect } : {}),
@@ -1505,14 +1532,41 @@ export class Messaging extends EventEmitter {
           return this.refuse(caller, 'desktop_act', 'bad arg', 'Arguments for desktop_act must be an object.');
         }
         for (const k of Object.keys(args)) {
-          if (k !== 'grantId' && k !== 'frameId' && k !== 'actions') {
+          if (
+            k !== 'grantId' &&
+            k !== 'deviceId' &&
+            k !== 'appName' &&
+            k !== 'pid' &&
+            k !== 'windowId' &&
+            k !== 'frameId' &&
+            k !== 'actions'
+          ) {
             return this.refuse(caller, 'desktop_act', 'bad arg', `Unexpected argument for desktop_act: ${k}.`);
           }
         }
-        const grantId = typeof args.grantId === 'string' ? args.grantId.trim() : '';
-        if (!grantId) {
-          return { text: 'Provide a valid human-issued desktop grantId.', error: true };
+        if (args.grantId !== undefined && typeof args.grantId !== 'string') {
+          return this.refuse(caller, 'desktop_act', 'bad arg', 'grantId must be a string when provided.');
         }
+        if (args.deviceId !== undefined && (typeof args.deviceId !== 'string' || !args.deviceId.trim())) {
+          return this.refuse(caller, 'desktop_act', 'bad arg', 'deviceId must be a non-empty string.');
+        }
+        if (args.appName !== undefined && typeof args.appName !== 'string') {
+          return this.refuse(caller, 'desktop_act', 'bad arg', 'appName must be a string.');
+        }
+        if (args.pid !== undefined && (typeof args.pid !== 'number' || !Number.isInteger(args.pid) || args.pid <= 0)) {
+          return this.refuse(caller, 'desktop_act', 'bad arg', 'pid must be a positive integer.');
+        }
+        if (
+          args.windowId !== undefined &&
+          (typeof args.windowId !== 'number' || !Number.isInteger(args.windowId) || args.windowId <= 0)
+        ) {
+          return this.refuse(caller, 'desktop_act', 'bad arg', 'windowId must be a positive integer.');
+        }
+        const grantId = typeof args.grantId === 'string' && args.grantId.trim() ? args.grantId.trim() : undefined;
+        const deviceId = typeof args.deviceId === 'string' && args.deviceId.trim() ? args.deviceId.trim() : undefined;
+        const appName = typeof args.appName === 'string' && args.appName.trim() ? args.appName.trim() : undefined;
+        const pid = typeof args.pid === 'number' ? args.pid : undefined;
+        const windowId = typeof args.windowId === 'number' ? args.windowId : undefined;
         const frameId = typeof args.frameId === 'string' && args.frameId.trim() ? args.frameId.trim() : undefined;
         const startInterruptEpoch = this.driver.interruptEpoch?.(caller) ?? 0;
         const isCancelled =
@@ -1524,7 +1578,11 @@ export class Messaging extends EventEmitter {
             Boolean(this.driver.isTurnInterrupted?.(caller)));
         try {
           return await this.desktopAgent.act(caller, this.callerModeOf(caller), {
-            grantId,
+            ...(grantId !== undefined ? { grantId } : {}),
+            ...(deviceId !== undefined ? { deviceId } : {}),
+            ...(appName !== undefined ? { appName } : {}),
+            ...(pid !== undefined ? { pid } : {}),
+            ...(windowId !== undefined ? { windowId } : {}),
             frameId,
             actions: args.actions,
             toolUseId: call.id,
@@ -1547,14 +1605,41 @@ export class Messaging extends EventEmitter {
           return this.refuse(caller, 'desktop_point', 'bad arg', 'Arguments for desktop_point must be an object.');
         }
         for (const k of Object.keys(args)) {
-          if (k !== 'grantId' && k !== 'instruction' && k !== 'frameId') {
+          if (
+            k !== 'grantId' &&
+            k !== 'deviceId' &&
+            k !== 'appName' &&
+            k !== 'pid' &&
+            k !== 'windowId' &&
+            k !== 'instruction' &&
+            k !== 'frameId'
+          ) {
             return this.refuse(caller, 'desktop_point', 'bad arg', `Unexpected argument for desktop_point: ${k}.`);
           }
         }
-        const grantId = typeof args.grantId === 'string' ? args.grantId.trim() : '';
-        if (!grantId) {
-          return { text: 'Provide a valid human-issued desktop grantId.', error: true };
+        if (args.grantId !== undefined && typeof args.grantId !== 'string') {
+          return this.refuse(caller, 'desktop_point', 'bad arg', 'grantId must be a string when provided.');
         }
+        if (args.deviceId !== undefined && (typeof args.deviceId !== 'string' || !args.deviceId.trim())) {
+          return this.refuse(caller, 'desktop_point', 'bad arg', 'deviceId must be a non-empty string.');
+        }
+        if (args.appName !== undefined && typeof args.appName !== 'string') {
+          return this.refuse(caller, 'desktop_point', 'bad arg', 'appName must be a string.');
+        }
+        if (args.pid !== undefined && (typeof args.pid !== 'number' || !Number.isInteger(args.pid) || args.pid <= 0)) {
+          return this.refuse(caller, 'desktop_point', 'bad arg', 'pid must be a positive integer.');
+        }
+        if (
+          args.windowId !== undefined &&
+          (typeof args.windowId !== 'number' || !Number.isInteger(args.windowId) || args.windowId <= 0)
+        ) {
+          return this.refuse(caller, 'desktop_point', 'bad arg', 'windowId must be a positive integer.');
+        }
+        const grantId = typeof args.grantId === 'string' && args.grantId.trim() ? args.grantId.trim() : undefined;
+        const deviceId = typeof args.deviceId === 'string' && args.deviceId.trim() ? args.deviceId.trim() : undefined;
+        const appName = typeof args.appName === 'string' && args.appName.trim() ? args.appName.trim() : undefined;
+        const pid = typeof args.pid === 'number' ? args.pid : undefined;
+        const windowId = typeof args.windowId === 'number' ? args.windowId : undefined;
         const instruction = typeof args.instruction === 'string' ? args.instruction.trim() : '';
         if (!instruction) {
           return this.refuse(caller, 'desktop_point', 'bad arg', 'Provide a non-empty instruction string for desktop_point.');
@@ -1569,7 +1654,16 @@ export class Messaging extends EventEmitter {
             (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
             Boolean(this.driver.isTurnInterrupted?.(caller)));
         try {
-          return await this.desktopAgent.point(caller, { grantId, instruction, frameId, isCancelled });
+          return await this.desktopAgent.point(caller, {
+            ...(grantId !== undefined ? { grantId } : {}),
+            ...(deviceId !== undefined ? { deviceId } : {}),
+            ...(appName !== undefined ? { appName } : {}),
+            ...(pid !== undefined ? { pid } : {}),
+            ...(windowId !== undefined ? { windowId } : {}),
+            instruction,
+            frameId,
+            isCancelled,
+          });
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }
