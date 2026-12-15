@@ -170,29 +170,77 @@ public enum SessionTitleFormatter {
         return result
     }
 
+    /// Returns `true` when `title` is nil, empty/whitespace-only, or a built-in placeholder title.
+    public static func isPlaceholderTitle(_ title: String?) -> Bool {
+        let normalized = collapseWhitespace(title ?? "")
+        if normalized.isEmpty {
+            return true
+        }
+        return placeholderTitles.contains(normalized.lowercased())
+    }
+
     /// Returns `true` ONLY when the session has no custom user-chosen title:
     /// `currentTitle` is nil/empty, a default placeholder (`"New session"`, `"Superspace Thread"`),
-    /// or literally equals `firstPrompt` / a truncated prefix of `firstPrompt`.
+    /// or literally equals `firstPrompt` / a host-truncated prefix of `firstPrompt`.
+    ///
+    /// Short manual renames (e.g. `"Fix login"` when `firstPrompt` starts with `"Fix login timeout…"`)
+    /// intentionally return `false` so user-chosen titles are never overwritten.
     public static func needsAutoTitle(currentTitle: String?, firstPrompt: String?) -> Bool {
+        if isPlaceholderTitle(currentTitle) {
+            return true
+        }
         let normalizedTitle = collapseWhitespace(currentTitle ?? "")
-        if normalizedTitle.isEmpty {
-            return true
-        }
-        let lowerTitle = normalizedTitle.lowercased()
-        if placeholderTitles.contains(lowerTitle) {
-            return true
-        }
+        return isHostFirstPromptTitle(normalizedTitle, firstPrompt: firstPrompt)
+    }
 
-        let normalizedPrompt = collapseWhitespace(firstPrompt ?? "")
-        guard !normalizedPrompt.isEmpty else {
+    /// Returns `true` when it is still safe to apply an auto-generated title, requiring BOTH:
+    /// 1. `needsAutoTitle(currentTitle: currentTitle, firstPrompt: firstPrompt)` is `true`, AND
+    /// 2. `currentTitle` has not been manually changed since `initialTitleSnapshot` was captured
+    ///    (it is still a placeholder, still equals `initialTitleSnapshot`, or only transitioned
+    ///    from nil/placeholder to the host's initial raw `firstPrompt` echo).
+    public static func canApplyAutoTitle(
+        initialTitleSnapshot: String?,
+        currentTitle: String?,
+        firstPrompt: String?
+    ) -> Bool {
+        guard needsAutoTitle(currentTitle: currentTitle, firstPrompt: firstPrompt) else {
             return false
         }
+        if isPlaceholderTitle(currentTitle) {
+            return true
+        }
+        let normInitial = collapseWhitespace(initialTitleSnapshot ?? "")
+        let normCurrent = collapseWhitespace(currentTitle ?? "")
+        if normCurrent == normInitial {
+            return true
+        }
+        if isPlaceholderTitle(initialTitleSnapshot) {
+            return isHostFirstPromptTitle(normCurrent, firstPrompt: firstPrompt)
+        }
+        return false
+    }
+
+    private static func isHostFirstPromptTitle(_ normalizedTitle: String, firstPrompt: String?) -> Bool {
+        guard let rawPrompt = firstPrompt else { return false }
+        let normalizedPrompt = collapseWhitespace(rawPrompt)
+        guard !normalizedPrompt.isEmpty else { return false }
+
+        let lowerTitle = normalizedTitle.lowercased()
         let lowerPrompt = normalizedPrompt.lowercased()
         if lowerTitle == lowerPrompt {
             return true
         }
 
-        // Detect host-truncated prefixes of the first prompt (with or without trailing "…" / "...").
+        // Match exact host raw-prompt slices (server/driver.ts slices at 120, messaging at 80, handoff at 160).
+        let trimmedRaw = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        for sliceLen in [80, 120, 160] where trimmedRaw.count > sliceLen {
+            let sliced = collapseWhitespace(String(trimmedRaw.prefix(sliceLen))).lowercased()
+            if !sliced.isEmpty && lowerTitle == sliced {
+                return true
+            }
+        }
+
+        // Detect host/UI-truncated prefixes of a longer first prompt without misclassifying short manual renames.
         var hadEllipsis = false
         var base = lowerTitle
         if base.hasSuffix("…") {
@@ -203,12 +251,14 @@ public enum SessionTitleFormatter {
             hadEllipsis = true
         }
         base = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty else { return false }
+        guard !base.isEmpty, lowerPrompt.count > base.count, lowerPrompt.hasPrefix(base) else {
+            return false
+        }
 
         if hadEllipsis {
-            return base.count >= 3 && lowerPrompt.hasPrefix(base)
+            return base.count >= 24
         }
-        return base.count >= 8 && lowerPrompt.hasPrefix(base)
+        return base.count >= 60
     }
 
     /// Produces a clean short fallback title (<= 48 chars) by stripping conversational filler

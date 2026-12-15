@@ -351,8 +351,9 @@ public final class SuperspaceClient: @unchecked Sendable {
     public var onLiveStateUpdated: ((_ sessionId: String, _ isBaseline: Bool) -> Void)?
     public var onAssistantEntriesAppended: ((_ sessionId: String, _ newAssistantEntries: [ChatEntry]) -> Void)?
 
-    /// Optional hook called on the main queue when a brand-new or untitled session receives its first user prompt.
-    public var onAutoTitleCandidate: ((_ sessionId: String, _ firstPrompt: String, _ currentTitle: String?) -> Void)?
+    /// Optional hook called on the main queue when a brand-new or untitled session receives its first user prompt,
+    /// carrying the host generation captured at send/create time so host switches never rename a session on a new host.
+    public var onAutoTitleCandidate: ((_ sessionId: String, _ firstPrompt: String, _ currentTitle: String?, _ expectedHostGen: UInt64) -> Void)?
 
     /// Stable client device ID advertised via `X-Superspace-Device-Id` on prompts and heartbeats.
     public var clientDeviceId: String? {
@@ -1579,8 +1580,8 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.markedText = ""
             }
             s.markDirty()
-            if shouldConsiderAutoTitle {
-                self.onAutoTitleCandidate?(sid, trimmed, existingTitle)
+            if shouldConsiderAutoTitle && self.currentHostSwitchGen == capturedHostGen {
+                self.onAutoTitleCandidate?(sid, trimmed, existingTitle, capturedHostGen)
             }
         }
         if Thread.isMainThread {
@@ -2167,7 +2168,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 selectSession(newId, expectedHostGen: pinnedHostGen)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.currentHostSwitchGen == pinnedHostGen else { return }
-                    self.onAutoTitleCandidate?(newId, trimmedPrompt, nil)
+                    self.onAutoTitleCandidate?(newId, trimmedPrompt, nil, pinnedHostGen)
                 }
                 return (true, "Started")
             } else {
@@ -2540,10 +2541,10 @@ public final class SuperspaceClient: @unchecked Sendable {
     }
 
     /// Renames a session on the host (`POST /api/sessions/:id/title` with `["title": title]`).
-    public func renameSession(sessionId: String, title: String) {
+    public func renameSession(sessionId: String, title: String, expectedHostGen: UInt64? = nil) {
         let cleanTitle = SessionTitleFormatter.collapseWhitespace(title)
         guard !sessionId.isEmpty, !cleanTitle.isEmpty, !sessionId.hasPrefix("offline-"), !offlineOnly else { return }
-        let pinnedHostGen = currentHostSwitchGen
+        let pinnedHostGen = expectedHostGen ?? currentHostSwitchGen
         Task { [weak self] in
             guard let self else { return }
             _ = await self.renameSessionResult(

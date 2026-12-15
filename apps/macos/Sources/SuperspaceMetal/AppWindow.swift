@@ -427,17 +427,21 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         client.onAssistantEntriesAppended = { [weak self] sessionId, newAssistants in
             self?.handleVoiceModeAssistantEntriesAppended(sessionId: sessionId, newAssistants: newAssistants)
         }
-        client.onAutoTitleCandidate = { [weak self] sessionId, firstPrompt, initialTitle in
-            guard let self else { return }
+        client.onAutoTitleCandidate = { [weak self] sessionId, firstPrompt, initialTitleSnapshot, expectedHostGen in
+            guard let self, self.client.currentHostSwitchGen == expectedHostGen else { return }
             self.sessionAutoTitler.scheduleAutoTitle(
                 sessionId: sessionId,
                 firstPrompt: firstPrompt,
-                initialTitle: initialTitle,
+                initialTitleSnapshot: initialTitleSnapshot,
                 currentTitleProvider: { [weak self] in
-                    self?.state.sessions.first(where: { $0.id == sessionId })?.title
+                    guard let self, self.client.currentHostSwitchGen == expectedHostGen else {
+                        return .abort
+                    }
+                    return .title(self.state.sessions.first(where: { $0.id == sessionId })?.title)
                 },
                 onTitle: { [weak self] sid, cleanTitle in
-                    self?.client.renameSession(sessionId: sid, title: cleanTitle)
+                    guard let self, self.client.currentHostSwitchGen == expectedHostGen else { return }
+                    self.client.renameSession(sessionId: sid, title: cleanTitle, expectedHostGen: expectedHostGen)
                 }
             )
         }

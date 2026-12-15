@@ -48,23 +48,35 @@ final class SessionTitleFormatterTests: XCTestCase {
     }
 
     func testNeedsAutoTitleDetectsUntitledAndPromptEchoesOnly() {
-        let prompt = "Do a check of the SwiftUI preview host and make sure live rendering recovers cleanly after sleep"
+        let prompt = "Fix login timeout when refreshing OAuth tokens across all sessions after macOS wake from sleep and verify retries recover cleanly"
+        let hostSlice120 = String(prompt.prefix(120))
 
         XCTAssertTrue(SessionTitleFormatter.needsAutoTitle(currentTitle: nil, firstPrompt: prompt))
         XCTAssertTrue(SessionTitleFormatter.needsAutoTitle(currentTitle: "   ", firstPrompt: prompt))
         XCTAssertTrue(SessionTitleFormatter.needsAutoTitle(currentTitle: "New session", firstPrompt: prompt))
         XCTAssertTrue(SessionTitleFormatter.needsAutoTitle(currentTitle: "Superspace Thread", firstPrompt: prompt))
         XCTAssertTrue(SessionTitleFormatter.needsAutoTitle(currentTitle: prompt, firstPrompt: prompt))
+        XCTAssertTrue(SessionTitleFormatter.needsAutoTitle(currentTitle: hostSlice120, firstPrompt: prompt))
         XCTAssertTrue(SessionTitleFormatter.needsAutoTitle(
-            currentTitle: "Do a check of the SwiftUI preview host…",
+            currentTitle: "Fix login timeout when refreshing OAuth…",
             firstPrompt: prompt
         ))
         XCTAssertTrue(SessionTitleFormatter.needsAutoTitle(
-            currentTitle: "Do a check of the SwiftUI preview host...",
+            currentTitle: "Fix login timeout when refreshing OAuth...",
             firstPrompt: prompt
         ))
-        XCTAssertTrue(SessionTitleFormatter.needsAutoTitle(
-            currentTitle: "Do a check of the SwiftUI preview host",
+
+        // Short manual renames that happen to prefix `firstPrompt` MUST NOT be overwritten
+        XCTAssertFalse(SessionTitleFormatter.needsAutoTitle(
+            currentTitle: "Fix login",
+            firstPrompt: prompt
+        ))
+        XCTAssertFalse(SessionTitleFormatter.needsAutoTitle(
+            currentTitle: "Fix login timeout",
+            firstPrompt: prompt
+        ))
+        XCTAssertFalse(SessionTitleFormatter.needsAutoTitle(
+            currentTitle: "Fix login timeout when refreshing OAuth",
             firstPrompt: prompt
         ))
 
@@ -77,6 +89,66 @@ final class SessionTitleFormatterTests: XCTestCase {
             currentTitle: "Release v2.1 Checklist",
             firstPrompt: prompt
         ))
+    }
+
+    func testCanApplyAutoTitlePreservesManualRenamesDuringInference() {
+        let prompt = "Fix login timeout when refreshing OAuth tokens across all sessions after macOS wake from sleep and verify retries recover cleanly"
+        let hostSlice120 = String(prompt.prefix(120))
+        let manualShortened70 = String(prompt.prefix(70))
+
+        // Unchanged placeholder or unchanged initial snapshot -> safe to apply
+        XCTAssertTrue(SessionTitleFormatter.canApplyAutoTitle(
+            initialTitleSnapshot: "New session",
+            currentTitle: "New session",
+            firstPrompt: prompt
+        ))
+        XCTAssertTrue(SessionTitleFormatter.canApplyAutoTitle(
+            initialTitleSnapshot: nil,
+            currentTitle: hostSlice120,
+            firstPrompt: prompt
+        ))
+        XCTAssertTrue(SessionTitleFormatter.canApplyAutoTitle(
+            initialTitleSnapshot: hostSlice120,
+            currentTitle: hostSlice120,
+            firstPrompt: prompt
+        ))
+
+        // User manually renamed to a short prefix ("Fix login") during inference -> MUST abort
+        XCTAssertFalse(SessionTitleFormatter.canApplyAutoTitle(
+            initialTitleSnapshot: "New session",
+            currentTitle: "Fix login",
+            firstPrompt: prompt
+        ))
+        // User manually edited an already-echoed 120-char title down to 70 chars during inference -> MUST abort
+        XCTAssertFalse(SessionTitleFormatter.canApplyAutoTitle(
+            initialTitleSnapshot: hostSlice120,
+            currentTitle: manualShortened70,
+            firstPrompt: prompt
+        ))
+        // User manually renamed to a brand new title during inference -> MUST abort
+        XCTAssertFalse(SessionTitleFormatter.canApplyAutoTitle(
+            initialTitleSnapshot: nil,
+            currentTitle: "OAuth Sleep Fix",
+            firstPrompt: prompt
+        ))
+    }
+
+    func testRenameSessionRejectsStaleHostGeneration() async throws {
+        let hostURL = URL(string: "http://127.0.0.1:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let client = try SuperspaceClient(
+            baseURL: hostURL,
+            stateDir: nil,
+            state: state,
+            offlineOnly: false
+        )
+        let staleGen = client.currentHostSwitchGen &+ 99
+        let ok = await client.renameSessionResult(
+            sessionId: "sess-hostgen-check",
+            title: "Clean Title",
+            expectedHostGen: staleGen
+        )
+        XCTAssertFalse(ok, "Stale expectedHostGen must fail closed before renaming on a switched host")
     }
 
     func testCompactFallbackTitleStripsFillerAndBoundsCleanly() {
