@@ -305,6 +305,8 @@ export function redactJoinedBlocks(parts: string[], depth = 0): string | undefin
 /** Iteratively redacts secret dictionary keys and `{ name, value }` env/header entries for logs and persisted history. */
 export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonStrings?: boolean; jsonDepth?: number; inOutput?: boolean }): unknown {
   if (!value || typeof value !== 'object') return value;
+  const rootRedactedImg = redactBinaryImageBlock(value);
+  if (rootRedactedImg !== value) return rootRedactedImg;
   const scrubJsonStrings = opts?.scrubJsonStrings === true;
   const jsonDepth = opts?.jsonDepth ?? 0;
   const initialInOutput = opts?.inOutput === true;
@@ -369,13 +371,19 @@ export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonString
           if (safeStr !== item) changed = true;
         } else if (!item || typeof item !== 'object') {
           dst[i] = item;
-        } else if (clones.has(item)) {
-          dst[i] = clones.get(item);
         } else {
-          const child: any = Array.isArray(item) ? new Array(item.length) : {};
-          clones.set(item, child);
-          dst[i] = child;
-          stack.push({ src: item, dst: child, inOutput, inExcludedInput });
+          const redactedItemImg = redactBinaryImageBlock(item);
+          if (redactedItemImg !== item) {
+            dst[i] = redactedItemImg;
+            changed = true;
+          } else if (clones.has(item)) {
+            dst[i] = clones.get(item);
+          } else {
+            const child: any = Array.isArray(item) ? new Array(item.length) : {};
+            clones.set(item, child);
+            dst[i] = child;
+            stack.push({ src: item, dst: child, inOutput, inExcludedInput });
+          }
         }
       }
       continue;
@@ -410,13 +418,19 @@ export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonString
         if (safeStr !== v) changed = true;
       } else if (!v || typeof v !== 'object') {
         dst[k] = v;
-      } else if (clones.has(v)) {
-        dst[k] = clones.get(v);
       } else {
-        const child: any = Array.isArray(v) ? new Array(v.length) : {};
-        clones.set(v, child);
-        dst[k] = child;
-        stack.push({ src: v, dst: child, parentKey: k, inOutput: childInOutput, inExcludedInput: childExcluded });
+        const redactedValImg = redactBinaryImageBlock(v);
+        if (redactedValImg !== v) {
+          dst[k] = redactedValImg;
+          changed = true;
+        } else if (clones.has(v)) {
+          dst[k] = clones.get(v);
+        } else {
+          const child: any = Array.isArray(v) ? new Array(v.length) : {};
+          clones.set(v, child);
+          dst[k] = child;
+          stack.push({ src: v, dst: child, parentKey: k, inOutput: childInOutput, inExcludedInput: childExcluded });
+        }
       }
     }
   }

@@ -23,7 +23,7 @@ import { Db } from '../server/db.ts';
 import type { Driver } from '../server/driver.ts';
 import { buildMcpBridgeSource } from '../server/mcpBridge.ts';
 import { Messaging } from '../server/messaging.ts';
-import { logLine } from '../server/runner.ts';
+import { logLine, RUNNER_PROTOCOL } from '../server/runner.ts';
 import { SimAgentController, SimGrantStore } from '../server/simHost.ts';
 import { TOOL_CALL } from '../server/streamState.ts';
 
@@ -230,6 +230,63 @@ describe('Strict Ephemeral Frame Hygiene in stream.jsonl log redaction', () => {
       mimeType: 'image/webp',
       omittedBytes: Math.floor((WEBP_B64.length * 3) / 4),
     });
+
+    // 5. Runner protocol bumped to 4 so pre-multimodal protocol-3 runners never silently drop images.
+    expect(RUNNER_PROTOCOL).toBe(4);
+  });
+
+  it('acpRedactLog strips binary image blocks nested inside JSON-encoded rawOutput strings', () => {
+    const stringifiedRawOutput = JSON.stringify({
+      content: [
+        { type: 'text', text: '{"udid":"u1"}' },
+        { type: 'image', mimeType: 'image/png', data: PNG_B64 },
+        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: JPEG_B64 } },
+        { type: 'inputImage', imageUrl: `data:image/webp;base64,${WEBP_B64}` },
+      ],
+    });
+    const redacted = acpRedactLog({
+      t: 10,
+      dir: 'out',
+      msg: {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-1',
+            status: 'completed',
+            rawOutput: stringifiedRawOutput,
+          },
+        },
+      },
+    });
+    expect(redacted).not.toContain(PNG_B64);
+    expect(redacted).not.toContain(JPEG_B64);
+    expect(redacted).not.toContain(WEBP_B64);
+    const parsedOuter = JSON.parse(redacted);
+    const parsedRawOutput = JSON.parse(parsedOuter.msg.params.update.rawOutput);
+    expect(parsedRawOutput.content).toEqual([
+      { type: 'text', text: '{"udid":"u1"}' },
+      { type: 'image', mimeType: 'image/png', omittedBytes: Math.floor((PNG_B64.length * 3) / 4) },
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', omittedBytes: Math.floor((JPEG_B64.length * 3) / 4) } },
+      { type: 'inputImage', mimeType: 'image/webp', omittedBytes: Math.floor((WEBP_B64.length * 3) / 4) },
+    ]);
+
+    // Double-encoded JSON string literal inside rawOutput is also scrubbed.
+    const doubleEncoded = acpRedactLog({
+      t: 11,
+      dir: 'out',
+      msg: {
+        params: {
+          update: {
+            sessionUpdate: 'tool_call_update',
+            rawOutput: JSON.stringify(JSON.stringify({ type: 'image', mimeType: 'image/png', data: PNG_B64 })),
+          },
+        },
+      },
+    });
+    expect(doubleEncoded).not.toContain(PNG_B64);
+    expect(doubleEncoded).toContain('omittedBytes');
   });
 });
 
@@ -271,9 +328,11 @@ describe('Codex & ACP/mcpBridge multimodal ToolAnswer wire plumbing', () => {
     });
 
     const loggedCalls: Array<{ id: string; tool: string }> = [];
+    const loggedStreamLines: string[] = [];
     const io: AgentIO = {
       dir,
       log(line) {
+        loggedStreamLines.push(acpRedactLog({ t: Date.now(), ...line }));
         if (line.dir === 'meta' && line.msg?.type === TOOL_CALL) {
           loggedCalls.push({ id: line.msg.id, tool: line.msg.tool });
         }
@@ -395,9 +454,11 @@ describe('Codex & ACP/mcpBridge multimodal ToolAnswer wire plumbing', () => {
     });
 
     const loggedCalls: Array<{ id: string; tool: string }> = [];
+    const loggedStreamLines: string[] = [];
     const io: AgentIO = {
       dir,
       log(line) {
+        loggedStreamLines.push(acpRedactLog({ t: Date.now(), ...line }));
         if (line.dir === 'meta' && line.msg?.type === TOOL_CALL) {
           loggedCalls.push({ id: line.msg.id, tool: line.msg.tool });
         }
@@ -459,6 +520,37 @@ describe('Codex & ACP/mcpBridge multimodal ToolAnswer wire plumbing', () => {
       error: false,
       images: [{ mimeType: 'image/png', data: PNG_B64, frameId: 'f1', width: 393, height: 852 }],
     });
+
+    // Simulate ACP reporting the completed MCP tool call with a JSON-encoded rawOutput containing base64 image blocks.
+    stdout.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'acp-tc-shot',
+            status: 'completed',
+            content: [{ type: 'text', text: 'Screenshot captured' }],
+            rawOutput: JSON.stringify(
+              {
+                content: [
+                  { type: 'text', text: '{"udid":"u-acp"}' },
+                  { type: 'image', mimeType: 'image/png', data: PNG_B64 },
+                ],
+              },
+              null,
+              2,
+            ),
+          },
+        },
+      }) + '\n',
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const acpItemsRaw = readFileSync(join(dir, 'items.jsonl'), 'utf8');
+    expect(acpItemsRaw).not.toContain(PNG_B64);
+    expect(acpItemsRaw).toContain('omittedBytes');
+    expect(loggedStreamLines.join('\n')).not.toContain(PNG_B64);
 
     stdout.write(JSON.stringify({ jsonrpc: '2.0', id: promptRpcId, result: { stopReason: 'end_turn' } }) + '\n');
     await new Promise((r) => setTimeout(r, 20));
@@ -553,13 +645,17 @@ describe('Messaging SQLite frame hygiene & multimodal ios_simulator_screenshot',
     const db = new Db(join(dir, 'superspace.db'));
     const grants = new SimGrantStore();
     let nextShot: { screenshotBase64: string; width?: number; height?: number } = { screenshotBase64: PNG_B64 };
+    let screenshotCalls = 0;
 
     const simAgent = new SimAgentController({
       grants,
       listDevices: async () => [
         { udid: UDID, name: 'iPhone 16 Pro', state: 'Booted', runtime: 'iOS-18-0', osVersion: 'iOS 18.0', deviceFamily: 'iphone', isAvailable: true },
       ],
-      captureScreenshot: async () => nextShot,
+      captureScreenshot: async () => {
+        screenshotCalls++;
+        return nextShot;
+      },
     });
 
     class MiniDriver extends EventEmitter {
@@ -641,7 +737,25 @@ describe('Messaging SQLite frame hygiene & multimodal ios_simulator_screenshot',
       },
     ]);
 
-    // 2. Empty screenshotBase64 -> graceful fallback with no images attached
+    // 2. Host-restart replay with the SAME callId whose SQLite answer had omittedImages
+    //    must return an explicit retryable error (never silent success with missing image).
+    messaging.close();
+    const restarted = new Messaging(driver as unknown as Driver, { db, simAgent });
+    await restarted.load();
+    restarted.start();
+    const callsBeforeReplay = screenshotCalls;
+    const replayed = await new Promise<ToolAnswer>((resolve) => {
+      driver.waitingCalls.get('s-sim')!.add(callId);
+      driver.once(`ans:${callId}`, resolve);
+      driver.emit('tool-call', 's-sim', { id: callId, tool: 'ios_simulator_screenshot', args: { udid: UDID }, t: Date.now() });
+    });
+    expect(screenshotCalls).toBe(callsBeforeReplay);
+    expect(replayed).toEqual({
+      text: 'Ephemeral image payload is no longer available after host restart; call the tool again to capture a fresh frame.',
+      error: true,
+    });
+
+    // 3. Empty screenshotBase64 -> graceful fallback with no images attached
     nextShot = { screenshotBase64: '' };
     const emptyRes = await callTool('ios_simulator_screenshot', { udid: UDID });
     expect(emptyRes.answer.error).toBeUndefined();
@@ -653,7 +767,7 @@ describe('Messaging SQLite frame hygiene & multimodal ios_simulator_screenshot',
       truncated: false,
     });
 
-    messaging.close();
+    restarted.close();
     db.close();
   });
 });

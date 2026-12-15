@@ -41,8 +41,10 @@ export interface Launch {
  * in the runner, and the socket takes send/answer/control instead of raw stream-json writes.
  * 3: adds `checkpoint_wait` / `checkpoint_done` turn-barrier commands so older detached runners
  * cannot race per-turn checkpoint capture.
+ * 4: adds multimodal `images` delivery on `tool_result` answers so older detached runners never
+ * silently drop image payloads.
  */
-export const RUNNER_PROTOCOL = 3;
+export const RUNNER_PROTOCOL = 4;
 
 export interface RunnerInfo {
   pid: number;

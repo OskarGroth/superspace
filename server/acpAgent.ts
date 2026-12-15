@@ -20,7 +20,7 @@ import { PERMISSION_MODES, type Effort, type ModelOption, type PermissionMode } 
 import type { AgentIO, AgentRun } from './backends.ts';
 import { INSTRUCTIONS, sanitizeToolAnswerImages, SERVER, TOOLS, type ToolAnswer } from './agentTools.ts';
 import { acpInputsCompatible, acpMode, acpSeatbeltProfile, acpThoughtLevel, AcpToolTracker, classifyAcpPermission, extractAcpRawInput, fromAcpMode, isGuardedPermission, type AcpLaunch } from './acp.ts';
-import { ACP_CONTROL_RES, ACP_INIT_ID, ACP_MODELS_META, ACP_SESSION_META, redactBinaryImageBlock, redactStructuredSecrets } from './acpState.ts';
+import { ACP_CONTROL_RES, ACP_INIT_ID, ACP_MODELS_META, ACP_SESSION_META, redactBinaryImageBlock, redactJsonText, redactStructuredSecrets } from './acpState.ts';
 import { attachedFileName } from './attachments.ts';
 import { codexItemsPath } from './codexEntries.ts';
 import { buildMcpBridgeSource } from './mcpBridge.ts';
@@ -156,11 +156,11 @@ function extractToolOutput(u: any): string {
       else if (typeof c?.diff === 'string' && c.diff) parts.push(c.diff);
     }
   }
-  if (typeof u?.rawOutput === 'string' && u.rawOutput) parts.push(u.rawOutput);
+  if (typeof u?.rawOutput === 'string' && u.rawOutput) parts.push(redactJsonText(u.rawOutput));
   else if (u?.rawOutput && typeof u.rawOutput === 'object') {
     const ro = u.rawOutput as Record<string, unknown>;
     const text = ro.combinedOutput ?? ro.combined_output ?? ro.output ?? ro.text ?? ro.error;
-    if (typeof text === 'string' && text) parts.push(text);
+    if (typeof text === 'string' && text) parts.push(redactJsonText(text));
   }
   return parts.join('\n').trim();
 }

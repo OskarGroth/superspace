@@ -754,6 +754,12 @@ export class Messaging extends EventEmitter {
         (this.db.sql.prepare('SELECT answer_json FROM agent_answers WHERE call_key = ?').get(key) as { answer_json: string } | undefined) ??
         (this.db.sql.prepare('SELECT answer_json FROM agent_answers WHERE call_key = ?').get(call.id) as { answer_json: string } | undefined);
       let answer: ToolAnswer | undefined = existing ? (JSON.parse(existing.answer_json) as ToolAnswer) : undefined;
+      if (answer && Array.isArray(answer.omittedImages) && answer.omittedImages.length > 0) {
+        answer = {
+          text: 'Ephemeral image payload is no longer available after host restart; call the tool again to capture a fresh frame.',
+          error: true,
+        };
+      }
       if (!answer) {
         // Deterministic tool-loop guard: 3 consecutive identical non-repeatable calls warn; 20 interrupt + escalate.
         const loopDecision = this.missions ? this.missions.recordToolCall(caller, call.tool, call.args) : { action: 'ok' as const };
