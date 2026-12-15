@@ -6,6 +6,7 @@ import { acpReduce } from '../server/acpState.ts';
 import { codexReduce } from '../server/codexState.ts';
 import { capInputWithFlag, initialState, reduce } from '../server/streamState.ts';
 import { Driver, DriveError } from '../server/driver.ts';
+import { RUNNER_PROTOCOL } from '../server/runner.ts';
 import {
   buildTriageEntries,
   formatFullPendingInput,
@@ -164,7 +165,7 @@ describe('Host pending request identity, truncation & concurrency hardening', ()
     (driver as any).catchUp = vi.fn(async () => {});
 
     let releaseRunnerInfo!: () => void;
-    const pinnedInfo = { pid: 1234, socket: '/tmp/r1.sock', key: 'key-incarnation-1', protocol: 3 };
+    const pinnedInfo = { pid: 1234, socket: '/tmp/r1.sock', key: 'key-incarnation-1', protocol: RUNNER_PROTOCOL };
     const runnerInfoGate = new Promise<typeof pinnedInfo>((resolve) => {
       releaseRunnerInfo = () => resolve(pinnedInfo);
     });
@@ -220,7 +221,7 @@ describe('Host pending request identity, truncation & concurrency hardening', ()
     const rev2 = state.pending[0]!.revision!;
 
     // 2. Runner incarnation changes between validation and dispatch -> must reject with 409 and dispatch NOTHING!
-    const replacementInfo = { pid: 5678, socket: '/tmp/r2.sock', key: 'key-incarnation-2', protocol: 3 };
+    const replacementInfo = { pid: 5678, socket: '/tmp/r2.sock', key: 'key-incarnation-2', protocol: RUNNER_PROTOCOL };
     let swapCalls = 0;
     (driver as any).runnerInfo = vi.fn(async () => (++swapCalls === 1 ? pinnedInfo : replacementInfo));
     await expect(

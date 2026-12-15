@@ -5,6 +5,7 @@
 import type { ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { PLAN_APPROVAL_MODES, type Answer, type BackendId, type PendingRequest, type SessionSettings } from '../shared/types.ts';
+import type { ToolAnswer } from './agentTools.ts';
 import { childEnv, launchOptions, type LaunchMode } from './claude.ts';
 import { codexEnv, codexLaunchOptions } from './codex.ts';
 import { codexBuildAnswer, codexInitialState, codexRedactLog, codexReduce, CODEX_THREAD_META } from './codexState.ts';
@@ -50,7 +51,7 @@ export interface AgentRun {
   /** A change while it runs (mode, model, effort) or an interrupt; its outcome is logged as a control_response. */
   control(requestId: string, request: Record<string, unknown>, by?: string): void;
   /** The host's answer to one of Superspace's own tool calls (agentTools.ts), logged as it arrives. */
-  toolResult?(id: string, answer: { text: string; error?: boolean }): void;
+  toolResult?(id: string, answer: ToolAnswer): void;
   /** Heartbeat while the host is actively capturing a turn checkpoint (resets detached-host fallback). */
   checkpointWait?(): void;
   /** Signals that the host finished capturing the completed turn's checkpoint so queued turns may start. */

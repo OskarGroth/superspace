@@ -20,6 +20,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { backendOf, type AgentBackend, type AgentIO, type AgentRun, type BackendId } from './backends.ts';
+import { redactBinaryImageBlock } from './acpState.ts';
 
 export interface Launch {
   /** The agent's own installed program (for Claude Code, the `claude` on this Mac). */
@@ -40,8 +41,10 @@ export interface Launch {
  * in the runner, and the socket takes send/answer/control instead of raw stream-json writes.
  * 3: adds `checkpoint_wait` / `checkpoint_done` turn-barrier commands so older detached runners
  * cannot race per-turn checkpoint capture.
+ * 4: adds multimodal `images` delivery on `tool_result` answers so older detached runners never
+ * silently drop image payloads.
  */
-export const RUNNER_PROTOCOL = 3;
+export const RUNNER_PROTOCOL = 4;
 
 export interface RunnerInfo {
   pid: number;
@@ -121,10 +124,8 @@ export const STDERR_MAX = Number(process.env.SUPERSPACE_STDERR_MAX) || 2 * 1024 
  */
 export function logLine(line: LogLine): string {
   const json = JSON.stringify(line);
-  if (!json.includes('"base64"')) return json;
-  return JSON.stringify(line, (_key, value) =>
-    value && typeof value === 'object' && value.type === 'base64' && typeof value.data === 'string' ? { type: 'base64', media_type: value.media_type, omittedBytes: Math.floor((value.data.length * 3) / 4) } : value,
-  );
+  if (!json.includes('"base64"') && !json.includes('"image"') && !json.includes('"inputImage"')) return json;
+  return JSON.stringify(line, (_key, value) => redactBinaryImageBlock(value));
 }
 
 /** Unix socket paths are limited to ~104 bytes on macOS; fall back to a short temp path. */

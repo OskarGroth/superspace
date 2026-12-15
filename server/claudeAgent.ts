@@ -20,7 +20,7 @@ import { PERMISSION_MODES, type PermissionMode } from '../shared/types.ts';
 import type { AgentIO, AgentRun } from './backends.ts';
 import { claudePermissionMode, type ClaudeLaunch } from './claude.ts';
 import { lines, type Launch } from './runner.ts';
-import { ALLOWED, SERVER, superspaceTools, type ToolAnswer } from './agentTools.ts';
+import { ALLOWED, sanitizeToolAnswerImages, SERVER, superspaceTools, type ToolAnswer } from './agentTools.ts';
 import { acpSeatbeltProfile } from './acp.ts';
 import { TOOL_CALL, TOOL_DONE } from './streamState.ts';
 
@@ -690,7 +690,12 @@ export function runClaude(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO): 
       io.log({ dir: 'meta', msg: { type: TOOL_DONE, id } });
       const resolve = calls.get(id);
       calls.delete(id);
-      resolve?.({ text: String(answer?.text ?? ''), error: answer?.error === true });
+      const images = sanitizeToolAnswerImages(answer?.images);
+      resolve?.({
+        text: String(answer?.text ?? ''),
+        error: answer?.error === true,
+        ...(images.length ? { images } : {}),
+      });
     },
     checkpointWait: () => inbox.extendCheckpointWait(),
     checkpointDone: () => inbox.releaseCheckpoint(),

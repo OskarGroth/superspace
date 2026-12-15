@@ -7,7 +7,14 @@
 // baked in and zero local imports) into the runner's private `tmpdir` socket folder guarantees
 // the bridge always loads cleanly without ever weakening Seatbelt's guard on `STATE_DIR`.
 
-import { INSTRUCTIONS, SERVER, TOOL_SPECS, TOOLS } from './agentTools.ts';
+import {
+  INSTRUCTIONS,
+  MAX_TOOL_ANSWER_IMAGE_BASE64_CHARS,
+  MAX_TOOL_ANSWER_IMAGES,
+  SERVER,
+  TOOL_SPECS,
+  TOOLS,
+} from './agentTools.ts';
 
 /** Returns standalone ESM source for the runner-local stdio MCP bridge. */
 export function buildMcpBridgeSource(): string {
@@ -35,11 +42,31 @@ const ALLOWED_TOOLS = new Set(${toolsJson});
 const TOOL_DEFS = ${specsJson};
 // 8 MiB accommodates valid multi-edit patch_artifact and 256 KiB UTF-8 payloads even under worst-case JSON escaping.
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
+// 9 MiB runner response cap accommodates up to 4 x 2 MiB base64 images plus text and JSON framing.
+const MAX_RUNNER_RESPONSE_BYTES = 9 * 1024 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_TOOL_IMAGES = ${MAX_TOOL_ANSWER_IMAGES};
+const MAX_TOOL_IMAGE_B64 = ${MAX_TOOL_ANSWER_IMAGE_BASE64_CHARS};
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const CALL_TIMEOUT_MS = Number(process.env.SUPERSPACE_TOOL_WAIT_MS) || 10 * 60_000;
 const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
 const MIN_SAFE_BIG = BigInt(Number.MIN_SAFE_INTEGER);
 
 const inFlight = new Map();
+
+function sanitizeImages(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out = [];
+  for (const item of raw) {
+    if (out.length >= MAX_TOOL_IMAGES) break;
+    if (!item || typeof item !== 'object') continue;
+    const mimeType = typeof item.mimeType === 'string' && ALLOWED_IMAGE_MIMES.has(item.mimeType) ? item.mimeType : '';
+    const data = typeof item.data === 'string' ? item.data : '';
+    if (!mimeType || !data || data.length > MAX_TOOL_IMAGE_B64 || data.length % 4 !== 0 || !BASE64_RE.test(data)) continue;
+    out.push({ mimeType, data });
+  }
+  return out;
+}
 
 function writeJson(msg) {
   process.stdout.write(JSON.stringify(msg) + '\\n');
@@ -202,12 +229,17 @@ function callRunner(reqKey, tool, args) {
     sock.setEncoding('utf8');
     sock.on('data', (chunk) => {
       buf += chunk;
-      if (Buffer.byteLength(buf, 'utf8') > MAX_LINE_BYTES) return done({ text: 'Oversized response from Superspace runner', error: true });
+      if (Buffer.byteLength(buf, 'utf8') > MAX_RUNNER_RESPONSE_BYTES) return done({ text: 'Oversized response from Superspace runner', error: true });
       const nl = buf.indexOf('\\n');
       if (nl < 0) return;
       try {
         const res = JSON.parse(buf.slice(0, nl));
-        done({ text: typeof res?.text === 'string' ? res.text : '', error: res?.error === true });
+        const images = sanitizeImages(res?.images);
+        done({
+          text: typeof res?.text === 'string' ? res.text : '',
+          error: res?.error === true,
+          ...(images.length ? { images } : {}),
+        });
       } catch {
         done({ text: 'Malformed response from Superspace runner', error: true });
       }
@@ -434,11 +466,17 @@ function handleLine(line) {
     }
     const args = stripToolSummary(msg.params?.arguments);
     void callRunner(reqKey, name, args).then((ans) => {
+      const content = [{ type: 'text', text: ans.text }];
+      if (Array.isArray(ans.images)) {
+        for (const img of ans.images) {
+          content.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+        }
+      }
       writeJson({
         jsonrpc: '2.0',
         id: msg.id,
         result: {
-          content: [{ type: 'text', text: ans.text }],
+          content,
           ...(ans.error ? { isError: true } : {}),
         },
       });

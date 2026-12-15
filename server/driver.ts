@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PERMISSION_MODES, PLAN_APPROVAL_MODES, EFFORTS, permissionModeRank, type Answer, type Attachment, type CommandOption, type LiveState, type ModelOption, type PermissionMode, type SessionSettings } from '../shared/types.ts';
+import type { ToolAnswer } from './agentTools.ts';
 import { messageContent } from './attachments.ts';
 import { checkAuth, childEnv, claudeLaunchClass, guardSettings, type AuthStatus, type LaunchMode } from './claude.ts';
 import { checkCodexAuth, codexLaunchClass } from './codex.ts';
@@ -1186,7 +1187,7 @@ export class Driver extends EventEmitter {
   }
 
   /** The host's answer to one of Superspace's tool calls; dropped when the runner is gone (the call ended with it). */
-  async toolResult(id: string, callId: string, answer: { text: string; error?: boolean }): Promise<void> {
+  async toolResult(id: string, callId: string, answer: ToolAnswer): Promise<void> {
     const d = this.need(id);
     await this.command(d, { op: 'tool_result', id: callId, answer }).catch(() => {});
   }

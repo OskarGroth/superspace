@@ -1350,8 +1350,31 @@ export interface SimAgentScreenshotResult {
   mimeType: 'image/png';
   bytes: number;
   truncated: boolean;
+  width?: number;
+  height?: number;
   screenshotBase64?: string;
   note?: string;
+}
+
+function parsePngDimensions(b64: string): { width: number; height: number } | undefined {
+  if (b64.length < 32) return undefined;
+  try {
+    const buf = Buffer.from(b64.slice(0, 32), 'base64');
+    if (buf.length < 24) return undefined;
+    if (
+      buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47 ||
+      buf[4] !== 0x0d || buf[5] !== 0x0a || buf[6] !== 0x1a || buf[7] !== 0x0a ||
+      buf[12] !== 0x49 || buf[13] !== 0x48 || buf[14] !== 0x44 || buf[15] !== 0x52
+    ) {
+      return undefined;
+    }
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  } catch {
+    // Ignore malformed PNG header.
+  }
+  return undefined;
 }
 
 export interface SimAgentActResult {
@@ -1368,7 +1391,7 @@ export interface SimAgentControllerOptions {
   streams?: SimulatorStreamManager;
   listDevices: () => Promise<SimulatorDeviceItem[]>;
   captureSnapshot?: (udid: string) => Promise<SimSnapshotResult>;
-  captureScreenshot: (udid: string) => Promise<{ screenshotBase64: string }>;
+  captureScreenshot: (udid: string) => Promise<{ screenshotBase64: string; width?: number; height?: number }>;
   executeActions?: (udid: string, actions: ValidatedSimAction[]) => Promise<void>;
   nowFn?: () => number;
 }
@@ -1385,7 +1408,7 @@ export class SimAgentController {
   private readonly streams?: SimulatorStreamManager;
   private readonly listDevicesFn: () => Promise<SimulatorDeviceItem[]>;
   private readonly captureSnapshotFn?: (udid: string) => Promise<SimSnapshotResult>;
-  private readonly captureScreenshotFn: (udid: string) => Promise<{ screenshotBase64: string }>;
+  private readonly captureScreenshotFn: (udid: string) => Promise<{ screenshotBase64: string; width?: number; height?: number }>;
   private readonly executeActionsFn?: (udid: string, actions: ValidatedSimAction[]) => Promise<void>;
   private readonly nowFn: () => number;
 
@@ -1451,13 +1474,22 @@ export class SimAgentController {
     // Revalidate grant right before returning sensitive screenshot bytes
     this.grants.assertGrantById(grant.id, sessionId, cleanUdid, this.nowFn());
     const b64 = shot.screenshotBase64 ?? '';
-    const bytes = Math.floor((b64.length * 3) / 4);
+    const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+    const bytes = Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+    const pngDims = parsePngDimensions(b64);
+    const width = typeof shot.width === 'number' && Number.isFinite(shot.width) && shot.width > 0 ? shot.width : pngDims?.width;
+    const height = typeof shot.height === 'number' && Number.isFinite(shot.height) && shot.height > 0 ? shot.height : pngDims?.height;
+    const dimFields = {
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+    };
     if (b64.length > MAX_SIM_SCREENSHOT_BASE64_CHARS) {
       return {
         udid: cleanUdid,
         mimeType: 'image/png',
         bytes,
         truncated: true,
+        ...dimFields,
         note: `Screenshot PNG (${bytes} bytes) exceeded inline base64 cap (${MAX_SIM_SCREENSHOT_BASE64_CHARS} chars); omit inline payload to protect agent context.`,
       };
     }
@@ -1466,6 +1498,7 @@ export class SimAgentController {
       mimeType: 'image/png',
       bytes,
       truncated: false,
+      ...dimFields,
       screenshotBase64: b64,
     };
   }

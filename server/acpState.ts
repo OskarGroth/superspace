@@ -147,10 +147,50 @@ function isSecretKeyName(key: string): boolean {
   return norm === 'auth' || NORMALIZED_SECRET_KEY.test(norm);
 }
 
+function base64DecodedBytes(data: string): number {
+  const len = data.length;
+  if (len === 0) return 0;
+  const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((len * 3) / 4) - pad);
+}
+
+const DATA_IMG_INLINE_RE = /data:image\\?\/(?:png|jpe?g|webp|gif)(?:;[^,;'"\s\\]*)*;base64,([A-Za-z0-9+/=]+)/gi;
+const INLINE_B64_DATA_RE =
+  /((?:\\*)"data(?:\\*)"(?:[\s]|\\[tnr])*:(?:[\s]|\\[tnr])*)(\\*)"([A-Za-z0-9+/=]{32,})((?:\\*)")?/g;
+const INLINE_IMAGE_MARKER_RE =
+  /(?:\\*)"(?:type(?:\\*)"(?:[\s]|\\[tnr])*:(?:[\s]|\\[tnr])*(?:\\*)"(?:image|base64)(?:\\*)"|(?:mimeType|media_type)(?:\\*)"(?:[\s]|\\[tnr])*:(?:[\s]|\\[tnr])*(?:\\*)"image\\?\/)/i;
+
+/** Scrubs inline image data URLs and base64 image payloads from mixed-text or depth-capped strings. */
+function scrubInlineImagePayloads(s: string): string {
+  let out = s.replace(DATA_IMG_INLINE_RE, (_match, b64: string) => `[omitted-image-data-url:${base64DecodedBytes(b64)}B]`);
+  if (!out.includes('data') || !/(?:image|base64)/i.test(out)) return out;
+  out = out.replace(
+    INLINE_B64_DATA_RE,
+    (full: string, prefix: string, openEsc: string, b64: string, closeTok: string | undefined, offset: number) => {
+      const rawBefore = out.slice(Math.max(0, offset - 256), offset);
+      const stopBefore = Math.max(rawBefore.lastIndexOf('{'), rawBefore.lastIndexOf('}'));
+      const scopedBefore = stopBefore >= 0 ? rawBefore.slice(stopBefore + 1) : rawBefore;
+      const rawAfter = out.slice(offset + full.length, offset + full.length + 256);
+      const nextOpen = rawAfter.indexOf('{');
+      const nextClose = rawAfter.indexOf('}');
+      const stopAfter =
+        nextOpen >= 0 && nextClose >= 0 ? Math.min(nextOpen, nextClose) : nextOpen >= 0 ? nextOpen : nextClose;
+      const scopedAfter = stopAfter >= 0 ? rawAfter.slice(0, stopAfter) : rawAfter;
+      if (!INLINE_IMAGE_MARKER_RE.test(scopedBefore) && !INLINE_IMAGE_MARKER_RE.test(scopedAfter)) {
+        return full;
+      }
+      const closeQuote = closeTok ?? `${openEsc}"`;
+      return `${prefix}${openEsc}"[omitted-image-base64:${base64DecodedBytes(b64)}B]${closeQuote}`;
+    },
+  );
+  return out;
+}
+
 /**
  * Targeted inline secret scrubber for truncated/malformed JSON, NDJSON, or mixed prose/code
  * tool output. Replaces ONLY values of keys matching `isSecretKeyName` (and `{ name, value }`
- * secret entries) with `[redacted]`, preserving all legitimate non-secret output cleanly.
+ * secret entries) with `[redacted]`, and strips inline binary image payloads, preserving all
+ * legitimate non-secret output cleanly.
  */
 function scrubInlineSecrets(s: string): string {
   // Match `"key": value` and JSON-escaped `\"key\": \"value\"` (including tabs/newlines/escapes
@@ -178,7 +218,7 @@ function scrubInlineSecrets(s: string): string {
     return `${prefix}${esc}"[redacted]${esc}"`;
   });
 
-  return out;
+  return scrubInlineImagePayloads(out);
 }
 
 /**
@@ -305,6 +345,8 @@ export function redactJoinedBlocks(parts: string[], depth = 0): string | undefin
 /** Iteratively redacts secret dictionary keys and `{ name, value }` env/header entries for logs and persisted history. */
 export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonStrings?: boolean; jsonDepth?: number; inOutput?: boolean }): unknown {
   if (!value || typeof value !== 'object') return value;
+  const rootRedactedImg = redactBinaryImageBlock(value);
+  if (rootRedactedImg !== value) return rootRedactedImg;
   const scrubJsonStrings = opts?.scrubJsonStrings === true;
   const jsonDepth = opts?.jsonDepth ?? 0;
   const initialInOutput = opts?.inOutput === true;
@@ -369,13 +411,19 @@ export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonString
           if (safeStr !== item) changed = true;
         } else if (!item || typeof item !== 'object') {
           dst[i] = item;
-        } else if (clones.has(item)) {
-          dst[i] = clones.get(item);
         } else {
-          const child: any = Array.isArray(item) ? new Array(item.length) : {};
-          clones.set(item, child);
-          dst[i] = child;
-          stack.push({ src: item, dst: child, inOutput, inExcludedInput });
+          const redactedItemImg = redactBinaryImageBlock(item);
+          if (redactedItemImg !== item) {
+            dst[i] = redactedItemImg;
+            changed = true;
+          } else if (clones.has(item)) {
+            dst[i] = clones.get(item);
+          } else {
+            const child: any = Array.isArray(item) ? new Array(item.length) : {};
+            clones.set(item, child);
+            dst[i] = child;
+            stack.push({ src: item, dst: child, inOutput, inExcludedInput });
+          }
         }
       }
       continue;
@@ -410,30 +458,55 @@ export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonString
         if (safeStr !== v) changed = true;
       } else if (!v || typeof v !== 'object') {
         dst[k] = v;
-      } else if (clones.has(v)) {
-        dst[k] = clones.get(v);
       } else {
-        const child: any = Array.isArray(v) ? new Array(v.length) : {};
-        clones.set(v, child);
-        dst[k] = child;
-        stack.push({ src: v, dst: child, parentKey: k, inOutput: childInOutput, inExcludedInput: childExcluded });
+        const redactedValImg = redactBinaryImageBlock(v);
+        if (redactedValImg !== v) {
+          dst[k] = redactedValImg;
+          changed = true;
+        } else if (clones.has(v)) {
+          dst[k] = clones.get(v);
+        } else {
+          const child: any = Array.isArray(v) ? new Array(v.length) : {};
+          clones.set(v, child);
+          dst[k] = child;
+          stack.push({ src: v, dst: child, parentKey: k, inOutput: childInOutput, inExcludedInput: childExcluded });
+        }
       }
     }
   }
   return changed ? root : value;
 }
 
+const DATA_IMAGE_B64_PREFIX_RE = /^data:(image\/[a-zA-Z0-9.+-]+)(?:;[^,;]*)*;base64,/i;
+
+/** Replaces Anthropic base64, MCP image, and Codex inputImage binary payloads with omittedBytes metadata. */
+export function redactBinaryImageBlock(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value;
+  const v = value as Record<string, unknown>;
+  if (v.type === 'base64' && typeof v.data === 'string') {
+    return { type: 'base64', media_type: v.media_type, omittedBytes: base64DecodedBytes(v.data) };
+  }
+  if (v.type === 'image' && typeof v.data === 'string') {
+    return { type: 'image', mimeType: v.mimeType, omittedBytes: base64DecodedBytes(v.data) };
+  }
+  if (v.type === 'inputImage' && typeof v.imageUrl === 'string') {
+    const m = DATA_IMAGE_B64_PREFIX_RE.exec(v.imageUrl.slice(0, 256));
+    if (m) {
+      const b64Len = v.imageUrl.length - m[0].length;
+      const pad = b64Len >= 2 && v.imageUrl.endsWith('==') ? 2 : b64Len >= 1 && v.imageUrl.endsWith('=') ? 1 : 0;
+      return { type: 'inputImage', mimeType: m[1]!.toLowerCase(), omittedBytes: Math.max(0, Math.floor((b64Len * 3) / 4) - pad) };
+    }
+  }
+  return value;
+}
+
 export function acpRedactLog(line: LogLine): string {
   const safeLine = redactStructuredSecrets(line, { scrubJsonStrings: true });
   return JSON.stringify(safeLine, (_key, value) => {
+    const redactedImg = redactBinaryImageBlock(value);
+    if (redactedImg !== value) return redactedImg;
     if (typeof value === 'string' && value.startsWith('data:') && value.length > 256) {
       return `data:[omitted ${value.length} chars]`;
-    }
-    if (value && typeof value === 'object' && value.type === 'base64' && typeof value.data === 'string') {
-      return { type: 'base64', media_type: value.media_type, omittedBytes: Math.floor((value.data.length * 3) / 4) };
-    }
-    if (value && typeof value === 'object' && value.type === 'image' && typeof value.data === 'string') {
-      return { type: 'image', mimeType: value.mimeType, omittedBytes: Math.floor((value.data.length * 3) / 4) };
     }
     return value;
   });

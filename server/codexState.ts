@@ -7,7 +7,7 @@ import type { AnswerPayload } from './backends.ts';
 import type { LogLine } from './runner.ts';
 import { appendActiveToolOutput, byOskar, capInputWithFlag, cleanMetaString, clearLiveTurn, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, startActiveTool, summarizeToolInput, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
 import { parseCodexRateLimits } from './quota.ts';
-import { redactStructuredSecrets } from './acpState.ts';
+import { redactBinaryImageBlock, redactStructuredSecrets } from './acpState.ts';
 
 const MAX_REPLY = 30_000;
 
@@ -71,11 +71,10 @@ export function codexRedactLog(line: LogLine): string {
       }
       return redacted;
     }
+    const redactedImg = redactBinaryImageBlock(value);
+    if (redactedImg !== value) return redactedImg;
     if (typeof value === 'string' && value.startsWith('data:') && value.length > 256) {
       return `data:[omitted ${value.length} chars]`;
-    }
-    if (value && typeof value === 'object' && value.type === 'base64' && typeof value.data === 'string') {
-      return { type: 'base64', media_type: value.media_type, omittedBytes: Math.floor((value.data.length * 3) / 4) };
     }
     return value;
   });
