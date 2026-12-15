@@ -10,7 +10,10 @@ import { createSdkMcpServer, tool, type McpSdkServerConfigWithInstance } from '@
 import { z } from 'zod';
 import {
   BACKENDS,
+  DESKTOP_ALLOWED_KEYS,
   DESKTOP_CALLOUT_KINDS,
+  DESKTOP_KEY_MODIFIERS,
+  DESKTOP_MOUSE_BUTTONS,
   DESKTOP_SCRIPTING_OPS,
   EFFORTS,
   MISSION_TASK_STATUSES,
@@ -27,12 +30,16 @@ import {
   WORKSPACE_ENVIRONMENTS,
   WORKSPACE_MODES,
   WORKSPACE_SLOT_KINDS,
+  type DesktopGrantRecord,
   type SuperspaceToolName,
 } from '../shared/types.ts';
 
 export const SERVER = 'superspace';
 export const TOOLS = SUPERSPACE_TOOLS;
 export type ToolName = SuperspaceToolName;
+export const DESKTOP_TOOL_NAMES = ['desktop_targets', 'desktop_observe', 'desktop_act'] as const;
+export type DesktopToolName = (typeof DESKTOP_TOOL_NAMES)[number];
+const DESKTOP_TOOL_NAME_SET = new Set<string>(DESKTOP_TOOL_NAMES);
 /** The names Claude Code knows them by; they are allowed without asking (they never approve anything). */
 export const ALLOWED = TOOLS.map((t) => `mcp__${SERVER}__${t}`);
 
@@ -188,7 +195,7 @@ Living Generative Surface Guide:
 - Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.
 - Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 11 Living Glass modes and all 13 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:ferrofluid], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], [orb:eureka], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:proud], [orb:surprised], [orb:love], [orb:thinking], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").
 - Embodied iOS Simulator tools (ios_simulator_list, ios_simulator_snapshot, ios_simulator_screenshot, ios_simulator_act): ios_simulator_list is read-only and shows which simulators currently have an explicit human grant for your session. Snapshot, screenshot, and act are strictly fail-closed on the host unless the user explicitly granted your session time-bounded access to that simulator UDID; never attempt to bypass grants or touch host pasteboard.
-- Embodied Desktop tools (desktop_targets, desktop_observe, desktop_act): desktop_targets is read-only and lists allowed desktop targets and active human-issued grants for your session (permanently excluding Superspace, Claude Desktop, password managers, Keychain, System Settings, and Powerbox). desktop_observe and desktop_act are strictly fail-closed unless the user issued an active time-bounded grantId for that window/app. Plan mode caps posture at "guide" (visual callouts/waits only); "app" posture also supports read-only Tier-0 Apple scripting queries ("scripting": finder_selection, safari_current_tab, notes_list, calendar_today — strictly matched to the grant bundleId) and explicit "request_focus_escalation" click/type fallback (requires allowFocusEscalation on the grant in Ask mode, or Auto/Super mode). High-consequence actions (delete, pay, send, quit, credentials) are always refused so you ask the user directly.`;
+- Embodied Desktop tools (desktop_targets, desktop_observe, desktop_act): desktop_targets is read-only and lists allowed desktop targets and active human-issued grants for your session (including depth-1 delegated App/Guide grants from your direct parent marked with delegatedFromSessionId, and permanently excluding Superspace, Claude Desktop, password managers, Keychain, System Settings, and Powerbox). desktop_observe and desktop_act are strictly fail-closed unless an active time-bounded grantId covers your session. Plan mode caps posture at "guide" (visual callouts/waits only); "app" posture supports AX element actions, Tier-0 read-only Apple scripting queries ("scripting"), and explicit "request_focus_escalation"; "desktop" posture requires explicit host opt-in (Allow Desktop Mode) plus an exclusive per-device PhysicalPointerLease and adds raw HID actions (move, click, double, drag, type, press, hold, release, confirm) up to 10 actions per batch. High-consequence actions (delete, pay, send, quit, confirm gates, destructive shortcuts, credentials) are always refused so you ask the user directly.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
 export const TOOL_SPECS: ToolSpec[] = [
@@ -953,7 +960,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'desktop_act',
     description:
-      'Execute a bounded batch (1–5) of Embodied Desktop actions under an active human-issued grantId. "guide" posture (and Plan mode) only permits non-mutating callout and wait actions; "app" posture permits el_press, el_type (<= 500 chars), el_focus, scroll, wait_for_change, assert_text, Tier-0 read-only scripting (finder_selection, safari_current_tab, notes_list, calendar_today — strictly bound to matching Apple app bundleId), and request_focus_escalation (click/type fallback requiring allowFocusEscalation in Ask mode, or Auto/Super mode). Each action MUST include a non-empty 1-line summary (<= 120 chars). High-consequence actions (delete, pay, send, quit, credentials) are always refused so you ask the user directly.',
+      'Execute a bounded batch (1–10) of Embodied Desktop actions under an active human-issued grantId. "guide" posture (and Plan mode) only permits non-mutating callout and wait actions; "app" posture permits el_press, el_type (<= 500 chars), el_focus, scroll, wait_for_change, assert_text, Tier-0 read-only scripting (finder_selection, safari_current_tab, notes_list, calendar_today — strictly bound to matching Apple app bundleId), and request_focus_escalation (click/type fallback requiring allowFocusEscalation in Ask mode, or Auto/Super mode); "desktop" posture (explicit host opt-in + exclusive PhysicalPointerLease) adds move, click, double, drag, type, press, hold, release, and confirm. Each action MUST include a non-empty 1-line summary (<= 120 chars). High-consequence actions (confirm, delete, pay, send, quit, destructive shortcuts, credentials) are always refused so you ask the user directly.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -962,8 +969,8 @@ export const TOOL_SPECS: ToolSpec[] = [
         actions: {
           type: 'array',
           minItems: 1,
-          maxItems: 5,
-          description: '1 to 5 ordered desktop actions',
+          maxItems: 10,
+          description: '1 to 10 ordered desktop actions',
           items: {
             type: 'object',
             properties: {
@@ -980,6 +987,15 @@ export const TOOL_SPECS: ToolSpec[] = [
                   'assert_text',
                   'scripting',
                   'request_focus_escalation',
+                  'move',
+                  'click',
+                  'double',
+                  'drag',
+                  'type',
+                  'press',
+                  'hold',
+                  'release',
+                  'confirm',
                 ],
                 description: 'Desktop action type',
               },
@@ -1004,18 +1020,34 @@ export const TOOL_SPECS: ToolSpec[] = [
                 enum: ['click', 'type'],
                 description: 'For request_focus_escalation: escalated input action ("click" or "type")',
               },
-              x: { type: 'number', minimum: 0, description: 'For callout, scroll, or request_focus_escalation: x coordinate in window points' },
-              y: { type: 'number', minimum: 0, description: 'For callout, scroll, or request_focus_escalation: y coordinate in window points' },
+              x: { type: 'number', minimum: 0, description: 'For callout, scroll, request_focus_escalation, move, click, double, or hold: x coordinate in points' },
+              y: { type: 'number', minimum: 0, description: 'For callout, scroll, request_focus_escalation, move, click, double, or hold: y coordinate in points' },
+              fromX: { type: 'number', minimum: 0, description: 'For drag: starting x coordinate in points' },
+              fromY: { type: 'number', minimum: 0, description: 'For drag: starting y coordinate in points' },
+              toX: { type: 'number', minimum: 0, description: 'For drag: ending x coordinate in points' },
+              toY: { type: 'number', minimum: 0, description: 'For drag: ending y coordinate in points' },
+              durationMs: { type: 'integer', minimum: 50, maximum: 5000, description: 'For drag: duration in ms (50..5000)' },
               w: { type: 'number', minimum: 1, description: 'For callout: optional width in points' },
               h: { type: 'number', minimum: 1, description: 'For callout: optional height in points' },
               label: { type: 'string', maxLength: 120, description: 'For callout: optional short label (<= 120 chars)' },
               ms: { type: 'integer', minimum: 1, maximum: 10000, description: 'For wait: duration in ms (1..10000)' },
               ref: { type: 'integer', minimum: 1, description: 'For el_press/el_type/el_focus/assert_text/request_focus_escalation: element ref number from desktop_observe' },
-              text: { type: 'string', minLength: 1, maxLength: 500, description: 'For el_type or request_focus_escalation ("type"): text to enter (<= 500 chars)' },
+              text: { type: 'string', minLength: 1, maxLength: 500, description: 'For el_type, request_focus_escalation ("type"), or type: text to enter (<= 500 chars)' },
               dx: { type: 'number', minimum: -5000, maximum: 5000, description: 'For scroll: horizontal delta' },
               dy: { type: 'number', minimum: -5000, maximum: 5000, description: 'For scroll: vertical delta' },
               timeoutMs: { type: 'integer', minimum: 100, maximum: 10000, description: 'For wait_for_change: timeout in ms (100..10000)' },
               contains: { type: 'string', minLength: 1, maxLength: 240, description: 'For assert_text: expected substring (<= 240 chars)' },
+              button: { type: 'string', enum: [...DESKTOP_MOUSE_BUTTONS], description: 'For click, hold, or release: mouse button (left, right, middle)' },
+              modifiers: {
+                type: 'array',
+                maxItems: 4,
+                items: { type: 'string', enum: [...DESKTOP_KEY_MODIFIERS] },
+                description: 'For click, double, or press: optional key modifiers (cmd, shift, opt, ctrl)',
+              },
+              key: { type: 'string', enum: [...DESKTOP_ALLOWED_KEYS], description: 'For press, hold, or release: allowlisted key name' },
+              paced: { type: 'boolean', description: 'For move, click, double, or type: use paced human-visible cursor/typing motion' },
+              releaseAll: { type: 'boolean', description: 'For release: release all held keys and buttons' },
+              prompt: { type: 'string', minLength: 1, maxLength: 400, description: 'For confirm: explicit confirmation prompt shown to the user (<= 400 chars)' },
             },
             required: ['type', 'summary'],
             additionalProperties: false,
@@ -1028,7 +1060,33 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
 ];
 
-export function superspaceTools(call: (tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolAnswer>): McpSdkServerConfigWithInstance {
+/**
+ * Returns true when `sessionId` currently has at least one active desktop grant —
+ * either owned directly OR inherited at depth = 1 from a direct parent's `delegatable` grant.
+ */
+export function hasDesktopToolAccess(
+  sessionId: string,
+  grants: { list: (sessionId?: string, now?: number) => DesktopGrantRecord[] },
+  now = Date.now(),
+): boolean {
+  return grants.list(sessionId, now).length > 0;
+}
+
+/**
+ * Dynamic tool exposure filter: hides `desktop_*` tools for sessions with no desktop access
+ * when `includeDesktopTools: false`, while exposing them to direct owners and depth-1 child workers.
+ */
+export function getToolSpecsForSession(opts?: { includeDesktopTools?: boolean }): ToolSpec[] {
+  if (opts?.includeDesktopTools === false) {
+    return TOOL_SPECS.filter((t) => !DESKTOP_TOOL_NAME_SET.has(t.name));
+  }
+  return TOOL_SPECS;
+}
+
+export function superspaceTools(
+  call: (tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolAnswer>,
+  opts?: { includeDesktopTools?: boolean },
+): McpSdkServerConfigWithInstance {
   const run = async (name: ToolName, args: Record<string, unknown>, extra?: unknown) => {
     // Claude Code cancels the call when its turn is stopped.
     const signal = (extra as { signal?: unknown } | undefined)?.signal;
@@ -1538,89 +1596,117 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
         },
         async (args, extra) => run('ios_simulator_act', args, extra),
       ),
-      tool(
-        'desktop_targets',
-        TOOL_SPECS.find((t) => t.name === 'desktop_targets')!.description,
-        {
-          deviceId: z.string().optional().describe('Optional exact target deviceId (zero cross-device fallback)'),
-        },
-        async (args, extra) => run('desktop_targets', args, extra),
-        { annotations: { readOnlyHint: true } },
-      ),
-      tool(
-        'desktop_observe',
-        TOOL_SPECS.find((t) => t.name === 'desktop_observe')!.description,
-        {
-          grantId: z.string().describe('Active human-issued desktop grantId (from desktop_targets)'),
-          includeScreenshot: z.boolean().optional().describe('Include an ephemeral native screenshot frame (default true)'),
-          includeElements: z.boolean().optional().describe('Include compact accessibility element refs (default true)'),
-        },
-        async (args, extra) => run('desktop_observe', args, extra),
-        { annotations: { readOnlyHint: true } },
-      ),
-      tool(
-        'desktop_act',
-        TOOL_SPECS.find((t) => t.name === 'desktop_act')!.description,
-        {
-          grantId: z.string().describe('Active human-issued desktop grantId (from desktop_targets)'),
-          frameId: z.string().optional().describe('Optional frameId from desktop_observe for element ref grounding'),
-          actions: z
-            .array(
-              z.object({
-                type: z
-                  .enum([
-                    'callout',
-                    'wait',
-                    'el_press',
-                    'el_type',
-                    'el_focus',
-                    'scroll',
-                    'wait_for_change',
-                    'assert_text',
-                    'scripting',
-                    'request_focus_escalation',
-                  ])
-                  .describe('Desktop action type'),
-                summary: z.string().min(1).max(120).describe('Mandatory 1-line human-readable summary (<= 120 chars)'),
-                kind: z.enum(DESKTOP_CALLOUT_KINDS).optional().describe('For callout: visual overlay kind'),
-                op: z
-                  .enum(DESKTOP_SCRIPTING_OPS)
-                  .optional()
-                  .describe('For scripting: allowlisted read-only Tier-0 Apple app query'),
-                action: z
-                  .enum(['click', 'type'])
-                  .optional()
-                  .describe('For request_focus_escalation: escalated input action ("click" or "type")'),
-                x: z.number().min(0).optional().describe('For callout, scroll, or request_focus_escalation: x coordinate'),
-                y: z.number().min(0).optional().describe('For callout, scroll, or request_focus_escalation: y coordinate'),
-                w: z.number().min(1).optional().describe('For callout: optional width'),
-                h: z.number().min(1).optional().describe('For callout: optional height'),
-                label: z.string().max(120).optional().describe('For callout: optional short label'),
-                ms: z.number().int().min(1).max(10000).optional().describe('For wait: duration in ms'),
-                ref: z
-                  .number()
-                  .int()
+      ...(opts?.includeDesktopTools === false
+        ? []
+        : [
+            tool(
+              'desktop_targets',
+              TOOL_SPECS.find((t) => t.name === 'desktop_targets')!.description,
+              {
+                deviceId: z.string().optional().describe('Optional exact target deviceId (zero cross-device fallback)'),
+              },
+              async (args, extra) => run('desktop_targets', args, extra),
+              { annotations: { readOnlyHint: true } },
+            ),
+            tool(
+              'desktop_observe',
+              TOOL_SPECS.find((t) => t.name === 'desktop_observe')!.description,
+              {
+                grantId: z.string().describe('Active human-issued desktop grantId (from desktop_targets)'),
+                includeScreenshot: z.boolean().optional().describe('Include an ephemeral native screenshot frame (default true)'),
+                includeElements: z.boolean().optional().describe('Include compact accessibility element refs (default true)'),
+              },
+              async (args, extra) => run('desktop_observe', args, extra),
+              { annotations: { readOnlyHint: true } },
+            ),
+            tool(
+              'desktop_act',
+              TOOL_SPECS.find((t) => t.name === 'desktop_act')!.description,
+              {
+                grantId: z.string().describe('Active human-issued desktop grantId (from desktop_targets)'),
+                frameId: z.string().optional().describe('Optional frameId from desktop_observe for element ref grounding'),
+                actions: z
+                  .array(
+                    z.object({
+                      type: z
+                        .enum([
+                          'callout',
+                          'wait',
+                          'el_press',
+                          'el_type',
+                          'el_focus',
+                          'scroll',
+                          'wait_for_change',
+                          'assert_text',
+                          'scripting',
+                          'request_focus_escalation',
+                          'move',
+                          'click',
+                          'double',
+                          'drag',
+                          'type',
+                          'press',
+                          'hold',
+                          'release',
+                          'confirm',
+                        ])
+                        .describe('Desktop action type'),
+                      summary: z.string().min(1).max(120).describe('Mandatory 1-line human-readable summary (<= 120 chars)'),
+                      kind: z.enum(DESKTOP_CALLOUT_KINDS).optional().describe('For callout: visual overlay kind'),
+                      op: z
+                        .enum(DESKTOP_SCRIPTING_OPS)
+                        .optional()
+                        .describe('For scripting: allowlisted read-only Tier-0 Apple app query'),
+                      action: z
+                        .enum(['click', 'type'])
+                        .optional()
+                        .describe('For request_focus_escalation: escalated input action ("click" or "type")'),
+                      x: z.number().min(0).optional().describe('For callout, scroll, request_focus_escalation, move, click, double, or hold: x coordinate'),
+                      y: z.number().min(0).optional().describe('For callout, scroll, request_focus_escalation, move, click, double, or hold: y coordinate'),
+                      fromX: z.number().min(0).optional().describe('For drag: starting x coordinate'),
+                      fromY: z.number().min(0).optional().describe('For drag: starting y coordinate'),
+                      toX: z.number().min(0).optional().describe('For drag: ending x coordinate'),
+                      toY: z.number().min(0).optional().describe('For drag: ending y coordinate'),
+                      durationMs: z.number().int().min(50).max(5000).optional().describe('For drag: duration in ms (50..5000)'),
+                      w: z.number().min(1).optional().describe('For callout: optional width'),
+                      h: z.number().min(1).optional().describe('For callout: optional height'),
+                      label: z.string().max(120).optional().describe('For callout: optional short label'),
+                      ms: z.number().int().min(1).max(10000).optional().describe('For wait: duration in ms'),
+                      ref: z
+                        .number()
+                        .int()
+                        .min(1)
+                        .optional()
+                        .describe('For el_press/el_type/el_focus/assert_text/request_focus_escalation: element ref'),
+                      text: z
+                        .string()
+                        .min(1)
+                        .max(500)
+                        .optional()
+                        .describe('For el_type, request_focus_escalation ("type"), or type: text to enter (<= 500 chars)'),
+                      dx: z.number().min(-5000).max(5000).optional().describe('For scroll: horizontal delta'),
+                      dy: z.number().min(-5000).max(5000).optional().describe('For scroll: vertical delta'),
+                      timeoutMs: z.number().int().min(100).max(10000).optional().describe('For wait_for_change: timeout in ms'),
+                      contains: z.string().min(1).max(240).optional().describe('For assert_text: expected substring'),
+                      button: z.enum(DESKTOP_MOUSE_BUTTONS).optional().describe('For click, hold, or release: mouse button'),
+                      modifiers: z
+                        .array(z.enum(DESKTOP_KEY_MODIFIERS))
+                        .max(4)
+                        .optional()
+                        .describe('For click, double, or press: key modifiers'),
+                      key: z.enum(DESKTOP_ALLOWED_KEYS).optional().describe('For press, hold, or release: allowlisted key'),
+                      paced: z.boolean().optional().describe('For move, click, double, or type: use paced motion'),
+                      releaseAll: z.boolean().optional().describe('For release: release all held keys and buttons'),
+                      prompt: z.string().min(1).max(400).optional().describe('For confirm: explicit confirmation prompt'),
+                    }),
+                  )
                   .min(1)
-                  .optional()
-                  .describe('For el_press/el_type/el_focus/assert_text/request_focus_escalation: element ref'),
-                text: z
-                  .string()
-                  .min(1)
-                  .max(500)
-                  .optional()
-                  .describe('For el_type or request_focus_escalation ("type"): text to enter (<= 500 chars)'),
-                dx: z.number().min(-5000).max(5000).optional().describe('For scroll: horizontal delta'),
-                dy: z.number().min(-5000).max(5000).optional().describe('For scroll: vertical delta'),
-                timeoutMs: z.number().int().min(100).max(10000).optional().describe('For wait_for_change: timeout in ms'),
-                contains: z.string().min(1).max(240).optional().describe('For assert_text: expected substring'),
-              }),
-            )
-            .min(1)
-            .max(5)
-            .describe('1 to 5 ordered desktop actions'),
-        },
-        async (args, extra) => run('desktop_act', args, extra),
-      ),
+                  .max(10)
+                  .describe('1 to 10 ordered desktop actions'),
+              },
+              async (args, extra) => run('desktop_act', args, extra),
+            ),
+          ]),
     ],
   });
 }

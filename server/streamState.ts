@@ -392,14 +392,23 @@ const IRREVERSIBLE_DESKTOP_ACTION_TYPES = new Set([
   'el_focus',
   'scroll',
   'request_focus_escalation',
+  'click',
+  'double',
+  'drag',
+  'type',
+  'press',
+  'hold',
+  'confirm',
 ]);
 const DESKTOP_ACT_TOOL_RE = /(?:^|__)desktop_act$/i;
-const DESKTOP_ESCALATION_TOOL_RE = /desktop.*(?:grant|escalat)/i;
-const DESKTOP_BIOMETRIC_REASON_RE = /\b(?:always-confirm|irreversible_external|needs_focus_escalation_approval|focus\s+escalation)\b/i;
+const DESKTOP_ESCALATION_TOOL_RE = /desktop.*(?:grant|escalat|settings|pointer)/i;
+const DESKTOP_BIOMETRIC_REASON_RE =
+  /\b(?:always-confirm|irreversible_external|needs_focus_escalation_approval|focus\s+escalation|desktop_posture|desktop_mode|pointer_lease|confirm\s+gate)\b/i;
 
 /**
  * Determines whether a pending approval requires Touch ID / biometric confirmation on capable
- * native clients (irreversible external / Always-Confirm desktop actions or desktop grant escalation).
+ * native clients (irreversible external / Always-Confirm desktop actions, `confirm` gates,
+ * `Desktop` posture escalation, or desktop grant escalation).
  */
 export function pendingRequiresBiometric(p: PendingRequest): boolean {
   if (p.requiresBiometric === true) return true;
@@ -412,6 +421,9 @@ export function pendingRequiresBiometric(p: PendingRequest): boolean {
   if (isDesktopEscalation) return true;
 
   if (isDesktopAct) {
+    if (p.input?.posture === 'desktop' || p.input?.allowDesktopMode === true || p.input?.allowFocusEscalation === true) {
+      return true;
+    }
     const actions = Array.isArray(p.input?.actions) ? p.input.actions : [];
     for (const raw of actions) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
@@ -428,10 +440,10 @@ export function pendingRequiresBiometric(p: PendingRequest): boolean {
         if (verdict.decision === 'confirm' || verdict.decision === 'deny') return true;
       }
     }
-    if (p.input?.allowFocusEscalation === true) return true;
   }
 
   if (isDesktopAct || /desktop/i.test(toolName)) {
+    if (p.input?.posture === 'desktop' || p.input?.allowDesktopMode === true) return true;
     const metaText = `${p.title ?? ''} ${p.description ?? ''} ${p.decisionReason ?? ''}`;
     if (DESKTOP_BIOMETRIC_REASON_RE.test(metaText)) return true;
   }

@@ -1575,6 +1575,43 @@ export type DesktopCalloutKind = (typeof DESKTOP_CALLOUT_KINDS)[number];
 export const DESKTOP_SCRIPTING_OPS = ['finder_selection', 'safari_current_tab', 'notes_list', 'calendar_today'] as const;
 export type DesktopScriptingOp = (typeof DESKTOP_SCRIPTING_OPS)[number];
 
+export const DESKTOP_MOUSE_BUTTONS = ['left', 'right', 'middle'] as const;
+export type DesktopMouseButton = (typeof DESKTOP_MOUSE_BUTTONS)[number];
+
+export const DESKTOP_KEY_MODIFIERS = ['cmd', 'shift', 'opt', 'ctrl'] as const;
+export type DesktopKeyModifier = (typeof DESKTOP_KEY_MODIFIERS)[number];
+
+export const DESKTOP_ALLOWED_KEYS = [
+  'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+  'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+  'return', 'enter', 'tab', 'space', 'escape', 'backspace', 'delete', 'forwarddelete',
+  'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown',
+  'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12',
+  '-', '=', '[', ']', '\\', ';', "'", ',', '.', '/', '`',
+  'cmd', 'shift', 'opt', 'ctrl',
+] as const;
+export type DesktopAllowedKey = (typeof DESKTOP_ALLOWED_KEYS)[number];
+
+export interface DesktopControlSettings {
+  allowDesktopMode: boolean;
+}
+
+export interface PhysicalPointerLeaseRecord {
+  deviceId: string;
+  sessionId: string;
+  grantId: string;
+  acquiredAt: number;
+  expiresAt: number;
+}
+
+export interface DesktopDeicticContext {
+  inkRevision?: number;
+  pointerX?: number;
+  pointerY?: number;
+  elementSummary?: string;
+}
+
 export type DesktopScriptingPrimitive = string | number | boolean | null;
 export type DesktopScriptingRecord = Record<string, DesktopScriptingPrimitive>;
 export type DesktopScriptingOutput =
@@ -1621,11 +1658,16 @@ export interface DesktopGrantRecord {
   pid?: number;
   windowId?: number;
   allowFocusEscalation?: boolean;
+  /** Human-only opt-in allowing direct depth-1 child worker sessions to inherit this App/Guide grant (NEVER Desktop). */
+  delegatable?: boolean;
+  /** Present on projected child views of an inherited parent grant (never stored as a separate mutable copy). */
+  delegatedFromSessionId?: string;
   grantedBy: 'human';
   createdAt: number;
   expiresAt: number;
   revokedAt?: number;
 }
+export type DesktopGrant = DesktopGrantRecord;
 
 export interface DesktopTargetInfo {
   deviceId: string;
@@ -1656,6 +1698,7 @@ export interface DesktopFrameFence {
   pid: number;
   windowId?: number;
   axRevision: number;
+  inkRevision?: number;
   scaleFactor: number;
 }
 
@@ -1727,7 +1770,74 @@ export type DesktopAppActionSpec =
       summary: string;
     };
 
-export type DesktopActionSpec = DesktopGuideActionSpec | DesktopAppActionSpec;
+export type DesktopRawActionSpec =
+  | {
+      type: 'move';
+      x: number;
+      y: number;
+      paced?: boolean;
+      summary: string;
+    }
+  | {
+      type: 'click';
+      x: number;
+      y: number;
+      button?: DesktopMouseButton;
+      modifiers?: DesktopKeyModifier[];
+      paced?: boolean;
+      summary: string;
+    }
+  | {
+      type: 'double';
+      x: number;
+      y: number;
+      modifiers?: DesktopKeyModifier[];
+      paced?: boolean;
+      summary: string;
+    }
+  | {
+      type: 'drag';
+      fromX: number;
+      fromY: number;
+      toX: number;
+      toY: number;
+      durationMs?: number;
+      summary: string;
+    }
+  | {
+      type: 'type';
+      text: string;
+      paced?: boolean;
+      summary: string;
+    }
+  | {
+      type: 'press';
+      key: DesktopAllowedKey;
+      modifiers?: DesktopKeyModifier[];
+      summary: string;
+    }
+  | {
+      type: 'hold';
+      key?: DesktopAllowedKey;
+      button?: DesktopMouseButton;
+      x?: number;
+      y?: number;
+      summary: string;
+    }
+  | {
+      type: 'release';
+      key?: DesktopAllowedKey;
+      button?: DesktopMouseButton;
+      releaseAll?: boolean;
+      summary: string;
+    }
+  | {
+      type: 'confirm';
+      prompt: string;
+      summary: string;
+    };
+
+export type DesktopActionSpec = DesktopGuideActionSpec | DesktopAppActionSpec | DesktopRawActionSpec;
 
 export interface DesktopBridgeCapabilities {
   screenRecording: boolean;
