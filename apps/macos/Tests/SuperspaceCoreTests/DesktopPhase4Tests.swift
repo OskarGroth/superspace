@@ -160,11 +160,18 @@ final class DesktopPhase4Tests: XCTestCase {
     // MARK: - 4. DesktopPeekSizing
 
     func testPeekSizingScalingAndByteBudgetClamping() {
-        // Byte budget clamping
+        // Byte budget clamping (hard upper ceiling = 262_144 / 256 KB regardless of caller input)
+        XCTAssertEqual(DesktopPeekSizing.maxAllowedBytes, 262_144)
         XCTAssertEqual(DesktopPeekSizing.clampMaxBytes(nil), 262_144)
         XCTAssertEqual(DesktopPeekSizing.clampMaxBytes(1024), DesktopPeekSizing.minMaxBytes)
         XCTAssertEqual(DesktopPeekSizing.clampMaxBytes(128_000), 128_000)
-        XCTAssertEqual(DesktopPeekSizing.clampMaxBytes(9_999_999), DesktopPeekSizing.maxAllowedBytes)
+        XCTAssertEqual(DesktopPeekSizing.clampMaxBytes(262_144), 262_144)
+        XCTAssertEqual(DesktopPeekSizing.clampMaxBytes(500_000), 262_144)
+        XCTAssertEqual(DesktopPeekSizing.clampMaxBytes(9_999_999), 262_144)
+        XCTAssertEqual(
+            DesktopPeekSizing.planEncoding(sourceWidthPx: 2560, sourceHeightPx: 1600, maxBytes: 1_000_000).maxBytes,
+            262_144
+        )
 
         // Aspect-preserving scaling without upscaling
         let wide = DesktopPeekSizing.scaledDimensions(sourceWidthPx: 2560, sourceHeightPx: 1600, maxWidthPx: 960)

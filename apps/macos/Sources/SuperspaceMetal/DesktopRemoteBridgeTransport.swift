@@ -49,9 +49,40 @@ final class DesktopRemoteBridgeTransport: @unchecked Sendable {
     private let onSessionDisconnected: @Sendable (_ connGen: UInt64) -> Void
     private let isConnectionValid: @Sendable (_ connGen: UInt64) -> Bool
 
+    private final class PendingRespondSlot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled: Bool = false
+        private var task: Task<Void, Never>?
+
+        var isCancelled: Bool {
+            lock.withLock { cancelled }
+        }
+
+        func attach(task: Task<Void, Never>) {
+            let shouldCancelNow: Bool = lock.withLock {
+                self.task = task
+                return cancelled
+            }
+            if shouldCancelNow {
+                task.cancel()
+            }
+        }
+
+        func cancel() {
+            let toCancel: Task<Void, Never>? = lock.withLock {
+                cancelled = true
+                let t = task
+                task = nil
+                return t
+            }
+            toCancel?.cancel()
+        }
+    }
+
     private let lock = NSLock()
     private var running: Bool = false
     private var loopTask: Task<Void, Never>?
+    private var activeRespondSlots: [UUID: PendingRespondSlot] = [:]
     private let session: URLSession
     private let redirectDelegate: RemoteBridgeNoRedirectDelegate
 
@@ -108,15 +139,37 @@ final class DesktopRemoteBridgeTransport: @unchecked Sendable {
         }
     }
 
-    /// Immediately stops the remote Tailscale supervision loop and cancels any in-flight poll request.
+    /// Immediately stops the remote Tailscale supervision loop and cancels any in-flight poll or respond tasks.
     func stop() {
-        let taskToCancel: Task<Void, Never>? = lock.withLock {
+        let (taskToCancel, slotsToCancel): (Task<Void, Never>?, [PendingRespondSlot]) = lock.withLock {
             running = false
             let t = loopTask
             loopTask = nil
-            return t
+            let slots = Array(activeRespondSlots.values)
+            activeRespondSlots.removeAll()
+            return (t, slots)
         }
         taskToCancel?.cancel()
+        for slot in slotsToCancel {
+            slot.cancel()
+        }
+    }
+
+    private func cancelAllActiveRespondTasks() {
+        let slotsToCancel: [PendingRespondSlot] = lock.withLock {
+            let slots = Array(activeRespondSlots.values)
+            activeRespondSlots.removeAll()
+            return slots
+        }
+        for slot in slotsToCancel {
+            slot.cancel()
+        }
+    }
+
+    private func removeRespondSlot(_ id: UUID) {
+        lock.withLock {
+            _ = activeRespondSlots.removeValue(forKey: id)
+        }
     }
 
     /// Cancels the current remote poll session so it re-registers cleanly against the new host URL.
@@ -167,6 +220,7 @@ final class DesktopRemoteBridgeTransport: @unchecked Sendable {
 
             await pollLoop(baseURL: validatedBase, origin: origin, connGen: connGen)
 
+            cancelAllActiveRespondTasks()
             onSessionDisconnected(connGen)
 
             if isRunning() && !Task.isCancelled {
@@ -217,14 +271,14 @@ final class DesktopRemoteBridgeTransport: @unchecked Sendable {
                 if let dict = parsed as? [String: Any] {
                     if let messages = dict["messages"] as? [[String: Any]] {
                         for msg in messages {
-                            handleRemoteMessage(msg, baseURL: baseURL, origin: origin, connGen: connGen)
+                            handleRemoteMessage(msg, baseURL: baseURL, origin: origin, secret: secret, connGen: connGen)
                         }
                     } else {
-                        handleRemoteMessage(dict, baseURL: baseURL, origin: origin, connGen: connGen)
+                        handleRemoteMessage(dict, baseURL: baseURL, origin: origin, secret: secret, connGen: connGen)
                     }
                 } else if let list = parsed as? [[String: Any]] {
                     for msg in list {
-                        handleRemoteMessage(msg, baseURL: baseURL, origin: origin, connGen: connGen)
+                        handleRemoteMessage(msg, baseURL: baseURL, origin: origin, secret: secret, connGen: connGen)
                     }
                 }
             } catch is CancellationError {
@@ -242,6 +296,7 @@ final class DesktopRemoteBridgeTransport: @unchecked Sendable {
         _ obj: [String: Any],
         baseURL: URL,
         origin: String,
+        secret: String,
         connGen: UInt64
     ) {
         let op = obj["op"] as? String ?? ""
@@ -260,17 +315,42 @@ final class DesktopRemoteBridgeTransport: @unchecked Sendable {
            !method.isEmpty {
             let params = (obj["params"] as? [String: Any]) ?? [:]
             onRPCRequest(reqId, method, params, connGen) { [weak self] ok, result, error in
-                guard let self else { return }
-                Task { [weak self] in
+                guard let self else {
+                    if let dict = result as? [String: Any] {
+                        DesktopObserver.unlinkTempImageIfPresent(dict["imagePath"] as? String)
+                    }
+                    return
+                }
+                let respondTaskId = UUID()
+                let slot = PendingRespondSlot()
+                let registered: Bool = self.lock.withLock {
+                    guard self.running, self.isConnectionValid(connGen) else { return false }
+                    self.activeRespondSlots[respondTaskId] = slot
+                    return true
+                }
+                guard registered else {
+                    if let dict = result as? [String: Any] {
+                        DesktopObserver.unlinkTempImageIfPresent(dict["imagePath"] as? String)
+                    }
+                    return
+                }
+                let respondTask = Task<Void, Never> { [weak self] in
+                    defer {
+                        self?.removeRespondSlot(respondTaskId)
+                    }
                     await self?.sendRespond(
                         baseURL: baseURL,
                         origin: origin,
+                        secret: secret,
+                        connGen: connGen,
+                        slot: slot,
                         reqId: reqId,
                         ok: ok,
                         result: result,
                         error: error
                     )
                 }
+                slot.attach(task: respondTask)
             }
         }
     }
@@ -299,30 +379,62 @@ final class DesktopRemoteBridgeTransport: @unchecked Sendable {
     private func sendRespond(
         baseURL: URL,
         origin: String,
+        secret: String,
+        connGen: UInt64,
+        slot: PendingRespondSlot,
         reqId: String,
         ok: Bool,
         result: Any?,
         error: DesktopAXError?
     ) async {
-        // Hydrate any local ephemeral `imagePath` into bounded `imageBase64` for remote Tailscale transport
-        // and immediately unlink the local ephemeral file so it never leaks.
+        // Hydrate any local ephemeral `imagePath` into bounded `imageBase64` for remote Tailscale transport,
+        // ALWAYS strip `imagePath` so local filesystem paths never leave this Mac, unlink the local file
+        // immediately, and FAIL CLOSED if reading the ephemeral file fails.
         var tempPathToUnlink: String? = nil
+        var effectiveOK = ok
+        var effectiveError = error
         var wireResult: Any? = result
-        if ok, var dict = result as? [String: Any], let imgPath = dict["imagePath"] as? String {
+
+        if var dict = result as? [String: Any], let imgPath = dict["imagePath"] as? String {
             tempPathToUnlink = imgPath
-            if dict["imageBase64"] == nil,
-               let data = Self.readBoundedTempImage(atPath: imgPath) {
-                dict["imageBase64"] = data.base64EncodedString()
-                wireResult = dict
+            dict.removeValue(forKey: "imagePath")
+            if effectiveOK {
+                if dict["imageBase64"] == nil {
+                    if let data = Self.readBoundedTempImage(atPath: imgPath) {
+                        dict["imageBase64"] = data.base64EncodedString()
+                        if dict["bytes"] == nil {
+                            dict["bytes"] = data.count
+                        }
+                        wireResult = dict
+                    } else {
+                        effectiveOK = false
+                        wireResult = nil
+                        effectiveError = DesktopAXError(
+                            status: 500,
+                            code: "ephemeral_image_unavailable",
+                            message: "Failed to read ephemeral desktop image for remote Tailscale handoff."
+                        )
+                    }
+                } else {
+                    wireResult = dict
+                }
+            } else {
+                wireResult = nil
             }
         }
         defer {
             DesktopObserver.unlinkTempImageIfPresent(tempPathToUnlink)
         }
 
-        guard DesktopRemoteOriginValidator.isRemoteTailscaleHost(baseURL),
-              let secret = secretProvider(),
+        // Strict (connGen, destinationOrigin, pairingSecret) binding: never deliver stale/cross-host responses!
+        guard !slot.isCancelled,
+              !Task.isCancelled,
+              isRunning(),
+              isConnectionValid(connGen),
+              DesktopRemoteOriginValidator.isRemoteTailscaleHost(baseURL),
+              DesktopRemoteOriginValidator.normalizedOrigin(hostURLProvider()) == origin,
               !secret.isEmpty,
+              secretProvider() == secret,
               let url = URL(string: "/api/desktop/remote/respond", relativeTo: baseURL) else {
             return
         }
@@ -330,15 +442,15 @@ final class DesktopRemoteBridgeTransport: @unchecked Sendable {
         var body: [String: Any] = [
             "deviceId": deviceId,
             "reqId": reqId,
-            "ok": ok
+            "ok": effectiveOK
         ]
-        if ok, let wireResult {
+        if effectiveOK, let wireResult {
             body["result"] = wireResult
-        } else if let error {
-            body["error"] = error.message
-            body["status"] = error.status
-            body["code"] = error.code
-        } else if !ok {
+        } else if let effectiveError {
+            body["error"] = effectiveError.message
+            body["status"] = effectiveError.status
+            body["code"] = effectiveError.code
+        } else if !effectiveOK {
             body["error"] = "Remote desktop RPC failed."
             body["status"] = 502
             body["code"] = "desktop_rpc_failed"

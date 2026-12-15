@@ -717,7 +717,8 @@ final class DesktopObserver: @unchecked Sendable {
             }
         }
 
-        guard let finalEncoded = encoded else {
+        guard let finalEncoded = encoded,
+              finalEncoded.data.count <= DesktopPeekSizing.maxAllowedBytes else {
             throw DesktopAXError(
                 status: 413,
                 code: "image_too_large",

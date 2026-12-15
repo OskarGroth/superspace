@@ -162,9 +162,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
                 )
             },
             onReleaseAllEvent: { [weak self] _ in
-                guard let self else { return }
-                self.executor.ariCursor.hide(animated: false)
-                self.executor.releaseAll()
+                self?.handleReleaseAllEvent()
             },
             onRPCRequest: { [weak self] reqId, method, params, connGen, respond in
                 self?.dispatchRemoteRPC(reqId: reqId, method: method, params: params, connGen: connGen, respond: respond)
@@ -303,6 +301,17 @@ final class DesktopBridgeClient: @unchecked Sendable {
         for slot in slots {
             slot.cancel()
         }
+    }
+
+    /// Unified `release_all` handler for both local Unix socket and remote Tailscale transports:
+    /// cancels all pending RPC tasks, aborts any in-flight executor action (bumping `cancelGeneration`),
+    /// hides Ari's cursor, clears desktop ink + deictic freeze, and releases all owned synthetic inputs.
+    private func handleReleaseAllEvent() {
+        cancelAllActiveRPCTasks()
+        executor.cancelInFlightActions()
+        executor.ariCursor.hide(animated: false)
+        executor.inkOverlay.clear(animated: false)
+        executor.releaseAll()
     }
 
     // MARK: - Periodic Orphan Sweep Timer
@@ -493,8 +502,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
         if op == "event",
            let eventName = obj["event"] as? String,
            eventName == "release_all" {
-            executor.ariCursor.hide(animated: false)
-            executor.releaseAll()
+            handleReleaseAllEvent()
             return
         }
 
@@ -1111,13 +1119,14 @@ final class DesktopBridgeClient: @unchecked Sendable {
         }
         try DesktopAXInspector.assertNotSecureInput()
 
+        let clampedMaxBytes = DesktopPeekSizing.clampMaxBytes(requestedMaxBytes)
         let peekFile = try await observer.capturePeekJPEG(
             pid: pid,
             windowId: windowId,
             bundleId: bundleId,
             appName: appName,
             posture: posture,
-            maxBytes: requestedMaxBytes
+            maxBytes: clampedMaxBytes
         )
 
         if slot.isCancelled || Task.isCancelled || !isConnectionGenerationValid(connGen) {

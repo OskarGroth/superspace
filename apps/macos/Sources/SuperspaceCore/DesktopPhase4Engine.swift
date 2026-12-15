@@ -648,11 +648,13 @@ public struct DesktopPeekPlan: Equatable, Sendable, Codable {
 public enum DesktopPeekSizing {
     public static let defaultMaxBytes: Int = 262_144
     public static let minMaxBytes: Int = 16_384
-    public static let maxAllowedBytes: Int = 1_500_000
+    /// Hard ceiling of `256 KB` (`262_144` bytes) regardless of caller-supplied `maxBytes`.
+    public static let maxAllowedBytes: Int = 262_144
     public static let defaultMaxWidthPx: Int = 960
     public static let minScaledDimensionPx: Int = 64
 
-    /// Clamps a requested byte budget to `[16 KB, 1.5 MB]`, defaulting to `256 KB` (`262_144` bytes).
+    /// Clamps a requested byte budget strictly to `[16 KB, 256 KB]` (`[16_384, 262_144]`),
+    /// defaulting to `256 KB` (`262_144` bytes).
     public static func clampMaxBytes(_ requested: Int?) -> Int {
         guard let requested else { return defaultMaxBytes }
         return max(minMaxBytes, min(maxAllowedBytes, requested))
@@ -691,10 +693,8 @@ public enum DesktopPeekSizing {
             initialMaxWidth = 640
         } else if budget <= 131_072 {
             initialMaxWidth = 768
-        } else if budget <= defaultMaxBytes {
-            initialMaxWidth = defaultMaxWidthPx
         } else {
-            initialMaxWidth = 1280
+            initialMaxWidth = defaultMaxWidthPx
         }
 
         let base = scaledDimensions(sourceWidthPx: srcW, sourceHeightPx: srcH, maxWidthPx: initialMaxWidth)
