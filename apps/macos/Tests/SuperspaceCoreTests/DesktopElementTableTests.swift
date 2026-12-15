@@ -285,22 +285,130 @@ final class DesktopElementTableTests: XCTestCase {
         XCTAssertFalse(DesktopTargetDenylist.isSecureRole("AXTextField", subrole: "AXSearchField"))
     }
 
-    // MARK: - 6. DesktopBridgePaths & Wire Codable Parity
+    // MARK: - 6. DesktopBridgePaths, Host Binding, Cache Key, Scroll Geometry & Checked Int Parsing
 
-    func testBridgeSocketPathResolutionAndTokenValidation() {
+    func testBridgeSocketPathResolutionAndTrailingSlashSHA1Parity() {
         let shortDir = "/tmp/ss-short"
         XCTAssertEqual(DesktopBridgePaths.socketPath(stateDir: shortDir), "/tmp/ss-short/desktop-exec.sock")
         XCTAssertEqual(DesktopBridgePaths.tokenPath(stateDir: shortDir), "/tmp/ss-short/desktop-exec.token")
 
-        let longDir = "/Users/example/Library/Application Support/Superspace Dev/very-long-workspace-folder-name/port-4317"
-        let resolved = DesktopBridgePaths.socketPath(stateDir: longDir, tmpdirOverride: "/tmp")
-        XCTAssertTrue(resolved.utf8.count <= DesktopBridgePaths.maxSocketPathBytes)
-        XCTAssertEqual(resolved, "/tmp/ss-d-923b3d97d7a0/exec.sock")
+        // Parity with `server/desktopBridge.ts` (`createHash('sha1').update(stateDir)` verbatim):
+        let longDirNoSlash = "/Users/example/Library/Application Support/Superspace Dev/very-long-workspace-folder-name/port-4317"
+        let resolvedNoSlash = DesktopBridgePaths.socketPath(stateDir: longDirNoSlash, tmpdirOverride: "/tmp")
+        XCTAssertTrue(resolvedNoSlash.utf8.count <= DesktopBridgePaths.maxSocketPathBytes)
+        XCTAssertEqual(resolvedNoSlash, "/tmp/ss-d-923b3d97d7a0/exec.sock")
+
+        let longDirTrailingSlash = longDirNoSlash + "/"
+        let resolvedTrailingSlash = DesktopBridgePaths.socketPath(stateDir: longDirTrailingSlash, tmpdirOverride: "/tmp")
+        XCTAssertTrue(resolvedTrailingSlash.utf8.count <= DesktopBridgePaths.maxSocketPathBytes)
+        XCTAssertEqual(resolvedTrailingSlash, "/tmp/ss-d-3e3dda03fd6f/exec.sock")
 
         let validToken = String(repeating: "a1b2c3d4", count: 8)
         XCTAssertTrue(DesktopBridgePaths.isValidHexToken(validToken))
         XCTAssertFalse(DesktopBridgePaths.isValidHexToken(validToken.uppercased()))
         XCTAssertFalse(DesktopBridgePaths.isValidHexToken("too-short"))
+    }
+
+    func testStrictHostToSocketBindingPreventsDevFallbackAndRemoteBridging() {
+        let appSupport = "/Users/example/Library/Application Support"
+
+        // 1. Dev port (PORT != 4317) MUST NEVER fall back to production `Superspace`.
+        let devURL = URL(string: "http://localhost:4399")!
+        let devCandidates = DesktopBridgeHostBinding.candidateStateDirs(
+            hostURL: devURL,
+            explicitStateDir: nil,
+            appSupportDir: appSupport
+        )
+        XCTAssertEqual(devCandidates, ["\(appSupport)/Superspace Dev/port-4399"])
+        XCTAssertFalse(devCandidates.contains("\(appSupport)/Superspace"))
+
+        // 2. Production port 4317 resolves production first, then dev-4317.
+        let prodURL = URL(string: "http://127.0.0.1:4317")!
+        let prodCandidates = DesktopBridgeHostBinding.candidateStateDirs(
+            hostURL: prodURL,
+            explicitStateDir: nil,
+            appSupportDir: appSupport
+        )
+        XCTAssertEqual(prodCandidates, [
+            "\(appSupport)/Superspace",
+            "\(appSupport)/Superspace Dev/port-4317"
+        ])
+
+        // 3. Non-loopback / remote Tailscale host MUST be rejected EVEN WHEN explicitStateDir is set!
+        let remoteURL = URL(string: "https://mac-studio.tailnet-abc.ts.net:4317")!
+        XCTAssertFalse(DesktopBridgeHostBinding.isLoopbackHost(remoteURL))
+        XCTAssertEqual(
+            DesktopBridgeHostBinding.candidateStateDirs(
+                hostURL: remoteURL,
+                explicitStateDir: "/tmp/custom-state",
+                appSupportDir: appSupport
+            ),
+            []
+        )
+
+        // 4. Loopback host with explicitStateDir uses strictly that stateDir.
+        let explicitCandidates = DesktopBridgeHostBinding.candidateStateDirs(
+            hostURL: URL(string: "http://[::1]:4399")!,
+            explicitStateDir: "/tmp/custom-state",
+            appSupportDir: appSupport
+        )
+        XCTAssertEqual(explicitCandidates, ["/tmp/custom-state"])
+    }
+
+    func testElementCacheKeyBindsStrictlyToGrantAndFrame() {
+        XCTAssertNil(DesktopElementCacheKey(grantId: nil, frameId: "frame-1"))
+        XCTAssertNil(DesktopElementCacheKey(grantId: "   ", frameId: "frame-1"))
+        XCTAssertNil(DesktopElementCacheKey(grantId: "grant-a", frameId: nil))
+        XCTAssertNil(DesktopElementCacheKey(grantId: "grant-a", frameId: ""))
+
+        let keyA = DesktopElementCacheKey(grantId: "grant-a", frameId: "frame-1")
+        let keyB = DesktopElementCacheKey(grantId: "grant-b", frameId: "frame-1")
+        XCTAssertNotNil(keyA)
+        XCTAssertNotNil(keyB)
+        XCTAssertNotEqual(keyA, keyB)
+    }
+
+    func testScrollGeometryConvertsWindowLocalToGlobalQuartzPoints() {
+        let winFrame = CGRect(x: 300, y: 120, width: 800, height: 600)
+
+        // Omitted coords -> window center in global screen points.
+        XCTAssertEqual(
+            DesktopScrollGeometry.windowLocalToGlobal(localX: nil, localY: nil, windowFrame: winFrame),
+            CGPoint(x: 700, y: 420)
+        )
+
+        // Window-local (50, 80) -> global Quartz (350, 200).
+        XCTAssertEqual(
+            DesktopScrollGeometry.windowLocalToGlobal(localX: 50, localY: 80, windowFrame: winFrame),
+            CGPoint(x: 350, y: 200)
+        )
+
+        // Out-of-bounds or partial coordinates -> rejected (nil).
+        XCTAssertNil(DesktopScrollGeometry.windowLocalToGlobal(localX: -1, localY: 20, windowFrame: winFrame))
+        XCTAssertNil(DesktopScrollGeometry.windowLocalToGlobal(localX: 801, localY: 20, windowFrame: winFrame))
+        XCTAssertNil(DesktopScrollGeometry.windowLocalToGlobal(localX: 50, localY: nil, windowFrame: winFrame))
+    }
+
+    func testCheckedIntegerParsingRejectsOverflowBooleansAndFloats() {
+        XCTAssertEqual(DesktopIntegerParsing.parsePID(42), 42)
+        XCTAssertEqual(DesktopIntegerParsing.parseWindowID(12345), 12345)
+        XCTAssertEqual(DesktopIntegerParsing.parseElementRef(1), 1)
+
+        // Reject zero/negative, overflow, booleans, fractional floats without trapping!
+        XCTAssertNil(DesktopIntegerParsing.parsePID(0))
+        XCTAssertNil(DesktopIntegerParsing.parsePID(-5))
+        XCTAssertNil(DesktopIntegerParsing.parsePID(Int64(Int32.max) + 1))
+        XCTAssertNil(DesktopIntegerParsing.parsePID(true))
+        XCTAssertNil(DesktopIntegerParsing.parsePID(12.5))
+
+        XCTAssertNil(DesktopIntegerParsing.parseWindowID(0))
+        XCTAssertNil(DesktopIntegerParsing.parseWindowID(-1))
+        XCTAssertNil(DesktopIntegerParsing.parseWindowID(Int64(UInt32.max) + 1))
+        XCTAssertNil(DesktopIntegerParsing.parseWindowID(false))
+
+        XCTAssertNil(DesktopIntegerParsing.parseElementRef(0))
+        XCTAssertNil(DesktopIntegerParsing.parseElementRef(-3))
+        XCTAssertNil(DesktopIntegerParsing.parseElementRef(true))
     }
 
     func testFrameFenceCodableRoundTrip() throws {

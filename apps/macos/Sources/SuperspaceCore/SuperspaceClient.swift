@@ -774,6 +774,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         let updateMain = { [weak self] in
             guard let self, let s = self.state else { return }
             s.hostURL = newURL
+            s.desktopControlActive = false
+            s.activeDesktopGrantSummary = nil
+            self.onHostURLChanged?(newURL)
             s.approvedSwiftPMPackageTargets = []
             s.swiftuiProjectPreviews = []
             s.selectedSwiftUIProjectPreviewId = nil
@@ -3500,17 +3503,40 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Optional hook invoked on the main queue whenever the active host URL switches cleanly.
+    public var onHostURLChanged: ((URL) -> Void)?
+
     /// Triggers an immediate host-side Embodied Desktop emergency stop (`POST /api/desktop/stop`),
-    /// revoking all active desktop grants across sessions.
-    public func triggerDesktopEmergencyStop(reason: String = "human_emergency_stop") {
+    /// revoking all active desktop grants across sessions. Reports whether the host confirmed 2xx.
+    public func triggerDesktopEmergencyStop(
+        reason: String = "human_emergency_stop",
+        completion: ((Bool) -> Void)? = nil
+    ) {
         Task { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                completion?(false)
+                return
+            }
             if self.verifiedSecret == nil {
                 await self.verifyPairingSecret()
             }
-            guard let url = URL(string: "/api/desktop/stop", relativeTo: self.baseURL) else { return }
+            guard let url = URL(string: "/api/desktop/stop", relativeTo: self.baseURL) else {
+                completion?(false)
+                return
+            }
             let req = self.makeAuthenticatedPost(url: url, body: ["reason": reason])
-            _ = try? await self.session.data(for: req)
+            do {
+                let (_, response) = try await self.session.data(for: req)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let ok = (200..<300).contains(status)
+                if !ok {
+                    fputs("[Superspace] POST /api/desktop/stop returned HTTP \(status); keeping local emergency suspension latched.\n", stderr)
+                }
+                completion?(ok)
+            } catch {
+                fputs("[Superspace] POST /api/desktop/stop failed (\(error.localizedDescription)); keeping local emergency suspension latched.\n", stderr)
+                completion?(false)
+            }
         }
     }
 

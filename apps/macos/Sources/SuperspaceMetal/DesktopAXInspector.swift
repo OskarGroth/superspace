@@ -19,18 +19,20 @@ struct DesktopAXError: Error, Sendable {
     }
 }
 
-/// Observation result produced by `DesktopAXInspector` and cached for follow-up `#ref` actions.
+/// Observation result produced by `DesktopAXInspector` and cached strictly by `(grantId, frameId)`.
 struct DesktopAXObservedFrame {
     let fence: DesktopFrameFence
     let elements: [DesktopElementInfo]
     let windowFramePt: CGRect?
 }
 
-/// External-app macOS Accessibility (`AXUIElement`) tree walker scoped strictly to `(pid, optional windowId)`.
+/// External-app macOS Accessibility (`AXUIElement`) tree walker scoped strictly to `(grantId, pid, optional windowId)`.
 ///
 /// Security & safety invariants:
 /// - Refuses `Superspace` own PID and every target on `DesktopTargetDenylist` (fail-closed).
-/// - Refuses observation whenever `IsSecureEventInputEnabled()` is active.
+/// - Centralizes and enforces `IsSecureEventInputEnabled()` checks via `assertNotSecureInput()`.
+/// - Strictly fail-closed when `windowId != nil`: never falls back to focused/main/first window or app root.
+/// - Keys cached element tables strictly by `(grantId, frameId)` with a 60s TTL; never shares refs across grants.
 /// - Completely redacts `AXSecureTextField` and password subroles — NEVER reads `kAXValueAttribute` on them.
 /// - Excludes live typed text from editable field `name` so typing into a field never invalidates its snapshot.
 final class DesktopAXInspector: @unchecked Sendable {
@@ -40,7 +42,7 @@ final class DesktopAXInspector: @unchecked Sendable {
     }
 
     private struct CachedFrame {
-        let frameId: String
+        let key: DesktopElementCacheKey
         let pid: Int32
         let windowId: UInt32?
         let windowFramePt: CGRect?
@@ -73,9 +75,10 @@ final class DesktopAXInspector: @unchecked Sendable {
 
     private let lock = NSLock()
     private var axRevisionCounter: Int = 0
-    private var frameRingOrder: [String] = []
-    private var framesById: [String: CachedFrame] = [:]
-    private let maxCachedFrames: Int = 12
+    private var frameRingOrder: [DesktopElementCacheKey] = []
+    private var framesByKey: [DesktopElementCacheKey: CachedFrame] = [:]
+    private let maxCachedFrames: Int = 16
+    private let cacheTTLSeconds: TimeInterval = 60.0
     private let maxWalkDepth: Int = 14
     private let maxVisitedNodes: Int = 1200
     private let maxCollectedCandidates: Int = 400
@@ -85,9 +88,55 @@ final class DesktopAXInspector: @unchecked Sendable {
         IsSecureEventInputEnabled()
     }
 
+    /// Centralized fail-closed guard invoked before every AX inspection, mutation, scroll, and screenshot capture.
+    static func assertNotSecureInput() throws {
+        if isSecureEventInputActive() {
+            throw DesktopAXError(
+                status: 403,
+                code: "secure_input_active",
+                message: "Refusing desktop control while macOS Secure Event Input is active."
+            )
+        }
+    }
+
     /// Returns `true` when Accessibility permission is granted to this process.
     static func isAccessibilityTrusted() -> Bool {
         AXIsProcessTrusted()
+    }
+
+    /// Resolves the target PID from an optional explicit `pid` and/or `windowId` (supporting window-only grants).
+    /// Fails closed if neither is provided, if `windowId` cannot be resolved via `CGWindowListCopyWindowInfo`,
+    /// or if the window's owner PID disagrees with an explicit `pid`.
+    static func resolveTargetPID(explicitPid: Int32?, windowId: UInt32?) throws -> Int32 {
+        if let wid = windowId {
+            let ownerPid = cgWindowOwnerPID(windowId: wid)
+            if let expPid = explicitPid {
+                if let ownerPid, ownerPid != expPid {
+                    throw DesktopAXError(
+                        status: 409,
+                        code: "pid_mismatch",
+                        message: "Window \(wid) is owned by PID \(ownerPid), not granted PID \(expPid)."
+                    )
+                }
+                return expPid
+            }
+            guard let ownerPid, ownerPid > 0 else {
+                throw DesktopAXError(
+                    status: 404,
+                    code: "window_not_found",
+                    message: "Granted window \(wid) could not be resolved to a running process."
+                )
+            }
+            return ownerPid
+        }
+        guard let expPid = explicitPid, expPid > 0 else {
+            throw DesktopAXError(
+                status: 400,
+                code: "invalid_target",
+                message: "Desktop request requires a valid positive pid or windowId."
+            )
+        }
+        return expPid
     }
 
     /// Validates that `(pid, bundleId, appName)` is neither Superspace itself nor on the permanent denylist.
@@ -113,9 +162,19 @@ final class DesktopAXInspector: @unchecked Sendable {
         return (resolvedBundle, resolvedName)
     }
 
-    /// Walks the visible Accessibility tree for `(pid, optional windowId)`, builds a deterministic
-    /// `#1..#150` `DesktopElementTable`, and retains the live `(AXUIElement, DesktopElementSnapshot)` map.
+    /// Clears all cached AX element frames (e.g., on bridge disconnect or host switch).
+    func invalidateAllCachedFrames() {
+        lock.withLock {
+            frameRingOrder.removeAll()
+            framesByKey.removeAll()
+        }
+    }
+
+    /// Walks the visible Accessibility tree for `(grantId, pid, optional windowId)`, builds a deterministic
+    /// `#1..#150` `DesktopElementTable`, and retains the live `(AXUIElement, DesktopElementSnapshot)` map
+    /// strictly keyed by `(grantId, frameId)`.
     func observe(
+        grantId: String,
         pid: Int32,
         windowId: UInt32?,
         deviceId: String,
@@ -124,15 +183,14 @@ final class DesktopAXInspector: @unchecked Sendable {
         scaleFactor: Double,
         maxElements: Int = DesktopElementOrdering.defaultLimit
     ) throws -> DesktopAXObservedFrame {
-        _ = try Self.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
-
-        if Self.isSecureEventInputActive() {
-            throw DesktopAXError(
-                status: 403,
-                code: "secure_input_active",
-                message: "Refusing desktop observation while macOS Secure Event Input is active."
-            )
+        let cleanGrantId = grantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanGrantId.isEmpty else {
+            throw DesktopAXError(status: 400, code: "invalid_grant", message: "observe requires a valid grantId.")
         }
+
+        _ = try Self.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
+        try Self.assertNotSecureInput()
+
         guard Self.isAccessibilityTrusted() else {
             throw DesktopAXError(
                 status: 403,
@@ -147,7 +205,12 @@ final class DesktopAXInspector: @unchecked Sendable {
         // Enable manual accessibility for Electron / Chromium / WebKit apps when supported.
         _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
-        let (rootEl, resolvedWindowId, windowFramePt) = resolveRootElement(appEl: appEl, pid: pid, requestedWindowId: windowId)
+        // Fail closed when a specific windowId was granted and cannot be resolved!
+        let (rootEl, resolvedWindowId, windowFramePt) = try resolveRootElement(
+            appEl: appEl,
+            pid: pid,
+            requestedWindowId: windowId
+        )
 
         var collected: [(AXUIElement, DesktopElementSnapshot)] = []
         collected.reserveCapacity(160)
@@ -203,6 +266,8 @@ final class DesktopAXInspector: @unchecked Sendable {
             }
         }
 
+        try Self.assertNotSecureInput()
+
         let snapshots = collected.map { $0.1 }
         let ordered = DesktopElementOrdering.orderWithIndices(snapshots, limit: maxElements)
 
@@ -215,11 +280,15 @@ final class DesktopAXInspector: @unchecked Sendable {
         }
 
         let frameId = "frame-\(UUID().uuidString.lowercased().prefix(12))"
+        guard let cacheKey = DesktopElementCacheKey(grantId: cleanGrantId, frameId: frameId) else {
+            throw DesktopAXError(status: 500, code: "cache_key_failed", message: "Failed to build element cache key.")
+        }
+
         let revision: Int = lock.withLock {
             axRevisionCounter += 1
             let rev = axRevisionCounter
             let cached = CachedFrame(
-                frameId: frameId,
+                key: cacheKey,
                 pid: pid,
                 windowId: resolvedWindowId,
                 windowFramePt: windowFramePt,
@@ -227,11 +296,11 @@ final class DesktopAXInspector: @unchecked Sendable {
                 byNumber: byNumber,
                 capturedAt: Date()
             )
-            framesById[frameId] = cached
-            frameRingOrder.append(frameId)
+            framesByKey[cacheKey] = cached
+            frameRingOrder.append(cacheKey)
             while frameRingOrder.count > maxCachedFrames {
                 let oldest = frameRingOrder.removeFirst()
-                framesById.removeValue(forKey: oldest)
+                framesByKey.removeValue(forKey: oldest)
             }
             return rev
         }
@@ -253,33 +322,39 @@ final class DesktopAXInspector: @unchecked Sendable {
         )
     }
 
-    /// Looks up a previously observed `#ref` entry by exact `frameId` (or latest frame for `(pid, windowId)` when `frameId` is nil).
+    /// Strict fail-closed element lookup keyed by `(grantId, frameId)`, validating TTL, `pid`, AND `expectedWindowId`.
+    /// Rejects missing/unresolved/expired `frameId` or mismatched `grantId`/`pid`/`windowId` — never falls back!
     func lookupElement(
+        grantId: String,
         frameId: String?,
         ref: Int,
         expectedPid: Int32,
         expectedWindowId: UInt32?
     ) throws -> (entry: CachedElementEntry, windowFramePt: CGRect?) {
+        guard let cacheKey = DesktopElementCacheKey(grantId: grantId, frameId: frameId) else {
+            throw DesktopAXError(
+                status: 409,
+                code: "stale_target",
+                message: "stale_target: explicit frameId bound to the active grant is required; call desktop_observe first."
+            )
+        }
+
+        let now = Date()
         let cached: CachedFrame? = lock.withLock {
-            if let fid = frameId?.trimmingCharacters(in: .whitespacesAndNewlines), !fid.isEmpty {
-                return framesById[fid]
+            guard let frame = framesByKey[cacheKey] else { return nil }
+            if now.timeIntervalSince(frame.capturedAt) > cacheTTLSeconds {
+                framesByKey.removeValue(forKey: cacheKey)
+                frameRingOrder.removeAll(where: { $0 == cacheKey })
+                return nil
             }
-            for fid in frameRingOrder.reversed() {
-                if let frame = framesById[fid], frame.pid == expectedPid {
-                    if let expWin = expectedWindowId, let frameWin = frame.windowId, frameWin != expWin {
-                        continue
-                    }
-                    return frame
-                }
-            }
-            return nil
+            return frame
         }
 
         guard let frame = cached else {
             throw DesktopAXError(
                 status: 409,
                 code: "stale_target",
-                message: "stale_target: no cached observation frame matches frameId; call desktop_observe first."
+                message: "stale_target: frame \(cacheKey.frameId) is unknown, expired, or belongs to another grant."
             )
         }
         guard frame.pid == expectedPid else {
@@ -289,48 +364,69 @@ final class DesktopAXInspector: @unchecked Sendable {
                 message: "stale_target: pid_changed"
             )
         }
+        if let expWin = expectedWindowId {
+            guard frame.windowId == expWin else {
+                throw DesktopAXError(
+                    status: 409,
+                    code: "stale_target",
+                    message: "stale_target: window_changed"
+                )
+            }
+        }
         guard let entry = frame.byNumber[ref] else {
             throw DesktopAXError(
                 status: 409,
                 code: "stale_target",
-                message: "stale_target: element #\(ref) not found in frame \(frame.frameId)"
+                message: "stale_target: element #\(ref) not found in frame \(cacheKey.frameId)"
             )
         }
         return (entry, frame.windowFramePt)
     }
 
-    /// Returns the last observed elements for `(frameId / pid)` to power `wait_for_change` diffs.
-    func cachedElements(frameId: String?, pid: Int32, windowId: UInt32?) -> [DesktopElementInfo]? {
-        lock.withLock {
-            if let fid = frameId?.trimmingCharacters(in: .whitespacesAndNewlines), !fid.isEmpty {
-                return framesById[fid]?.elements
-            }
-            for fid in frameRingOrder.reversed() {
-                if let frame = framesById[fid], frame.pid == pid {
-                    if let expWin = windowId, let fWin = frame.windowId, fWin != expWin {
-                        continue
-                    }
-                    return frame.elements
-                }
-            }
+    /// Looks up cached elements strictly for `(grantId, frameId)` matching `(pid, windowId)` (used by `wait_for_change`).
+    func cachedElements(
+        grantId: String,
+        frameId: String?,
+        pid: Int32,
+        windowId: UInt32?
+    ) -> [DesktopElementInfo]? {
+        guard let cacheKey = DesktopElementCacheKey(grantId: grantId, frameId: frameId) else {
             return nil
+        }
+        let now = Date()
+        return lock.withLock {
+            guard let frame = framesByKey[cacheKey] else { return nil }
+            if now.timeIntervalSince(frame.capturedAt) > cacheTTLSeconds {
+                framesByKey.removeValue(forKey: cacheKey)
+                frameRingOrder.removeAll(where: { $0 == cacheKey })
+                return nil
+            }
+            guard frame.pid == pid else { return nil }
+            if let expWin = windowId, frame.windowId != expWin { return nil }
+            return frame.elements
         }
     }
 
-    /// Returns the live window bounds in global macOS points for `(pid, optional windowId)`.
+    /// Returns the live window bounds in global macOS Quartz points for `(pid, optional windowId)`.
+    /// When `windowId != nil`, fails closed (`nil`) if that exact window cannot be resolved.
     func resolveWindowBounds(pid: Int32, windowId: UInt32?) -> CGRect? {
-        if let wid = windowId, let rect = Self.cgWindowBounds(windowId: wid, pid: pid) {
-            return rect
+        if let wid = windowId {
+            if let rect = Self.cgWindowBounds(windowId: wid, pid: pid) {
+                return rect
+            }
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 1.0)
+            return (try? resolveRootElement(appEl: appEl, pid: pid, requestedWindowId: wid))?.frame
         }
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 1.0)
-        let (_, _, frame) = resolveRootElement(appEl: appEl, pid: pid, requestedWindowId: windowId)
-        return frame
+        return (try? resolveRootElement(appEl: appEl, pid: pid, requestedWindowId: nil))?.frame
     }
 
     /// Re-reads the live `DesktopElementSnapshot` of an `AXUIElement` immediately before acting.
     /// Returns `nil` if the element is gone or unreadable; throws `secure_field_denied` if secure.
     func readLiveSnapshot(of element: AXUIElement) throws -> DesktopElementSnapshot? {
+        try Self.assertNotSecureInput()
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else {
             return nil
@@ -352,6 +448,7 @@ final class DesktopAXInspector: @unchecked Sendable {
     /// Reads the live text value (`kAXValueAttribute`) of a non-secure `AXUIElement`.
     /// NEVER reads secure fields (throws `secure_field_denied`).
     func readNonSecureTextValue(of element: AXUIElement) throws -> String? {
+        try Self.assertNotSecureInput()
         let role = Self.copyStringAttribute(element, kAXRoleAttribute)
         let subrole = Self.copyStringAttribute(element, kAXSubroleAttribute)
         if DesktopTargetDenylist.isSecureRole(role, subrole: subrole) {
@@ -375,13 +472,7 @@ final class DesktopAXInspector: @unchecked Sendable {
 
     /// Collects non-secure visible text strings across `(pid, optional windowId)` for `assert_text`.
     func collectVisibleText(pid: Int32, windowId: UInt32?) throws -> [String] {
-        if Self.isSecureEventInputActive() {
-            throw DesktopAXError(
-                status: 403,
-                code: "secure_input_active",
-                message: "Refusing text inspection while macOS Secure Event Input is active."
-            )
-        }
+        try Self.assertNotSecureInput()
         guard Self.isAccessibilityTrusted() else {
             throw DesktopAXError(
                 status: 403,
@@ -392,7 +483,7 @@ final class DesktopAXInspector: @unchecked Sendable {
 
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 1.5)
-        let (rootEl, _, _) = resolveRootElement(appEl: appEl, pid: pid, requestedWindowId: windowId)
+        let (rootEl, _, _) = try resolveRootElement(appEl: appEl, pid: pid, requestedWindowId: windowId)
 
         var texts: [String] = []
         var queue: [(AXUIElement, Int)] = [(rootEl, 0)]
@@ -434,22 +525,26 @@ final class DesktopAXInspector: @unchecked Sendable {
 
     // MARK: - Private AX Helpers
 
+    /// Resolves the AX root element strictly scoped to `requestedWindowId` when non-nil.
+    /// NEVER falls back to focused/main/first window or the entire application when a specific `windowId` was granted!
     private func resolveRootElement(
         appEl: AXUIElement,
         pid: Int32,
         requestedWindowId: UInt32?
-    ) -> (element: AXUIElement, windowId: UInt32?, frame: CGRect?) {
+    ) throws -> (element: AXUIElement, windowId: UInt32?, frame: CGRect?) {
         let windows = Self.copyWindows(appEl)
 
         if let targetWid = requestedWindowId {
+            // 1. Primary exact match via `_AXUIElementGetWindow`.
             for win in windows {
                 if let wid = Self.windowID(of: win), wid == targetWid {
                     let frame = Self.copyFrame(win) ?? Self.cgWindowBounds(windowId: targetWid, pid: pid)
                     return (win, targetWid, frame)
                 }
             }
-            // Fallback: match by CGWindow bounds if `_AXUIElementGetWindow` is unavailable.
-            if let cgRect = Self.cgWindowBounds(windowId: targetWid, pid: pid) {
+            // 2. Fallback only when `_AXUIElementGetWindow` is unavailable: match exact CGWindow bounds for targetWid owned by pid.
+            if Self.axUIElementGetWindow == nil,
+               let cgRect = Self.cgWindowBounds(windowId: targetWid, pid: pid) {
                 for win in windows {
                     if let f = Self.copyFrame(win),
                        abs(f.origin.x - cgRect.origin.x) <= 4,
@@ -460,21 +555,27 @@ final class DesktopAXInspector: @unchecked Sendable {
                     }
                 }
             }
+            // Fail closed: granted windowId could not be matched in the AX tree.
+            throw DesktopAXError(
+                status: 404,
+                code: "window_not_found",
+                message: "Granted window \(targetWid) for PID \(pid) could not be resolved in Accessibility tree."
+            )
         }
 
         if let focused = Self.copyElementAttribute(appEl, kAXFocusedWindowAttribute) {
-            let wid = Self.windowID(of: focused) ?? requestedWindowId
+            let wid = Self.windowID(of: focused)
             return (focused, wid, Self.copyFrame(focused))
         }
         if let mainWin = Self.copyElementAttribute(appEl, kAXMainWindowAttribute) {
-            let wid = Self.windowID(of: mainWin) ?? requestedWindowId
+            let wid = Self.windowID(of: mainWin)
             return (mainWin, wid, Self.copyFrame(mainWin))
         }
         if let first = windows.first {
-            let wid = Self.windowID(of: first) ?? requestedWindowId
+            let wid = Self.windowID(of: first)
             return (first, wid, Self.copyFrame(first))
         }
-        return (appEl, requestedWindowId, nil)
+        return (appEl, nil, nil)
     }
 
     private static func buildSnapshot(
@@ -554,12 +655,25 @@ final class DesktopAXInspector: @unchecked Sendable {
         return wid
     }
 
+    static func cgWindowOwnerPID(windowId: UInt32) -> Int32? {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]] else {
+            return nil
+        }
+        for info in infoList {
+            if let pid = DesktopIntegerParsing.parsePID(info[kCGWindowOwnerPID as String]) {
+                return pid
+            }
+        }
+        return nil
+    }
+
     private static func cgWindowBounds(windowId: UInt32, pid: Int32) -> CGRect? {
         guard let infoList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]] else {
             return nil
         }
         for info in infoList {
-            if let ownerPid = info[kCGWindowOwnerPID as String] as? Int32, ownerPid != pid {
+            guard let ownerPid = DesktopIntegerParsing.parsePID(info[kCGWindowOwnerPID as String]),
+                  ownerPid == pid else {
                 continue
             }
             if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],

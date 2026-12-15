@@ -601,8 +601,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
             if !self.inHarnessMode {
-                self.client.triggerDesktopEmergencyStop(reason: reason)
+                self.client.triggerDesktopEmergencyStop(reason: reason) { [weak self] ok in
+                    self?.desktopBridgeClient?.executor.recordHostEmergencyStopResult(ok: ok)
+                }
             }
+        }
+        client.onHostURLChanged = { [weak self] _ in
+            guard let self else { return }
+            self.state.desktopControlActive = false
+            self.state.activeDesktopGrantSummary = nil
+            self.desktopBridgeClient?.rebindForHostChange()
         }
         let desktopBridge = DesktopBridgeClient(
             deviceId: self.localClientDeviceId,

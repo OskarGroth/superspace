@@ -26,8 +26,9 @@ struct DesktopTCCCapabilities: Equatable, Sendable {
 /// - Installs a lightweight listen-only `CGEventTap` monitoring `keyDown` for **Double-Esc** (`<= 450ms`)
 ///   via the pure-Swift `DesktopDoubleEscDetector`, auto-re-enabling on timeout/user-input disable.
 /// - Exposes `triggerEmergencyStop(reason:)` (used by both Double-Esc and the visible Stop/Revoke UI button)
-///   which immediately cancels in-flight `DesktopActionExecutor` runs, releases any held modifiers,
-///   and notifies the host callback (`POST /api/desktop/stop`).
+///   which immediately suspends `DesktopActionExecutor`, releases ONLY synthetic modifiers owned by
+///   `DesktopActionExecutor` (never synthesizing key-ups for physical user modifiers), cancels active bridge
+///   RPC tasks, and notifies the host callback (`POST /api/desktop/stop`).
 final class DesktopInterruptGuard: @unchecked Sendable {
     private let lock = NSLock()
     private var detector = DesktopDoubleEscDetector()
@@ -36,6 +37,8 @@ final class DesktopInterruptGuard: @unchecked Sendable {
     private var isStarted: Bool = false
 
     weak var actionExecutor: DesktopActionExecutor?
+    /// Invoked immediately (off-main-safe) to cancel in-flight bridge RPC tasks.
+    var onCancelActiveBridgeTasks: (() -> Void)?
     /// Invoked on the main queue whenever an emergency stop triggers (Double-Esc or Stop/Revoke UI).
     var onEmergencyStop: ((_ reason: String) -> Void)?
 
@@ -174,14 +177,14 @@ final class DesktopInterruptGuard: @unchecked Sendable {
 
     // MARK: - Emergency Stop
 
-    /// Immediately cancels any in-flight `DesktopActionExecutor` run, releases any held modifiers,
-    /// and fires `onEmergencyStop` so the Host revokes all desktop grants (`POST /api/desktop/stop`).
+    /// Immediately suspends `DesktopActionExecutor` (releasing strictly synthetic modifiers owned by it),
+    /// cancels in-flight bridge RPC tasks, and fires `onEmergencyStop` (`POST /api/desktop/stop`).
     func triggerEmergencyStop(reason: String = "human_emergency_stop") {
         lock.withLock {
             detector.reset()
         }
-        actionExecutor?.cancelInFlightActions()
-        Self.releaseHeldModifiers()
+        actionExecutor?.suspendForEmergencyStop()
+        onCancelActiveBridgeTasks?()
 
         DispatchQueue.main.async { [weak self] in
             self?.onEmergencyStop?(reason)
@@ -204,27 +207,6 @@ final class DesktopInterruptGuard: @unchecked Sendable {
         }
         if triggered {
             triggerEmergencyStop(reason: "double_esc")
-        }
-    }
-
-    /// Best-effort release of any held synthetic modifier keys (Shift, Control, Option, Command)
-    /// when an emergency stop interrupts desktop automation.
-    private static func releaseHeldModifiers() {
-        let flags = CGEventSource.flagsState(.combinedSessionState)
-        let modifierMask: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
-        guard !flags.intersection(modifierMask).isEmpty else { return }
-
-        let modifierKeys: [(CGEventFlags, CGKeyCode)] = [
-            (.maskCommand, CGKeyCode(kVK_Command)),
-            (.maskShift, CGKeyCode(kVK_Shift)),
-            (.maskAlternate, CGKeyCode(kVK_Option)),
-            (.maskControl, CGKeyCode(kVK_Control))
-        ]
-        for (flag, keyCode) in modifierKeys where flags.contains(flag) {
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) {
-                ev.flags = []
-                ev.post(tap: .cghidEventTap)
-            }
         }
     }
 }

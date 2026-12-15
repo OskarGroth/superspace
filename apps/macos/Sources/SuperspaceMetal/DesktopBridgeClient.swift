@@ -6,13 +6,14 @@ import SuperspaceCore
 /// Pure POSIX Unix domain socket client (`AF_UNIX`, `SOCK_STREAM`) connecting Superspace.app to the
 /// local Host's dedicated token-authenticated desktop execution bridge (`desktop-exec.sock`).
 ///
-/// Protocol parity with `server/desktopBridge.ts`:
-/// - Resolves `<stateDir>/desktop-exec.sock` (falling back to `tmpdir/ss-d-<sha1-12>/exec.sock` when > 96 bytes)
-///   and reads the 64-hex token from `<stateDir>/desktop-exec.token`.
+/// Protocol & safety parity with `server/desktopBridge.ts`:
+/// - Enforces strict host-to-socket binding via `DesktopBridgeHostBinding` (loopback-only even when
+///   `SUPERSPACE_STATE_DIR` is set; dev ports `!= 4317` NEVER fall back to production `Superspace`).
 /// - Sends `{"op":"hello","token":"...","deviceId":"...","capabilities":{...}}\n` on connect.
 /// - Handles `{"op":"req","reqId":"...","method":"list_targets"|"observe"|"act","params":{...}}`
-///   (and legacy `{"id":"...","op":"..."}` fallback) and replies with `{"op":"res","reqId":"...","ok":...}`.
-/// - Graceful exponential reconnect backoff (`1s -> 15s`) with zero crash and zero idle CPU burn.
+///   and replies with `{"op":"res","reqId":"...","ok":...}`.
+/// - Tracks all active RPC `Task`s and cancels/invalidates them immediately on disconnect, host switch,
+///   or emergency stop; unlinks any ephemeral screenshot temp files on error or socket write failure.
 final class DesktopBridgeClient: @unchecked Sendable {
     private static let maxLineBytes: Int = 4 * 1024 * 1024
     private static let initialBackoffSec: Double = 1.0
@@ -37,8 +38,10 @@ final class DesktopBridgeClient: @unchecked Sendable {
     private var running: Bool = false
     private var connected: Bool = false
     private var socketFD: Int32 = -1
+    private var hostGeneration: UInt64 = 0
     private var lastSentCapabilities: DesktopTCCCapabilities?
     private var workerThread: Thread?
+    private var activeRPCTasks: [UUID: Task<Void, Never>] = [:]
     private let writeLock = NSLock()
 
     init(
@@ -60,6 +63,9 @@ final class DesktopBridgeClient: @unchecked Sendable {
         )
         self.interruptGuard = interruptGuard
         self.interruptGuard.actionExecutor = self.executor
+        self.interruptGuard.onCancelActiveBridgeTasks = { [weak self] in
+            self?.cancelAllActiveRPCTasks()
+        }
     }
 
     deinit {
@@ -71,6 +77,8 @@ final class DesktopBridgeClient: @unchecked Sendable {
     }
 
     func start() {
+        DesktopObserver.sweepOrphanedTempImages(force: true)
+
         let shouldLaunch: Bool = lock.withLock {
             if running { return false }
             running = true
@@ -93,12 +101,39 @@ final class DesktopBridgeClient: @unchecked Sendable {
         let fdToClose: Int32 = lock.withLock {
             running = false
             connected = false
+            hostGeneration &+= 1
             let fd = socketFD
             socketFD = -1
             workerThread = nil
             return fd
         }
+        cancelAllActiveRPCTasks()
         executor.cancelInFlightActions()
+        inspector.invalidateAllCachedFrames()
+        if fdToClose >= 0 {
+            _ = Darwin.shutdown(fdToClose, SHUT_RDWR)
+            _ = Darwin.close(fdToClose)
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.onConnectionChanged?(false)
+        }
+    }
+
+    /// Immediately disconnects any existing local socket, cancels in-flight RPCs/actions, invalidates
+    /// cached AX frames, and lets the background loop bind strictly to the newly selected host URL.
+    func rebindForHostChange() {
+        let fdToClose: Int32 = lock.withLock {
+            hostGeneration &+= 1
+            connected = false
+            lastSentCapabilities = nil
+            let fd = socketFD
+            socketFD = -1
+            return fd
+        }
+        cancelAllActiveRPCTasks()
+        executor.cancelInFlightActions()
+        executor.clearEmergencySuspensionLatch()
+        inspector.invalidateAllCachedFrames()
         if fdToClose >= 0 {
             _ = Darwin.shutdown(fdToClose, SHUT_RDWR)
             _ = Darwin.close(fdToClose)
@@ -124,26 +159,54 @@ final class DesktopBridgeClient: @unchecked Sendable {
         }
     }
 
+    func cancelAllActiveRPCTasks() {
+        let tasks: [Task<Void, Never>] = lock.withLock {
+            let values = Array(activeRPCTasks.values)
+            activeRPCTasks.removeAll()
+            return values
+        }
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
     // MARK: - Connection & Read Loop
 
     private func isRunning() -> Bool {
         lock.withLock { running }
     }
 
+    private func currentHostGeneration() -> UInt64 {
+        lock.withLock { hostGeneration }
+    }
+
     private func runLoop() {
         var backoffSec = Self.initialBackoffSec
 
         while isRunning() {
+            let genAtAttempt = currentHostGeneration()
+
             guard let endpoint = resolveLocalBridgeEndpoint() else {
-                sleepInterruptibly(seconds: backoffSec)
-                backoffSec = min(Self.maxBackoffSec, backoffSec * 1.75)
+                sleepInterruptibly(seconds: backoffSec, expectedHostGen: genAtAttempt)
+                backoffSec = (currentHostGeneration() != genAtAttempt)
+                    ? Self.initialBackoffSec
+                    : min(Self.maxBackoffSec, backoffSec * 1.75)
                 continue
             }
 
             let fd = connectUnixSocket(path: endpoint.socketPath)
             guard fd >= 0 else {
-                sleepInterruptibly(seconds: backoffSec)
-                backoffSec = min(Self.maxBackoffSec, backoffSec * 1.75)
+                sleepInterruptibly(seconds: backoffSec, expectedHostGen: genAtAttempt)
+                backoffSec = (currentHostGeneration() != genAtAttempt)
+                    ? Self.initialBackoffSec
+                    : min(Self.maxBackoffSec, backoffSec * 1.75)
+                continue
+            }
+
+            // Re-check host generation right after connect in case host switched mid-connect.
+            guard isRunning() && currentHostGeneration() == genAtAttempt else {
+                _ = Darwin.close(fd)
+                backoffSec = Self.initialBackoffSec
                 continue
             }
 
@@ -157,7 +220,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
 
             guard sendJSONLine(fd: fd, payload: hello) else {
                 _ = Darwin.close(fd)
-                sleepInterruptibly(seconds: backoffSec)
+                sleepInterruptibly(seconds: backoffSec, expectedHostGen: genAtAttempt)
                 backoffSec = min(Self.maxBackoffSec, backoffSec * 1.75)
                 continue
             }
@@ -172,7 +235,12 @@ final class DesktopBridgeClient: @unchecked Sendable {
                 self?.onConnectionChanged?(true)
             }
 
-            readLoop(fd: fd)
+            readLoop(fd: fd, expectedHostGen: genAtAttempt)
+
+            // On disconnect: immediately cancel all in-flight RPCs, abort actions, and clear stale AX cache!
+            cancelAllActiveRPCTasks()
+            executor.cancelInFlightActions()
+            inspector.invalidateAllCachedFrames()
 
             let shouldClose: Bool = lock.withLock {
                 let wasMine = (socketFD == fd)
@@ -191,19 +259,23 @@ final class DesktopBridgeClient: @unchecked Sendable {
             }
 
             if isRunning() {
-                sleepInterruptibly(seconds: backoffSec)
-                backoffSec = min(Self.maxBackoffSec, backoffSec * 1.75)
+                if currentHostGeneration() != genAtAttempt {
+                    backoffSec = Self.initialBackoffSec
+                } else {
+                    sleepInterruptibly(seconds: backoffSec, expectedHostGen: genAtAttempt)
+                    backoffSec = min(Self.maxBackoffSec, backoffSec * 1.75)
+                }
             }
         }
     }
 
-    private func readLoop(fd: Int32) {
+    private func readLoop(fd: Int32, expectedHostGen: UInt64) {
         var lineBuffer = Data()
         lineBuffer.reserveCapacity(4096)
         var chunk = [UInt8](repeating: 0, count: 16_384)
         var lastCapCheck = ProcessInfo.processInfo.systemUptime
 
-        while isRunning() {
+        while isRunning() && currentHostGeneration() == expectedHostGen {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let pollRes = Darwin.poll(&pfd, 1, 250)
             if pollRes < 0 {
@@ -282,9 +354,14 @@ final class DesktopBridgeClient: @unchecked Sendable {
         method: String,
         params: [String: Any]
     ) {
-        Task { [weak self] in
+        let taskId = UUID()
+        let task = Task<Void, Never> { [weak self] in
+            defer {
+                self?.removeActiveTask(taskId)
+            }
             guard let self else { return }
             do {
+                try Task.checkCancellation()
                 let result: Any
                 switch method {
                 case "list_targets":
@@ -293,6 +370,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
                         deviceId: self.deviceId,
                         liveRunnerTarget: runnerTarget
                     )
+                    try Task.checkCancellation()
                     result = ["targets": targets]
 
                 case "observe":
@@ -307,12 +385,31 @@ final class DesktopBridgeClient: @unchecked Sendable {
                     throw DesktopAXError(status: 400, code: "unknown_method", message: "Unsupported desktop RPC method: \(method)")
                 }
 
+                if Task.isCancelled {
+                    if let dict = result as? [String: Any] {
+                        DesktopObserver.unlinkTempImageIfPresent(dict["imagePath"] as? String)
+                    }
+                    return
+                }
+
                 self.sendRPCSuccess(fd: fd, envelope: replyEnvelope, result: result)
+            } catch is CancellationError {
+                return
             } catch let axErr as DesktopAXError {
                 self.sendRPCFailure(fd: fd, envelope: replyEnvelope, status: axErr.status, code: axErr.code, message: axErr.message)
             } catch {
                 self.sendRPCFailure(fd: fd, envelope: replyEnvelope, status: 502, code: "desktop_rpc_failed", message: error.localizedDescription)
             }
+        }
+
+        lock.withLock {
+            activeRPCTasks[taskId] = task
+        }
+    }
+
+    private func removeActiveTask(_ id: UUID) {
+        lock.withLock {
+            _ = activeRPCTasks.removeValue(forKey: id)
         }
     }
 
@@ -326,25 +423,31 @@ final class DesktopBridgeClient: @unchecked Sendable {
     }
 
     private func handleObserve(params: [String: Any]) async throws -> [String: Any] {
-        guard let rawPid = params["pid"] as? Int, rawPid > 0 else {
-            throw DesktopAXError(status: 400, code: "invalid_pid", message: "observe requires a valid target PID.")
+        guard let rawGrantId = params["grantId"] as? String else {
+            throw DesktopAXError(status: 400, code: "invalid_grant", message: "observe requires a valid grantId.")
         }
-        let pid = Int32(rawPid)
-        let windowId: UInt32? = (params["windowId"] as? Int).flatMap { $0 > 0 ? UInt32($0) : nil }
+        let grantId = rawGrantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !grantId.isEmpty else {
+            throw DesktopAXError(status: 400, code: "invalid_grant", message: "observe requires a non-empty grantId.")
+        }
+
+        let explicitPid = DesktopIntegerParsing.parsePID(params["pid"])
+        let windowId = DesktopIntegerParsing.parseWindowID(params["windowId"])
+        if params["pid"] != nil && explicitPid == nil {
+            throw DesktopAXError(status: 400, code: "invalid_pid", message: "observe received out-of-range or invalid PID.")
+        }
+        if params["windowId"] != nil && windowId == nil {
+            throw DesktopAXError(status: 400, code: "invalid_window_id", message: "observe received out-of-range or invalid windowId.")
+        }
+
+        let pid = try DesktopAXInspector.resolveTargetPID(explicitPid: explicitPid, windowId: windowId)
         let bundleId = params["bundleId"] as? String
         let appName = params["appName"] as? String
         let includeScreenshot = (params["includeScreenshot"] as? Bool) ?? true
         let includeElements = (params["includeElements"] as? Bool) ?? true
 
         _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
-
-        if DesktopAXInspector.isSecureEventInputActive() {
-            throw DesktopAXError(
-                status: 403,
-                code: "secure_input_active",
-                message: "Refusing desktop observation while macOS Secure Event Input is active."
-            )
-        }
+        try DesktopAXInspector.assertNotSecureInput()
 
         let cropRectPt = Self.parseCropRect(params["cropRect"])
 
@@ -360,7 +463,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
                     cropRectPt: cropRectPt
                 )
             } catch let err as DesktopAXError {
-                if err.code == "target_denied" || err.code == "secure_input_active" {
+                if err.code == "target_denied" || err.code == "secure_input_active" || err.code == "window_not_found" {
                     throw err
                 }
                 screenshotError = err
@@ -372,22 +475,29 @@ final class DesktopBridgeClient: @unchecked Sendable {
         if includeElements {
             do {
                 axFrame = try inspector.observe(
+                    grantId: grantId,
                     pid: pid,
-                    windowId: capturedImage?.windowId ?? windowId,
+                    windowId: windowId ?? capturedImage?.windowId,
                     deviceId: deviceId,
                     bundleId: bundleId,
                     appName: appName,
                     scaleFactor: capturedImage?.scaleFactor ?? 2.0
                 )
             } catch let err as DesktopAXError {
-                if err.code == "target_denied" || err.code == "secure_input_active" {
+                if err.code == "target_denied" || err.code == "secure_input_active" || err.code == "window_not_found" {
+                    // Clean up already-written ephemeral screenshot immediately before throwing!
+                    DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
                     throw err
                 }
                 axError = err
             }
         }
 
-        // If every requested modality failed, propagate the primary error.
+        if Task.isCancelled {
+            DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
+            throw CancellationError()
+        }
+
         if axFrame == nil && capturedImage == nil {
             if let axError { throw axError }
             if let screenshotError { throw screenshotError }
@@ -433,7 +543,11 @@ final class DesktopBridgeClient: @unchecked Sendable {
         case .legacy(let id):
             msg = ["id": id, "ok": true, "result": result]
         }
-        _ = sendJSONLine(fd: fd, payload: msg)
+        let sent = sendJSONLine(fd: fd, payload: msg)
+        if !sent, let dict = result as? [String: Any] {
+            // Immediately unlink any ephemeral screenshot if the socket write failed!
+            DesktopObserver.unlinkTempImageIfPresent(dict["imagePath"] as? String)
+        }
     }
 
     private func sendRPCFailure(fd: Int32, envelope: ReplyEnvelope, status: Int, code: String, message: String) {
@@ -447,7 +561,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
         _ = sendJSONLine(fd: fd, payload: msg)
     }
 
-    // MARK: - POSIX Socket & Local Endpoint Resolution
+    // MARK: - POSIX Socket & Strict Local Endpoint Resolution
 
     private struct LocalEndpoint {
         let socketPath: String
@@ -455,35 +569,16 @@ final class DesktopBridgeClient: @unchecked Sendable {
     }
 
     private func resolveLocalBridgeEndpoint() -> LocalEndpoint? {
-        var candidates: [String] = []
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Library/Application Support", isDirectory: true)
 
-        if let explicit = explicitStateDir?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
-            candidates.append(explicit)
-        } else {
-            let url = hostURLProvider()
-            let host = (url.host ?? "").lowercased()
-            // Only bridge to a local Unix socket when talking to a local Host on this Mac.
-            let isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1" || host.isEmpty
-            guard isLoopback else { return nil }
-
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-                    .appendingPathComponent("Library/Application Support", isDirectory: true)
-            let realDir = appSupport.appendingPathComponent("Superspace", isDirectory: true).path
-            let port = url.port ?? 4317
-            let devDir = appSupport
-                .appendingPathComponent("Superspace Dev", isDirectory: true)
-                .appendingPathComponent("port-\(port)", isDirectory: true)
-                .path
-
-            if port != 4317 {
-                candidates.append(devDir)
-                candidates.append(realDir)
-            } else {
-                candidates.append(realDir)
-                candidates.append(devDir)
-            }
-        }
+        let candidates = DesktopBridgeHostBinding.candidateStateDirs(
+            hostURL: hostURLProvider(),
+            explicitStateDir: explicitStateDir,
+            appSupportDir: appSupport.path
+        )
+        guard !candidates.isEmpty else { return nil }
 
         for dir in candidates {
             let tokenPath = DesktopBridgePaths.tokenPath(stateDir: dir)
@@ -579,9 +674,9 @@ final class DesktopBridgeClient: @unchecked Sendable {
         }
     }
 
-    private func sleepInterruptibly(seconds: Double) {
+    private func sleepInterruptibly(seconds: Double, expectedHostGen: UInt64) {
         var remaining = seconds
-        while remaining > 0 && isRunning() {
+        while remaining > 0 && isRunning() && currentHostGeneration() == expectedHostGen {
             let slice = min(0.2, remaining)
             Thread.sleep(forTimeInterval: slice)
             remaining -= slice
@@ -591,9 +686,15 @@ final class DesktopBridgeClient: @unchecked Sendable {
     private static func parseCropRect(_ raw: Any?) -> CGRect? {
         guard let dict = raw as? [String: Any] else { return nil }
         func num(_ key: String) -> Double? {
-            if let d = dict[key] as? Double { return d }
-            if let i = dict[key] as? Int { return Double(i) }
-            if let n = dict[key] as? NSNumber { return n.doubleValue }
+            guard let v = dict[key] else { return nil }
+            if v is Bool { return nil }
+            if let n = v as? NSNumber {
+                if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+                let d = n.doubleValue
+                return d.isFinite ? d : nil
+            }
+            if let d = v as? Double, d.isFinite { return d }
+            if let i = v as? Int { return Double(i) }
             return nil
         }
         guard let x = num("x"), let y = num("y"),

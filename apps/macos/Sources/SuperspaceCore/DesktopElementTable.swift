@@ -633,7 +633,141 @@ public enum DesktopTargetDenylist {
     }
 }
 
-// MARK: - Local Bridge Socket & Token Path Resolution (Matches `server/desktopBridge.ts`)
+// MARK: - Local Bridge Socket, Host Binding, Scroll Geometry, Cache Key & Checked Integer Parsing
+
+/// Strict `(grantId, frameId)` key binding cached AX elements to both the originating grant and frame.
+public struct DesktopElementCacheKey: Hashable, Sendable {
+    public let grantId: String
+    public let frameId: String
+
+    public init?(grantId: String?, frameId: String?) {
+        guard let g = grantId?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty,
+              let f = frameId?.trimmingCharacters(in: .whitespacesAndNewlines), !f.isEmpty else {
+            return nil
+        }
+        self.grantId = g
+        self.frameId = f
+    }
+}
+
+/// Pure-Swift checked integer parsing for JSON bridge payloads (never traps on out-of-range values).
+public enum DesktopIntegerParsing {
+    /// Parses a strictly positive `Int32` PID from an integer JSON value (rejects booleans, floats, `<= 0`, overflow).
+    public static func parsePID(_ raw: Any?) -> Int32? {
+        guard let int64 = extractExactInt64(raw), int64 > 0 else { return nil }
+        return Int32(exactly: int64)
+    }
+
+    /// Parses a strictly positive `UInt32` CGWindowID from an integer JSON value (rejects booleans, floats, `<= 0`, overflow).
+    public static func parseWindowID(_ raw: Any?) -> UInt32? {
+        guard let int64 = extractExactInt64(raw), int64 > 0 else { return nil }
+        return UInt32(exactly: int64)
+    }
+
+    /// Parses a strictly positive element reference number (`>= 1`).
+    public static func parseElementRef(_ raw: Any?) -> Int? {
+        guard let int64 = extractExactInt64(raw), int64 >= 1 else { return nil }
+        return Int(exactly: int64)
+    }
+
+    private static func extractExactInt64(_ raw: Any?) -> Int64? {
+        guard let raw else { return nil }
+        if raw is Bool { return nil }
+        if let n = raw as? NSNumber {
+            // Distinguish CFBoolean from numeric NSNumber.
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            let d = n.doubleValue
+            guard d.isFinite, d.rounded(.towardZero) == d else { return nil }
+            guard d >= Double(Int64.min) && d < Double(Int64.max) else { return nil }
+            return Int64(exactly: n)
+        }
+        if let i = raw as? Int { return Int64(i) }
+        if let i64 = raw as? Int64 { return i64 }
+        if let i32 = raw as? Int32 { return Int64(i32) }
+        if let u32 = raw as? UInt32 { return Int64(u32) }
+        return nil
+    }
+}
+
+/// Converts window-local scroll coordinates (as specified by `server/agentTools.ts`) to global Quartz screen points.
+public enum DesktopScrollGeometry {
+    /// Converts optional window-local `(localX, localY)` points to global Quartz screen coordinates.
+    /// - When both `localX` and `localY` are `nil`, returns the center of `windowFrame`.
+    /// - When both are provided, requires `0 <= localX <= windowFrame.width` and `0 <= localY <= windowFrame.height`
+    ///   and returns `CGPoint(x: windowFrame.origin.x + localX, y: windowFrame.origin.y + localY)`.
+    /// - Returns `nil` if `windowFrame` is empty, only one coordinate is provided, or the point lies outside the window.
+    public static func windowLocalToGlobal(
+        localX: Double?,
+        localY: Double?,
+        windowFrame: CGRect
+    ) -> CGPoint? {
+        guard !windowFrame.isNull, !windowFrame.isEmpty, windowFrame.width > 0, windowFrame.height > 0 else {
+            return nil
+        }
+        if localX == nil && localY == nil {
+            return CGPoint(x: windowFrame.midX, y: windowFrame.midY)
+        }
+        guard let lx = localX, let ly = localY, lx.isFinite, ly.isFinite else {
+            return nil
+        }
+        guard lx >= 0, ly >= 0, lx <= Double(windowFrame.width), ly <= Double(windowFrame.height) else {
+            return nil
+        }
+        return CGPoint(
+            x: windowFrame.origin.x + CGFloat(lx),
+            y: windowFrame.origin.y + CGFloat(ly)
+        )
+    }
+}
+
+/// Strict host-to-local-socket binding policy matching `server/stateDir.ts` and `server/desktopBridge.ts`.
+public enum DesktopBridgeHostBinding {
+    public static let defaultProductionPort: Int = 4317
+
+    /// Returns `true` ONLY when `url` targets a loopback address (`localhost`, `127.0.0.1`, `::1`).
+    public static func isLoopbackHost(_ url: URL) -> Bool {
+        guard let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHost.isEmpty else {
+            return false
+        }
+        let host = rawHost.lowercased()
+        return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+    }
+
+    /// Resolves allowed local Host `stateDir` candidates for `hostURL`.
+    ///
+    /// Security invariants:
+    /// - ALWAYS refuses non-loopback / remote Tailscale hosts (even when `explicitStateDir` is set).
+    /// - NEVER falls back from a dev port (`port != 4317`) to the production `Superspace` directory!
+    public static func candidateStateDirs(
+        hostURL: URL,
+        explicitStateDir: String?,
+        appSupportDir: String
+    ) -> [String] {
+        guard isLoopbackHost(hostURL) else {
+            return []
+        }
+        if let explicit = explicitStateDir?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return [explicit]
+        }
+
+        let appSupportURL = URL(fileURLWithPath: appSupportDir, isDirectory: true)
+        let port = hostURL.port ?? defaultProductionPort
+        let devDir = appSupportURL
+            .appendingPathComponent("Superspace Dev", isDirectory: true)
+            .appendingPathComponent("port-\(port)", isDirectory: true)
+            .path
+
+        if port != defaultProductionPort {
+            // Strict isolation: dev port MUST NEVER fall back to production LaunchAgent stateDir.
+            return [devDir]
+        }
+
+        let prodDir = appSupportURL
+            .appendingPathComponent("Superspace", isDirectory: true)
+            .path
+        return [prodDir, devDir]
+    }
+}
 
 public enum DesktopBridgePaths {
     public static let maxSocketPathBytes: Int = 96
@@ -644,19 +778,18 @@ public enum DesktopBridgePaths {
             .path
     }
 
-    /// Mirrors `server/desktopBridge.ts:desktopExecSocketPath` verbatim so long stateDir paths
-    /// resolve to the exact same `ss-d-<sha1-12>/exec.sock` fallback path under `TMPDIR` or `/tmp`.
+    /// Mirrors `server/desktopBridge.ts:desktopExecSocketPath` verbatim:
+    /// - Joins `stateDir` with `desktop-exec.sock` when `<= 96` UTF-8 bytes.
+    /// - Otherwise hashes the supplied `stateDir` string **verbatim** (preserving any trailing slash,
+    ///   matching Node's `createHash('sha1').update(stateDir)`).
     public static func socketPath(stateDir: String, tmpdirOverride: String? = nil) -> String {
-        let cleanStateDir = stateDir.hasSuffix("/") && stateDir.count > 1
-            ? String(stateDir.dropLast())
-            : stateDir
-        let direct = URL(fileURLWithPath: cleanStateDir, isDirectory: true)
+        let direct = URL(fileURLWithPath: stateDir, isDirectory: true)
             .appendingPathComponent("desktop-exec.sock")
             .path
         if direct.utf8.count <= maxSocketPathBytes {
             return direct
         }
-        let digest = Insecure.SHA1.hash(data: Data(cleanStateDir.utf8))
+        let digest = Insecure.SHA1.hash(data: Data(stateDir.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let hash12 = String(hex.prefix(12))
         let rawTmp = tmpdirOverride ?? ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
