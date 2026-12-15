@@ -92,15 +92,8 @@ public enum ChatView {
         let cx = chatX + driftX
         let cw = chatW
 
-        // Unified soft-cloud ContentBlurLayer (`falloff: 32`) behind Chat header
         // Positioned cleanly at `y = 14 + topInset` so it never collides with the top-edge whisper cue.
         let headerY = 14 + topInset + driftY * 0.25
-        let hasParentCrumb = (state.activeSession?.parentOrReviewId != nil)
-        ctx.addContentBlur(
-            x: cx + 14, y: headerY - 4,
-            w: max(40, cw - 28), h: hasParentCrumb ? 44 : 30,
-            radius: 14, falloff: 32, opacity: splitChatAlpha
-        )
 
         // Chat header right-side controls: Archive, Stop (when working), Permission Mode pill
         var headerRightX = cx + cw - 14
@@ -372,10 +365,6 @@ public enum ChatView {
                 let cardH = padY + headerRowH + 8 + previewBoxH + 7 + noteH + blockedH + errorH + 10 + actionRowH + padY
                 let cardY = dockCursorY - cardH
 
-                ctx.addContentBlur(
-                    x: dockX - 3, y: cardY - 3, w: dockW + 6, h: cardH + 6,
-                    radius: 14, falloff: 20, opacity: splitChatAlpha
-                )
                 UIPrimitives.drawSettingsGroup(
                     ctx: ctx,
                     x: dockX, y: cardY, w: dockW, h: cardH,
@@ -588,10 +577,6 @@ public enum ChatView {
 
                 let stripH: Float = 32
                 let stripY = dockCursorY - stripH
-                ctx.addContentBlur(
-                    x: dockX - 2, y: stripY - 2, w: dockW + 4, h: stripH + 4,
-                    radius: 10, falloff: 16, opacity: splitChatAlpha
-                )
                 ctx.addSolidRect(
                     x: dockX, y: stripY, w: dockW, h: stripH,
                     radius: 10, fill: subtleSurfaceFill, border: .zero, borderWidth: 0,
@@ -705,7 +690,6 @@ public enum ChatView {
             let banH: Float = stackCarryRow ? 54 : 28
             let bY = dockCursorY - banH
 
-            ctx.addContentBlur(x: dockX - 2, y: bY - 2, w: dockW + 4, h: banH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
             ctx.addSolidRect(
                 x: dockX, y: bY, w: dockW, h: banH,
                 radius: 9, fill: SIMD4<Float>(0.98, 0.64, 0.14, 0.14), border: .zero, borderWidth: 0,
@@ -763,7 +747,6 @@ public enum ChatView {
         } else if let errMsg = state.liveError, !errMsg.isEmpty {
             let banH: Float = 26
             let bY = dockCursorY - banH
-            ctx.addContentBlur(x: dockX - 2, y: bY - 2, w: dockW + 4, h: banH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
             ctx.addSolidRect(
                 x: dockX, y: bY, w: dockW, h: banH,
                 radius: 9, fill: SIMD4<Float>(0.92, 0.30, 0.34, 0.14), border: .zero, borderWidth: 0,
@@ -779,7 +762,6 @@ public enum ChatView {
         } else if let noteMsg = state.liveAgentNote, !noteMsg.isEmpty {
             let banH: Float = 26
             let bY = dockCursorY - banH
-            ctx.addContentBlur(x: dockX - 2, y: bY - 2, w: dockW + 4, h: banH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
             ctx.addSolidRect(
                 x: dockX, y: bY, w: dockW, h: banH,
                 radius: 9, fill: subtleSurfaceFill, border: .zero, borderWidth: 0,
@@ -797,7 +779,6 @@ public enum ChatView {
         if !state.liveQueuedMessages.isEmpty {
             let queuedH: Float = 24
             let qY = dockCursorY - queuedH
-            ctx.addContentBlur(x: dockX - 2, y: qY - 2, w: dockW + 4, h: queuedH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
             ctx.addSolidRect(
                 x: dockX, y: qY, w: dockW, h: queuedH,
                 radius: 8, fill: subtleSurfaceFill, border: .zero, borderWidth: 0,
@@ -828,7 +809,6 @@ public enum ChatView {
                 let rowH: Float = 19
                 let cardH = headerRowH + Float(shownItems.count) * rowH + 8
                 let cardY = dockCursorY - cardH
-                ctx.addContentBlur(x: dockX - 2, y: cardY - 2, w: dockW + 4, h: cardH + 4, radius: 12, falloff: 18, opacity: splitChatAlpha)
                 ctx.addSolidRect(
                     x: dockX, y: cardY, w: dockW, h: cardH,
                     radius: 10, fill: subtleSurfaceFill, border: .zero, borderWidth: 0,
@@ -883,7 +863,6 @@ public enum ChatView {
             } else {
                 let barH: Float = 26
                 let barY = dockCursorY - barH
-                ctx.addContentBlur(x: dockX - 2, y: barY - 2, w: dockW + 4, h: barH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
                 ctx.addSolidRect(
                     x: dockX, y: barY, w: dockW, h: barH,
                     radius: 9, fill: subtleSurfaceFill, border: .zero, borderWidth: 0,
@@ -983,20 +962,6 @@ public enum ChatView {
         let effectiveScrollY = resolvedVisible.anchoredScrollY ?? Float(state.threadScrollY)
         let startY = threadTop + max(0, threadH - totalContentH) - Float(max(0, totalContentH - threadH)) + effectiveScrollY + driftY
         let visibleBlocks = resolvedVisible.blocks
-
-        // Unified soft-cloud ContentBlurLayer (`falloff: 32`) bounded strictly to visible message height
-        // so thread content floats gently forward in 3D space without boxy per-block blur panels.
-        if splitChatAlpha > 0.02, let firstBlk = visibleBlocks.first, let lastBlk = visibleBlocks.last {
-            let firstY = max(threadTop, startY + firstBlk.yOffset - ChatVirtualizer.topPaddingPt)
-            let lastBottom = min(threadBottom - 8, startY + lastBlk.yOffset + lastBlk.height - ChatVirtualizer.topPaddingPt)
-            if lastBottom > firstY + 8 {
-                ctx.addContentBlur(
-                    x: cx + 16, y: firstY,
-                    w: max(40, cw - 32), h: lastBottom - firstY,
-                    radius: 16, falloff: 32, opacity: splitChatAlpha
-                )
-            }
-        }
 
         // Empty-Stage Living Glass Companion Hero anchor: ChatView computes the centered 116pt anchor
         // while SkyOverlayView flies the ONE unified Living Glass sphere smoothly between Hero & Sky Capsule!

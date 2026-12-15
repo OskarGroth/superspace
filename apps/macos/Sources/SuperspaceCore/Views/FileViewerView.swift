@@ -149,7 +149,7 @@ public enum FileViewerView {
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.86
             let washBg = mixColor(SIMD4<Float>(0.032, 0.033, 0.036, 1.0), SIMD4<Float>(0.968, 0.968, 0.972, 1.0), pal.light)
-            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
+            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
         }
 
         let topPad: Float = (isFullscreenSlot && expClamped > 0.4) ? (14 + safeTopInset) : 8
@@ -173,20 +173,6 @@ public enum FileViewerView {
             let clipped = rect.intersection(bounds)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
             ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot, semantics: semantics))
-        }
-
-        // ContentBlurLayer hugging drawn content height (adjusted below once layout is measured)
-        var blurInstanceIndex: Int? = nil
-        if !(isFullscreenSlot && expClamped > 0.55) {
-            let blurOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
-            let initH = max(64, ah - topPad - 12)
-            if blurOpacity > 0.01 && (innerW + 8) > 4 && initH > 4 {
-                blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
-                ctx.addContentBlur(
-                    x: innerX - 4, y: headerY - 4, w: innerW + 8, h: initH,
-                    radius: 16, falloff: 32, opacity: blurOpacity
-                )
-            }
         }
 
         let preview = state.filePreview
@@ -369,14 +355,6 @@ public enum FileViewerView {
             Float(bodyRect.height) * scale
         )
 
-        func finalizeBlurHeight(_ drawnContentH: Float) {
-            if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
-                let extra = hasReviewPins ? (trayH + 20) : 16
-                let totalH = max(56, min(ah - topPad - 8, headerHeightPt + drawnContentH + extra))
-                ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = totalH * scale
-            }
-        }
-
         // Loading or Empty state
         guard let preview else {
             let msg = (state.filePreviewLoadingPath != nil)
@@ -391,7 +369,6 @@ public enum FileViewerView {
                 role: .regular, sizePt: 12.5,
                 color: pal.textMuted, opacity: alpha, clipPx: bodyClipPx
             )
-            finalizeBlurHeight(min(bodyH, 96))
             return 0
         }
 
@@ -403,7 +380,6 @@ public enum FileViewerView {
                 ctx.drawLine(ln, x: innerX, y: ey, role: .regular, sizePt: 12.5, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: bodyClipPx)
                 ey += 18
             }
-            finalizeBlurHeight(ey - bodyTop + 12)
             return 0
         }
 
@@ -446,7 +422,6 @@ public enum FileViewerView {
                 )
                 ry += 28
             }
-            finalizeBlurHeight(cardH + 24)
             return 0
         }
 
@@ -459,7 +434,6 @@ public enum FileViewerView {
                 role: .regular, sizePt: 12.2,
                 color: pal.textMuted, opacity: alpha * 0.88, clipPx: bodyClipPx
             )
-            finalizeBlurHeight(48)
             return 0
         }
 
@@ -587,9 +561,6 @@ public enum FileViewerView {
             }
             contentCursor += 30
         }
-
-        let visibleDrawnH = max(48, min(bodyH, contentCursor - scrollVP.scrollOffset))
-        finalizeBlurHeight(visibleDrawnH)
 
         scrollVP.contentHeight = contentCursor + 28
         if scrollVP.maxOffset > 2 {

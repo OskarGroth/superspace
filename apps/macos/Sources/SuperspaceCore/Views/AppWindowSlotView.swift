@@ -71,16 +71,6 @@ public enum AppWindowSlotView {
             let leftX = ax + (aw - blockW) * 0.5
             let startY = ay + max(24, (ah - totalH) * 0.44)
 
-            ctx.addContentBlur(
-                x: leftX - 18,
-                y: startY - 18,
-                w: blockW + 36,
-                h: totalH + 36,
-                radius: 18,
-                falloff: 30,
-                opacity: alpha
-            )
-
             var y = startY
             ctx.addAXStaticText(id: "appwin:perm-title", region: .slot, text: titleText, rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(blockW), height: CGFloat(titleH)), isHeading: true)
             ctx.addAXStaticText(id: "appwin:perm-body", region: .slot, text: bodyText, rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(startY + titleH + 10), width: CGFloat(blockW), height: CGFloat(bodyH)))
@@ -177,16 +167,6 @@ public enum AppWindowSlotView {
 
             let centerX = ax + aw * 0.5
             let startY = ay + max(24, (ah - totalH) * 0.45)
-
-            ctx.addContentBlur(
-                x: centerX - blockW * 0.5 - 16,
-                y: startY - 16,
-                w: blockW + 32,
-                h: totalH + 32,
-                radius: 16,
-                falloff: 28,
-                opacity: alpha
-            )
 
             var y = startY
             ctx.addAXStaticText(
@@ -317,16 +297,6 @@ public enum AppWindowSlotView {
             : 0
         let stopX = refreshX - (stopW > 0 ? (stopW + 8) : 0)
         let titleMaxW = CGFloat(max(60, (stopW > 0 ? stopX : refreshX) - leftX - 12))
-
-        ctx.addContentBlur(
-            x: leftX - 8,
-            y: headerY - 4,
-            w: contentW + 16,
-            h: 82,
-            radius: 14,
-            falloff: 24,
-            opacity: alpha
-        )
 
         ctx.drawLine(
             atlas.truncateSingleLine(text: "Live macOS Apps", role: .semibold, sizePt: 17, maxWidthPt: titleMaxW),
@@ -538,21 +508,6 @@ public enum AppWindowSlotView {
             let rowH: Float = 54
             let groupH = Float(filtered.count) * rowH
             let groupTopY = drawListY(cursorY)
-
-            // Hug the grouped windows card with optical ContentBlurLayer
-            let visibleGroupTop = max(listTop, groupTopY)
-            let visibleGroupBottom = min(listTop + listH, groupTopY + groupH)
-            if visibleGroupBottom - visibleGroupTop > 4 {
-                ctx.addContentBlur(
-                    x: leftX - 6,
-                    y: visibleGroupTop - 2,
-                    w: contentW + 12,
-                    h: (visibleGroupBottom - visibleGroupTop) + 4,
-                    radius: 14,
-                    falloff: 24,
-                    opacity: alpha
-                )
-            }
 
             UIPrimitives.drawSettingsGroup(
                 ctx: ctx,

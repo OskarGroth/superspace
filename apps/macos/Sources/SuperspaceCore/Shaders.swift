@@ -8,6 +8,8 @@ import Foundation
 /// - Pass 0B: `artifactSceneFragment` — 4 live 120Hz animated GPU stress scenes (Vivid Prism, Stark White Studio, Obsidian Void, Quad Split)
 ///            rendered inside an exact Apple-continuous squircle SDF clipping rect (16pt -> 0pt morph).
 /// - Pass 1/2: `kawaseDownFragment` & `kawaseUpFragment` — Multi-pass Dual-Kawase blur pyramid sampling the ACTUAL rendered Pass 0 framebuffer.
+/// - Pass 2.5: `cloudMaskTextVertex` / `cloudMaskUIVertex` / `cloudMaskCoverageFragment` / `cloudMaskBlurFragment` / `contentCloudCompositeFragment` —
+///            Renderer-level 1/8-res `R8Unorm` unified soft-cloud compositing blur strictly between Living Backdrop and foreground/foreign viewports.
 /// - Pass 3A: `blitSceneFragment` — Crisp full-resolution presentation of Pass 0 scene texture.
 /// - Pass 3B: `uiSurfaceFragment` — Unified SDF rounded-rect / squircle surface renderer supporting:
 ///            (mode 0) Solid/translucent chrome & hairlines
@@ -68,6 +70,18 @@ struct BlurUniforms {
     float pad;
 };
 
+struct CloudMaskUniforms {
+    float2 resolution;      // full framebuffer size in pixels
+    float expandPx;         // glyph/UI screen-space expansion in full-res pixels
+    float pad;
+    float4 excludeRect;     // optional full-res pixel rect to exclude (bounded Terminal viewport); z<=0 disables
+};
+
+struct CloudMaskVertexOut {
+    float4 position [[position]];
+    float coverage;
+};
+
 // Per-instance UI primitive (aligned to 16-byte boundaries)
 struct UIInstance {
     float4 rect;            // x, y, w, h (top-left origin, in pixels)
@@ -75,7 +89,7 @@ struct UIInstance {
     float4 fillColor;       // rgba (base tint/solid color; mode 2: x=projA, y=packedEmote, z=headYaw, w=headPitch)
     float4 borderColor;     // rgba (rim/hairline color; mode 2: x=headRoll, y=blink[<0 auto], z=eyeGazeX, w=eyeGazeY)
     float4 params0;         // x: radius, y: borderWidth (mode 2: morph 0..1), z: mode (0=solid, 1=skyGlass, 2=livingOrb, 3=shadow), w: opacity
-    float4 params1;         // x: lightMode, y: glassStrength (mode 1) or audioLevel (mode 2), z: time, w: projB (0..7)
+    float4 params1;         // mode 0: w>0.5 excludes from Pass 2.5 cloud mask; x: lightMode, y: glassStrength (mode 1) or audioLevel (mode 2), z: time, w: projB (mode 2)
 };
 
 struct UIVertexOut {
@@ -1532,6 +1546,209 @@ fragment float4 kawaseUpFragment(
     sum += srcTex.sample(s, uv + float2(0.0, -hp.y * 2.0));
     sum += srcTex.sample(s, uv + float2(-hp.x, -hp.y)) * 2.0;
     return sum / 12.0;
+}
+
+// ============================================================================
+// Pass 2.5 — Renderer-Level Unified Soft-Cloud Compositing Blur (`R8Unorm`)
+// ============================================================================
+
+vertex CloudMaskVertexOut cloudMaskTextVertex(
+    uint vid [[vertex_id]],
+    const device TextVertex *verts [[buffer(0)]],
+    constant CloudMaskUniforms &u [[buffer(1)]]
+) {
+    CloudMaskVertexOut out;
+    uint base = (vid / 6) * 6;
+    uint localVid = vid - base;
+
+    TextVertex v0 = verts[base + 0];
+    TextVertex v4 = verts[base + 4];
+
+    float alpha = v0.color.a;
+    if (alpha <= 0.02) {
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
+        out.coverage = 0.0;
+        return out;
+    }
+
+    float2 pMin = min(v0.pos, v4.pos);
+    float2 pMax = max(v0.pos, v4.pos);
+
+    // Respect per-glyph clipRect so clipped scrolled-off text never creates ghost clouds
+    if (v0.clipRect.z > 0.0 && v0.clipRect.w > 0.0) {
+        pMin = max(pMin, v0.clipRect.xy);
+        pMax = min(pMax, v0.clipRect.xy + v0.clipRect.zw);
+        if (pMin.x >= pMax.x || pMin.y >= pMax.y) {
+            out.position = float4(-2.0, -2.0, 0.0, 1.0);
+            out.coverage = 0.0;
+            return out;
+        }
+    }
+
+    // Exclude bounded foreign viewports (e.g. Terminal PTY) so opaque viewports stay halo-free
+    if (u.excludeRect.z > 0.0 && u.excludeRect.w > 0.0) {
+        float2 center = (pMin + pMax) * 0.5;
+        if (center.x >= u.excludeRect.x && center.x <= u.excludeRect.x + u.excludeRect.z &&
+            center.y >= u.excludeRect.y && center.y <= u.excludeRect.y + u.excludeRect.w) {
+            out.position = float4(-2.0, -2.0, 0.0, 1.0);
+            out.coverage = 0.0;
+            return out;
+        }
+    }
+
+    // Expand slightly (~6-8pt) so adjacent glyphs & text rows merge smoothly into one organic cloud
+    float2 expMin = pMin - float2(u.expandPx, u.expandPx * 1.15);
+    float2 expMax = pMax + float2(u.expandPx, u.expandPx * 1.15);
+
+    float2 px;
+    switch (localVid) {
+        case 0: px = float2(expMin.x, expMin.y); break;
+        case 1: px = float2(expMax.x, expMin.y); break;
+        case 2: px = float2(expMin.x, expMax.y); break;
+        case 3: px = float2(expMax.x, expMin.y); break;
+        case 4: px = float2(expMax.x, expMax.y); break;
+        default: px = float2(expMin.x, expMax.y); break;
+    }
+
+    float2 ndc = float2(
+        (px.x / max(u.resolution.x, 1.0)) * 2.0 - 1.0,
+        1.0 - (px.y / max(u.resolution.y, 1.0)) * 2.0
+    );
+    out.position = float4(ndc, 0.0, 1.0);
+    out.coverage = smoothstep(0.02, 0.35, alpha);
+    return out;
+}
+
+vertex CloudMaskVertexOut cloudMaskUIVertex(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    const device UIInstance *instances [[buffer(0)]],
+    constant CloudMaskUniforms &u [[buffer(1)]]
+) {
+    CloudMaskVertexOut out;
+    UIInstance inst = instances[iid];
+
+    int mode = int(round(inst.params0.z));
+    float opacity = inst.params0.w;
+
+    // Skip legacy Mode 5 content blur, Mode 3 shadows, Mode 4 smoke halos, and explicitly opted-out backdrop washes
+    if (mode == 5 || mode == 3 || mode == 4 || (mode == 0 && inst.params1.w > 0.5)) {
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
+        out.coverage = 0.0;
+        return out;
+    }
+    if (opacity <= 0.02 || (mode == 0 && inst.fillColor.a <= 0.02)) {
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
+        out.coverage = 0.0;
+        return out;
+    }
+    // Skip full-viewport dimming / fullscreen wash rects (>92% of viewport)
+    if (inst.rect.z > u.resolution.x * 0.92 && inst.rect.w > u.resolution.y * 0.92) {
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
+        out.coverage = 0.0;
+        return out;
+    }
+    // Skip whisper hairlines (<= 2px thick)
+    if (inst.rect.z <= 2.0 || inst.rect.w <= 2.0) {
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
+        out.coverage = 0.0;
+        return out;
+    }
+
+    float2 pMin = inst.rect.xy;
+    float2 pMax = inst.rect.xy + inst.rect.zw;
+
+    // Respect clipRect so scrolled-off UI panels never create ghost clouds
+    if (inst.clipRect.z > 0.0 && inst.clipRect.w > 0.0) {
+        pMin = max(pMin, inst.clipRect.xy);
+        pMax = min(pMax, inst.clipRect.xy + inst.clipRect.zw);
+        if (pMin.x >= pMax.x || pMin.y >= pMax.y) {
+            out.position = float4(-2.0, -2.0, 0.0, 1.0);
+            out.coverage = 0.0;
+            return out;
+        }
+    }
+
+    // Exclude bounded foreign viewports (e.g. Terminal PTY)
+    if (u.excludeRect.z > 0.0 && u.excludeRect.w > 0.0) {
+        float2 center = (pMin + pMax) * 0.5;
+        if (center.x >= u.excludeRect.x && center.x <= u.excludeRect.x + u.excludeRect.z &&
+            center.y >= u.excludeRect.y && center.y <= u.excludeRect.y + u.excludeRect.w) {
+            out.position = float4(-2.0, -2.0, 0.0, 1.0);
+            out.coverage = 0.0;
+            return out;
+        }
+    }
+
+    float pad = u.expandPx * 0.65;
+    float2 expMin = pMin - float2(pad);
+    float2 expMax = pMax + float2(pad);
+
+    float2 px;
+    switch (vid) {
+        case 0: px = float2(expMin.x, expMin.y); break;
+        case 1: px = float2(expMax.x, expMin.y); break;
+        case 2: px = float2(expMin.x, expMax.y); break;
+        case 3: px = float2(expMax.x, expMin.y); break;
+        case 4: px = float2(expMax.x, expMax.y); break;
+        default: px = float2(expMin.x, expMax.y); break;
+    }
+
+    float2 ndc = float2(
+        (px.x / max(u.resolution.x, 1.0)) * 2.0 - 1.0,
+        1.0 - (px.y / max(u.resolution.y, 1.0)) * 2.0
+    );
+    out.position = float4(ndc, 0.0, 1.0);
+    out.coverage = smoothstep(0.02, 0.25, opacity);
+    return out;
+}
+
+fragment float cloudMaskCoverageFragment(
+    CloudMaskVertexOut in [[stage_in]]
+) {
+    return in.coverage;
+}
+
+fragment float cloudMaskBlurFragment(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> srcTex [[texture(0)]],
+    constant BlurUniforms &u [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv;
+    float2 o = u.texelSize * u.offset;
+    float sum = srcTex.sample(s, uv).r * 4.0;
+    sum += srcTex.sample(s, uv + float2( o.x,  o.y)).r * 2.0;
+    sum += srcTex.sample(s, uv + float2(-o.x,  o.y)).r * 2.0;
+    sum += srcTex.sample(s, uv + float2( o.x, -o.y)).r * 2.0;
+    sum += srcTex.sample(s, uv + float2(-o.x, -o.y)).r * 2.0;
+    sum += srcTex.sample(s, uv + float2( o.x * 1.414, 0.0)).r;
+    sum += srcTex.sample(s, uv + float2(-o.x * 1.414, 0.0)).r;
+    sum += srcTex.sample(s, uv + float2(0.0,  o.y * 1.414)).r;
+    sum += srcTex.sample(s, uv + float2(0.0, -o.y * 1.414)).r;
+    return sum * (1.0 / 16.0);
+}
+
+fragment float4 contentCloudCompositeFragment(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> blurTex [[texture(0)]],
+    texture2d<float> maskTex [[texture(1)]],
+    constant float &cloudOpacity [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 uv = in.uv;
+    float maskVal = maskTex.sample(s, uv).r;
+    float alpha = smoothstep(0.03, 0.36, maskVal) * clamp(cloudOpacity, 0.0, 1.0);
+    if (alpha <= 0.002) discard_fragment();
+
+    float2 dUV = float2(0.0028, 0.0044);
+    float3 col = blurTex.sample(s, uv).rgb * 0.36;
+    col += blurTex.sample(s, uv + float2( dUV.x,  dUV.y)).rgb * 0.16;
+    col += blurTex.sample(s, uv + float2(-dUV.x,  dUV.y)).rgb * 0.16;
+    col += blurTex.sample(s, uv + float2( dUV.x, -dUV.y)).rgb * 0.16;
+    col += blurTex.sample(s, uv + float2(-dUV.x, -dUV.y)).rgb * 0.16;
+    col += (ignDither(in.position.xy) - 0.5) * (1.2 / 255.0);
+    return float4(clamp(col, 0.0, 1.0), alpha);
 }
 
 // ============================================================================
