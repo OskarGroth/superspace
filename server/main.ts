@@ -12,7 +12,7 @@ import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type WidgetScope } from '../shared/types.ts';
+import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type WidgetScope } from '../shared/types.ts';
 import { GoalEngine } from './goals.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
@@ -49,7 +49,7 @@ import { TtsBridge, TtsError } from './tts.ts';
 import { BriefStore } from './briefs.ts';
 import { Archive } from './archive.ts';
 import { DesktopAgentController, DesktopBridgeServer } from './desktopBridge.ts';
-import { DesktopControlError, DesktopGrantStore } from './desktopGrants.ts';
+import { DESKTOP_DEVICE_ID_RE, DesktopControlError, DesktopGrantStore } from './desktopGrants.ts';
 import { listDelta } from './listDelta.ts';
 import { Db, MigrationError, clearStopped, recordStopped } from './db.ts';
 import { changesIn } from './changes.ts';
@@ -362,8 +362,45 @@ const simAgent = new SimAgentController({
 });
 // Host-owned Embodied Desktop grants + dedicated token-authenticated Unix socket execution bridge
 // (strictly separate from clientDevices.ts presentation broadcast).
-const desktopGrants = new DesktopGrantStore();
-const desktopBridge = new DesktopBridgeServer({ stateDir: STATE_DIR });
+const DESKTOP_ALLOW_MODE_KEY = 'desktop_allow_desktop_mode';
+function readAllowDesktopMode(): boolean {
+  const row = db.sql.prepare('SELECT value FROM agent_meta WHERE key = ?').get(DESKTOP_ALLOW_MODE_KEY) as { value?: unknown } | undefined;
+  return row?.value === 'true';
+}
+function writeAllowDesktopMode(allow: boolean, by: string): boolean {
+  db.sql.prepare('INSERT OR REPLACE INTO agent_meta (key, value) VALUES (?, ?)').run(DESKTOP_ALLOW_MODE_KEY, allow ? 'true' : 'false');
+  oplog('desktop-settings-update', { allowDesktopMode: allow, by });
+  return allow;
+}
+
+const desktopGrants = new DesktopGrantStore({
+  allowDesktopMode: readAllowDesktopMode(),
+  resolveSessionLineage: (sid) => {
+    if (!sid || !driver.has(sid) || archive.has(sid)) return null;
+    const meta = driver.meta(sid);
+    if (!meta || meta.reviewOf) return null;
+    const live = driver.live(sid);
+    if (live?.phase === 'exited') return null;
+    const persisted = meta.settings?.permissionMode ?? 'default';
+    const rawLive = live?.permissionMode;
+    const liveMode =
+      typeof rawLive === 'string' && (PERMISSION_MODES as readonly string[]).includes(rawLive)
+        ? (rawLive as PermissionMode)
+        : undefined;
+    const permissionMode =
+      liveMode && permissionModeRank(liveMode) < permissionModeRank(persisted) ? liveMode : persisted;
+    return {
+      ...(meta.parent ? { parentSessionId: meta.parent } : {}),
+      permissionMode,
+    };
+  },
+});
+const desktopBridge = new DesktopBridgeServer({
+  stateDir: STATE_DIR,
+  onDeviceDisconnect: (deviceId) => {
+    desktopGrants.releasePointerLease(deviceId);
+  },
+});
 const desktopAgent = new DesktopAgentController({
   grants: desktopGrants,
   bridge: desktopBridge,
@@ -1922,12 +1959,13 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         sessionId,
         deviceId: typeof body?.deviceId === 'string' ? body.deviceId : '',
         posture: body?.posture,
-        appName: typeof body?.appName === 'string' ? body.appName : '',
+        appName: typeof body?.appName === 'string' ? body.appName : undefined,
         bundleId: typeof body?.bundleId === 'string' ? body.bundleId : undefined,
         pid: typeof body?.pid === 'number' ? body.pid : undefined,
         windowId: typeof body?.windowId === 'number' ? body.windowId : undefined,
         allowFocusEscalation:
           typeof body?.allowFocusEscalation === 'boolean' ? body.allowFocusEscalation : undefined,
+        delegatable: body?.delegatable !== undefined ? body.delegatable : undefined,
         ttlMs: typeof body?.ttlMs === 'number' && Number.isFinite(body.ttlMs) ? body.ttlMs : undefined,
       });
       oplog('desktop-grant-create', {
@@ -1936,14 +1974,38 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         deviceId: grant.deviceId,
         posture: grant.posture,
         appName: grant.appName,
+        delegatable: grant.delegatable,
         expiresAt: grant.expiresAt,
         by,
       });
       return json(res, { grant });
     } catch (err) {
-      if (err instanceof DesktopControlError) throw new DriveError(err.status, err.message);
+      if (err instanceof DesktopControlError) {
+        return json(res, { error: err.message, ...(err.code ? { code: err.code } : {}) }, err.status);
+      }
       throw err;
     }
+  }
+  if (parts[1] === 'desktop' && parts[2] === 'pointer-lease' && parts[3] === 'release' && parts.length === 4) {
+    const deviceId = typeof body?.deviceId === 'string' ? body.deviceId.trim() : '';
+    if (body?.deviceId !== undefined && !DESKTOP_DEVICE_ID_RE.test(deviceId)) {
+      throw new DriveError(400, 'Provide a valid deviceId.');
+    }
+    const sessionId = typeof body?.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+    const grantId = typeof body?.grantId === 'string' && body.grantId.trim() ? body.grantId.trim() : undefined;
+    const released = deviceId
+      ? desktopGrants.releasePointerLease(deviceId, sessionId, grantId)
+        ? 1
+        : 0
+      : desktopGrants.releaseAllPointerLeases();
+    oplog('desktop-pointer-lease-release', {
+      ...(deviceId ? { deviceId } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(grantId ? { grantId } : {}),
+      released,
+      by,
+    });
+    return json(res, { ok: true, released });
   }
   if (parts[1] === 'desktop' && parts[2] === 'stop' && parts.length === 3) {
     const revoked = desktopGrants.revokeAll();
@@ -3043,6 +3105,30 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       throw err;
     }
   }
+  if (req.method === 'PATCH' && parts[1] === 'desktop' && parts[2] === 'settings' && parts.length === 3) {
+    if (!ready) {
+      res.setHeader('Retry-After', '1');
+      return json(res, { error: 'Superspace is starting; try again in a moment' }, 503);
+    }
+    try {
+      const body = await readJson(req);
+      if (typeof body?.allowDesktopMode !== 'boolean') {
+        return json(res, { error: 'Provide boolean allowDesktopMode.' }, 400);
+      }
+      const settings = desktopGrants.setAllowDesktopMode(body.allowDesktopMode);
+      writeAllowDesktopMode(settings.allowDesktopMode, contextOf(req).by);
+      return json(res, settings);
+    } catch (err) {
+      if (err instanceof DriveError || err instanceof DesktopControlError) {
+        return json(
+          res,
+          { error: err.message, ...(err instanceof DesktopControlError && err.code ? { code: err.code } : {}) },
+          err.status,
+        );
+      }
+      throw err;
+    }
+  }
   if (req.method === 'PATCH' && parts[1] === 'desktop' && parts[2] === 'grants' && parts.length === 4) {
     if (!ready) {
       res.setHeader('Retry-After', '1');
@@ -3057,23 +3143,44 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         return json(res, { error: 'Invalid grant id' }, 400);
       }
       if (!grantId) return json(res, { error: 'Invalid grant id' }, 400);
-      if (typeof body?.allowFocusEscalation !== 'boolean') {
+      const hasFocus = body?.allowFocusEscalation !== undefined;
+      const hasDelegatable = body?.delegatable !== undefined;
+      if (!hasFocus && !hasDelegatable) {
+        return json(res, { error: 'Provide boolean allowFocusEscalation and/or delegatable.' }, 400);
+      }
+      if (hasFocus && typeof body.allowFocusEscalation !== 'boolean') {
         return json(res, { error: 'Provide boolean allowFocusEscalation.' }, 400);
       }
-      const grant = desktopGrants.setFocusEscalation(grantId, body.allowFocusEscalation);
+      if (hasDelegatable && typeof body.delegatable !== 'boolean') {
+        return json(res, { error: 'Provide boolean delegatable.' }, 400);
+      }
+      let grant = desktopGrants.getById(grantId);
       if (!grant) {
         return notFound(res);
+      }
+      if (hasDelegatable) {
+        grant = desktopGrants.setDelegatable(grantId, body.delegatable);
+        if (!grant) return notFound(res);
+      }
+      if (hasFocus) {
+        grant = desktopGrants.setFocusEscalation(grantId, body.allowFocusEscalation);
+        if (!grant) return notFound(res);
       }
       oplog('desktop-grant-update', {
         id: grant.id,
         sessionId: grant.sessionId,
         allowFocusEscalation: grant.allowFocusEscalation,
+        delegatable: grant.delegatable,
         by: contextOf(req).by,
       });
       return json(res, { grant });
     } catch (err) {
       if (err instanceof DriveError || err instanceof DesktopControlError) {
-        return json(res, { error: err.message }, err.status);
+        return json(
+          res,
+          { error: err.message, ...(err instanceof DesktopControlError && err.code ? { code: err.code } : {}) },
+          err.status,
+        );
       }
       throw err;
     }
@@ -3470,6 +3577,25 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     const sessionId = (url.searchParams.get('sessionId') ?? '').trim() || undefined;
     return json(res, { grants: simGrants.listActive(sessionId ? { sessionId } : undefined) });
+  }
+  if (parts[1] === 'desktop' && parts[2] === 'settings' && parts.length === 3) {
+    if (!matches(SECRET, req.headers['x-superspace-key'])) {
+      return json(res, { error: 'This browser isn’t paired with Superspace yet' }, 401);
+    }
+    return json(res, desktopGrants.getSettings());
+  }
+  if (parts[1] === 'desktop' && parts[2] === 'pointer-lease' && parts.length === 3) {
+    if (!matches(SECRET, req.headers['x-superspace-key'])) {
+      return json(res, { error: 'This browser isn’t paired with Superspace yet' }, 401);
+    }
+    const deviceId = (url.searchParams.get('deviceId') ?? '').trim();
+    if (deviceId) {
+      if (!DESKTOP_DEVICE_ID_RE.test(deviceId)) {
+        return json(res, { error: 'Provide a valid deviceId query parameter.' }, 400);
+      }
+      return json(res, { deviceId, lease: desktopGrants.getPointerLease(deviceId) ?? null });
+    }
+    return json(res, { leases: desktopGrants.listPointerLeases() });
   }
   if (parts[1] === 'desktop' && parts[2] === 'status' && parts.length === 3) {
     if (!matches(SECRET, req.headers['x-superspace-key'])) {

@@ -27,6 +27,8 @@ import {
   type PermissionMode,
 } from '../shared/types.ts';
 import {
+  getToolSpecsForSession,
+  hasDesktopToolAccess,
   stripToolAnswerImagesForStorage,
   superspaceTools,
   TOOL_SPECS,
@@ -42,6 +44,7 @@ import {
   DesktopStoryboardStore,
   MAX_SCRIPTING_OUTPUT_BYTES,
   MAX_STORYBOARD_ENTRIES_PER_SESSION,
+  sanitizeDeicticContext,
   sanitizeScriptingOutput,
   type DesktopBridgeActParams,
   type DesktopBridgeActResult,
@@ -57,9 +60,11 @@ import {
   DesktopGrantStore,
   DesktopSafetyGate,
   isDeniedDesktopTarget,
+  MAX_ACTIONS_PER_BATCH,
   MAX_DESKTOP_GRANT_TTL_MS,
   MIN_DESKTOP_GRANT_TTL_MS,
   PERMANENT_DESKTOP_DENYLIST_BUNDLES,
+  validateAndClassifyDesktopActions,
 } from '../server/desktopGrants.ts';
 import type { Driver } from '../server/driver.ts';
 import { Messaging } from '../server/messaging.ts';
@@ -189,7 +194,7 @@ describe('Permanent Non-Interference Denylist & DesktopGrantStore', () => {
       }),
     ).toThrow(DesktopControlError);
 
-    // Phase 1 rejects 'desktop' posture
+    // Fail-closed default (allowDesktopMode === false) rejects 'desktop' posture with 403 / desktop_mode_disabled
     expect(() =>
       store.grant({
         sessionId: 'sess-1',
@@ -200,7 +205,7 @@ describe('Permanent Non-Interference Denylist & DesktopGrantStore', () => {
         pid: 1234,
         now: t0,
       }),
-    ).toThrow(/Phase 1/);
+    ).toThrow(expect.objectContaining({ status: 403, code: 'desktop_mode_disabled' }));
 
     // Requires pid or windowId binding
     expect(() =>
@@ -318,15 +323,24 @@ describe('Permission Mode × Posture Safety Gate + Always-Confirm / Hard-Deny', 
     }
   });
 
-  it('enforces max 5 actions, text <= 500 chars, mandatory 1-line summary <= 120 chars, and forbids clipboard', () => {
-    const sixActions = Array.from({ length: 6 }, (_, i) => ({
+  it('enforces max 10 actions, text <= 500 chars, mandatory 1-line summary <= 120 chars, and forbids clipboard', () => {
+    const tenActions = Array.from({ length: MAX_ACTIONS_PER_BATCH }, (_, i) => ({
+      type: 'el_press',
+      ref: i + 1,
+      summary: `Click benign item ${i + 1}`,
+    }));
+    expect(
+      gate.validateAndGateActions({ permissionMode: 'default', grantPosture: 'app', actions: tenActions }).actions,
+    ).toHaveLength(10);
+
+    const elevenActions = Array.from({ length: MAX_ACTIONS_PER_BATCH + 1 }, (_, i) => ({
       type: 'el_press',
       ref: i + 1,
       summary: `Click benign item ${i + 1}`,
     }));
     expect(() =>
-      gate.validateAndGateActions({ permissionMode: 'default', grantPosture: 'app', actions: sixActions }),
-    ).toThrow(/maximum 5/);
+      gate.validateAndGateActions({ permissionMode: 'default', grantPosture: 'app', actions: elevenActions }),
+    ).toThrow(/maximum 10/);
 
     expect(() =>
       gate.validateAndGateActions({
@@ -2097,7 +2111,15 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
       });
       expect(deniedGrant.status).toBe(403);
 
-      // 6. Phase 1 desktop posture rejected (403)
+      // 6. Default allowDesktopMode === false rejects desktop posture with 403 / desktop_mode_disabled
+      const unauthSettings = await fetch(`${origin}/api/desktop/settings`);
+      expect(unauthSettings.status).toBe(401);
+      const settingsDefault = await fetch(`${origin}/api/desktop/settings`, {
+        headers: { 'x-superspace-key': secret },
+      });
+      expect(settingsDefault.status).toBe(200);
+      expect(await settingsDefault.json()).toEqual({ allowDesktopMode: false });
+
       const desktopPosture = await fetch(`${origin}/api/desktop/grants`, {
         method: 'POST',
         headers,
@@ -2111,8 +2133,89 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
         }),
       });
       expect(desktopPosture.status).toBe(403);
+      expect(((await desktopPosture.json()) as { code?: string }).code).toBe('desktop_mode_disabled');
 
-      // 7. Valid grant creation succeeds (200) and appears in /api/desktop/status
+      // 6b. Enabling allowDesktopMode via PATCH /api/desktop/settings allows desktop posture grants,
+      //     rejects desktop + delegatable (400 / desktop_not_delegatable), and disabling revokes active desktop grants!
+      const badSettingsPatch = await fetch(`${origin}/api/desktop/settings`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ allowDesktopMode: 'yes' }),
+      });
+      expect(badSettingsPatch.status).toBe(400);
+
+      const enableDesktopRes = await fetch(`${origin}/api/desktop/settings`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ allowDesktopMode: true }),
+      });
+      expect(enableDesktopRes.status).toBe(200);
+      expect(await enableDesktopRes.json()).toEqual({ allowDesktopMode: true });
+
+      const desktopDelegatable = await fetch(`${origin}/api/desktop/grants`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: created.id,
+          deviceId: 'mac-test-host',
+          posture: 'desktop',
+          delegatable: true,
+        }),
+      });
+      expect(desktopDelegatable.status).toBe(400);
+      expect(((await desktopDelegatable.json()) as { code?: string }).code).toBe('desktop_not_delegatable');
+
+      const desktopGrantRes = await fetch(`${origin}/api/desktop/grants`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: created.id,
+          deviceId: 'mac-test-host',
+          posture: 'desktop',
+        }),
+      });
+      expect(desktopGrantRes.status).toBe(200);
+      const { grant: desktopGrant } = (await desktopGrantRes.json()) as {
+        grant: { id: string; posture: string; appName: string };
+      };
+      expect(desktopGrant.posture).toBe('desktop');
+      expect(desktopGrant.appName).toBe('Desktop');
+
+      // Pointer lease endpoints require pairing auth and support emergency release
+      const unauthLease = await fetch(`${origin}/api/desktop/pointer-lease`);
+      expect(unauthLease.status).toBe(401);
+      const leaseList = await fetch(`${origin}/api/desktop/pointer-lease`, {
+        headers: { 'x-superspace-key': secret },
+      });
+      expect(leaseList.status).toBe(200);
+      expect(await leaseList.json()).toEqual({ leases: [] });
+      const leaseSingle = await fetch(`${origin}/api/desktop/pointer-lease?deviceId=mac-test-host`, {
+        headers: { 'x-superspace-key': secret },
+      });
+      expect(leaseSingle.status).toBe(200);
+      expect(await leaseSingle.json()).toEqual({ deviceId: 'mac-test-host', lease: null });
+      const releaseLeaseRes = await fetch(`${origin}/api/desktop/pointer-lease/release`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ deviceId: 'mac-test-host' }),
+      });
+      expect(releaseLeaseRes.status).toBe(200);
+      expect(await releaseLeaseRes.json()).toEqual({ ok: true, released: 0 });
+
+      // Disabling allowDesktopMode immediately revokes active desktop grant
+      const disableDesktopRes = await fetch(`${origin}/api/desktop/settings`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ allowDesktopMode: false }),
+      });
+      expect(disableDesktopRes.status).toBe(200);
+      expect(await disableDesktopRes.json()).toEqual({ allowDesktopMode: false });
+      const statusAfterDisable = (await fetch(`${origin}/api/desktop/status?sessionId=${encodeURIComponent(created.id)}`, {
+        headers: { 'x-superspace-key': secret },
+      }).then((r) => r.json())) as { grants: Array<{ id: string }> };
+      expect(statusAfterDisable.grants).toHaveLength(0);
+
+      // 7. Valid grant creation succeeds (200) with optional delegatable and appears in /api/desktop/status
       const issuedRes = await fetch(`${origin}/api/desktop/grants`, {
         method: 'POST',
         headers,
@@ -2124,17 +2227,19 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
           bundleId: 'com.apple.Safari',
           pid: 1234,
           windowId: 55,
+          delegatable: true,
         }),
       });
       expect(issuedRes.status).toBe(200);
       const { grant } = (await issuedRes.json()) as {
-        grant: { id: string; posture: string; allowFocusEscalation?: boolean };
+        grant: { id: string; posture: string; allowFocusEscalation?: boolean; delegatable?: boolean };
       };
       expect(grant.id).toMatch(/^dgrant-/);
       expect(grant.posture).toBe('app');
       expect(grant.allowFocusEscalation).toBeUndefined();
+      expect(grant.delegatable).toBe(true);
 
-      // 7b. PATCH /api/desktop/grants/:id requires pairing-key auth, validates boolean, and toggles allowFocusEscalation
+      // 7b. PATCH /api/desktop/grants/:id requires pairing-key auth, validates booleans, and toggles allowFocusEscalation & delegatable
       const unauthPatch = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json', origin },
@@ -2152,11 +2257,14 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
       const patchOn = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
         method: 'PATCH',
         headers,
-        body: JSON.stringify({ allowFocusEscalation: true }),
+        body: JSON.stringify({ allowFocusEscalation: true, delegatable: false }),
       });
       expect(patchOn.status).toBe(200);
-      const patchedOn = (await patchOn.json()) as { grant: { id: string; allowFocusEscalation: boolean } };
+      const patchedOn = (await patchOn.json()) as {
+        grant: { id: string; allowFocusEscalation: boolean; delegatable: boolean };
+      };
       expect(patchedOn.grant.allowFocusEscalation).toBe(true);
+      expect(patchedOn.grant.delegatable).toBe(false);
 
       const statusAfterPatch = (await fetch(`${origin}/api/desktop/status?sessionId=${encodeURIComponent(created.id)}`, {
         headers: { 'x-superspace-key': secret },
@@ -2882,5 +2990,678 @@ describe('Embodied Desktop Phase 2: Focus escalation, Tier-0 scripting & Honest 
     });
     const req3 = publicStreamState(s).pending.find((p) => p.requestId === 'req-bio-3');
     expect(req3?.requiresBiometric).toBe(true);
+  });
+});
+
+describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth-1 Delegation & Deictic/Yield', () => {
+  it('enforces allowDesktopMode fail-closed default, opt-in Desktop posture grants, and auto-revocation on disable', () => {
+    const store = new DesktopGrantStore();
+    const t0 = 1_700_001_000_000;
+
+    expect(store.isDesktopModeAllowed()).toBe(false);
+    expect(store.getSettings()).toEqual({ allowDesktopMode: false });
+
+    // Rejected while disabled (403 / desktop_mode_disabled)
+    expect(() =>
+      store.grant({
+        sessionId: 'sess-d1',
+        deviceId: 'mac-studio',
+        posture: 'desktop',
+        now: t0,
+      }),
+    ).toThrow(expect.objectContaining({ status: 403, code: 'desktop_mode_disabled' }));
+
+    // Enable host-level opt-in
+    expect(store.setAllowDesktopMode(true, t0)).toEqual({ allowDesktopMode: true });
+
+    // Denylist STILL applies even for Desktop posture!
+    expect(() =>
+      store.grant({
+        sessionId: 'sess-d1',
+        deviceId: 'mac-studio',
+        posture: 'desktop',
+        appName: '1Password',
+        bundleId: 'com.1password.1password',
+        now: t0,
+      }),
+    ).toThrow(expect.objectContaining({ status: 403, code: 'denied_target' }));
+
+    // desktop + delegatable: true ALWAYS rejected with 400 / desktop_not_delegatable
+    expect(() =>
+      store.grant({
+        sessionId: 'sess-d1',
+        deviceId: 'mac-studio',
+        posture: 'desktop',
+        delegatable: true,
+        now: t0,
+      }),
+    ).toThrow(expect.objectContaining({ status: 400, code: 'desktop_not_delegatable' }));
+
+    // Valid time-bounded Desktop grant succeeds
+    const g = store.grant({
+      sessionId: 'sess-d1',
+      deviceId: 'mac-studio',
+      posture: 'desktop',
+      now: t0,
+    });
+    expect(g.posture).toBe('desktop');
+    expect(g.appName).toBe('Desktop');
+    expect(store.assertGrantById(g.id, 'sess-d1', t0 + 1000).id).toBe(g.id);
+
+    // Toggling delegatable: true on existing desktop grant also rejected with 400 / desktop_not_delegatable
+    expect(() => store.setDelegatable(g.id, true, t0 + 1000)).toThrow(
+      expect.objectContaining({ status: 400, code: 'desktop_not_delegatable' }),
+    );
+
+    // Acquiring pointer lease succeeds, then disabling allowDesktopMode immediately revokes desktop grant & releases lease
+    const lease = store.acquirePointerLease('mac-studio', 'sess-d1', g.id, 30_000, t0 + 1000);
+    expect(lease.sessionId).toBe('sess-d1');
+    expect(store.setAllowDesktopMode(false, t0 + 2000)).toEqual({ allowDesktopMode: false });
+    expect(store.getPointerLease('mac-studio', t0 + 2001)).toBeUndefined();
+    expect(() => store.assertGrantById(g.id, 'sess-d1', t0 + 2001)).toThrow(DesktopControlError);
+  });
+
+  it('enforces exclusive per-device PhysicalPointerLease mutex and auto-releases on revoke, expiry, session revoke, and emergency stop', async () => {
+    const store = new DesktopGrantStore({ allowDesktopMode: true });
+    let now = 1_700_001_100_000;
+
+    const g1 = store.grant({ sessionId: 'sess-1', deviceId: 'mac-studio', posture: 'desktop', ttlMs: 60_000, now });
+    const g2 = store.grant({ sessionId: 'sess-2', deviceId: 'mac-studio', posture: 'desktop', ttlMs: 60_000, now });
+    const gOtherDevice = store.grant({
+      sessionId: 'sess-2',
+      deviceId: 'mac-laptop',
+      posture: 'desktop',
+      ttlMs: 60_000,
+      now,
+    });
+
+    // Session 1 acquires lease on mac-studio
+    const lease1 = store.acquirePointerLease('mac-studio', 'sess-1', g1.id, 20_000, now);
+    expect(lease1).toMatchObject({ deviceId: 'mac-studio', sessionId: 'sess-1', grantId: g1.id });
+    expect(store.assertPointerLease('mac-studio', 'sess-1', g1.id, now + 500).grantId).toBe(g1.id);
+
+    // Session 2 trying to acquire lease on mac-studio fails closed with 409 / pointer_lease_busy
+    expect(() => store.acquirePointerLease('mac-studio', 'sess-2', g2.id, 20_000, now + 500)).toThrow(
+      expect.objectContaining({ status: 409, code: 'pointer_lease_busy' }),
+    );
+    expect(() => store.assertPointerLease('mac-studio', 'sess-2', g2.id, now + 500)).toThrow(
+      expect.objectContaining({ status: 409, code: 'pointer_lease_busy' }),
+    );
+
+    // Separate device (mac-laptop) acquires independently with zero contention
+    const laptopLease = store.acquirePointerLease('mac-laptop', 'sess-2', gOtherDevice.id, 20_000, now + 500);
+    expect(laptopLease.deviceId).toBe('mac-laptop');
+
+    // Controller-level mutual exclusion: session 2 Desktop act fails closed with 409 / pointer_lease_busy
+    const executed: string[] = [];
+    let releaseLeaseAfterStep1 = false;
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (d) => d === 'mac-studio' || d === 'mac-laptop',
+      listTargets: async () => [],
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-d-1',
+          displayTimeMs: now,
+          deviceId: params.deviceId,
+          pid: 1,
+          axRevision: 1,
+          scaleFactor: 2,
+        },
+        elements: [],
+      }),
+      act: async (params) => {
+        executed.push(params.actions[0]!.summary);
+        if (releaseLeaseAfterStep1) {
+          store.releasePointerLease(params.deviceId);
+        }
+        return {
+          executedCount: 1,
+          summaries: params.actions.map((a) => a.summary),
+        };
+      },
+    };
+    const controller = new DesktopAgentController({ grants: store, bridge, nowFn: () => now });
+
+    await expect(
+      controller.act('sess-2', 'auto', {
+        grantId: g2.id,
+        actions: [{ type: 'move', x: 100, y: 200, paced: true, summary: 'Move pointer to toolbar' }],
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'pointer_lease_busy' });
+    expect(executed).toHaveLength(0);
+
+    // Revoking g1 automatically releases mac-studio lease -> session 2 can now acquire & act
+    expect(store.revoke(g1.id, now + 1000)).toBe(true);
+    expect(store.getPointerLease('mac-studio', now + 1001)).toBeUndefined();
+
+    const ok2 = await controller.act('sess-2', 'auto', {
+      grantId: g2.id,
+      actions: [{ type: 'move', x: 120, y: 240, paced: true, summary: 'Move pointer to sidebar' }],
+    });
+    expect(ok2.error).toBeUndefined();
+    expect(store.getPointerLease('mac-studio', now + 1001)?.sessionId).toBe('sess-2');
+
+    // Mid-batch human emergency lease release aborts step 2!
+    executed.length = 0;
+    releaseLeaseAfterStep1 = true;
+    await expect(
+      controller.act('sess-2', 'auto', {
+        grantId: g2.id,
+        actions: [
+          { type: 'move', x: 10, y: 10, summary: 'Step 1 move' },
+          { type: 'click', x: 10, y: 10, summary: 'Step 2 should abort after lease release' },
+        ],
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'pointer_lease_missing' });
+    expect(executed).toEqual(['Step 1 move']);
+    releaseLeaseAfterStep1 = false;
+
+    // Lease auto-releases on revokeSession and revokeAll and expiry
+    const g3 = store.grant({ sessionId: 'sess-3', deviceId: 'mac-studio', posture: 'desktop', ttlMs: 60_000, now });
+    store.acquirePointerLease('mac-studio', 'sess-3', g3.id, 10_000, now);
+    expect(store.getPointerLease('mac-studio', now + 10_000)).toBeUndefined(); // expired!
+    store.acquirePointerLease('mac-studio', 'sess-3', g3.id, 30_000, now);
+    store.revokeSession('sess-3', now + 100);
+    expect(store.getPointerLease('mac-studio', now + 101)).toBeUndefined();
+
+    const g4 = store.grant({ sessionId: 'sess-4', deviceId: 'mac-studio', posture: 'desktop', ttlMs: 60_000, now });
+    store.acquirePointerLease('mac-studio', 'sess-4', g4.id, 30_000, now);
+    store.revokeAll(now + 200);
+    expect(store.listPointerLeases(now + 201)).toHaveLength(0);
+  });
+
+  it('validates and classifies all 9 Phase 3 Desktop actions, rejects raw HID in app/guide, and never bypasses Always-Confirm under super', () => {
+    // 1. Valid 8 non-confirm Phase 3 Desktop actions pass in a single batch (up to 10 steps)
+    const benignDesktopBatch = [
+      { type: 'move', x: 100, y: 120, paced: true, summary: 'Glide pointer to canvas' },
+      { type: 'click', x: 100, y: 120, button: 'left', modifiers: ['shift'], paced: true, summary: 'Select layer' },
+      { type: 'double', x: 140, y: 160, modifiers: ['opt'], paced: true, summary: 'Open layer inspector' },
+      { type: 'drag', fromX: 140, fromY: 160, toX: 280, toY: 160, durationMs: 350, summary: 'Resize panel width' },
+      { type: 'type', text: 'Sprint Notes', paced: true, summary: 'Type heading label' },
+      { type: 'press', key: 'tab', modifiers: ['shift'], summary: 'Move focus to previous field' },
+      { type: 'hold', key: 'shift', summary: 'Hold shift key for multi-select' },
+      { type: 'release', key: 'shift', summary: 'Release shift key' },
+      { type: 'release', releaseAll: true, summary: 'Release all held inputs' },
+      { type: 'press', key: 'return', summary: 'Insert newline in draft notes' },
+    ];
+    const validated = validateAndClassifyDesktopActions({
+      permissionMode: 'super',
+      grantPosture: 'desktop',
+      allowDesktopMode: true,
+      actions: benignDesktopBatch,
+    });
+    expect(validated.effectivePosture).toBe('desktop');
+    expect(validated.actions).toHaveLength(10);
+
+    // 2. Desktop posture fails closed if allowDesktopMode !== true
+    expect(() =>
+      validateAndClassifyDesktopActions({
+        permissionMode: 'super',
+        grantPosture: 'desktop',
+        allowDesktopMode: false,
+        actions: [{ type: 'move', x: 10, y: 10, summary: 'Move pointer' }],
+      }),
+    ).toThrow(expect.objectContaining({ status: 403, code: 'desktop_mode_disabled' }));
+
+    // 3. ALL 9 raw HID Desktop actions are rejected with 403 / desktop_posture_required in 'app', 'guide', and 'plan'-capped 'desktop'
+    const allNineRawActions: unknown[] = [
+      { type: 'move', x: 10, y: 10, summary: 'Move pointer' },
+      { type: 'click', x: 10, y: 10, summary: 'Click point' },
+      { type: 'double', x: 10, y: 10, summary: 'Double click point' },
+      { type: 'drag', fromX: 10, fromY: 10, toX: 40, toY: 40, summary: 'Drag card' },
+      { type: 'type', text: 'hello', summary: 'Type hello' },
+      { type: 'press', key: 'a', summary: 'Press a' },
+      { type: 'hold', button: 'left', x: 10, y: 10, summary: 'Hold mouse button' },
+      { type: 'release', releaseAll: true, summary: 'Release all inputs' },
+      { type: 'confirm', prompt: 'Proceed with export?', summary: 'Ask user to confirm export' },
+    ];
+    for (const action of allNineRawActions) {
+      expect(() =>
+        validateAndClassifyDesktopActions({
+          permissionMode: 'super',
+          grantPosture: 'app',
+          allowDesktopMode: true,
+          actions: [action],
+        }),
+      ).toThrow(expect.objectContaining({ status: 403, code: 'desktop_posture_required' }));
+
+      expect(() =>
+        validateAndClassifyDesktopActions({
+          permissionMode: 'super',
+          grantPosture: 'guide',
+          allowDesktopMode: true,
+          actions: [action],
+        }),
+      ).toThrow(expect.objectContaining({ status: 403, code: 'desktop_posture_required' }));
+
+      // Plan mode caps even a 'desktop' grant to 'guide'
+      expect(() =>
+        validateAndClassifyDesktopActions({
+          permissionMode: 'plan',
+          grantPosture: 'desktop',
+          allowDesktopMode: true,
+          actions: [action],
+        }),
+      ).toThrow(expect.objectContaining({ status: 403, code: 'desktop_posture_required' }));
+    }
+
+    // 4. Key allowlist & argument validation
+    expect(() =>
+      validateAndClassifyDesktopActions({
+        permissionMode: 'super',
+        grantPosture: 'desktop',
+        allowDesktopMode: true,
+        actions: [{ type: 'press', key: 'power', summary: 'Press unsafe power key' }],
+      }),
+    ).toThrow(expect.objectContaining({ status: 400, code: 'unsupported_key' }));
+
+    expect(() =>
+      validateAndClassifyDesktopActions({
+        permissionMode: 'super',
+        grantPosture: 'desktop',
+        allowDesktopMode: true,
+        actions: [{ type: 'press', key: 'a', modifiers: ['hyper'], summary: 'Invalid modifier' }],
+      }),
+    ).toThrow(expect.objectContaining({ status: 400 }));
+
+    expect(() =>
+      validateAndClassifyDesktopActions({
+        permissionMode: 'super',
+        grantPosture: 'desktop',
+        allowDesktopMode: true,
+        actions: [{ type: 'hold', summary: 'Hold nothing' }],
+      }),
+    ).toThrow(expect.objectContaining({ status: 400 }));
+
+    expect(() =>
+      validateAndClassifyDesktopActions({
+        permissionMode: 'super',
+        grantPosture: 'desktop',
+        allowDesktopMode: true,
+        actions: [{ type: 'release', summary: 'Release nothing' }],
+      }),
+    ).toThrow(expect.objectContaining({ status: 400 }));
+
+    expect(() =>
+      validateAndClassifyDesktopActions({
+        permissionMode: 'super',
+        grantPosture: 'desktop',
+        allowDesktopMode: true,
+        actions: [{ type: 'type', text: 'z'.repeat(501), summary: 'Oversized raw type' }],
+      }),
+    ).toThrow(/500/);
+
+    // 5. Always-Confirm & Hard-Deny NEVER bypassed under 'super'!
+    const alwaysConfirmDesktopActions: unknown[] = [
+      { type: 'confirm', prompt: 'Publish release v2.0?', summary: 'Confirm release publish' },
+      { type: 'press', key: 'q', modifiers: ['cmd'], summary: 'Close app' },
+      { type: 'press', key: 'backspace', modifiers: ['cmd'], summary: 'Remove selected file' },
+      { type: 'press', key: 'delete', modifiers: ['cmd'], summary: 'Remove selected row' },
+      { type: 'press', key: 'enter', modifiers: ['cmd'], summary: 'Submit draft reply' },
+      { type: 'press', key: 'return', modifiers: ['cmd'], summary: 'Submit message' },
+      { type: 'press', key: 'escape', modifiers: ['cmd', 'opt'], summary: 'Open force quit' },
+      { type: 'press', key: 'return', summary: 'Confirm dialog to overwrite production file' },
+      { type: 'click', x: 50, y: 50, summary: 'Click Pay Now button' },
+      { type: 'drag', fromX: 10, fromY: 10, toX: 80, toY: 80, summary: 'Drag item to Delete bin' },
+    ];
+    for (const action of alwaysConfirmDesktopActions) {
+      expect(() =>
+        validateAndClassifyDesktopActions({
+          permissionMode: 'super',
+          grantPosture: 'desktop',
+          allowDesktopMode: true,
+          actions: [action],
+        }),
+      ).toThrow(expect.objectContaining({ status: 403, code: 'always_confirm' }));
+    }
+
+    const hardDenyDesktopActions: unknown[] = [
+      { type: 'press', key: 'q', modifiers: ['cmd', 'ctrl'], summary: 'Shortcut combo' },
+      { type: 'press', key: 'q', modifiers: ['cmd', 'shift'], summary: 'Shortcut combo' },
+      { type: 'type', text: 'hunter2', summary: 'Type sudo password into prompt' },
+      { type: 'click', x: 100, y: 100, summary: 'Click Allow Accessibility in System Settings' },
+    ];
+    for (const action of hardDenyDesktopActions) {
+      expect(() =>
+        validateAndClassifyDesktopActions({
+          permissionMode: 'super',
+          grantPosture: 'desktop',
+          allowDesktopMode: true,
+          actions: [action],
+        }),
+      ).toThrow(expect.objectContaining({ status: 403, code: 'hard_deny' }));
+    }
+  });
+
+  it('enforces depth-1 App-capped delegatable sub-grants, grandchild rejection, permission-rank cap, cascade revoke, and dynamic tool exposure', async () => {
+    let now = 1_700_001_200_000;
+    const lineageMap = new Map<string, { parentSessionId?: string; permissionMode: PermissionMode }>([
+      ['parent', { permissionMode: 'default' }],
+      ['child', { parentSessionId: 'parent', permissionMode: 'super' }],
+      ['grandchild', { parentSessionId: 'child', permissionMode: 'super' }],
+      ['unrelated', { permissionMode: 'super' }],
+    ]);
+    const store = new DesktopGrantStore({
+      allowDesktopMode: true,
+      resolveSessionLineage: (sid) => lineageMap.get(sid) ?? null,
+    });
+
+    // Non-delegatable grant is NOT visible to child
+    const nonDelegatable = store.grant({
+      sessionId: 'parent',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Safari',
+      bundleId: 'com.apple.Safari',
+      pid: 300,
+      windowId: 10,
+      now,
+    });
+    expect(store.list('child', now)).toHaveLength(0);
+    expect(hasDesktopToolAccess('child', store, now)).toBe(false);
+    expect(() => store.assertGrantById(nonDelegatable.id, 'child', now)).toThrow(
+      expect.objectContaining({ status: 403, code: 'grant_invalid' }),
+    );
+
+    // Delegatable App grant IS visible to direct child (marked delegatedFromSessionId), NEVER to grandchild or unrelated
+    const delegatable = store.grant({
+      sessionId: 'parent',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 400,
+      windowId: 20,
+      delegatable: true,
+      now,
+    });
+
+    const childGrants = store.list('child', now);
+    expect(childGrants).toHaveLength(1);
+    expect(childGrants[0]).toMatchObject({
+      id: delegatable.id,
+      sessionId: 'parent',
+      delegatedFromSessionId: 'parent',
+      delegatable: true,
+    });
+
+    // Dynamic tool exposure helper reflects depth-1 child access and hides desktop tools for grandchild / unrelated
+    expect(hasDesktopToolAccess('parent', store, now)).toBe(true);
+    expect(hasDesktopToolAccess('child', store, now)).toBe(true);
+    expect(hasDesktopToolAccess('grandchild', store, now)).toBe(false);
+    expect(hasDesktopToolAccess('unrelated', store, now)).toBe(false);
+
+    const hiddenSpecs = getToolSpecsForSession({ includeDesktopTools: false });
+    expect(hiddenSpecs.some((t) => t.name.startsWith('desktop_'))).toBe(false);
+    const exposedSpecs = getToolSpecsForSession({ includeDesktopTools: true });
+    expect(exposedSpecs.filter((t) => t.name.startsWith('desktop_'))).toHaveLength(3);
+
+    const hiddenMcp = superspaceTools(async () => ({ text: 'ok' }), { includeDesktopTools: false });
+    const hiddenRegistered = (hiddenMcp.instance as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
+    expect(hiddenRegistered['desktop_targets']).toBeUndefined();
+    expect(hiddenRegistered['desktop_observe']).toBeUndefined();
+    expect(hiddenRegistered['desktop_act']).toBeUndefined();
+
+    // Grandchild (depth = 2) is NEVER authorized!
+    expect(store.list('grandchild', now)).toHaveLength(0);
+    expect(() => store.assertGrantById(delegatable.id, 'grandchild', now)).toThrow(
+      expect.objectContaining({ status: 403, code: 'grant_invalid' }),
+    );
+
+    // Controller integration: desktop_targets marks delegatedFromSessionId, child observes & acts under parent permission cap!
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (d) => d === 'mac-studio',
+      listTargets: async () => [
+        { deviceId: 'mac-studio', appName: 'Notes', bundleId: 'com.apple.Notes', pid: 400, windowId: 20, windowTitle: 'Draft' },
+      ],
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-del-1',
+          displayTimeMs: now,
+          deviceId: params.deviceId,
+          pid: params.pid ?? 400,
+          windowId: params.windowId,
+          axRevision: 1,
+          scaleFactor: 2,
+        },
+        elements: [{ n: 1, role: 'AXButton', name: 'Filter', x: 10, y: 10, w: 60, h: 24, enabled: true }],
+      }),
+      act: async (params) => ({
+        executedCount: 1,
+        summaries: params.actions.map((a) => a.summary),
+        fence: {
+          frameId: 'fr-del-2',
+          displayTimeMs: now + 10,
+          deviceId: params.deviceId,
+          pid: params.pid ?? 400,
+          windowId: params.windowId,
+          axRevision: 2,
+          scaleFactor: 2,
+        },
+        elements: [{ n: 1, role: 'AXButton', name: 'Filter', x: 10, y: 10, w: 60, h: 24, enabled: true }],
+      }),
+    };
+    const controller = new DesktopAgentController({ grants: store, bridge, nowFn: () => now });
+
+    const childTargets = await controller.targets('child');
+    expect(childTargets.targets[0]).toMatchObject({
+      granted: true,
+      grantId: delegatable.id,
+      delegatedFromSessionId: 'parent',
+    });
+
+    await controller.observe('child', { grantId: delegatable.id });
+
+    // Permission-rank cap #1: parent is 'default' (Ask), child claims 'super' -> capped at 'default'!
+    // Therefore request_focus_escalation without allowFocusEscalation MUST fail closed!
+    await expect(
+      controller.act('child', 'super', {
+        grantId: delegatable.id,
+        actions: [{ type: 'request_focus_escalation', action: 'click', ref: 1, summary: 'Click Filter via focus escalation' }],
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'needs_focus_escalation_approval' });
+
+    // Benign AX el_press works for child under 'default' cap
+    const childActOk = await controller.act('child', 'super', {
+      grantId: delegatable.id,
+      actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter button' }],
+    });
+    expect(childActOk.error).toBeUndefined();
+    expect(JSON.parse(childActOk.text)).toMatchObject({
+      ok: true,
+      delegatedFromSessionId: 'parent',
+    });
+
+    // Permission-rank cap #2: downgrade parent to 'plan' -> child (still claiming 'super') is capped at 'guide'!
+    lineageMap.set('parent', { permissionMode: 'plan' });
+    await expect(
+      controller.act('child', 'super', {
+        grantId: delegatable.id,
+        actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter while parent is in Plan' }],
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'plan_caps_guide' });
+
+    // Cascade revocation: revoking parent grant immediately invalidates child access!
+    lineageMap.set('parent', { permissionMode: 'auto' });
+    store.revoke(delegatable.id, now + 500);
+    expect(store.list('child', now + 501)).toHaveLength(0);
+    await expect(
+      controller.observe('child', { grantId: delegatable.id }),
+    ).rejects.toMatchObject({ status: 403, code: 'grant_invalid' });
+  });
+
+  it('forwards sanitized/redacted deicticContext & physicalYielded over the bridge, strips secrets/data URIs, and releases pointer lease on yield', async () => {
+    // Unit check on sanitizeDeicticContext
+    const cleanDeictic = sanitizeDeicticContext({
+      inkRevision: 7,
+      pointerX: 412.5,
+      pointerY: 288,
+      elementSummary:
+        'Button Bearer supersecrettoken12345 data:image/png;base64,iVBORw0KGgo= API_KEY=sk-1234567890abcdef1234567890',
+      imageBase64: PNG_B64, // unknown field MUST be stripped
+    });
+    expect(cleanDeictic).toEqual({
+      inkRevision: 7,
+      pointerX: 412.5,
+      pointerY: 288,
+      elementSummary: 'Button [redacted] [image_omitted] API_KEY=[redacted]',
+    });
+    expect(JSON.stringify(cleanDeictic)).not.toContain('supersecrettoken12345');
+    expect(JSON.stringify(cleanDeictic)).not.toContain('sk-1234567890abcdef1234567890');
+    expect(JSON.stringify(cleanDeictic)).not.toContain(PNG_B64);
+
+    // Controller integration: physicalYielded on step 1 releases pointer lease and stops step 2!
+    const now = 1_700_001_300_000;
+    const store = new DesktopGrantStore({ allowDesktopMode: true });
+    const g = store.grant({ sessionId: 'sess-yield', deviceId: 'mac-studio', posture: 'desktop', now });
+    const dispatched: string[] = [];
+
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (d) => d === 'mac-studio',
+      listTargets: async () => [],
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-y-1',
+          displayTimeMs: now,
+          deviceId: params.deviceId,
+          pid: 1,
+          axRevision: 1,
+          inkRevision: 3,
+          scaleFactor: 2,
+        },
+        elements: [],
+        deicticContext: {
+          inkRevision: 3,
+          pointerX: 120,
+          pointerY: 240,
+          elementSummary: 'Circled slider https://user:secretpass@internal.local/api',
+        },
+        physicalYielded: false,
+      }),
+      act: async (params) => {
+        dispatched.push(params.actions[0]!.summary);
+        return {
+          ok: true,
+          executedCount: 1,
+          summaries: params.actions.map((a) => a.summary),
+          physicalYielded: true,
+          yieldCooldownMs: 2500,
+          deicticContext: {
+            inkRevision: 4,
+            pointerX: 500,
+            pointerY: 300,
+            elementSummary: 'User moved mouse near ghp_1234567890abcdef1234567890',
+          },
+        };
+      },
+    };
+
+    const controller = new DesktopAgentController({ grants: store, bridge, nowFn: () => now });
+    const obs = await controller.observe('sess-yield', { grantId: g.id });
+    const parsedObs = JSON.parse(obs.text) as { deicticContext?: { elementSummary?: string; inkRevision?: number }; fence: { inkRevision?: number } };
+    expect(parsedObs.fence.inkRevision).toBe(3);
+    expect(parsedObs.deicticContext?.inkRevision).toBe(3);
+    expect(parsedObs.deicticContext?.elementSummary).toBe('Circled slider https://[redacted]@internal.local/api');
+
+    const actRes = await controller.act('sess-yield', 'auto', {
+      grantId: g.id,
+      actions: [
+        { type: 'move', x: 100, y: 100, paced: true, summary: 'Step 1 move' },
+        { type: 'click', x: 100, y: 100, summary: 'Step 2 must not execute after yield' },
+      ],
+    });
+    expect(dispatched).toEqual(['Step 1 move']);
+    expect(actRes.error).toBe(true);
+    const parsedAct = JSON.parse(actRes.text) as {
+      ok: boolean;
+      executedCount: number;
+      physicalYielded?: boolean;
+      yieldCooldownMs?: number;
+      deicticContext?: { elementSummary?: string };
+    };
+    expect(parsedAct.ok).toBe(false);
+    expect(parsedAct.executedCount).toBe(1);
+    expect(parsedAct.physicalYielded).toBe(true);
+    expect(parsedAct.yieldCooldownMs).toBe(2500);
+    expect(parsedAct.deicticContext?.elementSummary).toBe('User moved mouse near [redacted]');
+    // Pointer lease was immediately released on physical yield!
+    expect(store.getPointerLease('mac-studio', now + 10)).toBeUndefined();
+  });
+
+  it('stamps requiresBiometric for Phase 3 Desktop posture actions (confirm, click, drag, press, posture: desktop)', () => {
+    const s = initialStreamState();
+    const now = 1_700_001_400_000;
+
+    const cases: Array<{ id: string; input: Record<string, unknown> }> = [
+      {
+        id: 'req-p3-confirm',
+        input: {
+          grantId: 'dgrant-d1',
+          actions: [{ type: 'confirm', prompt: 'Send wire transfer?', summary: 'Confirm wire transfer' }],
+        },
+      },
+      {
+        id: 'req-p3-drag',
+        input: {
+          grantId: 'dgrant-d1',
+          actions: [{ type: 'drag', fromX: 10, fromY: 20, toX: 200, toY: 300, summary: 'Drag file to folder' }],
+        },
+      },
+      {
+        id: 'req-p3-press',
+        input: {
+          grantId: 'dgrant-d1',
+          actions: [{ type: 'press', key: 'q', modifiers: ['cmd'], summary: 'Quit app' }],
+        },
+      },
+      {
+        id: 'req-p3-posture-escalation',
+        input: {
+          grantId: 'dgrant-d1',
+          posture: 'desktop',
+          actions: [{ type: 'move', x: 10, y: 10, summary: 'Move pointer' }],
+        },
+      },
+    ];
+
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i]!;
+      reduceStreamLine(s, {
+        t: now + i * 10,
+        dir: 'out',
+        msg: {
+          type: 'control_request',
+          request_id: c.id,
+          request: {
+            subtype: 'can_use_tool',
+            tool_name: 'mcp__superspace__desktop_act',
+            input: c.input,
+          },
+        },
+      });
+      const pending = publicStreamState(s).pending.find((p) => p.requestId === c.id);
+      expect(pending?.requiresBiometric).toBe(true);
+    }
   });
 });

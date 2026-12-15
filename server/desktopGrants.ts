@@ -1,24 +1,38 @@
-// Host-enforced human-only grants, permanent non-interference denylist, and
-// Permission Mode × Posture safety gate for Superspace Embodied Desktop (Phase 1).
+// Host-enforced human-only grants, permanent non-interference denylist,
+// exclusive PhysicalPointerLease mutex, depth-1 App-capped delegation, and
+// Permission Mode × Posture safety gate for Superspace Embodied Desktop (Phase 1–3).
 //
 // Security invariants:
 // - Grants are strictly human-issued (`grantedBy: 'human'`), time-bounded, and fail-closed.
 // - Agent tools may NEVER create, extend, or bypass desktop grants.
+// - `allowDesktopMode` defaults to `false` (fail closed); `posture: 'desktop'` is rejected
+//   unless explicitly enabled by the human in host settings.
 // - Permanently denied apps/services (Superspace, Claude Desktop, password managers,
 //   Keychain, System Settings, Powerbox) are rejected unconditionally.
 // - `permissionMode === 'plan'` ALWAYS caps posture at `'guide'`.
 // - `permissionMode === 'super'` NEVER bypasses `Always-Confirm` or `Hard-Deny`.
+// - `delegatable` sub-grants are strictly depth = 1, `App`/`Guide` posture ONLY (NEVER `Desktop`),
+//   capped at `minPermissionMode(child, parent)`, with zero stale copies outliving the parent grant.
 
 import { randomUUID } from 'node:crypto';
 import {
+  DESKTOP_ALLOWED_KEYS,
   DESKTOP_CALLOUT_KINDS,
+  DESKTOP_KEY_MODIFIERS,
+  DESKTOP_MOUSE_BUTTONS,
   DESKTOP_SCRIPTING_OPS,
+  permissionModeRank,
   type DesktopActionSpec,
+  type DesktopAllowedKey,
   type DesktopCalloutKind,
+  type DesktopControlSettings,
   type DesktopGrantRecord,
+  type DesktopKeyModifier,
+  type DesktopMouseButton,
   type DesktopPosture,
   type DesktopScriptingOp,
   type PermissionMode,
+  type PhysicalPointerLeaseRecord,
 } from '../shared/types.ts';
 
 export const DESKTOP_SCRIPTING_BUNDLE_MAP: Readonly<Record<DesktopScriptingOp, string>> = {
@@ -32,13 +46,42 @@ export const DEFAULT_DESKTOP_GRANT_TTL_MS = 15 * 60_000;
 export const MIN_DESKTOP_GRANT_TTL_MS = 60_000;
 export const MAX_DESKTOP_GRANT_TTL_MS = 60 * 60_000;
 
-export const MAX_DESKTOP_ACTIONS_PER_CALL = 5;
+export const DEFAULT_POINTER_LEASE_TTL_MS = 30_000;
+export const MIN_POINTER_LEASE_TTL_MS = 1_000;
+export const MAX_POINTER_LEASE_TTL_MS = 5 * 60_000;
+
+export const MAX_ACTIONS_PER_BATCH = 10;
+export const MAX_DESKTOP_ACTIONS_PER_CALL = MAX_ACTIONS_PER_BATCH;
 export const MAX_DESKTOP_TYPE_CHARS = 500;
 export const MAX_DESKTOP_ACTION_SUMMARY_CHARS = 120;
 export const MAX_DESKTOP_CALLOUT_LABEL_CHARS = 120;
+export const MAX_DESKTOP_CONFIRM_PROMPT_CHARS = 400;
 export const MAX_DESKTOP_WAIT_MS = 10_000;
+export const MAX_DESKTOP_DRAG_DURATION_MS = 5_000;
+export const MIN_DESKTOP_DRAG_DURATION_MS = 50;
 export const MAX_DESKTOP_ASSERT_TEXT_CHARS = 240;
 export const MAX_DESKTOP_SCROLL_DELTA = 5_000;
+
+const ALLOWED_KEY_SET = new Set<string>(DESKTOP_ALLOWED_KEYS);
+const ALLOWED_MODIFIER_SET = new Set<string>(DESKTOP_KEY_MODIFIERS);
+const ALLOWED_MOUSE_BUTTON_SET = new Set<string>(DESKTOP_MOUSE_BUTTONS);
+
+/** Returns the more restrictive of two permission modes by centralized privilege ceiling rank. */
+export function minPermissionMode(a: PermissionMode, b: PermissionMode): PermissionMode {
+  return permissionModeRank(a) <= permissionModeRank(b) ? a : b;
+}
+
+export interface DesktopSessionLineage {
+  parentSessionId?: string;
+  permissionMode: PermissionMode;
+}
+
+export type DesktopSessionLineageResolver = (sessionId: string) => DesktopSessionLineage | null;
+
+export interface DesktopGrantStoreOptions {
+  allowDesktopMode?: boolean;
+  resolveSessionLineage?: DesktopSessionLineageResolver;
+}
 
 export const DESKTOP_DEVICE_ID_RE = /^[\w-]{1,80}$/;
 
@@ -145,11 +188,12 @@ export interface DesktopGrantInput {
   sessionId: string;
   deviceId: string;
   posture: DesktopPosture;
-  appName: string;
+  appName?: string;
   bundleId?: string;
   pid?: number;
   windowId?: number;
   allowFocusEscalation?: boolean;
+  delegatable?: boolean;
   ttlMs?: number;
   now?: number;
 }
@@ -164,12 +208,53 @@ function validatePositiveInt(value: unknown, fieldName: string): number | undefi
 
 /**
  * Explicit host-owned store for time-bounded human grants binding
- * `(sessionId, deviceId, posture, appName, pid/windowId)`.
- * CRITICAL SECURITY INVARIANT: Only authenticated human HTTP endpoints may create or
- * revoke grants (`grantedBy: 'human'`). Agent tools may NEVER create, extend, or bypass grants.
+ * `(sessionId, deviceId, posture, appName, pid/windowId)` plus the exclusive
+ * per-device `PhysicalPointerLease` mutex and depth-1 `App`-capped delegation resolver.
+ * CRITICAL SECURITY INVARIANT: Only authenticated human HTTP endpoints may create,
+ * modify, or revoke grants (`grantedBy: 'human'`) or toggle `allowDesktopMode`.
+ * Agent tools may NEVER create, extend, or bypass grants.
  */
 export class DesktopGrantStore {
   private readonly grants = new Map<string, DesktopGrantRecord>();
+  private readonly pointerLeases = new Map<string, PhysicalPointerLeaseRecord>();
+  private allowDesktopMode: boolean;
+  private resolveSessionLineage?: DesktopSessionLineageResolver;
+
+  constructor(opts?: DesktopGrantStoreOptions) {
+    // Fail closed by default: full Desktop posture requires explicit human opt-in.
+    this.allowDesktopMode = opts?.allowDesktopMode === true;
+    this.resolveSessionLineage = opts?.resolveSessionLineage;
+  }
+
+  setSessionLineageResolver(resolver?: DesktopSessionLineageResolver): void {
+    this.resolveSessionLineage = resolver;
+  }
+
+  isDesktopModeAllowed(): boolean {
+    return this.allowDesktopMode;
+  }
+
+  getSettings(): DesktopControlSettings {
+    return { allowDesktopMode: this.allowDesktopMode };
+  }
+
+  /**
+   * Human-only toggle for host-wide `allowDesktopMode`.
+   * Disabling `allowDesktopMode` immediately revokes all active `'desktop'` posture grants
+   * and releases every held `PhysicalPointerLease` (fail closed).
+   */
+  setAllowDesktopMode(allow: boolean, now = Date.now()): DesktopControlSettings {
+    this.allowDesktopMode = Boolean(allow);
+    if (!this.allowDesktopMode) {
+      for (const g of this.grants.values()) {
+        if (g.posture === 'desktop' && g.revokedAt === undefined) {
+          g.revokedAt = now;
+        }
+      }
+      this.pointerLeases.clear();
+    }
+    return this.getSettings();
+  }
 
   grant(input: DesktopGrantInput): DesktopGrantRecord {
     const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
@@ -182,18 +267,32 @@ export class DesktopGrantStore {
       throw new DesktopControlError(400, 'Provide a valid deviceId for the desktop grant.');
     }
 
-    if (input.posture === 'desktop') {
-      throw new DesktopControlError(
-        403,
-        'Desktop-wide posture ("desktop") is not enabled in Phase 1; grant "guide" or "app" posture for a specific app/window instead.',
-        'desktop_posture_disabled',
-      );
-    }
-    if (input.posture !== 'guide' && input.posture !== 'app') {
-      throw new DesktopControlError(400, 'Desktop grant posture must be "guide" or "app".');
+    if (input.posture !== 'guide' && input.posture !== 'app' && input.posture !== 'desktop') {
+      throw new DesktopControlError(400, 'Desktop grant posture must be "guide", "app", or "desktop".');
     }
 
-    const appName = typeof input.appName === 'string' ? stripControlChars(input.appName).slice(0, 120) : '';
+    if (input.delegatable !== undefined && typeof input.delegatable !== 'boolean') {
+      throw new DesktopControlError(400, 'delegatable must be a boolean.');
+    }
+
+    if (input.posture === 'desktop' && input.delegatable === true) {
+      throw new DesktopControlError(
+        400,
+        'Desktop posture grants cannot be delegated to child worker sessions ("app" or "guide" posture only).',
+        'desktop_not_delegatable',
+      );
+    }
+
+    if (input.posture === 'desktop' && !this.allowDesktopMode) {
+      throw new DesktopControlError(
+        403,
+        'Desktop-wide posture ("desktop") is disabled. Enable Allow Desktop Mode in Superspace Settings first.',
+        'desktop_mode_disabled',
+      );
+    }
+
+    const rawAppName = typeof input.appName === 'string' ? stripControlChars(input.appName).slice(0, 120) : '';
+    const appName = rawAppName || (input.posture === 'desktop' ? 'Desktop' : '');
     if (!appName) {
       throw new DesktopControlError(400, 'Provide a valid appName for the desktop grant.');
     }
@@ -210,7 +309,7 @@ export class DesktopGrantStore {
 
     const pid = validatePositiveInt(input.pid, 'pid');
     const windowId = validatePositiveInt(input.windowId, 'windowId');
-    if (pid === undefined && windowId === undefined) {
+    if (input.posture !== 'desktop' && pid === undefined && windowId === undefined) {
       throw new DesktopControlError(
         400,
         'Desktop grant requires an exact process or window binding (pid or windowId).',
@@ -229,6 +328,7 @@ export class DesktopGrantStore {
       if (g.revokedAt !== undefined) continue;
       if (g.sessionId === sessionId && g.deviceId === deviceId && g.pid === pid && g.windowId === windowId) {
         g.revokedAt = now;
+        this.releasePointerLeaseByGrantId(g.id);
       }
     }
 
@@ -244,6 +344,7 @@ export class DesktopGrantStore {
       ...(typeof input.allowFocusEscalation === 'boolean'
         ? { allowFocusEscalation: input.allowFocusEscalation }
         : {}),
+      ...(typeof input.delegatable === 'boolean' ? { delegatable: input.delegatable } : {}),
       grantedBy: 'human',
       createdAt: now,
       expiresAt: now + ttlMs,
@@ -252,14 +353,49 @@ export class DesktopGrantStore {
     return { ...record };
   }
 
+  /**
+   * Lists active grants.
+   * - Without `sessionId`: lists all active human-issued grants across sessions.
+   * - With `sessionId`: lists active direct grants owned by `sessionId` PLUS active depth-1
+   *   `delegatable` `app`/`guide` grants inherited from `sessionId`'s direct parent (marked
+   *   with `delegatedFromSessionId`, NEVER creating a separate mutable copy and NEVER traversing depth >= 2).
+   */
   list(sessionId?: string, now = Date.now()): DesktopGrantRecord[] {
     const filter = typeof sessionId === 'string' ? sessionId.trim() : '';
     const out: DesktopGrantRecord[] = [];
+    let directParentId: string | undefined;
+
+    if (filter && this.resolveSessionLineage) {
+      const childLineage = this.resolveSessionLineage(filter);
+      const candidateParent = childLineage?.parentSessionId?.trim();
+      if (candidateParent && candidateParent !== filter) {
+        const parentLineage = this.resolveSessionLineage(candidateParent);
+        if (parentLineage !== null) {
+          directParentId = candidateParent;
+        }
+      }
+    }
+
     for (const g of this.grants.values()) {
       if (g.revokedAt !== undefined) continue;
       if (now >= g.expiresAt) continue;
-      if (filter && g.sessionId !== filter) continue;
-      out.push({ ...g });
+      if (g.posture === 'desktop' && !this.allowDesktopMode) continue;
+      if (!filter) {
+        out.push({ ...g });
+        continue;
+      }
+      if (g.sessionId === filter) {
+        out.push({ ...g });
+        continue;
+      }
+      if (
+        directParentId &&
+        g.sessionId === directParentId &&
+        g.delegatable === true &&
+        (g.posture === 'app' || g.posture === 'guide')
+      ) {
+        out.push({ ...g, delegatedFromSessionId: g.sessionId });
+      }
     }
     out.sort((a, b) => b.createdAt - a.createdAt);
     return out;
@@ -270,6 +406,7 @@ export class DesktopGrantStore {
     if (!cleanId) return undefined;
     const g = this.grants.get(cleanId);
     if (!g || g.revokedAt !== undefined || now >= g.expiresAt) return undefined;
+    if (g.posture === 'desktop' && !this.allowDesktopMode) return undefined;
     return { ...g };
   }
 
@@ -286,12 +423,33 @@ export class DesktopGrantStore {
     return { ...g };
   }
 
+  /**
+   * Human-only toggle for depth-1 worker delegation on an active `app`/`guide` grant.
+   * Rejects `delegatable: true` on `desktop` posture with `400 / desktop_not_delegatable`.
+   */
+  setDelegatable(grantId: string, delegatable: boolean, now = Date.now()): DesktopGrantRecord | undefined {
+    const cleanId = typeof grantId === 'string' ? grantId.trim() : '';
+    if (!cleanId) return undefined;
+    const g = this.grants.get(cleanId);
+    if (!g || g.revokedAt !== undefined || now >= g.expiresAt) return undefined;
+    if (delegatable && g.posture === 'desktop') {
+      throw new DesktopControlError(
+        400,
+        'Desktop posture grants cannot be delegated to child worker sessions ("app" or "guide" posture only).',
+        'desktop_not_delegatable',
+      );
+    }
+    g.delegatable = Boolean(delegatable);
+    return { ...g };
+  }
+
   revoke(grantId: string, now = Date.now()): boolean {
     const cleanId = typeof grantId === 'string' ? grantId.trim() : '';
     if (!cleanId) return false;
     const g = this.grants.get(cleanId);
     if (!g || g.revokedAt !== undefined) return false;
     g.revokedAt = now;
+    this.releasePointerLeaseByGrantId(cleanId);
     return true;
   }
 
@@ -305,6 +463,7 @@ export class DesktopGrantStore {
         count += 1;
       }
     }
+    this.releasePointerLeasesForSession(cleanSession);
     return count;
   }
 
@@ -316,12 +475,15 @@ export class DesktopGrantStore {
         count += 1;
       }
     }
+    this.pointerLeases.clear();
     return count;
   }
 
   /**
-   * Fail-closed per-step revalidation of a specific grant ID bound to `sessionId`.
-   * Blocks TOCTOU races after mid-call revocation, expiry, or cross-session theft.
+   * Fail-closed per-step revalidation of a specific grant ID bound to `sessionId` (either
+   * directly owned by `sessionId`, or inherited at depth = 1 from a direct parent's active
+   * `delegatable` `app`/`guide` grant).
+   * Blocks TOCTOU races after mid-call revocation, expiry, grandchild escalation, or cross-session theft.
    */
   assertGrantById(grantId: string, sessionId: string, now = Date.now()): DesktopGrantRecord {
     const cleanId = typeof grantId === 'string' ? grantId.trim() : '';
@@ -334,25 +496,275 @@ export class DesktopGrantStore {
       );
     }
     const g = this.grants.get(cleanId);
-    if (!g || g.revokedAt !== undefined || now >= g.expiresAt || g.sessionId !== cleanSession) {
+    if (!g || g.revokedAt !== undefined || now >= g.expiresAt) {
       throw new DesktopControlError(
         403,
         'Desktop grant is missing, expired, revoked, or belongs to a different session. Ask the user to grant access in Superspace.',
         'grant_invalid',
       );
     }
-    if (g.posture === 'desktop') {
+    if (g.posture === 'desktop' && !this.allowDesktopMode) {
       throw new DesktopControlError(
         403,
-        'Desktop-wide posture ("desktop") is not enabled in Phase 1.',
-        'desktop_posture_disabled',
+        'Desktop-wide posture ("desktop") is disabled. Enable Allow Desktop Mode in Superspace Settings first.',
+        'desktop_mode_disabled',
       );
     }
     const deniedReason = isDeniedDesktopTarget(g.bundleId, g.appName);
     if (deniedReason) {
       throw new DesktopControlError(403, deniedReason, 'denied_target');
     }
-    return { ...g };
+
+    if (g.sessionId === cleanSession) {
+      return { ...g };
+    }
+
+    // Depth-1 ONLY delegation check: direct child session inheriting parent's delegatable App/Guide grant.
+    if (
+      g.delegatable === true &&
+      (g.posture === 'app' || g.posture === 'guide') &&
+      this.resolveSessionLineage
+    ) {
+      const childLineage = this.resolveSessionLineage(cleanSession);
+      if (childLineage && childLineage.parentSessionId === g.sessionId) {
+        const parentLineage = this.resolveSessionLineage(g.sessionId);
+        if (parentLineage !== null) {
+          return { ...g, delegatedFromSessionId: g.sessionId };
+        }
+      }
+    }
+
+    throw new DesktopControlError(
+      403,
+      'Desktop grant is missing, expired, revoked, or belongs to a different session. Ask the user to grant access in Superspace.',
+      'grant_invalid',
+    );
+  }
+
+  /** Non-throwing access check supporting both direct ownership and depth-1 delegated access. */
+  hasGrantAccess(grantId: string, sessionId: string, now = Date.now()): boolean {
+    try {
+      this.assertGrantById(grantId, sessionId, now);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Computes the effective permission mode for `sessionId` operating under `grant`.
+   * For depth-1 delegated grants, strictly caps permission mode at
+   * `minPermissionMode(child.permissionMode, parent.permissionMode)` so a child worker
+   * can NEVER escalate beyond its parent's permission mode.
+   */
+  resolveEffectivePermissionMode(
+    sessionId: string,
+    sessionMode: PermissionMode,
+    grant: DesktopGrantRecord,
+  ): PermissionMode {
+    const cleanSession = typeof sessionId === 'string' ? sessionId.trim() : '';
+    const delegatedFrom =
+      grant.delegatedFromSessionId ?? (grant.sessionId !== cleanSession ? grant.sessionId : undefined);
+    if (delegatedFrom) {
+      if (!this.resolveSessionLineage) {
+        throw new DesktopControlError(403, 'Delegated desktop grant requires active session lineage.', 'grant_invalid');
+      }
+      const childLineage = this.resolveSessionLineage(cleanSession);
+      const parentLineage = this.resolveSessionLineage(delegatedFrom);
+      if (!childLineage || childLineage.parentSessionId !== delegatedFrom || !parentLineage) {
+        throw new DesktopControlError(
+          403,
+          'Delegated desktop grant lineage is invalid or inactive.',
+          'grant_invalid',
+        );
+      }
+      const childMode = minPermissionMode(sessionMode, childLineage.permissionMode);
+      return minPermissionMode(childMode, parentLineage.permissionMode);
+    }
+
+    const ownLineage = this.resolveSessionLineage?.(cleanSession);
+    return ownLineage ? minPermissionMode(sessionMode, ownLineage.permissionMode) : sessionMode;
+  }
+
+  // ---- Exclusive Per-Device PhysicalPointerLease Mutex ----------------------------------
+
+  private releasePointerLeaseByGrantId(grantId: string): void {
+    for (const [deviceId, lease] of this.pointerLeases) {
+      if (lease.grantId === grantId) {
+        this.pointerLeases.delete(deviceId);
+      }
+    }
+  }
+
+  private releasePointerLeasesForSession(sessionId: string): void {
+    for (const [deviceId, lease] of this.pointerLeases) {
+      if (lease.sessionId === sessionId) {
+        this.pointerLeases.delete(deviceId);
+      }
+    }
+  }
+
+  /**
+   * Returns the active exclusive `PhysicalPointerLease` for `deviceId`, or `undefined` if none.
+   * Automatically purges expired leases or leases whose underlying grant is no longer active.
+   */
+  getPointerLease(deviceId: string, now = Date.now()): PhysicalPointerLeaseRecord | undefined {
+    const cleanDevice = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (!cleanDevice) return undefined;
+    const lease = this.pointerLeases.get(cleanDevice);
+    if (!lease) return undefined;
+    if (!this.allowDesktopMode || now >= lease.expiresAt) {
+      this.pointerLeases.delete(cleanDevice);
+      return undefined;
+    }
+    const grant = this.grants.get(lease.grantId);
+    if (
+      !grant ||
+      grant.revokedAt !== undefined ||
+      now >= grant.expiresAt ||
+      grant.posture !== 'desktop' ||
+      grant.sessionId !== lease.sessionId ||
+      grant.deviceId !== cleanDevice
+    ) {
+      this.pointerLeases.delete(cleanDevice);
+      return undefined;
+    }
+    return { ...lease };
+  }
+
+  listPointerLeases(now = Date.now()): PhysicalPointerLeaseRecord[] {
+    const out: PhysicalPointerLeaseRecord[] = [];
+    for (const deviceId of [...this.pointerLeases.keys()]) {
+      const active = this.getPointerLease(deviceId, now);
+      if (active) out.push(active);
+    }
+    out.sort((a, b) => a.acquiredAt - b.acquiredAt);
+    return out;
+  }
+
+  /**
+   * Acquires (or refreshes for the same owner `(sessionId, grantId)`) the exclusive per-device
+   * `PhysicalPointerLease` mutex. Fails closed with `409 / pointer_lease_busy` when another
+   * active session holds the pointer lease on `deviceId`.
+   */
+  acquirePointerLease(
+    deviceId: string,
+    sessionId: string,
+    grantId: string,
+    ttlMs?: number,
+    now = Date.now(),
+  ): PhysicalPointerLeaseRecord {
+    const cleanDevice = typeof deviceId === 'string' ? deviceId.trim() : '';
+    const cleanSession = typeof sessionId === 'string' ? sessionId.trim() : '';
+    const cleanGrantId = typeof grantId === 'string' ? grantId.trim() : '';
+    if (!DESKTOP_DEVICE_ID_RE.test(cleanDevice)) {
+      throw new DesktopControlError(400, 'Provide a valid deviceId for pointer lease acquisition.');
+    }
+    if (!this.allowDesktopMode) {
+      throw new DesktopControlError(
+        403,
+        'Desktop-wide posture ("desktop") is disabled. Enable Allow Desktop Mode in Superspace Settings first.',
+        'desktop_mode_disabled',
+      );
+    }
+
+    const grant = this.assertGrantById(cleanGrantId, cleanSession, now);
+    if (grant.delegatedFromSessionId !== undefined || grant.sessionId !== cleanSession) {
+      throw new DesktopControlError(
+        403,
+        'Delegated worker sessions cannot acquire an exclusive physical pointer lease.',
+        'desktop_not_delegatable',
+      );
+    }
+    if (grant.posture !== 'desktop') {
+      throw new DesktopControlError(
+        403,
+        'Physical pointer lease requires an active "desktop" posture grant.',
+        'desktop_posture_required',
+      );
+    }
+    if (grant.deviceId !== cleanDevice) {
+      throw new DesktopControlError(
+        403,
+        'Desktop grant deviceId does not match requested pointer lease deviceId.',
+        'device_mismatch',
+      );
+    }
+
+    const existing = this.getPointerLease(cleanDevice, now);
+    if (existing && (existing.sessionId !== cleanSession || existing.grantId !== cleanGrantId)) {
+      throw new DesktopControlError(
+        409,
+        `Physical pointer lease for device "${cleanDevice}" is currently held by another active session.`,
+        'pointer_lease_busy',
+      );
+    }
+
+    const rawTtl =
+      typeof ttlMs === 'number' && Number.isFinite(ttlMs) ? Math.round(ttlMs) : DEFAULT_POINTER_LEASE_TTL_MS;
+    const clampedTtl = Math.max(MIN_POINTER_LEASE_TTL_MS, Math.min(MAX_POINTER_LEASE_TTL_MS, rawTtl));
+    const expiresAt = Math.min(grant.expiresAt, now + clampedTtl);
+
+    const record: PhysicalPointerLeaseRecord = {
+      deviceId: cleanDevice,
+      sessionId: cleanSession,
+      grantId: cleanGrantId,
+      acquiredAt: existing ? existing.acquiredAt : now,
+      expiresAt,
+    };
+    this.pointerLeases.set(cleanDevice, record);
+    return { ...record };
+  }
+
+  /**
+   * Releases the pointer lease for `deviceId` (optionally scoped to exact `sessionId` and/or `grantId`).
+   */
+  releasePointerLease(deviceId: string, sessionId?: string, grantId?: string): boolean {
+    const cleanDevice = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (!cleanDevice) return false;
+    const lease = this.pointerLeases.get(cleanDevice);
+    if (!lease) return false;
+    if (sessionId !== undefined && lease.sessionId !== sessionId.trim()) return false;
+    if (grantId !== undefined && lease.grantId !== grantId.trim()) return false;
+    this.pointerLeases.delete(cleanDevice);
+    return true;
+  }
+
+  releaseAllPointerLeases(): number {
+    const count = this.pointerLeases.size;
+    this.pointerLeases.clear();
+    return count;
+  }
+
+  /**
+   * Per-step verification that `(sessionId, grantId)` currently holds the active exclusive
+   * `PhysicalPointerLease` for `deviceId`.
+   */
+  assertPointerLease(
+    deviceId: string,
+    sessionId: string,
+    grantId: string,
+    now = Date.now(),
+  ): PhysicalPointerLeaseRecord {
+    const cleanDevice = typeof deviceId === 'string' ? deviceId.trim() : '';
+    const cleanSession = typeof sessionId === 'string' ? sessionId.trim() : '';
+    const cleanGrantId = typeof grantId === 'string' ? grantId.trim() : '';
+    const lease = this.getPointerLease(cleanDevice, now);
+    if (!lease) {
+      throw new DesktopControlError(
+        409,
+        `Physical pointer lease for device "${cleanDevice}" is missing, expired, or was released.`,
+        'pointer_lease_missing',
+      );
+    }
+    if (lease.sessionId !== cleanSession || lease.grantId !== cleanGrantId) {
+      throw new DesktopControlError(
+        409,
+        `Physical pointer lease for device "${cleanDevice}" is currently held by another active session.`,
+        'pointer_lease_busy',
+      );
+    }
+    return lease;
   }
 }
 
@@ -395,6 +807,78 @@ const ALWAYS_CONFIRM_PATTERNS: Array<{ re: RegExp; category: string }> = [
   },
 ];
 
+const DANGEROUS_RETURN_CONTEXT_RE =
+  /\b(?:submit|send|confirm|delete|erase|pay|purchase|checkout|order|publish|post|quit|dialog|alert|modal|warning|overwrite|replace|install|uninstall|reset|grant|allow|authorize|approve|terminal|shell|sudo|rm\b|deploy|merge|push)\b/i;
+
+function formatKeyCombo(key: string, modifiers?: readonly string[]): string {
+  const mods = modifiers && modifiers.length > 0 ? `${modifiers.join('+')}+` : '';
+  return `${mods}${key}`;
+}
+
+function classifyDesktopKeyCombo(
+  key: string,
+  modifiers: readonly string[] | undefined,
+  summary: string,
+  elName: string,
+): DesktopActionClassification | null {
+  const normKey = key.toLowerCase();
+  const modSet = new Set((modifiers ?? []).map((m) => m.toLowerCase()));
+  const combo = formatKeyCombo(normKey, [...modSet].sort());
+
+  // Hard-Deny system lock / session log-out shortcuts.
+  if (modSet.has('cmd') && modSet.has('ctrl') && normKey === 'q') {
+    return {
+      decision: 'deny',
+      reason: `Hard-denied: shortcut "${combo}" locks the macOS screen.`,
+    };
+  }
+  if (modSet.has('cmd') && modSet.has('shift') && normKey === 'q') {
+    return {
+      decision: 'deny',
+      reason: `Hard-denied: shortcut "${combo}" logs out the macOS user session.`,
+    };
+  }
+
+  // Always-Confirm destructive / outbound / quit shortcuts (NEVER bypassed under 'super').
+  if (modSet.has('cmd') && normKey === 'q') {
+    return {
+      decision: 'confirm',
+      reason: `Always-Confirm required (app quit shortcut "${combo}"): "${summary}". Ask the user directly before quitting an application.`,
+    };
+  }
+  if (modSet.has('cmd') && modSet.has('opt') && normKey === 'escape') {
+    return {
+      decision: 'confirm',
+      reason: `Always-Confirm required (force quit shortcut "${combo}"): "${summary}". Ask the user directly.`,
+    };
+  }
+  if (
+    modSet.has('cmd') &&
+    (normKey === 'backspace' || normKey === 'delete' || normKey === 'forwarddelete')
+  ) {
+    return {
+      decision: 'confirm',
+      reason: `Always-Confirm required (destructive delete shortcut "${combo}"): "${summary}". Ask the user directly before deleting items.`,
+    };
+  }
+  if (modSet.has('cmd') && (normKey === 'enter' || normKey === 'return')) {
+    return {
+      decision: 'confirm',
+      reason: `Always-Confirm required (outbound send/submit shortcut "${combo}"): "${summary}". Ask the user directly before sending or submitting.`,
+    };
+  }
+  if (normKey === 'return' || normKey === 'enter') {
+    const combined = `${summary} ${elName}`.trim();
+    if (DANGEROUS_RETURN_CONTEXT_RE.test(combined)) {
+      return {
+        decision: 'confirm',
+        reason: `Always-Confirm required (high-consequence "${combo}" in dangerous context): "${summary}". Ask the user directly before confirming or submitting.`,
+      };
+    }
+  }
+  return null;
+}
+
 /**
  * Deterministic high-consequence classifier for desktop actions.
  * Honors `AGENTS.md`: `Super` mode NEVER bypasses `Always-Confirm` or `Hard-Deny`.
@@ -425,7 +909,8 @@ export function classifyAlwaysConfirmAction(
       reason: `Hard-denied: target element has secure role "${role}". Agents may never interact with password or credential fields.`,
     };
   }
-  const combinedTarget = `${summary} ${elName}`.trim();
+  const extraPrompt = action.type === 'confirm' ? action.prompt : '';
+  const combinedTarget = `${summary} ${elName} ${extraPrompt}`.trim();
   if (HARD_DENY_TEXT_RE.test(combinedTarget)) {
     return {
       decision: 'deny',
@@ -433,12 +918,36 @@ export function classifyAlwaysConfirmAction(
     };
   }
 
-  // Always-Confirm for mutating input actions (el_press, el_type, el_focus, request_focus_escalation).
+  // Explicit human confirmation gate ALWAYS requires human approval (never bypassed under 'super').
+  if (action.type === 'confirm') {
+    return {
+      decision: 'confirm',
+      reason: `Always-Confirm required (explicit human confirmation gate): "${action.prompt}". Wait for the user to approve this step.`,
+    };
+  }
+
+  // Keyboard shortcut classification for `press` and `hold`.
+  if (action.type === 'press') {
+    const keyVerdict = classifyDesktopKeyCombo(action.key, action.modifiers, summary, elName);
+    if (keyVerdict) return keyVerdict;
+  }
+  if (action.type === 'hold' && action.key) {
+    const keyVerdict = classifyDesktopKeyCombo(action.key, undefined, summary, elName);
+    if (keyVerdict) return keyVerdict;
+  }
+
+  // Always-Confirm for mutating input actions across App and Desktop postures.
   if (
     action.type === 'el_press' ||
     action.type === 'el_type' ||
     action.type === 'el_focus' ||
-    action.type === 'request_focus_escalation'
+    action.type === 'request_focus_escalation' ||
+    action.type === 'click' ||
+    action.type === 'double' ||
+    action.type === 'drag' ||
+    action.type === 'type' ||
+    action.type === 'press' ||
+    action.type === 'hold'
   ) {
     for (const { re, category } of ALWAYS_CONFIRM_PATTERNS) {
       if (re.test(summary) || (elName && re.test(elName))) {
@@ -492,22 +1001,122 @@ function validateFiniteNumber(value: unknown, field: string, index: number, opts
   return value;
 }
 
+function validateOptionalBoolean(value: unknown, field: string, index: number): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') {
+    throw new DesktopControlError(400, `Action #${index + 1}: ${field} must be a boolean.`);
+  }
+  return value;
+}
+
+function validateOptionalMouseButton(value: unknown, index: number): DesktopMouseButton | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !ALLOWED_MOUSE_BUTTON_SET.has(value.trim())) {
+    throw new DesktopControlError(
+      400,
+      `Action #${index + 1}: button must be one of ${DESKTOP_MOUSE_BUTTONS.join(', ')}.`,
+    );
+  }
+  return value.trim() as DesktopMouseButton;
+}
+
+function validateOptionalModifiers(value: unknown, index: number): DesktopKeyModifier[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new DesktopControlError(400, `Action #${index + 1}: modifiers must be an array of key modifiers.`);
+  }
+  if (value.length > DESKTOP_KEY_MODIFIERS.length) {
+    throw new DesktopControlError(
+      400,
+      `Action #${index + 1}: modifiers cannot exceed ${DESKTOP_KEY_MODIFIERS.length} entries.`,
+    );
+  }
+  const seen = new Set<DesktopKeyModifier>();
+  const out: DesktopKeyModifier[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') {
+      throw new DesktopControlError(
+        400,
+        `Action #${index + 1}: each modifier must be one of ${DESKTOP_KEY_MODIFIERS.join(', ')}.`,
+      );
+    }
+    const norm = item.trim().toLowerCase();
+    if (!ALLOWED_MODIFIER_SET.has(norm)) {
+      throw new DesktopControlError(
+        400,
+        `Action #${index + 1}: unsupported modifier "${item}"; allowed modifiers are ${DESKTOP_KEY_MODIFIERS.join(', ')}.`,
+      );
+    }
+    const typed = norm as DesktopKeyModifier;
+    if (!seen.has(typed)) {
+      seen.add(typed);
+      out.push(typed);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function validateAllowedKey(value: unknown, index: number): DesktopAllowedKey {
+  if (typeof value !== 'string') {
+    throw new DesktopControlError(400, `Action #${index + 1}: key must be an allowlisted key name.`);
+  }
+  const norm = value.trim().toLowerCase();
+  if (!norm || !ALLOWED_KEY_SET.has(norm)) {
+    throw new DesktopControlError(
+      400,
+      `Action #${index + 1}: unsupported key "${value}"; key is not in the safe key allowlist.`,
+      'unsupported_key',
+    );
+  }
+  return norm as DesktopAllowedKey;
+}
+
 function isGuideActionType(kind: string): boolean {
   return kind === 'callout' || kind === 'wait';
+}
+
+const DESKTOP_RAW_ACTION_TYPE_SET = new Set<string>([
+  'move',
+  'click',
+  'double',
+  'drag',
+  'type',
+  'press',
+  'hold',
+  'release',
+  'confirm',
+]);
+
+export function isDesktopRawActionType(kind: string): boolean {
+  return DESKTOP_RAW_ACTION_TYPE_SET.has(kind);
+}
+
+export interface ValidateAndClassifyDesktopActionsOptions {
+  actions: unknown;
+  permissionMode: PermissionMode;
+  grantPosture: DesktopPosture;
+  allowDesktopMode?: boolean;
+  grantBundleId?: string;
+  allowFocusEscalation?: boolean;
+  resolveElement?: (ref: number) => DesktopElementContext | undefined;
 }
 
 export class DesktopSafetyGate {
   /**
    * Computes effective posture under `Permission Mode × Posture`:
-   * - `'desktop'` posture is rejected in Phase 1.
-   * - `permissionMode === 'plan'` ALWAYS caps posture at `'guide'`.
+   * - `'desktop'` posture requires explicit host opt-in `allowDesktopMode === true` (fail closed).
+   * - `permissionMode === 'plan'` ALWAYS caps posture at `'guide'` (even for `'desktop'` grants).
    */
-  resolveEffectivePosture(permissionMode: PermissionMode, grantPosture: DesktopPosture): 'guide' | 'app' {
-    if (grantPosture === 'desktop') {
+  resolveEffectivePosture(
+    permissionMode: PermissionMode,
+    grantPosture: DesktopPosture,
+    opts?: { allowDesktopMode?: boolean },
+  ): DesktopPosture {
+    if (grantPosture === 'desktop' && opts?.allowDesktopMode !== true) {
       throw new DesktopControlError(
         403,
-        'Desktop-wide posture ("desktop") is not enabled in Phase 1.',
-        'desktop_posture_disabled',
+        'Desktop-wide posture ("desktop") is disabled. Enable Allow Desktop Mode in Superspace Settings first.',
+        'desktop_mode_disabled',
       );
     }
     if (permissionMode === 'plan') {
@@ -516,15 +1125,12 @@ export class DesktopSafetyGate {
     return grantPosture;
   }
 
-  validateAndGateActions(opts: {
-    actions: unknown;
-    permissionMode: PermissionMode;
-    grantPosture: DesktopPosture;
-    grantBundleId?: string;
-    allowFocusEscalation?: boolean;
-    resolveElement?: (ref: number) => DesktopElementContext | undefined;
-  }): { effectivePosture: 'guide' | 'app'; actions: DesktopActionSpec[] } {
-    const effectivePosture = this.resolveEffectivePosture(opts.permissionMode, opts.grantPosture);
+  validateAndGateActions(
+    opts: ValidateAndClassifyDesktopActionsOptions,
+  ): { effectivePosture: DesktopPosture; actions: DesktopActionSpec[] } {
+    const effectivePosture = this.resolveEffectivePosture(opts.permissionMode, opts.grantPosture, {
+      allowDesktopMode: opts.allowDesktopMode,
+    });
 
     if (!Array.isArray(opts.actions) || opts.actions.length === 0) {
       throw new DesktopControlError(400, `Provide between 1 and ${MAX_DESKTOP_ACTIONS_PER_CALL} desktop actions.`);
@@ -551,8 +1157,24 @@ export class DesktopSafetyGate {
         throw new DesktopControlError(400, 'Pasteboard and clipboard actions are strictly forbidden.');
       }
 
+      // Raw HID Desktop actions require effective posture === 'desktop' (reject under 'guide' or 'app').
+      if (isDesktopRawActionType(kind) && effectivePosture !== 'desktop') {
+        if (opts.permissionMode === 'plan' && opts.grantPosture === 'desktop') {
+          throw new DesktopControlError(
+            403,
+            `Action #${i + 1} ("${kind}") rejected: Plan permission mode caps desktop posture at "guide" (desktop posture is required for raw HID actions).`,
+            'desktop_posture_required',
+          );
+        }
+        throw new DesktopControlError(
+          403,
+          `Action #${i + 1} ("${kind}") rejected: desktop posture is required for raw HID actions (effective posture is "${effectivePosture}").`,
+          'desktop_posture_required',
+        );
+      }
+
       if (effectivePosture === 'guide' && !isGuideActionType(kind)) {
-        if (opts.permissionMode === 'plan' && opts.grantPosture === 'app') {
+        if (opts.permissionMode === 'plan' && opts.grantPosture !== 'guide') {
           throw new DesktopControlError(
             403,
             `Action #${i + 1} ("${kind}") rejected: Plan permission mode caps desktop posture at "guide" (only "callout" and "wait" are allowed).`,
@@ -786,6 +1408,170 @@ export class DesktopSafetyGate {
           };
           break;
         }
+        case 'move': {
+          const x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
+          const y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+          const paced = validateOptionalBoolean(obj.paced, 'paced', i);
+          spec = {
+            type: 'move',
+            x,
+            y,
+            ...(paced !== undefined ? { paced } : {}),
+            summary,
+          };
+          break;
+        }
+        case 'click': {
+          const x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
+          const y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+          const button = validateOptionalMouseButton(obj.button, i);
+          const modifiers = validateOptionalModifiers(obj.modifiers, i);
+          const paced = validateOptionalBoolean(obj.paced, 'paced', i);
+          spec = {
+            type: 'click',
+            x,
+            y,
+            ...(button !== undefined ? { button } : {}),
+            ...(modifiers !== undefined ? { modifiers } : {}),
+            ...(paced !== undefined ? { paced } : {}),
+            summary,
+          };
+          break;
+        }
+        case 'double': {
+          const x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
+          const y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+          const modifiers = validateOptionalModifiers(obj.modifiers, i);
+          const paced = validateOptionalBoolean(obj.paced, 'paced', i);
+          spec = {
+            type: 'double',
+            x,
+            y,
+            ...(modifiers !== undefined ? { modifiers } : {}),
+            ...(paced !== undefined ? { paced } : {}),
+            summary,
+          };
+          break;
+        }
+        case 'drag': {
+          const fromX = validateFiniteNumber(obj.fromX, 'fromX', i, { min: 0 });
+          const fromY = validateFiniteNumber(obj.fromY, 'fromY', i, { min: 0 });
+          const toX = validateFiniteNumber(obj.toX, 'toX', i, { min: 0 });
+          const toY = validateFiniteNumber(obj.toY, 'toY', i, { min: 0 });
+          const durationMs =
+            obj.durationMs !== undefined
+              ? validateFiniteNumber(obj.durationMs, 'durationMs', i, {
+                  integer: true,
+                  min: MIN_DESKTOP_DRAG_DURATION_MS,
+                  max: MAX_DESKTOP_DRAG_DURATION_MS,
+                })
+              : undefined;
+          spec = {
+            type: 'drag',
+            fromX,
+            fromY,
+            toX,
+            toY,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            summary,
+          };
+          break;
+        }
+        case 'type': {
+          if (typeof obj.text !== 'string' || obj.text.length === 0) {
+            throw new DesktopControlError(400, `Action #${i + 1}: type requires a non-empty text string.`);
+          }
+          if (obj.text.length > MAX_DESKTOP_TYPE_CHARS) {
+            throw new DesktopControlError(
+              400,
+              `Action #${i + 1}: type text exceeds ${MAX_DESKTOP_TYPE_CHARS} characters.`,
+            );
+          }
+          const paced = validateOptionalBoolean(obj.paced, 'paced', i);
+          spec = {
+            type: 'type',
+            text: obj.text,
+            ...(paced !== undefined ? { paced } : {}),
+            summary,
+          };
+          break;
+        }
+        case 'press': {
+          const key = validateAllowedKey(obj.key, i);
+          const modifiers = validateOptionalModifiers(obj.modifiers, i);
+          spec = {
+            type: 'press',
+            key,
+            ...(modifiers !== undefined ? { modifiers } : {}),
+            summary,
+          };
+          break;
+        }
+        case 'hold': {
+          const key = obj.key !== undefined ? validateAllowedKey(obj.key, i) : undefined;
+          const button = validateOptionalMouseButton(obj.button, i);
+          let x: number | undefined;
+          let y: number | undefined;
+          if (obj.x !== undefined || obj.y !== undefined) {
+            x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
+            y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+          }
+          if (key === undefined && button === undefined) {
+            throw new DesktopControlError(
+              400,
+              `Action #${i + 1}: hold requires at least one of key or button.`,
+            );
+          }
+          spec = {
+            type: 'hold',
+            ...(key !== undefined ? { key } : {}),
+            ...(button !== undefined ? { button } : {}),
+            ...(x !== undefined ? { x } : {}),
+            ...(y !== undefined ? { y } : {}),
+            summary,
+          };
+          break;
+        }
+        case 'release': {
+          const key = obj.key !== undefined ? validateAllowedKey(obj.key, i) : undefined;
+          const button = validateOptionalMouseButton(obj.button, i);
+          const releaseAll = validateOptionalBoolean(obj.releaseAll, 'releaseAll', i);
+          if (key === undefined && button === undefined && releaseAll !== true) {
+            throw new DesktopControlError(
+              400,
+              `Action #${i + 1}: release requires key, button, or releaseAll: true.`,
+            );
+          }
+          spec = {
+            type: 'release',
+            ...(key !== undefined ? { key } : {}),
+            ...(button !== undefined ? { button } : {}),
+            ...(releaseAll !== undefined ? { releaseAll } : {}),
+            summary,
+          };
+          break;
+        }
+        case 'confirm': {
+          if (typeof obj.prompt !== 'string') {
+            throw new DesktopControlError(400, `Action #${i + 1}: confirm requires a non-empty prompt string.`);
+          }
+          const prompt = stripControlChars(obj.prompt);
+          if (!prompt) {
+            throw new DesktopControlError(400, `Action #${i + 1}: confirm prompt cannot be empty.`);
+          }
+          if (prompt.length > MAX_DESKTOP_CONFIRM_PROMPT_CHARS) {
+            throw new DesktopControlError(
+              400,
+              `Action #${i + 1}: confirm prompt exceeds ${MAX_DESKTOP_CONFIRM_PROMPT_CHARS} characters.`,
+            );
+          }
+          spec = {
+            type: 'confirm',
+            prompt,
+            summary,
+          };
+          break;
+        }
         default:
           throw new DesktopControlError(
             400,
@@ -820,7 +1606,7 @@ export class DesktopSafetyGate {
       }
 
       // Focus escalation contract: Ask (default / acceptEdits) requires explicit allowFocusEscalation on the grant;
-      // Auto and Super permit benign focus escalation on an active 'app' grant (Always-Confirm / Hard-Deny already enforced above).
+      // Auto and Super permit benign focus escalation on an active 'app'/'desktop' grant (Always-Confirm / Hard-Deny already enforced above).
       if (
         spec.type === 'request_focus_escalation' &&
         opts.permissionMode !== 'auto' &&
@@ -839,4 +1625,16 @@ export class DesktopSafetyGate {
 
     return { effectivePosture, actions: validated };
   }
+}
+
+const DEFAULT_SAFETY_GATE = new DesktopSafetyGate();
+
+/**
+ * Validates and classifies an ordered batch of Embodied Desktop actions (1–10 steps)
+ * against Permission Mode × Posture, Desktop opt-in, Hard-Deny, and Always-Confirm rules.
+ */
+export function validateAndClassifyDesktopActions(
+  opts: ValidateAndClassifyDesktopActionsOptions,
+): { effectivePosture: DesktopPosture; actions: DesktopActionSpec[] } {
+  return DEFAULT_SAFETY_GATE.validateAndGateActions(opts);
 }

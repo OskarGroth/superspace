@@ -29,6 +29,7 @@ import type {
   DesktopActionSpec,
   DesktopBridgeCapabilities,
   DesktopConnectedClientInfo,
+  DesktopDeicticContext,
   DesktopElementRef,
   DesktopFrameFence,
   DesktopPosture,
@@ -240,6 +241,9 @@ export interface DesktopBridgeObserveResult {
   elements: DesktopElementRef[];
   image?: ToolAnswerImage;
   omittedReason?: string;
+  deicticContext?: DesktopDeicticContext;
+  physicalYielded?: boolean;
+  yieldCooldownMs?: number;
 }
 
 export interface DesktopBridgeActParams {
@@ -268,6 +272,9 @@ export interface DesktopBridgeActResult {
   assertionPassed?: boolean;
   /** Structured read-only output returned by Tier-0 `scripting` operations. */
   scriptingOutput?: DesktopScriptingOutput;
+  deicticContext?: DesktopDeicticContext;
+  physicalYielded?: boolean;
+  yieldCooldownMs?: number;
 }
 
 /** Injectable driver contract for `DesktopAgentController` (implemented by `DesktopBridgeServer` and unit-test mocks). */
@@ -334,6 +341,10 @@ function parseFence(raw: unknown, fallbackDeviceId: string): DesktopFrameFence {
   const deviceId = typeof obj.deviceId === 'string' && obj.deviceId.trim() ? obj.deviceId.trim() : fallbackDeviceId;
   const pid = typeof obj.pid === 'number' && Number.isInteger(obj.pid) && obj.pid > 0 ? obj.pid : 0;
   const windowId = typeof obj.windowId === 'number' && Number.isInteger(obj.windowId) && obj.windowId > 0 ? obj.windowId : undefined;
+  const inkRevision =
+    typeof obj.inkRevision === 'number' && Number.isInteger(obj.inkRevision) && obj.inkRevision >= 0
+      ? obj.inkRevision
+      : undefined;
   return {
     frameId,
     displayTimeMs: typeof obj.displayTimeMs === 'number' && Number.isFinite(obj.displayTimeMs) ? obj.displayTimeMs : Date.now(),
@@ -341,7 +352,52 @@ function parseFence(raw: unknown, fallbackDeviceId: string): DesktopFrameFence {
     pid,
     ...(windowId !== undefined ? { windowId } : {}),
     axRevision: typeof obj.axRevision === 'number' && Number.isFinite(obj.axRevision) ? obj.axRevision : 0,
+    ...(inkRevision !== undefined ? { inkRevision } : {}),
     scaleFactor: typeof obj.scaleFactor === 'number' && Number.isFinite(obj.scaleFactor) && obj.scaleFactor > 0 ? obj.scaleFactor : 1,
+  };
+}
+
+const DATA_URI_RE = /data:[^;\s]+;base64,[A-Za-z0-9+/=]+/gi;
+const MAX_DEICTIC_ELEMENT_SUMMARY_CHARS = 240;
+const MAX_YIELD_COOLDOWN_MS = 60_000;
+
+/**
+ * Sanitizes optional deictic voice+ink+pointer context returned by the macOS bridge:
+ * strips unknown/binary fields, redacts credentials/tokens/secrets, and bounds lengths.
+ */
+export function sanitizeDeicticContext(raw: unknown): DesktopDeicticContext | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: DesktopDeicticContext = {};
+  if (typeof obj.inkRevision === 'number' && Number.isInteger(obj.inkRevision) && obj.inkRevision >= 0) {
+    out.inkRevision = obj.inkRevision;
+  }
+  if (typeof obj.pointerX === 'number' && Number.isFinite(obj.pointerX)) {
+    out.pointerX = obj.pointerX;
+  }
+  if (typeof obj.pointerY === 'number' && Number.isFinite(obj.pointerY)) {
+    out.pointerY = obj.pointerY;
+  }
+  if (typeof obj.elementSummary === 'string' && obj.elementSummary.trim()) {
+    const withoutDataUri = obj.elementSummary.replace(DATA_URI_RE, '[image_omitted]');
+    const safeSummary = scrubDesktopText(withoutDataUri, MAX_DEICTIC_ELEMENT_SUMMARY_CHARS);
+    if (safeSummary) out.elementSummary = safeSummary;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function parsePhysicalYieldFields(obj: Record<string, unknown>): {
+  physicalYielded?: boolean;
+  yieldCooldownMs?: number;
+} {
+  const physicalYielded = typeof obj.physicalYielded === 'boolean' ? obj.physicalYielded : undefined;
+  const yieldCooldownMs =
+    typeof obj.yieldCooldownMs === 'number' && Number.isFinite(obj.yieldCooldownMs) && obj.yieldCooldownMs >= 0
+      ? Math.min(MAX_YIELD_COOLDOWN_MS, Math.round(obj.yieldCooldownMs))
+      : undefined;
+  return {
+    ...(physicalYielded !== undefined ? { physicalYielded } : {}),
+    ...(yieldCooldownMs !== undefined ? { yieldCooldownMs } : {}),
   };
 }
 
@@ -403,6 +459,7 @@ export interface DesktopBridgeServerOptions {
   handshakeTimeoutMs?: number;
   rpcTimeoutMs?: number;
   actTimeoutMs?: number;
+  onDeviceDisconnect?: (deviceId: string) => void;
 }
 
 /**
@@ -418,6 +475,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
   private readonly handshakeTimeoutMs: number;
   private readonly rpcTimeoutMs: number;
   private readonly actTimeoutMs: number;
+  private readonly onDeviceDisconnect?: (deviceId: string) => void;
   private server?: Server;
   private readonly clients = new Map<string, ConnectedDesktopClient>();
   private readonly activeSockets = new Set<Socket>();
@@ -433,6 +491,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.rpcTimeoutMs = opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.actTimeoutMs = opts.actTimeoutMs ?? DEFAULT_ACT_TIMEOUT_MS;
+    this.onDeviceDisconnect = opts.onDeviceDisconnect;
   }
 
   get listening(): boolean {
@@ -574,11 +633,15 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       const elements = parseElements(obj.elements);
       const image = resolveResultImage(obj, fence);
       const omittedReason = typeof obj.omittedReason === 'string' && obj.omittedReason.trim() ? obj.omittedReason.trim() : undefined;
+      const deicticContext = sanitizeDeicticContext(obj.deicticContext);
+      const yieldFields = parsePhysicalYieldFields(obj);
       return {
         fence,
         elements,
         ...(image ? { image } : {}),
         ...(omittedReason ? { omittedReason } : {}),
+        ...(deicticContext ? { deicticContext } : {}),
+        ...yieldFields,
       };
     } catch (err) {
       discardEphemeralImageFile(obj.imagePath);
@@ -612,6 +675,8 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : undefined;
       const scriptingOutput =
         obj.scriptingOutput !== undefined ? sanitizeScriptingOutput(obj.scriptingOutput) : undefined;
+      const deicticContext = sanitizeDeicticContext(obj.deicticContext);
+      const yieldFields = parsePhysicalYieldFields(obj);
       return {
         ...(typeof obj.ok === 'boolean' ? { ok: obj.ok } : {}),
         executedCount: rawExecuted,
@@ -623,6 +688,8 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
         ...(typeof obj.changed === 'boolean' ? { changed: obj.changed } : {}),
         ...(typeof obj.assertionPassed === 'boolean' ? { assertionPassed: obj.assertionPassed } : {}),
         ...(scriptingOutput !== undefined ? { scriptingOutput } : {}),
+        ...(deicticContext ? { deicticContext } : {}),
+        ...yieldFields,
       };
     } catch (err) {
       discardEphemeralImageFile(obj.imagePath);
@@ -716,13 +783,15 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       clearTimeout(authTimer);
       this.activeSockets.delete(socket);
       if (authenticatedClient) {
-        const current = this.clients.get(authenticatedClient.deviceId);
+        const disconnectedDeviceId = authenticatedClient.deviceId;
+        const current = this.clients.get(disconnectedDeviceId);
         if (current === authenticatedClient) {
-          this.clients.delete(authenticatedClient.deviceId);
+          this.clients.delete(disconnectedDeviceId);
+          this.onDeviceDisconnect?.(disconnectedDeviceId);
         }
         this.rejectPending(
           authenticatedClient,
-          new DesktopControlError(503, `Desktop execution client "${authenticatedClient.deviceId}" disconnected.`, 'device_offline'),
+          new DesktopControlError(503, `Desktop execution client "${disconnectedDeviceId}" disconnected.`, 'device_offline'),
         );
         authenticatedClient = null;
       }
@@ -1225,6 +1294,8 @@ export interface DesktopTargetListEntry extends DesktopTargetInfo {
   grantId?: string;
   posture?: DesktopPosture;
   grantExpiresAt?: number;
+  delegatable?: boolean;
+  delegatedFromSessionId?: string;
 }
 
 interface CachedObserveElements {
@@ -1280,6 +1351,69 @@ function storyboardMetaForAction(action: DesktopActionSpec): {
         reversibility: 'irreversible_external',
         classification: 'irreversible_external',
         operation: action.action,
+      };
+    case 'move':
+      return {
+        kind: 'external_action',
+        reversibility: 'none',
+        classification: 'non_destructive',
+        operation: action.paced ? 'paced_move' : 'move',
+      };
+    case 'click':
+      return {
+        kind: 'external_action',
+        reversibility: 'irreversible_external',
+        classification: 'irreversible_external',
+        operation: action.button ?? 'left',
+      };
+    case 'double':
+      return {
+        kind: 'external_action',
+        reversibility: 'irreversible_external',
+        classification: 'irreversible_external',
+        operation: 'double',
+      };
+    case 'drag':
+      return {
+        kind: 'external_action',
+        reversibility: 'irreversible_external',
+        classification: 'irreversible_external',
+        operation: 'drag',
+      };
+    case 'type':
+      return {
+        kind: 'external_action',
+        reversibility: 'irreversible_external',
+        classification: 'irreversible_external',
+        operation: 'type',
+      };
+    case 'press':
+      return {
+        kind: 'external_action',
+        reversibility: 'irreversible_external',
+        classification: 'irreversible_external',
+        operation: action.key,
+      };
+    case 'hold':
+      return {
+        kind: 'external_action',
+        reversibility: 'irreversible_external',
+        classification: 'irreversible_external',
+        operation: action.key ?? action.button ?? 'hold',
+      };
+    case 'release':
+      return {
+        kind: 'external_action',
+        reversibility: 'none',
+        classification: 'non_destructive',
+        operation: action.releaseAll ? 'release_all' : (action.key ?? action.button ?? 'release'),
+      };
+    case 'confirm':
+      return {
+        kind: 'external_action',
+        reversibility: 'irreversible_external',
+        classification: 'irreversible_external',
+        operation: 'confirm',
       };
     case 'callout':
       return {
@@ -1392,9 +1526,10 @@ export class DesktopAgentController {
       const matchingGrant = activeGrants.find(
         (g) =>
           g.deviceId === t.deviceId &&
-          (g.windowId !== undefined
-            ? t.windowId === g.windowId && (g.pid === undefined || t.pid === g.pid)
-            : g.pid === t.pid),
+          ((g.posture === 'desktop' && g.pid === undefined && g.windowId === undefined) ||
+            (g.windowId !== undefined
+              ? t.windowId === g.windowId && (g.pid === undefined || t.pid === g.pid)
+              : g.pid === t.pid)),
       );
       targets.push({
         ...t,
@@ -1404,6 +1539,10 @@ export class DesktopAgentController {
               grantId: matchingGrant.id,
               posture: matchingGrant.posture,
               grantExpiresAt: matchingGrant.expiresAt,
+              ...(matchingGrant.delegatable !== undefined ? { delegatable: matchingGrant.delegatable } : {}),
+              ...(matchingGrant.delegatedFromSessionId !== undefined
+                ? { delegatedFromSessionId: matchingGrant.delegatedFromSessionId }
+                : {}),
             }
           : {}),
       });
@@ -1478,9 +1617,15 @@ export class DesktopAgentController {
     this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
     this.assertFenceMatchesGrant(res.fence, grant);
 
+    const deicticContext = sanitizeDeicticContext(res.deicticContext);
+    const yieldFields = parsePhysicalYieldFields(res as unknown as Record<string, unknown>);
+    if (yieldFields.physicalYielded === true && grant.posture === 'desktop') {
+      this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+    }
+
     const elements = parseElements(res.elements);
     const includeElements = input.includeElements !== false;
-    const prevElements = includeElements ? this.previousElementsByGrant.get(grant.id)?.elements : undefined;
+    const prevElements = includeElements ? this.previousElementsByGrant.get(this.cacheKey(sessionId, grant.id))?.elements : undefined;
     const axDiffSummary = includeElements ? computeAxDiffSummary(prevElements, elements) : undefined;
     if (includeElements) {
       this.rememberElementsForDiff(sessionId, grant.id, elements);
@@ -1515,9 +1660,12 @@ export class DesktopAgentController {
       deviceId: grant.deviceId,
       posture: grant.posture,
       appName: grant.appName,
+      ...(grant.delegatedFromSessionId ? { delegatedFromSessionId: grant.delegatedFromSessionId } : {}),
       fence: res.fence,
       elements,
       ...(res.omittedReason ? { omittedReason: res.omittedReason } : {}),
+      ...(deicticContext ? { deicticContext } : {}),
+      ...yieldFields,
     };
     return {
       text: JSON.stringify(payload, null, 2),
@@ -1531,9 +1679,10 @@ export class DesktopAgentController {
     input: { grantId: string; frameId?: string; actions: unknown; isCancelled?: () => boolean },
   ): Promise<ToolAnswer> {
     const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
+    const effectivePermissionMode = this.grants.resolveEffectivePermissionMode(sessionId, permissionMode, grant);
     const requestedFrameId =
       typeof input.frameId === 'string' && input.frameId.trim() ? input.frameId.trim() : undefined;
-    const cachedObservation = this.getCachedObservation(grant.id);
+    const cachedObservation = this.getCachedObservation(sessionId, grant.id);
     const matchedObservation =
       cachedObservation && (!requestedFrameId || cachedObservation.frameId === requestedFrameId)
         ? cachedObservation
@@ -1541,8 +1690,9 @@ export class DesktopAgentController {
 
     const { effectivePosture, actions } = this.safetyGate.validateAndGateActions({
       actions: input.actions,
-      permissionMode,
+      permissionMode: effectivePermissionMode,
       grantPosture: grant.posture,
+      allowDesktopMode: this.grants.isDesktopModeAllowed(),
       grantBundleId: grant.bundleId,
       allowFocusEscalation: grant.allowFocusEscalation,
       resolveElement: (ref) => {
@@ -1578,31 +1728,44 @@ export class DesktopAgentController {
       );
     }
 
+    // Exclusive per-device PhysicalPointerLease mutex for Desktop posture.
+    if (effectivePosture === 'desktop') {
+      this.grants.acquirePointerLease(grant.deviceId, sessionId, grant.id, undefined, this.nowFn());
+    }
+
     let lastResult: DesktopBridgeActResult | undefined;
+    let lastDeicticContext: DesktopDeicticContext | undefined;
+    let lastYieldFields: { physicalYielded?: boolean; yieldCooldownMs?: number } = {};
     const completedSummaries: string[] = [];
     const scriptingOutputs: Array<{ op: DesktopScriptingOp; output: DesktopScriptingOutput }> = [];
 
-    const buildCancelledAnswer = (reason: string): ToolAnswer => ({
-      text: JSON.stringify(
-        {
-          ok: false,
-          cancelled: true,
-          grantId: grant.id,
-          deviceId: grant.deviceId,
-          posture: effectivePosture,
-          appName: grant.appName,
-          executedCount: completedSummaries.length,
-          completedSummaries,
-          summaries: completedSummaries,
-          reason,
-        },
-        null,
-        2,
-      ),
-      error: true,
-    });
+    const buildCancelledAnswer = (reason: string): ToolAnswer => {
+      if (effectivePosture === 'desktop') {
+        this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+      }
+      return {
+        text: JSON.stringify(
+          {
+            ok: false,
+            cancelled: true,
+            grantId: grant.id,
+            deviceId: grant.deviceId,
+            posture: effectivePosture,
+            appName: grant.appName,
+            ...(grant.delegatedFromSessionId ? { delegatedFromSessionId: grant.delegatedFromSessionId } : {}),
+            executedCount: completedSummaries.length,
+            completedSummaries,
+            summaries: completedSummaries,
+            reason,
+          },
+          null,
+          2,
+        ),
+        error: true,
+      };
+    };
 
-    // Execute step-by-step with strict per-step cancellation + grant + acknowledgement checks!
+    // Execute step-by-step with strict per-step cancellation + grant + pointer-lease + acknowledgement checks!
     for (let i = 0; i < actions.length; i++) {
       const step = actions[i]!;
       if (input.isCancelled?.()) {
@@ -1610,11 +1773,29 @@ export class DesktopAgentController {
           `Desktop action batch cancelled before step #${i + 1} because the turn or tool call is no longer active.`,
         );
       }
-      const freshGrant = this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
+      const now = this.nowFn();
+      const freshGrant = this.grants.assertGrantById(grant.id, sessionId, now);
+      const freshMode = this.grants.resolveEffectivePermissionMode(sessionId, permissionMode, freshGrant);
+      const freshPosture = this.safetyGate.resolveEffectivePosture(freshMode, freshGrant.posture, {
+        allowDesktopMode: this.grants.isDesktopModeAllowed(),
+      });
+      if (freshPosture !== effectivePosture) {
+        if (effectivePosture === 'desktop') {
+          this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+        }
+        throw new DesktopControlError(
+          403,
+          `Desktop effective posture changed from "${effectivePosture}" to "${freshPosture}" mid-batch; aborting remaining steps.`,
+          'posture_changed',
+        );
+      }
+      if (effectivePosture === 'desktop') {
+        this.grants.assertPointerLease(grant.deviceId, sessionId, grant.id, now);
+      }
       if (
         step.type === 'request_focus_escalation' &&
-        permissionMode !== 'auto' &&
-        permissionMode !== 'super' &&
+        freshMode !== 'auto' &&
+        freshMode !== 'super' &&
         freshGrant.allowFocusEscalation !== true
       ) {
         throw new DesktopControlError(
@@ -1645,6 +1826,13 @@ export class DesktopAgentController {
             `Desktop action batch cancelled during step #${i + 1} because the turn or tool call is no longer active.`,
           );
         }
+        const errCode = err instanceof DesktopControlError ? err.code : undefined;
+        if (
+          effectivePosture === 'desktop' &&
+          (errCode === 'physical_interrupt' || errCode === 'physical_yield' || errCode === 'emergency_stop')
+        ) {
+          this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+        }
         // Surface grant revocation/expiry immediately if the grant became invalid while the step was in flight.
         this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
         const reason = err instanceof Error ? err.message : String(err);
@@ -1674,6 +1862,7 @@ export class DesktopAgentController {
               deviceId: grant.deviceId,
               posture: effectivePosture,
               appName: grant.appName,
+              ...(grant.delegatedFromSessionId ? { delegatedFromSessionId: grant.delegatedFromSessionId } : {}),
               executedCount: completedSummaries.length,
               completedSummaries,
               summaries: completedSummaries,
@@ -1687,6 +1876,16 @@ export class DesktopAgentController {
         };
       }
       lastResult = stepResult;
+
+      const stepDeictic = sanitizeDeicticContext(stepResult?.deicticContext);
+      if (stepDeictic) lastDeicticContext = stepDeictic;
+      const stepYield = parsePhysicalYieldFields((stepResult ?? {}) as unknown as Record<string, unknown>);
+      if (stepYield.physicalYielded !== undefined || stepYield.yieldCooldownMs !== undefined) {
+        lastYieldFields = stepYield;
+      }
+      if (stepYield.physicalYielded === true && effectivePosture === 'desktop') {
+        this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+      }
 
       const rawExecuted = stepResult?.executedCount;
       const validSingleStepAck =
@@ -1715,7 +1914,7 @@ export class DesktopAgentController {
         let failureElements: DesktopElementRef[] | undefined;
         let failureAxDiff: string | undefined;
         let failureImages: ToolAnswer['images'] | undefined;
-        if (!input.isCancelled?.() && this.grants.getById(grant.id, this.nowFn())?.sessionId === sessionId) {
+        if (!input.isCancelled?.() && this.grants.hasGrantAccess(grant.id, sessionId, this.nowFn())) {
           if (stepResult?.fence) {
             this.assertFenceMatchesGrant(stepResult.fence, grant);
             failureFence = stepResult.fence;
@@ -1723,7 +1922,7 @@ export class DesktopAgentController {
           failureElements = stepResult?.elements ? parseElements(stepResult.elements) : undefined;
           if (failureElements) {
             failureAxDiff = computeAxDiffSummary(
-              this.previousElementsByGrant.get(grant.id)?.elements,
+              this.previousElementsByGrant.get(this.cacheKey(sessionId, grant.id))?.elements,
               failureElements,
             );
             this.rememberElementsForDiff(sessionId, grant.id, failureElements);
@@ -1763,6 +1962,7 @@ export class DesktopAgentController {
           deviceId: grant.deviceId,
           posture: effectivePosture,
           appName: grant.appName,
+          ...(grant.delegatedFromSessionId ? { delegatedFromSessionId: grant.delegatedFromSessionId } : {}),
           executedCount: completedSummaries.length,
           completedSummaries,
           summaries: completedSummaries,
@@ -1771,6 +1971,8 @@ export class DesktopAgentController {
           ...(assertionFailed ? { assertionPassed: false } : {}),
           ...(failureFence ? { fence: failureFence } : {}),
           ...(failureElements ? { elements: failureElements } : {}),
+          ...(lastDeicticContext ? { deicticContext: lastDeicticContext } : {}),
+          ...lastYieldFields,
         };
         return {
           text: JSON.stringify(failurePayload, null, 2),
@@ -1786,7 +1988,7 @@ export class DesktopAgentController {
       let stepHasScreenshot = false;
       if (
         !input.isCancelled?.() &&
-        this.grants.getById(grant.id, this.nowFn())?.sessionId === sessionId
+        this.grants.hasGrantAccess(grant.id, sessionId, this.nowFn())
       ) {
         if (stepResult.fence) {
           this.assertFenceMatchesGrant(stepResult.fence, grant);
@@ -1796,7 +1998,7 @@ export class DesktopAgentController {
           const parsedStepElements = parseElements(stepResult.elements);
           stepElementCount = parsedStepElements.length;
           stepAxDiff = computeAxDiffSummary(
-            this.previousElementsByGrant.get(grant.id)?.elements,
+            this.previousElementsByGrant.get(this.cacheKey(sessionId, grant.id))?.elements,
             parsedStepElements,
           );
           this.rememberElementsForDiff(sessionId, grant.id, parsedStepElements);
@@ -1838,6 +2040,11 @@ export class DesktopAgentController {
       });
 
       completedSummaries.push(step.summary);
+
+      // Human physically outranks agent: stop any remaining batch steps immediately on physical yield.
+      if (stepYield.physicalYielded === true) {
+        break;
+      }
     }
 
     if (input.isCancelled?.()) {
@@ -1858,15 +2065,21 @@ export class DesktopAgentController {
     }
 
     const images = lastResult?.image ? sanitizeToolAnswerImages([lastResult.image]) : [];
+    const stoppedEarlyByYield =
+      lastYieldFields.physicalYielded === true && completedSummaries.length < actions.length;
     const payload: Record<string, unknown> = {
-      ok: true,
+      ok: !stoppedEarlyByYield,
       grantId: grant.id,
       deviceId: grant.deviceId,
       posture: effectivePosture,
       appName: grant.appName,
+      ...(grant.delegatedFromSessionId ? { delegatedFromSessionId: grant.delegatedFromSessionId } : {}),
       executedCount: completedSummaries.length,
       completedSummaries,
       summaries: completedSummaries,
+      ...(stoppedEarlyByYield
+        ? { reason: 'Stopped remaining desktop actions immediately due to physical user yield.' }
+        : {}),
       ...(lastResult?.fence ? { fence: lastResult.fence } : {}),
       ...(elements ? { elements } : {}),
       ...(lastResult?.changed !== undefined ? { changed: lastResult.changed } : {}),
@@ -1877,11 +2090,18 @@ export class DesktopAgentController {
             scriptingOutputs,
           }
         : {}),
+      ...(lastDeicticContext ? { deicticContext: lastDeicticContext } : {}),
+      ...lastYieldFields,
     };
     return {
       text: JSON.stringify(payload, null, 2),
+      ...(stoppedEarlyByYield ? { error: true } : {}),
       ...(images.length > 0 ? { images } : {}),
     };
+  }
+
+  private cacheKey(sessionId: string, grantId: string): string {
+    return `${sessionId}\u0000${grantId}`;
   }
 
   private assertFenceMatchesGrant(
@@ -1912,8 +2132,9 @@ export class DesktopAgentController {
   }
 
   private rememberElementsForDiff(sessionId: string, grantId: string, elements: DesktopElementRef[]): void {
-    this.previousElementsByGrant.delete(grantId);
-    this.previousElementsByGrant.set(grantId, { sessionId, elements });
+    const key = this.cacheKey(sessionId, grantId);
+    this.previousElementsByGrant.delete(key);
+    this.previousElementsByGrant.set(key, { sessionId, elements });
     if (this.previousElementsByGrant.size > MAX_TRACKED_ELEMENT_GRANTS) {
       const oldest = this.previousElementsByGrant.keys().next().value;
       if (oldest !== undefined) this.previousElementsByGrant.delete(oldest);
@@ -1928,7 +2149,7 @@ export class DesktopAgentController {
   ): void {
     const byN = new Map<number, DesktopElementRef>();
     for (const el of elements) byN.set(el.n, el);
-    this.observedElements.set(grantId, {
+    this.observedElements.set(this.cacheKey(sessionId, grantId), {
       sessionId,
       frameId,
       capturedAt: this.nowFn(),
@@ -1936,11 +2157,12 @@ export class DesktopAgentController {
     });
   }
 
-  private getCachedObservation(grantId: string): CachedObserveElements | undefined {
-    const entry = this.observedElements.get(grantId);
+  private getCachedObservation(sessionId: string, grantId: string): CachedObserveElements | undefined {
+    const key = this.cacheKey(sessionId, grantId);
+    const entry = this.observedElements.get(key);
     if (!entry) return undefined;
     if (this.nowFn() - entry.capturedAt > ELEMENT_CACHE_TTL_MS) {
-      this.observedElements.delete(grantId);
+      this.observedElements.delete(key);
       return undefined;
     }
     return entry;
