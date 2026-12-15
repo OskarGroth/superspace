@@ -14,7 +14,7 @@ import { connect } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PERMISSION_MODES, PLAN_APPROVAL_MODES, EFFORTS, permissionModeRank, type Answer, type Attachment, type CommandOption, type LiveState, type ModelOption, type PermissionMode, type SessionSettings } from '../shared/types.ts';
+import { PERMISSION_MODES, PLAN_APPROVAL_MODES, EFFORTS, permissionModeRank, type Answer, type Attachment, type CommandOption, type LiveState, type ModelOption, type PendingRequest, type PermissionMode, type SessionSettings } from '../shared/types.ts';
 import type { ToolAnswer } from './agentTools.ts';
 import { messageContent } from './attachments.ts';
 import { checkAuth, childEnv, claudeLaunchClass, guardSettings, type AuthStatus, type LaunchMode } from './claude.ts';
@@ -27,7 +27,7 @@ import { claudeDir, slugOf } from './paths.ts';
 import { isAlive } from './registry.ts';
 import { stableNode } from './node.ts';
 import { RUNNER_PROTOCOL, type Launch, type LogLine, type RunnerInfo } from './runner.ts';
-import { NOT_READ, publicState, TOOL_DONE, type StreamState, type ToolCall } from './streamState.ts';
+import { NOT_READ, pendingRequestRevision, publicState, TOOL_DONE, type StreamState, type ToolCall } from './streamState.ts';
 import { createWorktree, rollbackWorktree, WorktreeError, worktreePortEnvForSession, type CreatedWorktree } from './worktrees.ts';
 import { captureBaselineIfEmpty, captureCheckpoint } from './checkpoints.ts';
 import { beginCheckoutActivity } from './checkoutLock.ts';
@@ -81,6 +81,29 @@ const RUNNER = fileURLToPath(new URL('./runner.ts', import.meta.url));
 
 /** How long an ended, untouched session keeps its full runner logs (see Driver.compactEnded). */
 export const RETENTION_MS = (Number(process.env.SUPERSPACE_RETENTION_DAYS) || 30) * 24 * 3600_000;
+
+/** Prefix identifying host-owned approval requests managed directly by `Driver` (never forwarded to runner sockets). */
+export const HOST_APPROVAL_PREFIX = 'host-approval-';
+/** Default timeout (2 minutes) for host-owned approval requests before fail-closed denial. */
+export const DEFAULT_HOST_APPROVAL_TIMEOUT_MS = 120_000;
+
+export interface HostApprovalResult {
+  behavior: 'allow' | 'deny';
+  by?: string;
+  reason?: string;
+}
+
+export type HostApprovalRequestInput = Omit<PendingRequest, 'requestId' | 'revision' | 'ended' | 'since'> & {
+  since?: number;
+};
+
+interface ActiveHostApproval {
+  sessionId: string;
+  request: PendingRequest;
+  resolve: (result: HostApprovalResult) => void;
+  timer?: ReturnType<typeof setTimeout>;
+  settled: boolean;
+}
 
 export class DriveError extends Error {
   status: number;
@@ -259,6 +282,8 @@ export function isProcessGroupAlive(pgid: number): boolean {
  */
 export class Driver extends EventEmitter {
   private sessions = new Map<string, Driven>();
+  /** Host-owned pending approval requests per session, merged directly into `live(id).pending`. */
+  private hostApprovals = new Map<string, Map<string, ActiveHostApproval>>();
   /** Active stop operations per session (human OR agent) tracked immediately before dispatch until confirmed exit. */
   private stopping = new Map<string, number>();
   /** Synchronous per-session interruption counter incremented immediately in interrupt()/stop()/cancel-deny for 0ms cancellation checks. */
@@ -400,6 +425,7 @@ export class Driver extends EventEmitter {
       d.maintaining = false;
       throw err;
     }
+    this.cancelHostApprovals(id, 'session_deleted');
     this.unwatch(d);
     clearTimeout(d.emitTimer);
     this.sessions.delete(id);
@@ -418,6 +444,7 @@ export class Driver extends EventEmitter {
 
   close(): void {
     clearInterval(this.compactTimer);
+    this.cancelHostApprovals(undefined, 'host_closed');
     for (const d of this.sessions.values()) {
       this.unwatch(d);
       clearTimeout(d.emitTimer);
@@ -456,17 +483,138 @@ export class Driver extends EventEmitter {
     return this.sessions.get(id)?.state.checklistMeta;
   }
 
+  private hostApprovalCount(id: string): number {
+    return this.hostApprovals.get(id)?.size ?? 0;
+  }
+
+  /**
+   * Enqueues a host-owned approval prompt on `sessionId`, merges it into `live(sessionId).pending`,
+   * broadcasts an immediate `live` update, and waits for an explicit human `answer()` (or timeout / cancellation).
+   * Fail-closed: never auto-approves regardless of session permissionMode.
+   */
+  requestHostApproval(
+    sessionId: string,
+    req: HostApprovalRequestInput,
+    opts?: { timeoutMs?: number },
+  ): Promise<HostApprovalResult> {
+    const d = this.sessions.get(sessionId);
+    if (!d || d.state.phase === 'exited' || d.maintaining || this.isStopping(sessionId)) {
+      return Promise.resolve({ behavior: 'deny', reason: 'session_inactive' });
+    }
+    const requestId = `${HOST_APPROVAL_PREFIX}${randomUUID()}`;
+    const since = typeof req.since === 'number' && Number.isFinite(req.since) ? req.since : Date.now();
+    const base: PendingRequest = {
+      ...req,
+      requestId,
+      since,
+      input: req.input ?? {},
+    };
+    const revision = pendingRequestRevision('host', base);
+    const request: PendingRequest = { ...base, revision };
+
+    const rawTimeout = opts?.timeoutMs;
+    const timeoutMs =
+      typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.round(rawTimeout)
+        : DEFAULT_HOST_APPROVAL_TIMEOUT_MS;
+
+    return new Promise<HostApprovalResult>((resolve) => {
+      let bySession = this.hostApprovals.get(sessionId);
+      if (!bySession) {
+        bySession = new Map();
+        this.hostApprovals.set(sessionId, bySession);
+      }
+      const entry: ActiveHostApproval = {
+        sessionId,
+        request,
+        resolve,
+        settled: false,
+      };
+      entry.timer = setTimeout(() => {
+        if (entry.settled) return;
+        entry.settled = true;
+        entry.timer = undefined;
+        const map = this.hostApprovals.get(sessionId);
+        map?.delete(requestId);
+        if (map && map.size === 0) this.hostApprovals.delete(sessionId);
+        const cur = this.sessions.get(sessionId);
+        if (cur) this.emitLiveNow(cur);
+        resolve({ behavior: 'deny', reason: 'timed_out' });
+      }, timeoutMs);
+      entry.timer.unref?.();
+
+      bySession.set(requestId, entry);
+      this.emitLiveNow(d);
+    });
+  }
+
+  /**
+   * Cancels active host-owned approval requests for `sessionId` (or all sessions when omitted),
+   * resolving each waiting promise with `{ behavior: 'deny', reason }` and broadcasting updated live state.
+   */
+  cancelHostApprovals(sessionId?: string, reason = 'cancelled'): number {
+    const sessionIds = sessionId !== undefined ? [sessionId] : [...this.hostApprovals.keys()];
+    let cancelled = 0;
+    for (const sid of sessionIds) {
+      const map = this.hostApprovals.get(sid);
+      if (!map || map.size === 0) continue;
+      const entries = [...map.values()];
+      this.hostApprovals.delete(sid);
+      for (const entry of entries) {
+        if (entry.settled) continue;
+        entry.settled = true;
+        if (entry.timer !== undefined) {
+          clearTimeout(entry.timer);
+          entry.timer = undefined;
+        }
+        cancelled += 1;
+        entry.resolve({ behavior: 'deny', reason });
+      }
+      const d = this.sessions.get(sid);
+      if (d) this.emitLiveNow(d);
+    }
+    return cancelled;
+  }
+
+  private cancelHostApprovalsByToolUse(sessionId: string, toolUseId: string, reason = 'tool_call_ended'): number {
+    const map = this.hostApprovals.get(sessionId);
+    if (!map || map.size === 0) return 0;
+    const matching: ActiveHostApproval[] = [];
+    for (const entry of map.values()) {
+      if (!entry.settled && entry.request.toolUseId === toolUseId) {
+        matching.push(entry);
+      }
+    }
+    if (matching.length === 0) return 0;
+    for (const entry of matching) {
+      entry.settled = true;
+      if (entry.timer !== undefined) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+      }
+      map.delete(entry.request.requestId);
+      entry.resolve({ behavior: 'deny', reason });
+    }
+    if (map.size === 0) this.hostApprovals.delete(sessionId);
+    const d = this.sessions.get(sessionId);
+    if (d) this.emitLiveNow(d);
+    return matching.length;
+  }
+
   live(id: string): LiveState | undefined {
     const d = this.sessions.get(id);
     // Only while its old runner still runs: once it has ended, the next message starts a current one.
     if (!d) return undefined;
     const live = { ...publicState(d.state, d.meta.settings), ...(d.outdated && d.state.phase !== 'exited' ? { outdated: true } : {}) };
+    const hostMap = this.hostApprovals.get(id);
+    const hostPending = hostMap && hostMap.size > 0 ? [...hostMap.values()].map((a) => a.request) : [];
+    const pending = hostPending.length > 0 ? [...live.pending, ...hostPending] : live.pending;
     // Not-read messages Oskar dismissed are left out.
     const dismissed = d.meta.lostDismissedAt ?? 0;
     const lost = live.lost?.filter((l) => (l.at ?? 0) > dismissed);
     // With them all dismissed, "stopped before reading" no longer needs Oskar.
     const error = !lost?.length && live.error === NOT_READ ? undefined : live.error;
-    return { ...live, lost: lost?.length ? lost : undefined, error };
+    return { ...live, pending, lost: lost?.length ? lost : undefined, error };
   }
 
   /** Oskar has seen the messages claude never read and doesn't want them sent. */
@@ -538,6 +686,8 @@ export class Driver extends EventEmitter {
     return (
       s.phase === 'working' ||
       s.phase === 'starting' ||
+      s.pending.length > 0 ||
+      this.hostApprovalCount(d.meta.id) > 0 ||
       s.unconfirmed.size > 0 ||
       s.pendingTurnCount > 0 ||
       (!ignoreQueuedSends && (d.sending.size > 0 || d.activeSends > 0)) ||
@@ -939,6 +1089,7 @@ export class Driver extends EventEmitter {
       s.phase === 'working' ||
       s.phase === 'starting' ||
       s.pending.length > 0 ||
+      this.hostApprovalCount(id) > 0 ||
       s.unconfirmed.size > 0 ||
       s.pendingTurnCount > 0 ||
       d.sending.size > 0 ||
@@ -1005,6 +1156,7 @@ export class Driver extends EventEmitter {
           s.phase === 'working' ||
           s.phase === 'starting' ||
           s.pending.length > 0 ||
+          this.hostApprovalCount(d.meta.id) > 0 ||
           s.unconfirmed.size > 0 ||
           s.pendingTurnCount > 0 ||
           d.pendingCheckpoints !== undefined
@@ -1130,6 +1282,42 @@ export class Driver extends EventEmitter {
     if (d.answering.has(requestId)) throw new DriveError(409, 'That request is already being answered');
     d.answering.add(requestId);
     try {
+      // Intercept host-owned approval requests FIRST inside the exact same single-fire race guard.
+      if (requestId.startsWith(HOST_APPROVAL_PREFIX)) {
+        const sessionMap = this.hostApprovals.get(id);
+        const entry = sessionMap?.get(requestId);
+        if (!entry || entry.settled) {
+          throw new DriveError(409, 'That request is no longer waiting');
+        }
+        if (entry.request.ended && answer.behavior !== 'deny') {
+          throw new DriveError(409, 'That request ended and can only be declined');
+        }
+        if (opts?.expectedRevision && entry.request.revision !== opts.expectedRevision) {
+          throw new DriveError(409, 'That request changed or was superseded');
+        }
+        if (answer.behavior !== 'allow' && answer.behavior !== 'deny') {
+          throw new DriveError(400, 'Host approval requests only accept allow or deny');
+        }
+        entry.settled = true;
+        if (entry.timer !== undefined) {
+          clearTimeout(entry.timer);
+          entry.timer = undefined;
+        }
+        sessionMap!.delete(requestId);
+        if (sessionMap!.size === 0) this.hostApprovals.delete(id);
+        this.emitLiveNow(d);
+        entry.resolve({
+          behavior: answer.behavior === 'allow' ? 'allow' : 'deny',
+          by,
+          ...(answer.behavior === 'deny' && answer.message ? { reason: answer.message } : {}),
+        });
+        await this.note(d, by, {
+          hostApproval: requestId,
+          tool: entry.request.toolName,
+          behavior: answer.behavior,
+        }).catch(() => {});
+        return { confirmed: true };
+      }
       // Capture the exact runner incarnation (socket + key + pid) BEFORE validating state so a
       // replacement runner started in parallel can NEVER receive an answer validated for an older incarnation.
       const info = await this.runnerInfo(d.dir);
@@ -1233,6 +1421,7 @@ export class Driver extends EventEmitter {
   async interrupt(id: string, by?: string): Promise<void> {
     const d = this.need(id);
     this.bumpInterruptEpoch(id);
+    this.cancelHostApprovals(id, 'interrupted');
     this.emit('turn-interrupted', id);
     await this.command(d, { op: 'control', by, requestId: `interrupt-${randomUUID()}`, request: { subtype: 'interrupt' } });
   }
@@ -1292,6 +1481,7 @@ export class Driver extends EventEmitter {
           await this.finalizeDeadRunnerExit(d);
           this.stopping.delete(id);
           enteredBarrier = false;
+          this.cancelHostApprovals(id, 'session_stopped');
           this.emit('session-stopped', id);
           return true;
         }
@@ -1345,6 +1535,7 @@ export class Driver extends EventEmitter {
           // Durably record dispatched stop BEFORE exit polling so a crash during shutdown never loses the stop marker!
           opts?.onDispatched?.();
           // Only emit interruption and record stop action AFTER final authorization & socket dispatch succeed!
+          this.cancelHostApprovals(id, 'session_stopped');
           this.emit('session-stopped', id);
           this.emit('turn-interrupted', id);
           await this.note(d, by, { stop: true }).catch(() => {});
@@ -1379,6 +1570,7 @@ export class Driver extends EventEmitter {
         }
         if (dispatched) {
           opts?.onDispatched?.();
+          this.cancelHostApprovals(id, 'session_stopped');
           this.emit('session-stopped', id);
           this.emit('turn-interrupted', id);
           await this.note(d, by, { stop: true }).catch(() => {});
@@ -1793,6 +1985,7 @@ export class Driver extends EventEmitter {
       this.applyLogLine(d, backendOf(d.meta.backend), exit);
       this.emitToolCalls(d);
     }
+    this.cancelHostApprovals(d.meta.id, 'session_exited');
     this.scheduleEmit(d);
   }
 
@@ -2002,9 +2195,17 @@ export class Driver extends EventEmitter {
         d.expiredToolCalls.push(expiredCall);
       }
     }
+    if (
+      parsed.dir === 'meta' &&
+      parsed.msg?.type === TOOL_DONE &&
+      typeof parsed.msg?.id === 'string'
+    ) {
+      this.cancelHostApprovalsByToolUse(d.meta.id, parsed.msg.id, 'tool_call_ended');
+    }
     backend.reduce(d.state, parsed);
     if (d.state.phase === 'exited') {
       this.stopping.delete(d.meta.id);
+      this.cancelHostApprovals(d.meta.id, 'session_exited');
     }
     if (prevToolCalls && parsed.dir === 'exit') {
       for (const [cid, call] of prevToolCalls) {
@@ -2032,7 +2233,7 @@ export class Driver extends EventEmitter {
       this.emit('turn-ended', d.meta.id, {
         phase: d.state.phase,
         error: d.state.error,
-        pendingCount: d.state.pending.length,
+        pendingCount: d.state.pending.length + this.hostApprovalCount(d.meta.id),
         lastTurnAt: d.state.lastTurnAt,
         turnStartedAt: d.state.turnStartedAt,
         lastTurnStartedAt: d.state.lastTurnStartedAt,
@@ -2070,6 +2271,19 @@ export class Driver extends EventEmitter {
     } catch {
       // Nothing to finish.
     }
+  }
+
+  /** Immediately emits a live state update for `d` (cancelling any pending coalesce timer). */
+  private emitLiveNow(d: Driven): void {
+    if (d.emitTimer) {
+      clearTimeout(d.emitTimer);
+      d.emitTimer = undefined;
+    }
+    this.noteChanges(d);
+    const json = JSON.stringify(this.live(d.meta.id));
+    if (json === d.lastEmitted) return;
+    d.lastEmitted = json;
+    this.emit('change', d.meta.id);
   }
 
   /** Coalesces streaming updates to at most one every 80 ms per session. */

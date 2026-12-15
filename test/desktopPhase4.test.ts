@@ -188,7 +188,13 @@ describe('Phase 4: Loopback-only MLX pointer validation & 16pt AX verification',
 describe('Phase 4: desktop_point tool registration, MLX lane + 16pt verification & Vision OCR fallback', () => {
   it('registers desktop_point as the 4th dynamic read-only desktop tool', () => {
     expect(SUPERSPACE_TOOLS).toContain('desktop_point');
-    expect(DESKTOP_TOOL_NAMES).toEqual(['desktop_targets', 'desktop_observe', 'desktop_act', 'desktop_point']);
+    expect(DESKTOP_TOOL_NAMES).toEqual([
+      'desktop_targets',
+      'desktop_observe',
+      'desktop_act',
+      'desktop_point',
+      'desktop_request_grant',
+    ]);
     const spec = TOOL_SPECS.find((t) => t.name === 'desktop_point');
     expect(spec).toBeDefined();
     expect(spec?.readOnly).toBe(true);

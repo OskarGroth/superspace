@@ -13,10 +13,8 @@
 
 import { PERMISSION_MODES, type PermissionMode } from '../shared/types.ts';
 import {
-  DESKTOP_TOOL_NAMES,
   TOOL_SPECS,
   stripToolAnswerImagesForStorage,
-  type DesktopToolName,
   type ToolAnswer,
   type ToolSpec,
 } from './agentTools.ts';
@@ -53,7 +51,10 @@ export interface DesktopRealtimeRouterOptions {
   resolvePermissionMode?: (sessionId: string) => PermissionMode | undefined;
 }
 
-const ALLOWED_REALTIME_TOOLS = new Set<string>(DESKTOP_TOOL_NAMES);
+// Strictly excludes `desktop_request_grant` so the live realtime lane can never request or bypass human approval.
+const REALTIME_DESKTOP_TOOLS = ['desktop_targets', 'desktop_observe', 'desktop_act', 'desktop_point'] as const;
+type RealtimeDesktopToolName = (typeof REALTIME_DESKTOP_TOOLS)[number];
+const ALLOWED_REALTIME_TOOLS = new Set<string>(REALTIME_DESKTOP_TOOLS);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -197,7 +198,7 @@ export class DesktopRealtimeRouter {
     }
 
     const args = isPlainObject(envelope.arguments) ? envelope.arguments : {};
-    const toolName = name as DesktopToolName;
+    const toolName = name as RealtimeDesktopToolName;
 
     try {
       let answer: ToolAnswer;

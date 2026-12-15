@@ -32,6 +32,7 @@ import type {
   DesktopDeicticContext,
   DesktopElementRef,
   DesktopFrameFence,
+  DesktopGrantRecord,
   DesktopPointResult,
   DesktopPointSource,
   DesktopPosture,
@@ -45,6 +46,7 @@ import type {
   DesktopStoryboardEntry,
   DesktopStoryboardKind,
   DesktopTargetInfo,
+  PendingRequest,
   PermissionMode,
 } from '../shared/types.ts';
 import { redactStructuredSecrets } from './acpState.ts';
@@ -61,6 +63,7 @@ import {
   DesktopGrantStore,
   DesktopSafetyGate,
   isDeniedDesktopTarget,
+  minPermissionMode,
 } from './desktopGrants.ts';
 import {
   DEFAULT_GROUNDING_TOLERANCE_PT,
@@ -2043,6 +2046,67 @@ export interface DesktopAgentControllerOptions {
   fetchImpl?: typeof fetch;
 }
 
+export interface DesktopGrantRequestInput {
+  posture?: unknown;
+  reason?: unknown;
+  deviceId?: unknown;
+  appName?: unknown;
+  bundleId?: unknown;
+  pid?: unknown;
+  windowId?: unknown;
+  ttlMinutes?: unknown;
+  delegatable?: unknown;
+}
+
+export interface DesktopGrantRequestContext {
+  sessionId: string;
+  permissionMode: PermissionMode;
+  agentLabel?: string;
+  parentSessionId?: string;
+  isReviewSession?: boolean;
+  toolUseId?: string;
+  isSessionActive: () => boolean;
+  isCancelled?: () => boolean;
+  resolvePermissionMode?: () => PermissionMode;
+  requestApproval: (
+    req: Omit<PendingRequest, 'requestId' | 'revision' | 'ended'>,
+    opts?: { timeoutMs?: number },
+  ) => Promise<{ behavior: 'allow' | 'deny'; by?: string; reason?: string }>;
+  onGrantMinted?: (grant: DesktopGrantRecord, by?: string) => void;
+}
+
+const POSTURE_RANK: Record<DesktopPosture, number> = {
+  guide: 0,
+  app: 1,
+  desktop: 2,
+};
+
+const MAX_GRANT_REASON_CHARS = 200;
+const MIN_GRANT_TTL_MINUTES = 1;
+const MAX_GRANT_TTL_MINUTES = 30;
+const DEFAULT_GRANT_TTL_MINUTES = 15;
+
+function stripGrantControlChars(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c >= 0x20 && c !== 0x7f) out += raw[i];
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function normalizeTargetAppName(raw: string): string {
+  return stripGrantControlChars(raw)
+    .toLowerCase()
+    .replace(/\.app$/i, '')
+    .trim();
+}
+
+function truncateLabel(raw: string, maxChars: number): string {
+  const clean = stripGrantControlChars(raw);
+  return clean.length > maxChars ? `${clean.slice(0, maxChars - 1)}…` : clean;
+}
+
 function hasElementRefAction(actions: DesktopActionSpec[]): boolean {
   return actions.some(
     (a) =>
@@ -2199,6 +2263,7 @@ export class DesktopAgentController {
   private readonly fetchImpl?: typeof fetch;
   private readonly observedElements = new Map<string, CachedObserveElements>();
   private readonly previousElementsByGrant = new Map<string, TrackedGrantElements>();
+  private readonly grantRequestQueue = new Map<string, Promise<unknown>>();
 
   constructor(opts: DesktopAgentControllerOptions) {
     this.grants = opts.grants;
@@ -3140,6 +3205,475 @@ export class DesktopAgentController {
       throw new DesktopControlError(404, 'Desktop grant was revoked while capturing peek snapshot.', 'grant_invalid');
     }
     return res;
+  }
+
+  /**
+   * Host-enforced Embodied Desktop grant request flow backing `desktop_request_grant`.
+   * Serialized per `sessionId` so concurrent identical requests never double-prompt or
+   * supersede each other's newly minted grants. Performs strict fail-closed validation BEFORE
+   * prompting the human via `ctx.requestApproval`, never auto-approves regardless of session
+   * permissionMode, and re-verifies invariants right before prompting and right before minting.
+   */
+  requestGrant(
+    ctx: DesktopGrantRequestContext,
+    rawInput: DesktopGrantRequestInput,
+  ): Promise<ToolAnswer> {
+    const queueKey = typeof ctx.sessionId === 'string' && ctx.sessionId.trim() ? ctx.sessionId.trim() : '__invalid__';
+    const prev = this.grantRequestQueue.get(queueKey) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(() => this.requestGrantSerial(ctx, rawInput));
+    const tail = run.then(
+      () => {},
+      () => {},
+    );
+    this.grantRequestQueue.set(queueKey, tail);
+    void tail.finally(() => {
+      if (this.grantRequestQueue.get(queueKey) === tail) {
+        this.grantRequestQueue.delete(queueKey);
+      }
+    });
+    return run;
+  }
+
+  private async requestGrantSerial(
+    ctx: DesktopGrantRequestContext,
+    rawInput: DesktopGrantRequestInput,
+  ): Promise<ToolAnswer> {
+    const sessionId = typeof ctx.sessionId === 'string' ? ctx.sessionId.trim() : '';
+    if (!sessionId) {
+      throw new DesktopControlError(400, 'Provide a valid sessionId.', 'invalid_session');
+    }
+    if (typeof ctx.parentSessionId === 'string' && ctx.parentSessionId.trim()) {
+      throw new DesktopControlError(
+        403,
+        'Child worker sessions cannot request new desktop grants. Ask your parent session or the user to request or delegate a grant.',
+        'child_session_forbidden',
+      );
+    }
+    if (ctx.isReviewSession) {
+      throw new DesktopControlError(
+        403,
+        'Read-only review sessions cannot request desktop grants.',
+        'review_session_forbidden',
+      );
+    }
+    if (!ctx.isSessionActive()) {
+      throw new DesktopControlError(
+        409,
+        'Session is not active or has been archived/exited.',
+        'session_inactive',
+      );
+    }
+
+    const posture = rawInput.posture;
+    if (posture !== 'guide' && posture !== 'app' && posture !== 'desktop') {
+      throw new DesktopControlError(
+        400,
+        'Desktop grant posture must be "guide", "app", or "desktop".',
+        'invalid_posture',
+      );
+    }
+
+    if (typeof rawInput.reason !== 'string') {
+      throw new DesktopControlError(
+        400,
+        'Provide a plain-English reason (1..200 chars) explaining why desktop access is needed.',
+        'invalid_reason',
+      );
+    }
+    const reason = stripGrantControlChars(rawInput.reason);
+    if (!reason || reason.length > MAX_GRANT_REASON_CHARS) {
+      throw new DesktopControlError(
+        400,
+        `Reason must be 1..${MAX_GRANT_REASON_CHARS} characters explaining why desktop access is needed.`,
+        'invalid_reason',
+      );
+    }
+
+    let ttlMinutes = DEFAULT_GRANT_TTL_MINUTES;
+    if (rawInput.ttlMinutes !== undefined) {
+      if (typeof rawInput.ttlMinutes !== 'number' || !Number.isFinite(rawInput.ttlMinutes)) {
+        throw new DesktopControlError(400, 'ttlMinutes must be a finite number between 1 and 30.', 'invalid_ttl');
+      }
+      ttlMinutes = Math.max(MIN_GRANT_TTL_MINUTES, Math.min(MAX_GRANT_TTL_MINUTES, Math.round(rawInput.ttlMinutes)));
+    }
+
+    let delegatable = false;
+    if (rawInput.delegatable !== undefined) {
+      if (typeof rawInput.delegatable !== 'boolean') {
+        throw new DesktopControlError(400, 'delegatable must be a boolean.', 'invalid_delegatable');
+      }
+      delegatable = rawInput.delegatable;
+    }
+    if (posture === 'desktop' && delegatable) {
+      throw new DesktopControlError(
+        400,
+        'Desktop posture grants cannot be delegated to child worker sessions ("app" or "guide" posture only).',
+        'desktop_not_delegatable',
+      );
+    }
+
+    let requestedDeviceId: string | undefined;
+    if (rawInput.deviceId !== undefined) {
+      if (typeof rawInput.deviceId !== 'string' || !DESKTOP_DEVICE_ID_RE.test(rawInput.deviceId.trim())) {
+        throw new DesktopControlError(400, 'Provide a valid deviceId.', 'invalid_device');
+      }
+      requestedDeviceId = rawInput.deviceId.trim();
+    }
+
+    let requestedAppName: string | undefined;
+    if (rawInput.appName !== undefined) {
+      if (typeof rawInput.appName !== 'string') {
+        throw new DesktopControlError(400, 'appName must be a string.', 'invalid_app_name');
+      }
+      const cleaned = stripGrantControlChars(rawInput.appName).slice(0, 120);
+      if (cleaned) requestedAppName = cleaned;
+    }
+
+    let requestedBundleId: string | undefined;
+    if (rawInput.bundleId !== undefined) {
+      if (typeof rawInput.bundleId !== 'string') {
+        throw new DesktopControlError(400, 'bundleId must be a string.', 'invalid_bundle_id');
+      }
+      const cleaned = stripGrantControlChars(rawInput.bundleId).slice(0, 160);
+      if (cleaned) requestedBundleId = cleaned;
+    }
+
+    let requestedPid: number | undefined;
+    if (rawInput.pid !== undefined) {
+      if (typeof rawInput.pid !== 'number' || !Number.isInteger(rawInput.pid) || rawInput.pid <= 0) {
+        throw new DesktopControlError(400, 'pid must be a positive integer.', 'invalid_pid');
+      }
+      requestedPid = rawInput.pid;
+    }
+
+    let requestedWindowId: number | undefined;
+    if (rawInput.windowId !== undefined) {
+      if (typeof rawInput.windowId !== 'number' || !Number.isInteger(rawInput.windowId) || rawInput.windowId <= 0) {
+        throw new DesktopControlError(400, 'windowId must be a positive integer.', 'invalid_window_id');
+      }
+      requestedWindowId = rawInput.windowId;
+    }
+
+    const resolveEffectiveMode = (): PermissionMode =>
+      ctx.resolvePermissionMode
+        ? minPermissionMode(ctx.permissionMode, ctx.resolvePermissionMode())
+        : ctx.permissionMode;
+
+    if (resolveEffectiveMode() === 'plan' && posture !== 'guide') {
+      throw new DesktopControlError(
+        403,
+        'Session is in Plan mode: only "guide" posture grants may be requested. Switch out of Plan mode to request "app" or "desktop" control.',
+        'plan_mode_guide_only',
+      );
+    }
+
+    if (posture === 'desktop' && !this.grants.getSettings().allowDesktopMode) {
+      throw new DesktopControlError(
+        403,
+        'Desktop-wide posture ("desktop") is disabled on this host. Ask the user to enable Allow Desktop Mode in Settings → Safety & Host first.',
+        'desktop_mode_disabled',
+      );
+    }
+
+    // Fail-closed denylist check BEFORE resolving targets or prompting the user.
+    const preDeniedReason = isDeniedDesktopTarget(requestedBundleId, requestedAppName);
+    if (preDeniedReason) {
+      throw new DesktopControlError(403, preDeniedReason, 'denied_target');
+    }
+
+    if (posture !== 'desktop' && !requestedAppName && requestedPid === undefined && requestedWindowId === undefined) {
+      throw new DesktopControlError(
+        400,
+        `For "${posture}" posture, provide appName, windowId, or pid (call desktop_targets first to see open targets).`,
+        'target_required',
+      );
+    }
+
+    // Resolve target connected device cleanly (never fall back silently when ambiguous).
+    const connected = this.bridge.connectedClients();
+    let resolvedDeviceId: string;
+    if (requestedDeviceId) {
+      if (!this.bridge.isConnected(requestedDeviceId)) {
+        const available = connected.map((c) => c.deviceId);
+        const suffix =
+          available.length > 0 ? ` Connected deviceId(s): ${available.join(', ')}.` : ' No desktop clients are connected.';
+        throw new DesktopControlError(
+          503,
+          `Desktop execution client "${requestedDeviceId}" is not connected.${suffix}`,
+          'device_offline',
+        );
+      }
+      resolvedDeviceId = requestedDeviceId;
+    } else if (connected.length === 0) {
+      throw new DesktopControlError(
+        503,
+        'No Superspace desktop client is connected to the execution bridge. Open the Superspace Mac app first.',
+        'device_offline',
+      );
+    } else if (connected.length === 1) {
+      resolvedDeviceId = connected[0]!.deviceId;
+    } else {
+      throw new DesktopControlError(
+        400,
+        `Multiple desktop clients are connected (${connected.map((c) => c.deviceId).join(', ')}). Specify deviceId explicitly.`,
+        'ambiguous_device',
+      );
+    }
+
+    // Cross-check target against live desktop targets so the approval card shows real app/window details
+    // and enforces the permanent denylist against real bundleId/appName even when requested by pid/windowId.
+    let resolvedAppName = posture === 'desktop' ? 'Desktop' : (requestedAppName ?? '');
+    let resolvedBundleId = posture === 'desktop' ? undefined : requestedBundleId;
+    let resolvedPid = posture === 'desktop' ? undefined : requestedPid;
+    let resolvedWindowId = posture === 'desktop' ? undefined : requestedWindowId;
+    let resolvedWindowTitle: string | undefined;
+
+    if (posture !== 'desktop') {
+      const rawTargets = await this.bridge.listTargets(resolvedDeviceId);
+      const normReqApp = requestedAppName ? normalizeTargetAppName(requestedAppName) : undefined;
+      const normReqBundle = requestedBundleId ? requestedBundleId.toLowerCase() : undefined;
+
+      const matches = rawTargets.filter((t) => {
+        if (t.deviceId !== resolvedDeviceId) return false;
+        if (requestedWindowId !== undefined) {
+          return t.windowId === requestedWindowId && (requestedPid === undefined || t.pid === requestedPid);
+        }
+        if (requestedPid !== undefined) {
+          return t.pid === requestedPid;
+        }
+        if (normReqBundle && t.bundleId?.toLowerCase() !== normReqBundle) return false;
+        if (normReqApp && normalizeTargetAppName(t.appName) !== normReqApp) return false;
+        return Boolean(normReqBundle || normReqApp);
+      });
+
+      for (const m of matches) {
+        const denied = isDeniedDesktopTarget(m.bundleId, m.appName);
+        if (denied) {
+          throw new DesktopControlError(403, denied, 'denied_target');
+        }
+      }
+
+      if (matches.length > 0) {
+        const primary = matches[0]!;
+        resolvedAppName = primary.appName;
+        resolvedBundleId = primary.bundleId ?? requestedBundleId;
+        resolvedPid = primary.pid;
+        resolvedWindowId =
+          requestedWindowId !== undefined
+            ? primary.windowId
+            : matches.length === 1
+              ? primary.windowId
+              : undefined;
+        resolvedWindowTitle =
+          requestedWindowId !== undefined || matches.length === 1 ? primary.windowTitle : undefined;
+      } else if (requestedPid === undefined && requestedWindowId === undefined) {
+        throw new DesktopControlError(
+          404,
+          `Target "${requestedAppName ?? requestedBundleId}" was not found among open windows on device "${resolvedDeviceId}". Call desktop_targets first to inspect available targets.`,
+          'target_not_found',
+        );
+      } else if (rawTargets.length > 0) {
+        throw new DesktopControlError(
+          404,
+          `Requested target (${requestedWindowId !== undefined ? `windowId=${requestedWindowId}` : `pid=${requestedPid}`}) was not found on device "${resolvedDeviceId}". Call desktop_targets to refresh targets.`,
+          'target_not_found',
+        );
+      } else if (!resolvedAppName) {
+        throw new DesktopControlError(
+          404,
+          `No open targets were found on device "${resolvedDeviceId}" and appName was not provided.`,
+          'target_not_found',
+        );
+      }
+
+      const postDeniedReason = isDeniedDesktopTarget(resolvedBundleId, resolvedAppName);
+      if (postDeniedReason) {
+        throw new DesktopControlError(403, postDeniedReason, 'denied_target');
+      }
+    }
+
+    if (ctx.isCancelled?.()) {
+      return { text: JSON.stringify({ granted: false, reason: 'cancelled' }, null, 2) };
+    }
+    // Re-verify session activity & host policy synchronously AFTER async `listTargets` RPC
+    // so archiving, stopping, mode-downgrading, or disabling Desktop Mode mid-lookup never leaves an orphaned approval card.
+    if (!ctx.isSessionActive()) {
+      return { text: JSON.stringify({ granted: false, reason: 'session_inactive' }, null, 2) };
+    }
+    if (posture === 'desktop' && !this.grants.getSettings().allowDesktopMode) {
+      return { text: JSON.stringify({ granted: false, reason: 'desktop_mode_disabled' }, null, 2) };
+    }
+    if (resolveEffectiveMode() === 'plan' && posture !== 'guide') {
+      return { text: JSON.stringify({ granted: false, reason: 'plan_mode_guide_only' }, null, 2) };
+    }
+    if (!this.bridge.isConnected(resolvedDeviceId)) {
+      return { text: JSON.stringify({ granted: false, reason: 'device_offline' }, null, 2) };
+    }
+
+    // If an active direct grant already covers the requested (sessionId, deviceId, posture, target, delegatable),
+    // return it immediately without nagging the user.
+    const nowBeforePrompt = this.nowFn();
+    const activeGrants = this.grants.list(sessionId, nowBeforePrompt);
+    const existingGrant = activeGrants.find((g) => {
+      if (g.sessionId !== sessionId || g.delegatedFromSessionId) return false;
+      if (g.deviceId !== resolvedDeviceId) return false;
+      if (POSTURE_RANK[g.posture] < POSTURE_RANK[posture]) return false;
+      if (delegatable && g.delegatable !== true) return false;
+      if (posture === 'desktop') {
+        return g.posture === 'desktop' && g.pid === undefined && g.windowId === undefined;
+      }
+      if (g.posture === 'desktop' && g.pid === undefined && g.windowId === undefined) {
+        return true;
+      }
+      if (g.windowId !== undefined) {
+        return (
+          resolvedWindowId !== undefined &&
+          g.windowId === resolvedWindowId &&
+          (g.pid === undefined || resolvedPid === undefined || g.pid === resolvedPid)
+        );
+      }
+      return g.pid !== undefined && resolvedPid !== undefined && g.pid === resolvedPid;
+    });
+    if (existingGrant) {
+      return {
+        text: JSON.stringify({ granted: true, alreadyActive: true, grant: existingGrant }, null, 2),
+      };
+    }
+
+    // Build human-facing Approval Card (NEVER auto-approved).
+    const actor = stripGrantControlChars(ctx.agentLabel ?? '') || 'Ari';
+    const postureLabel = posture === 'desktop' ? 'Desktop' : posture === 'app' ? 'App' : 'Guide';
+    const shortWindowTitle = resolvedWindowTitle ? truncateLabel(resolvedWindowTitle, 60) : undefined;
+    const targetDisplay =
+      posture === 'desktop'
+        ? 'Desktop'
+        : shortWindowTitle
+          ? `${resolvedAppName} (${shortWindowTitle})`
+          : resolvedAppName;
+
+    const title =
+      posture === 'desktop'
+        ? 'Allow Desktop Control'
+        : posture === 'app'
+          ? `Allow ${resolvedAppName} Control`
+          : `Allow ${resolvedAppName} Guide`;
+
+    const description =
+      posture === 'desktop'
+        ? `Allow ${actor} to drive your Desktop (${ttlMinutes}m) — ${reason}`
+        : posture === 'app'
+          ? `Allow ${actor} to control ${targetDisplay} (App · ${ttlMinutes}m) — ${reason}`
+          : `Allow ${actor} to guide on ${targetDisplay} (${ttlMinutes}m) — ${reason}`;
+
+    const targetScopeParts =
+      posture === 'desktop'
+        ? ['Full Desktop']
+        : [
+            resolvedAppName,
+            ...(shortWindowTitle ? [`"${shortWindowTitle}"`] : []),
+            ...(resolvedWindowId !== undefined ? [`window #${resolvedWindowId}`] : []),
+            ...(resolvedPid !== undefined ? [`pid ${resolvedPid}`] : []),
+          ];
+
+    const decisionReason = [
+      `Device: ${resolvedDeviceId}`,
+      `Posture: ${postureLabel}`,
+      `Target: ${targetScopeParts.join(' · ')}`,
+      `Duration: ${ttlMinutes}m`,
+      `Delegatable: ${delegatable ? 'Yes (depth-1)' : 'No'}`,
+    ].join(' · ');
+
+    const approvalInput: Record<string, unknown> = {
+      posture,
+      deviceId: resolvedDeviceId,
+      ...(resolvedAppName ? { appName: resolvedAppName } : {}),
+      ...(resolvedBundleId ? { bundleId: resolvedBundleId } : {}),
+      ...(resolvedPid !== undefined ? { pid: resolvedPid } : {}),
+      ...(resolvedWindowId !== undefined ? { windowId: resolvedWindowId } : {}),
+      ...(shortWindowTitle ? { windowTitle: shortWindowTitle } : {}),
+      ttlMinutes,
+      delegatable,
+      reason,
+    };
+
+    const decision = await ctx.requestApproval({
+      kind: 'permission',
+      toolName: 'desktop_request_grant',
+      ...(ctx.toolUseId ? { toolUseId: ctx.toolUseId } : {}),
+      title,
+      description,
+      decisionReason,
+      requiresBiometric: posture === 'desktop' || posture === 'app',
+      defaultToNo: posture === 'desktop',
+      suppressAlwaysAllowRule: true,
+      input: approvalInput,
+      since: this.nowFn(),
+    });
+
+    if (decision.behavior !== 'allow') {
+      return {
+        text: JSON.stringify(
+          {
+            granted: false,
+            reason: decision.reason ?? (ctx.isCancelled?.() ? 'cancelled' : 'denied_by_user'),
+          },
+          null,
+          2,
+        ),
+      };
+    }
+
+    if (ctx.isCancelled?.()) {
+      return { text: JSON.stringify({ granted: false, reason: 'cancelled' }, null, 2) };
+    }
+    // Re-verify session activity & host policy synchronously AFTER async `listTargets` RPC
+    // so archiving, stopping, mode-downgrading, or disabling Desktop Mode mid-lookup never leaves an orphaned approval card.
+    if (!ctx.isSessionActive()) {
+      return { text: JSON.stringify({ granted: false, reason: 'session_inactive' }, null, 2) };
+    }
+    if (posture === 'desktop' && !this.grants.getSettings().allowDesktopMode) {
+      return { text: JSON.stringify({ granted: false, reason: 'desktop_mode_disabled' }, null, 2) };
+    }
+    if (resolveEffectiveMode() === 'plan' && posture !== 'guide') {
+      return { text: JSON.stringify({ granted: false, reason: 'plan_mode_guide_only' }, null, 2) };
+    }
+    if (!this.bridge.isConnected(resolvedDeviceId)) {
+      return { text: JSON.stringify({ granted: false, reason: 'device_offline' }, null, 2) };
+    }
+
+    // Re-verify all safety invariants after human approval before minting (TOCTOU protection).
+    if (!ctx.isSessionActive()) {
+      return { text: JSON.stringify({ granted: false, reason: 'session_inactive' }, null, 2) };
+    }
+    if (posture === 'desktop' && !this.grants.getSettings().allowDesktopMode) {
+      return { text: JSON.stringify({ granted: false, reason: 'desktop_mode_disabled' }, null, 2) };
+    }
+    if (resolveEffectiveMode() === 'plan' && posture !== 'guide') {
+      return { text: JSON.stringify({ granted: false, reason: 'plan_mode_guide_only' }, null, 2) };
+    }
+    if (!this.bridge.isConnected(resolvedDeviceId)) {
+      return { text: JSON.stringify({ granted: false, reason: 'device_offline' }, null, 2) };
+    }
+    if (isDeniedDesktopTarget(resolvedBundleId, resolvedAppName)) {
+      return { text: JSON.stringify({ granted: false, reason: 'denied_target' }, null, 2) };
+    }
+
+    const grant = this.grants.grant({
+      sessionId,
+      deviceId: resolvedDeviceId,
+      posture,
+      appName: resolvedAppName,
+      bundleId: resolvedBundleId,
+      pid: resolvedPid,
+      windowId: resolvedWindowId,
+      delegatable,
+      ttlMs: ttlMinutes * 60_000,
+      now: this.nowFn(),
+    });
+    ctx.onGrantMinted?.(grant, decision.by);
+    return {
+      text: JSON.stringify({ granted: true, grant }, null, 2),
+    };
   }
 
   private cacheKey(sessionId: string, grantId: string): string {
