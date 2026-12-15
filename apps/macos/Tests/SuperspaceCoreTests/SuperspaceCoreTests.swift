@@ -5177,10 +5177,14 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(state.desiredSkyOrbProjection, .eyes)
         XCTAssertFalse(state.canSuspendTo0Hz)
 
-        // 2. Projection transitions cleanly across listening -> working -> speaking -> needsYou
+        // 2. Projection stays calm `.eyes` while connecting (`voiceCaptureActive == false`) and transitions cleanly across listening -> working -> speaking -> needsYou
         state.voiceRecording = true
+        state.voiceCaptureActive = false
+        XCTAssertEqual(state.desiredSkyOrbProjection, .eyes)
+        state.voiceCaptureActive = true
         XCTAssertEqual(state.desiredSkyOrbProjection, .listening)
         state.voiceRecording = false
+        state.voiceCaptureActive = false
         // Active working turn rests naturally on Companion Eyes with the contemplative `.thinking` face
         state.livePhase = "working"
         XCTAssertEqual(state.desiredSkyOrbProjection, .eyes)
@@ -10439,7 +10443,8 @@ final class SuperspaceCoreTests: XCTestCase {
             revision: "3",
             title: "Choose cache invalidation strategy",
             summary: "SQLite WAL feed vs. ETag polling.",
-            createdAt: 1_760_000_240_000
+            createdAt: 1_760_000_240_000,
+            artifactId: "art-d1"
         )
         let dec2 = FlowItemModel(
             id: "decision:d2",
@@ -10451,8 +10456,43 @@ final class SuperspaceCoreTests: XCTestCase {
             revision: "1",
             title: "Pick caption timeout",
             summary: "2.4s calm fade vs. persistent.",
-            createdAt: 1_760_000_200_000
+            createdAt: 1_760_000_200_000,
+            artifactId: "art-d2"
         )
+        let outcomeItem = FlowItemModel(
+            id: "outcome:o1",
+            kind: .outcome,
+            sessionId: "sess-ready",
+            sessionTitle: "Shader pass",
+            projectName: "ios-app",
+            backend: "claude",
+            revision: "1",
+            title: "Metal shader pass complete",
+            summary: "All 120Hz frame budgets green.",
+            createdAt: 1_760_000_245_000
+        )
+        state.spaceArtifacts = [
+            SpaceArtifact(
+                id: "art-d1",
+                kind: "decision",
+                title: "Choose cache invalidation strategy",
+                content: #"{"question":"Choose cache invalidation strategy","reason":"SQLite WAL feed vs. ETag polling.","options":[{"id":"wal","label":"SQLite WAL","recommended":true},{"id":"etag","label":"ETag polling","recommended":false}]}"#,
+                sessionId: "sess-1",
+                updatedAt: 1_760_000_240_000,
+                surfacePayload: nil,
+                revision: 3
+            ),
+            SpaceArtifact(
+                id: "art-d2",
+                kind: "decision",
+                title: "Pick caption timeout",
+                content: #"{"question":"Pick caption timeout","reason":"2.4s calm fade vs. persistent.","options":[{"id":"fade","label":"2.4s calm fade","recommended":true},{"id":"persist","label":"Persistent","recommended":false}]}"#,
+                sessionId: "sess-2",
+                updatedAt: 1_760_000_200_000,
+                surfacePayload: nil,
+                revision: 1
+            )
+        ]
         let readyHighlight = FlowDigestHighlightModel(
             id: "stream:sess-ready",
             kind: "ready",
@@ -10464,12 +10504,12 @@ final class SuperspaceCoreTests: XCTestCase {
         state.flowSnapshot = FlowSnapshotModel(
             generatedAt: 1_760_000_240_000,
             focus: dec1,
-            decisions: [dec1, dec2],
+            decisions: [dec1, dec2, outcomeItem],
             digest: FlowDigestModel(readyCount: 1, distinctProjects: ["ios-app", "superspace"], highlights: [readyHighlight], spokenBrief: "Brief")
         )
         state.selectedFlowItemId = dec1.id
 
-        // 1. Dark Obsidian & Light Opal render Open + Snooze 15m + Next, NEVER Allow
+        // 1. Dark Obsidian & Light Opal render actionable multi-option decision (options + Open + Snooze 15m + Next), NEVER Allow
         for lightVal: Float in [0.0, 1.0] {
             ctx.reset()
             ctx.beginFrame(scale: 2.0, light: lightVal)
@@ -10479,6 +10519,12 @@ final class SuperspaceCoreTests: XCTestCase {
                 safeTopPt: 0, safeBottomPt: 0,
                 voiceT: 1.0, hasApprovalCard: false, peekT: 0.0
             )
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .submitDecisionChoice(let artId, let optId, let rev) = $0.action {
+                    return artId == "art-d1" && optId == "wal" && rev == 3
+                }
+                return false
+            }))
             XCTAssertTrue(ctx.hitRegions.contains(where: {
                 if case .voiceModeOpenFlowItem(let sid, let iid) = $0.action { return sid == "sess-1" && iid == "decision:d1" }
                 return false
@@ -10497,18 +10543,22 @@ final class SuperspaceCoreTests: XCTestCase {
             }), "Voice Mode Companion Card must NEVER render an Allow button")
         }
 
-        // 2. Cycling via .voiceModeNextFlowItem advances cleanly to decision:d2
+        // 2. Cycling via .voiceModeNextFlowItem advances cleanly to decision:d2 (skipping outcomeItem!)
         controller.handle(action: .voiceModeNextFlowItem)
         XCTAssertEqual(state.selectedFlowItemId, "decision:d2")
+        controller.handle(action: .voiceModeNextFlowItem)
+        XCTAssertEqual(state.selectedFlowItemId, "decision:d1", "Cycling must wrap cleanly among open multi-option decisions and never land on .outcome")
 
-        // 3. Priority 2: Ready highlight surfaces when no decision is focused (omits Snooze & Next)
+        // 3. Ready highlights AND .outcome flow items must NEVER spawn a passive reply card in Voice Mode
         state.flowSnapshot = FlowSnapshotModel(
             generatedAt: 1_760_000_250_000,
-            focus: nil,
-            decisions: [],
+            focus: outcomeItem,
+            decisions: [outcomeItem],
             digest: FlowDigestModel(readyCount: 1, distinctProjects: ["ios-app"], highlights: [readyHighlight], spokenBrief: "Brief")
         )
-        state.selectedFlowItemId = nil
+        state.selectedFlowItemId = outcomeItem.id
+        XCTAssertNil(VoiceModeView.resolveCompanionTarget(state: state),
+                     ".outcome flow items and 'ready' highlights must NEVER spawn floating cards in Voice Mode")
         ctx.reset()
         ctx.beginFrame(scale: 2.0, light: 0.0)
         VoiceModeView.render(
@@ -10517,14 +10567,30 @@ final class SuperspaceCoreTests: XCTestCase {
             safeTopPt: 0, safeBottomPt: 0,
             voiceT: 1.0, hasApprovalCard: false, peekT: 0.0
         )
-        XCTAssertTrue(ctx.hitRegions.contains(where: {
-            if case .voiceModeOpenFlowItem(let sid, let iid) = $0.action { return sid == "sess-ready" && iid == "stream:sess-ready" }
-            return false
-        }))
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .voiceModeOpenFlowItem = $0.action { return true }; return false }),
+                       "Voice Mode must stay pure calm orb without passive 'Ready to review' card spam")
         XCTAssertFalse(ctx.hitRegions.contains(where: { if case .snoozeFlowItem = $0.action { return true }; return false }))
         XCTAssertFalse(ctx.hitRegions.contains(where: { if case .voiceModeNextFlowItem = $0.action { return true }; return false }))
 
-        // 4. Suppresses cleanly when hasApprovalCard == true OR hasLiveDictation == true
+        // Also verify digest-only ready highlights produce nil
+        state.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1_760_000_252_000,
+            focus: nil,
+            decisions: [],
+            digest: FlowDigestModel(readyCount: 1, distinctProjects: ["ios-app"], highlights: [readyHighlight], spokenBrief: "Brief")
+        )
+        state.selectedFlowItemId = nil
+        XCTAssertNil(VoiceModeView.resolveCompanionTarget(state: state),
+                     "Digest 'ready' highlights must NOT spawn a card in Voice Mode")
+
+        // 4. Open decision card suppresses cleanly when hasApprovalCard == true OR hasLiveDictation == true
+        state.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 1_760_000_255_000,
+            focus: dec1,
+            decisions: [dec1],
+            digest: FlowDigestModel(readyCount: 0, distinctProjects: ["superspace"], highlights: [], spokenBrief: "")
+        )
+        state.selectedFlowItemId = dec1.id
         ctx.reset()
         ctx.beginFrame(scale: 2.0, light: 0.0)
         VoiceModeView.render(
@@ -11785,9 +11851,8 @@ final class SuperspaceCoreTests: XCTestCase {
                 revision: 4
             )
         ]
-        let mismatchedTarget = try XCTUnwrap(VoiceModeView.resolveCompanionTarget(state: state))
-        XCTAssertNil(mismatchedTarget.artifactId, "Mismatched Flow vs Artifact revision must fail closed for direct decision submission")
-        XCTAssertTrue(mismatchedTarget.options.isEmpty)
+        let mismatchedTarget = VoiceModeView.resolveCompanionTarget(state: state)
+        XCTAssertNil(mismatchedTarget, "Mismatched Flow vs Artifact revision must fail closed and not spawn an optionless card")
     }
 
     func testLivingBackdropsFoldCausticsOpalHorizonMetalAndSettings() throws {
@@ -15837,5 +15902,352 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertNil(savedAfterReset.ambientAnchorNormX)
         XCTAssertNil(savedAfterReset.ambientOrbPositionsByDisplay?["display-A"])
         XCTAssertNotNil(savedAfterReset.ambientOrbPositionsByDisplay?["display-B"])
+    }
+
+    // MARK: - Voice Mode Audio Reliability, Honest Status & Ambient Floating Sky UX Overhaul
+
+    func testVoiceModeHonestStatusConnectingListeningErrorOpenSettingsAndStaticZeroLevelBars() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.voiceModeActive = true
+        state.voiceModeSpring.snap(to: 1.0)
+
+        // 1. Connecting state: voiceRecording == true && voiceCaptureActive == false MUST show "Connecting…" with NO red listening dot
+        state.voiceRecording = true
+        state.voiceCaptureActive = false
+        state.voiceModeSetupStatus = nil
+        let connectingLine = VoiceModeView.resolvedStatusLine(state: state)
+        XCTAssertEqual(connectingLine.text, "Connecting…")
+        XCTAssertFalse(connectingLine.hasListeningDot, "Must NOT show fake red Listening dot before mic frames arrive")
+        XCTAssertFalse(connectingLine.isError)
+
+        state.voiceModeSetupStatus = "Preparing on-device voice model…"
+        let preparingLine = VoiceModeView.resolvedStatusLine(state: state)
+        XCTAssertEqual(preparingLine.text, "Preparing on-device voice model…")
+        XCTAssertFalse(preparingLine.hasListeningDot)
+
+        // 2. Active live capture: voiceCaptureActive == true shows crisp "Listening" with red listening dot
+        state.voiceCaptureActive = true
+        state.voiceModeSetupStatus = nil
+        let listeningLine = VoiceModeView.resolvedStatusLine(state: state)
+        XCTAssertEqual(listeningLine.text, "Listening")
+        XCTAssertTrue(listeningLine.hasListeningDot)
+
+        // Legacy Whisper push-to-finish guidance when active
+        state.voiceModeSetupStatus = "Tap orb when done speaking"
+        let legacyLine = VoiceModeView.resolvedStatusLine(state: state)
+        XCTAssertEqual(legacyLine.text, "Listening · Tap orb when done speaking")
+        XCTAssertTrue(legacyLine.hasListeningDot)
+
+        // 3. Persistent error + Open Settings pill when mic permission is denied (Dark Obsidian + Light Opal parity)
+        state.voiceRecording = false
+        state.voiceCaptureActive = false
+        state.voiceModeSetupStatus = nil
+        state.voiceModeErrorMessage = "Allow Microphone in System Settings"
+        state.voiceModeNeedsMicPermission = true
+
+        let errLine = VoiceModeView.resolvedStatusLine(state: state)
+        XCTAssertEqual(errLine.text, "Allow Microphone in System Settings")
+        XCTAssertTrue(errLine.isError)
+        XCTAssertFalse(errLine.hasListeningDot)
+        XCTAssertTrue(errLine.showsOpenSettingsAction)
+
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.reset()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            VoiceModeView.render(
+                ctx: ctx, state: state,
+                windowW: 1280, windowH: 820,
+                safeTopPt: 0, safeBottomPt: 0,
+                voiceT: 1.0, hasApprovalCard: false, peekT: 0.0
+            )
+            XCTAssertTrue(ctx.hitRegions.contains(where: { $0.action == .openMicrophoneSettings }),
+                          "VoiceModeView must render clickable Open Settings pill when voiceModeNeedsMicPermission == true (light=\(lightVal))")
+            XCTAssertTrue(ctx.axStaticTexts.contains(where: { $0.id == "voice:status" && $0.text == "Allow Microphone in System Settings" }))
+        }
+
+        // Non-permission error shows error text cleanly WITHOUT Open Settings pill
+        state.voiceModeErrorMessage = "Audio device kept changing — tap mic to retry"
+        state.voiceModeNeedsMicPermission = false
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        VoiceModeView.render(
+            ctx: ctx, state: state,
+            windowW: 1280, windowH: 820,
+            safeTopPt: 0, safeBottomPt: 0,
+            voiceT: 1.0, hasApprovalCard: false, peekT: 0.0
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: { $0.action == .openMicrophoneSettings }))
+        XCTAssertTrue(ctx.axStaticTexts.contains(where: { $0.id == "voice:status" && $0.text == "Audio device kept changing — tap mic to retry" }))
+
+        // 4. Acoustic bars at zero / near-zero level (<= 0.015) MUST stay calm flat static dot-bars across all timestamps
+        let zeroAtT0 = VoiceModeView.acousticBarHeights(level: 0.0, time: 0.0)
+        let zeroAtT1 = VoiceModeView.acousticBarHeights(level: 0.015, time: 3.7)
+        let zeroAtT2 = VoiceModeView.acousticBarHeights(level: 0.0, time: 11.4)
+        XCTAssertEqual(zeroAtT0, zeroAtT1, "Acoustic bars must have zero fake sine-wave motion when level <= 0.015")
+        XCTAssertEqual(zeroAtT0, zeroAtT2)
+        for h in zeroAtT0 {
+            XCTAssertLessThanOrEqual(h, 3.1)
+            XCTAssertGreaterThanOrEqual(h, 2.5)
+        }
+        // Real audio energy (> 0.015) animates unmistakably above the flat baseline
+        let liveBars = VoiceModeView.acousticBarHeights(level: 0.65, time: 1.2)
+        XCTAssertTrue(liveBars.contains(where: { $0 > 6.0 }), "Live mic energy must visibly animate acoustic bars")
+    }
+
+    func testVoiceAudioDSPRMSMultiChannelConfigChangeGuardAndWatchdogPolicies() {
+        // 1. Multi-channel non-interleaved Float32: picks active channel 3 even when channels 0..2 are silent
+        let silence = Array(repeating: Float(0), count: 256)
+        let speech = (0..<256).map { Float(sin(Double($0) * 0.15) * 0.25) }
+        let nonInterleaved = VoiceAudioDSP.analyzeFloat32Channels([silence, silence, silence, speech])
+        XCTAssertEqual(nonInterleaved.activeChannel, 3)
+        XCTAssertGreaterThan(nonInterleaved.normalizedRMS, 0.5)
+
+        // All-zero buffer yields exact 0 RMS and channel 0
+        let quiet = VoiceAudioDSP.analyzeFloat32Channels([silence, silence])
+        XCTAssertEqual(quiet.normalizedRMS, 0)
+        XCTAssertEqual(quiet.activeChannel, 0)
+
+        // 2. Interleaved Float32 (4 channels, signal on channel 2)
+        var interleavedF32 = Array(repeating: Float(0), count: 128 * 4)
+        for frame in 0..<128 {
+            interleavedF32[frame * 4 + 2] = Float(sin(Double(frame) * 0.2) * 0.30)
+        }
+        let interF32Res = VoiceAudioDSP.analyzeInterleavedFloat32Samples(interleavedF32, channelCount: 4)
+        XCTAssertEqual(interF32Res.activeChannel, 2)
+        XCTAssertGreaterThan(interF32Res.normalizedRMS, 0.5)
+
+        // 3. Interleaved Int16 & Int32 multi-channel support
+        var interleavedI16 = Array(repeating: Int16(0), count: 128 * 2)
+        for frame in 0..<128 {
+            interleavedI16[frame * 2 + 1] = Int16(sin(Double(frame) * 0.2) * 12_000.0)
+        }
+        let interI16Res = VoiceAudioDSP.analyzeInterleavedInt16Samples(interleavedI16, channelCount: 2)
+        XCTAssertEqual(interI16Res.activeChannel, 1)
+        XCTAssertGreaterThan(interI16Res.normalizedRMS, 0.5)
+
+        var interleavedI32 = Array(repeating: Int32(0), count: 128 * 2)
+        for frame in 0..<128 {
+            interleavedI32[frame * 2 + 1] = Int32(sin(Double(frame) * 0.2) * 600_000_000.0)
+        }
+        let interI32Res = VoiceAudioDSP.analyzeInterleavedInt32Samples(interleavedI32, channelCount: 2)
+        XCTAssertEqual(interI32Res.activeChannel, 1)
+        XCTAssertGreaterThan(interI32Res.normalizedRMS, 0.5)
+
+        // 4. AssetInventory fallback locale resolution prioritizes preferred language -> en_US -> en_GB
+        let enGB = Locale(identifier: "en_GB")
+        let enUS = Locale(identifier: "en_US")
+        let frFR = Locale(identifier: "fr_FR")
+        XCTAssertEqual(
+            VoiceAudioDSP.pickPreferredFallbackLocale(from: [frFR, enGB, enUS], preferred: Locale(identifier: "sv_SE")),
+            enUS
+        )
+        XCTAssertEqual(
+            VoiceAudioDSP.pickPreferredFallbackLocale(from: [frFR, enGB], preferred: Locale(identifier: "sv_SE")),
+            enGB
+        )
+
+        // 5. VPIO / CoreAudio config-change recycle guard breaks 0.35s loops & caps runaway flaps
+        var guardState = VoiceConfigChangeGuard()
+        let r1 = guardState.evaluateRecycle(at: 10.0, isHardwareAECActive: true, aecDisabledForSession: false)
+        XCTAssertEqual(r1.decision, .recycle(enableHardwareAEC: true))
+        XCTAssertFalse(r1.disableAECForSession)
+
+        // 2nd config change within 5s while Hardware AEC is active MUST disable AEC!
+        let r2 = guardState.evaluateRecycle(at: 10.4, isHardwareAECActive: true, aecDisabledForSession: r1.disableAECForSession)
+        XCTAssertEqual(r2.decision, .recycle(enableHardwareAEC: false))
+        XCTAssertTrue(r2.disableAECForSession)
+
+        // 3rd config change stays within cap (3 in 8s) with AEC disabled
+        let r3 = guardState.evaluateRecycle(at: 11.2, isHardwareAECActive: false, aecDisabledForSession: r2.disableAECForSession)
+        XCTAssertEqual(r3.decision, .recycle(enableHardwareAEC: false))
+        XCTAssertTrue(r3.disableAECForSession)
+
+        // 4th config change within 8s aborts cleanly with honest user message (never spins infinitely!)
+        let r4 = guardState.evaluateRecycle(at: 12.0, isHardwareAECActive: false, aecDisabledForSession: r3.disableAECForSession)
+        XCTAssertEqual(r4.decision, .abort(message: VoiceConfigChangeGuard.deviceFlapErrorMessage))
+
+        // After 8s quiet window, counter prunes cleanly (while honoring session AEC fallback)
+        let r5 = guardState.evaluateRecycle(at: 25.0, isHardwareAECActive: false, aecDisabledForSession: true)
+        XCTAssertEqual(r5.decision, .recycle(enableHardwareAEC: false))
+
+        // 6. Dead-tap 2.0s watchdog & cumulative 2.0s (>= 0.08) AEC-silent-ASR self-healing
+        XCTAssertEqual(
+            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 1.5, buffersReceivedCount: 0, isHardwareAECActive: true, aecDisabledForSession: false),
+            .none
+        )
+        XCTAssertEqual(
+            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 2.0, buffersReceivedCount: 0, isHardwareAECActive: true, aecDisabledForSession: false),
+            .fallbackDisableAEC
+        )
+        XCTAssertEqual(
+            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 2.0, buffersReceivedCount: 0, isHardwareAECActive: false, aecDisabledForSession: true),
+            .failNoInput(message: VoiceAudioWatchdogPolicy.deadTapErrorMessage)
+        )
+        XCTAssertEqual(
+            VoiceAudioWatchdogPolicy.evaluateDeadTap(elapsedSinceEngineStart: 5.0, buffersReceivedCount: 1, isHardwareAECActive: false, aecDisabledForSession: true),
+            .none
+        )
+
+        var cumulative: Double = 0
+        // Simulate natural speech with pauses between words (zero decay during pauses)
+        for _ in 0..<7 {
+            XCTAssertFalse(VoiceAudioWatchdogPolicy.accumulateAECSilentSpeech(currentCumulativeSeconds: &cumulative, smoothedLevel: 0.09, tickSeconds: 0.15))
+        }
+        // Pause between words: cumulative must NOT decay back down
+        for _ in 0..<5 {
+            XCTAssertFalse(VoiceAudioWatchdogPolicy.accumulateAECSilentSpeech(currentCumulativeSeconds: &cumulative, smoothedLevel: 0.01, tickSeconds: 0.15))
+        }
+        XCTAssertEqual(cumulative, 1.05, accuracy: 0.001)
+        var triggered = false
+        for _ in 0..<7 {
+            if VoiceAudioWatchdogPolicy.accumulateAECSilentSpeech(currentCumulativeSeconds: &cumulative, smoothedLevel: 0.10, tickSeconds: 0.15) {
+                triggered = true
+                break
+            }
+        }
+        XCTAssertTrue(triggered, "2.0s cumulative speech energy >= 0.08 must trigger AEC self-heal")
+    }
+
+    func testAmbientFloatingSkyVoiceModeDialogueDeckClampingAndSingleInkWhisper() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+        let virtualizer = ChatVirtualizer()
+        let palette = CommandPaletteController()
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.setPresentationMode(.osPlane, summoned: false, immediate: true)
+        state.ambientOrbMode = .autoTuck
+        state.entries = [
+            ChatEntry(id: "u1", kind: "user", text: "What broke in Voice Mode?", toolName: nil, isError: false),
+            ChatEntry(id: "a1", kind: "assistant", text: "VoiceProcessingIO recycled every 0.35s.", toolName: nil, isError: false),
+            ChatEntry(id: "u2", kind: "user", text: "<superspace-voice-context>spoken</superspace-voice-context> Fix it now", toolName: nil, isError: false)
+        ]
+        state.livePhase = "starting"
+
+        // 1. skyTurnCards() immediately shows live "Thinking…" working card on "starting" and strips voice-context tag
+        let cards = state.skyTurnCards()
+        XCTAssertEqual(cards.count, 2)
+        XCTAssertEqual(cards.last?.prompt, "Fix it now")
+        XCTAssertEqual(cards.last?.reply, "Thinking…")
+        XCTAssertEqual(cards.last?.streaming, true)
+
+        // 2. Ambient Floating Sky with ambientDialogueOpen == true unfolds stacking Sky dialogue cards clamped onscreen
+        //    even when the floating pill is parked at the far right corner, and adds its bounds to ambientInteractiveRectsPt!
+        state.ambientDialogueOpen = true
+        state.skyCardsVisible = true
+        state.skyCardsSpring.snap(to: 1.0)
+        state.commitAmbientAnchor(normX: 0.99, normY: 0.92)
+        state.syncAmbientPillSpring(immediate: true)
+        XCTAssertTrue(state.wantsAmbientPillExpanded, "ambientDialogueOpen must keep floating Ambient Sky bar expanded")
+
+        let scene = SceneBuilder.build(
+            ctx: ctx,
+            state: state,
+            chatVirtualizer: virtualizer,
+            commandPalette: palette,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1280,
+            windowH: 800,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let dismissHit = try XCTUnwrap(scene.hitRegions.first(where: { $0.action == .dismissAmbientDialogue }),
+                                       "Front Ambient Sky turn card must render quiet borderless × dismiss button")
+        let deckFanHit = try XCTUnwrap(scene.hitRegions.first(where: { $0.action == .toggleDeckFan }),
+                                       "Peeking back turn card must be interactive in Ambient Floating Sky")
+        XCTAssertGreaterThanOrEqual(deckFanHit.rectPt.minX, 15.5, "Ambient Sky turn deck must clamp X >= 16pt")
+        XCTAssertLessThanOrEqual(deckFanHit.rectPt.maxX, 1280 - 15.5, "Ambient Sky turn deck must stay 100% onscreen at right edge")
+        XCTAssertTrue(
+            scene.ambientInteractiveRectsPt.contains(where: { $0.contains(CGPoint(x: dismissHit.rectPt.midX, y: dismissHit.rectPt.midY)) }),
+            "ambientInteractiveRectsPt must include the Sky turn deck bounds so clicking × / Stack works without click-through"
+        )
+
+        // Dismissing via .dismissAmbientDialogue closes the deck cleanly
+        controller.handle(action: .dismissAmbientDialogue)
+        XCTAssertFalse(state.ambientDialogueOpen)
+
+        // Pressing Esc in Ambient Sky also dismisses ambientDialogueOpen cleanly
+        state.ambientDialogueOpen = true
+        _ = KeyEventRouter.routeEscape(controller: controller)
+        XCTAssertFalse(state.ambientDialogueOpen, "Esc in collapsed Ambient Sky must dismiss ambientDialogueOpen")
+
+        // 3. Entering Voice Mode from collapsed Ambient Floating Sky keeps isSummonedTarget == false (floating over desktop!)
+        XCTAssertFalse(state.isSummonedTarget)
+        controller.handle(action: .enterVoiceMode)
+        XCTAssertTrue(state.voiceModeActive)
+        XCTAssertFalse(state.isSummonedTarget, "Entering Voice Mode from Ambient Floating Sky must stay floating over desktop instead of forcing OS Space open")
+
+        // 4. desktopInkDrawingActive == true renders ONLY ONE "Draw on screen · Esc to cancel" indicator (never duplicated in composer input)
+        controller.handle(action: .exitVoiceMode)
+        state.desktopInkDrawingActive = true
+        state.composerStatusNote = nil
+        state.ambientPointerHovering = true
+        state.syncAmbientPillSpring(immediate: true)
+        XCTAssertEqual(
+            SkyOverlayView.resolvedAmbientToastNote(state: state),
+            "Draw on screen · Esc to cancel",
+            "Liquid Ink must render its single floating whisper pill above the orb/capsule"
+        )
+        let inkComposerPlaceholder = SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 1.0)
+        XCTAssertFalse(
+            inkComposerPlaceholder.contains("Draw on screen"),
+            "Composer input placeholder must NOT duplicate 'Draw on screen · Esc to cancel'"
+        )
+        // Also verify Ambient Voice Mode bar placeholder honesty (Connecting -> Listening -> Error)
+        state.desktopInkDrawingActive = false
+        state.livePhase = "idle"
+        state.voiceModeActive = true
+        state.voiceRecording = true
+        state.voiceCaptureActive = false
+        state.voiceModeSetupStatus = nil
+        XCTAssertEqual(SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 1.0), "Connecting…")
+        state.voiceCaptureActive = true
+        XCTAssertEqual(SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 1.0), "Listening…")
+        state.voiceRecording = false
+        state.voiceCaptureActive = false
+        state.voiceModeErrorMessage = "Allow Microphone in System Settings"
+        state.voiceModeNeedsMicPermission = true
+        XCTAssertEqual(SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 1.0), "Allow Microphone in System Settings")
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = SkyOverlayView.renderTopChromeAndCapsule(
+            ctx: ctx,
+            state: state,
+            slots: [],
+            fsIdx: 0,
+            webSlotRectPt: nil,
+            webSlotOpacity: 0,
+            shaderSlotRectPt: nil,
+            shaderSlotOpacity: 0,
+            webProvider: StubWebProvider(),
+            chatRect: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            capsuleRect: CGRect(x: 480, y: 720, width: 320, height: 44),
+            windowW: 1280,
+            expClamped: 0,
+            splitChatAlpha: 0,
+            workspaceAlpha: 0,
+            ambientBlend: 1.0,
+            ambientPillExpand: 1.0,
+            useNativeOverlayComposer: false
+        )
+        XCTAssertTrue(ctx.hitRegions.contains(where: { $0.action == .openMicrophoneSettings }),
+                      "Ambient Voice bar must expose Settings chip when microphone permission is denied")
     }
 }

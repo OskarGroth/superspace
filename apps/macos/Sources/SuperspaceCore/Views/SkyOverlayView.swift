@@ -172,15 +172,20 @@ public enum SkyOverlayView {
         return String(chars[lo...])
     }
 
+    @discardableResult
     public static func renderTurnDeck(
         ctx: RenderContext,
         state: WorkspaceState,
         capsuleRect: CGRect,
         approvalTopY: Float,
-        expClamped: Float
-    ) {
+        expClamped: Float,
+        windowW: Float = 0,
+        windowH: Float = 0,
+        safeTopPt: Float = 0,
+        isAmbientSky: Bool = false
+    ) -> CGRect? {
         let cardsReveal = smoothstep(0.24, 0.84, expClamped) * Float(clamp01(state.skyCardsSpring.position))
-        guard cardsReveal > 0.01 && state.pendingRequests.isEmpty else { return }
+        guard cardsReveal > 0.01 && state.pendingRequests.isEmpty else { return nil }
 
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -188,11 +193,16 @@ public enum SkyOverlayView {
         let light = ctx.light
 
         let turns = state.skyTurnCards()
-        guard let frontTurn = turns.last else { return }
+        guard let frontTurn = turns.last else { return nil }
         let backTurn = turns.count > 1 ? turns[turns.count - 2] : nil
 
-        let cardW = Float(capsuleRect.width)
-        let cardX = Float(capsuleRect.minX)
+        let cardW: Float = (isAmbientSky && windowW > 0)
+            ? min(380, max(Float(capsuleRect.width), min(360, windowW - 32)))
+            : Float(capsuleRect.width)
+        let rawCardX = Float(capsuleRect.midX) - cardW * 0.5
+        let cardX: Float = (windowW > 0)
+            ? max(16, min(max(16, windowW - cardW - 16), rawCardX))
+            : Float(capsuleRect.minX)
 
         let replyMaxW = CGFloat(max(80, cardW - 46))
         let frontReplyLines = atlas.wrapLines(text: frontTurn.reply, role: .regular, sizePt: 13.0, maxWidthPt: replyMaxW, maxLines: 5)
@@ -200,7 +210,14 @@ public enum SkyOverlayView {
         let frontH: Float = 36 + (hasTools ? 28 : 0) + Float(max(1, frontReplyLines.count)) * 18.5 + 14
 
         let morphLift = (1.0 - cardsReveal) * 28.0
-        let frontY = approvalTopY - 10 - frontH + morphLift
+        let preferredAboveY = approvalTopY - 10 - frontH + morphLift
+        let minTopY = max(16, safeTopPt + 16)
+        let flipBelowCapsule = isAmbientSky && windowH > 0 && preferredAboveY < minTopY
+        let frontY: Float = flipBelowCapsule
+            ? min(max(minTopY, windowH - frontH - 16), Float(capsuleRect.maxY) + 10 - morphLift)
+            : preferredAboveY
+
+        var boundsRect = CGRect(x: CGFloat(cardX), y: CGFloat(frontY), width: CGFloat(cardW), height: CGFloat(frontH))
 
         // Layer `.skyBack`: Peeking / Fanned Back Turn Card
         if let back = backTurn {
@@ -212,7 +229,9 @@ public enum SkyOverlayView {
             let backScale = mixFloat(0.945, 1.0, fanT)
             let backW = cardW * backScale
             let backX = cardX + (cardW - backW) * 0.5
-            let backY = frontY - mixFloat(28, backH + 10, fanT)
+            let backY: Float = flipBelowCapsule
+                ? (frontY + frontH + mixFloat(10 - backH + 28, 10, fanT))
+                : (frontY - mixFloat(28, backH + 10, fanT))
             let backOpacity = cardsReveal * mixFloat(0.88, 1.0, fanT)
             let backClip = SIMD4<Float>(backX * scale, backY * scale, backW * scale, backH * scale)
 
@@ -239,9 +258,12 @@ public enum SkyOverlayView {
                 }
             }
 
+            let backRect = CGRect(x: CGFloat(backX), y: CGFloat(backY), width: CGFloat(backW), height: CGFloat(max(26, backH)))
+            boundsRect = boundsRect.union(backRect)
+
             if cardsReveal > 0.6 {
                 ctx.hitRegions.append(HitRegion(
-                    rectPt: CGRect(x: CGFloat(backX), y: CGFloat(backY), width: CGFloat(backW), height: CGFloat(max(26, backH))),
+                    rectPt: backRect,
                     action: .toggleDeckFan,
                     region: .composer,
                     semantics: .disclosure(expanded: state.skyDeckFanned)
@@ -252,9 +274,15 @@ public enum SkyOverlayView {
         // Layer `.skyFront`: Borderless Feathered Atmospheric Smoke Halo + Active Front Sky Turn Card
         ctx.activeLayer = .skyFront
         let frontClip = SIMD4<Float>(cardX * scale, frontY * scale, cardW * scale, frontH * scale)
-        // Strictly gated to Fullscreen Sky (`expClamped > 0.05`; `cardsReveal` activates above 0.24):
-        // soft atmospheric smoke blur blooming seamlessly behind the floating Sky stack over live content.
-        if expClamped > 0.05 {
+        if isAmbientSky {
+            ctx.addShadowRect(
+                x: cardX + 4, y: frontY + 8, w: max(12, cardW - 8), h: max(12, frontH - 4),
+                radius: 18, spread: 24,
+                opacity: cardsReveal * mixFloat(0.28, 0.14, light)
+            )
+        } else if expClamped > 0.05 {
+            // Strictly gated to Fullscreen Sky (`expClamped > 0.05`; `cardsReveal` activates above 0.24):
+            // soft atmospheric smoke blur blooming seamlessly behind the floating Sky stack over live content.
             let deckSmokeAlpha = cardsReveal * smoothstep(0.05, 0.72, expClamped) * 0.95
             if deckSmokeAlpha > 0.01 {
                 ctx.addSmokeHalo(
@@ -270,6 +298,58 @@ public enum SkyOverlayView {
             opacity: cardsReveal, glassStrength: 1.0
         )
 
+        var headerRightReserve: Float = 16
+        if isAmbientSky {
+            let microBg = mixColor(SIMD4<Float>(1, 1, 1, 0.09), SIMD4<Float>(0.07, 0.07, 0.08, 0.07), light)
+            let dismissW: Float = 22
+            let dismissH: Float = 20
+            let dismissX = cardX + cardW - 12 - dismissW
+            let dismissY = frontY + 9
+            ctx.addSolidRect(
+                x: dismissX, y: dismissY, w: dismissW, h: dismissH,
+                radius: 10, fill: microBg, border: .zero, borderWidth: 0,
+                opacity: 0.92 * cardsReveal, clipPx: frontClip
+            )
+            ctx.drawLine(
+                "×",
+                x: dismissX + 6.5, y: dismissY + 2.5,
+                role: .medium, sizePt: 12.5, color: pal.skyTextMuted,
+                opacity: 0.92 * cardsReveal, clipPx: frontClip
+            )
+            if cardsReveal > 0.6 {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: CGRect(x: CGFloat(dismissX), y: CGFloat(dismissY), width: CGFloat(dismissW), height: CGFloat(dismissH)),
+                    action: .dismissAmbientDialogue,
+                    accessibilityLabel: "Dismiss dialogue",
+                    region: .composer
+                ))
+            }
+
+            let spaceLbl = "Space"
+            let spaceW = Float(atlas.measureWidth(text: spaceLbl, role: .medium, sizePt: 10.5)) + 14
+            let spaceX = dismissX - 6 - spaceW
+            ctx.addSolidRect(
+                x: spaceX, y: dismissY, w: spaceW, h: dismissH,
+                radius: 10, fill: microBg, border: .zero, borderWidth: 0,
+                opacity: 0.92 * cardsReveal, clipPx: frontClip
+            )
+            ctx.drawLine(
+                spaceLbl,
+                x: spaceX + 7, y: dismissY + 3.5,
+                role: .medium, sizePt: 10.5, color: pal.skyTextPrimary,
+                opacity: 0.92 * cardsReveal, clipPx: frontClip
+            )
+            if cardsReveal > 0.6 {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: CGRect(x: CGFloat(spaceX), y: CGFloat(dismissY), width: CGFloat(spaceW), height: CGFloat(dismissH)),
+                    action: .toggleSpaceSummon,
+                    accessibilityLabel: "Open Space",
+                    region: .composer
+                ))
+            }
+            headerRightReserve = (cardX + cardW - spaceX) + 10
+        }
+
         let statusMarkCol: SIMD4<Float> = state.livePendingCount > 0
             ? pal.warnAmber
             : (frontTurn.streaming ? pal.accentBlue : pal.skyTextMuted)
@@ -277,7 +357,12 @@ public enum SkyOverlayView {
             x: cardX + 16, y: frontY + 15, w: 8, h: 8,
             radius: 2.5, fill: statusMarkCol, opacity: cardsReveal
         )
-        let promptLine = atlas.truncateSingleLine(text: frontTurn.prompt, role: .medium, sizePt: 12.5, maxWidthPt: CGFloat(max(40, cardW - 48)))
+        let promptLine = atlas.truncateSingleLine(
+            text: frontTurn.prompt,
+            role: .medium,
+            sizePt: 12.5,
+            maxWidthPt: CGFloat(max(40, cardW - 32 - headerRightReserve))
+        )
         ctx.drawLine(
             promptLine,
             x: cardX + 32, y: frontY + 11,
@@ -304,6 +389,7 @@ public enum SkyOverlayView {
             ctx.drawLine(line, x: cardX + 32, y: cy, role: .regular, sizePt: 13.0, color: pal.skyTextPrimary, opacity: cardsReveal, clipPx: frontClip)
             cy += 18.5
         }
+        return boundsRect
     }
 
     public struct ComposerRenderOutput {
@@ -1389,37 +1475,57 @@ public enum SkyOverlayView {
                     }
                     rightEdge -= (sW + 6)
 
-                    let muteW: Float = 24
-                    let muteRect = CGRect(x: CGFloat(rightEdge - muteW), y: CGFloat(cy + ch - 33), width: CGFloat(muteW), height: 22)
-                    let isHot = state.voiceRecording && !state.voiceModeMuted
-                    if isHot {
-                        let recBg = mixColor(
-                            SIMD4<Float>(0.98, 0.36, 0.30, 0.26),
-                            SIMD4<Float>(0.88, 0.24, 0.20, 0.16),
-                            light
-                        )
+                    if state.voiceModeNeedsMicPermission {
+                        let settingsLbl = "Settings"
+                        let setW = Float(atlas.measureWidth(text: settingsLbl, role: .medium, sizePt: 10.5)) + 16
+                        let setRect = CGRect(x: CGFloat(rightEdge - setW), y: CGFloat(cy + ch - 33), width: CGFloat(setW), height: 22)
                         ctx.addSolidRect(
-                            x: Float(muteRect.minX), y: Float(muteRect.minY), w: muteW, h: 22,
-                            radius: 11, fill: recBg, border: .zero, borderWidth: 0, opacity: 0.96 * pillContentReveal
+                            x: Float(setRect.minX), y: Float(setRect.minY), w: setW, h: 22,
+                            radius: 11, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
                         )
+                        ctx.drawLine(settingsLbl, x: Float(setRect.minX) + 8, y: Float(setRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.94 * pillContentReveal)
+                        if pillContentReveal > 0.5 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: setRect,
+                                action: .openMicrophoneSettings,
+                                accessibilityLabel: "Open Settings",
+                                region: .composer
+                            ))
+                        }
+                        rightEdge -= (setW + 6)
+                    } else {
+                        let muteW: Float = 24
+                        let muteRect = CGRect(x: CGFloat(rightEdge - muteW), y: CGFloat(cy + ch - 33), width: CGFloat(muteW), height: 22)
+                        let isHot = state.voiceRecording && state.voiceCaptureActive && !state.voiceModeMuted && state.voiceModeErrorMessage == nil
+                        if isHot {
+                            let recBg = mixColor(
+                                SIMD4<Float>(0.98, 0.36, 0.30, 0.26),
+                                SIMD4<Float>(0.88, 0.24, 0.20, 0.16),
+                                light
+                            )
+                            ctx.addSolidRect(
+                                x: Float(muteRect.minX), y: Float(muteRect.minY), w: muteW, h: 22,
+                                radius: 11, fill: recBg, border: .zero, borderWidth: 0, opacity: 0.96 * pillContentReveal
+                            )
+                        }
+                        let muteCol: SIMD4<Float> = isHot
+                            ? mixColor(SIMD4<Float>(1.00, 0.56, 0.48, 1.0), SIMD4<Float>(0.84, 0.22, 0.18, 1.0), light)
+                            : pal.skyTextMuted
+                        ctx.drawLine(
+                            state.voiceModeMuted ? "◌" : "●",
+                            x: Float(muteRect.minX) + 6.5, y: Float(muteRect.minY) + 4.0,
+                            role: .medium, sizePt: 11, color: muteCol, opacity: (isHot ? 0.98 : 0.72) * pillContentReveal
+                        )
+                        if pillContentReveal > 0.5 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: muteRect,
+                                action: .voiceModeToggleMute,
+                                region: .composer,
+                                semantics: .switchToggle(isOn: !state.voiceModeMuted)
+                            ))
+                        }
+                        rightEdge -= (muteW + 6)
                     }
-                    let muteCol: SIMD4<Float> = isHot
-                        ? mixColor(SIMD4<Float>(1.00, 0.56, 0.48, 1.0), SIMD4<Float>(0.84, 0.22, 0.18, 1.0), light)
-                        : pal.skyTextMuted
-                    ctx.drawLine(
-                        state.voiceModeMuted ? "◌" : "●",
-                        x: Float(muteRect.minX) + 6.5, y: Float(muteRect.minY) + 4.0,
-                        role: .medium, sizePt: 11, color: muteCol, opacity: (isHot ? 0.98 : 0.72) * pillContentReveal
-                    )
-                    if pillContentReveal > 0.5 {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: muteRect,
-                            action: .voiceModeToggleMute,
-                            region: .composer,
-                            semantics: .switchToggle(isOn: !state.voiceModeMuted)
-                        ))
-                    }
-                    rightEdge -= (muteW + 6)
                 } else {
                 if hasDraft {
                     let sendRect = CGRect(x: CGFloat(rightEdge - 26), y: CGFloat(cy + ch - 35), width: 26, height: 26)
@@ -1777,43 +1883,26 @@ public enum SkyOverlayView {
                     computedComposerLayout = nil
                     computedDesiredHeightPt = 44
                 } else {
-                    let placeholder: String
-                    if state.voiceModeActive && ambientBlend > 0.5 {
-                        if state.isSpeakingReply {
-                            placeholder = "\(state.voiceReplyPersona.displayName) is speaking… tap orb to interrupt"
-                        } else if state.livePhase == "working" || state.livePhase == "starting" {
-                            placeholder = "Thinking… tap orb to interrupt"
-                        } else if state.voiceModeMuted {
-                            placeholder = "Muted · tap orb to listen"
-                        } else {
-                            placeholder = "Listening… drag bar to move"
-                        }
-                    } else if state.voiceRecording {
-                        placeholder = "Listening… speak your prompt"
-                    } else if state.desktopInkDrawingActive {
-                        placeholder = "Draw on screen · Esc to cancel"
-                    } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
-                        placeholder = note
-                    } else if let whisper = ambientWhisper {
-                        placeholder = whisper.text
-                    } else if state.activeSession != nil && !state.entries.isEmpty {
-                        placeholder = "Ask Ari…"
-                    } else {
-                        placeholder = "Ask Ari anything…"
-                    }
+                    let placeholder = Self.resolvedComposerPlaceholder(
+                        state: state,
+                        ambientBlend: ambientBlend,
+                        ambientWhisper: ambientWhisper
+                    )
 
                     let voicePlaceholderCol = mixColor(
                         SIMD4<Float>(1.0, 0.72, 0.64, 0.94),
                         SIMD4<Float>(0.76, 0.24, 0.18, 0.92),
                         light
                     )
+                    let useCoralPlaceholder = (state.voiceModeActive && state.voiceModeErrorMessage != nil)
+                        || (state.voiceRecording && state.voiceCaptureActive)
                     let editorResult = TextEditorRenderer.render(
                         ctx: ctx,
                         editor: state.composerEditor,
                         viewportRectPt: inputRectPt,
                         placeholder: placeholder,
-                        placeholderColor: state.voiceRecording ? voicePlaceholderCol : pal.skyTextMuted,
-                        placeholderOpacity: (state.voiceRecording ? 0.95 : 0.78) * pillContentReveal,
+                        placeholderColor: useCoralPlaceholder ? voicePlaceholderCol : pal.skyTextMuted,
+                        placeholderOpacity: (useCoralPlaceholder ? 0.95 : 0.78) * pillContentReveal,
                         focused: state.composerFocused,
                         caretBlinkVisible: state.caretBlinkVisible,
                         role: .regular,
@@ -1841,15 +1930,7 @@ public enum SkyOverlayView {
             // Surface transient status/permission whispers (e.g. empty clipboard, Screen Recording denial,
             // "Draw on screen · Esc to cancel", or "Snapped Safari") above the orb/capsule whenever the
             // composer holds a draft OR the orb is tucked so user feedback is NEVER silently dropped!
-            let effectiveToastNote: String? = {
-                if state.desktopInkDrawingActive {
-                    return "Draw on screen · Esc to cancel"
-                }
-                if let note = state.composerStatusNote, !note.isEmpty, state.elapsedTime < state.composerStatusExpiry {
-                    return note
-                }
-                return nil
-            }()
+            let effectiveToastNote = Self.resolvedAmbientToastNote(state: state)
             if let statusNote = effectiveToastNote,
                (state.desktopInkDrawingActive || !state.composerEditor.isEmpty || pillContentReveal <= 0.5),
                !state.isRepositioningAmbientOrb {
@@ -1967,6 +2048,70 @@ public enum SkyOverlayView {
             layout: computedComposerLayout,
             findBarRectPt: computedFindBarRectPt
         )
+    }
+
+    /// Resolves the single composer input placeholder string cleanly (never duplicating Liquid Ink's floating whisper pill).
+    public static func resolvedComposerPlaceholder(
+        state: WorkspaceState,
+        ambientBlend: Float,
+        ambientWhisper: (text: String, isNeedsYou: Bool)? = nil
+    ) -> String {
+        if state.voiceModeActive && ambientBlend > 0.5 {
+            if let err = state.voiceModeErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                return err
+            }
+            if state.isSpeakingReply {
+                return "\(state.voiceReplyPersona.displayName) is speaking…"
+            }
+            if state.livePhase == "working" || state.livePhase == "starting" {
+                return "Thinking… tap orb to interrupt"
+            }
+            if state.voiceModeMuted {
+                return "Muted · tap orb to listen"
+            }
+            if state.voiceRecording && !state.voiceCaptureActive {
+                let setup = state.voiceModeSetupStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (setup?.isEmpty == false) ? setup! : "Connecting…"
+            }
+            if state.voiceRecording && state.voiceCaptureActive {
+                if let setup = state.voiceModeSetupStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !setup.isEmpty {
+                    return "Listening · \(setup)"
+                }
+                return "Listening…"
+            }
+            if let setup = state.voiceModeSetupStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !setup.isEmpty {
+                return setup
+            }
+            return "Ready · tap mic"
+        }
+        if state.voiceRecording {
+            if !state.voiceCaptureActive {
+                let setup = state.voiceModeSetupStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (setup?.isEmpty == false) ? setup! : "Connecting…"
+            }
+            return "Listening… speak your prompt"
+        }
+        if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
+            return note
+        }
+        if let whisper = ambientWhisper {
+            return whisper.text
+        }
+        if state.activeSession != nil && !state.entries.isEmpty {
+            return "Ask Ari…"
+        }
+        return "Ask Ari anything…"
+    }
+
+    /// Resolves the single floating whisper toast pill shown above the orb/capsule (including Liquid Ink).
+    public static func resolvedAmbientToastNote(state: WorkspaceState) -> String? {
+        if state.desktopInkDrawingActive {
+            return "Draw on screen · Esc to cancel"
+        }
+        if let note = state.composerStatusNote, !note.isEmpty, state.elapsedTime < state.composerStatusExpiry {
+            return note
+        }
+        return nil
     }
 
     // MARK: - Living Companion Orb Quick-Actions Popover
