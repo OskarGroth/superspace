@@ -294,6 +294,8 @@ public enum KeyboardFocusNavigator {
             return "clear-appwin"
         case .snapCapturedAppWindowToChat:
             return "snap-appwin"
+        case .grantCapturedAppWindow:
+            return "grant-appwin"
         case .revokeDesktopControl:
             return "revoke-desktop-control"
         case .removePendingAttachment(let id):

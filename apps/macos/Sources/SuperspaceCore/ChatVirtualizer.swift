@@ -185,6 +185,211 @@ public struct MeasuredBlock: Equatable, Sendable {
     }
 }
 
+/// Clean, human-readable chat receipt for Embodied Desktop tools (`desktop_targets`,
+/// `desktop_request_grant`, `desktop_observe`, `desktop_point`, `desktop_act`).
+public struct DesktopToolReceipt: Equatable, Sendable {
+    public let verb: String
+    public let target: String
+    public let displayText: String
+
+    public init(verb: String, target: String, displayText: String) {
+        self.verb = verb
+        self.target = target
+        self.displayText = displayText
+    }
+}
+
+public enum DesktopToolReceiptFormatter {
+    public static let maxActionSummaryChars: Int = 120
+
+    /// Returns the canonical Embodied Desktop tool name after stripping an optional
+    /// `mcp__superspace__` (or `superspace__`) prefix, or `nil` for non-desktop / external MCP tools.
+    public static func canonicalToolName(_ rawName: String) -> String? {
+        var name = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if name.hasPrefix("mcp__superspace__") {
+            name = String(name.dropFirst("mcp__superspace__".count))
+        } else if name.hasPrefix("superspace__") {
+            name = String(name.dropFirst("superspace__".count))
+        } else if name.hasPrefix("mcp__") {
+            // Never strip non-Superspace MCP server prefixes.
+            return nil
+        }
+        switch name {
+        case "desktop_targets", "desktop_request_grant", "desktop_observe", "desktop_point", "desktop_act":
+            return name
+        default:
+            return nil
+        }
+    }
+
+    /// Formats a clean 1-line receipt for an Embodied Desktop tool call, or `nil` if `toolName`
+    /// is not a Superspace desktop tool. Never dumps raw JSON arrays.
+    public static func format(toolName: String, input: [String: Any]?) -> DesktopToolReceipt? {
+        guard let canonical = canonicalToolName(toolName) else { return nil }
+        let args: [String: Any]? = (input?["Arguments"] as? [String: Any]) ?? input
+
+        func cleanString(_ value: Any?, maxLen: Int = 80) -> String? {
+            guard let raw = value as? String else { return nil }
+            let collapsed = raw
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\t", with: " ")
+                .split(whereSeparator: { $0.isWhitespace })
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !collapsed.isEmpty else { return nil }
+            if collapsed.count > maxLen {
+                return String(collapsed.prefix(max(1, maxLen - 1))) + "…"
+            }
+            return collapsed
+        }
+
+        func firstArg(_ keys: [String], maxLen: Int = 80) -> String? {
+            guard let args else { return nil }
+            for k in keys {
+                if let s = cleanString(args[k], maxLen: maxLen) { return s }
+            }
+            return nil
+        }
+
+        switch canonical {
+        case "desktop_targets":
+            return DesktopToolReceipt(
+                verb: "Inspected",
+                target: "available apps",
+                displayText: "Inspected available apps"
+            )
+
+        case "desktop_request_grant":
+            let rawPosture = firstArg(["posture"], maxLen: 24)?.lowercased()
+            let postureLabel: String? = rawPosture.map { p in
+                switch p {
+                case "desktop": return "Desktop"
+                case "app": return "App"
+                case "guide": return "Guide"
+                default: return p.prefix(1).uppercased() + p.dropFirst()
+                }
+            }
+            let appName = firstArg(["appName", "app", "targetApp"], maxLen: 48)
+            let target: String
+            if let postureLabel, let appName {
+                target = "\(postureLabel) access for \(appName)"
+            } else if let postureLabel {
+                target = "\(postureLabel) access"
+            } else if let appName {
+                target = "access for \(appName)"
+            } else {
+                target = "Desktop access"
+            }
+            return DesktopToolReceipt(
+                verb: "Requested",
+                target: target,
+                displayText: "Requested \(target)"
+            )
+
+        case "desktop_observe":
+            let appName = firstArg(["appName", "app", "targetApp"], maxLen: 48)
+            let target = appName ?? "window"
+            return DesktopToolReceipt(
+                verb: "Observed",
+                target: target,
+                displayText: "Observed \(target)"
+            )
+
+        case "desktop_point":
+            if let instruction = firstArg(["instruction", "query", "target"], maxLen: 72) {
+                let target = "\"\(instruction)\""
+                return DesktopToolReceipt(
+                    verb: "Located",
+                    target: target,
+                    displayText: "Located \(target)"
+                )
+            }
+            return DesktopToolReceipt(
+                verb: "Located",
+                target: "element",
+                displayText: "Located element"
+            )
+
+        case "desktop_act":
+            let summaries = extractActionSummaries(from: args)
+            guard !summaries.isEmpty else {
+                return DesktopToolReceipt(
+                    verb: "Acted",
+                    target: "on desktop",
+                    displayText: "Acted on desktop"
+                )
+            }
+            let joinedRaw = summaries.joined(separator: " · ")
+            let joined = joinedRaw.count > maxActionSummaryChars
+                ? String(joinedRaw.prefix(maxActionSummaryChars - 1)) + "…"
+                : joinedRaw
+            if let spaceIdx = joined.firstIndex(of: " ") {
+                let verb = String(joined[..<spaceIdx])
+                let rest = String(joined[joined.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespaces)
+                return DesktopToolReceipt(verb: verb, target: rest, displayText: joined)
+            }
+            return DesktopToolReceipt(verb: joined, target: "", displayText: joined)
+
+        default:
+            return nil
+        }
+    }
+
+    /// Extracts concise 1-line action summaries from a `desktop_act` `actions[]` payload.
+    public static func extractActionSummaries(from args: [String: Any]?) -> [String] {
+        guard let actions = args?["actions"] as? [[String: Any]], !actions.isEmpty else {
+            return []
+        }
+        var out: [String] = []
+        out.reserveCapacity(actions.count)
+        for action in actions {
+            if let raw = action["summary"] as? String {
+                let collapsed = raw
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: "\t", with: " ")
+                    .split(whereSeparator: { $0.isWhitespace })
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !collapsed.isEmpty {
+                    out.append(collapsed)
+                    continue
+                }
+            }
+            if let kind = (action["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !kind.isEmpty {
+                out.append(fallbackSummary(forActionKind: kind))
+            }
+        }
+        return out
+    }
+
+    private static func fallbackSummary(forActionKind kind: String) -> String {
+        switch kind {
+        case "click": return "Clicked"
+        case "double": return "Double-clicked"
+        case "move": return "Moved pointer"
+        case "drag": return "Dragged"
+        case "type": return "Typed text"
+        case "press": return "Pressed key"
+        case "hold": return "Held key"
+        case "release": return "Released key"
+        case "scroll": return "Scrolled"
+        case "el_press": return "Activated element"
+        case "el_type": return "Typed in element"
+        case "el_focus": return "Focused element"
+        case "assert_text": return "Checked text"
+        case "callout": return "Highlighted region"
+        case "wait": return "Waited"
+        case "scripting": return "Queried app"
+        case "request_focus_escalation": return "Requested focus"
+        case "confirm": return "Requested confirmation"
+        default: return kind.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+    }
+}
+
 /// True lazy O(visible + log N) Fenwick-tree chat virtualizer for 120Hz Metal rendering.
 ///
 /// Collapses contiguous tool + thinking entries into semantic `.activityGroup` slots while
@@ -292,6 +497,11 @@ public final class ChatVirtualizer {
             }
             if let verb = single.toolVerb, let target = single.toolTarget, !target.isEmpty {
                 return "\(verb) \(target)"
+            }
+            if let toolName = single.toolName,
+               let receipt = DesktopToolReceiptFormatter.format(toolName: toolName, input: nil),
+               single.toolVerb == nil {
+                return receipt.displayText
             }
             return single.text
         }
@@ -3247,6 +3457,10 @@ public final class ChatVirtualizer {
             } else if let v = entry.toolVerb, !v.isEmpty {
                 verb = v
                 target = entry.toolTarget ?? ""
+            } else if let tName = entry.toolName,
+                      let receipt = DesktopToolReceiptFormatter.format(toolName: tName, input: nil) {
+                verb = receipt.verb
+                target = receipt.target
             } else {
                 // Fallback for synthetic/demo entries constructed directly without toolVerb
                 let parts = entry.text.components(separatedBy: " · ")

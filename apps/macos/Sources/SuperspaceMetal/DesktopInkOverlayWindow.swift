@@ -16,6 +16,7 @@ private final class DesktopInkCanvasView: NSView {
     var onPointerDown: ((CGPoint) -> Void)?
     var onPointerDrag: ((CGPoint) -> Void)?
     var onPointerUp: ((CGPoint) -> Void)?
+    var onCancelDrawing: (() -> Void)?
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -33,6 +34,10 @@ private final class DesktopInkCanvasView: NSView {
     override func mouseUp(with event: NSEvent) {
         let localPt = convert(event.locationInWindow, from: nil)
         onPointerUp?(localPt)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onCancelDrawing?()
     }
 }
 
@@ -64,6 +69,10 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
 
     /// Optional callback invoked on the main queue whenever a freehand stroke finishes.
     var onStrokeCommitted: ((_ snapshot: DesktopDeicticSnapshot?, _ inkRevision: UInt64) -> Void)?
+    /// End-to-end callback invoked on the main queue when a user completes a freehand stroke (>= 3 points).
+    var onStrokeCompleted: ((_ snapshot: DesktopDeicticSnapshot, _ strokePointsGlobalPt: [CGPoint], _ boundsGlobalPt: CGRect) -> Void)?
+    /// Notifies the host shell on the main queue whenever drawing mode arms or disarms.
+    var onDrawingModeChanged: ((Bool) -> Void)?
 
     init(suppressPresentation: Bool = false) {
         self.suppressPresentation = suppressPresentation
@@ -153,13 +162,14 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
 
     /// Arms or disarms freehand ink capture. Whenever disarmed, `ignoresMouseEvents = true` is enforced.
     func setDrawingModeActive(_ active: Bool) {
-        let suppressed: Bool = lock.withLock {
+        let (suppressed, effectiveActive): (Bool, Bool) = lock.withLock {
             drawingModeActive = active && !suppressPresentation
-            return suppressPresentation
+            return (suppressPresentation, drawingModeActive)
         }
         guard !suppressed else { return }
         DispatchQueue.main.async { [weak self] in
             self?.syncPanelInteractivityOnMain()
+            self?.onDrawingModeChanged?(effectiveActive)
         }
     }
 
@@ -175,6 +185,7 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         }
         DispatchQueue.main.async { [weak self] in
             self?.syncPanelInteractivityOnMain()
+            self?.onDrawingModeChanged?(next)
         }
         return next
     }
@@ -218,6 +229,7 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
                 self.drawingModeActive = false
                 self.inkState.setAbsorption(progress: 0.0, targetOrbCenter: targetOrbCenterGlobalPt)
             }
+            self.onDrawingModeChanged?(false)
             self.panel?.ignoresMouseEvents = true
 
             let startTime = ProcessInfo.processInfo.systemUptime
@@ -236,7 +248,7 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
                 if progress >= 1.0 {
                     t.invalidate()
                     self.absorptionTimer = nil
-                    self.clear(animated: false)
+                    self.clear(animated: false, preserveDeicticSnapshot: true)
                     completion?()
                 }
             }
@@ -245,15 +257,20 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         }
     }
 
-    /// Immediately clears all strokes, frozen deictic snapshot, disarms mouse capture, and hides the ink panel.
-    func clear(animated: Bool = false) {
+    /// Immediately clears all strokes, disarms mouse capture, and hides the ink panel.
+    /// Pass `preserveDeicticSnapshot: true` after absorption so the frozen AX context stays
+    /// available for the upcoming prompt turn.
+    func clear(animated: Bool = false, preserveDeicticSnapshot: Bool = false) {
         lock.withLock {
             drawingModeActive = false
             inkState.clear()
-            deicticFreeze.clear()
+            if !preserveDeicticSnapshot {
+                deicticFreeze.clear()
+            }
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.onDrawingModeChanged?(false)
             self.absorptionTimer?.invalidate()
             self.absorptionTimer = nil
             guard let panel = self.panel else { return }
@@ -342,6 +359,9 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         view.onPointerUp = { [weak self] localPt in
             self?.handleCanvasUpOnMain(localPt: localPt)
         }
+        view.onCancelDrawing = { [weak self] in
+            self?.clear(animated: true)
+        }
 
         self.panel = p
         self.canvasView = view
@@ -409,10 +429,20 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         guard lock.withLock({ !suppressPresentation }) else { return }
         let globalPt = overlayLocalToQuartz(localPt)
         let tsMs = Date().timeIntervalSince1970 * 1000.0
-        let (rev, bounds): (UInt64, CGRect?) = lock.withLock {
+        let (finishedStroke, rev, bounds): (DesktopInkStroke?, UInt64, CGRect?) = lock.withLock {
             inkState.appendPoint(globalPt, timestampMs: tsMs)
-            _ = inkState.endStroke()
-            return (inkState.inkRevision, inkState.combinedBoundsGlobalPt)
+            // Discard stray clicks (< 3 raw points) before committing so they never expand
+            // the screenshot bounding box of a subsequent intentional stroke.
+            if let active = inkState.activeStroke, active.rawPoints.count < 3 {
+                inkState.discardActiveStroke()
+                return (nil, inkState.inkRevision, inkState.combinedBoundsGlobalPt)
+            }
+            let finished = inkState.endStroke()
+            return (finished, inkState.inkRevision, finished?.boundingRectPt ?? inkState.combinedBoundsGlobalPt)
+        }
+        guard let finishedStroke else {
+            redrawOnMain()
+            return
         }
         // Update frozen snapshot with finalized stroke bounds + bumped inkRevision
         let updatedSnapshot: DesktopDeicticSnapshot = lock.withLock {
@@ -435,6 +465,9 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         }
         redrawOnMain()
         onStrokeCommitted?(updatedSnapshot, rev)
+        let pts = (finishedStroke.smoothedPoints.isEmpty ? finishedStroke.rawPoints : finishedStroke.smoothedPoints).map(\.cgPoint)
+        let globalBounds = finishedStroke.boundingRectPt
+        onStrokeCompleted?(updatedSnapshot, pts, globalBounds)
     }
 
     private func redrawOnMain() {

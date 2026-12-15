@@ -35,6 +35,153 @@ private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate
     }
 }
 
+/// Active human-issued Embodied Desktop grant returned by `POST /api/desktop/grants` and `GET /api/desktop/status`.
+public struct DesktopGrantInfo: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let sessionId: String
+    public let deviceId: String
+    public let posture: String
+    public let appName: String
+    public let bundleId: String?
+    public let pid: Int32?
+    public let windowId: UInt32?
+    public let expiresAtMs: Int64
+    public let revokedAtMs: Int64?
+
+    public init(
+        id: String,
+        sessionId: String,
+        deviceId: String,
+        posture: String,
+        appName: String,
+        bundleId: String? = nil,
+        pid: Int32? = nil,
+        windowId: UInt32? = nil,
+        expiresAtMs: Int64,
+        revokedAtMs: Int64? = nil
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.deviceId = deviceId
+        self.posture = posture
+        self.appName = appName
+        self.bundleId = bundleId
+        self.pid = pid
+        self.windowId = windowId
+        self.expiresAtMs = expiresAtMs
+        self.revokedAtMs = revokedAtMs
+    }
+
+    public func isActive(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)) -> Bool {
+        revokedAtMs == nil && expiresAtMs > nowMs
+    }
+
+    public static func fromJSON(_ dict: [String: Any]) -> DesktopGrantInfo? {
+        guard let id = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !id.isEmpty,
+              let posture = (dict["posture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !posture.isEmpty else {
+            return nil
+        }
+        let sessionId = (dict["sessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deviceId = (dict["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let appName = (dict["appName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Desktop"
+        let rawBundle = (dict["bundleId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundleId = (rawBundle?.isEmpty == false) ? rawBundle : nil
+
+        let pid: Int32? = (dict["pid"] as? NSNumber).flatMap { num in
+            let v = num.int64Value
+            return (v > 0 && v <= Int64(Int32.max)) ? Int32(v) : nil
+        }
+        let windowId: UInt32? = (dict["windowId"] as? NSNumber).flatMap { num in
+            let v = num.int64Value
+            return (v > 0 && v <= Int64(UInt32.max)) ? UInt32(v) : nil
+        }
+        let expiresAtMs: Int64 = (dict["expiresAt"] as? NSNumber)?.int64Value ?? 0
+        let revokedAtMs: Int64? = (dict["revokedAt"] as? NSNumber)?.int64Value
+
+        return DesktopGrantInfo(
+            id: id,
+            sessionId: sessionId,
+            deviceId: deviceId,
+            posture: posture,
+            appName: appName,
+            bundleId: bundleId,
+            pid: pid,
+            windowId: windowId,
+            expiresAtMs: expiresAtMs,
+            revokedAtMs: revokedAtMs
+        )
+    }
+}
+
+/// Host response for `GET /api/desktop/status?sessionId=...`.
+public struct DesktopStatusInfo: Equatable, Sendable {
+    public let connected: Bool
+    public let grants: [DesktopGrantInfo]
+
+    public init(connected: Bool, grants: [DesktopGrantInfo]) {
+        self.connected = connected
+        self.grants = grants
+    }
+
+    /// Selects the highest-priority currently active grant scoped strictly to `deviceId` (when provided),
+    /// preferring grants for `preferredSessionId` first, then posture (`desktop` > `app` > `guide`), then latest expiry.
+    public func primaryActiveGrant(
+        forDeviceId deviceId: String? = nil,
+        preferredSessionId: String? = nil,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
+    ) -> DesktopGrantInfo? {
+        let requiredDevice = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferredSid = preferredSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let active = grants.filter { grant in
+            guard grant.isActive(nowMs: nowMs) else { return false }
+            if let requiredDevice, !requiredDevice.isEmpty {
+                return grant.deviceId == requiredDevice
+            }
+            return true
+        }
+        return active.max { lhs, rhs in
+            if let preferredSid, !preferredSid.isEmpty {
+                let lMatches = (lhs.sessionId == preferredSid)
+                let rMatches = (rhs.sessionId == preferredSid)
+                if lMatches != rMatches { return !lMatches && rMatches }
+            }
+            let rank: (String) -> Int = { posture in
+                switch posture.lowercased() {
+                case "desktop": return 3
+                case "app": return 2
+                case "guide": return 1
+                default: return 0
+                }
+            }
+            let lr = rank(lhs.posture)
+            let rr = rank(rhs.posture)
+            if lr != rr { return lr < rr }
+            return lhs.expiresAtMs < rhs.expiresAtMs
+        }
+    }
+}
+
+/// Error type returned by `SuperspaceClient.createDesktopGrant`.
+public enum DesktopGrantClientError: Error, LocalizedError, Equatable, Sendable {
+    case invalidRequest(String)
+    case hostOriginMismatch
+    case cancelled
+    case serverError(status: Int, message: String)
+    case networkError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRequest(let msg): return msg
+        case .hostOriginMismatch: return "Host changed before grant could be issued."
+        case .cancelled: return "Grant request cancelled."
+        case .serverError(_, let msg): return msg
+        case .networkError(let msg): return "Could not reach Superspace host: \(msg)"
+        }
+    }
+}
+
 /// Durable per-session outbox record preserving a stable `clientId`, pre-send server entry snapshot,
 /// and delivery confirmation across retries, SSE reconnects, and app restarts.
 public struct OutboxMessage: Identifiable, Equatable, Sendable, Codable {
@@ -794,8 +941,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         let updateMain = { [weak self] in
             guard let self, let s = self.state else { return }
             s.hostURL = newURL
-            s.desktopControlActive = false
-            s.activeDesktopGrantSummary = nil
+            s.clearDesktopGrantState()
             self.onHostURLChanged?(newURL)
             s.approvedSwiftPMPackageTargets = []
             s.swiftuiProjectPreviews = []
@@ -3706,6 +3852,185 @@ public final class SuperspaceClient: @unchecked Sendable {
             } catch {
                 fputs("[Superspace] PATCH /api/desktop/settings failed (\(error.localizedDescription)).\n", stderr)
                 completion?(false)
+            }
+        }
+    }
+
+    /// Decodes a `POST /api/desktop/grants` response payload (`{ "grant": {...} }` or bare object).
+    public static func parseDesktopGrantResponse(_ data: Data) -> DesktopGrantInfo? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let grantDict = root["grant"] as? [String: Any] {
+            return DesktopGrantInfo.fromJSON(grantDict)
+        }
+        return DesktopGrantInfo.fromJSON(root)
+    }
+
+    /// Decodes a `GET /api/desktop/status` response payload (`{ "connected": bool, "grants": [...] }`).
+    public static func parseDesktopStatusResponse(_ data: Data) -> DesktopStatusInfo? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let connected = (root["connected"] as? Bool) ?? false
+        let rawGrants = (root["grants"] as? [[String: Any]]) ?? []
+        let grants = rawGrants.compactMap(DesktopGrantInfo.fromJSON)
+        return DesktopStatusInfo(connected: connected, grants: grants)
+    }
+
+    /// Creates a human-issued time-bounded Embodied Desktop grant (`POST /api/desktop/grants`),
+    /// authenticated with the pairing secret and guarded by `expectedHostOrigin`.
+    public func createDesktopGrant(
+        sessionId: String,
+        deviceId: String,
+        posture: String,
+        appName: String,
+        bundleId: String? = nil,
+        pid: Int32? = nil,
+        windowId: UInt32? = nil,
+        ttlMs: Int = 15 * 60 * 1000,
+        expectedHostOrigin: String? = nil,
+        completion: (@Sendable (Result<DesktopGrantInfo, DesktopGrantClientError>) -> Void)? = nil
+    ) {
+        let cleanSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPosture = posture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanAppName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBundleId = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedTTL = max(60_000, min(60 * 60 * 1000, ttlMs))
+
+        guard !cleanSid.isEmpty, !cleanDeviceId.isEmpty, !cleanPosture.isEmpty, !cleanAppName.isEmpty else {
+            completion?(.failure(.invalidRequest("Missing required desktop grant parameters.")))
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else {
+                completion?(.failure(.cancelled))
+                return
+            }
+            let initialSnap = self.snapshotRequestContextWithHostGen()
+            guard Self.desktopStopTargetMatchesExpectedHost(
+                currentBaseURL: initialSnap.context.baseURL,
+                expectedHostOrigin: expectedHostOrigin
+            ) else {
+                completion?(.failure(.hostOriginMismatch))
+                return
+            }
+
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+
+            let snap = self.snapshotRequestContextWithHostGen()
+            guard snap.hostGen == initialSnap.hostGen,
+                  Self.desktopStopTargetMatchesExpectedHost(
+                    currentBaseURL: snap.context.baseURL,
+                    expectedHostOrigin: expectedHostOrigin
+                  ) else {
+                completion?(.failure(.hostOriginMismatch))
+                return
+            }
+            guard let url = URL(string: "/api/desktop/grants", relativeTo: snap.context.baseURL) else {
+                completion?(.failure(.invalidRequest("Invalid desktop grant URL.")))
+                return
+            }
+
+            var body: [String: Any] = [
+                "sessionId": cleanSid,
+                "deviceId": cleanDeviceId,
+                "posture": cleanPosture,
+                "appName": cleanAppName,
+                "ttlMs": clampedTTL
+            ]
+            if let cleanBundleId, !cleanBundleId.isEmpty {
+                body["bundleId"] = cleanBundleId
+            }
+            if let pid, pid > 0 {
+                body["pid"] = Int(pid)
+            }
+            if let windowId, windowId > 0 {
+                body["windowId"] = Int(windowId)
+            }
+
+            let req = Self.makeAuthenticatedPost(url: url, body: body, context: snap.context)
+            do {
+                let (data, response) = try await snap.context.session.data(for: req)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(status), let grant = Self.parseDesktopGrantResponse(data) else {
+                    let errObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    let msg = (errObj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    completion?(.failure(.serverError(
+                        status: status,
+                        message: (msg?.isEmpty == false) ? msg! : "Could not grant desktop access (HTTP \(status))."
+                    )))
+                    return
+                }
+                completion?(.success(grant))
+            } catch {
+                completion?(.failure(.networkError(error.localizedDescription)))
+            }
+        }
+    }
+
+    /// Fetches live Embodied Desktop bridge & active grant status (`GET /api/desktop/status?sessionId=...`),
+    /// authenticated with the pairing secret and guarded by `expectedHostOrigin`.
+    public func fetchDesktopStatus(
+        sessionId: String?,
+        expectedHostOrigin: String? = nil,
+        completion: @escaping @Sendable (DesktopStatusInfo?) -> Void
+    ) {
+        let cleanSid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { [weak self] in
+            guard let self else {
+                completion(nil)
+                return
+            }
+            let initialSnap = self.snapshotRequestContextWithHostGen()
+            guard Self.desktopStopTargetMatchesExpectedHost(
+                currentBaseURL: initialSnap.context.baseURL,
+                expectedHostOrigin: expectedHostOrigin
+            ) else {
+                completion(nil)
+                return
+            }
+
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+
+            let snap = self.snapshotRequestContextWithHostGen()
+            guard snap.hostGen == initialSnap.hostGen,
+                  Self.desktopStopTargetMatchesExpectedHost(
+                    currentBaseURL: snap.context.baseURL,
+                    expectedHostOrigin: expectedHostOrigin
+                  ) else {
+                completion(nil)
+                return
+            }
+
+            let path: String
+            if let cleanSid, !cleanSid.isEmpty {
+                path = "/api/desktop/status?sessionId=\(Self.percentEncodeQueryValue(cleanSid))"
+            } else {
+                path = "/api/desktop/status"
+            }
+            guard let url = URL(string: path, relativeTo: snap.context.baseURL) else {
+                completion(nil)
+                return
+            }
+
+            let req = Self.makeAuthenticatedGet(url: url, context: snap.context)
+            do {
+                let (data, response) = try await snap.context.session.data(for: req)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(status), let parsed = Self.parseDesktopStatusResponse(data) else {
+                    completion(nil)
+                    return
+                }
+                completion(parsed)
+            } catch {
+                completion(nil)
             }
         }
     }
@@ -6953,6 +7278,13 @@ public final class SuperspaceClient: @unchecked Sendable {
             } else {
                 target = "\(prefix)\(cleanMcp)"
             }
+        } else if let desktopReceipt = DesktopToolReceiptFormatter.format(toolName: effectiveToolRaw, input: mcpArgs ?? input) {
+            return ToolSummaryResult(
+                verb: desktopReceipt.verb,
+                target: desktopReceipt.target,
+                category: .mcp,
+                displayText: desktopReceipt.displayText
+            )
         } else if canonical == "present_artifact" {
             verb = "Presented"
             category = .mcp
@@ -7209,7 +7541,21 @@ public final class SuperspaceClient: @unchecked Sendable {
             } else if let n = val as? NSNumber {
                 rendered = n.stringValue
             } else if let arr = val as? [Any] {
-                rendered = "[\(arr.count) items]"
+                if key == "actions",
+                   let actionDicts = val as? [[String: Any]],
+                   !actionDicts.isEmpty {
+                    let summaries = DesktopToolReceiptFormatter.extractActionSummaries(from: ["actions": actionDicts])
+                    if !summaries.isEmpty {
+                        let joined = summaries.joined(separator: " · ")
+                        rendered = joined.count > DesktopToolReceiptFormatter.maxActionSummaryChars
+                            ? String(joined.prefix(DesktopToolReceiptFormatter.maxActionSummaryChars - 1)) + "…"
+                            : joined
+                    } else {
+                        rendered = "[\(arr.count) items]"
+                    }
+                } else {
+                    rendered = "[\(arr.count) items]"
+                }
             } else if let sub = val as? [String: Any] {
                 rendered = "{\(sub.count) keys}"
             } else {
