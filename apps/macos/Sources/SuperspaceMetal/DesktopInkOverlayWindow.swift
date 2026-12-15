@@ -92,6 +92,10 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         lock.withLock { drawingModeActive }
     }
 
+    var hasInkContent: Bool {
+        lock.withLock { !inkState.isEmpty }
+    }
+
     var currentInkRevision: UInt64 {
         lock.withLock { inkState.inkRevision }
     }

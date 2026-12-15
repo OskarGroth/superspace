@@ -51,7 +51,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
 
     private let deviceId: String
     private let explicitStateDir: String?
-    private let hostURLProvider: () -> URL
+    private let hostURLProvider: @Sendable () -> URL
     let inspector: DesktopAXInspector
     let observer: DesktopObserver
     let executor: DesktopActionExecutor
@@ -61,11 +61,13 @@ final class DesktopBridgeClient: @unchecked Sendable {
     /// Supplies any active human-launched `LiveMacAppRunner` child process for `list_targets`.
     var liveRunnerTargetProvider: (() -> DesktopLiveRunnerTarget?)?
     /// Supplies the verified host pairing secret for authenticated remote Tailscale supervision.
-    var secretProvider: (() -> String?)?
+    var secretProvider: (@Sendable () -> String?)?
     /// Notified on the main queue when an Embodied Desktop grant observes or acts on a target app.
     var onDesktopActivity: ((_ grantId: String, _ appName: String, _ posture: String) -> Void)?
     /// Notified on the main queue when bridge connectivity changes.
     var onConnectionChanged: ((_ connected: Bool) -> Void)?
+    /// Notified on the main queue when the bridge wants authoritative grant status refreshed from Host.
+    var onRequestGrantStatusSync: (() -> Void)?
 
     private let lock = NSLock()
     private var running: Bool = false
@@ -87,7 +89,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
     init(
         deviceId: String,
         explicitStateDir: String?,
-        hostURLProvider: @escaping () -> URL,
+        hostURLProvider: @escaping @Sendable () -> URL,
         selfImmunityProvider: @escaping () -> DesktopSelfImmunitySnapshot,
         interruptGuard: DesktopInterruptGuard,
         calloutOverlay: DesktopCalloutOverlayWindow = DesktopCalloutOverlayWindow(),
@@ -161,8 +163,8 @@ final class DesktopBridgeClient: @unchecked Sendable {
                     inputMonitoring: false
                 )
             },
-            onReleaseAllEvent: { [weak self] _ in
-                self?.handleReleaseAllEvent()
+            onReleaseAllEvent: { [weak self] reason in
+                self?.handleReleaseAllEvent(reason: reason)
             },
             onRPCRequest: { [weak self] reqId, method, params, connGen, respond in
                 self?.dispatchRemoteRPC(reqId: reqId, method: method, params: params, connGen: connGen, respond: respond)
@@ -192,7 +194,9 @@ final class DesktopBridgeClient: @unchecked Sendable {
                 if shouldNotify {
                     self.cancelAllActiveRPCTasks()
                     self.executor.cancelInFlightActions()
+                    self.observer.stopStreamCache()
                     self.inspector.invalidateAllCachedFrames()
+                    self.interruptGuard.setHasAnyActiveGrant(false)
                     DispatchQueue.main.async { [weak self] in
                         self?.onConnectionChanged?(false)
                     }
@@ -237,7 +241,9 @@ final class DesktopBridgeClient: @unchecked Sendable {
         timerToCancel?.cancel()
         cancelAllActiveRPCTasks()
         executor.cancelInFlightActions()
+        observer.stopStreamCache()
         inspector.invalidateAllCachedFrames()
+        interruptGuard.setHasAnyActiveGrant(false)
         if fdToClose >= 0 {
             _ = Darwin.shutdown(fdToClose, SHUT_RDWR)
             _ = Darwin.close(fdToClose)
@@ -265,7 +271,9 @@ final class DesktopBridgeClient: @unchecked Sendable {
         }
         cancelAllActiveRPCTasks()
         executor.handleHostSwitch(from: prevURL, to: resolvedNewURL)
+        observer.stopStreamCache()
         inspector.invalidateAllCachedFrames()
+        interruptGuard.setHasAnyActiveGrant(false)
         if fdToClose >= 0 {
             _ = Darwin.shutdown(fdToClose, SHUT_RDWR)
             _ = Darwin.close(fdToClose)
@@ -306,12 +314,28 @@ final class DesktopBridgeClient: @unchecked Sendable {
     /// Unified `release_all` handler for both local Unix socket and remote Tailscale transports:
     /// cancels all pending RPC tasks, aborts any in-flight executor action (bumping `cancelGeneration`),
     /// hides Ari's cursor, clears desktop ink + deictic freeze, and releases all owned synthetic inputs.
-    private func handleReleaseAllEvent() {
+    /// Preserves active-grant flags on ordinary pointer-lease releases (such as `physical_yield`) so
+    /// Double-Esc stays armed while the grant itself remains active, and requests an immediate Host sync.
+    private func handleReleaseAllEvent(reason: String?) {
+        let normReason = (reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let grantEnded = normReason == "revoked"
+            || normReason == "emergency_stop"
+            || normReason == "desktop_mode_disabled"
+            || normReason == "expired"
+            || normReason == "session_closed"
+
         cancelAllActiveRPCTasks()
-        executor.cancelInFlightActions()
+        executor.cancelInFlightActions(clearDesktopGrant: grantEnded)
+        if grantEnded {
+            interruptGuard.setHasAnyActiveGrant(false)
+        }
+        observer.stopStreamCache()
         executor.ariCursor.hide(animated: false)
         executor.inkOverlay.clear(animated: false)
         executor.releaseAll()
+        DispatchQueue.main.async { [weak self] in
+            self?.onRequestGrantStatusSync?()
+        }
     }
 
     // MARK: - Periodic Orphan Sweep Timer
@@ -421,7 +445,9 @@ final class DesktopBridgeClient: @unchecked Sendable {
             }
             cancelAllActiveRPCTasks()
             executor.cancelInFlightActions()
+            observer.stopStreamCache()
             inspector.invalidateAllCachedFrames()
+            interruptGuard.setHasAnyActiveGrant(false)
 
             if shouldClose {
                 _ = Darwin.close(fd)
@@ -502,7 +528,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
         if op == "event",
            let eventName = obj["event"] as? String,
            eventName == "release_all" {
-            handleReleaseAllEvent()
+            handleReleaseAllEvent(reason: obj["reason"] as? String)
             return
         }
 
@@ -711,6 +737,10 @@ final class DesktopBridgeClient: @unchecked Sendable {
         guard let grantId = params["grantId"] as? String, !grantId.isEmpty else { return }
         let appName = (params["appName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Mac App"
         let posture = (params["posture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "app"
+        interruptGuard.setHasAnyActiveGrant(true)
+        if posture.lowercased() == "desktop" {
+            executor.setHasActiveDesktopGrant(true)
+        }
         DispatchQueue.main.async { [weak self] in
             self?.onDesktopActivity?(grantId, appName, posture)
         }
@@ -721,6 +751,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
         connGen: UInt64,
         slot: PendingRPCSlot
     ) async throws -> [String: Any] {
+        let observeStartMs = Date().timeIntervalSince1970 * 1000.0
         guard let rawGrantId = params["grantId"] as? String else {
             throw DesktopAXError(status: 400, code: "invalid_grant", message: "observe requires a valid grantId.")
         }
@@ -745,11 +776,15 @@ final class DesktopBridgeClient: @unchecked Sendable {
 
         let explicitPid = DesktopIntegerParsing.parsePID(params["pid"])
         let windowId = DesktopIntegerParsing.parseWindowID(params["windowId"])
+        let displayId = DesktopIntegerParsing.parseWindowID(params["displayId"])
         if params["pid"] != nil && explicitPid == nil {
             throw DesktopAXError(status: 400, code: "invalid_pid", message: "observe received out-of-range or invalid PID.")
         }
         if params["windowId"] != nil && windowId == nil {
             throw DesktopAXError(status: 400, code: "invalid_window_id", message: "observe received out-of-range or invalid windowId.")
+        }
+        if params["displayId"] != nil && displayId == nil {
+            throw DesktopAXError(status: 400, code: "invalid_display_id", message: "observe received out-of-range or invalid displayId.")
         }
 
         let bundleId = params["bundleId"] as? String
@@ -780,56 +815,101 @@ final class DesktopBridgeClient: @unchecked Sendable {
             cropRectPt = nil
         }
 
-        var capturedImage: DesktopCapturedImageFile? = nil
-        var screenshotError: DesktopAXError? = nil
-        if includeScreenshot {
+        // Resolve ONE authoritative window ID for PID-only grants BEFORE launching parallel capture + AX
+        // so both branches are guaranteed to observe the exact same window!
+        let effectiveWindowId: UInt32? = windowId ?? (pid > 0 ? DesktopAXInspector.resolveAuthoritativeWindowID(pid: pid) : nil)
+
+        // Run screenshot capture (`DesktopObserver`) and unpublished AX collection (`DesktopAXInspector`)
+        // in PARALLEL off Swift's cooperative pool, committing to cache ONLY after both succeed and pass checks.
+        async let captureOutcome: (image: DesktopCapturedImageFile?, error: DesktopAXError?, fatal: DesktopAXError?, completedMs: Double) = {
+            guard includeScreenshot else {
+                return (nil, nil, nil, observeStartMs)
+            }
             do {
+                let img: DesktopCapturedImageFile
                 if (isDesktopDisplayObserve || isDisplayWideGuideObserve) && pid == 0 {
-                    capturedImage = try await observer.captureDesktopDisplayImage(cropRectPt: cropRectPt)
+                    img = try await observer.captureDesktopDisplayImage(cropRectPt: cropRectPt, displayId: displayId)
                 } else {
-                    capturedImage = try await observer.captureImage(
+                    img = try await observer.captureImage(
                         pid: pid,
-                        windowId: windowId,
+                        windowId: effectiveWindowId,
                         bundleId: bundleId,
                         appName: appName,
-                        cropRectPt: cropRectPt
+                        cropRectPt: cropRectPt,
+                        displayId: displayId
                     )
                 }
+                return (img, nil, nil, img.capturedAtMs)
             } catch let err as DesktopAXError {
+                let doneMs = Date().timeIntervalSince1970 * 1000.0
                 if err.code == "target_denied"
                     || err.code == "secure_input_active"
                     || err.code == "window_not_found"
                     || err.code == "window_identity_unverified"
-                    || err.code == "invalid_crop_rect" {
-                    throw err
+                    || err.code == "invalid_crop_rect"
+                    || err.code == "display_not_found" {
+                    return (nil, nil, err, doneMs)
                 }
-                screenshotError = err
+                return (nil, err, nil, doneMs)
+            } catch {
+                return (
+                    nil,
+                    DesktopAXError(status: 502, code: "capture_failed", message: error.localizedDescription),
+                    nil,
+                    Date().timeIntervalSince1970 * 1000.0
+                )
             }
-        }
+        }()
 
-        var axFrame: DesktopAXObservedFrame? = nil
-        var axError: DesktopAXError? = nil
-        if includeElements && pid > 0 {
+        async let axOutcome: (unpublished: DesktopAXUnpublishedObservation?, error: DesktopAXError?, fatal: DesktopAXError?, completedMs: Double) = {
+            guard includeElements && pid > 0 else {
+                return (nil, nil, nil, observeStartMs)
+            }
             do {
-                axFrame = try inspector.observe(
+                let collected = try await inspector.observeUnpublishedAsync(
                     grantId: grantId,
                     pid: pid,
-                    windowId: windowId ?? capturedImage?.windowId,
+                    windowId: effectiveWindowId,
                     deviceId: deviceId,
                     bundleId: bundleId,
                     appName: appName,
-                    scaleFactor: capturedImage?.scaleFactor ?? 2.0
+                    scaleFactor: 2.0
                 )
+                return (collected, nil, nil, Date().timeIntervalSince1970 * 1000.0)
             } catch let err as DesktopAXError {
+                let doneMs = Date().timeIntervalSince1970 * 1000.0
                 if err.code == "target_denied"
                     || err.code == "secure_input_active"
                     || err.code == "window_not_found"
                     || err.code == "window_identity_unverified" {
-                    DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
-                    throw err
+                    return (nil, nil, err, doneMs)
                 }
-                axError = err
+                return (nil, err, nil, doneMs)
+            } catch {
+                return (
+                    nil,
+                    DesktopAXError(status: 502, code: "ax_observe_failed", message: error.localizedDescription),
+                    nil,
+                    Date().timeIntervalSince1970 * 1000.0
+                )
             }
+        }()
+
+        let (capRes, axRes) = await (captureOutcome, axOutcome)
+        let capturedImage = capRes.image
+        let screenshotError = capRes.error
+        var axUnpublished = axRes.unpublished
+        let axError = axRes.error
+        let frameCapturedMs = capRes.completedMs
+        let axSnapshotMs = axRes.completedMs
+
+        if let fatalCap = capRes.fatal {
+            DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
+            throw fatalCap
+        }
+        if let fatalAX = axRes.fatal {
+            DesktopObserver.unlinkTempImageIfPresent(capturedImage?.imagePath)
+            throw fatalAX
         }
 
         if slot.isCancelled || Task.isCancelled || !isConnectionGenerationValid(connGen) {
@@ -837,7 +917,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
             throw CancellationError()
         }
 
-        // Revalidate emergency stop and Secure Event Input immediately before returning observation data!
+        // Revalidate emergency stop and Secure Event Input BEFORE publishing anything into caches!
         do {
             try executor.assertGrantAllowedForObserve(grantId)
             try DesktopAXInspector.assertNotSecureInput()
@@ -846,25 +926,80 @@ final class DesktopBridgeClient: @unchecked Sendable {
             throw error
         }
 
-        if axFrame == nil && capturedImage == nil {
+        // Reject inconsistent window pairs if capture and AX somehow resolved different windows.
+        if let capWid = capturedImage?.windowId, let axWid = axUnpublished?.windowId, capWid != axWid {
+            axUnpublished = nil
+        }
+
+        if axUnpublished == nil && capturedImage == nil {
             if let axError { throw axError }
             if let screenshotError { throw screenshotError }
         }
 
+        let resolvedScaleFactor = capturedImage?.scaleFactor ?? axUnpublished?.scaleFactor ?? 2.0
+        let axFrame: DesktopAXObservedFrame?
+        if let unpublished = axUnpublished {
+            axFrame = try inspector.publishObservation(
+                unpublished,
+                overrideScaleFactor: resolvedScaleFactor,
+                overrideWindowId: capturedImage?.windowId
+            )
+        } else {
+            axFrame = nil
+        }
+
         let fence = axFrame?.fence ?? DesktopFrameFence(
             frameId: "frame-\(UUID().uuidString.lowercased().prefix(12))",
-            displayTimeMs: Date().timeIntervalSince1970 * 1000.0,
+            displayTimeMs: frameCapturedMs,
             deviceId: deviceId,
             pid: pid,
-            windowId: capturedImage?.windowId ?? windowId,
+            windowId: capturedImage?.windowId ?? effectiveWindowId,
             axRevision: 0,
-            scaleFactor: capturedImage?.scaleFactor ?? 2.0
+            scaleFactor: max(1.0, resolvedScaleFactor)
         )
+
+        let resolvedWindowFrame = capturedImage?.windowFramePt ?? axFrame?.windowFramePt
+
+        // Cache the exact observed CGImage (including cropped zoom geometry) keyed by (grantId, frameId)
+        // so subsequent `point` calls with matching `frameId` reuse it directly with accurate geometry!
+        if let img = capturedImage,
+           let rawCG = img.rawCGImage,
+           let wf = resolvedWindowFrame {
+            observer.cacheObservedFrame(
+                grantId: grantId,
+                frameId: fence.frameId,
+                pid: pid,
+                frame: DesktopRawCapturedFrame(
+                    cgImage: rawCG,
+                    targetFramePt: wf,
+                    windowId: img.windowId ?? fence.windowId,
+                    displayId: img.displayId,
+                    scaleFactor: img.scaleFactor,
+                    capturedAtMs: img.capturedAtMs
+                )
+            )
+        }
 
         var payload: [String: Any] = [
             "fence": DesktopActionExecutor.encodeFence(fence),
-            "elements": (axFrame?.elements ?? []).map(DesktopActionExecutor.encodeElement)
+            "elements": (axFrame?.elements ?? []).map(DesktopActionExecutor.encodeElement),
+            "observeStartMs": observeStartMs,
+            "frameCapturedMs": frameCapturedMs,
+            "axSnapshotMs": axSnapshotMs
         ]
+
+        if let wf = resolvedWindowFrame, !wf.isNull, wf.width > 0, wf.height > 0 {
+            payload["windowFrame"] = [
+                "x": Double(wf.origin.x),
+                "y": Double(wf.origin.y),
+                "width": Double(wf.size.width),
+                "height": Double(wf.size.height)
+            ]
+        }
+
+        if let confirmedDisplayId = capturedImage?.displayId, confirmedDisplayId >= 1 {
+            payload["displayId"] = Int(confirmedDisplayId)
+        }
 
         if let deictic = executor.inkOverlay.deicticContextMatching(
             posture: posture,
@@ -880,6 +1015,8 @@ final class DesktopBridgeClient: @unchecked Sendable {
             payload["imageMimeType"] = img.mimeType
             payload["imageWidth"] = img.width
             payload["imageHeight"] = img.height
+            payload["capturedWidth"] = img.width
+            payload["capturedHeight"] = img.height
         }
 
         var omittedReasons: [String] = []
@@ -941,6 +1078,10 @@ final class DesktopBridgeClient: @unchecked Sendable {
         let bundleId = params["bundleId"] as? String
         let appName = params["appName"] as? String
         let requestedFrameId = (params["frameId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayId = DesktopIntegerParsing.parseWindowID(params["displayId"])
+        if params["displayId"] != nil && displayId == nil {
+            throw DesktopAXError(status: 400, code: "invalid_display_id", message: "point received out-of-range or invalid displayId.")
+        }
 
         let pid: Int32
         if (isDesktopPosture || isDisplayWideGuide) && explicitPid == nil && windowId == nil {
@@ -951,43 +1092,58 @@ final class DesktopBridgeClient: @unchecked Sendable {
         }
         try DesktopAXInspector.assertNotSecureInput()
 
-        var rawCapture: DesktopRawCapturedFrame? = nil
+        // Fast path: when `frameId` matches the exact cached observed frame in `DesktopObserver`,
+        // reuse that exact observed frame instead of re-capturing a brand-new screenshot!
+        // On a cache miss, NEVER reuse the stale caller `frameId` for fresh pixels: generate a fresh frameId
+        // and fresh AX observation so pixels, AX elements, and frameId stay strictly consistent.
+        var rawCapture: DesktopRawCapturedFrame? = observer.cachedObservedFrame(
+            grantId: grantId,
+            frameId: requestedFrameId,
+            pid: pid,
+            windowId: windowId
+        )
+        let usedCachedObservedFrame = (rawCapture != nil && requestedFrameId?.isEmpty == false)
         var captureError: DesktopAXError? = nil
-        do {
-            rawCapture = try await observer.captureMaskedCGImage(
-                pid: pid > 0 ? pid : nil,
-                windowId: windowId,
-                bundleId: bundleId,
-                appName: appName,
-                posture: posture,
-                maxWidthPx: DesktopObserver.maxOverviewWidthPx
-            )
-        } catch let err as DesktopAXError {
-            if err.code == "target_denied"
-                || err.code == "secure_input_active"
-                || err.code == "window_not_found"
-                || err.code == "window_identity_unverified" {
-                throw err
+        if rawCapture == nil {
+            do {
+                rawCapture = try await observer.captureMaskedCGImage(
+                    pid: pid > 0 ? pid : nil,
+                    windowId: windowId,
+                    bundleId: bundleId,
+                    appName: appName,
+                    posture: posture,
+                    maxWidthPx: DesktopObserver.maxOverviewWidthPx,
+                    displayId: displayId
+                )
+            } catch let err as DesktopAXError {
+                if err.code == "target_denied"
+                    || err.code == "secure_input_active"
+                    || err.code == "window_not_found"
+                    || err.code == "window_identity_unverified"
+                    || err.code == "display_not_found" {
+                    throw err
+                }
+                captureError = err
             }
-            captureError = err
         }
 
         var elements: [DesktopElementInfo] = []
-        var resolvedFrameId = (requestedFrameId?.isEmpty == false)
+        var resolvedFrameId = usedCachedObservedFrame
             ? requestedFrameId!
             : "frame-\(UUID().uuidString.lowercased().prefix(12))"
 
         if pid > 0 {
-            if let cached = inspector.cachedElements(
+            if usedCachedObservedFrame,
+               let cached = inspector.cachedElements(
                 grantId: grantId,
                 frameId: requestedFrameId,
                 pid: pid,
                 windowId: windowId ?? rawCapture?.windowId
-            ) {
+               ) {
                 elements = cached
             } else {
                 do {
-                    let observed = try inspector.observe(
+                    let observed = try await inspector.observeAsync(
                         grantId: grantId,
                         pid: pid,
                         windowId: windowId ?? rawCapture?.windowId,
@@ -1089,11 +1245,15 @@ final class DesktopBridgeClient: @unchecked Sendable {
 
         let explicitPid = DesktopIntegerParsing.parsePID(params["pid"])
         let windowId = DesktopIntegerParsing.parseWindowID(params["windowId"])
+        let displayId = DesktopIntegerParsing.parseWindowID(params["displayId"])
         if params["pid"] != nil && explicitPid == nil {
             throw DesktopAXError(status: 400, code: "invalid_pid", message: "peek received out-of-range or invalid PID.")
         }
         if params["windowId"] != nil && windowId == nil {
             throw DesktopAXError(status: 400, code: "invalid_window_id", message: "peek received out-of-range or invalid windowId.")
+        }
+        if params["displayId"] != nil && displayId == nil {
+            throw DesktopAXError(status: 400, code: "invalid_display_id", message: "peek received out-of-range or invalid displayId.")
         }
 
         let requestedMaxBytes: Int?
@@ -1126,7 +1286,8 @@ final class DesktopBridgeClient: @unchecked Sendable {
             bundleId: bundleId,
             appName: appName,
             posture: posture,
-            maxBytes: clampedMaxBytes
+            maxBytes: clampedMaxBytes,
+            displayId: displayId
         )
 
         if slot.isCancelled || Task.isCancelled || !isConnectionGenerationValid(connGen) {

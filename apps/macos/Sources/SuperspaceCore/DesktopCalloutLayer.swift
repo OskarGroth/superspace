@@ -145,6 +145,91 @@ public struct DesktopCalloutState: Equatable, Sendable {
         )
     }
 
+    /// Validates canonical global Quartz `(x, y, optional w, optional h)` points against `boundingFrame`
+    /// (supporting negative secondary-display Quartz coordinates!) without adding `boundingFrame.origin`.
+    public static func globalRect(
+        x: Double,
+        y: Double,
+        w: Double?,
+        h: Double?,
+        boundingFrame: CGRect,
+        edgeTolerancePt: CGFloat = DesktopScrollGeometry.defaultWindowEdgeTolerancePt,
+        defaultSizePt: CGFloat = DesktopCalloutState.defaultSizePt
+    ) -> CGRect? {
+        guard let globalOrigin = DesktopScrollGeometry.resolveGlobalPoint(
+            x: x,
+            y: y,
+            windowFrame: boundingFrame,
+            edgeTolerancePt: edgeTolerancePt
+        ) else {
+            return nil
+        }
+
+        let tol = edgeTolerancePt.isFinite ? max(0, edgeTolerancePt) : 0
+        let remainingW = max(1.0, (boundingFrame.maxX + tol) - globalOrigin.x)
+        let remainingH = max(1.0, (boundingFrame.maxY + tol) - globalOrigin.y)
+
+        let resolvedW: CGFloat
+        if let w {
+            guard w.isFinite, w >= 1.0 else { return nil }
+            resolvedW = min(remainingW, CGFloat(w))
+        } else {
+            resolvedW = min(remainingW, max(1.0, defaultSizePt))
+        }
+
+        let resolvedH: CGFloat
+        if let h {
+            guard h.isFinite, h >= 1.0 else { return nil }
+            resolvedH = min(remainingH, CGFloat(h))
+        } else {
+            resolvedH = min(remainingH, max(1.0, defaultSizePt))
+        }
+
+        return CGRect(
+            x: globalOrigin.x,
+            y: globalOrigin.y,
+            width: resolvedW,
+            height: resolvedH
+        )
+    }
+
+    /// Convenience helper validating canonical global Quartz `(x, y, w, h)` against `boundingFrame` and upserting.
+    @discardableResult
+    public mutating func addGlobalCallout(
+        id: String = "callout-\(UUID().uuidString.lowercased().prefix(8))",
+        kind: DesktopCalloutKind,
+        x: Double,
+        y: Double,
+        w: Double? = nil,
+        h: Double? = nil,
+        boundingFrame: CGRect,
+        edgeTolerancePt: CGFloat = DesktopScrollGeometry.defaultWindowEdgeTolerancePt,
+        label: String? = nil,
+        nowSec: Double,
+        ttlSec: Double = DesktopCalloutState.defaultTTLSec
+    ) -> DesktopCalloutItem? {
+        guard let resolvedRect = Self.globalRect(
+            x: x,
+            y: y,
+            w: w,
+            h: h,
+            boundingFrame: boundingFrame,
+            edgeTolerancePt: edgeTolerancePt
+        ) else {
+            return nil
+        }
+
+        let item = DesktopCalloutItem(
+            id: id,
+            kind: kind,
+            globalRectPt: resolvedRect,
+            label: label,
+            createdAtSec: nowSec,
+            ttlSec: ttlSec
+        )
+        return upsert(item, nowSec: nowSec)
+    }
+
     /// Adds or updates a callout item, pruning expired items first and enforcing the 12-item cap.
     @discardableResult
     public mutating func upsert(_ item: DesktopCalloutItem, nowSec: Double) -> DesktopCalloutItem {

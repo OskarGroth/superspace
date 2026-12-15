@@ -235,9 +235,11 @@ final class DesktopVisionPointer: @unchecked Sendable {
         guard DesktopLoopbackURLValidator.isValid(url) else { return nil }
         guard let jpegData = encodeCompactJPEG(cgImage: cgImage, quality: 0.72) else { return nil }
 
+        let base64 = jpegData.base64EncodedString()
         let body: [String: Any] = [
             "instruction": instruction,
-            "imageBase64": jpegData.base64EncodedString(),
+            "image": base64,
+            "imageBase64": base64,
             "mimeType": "image/jpeg",
             "width": cgImage.width,
             "height": cgImage.height
@@ -263,27 +265,25 @@ final class DesktopVisionPointer: @unchecked Sendable {
                 return nil
             }
 
-            let resolvedX: Double
-            let resolvedY: Double
-            if rawX >= 0.0 && rawX <= 1.0 && rawY >= 0.0 && rawY <= 1.0 {
-                // Normalized [0...1] top-left coordinates within the captured target frame.
-                resolvedX = Double(targetFramePt.origin.x) + rawX * Double(targetFramePt.width)
-                resolvedY = Double(targetFramePt.origin.y) + rawY * Double(targetFramePt.height)
-            } else {
-                // Pixel coordinates within the captured image mapped back to global screen points.
-                let scaleX = Double(targetFramePt.width) / Double(max(1, cgImage.width))
-                let scaleY = Double(targetFramePt.height) / Double(max(1, cgImage.height))
-                resolvedX = Double(targetFramePt.origin.x) + rawX * scaleX
-                resolvedY = Double(targetFramePt.origin.y) + rawY * scaleY
+            let normalizedFlag = DesktopIntegerParsing.parseJSONBoolean(json["normalized"])
+            guard let mappedPt = DesktopPointerGrounding.mapImageCoordsToGlobalQuartz(
+                rawX: rawX,
+                rawY: rawY,
+                normalizedFlag: normalizedFlag,
+                capturedWidth: cgImage.width,
+                capturedHeight: cgImage.height,
+                windowFramePt: targetFramePt
+            ) else {
+                return nil
             }
-            guard resolvedX.isFinite, resolvedY.isFinite else { return nil }
 
             let confRaw = DesktopIntegerParsing.parseFiniteDouble(json["confidence"]) ?? 0.85
             let conf = max(0.0, min(1.0, confRaw))
-            let matchedText = (json["matchedText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawMatched = (json["matchedText"] as? String) ?? (json["label"] as? String)
+            let matchedText = rawMatched?.trimmingCharacters(in: .whitespacesAndNewlines)
             return LoopbackMLXHit(
-                x: resolvedX,
-                y: resolvedY,
+                x: Double(mappedPt.x),
+                y: Double(mappedPt.y),
                 confidence: conf,
                 matchedText: (matchedText?.isEmpty == false) ? matchedText : nil
             )

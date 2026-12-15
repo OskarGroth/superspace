@@ -26,6 +26,19 @@ struct DesktopAXObservedFrame {
     let windowFramePt: CGRect?
 }
 
+/// Collected Accessibility snapshot that has NOT yet been committed to `DesktopAXInspector`'s cache,
+/// allowing parallel capture + AX observation to validate cancellation & window consistency before publication.
+struct DesktopAXUnpublishedObservation: @unchecked Sendable {
+    let grantId: String
+    let pid: Int32
+    let windowId: UInt32?
+    let windowFramePt: CGRect?
+    let deviceId: String
+    let scaleFactor: Double
+    let elements: [DesktopElementInfo]
+    let byNumber: [Int: DesktopAXInspector.CachedElementEntry]
+}
+
 /// External-app macOS Accessibility (`AXUIElement`) tree walker scoped strictly to `(grantId, pid, optional windowId)`.
 ///
 /// Security & safety invariants:
@@ -73,14 +86,62 @@ final class DesktopAXInspector: @unchecked Sendable {
         "AXHeading"
     ]
 
+    private static let containerPassthroughRoles: Set<String> = [
+        "AXApplication",
+        "AXWindow",
+        "AXWebArea",
+        "AXGroup",
+        "AXScrollArea",
+        "AXSplitGroup",
+        "AXTabGroup",
+        "AXSheet",
+        "AXDrawer",
+        "AXLayoutArea",
+        "AXList",
+        "AXOutline",
+        "AXTable",
+        "AXBrowser"
+    ]
+
+    private static let offscreenPruneExemptRoles: Set<String> = [
+        "AXApplication",
+        "AXWindow",
+        "AXWebArea",
+        "AXScrollArea",
+        "AXSplitGroup",
+        "AXTabGroup"
+    ]
+
+    private static let batchedNodeAttributes: CFArray = [
+        kAXRoleAttribute,
+        kAXSubroleAttribute,
+        "AXHidden",
+        kAXPositionAttribute,
+        kAXSizeAttribute,
+        kAXTitleAttribute,
+        kAXDescriptionAttribute,
+        "AXPlaceholderValue",
+        kAXHelpAttribute,
+        kAXEnabledAttribute,
+        kAXFocusedAttribute,
+        kAXVisibleChildrenAttribute,
+        kAXChildrenAttribute
+    ] as CFArray
+
+    private static let axWalkQueue = DispatchQueue(
+        label: "dev.superspace.desktop-ax.walk",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     private let lock = NSLock()
     private var axRevisionCounter: Int = 0
     private var frameRingOrder: [DesktopElementCacheKey] = []
     private var framesByKey: [DesktopElementCacheKey: CachedFrame] = [:]
     private let maxCachedFrames: Int = 16
     private let cacheTTLSeconds: TimeInterval = 60.0
-    private let maxWalkDepth: Int = 14
-    private let maxVisitedNodes: Int = 1200
+    private let maxWalkDepth: Int = 30
+    private let maxVisitedNodes: Int = 2000
     private let maxCollectedCandidates: Int = 400
 
     /// Returns `true` when macOS Secure Event Input (e.g. password prompt / terminal secure mode) is active.
@@ -170,6 +231,152 @@ final class DesktopAXInspector: @unchecked Sendable {
         }
     }
 
+    /// Fast, lightweight lookup resolving a single authoritative window ID for a PID-only grant
+    /// BEFORE launching parallel screenshot capture and Accessibility tree traversal so both branches
+    /// are guaranteed to target the exact same window.
+    static func resolveAuthoritativeWindowID(pid: Int32) -> UInt32? {
+        guard pid > 0, isAccessibilityTrusted(), axUIElementGetWindow != nil else { return nil }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.4)
+        if let focused = copyElementAttribute(appEl, kAXFocusedWindowAttribute),
+           let wid = windowID(of: focused) {
+            return wid
+        }
+        if let mainWin = copyElementAttribute(appEl, kAXMainWindowAttribute),
+           let wid = windowID(of: mainWin) {
+            return wid
+        }
+        for win in copyWindows(appEl) {
+            if let wid = windowID(of: win) {
+                return wid
+            }
+        }
+        return nil
+    }
+
+    /// Collects Accessibility elements off Swift's cooperative thread pool WITHOUT publishing them
+    /// into the authoritative element cache yet. Call `publishObservation(_:)` only after paired
+    /// screenshot capture & cancellation/security checks succeed so cancelled or out-of-order walks
+    /// can never clobber or evict a live frame.
+    func observeUnpublishedAsync(
+        grantId: String,
+        pid: Int32,
+        windowId: UInt32?,
+        deviceId: String,
+        bundleId: String?,
+        appName: String?,
+        scaleFactor: Double,
+        maxElements: Int = DesktopElementOrdering.defaultLimit
+    ) async throws -> DesktopAXUnpublishedObservation {
+        try await withCheckedThrowingContinuation { cont in
+            Self.axWalkQueue.async { [self] in
+                do {
+                    let collected = try self.collectUnpublishedObservation(
+                        grantId: grantId,
+                        pid: pid,
+                        windowId: windowId,
+                        deviceId: deviceId,
+                        bundleId: bundleId,
+                        appName: appName,
+                        scaleFactor: scaleFactor,
+                        maxElements: maxElements
+                    )
+                    cont.resume(returning: collected)
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Commits a previously collected AX observation into the bounded `(grantId, frameId)` cache
+    /// (retaining up to 4 recent frames per grant so overlapping observations never invalidate each other).
+    func publishObservation(
+        _ unpublished: DesktopAXUnpublishedObservation,
+        overrideScaleFactor: Double? = nil,
+        overrideWindowId: UInt32? = nil
+    ) throws -> DesktopAXObservedFrame {
+        let frameId = "frame-\(UUID().uuidString.lowercased().prefix(12))"
+        guard let cacheKey = DesktopElementCacheKey(grantId: unpublished.grantId, frameId: frameId) else {
+            throw DesktopAXError(status: 500, code: "cache_key_failed", message: "Failed to build element cache key.")
+        }
+        let finalWindowId = unpublished.windowId ?? overrideWindowId
+        let finalScale = max(1.0, overrideScaleFactor ?? unpublished.scaleFactor)
+        let maxFramesPerGrant = 4
+
+        let revision: Int = lock.withLock {
+            axRevisionCounter += 1
+            let rev = axRevisionCounter
+
+            let existingGrantKeys = frameRingOrder.filter { $0.grantId == unpublished.grantId }
+            if existingGrantKeys.count >= maxFramesPerGrant {
+                let overflow = existingGrantKeys.count - maxFramesPerGrant + 1
+                for staleKey in existingGrantKeys.prefix(overflow) {
+                    framesByKey.removeValue(forKey: staleKey)
+                    frameRingOrder.removeAll(where: { $0 == staleKey })
+                }
+            }
+
+            let cached = CachedFrame(
+                key: cacheKey,
+                pid: unpublished.pid,
+                windowId: finalWindowId,
+                windowFramePt: unpublished.windowFramePt,
+                elements: unpublished.elements,
+                byNumber: unpublished.byNumber,
+                capturedAt: Date()
+            )
+            framesByKey[cacheKey] = cached
+            frameRingOrder.append(cacheKey)
+            while frameRingOrder.count > maxCachedFrames {
+                let oldest = frameRingOrder.removeFirst()
+                framesByKey.removeValue(forKey: oldest)
+            }
+            return rev
+        }
+
+        let fence = DesktopFrameFence(
+            frameId: frameId,
+            displayTimeMs: Date().timeIntervalSince1970 * 1000.0,
+            deviceId: unpublished.deviceId,
+            pid: unpublished.pid,
+            windowId: finalWindowId,
+            axRevision: revision,
+            scaleFactor: finalScale
+        )
+
+        return DesktopAXObservedFrame(
+            fence: fence,
+            elements: unpublished.elements,
+            windowFramePt: unpublished.windowFramePt
+        )
+    }
+
+    /// Runs `observe(...)` off Swift's cooperative thread pool on a dedicated `.userInitiated` GCD queue
+    /// so synchronous macOS Accessibility IPCs can execute in parallel with ScreenCaptureKit capture.
+    func observeAsync(
+        grantId: String,
+        pid: Int32,
+        windowId: UInt32?,
+        deviceId: String,
+        bundleId: String?,
+        appName: String?,
+        scaleFactor: Double,
+        maxElements: Int = DesktopElementOrdering.defaultLimit
+    ) async throws -> DesktopAXObservedFrame {
+        let unpublished = try await observeUnpublishedAsync(
+            grantId: grantId,
+            pid: pid,
+            windowId: windowId,
+            deviceId: deviceId,
+            bundleId: bundleId,
+            appName: appName,
+            scaleFactor: scaleFactor,
+            maxElements: maxElements
+        )
+        return try publishObservation(unpublished)
+    }
+
     /// Walks the visible Accessibility tree for `(grantId, pid, optional windowId)`, builds a deterministic
     /// `#1..#150` `DesktopElementTable`, and retains the live `(AXUIElement, DesktopElementSnapshot)` map
     /// strictly keyed by `(grantId, frameId)`.
@@ -183,6 +390,29 @@ final class DesktopAXInspector: @unchecked Sendable {
         scaleFactor: Double,
         maxElements: Int = DesktopElementOrdering.defaultLimit
     ) throws -> DesktopAXObservedFrame {
+        let unpublished = try collectUnpublishedObservation(
+            grantId: grantId,
+            pid: pid,
+            windowId: windowId,
+            deviceId: deviceId,
+            bundleId: bundleId,
+            appName: appName,
+            scaleFactor: scaleFactor,
+            maxElements: maxElements
+        )
+        return try publishObservation(unpublished)
+    }
+
+    private func collectUnpublishedObservation(
+        grantId: String,
+        pid: Int32,
+        windowId: UInt32?,
+        deviceId: String,
+        bundleId: String?,
+        appName: String?,
+        scaleFactor: Double,
+        maxElements: Int
+    ) throws -> DesktopAXUnpublishedObservation {
         let cleanGrantId = grantId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanGrantId.isEmpty else {
             throw DesktopAXError(status: 400, code: "invalid_grant", message: "observe requires a valid grantId.")
@@ -202,8 +432,10 @@ final class DesktopAXInspector: @unchecked Sendable {
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 1.5)
 
-        // Enable manual accessibility for Electron / Chromium / WebKit apps when supported.
+        // Enable both manual & enhanced accessibility so Chromium, Electron, Arc, Slack, VS Code,
+        // Linear, and Discord expose their complete interactive DOM accessibility tree.
         _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 
         // Fail closed when a specific windowId was granted and cannot be resolved!
         let (rootEl, resolvedWindowId, windowFramePt) = try resolveRootElement(
@@ -211,6 +443,10 @@ final class DesktopAXInspector: @unchecked Sendable {
             pid: pid,
             requestedWindowId: windowId
         )
+
+        let pruneClipRect: CGRect? = windowFramePt.flatMap { wf in
+            (wf.width > 1 && wf.height > 1) ? wf.insetBy(dx: -8, dy: -8) : nil
+        }
 
         var collected: [(AXUIElement, DesktopElementSnapshot)] = []
         collected.reserveCapacity(160)
@@ -229,16 +465,31 @@ final class DesktopAXInspector: @unchecked Sendable {
                 continue
             }
 
-            let role = Self.copyStringAttribute(current.element, kAXRoleAttribute) ?? ""
-            let subrole = Self.copyStringAttribute(current.element, kAXSubroleAttribute)
+            let attrs = Self.copyBatchedNodeAttributes(current.element)
+            let role = attrs.role ?? ""
+            let subrole = attrs.subrole
 
             // Completely redact secure text fields & password subroles — NEVER inspect their value or children!
             if DesktopTargetDenylist.isSecureRole(role, subrole: subrole) {
                 continue
             }
 
-            if Self.copyBoolAttribute(current.element, "AXHidden") == true {
+            if attrs.hidden == true {
                 continue
+            }
+
+            let nodeFrame = attrs.frame
+            if current.depth > 0, let frame = nodeFrame {
+                // Prune zero-size leaf controls and subtrees completely outside the granted window bounds.
+                if frame.width <= 0.5 && frame.height <= 0.5 && !Self.containerPassthroughRoles.contains(role) {
+                    continue
+                }
+                if let clipRect = pruneClipRect,
+                   frame.width > 0.5 && frame.height > 0.5,
+                   !clipRect.intersects(frame),
+                   !Self.offscreenPruneExemptRoles.contains(role) {
+                    continue
+                }
             }
 
             if current.depth > 0, !role.isEmpty {
@@ -246,7 +497,8 @@ final class DesktopAXInspector: @unchecked Sendable {
                     element: current.element,
                     pid: pid,
                     role: role,
-                    subrole: subrole
+                    subrole: subrole,
+                    batched: attrs
                 ) {
                     let isActionable = DesktopElementOrdering.isActionableRole(role)
                     let hasLabel = !snap.name.isEmpty
@@ -257,7 +509,8 @@ final class DesktopAXInspector: @unchecked Sendable {
             }
 
             guard current.depth < maxWalkDepth else { continue }
-            if let children = Self.copyChildren(current.element), !children.isEmpty {
+            let children = attrs.visibleChildren ?? attrs.children
+            if let children, !children.isEmpty {
                 let remainingBudget = maxVisitedNodes - queue.count
                 guard remainingBudget > 0 else { continue }
                 for child in children.prefix(min(children.count, remainingBudget)) {
@@ -279,53 +532,15 @@ final class DesktopAXInspector: @unchecked Sendable {
             byNumber[info.n] = CachedElementEntry(element: pair.0, snapshot: pair.1)
         }
 
-        let frameId = "frame-\(UUID().uuidString.lowercased().prefix(12))"
-        guard let cacheKey = DesktopElementCacheKey(grantId: cleanGrantId, frameId: frameId) else {
-            throw DesktopAXError(status: 500, code: "cache_key_failed", message: "Failed to build element cache key.")
-        }
-
-        let revision: Int = lock.withLock {
-            axRevisionCounter += 1
-            let rev = axRevisionCounter
-            // Enforce at most 1 latest authoritative frame per grantId so Host and Swift stay 1:1.
-            let staleGrantKeys = frameRingOrder.filter { $0.grantId == cleanGrantId }
-            for staleKey in staleGrantKeys {
-                framesByKey.removeValue(forKey: staleKey)
-            }
-            frameRingOrder.removeAll(where: { $0.grantId == cleanGrantId })
-
-            let cached = CachedFrame(
-                key: cacheKey,
-                pid: pid,
-                windowId: resolvedWindowId,
-                windowFramePt: windowFramePt,
-                elements: ordered.elements,
-                byNumber: byNumber,
-                capturedAt: Date()
-            )
-            framesByKey[cacheKey] = cached
-            frameRingOrder.append(cacheKey)
-            while frameRingOrder.count > maxCachedFrames {
-                let oldest = frameRingOrder.removeFirst()
-                framesByKey.removeValue(forKey: oldest)
-            }
-            return rev
-        }
-
-        let fence = DesktopFrameFence(
-            frameId: frameId,
-            displayTimeMs: Date().timeIntervalSince1970 * 1000.0,
-            deviceId: deviceId,
+        return DesktopAXUnpublishedObservation(
+            grantId: cleanGrantId,
             pid: pid,
             windowId: resolvedWindowId,
-            axRevision: revision,
-            scaleFactor: max(1.0, scaleFactor)
-        )
-
-        return DesktopAXObservedFrame(
-            fence: fence,
+            windowFramePt: windowFramePt,
+            deviceId: deviceId,
+            scaleFactor: max(1.0, scaleFactor),
             elements: ordered.elements,
-            windowFramePt: windowFramePt
+            byNumber: byNumber
         )
     }
 
@@ -585,6 +800,8 @@ final class DesktopAXInspector: @unchecked Sendable {
 
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 1.5)
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         let (rootEl, _, _) = try resolveRootElement(appEl: appEl, pid: pid, requestedWindowId: windowId)
 
         var texts: [String] = []
@@ -681,22 +898,133 @@ final class DesktopAXInspector: @unchecked Sendable {
         return (appEl, nil, nil)
     }
 
+    private struct BatchedNodeAttributes {
+        let role: String?
+        let subrole: String?
+        let hidden: Bool?
+        let frame: CGRect?
+        let title: String?
+        let description: String?
+        let placeholder: String?
+        let help: String?
+        let enabled: Bool?
+        let focused: Bool?
+        let visibleChildren: [AXUIElement]?
+        let children: [AXUIElement]?
+    }
+
+    /// Reads 13 non-secret AX attributes in a SINGLE synchronous IPC via `AXUIElementCopyMultipleAttributeValues`
+    /// (intentionally excluding `kAXValueAttribute` so password fields are NEVER touched).
+    private static func copyBatchedNodeAttributes(_ element: AXUIElement) -> BatchedNodeAttributes {
+        var rawValues: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(
+            element,
+            batchedNodeAttributes,
+            AXCopyMultipleAttributeOptions(rawValue: 0),
+            &rawValues
+        )
+        guard err == .success, let cfArr = rawValues else {
+            let role = copyStringAttribute(element, kAXRoleAttribute)
+            let subrole = copyStringAttribute(element, kAXSubroleAttribute)
+            let hidden = copyBoolAttribute(element, "AXHidden")
+            let frame = copyFrame(element)
+            let title = copyStringAttribute(element, kAXTitleAttribute)
+            let desc = copyStringAttribute(element, kAXDescriptionAttribute)
+            let placeholder = copyStringAttribute(element, "AXPlaceholderValue")
+            let help = copyStringAttribute(element, kAXHelpAttribute)
+            let enabled = copyBoolAttribute(element, kAXEnabledAttribute)
+            let focused = copyBoolAttribute(element, kAXFocusedAttribute)
+            let kids = copyChildren(element)
+            return BatchedNodeAttributes(
+                role: role,
+                subrole: subrole,
+                hidden: hidden,
+                frame: frame,
+                title: title,
+                description: desc,
+                placeholder: placeholder,
+                help: help,
+                enabled: enabled,
+                focused: focused,
+                visibleChildren: kids,
+                children: kids
+            )
+        }
+
+        let arr = cfArr as [AnyObject]
+        func slot(_ idx: Int) -> AnyObject? {
+            guard idx < arr.count else { return nil }
+            let obj = arr[idx]
+            if CFGetTypeID(obj) == AXValueGetTypeID() {
+                let axVal = obj as! AXValue
+                if AXValueGetType(axVal) == .axError {
+                    return nil
+                }
+            }
+            return obj
+        }
+        func strSlot(_ idx: Int) -> String? {
+            guard let obj = slot(idx) else { return nil }
+            if let s = obj as? String { return s }
+            if let a = obj as? NSAttributedString { return a.string }
+            return nil
+        }
+        func boolSlot(_ idx: Int) -> Bool? {
+            guard let obj = slot(idx) else { return nil }
+            if let b = obj as? Bool { return b }
+            if let n = obj as? NSNumber { return n.boolValue }
+            return nil
+        }
+        func elementsSlot(_ idx: Int) -> [AXUIElement]? {
+            guard let obj = slot(idx), let list = obj as? [AXUIElement], !list.isEmpty else { return nil }
+            return list
+        }
+
+        var frame: CGRect? = nil
+        if let posObj = slot(3), let sizeObj = slot(4),
+           CFGetTypeID(posObj) == AXValueGetTypeID(),
+           CFGetTypeID(sizeObj) == AXValueGetTypeID() {
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(posObj as! AXValue, .cgPoint, &pt),
+               AXValueGetValue(sizeObj as! AXValue, .cgSize, &sz) {
+                frame = CGRect(origin: pt, size: sz)
+            }
+        }
+
+        return BatchedNodeAttributes(
+            role: strSlot(0),
+            subrole: strSlot(1),
+            hidden: boolSlot(2),
+            frame: frame,
+            title: strSlot(5),
+            description: strSlot(6),
+            placeholder: strSlot(7),
+            help: strSlot(8),
+            enabled: boolSlot(9),
+            focused: boolSlot(10),
+            visibleChildren: elementsSlot(11),
+            children: elementsSlot(12)
+        )
+    }
+
     private static func buildSnapshot(
         element: AXUIElement,
         pid: Int32,
         role: String,
-        subrole: String?
+        subrole: String?,
+        batched: BatchedNodeAttributes? = nil
     ) -> DesktopElementSnapshot? {
         if DesktopTargetDenylist.isSecureRole(role, subrole: subrole) {
             return nil
         }
-        guard let frame = copyFrame(element), frame.width > 0.5, frame.height > 0.5 else {
+        guard let frame = batched?.frame ?? copyFrame(element), frame.width > 0.5, frame.height > 0.5 else {
             return nil
         }
 
-        let name = extractStableLabel(element: element, role: role)
-        let enabled = copyBoolAttribute(element, kAXEnabledAttribute) ?? true
-        let focused = copyBoolAttribute(element, kAXFocusedAttribute) ?? false
+        let name = extractStableLabel(element: element, role: role, batched: batched)
+        let enabled = batched?.enabled ?? copyBoolAttribute(element, kAXEnabledAttribute) ?? true
+        let focused = batched?.focused ?? copyBoolAttribute(element, kAXFocusedAttribute) ?? false
 
         return DesktopElementSnapshot(
             role: role,
@@ -710,17 +1038,21 @@ final class DesktopAXInspector: @unchecked Sendable {
 
     /// Extracts a stable control label while intentionally EXCLUDING `kAXValueAttribute` on editable
     /// text controls so typing into a field never mutates its snapshot `name`.
-    private static func extractStableLabel(element: AXUIElement, role: String) -> String {
-        if let title = copyStringAttribute(element, kAXTitleAttribute), !title.isEmpty {
+    private static func extractStableLabel(
+        element: AXUIElement,
+        role: String,
+        batched: BatchedNodeAttributes? = nil
+    ) -> String {
+        if let title = (batched != nil ? batched?.title : copyStringAttribute(element, kAXTitleAttribute)), !title.isEmpty {
             return sanitizeLabel(title)
         }
-        if let desc = copyStringAttribute(element, kAXDescriptionAttribute), !desc.isEmpty {
+        if let desc = (batched != nil ? batched?.description : copyStringAttribute(element, kAXDescriptionAttribute)), !desc.isEmpty {
             return sanitizeLabel(desc)
         }
-        if let placeholder = copyStringAttribute(element, "AXPlaceholderValue"), !placeholder.isEmpty {
+        if let placeholder = (batched != nil ? batched?.placeholder : copyStringAttribute(element, "AXPlaceholderValue")), !placeholder.isEmpty {
             return sanitizeLabel(placeholder)
         }
-        if let help = copyStringAttribute(element, kAXHelpAttribute), !help.isEmpty {
+        if let help = (batched != nil ? batched?.help : copyStringAttribute(element, kAXHelpAttribute)), !help.isEmpty {
             return sanitizeLabel(help)
         }
         if let titleUI = copyElementAttribute(element, kAXTitleUIElementAttribute) {
