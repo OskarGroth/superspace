@@ -1125,8 +1125,28 @@ public enum DesktopScriptingValidationResult: Equatable, Sendable {
     case rejected(code: String, message: String)
 }
 
+/// Structured output matching `server/desktopBridge.ts` (`scriptingOutput`):
+/// - `string[]` for `finder_selection`, `notes_list`, `calendar_today`
+/// - `{ title: string, url: string }` for `safari_current_tab`
+public enum DesktopScriptingOutput: Equatable, Sendable {
+    case list([String])
+    case safariTab(title: String, url: String)
+
+    public var wireValue: Any {
+        switch self {
+        case .list(let items):
+            return items
+        case .safariTab(let title, let url):
+            return ["title": title, "url": url]
+        }
+    }
+}
+
 /// Fail-closed allowlist validating both the exact Tier-0 scripting op and the granted app's bundle ID.
 public enum DesktopScriptingAllowlist {
+    public static let maxOutputChars: Int = 8_192
+    public static let maxItems: Int = 50
+
     public static func validate(op: String?, grantedBundleId: String?) -> DesktopScriptingValidationResult {
         guard let rawOp = op?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOp.isEmpty,
               let allowedOp = DesktopScriptingOp(rawValue: rawOp) else {
@@ -1155,5 +1175,37 @@ public enum DesktopScriptingAllowlist {
         }
 
         return .allowed(allowedOp)
+    }
+
+    /// Formats bounded stdout from an allowlisted Tier-0 AppleEvents template into the exact
+    /// JSON-friendly `scriptingOutput` wire shape expected by `server/desktopBridge.ts`.
+    public static func formatBoundedOutput(
+        op: DesktopScriptingOp,
+        rawStdout: String,
+        maxChars: Int = maxOutputChars,
+        maxItems: Int = maxItems
+    ) -> DesktopScriptingOutput {
+        let bounded = rawStdout.count > maxChars ? String(rawStdout.prefix(maxChars)) : rawStdout
+        switch op {
+        case .safariCurrentTab:
+            let firstLine = bounded
+                .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+                .first
+                .map(String.init) ?? ""
+            if let tabIdx = firstLine.firstIndex(of: "\t") {
+                let title = String(firstLine[..<tabIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let url = String(firstLine[firstLine.index(after: tabIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return .safariTab(title: title, url: url)
+            }
+            let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .safariTab(title: trimmed, url: "")
+
+        case .finderSelection, .notesList, .calendarToday:
+            let lines = bounded
+                .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return .list(Array(lines.prefix(max(0, maxItems))))
+        }
     }
 }

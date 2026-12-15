@@ -118,20 +118,23 @@ public struct DesktopCalloutState: Equatable, Sendable {
             return nil
         }
 
+        let remainingW = max(0, windowFrame.width - CGFloat(x))
+        let remainingH = max(0, windowFrame.height - CGFloat(y))
+
         let resolvedW: CGFloat
         if let w {
             guard w.isFinite, w >= 1.0 else { return nil }
-            resolvedW = min(windowFrame.width, CGFloat(w))
+            resolvedW = min(remainingW, CGFloat(w))
         } else {
-            resolvedW = min(windowFrame.width, max(1.0, defaultSizePt))
+            resolvedW = min(remainingW, max(1.0, defaultSizePt))
         }
 
         let resolvedH: CGFloat
         if let h {
             guard h.isFinite, h >= 1.0 else { return nil }
-            resolvedH = min(windowFrame.height, CGFloat(h))
+            resolvedH = min(remainingH, CGFloat(h))
         } else {
-            resolvedH = min(windowFrame.height, max(1.0, defaultSizePt))
+            resolvedH = min(remainingH, max(1.0, defaultSizePt))
         }
 
         return CGRect(

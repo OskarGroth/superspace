@@ -90,7 +90,8 @@ public extension WorkspaceHostDelegate {
     func syncAutoCheckUpdatesPreference() {}
     func openDesktopPermissionsCoach() {}
     func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
-        completion(true)
+        // Fail closed by default if a host shell does not implement biometric confirmation.
+        completion(false)
     }
 }
 
@@ -1452,16 +1453,33 @@ public final class WorkspaceController {
                     ended: ended
                 )
             }
-            if liveReq?.requiresBiometric == true, let delegate = hostDelegate {
+            if liveReq?.requiresBiometric == true {
+                // Fail closed if no biometric confirmation delegate is wired — NEVER silently bypass Touch ID!
+                guard let delegate = hostDelegate else {
+                    state.composerStatusNote = "Biometric confirmation unavailable — approval blocked"
+                    state.composerStatusExpiry = state.elapsedTime + 3.0
+                    state.markDirty()
+                    return
+                }
+                let expectedSessionId = sid
+                let expectedRevision = revision ?? liveReq?.revision
                 delegate.confirmBiometricApproval(reason: "Approve sensitive Superspace action") { [weak self] allowed in
                     guard let self else { return }
-                    if allowed {
-                        dispatchAllow()
-                    } else {
+                    guard allowed else {
                         self.state.composerStatusNote = "Biometric confirmation cancelled"
                         self.state.composerStatusExpiry = self.state.elapsedTime + 2.6
                         self.state.markDirty()
+                        return
                     }
+                    // Post-auth staleness check: re-verify the EXACT same sessionId, requestId, and revision
+                    // are STILL the active non-ended pending request before dispatching allow!
+                    guard self.activeSessionId == expectedSessionId,
+                          let currentReq = self.state.pendingRequests.first(where: { $0.requestId == reqId }),
+                          !currentReq.ended,
+                          currentReq.revision == expectedRevision else {
+                        return
+                    }
+                    dispatchAllow()
                 }
             } else {
                 dispatchAllow()

@@ -620,6 +620,29 @@ final class DesktopElementTableTests: XCTestCase {
         XCTAssertEqual(first?.label, "Click Save Now")
         XCTAssertEqual(state.items.count, 1)
 
+        // 1b. Clamps width/height against remaining window space so callouts NEVER bleed outside windowFrame!
+        let nearEdge = DesktopCalloutState.windowLocalRectToGlobal(
+            x: 880,
+            y: 580,
+            w: 200,
+            h: 120,
+            windowFrame: windowFrame
+        )
+        XCTAssertEqual(nearEdge, CGRect(x: 1080, y: 680, width: 20, height: 20))
+        XCTAssertLessThanOrEqual(nearEdge?.maxX ?? .infinity, windowFrame.maxX)
+        XCTAssertLessThanOrEqual(nearEdge?.maxY ?? .infinity, windowFrame.maxY)
+
+        let defaultSizeNearEdge = DesktopCalloutState.windowLocalRectToGlobal(
+            x: 890,
+            y: 590,
+            w: nil,
+            h: nil,
+            windowFrame: windowFrame
+        )
+        XCTAssertEqual(defaultSizeNearEdge, CGRect(x: 1090, y: 690, width: 10, height: 10))
+        XCTAssertLessThanOrEqual(defaultSizeNearEdge?.maxX ?? .infinity, windowFrame.maxX)
+        XCTAssertLessThanOrEqual(defaultSizeNearEdge?.maxY ?? .infinity, windowFrame.maxY)
+
         // 2. Out-of-window-bounds & invalid dimensions rejected cleanly
         XCTAssertNil(state.addWindowLocalCallout(
             id: "bad-x", kind: .arrow, x: -5, y: 20, w: 40, h: 40, windowFrame: windowFrame, nowSec: 10.0
@@ -802,6 +825,39 @@ final class DesktopElementTableTests: XCTestCase {
         } else {
             XCTFail("Expected denylisted bundleId to be rejected")
         }
+
+        // Verify exact `scriptingOutput` wire shapes matching PR #16 (`server/desktopBridge.ts`):
+        // - string[] for finder_selection / notes_list / calendar_today
+        // - { title, url } for safari_current_tab
+        let finderOut = DesktopScriptingAllowlist.formatBoundedOutput(
+            op: .finderSelection,
+            rawStdout: "/Users/me/Desktop/spec.md\n\n/Users/me/Desktop/notes.txt\n"
+        )
+        XCTAssertEqual(finderOut, .list(["/Users/me/Desktop/spec.md", "/Users/me/Desktop/notes.txt"]))
+        XCTAssertEqual(finderOut.wireValue as? [String], ["/Users/me/Desktop/spec.md", "/Users/me/Desktop/notes.txt"])
+
+        let safariOut = DesktopScriptingAllowlist.formatBoundedOutput(
+            op: .safariCurrentTab,
+            rawStdout: "Superspace Docs\thttps://superspace.sh/docs\n"
+        )
+        XCTAssertEqual(safariOut, .safariTab(title: "Superspace Docs", url: "https://superspace.sh/docs"))
+        let safariDict = safariOut.wireValue as? [String: String]
+        XCTAssertEqual(safariDict?["title"], "Superspace Docs")
+        XCTAssertEqual(safariDict?["url"], "https://superspace.sh/docs")
+
+        let safariEmpty = DesktopScriptingAllowlist.formatBoundedOutput(op: .safariCurrentTab, rawStdout: "")
+        XCTAssertEqual(safariEmpty, .safariTab(title: "", url: ""))
+
+        // Bounding caps list at maxItems (50)
+        let manyLines = (1...75).map { "Note \($0)" }.joined(separator: "\n")
+        let notesOut = DesktopScriptingAllowlist.formatBoundedOutput(op: .notesList, rawStdout: manyLines)
+        if case .list(let items) = notesOut {
+            XCTAssertEqual(items.count, 50)
+            XCTAssertEqual(items.first, "Note 1")
+            XCTAssertEqual(items.last, "Note 50")
+        } else {
+            XCTFail("Expected .list output for notes_list")
+        }
     }
 
     // MARK: - 10. Phase 2: PermissionCoachModel
@@ -901,5 +957,115 @@ final class DesktopElementTableTests: XCTestCase {
         let decodedOmitted = try JSONDecoder().decode(PendingRequestModel.self, from: Data(jsonOmitted.utf8))
         XCTAssertEqual(decodedOmitted.requestId, "req-bio-3")
         XCTAssertFalse(decodedOmitted.requiresBiometric)
+    }
+
+    // MARK: - 12. Phase 2: Biometric Fail-Closed & Post-Auth Stale Revision Rejection
+
+    private final class MockBiometricHostDelegate: WorkspaceHostDelegate {
+        var pendingCompletion: ((Bool) -> Void)?
+        var callCount: Int = 0
+
+        func focusComposer() {}
+        func blurComposer() {}
+        func copyToClipboard(_ text: String) {}
+        func openExternalURL(_ url: URL) {}
+        func toggleVoiceRecording() {}
+        func syncOSRLifecycle() {}
+        func shutdownOSR() {}
+        func selectPreviewURL(_ url: URL) {}
+        func notifyWebSlotResized(_ size: CGSize) {}
+        func notifyTerminalGridResized(cols: Int, rows: Int) {}
+        func resetTerminalSession() {}
+        func openPairingSheet() {}
+        func openNewSessionSheet() {}
+
+        func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
+            callCount += 1
+            pendingCompletion = completion
+        }
+    }
+
+    func testBiometricApprovalFailsClosedWithoutDelegateAndRejectsStalePostAuthRevision() throws {
+        let hostURL = URL(string: "http://localhost:4317")!
+        let state = WorkspaceState(hostURL: hostURL, demoMode: true)
+        state.activeSessionId = "offline-session-bio-1"
+        let client = try SuperspaceClient(baseURL: hostURL, stateDir: nil, state: state, offlineOnly: true)
+
+        let reqV1 = PendingRequestModel(
+            requestId: "req-bio-gate",
+            kind: "permission",
+            toolName: "desktop_act",
+            revision: "rev-1",
+            requiresBiometric: true
+        )
+        state.pendingRequests = [reqV1]
+
+        // 1. Fail closed when hostDelegate == nil: MUST NOT silently approve!
+        let controllerNoDelegate = WorkspaceController(state: state, client: client, hostDelegate: nil)
+        controllerNoDelegate.handle(action: .approveRequest(
+            requestId: "req-bio-gate",
+            remember: nil,
+            mode: nil,
+            revision: "rev-1",
+            ended: false
+        ))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(state.pendingRequests.count, 1)
+        XCTAssertTrue(state.composerStatusNote?.localizedCaseInsensitiveContains("biometric") == true)
+
+        // 2. Post-auth staleness check: revision mutates while Touch ID sheet is open -> MUST abort silently!
+        let delegate = MockBiometricHostDelegate()
+        let controller = WorkspaceController(state: state, client: client, hostDelegate: delegate)
+        controller.handle(action: .approveRequest(
+            requestId: "req-bio-gate",
+            remember: nil,
+            mode: nil,
+            revision: "rev-1",
+            ended: false
+        ))
+        XCTAssertEqual(delegate.callCount, 1)
+        XCTAssertNotNil(delegate.pendingCompletion)
+
+        // Supersede pending request with rev-2 BEFORE Touch ID completes
+        let reqV2 = PendingRequestModel(
+            requestId: "req-bio-gate",
+            kind: "permission",
+            toolName: "desktop_act",
+            revision: "rev-2",
+            requiresBiometric: true
+        )
+        state.pendingRequests = [reqV2]
+        delegate.pendingCompletion?(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        // Stale rev-1 auth MUST NOT approve rev-2!
+        XCTAssertEqual(state.pendingRequests.first?.revision, "rev-2")
+
+        // 3. Post-auth session-switch check: switching active session while Touch ID is open -> MUST abort!
+        controller.handle(action: .approveRequest(
+            requestId: "req-bio-gate",
+            remember: nil,
+            mode: nil,
+            revision: "rev-2",
+            ended: false
+        ))
+        XCTAssertEqual(delegate.callCount, 2)
+        state.activeSessionId = "offline-session-bio-other"
+        delegate.pendingCompletion?(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(state.pendingRequests.count, 1)
+
+        // 4. Exact matching (sessionId, requestId, revision) + Touch ID success -> approves cleanly!
+        state.activeSessionId = "offline-session-bio-1"
+        controller.handle(action: .approveRequest(
+            requestId: "req-bio-gate",
+            remember: nil,
+            mode: nil,
+            revision: "rev-2",
+            ended: false
+        ))
+        XCTAssertEqual(delegate.callCount, 3)
+        delegate.pendingCompletion?(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(state.pendingRequests.isEmpty)
     }
 }

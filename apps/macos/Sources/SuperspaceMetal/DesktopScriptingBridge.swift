@@ -6,38 +6,28 @@ import SuperspaceCore
 struct DesktopScriptingExecutionResult: Sendable {
     let op: DesktopScriptingOp
     let bundleId: String
-    let items: [String]
-    let truncated: Bool
-    let jsonString: String
-
-    var wireDictionary: [String: Any] {
-        [
-            "op": op.rawValue,
-            "bundleId": bundleId,
-            "items": items,
-            "truncated": truncated
-        ]
-    }
+    let output: DesktopScriptingOutput
 }
 
 /// Strictly allowlisted Tier-0 read-only AppleEvents bridge.
 ///
 /// Security invariants:
-/// - Executes ONLY 4 hardcoded read-only `NSAppleScript` templates — ZERO dynamic string interpolation.
-/// - Validated fail-closed via `DesktopScriptingAllowlist.validate(op:grantedBundleId:)` and `DesktopTargetDenylist`.
-/// - Enforces `IsSecureEventInputEnabled()` before and after execution.
-/// - Runs on a dedicated background queue with a hard timeout and strictly bounded output size.
+/// - Executes ONLY 4 hardcoded read-only templates addressing target apps strictly by bundle ID
+///   (`tell application id "..."`) — ZERO dynamic string interpolation and ZERO shell invocation.
+/// - Requires live `NSRunningApplication(processIdentifier: pid)?.bundleIdentifier` to exist and
+///   match the exact allowlisted bundle ID (NEVER falls back to caller-supplied `bundleId`).
+/// - Runs via cancellable `/usr/bin/osascript` `Process` (`-e <template>`), revalidating emergency
+///   stop/revocation right before launch and immediately calling `process.terminate()` on timeout
+///   or cancellation so expired queries can never run late.
+/// - Enforces `IsSecureEventInputEnabled()` before and after execution and bounds output size.
 final class DesktopScriptingBridge: @unchecked Sendable {
     static let defaultTimeoutSec: TimeInterval = 5.0
-    static let maxOutputChars: Int = 8_192
-    static let maxItems: Int = 50
+    static let maxOutputBytes: Int = 64 * 1024
 
-    private let queue = DispatchQueue(label: "dev.superspace.desktop-scripting", qos: .userInitiated)
-
-    // Hardcoded read-only AppleScript templates (ZERO dynamic interpolation).
+    // Hardcoded read-only AppleScript templates addressing apps strictly by bundle ID (ZERO interpolation).
     private static let templates: [DesktopScriptingOp: String] = [
         .finderSelection: """
-            tell application "Finder"
+            tell application id "com.apple.finder"
                 set sel to selection
                 set outLines to {}
                 set maxCount to 50
@@ -54,7 +44,7 @@ final class DesktopScriptingBridge: @unchecked Sendable {
             end tell
             """,
         .safariCurrentTab: """
-            tell application "Safari"
+            tell application id "com.apple.Safari"
                 if (count of windows) is 0 then
                     return ""
                 end if
@@ -71,7 +61,7 @@ final class DesktopScriptingBridge: @unchecked Sendable {
             end tell
             """,
         .notesList: """
-            tell application "Notes"
+            tell application id "com.apple.Notes"
                 set outLines to {}
                 set allNotes to notes
                 set maxCount to 50
@@ -91,7 +81,7 @@ final class DesktopScriptingBridge: @unchecked Sendable {
             set nowDate to current date
             set startOfDay to nowDate - (time of nowDate)
             set endOfDay to startOfDay + (24 * 60 * 60)
-            tell application "Calendar"
+            tell application id "com.apple.iCal"
                 set outLines to {}
                 set maxCount to 50
                 set idx to 0
@@ -120,37 +110,49 @@ final class DesktopScriptingBridge: @unchecked Sendable {
             """
     ]
 
-    /// Executes one strictly allowlisted read-only scripting operation with timeout and bounded output.
+    /// Executes one strictly allowlisted read-only scripting operation with live PID identity
+    /// verification, hard timeout, and immediate process termination on cancellation/emergency stop.
     func execute(
         op rawOp: String?,
         grantedBundleId: String?,
         pid: Int32,
-        timeoutSec: TimeInterval = DesktopScriptingBridge.defaultTimeoutSec
+        timeoutSec: TimeInterval = DesktopScriptingBridge.defaultTimeoutSec,
+        checkStillAllowed: @escaping @Sendable () throws -> Void = {}
     ) async throws -> DesktopScriptingExecutionResult {
+        try checkStillAllowed()
         try DesktopAXInspector.assertNotSecureInput()
 
-        // Cross-check live process bundle ID when available so a caller cannot spoof a bundleId for another PID.
-        let running = NSRunningApplication(processIdentifier: pid)
-        let liveBundle = running?.bundleIdentifier
-        let effectiveBundle = liveBundle ?? grantedBundleId
-        if let liveBundle, let grantedBundleId,
-           !grantedBundleId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           liveBundle.lowercased() != grantedBundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        // Strictly require a live, non-terminated process whose actual bundleIdentifier is verifiable!
+        // NEVER fall back to caller-supplied `grantedBundleId` if live identity cannot be verified.
+        guard let running = NSRunningApplication(processIdentifier: pid),
+              !running.isTerminated,
+              let liveBundle = running.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !liveBundle.isEmpty else {
+            throw DesktopAXError(
+                status: 403,
+                code: "scripting_identity_unverified",
+                message: "Cannot verify live process bundleId for PID \(pid)."
+            )
+        }
+
+        if let callerBundle = grantedBundleId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !callerBundle.isEmpty,
+           liveBundle.lowercased() != callerBundle.lowercased() {
             throw DesktopAXError(
                 status: 403,
                 code: "scripting_bundle_mismatch",
-                message: "Live process bundleId (\(liveBundle)) does not match granted bundleId (\(grantedBundleId))."
+                message: "Live process bundleId (\(liveBundle)) does not match granted bundleId (\(callerBundle))."
             )
         }
 
         _ = try DesktopAXInspector.validateTargetAllowed(
             pid: pid,
-            bundleId: effectiveBundle,
-            appName: running?.localizedName
+            bundleId: liveBundle,
+            appName: running.localizedName
         )
 
         let allowedOp: DesktopScriptingOp
-        switch DesktopScriptingAllowlist.validate(op: rawOp, grantedBundleId: effectiveBundle) {
+        switch DesktopScriptingAllowlist.validate(op: rawOp, grantedBundleId: liveBundle) {
         case .allowed(let op):
             allowedOp = op
         case .rejected(let code, let message):
@@ -159,117 +161,219 @@ final class DesktopScriptingBridge: @unchecked Sendable {
         }
 
         guard let source = Self.templates[allowedOp] else {
-            throw DesktopAXError(status: 403, code: "scripting_op_denied", message: "No allowlisted script template for \(allowedOp.rawValue).")
+            throw DesktopAXError(
+                status: 403,
+                code: "scripting_op_denied",
+                message: "No allowlisted script template for \(allowedOp.rawValue)."
+            )
         }
 
         let boundedTimeout = max(0.5, min(10.0, timeoutSec))
-        let rawOutput = try await runScriptWithTimeout(source: source, timeoutSec: boundedTimeout)
+        let rawStdout = try await runOsascriptCancellably(
+            source: source,
+            timeoutSec: boundedTimeout,
+            checkStillAllowed: checkStillAllowed
+        )
 
+        try checkStillAllowed()
         try DesktopAXInspector.assertNotSecureInput()
 
-        let (items, truncated) = Self.parseBoundedItems(rawOutput)
-        let jsonObj: [String: Any] = [
-            "op": allowedOp.rawValue,
-            "bundleId": allowedOp.requiredBundleId,
-            "items": items,
-            "truncated": truncated
-        ]
-        let jsonData = (try? JSONSerialization.data(withJSONObject: jsonObj, options: [.sortedKeys])) ?? Data("{}".utf8)
-        let jsonString = String(data: jsonData, encoding: .utf8) ?? "{}"
-
+        let formatted = DesktopScriptingAllowlist.formatBoundedOutput(op: allowedOp, rawStdout: rawStdout)
         return DesktopScriptingExecutionResult(
             op: allowedOp,
             bundleId: allowedOp.requiredBundleId,
-            items: items,
-            truncated: truncated,
-            jsonString: jsonString
+            output: formatted
         )
     }
 
-    private final class OneShotStringContinuation: @unchecked Sendable {
+    // MARK: - Cancellable `/usr/bin/osascript` Subprocess Runner
+
+    private final class ProcessCancellationBox: @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation: CheckedContinuation<String, Error>?
+        private var process: Process?
+        private var cancelled: Bool = false
 
-        init(_ continuation: CheckedContinuation<String, Error>) {
-            self.continuation = continuation
+        func attach(_ process: Process) -> Bool {
+            lock.withLock {
+                if cancelled { return false }
+                self.process = process
+                return true
+            }
         }
 
-        func finish(_ result: Result<String, Error>) {
-            let cont: CheckedContinuation<String, Error>? = lock.withLock {
-                let c = continuation
-                continuation = nil
-                return c
+        func terminateNow() {
+            let proc: Process? = lock.withLock {
+                cancelled = true
+                let p = process
+                process = nil
+                return p
             }
-            cont?.resume(with: result)
+            if let proc, proc.isRunning {
+                proc.terminate()
+            }
         }
-    }
 
-    private func runScriptWithTimeout(source: String, timeoutSec: TimeInterval) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            let box = OneShotStringContinuation(continuation)
-
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSec) {
-                box.finish(.failure(DesktopAXError(
-                    status: 408,
-                    code: "scripting_timeout",
-                    message: "Allowlisted AppleEvents query timed out after \(Int(timeoutSec.rounded()))s."
-                )))
-            }
-
-            queue.async {
-                guard let script = NSAppleScript(source: source) else {
-                    box.finish(.failure(DesktopAXError(
-                        status: 500,
-                        code: "scripting_compile_failed",
-                        message: "Failed to compile allowlisted AppleScript template."
-                    )))
-                    return
-                }
-                var errorInfo: NSDictionary?
-                let descriptor = script.executeAndReturnError(&errorInfo)
-                if let errorInfo {
-                    let errNum = (errorInfo[NSAppleScript.errorNumber] as? Int) ?? 0
-                    let errMsg = (errorInfo[NSAppleScript.errorBriefMessage] as? String)
-                        ?? (errorInfo[NSAppleScript.errorMessage] as? String)
-                        ?? "AppleEvents execution failed."
-                    // -1743 is macOS Automation TCC permission denied (`errAEEventNotPermitted`)
-                    if errNum == -1743 {
-                        box.finish(.failure(DesktopAXError(
-                            status: 403,
-                            code: "automation_denied",
-                            message: "macOS Automation permission denied for target app (\(errMsg))."
-                        )))
-                    } else {
-                        box.finish(.failure(DesktopAXError(
-                            status: 502,
-                            code: "scripting_failed",
-                            message: errMsg
-                        )))
-                    }
-                    return
-                }
-                let text = descriptor.stringValue ?? ""
-                box.finish(.success(text))
+        func clear() {
+            lock.withLock {
+                process = nil
             }
         }
     }
 
-    private static func parseBoundedItems(_ raw: String) -> (items: [String], truncated: Bool) {
-        var truncated = false
-        var working = raw
-        if working.count > maxOutputChars {
-            working = String(working.prefix(maxOutputChars))
-            truncated = true
-        }
-        let rawLines = working
-            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    private final class BoundedPipeAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buffer = Data()
+        private let maxBytes: Int
 
-        if rawLines.count > maxItems {
-            truncated = true
-            return (Array(rawLines.prefix(maxItems)), truncated)
+        init(maxBytes: Int) {
+            self.maxBytes = maxBytes
         }
-        return (rawLines, truncated)
+
+        func append(_ chunk: Data) {
+            guard !chunk.isEmpty else { return }
+            lock.withLock {
+                let remaining = maxBytes - buffer.count
+                guard remaining > 0 else { return }
+                if chunk.count <= remaining {
+                    buffer.append(chunk)
+                } else {
+                    buffer.append(chunk.prefix(remaining))
+                }
+            }
+        }
+
+        func snapshotString() -> String {
+            let data = lock.withLock { buffer }
+            return String(decoding: data, as: UTF8.self)
+        }
+    }
+
+    private func runOsascriptCancellably(
+        source: String,
+        timeoutSec: TimeInterval,
+        checkStillAllowed: @escaping @Sendable () throws -> Void
+    ) async throws -> String {
+        // Revalidate stop/revocation and Secure Event Input immediately BEFORE launching process!
+        try checkStillAllowed()
+        try DesktopAXInspector.assertNotSecureInput()
+
+        let cancelBox = ProcessCancellationBox()
+        let stdoutAcc = BoundedPipeAccumulator(maxBytes: Self.maxOutputBytes)
+        let stderrAcc = BoundedPipeAccumulator(maxBytes: 8_192)
+
+        return try await withTaskCancellationHandler {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            // Direct argv passing (-e <template>) with ZERO shell invocation.
+            process.arguments = ["-e", source]
+            process.standardInput = FileHandle.nullDevice
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                } else {
+                    stdoutAcc.append(data)
+                }
+            }
+            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                } else {
+                    stderrAcc.append(data)
+                }
+            }
+
+            defer {
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                try? stdoutPipe.fileHandleForReading.close()
+                try? stderrPipe.fileHandleForReading.close()
+                cancelBox.clear()
+            }
+
+            guard cancelBox.attach(process) else {
+                throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Scripting query cancelled before launch.")
+            }
+
+            // Final check immediately prior to `process.run()`.
+            do {
+                try checkStillAllowed()
+                try DesktopAXInspector.assertNotSecureInput()
+            } catch {
+                cancelBox.clear()
+                throw error
+            }
+
+            do {
+                try process.run()
+            } catch {
+                cancelBox.clear()
+                throw DesktopAXError(
+                    status: 502,
+                    code: "scripting_launch_failed",
+                    message: "Failed to launch /usr/bin/osascript: \(error.localizedDescription)"
+                )
+            }
+
+            let deadline = ProcessInfo.processInfo.systemUptime + timeoutSec
+            while process.isRunning {
+                do {
+                    try checkStillAllowed()
+                    try DesktopAXInspector.assertNotSecureInput()
+                } catch {
+                    cancelBox.terminateNow()
+                    throw error
+                }
+                if ProcessInfo.processInfo.systemUptime >= deadline {
+                    cancelBox.terminateNow()
+                    throw DesktopAXError(
+                        status: 408,
+                        code: "scripting_timeout",
+                        message: "Allowlisted AppleEvents query timed out after \(Int(timeoutSec.rounded()))s."
+                    )
+                }
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+
+            // Drain any final buffered bytes after exit.
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            if let tailOut = try? stdoutPipe.fileHandleForReading.readToEnd() {
+                stdoutAcc.append(tailOut)
+            }
+            if let tailErr = try? stderrPipe.fileHandleForReading.readToEnd() {
+                stderrAcc.append(tailErr)
+            }
+
+            try checkStillAllowed()
+            try DesktopAXInspector.assertNotSecureInput()
+
+            guard process.terminationStatus == 0 else {
+                let errText = stderrAcc.snapshotString().trimmingCharacters(in: .whitespacesAndNewlines)
+                if errText.contains("-1743") || errText.localizedCaseInsensitiveContains("not authorized to send apple events") {
+                    throw DesktopAXError(
+                        status: 403,
+                        code: "automation_denied",
+                        message: "macOS Automation permission denied for target app (\(errText))."
+                    )
+                }
+                throw DesktopAXError(
+                    status: 502,
+                    code: "scripting_failed",
+                    message: errText.isEmpty ? "osascript exited with status \(process.terminationStatus)." : errText
+                )
+            }
+
+            return stdoutAcc.snapshotString()
+        } onCancel: {
+            cancelBox.terminateNow()
+        }
     }
 }

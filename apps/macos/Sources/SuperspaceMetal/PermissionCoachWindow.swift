@@ -208,6 +208,7 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
         p.titlebarAppearsTransparent = true
         p.titleVisibility = .hidden
         p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
         p.level = .floating
         p.isMovableByWindowBackground = true
         p.isReleasedWhenClosed = false

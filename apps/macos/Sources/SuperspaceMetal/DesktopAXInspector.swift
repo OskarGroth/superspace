@@ -453,6 +453,78 @@ final class DesktopAXInspector: @unchecked Sendable {
         return (try? resolveRootElement(appEl: appEl, pid: pid, requestedWindowId: nil))?.frame
     }
 
+    /// Raises the granted window (`kAXRaiseAction`) scoped strictly to `(pid, optional windowId)`.
+    /// When `windowId != nil`, fails closed if that exact window cannot be verified in the AX tree.
+    func raiseGrantedWindow(pid: Int32, windowId: UInt32?) throws {
+        try Self.assertNotSecureInput()
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 1.0)
+        let (rootEl, _, _) = try resolveRootElement(appEl: appEl, pid: pid, requestedWindowId: windowId)
+        _ = AXUIElementSetAttributeValue(rootEl, kAXMainAttribute as CFString, kCFBooleanTrue)
+        let err = AXUIElementPerformAction(rootEl, kAXRaiseAction as CFString)
+        if windowId != nil && err != .success && err != .actionUnsupported {
+            throw DesktopAXError(
+                status: 409,
+                code: "window_raise_failed",
+                message: "Failed to raise granted window \(windowId!) (AXError \(err.rawValue))."
+            )
+        }
+    }
+
+    /// Verifies that the target app's currently focused window (`kAXFocusedWindowAttribute`) matches
+    /// the granted `expectedWindowId` when `expectedWindowId != nil`. Fails closed otherwise.
+    func assertFocusedWindowMatches(pid: Int32, expectedWindowId: UInt32?) throws {
+        guard let expWin = expectedWindowId else { return }
+        guard Self.axUIElementGetWindow != nil else {
+            throw DesktopAXError(
+                status: 404,
+                code: "window_identity_unverified",
+                message: "Cannot verify focused window identity for granted window \(expWin)."
+            )
+        }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 1.0)
+        guard let focusedWin = Self.copyElementAttribute(appEl, kAXFocusedWindowAttribute),
+              let focusedWid = Self.windowID(of: focusedWin),
+              focusedWid == expWin else {
+            throw DesktopAXError(
+                status: 409,
+                code: "window_focus_mismatch",
+                message: "Target app's focused window does not match granted window \(expWin)."
+            )
+        }
+    }
+
+    /// Inspects the live focused Accessibility element (`kAXFocusedUIElementAttribute`) for `pid`
+    /// (and system-wide focus as defense-in-depth) and fails closed if it is an `AXSecureTextField`
+    /// or password subrole.
+    func assertFocusedElementNotSecure(pid: Int32) throws {
+        try Self.assertNotSecureInput()
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.8)
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.8)
+
+        let focusedCandidates = [
+            Self.copyElementAttribute(appEl, kAXFocusedUIElementAttribute),
+            Self.copyElementAttribute(systemWide, kAXFocusedUIElementAttribute)
+        ].compactMap { $0 }
+
+        for focusedEl in focusedCandidates {
+            let role = Self.copyStringAttribute(focusedEl, kAXRoleAttribute)
+            let subrole = Self.copyStringAttribute(focusedEl, kAXSubroleAttribute)
+            if role == "AXSecureTextField"
+                || subrole == "AXSecureTextField"
+                || DesktopTargetDenylist.isSecureRole(role, subrole: subrole) {
+                throw DesktopAXError(
+                    status: 403,
+                    code: "secure_field_denied",
+                    message: "Refusing focus-escalated typing into focused secure password field."
+                )
+            }
+        }
+    }
+
     /// Re-reads the live `DesktopElementSnapshot` of an `AXUIElement` immediately before acting.
     /// Returns `nil` if the element is gone or unreadable; throws `secure_field_denied` if secure.
     func readLiveSnapshot(of element: AXUIElement) throws -> DesktopElementSnapshot? {
