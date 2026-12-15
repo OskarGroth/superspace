@@ -208,6 +208,7 @@ public final class CoreTextAtlas {
         var bakedScaleTenths: Int = -1
         var bakedAtlasGeneration: UInt64 = .max
         var bakedQuads: [BakedGlyphQuad] = []
+        var bakedRetainedCapacity: Int = 0
 
         init(line: CTLine, ascent: Float, width: CGFloat, tick: UInt64) {
             self.line = line
@@ -345,8 +346,9 @@ public final class CoreTextAtlas {
     public func clearAtlas() {
         entries.removeAll(keepingCapacity: true)
         glyphEntries.removeAll(keepingCapacity: true)
-        for cached in lineCache.values where !cached.bakedQuads.isEmpty || cached.bakedScaleTenths != -1 {
+        for cached in lineCache.values where !cached.bakedQuads.isEmpty || cached.bakedRetainedCapacity > 0 || cached.bakedScaleTenths != -1 {
             cached.bakedQuads.removeAll(keepingCapacity: false)
+            cached.bakedRetainedCapacity = 0
             cached.bakedScaleTenths = -1
             cached.bakedAtlasGeneration = .max
         }
@@ -752,7 +754,7 @@ public final class CoreTextAtlas {
                 maxEntries: Self.maxLineCacheEntries,
                 tickOf: { $0.lastUsedTick },
                 onEvict: { evicted in
-                    self.totalBakedQuadCount = max(0, self.totalBakedQuadCount - evicted.bakedQuads.count)
+                    self.totalBakedQuadCount = max(0, self.totalBakedQuadCount - evicted.bakedRetainedCapacity)
                 }
             )
         }
@@ -860,9 +862,9 @@ public final class CoreTextAtlas {
         }
 
         let lineGlyphCount = Int(CTLineGetGlyphCount(cached.line))
-        let existingBakedCount = cached.bakedQuads.count
+        let existingBakedCap = cached.bakedRetainedCapacity
         let canBake = lineGlyphCount <= Self.maxBakedQuadsPerLine
-            && (totalBakedQuadCount - existingBakedCount + lineGlyphCount) <= Self.maxTotalBakedQuads
+            && (totalBakedQuadCount - existingBakedCap + lineGlyphCount) <= Self.maxTotalBakedQuads
 
         if canBake {
             let quads = bakeGlyphQuads(
@@ -882,9 +884,10 @@ public final class CoreTextAtlas {
                 into: &verts
             )
         } else {
-            if existingBakedCount > 0 {
-                totalBakedQuadCount = max(0, totalBakedQuadCount - existingBakedCount)
+            if existingBakedCap > 0 || !cached.bakedQuads.isEmpty {
+                totalBakedQuadCount = max(0, totalBakedQuadCount - existingBakedCap)
                 cached.bakedQuads.removeAll(keepingCapacity: false)
+                cached.bakedRetainedCapacity = 0
             }
             cached.bakedScaleTenths = -1
             cached.bakedAtlasGeneration = .max
@@ -1036,20 +1039,35 @@ public final class CoreTextAtlas {
             }
         }
 
-        let oldCount = cached.bakedQuads.count
+        let oldCap = cached.bakedRetainedCapacity
         if resetCount == genBefore {
-            cached.bakedQuads = baked
+            // Compact sparse buffers (e.g. lines heavy with whitespace glyphs) with a fresh tight allocation
+            // (`Array(baked)` shares CoW storage and retains the large capacity!).
+            let compactBaked: [BakedGlyphQuad]
+            if baked.capacity > baked.count + 8 {
+                var tight: [BakedGlyphQuad] = []
+                tight.reserveCapacity(baked.count)
+                tight.append(contentsOf: baked)
+                compactBaked = tight
+            } else {
+                compactBaked = baked
+            }
+            let retainedCap = max(compactBaked.count, compactBaked.capacity)
+            cached.bakedQuads = compactBaked
+            cached.bakedRetainedCapacity = retainedCap
             cached.bakedScaleTenths = scaleTenths
             cached.bakedAtlasGeneration = resetCount
-            totalBakedQuadCount = max(0, totalBakedQuadCount - oldCount) + baked.count
+            totalBakedQuadCount = max(0, totalBakedQuadCount - oldCap) + retainedCap
+            return compactBaked
         } else {
             // An emergency mid-line atlas reset occurred; drop stale quads and force re-bake on the fresh rebuild pass.
-            totalBakedQuadCount = max(0, totalBakedQuadCount - oldCount)
+            totalBakedQuadCount = max(0, totalBakedQuadCount - oldCap)
             cached.bakedQuads.removeAll(keepingCapacity: false)
+            cached.bakedRetainedCapacity = 0
             cached.bakedScaleTenths = -1
             cached.bakedAtlasGeneration = .max
+            return baked
         }
-        return baked
     }
 
     private func emitGlyphQuadsDirect(

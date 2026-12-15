@@ -320,7 +320,8 @@ final class MetalEnduranceBenchTests: XCTestCase {
                 let sc = renderer.prepareScene(state: state, windowW: winW, windowH: winH, scale: scale)
                 let t1 = CFAbsoluteTimeGetCurrent()
                 state.applyScrollMetrics(from: sc)
-                _ = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+                let texA = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+                XCTAssertNotNil(texA, "Phase A offscreen encode must succeed")
                 let t2 = CFAbsoluteTimeGetCurrent()
 
                 scrollCpuMs.append((t1 - t0) * 1000.0)
@@ -362,7 +363,8 @@ final class MetalEnduranceBenchTests: XCTestCase {
                 let sc = renderer.prepareScene(state: state, windowW: winW, windowH: winH, scale: scale)
                 let t1 = CFAbsoluteTimeGetCurrent()
                 state.applyScrollMetrics(from: sc)
-                _ = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+                let texB = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+                XCTAssertNotNil(texB, "Phase B offscreen encode must succeed")
                 let t2 = CFAbsoluteTimeGetCurrent()
 
                 streamCpuMs.append((t1 - t0) * 1000.0)
@@ -405,7 +407,8 @@ final class MetalEnduranceBenchTests: XCTestCase {
                 let sc = renderer.prepareScene(state: state, windowW: curW, windowH: curH, scale: scale)
                 let t1 = CFAbsoluteTimeGetCurrent()
                 state.applyScrollMetrics(from: sc)
-                _ = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+                let texC = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+                XCTAssertNotNil(texC, "Phase C offscreen encode must succeed")
                 let t2 = CFAbsoluteTimeGetCurrent()
 
                 resizeCpuMs.append((t1 - t0) * 1000.0)
@@ -487,7 +490,8 @@ final class MetalEnduranceBenchTests: XCTestCase {
                     let sc = renderer.prepareScene(state: state, windowW: winW, windowH: winH, scale: scale)
                     let t1 = CFAbsoluteTimeGetCurrent()
                     state.applyScrollMetrics(from: sc)
-                    _ = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+                    let texD = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+                    XCTAssertNotNil(texD, "Phase D offscreen encode must succeed")
                     let t2 = CFAbsoluteTimeGetCurrent()
 
                     switchDiffCpuMs.append((t1 - t0) * 1000.0)
@@ -525,9 +529,11 @@ final class MetalEnduranceBenchTests: XCTestCase {
                 state.elapsedTime += 1.0 / 120.0
                 let sc = renderer.prepareScene(state: state, windowW: 1280, windowH: 800, scale: scale)
                 state.applyScrollMetrics(from: sc)
-                _ = renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false)
+                XCTAssertNotNil(renderer.encodeOffscreen(scene: sc, state: state, forceContoursRefresh: false))
             }
         }
+        // Deterministically advance past the 1.2s real-time idle grace window (independent of benchmark runtime speed)
+        state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 5.0
         let memIdle = sampleMemory()
 
         // Print structured benchmark summary
@@ -654,6 +660,27 @@ final class MetalEnduranceBenchTests: XCTestCase {
             atlas.bakedQuadCount,
             CoreTextAtlas.maxTotalBakedQuads,
             "Long streaming lines must bypass baking and stay within the global baked-quad budget"
+        )
+
+        // Sparse whitespace-heavy lines must compact over-allocated baked arrays instead of leaking capacity
+        atlas.clearAtlas()
+        var sparseVerts: [TextVertexGPU] = []
+        for i in 0..<100 {
+            let sparse = String(format: "%04d", i) + String(repeating: " ", count: 240)
+            sparseVerts.removeAll(keepingCapacity: true)
+            _ = atlas.appendGlyphQuads(
+                text: sparse,
+                xPt: 0, yPt: 0,
+                role: .mono, sizePt: 13,
+                color: SIMD4<Float>(1, 1, 1, 1),
+                clipPx: .zero, scale: 2.0,
+                into: &sparseVerts
+            )
+        }
+        XCTAssertLessThan(
+            atlas.bakedQuadCount,
+            2000,
+            "Sparse whitespace-heavy lines must compact baked quad arrays rather than retaining 244-slot capacities"
         )
 
         // 4. Pre-baked glyph quads re-bake with fresh UVs after clearAtlas() + repacking and scale transitions.
@@ -1008,6 +1035,12 @@ final class MetalEnduranceBenchTests: XCTestCase {
         } else {
             XCTFail("Expected row A in cyclic lineage output")
         }
+        if let rowB = cyclicRows.first(where: { $0.session.id == "B" }) {
+            XCTAssertEqual(rowB.totalChildCount, 0, "Cyclic child B must report 0 descendants in the emitted forest")
+            XCTAssertEqual(rowB.runningChildCount, 0, "Cyclic child B must report 0 running descendants")
+        } else {
+            XCTFail("Expected row B in cyclic lineage output")
+        }
 
         // Verify syntax highlighter returns consistent spans, handles CRLF/NBSP extensions, and preserves exact UTF-16
         let swiftLine = "public func render(frame: Int) -> Bool { return frame > 0 } // comment"
@@ -1035,6 +1068,19 @@ final class MetalEnduranceBenchTests: XCTestCase {
             let spans = DiffSyntaxHighlighter.tokenize(line: "let v\(i) = \(i) + \"str_\(i)\"", fileExtension: "swift")
             XCTAssertFalse(spans.isEmpty)
         }
+
+        // Streaming growing JSON array prefixes must stay strictly within the global byte budget
+        var growingJSON = "["
+        for i in 1...512 {
+            growingJSON += (i == 1 ? "\(i)" : ", \(i)")
+            let spans = DiffSyntaxHighlighter.tokenize(line: growingJSON + "]", fileExtension: "json")
+            XCTAssertFalse(spans.isEmpty)
+        }
+        XCTAssertLessThanOrEqual(
+            DiffSyntaxHighlighter.cachedTokenBytes,
+            DiffSyntaxHighlighter.maxCachedTokenBytes,
+            "Global syntax token cache must enforce retained-byte budget on growing streaming lines"
+        )
 
         // Verify DiffsView strips exactly one ASCII marker scalar without discarding a following combining mark
         if let device = MTLCreateSystemDefaultDevice() {

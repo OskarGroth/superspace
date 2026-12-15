@@ -106,61 +106,64 @@ public enum SidebarView {
             }
         }
 
-        // Guard against any cyclic parent references by promoting unvisited cycle nodes to roots.
+        // Build a single acyclic spanning forest first (promoting unvisited cycle nodes to roots)
+        // so both subtree aggregates and emitted descendant rows follow the exact same cycle-free edges.
         var reachable = Set<String>()
         reachable.reserveCapacity(sessions.count)
-        func markReachable(_ id: String) {
-            guard reachable.insert(id).inserted else { return }
+        var forestChildrenByParent: [String: [SessionItem]] = [:]
+        forestChildrenByParent.reserveCapacity(childrenByParent.count)
+
+        func buildForest(from id: String) {
+            var accepted: [SessionItem] = []
             for child in childrenByParent[id] ?? [] {
-                markReachable(child.id)
+                guard reachable.insert(child.id).inserted else { continue }
+                accepted.append(child)
+                buildForest(from: child.id)
+            }
+            if !accepted.isEmpty {
+                forestChildrenByParent[id] = accepted
             }
         }
-        for r in roots { markReachable(r.id) }
-        for s in sessions where !reachable.contains(s.id) {
-            roots.append(s)
-            markReachable(s.id)
+        var acceptedRoots: [SessionItem] = []
+        acceptedRoots.reserveCapacity(roots.count)
+        for r in roots where reachable.insert(r.id).inserted {
+            acceptedRoots.append(r)
+            buildForest(from: r.id)
+        }
+        for s in sessions where reachable.insert(s.id).inserted {
+            acceptedRoots.append(s)
+            buildForest(from: s.id)
         }
 
-        // Memoized O(N) subtree aggregation (breaks cyclic edges BEFORE counting and skips caching cyclic frames).
+        // Memoized O(N) subtree aggregation exclusively over the acyclic spanning forest.
         typealias SubtreeStat = (anyAttention: Bool, runningDescendants: Int, totalDescendants: Int)
         var statsMemo: [String: SubtreeStat] = [:]
         statsMemo.reserveCapacity(sessions.count)
-        var visiting = Set<String>()
 
-        func subtreeStats(_ id: String) -> (stat: SubtreeStat, hitCycle: Bool) {
-            if let cached = statsMemo[id] { return (cached, false) }
-            guard visiting.insert(id).inserted else { return ((false, 0, 0), true) }
+        func subtreeStats(_ id: String) -> SubtreeStat {
+            if let cached = statsMemo[id] { return cached }
             let node = byId[id]
             var anyAttn = node?.needsAttention ?? false
             var running = 0
             var total = 0
-            var sawCycle = false
-            for child in childrenByParent[id] ?? [] {
-                if visiting.contains(child.id) {
-                    sawCycle = true
-                    continue
-                }
+            for child in forestChildrenByParent[id] ?? [] {
                 total += 1
                 if child.status == "working" { running += 1 }
-                let (sub, childCycle) = subtreeStats(child.id)
-                if childCycle { sawCycle = true }
+                let sub = subtreeStats(child.id)
                 if sub.anyAttention { anyAttn = true }
                 running += sub.runningDescendants
                 total += sub.totalDescendants
             }
-            visiting.remove(id)
             let result: SubtreeStat = (anyAttn, running, total)
-            if !sawCycle {
-                statsMemo[id] = result
-            }
-            return (result, sawCycle)
+            statsMemo[id] = result
+            return result
         }
 
         var urgentRoots: [(SessionItem, Int, Int, Bool)] = []
         var normalRoots: [(SessionItem, Int, Int, Bool)] = []
-        normalRoots.reserveCapacity(roots.count)
-        for root in roots {
-            let stats = subtreeStats(root.id).stat
+        normalRoots.reserveCapacity(acceptedRoots.count)
+        for root in acceptedRoots {
+            let stats = subtreeStats(root.id)
             if stats.anyAttention {
                 urgentRoots.append((root, stats.runningDescendants, stats.totalDescendants, stats.anyAttention))
             } else {
@@ -170,14 +173,11 @@ public enum SidebarView {
 
         var rows: [SidebarSessionRow] = []
         rows.reserveCapacity(sessions.count)
-        var emitted = Set<String>()
-        emitted.reserveCapacity(sessions.count)
 
         func appendDescendants(of parentId: String, depth: Int) {
-            let kids = childrenByParent[parentId] ?? []
+            let kids = forestChildrenByParent[parentId] ?? []
             for (idx, child) in kids.enumerated() {
-                guard emitted.insert(child.id).inserted else { continue }
-                let childStats = subtreeStats(child.id).stat
+                let childStats = subtreeStats(child.id)
                 rows.append(SidebarSessionRow(
                     session: child,
                     depth: depth,
@@ -186,7 +186,7 @@ public enum SidebarView {
                     isCollapsed: false,
                     hasAttentionInSubtree: childStats.anyAttention,
                     isReview: child.reviewOf != nil,
-                    isLastChild: idx == kids.count - 1 && (childrenByParent[child.id]?.isEmpty != false),
+                    isLastChild: idx == kids.count - 1 && (forestChildrenByParent[child.id]?.isEmpty != false),
                     needsAttention: child.needsAttention
                 ))
                 appendDescendants(of: child.id, depth: depth + 1)
@@ -194,7 +194,6 @@ public enum SidebarView {
         }
 
         for (root, runningCount, totalCount, anyAttn) in urgentRoots + normalRoots {
-            guard emitted.insert(root.id).inserted else { continue }
             let isCollapsed = (totalCount > 0 && collapsedRootIds.contains(root.id))
             rows.append(SidebarSessionRow(
                 session: root,

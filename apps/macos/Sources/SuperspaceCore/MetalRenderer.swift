@@ -482,9 +482,12 @@ public final class MetalRenderer {
 
         if let outPath = captureToPNGPath, let cap = captureTex {
             cmdBuf.waitUntilCompleted()
-            saveBGRA8TextureToPNG(texture: cap, path: outPath)
-            // Release transient shared capture target immediately after PNG write so windowed sessions don't pin 20MB+.
+            // Release transient shared capture target immediately after readback attempt so windowed sessions don't pin 20MB+.
             captureTex = nil
+            guard cmdBuf.status == .completed else {
+                return false
+            }
+            saveBGRA8TextureToPNG(texture: cap, path: outPath)
         }
 
         return true
@@ -544,6 +547,10 @@ public final class MetalRenderer {
 
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
+        guard cmdBuf.status == .completed else {
+            lastOffscreenGpuMs = 0.0
+            return nil
+        }
         lastOffscreenGpuMs = (cmdBuf.gpuEndTime > cmdBuf.gpuStartTime)
             ? (cmdBuf.gpuEndTime - cmdBuf.gpuStartTime) * 1000.0
             : 0.0
@@ -656,7 +663,13 @@ public final class MetalRenderer {
         guard let batchRanges = uploadLayerBuffers(slot: currentSlot) else {
             return (false, false)
         }
-        ringSlot = (ringSlot + 1) % 3
+
+        var pendingSwiftUICompletions: [() -> Void] = []
+        func abortFrame() -> (Bool, Bool) {
+            for done in pendingSwiftUICompletions { done() }
+            pendingSwiftUICompletions.removeAll(keepingCapacity: false)
+            return (false, false)
+        }
 
         let glassBandsPx = scene.glassBandsPx
         let scale = scene.scale
@@ -779,6 +792,7 @@ public final class MetalRenderer {
                     renderedContoursThisFrame = true
                 } else {
                     lastContoursTargetGeneration = 0
+                    return abortFrame()
                 }
             }
         }
@@ -848,9 +862,7 @@ public final class MetalRenderer {
                let expectedKey = scene.swiftuiExpectedRunKey,
                let swFrame = self.swiftuiProvider?.acquireFrameForGPU(expectedRunKey: expectedKey) {
                 drawArtifactQuad(sw, sceneMode: 4, texture: swFrame.texture)
-                cmdBuf.addCompletedHandler { _ in
-                    swFrame.onGPUComplete()
-                }
+                pendingSwiftUICompletions.append(swFrame.onGPUComplete)
             }
 
             if let ss = scene.shaderSlotGeo, ss.opacity > 0.01 {
@@ -950,7 +962,7 @@ public final class MetalRenderer {
         let baseContentSceneTex = backdropAlpha >= 0.005 ? (contoursHalfTex ?? baseContentBlurTex) : fallbackGlassTex
         let overlayBlurForPass3 = backdropAlpha >= 0.005 ? activeBlurTex : fallbackGlassTex
         let overlaySceneForPass3 = backdropAlpha >= 0.005 ? activeSceneTex : fallbackGlassTex
-        encodeUnifiedCompositePass(
+        let primaryCompositeOK = encodeUnifiedCompositePass(
             cmdBuf: cmdBuf,
             dstTex: primaryDstTex,
             baseBlurTex: baseContentBlurTex,
@@ -967,9 +979,12 @@ public final class MetalRenderer {
             ranges: batchRanges,
             encodeBackdrop: encodeBackdropContent
         )
+        guard primaryCompositeOK else {
+            return abortFrame()
+        }
 
         if let presentTex = secondaryPresentTex {
-            encodeUnifiedCompositePass(
+            let presentCompositeOK = encodeUnifiedCompositePass(
                 cmdBuf: cmdBuf,
                 dstTex: presentTex,
                 baseBlurTex: baseContentBlurTex,
@@ -986,7 +1001,18 @@ public final class MetalRenderer {
                 ranges: batchRanges,
                 encodeBackdrop: encodeBackdropContent
             )
+            guard presentCompositeOK else {
+                return abortFrame()
+            }
         }
+
+        if !pendingSwiftUICompletions.isEmpty {
+            let completions = pendingSwiftUICompletions
+            cmdBuf.addCompletedHandler { _ in
+                for done in completions { done() }
+            }
+        }
+        ringSlot = (ringSlot + 1) % 3
         return (true, renderedContoursThisFrame)
     }
 
@@ -1211,7 +1237,7 @@ public final class MetalRenderer {
         slot: Int,
         ranges: [LayerRange],
         encodeBackdrop: (MTLRenderCommandEncoder, Int, Int, MTLScissorRect?) -> Void
-    ) {
+    ) -> Bool {
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = dstTex
         let needsTransparentClear = backdropAlpha < 1.0
@@ -1224,7 +1250,7 @@ public final class MetalRenderer {
                 : MTLClearColor(red: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
         }
         rp.colorAttachments[0].storeAction = .store
-        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else { return }
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else { return false }
 
         let dstW = dstTex.width
         let dstH = dstTex.height
@@ -1250,6 +1276,7 @@ public final class MetalRenderer {
         }
 
         enc.endEncoding()
+        return true
     }
 
     // MARK: - PNG Readback for Deterministic Visual Proofs
