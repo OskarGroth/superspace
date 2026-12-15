@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  DESKTOP_SCRIPTING_OPS,
   SUPERSPACE_TOOLS,
   type DesktopActionSpec,
   type DesktopElementRef,
@@ -33,10 +34,15 @@ import {
 } from '../server/agentTools.ts';
 import { Db } from '../server/db.ts';
 import {
+  computeAxDiffSummary,
   consumeEphemeralImageFile,
   DesktopAgentController,
   DesktopBridgeServer,
   desktopExecSocketPath,
+  DesktopStoryboardStore,
+  MAX_SCRIPTING_OUTPUT_BYTES,
+  MAX_STORYBOARD_ENTRIES_PER_SESSION,
+  sanitizeScriptingOutput,
   type DesktopBridgeActParams,
   type DesktopBridgeActResult,
   type DesktopBridgeDriver,
@@ -46,6 +52,7 @@ import {
 import {
   classifyAlwaysConfirmAction,
   DEFAULT_DESKTOP_GRANT_TTL_MS,
+  DESKTOP_SCRIPTING_BUNDLE_MAP,
   DesktopControlError,
   DesktopGrantStore,
   DesktopSafetyGate,
@@ -56,6 +63,13 @@ import {
 } from '../server/desktopGrants.ts';
 import type { Driver } from '../server/driver.ts';
 import { Messaging } from '../server/messaging.ts';
+import {
+  initialState as initialStreamState,
+  pendingRequestRevision,
+  pendingRequiresBiometric,
+  publicState as publicStreamState,
+  reduce as reduceStreamLine,
+} from '../server/streamState.ts';
 
 const dirs: string[] = [];
 const bridges: DesktopBridgeServer[] = [];
@@ -2113,9 +2127,64 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
         }),
       });
       expect(issuedRes.status).toBe(200);
-      const { grant } = (await issuedRes.json()) as { grant: { id: string; posture: string } };
+      const { grant } = (await issuedRes.json()) as {
+        grant: { id: string; posture: string; allowFocusEscalation?: boolean };
+      };
       expect(grant.id).toMatch(/^dgrant-/);
       expect(grant.posture).toBe('app');
+      expect(grant.allowFocusEscalation).toBeUndefined();
+
+      // 7b. PATCH /api/desktop/grants/:id requires pairing-key auth, validates boolean, and toggles allowFocusEscalation
+      const unauthPatch = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', origin },
+        body: JSON.stringify({ allowFocusEscalation: true }),
+      });
+      expect(unauthPatch.status).toBe(401);
+
+      const badPatch = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ allowFocusEscalation: 'yes' }),
+      });
+      expect(badPatch.status).toBe(400);
+
+      const patchOn = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ allowFocusEscalation: true }),
+      });
+      expect(patchOn.status).toBe(200);
+      const patchedOn = (await patchOn.json()) as { grant: { id: string; allowFocusEscalation: boolean } };
+      expect(patchedOn.grant.allowFocusEscalation).toBe(true);
+
+      const statusAfterPatch = (await fetch(`${origin}/api/desktop/status?sessionId=${encodeURIComponent(created.id)}`, {
+        headers: { 'x-superspace-key': secret },
+      }).then((r) => r.json())) as { grants: Array<{ id: string; allowFocusEscalation?: boolean }> };
+      expect(statusAfterPatch.grants[0]?.allowFocusEscalation).toBe(true);
+
+      const patchOff = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ allowFocusEscalation: false }),
+      });
+      expect(patchOff.status).toBe(200);
+      expect(((await patchOff.json()) as { grant: { allowFocusEscalation: boolean } }).grant.allowFocusEscalation).toBe(false);
+
+      // 7c. GET /api/desktop/storyboard requires pairing-key auth & valid sessionId
+      const unauthStory = await fetch(`${origin}/api/desktop/storyboard?sessionId=${encodeURIComponent(created.id)}`);
+      expect(unauthStory.status).toBe(401);
+
+      const badStory = await fetch(`${origin}/api/desktop/storyboard`, {
+        headers: { 'x-superspace-key': secret },
+      });
+      expect(badStory.status).toBe(400);
+
+      const storyRes = await fetch(`${origin}/api/desktop/storyboard?sessionId=${encodeURIComponent(created.id)}`, {
+        headers: { 'x-superspace-key': secret },
+      });
+      expect(storyRes.status).toBe(200);
+      expect(await storyRes.json()).toEqual({ sessionId: created.id, entries: [] });
 
       // 8. Instant revoke via DELETE /api/desktop/grants/:id
       const delRes = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
@@ -2123,6 +2192,12 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
         headers: { origin, 'x-superspace-key': secret },
       });
       expect(delRes.status).toBe(200);
+      const patchRevoked = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ allowFocusEscalation: true }),
+      });
+      expect(patchRevoked.status).toBe(404);
       const delAgain = await fetch(`${origin}/api/desktop/grants/${encodeURIComponent(grant.id)}`, {
         method: 'DELETE',
         headers: { origin, 'x-superspace-key': secret },
@@ -2179,4 +2254,633 @@ describe('Human-only /api/desktop/* HTTP endpoints & SUPERSPACE_STATE_DIR isolat
       });
     }
   }, 30_000);
+});
+
+describe('Embodied Desktop Phase 2: Focus escalation, Tier-0 scripting & Honest Storyboard', () => {
+  it('enforces Tier-0 scripting allowlist and exact bundleId matching (fails closed on mismatch or arbitrary script)', async () => {
+    const gate = new DesktopSafetyGate();
+    expect(DESKTOP_SCRIPTING_OPS).toEqual(['finder_selection', 'safari_current_tab', 'notes_list', 'calendar_today']);
+    expect(DESKTOP_SCRIPTING_BUNDLE_MAP).toEqual({
+      finder_selection: 'com.apple.finder',
+      safari_current_tab: 'com.apple.Safari',
+      notes_list: 'com.apple.Notes',
+      calendar_today: 'com.apple.iCal',
+    });
+
+    // Safari scripting succeeds on com.apple.Safari (case-insensitive)
+    const okSafari = gate.validateAndGateActions({
+      permissionMode: 'default',
+      grantPosture: 'app',
+      grantBundleId: 'COM.APPLE.SAFARI',
+      actions: [{ type: 'scripting', op: 'safari_current_tab', summary: 'Read current Safari tab URL and title' }],
+    });
+    expect(okSafari.actions).toEqual([
+      { type: 'scripting', op: 'safari_current_tab', summary: 'Read current Safari tab URL and title' },
+    ]);
+
+    // Fails closed on mismatched bundleId (Notes grant trying safari_current_tab)
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'super',
+        grantPosture: 'app',
+        grantBundleId: 'com.apple.Notes',
+        actions: [{ type: 'scripting', op: 'safari_current_tab', summary: 'Read Safari tab via Notes grant' }],
+      }),
+    ).toThrow(DesktopControlError);
+    try {
+      gate.validateAndGateActions({
+        permissionMode: 'super',
+        grantPosture: 'app',
+        grantBundleId: 'com.apple.Notes',
+        actions: [{ type: 'scripting', op: 'safari_current_tab', summary: 'Read Safari tab via Notes grant' }],
+      });
+    } catch (err) {
+      expect(err).toMatchObject({ status: 403, code: 'scripting_bundle_mismatch' });
+    }
+
+    // Fails closed when bundleId is missing
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'auto',
+        grantPosture: 'app',
+        actions: [{ type: 'scripting', op: 'finder_selection', summary: 'Read Finder selection' }],
+      }),
+    ).toThrow(/com\.apple\.finder/);
+
+    // Rejects unknown op or arbitrary script fields
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'super',
+        grantPosture: 'app',
+        grantBundleId: 'com.apple.Safari',
+        actions: [{ type: 'scripting', op: 'run_applescript', summary: 'Run arbitrary script' }],
+      }),
+    ).toThrow(/scripting op must be one of/);
+
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'super',
+        grantPosture: 'app',
+        grantBundleId: 'com.apple.Safari',
+        actions: [
+          {
+            type: 'scripting',
+            op: 'safari_current_tab',
+            script: 'tell application "Terminal" to do script "rm -rf /"',
+            summary: 'Sneak arbitrary AppleScript',
+          },
+        ],
+      }),
+    ).toThrow(/arbitrary scripting code is forbidden/);
+
+    // Rejected in plan mode and guide posture
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'plan',
+        grantPosture: 'app',
+        grantBundleId: 'com.apple.Safari',
+        actions: [{ type: 'scripting', op: 'safari_current_tab', summary: 'Read Safari tab in plan mode' }],
+      }),
+    ).toThrow(/Plan permission mode/);
+
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'super',
+        grantPosture: 'guide',
+        grantBundleId: 'com.apple.Safari',
+        actions: [{ type: 'scripting', op: 'safari_current_tab', summary: 'Read Safari tab in guide posture' }],
+      }),
+    ).toThrow(/guide/);
+
+    // End-to-end via DesktopAgentController: returns redacted structured output and records observation storyboard entry
+    const grants = new DesktopGrantStore();
+    const now = 1_700_000_500_000;
+    const safariGrant = grants.grant({
+      sessionId: 'sess-script',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Safari',
+      bundleId: 'com.apple.Safari',
+      pid: 3100,
+      windowId: 88,
+      now,
+    });
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: false },
+        },
+      ],
+      isConnected: (d) => d === 'mac-studio',
+      listTargets: async () => [],
+      observe: async () => {
+        throw new Error('observe not expected for Tier-0 scripting');
+      },
+      act: async (params) => ({
+        executedCount: 1,
+        summaries: params.actions.map((a) => a.summary),
+        scriptingOutput: {
+          title: 'Superspace PR #15',
+          url: 'https://github.com/OskarGroth/superspace/pull/15',
+          api_key: 'sk-secret-must-redact-1234567890',
+        },
+      }),
+    };
+    const controller = new DesktopAgentController({ grants, bridge, nowFn: () => now });
+    const res = await controller.act('sess-script', 'default', {
+      grantId: safariGrant.id,
+      actions: [{ type: 'scripting', op: 'safari_current_tab', summary: 'Read active Safari tab' }],
+    });
+    expect(res.error).toBeUndefined();
+    const parsed = JSON.parse(res.text) as {
+      ok: boolean;
+      scriptingOutput: { title: string; url: string; api_key: string };
+      scriptingOutputs: Array<{ op: string; output: unknown }>;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.scriptingOutput).toEqual({
+      title: 'Superspace PR #15',
+      url: 'https://github.com/OskarGroth/superspace/pull/15',
+      api_key: '[redacted]',
+    });
+    expect(parsed.scriptingOutputs).toHaveLength(1);
+    expect(parsed.scriptingOutputs[0]?.op).toBe('safari_current_tab');
+
+    const story = controller.storyboard.list('sess-script');
+    expect(story).toHaveLength(1);
+    expect(story[0]).toMatchObject({
+      kind: 'observation',
+      reversibility: 'none',
+      appName: 'Safari',
+      ok: true,
+    });
+    expect(story[0]?.summary).toContain('safari_current_tab');
+  });
+
+  it('enforces focus escalation Ask vs Auto/Super contract, Always-Confirm/Hard-Deny even in Super, and frameId forwarding', async () => {
+    const gate = new DesktopSafetyGate();
+
+    // Blocked in plan mode and guide posture even with allowFocusEscalation: true
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'plan',
+        grantPosture: 'app',
+        allowFocusEscalation: true,
+        actions: [{ type: 'request_focus_escalation', action: 'click', x: 40, y: 50, summary: 'Click Filter button' }],
+      }),
+    ).toThrow(/Plan permission mode/);
+
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'super',
+        grantPosture: 'guide',
+        allowFocusEscalation: true,
+        actions: [{ type: 'request_focus_escalation', action: 'click', x: 40, y: 50, summary: 'Click Filter button' }],
+      }),
+    ).toThrow(/guide/);
+
+    // Blocked in Ask ('default') and acceptEdits when allowFocusEscalation is false/undefined
+    for (const mode of ['default', 'acceptEdits'] as PermissionMode[]) {
+      let caught: unknown;
+      try {
+        gate.validateAndGateActions({
+          permissionMode: mode,
+          grantPosture: 'app',
+          allowFocusEscalation: false,
+          actions: [{ type: 'request_focus_escalation', action: 'click', x: 40, y: 50, summary: 'Click Filter button' }],
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DesktopControlError);
+      expect(caught).toMatchObject({
+        status: 403,
+        code: 'needs_focus_escalation_approval',
+      });
+    }
+
+    // Allowed in Ask ('default') once allowFocusEscalation === true
+    const askAllowed = gate.validateAndGateActions({
+      permissionMode: 'default',
+      grantPosture: 'app',
+      allowFocusEscalation: true,
+      actions: [{ type: 'request_focus_escalation', action: 'type', x: 40, y: 50, text: 'hello', summary: 'Type filter text' }],
+    });
+    expect(askAllowed.actions).toHaveLength(1);
+
+    // Allowed in Auto and Super for benign actions without allowFocusEscalation
+    for (const mode of ['auto', 'super'] as PermissionMode[]) {
+      const allowed = gate.validateAndGateActions({
+        permissionMode: mode,
+        grantPosture: 'app',
+        allowFocusEscalation: false,
+        actions: [{ type: 'request_focus_escalation', action: 'click', x: 100, y: 200, summary: 'Click sidebar tab' }],
+      });
+      expect(allowed.actions).toHaveLength(1);
+    }
+
+    // STILL blocked for Always-Confirm & Hard-Deny EVEN in Super mode with allowFocusEscalation: true!
+    for (const dangerous of [
+      { action: { type: 'request_focus_escalation' as const, action: 'click' as const, x: 10, y: 20, summary: 'Click Submit Payment' } },
+      { action: { type: 'request_focus_escalation' as const, action: 'click' as const, x: 10, y: 20, summary: 'Delete workspace' } },
+      { action: { type: 'request_focus_escalation' as const, action: 'click' as const, x: 10, y: 20, summary: 'Send email now' } },
+      { action: { type: 'request_focus_escalation' as const, action: 'click' as const, x: 10, y: 20, summary: 'Quit application' } },
+      {
+        action: { type: 'request_focus_escalation' as const, action: 'click' as const, ref: 1, summary: 'Click primary button' },
+        ctx: { role: 'AXButton', name: 'Pay $49 Now' },
+      },
+    ]) {
+      expect(() =>
+        gate.validateAndGateActions({
+          permissionMode: 'super',
+          grantPosture: 'app',
+          allowFocusEscalation: true,
+          actions: [dangerous.action],
+          resolveElement: () => dangerous.ctx,
+        }),
+      ).toThrow(/Always-Confirm/);
+    }
+
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'super',
+        grantPosture: 'app',
+        allowFocusEscalation: true,
+        actions: [{ type: 'request_focus_escalation', action: 'type', ref: 2, text: 'secret', summary: 'Type into field' }],
+        resolveElement: () => ({ role: 'AXSecureTextField', name: '[redacted]' }),
+      }),
+    ).toThrow(/Hard-denied/);
+
+    // Bounds checks: text > 500, missing target, missing text for type
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'auto',
+        grantPosture: 'app',
+        actions: [{ type: 'request_focus_escalation', action: 'type', x: 1, y: 1, text: 'x'.repeat(501), summary: 'Type too much' }],
+      }),
+    ).toThrow(/500/);
+
+    expect(() =>
+      gate.validateAndGateActions({
+        permissionMode: 'auto',
+        grantPosture: 'app',
+        actions: [{ type: 'request_focus_escalation', action: 'click', summary: 'Missing coordinates and ref' }],
+      }),
+    ).toThrow(/valid ref or finite non-negative x and y/);
+
+    // End-to-end controller: ref requires prior observe, forwards effectiveFrameId, and records external_action
+    const grants = new DesktopGrantStore();
+    const now = 1_700_000_600_000;
+    const grant = grants.grant({
+      sessionId: 'sess-esc',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Linear',
+      bundleId: 'com.linear',
+      pid: 4200,
+      windowId: 91,
+      now,
+    });
+    const seenActs: Array<{ frameId?: string; action: DesktopActionSpec }> = [];
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (d) => d === 'mac-studio',
+      listTargets: async () => [],
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-esc-1',
+          displayTimeMs: now,
+          deviceId: params.deviceId,
+          pid: params.pid ?? 4200,
+          windowId: params.windowId,
+          axRevision: 7,
+          scaleFactor: 2,
+        },
+        elements: [{ n: 3, role: 'AXButton', name: 'New Issue', x: 50, y: 60, w: 90, h: 28, enabled: true }],
+      }),
+      act: async (params) => {
+        seenActs.push({ frameId: params.frameId, action: params.actions[0]! });
+        return {
+          executedCount: 1,
+          summaries: params.actions.map((a) => a.summary),
+          fence: {
+            frameId: 'fr-esc-2',
+            displayTimeMs: now + 50,
+            deviceId: params.deviceId,
+            pid: params.pid ?? 4200,
+            windowId: params.windowId,
+            axRevision: 8,
+            scaleFactor: 2,
+          },
+          elements: [
+            { n: 3, role: 'AXButton', name: 'New Issue', x: 50, y: 60, w: 90, h: 28, enabled: true },
+            { n: 4, role: 'AXTextField', name: 'Issue Title', x: 50, y: 120, w: 220, h: 30, enabled: true },
+          ],
+        };
+      },
+    };
+    const controller = new DesktopAgentController({ grants, bridge, nowFn: () => now });
+
+    // Blocked in Ask mode before setFocusEscalation
+    await expect(
+      controller.act('sess-esc', 'default', {
+        grantId: grant.id,
+        actions: [{ type: 'request_focus_escalation', action: 'click', ref: 3, summary: 'Click New Issue' }],
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'needs_focus_escalation_approval' });
+
+    // Upgrade grant via human-only setFocusEscalation
+    const updated = grants.setFocusEscalation(grant.id, true, now);
+    expect(updated?.allowFocusEscalation).toBe(true);
+
+    // Still fails closed with 409 / stale_target until desktop_observe populates frameId for ref
+    await expect(
+      controller.act('sess-esc', 'default', {
+        grantId: grant.id,
+        actions: [{ type: 'request_focus_escalation', action: 'click', ref: 3, summary: 'Click New Issue' }],
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'stale_target' });
+
+    await controller.observe('sess-esc', { grantId: grant.id });
+    const actRes = await controller.act('sess-esc', 'default', {
+      grantId: grant.id,
+      actions: [{ type: 'request_focus_escalation', action: 'click', ref: 3, summary: 'Click New Issue' }],
+    });
+    expect(actRes.error).toBeUndefined();
+    expect(seenActs).toHaveLength(1);
+    expect(seenActs[0]?.frameId).toBe('fr-esc-1');
+
+    const story = controller.storyboard.list('sess-esc');
+    expect(story).toHaveLength(2);
+    expect(story[0]).toMatchObject({ kind: 'observation', reversibility: 'none', frameId: 'fr-esc-1', ok: true });
+    expect(story[1]).toMatchObject({
+      kind: 'external_action',
+      reversibility: 'irreversible_external',
+      frameId: 'fr-esc-2',
+      ok: true,
+    });
+    expect(story[1]?.axDiffSummary).toContain('+1 added, -0 removed');
+    expect(story[1]?.axDiffSummary).toContain('+Issue Title');
+  });
+
+  it('maintains bounded honest storyboard ring, scrubbed AX diff summaries, and zero binary image bytes', async () => {
+    // 1. Ring buffer caps at 50 entries per session and clears cleanly
+    const store = new DesktopStoryboardStore();
+    for (let i = 0; i < MAX_STORYBOARD_ENTRIES_PER_SESSION + 10; i++) {
+      store.record({
+        sessionId: 'sess-ring',
+        grantId: 'dgrant-1',
+        at: 1_700_000_000_000 + i,
+        kind: i % 2 === 0 ? 'observation' : 'external_action',
+        reversibility: i % 2 === 0 ? 'none' : 'irreversible_external',
+        appName: 'Notes',
+        summary: `Step ${i}`,
+        ok: true,
+      });
+    }
+    const entries = store.list('sess-ring');
+    expect(entries).toHaveLength(MAX_STORYBOARD_ENTRIES_PER_SESSION);
+    expect(entries[0]?.summary).toBe('Step 10');
+    expect(entries[entries.length - 1]?.summary).toBe(`Step ${MAX_STORYBOARD_ENTRIES_PER_SESSION + 9}`);
+    store.clear('sess-ring');
+    expect(store.list('sess-ring')).toHaveLength(0);
+
+    // 2. computeAxDiffSummary redacts secrets, caps at 5 labels and <= 240 chars
+    const prevEls: DesktopElementRef[] = [
+      { n: 1, role: 'AXButton', name: 'Draft', x: 0, y: 0, w: 50, h: 20 },
+      { n: 2, role: 'AXStaticText', name: 'Old Item', x: 0, y: 20, w: 80, h: 20 },
+    ];
+    const nextEls: DesktopElementRef[] = [
+      { n: 1, role: 'AXButton', name: 'Draft', x: 0, y: 0, w: 50, h: 20 },
+      { n: 2, role: 'AXStaticText', name: 'API_KEY=sk-1234567890abcdef1234567890', x: 0, y: 20, w: 80, h: 20 },
+      { n: 3, role: 'AXSecureTextField', name: 'my-super-password', x: 0, y: 40, w: 80, h: 20 },
+      { n: 4, role: 'AXButton', name: 'Label Three', x: 0, y: 60, w: 80, h: 20 },
+      { n: 5, role: 'AXButton', name: 'Label Four', x: 0, y: 80, w: 80, h: 20 },
+      { n: 6, role: 'AXButton', name: 'Label Five', x: 0, y: 100, w: 80, h: 20 },
+      { n: 7, role: 'AXButton', name: 'Label Six Should Be Capped', x: 0, y: 120, w: 80, h: 20 },
+    ];
+    const diff = computeAxDiffSummary(prevEls, nextEls);
+    expect(diff).toBeDefined();
+    expect(diff!.length).toBeLessThanOrEqual(240);
+    expect(diff).toContain('+6 added, -1 removed');
+    expect(diff).not.toContain('sk-1234567890abcdef1234567890');
+    expect(diff).not.toContain('my-super-password');
+    expect(diff).not.toContain('Label Six Should Be Capped');
+
+    // 3. Consecutive observe + act distinguish observation vs external_action and store zero binary bytes
+    const grants = new DesktopGrantStore();
+    let now = 1_700_000_700_000;
+    const g = grants.grant({
+      sessionId: 'sess-story',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 5100,
+      windowId: 12,
+      now,
+    });
+    let obsCount = 0;
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (d) => d === 'mac-studio',
+      listTargets: async () => [],
+      observe: async (params) => {
+        obsCount += 1;
+        return {
+          fence: {
+            frameId: `fr-story-${obsCount}`,
+            displayTimeMs: now,
+            deviceId: params.deviceId,
+            pid: params.pid ?? 5100,
+            windowId: params.windowId,
+            axRevision: obsCount,
+            scaleFactor: 2,
+          },
+          elements:
+            obsCount === 1
+              ? [{ n: 1, role: 'AXButton', name: 'New Note', x: 10, y: 10, w: 80, h: 24 }]
+              : [
+                  { n: 1, role: 'AXButton', name: 'New Note', x: 10, y: 10, w: 80, h: 24 },
+                  { n: 2, role: 'AXStaticText', name: 'Saved Banner', x: 10, y: 40, w: 120, h: 24 },
+                ],
+          image: { mimeType: 'image/png', data: PNG_B64, frameId: `fr-story-${obsCount}`, width: 800, height: 600 },
+        };
+      },
+      act: async (params) => ({
+        executedCount: 1,
+        summaries: params.actions.map((a) => a.summary),
+        assertionPassed: true,
+        image: { mimeType: 'image/png', data: PNG_B64, width: 800, height: 600 },
+      }),
+    };
+    const controller = new DesktopAgentController({ grants, bridge, nowFn: () => now });
+    await controller.observe('sess-story', { grantId: g.id });
+    now += 100;
+    await controller.act('sess-story', 'default', {
+      grantId: g.id,
+      actions: [
+        { type: 'callout', kind: 'ring', x: 20, y: 20, summary: 'Highlight New Note' },
+        { type: 'el_press', ref: 1, summary: 'Click New Note' },
+        { type: 'assert_text', contains: 'New Note', summary: 'Verify note text' },
+      ],
+    });
+    now += 100;
+    await controller.observe('sess-story', { grantId: g.id });
+
+    const story = controller.storyboard.list('sess-story');
+    expect(story.map((e) => [e.kind, e.reversibility, e.ok])).toEqual([
+      ['observation', 'none', true],
+      ['observation', 'none', true], // callout
+      ['external_action', 'irreversible_external', true], // el_press
+      ['observation', 'none', true], // assert_text
+      ['observation', 'none', true], // second observe
+    ]);
+    expect(story[4]?.axDiffSummary).toContain('+1 added, -0 removed (+Saved Banner)');
+    // Zero binary image bytes stored anywhere in storyboard or review evidence!
+    expect(JSON.stringify(story)).not.toContain(PNG_B64);
+    const evidence = controller.getReviewEvidence('sess-story');
+    expect(evidence.entries).toHaveLength(5);
+    expect(JSON.stringify(evidence)).not.toContain(PNG_B64);
+
+    // 4. clearSession cleans up storyboard records and cached elements for that session only
+    controller.clearSession('sess-story');
+    expect(controller.storyboard.list('sess-story')).toHaveLength(0);
+    expect(controller.getReviewEvidence('sess-story').entries).toHaveLength(0);
+  });
+
+  it('enforces tight scriptingOutput contract, deep recursive secret redaction, and rejects unbounded/invalid payloads', () => {
+    // Plain string with Bearer token & URL credentials
+    expect(
+      sanitizeScriptingOutput('Tab https://alice:hunter2@example.com/app Bearer supersecretbearer12345'),
+    ).toBe('Tab https://[redacted]@example.com/app [redacted]');
+
+    // Array of strings (e.g. finder_selection) with embedded sk- key
+    expect(
+      sanitizeScriptingOutput(['/Users/oskar/notes.md', 'sk-1234567890abcdef1234567890']),
+    ).toEqual(['/Users/oskar/notes.md', '[redacted]']);
+
+    // Shallow object with array of shallow records (e.g. notes_list / calendar_today)
+    const sanitizedNotes = sanitizeScriptingOutput({
+      source: 'Notes',
+      items: [
+        {
+          title: 'Sprint Plan ghp_1234567890abcdef1234567890',
+          api_key: 'plain-key-should-redact',
+          pinned: true,
+          count: 3,
+        },
+      ],
+    });
+    expect(sanitizedNotes).toEqual({
+      source: 'Notes',
+      items: [
+        {
+          title: 'Sprint Plan [redacted]',
+          api_key: '[redacted]',
+          pinned: true,
+          count: 3,
+        },
+      ],
+    });
+
+    // Rejects deeply nested objects, non-finite numbers, oversized arrays, and oversized byte payloads
+    expect(() => sanitizeScriptingOutput({ a: { nested: { deep: 'bad' } } })).toThrow(DesktopControlError);
+    expect(() => sanitizeScriptingOutput({ bad: Number.NaN })).toThrow(DesktopControlError);
+    expect(() => sanitizeScriptingOutput(Array.from({ length: 101 }, (_, i) => `item-${i}`))).toThrow(
+      DesktopControlError,
+    );
+    expect(() =>
+      sanitizeScriptingOutput(
+        Array.from({ length: 20 }, () => 'x'.repeat(Math.ceil(MAX_SCRIPTING_OUTPUT_BYTES / 10))),
+      ),
+    ).toThrow(DesktopControlError);
+  });
+
+  it('sets PendingRequest.requiresBiometric for irreversible/Always-Confirm desktop approvals and binds it into revision', () => {
+    const s = initialStreamState();
+    const now = 1_700_000_800_000;
+
+    // 1. Irreversible external desktop_act permission sets requiresBiometric: true
+    reduceStreamLine(s, {
+      t: now,
+      dir: 'out',
+      msg: {
+        type: 'control_request',
+        request_id: 'req-bio-1',
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'mcp__superspace__desktop_act',
+          input: {
+            grantId: 'dgrant-1',
+            actions: [{ type: 'request_focus_escalation', action: 'click', x: 10, y: 20, summary: 'Click Filter' }],
+          },
+        },
+      },
+    });
+    const req1 = publicStreamState(s).pending.find((p) => p.requestId === 'req-bio-1');
+    expect(req1).toBeDefined();
+    expect(req1?.requiresBiometric).toBe(true);
+    expect(JSON.parse(JSON.stringify(req1))).toMatchObject({ requiresBiometric: true });
+
+    // Revision hash changes when requiresBiometric flips
+    const revTrue = pendingRequestRevision(s.runnerIncarnation, { ...req1!, requiresBiometric: true });
+    const revFalse = pendingRequestRevision(s.runnerIncarnation, { ...req1!, requiresBiometric: false });
+    expect(revTrue).not.toBe(revFalse);
+    expect(req1?.revision).toBe(revTrue);
+
+    // 2. Non-destructive read-only scripting action does NOT require biometric
+    reduceStreamLine(s, {
+      t: now + 10,
+      dir: 'out',
+      msg: {
+        type: 'control_request',
+        request_id: 'req-bio-2',
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'mcp__superspace__desktop_act',
+          input: {
+            grantId: 'dgrant-1',
+            actions: [{ type: 'scripting', op: 'safari_current_tab', summary: 'Read current tab' }],
+          },
+        },
+      },
+    });
+    const req2 = publicStreamState(s).pending.find((p) => p.requestId === 'req-bio-2');
+    expect(req2).toBeDefined();
+    expect(req2?.requiresBiometric).toBeUndefined();
+    expect(pendingRequiresBiometric(req2!)).toBe(false);
+
+    // 3. Explicit requires_biometric flag or desktop grant escalation sets requiresBiometric: true
+    reduceStreamLine(s, {
+      t: now + 20,
+      dir: 'out',
+      msg: {
+        type: 'control_request',
+        request_id: 'req-bio-3',
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'desktop_grant_escalation',
+          requires_biometric: true,
+          input: { grantId: 'dgrant-1', allowFocusEscalation: true },
+        },
+      },
+    });
+    const req3 = publicStreamState(s).pending.find((p) => p.requestId === 'req-bio-3');
+    expect(req3?.requiresBiometric).toBe(true);
+  });
 });

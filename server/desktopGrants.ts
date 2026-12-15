@@ -12,12 +12,21 @@
 import { randomUUID } from 'node:crypto';
 import {
   DESKTOP_CALLOUT_KINDS,
+  DESKTOP_SCRIPTING_OPS,
   type DesktopActionSpec,
   type DesktopCalloutKind,
   type DesktopGrantRecord,
   type DesktopPosture,
+  type DesktopScriptingOp,
   type PermissionMode,
 } from '../shared/types.ts';
+
+export const DESKTOP_SCRIPTING_BUNDLE_MAP: Readonly<Record<DesktopScriptingOp, string>> = {
+  finder_selection: 'com.apple.finder',
+  safari_current_tab: 'com.apple.Safari',
+  notes_list: 'com.apple.Notes',
+  calendar_today: 'com.apple.iCal',
+};
 
 export const DEFAULT_DESKTOP_GRANT_TTL_MS = 15 * 60_000;
 export const MIN_DESKTOP_GRANT_TTL_MS = 60_000;
@@ -140,6 +149,7 @@ export interface DesktopGrantInput {
   bundleId?: string;
   pid?: number;
   windowId?: number;
+  allowFocusEscalation?: boolean;
   ttlMs?: number;
   now?: number;
 }
@@ -231,6 +241,9 @@ export class DesktopGrantStore {
       ...(bundleId !== undefined ? { bundleId } : {}),
       ...(pid !== undefined ? { pid } : {}),
       ...(windowId !== undefined ? { windowId } : {}),
+      ...(typeof input.allowFocusEscalation === 'boolean'
+        ? { allowFocusEscalation: input.allowFocusEscalation }
+        : {}),
       grantedBy: 'human',
       createdAt: now,
       expiresAt: now + ttlMs,
@@ -257,6 +270,19 @@ export class DesktopGrantStore {
     if (!cleanId) return undefined;
     const g = this.grants.get(cleanId);
     if (!g || g.revokedAt !== undefined || now >= g.expiresAt) return undefined;
+    return { ...g };
+  }
+
+  /**
+   * Human-only upgrade/downgrade of explicit focus escalation approval on an active grant.
+   * Returns the updated grant record, or `undefined` if missing, expired, or revoked.
+   */
+  setFocusEscalation(grantId: string, allow: boolean, now = Date.now()): DesktopGrantRecord | undefined {
+    const cleanId = typeof grantId === 'string' ? grantId.trim() : '';
+    if (!cleanId) return undefined;
+    const g = this.grants.get(cleanId);
+    if (!g || g.revokedAt !== undefined || now >= g.expiresAt) return undefined;
+    g.allowFocusEscalation = Boolean(allow);
     return { ...g };
   }
 
@@ -377,8 +403,14 @@ export function classifyAlwaysConfirmAction(
   action: DesktopActionSpec,
   elementContext?: DesktopElementContext,
 ): DesktopActionClassification {
-  // Pure non-mutating visual guides and waits do not perform OS input.
-  if (action.type === 'callout' || action.type === 'wait' || action.type === 'wait_for_change' || action.type === 'assert_text') {
+  // Pure non-mutating visual guides, waits, and read-only Tier-0 scripting queries do not perform OS input.
+  if (
+    action.type === 'callout' ||
+    action.type === 'wait' ||
+    action.type === 'wait_for_change' ||
+    action.type === 'assert_text' ||
+    action.type === 'scripting'
+  ) {
     return { decision: 'allow' };
   }
 
@@ -401,8 +433,13 @@ export function classifyAlwaysConfirmAction(
     };
   }
 
-  // Always-Confirm for mutating input actions (el_press, el_type, el_focus, scroll).
-  if (action.type === 'el_press' || action.type === 'el_type' || action.type === 'el_focus') {
+  // Always-Confirm for mutating input actions (el_press, el_type, el_focus, request_focus_escalation).
+  if (
+    action.type === 'el_press' ||
+    action.type === 'el_type' ||
+    action.type === 'el_focus' ||
+    action.type === 'request_focus_escalation'
+  ) {
     for (const { re, category } of ALWAYS_CONFIRM_PATTERNS) {
       if (re.test(summary) || (elName && re.test(elName))) {
         return {
@@ -483,6 +520,8 @@ export class DesktopSafetyGate {
     actions: unknown;
     permissionMode: PermissionMode;
     grantPosture: DesktopPosture;
+    grantBundleId?: string;
+    allowFocusEscalation?: boolean;
     resolveElement?: (ref: number) => DesktopElementContext | undefined;
   }): { effectivePosture: 'guide' | 'app'; actions: DesktopActionSpec[] } {
     const effectivePosture = this.resolveEffectivePosture(opts.permissionMode, opts.grantPosture);
@@ -651,6 +690,102 @@ export class DesktopSafetyGate {
           };
           break;
         }
+        case 'scripting': {
+          if (
+            obj.script !== undefined ||
+            obj.code !== undefined ||
+            obj.source !== undefined ||
+            obj.appleScript !== undefined ||
+            obj.jxa !== undefined
+          ) {
+            throw new DesktopControlError(
+              400,
+              `Action #${i + 1}: arbitrary scripting code is forbidden; use only allowlisted scripting ops (${DESKTOP_SCRIPTING_OPS.join(', ')}).`,
+              'unsupported_scripting_op',
+            );
+          }
+          const op = typeof obj.op === 'string' ? obj.op.trim() : '';
+          if (!(DESKTOP_SCRIPTING_OPS as readonly string[]).includes(op)) {
+            throw new DesktopControlError(
+              400,
+              `Action #${i + 1}: scripting op must be one of ${DESKTOP_SCRIPTING_OPS.join(', ')}.`,
+              'unsupported_scripting_op',
+            );
+          }
+          const typedOp = op as DesktopScriptingOp;
+          const requiredBundle = DESKTOP_SCRIPTING_BUNDLE_MAP[typedOp];
+          const actualBundle =
+            typeof opts.grantBundleId === 'string' ? stripControlChars(opts.grantBundleId).toLowerCase() : '';
+          if (!actualBundle || actualBundle !== requiredBundle.toLowerCase()) {
+            throw new DesktopControlError(
+              403,
+              `Action #${i + 1}: scripting op "${typedOp}" requires an active grant for bundle "${requiredBundle}".`,
+              'scripting_bundle_mismatch',
+            );
+          }
+          spec = {
+            type: 'scripting',
+            op: typedOp,
+            summary,
+          };
+          break;
+        }
+        case 'request_focus_escalation': {
+          const escAction = typeof obj.action === 'string' ? obj.action.trim() : '';
+          if (escAction !== 'click' && escAction !== 'type') {
+            throw new DesktopControlError(
+              400,
+              `Action #${i + 1}: request_focus_escalation action must be "click" or "type".`,
+            );
+          }
+          const ref =
+            obj.ref !== undefined
+              ? validateFiniteNumber(obj.ref, 'ref', i, { integer: true, min: 1 })
+              : undefined;
+          let x: number | undefined;
+          let y: number | undefined;
+          if (obj.x !== undefined || obj.y !== undefined) {
+            x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
+            y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+          }
+          if (ref === undefined && (x === undefined || y === undefined)) {
+            throw new DesktopControlError(
+              400,
+              `Action #${i + 1}: request_focus_escalation requires either a valid ref or finite non-negative x and y coordinates.`,
+            );
+          }
+          let text: string | undefined;
+          if (escAction === 'type') {
+            if (typeof obj.text !== 'string' || obj.text.length === 0) {
+              throw new DesktopControlError(
+                400,
+                `Action #${i + 1}: request_focus_escalation with action "type" requires a non-empty text string.`,
+              );
+            }
+            if (obj.text.length > MAX_DESKTOP_TYPE_CHARS) {
+              throw new DesktopControlError(
+                400,
+                `Action #${i + 1}: request_focus_escalation text exceeds ${MAX_DESKTOP_TYPE_CHARS} characters.`,
+              );
+            }
+            text = obj.text;
+          } else if (obj.text !== undefined) {
+            throw new DesktopControlError(
+              400,
+              `Action #${i + 1}: request_focus_escalation text is only permitted when action is "type".`,
+            );
+          }
+          spec = {
+            type: 'request_focus_escalation',
+            action: escAction,
+            ...(ref !== undefined ? { ref } : {}),
+            ...(x !== undefined ? { x } : {}),
+            ...(y !== undefined ? { y } : {}),
+            ...(text !== undefined ? { text } : {}),
+            summary,
+          };
+          break;
+        }
         default:
           throw new DesktopControlError(
             400,
@@ -660,7 +795,10 @@ export class DesktopSafetyGate {
 
       // Always-Confirm & Hard-Deny checks apply across EVERY permission mode — including 'super'!
       const elRef =
-        spec.type === 'el_press' || spec.type === 'el_type' || spec.type === 'el_focus'
+        spec.type === 'el_press' ||
+        spec.type === 'el_type' ||
+        spec.type === 'el_focus' ||
+        (spec.type === 'request_focus_escalation' && spec.ref !== undefined)
           ? spec.ref
           : undefined;
       const elCtx = elRef !== undefined ? opts.resolveElement?.(elRef) : undefined;
@@ -678,6 +816,21 @@ export class DesktopSafetyGate {
           verdict.reason ??
             `Action #${i + 1} requires explicit user confirmation; ask the user directly rather than executing it silently.`,
           'always_confirm',
+        );
+      }
+
+      // Focus escalation contract: Ask (default / acceptEdits) requires explicit allowFocusEscalation on the grant;
+      // Auto and Super permit benign focus escalation on an active 'app' grant (Always-Confirm / Hard-Deny already enforced above).
+      if (
+        spec.type === 'request_focus_escalation' &&
+        opts.permissionMode !== 'auto' &&
+        opts.permissionMode !== 'super' &&
+        opts.allowFocusEscalation !== true
+      ) {
+        throw new DesktopControlError(
+          403,
+          'Focus escalation requires explicit approval on this grant (enable allowFocusEscalation or switch to Auto mode).',
+          'needs_focus_escalation_approval',
         );
       }
 

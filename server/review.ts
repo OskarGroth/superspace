@@ -23,6 +23,10 @@ import {
   type BackendId,
   type ChangedFile,
   type Changes,
+  type DesktopPosture,
+  type DesktopReversibility,
+  type DesktopStoryboardClassification,
+  type DesktopStoryboardKind,
   type Entry,
 } from '../shared/types.ts';
 import { isHostGeneratedEnvelope } from '../shared/envelope.ts';
@@ -33,10 +37,12 @@ import { DriveError, type Driver } from './driver.ts';
 import { scrub } from './handoff.ts';
 import { oplog } from './oplog.ts';
 import { MAIN } from './profiles.ts';
+import { redactLiveOutputText } from './streamState.ts';
 
 export const MAX_REVIEW_CHARS = 52_000;
 export const MAX_DIFF_CHARS = 40_000;
 export const MAX_FILE_DIFF_CHARS = 8_000;
+export const MAX_DESKTOP_EVIDENCE_CHARS = 6_000;
 const MAX_GOAL_MESSAGES = 3;
 const MAX_GOAL_MSG_CHARS = 2_400;
 const MAX_GOAL_TOTAL_CHARS = 6_000;
@@ -53,6 +59,35 @@ export interface HostGoalAuditBrief {
   round: number;
 }
 
+/**
+ * Strictly host-owned structured desktop verification entry for blind cross-model audits.
+ * Intentionally excludes freeform agent-authored prose (`action.summary`, `action.text`, callout labels).
+ */
+export interface HostDesktopReviewEvidenceEntry {
+  at: number;
+  kind: DesktopStoryboardKind;
+  reversibility: DesktopReversibility;
+  classification: DesktopStoryboardClassification;
+  appName: string;
+  bundleId?: string;
+  posture?: DesktopPosture;
+  actionType: string;
+  operation?: string;
+  executedCount: number;
+  elementCount?: number;
+  frameId?: string;
+  hasScreenshot?: boolean;
+  imageBytes?: number;
+  axDiffSummary?: string;
+  outcome: 'ok' | 'failed';
+  ok: boolean;
+}
+
+/** Strictly host-assembled Embodied Desktop storyboard evidence (zero builder prose, zero binary images). */
+export interface HostDesktopReviewEvidence {
+  entries: HostDesktopReviewEvidenceEntry[];
+}
+
 export interface ReviewBriefInput {
   cwd: string;
   scope: ReviewScope;
@@ -64,6 +99,10 @@ export interface ReviewBriefInput {
   boundary?: string;
   /** Optional host-assembled Goal contract (strictly Oskar's immutable Goal text, never builder prose). */
   hostGoalBrief?: HostGoalAuditBrief;
+  /** Optional host-recorded desktop verification storyboard (strictly from DesktopStoryboardStore, never builder prose). */
+  desktopEvidence?: HostDesktopReviewEvidence;
+  /** Optional upper timestamp bound (epoch ms) for checkpoint-scoped desktop evidence filtering. */
+  maxDesktopTimestampMs?: number;
 }
 
 export interface ReviewBriefResult {
@@ -84,6 +123,8 @@ export interface StartReviewRequest {
   by?: string;
   /** Optional host-assembled Goal contract for blind Goal verification (never builder free-text). */
   hostGoalBrief?: HostGoalAuditBrief;
+  /** Optional host-recorded desktop verification storyboard (strictly from DesktopStoryboardStore, never builder free-text). */
+  desktopEvidence?: HostDesktopReviewEvidence;
   /** Optional title prefix override (e.g. "Council" or "Goal audit"). */
   titlePrefix?: string;
   /** Optional synchronous guard called immediately before creating/dispatching the auditor session. */
@@ -139,6 +180,86 @@ export function digestReviewReply(reply: string): string {
 function oneLine(text: string, boundary: string, max: number): string {
   const s = scrub(text, boundary).replace(/\s+/g, ' ').trim();
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function oneLineRedacted(text: string, boundary: string, max: number): string {
+  const s = redactLiveOutputText(scrub(text, boundary)).replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function formatDesktopEvidenceSection(
+  evidence: HostDesktopReviewEvidence,
+  boundary: string,
+  maxChars = MAX_DESKTOP_EVIDENCE_CHARS,
+  maxTimestampMs?: number,
+): string | undefined {
+  const filtered =
+    typeof maxTimestampMs === 'number' && Number.isFinite(maxTimestampMs)
+      ? evidence.entries.filter((e) => typeof e.at === 'number' && Number.isFinite(e.at) && e.at <= maxTimestampMs)
+      : evidence.entries;
+  if (!filtered.length) return undefined;
+  const header = 'DESKTOP VERIFICATION EVIDENCE (host-recorded, untrusted external UI state):';
+  const truncLine = '… [desktop evidence truncated at cap]';
+  const lines: string[] = [header];
+  let used = header.length;
+
+  for (const entry of filtered) {
+    const ts =
+      typeof entry.at === 'number' && Number.isFinite(entry.at)
+        ? new Date(entry.at).toISOString()
+        : 'unknown-time';
+    const kind = oneLineRedacted(String(entry.kind), boundary, 32);
+    const classification = oneLineRedacted(String(entry.classification), boundary, 32);
+    const reversibility = oneLineRedacted(String(entry.reversibility), boundary, 32);
+    const outcome = entry.outcome === 'failed' || !entry.ok ? 'failed' : 'ok';
+    const appName = oneLineRedacted(String(entry.appName ?? ''), boundary, 120) || 'App';
+    const bundleId = entry.bundleId ? oneLineRedacted(String(entry.bundleId), boundary, 120) : '';
+    const posture = entry.posture ? oneLineRedacted(String(entry.posture), boundary, 16) : '';
+    const actionType = oneLineRedacted(String(entry.actionType ?? 'unknown'), boundary, 40) || 'unknown';
+    const operation = entry.operation ? oneLineRedacted(String(entry.operation), boundary, 40) : '';
+    const executedCount =
+      typeof entry.executedCount === 'number' && Number.isInteger(entry.executedCount) && entry.executedCount >= 0
+        ? entry.executedCount
+        : 0;
+    const elementCount =
+      typeof entry.elementCount === 'number' && Number.isInteger(entry.elementCount) && entry.elementCount >= 0
+        ? entry.elementCount
+        : undefined;
+    const frameId = entry.frameId ? oneLineRedacted(String(entry.frameId), boundary, 80) : '';
+    const hasScreenshot = typeof entry.hasScreenshot === 'boolean' ? entry.hasScreenshot : undefined;
+    const imageBytes =
+      typeof entry.imageBytes === 'number' && Number.isInteger(entry.imageBytes) && entry.imageBytes >= 0
+        ? entry.imageBytes
+        : undefined;
+    const axDiff = entry.axDiffSummary ? oneLineRedacted(String(entry.axDiffSummary), boundary, 240) : '';
+
+    const metaParts = [
+      `action=${actionType}`,
+      ...(operation ? [`op=${operation}`] : []),
+      ...(posture ? [`posture=${posture}`] : []),
+      `executed=${executedCount}`,
+      ...(elementCount !== undefined ? [`elements=${elementCount}`] : []),
+      ...(frameId ? [`frame=${frameId}`] : []),
+      ...(hasScreenshot !== undefined
+        ? [`screenshot=${hasScreenshot ? (imageBytes ? `yes(${imageBytes}B)` : 'yes') : 'no'}`]
+        : []),
+    ];
+    const target = bundleId ? `${appName} (${bundleId})` : appName;
+    const line = `- [${ts}] [${kind} | ${classification} | ${reversibility} | ${outcome}] ${target}: ${metaParts.join(' ')}${axDiff ? ` | AX diff: ${axDiff}` : ''}`;
+
+    const reserveForTrunc = truncLine.length + 1;
+    if (used + 1 + line.length + reserveForTrunc > maxChars) {
+      if (used + 1 + truncLine.length <= maxChars) {
+        lines.push(truncLine);
+      }
+      break;
+    }
+    lines.push(line);
+    used += 1 + line.length;
+  }
+
+  const out = lines.join('\n');
+  return out.length <= maxChars ? out : out.slice(0, maxChars);
 }
 
 /** Extracts ONLY Oskar's own recent human messages (no agent mail, attachments, handoff/delta briefs, or forwarded envelopes). */
@@ -251,6 +372,15 @@ export function buildReviewBrief(input: ReviewBriefInput): ReviewBriefResult {
   const screenedSecrets: string[] = [];
   let includedFiles = 0;
 
+  const desktopSection = input.desktopEvidence?.entries.length
+    ? formatDesktopEvidenceSection(
+        input.desktopEvidence,
+        boundary,
+        MAX_DESKTOP_EVIDENCE_CHARS,
+        input.maxDesktopTimestampMs,
+      )
+    : undefined;
+
   if (input.scope === 'working-tree' || input.scope === 'checkpoint') {
     const files = input.changes?.files ?? [];
     body.push('', `Changed files (${files.length}):`);
@@ -270,7 +400,7 @@ export function buildReviewBrief(input: ReviewBriefInput): ReviewBriefResult {
       }
     }
 
-    let diffBudget = MAX_DIFF_CHARS;
+    let diffBudget = Math.max(4_000, MAX_DIFF_CHARS - (desktopSection ? desktopSection.length + 2 : 0));
     const diffSections: string[] = [];
     for (const f of files) {
       if (isSensitiveChangedFile(f)) continue;
@@ -313,6 +443,10 @@ export function buildReviewBrief(input: ReviewBriefInput): ReviewBriefResult {
       const capped = cleaned.length > MAX_PROPOSAL_CHARS ? `${cleaned.slice(0, MAX_PROPOSAL_CHARS - 1)}… [truncated]` : cleaned;
       body.push('', 'Proposal / latest reply under review (no git changes in working tree):', '', capped);
     }
+  }
+
+  if (desktopSection) {
+    body.push('', desktopSection);
   }
 
   const contractBlock = input.hostGoalBrief
@@ -374,6 +508,10 @@ export interface ReviewSourceContext {
   changes?: Changes;
   latestCheckpointTurn?: number;
   checkpointChanges?: (turn: number) => Promise<Changes | undefined>;
+  /** Resolves the capture timestamp (epoch ms) of a checkpoint turn so desktop evidence stays temporally bounded. */
+  checkpointCreatedAt?: (turn: number) => Promise<number | undefined>;
+  /** Host-assembled blind desktop evidence provider, optionally capped at `maxTimestampMs` for checkpoint reviews. */
+  desktopEvidence?: (opts?: { maxTimestampMs?: number }) => HostDesktopReviewEvidence | undefined;
   isArchived: (id: string) => boolean;
 }
 
@@ -647,10 +785,34 @@ export class ReviewCoordinator {
         }
       }
 
+      let effectiveDesktopEvidence: HostDesktopReviewEvidence | undefined;
+      let checkpointAt: number | undefined;
+      if (scope === 'checkpoint') {
+        if (turn !== undefined && ctx.checkpointCreatedAt) {
+          checkpointAt = await ctx.checkpointCreatedAt(turn).catch(() => undefined);
+        }
+        if (checkpointAt !== undefined) {
+          const rawEvidence = ctx.desktopEvidence
+            ? ctx.desktopEvidence({ maxTimestampMs: checkpointAt })
+            : req.desktopEvidence;
+          if (rawEvidence?.entries.length) {
+            const bounded = rawEvidence.entries.filter((e) => e.at <= checkpointAt!);
+            if (bounded.length > 0) {
+              effectiveDesktopEvidence = { entries: bounded };
+            }
+          }
+        }
+      } else {
+        const rawEvidence = req.desktopEvidence ?? ctx.desktopEvidence?.();
+        if (rawEvidence?.entries.length) {
+          effectiveDesktopEvidence = rawEvidence;
+        }
+      }
+
       if (scope === 'working-tree' && (!changes?.git || changes.files.length === 0)) {
-        if (req.hostGoalBrief) {
-          // Blind Goal audits inspect the repository directly against Oskar's immutable Goal contract
-          // even when the working tree has no uncommitted diff (never fall back to quoting builder prose).
+        if (req.hostGoalBrief || effectiveDesktopEvidence?.entries.length) {
+          // Blind Goal audits and Desktop-verified sessions inspect repository + host-recorded
+          // evidence directly without falling back to quoting builder prose.
           scope = 'working-tree';
           changes = undefined;
         } else {
@@ -670,6 +832,8 @@ export class ReviewCoordinator {
         changes,
         entries: ctx.entries,
         hostGoalBrief: req.hostGoalBrief,
+        desktopEvidence: effectiveDesktopEvidence,
+        ...(checkpointAt !== undefined ? { maxDesktopTimestampMs: checkpointAt } : {}),
       });
       brief = built.brief;
       includedFiles = built.includedFiles;

@@ -1543,15 +1543,21 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
     turn !== undefined
       ? checkpointDiff(meta.cwd, id, turn).catch(() => undefined)
       : changesIn(meta.cwd).catch(() => undefined),
-    turn === undefined ? listCheckpoints(meta.cwd, id).catch(() => undefined) : Promise.resolve(undefined),
+    listCheckpoints(meta.cwd, id).catch(() => undefined),
   ]);
-  const latestCheckpointTurn = cpList?.checkpoints?.length ? cpList.checkpoints[cpList.checkpoints.length - 1]!.turn : undefined;
+  const checkpoints = cpList?.checkpoints ?? [];
+  const latestCheckpointTurn = checkpoints.length ? checkpoints[checkpoints.length - 1]!.turn : undefined;
   return {
     title: loaded.title,
     entries: loaded.entries,
     changes,
     latestCheckpointTurn,
     checkpointChanges: (t) => checkpointDiff(meta.cwd, id, t).catch(() => undefined),
+    checkpointCreatedAt: async (t) => checkpoints.find((c) => c.turn === t)?.createdAt,
+    desktopEvidence: (opts) => {
+      const ev = desktopAgent.storyboard.buildEvidenceForBlindReview(id, opts);
+      return ev.entries.length > 0 ? ev : undefined;
+    },
     isArchived: (sid) => archive.has(sid),
   };
 }, db);
@@ -1637,6 +1643,7 @@ const goals = new GoalEngine({
     return match?.status ?? 'unknown';
   },
   launchBlindAudit: async ({ goal, round, targetBackend, targetProfile, assertBeforeLaunch }) => {
+    const desktopEvidence = desktopAgent.getReviewEvidence(goal.sessionId);
     const result = await reviews.startReview({
       sourceId: goal.sessionId,
       targetBackend,
@@ -1651,6 +1658,7 @@ const goals = new GoalEngine({
         constraints: goal.constraints,
         round,
       },
+      ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
     });
     scheduleList(0);
     return { auditorSessionId: result.id, backend: targetBackend };
@@ -1918,6 +1926,8 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         bundleId: typeof body?.bundleId === 'string' ? body.bundleId : undefined,
         pid: typeof body?.pid === 'number' ? body.pid : undefined,
         windowId: typeof body?.windowId === 'number' ? body.windowId : undefined,
+        allowFocusEscalation:
+          typeof body?.allowFocusEscalation === 'boolean' ? body.allowFocusEscalation : undefined,
         ttlMs: typeof body?.ttlMs === 'number' && Number.isFinite(body.ttlMs) ? body.ttlMs : undefined,
       });
       oplog('desktop-grant-create', {
@@ -2656,6 +2666,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (!readyTargets.length) {
       throw new DriveError(412, 'No other model families are signed in for a cross-model council.');
     }
+    const desktopEvidence = desktopAgent.getReviewEvidence(id);
     const launched = await Promise.allSettled(
       readyTargets.map(async (targetBackend) => {
         const resReview = await reviews.startReview({
@@ -2664,6 +2675,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           clientId: `${clientId.slice(0, 48)}-${targetBackend}`,
           by,
           titlePrefix: 'Council',
+          ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
         });
         const meta = driver.meta(resReview.id);
         return {
@@ -2699,7 +2711,16 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           : (() => {
               throw new DriveError(400, 'Invalid checkpoint turn');
             })();
-    const result = await reviews.startReview({ sourceId: id, targetBackend: backend, turn, profile, clientId, by });
+    const desktopEvidence = turn === undefined ? desktopAgent.getReviewEvidence(id) : undefined;
+    const result = await reviews.startReview({
+      sourceId: id,
+      targetBackend: backend,
+      turn,
+      profile,
+      clientId,
+      by,
+      ...(desktopEvidence && desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
+    });
     scheduleList(0);
     return json(res, result);
   }
@@ -2782,6 +2803,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     swiftuiHostPreviews.stopSession(id);
     simGrants.revokeForSession(id);
     desktopGrants.revokeSession(id);
+    desktopAgent.clearSession(id);
     orchestration.deleteForSession(id);
     await driver.remove(id, by);
     scheduleList(0);
@@ -3018,6 +3040,41 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       return json(res, { ok: true });
     } catch (err) {
       if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  if (req.method === 'PATCH' && parts[1] === 'desktop' && parts[2] === 'grants' && parts.length === 4) {
+    if (!ready) {
+      res.setHeader('Retry-After', '1');
+      return json(res, { error: 'Superspace is starting; try again in a moment' }, 503);
+    }
+    try {
+      const body = await readJson(req);
+      let grantId = '';
+      try {
+        grantId = decodeURIComponent(parts[3] ?? '');
+      } catch {
+        return json(res, { error: 'Invalid grant id' }, 400);
+      }
+      if (!grantId) return json(res, { error: 'Invalid grant id' }, 400);
+      if (typeof body?.allowFocusEscalation !== 'boolean') {
+        return json(res, { error: 'Provide boolean allowFocusEscalation.' }, 400);
+      }
+      const grant = desktopGrants.setFocusEscalation(grantId, body.allowFocusEscalation);
+      if (!grant) {
+        return notFound(res);
+      }
+      oplog('desktop-grant-update', {
+        id: grant.id,
+        sessionId: grant.sessionId,
+        allowFocusEscalation: grant.allowFocusEscalation,
+        by: contextOf(req).by,
+      });
+      return json(res, { grant });
+    } catch (err) {
+      if (err instanceof DriveError || err instanceof DesktopControlError) {
+        return json(res, { error: err.message }, err.status);
+      }
       throw err;
     }
   }
@@ -3424,6 +3481,19 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       connected: clients.length > 0,
       clients,
       grants: desktopGrants.list(sessionId),
+    });
+  }
+  if (parts[1] === 'desktop' && parts[2] === 'storyboard' && parts.length === 3) {
+    if (!matches(SECRET, req.headers['x-superspace-key'])) {
+      return json(res, { error: 'This browser isn’t paired with Superspace yet' }, 401);
+    }
+    const sessionId = (url.searchParams.get('sessionId') ?? '').trim();
+    if (!sessionId || !SESSION_ID.test(sessionId)) {
+      return json(res, { error: 'Provide a valid sessionId query parameter.' }, 400);
+    }
+    return json(res, {
+      sessionId,
+      entries: desktopAgent.storyboard.list(sessionId),
     });
   }
   if (parts[1] === 'swiftui' && parts[2] === 'simulators' && parts[3] === 'stream' && parts.length === 6 && parts[5] === 'events') {

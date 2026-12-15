@@ -11,6 +11,7 @@ import { z } from 'zod';
 import {
   BACKENDS,
   DESKTOP_CALLOUT_KINDS,
+  DESKTOP_SCRIPTING_OPS,
   EFFORTS,
   MISSION_TASK_STATUSES,
   PERMISSION_MODES,
@@ -187,7 +188,7 @@ Living Generative Surface Guide:
 - Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.
 - Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 11 Living Glass modes and all 13 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:ferrofluid], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], [orb:eureka], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:proud], [orb:surprised], [orb:love], [orb:thinking], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").
 - Embodied iOS Simulator tools (ios_simulator_list, ios_simulator_snapshot, ios_simulator_screenshot, ios_simulator_act): ios_simulator_list is read-only and shows which simulators currently have an explicit human grant for your session. Snapshot, screenshot, and act are strictly fail-closed on the host unless the user explicitly granted your session time-bounded access to that simulator UDID; never attempt to bypass grants or touch host pasteboard.
-- Embodied Desktop tools (desktop_targets, desktop_observe, desktop_act): desktop_targets is read-only and lists allowed desktop targets and active human-issued grants for your session (permanently excluding Superspace, Claude Desktop, password managers, Keychain, System Settings, and Powerbox). desktop_observe and desktop_act are strictly fail-closed unless the user issued an active time-bounded grantId for that window/app. Plan mode caps posture at "guide" (visual callouts/waits only); high-consequence actions (delete, pay, send, quit, credentials) are refused so you ask the user directly.`;
+- Embodied Desktop tools (desktop_targets, desktop_observe, desktop_act): desktop_targets is read-only and lists allowed desktop targets and active human-issued grants for your session (permanently excluding Superspace, Claude Desktop, password managers, Keychain, System Settings, and Powerbox). desktop_observe and desktop_act are strictly fail-closed unless the user issued an active time-bounded grantId for that window/app. Plan mode caps posture at "guide" (visual callouts/waits only); "app" posture also supports read-only Tier-0 Apple scripting queries ("scripting": finder_selection, safari_current_tab, notes_list, calendar_today — strictly matched to the grant bundleId) and explicit "request_focus_escalation" click/type fallback (requires allowFocusEscalation on the grant in Ask mode, or Auto/Super mode). High-consequence actions (delete, pay, send, quit, credentials) are always refused so you ask the user directly.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
 export const TOOL_SPECS: ToolSpec[] = [
@@ -952,7 +953,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'desktop_act',
     description:
-      'Execute a bounded batch (1–5) of Embodied Desktop actions under an active human-issued grantId. "guide" posture (and Plan mode) only permits non-mutating callout and wait actions; "app" posture permits el_press, el_type (<= 500 chars), el_focus, scroll, wait_for_change, and assert_text. Each action MUST include a non-empty 1-line summary (<= 120 chars). High-consequence actions (delete, pay, send, quit, credentials) are refused so you ask the user directly.',
+      'Execute a bounded batch (1–5) of Embodied Desktop actions under an active human-issued grantId. "guide" posture (and Plan mode) only permits non-mutating callout and wait actions; "app" posture permits el_press, el_type (<= 500 chars), el_focus, scroll, wait_for_change, assert_text, Tier-0 read-only scripting (finder_selection, safari_current_tab, notes_list, calendar_today — strictly bound to matching Apple app bundleId), and request_focus_escalation (click/type fallback requiring allowFocusEscalation in Ask mode, or Auto/Super mode). Each action MUST include a non-empty 1-line summary (<= 120 chars). High-consequence actions (delete, pay, send, quit, credentials) are always refused so you ask the user directly.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -968,7 +969,18 @@ export const TOOL_SPECS: ToolSpec[] = [
             properties: {
               type: {
                 type: 'string',
-                enum: ['callout', 'wait', 'el_press', 'el_type', 'el_focus', 'scroll', 'wait_for_change', 'assert_text'],
+                enum: [
+                  'callout',
+                  'wait',
+                  'el_press',
+                  'el_type',
+                  'el_focus',
+                  'scroll',
+                  'wait_for_change',
+                  'assert_text',
+                  'scripting',
+                  'request_focus_escalation',
+                ],
                 description: 'Desktop action type',
               },
               summary: {
@@ -982,14 +994,24 @@ export const TOOL_SPECS: ToolSpec[] = [
                 enum: [...DESKTOP_CALLOUT_KINDS],
                 description: 'For callout: visual overlay kind (ring, arrow, label, ghost_cursor)',
               },
-              x: { type: 'number', minimum: 0, description: 'For callout or scroll: x coordinate in window points' },
-              y: { type: 'number', minimum: 0, description: 'For callout or scroll: y coordinate in window points' },
+              op: {
+                type: 'string',
+                enum: [...DESKTOP_SCRIPTING_OPS],
+                description: 'For scripting: allowlisted read-only Tier-0 Apple app query (requires matching grant bundleId)',
+              },
+              action: {
+                type: 'string',
+                enum: ['click', 'type'],
+                description: 'For request_focus_escalation: escalated input action ("click" or "type")',
+              },
+              x: { type: 'number', minimum: 0, description: 'For callout, scroll, or request_focus_escalation: x coordinate in window points' },
+              y: { type: 'number', minimum: 0, description: 'For callout, scroll, or request_focus_escalation: y coordinate in window points' },
               w: { type: 'number', minimum: 1, description: 'For callout: optional width in points' },
               h: { type: 'number', minimum: 1, description: 'For callout: optional height in points' },
               label: { type: 'string', maxLength: 120, description: 'For callout: optional short label (<= 120 chars)' },
               ms: { type: 'integer', minimum: 1, maximum: 10000, description: 'For wait: duration in ms (1..10000)' },
-              ref: { type: 'integer', minimum: 1, description: 'For el_press/el_type/el_focus/assert_text: element ref number from desktop_observe' },
-              text: { type: 'string', minLength: 1, maxLength: 500, description: 'For el_type: text to enter (<= 500 chars)' },
+              ref: { type: 'integer', minimum: 1, description: 'For el_press/el_type/el_focus/assert_text/request_focus_escalation: element ref number from desktop_observe' },
+              text: { type: 'string', minLength: 1, maxLength: 500, description: 'For el_type or request_focus_escalation ("type"): text to enter (<= 500 chars)' },
               dx: { type: 'number', minimum: -5000, maximum: 5000, description: 'For scroll: horizontal delta' },
               dy: { type: 'number', minimum: -5000, maximum: 5000, description: 'For scroll: vertical delta' },
               timeoutMs: { type: 'integer', minimum: 100, maximum: 10000, description: 'For wait_for_change: timeout in ms (100..10000)' },
@@ -1546,18 +1568,47 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
             .array(
               z.object({
                 type: z
-                  .enum(['callout', 'wait', 'el_press', 'el_type', 'el_focus', 'scroll', 'wait_for_change', 'assert_text'])
+                  .enum([
+                    'callout',
+                    'wait',
+                    'el_press',
+                    'el_type',
+                    'el_focus',
+                    'scroll',
+                    'wait_for_change',
+                    'assert_text',
+                    'scripting',
+                    'request_focus_escalation',
+                  ])
                   .describe('Desktop action type'),
                 summary: z.string().min(1).max(120).describe('Mandatory 1-line human-readable summary (<= 120 chars)'),
                 kind: z.enum(DESKTOP_CALLOUT_KINDS).optional().describe('For callout: visual overlay kind'),
-                x: z.number().min(0).optional().describe('For callout or scroll: x coordinate'),
-                y: z.number().min(0).optional().describe('For callout or scroll: y coordinate'),
+                op: z
+                  .enum(DESKTOP_SCRIPTING_OPS)
+                  .optional()
+                  .describe('For scripting: allowlisted read-only Tier-0 Apple app query'),
+                action: z
+                  .enum(['click', 'type'])
+                  .optional()
+                  .describe('For request_focus_escalation: escalated input action ("click" or "type")'),
+                x: z.number().min(0).optional().describe('For callout, scroll, or request_focus_escalation: x coordinate'),
+                y: z.number().min(0).optional().describe('For callout, scroll, or request_focus_escalation: y coordinate'),
                 w: z.number().min(1).optional().describe('For callout: optional width'),
                 h: z.number().min(1).optional().describe('For callout: optional height'),
                 label: z.string().max(120).optional().describe('For callout: optional short label'),
                 ms: z.number().int().min(1).max(10000).optional().describe('For wait: duration in ms'),
-                ref: z.number().int().min(1).optional().describe('For el_press/el_type/el_focus/assert_text: element ref'),
-                text: z.string().min(1).max(500).optional().describe('For el_type: text to enter (<= 500 chars)'),
+                ref: z
+                  .number()
+                  .int()
+                  .min(1)
+                  .optional()
+                  .describe('For el_press/el_type/el_focus/assert_text/request_focus_escalation: element ref'),
+                text: z
+                  .string()
+                  .min(1)
+                  .max(500)
+                  .optional()
+                  .describe('For el_type or request_focus_escalation ("type"): text to enter (<= 500 chars)'),
                 dx: z.number().min(-5000).max(5000).optional().describe('For scroll: horizontal delta'),
                 dy: z.number().min(-5000).max(5000).optional().describe('For scroll: vertical delta'),
                 timeoutMs: z.number().int().min(100).max(10000).optional().describe('For wait_for_change: timeout in ms'),

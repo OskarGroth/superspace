@@ -211,6 +211,8 @@ export interface PendingRequest {
   networkContext?: { host?: string; protocol?: string };
   /** Must not be approvable by a single stray keystroke: focus Decline and suppress 1-key approve. */
   defaultToNo?: boolean;
+  /** Requires biometric / Touch ID confirmation on capable native clients before approving. */
+  requiresBiometric?: boolean;
   /** Must not offer a persistent "Always allow" choice. */
   suppressAlwaysAllowRule?: boolean;
   /** Disambiguation id for multi-subcommand approvals (e.g. Codex `zsh-exec-bridge`). */
@@ -1570,6 +1572,45 @@ export type DesktopPosture = (typeof DESKTOP_POSTURES)[number];
 export const DESKTOP_CALLOUT_KINDS = ['ring', 'arrow', 'label', 'ghost_cursor'] as const;
 export type DesktopCalloutKind = (typeof DESKTOP_CALLOUT_KINDS)[number];
 
+export const DESKTOP_SCRIPTING_OPS = ['finder_selection', 'safari_current_tab', 'notes_list', 'calendar_today'] as const;
+export type DesktopScriptingOp = (typeof DESKTOP_SCRIPTING_OPS)[number];
+
+export type DesktopScriptingPrimitive = string | number | boolean | null;
+export type DesktopScriptingRecord = Record<string, DesktopScriptingPrimitive>;
+export type DesktopScriptingOutput =
+  | string
+  | DesktopScriptingPrimitive[]
+  | DesktopScriptingRecord[]
+  | Record<string, DesktopScriptingPrimitive | DesktopScriptingPrimitive[] | DesktopScriptingRecord[]>;
+
+export type DesktopStoryboardKind = 'observation' | 'workspace_edit' | 'external_action';
+export type DesktopReversibility = 'none' | 'git_checkpoint' | 'irreversible_external';
+export type DesktopStoryboardClassification = 'observation' | 'non_destructive' | 'irreversible_external';
+
+export interface DesktopStoryboardEntry {
+  id: string;
+  sessionId: string;
+  grantId: string;
+  at: number;
+  kind: DesktopStoryboardKind;
+  reversibility: DesktopReversibility;
+  classification?: DesktopStoryboardClassification;
+  appName: string;
+  bundleId?: string;
+  posture?: DesktopPosture;
+  actionType?: string;
+  operation?: string;
+  executedCount?: number;
+  elementCount?: number;
+  hasScreenshot?: boolean;
+  imageBytes?: number;
+  summary: string;
+  frameId?: string;
+  axDiffSummary?: string;
+  checkpointTurn?: number;
+  ok: boolean;
+}
+
 export interface DesktopGrantRecord {
   id: string;
   sessionId: string;
@@ -1579,6 +1620,7 @@ export interface DesktopGrantRecord {
   bundleId?: string;
   pid?: number;
   windowId?: number;
+  allowFocusEscalation?: boolean;
   grantedBy: 'human';
   createdAt: number;
   expiresAt: number;
@@ -1668,6 +1710,20 @@ export type DesktopAppActionSpec =
       type: 'assert_text';
       ref?: number;
       contains: string;
+      summary: string;
+    }
+  | {
+      type: 'scripting';
+      op: DesktopScriptingOp;
+      summary: string;
+    }
+  | {
+      type: 'request_focus_escalation';
+      action: 'click' | 'type';
+      ref?: number;
+      x?: number;
+      y?: number;
+      text?: string;
       summary: string;
     };
 
