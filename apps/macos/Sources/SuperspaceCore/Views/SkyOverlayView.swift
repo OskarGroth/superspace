@@ -78,7 +78,7 @@ public enum SkyOverlayView {
     public static func ambientStatusCaption(for state: WorkspaceState) -> (text: String, isNeedsYou: Bool) {
         let needsYou = state.flowNeedsYouCount
         if needsYou > 0 {
-            return ("\(needsYou) needs you · Open Flow", true)
+            return ("\(needsYou) needs you · Flow", true)
         }
         let workingCount: Int = {
             if let snap = state.effectiveFlowSnapshot {

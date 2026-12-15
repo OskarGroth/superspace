@@ -6732,7 +6732,7 @@ final class SuperspaceCoreTests: XCTestCase {
             openDecisionCount: 1
         )
         let needsCaption = SkyOverlayView.ambientStatusCaption(for: ambientState)
-        XCTAssertEqual(needsCaption.text, "1 needs you · Open Flow")
+        XCTAssertEqual(needsCaption.text, "1 needs you · Flow")
         XCTAssertTrue(needsCaption.isNeedsYou)
 
         guard let device = MTLCreateSystemDefaultDevice() else { return }
@@ -16104,10 +16104,31 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(interI32Res.activeChannel, 1)
         XCTAssertGreaterThan(interI32Res.normalizedRMS, 0.5)
 
-        // 4. AssetInventory fallback locale resolution prioritizes preferred language -> en_US -> en_GB
+        // 4. Deterministic speech locale resolution prevents non-deterministic en_SE -> en_IN / en_ZA picks
+        let enIN = Locale(identifier: "en_IN")
+        let enZA = Locale(identifier: "en_ZA")
         let enGB = Locale(identifier: "en_GB")
         let enUS = Locale(identifier: "en_US")
         let frFR = Locale(identifier: "fr_FR")
+        // Unordered set-like array with en_IN & en_ZA first: en_SE must ALWAYS resolve deterministically to en_US (or en_GB if en_US absent)
+        XCTAssertEqual(
+            VoiceAudioDSP.resolveDeterministicSpeechLocale(preferred: Locale(identifier: "en_SE"), supported: [enIN, enZA, enGB, enUS, frFR]),
+            enUS
+        )
+        XCTAssertEqual(
+            VoiceAudioDSP.resolveDeterministicSpeechLocale(preferred: Locale(identifier: "en_SE"), supported: [enIN, enZA, enGB, frFR]),
+            enGB
+        )
+        // Exact supported regions (e.g. en_GB, fr_FR) match directly
+        XCTAssertEqual(
+            VoiceAudioDSP.resolveDeterministicSpeechLocale(preferred: Locale(identifier: "en_GB"), supported: [enIN, enUS, enGB]),
+            enGB
+        )
+        XCTAssertNil(
+            VoiceAudioDSP.resolveDeterministicSpeechLocale(preferred: Locale(identifier: "sv_SE"), supported: [enUS, enGB, frFR])
+        )
+
+        // AssetInventory fallback locale resolution prioritizes preferred language -> en_US -> en_GB
         XCTAssertEqual(
             VoiceAudioDSP.pickPreferredFallbackLocale(from: [frFR, enGB, enUS], preferred: Locale(identifier: "sv_SE")),
             enUS
@@ -16339,5 +16360,14 @@ final class SuperspaceCoreTests: XCTestCase {
         )
         XCTAssertTrue(ctx.hitRegions.contains(where: { $0.action == .openMicrophoneSettings }),
                       "Ambient Voice bar must expose Settings chip when microphone permission is denied")
+
+        // 5. Compact 320pt Ambient Sky pill fits "1 needs you · Flow" with zero ellipsis truncation
+        let compactNeedsText = "1 needs you · Flow"
+        let compactNeedsW = atlas.measureWidth(text: compactNeedsText, role: .medium, sizePt: 12.6)
+        XCTAssertEqual(
+            atlas.truncateSingleLine(text: compactNeedsText, role: .medium, sizePt: 12.6, maxWidthPt: 126),
+            compactNeedsText,
+            "Needs-you whisper must fit inside 320pt Ambient Sky pill with zero ellipsis (width=\(compactNeedsW))"
+        )
     }
 }

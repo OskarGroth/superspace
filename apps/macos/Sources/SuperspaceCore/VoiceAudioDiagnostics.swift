@@ -238,6 +238,77 @@ public enum VoiceAudioDSP {
         }
     }
 
+    /// Deterministically resolves the best speech locale from `supported` BEFORE falling back to
+    /// `SpeechTranscriber.supportedLocale(equivalentTo:)`, which can pick non-deterministic English
+    /// dialects (e.g., `en_IN` or `en_ZA` from an unordered set) when `Locale.current` is an unsupported
+    /// English region like `en_SE`.
+    ///
+    /// Priority:
+    /// 1. Exact `(language, region)` match in `supported` (e.g. `en_US`, `en_GB`, `sv_SE`).
+    /// 2. If `preferred` is English (`en_*`) without an exact region match, deterministically pick
+    ///    `en_US`, then `en_GB`, then the lexicographically first supported `en_*` locale.
+    /// 3. Otherwise returns `nil` so callers can fall back to `SpeechTranscriber.supportedLocale(equivalentTo:)`.
+    public static func resolveDeterministicSpeechLocale<S: Sequence>(
+        preferred: Locale,
+        supported: S
+    ) -> Locale? where S.Element == Locale {
+        let supportedList = Array(supported)
+        guard !supportedList.isEmpty else { return nil }
+
+        let langRegion: (Locale) -> (lang: String, region: String?) = { loc in
+            let parts = loc.identifier
+                .replacingOccurrences(of: "-", with: "_")
+                .lowercased()
+                .split(separator: "_")
+                .map(String.init)
+            let lang = loc.language.languageCode?.identifier.lowercased() ?? (parts.first ?? "")
+            let rawRegion = loc.region?.identifier.lowercased()
+            let region: String?
+            if let rawRegion, !rawRegion.isEmpty {
+                region = rawRegion
+            } else if parts.count >= 2 {
+                // Skip script subtags (4 chars like "latn") when falling back to identifier parsing
+                region = parts.dropFirst().first(where: { $0.count == 2 || $0.count == 3 })
+            } else {
+                region = nil
+            }
+            return (lang, region)
+        }
+
+        let pref = langRegion(preferred)
+        if !pref.lang.isEmpty, let prefRegion = pref.region, !prefRegion.isEmpty {
+            if let exact = supportedList.first(where: {
+                let c = langRegion($0)
+                return c.lang == pref.lang && c.region == prefRegion
+            }) {
+                return exact
+            }
+        }
+
+        if pref.lang == "en" {
+            if let enUS = supportedList.first(where: {
+                let c = langRegion($0)
+                return c.lang == "en" && c.region == "us"
+            }) {
+                return enUS
+            }
+            if let enGB = supportedList.first(where: {
+                let c = langRegion($0)
+                return c.lang == "en" && c.region == "gb"
+            }) {
+                return enGB
+            }
+            let sortedEnglish = supportedList
+                .filter { langRegion($0).lang == "en" }
+                .sorted { $0.identifier < $1.identifier }
+            if let firstEn = sortedEnglish.first {
+                return firstEn
+            }
+        }
+
+        return nil
+    }
+
     /// Picks the best fallback locale identifier from already-reserved / already-installed locales
     /// when `AssetInventory.reserve(locale:)` throws (e.g. 5-locale system cap reached).
     public static func pickPreferredFallbackLocale(

@@ -992,12 +992,18 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             return
         }
 
+        let supportedLocales = await SpeechTranscriber.supportedLocales
         var resolvedLocale: Locale
-        if let current = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) {
+        if let deterministic = VoiceAudioDSP.resolveDeterministicSpeechLocale(
+            preferred: Locale.current,
+            supported: supportedLocales
+        ) {
+            resolvedLocale = deterministic
+        } else if let current = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) {
             resolvedLocale = current
         } else if let enUS = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en_US")) {
             resolvedLocale = enUS
-        } else if let first = await SpeechTranscriber.supportedLocales.first {
+        } else if let first = supportedLocales.sorted(by: { $0.identifier < $1.identifier }).first {
             resolvedLocale = first
         } else {
             withLock { _markedUnavailable = true }
