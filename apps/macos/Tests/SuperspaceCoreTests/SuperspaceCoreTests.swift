@@ -15016,4 +15016,198 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(hostRaceRes.message, "Host changed")
         XCTAssertEqual(stub.switchPosts.count, 1, "Mid-flight host switch must prevent any POST /switch on the old or new host")
     }
+
+    func testRendererUnifiedSoftCloudCompositingBlur() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+
+        // 1. Zero allocation when backdropAlpha < 0.005 (collapsed Ambient Floating Sky)
+        let collapsedState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        collapsedState.presentationMode = .osPlane
+        collapsedState.spaceSummonSpring.snap(to: 0.0)
+        let collapsedTex = renderer.renderToTexture(
+            state: collapsedState,
+            sizePt: CGSize(width: 960, height: 640),
+            backingScale: 2.0
+        )
+        XCTAssertNotNil(collapsedTex)
+        XCTAssertNil(
+            renderer.contentCloudMaskSizePx,
+            "Content cloud masks must NOT allocate when backdropAlpha < 0.005"
+        )
+
+        // 2. Zero allocation when .base and .nativeArtifact layers are empty
+        let emptyState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        emptyState.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian)
+        let emptyScene = RenderScene(
+            hitRegions: [],
+            composerRectPt: .zero,
+            capsuleRectPt: .zero,
+            modalPromptRectPt: nil,
+            commandPaletteRectPt: .zero,
+            settingsSheetRectPt: .zero,
+            webSlotRectPt: nil,
+            terminalSlotRectPt: nil,
+            diffsSlotRectPt: nil,
+            surfaceSlotRectPt: nil,
+            slotRectsPt: [],
+            activeArtifactRectPt: .zero,
+            chatColumnRectPt: .zero,
+            chatThreadViewportRectPt: .zero,
+            activeSessionId: nil,
+            sidebarWidthPt: 0,
+            webSlotGeo: nil,
+            shaderSlotGeo: nil,
+            glassBandsPx: [],
+            fullyCoveredByOpaqueSlot: false,
+            webSlotSizePt: nil,
+            terminalGridSize: nil,
+            backdropConfig: emptyState.backdropConfig,
+            backdropAlpha: 1.0,
+            windowSizePx: (1280, 800),
+            scale: 2.0,
+            lightMode: 0.0,
+            expansion: 0.0,
+            elapsedTime: 1.0,
+            isWorking: false,
+            shaderSceneIndex: 0
+        )
+        renderer.ctx.clearFrameLists()
+        guard let baselineTex = renderer.encodeOffscreen(
+            scene: emptyScene,
+            state: emptyState,
+            widthPx: 1280,
+            heightPx: 800,
+            forceContoursRefresh: true
+        ) else {
+            XCTFail("Baseline offscreen encode failed")
+            return
+        }
+        XCTAssertNil(
+            renderer.contentCloudMaskSizePx,
+            "Content cloud masks must NOT allocate when .base and .nativeArtifact layers are empty"
+        )
+
+        func readBGRA(_ tex: MTLTexture) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: tex.width * tex.height * 4)
+            tex.getBytes(&bytes, bytesPerRow: tex.width * 4, from: MTLRegionMake2D(0, 0, tex.width, tex.height), mipmapLevel: 0)
+            return bytes
+        }
+        let baselineBytes = readBGRA(baselineTex)
+
+        // 3. Optical cloud blur active around visible .base text, ZERO ghost cloud for clipped scrolled-off text,
+        //    and exact 1/8-res allocation (`1280/8 = 160, 800/8 = 100`).
+        renderer.ctx.clearFrameLists()
+        renderer.ctx.beginFrame(scale: 2.0, light: 0.0)
+        renderer.ctx.activeLayer = .base
+        // Visible block in top-left quadrant (points: x=60..280, y=60..140 -> px: x=120..560, y=120..280)
+        for row in 0..<5 {
+            renderer.ctx.drawLine(
+                "Unified soft-cloud optical depth separation test line \(row)",
+                x: 60, y: 60 + Float(row) * 16,
+                role: .regular, sizePt: 13,
+                color: SIMD4<Float>(0.95, 0.95, 0.97, 1.0),
+                opacity: 1.0
+            )
+        }
+        // Completely clipped-off text in bottom-right quadrant (clipPx is at top-left, text is at x=420, y=300)
+        let disjointClipPx = SIMD4<Float>(0, 0, 20, 20)
+        for row in 0..<4 {
+            renderer.ctx.drawLine(
+                "Scrolled off text that must never produce a ghost cloud \(row)",
+                x: 420, y: 300 + Float(row) * 16,
+                role: .regular, sizePt: 13,
+                color: SIMD4<Float>(0.95, 0.95, 0.97, 1.0),
+                opacity: 1.0,
+                clipPx: disjointClipPx
+            )
+        }
+        guard let cloudTex = renderer.encodeOffscreen(
+            scene: emptyScene,
+            state: emptyState,
+            widthPx: 1280,
+            heightPx: 800,
+            forceContoursRefresh: false
+        ) else {
+            XCTFail("Cloud offscreen encode failed")
+            return
+        }
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.width, 160)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 100)
+
+        let cloudBytes = readBGRA(cloudTex)
+
+        func meanAbsDiff(x0: Int, y0: Int, x1: Int, y1: Int) -> Double {
+            var sum = 0.0
+            var count = 0
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    let i = (y * 1280 + x) * 4
+                    sum += abs(Double(cloudBytes[i]) - Double(baselineBytes[i]))
+                    sum += abs(Double(cloudBytes[i + 1]) - Double(baselineBytes[i + 1]))
+                    sum += abs(Double(cloudBytes[i + 2]) - Double(baselineBytes[i + 2]))
+                    count += 3
+                }
+            }
+            return count > 0 ? (sum / Double(count)) : 0
+        }
+
+        // Sample soft-cloud bleed ring directly below visible text (y=300..324px, x=140..500px — outside glyphs, inside cloud!)
+        let cloudRingDiff = meanAbsDiff(x0: 140, y0: 300, x1: 500, y1: 324)
+        // Sample bottom-right quadrant where ONLY clipped-off text was submitted (x=860..1180px, y=600..720px)
+        let clippedRegionDiff = meanAbsDiff(x0: 860, y0: 600, x1: 1180, y1: 720)
+        XCTAssertGreaterThan(
+            cloudRingDiff, 0.25,
+            "Soft-cloud optical blur halo must visibly defocus sharp Contours backdrop around visible .base text"
+        )
+        XCTAssertLessThan(
+            clippedRegionDiff, 0.05,
+            "Clipped scrolled-off text must produce ZERO ghost cloud (empty open canvas stays 100% sharp)"
+        )
+
+        // 4. Clean resize updates 1/8-res cloud mask dimensions and zero legacy Mode 5 UI instances exist
+        let demoState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+        demoState.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian)
+        demoState.companionSlots = [.diffs, .terminal]
+        demoState.snapSpaceSlotTransitions()
+        let proofDir = ProcessInfo.processInfo.environment["SUPERSPACE_CLOUD_PROOF_DIR"]
+        let darkProofPath = proofDir.map { "\($0)/contours-dark-diffs-terminal.png" }
+        let darkTex = renderer.renderToTexture(
+            state: demoState,
+            sizePt: CGSize(width: 1280, height: 800),
+            backingScale: 2.0,
+            captureToPNGPath: darkProofPath
+        )
+        XCTAssertNotNil(darkTex)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.width, 320)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 200)
+        for layer in renderer.ctx.layerUI {
+            XCTAssertFalse(
+                layer.contains(where: { Int($0.params0.z.rounded()) == 5 }),
+                "Zero ad-hoc Mode 5 ContentBlurLayer instances should be emitted after unifying in MetalRenderer"
+            )
+        }
+
+        // Resize to 960x640@2x (1920x1280 -> 240x160 mask) + Light Opal parity check
+        demoState.setLightMode(true)
+        demoState.themeSpring.snap(to: 1.0)
+        demoState.companionSlots = [.diffs, .surface]
+        demoState.snapSpaceSlotTransitions()
+        let lightProofPath = proofDir.map { "\($0)/contours-light-diffs-surface.png" }
+        let lightTex = renderer.renderToTexture(
+            state: demoState,
+            sizePt: CGSize(width: 960, height: 640),
+            backingScale: 2.0,
+            captureToPNGPath: lightProofPath
+        )
+        XCTAssertNotNil(lightTex)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.width, 240)
+        XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 160)
+    }
 }

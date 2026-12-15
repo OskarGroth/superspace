@@ -926,13 +926,6 @@ public enum NativeSurfaceView {
             // Calm, borderless, quiet obsidian empty state in production mode (zero fake telemetry).
             let emptyH: Float = 72
             let emptyY = ay + max(topOffset + 12, (ah - emptyH) * 0.42)
-            let blurOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
-            if !(isFullscreenSlot && expClamped > 0.55) && blurOpacity > 0.01 && (contentW + 8) > 4 {
-                ctx.addContentBlur(
-                    x: leftX - 4, y: emptyY - 12, w: contentW + 8, h: emptyH + 24,
-                    radius: 16, falloff: 32, opacity: blurOpacity
-                )
-            }
             let titleText = atlas.truncateSingleLine(
                 text: "No active surface yet",
                 role: .medium,
@@ -968,20 +961,6 @@ public enum NativeSurfaceView {
                 clipPx: artClip
             )
             return 0
-        }
-
-        // ContentBlurLayer hugging the drawn Tier-1 Surface / Document height (open margins & empty bottom stay 100% sharp!)
-        var blurInstanceIndex: Int? = nil
-        if !(isFullscreenSlot && expClamped > 0.55) {
-            let blurOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
-            let initialBlurH = max(80, ah - topOffset - 16)
-            if blurOpacity > 0.01 && (contentW + 8) > 4 && initialBlurH > 4 {
-                blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
-                ctx.addContentBlur(
-                    x: leftX - 4, y: ay + topOffset, w: contentW + 8, h: initialBlurH,
-                    radius: 16, falloff: 32, opacity: blurOpacity
-                )
-            }
         }
 
         var scrollVP = ScrollViewport(contentHeight: 0, viewportHeight: ah, scrollOffset: Float(state.artifactScrollY))
@@ -1376,11 +1355,6 @@ public enum NativeSurfaceView {
                 )
                 cursorY += reviewConsumed
             }
-        }
-
-        if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
-            let visibleContentH = max(60, min(ah - topOffset - 16, cursorY - topOffset - scrollVP.scrollOffset))
-            ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = visibleContentH * scale
         }
 
         scrollVP.contentHeight = cursorY + 84

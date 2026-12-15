@@ -107,12 +107,6 @@ public enum DiffsView {
 
         guard let changes = resolvedChanges else {
             // Normal daily-driver mode while awaiting GET /api/sessions/:id/changes
-            if !(isFullscreenSlot && expClamped > 0.55) {
-                ctx.addContentBlur(
-                    x: innerX - 4, y: headerY, w: innerW + 8, h: 32,
-                    radius: 14, falloff: 32, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
-                )
-            }
             ctx.addSolidRect(
                 x: Float(refreshRect.minX), y: Float(refreshRect.minY), w: refreshW, h: 22,
                 radius: 11, fill: pal.activePillFill, border: .zero, borderWidth: 0,
@@ -142,21 +136,10 @@ public enum DiffsView {
             return 0
         }
 
-        // ContentBlurLayer hugging actual diff header + hunk body (open space below short diffs stays 100% sharp!)
         let selectedPath = state.selectedDiffFilePath ?? changes.files.first?.path
         let selectedFile = selectedPath.flatMap { sel in
             changes.files.first(where: { $0.path == sel })
         } ?? changes.files.first
-        let estLines = selectedFile?.hunks.reduce(0) { $0 + 1 + $1.lines.count } ?? 0
-        let estBodyH = changes.files.isEmpty
-            ? 32.0
-            : min(max(60, ah - topPad - 12), Float(estLines) * diffLineHeightPt + 150.0)
-        if !(isFullscreenSlot && expClamped > 0.55) {
-            ctx.addContentBlur(
-                x: innerX - 4, y: ay + topPad, w: innerW + 8, h: estBodyH,
-                radius: 16, falloff: 32, opacity: alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
-            )
-        }
 
         let totalAdded = changes.files.reduce(0) { $0 + $1.added }
         let totalRemoved = changes.files.reduce(0) { $0 + $1.removed }
