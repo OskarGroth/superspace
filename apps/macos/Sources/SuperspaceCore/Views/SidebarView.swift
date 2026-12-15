@@ -313,30 +313,32 @@ public enum SidebarView {
         let maxScrollY = Double(max(0, totalContentH - viewportH + 8))
         let scrollY = Float(max(0, min(maxScrollY, state.sidebarScrollY)))
 
-        // ContentBlurLayer hugging ONLY the actual drawn Sidebar content (empty bottom stays 100% sharp!)
-        let visibleContentBottom = min(viewportBottomY, listTopY + totalContentH)
-        let contentBottomY = (lineageRows.isEmpty && !hasArtifacts) ? (headerBaseY + 22) : visibleContentBottom
-        let blurTopY = max(4, headerBaseY - 8)
-        ctx.addContentBlur(
-            x: 6 + sideShift, y: blurTopY, w: max(48, sW - 12), h: max(48, (contentBottomY + 6) - blurTopY),
-            radius: 16, falloff: 30, opacity: splitChromeAlpha
-        )
-
+        // Per-row silhouette ContentBlurLayer: hugs only actual drawn text widths (with tight 12pt feather)
+        // so empty space and neighboring sculptural backdrops (e.g. Fold) stay 100% razor sharp!
         let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.065), pal.light)
         let childWhisperColor = mixColor(SIMD4<Float>(1, 1, 1, 0.62), SIMD4<Float>(0.10, 0.11, 0.14, 0.62), pal.light)
 
         // Sessions header row with quiet borderless `+ New` button on the right
+        let newBtnW: Float = 54
+        let newBtnH: Float = 24
+        let newBtnX = sW - newBtnW - 10 + sideShift
+        let newBtnY: Float = headerBaseY - 5
+        ctx.addContentBlur(
+            x: 12 + sideShift, y: headerBaseY - 4, w: 62, h: 20,
+            radius: 10, falloff: 12, opacity: splitChromeAlpha
+        )
+        if splitChromeAlpha > 0.25 {
+            ctx.addContentBlur(
+                x: newBtnX - 2, y: newBtnY - 2, w: newBtnW + 4, h: newBtnH + 4,
+                radius: 10, falloff: 12, opacity: splitChromeAlpha
+            )
+        }
         ctx.drawLine(
             "Sessions",
             x: 16 + sideShift, y: headerBaseY,
             role: .medium, sizePt: 11.5,
             color: pal.textMuted, opacity: splitChromeAlpha * 0.88, clipPx: sideClip
         )
-
-        let newBtnW: Float = 54
-        let newBtnH: Float = 24
-        let newBtnX = sW - newBtnW - 10 + sideShift
-        let newBtnY: Float = headerBaseY - 5
         if splitChromeAlpha > 0.25 {
             let newPillRect = UIPrimitives.drawQuietButton(
                 ctx: ctx,
@@ -358,6 +360,8 @@ public enum SidebarView {
 
         // Scrollable, cleanly clipped lineage session list + Artifacts
         let listClipPx = SIMD4<Float>(0, listTopY * scale, sW * scale, viewportH * scale)
+        // Vertical-only clip for per-row blur halos so long rows feather naturally without a hard right-edge cut.
+        let listBlurClipPx = SIMD4<Float>(0, listTopY * scale, (sW + 64) * scale, viewportH * scale)
         var cursorY: Float = listTopY - scrollY
 
         for row in lineageRows {
@@ -377,6 +381,55 @@ public enum SidebarView {
                     y: CGFloat(cursorY),
                     width: CGFloat(max(40, sW - leftInset - 10)),
                     height: CGFloat(rowH)
+                )
+
+                // Pre-measure visible row text so its snug ContentBlurLayer hugs the actual text silhouette
+                // before any fills, dots, or glyphs are drawn on top.
+                let dotX = (leftInset + (isChild ? 6 : (hasToggleChevron ? 20 : 10))) + sideShift
+                let dotSize: Float = isChild ? 5.5 : 6.5
+                let textX = (dotX + dotSize + 5.5)
+                let textMaxW = CGFloat(max(40, (sW + sideShift) - textX - 12))
+                let titleSize: CGFloat = isChild ? 11.8 : 12.5
+                let titleRole: FontRole = isActive ? .semibold : .medium
+                let titleStr = atlas.truncateSingleLine(
+                    text: session.title, role: titleRole, sizePt: titleSize,
+                    maxWidthPt: textMaxW
+                )
+                let truncWhisper = metrics.whisper.map {
+                    atlas.truncateSingleLine(text: $0, role: .regular, sizePt: 10.2, maxWidthPt: textMaxW)
+                }
+                let showMainProf = state.startOptions.profiles.count > 1
+                let badgeWithProf = session.backendBadgeWithProfile(showMainProfile: showMainProf)
+                let subStr: String
+                if row.isCollapsed {
+                    let countText = "\(row.totalChildCount) \(row.totalChildCount == 1 ? "worker" : "workers")"
+                    if row.runningChildCount > 0 {
+                        subStr = "\(countText) · \(row.runningChildCount) running"
+                    } else {
+                        subStr = "\(session.projectName) · \(countText)"
+                    }
+                } else if row.isReview {
+                    subStr = "Blind review · \(badgeWithProf)"
+                } else if row.runningChildCount > 0 {
+                    subStr = "\(badgeWithProf) · \(row.runningChildCount) running"
+                } else if isChild {
+                    subStr = session.status == "working" ? "\(badgeWithProf) · working" : badgeWithProf
+                } else {
+                    subStr = "\(session.projectName) · \(badgeWithProf)"
+                }
+                let truncSubStr = atlas.truncateSingleLine(text: subStr, role: .regular, sizePt: 10.2, maxWidthPt: textMaxW)
+
+                let titleW = Float(atlas.measureWidth(text: titleStr, role: titleRole, sizePt: titleSize))
+                let subW = Float(atlas.measureWidth(text: truncSubStr, role: .regular, sizePt: 10.2))
+                let whisperW = truncWhisper.map { Float(atlas.measureWidth(text: $0, role: .regular, sizePt: 10.2)) } ?? 0
+                let blurLeftX = max(4 + sideShift, hasToggleChevron ? (leftInset + 2 + sideShift) : (dotX - 6))
+                let blurRightX = isActive
+                    ? Float(rowRectPt.maxX)
+                    : min(Float(rowRectPt.maxX), textX + max(titleW, max(subW, whisperW)) + 6)
+                ctx.addContentBlur(
+                    x: blurLeftX, y: cursorY + 2,
+                    w: max(36, blurRightX - blurLeftX), h: max(22, rowH - 4),
+                    radius: 10, falloff: 12, opacity: splitChromeAlpha, clipPx: listBlurClipPx
                 )
 
                 // Whisper 1pt vertical lineage thread hairline for nested child/grandchild sessions (zero boxes)
@@ -435,59 +488,31 @@ public enum SidebarView {
                 } else {
                     sDot = pal.textMuted
                 }
-                let dotX = (leftInset + (isChild ? 6 : (hasToggleChevron ? 20 : 10))) + sideShift
-                let dotSize: Float = isChild ? 5.5 : 6.5
                 ctx.addSolidRect(
                     x: dotX, y: cursorY + (isChild ? 10.5 : 12), w: dotSize, h: dotSize,
                     radius: dotSize * 0.5, fill: sDot, opacity: splitChromeAlpha, clipPx: listClipPx
                 )
 
-                let textX = (dotX + dotSize + 5.5)
-                let textMaxW = CGFloat(max(40, (sW + sideShift) - textX - 12))
-                let titleSize: CGFloat = isChild ? 11.8 : 12.5
-                let titleStr = atlas.truncateSingleLine(
-                    text: session.title, role: isActive ? .semibold : .medium, sizePt: titleSize,
-                    maxWidthPt: textMaxW
-                )
                 ctx.drawLine(
                     titleStr,
                     x: textX, y: cursorY + (isChild ? 5.5 : 7),
-                    role: isActive ? .semibold : .medium, sizePt: titleSize,
+                    role: titleRole, sizePt: titleSize,
                     color: isActive ? pal.textPrimary : pal.textSecondary,
                     opacity: splitChromeAlpha, clipPx: listClipPx
                 )
 
-                if let whisper = metrics.whisper {
+                if let truncWhisper {
                     ctx.drawLine(
-                        atlas.truncateSingleLine(text: whisper, role: .regular, sizePt: 10.2, maxWidthPt: textMaxW),
+                        truncWhisper,
                         x: textX, y: cursorY + 20.5,
                         role: .regular, sizePt: 10.2,
                         color: childWhisperColor, opacity: splitChromeAlpha * 0.94, clipPx: listClipPx
                     )
                 }
 
-                let showMainProf = state.startOptions.profiles.count > 1
-                let badgeWithProf = session.backendBadgeWithProfile(showMainProfile: showMainProf)
-                let subStr: String
-                if row.isCollapsed {
-                    let countText = "\(row.totalChildCount) \(row.totalChildCount == 1 ? "worker" : "workers")"
-                    if row.runningChildCount > 0 {
-                        subStr = "\(countText) · \(row.runningChildCount) running"
-                    } else {
-                        subStr = "\(session.projectName) · \(countText)"
-                    }
-                } else if row.isReview {
-                    subStr = "Blind review · \(badgeWithProf)"
-                } else if row.runningChildCount > 0 {
-                    subStr = "\(badgeWithProf) · \(row.runningChildCount) running"
-                } else if isChild {
-                    subStr = session.status == "working" ? "\(badgeWithProf) · working" : badgeWithProf
-                } else {
-                    subStr = "\(session.projectName) · \(badgeWithProf)"
-                }
                 let subY: Float = (metrics.whisper != nil) ? (cursorY + 35.0) : (cursorY + (isChild ? 21 : 24))
                 ctx.drawLine(
-                    atlas.truncateSingleLine(text: subStr, role: .regular, sizePt: 10.2, maxWidthPt: textMaxW),
+                    truncSubStr,
                     x: textX, y: subY,
                     role: .regular, sizePt: 10.2,
                     color: pal.textMuted, opacity: splitChromeAlpha * 0.94, clipPx: listClipPx
@@ -518,6 +543,10 @@ public enum SidebarView {
         if hasArtifacts {
             if !lineageRows.isEmpty { cursorY += 14 }
             if cursorY + 20 >= listTopY - 6 && cursorY <= viewportBottomY + 6 {
+                ctx.addContentBlur(
+                    x: 12 + sideShift, y: cursorY - 3, w: 60, h: 20,
+                    radius: 10, falloff: 12, opacity: splitChromeAlpha, clipPx: listBlurClipPx
+                )
                 ctx.drawLine(
                     "Artifacts",
                     x: 16 + sideShift, y: cursorY,
@@ -531,6 +560,16 @@ public enum SidebarView {
                 if cursorY + 30 >= listTopY - 6 && cursorY <= viewportBottomY + 6 {
                     let isSel = art.id == state.selectedArtifact?.id
                     let aRect = CGRect(x: CGFloat(10 + sideShift), y: CGFloat(cursorY), width: CGFloat(max(40, sW - 20)), height: 30)
+                    let artRole: FontRole = isSel ? .semibold : .regular
+                    let truncArtTitle = atlas.truncateSingleLine(text: art.title, role: artRole, sizePt: 12, maxWidthPt: CGFloat(max(40, sW - 48)))
+                    let artTitleW = Float(atlas.measureWidth(text: truncArtTitle, role: artRole, sizePt: 12))
+                    let artBlurLeft = 12 + sideShift
+                    let artBlurRight = isSel ? Float(aRect.maxX) : min(Float(aRect.maxX), (34 + sideShift) + artTitleW + 6)
+                    ctx.addContentBlur(
+                        x: artBlurLeft, y: cursorY + 3,
+                        w: max(36, artBlurRight - artBlurLeft), h: 24,
+                        radius: 9, falloff: 12, opacity: splitChromeAlpha, clipPx: listBlurClipPx
+                    )
                     if isSel {
                         ctx.addSolidRect(
                             x: Float(aRect.minX), y: Float(aRect.minY),
@@ -545,9 +584,9 @@ public enum SidebarView {
                         role: .medium, sizePt: 11.5, color: pal.textMuted, opacity: splitChromeAlpha, clipPx: listClipPx
                     )
                     ctx.drawLine(
-                        atlas.truncateSingleLine(text: art.title, role: isSel ? .semibold : .regular, sizePt: 12, maxWidthPt: CGFloat(max(40, sW - 48))),
+                        truncArtTitle,
                         x: 34 + sideShift, y: cursorY + 7,
-                        role: isSel ? .semibold : .regular, sizePt: 12,
+                        role: artRole, sizePt: 12,
                         color: isSel ? pal.textPrimary : pal.textSecondary,
                         opacity: splitChromeAlpha, clipPx: listClipPx
                     )
@@ -564,6 +603,14 @@ public enum SidebarView {
 
             if hiddenArtifactCount > 0 {
                 if cursorY + 20 >= listTopY - 6 && cursorY <= viewportBottomY + 6 {
+                    let toggleLabel = state.sidebarArtifactsExpanded
+                        ? "Show fewer"
+                        : "Show more · \(hiddenArtifactCount) \(hiddenArtifactCount == 1 ? "artifact" : "artifacts")"
+                    let estToggleW = min(max(80, sW - 28), Float(atlas.measureWidth(text: toggleLabel, role: .medium, sizePt: 11.0)) + 20)
+                    ctx.addContentBlur(
+                        x: 12 + sideShift, y: cursorY, w: estToggleW + 4, h: 24,
+                        radius: 8, falloff: 12, opacity: splitChromeAlpha, clipPx: listBlurClipPx
+                    )
                     let toggleRect = UIPrimitives.drawOverflowToggle(
                         ctx: ctx,
                         hiddenLineCount: hiddenArtifactCount,
