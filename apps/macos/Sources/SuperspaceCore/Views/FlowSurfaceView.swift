@@ -42,7 +42,7 @@ public enum FlowSurfaceView {
                 SIMD4<Float>(0.962, 0.974, 0.992, 1.0),
                 pal.light
             )
-            ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha)
+            ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
         }
 
         let maxStageW: Float = (state.flowDisplayMode == .overview) ? 840 : 700

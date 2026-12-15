@@ -15171,6 +15171,60 @@ final class SuperspaceCoreTests: XCTestCase {
             "Clipped scrolled-off text must produce ZERO ghost cloud (empty open canvas stays 100% sharp)"
         )
 
+        // 3b. Intermediate-expansion fullscreen wash rect (40% of viewport) with `excludeFromCloudMask: true`
+        //     must produce ZERO cloud halo in empty space outside the wash, whereas a regular solid panel DOES.
+        func encodeWashTest(excludeFromCloudMask: Bool) -> [UInt8]? {
+            renderer.ctx.clearFrameLists()
+            renderer.ctx.beginFrame(scale: 2.0, light: 0.0)
+            renderer.ctx.activeLayer = .nativeArtifact
+            // 40% of 640x400pt viewport -> x=320..576pt (px 640..1152), y=120..280pt (px 240..560)
+            renderer.ctx.addSolidRect(
+                x: 320, y: 120, w: 256, h: 160,
+                radius: 0,
+                fill: SIMD4<Float>(0.032, 0.033, 0.036, 1.0),
+                opacity: 0.45,
+                excludeFromCloudMask: excludeFromCloudMask
+            )
+            guard let tex = renderer.encodeOffscreen(
+                scene: emptyScene,
+                state: emptyState,
+                widthPx: 1280,
+                heightPx: 800,
+                forceContoursRefresh: false
+            ) else { return nil }
+            return readBGRA(tex)
+        }
+        guard let excludedWashBytes = encodeWashTest(excludeFromCloudMask: true),
+              let includedWashBytes = encodeWashTest(excludeFromCloudMask: false) else {
+            XCTFail("Intermediate wash offscreen encode failed")
+            return
+        }
+        func meanAbsDiffBytes(_ a: [UInt8], _ b: [UInt8], x0: Int, y0: Int, x1: Int, y1: Int) -> Double {
+            var sum = 0.0
+            var count = 0
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    let i = (y * 1280 + x) * 4
+                    sum += abs(Double(a[i]) - Double(b[i]))
+                    sum += abs(Double(a[i + 1]) - Double(b[i + 1]))
+                    sum += abs(Double(a[i + 2]) - Double(b[i + 2]))
+                    count += 3
+                }
+            }
+            return count > 0 ? (sum / Double(count)) : 0
+        }
+        // Sample empty space 8..32px above the wash rect (`y=208..232`, `x=660..1130`)
+        let excludedHaloDiff = meanAbsDiffBytes(excludedWashBytes, baselineBytes, x0: 660, y0: 208, x1: 1130, y1: 232)
+        let includedHaloDiff = meanAbsDiffBytes(includedWashBytes, baselineBytes, x0: 660, y0: 208, x1: 1130, y1: 232)
+        XCTAssertLessThan(
+            excludedHaloDiff, 0.05,
+            "Wash rect with excludeFromCloudMask=true at intermediate expansion (40% viewport) must produce ZERO cloud halo"
+        )
+        XCTAssertGreaterThan(
+            includedHaloDiff, 0.25,
+            "Control solid rect without excludeFromCloudMask must produce a visible cloud halo"
+        )
+
         // 4. Clean resize updates 1/8-res cloud mask dimensions and zero legacy Mode 5 UI instances exist
         let demoState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
         demoState.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian)

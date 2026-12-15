@@ -902,7 +902,7 @@ public enum NativeSurfaceView {
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.88
             let washBg = mixColor(SIMD4<Float>(0.032, 0.040, 0.066, 1.0), SIMD4<Float>(0.962, 0.974, 0.992, 1.0), pal.light)
-            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
+            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
         }
 
         let isNativeArtifact: (SpaceArtifact) -> Bool = { art in

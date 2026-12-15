@@ -89,7 +89,7 @@ struct UIInstance {
     float4 fillColor;       // rgba (base tint/solid color; mode 2: x=projA, y=packedEmote, z=headYaw, w=headPitch)
     float4 borderColor;     // rgba (rim/hairline color; mode 2: x=headRoll, y=blink[<0 auto], z=eyeGazeX, w=eyeGazeY)
     float4 params0;         // x: radius, y: borderWidth (mode 2: morph 0..1), z: mode (0=solid, 1=skyGlass, 2=livingOrb, 3=shadow), w: opacity
-    float4 params1;         // x: lightMode, y: glassStrength (mode 1) or audioLevel (mode 2), z: time, w: projB (0..7)
+    float4 params1;         // mode 0: w>0.5 excludes from Pass 2.5 cloud mask; x: lightMode, y: glassStrength (mode 1) or audioLevel (mode 2), z: time, w: projB (mode 2)
 };
 
 struct UIVertexOut {
@@ -1631,8 +1631,8 @@ vertex CloudMaskVertexOut cloudMaskUIVertex(
     int mode = int(round(inst.params0.z));
     float opacity = inst.params0.w;
 
-    // Skip legacy Mode 5 content blur, Mode 3 shadows, and Mode 4 smoke halos
-    if (mode == 5 || mode == 3 || mode == 4) {
+    // Skip legacy Mode 5 content blur, Mode 3 shadows, Mode 4 smoke halos, and explicitly opted-out backdrop washes
+    if (mode == 5 || mode == 3 || mode == 4 || (mode == 0 && inst.params1.w > 0.5)) {
         out.position = float4(-2.0, -2.0, 0.0, 1.0);
         out.coverage = 0.0;
         return out;

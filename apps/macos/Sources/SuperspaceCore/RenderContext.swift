@@ -316,7 +316,8 @@ public final class RenderContext {
         border: SIMD4<Float> = .zero,
         borderWidth: Float = 0,
         opacity: Float = 1.0,
-        clipPx: SIMD4<Float> = .zero
+        clipPx: SIMD4<Float> = .zero,
+        excludeFromCloudMask: Bool = false
     ) {
         layerUI[activeLayer.rawValue].append(UIInstanceGPU(
             rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
@@ -324,7 +325,7 @@ public final class RenderContext {
             fillColor: fill,
             borderColor: border,
             params0: SIMD4<Float>(radius * scale, borderWidth * scale, 0, opacity),
-            params1: .zero
+            params1: excludeFromCloudMask ? SIMD4<Float>(0, 0, 0, 1) : .zero
         ))
     }
 
