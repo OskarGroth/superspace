@@ -14,6 +14,7 @@ struct LaunchConfig {
     var showHud: Bool = false
     var showMenuBar: Bool = false
     var startInOSSpace: Bool = false
+    var afterTCCRestart: Bool = false
     var benchmarkMode: Bool = false
     var verifyAXMode: Bool = false
     var demoMode: Bool = false
@@ -57,6 +58,8 @@ struct LaunchConfig {
                     cfg.showMenuBar = true
                 case "--os-space":
                     cfg.startInOSSpace = true
+                case PermissionCoachModel.afterTCCRestartFlag:
+                    cfg.afterTCCRestart = true
                 case "--benchmark":
                     cfg.benchmarkMode = true
                 case "--verify-ax":
@@ -278,6 +281,11 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             if !config.benchmarkMode && config.captureDir == nil && config.recordDemoDir == nil {
                 NSApp.activate(ignoringOtherApps: true)
                 mView.activateAfterLaunch()
+                if config.afterTCCRestart && !isAutomatedHarness {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak mView] in
+                        mView?.openDesktopPermissionsCoach()
+                    }
+                }
             } else {
                 win.orderFrontRegardless()
             }

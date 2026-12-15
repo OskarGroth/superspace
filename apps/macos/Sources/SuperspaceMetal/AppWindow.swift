@@ -1,4 +1,5 @@
 import AppKit
+import LocalAuthentication
 import Metal
 import QuartzCore
 import Darwin
@@ -146,7 +147,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private let spaceSurfaceController = SpaceSurfaceController()
     private let multitouchGesture = MultitouchSpaceGestureController()
     private let desktopInterruptGuard = DesktopInterruptGuard()
+    private let desktopCalloutOverlay = DesktopCalloutOverlayWindow()
     private var desktopBridgeClient: DesktopBridgeClient?
+    private var permissionCoachWindow: PermissionCoachWindow?
     private var fiveFingerScrubActive: Bool = false
     private var fiveFingerStartSummon: Double = 1.0
     private let localClientDeviceId: String = {
@@ -220,6 +223,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if inHarnessMode {
                 desktopBridgeClient?.stop()
                 desktopInterruptGuard.stop()
+                desktopCalloutOverlay.setSuppressPresentation(true)
+                permissionCoachWindow?.close()
+                permissionCoachWindow = nil
                 teardownHoldToTalkMonitors()
                 realtimeVoice.stopStandbyWake()
                 clientHeartbeatTimer?.invalidate()
@@ -642,7 +648,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     visibleStandardWindowFramePt: nil
                 )
             },
-            interruptGuard: self.desktopInterruptGuard
+            interruptGuard: self.desktopInterruptGuard,
+            calloutOverlay: self.desktopCalloutOverlay
         )
         desktopBridge.liveRunnerTargetProvider = { [weak self] in
             guard let self else { return nil }
@@ -2682,6 +2689,52 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         appUpdater.syncAutoCheckSchedule(enabled: state.autoCheckUpdates, inHarnessMode: inHarnessMode)
     }
 
+    func openDesktopPermissionsCoach() {
+        guard !inHarnessMode else { return }
+        let coach: PermissionCoachWindow
+        if let existing = permissionCoachWindow {
+            coach = existing
+        } else {
+            let created = PermissionCoachWindow()
+            created.onPermissionsChanged = { [weak self] _ in
+                guard let self else { return }
+                _ = self.desktopInterruptGuard.installTapIfPermitted()
+                self.desktopBridgeClient?.pushCapabilitiesIfChanged()
+            }
+            permissionCoachWindow = created
+            coach = created
+        }
+        coach.show(lightMode: state.lightModeTarget)
+    }
+
+    func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
+        if inHarnessMode {
+            completion(true)
+            return
+        }
+        let context = LAContext()
+        var authError: NSError?
+        let policy: LAPolicy
+        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometricsOrWatch, error: &authError) {
+            policy = .deviceOwnerAuthenticationWithBiometricsOrWatch
+        } else if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) {
+            policy = .deviceOwnerAuthentication
+        } else {
+            completion(false)
+            return
+        }
+        final class CallbackBox: @unchecked Sendable {
+            let fn: (Bool) -> Void
+            init(_ fn: @escaping (Bool) -> Void) { self.fn = fn }
+        }
+        let box = CallbackBox(completion)
+        context.evaluatePolicy(policy, localizedReason: reason) { success, _ in
+            DispatchQueue.main.async {
+                box.fn(success)
+            }
+        }
+    }
+
     func startResizeDivider(_ divider: String) {
         activeResizeDivider = divider
         NSCursor.resizeLeftRight.set()
@@ -3252,6 +3305,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         clientHeartbeatTimer = nil
         desktopBridgeClient?.stop()
         desktopInterruptGuard.stop()
+        desktopCalloutOverlay.dismissAll(animated: false)
+        permissionCoachWindow?.close()
+        permissionCoachWindow = nil
         appUpdater.shutdown()
         spaceSurfaceController.shutdown()
         stopDisplayLink()
@@ -3800,6 +3856,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             CATransaction.commit()
         }
         spaceSurfaceController.sync(state: state, scene: scene, inHarnessMode: inHarnessMode)
+        desktopCalloutOverlay.setLightMode(state.lightModeTarget)
+        permissionCoachWindow?.setLightMode(state.lightModeTarget)
         if !inHarnessMode && state.presentationMode == .osPlane && !fiveFingerScrubActive {
             multitouchGesture.updateSummonPosition(Float(state.spaceSummonSpring.position))
         }

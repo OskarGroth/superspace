@@ -50,6 +50,7 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("IOKit"),
                 .linkedFramework("IOSurface"),
+                .linkedFramework("LocalAuthentication"),
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers")

@@ -54,6 +54,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case setVoiceReplyPersona(VoiceReplyPersona)
     case auditionVoicePersona(VoiceReplyPersona)
     case openPairing
+    case openDesktopPermissions
     case toggleSlot(CompanionSlotKind)
     case toggleFullscreen
     case toggleVoice
@@ -111,6 +112,7 @@ public enum SettingsRowID: String, Equatable, Sendable {
     case voiceSpokenReplies
     case voicePersona
     case hostConnection
+    case hostDesktopPermissions
     case hostPrivacy
     case advancedHud
     case advancedOSR
@@ -319,6 +321,14 @@ public enum SettingsSurfaceView {
             title: "Host connection",
             subtitle: "Connect or re-pair with your local or Tailscale Superspace host",
             keywords: ["host", "pair", "tailscale", "url", "server", "connect", "switch"]
+        ),
+        SettingsRowDescriptor(
+            id: .hostDesktopPermissions,
+            category: .host,
+            group: "Desktop & permissions",
+            title: "Desktop permissions",
+            subtitle: "Check Screen Recording, Accessibility, Microphone, and Input Monitoring",
+            keywords: ["permissions", "tcc", "screen recording", "accessibility", "microphone", "input monitoring", "desktop", "coach", "privacy"]
         ),
         SettingsRowDescriptor(
             id: .hostPrivacy,
@@ -1136,6 +1146,8 @@ public enum SettingsSurfaceView {
             return (w, twoRows ? 60 : 28)
         case .hostConnection:
             return (min(144, innerW), 28)
+        case .hostDesktopPermissions:
+            return (min(156, innerW), 28)
         case .hostPrivacy:
             return (64, 22)
         case .advancedOSR:
@@ -1876,6 +1888,19 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             appendHit(pairRect, .openPairing, clipBounds, .button, "Pair / Switch Host")
+
+        case .hostDesktopPermissions:
+            let btnCandidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch))
+            let permRect = drawHoverableQuietButton(
+                ctx: ctx,
+                label: "Desktop Permissions…",
+                x: cx, y: cy, w: cw, h: ch,
+                tone: .neutral,
+                hovered: isHovered(btnCandidate),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(permRect, .openDesktopPermissions, clipBounds, .button, "Desktop Permissions…")
 
         case .hostPrivacy:
             let dotSize: Float = 5.5

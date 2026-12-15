@@ -1024,3 +1024,136 @@ public enum DesktopBridgePaths {
         return true
     }
 }
+
+// MARK: - Synthetic Typing Guard (Double-Space Period Substitution & Length/NUL Safety)
+
+public enum DesktopTypingValidationError: Error, Equatable, Sendable {
+    case empty
+    case containsNullByte
+    case exceedsMaxLength(Int, limit: Int)
+}
+
+/// Pure-Swift typing sanitizer preventing macOS's double-space auto-period substitution,
+/// rejecting NUL bytes, enforcing the 500-character limit, and keeping every chunk safely
+/// within Quartz's 20 UTF-16 code-unit `CGEventKeyboardSetUnicodeString` bound.
+public enum DesktopPeriodSubstitutionGuard {
+    public static let maxCharacters: Int = 500
+    public static let maxChunkUTF16Units: Int = 16
+
+    /// Validates `text` and splits it into lossless unicode chunks where NO chunk contains
+    /// consecutive ASCII spaces (`"  "`) and every chunk fits within `maxChunkUTF16Units`.
+    public static func validatedChunksForUnicodeTyping(_ text: String) throws -> [String] {
+        guard !text.isEmpty else {
+            throw DesktopTypingValidationError.empty
+        }
+        if text.unicodeScalars.contains(where: { $0.value == 0 }) {
+            throw DesktopTypingValidationError.containsNullByte
+        }
+        let charCount = text.count
+        if charCount > maxCharacters {
+            throw DesktopTypingValidationError.exceedsMaxLength(charCount, limit: maxCharacters)
+        }
+
+        var chunks: [String] = []
+        var current = ""
+        var currentUTF16 = 0
+        var previousWasSpace = false
+
+        for ch in text {
+            let chUTF16 = ch.utf16.count
+            let isSpace = (ch == " ")
+
+            // Split consecutive spaces across separate chunks so `"  "` never appears in a single
+            // synthetic keyboard event and callers can insert a period-substitution-safe gap.
+            if isSpace && previousWasSpace {
+                if !current.isEmpty {
+                    chunks.append(current)
+                    current = ""
+                    currentUTF16 = 0
+                }
+                chunks.append(" ")
+                previousWasSpace = true
+                continue
+            }
+
+            if currentUTF16 > 0 && currentUTF16 + chUTF16 > maxChunkUTF16Units {
+                chunks.append(current)
+                current = ""
+                currentUTF16 = 0
+            }
+
+            current.append(ch)
+            currentUTF16 += chUTF16
+            previousWasSpace = isSpace
+        }
+
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
+    /// Convenience non-throwing wrapper returning `[]` when input is empty, contains NUL bytes,
+    /// or exceeds `maxCharacters` (500).
+    public static func chunkTextForUnicodeTyping(_ text: String) -> [String] {
+        (try? validatedChunksForUnicodeTyping(text)) ?? []
+    }
+}
+
+// MARK: - Strict Tier-0 Read-Only Scripting Allowlist
+
+/// Strictly enumerated Tier-0 read-only AppleEvents operations.
+/// Arbitrary AppleScript or dynamic string interpolation is NEVER permitted.
+public enum DesktopScriptingOp: String, CaseIterable, Equatable, Sendable, Codable {
+    case finderSelection = "finder_selection"
+    case safariCurrentTab = "safari_current_tab"
+    case notesList = "notes_list"
+    case calendarToday = "calendar_today"
+
+    public var requiredBundleId: String {
+        switch self {
+        case .finderSelection: return "com.apple.finder"
+        case .safariCurrentTab: return "com.apple.Safari"
+        case .notesList: return "com.apple.Notes"
+        case .calendarToday: return "com.apple.iCal"
+        }
+    }
+}
+
+public enum DesktopScriptingValidationResult: Equatable, Sendable {
+    case allowed(DesktopScriptingOp)
+    case rejected(code: String, message: String)
+}
+
+/// Fail-closed allowlist validating both the exact Tier-0 scripting op and the granted app's bundle ID.
+public enum DesktopScriptingAllowlist {
+    public static func validate(op: String?, grantedBundleId: String?) -> DesktopScriptingValidationResult {
+        guard let rawOp = op?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOp.isEmpty,
+              let allowedOp = DesktopScriptingOp(rawValue: rawOp) else {
+            return .rejected(
+                code: "scripting_op_denied",
+                message: "Scripting operation is not on the strict Tier-0 read-only allowlist."
+            )
+        }
+
+        guard let rawBundle = grantedBundleId?.trimmingCharacters(in: .whitespacesAndNewlines), !rawBundle.isEmpty else {
+            return .rejected(
+                code: "scripting_bundle_missing",
+                message: "Scripting operation \"\(allowedOp.rawValue)\" requires an explicit granted bundleId."
+            )
+        }
+
+        if let denial = DesktopTargetDenylist.denialReason(bundleId: rawBundle, appName: nil) {
+            return .rejected(code: "target_denied", message: denial)
+        }
+
+        guard rawBundle.lowercased() == allowedOp.requiredBundleId.lowercased() else {
+            return .rejected(
+                code: "scripting_bundle_mismatch",
+                message: "Scripting operation \"\(allowedOp.rawValue)\" is only permitted for \(allowedOp.requiredBundleId), not \(rawBundle)."
+            )
+        }
+
+        return .allowed(allowedOp)
+    }
+}

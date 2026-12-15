@@ -1429,6 +1429,7 @@ final class WorkspaceAccessibilityBridge {
         case .setVoiceReplyPersona(let persona): return "Voice Persona: \(persona.displayName)"
         case .auditionVoicePersona(let persona): return "Audition Voice: \(persona.displayName)"
         case .openPairing: return "Pair / Switch Host"
+        case .openDesktopPermissions: return "Desktop Permissions…"
         case .toggleSlot(let kind): return "Toggle \(kind.label)"
         case .toggleFullscreen: return "Toggle Fullscreen"
         case .toggleVoice: return "Toggle Voice"
