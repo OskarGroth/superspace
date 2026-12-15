@@ -822,29 +822,54 @@ public enum SkyOverlayView {
                 // When a live macOS app window (`.appWindow`) is actively streaming, surface quiet
                 // borderless `Switch`, `Focus`, and `Snap to Chat` controls inside the hover top ribbon (zero chrome over app pixels!).
                 if appWindowSlotRectPt != nil && appWindowSlotOpacity > 0.3 && state.capturedAppWindow != nil {
-                    let appActions: [(label: String, action: HitAction)] = [
+                    var appActions: [(label: String, action: HitAction)] = [
                         ("Switch", .clearSelectedAppWindow),
                         ("Focus", .focusCapturedApp),
                         ("Snap to Chat", .snapCapturedAppWindowToChat)
                     ]
+                    if state.desktopControlActive {
+                        appActions.append(("Stop", .revokeDesktopControl))
+                    }
                     for item in appActions {
                         let aw = Float(atlas.measureWidth(text: item.label, role: .medium, sizePt: 12.0))
                         if lx + aw > leftMaxX { break }
+                        let isRevoke = (item.action == .revokeDesktopControl)
                         ctx.drawLine(
                             item.label,
                             x: lx, y: textY,
-                            role: .medium, sizePt: 12.0,
-                            color: quietTextCol, opacity: easeAlpha * 0.78
+                            role: isRevoke ? .semibold : .medium, sizePt: 12.0,
+                            color: isRevoke ? pal.badRose : quietTextCol,
+                            opacity: easeAlpha * (isRevoke ? 0.94 : 0.78)
                         )
                         if canHit {
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(aw + 16), height: CGFloat(hitH)),
                                 action: item.action,
-                                accessibilityLabel: item.label,
+                                accessibilityLabel: isRevoke ? "Stop and revoke desktop control" : item.label,
                                 region: .topBar
                             ))
                         }
                         lx += aw + 18
+                    }
+                } else if state.desktopControlActive {
+                    let revokeLabel = "Revoke Desktop"
+                    let rw = Float(atlas.measureWidth(text: revokeLabel, role: .semibold, sizePt: 12.0))
+                    if lx + rw <= leftMaxX {
+                        ctx.drawLine(
+                            revokeLabel,
+                            x: lx, y: textY,
+                            role: .semibold, sizePt: 12.0,
+                            color: pal.badRose, opacity: easeAlpha * 0.94
+                        )
+                        if canHit {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(rw + 16), height: CGFloat(hitH)),
+                                action: .revokeDesktopControl,
+                                accessibilityLabel: "Stop and revoke desktop control",
+                                region: .topBar
+                            ))
+                        }
+                        lx += rw + 18
                     }
                 }
             }

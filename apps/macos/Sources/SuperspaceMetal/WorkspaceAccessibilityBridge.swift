@@ -961,6 +961,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "ambient-clipboard", title: explicit ?? "Stage clipboard context", approvalSnapshot: nil)
         case .snapFrontmostExternalApp:
             return ButtonDescriptor(key: "ambient-snap-app", title: explicit ?? "Snap frontmost app window", approvalSnapshot: nil)
+        case .revokeDesktopControl:
+            return ButtonDescriptor(key: "revoke-desktop-control", title: explicit ?? "Stop and revoke desktop control", approvalSnapshot: nil)
         case .selectSession(let targetSid):
             let title = explicit ?? (state.sessions.first(where: { $0.id == targetSid })?.title ?? "Session")
             return ButtonDescriptor(key: "session:\(targetSid)", title: "Session: \(title)", approvalSnapshot: nil)

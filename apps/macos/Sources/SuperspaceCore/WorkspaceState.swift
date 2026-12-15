@@ -1567,6 +1567,7 @@ public enum HitAction: Equatable {
     case snapCapturedAppWindowToChat
     case focusAppWindowFilter
     case clearAppWindowFilter
+    case revokeDesktopControl
 
     // Constellation (Multi-Agent Orchestration) actions
     case selectOrchestrationNode(String)
@@ -3599,6 +3600,11 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onFocusCapturedApp: (() -> Void)?
     public var onStopAppWindowCapture: (() -> Void)?
     public var onSnapCapturedAppWindow: (() -> Void)?
+
+    // Embodied Desktop active grant & emergency revoke state
+    public var desktopControlActive: Bool = false
+    public var activeDesktopGrantSummary: String? = nil
+    public var onRevokeDesktopControl: (() -> Void)?
 
     // Frame telemetry (for live HUD & benchmark report)
     public var lastFrameIntervalMs: Double = 8.33

@@ -3500,6 +3500,20 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Triggers an immediate host-side Embodied Desktop emergency stop (`POST /api/desktop/stop`),
+    /// revoking all active desktop grants across sessions.
+    public func triggerDesktopEmergencyStop(reason: String = "human_emergency_stop") {
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let url = URL(string: "/api/desktop/stop", relativeTo: self.baseURL) else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: ["reason": reason])
+            _ = try? await self.session.data(for: req)
+        }
+    }
+
     /// Handle for an active streaming `/api/tts/stream` synthesis request; call `cancel()` for instant barge-in.
     public final class TTSStreamHandle: @unchecked Sendable {
         private let lock = NSLock()
