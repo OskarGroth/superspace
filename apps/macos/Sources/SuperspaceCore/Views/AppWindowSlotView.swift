@@ -6,6 +6,177 @@ import simd
 /// Rendered inside the `.appWindow` companion slot ONLY when `appWindowProvider?.latestTexture == nil`
 /// (permission prompt, connecting status, or window picker list). Strictly AppKit-free.
 public enum AppWindowSlotView {
+    /// Layout result returned by `renderCapturedWindowRibbon` for callers and deterministic tests.
+    public struct CapturedWindowRibbonResult: Equatable, Sendable {
+        public let endX: Float
+        public let renderedLabels: [String]
+        public let renderedGrantBadge: String?
+
+        public init(endX: Float, renderedLabels: [String], renderedGrantBadge: String?) {
+            self.endX = endX
+            self.renderedLabels = renderedLabels
+            self.renderedGrantBadge = renderedGrantBadge
+        }
+    }
+
+    /// Renders the `.appWindow` Stage slot hover top ribbon (`Switch · Focus · Snap to Chat` plus
+    /// quiet borderless `Let Ari help` when inactive or `<Posture> <N>m` badge + `Stop` when active).
+    /// Full Dark Obsidian + Light Opal parity (`borderWidth: 0`, sentence case, zero keycap badges).
+    @discardableResult
+    public static func renderCapturedWindowRibbon(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        startX: Float,
+        maxX: Float,
+        textY: Float,
+        hitH: Float,
+        easeAlpha: Float,
+        canHit: Bool,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
+    ) -> CapturedWindowRibbonResult {
+        guard let captured = state.capturedAppWindow else {
+            return CapturedWindowRibbonResult(endX: startX, renderedLabels: [], renderedGrantBadge: nil)
+        }
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let light = pal.light
+        let quietTextCol = mixColor(
+            SIMD4<Float>(0.90, 0.91, 0.94, 1.0),
+            SIMD4<Float>(0.10, 0.11, 0.13, 1.0),
+            light
+        )
+        let activeTextCol = mixColor(
+            SIMD4<Float>(0.98, 0.99, 1.00, 1.0),
+            SIMD4<Float>(0.05, 0.06, 0.08, 1.0),
+            light
+        )
+        let quietPillFill = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.10),
+            SIMD4<Float>(0.07, 0.08, 0.10, 0.08),
+            light
+        )
+        let badgePillFill = mixColor(
+            SIMD4<Float>(1.0, 1.0, 1.0, 0.08),
+            SIMD4<Float>(0.07, 0.08, 0.10, 0.065),
+            light
+        )
+
+        var lx = startX
+        var labels: [String] = []
+        var renderedBadge: String? = nil
+        let rowMidY = textY + 7.5
+        let pillH: Float = 22.0
+        let pillY = rowMidY - pillH * 0.5
+
+        let baseActions: [(label: String, action: HitAction)] = [
+            ("Switch", .clearSelectedAppWindow),
+            ("Focus", .focusCapturedApp),
+            ("Snap to Chat", .snapCapturedAppWindowToChat)
+        ]
+        for item in baseActions {
+            let aw = Float(atlas.measureWidth(text: item.label, role: .medium, sizePt: 12.0))
+            if lx + aw > maxX { break }
+            ctx.drawLine(
+                item.label,
+                x: lx, y: textY,
+                role: .medium, sizePt: 12.0,
+                color: quietTextCol,
+                opacity: easeAlpha * 0.78
+            )
+            if canHit {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(aw + 16), height: CGFloat(hitH)),
+                    action: item.action,
+                    accessibilityLabel: item.label,
+                    region: .topBar
+                ))
+            }
+            labels.append(item.label)
+            lx += aw + 18
+        }
+
+        if state.desktopControlActive {
+            if let badge = state.formattedDesktopGrantBadge(nowMs: nowMs) {
+                let badgeTextW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 11.2))
+                let badgeW = badgeTextW + 18.0
+                if lx + badgeW <= maxX {
+                    ctx.addSolidRect(
+                        x: lx, y: pillY, w: badgeW, h: pillH,
+                        radius: pillH * 0.5, fill: badgePillFill,
+                        border: .zero, borderWidth: 0,
+                        opacity: easeAlpha
+                    )
+                    ctx.drawLine(
+                        badge,
+                        x: lx + 9.0, y: pillY + 4.2,
+                        role: .medium, sizePt: 11.2,
+                        color: activeTextCol,
+                        opacity: easeAlpha * 0.90
+                    )
+                    renderedBadge = badge
+                    labels.append(badge)
+                    lx += badgeW + 12
+                }
+            }
+
+            let stopLabel = "Stop"
+            let stopW = Float(atlas.measureWidth(text: stopLabel, role: .semibold, sizePt: 12.0))
+            if lx + stopW <= maxX {
+                ctx.drawLine(
+                    stopLabel,
+                    x: lx, y: textY,
+                    role: .semibold, sizePt: 12.0,
+                    color: pal.badRose,
+                    opacity: easeAlpha * 0.94
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(stopW + 16), height: CGFloat(hitH)),
+                        action: .revokeDesktopControl,
+                        accessibilityLabel: "Stop and revoke desktop control",
+                        region: .topBar
+                    ))
+                }
+                labels.append(stopLabel)
+                lx += stopW + 18
+            }
+        } else if let sid = state.activeSessionId, !sid.isEmpty {
+            let grantLabel = "Let Ari help"
+            let grantTextW = Float(atlas.measureWidth(text: grantLabel, role: .medium, sizePt: 11.2))
+            let grantW = grantTextW + 18.0
+            if lx + grantW <= maxX {
+                ctx.addSolidRect(
+                    x: lx, y: pillY, w: grantW, h: pillH,
+                    radius: pillH * 0.5, fill: quietPillFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: easeAlpha
+                )
+                ctx.drawLine(
+                    grantLabel,
+                    x: lx + 9.0, y: pillY + 4.2,
+                    role: .medium, sizePt: 11.2,
+                    color: activeTextCol,
+                    opacity: easeAlpha * 0.92
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: CGRect(x: CGFloat(lx - 4), y: 0, width: CGFloat(grantW + 8), height: CGFloat(hitH)),
+                        action: .grantCapturedAppWindow,
+                        accessibilityLabel: "Let Ari help in \(captured.appName)",
+                        region: .topBar
+                    ))
+                }
+                labels.append(grantLabel)
+                lx += grantW + 14
+            }
+        }
+
+        return CapturedWindowRibbonResult(
+            endX: lx,
+            renderedLabels: labels,
+            renderedGrantBadge: renderedBadge
+        )
+    }
     /// Filters open macOS windows case-insensitively across app name, window title, and bundle ID.
     public static func filteredWindows(
         from windows: [CapturedAppWindowInfo],
@@ -297,7 +468,13 @@ public enum AppWindowSlotView {
             ? max(58, Float(atlas.measureWidth(text: stopLabel, role: .semibold, sizePt: 12)) + 20)
             : 0
         let stopX = refreshX - (stopW > 0 ? (stopW + 8) : 0)
-        let titleMaxW = CGFloat(max(60, (stopW > 0 ? stopX : refreshX) - leftX - 12))
+        let grantBadgeText = state.desktopControlActive ? state.formattedDesktopGrantBadge() : nil
+        let grantBadgeW: Float = grantBadgeText.map {
+            Float(atlas.measureWidth(text: $0, role: .medium, sizePt: 11.2)) + 18
+        } ?? 0
+        let grantBadgeX = (stopW > 0 ? stopX : refreshX) - (grantBadgeW > 0 ? (grantBadgeW + 8) : 0)
+        let rightControlsLeft = (grantBadgeW > 0) ? grantBadgeX : (stopW > 0 ? stopX : refreshX)
+        let titleMaxW = CGFloat(max(60, rightControlsLeft - leftX - 12))
         ctx.addCloudRegion(x: leftX - 10, y: headerY - 6, w: contentW + 20, h: max(84, ah - (headerY - ay) - 10), radius: 28, opacity: alpha)
 
         ctx.drawLine(
@@ -317,6 +494,27 @@ public enum AppWindowSlotView {
             rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(headerY), width: titleMaxW, height: 26),
             isHeading: true
         )
+
+        if let badge = grantBadgeText, grantBadgeW > 0, grantBadgeX > leftX + 100 {
+            let badgeFill = mixColor(
+                SIMD4<Float>(1.0, 1.0, 1.0, 0.08),
+                SIMD4<Float>(0.07, 0.08, 0.10, 0.065),
+                pal.light
+            )
+            let badgeY = refreshY + (refreshH - 22) * 0.5
+            ctx.addSolidRect(
+                x: grantBadgeX, y: badgeY, w: grantBadgeW, h: 22,
+                radius: 11, fill: badgeFill, border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: slotClip
+            )
+            ctx.drawLine(
+                badge,
+                x: grantBadgeX + 9, y: badgeY + 4.2,
+                role: .medium, sizePt: 11.2,
+                color: pal.textPrimary, opacity: alpha * 0.90,
+                clipPx: slotClip
+            )
+        }
 
         if state.desktopControlActive && stopW > 0 {
             let stopRect = UIPrimitives.drawQuietButton(

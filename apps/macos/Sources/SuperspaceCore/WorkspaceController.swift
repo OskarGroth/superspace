@@ -52,6 +52,8 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func installReadyUpdate()
     func syncAutoCheckUpdatesPreference()
     func openDesktopPermissionsCoach()
+    func toggleDesktopInk()
+    func grantFrontmostExternalApp()
     func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void)
 }
 
@@ -89,6 +91,8 @@ public extension WorkspaceHostDelegate {
     func installReadyUpdate() {}
     func syncAutoCheckUpdatesPreference() {}
     func openDesktopPermissionsCoach() {}
+    func toggleDesktopInk() {}
+    func grantFrontmostExternalApp() {}
     func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
         // Fail closed by default if a host shell does not implement biometric confirmation.
         completion(false)
@@ -2005,6 +2009,10 @@ public final class WorkspaceController {
             state.onSnapCapturedAppWindow?()
             state.markDirty()
 
+        case .grantCapturedAppWindow:
+            state.onGrantCapturedAppWindow?()
+            state.markDirty()
+
         case .focusAppWindowFilter:
             setFocus(.none)
             state.appWindowFilterFocused = true
@@ -2017,8 +2025,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .revokeDesktopControl:
-            state.desktopControlActive = false
-            state.activeDesktopGrantSummary = nil
+            state.clearDesktopGrantState()
             state.onRevokeDesktopControl?()
             state.markDirty()
 
@@ -3589,6 +3596,18 @@ public final class WorkspaceController {
         case .checkForUpdates:
             executePaletteCommand(.openSettingsCategory(.general))
             handle(action: .checkForUpdates)
+
+        case .toggleDesktopInk:
+            hostDelegate?.toggleDesktopInk()
+
+        case .grantFrontmostExternalApp:
+            hostDelegate?.grantFrontmostExternalApp()
+
+        case .openDesktopPermissionsCoach:
+            hostDelegate?.openDesktopPermissionsCoach()
+
+        case .triggerDesktopEmergencyStop:
+            handle(action: .revokeDesktopControl)
         }
     }
 
@@ -4071,6 +4090,7 @@ public final class WorkspaceController {
         if state.swiftuiPreviewMode == .projectPreview {
             hostDelegate?.stopSwiftUIPreview()
         }
+        state.onSyncDesktopGrantStatus?()
         state.markDirty()
     }
 

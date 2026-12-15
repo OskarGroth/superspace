@@ -873,39 +873,47 @@ public enum SkyOverlayView {
                 }
 
                 // When a live macOS app window (`.appWindow`) is actively streaming, surface quiet
-                // borderless `Switch`, `Focus`, and `Snap to Chat` controls inside the hover top ribbon (zero chrome over app pixels!).
+                // borderless `Switch`, `Focus`, `Snap to Chat`, and `Let Ari help` / `<Posture> <N>m · Stop`
+                // controls inside the hover top ribbon (zero chrome over app pixels!).
                 if appWindowSlotRectPt != nil && appWindowSlotOpacity > 0.3 && state.capturedAppWindow != nil {
-                    var appActions: [(label: String, action: HitAction)] = [
-                        ("Switch", .clearSelectedAppWindow),
-                        ("Focus", .focusCapturedApp),
-                        ("Snap to Chat", .snapCapturedAppWindowToChat)
-                    ]
-                    if state.desktopControlActive {
-                        appActions.append(("Stop", .revokeDesktopControl))
-                    }
-                    for item in appActions {
-                        let aw = Float(atlas.measureWidth(text: item.label, role: .medium, sizePt: 12.0))
-                        if lx + aw > leftMaxX { break }
-                        let isRevoke = (item.action == .revokeDesktopControl)
-                        ctx.drawLine(
-                            item.label,
-                            x: lx, y: textY,
-                            role: isRevoke ? .semibold : .medium, sizePt: 12.0,
-                            color: isRevoke ? pal.badRose : quietTextCol,
-                            opacity: easeAlpha * (isRevoke ? 0.94 : 0.78)
-                        )
-                        if canHit {
-                            ctx.hitRegions.append(HitRegion(
-                                rectPt: CGRect(x: CGFloat(lx - 8), y: 0, width: CGFloat(aw + 16), height: CGFloat(hitH)),
-                                action: item.action,
-                                accessibilityLabel: isRevoke ? "Stop and revoke desktop control" : item.label,
-                                region: .topBar
-                            ))
-                        }
-                        lx += aw + 18
-                    }
+                    let ribbon = AppWindowSlotView.renderCapturedWindowRibbon(
+                        ctx: ctx,
+                        state: state,
+                        startX: lx,
+                        maxX: leftMaxX,
+                        textY: textY,
+                        hitH: hitH,
+                        easeAlpha: easeAlpha,
+                        canHit: canHit
+                    )
+                    lx = ribbon.endX
                 } else if state.desktopControlActive {
-                    let revokeLabel = "Revoke Desktop"
+                    if let badge = state.formattedDesktopGrantBadge() {
+                        let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 11.2)) + 18.0
+                        let badgeH: Float = 22.0
+                        let badgeY = (textY + 7.5) - badgeH * 0.5
+                        if lx + badgeW <= leftMaxX {
+                            let badgeFill = mixColor(
+                                SIMD4<Float>(1.0, 1.0, 1.0, 0.08),
+                                SIMD4<Float>(0.07, 0.08, 0.10, 0.065),
+                                light
+                            )
+                            ctx.addSolidRect(
+                                x: lx, y: badgeY, w: badgeW, h: badgeH,
+                                radius: badgeH * 0.5, fill: badgeFill,
+                                border: .zero, borderWidth: 0,
+                                opacity: easeAlpha
+                            )
+                            ctx.drawLine(
+                                badge,
+                                x: lx + 9.0, y: badgeY + 4.2,
+                                role: .medium, sizePt: 11.2,
+                                color: activeTextCol, opacity: easeAlpha * 0.90
+                            )
+                            lx += badgeW + 12
+                        }
+                    }
+                    let revokeLabel = "Stop"
                     let rw = Float(atlas.measureWidth(text: revokeLabel, role: .semibold, sizePt: 12.0))
                     if lx + rw <= leftMaxX {
                         ctx.drawLine(
@@ -1782,6 +1790,8 @@ public enum SkyOverlayView {
                         }
                     } else if state.voiceRecording {
                         placeholder = "Listening… speak your prompt"
+                    } else if state.desktopInkDrawingActive {
+                        placeholder = "Draw on screen · Esc to cancel"
                     } else if let note = state.composerStatusNote, state.elapsedTime < state.composerStatusExpiry {
                         placeholder = note
                     } else if let whisper = ambientWhisper {
@@ -1829,12 +1839,19 @@ public enum SkyOverlayView {
             }
 
             // Surface transient status/permission whispers (e.g. empty clipboard, Screen Recording denial,
-            // or "Snapped Safari") above the orb/capsule whenever the composer holds a draft OR the orb is tucked
-            // (e.g. Orb-Only context menu actions) so user feedback is NEVER silently dropped!
-            if let statusNote = state.composerStatusNote,
-               !statusNote.isEmpty,
-               state.elapsedTime < state.composerStatusExpiry,
-               (!state.composerEditor.isEmpty || pillContentReveal <= 0.5),
+            // "Draw on screen · Esc to cancel", or "Snapped Safari") above the orb/capsule whenever the
+            // composer holds a draft OR the orb is tucked so user feedback is NEVER silently dropped!
+            let effectiveToastNote: String? = {
+                if state.desktopInkDrawingActive {
+                    return "Draw on screen · Esc to cancel"
+                }
+                if let note = state.composerStatusNote, !note.isEmpty, state.elapsedTime < state.composerStatusExpiry {
+                    return note
+                }
+                return nil
+            }()
+            if let statusNote = effectiveToastNote,
+               (state.desktopInkDrawingActive || !state.composerEditor.isEmpty || pillContentReveal <= 0.5),
                !state.isRepositioningAmbientOrb {
                 let maxToastW = min(max(80, windowW - 24), max(280, cw - 20))
                 let noteText = atlas.truncateSingleLine(

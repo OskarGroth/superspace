@@ -1133,6 +1133,8 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "clear-appwin", title: explicit ?? "Clear Captured Window", approvalSnapshot: nil)
         case .snapCapturedAppWindowToChat:
             return ButtonDescriptor(key: "snap-appwin", title: explicit ?? "Snap Window to Chat", approvalSnapshot: nil)
+        case .grantCapturedAppWindow:
+            return ButtonDescriptor(key: "grant-appwin", title: explicit ?? "Let Ari help", approvalSnapshot: nil)
         case .clearAppWindowFilter:
             return ButtonDescriptor(key: "clear-filter-appwin", title: explicit ?? "Clear Window Filter", approvalSnapshot: nil)
         case .undoArtifactRevision(let aid, let rev, _):
@@ -1403,6 +1405,10 @@ final class WorkspaceAccessibilityBridge {
         case .openWorkspaceFile(let path): return "Open File \(path)"
         case .launchCouncil: return "Launch cross-model council"
         case .checkForUpdates: return "Check for Updates"
+        case .toggleDesktopInk: return state.desktopInkDrawingActive ? "Cancel Liquid Ink" : "Draw Liquid Ink"
+        case .grantFrontmostExternalApp: return "Grant Frontmost App to Ari"
+        case .openDesktopPermissionsCoach: return "Desktop Permissions"
+        case .triggerDesktopEmergencyStop: return "Stop Desktop Control"
         }
     }
 

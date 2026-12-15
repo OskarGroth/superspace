@@ -151,9 +151,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private let desktopCalloutOverlay = DesktopCalloutOverlayWindow()
     private let desktopAriCursor = DesktopAriCursorWindow()
     private let desktopInkOverlay = DesktopInkOverlayWindow()
+    private let desktopInkObserver = DesktopObserver()
     private let desktopClockLogger = DesktopClockLogger()
     private var desktopBridgeClient: DesktopBridgeClient?
     private var permissionCoachWindow: PermissionCoachWindow?
+    private var desktopGrantSyncTimer: Timer?
+    private var desktopGrantSyncGeneration: UInt64 = 0
+    private var desktopGrantEmergencyEpoch: UInt64 = 0
+    private var desktopInkCaptureGeneration: UInt64 = 0
+    private var lastSyncedDesktopGrantSessionId: String? = nil
     private var fiveFingerScrubActive: Bool = false
     private var fiveFingerStartSummon: Double = 1.0
     private let localClientDeviceId: String = {
@@ -334,6 +340,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 activePendingCount: self.state.pendingRequests.count,
                 activeSessionId: self.state.activeSessionId
             )
+            if self.state.activeSessionId != self.lastSyncedDesktopGrantSessionId {
+                self.lastSyncedDesktopGrantSessionId = self.state.activeSessionId
+                self.syncDesktopGrantStatus()
+            }
         }
 
         // Wire GPU presentation & completion telemetry callbacks cleanly outside `encode`
@@ -621,8 +631,20 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        state.onGrantCapturedAppWindow = { [weak self] in
+            self?.grantCapturedAppWindow()
+        }
+        state.onSyncDesktopGrantStatus = { [weak self] in
+            guard let self else { return }
+            self.lastSyncedDesktopGrantSessionId = self.state.activeSessionId
+            self.syncDesktopGrantStatus()
+        }
         state.onRevokeDesktopControl = { [weak self] in
-            self?.desktopInterruptGuard.triggerEmergencyStop(reason: "ui_revoke")
+            guard let self else { return }
+            self.desktopGrantEmergencyEpoch &+= 1
+            self.desktopGrantSyncGeneration &+= 1
+            self.syncDesktopGrantStatusTimer()
+            self.desktopInterruptGuard.triggerEmergencyStop(reason: "ui_revoke")
         }
         state.onDesktopSettingsChanged = { [weak self] enabled in
             guard let self else { return }
@@ -645,8 +667,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         desktopInterruptGuard.onEmergencyStop = { [weak self] reason, token in
             guard let self else { return }
-            self.state.desktopControlActive = false
-            self.state.activeDesktopGrantSummary = nil
+            self.desktopGrantEmergencyEpoch &+= 1
+            self.desktopGrantSyncGeneration &+= 1
+            self.state.clearDesktopGrantState()
+            self.syncDesktopGrantStatusTimer()
             self.desktopInkOverlay.clear(animated: false)
             self.desktopAriCursor.hide(animated: false)
             self.state.markDirty()
@@ -671,11 +695,29 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         client.onHostURLChanged = { [weak self] newURL in
             guard let self else { return }
-            self.state.desktopControlActive = false
-            self.state.activeDesktopGrantSummary = nil
+            self.desktopGrantEmergencyEpoch &+= 1
+            self.desktopGrantSyncGeneration &+= 1
+            self.state.clearDesktopGrantState()
+            self.lastSyncedDesktopGrantSessionId = nil
+            self.syncDesktopGrantStatusTimer()
             self.desktopInkOverlay.clear(animated: false)
             self.desktopAriCursor.hide(animated: false)
             self.desktopBridgeClient?.rebindForHostChange(newHostURL: newURL)
+        }
+        desktopInkOverlay.onDrawingModeChanged = { [weak self] active in
+            guard let self else { return }
+            if self.state.desktopInkDrawingActive != active {
+                self.state.desktopInkDrawingActive = active
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
+        desktopInkOverlay.onStrokeCompleted = { [weak self] snapshot, pointsGlobalPt, boundsGlobalPt in
+            self?.handleDesktopInkStrokeCompleted(
+                snapshot: snapshot,
+                pointsGlobalPt: pointsGlobalPt,
+                boundsGlobalPt: boundsGlobalPt
+            )
         }
         let desktopBridge = DesktopBridgeClient(
             deviceId: self.localClientDeviceId,
@@ -717,6 +759,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 mlxPointerEnabled: self.state.mlxPointerEnabled,
                 mlxPointerURL: self.state.mlxPointerURL
             )
+            self.syncDesktopGrantStatus()
         }
         desktopBridge.liveRunnerTargetProvider = { [weak self] in
             guard let self else { return nil }
@@ -739,7 +782,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         desktopBridge.onDesktopActivity = { [weak self] _, appName, posture in
             guard let self, !self.inHarnessMode else { return }
             self.state.desktopControlActive = true
+            self.state.activeDesktopGrantAppName = appName
+            self.state.activeDesktopGrantPosture = posture
             self.state.activeDesktopGrantSummary = "\(appName) · \(posture)"
+            self.syncDesktopGrantStatusTimer()
+            self.syncDesktopGrantStatus()
             self.state.markDirty()
             self.requestRender()
         }
@@ -2799,6 +2846,365 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         coach.show(lightMode: state.lightModeTarget)
     }
 
+    func toggleDesktopInk() {
+        guard !inHarnessMode else { return }
+        let armed = desktopInkOverlay.toggleDrawingMode()
+        state.desktopInkDrawingActive = armed
+        if armed {
+            state.composerStatusNote = "Draw on screen · Esc to cancel"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
+        } else {
+            desktopInkOverlay.clear(animated: true)
+            if state.composerStatusNote == "Draw on screen · Esc to cancel" {
+                state.composerStatusNote = nil
+            }
+        }
+        state.markDirty()
+        requestRender()
+    }
+
+    private func cancelDesktopInkDrawing() {
+        guard desktopInkOverlay.isDrawingModeActive || state.desktopInkDrawingActive else { return }
+        desktopInkOverlay.clear(animated: true)
+        state.desktopInkDrawingActive = false
+        state.composerStatusNote = "Liquid Ink cancelled"
+        state.composerStatusExpiry = state.elapsedTime + 1.8
+        state.markDirty()
+        requestRender()
+    }
+
+    func grantFrontmostExternalApp() {
+        guard !inHarnessMode else { return }
+        guard let sessionId = state.activeSessionId, !sessionId.isEmpty else {
+            state.composerStatusNote = "Select an active session first"
+            state.composerStatusExpiry = state.elapsedTime + 2.6
+            state.markDirty()
+            requestRender()
+            return
+        }
+        guard let target = resolveFrontmostExternalAppTarget() else {
+            state.composerStatusNote = "Switch to an app first, then grant it to Ari"
+            state.composerStatusExpiry = state.elapsedTime + 2.8
+            state.markDirty()
+            requestRender()
+            return
+        }
+        if let denial = DesktopTargetDenylist.denialReason(bundleId: target.bundleId, appName: target.appName) {
+            state.composerStatusNote = denial
+            state.composerStatusExpiry = state.elapsedTime + 3.4
+            state.markDirty()
+            requestRender()
+            return
+        }
+        issueDesktopAppGrant(
+            sessionId: sessionId,
+            appName: target.appName,
+            bundleId: target.bundleId,
+            pid: target.pid,
+            windowId: target.windowId
+        )
+    }
+
+    private func grantCapturedAppWindow() {
+        guard !inHarnessMode else { return }
+        guard let sessionId = state.activeSessionId, !sessionId.isEmpty else {
+            state.composerStatusNote = "Select an active session first"
+            state.composerStatusExpiry = state.elapsedTime + 2.6
+            state.markDirty()
+            requestRender()
+            return
+        }
+        guard let win = state.capturedAppWindow else {
+            state.composerStatusNote = "Capture a window first"
+            state.composerStatusExpiry = state.elapsedTime + 2.4
+            state.markDirty()
+            requestRender()
+            return
+        }
+        if let denial = DesktopTargetDenylist.denialReason(bundleId: win.bundleID, appName: win.appName) {
+            state.composerStatusNote = denial
+            state.composerStatusExpiry = state.elapsedTime + 3.4
+            state.markDirty()
+            requestRender()
+            return
+        }
+        issueDesktopAppGrant(
+            sessionId: sessionId,
+            appName: win.appName,
+            bundleId: win.bundleID.isEmpty ? nil : win.bundleID,
+            pid: win.pid,
+            windowId: win.windowID
+        )
+    }
+
+    private func issueDesktopAppGrant(
+        sessionId: String,
+        appName: String,
+        bundleId: String?,
+        pid: Int32,
+        windowId: UInt32?
+    ) {
+        let expectedOrigin = DesktopBridgeHostBinding.normalizedOrigin(client.baseURL)
+        let emergencyEpoch = desktopGrantEmergencyEpoch
+        client.createDesktopGrant(
+            sessionId: sessionId,
+            deviceId: localClientDeviceId,
+            posture: "app",
+            appName: appName,
+            bundleId: bundleId,
+            pid: pid,
+            windowId: windowId,
+            ttlMs: 15 * 60 * 1000,
+            expectedHostOrigin: expectedOrigin
+        ) { [weak self] result in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let hostUnchanged = (DesktopBridgeHostBinding.normalizedOrigin(self.client.baseURL) == expectedOrigin)
+                // If an emergency stop fired while this grant creation was in flight, immediately
+                // revoke any late-arriving grant on the host and never activate local control.
+                if self.desktopGrantEmergencyEpoch != emergencyEpoch {
+                    if case .success = result, hostUnchanged {
+                        self.client.triggerDesktopEmergencyStop(
+                            reason: "post_stop_grant_race",
+                            expectedHostOrigin: expectedOrigin
+                        )
+                    }
+                    return
+                }
+                guard hostUnchanged else { return }
+                switch result {
+                case .success(let grant):
+                    self.state.applyDesktopGrant(grant)
+                    self.state.composerStatusNote = "Ari can help in \(appName) (15m)"
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+                    self.syncDesktopGrantStatusTimer()
+                    self.syncDesktopGrantStatus()
+                case .failure(let err):
+                    if self.state.activeSessionId == sessionId {
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.4
+                    }
+                }
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
+    }
+
+    private func resolveFrontmostExternalAppTarget() -> (pid: Int32, appName: String, bundleId: String?, windowId: UInt32?)? {
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+
+        func isOwnApp(_ app: NSRunningApplication) -> Bool {
+            if app.processIdentifier == ownPid { return true }
+            if let ownBundle, !ownBundle.isEmpty, app.bundleIdentifier?.lowercased() == ownBundle {
+                return true
+            }
+            return false
+        }
+
+        // Fail closed: strictly consider only the actual frontmost external app or the most
+        // recently active external app before summoning Superspace — never an arbitrary background app.
+        let candidate: NSRunningApplication? = {
+            if let front = NSWorkspace.shared.frontmostApplication, !isOwnApp(front), !front.isTerminated {
+                return front
+            }
+            if let prevPid = spaceSurfaceController.lastExternalFrontmostPID,
+               prevPid > 0,
+               prevPid != ownPid,
+               let prev = NSRunningApplication(processIdentifier: prevPid),
+               !prev.isTerminated,
+               !isOwnApp(prev) {
+                return prev
+            }
+            return nil
+        }()
+
+        guard let app = candidate, app.processIdentifier > 0 else { return nil }
+        let appName = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !appName.isEmpty else { return nil }
+        let bundleId = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pid = app.processIdentifier
+        let windowId = Self.frontmostOnScreenWindowID(forPID: pid)
+        return (pid: pid, appName: appName, bundleId: (bundleId?.isEmpty == false) ? bundleId : nil, windowId: windowId)
+    }
+
+    private static func frontmostOnScreenWindowID(forPID pid: Int32) -> UInt32? {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let infoList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in infoList {
+            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID == pid else { continue }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            guard layer == 0 else { continue }
+            if let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value, wid > 0 {
+                return wid
+            }
+        }
+        return nil
+    }
+
+    /// Synchronizes active desktop grants for THIS Mac (`localClientDeviceId`) across all sessions
+    /// from `GET /api/desktop/status` (so background-session grants never hide Stop controls, while
+    /// grants belonging to other Macs never activate local reflexes) and manages the lightweight 5s
+    /// refresh timer strictly while a desktop grant is active (0Hz idle when inactive).
+    private func syncDesktopGrantStatus() {
+        guard !inHarnessMode else { return }
+        if state.expireDesktopGrantIfNeeded() {
+            syncDesktopGrantStatusTimer()
+            state.markDirty()
+            requestRender()
+        }
+        desktopGrantSyncGeneration &+= 1
+        let syncGen = desktopGrantSyncGeneration
+        let emergencyEpoch = desktopGrantEmergencyEpoch
+        let expectedOrigin = DesktopBridgeHostBinding.normalizedOrigin(client.baseURL)
+        let localDeviceId = localClientDeviceId
+        client.fetchDesktopStatus(sessionId: nil, expectedHostOrigin: expectedOrigin) { [weak self] status in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.desktopGrantSyncGeneration == syncGen,
+                      self.desktopGrantEmergencyEpoch == emergencyEpoch,
+                      DesktopBridgeHostBinding.normalizedOrigin(self.client.baseURL) == expectedOrigin else {
+                    return
+                }
+                guard let status else { return }
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+                let primary = status.primaryActiveGrant(
+                    forDeviceId: localDeviceId,
+                    preferredSessionId: self.state.activeSessionId,
+                    nowMs: nowMs
+                )
+                let prevActive = self.state.desktopControlActive
+                let prevId = self.state.activeDesktopGrantId
+                let prevExpiry = self.state.activeDesktopGrantExpiresAtMs
+                let prevPosture = self.state.activeDesktopGrantPosture
+
+                self.state.applyDesktopGrant(primary, nowMs: nowMs)
+                self.syncDesktopGrantStatusTimer()
+
+                if prevActive != self.state.desktopControlActive
+                    || prevId != self.state.activeDesktopGrantId
+                    || prevExpiry != self.state.activeDesktopGrantExpiresAtMs
+                    || prevPosture != self.state.activeDesktopGrantPosture {
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
+        }
+    }
+
+    /// Starts a 5s status timer ONLY while `state.desktopControlActive` is true; invalidates it
+    /// immediately when inactive so 0Hz idle sleep is never broken.
+    private func syncDesktopGrantStatusTimer() {
+        guard !inHarnessMode && state.desktopControlActive else {
+            desktopGrantSyncTimer?.invalidate()
+            desktopGrantSyncTimer = nil
+            return
+        }
+        guard desktopGrantSyncTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if !self.state.desktopControlActive {
+                self.syncDesktopGrantStatusTimer()
+                return
+            }
+            self.syncDesktopGrantStatus()
+        }
+        timer.tolerance = 0.5
+        desktopGrantSyncTimer = timer
+    }
+
+    private func currentOrbCenterGlobalQuartzPt() -> CGPoint {
+        let primaryScreen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first
+        let primaryHeight = primaryScreen?.frame.height ?? (window?.frame.maxY ?? 900)
+        guard let win = window else {
+            return CGPoint(x: (primaryScreen?.frame.midX ?? 600), y: primaryHeight - 64)
+        }
+        let winFrame = win.frame
+        let winTopLeftCG = CGPoint(x: winFrame.minX, y: primaryHeight - winFrame.maxY)
+        let localOrbPt: CGPoint = state.lastSkyOrbCenterPt
+            ?? renderer.lastScene.map { CGPoint(x: $0.capsuleRectPt.minX + 22, y: $0.capsuleRectPt.midY) }
+            ?? CGPoint(x: bounds.midX, y: max(40, bounds.height - 48))
+        return CGPoint(x: winTopLeftCG.x + localOrbPt.x, y: winTopLeftCG.y + localOrbPt.y)
+    }
+
+    private func handleDesktopInkStrokeCompleted(
+        snapshot: DesktopDeicticSnapshot,
+        pointsGlobalPt: [CGPoint],
+        boundsGlobalPt: CGRect
+    ) {
+        guard !inHarnessMode else { return }
+        state.desktopInkDrawingActive = false
+        desktopInkOverlay.setDrawingModeActive(false)
+
+        let orbTargetPt = currentOrbCenterGlobalQuartzPt()
+        desktopInkOverlay.absorbIntoOrb(targetOrbCenterGlobalPt: orbTargetPt)
+
+        desktopInkCaptureGeneration &+= 1
+        let captureGen = desktopInkCaptureGeneration
+        let initiatingSessionId = state.activeSessionId
+        let initiatingHostOrigin = client.originString
+        let lightMode = state.lightModeTarget
+        let observer = desktopInkObserver
+
+        Task { [weak self] in
+            let pngData = await observer.captureInkRegionPNG(
+                strokeBoundsGlobalPt: boundsGlobalPt,
+                strokePointsGlobalPt: pointsGlobalPt,
+                lightMode: lightMode
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.desktopInkCaptureGeneration == captureGen,
+                      self.state.activeSessionId == initiatingSessionId,
+                      self.client.originString == initiatingHostOrigin else {
+                    return
+                }
+                if let pngData, !pngData.isEmpty {
+                    let safeBase = (snapshot.appName ?? "ink")
+                        .lowercased()
+                        .replacingOccurrences(of: "[^a-z0-9._-]+", with: "-", options: .regularExpression)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                    let fileName = (safeBase.isEmpty ? "liquid-ink" : "\(safeBase)-ink") + ".png"
+                    switch AttachmentValidator.validateAndCreate(
+                        name: fileName,
+                        mimeType: "image/png",
+                        data: pngData,
+                        existing: self.state.pendingAttachments
+                    ) {
+                    case .success(let att):
+                        self.addPendingAttachments([att], error: nil)
+                        self.state.composerStatusNote = DesktopInkCropGeometry.statusNote(for: snapshot)
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.6
+                    case .failure(let err):
+                        self.state.composerStatusNote = err.localizedDescription
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+                    }
+                } else if !CGPreflightScreenCaptureAccess() {
+                    self.state.composerStatusNote = "Allow Screen Recording to attach Liquid Ink crops"
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.6
+                } else {
+                    self.state.composerStatusNote = DesktopInkCropGeometry.statusNote(for: snapshot)
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+                }
+
+                // Bloom & focus the compact ambient composer bar so Oskar can immediately type or speak.
+                if self.state.presentationMode == .osPlane && !self.state.isSummonedTarget {
+                    self.state.ambientPointerHovering = true
+                    self.state.syncAmbientPillSpring()
+                }
+                if !self.hasBlockingModalOpen {
+                    self.controller.setFocus(.composer)
+                }
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
+    }
+
     func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
         if inHarnessMode {
             completion(true)
@@ -2972,6 +3378,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             onGlobalHotkey: { [weak self] in
                 guard let self, !self.inHarnessMode else { return }
                 self.controller.handle(action: .toggleSpaceSummon)
+            },
+            onInkHotkey: { [weak self] in
+                guard let self, !self.inHarnessMode else { return }
+                self.toggleDesktopInk()
             },
             onPendingTransitionCompleted: { [weak self] in
                 guard let self, !self.inHarnessMode else { return }
@@ -3395,6 +3805,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         menuBarClockTimer = nil
         clientHeartbeatTimer?.invalidate()
         clientHeartbeatTimer = nil
+        desktopGrantSyncTimer?.invalidate()
+        desktopGrantSyncTimer = nil
         desktopBridgeClient?.stop()
         desktopInterruptGuard.stop()
         desktopCalloutOverlay.dismissAll(animated: false)
@@ -4962,9 +5374,33 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let menu = NSMenu(title: "Floating Desktop Orb")
         menu.autoenablesItems = false
 
+        if state.desktopControlActive {
+            let stopTitle = state.formattedDesktopGrantBadge().map { "Stop Desktop Control (\($0))" } ?? "Stop Desktop Control"
+            let stopDesktopItem = NSMenuItem(title: stopTitle, action: #selector(contextMenuStopDesktopControl(_:)), keyEquivalent: "")
+            stopDesktopItem.target = self
+            menu.addItem(stopDesktopItem)
+            menu.addItem(.separator())
+        }
+
         let openSpaceItem = NSMenuItem(title: "Open Space", action: #selector(contextMenuOpenSpace(_:)), keyEquivalent: "")
         openSpaceItem.target = self
         menu.addItem(openSpaceItem)
+
+        menu.addItem(.separator())
+
+        let drawInkItem = NSMenuItem(title: "Draw Liquid Ink", action: #selector(contextMenuToggleDesktopInk(_:)), keyEquivalent: "")
+        drawInkItem.target = self
+        drawInkItem.state = desktopInkOverlay.isDrawingModeActive ? .on : .off
+        menu.addItem(drawInkItem)
+
+        let grantFrontmostItem = NSMenuItem(title: "Grant Frontmost App (15m)", action: #selector(contextMenuGrantFrontmostApp(_:)), keyEquivalent: "")
+        grantFrontmostItem.target = self
+        grantFrontmostItem.isEnabled = (state.activeSessionId?.isEmpty == false)
+        menu.addItem(grantFrontmostItem)
+
+        let permissionsItem = NSMenuItem(title: "Desktop Permissions…", action: #selector(contextMenuOpenDesktopPermissions(_:)), keyEquivalent: "")
+        permissionsItem.target = self
+        menu.addItem(permissionsItem)
 
         menu.addItem(.separator())
 
@@ -5008,6 +5444,23 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     @objc private func contextMenuOpenSpace(_ sender: Any?) {
         controller.handle(action: .toggleSpaceSummon)
         requestRender()
+    }
+
+    @objc private func contextMenuStopDesktopControl(_ sender: Any?) {
+        controller.handle(action: .revokeDesktopControl)
+        requestRender()
+    }
+
+    @objc private func contextMenuToggleDesktopInk(_ sender: Any?) {
+        toggleDesktopInk()
+    }
+
+    @objc private func contextMenuGrantFrontmostApp(_ sender: Any?) {
+        grantFrontmostExternalApp()
+    }
+
+    @objc private func contextMenuOpenDesktopPermissions(_ sender: Any?) {
+        openDesktopPermissionsCoach()
     }
 
     @objc private func contextMenuSetAmbientOrbOnly(_ sender: Any?) {
@@ -5466,13 +5919,30 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self?.handleHoldToTalkFlagsChanged(event)
             return event
         }
-        globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] _ in
+        globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let isEscape = (event.keyCode == 53)
             DispatchQueue.main.async {
-                self?.cancelHoldToTalkArmTimer()
+                guard let self else { return }
+                self.cancelHoldToTalkArmTimer()
+                if isEscape && self.desktopInkOverlay.isDrawingModeActive {
+                    self.cancelDesktopInkDrawing()
+                }
             }
         }
         localKeyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.cancelHoldToTalkArmTimer()
+            guard let self else { return event }
+            self.cancelHoldToTalkArmTimer()
+            if event.keyCode == 53 && self.desktopInkOverlay.isDrawingModeActive {
+                self.cancelDesktopInkDrawing()
+                return nil
+            }
+            if !self.spaceSurfaceController.isInkHotKeyRegistered && event.keyCode == 34 {
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if mods == [.option, .shift] {
+                    self.toggleDesktopInk()
+                    return nil
+                }
+            }
             return event
         }
     }

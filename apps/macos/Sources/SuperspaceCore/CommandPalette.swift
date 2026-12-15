@@ -40,6 +40,10 @@ public enum PaletteAction: Equatable {
     case openWorkspaceFile(String)
     case launchCouncil(sessionId: String)
     case checkForUpdates
+    case toggleDesktopInk
+    case grantFrontmostExternalApp
+    case openDesktopPermissionsCoach
+    case triggerDesktopEmergencyStop
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -877,6 +881,33 @@ public final class CommandPaletteController {
                 70
             ),
             (
+                "cmd:toggle-desktop-ink",
+                state.desktopInkDrawingActive ? "Cancel Liquid Ink" : "Draw Liquid Ink",
+                state.desktopInkDrawingActive ? "Exit freehand screen ink drawing mode" : "Circle or point on screen to attach context to Ari",
+                nil,
+                .toggleDesktopInk,
+                "liquid ink draw circle point annotate screen desktop ari",
+                state.desktopInkDrawingActive ? 97 : 80
+            ),
+            (
+                "cmd:grant-frontmost-app",
+                "Grant Frontmost App to Ari",
+                "Allow Ari to inspect and help in the active macOS app for 15m",
+                nil,
+                .grantFrontmostExternalApp,
+                "grant desktop control allow ari help frontmost app macos 15m",
+                79
+            ),
+            (
+                "cmd:desktop-permissions",
+                "Desktop Permissions",
+                "Inspect Screen Recording, Accessibility, and Automation permissions",
+                nil,
+                .openDesktopPermissionsCoach,
+                "desktop permissions coach accessibility screen recording automation",
+                71
+            ),
+            (
                 "cmd:toggle-voice-mode",
                 state.voiceModeActive ? "Exit Voice Mode" : "Start Voice Mode",
                 state.voiceModeActive ? "Return to full workspace thread" : "Dedicated hands-free conversation with the Living Glass Orb",
@@ -903,7 +934,17 @@ public final class CommandPaletteController {
                 "archive remove hide close session",
                 48
             )
-        ]
+        ] + (state.desktopControlActive ? [
+            (
+                "cmd:stop-desktop-control",
+                "Stop Desktop Control",
+                state.formattedDesktopGrantBadge().map { "Revoke active desktop grant (\($0)) immediately" } ?? "Immediately revoke all active Embodied Desktop grants",
+                nil,
+                .triggerDesktopEmergencyStop,
+                "stop revoke cancel emergency desktop control ari grant",
+                99
+            )
+        ] : [])
 
         for cmd in commands {
             let item = PaletteItem(

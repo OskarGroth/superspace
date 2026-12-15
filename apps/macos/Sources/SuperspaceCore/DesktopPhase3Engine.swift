@@ -483,6 +483,11 @@ public struct DesktopInkState: Equatable, Sendable {
         return finished
     }
 
+    /// Discards the in-progress stroke without committing it (e.g. stray clicks with < 3 points).
+    public mutating func discardActiveStroke() {
+        activeStroke = nil
+    }
+
     /// Updates ripple absorption animation progress (`0.0 ... 1.0`) toward Ari's orb center.
     public mutating func setAbsorption(progress: Double, targetOrbCenter: CGPoint? = nil) {
         let clamped = max(0.0, min(1.0, progress.isFinite ? progress : 0.0))
@@ -503,6 +508,108 @@ public struct DesktopInkState: Equatable, Sendable {
             inkRevision &+= 1
         }
     }
+}
+
+/// Pure, AppKit-free geometry & status helpers for Liquid Ink crop capture and deictic whispers.
+public enum DesktopInkCropGeometry {
+    public static let defaultPaddingPt: CGFloat = 96.0
+    public static let defaultMinWidthPt: CGFloat = 320.0
+    public static let defaultMinHeightPt: CGFloat = 220.0
+
+    /// Computes a generous padded capture rect around `strokeBoundsGlobalPt`, enforcing minimum
+    /// `minWidthPt × minHeightPt` dimensions and clamping strictly inside `screenBoundsGlobalPt`.
+    public static func computePaddedCropRect(
+        strokeBoundsGlobalPt: CGRect,
+        screenBoundsGlobalPt: CGRect,
+        paddingPt: CGFloat = defaultPaddingPt,
+        minWidthPt: CGFloat = defaultMinWidthPt,
+        minHeightPt: CGFloat = defaultMinHeightPt
+    ) -> CGRect {
+        let screen = screenBoundsGlobalPt.standardized
+        guard screen.origin.x.isFinite,
+              screen.origin.y.isFinite,
+              screen.width.isFinite,
+              screen.height.isFinite,
+              screen.width > 0,
+              screen.height > 0 else {
+            return .zero
+        }
+
+        let stroke = strokeBoundsGlobalPt.standardized
+        guard stroke.origin.x.isFinite,
+              stroke.origin.y.isFinite,
+              stroke.width.isFinite,
+              stroke.height.isFinite else {
+            let fallbackW = min(screen.width, max(1, minWidthPt))
+            let fallbackH = min(screen.height, max(1, minHeightPt))
+            return CGRect(
+                x: screen.midX - fallbackW * 0.5,
+                y: screen.midY - fallbackH * 0.5,
+                width: fallbackW,
+                height: fallbackH
+            )
+        }
+
+        let pad = max(0, paddingPt.isFinite ? paddingPt : 0)
+        let targetW = min(screen.width, max(stroke.width + pad * 2.0, max(1, minWidthPt)))
+        let targetH = min(screen.height, max(stroke.height + pad * 2.0, max(1, minHeightPt)))
+
+        let centerX = stroke.midX
+        let centerY = stroke.midY
+
+        let rawX = centerX - targetW * 0.5
+        let rawY = centerY - targetH * 0.5
+
+        let maxX = screen.maxX - targetW
+        let maxY = screen.maxY - targetH
+        let clampedX = min(max(rawX, screen.minX), maxX)
+        let clampedY = min(max(rawY, screen.minY), maxY)
+
+        return CGRect(x: clampedX, y: clampedY, width: targetW, height: targetH)
+    }
+
+    /// Computes aspect-preserving capture pixel dimensions capped at `maxEdgePx` (preventing
+    /// ScreenCaptureKit letterboxing on 5K/6K displays when `scalesToFit = true`).
+    public static func proportionalCaptureDimensions(
+        frameSizePt: CGSize,
+        backingScale: CGFloat,
+        maxEdgePx: Int = 4096
+    ) -> (width: Int, height: Int) {
+        let safeScale = (backingScale.isFinite && backingScale > 0) ? backingScale : 1.0
+        let safeW = (frameSizePt.width.isFinite && frameSizePt.width > 0) ? frameSizePt.width : 1.0
+        let safeH = (frameSizePt.height.isFinite && frameSizePt.height > 0) ? frameSizePt.height : 1.0
+        let nativeW = max(1, Int((safeW * safeScale).rounded()))
+        let nativeH = max(1, Int((safeH * safeScale).rounded()))
+        let cap = max(1, maxEdgePx)
+        let longest = max(nativeW, nativeH)
+        if longest <= cap {
+            return (nativeW, nativeH)
+        }
+        let ratio = Double(cap) / Double(longest)
+        return (
+            width: max(1, Int((Double(nativeW) * ratio).rounded())),
+            height: max(1, Int((Double(nativeH) * ratio).rounded()))
+        )
+    }
+
+    /// Formats a calm 1-line status whisper for a completed Liquid Ink stroke and frozen AX snapshot.
+    public static func statusNote(for snapshot: DesktopDeicticSnapshot) -> String {
+        let cleanApp = snapshot.appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawTitle = snapshot.elementTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanTitle = (rawTitle == "[redacted]") ? "" : rawTitle
+
+        if !cleanTitle.isEmpty && !cleanApp.isEmpty {
+            let clippedTitle = cleanTitle.count > 36 ? String(cleanTitle.prefix(35)) + "…" : cleanTitle
+            return "Pointed at \(clippedTitle) in \(cleanApp)"
+        }
+        if !cleanApp.isEmpty {
+            return "Pointed in \(cleanApp)"
+        }
+        return "Ink attached to Ari"
+    }
+}
+
+extension DesktopInkState {
 
     /// Applies 3-point weighted moving-average smoothing plus Catmull-Rom midpoint refinement while
     /// preserving exact start and end coordinates.

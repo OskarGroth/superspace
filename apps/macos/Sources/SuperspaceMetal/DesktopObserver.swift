@@ -990,4 +990,174 @@ final class DesktopObserver: @unchecked Sendable {
         _ = Darwin.chmod(finalPath, mode_t(0o600))
         return finalPath
     }
+
+    /// Captures a clean ScreenCaptureKit PNG crop around a Liquid Ink freehand stroke (excluding
+    /// Superspace's own windows and all permanently denied apps) and composites the user's crisp
+    /// ink path directly onto the cropped PNG so the model sees the exact circle/arrow drawn.
+    func captureInkRegionPNG(
+        strokeBoundsGlobalPt: CGRect,
+        strokePointsGlobalPt: [CGPoint],
+        lightMode: Bool
+    ) async -> Data? {
+        guard !DesktopAXInspector.isSecureEventInputActive(),
+              CGPreflightScreenCaptureAccess() else {
+            return nil
+        }
+
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+              !content.displays.isEmpty else {
+            return nil
+        }
+
+        let centerPt = CGPoint(x: strokeBoundsGlobalPt.midX, y: strokeBoundsGlobalPt.midY)
+        let targetDisplay: SCDisplay = content.displays.first(where: { $0.frame.contains(centerPt) })
+            ?? content.displays.max(by: { lhs, rhs in
+                let la = lhs.frame.intersection(strokeBoundsGlobalPt)
+                let ra = rhs.frame.intersection(strokeBoundsGlobalPt)
+                let lArea = la.isNull ? 0 : la.width * la.height
+                let rArea = ra.isNull ? 0 : ra.width * ra.height
+                return lArea < rArea
+            })
+            ?? content.displays[0]
+
+        let displayFrame = targetDisplay.frame
+        let cropRectPt = DesktopInkCropGeometry.computePaddedCropRect(
+            strokeBoundsGlobalPt: strokeBoundsGlobalPt,
+            screenBoundsGlobalPt: displayFrame
+        )
+        guard cropRectPt.width >= 1, cropRectPt.height >= 1 else { return nil }
+
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+        let excludedApps = content.applications.filter { app in
+            if app.processID == ownPid { return true }
+            if let ownBundle, !ownBundle.isEmpty, app.bundleIdentifier.lowercased() == ownBundle { return true }
+            return DesktopTargetDenylist.isDenied(bundleId: app.bundleIdentifier, appName: app.applicationName)
+        }
+
+        let filter = SCContentFilter(
+            display: targetDisplay,
+            excludingApplications: excludedApps,
+            exceptingWindows: []
+        )
+
+        let backingScale = Self.backingScaleForRect(displayFrame)
+        let dims = DesktopInkCropGeometry.proportionalCaptureDimensions(
+            frameSizePt: displayFrame.size,
+            backingScale: backingScale,
+            maxEdgePx: 4096
+        )
+        let config = SCStreamConfiguration()
+        config.showsCursor = false
+        config.scalesToFit = true
+        config.width = dims.width
+        config.height = dims.height
+
+        guard !DesktopAXInspector.isSecureEventInputActive(),
+              let capturedCG = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
+              !DesktopAXInspector.isSecureEventInputActive() else {
+            return nil
+        }
+
+        let scaleX = CGFloat(capturedCG.width) / max(1, displayFrame.width)
+        let scaleY = CGFloat(capturedCG.height) / max(1, displayFrame.height)
+        let localOriginX = cropRectPt.origin.x - displayFrame.origin.x
+        let localOriginY = cropRectPt.origin.y - displayFrame.origin.y
+        let rawCropPx = CGRect(
+            x: max(0, (localOriginX * scaleX).rounded(.down)),
+            y: max(0, (localOriginY * scaleY).rounded(.down)),
+            width: max(1, (cropRectPt.width * scaleX).rounded(.up)),
+            height: max(1, (cropRectPt.height * scaleY).rounded(.up))
+        ).intersection(CGRect(x: 0, y: 0, width: capturedCG.width, height: capturedCG.height))
+
+        guard !rawCropPx.isNull,
+              rawCropPx.width >= 1,
+              rawCropPx.height >= 1,
+              let croppedCG = capturedCG.cropping(to: rawCropPx) else {
+            return nil
+        }
+
+        let composited = Self.compositeInkStroke(
+            onto: croppedCG,
+            cropRectGlobalPt: cropRectPt,
+            strokePointsGlobalPt: strokePointsGlobalPt,
+            lightMode: lightMode
+        ) ?? croppedCG
+
+        // Prefer lossless PNG for crisp UI & ink clarity, falling back to bounded re-encode if huge.
+        if let png = Self.encodeImage(composited, type: UTType.png.identifier, quality: nil),
+           png.count <= AttachmentValidator.maxImageBytes {
+            return png
+        }
+        return Self.encodeWithinByteBudget(
+            image: composited,
+            preferPNG: true,
+            maxBytes: min(Self.maxEncodedImageBytes, AttachmentValidator.maxImageBytes)
+        )?.data
+    }
+
+    private static func compositeInkStroke(
+        onto image: CGImage,
+        cropRectGlobalPt: CGRect,
+        strokePointsGlobalPt: [CGPoint],
+        lightMode: Bool
+    ) -> CGImage? {
+        guard strokePointsGlobalPt.count >= 2 else { return image }
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return image }
+
+        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return image
+        }
+
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let scaleX = CGFloat(width) / max(1, cropRectGlobalPt.width)
+        let scaleY = CGFloat(height) / max(1, cropRectGlobalPt.height)
+        let avgScale = max(1.0, (scaleX + scaleY) * 0.5)
+
+        let path = CGMutablePath()
+        for (idx, pt) in strokePointsGlobalPt.enumerated() {
+            let x = (pt.x - cropRectGlobalPt.minX) * scaleX
+            let y = CGFloat(height) - (pt.y - cropRectGlobalPt.minY) * scaleY
+            let mapped = CGPoint(x: x, y: y)
+            if idx == 0 {
+                path.move(to: mapped)
+            } else {
+                path.addLine(to: mapped)
+            }
+        }
+
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        // Subtle high-contrast halo so the ink stroke reads cleanly over arbitrary bright or dark apps.
+        let haloColor = lightMode
+            ? CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.72)
+            : CGColor(red: 0.04, green: 0.04, blue: 0.06, alpha: 0.72)
+        ctx.addPath(path)
+        ctx.setStrokeColor(haloColor)
+        ctx.setLineWidth(6.4 * avgScale)
+        ctx.strokePath()
+
+        let strokeColor = lightMode
+            ? CGColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 0.94)
+            : CGColor(red: 0.98, green: 0.98, blue: 1.00, alpha: 0.95)
+        ctx.addPath(path)
+        ctx.setStrokeColor(strokeColor)
+        ctx.setLineWidth(3.0 * avgScale)
+        ctx.strokePath()
+
+        return ctx.makeImage()
+    }
 }

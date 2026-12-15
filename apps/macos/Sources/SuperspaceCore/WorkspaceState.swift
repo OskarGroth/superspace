@@ -1698,6 +1698,7 @@ public enum HitAction: Equatable {
     case focusCapturedApp
     case clearSelectedAppWindow
     case snapCapturedAppWindowToChat
+    case grantCapturedAppWindow
     case focusAppWindowFilter
     case clearAppWindowFilter
     case revokeDesktopControl
@@ -3759,12 +3760,86 @@ public final class WorkspaceState: @unchecked Sendable {
 
     // Embodied Desktop active grant, Phase 3/4 opt-in & emergency revoke state
     public var desktopControlActive: Bool = false
+    public var activeDesktopGrantId: String? = nil
+    public var activeDesktopGrantExpiresAtMs: Int64? = nil
+    public var activeDesktopGrantAppName: String? = nil
+    public var activeDesktopGrantPosture: String? = nil
     public var activeDesktopGrantSummary: String? = nil
+    public var desktopInkDrawingActive: Bool = false
     public var allowDesktopMode: Bool = false
     public var mlxPointerEnabled: Bool = false
     public var mlxPointerURL: String = ""
+    public var onGrantCapturedAppWindow: (() -> Void)?
     public var onRevokeDesktopControl: (() -> Void)?
     public var onDesktopSettingsChanged: ((Bool) -> Void)?
+    public var onSyncDesktopGrantStatus: (() -> Void)?
+
+    /// Formats the active desktop grant badge (e.g. `"App 14m"`, `"Desktop 12m"`, `"Guide 15m"`),
+    /// returning `nil` automatically if inactive or expired.
+    public func formattedDesktopGrantBadge(
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
+    ) -> String? {
+        guard desktopControlActive,
+              let expiresAtMs = activeDesktopGrantExpiresAtMs else {
+            return nil
+        }
+        let remainingMs = expiresAtMs - nowMs
+        guard remainingMs > 0 else { return nil }
+        let remainingMinutes = max(1, Int((remainingMs + 59_999) / 60_000))
+        let rawPosture = (activeDesktopGrantPosture ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let postureLabel: String
+        switch rawPosture {
+        case "desktop": postureLabel = "Desktop"
+        case "guide": postureLabel = "Guide"
+        case "app", "": postureLabel = "App"
+        default:
+            postureLabel = rawPosture.prefix(1).uppercased() + rawPosture.dropFirst()
+        }
+        return "\(postureLabel) \(remainingMinutes)m"
+    }
+
+    /// Applies an active host-returned desktop grant snapshot, or clears state if `nil`/expired/revoked.
+    public func applyDesktopGrant(
+        _ grant: DesktopGrantInfo?,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
+    ) {
+        guard let grant, grant.isActive(nowMs: nowMs) else {
+            clearDesktopGrantState()
+            return
+        }
+        desktopControlActive = true
+        activeDesktopGrantId = grant.id
+        activeDesktopGrantExpiresAtMs = grant.expiresAtMs
+        activeDesktopGrantAppName = grant.appName
+        activeDesktopGrantPosture = grant.posture
+        activeDesktopGrantSummary = "\(grant.appName) · \(grant.posture)"
+    }
+
+    /// Clears all active Embodied Desktop grant fields cleanly.
+    public func clearDesktopGrantState() {
+        desktopControlActive = false
+        activeDesktopGrantId = nil
+        activeDesktopGrantExpiresAtMs = nil
+        activeDesktopGrantAppName = nil
+        activeDesktopGrantPosture = nil
+        activeDesktopGrantSummary = nil
+    }
+
+    /// Clears desktop control state if the tracked active grant has expired locally.
+    @discardableResult
+    public func expireDesktopGrantIfNeeded(
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
+    ) -> Bool {
+        guard desktopControlActive,
+              let expiresAtMs = activeDesktopGrantExpiresAtMs,
+              expiresAtMs <= nowMs else {
+            return false
+        }
+        clearDesktopGrantState()
+        return true
+    }
 
     // Frame telemetry (for live HUD & benchmark report)
     public var lastFrameIntervalMs: Double = 8.33

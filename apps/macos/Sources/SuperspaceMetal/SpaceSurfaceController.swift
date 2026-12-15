@@ -155,14 +155,21 @@ final class SkyLightSpaceBridge {
 /// collapses Superspace from *any* app or fullscreen Space without requiring Accessibility consent.
 final class GlobalSummonHotkey {
     private var hotKeyRef: EventHotKeyRef?
+    private var inkHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var callback: (() -> Void)?
+    private var inkCallback: (() -> Void)?
+    private(set) var isInkHotKeyRegistered: Bool = false
 
     private static weak var activeInstance: GlobalSummonHotkey?
 
-    func registerOptionSpace(onTrigger: @escaping () -> Void) {
+    func registerOptionSpace(
+        onTrigger: @escaping () -> Void,
+        onInkTrigger: (() -> Void)? = nil
+    ) {
         unregister()
         callback = onTrigger
+        inkCallback = onInkTrigger
         Self.activeInstance = self
 
         var eventType = EventTypeSpec(
@@ -182,9 +189,15 @@ final class GlobalSummonHotkey {
                 nil,
                 &hkID
             )
-            if err == noErr && hkID.signature == 0x5353_5043 /* 'SSPC' */ && hkID.id == 1 {
-                DispatchQueue.main.async {
-                    GlobalSummonHotkey.activeInstance?.callback?()
+            if err == noErr && hkID.signature == 0x5353_5043 /* 'SSPC' */ {
+                if hkID.id == 1 {
+                    DispatchQueue.main.async {
+                        GlobalSummonHotkey.activeInstance?.callback?()
+                    }
+                } else if hkID.id == 2 {
+                    DispatchQueue.main.async {
+                        GlobalSummonHotkey.activeInstance?.inkCallback?()
+                    }
                 }
             }
             return noErr
@@ -209,6 +222,19 @@ final class GlobalSummonHotkey {
             0,
             &hotKeyRef
         )
+
+        if onInkTrigger != nil {
+            let inkHotKeyID = EventHotKeyID(signature: 0x5353_5043 /* 'SSPC' */, id: 2)
+            let inkStatus = RegisterEventHotKey(
+                UInt32(kVK_ANSI_I),
+                UInt32(optionKey | shiftKey),
+                inkHotKeyID,
+                GetApplicationEventTarget(),
+                0,
+                &inkHotKeyRef
+            )
+            isInkHotKeyRegistered = (inkStatus == noErr && inkHotKeyRef != nil)
+        }
     }
 
     func unregister() {
@@ -216,11 +242,17 @@ final class GlobalSummonHotkey {
             UnregisterEventHotKey(hk)
             hotKeyRef = nil
         }
+        if let inkHK = inkHotKeyRef {
+            UnregisterEventHotKey(inkHK)
+            inkHotKeyRef = nil
+        }
+        isInkHotKeyRegistered = false
         if let eh = eventHandlerRef {
             RemoveEventHandler(eh)
             eventHandlerRef = nil
         }
         callback = nil
+        inkCallback = nil
         if Self.activeInstance === self {
             Self.activeInstance = nil
         }
@@ -293,11 +325,13 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
     private let ambientLevel: Int32 = Int32(CGWindowLevelForKey(.floatingWindow))
 
     var isUsingSkyLightSpace: Bool { skyLight.isAttached }
+    var isInkHotKeyRegistered: Bool { globalHotkey.isInkHotKeyRegistered }
 
     func attach(
         window: NSWindow,
         contentView: NSView,
         onGlobalHotkey: @escaping () -> Void,
+        onInkHotkey: (() -> Void)? = nil,
         onPendingTransitionCompleted: (() -> Void)? = nil,
         onFullScreenExitFailed: (() -> Void)? = nil
     ) {
@@ -310,7 +344,7 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
             window.delegate = self
         }
         installWindowLifecycleObservers(for: window)
-        globalHotkey.registerOptionSpace(onTrigger: onGlobalHotkey)
+        globalHotkey.registerOptionSpace(onTrigger: onGlobalHotkey, onInkTrigger: onInkHotkey)
     }
 
     /// Detaches observers, delegate, and window-specific transition state when the view leaves its window.
