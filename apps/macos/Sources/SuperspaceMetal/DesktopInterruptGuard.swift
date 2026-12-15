@@ -37,6 +37,7 @@ final class DesktopInterruptGuard: @unchecked Sendable {
     private let lock = NSLock()
     private var detector = DesktopDoubleEscDetector()
     private var physicalYieldGuard = DesktopPhysicalYieldGuard(syntheticEventTag: 0)
+    private var hasAnyActiveGrant: Bool = false
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var isStarted: Bool = false
@@ -106,6 +107,34 @@ final class DesktopInterruptGuard: @unchecked Sendable {
         }
     }
 
+    /// Synchronizes whether any Embodied Desktop grant (Guide, App, or Desktop) is currently active
+    /// on this Mac so Double-Esc interception is strictly scoped and never hijacks Vim/Xcode when idle.
+    func setHasAnyActiveGrant(_ active: Bool) {
+        lock.withLock {
+            hasAnyActiveGrant = active
+            if !active {
+                detector.reset()
+            }
+        }
+    }
+
+    func isDesktopControlOrOverlayActive() -> Bool {
+        let anyGrant = lock.withLock { hasAnyActiveGrant }
+        guard let executor = actionExecutor else {
+            return anyGrant
+        }
+        return DesktopInterruptScopePolicy.isDesktopControlOrOverlayActive(
+            hasActiveDesktopGrant: executor.hasActiveDesktopGrant,
+            hasAnyActiveGrant: anyGrant,
+            isDesktopPostureExecuting: executor.isDesktopPostureExecuting,
+            hasHeldSyntheticInputs: executor.hasHeldSyntheticInputs,
+            hasActiveCallouts: executor.calloutOverlay.hasActiveCallouts,
+            isAriCursorVisible: executor.ariCursor.isVisible,
+            isInkDrawingActive: executor.inkOverlay.isDrawingModeActive,
+            hasInkContent: executor.inkOverlay.hasInkContent
+        )
+    }
+
     // MARK: - Listen-Only Double-Esc & Physical Yield CGEventTap Lifecycle
 
     /// Starts the listen-only `CGEventTap` on the main run loop if permissions allow.
@@ -134,6 +163,8 @@ final class DesktopInterruptGuard: @unchecked Sendable {
 
         let mask: CGEventMask =
             (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
+            | (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
             | (CGEventMask(1) << CGEventType.mouseMoved.rawValue)
             | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
             | (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)
@@ -158,6 +189,10 @@ final class DesktopInterruptGuard: @unchecked Sendable {
             case .keyDown:
                 let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
                 guardObj.handleKeyDown(keyCode: keyCode, userData: userData)
+            case .flagsChanged:
+                guardObj.handleFlagsChanged(userData: userData)
+            case .scrollWheel:
+                guardObj.handleScrollWheel(userData: userData)
             case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
                 guardObj.handleMouseMove(to: event.location, userData: userData)
             case .leftMouseDown, .rightMouseDown, .otherMouseDown:
@@ -236,6 +271,7 @@ final class DesktopInterruptGuard: @unchecked Sendable {
     /// in-flight bridge RPC tasks, and fires `onEmergencyStop` (`POST /api/desktop/stop`).
     func triggerEmergencyStop(reason: String = "human_emergency_stop") {
         lock.withLock {
+            hasAnyActiveGrant = false
             detector.reset()
             physicalYieldGuard.reset()
         }
@@ -284,6 +320,34 @@ final class DesktopInterruptGuard: @unchecked Sendable {
         }
     }
 
+    private func handleFlagsChanged(userData: Int64) {
+        guard let executor = actionExecutor, executor.shouldMonitorPhysicalYield else {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let (yielded, cooldownMs): (Bool, Int) = lock.withLock {
+            let hit = physicalYieldGuard.observeFlagsChanged(userData: userData, at: now)
+            return (hit, physicalYieldGuard.remainingCooldownMs(at: now))
+        }
+        if yielded {
+            notifyPhysicalYield(reason: "physical_flags_changed", cooldownMs: cooldownMs, executor: executor)
+        }
+    }
+
+    private func handleScrollWheel(userData: Int64) {
+        guard let executor = actionExecutor, executor.shouldMonitorPhysicalYield else {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let (yielded, cooldownMs): (Bool, Int) = lock.withLock {
+            let hit = physicalYieldGuard.observeScrollWheel(userData: userData, at: now)
+            return (hit, physicalYieldGuard.remainingCooldownMs(at: now))
+        }
+        if yielded {
+            notifyPhysicalYield(reason: "physical_scroll_wheel", cooldownMs: cooldownMs, executor: executor)
+        }
+    }
+
     private func handleMouseMove(to point: CGPoint, userData: Int64) {
         guard let executor = actionExecutor, executor.shouldMonitorPhysicalYield else {
             return
@@ -320,6 +384,15 @@ final class DesktopInterruptGuard: @unchecked Sendable {
     }
 
     private func handleEscapeKeyDown() {
+        // Strictly scope Double-Esc & Single-Esc interception to active Embodied Desktop control or
+        // overlays so pressing Esc twice in Vim/Xcode when idle is NEVER hijacked!
+        guard isDesktopControlOrOverlayActive() else {
+            lock.withLock {
+                detector.reset()
+            }
+            return
+        }
+
         let now = ProcessInfo.processInfo.systemUptime
         let triggered: Bool = lock.withLock {
             detector.recordEscape(at: now, windowSec: 0.45)

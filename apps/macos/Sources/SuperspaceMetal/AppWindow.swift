@@ -153,6 +153,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private let desktopInkOverlay = DesktopInkOverlayWindow()
     private let desktopInkObserver = DesktopObserver()
     private let desktopClockLogger = DesktopClockLogger()
+    private let desktopSelfImmunityLock = NSLock()
+    private var cachedDesktopSelfImmunitySnapshot = DesktopSelfImmunitySnapshot(
+        ownPid: ProcessInfo.processInfo.processIdentifier,
+        ambientInteractiveRectsPt: [],
+        approvalCardRectsPt: [],
+        visibleStandardWindowFramePt: nil
+    )
     private var desktopBridgeClient: DesktopBridgeClient?
     private var permissionCoachWindow: PermissionCoachWindow?
     private var desktopGrantSyncTimer: Timer?
@@ -643,6 +650,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self else { return }
             self.desktopGrantEmergencyEpoch &+= 1
             self.desktopGrantSyncGeneration &+= 1
+            self.desktopInterruptGuard.setHasAnyActiveGrant(false)
+            self.desktopBridgeClient?.executor.setHasActiveDesktopGrant(false)
             self.syncDesktopGrantStatusTimer()
             self.desktopInterruptGuard.triggerEmergencyStop(reason: "ui_revoke")
         }
@@ -670,6 +679,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.desktopGrantEmergencyEpoch &+= 1
             self.desktopGrantSyncGeneration &+= 1
             self.state.clearDesktopGrantState()
+            self.desktopInterruptGuard.setHasAnyActiveGrant(false)
+            self.desktopBridgeClient?.executor.setHasActiveDesktopGrant(false)
             self.syncDesktopGrantStatusTimer()
             self.desktopInkOverlay.clear(animated: false)
             self.desktopAriCursor.hide(animated: false)
@@ -698,6 +709,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.desktopGrantEmergencyEpoch &+= 1
             self.desktopGrantSyncGeneration &+= 1
             self.state.clearDesktopGrantState()
+            self.desktopInterruptGuard.setHasAnyActiveGrant(false)
+            self.desktopBridgeClient?.executor.setHasActiveDesktopGrant(false)
             self.lastSyncedDesktopGrantSessionId = nil
             self.syncDesktopGrantStatusTimer()
             self.desktopInkOverlay.clear(animated: false)
@@ -761,6 +774,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             )
             self.syncDesktopGrantStatus()
         }
+        desktopBridge.onRequestGrantStatusSync = { [weak self] in
+            self?.syncDesktopGrantStatus()
+        }
         desktopBridge.liveRunnerTargetProvider = { [weak self] in
             guard let self else { return nil }
             guard self.swiftuiBridge.liveMacAppRunner.buildPhase == .running,
@@ -785,6 +801,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.activeDesktopGrantAppName = appName
             self.state.activeDesktopGrantPosture = posture
             self.state.activeDesktopGrantSummary = "\(appName) · \(posture)"
+            self.desktopInterruptGuard.setHasAnyActiveGrant(true)
+            self.desktopBridgeClient?.executor.setHasActiveDesktopGrant(posture.lowercased() == "desktop")
             self.syncDesktopGrantStatusTimer()
             self.syncDesktopGrantStatus()
             self.state.markDirty()
@@ -3053,6 +3071,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private func syncDesktopGrantStatus() {
         guard !inHarnessMode else { return }
         if state.expireDesktopGrantIfNeeded() {
+            desktopInterruptGuard.setHasAnyActiveGrant(state.desktopControlActive)
+            desktopBridgeClient?.executor.setHasActiveDesktopGrant(
+                state.desktopControlActive && state.activeDesktopGrantPosture?.lowercased() == "desktop"
+            )
             syncDesktopGrantStatusTimer()
             state.markDirty()
             requestRender()
@@ -3083,6 +3105,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let prevPosture = self.state.activeDesktopGrantPosture
 
                 self.state.applyDesktopGrant(primary, nowMs: nowMs)
+                self.desktopInterruptGuard.setHasAnyActiveGrant(self.state.desktopControlActive)
+                let hasDesktopGrant = self.state.desktopControlActive
+                    && self.state.activeDesktopGrantPosture?.lowercased() == "desktop"
+                self.desktopBridgeClient?.executor.setHasActiveDesktopGrant(hasDesktopGrant)
                 self.syncDesktopGrantStatusTimer()
 
                 if prevActive != self.state.desktopControlActive
@@ -3467,6 +3493,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.preSizeOSRForTargetLayout(immediate: true)
             self.syncAppWindowTargetSize()
             self.invalidateIMECoordinatesIfComposing()
+            self.refreshDesktopSelfImmunityCacheOnMain()
             self.state.markDirty()
         }
 
@@ -3476,6 +3503,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             queue: .main
         ) { [weak self] _ in
             self?.invalidateIMECoordinatesIfComposing()
+            self?.refreshDesktopSelfImmunityCacheOnMain()
         }
 
         windowWillStartLiveResizeObserver = NotificationCenter.default.addObserver(
@@ -3502,6 +3530,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// Completes OS Space / DisplayLink activation cleanly AFTER `NSWindow` is ordered on screen.
     func activateAfterLaunch() {
         spaceSurfaceController.sync(state: state, scene: renderer.lastScene, inHarnessMode: inHarnessMode)
+        refreshDesktopSelfImmunityCacheOnMain()
         if displayLink == nil {
             startDisplayLink()
         } else {
@@ -3677,6 +3706,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let resizingLive = isWindowLiveResizing || inLiveResize
         preSizeOSRForTargetLayout(immediate: !resizingLive)
         syncAppWindowTargetSize()
+        refreshDesktopSelfImmunityCacheOnMain()
         state.markDirty()
     }
 
@@ -3714,18 +3744,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         trackingAreaRef = area
     }
 
-    private func currentDesktopSelfImmunitySnapshot() -> DesktopSelfImmunitySnapshot {
-        let capture: () -> DesktopSelfImmunitySnapshot = {
-            let ownPid = ProcessInfo.processInfo.processIdentifier
-            guard let win = self.window, win.isVisible else {
-                return DesktopSelfImmunitySnapshot(
-                    ownPid: ownPid,
-                    ambientInteractiveRectsPt: [],
-                    approvalCardRectsPt: [],
-                    visibleStandardWindowFramePt: nil
-                )
-            }
-            let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? win.frame.maxY
+    @discardableResult
+    private func refreshDesktopSelfImmunityCacheOnMain(scene explicitScene: RenderScene? = nil) -> DesktopSelfImmunitySnapshot {
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let snapshot: DesktopSelfImmunitySnapshot
+        if let win = self.window, win.isVisible {
+            let primaryScreen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first
+            let primaryMaxY = primaryScreen?.frame.maxY ?? win.frame.maxY
             let winFrame = win.frame
             let winTopLeftCG = CGPoint(x: winFrame.minX, y: primaryMaxY - winFrame.maxY)
 
@@ -3738,7 +3763,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 )
             }
 
-            let scene = self.renderer.lastScene
+            let scene = explicitScene ?? self.renderer.lastScene
             let ambientCG = (scene?.ambientInteractiveRectsPt ?? []).map(viewTopLeftToCGScreen)
             let approvalCG: [CGRect] = scene?.approvalCardRectPt.map { [viewTopLeftToCGScreen($0)] } ?? []
             // Only protect the standard `.window` frame; NEVER block full `.osPlane` `screen.frame`.
@@ -3746,17 +3771,33 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 ? CGRect(origin: winTopLeftCG, size: winFrame.size)
                 : nil
 
-            return DesktopSelfImmunitySnapshot(
+            snapshot = DesktopSelfImmunitySnapshot(
                 ownPid: ownPid,
                 ambientInteractiveRectsPt: ambientCG,
                 approvalCardRectsPt: approvalCG,
                 visibleStandardWindowFramePt: standardFrameCG
             )
+        } else {
+            snapshot = DesktopSelfImmunitySnapshot(
+                ownPid: ownPid,
+                ambientInteractiveRectsPt: [],
+                approvalCardRectsPt: [],
+                visibleStandardWindowFramePt: nil
+            )
         }
+        desktopSelfImmunityLock.withLock {
+            cachedDesktopSelfImmunitySnapshot = snapshot
+        }
+        return snapshot
+    }
+
+    /// Returns Superspace's latest self-immunity geometry in `<1µs` off-main using the lock-protected
+    /// render/window cache — NEVER calls `DispatchQueue.main.sync` during paced pointer moves/drags!
+    private func currentDesktopSelfImmunitySnapshot() -> DesktopSelfImmunitySnapshot {
         if Thread.isMainThread {
-            return capture()
+            return refreshDesktopSelfImmunityCacheOnMain()
         }
-        return DispatchQueue.main.sync(execute: capture)
+        return desktopSelfImmunityLock.withLock { cachedDesktopSelfImmunitySnapshot }
     }
 
     func shutdown() {
@@ -4362,6 +4403,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             CATransaction.commit()
         }
         spaceSurfaceController.sync(state: state, scene: scene, inHarnessMode: inHarnessMode)
+        refreshDesktopSelfImmunityCacheOnMain(scene: scene)
         desktopCalloutOverlay.setLightMode(state.lightModeTarget)
         desktopAriCursor.setLightMode(state.lightModeTarget)
         desktopInkOverlay.setLightMode(state.lightModeTarget)

@@ -1,6 +1,9 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreVideo
 import ImageIO
 import UniformTypeIdentifiers
 import ScreenCaptureKit
@@ -8,14 +11,17 @@ import Darwin
 import SuperspaceCore
 
 /// Ephemeral captured image file handed off atomically to `server/desktopBridge.ts:consumeEphemeralImageFile`.
-struct DesktopCapturedImageFile: Sendable {
+struct DesktopCapturedImageFile: @unchecked Sendable {
     let imagePath: String
     let mimeType: String
     let width: Int
     let height: Int
     let windowId: UInt32?
+    let displayId: UInt32?
     let scaleFactor: Double
     let windowFramePt: CGRect?
+    let rawCGImage: CGImage?
+    let capturedAtMs: Double
 }
 
 /// In-memory masked frame captured for on-device Vision OCR pointing or mobile peek JPEG encoding.
@@ -23,7 +29,9 @@ struct DesktopRawCapturedFrame: @unchecked Sendable {
     let cgImage: CGImage
     let targetFramePt: CGRect
     let windowId: UInt32?
+    let displayId: UInt32?
     let scaleFactor: Double
+    let capturedAtMs: Double
 }
 
 /// Ephemeral mobile-bounded (`<= 256 KB` default) peek JPEG file handed off for `"Peek Live"` / mobile approvals.
@@ -35,6 +43,7 @@ struct DesktopPeekCapturedFile: Sendable {
     let width: Int
     let height: Int
     let windowId: UInt32?
+    let displayId: UInt32?
     let scaleFactor: Double
 }
 
@@ -55,14 +64,608 @@ struct DesktopLiveRunnerTarget: Sendable {
 /// - Writes atomically to owner-only `0600` files inside a `0700` temp directory
 ///   (`NSTemporaryDirectory()/ss-desktop-frames/`), verifying non-symlink directory & file ownership,
 ///   and sweeps orphaned frames older than `60s` on startup and periodic capture.
-final class DesktopObserver: @unchecked Sendable {
+final class DesktopObserver: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     static let maxOverviewWidthPx: Int = 1280
     /// Strictly below Host's `1,572,864` decoded-byte cap (`MAX_TOOL_ANSWER_IMAGE_BASE64_CHARS * 3 / 4`).
     static let maxEncodedImageBytes: Int = 1_500_000
     static let orphanMaxAgeSeconds: TimeInterval = 60.0
+    static let streamIdleTeardownSeconds: TimeInterval = 15.0
+    static let observedFrameCacheTTLSeconds: TimeInterval = 60.0
+    static let maxObservedCachedFrames: Int = 8
+    private static let maxObservedFramesPerGrant: Int = 4
 
     private static let sweepLock = NSLock()
     private static var lastSweepUptime: TimeInterval = 0
+
+    private enum StreamTargetKey: Equatable {
+        case window(windowId: UInt32, pid: Int32, widthPx: Int, heightPx: Int)
+        case display(displayId: UInt32, excludedPids: Set<Int32>, widthPx: Int, heightPx: Int)
+    }
+
+    private struct CachedObservedFrame {
+        let key: DesktopElementCacheKey
+        let pid: Int32
+        let windowId: UInt32?
+        let displayId: UInt32?
+        let frame: DesktopRawCapturedFrame
+        let capturedAt: Date
+    }
+
+    private let streamLock = NSLock()
+    private let sampleQueue = DispatchQueue(label: "dev.superspace.desktop-observer.stream-sample", qos: .userInitiated)
+    private let streamControlQueue = DispatchQueue(label: "dev.superspace.desktop-observer.stream-control", qos: .utility)
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var activeStream: SCStream?
+    private var activeStreamKey: StreamTargetKey?
+    private var activeStreamWindowId: UInt32?
+    private var activeStreamDisplayId: UInt32?
+    private var activeStreamTargetFramePt: CGRect = .zero
+    private var activeStreamScaleFactor: Double = 2.0
+    private var latestPixelBuffer: CVPixelBuffer?
+    private var latestCachedCGImage: CGImage?
+    private var latestFrameUptime: TimeInterval = 0
+    private var streamGeneration: UInt64 = 0
+    private var idleTeardownTimer: DispatchSourceTimer?
+
+    private let observedCacheLock = NSLock()
+    private var observedFrameOrder: [DesktopElementCacheKey] = []
+    private var observedFramesByKey: [DesktopElementCacheKey: CachedObservedFrame] = [:]
+
+    override init() {
+        super.init()
+    }
+
+    deinit {
+        stopStreamCache()
+    }
+
+    /// Immediately stops any active persistent `SCStream`, cancels its idle teardown timer,
+    /// releases GPU-backed `CVPixelBuffer` / `CGImage` references, and purges cached observed frames.
+    func stopStreamCache() {
+        let (streamToStop, timerToCancel): (SCStream?, DispatchSourceTimer?) = streamLock.withLock {
+            streamGeneration &+= 1
+            let s = activeStream
+            activeStream = nil
+            activeStreamKey = nil
+            activeStreamWindowId = nil
+            activeStreamDisplayId = nil
+            activeStreamTargetFramePt = .zero
+            latestPixelBuffer = nil
+            latestCachedCGImage = nil
+            latestFrameUptime = 0
+            let t = idleTeardownTimer
+            idleTeardownTimer = nil
+            return (s, t)
+        }
+        timerToCancel?.cancel()
+        if let streamToStop {
+            Task.detached(priority: .utility) {
+                try? await streamToStop.stopCapture()
+            }
+        }
+        observedCacheLock.withLock {
+            observedFrameOrder.removeAll()
+            observedFramesByKey.removeAll()
+        }
+    }
+
+    /// Stores a recently observed `CGImage` frame strictly keyed by `(grantId, frameId)` so
+    /// subsequent `point` RPCs with the same `frameId` reuse the exact observed frame in `<1ms`.
+    func cacheObservedFrame(
+        grantId: String,
+        frameId: String,
+        pid: Int32,
+        frame: DesktopRawCapturedFrame
+    ) {
+        guard let cacheKey = DesktopElementCacheKey(grantId: grantId, frameId: frameId) else { return }
+        observedCacheLock.withLock {
+            let existingGrantKeys = observedFrameOrder.filter { $0.grantId == cacheKey.grantId }
+            if existingGrantKeys.count >= Self.maxObservedFramesPerGrant {
+                let overflow = existingGrantKeys.count - Self.maxObservedFramesPerGrant + 1
+                for stale in existingGrantKeys.prefix(overflow) {
+                    observedFramesByKey.removeValue(forKey: stale)
+                    observedFrameOrder.removeAll(where: { $0 == stale })
+                }
+            }
+
+            observedFramesByKey[cacheKey] = CachedObservedFrame(
+                key: cacheKey,
+                pid: pid,
+                windowId: frame.windowId,
+                displayId: frame.displayId,
+                frame: frame,
+                capturedAt: Date()
+            )
+            observedFrameOrder.removeAll(where: { $0 == cacheKey })
+            observedFrameOrder.append(cacheKey)
+            while observedFrameOrder.count > Self.maxObservedCachedFrames {
+                let oldest = observedFrameOrder.removeFirst()
+                observedFramesByKey.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    /// Looks up a previously observed frame strictly matching `(grantId, frameId, pid, optional windowId)`.
+    func cachedObservedFrame(
+        grantId: String,
+        frameId: String?,
+        pid: Int32,
+        windowId: UInt32?
+    ) -> DesktopRawCapturedFrame? {
+        guard let cacheKey = DesktopElementCacheKey(grantId: grantId, frameId: frameId) else { return nil }
+        let now = Date()
+        return observedCacheLock.withLock {
+            guard let entry = observedFramesByKey[cacheKey] else { return nil }
+            if now.timeIntervalSince(entry.capturedAt) > Self.observedFrameCacheTTLSeconds {
+                observedFramesByKey.removeValue(forKey: cacheKey)
+                observedFrameOrder.removeAll(where: { $0 == cacheKey })
+                return nil
+            }
+            guard entry.pid == pid else { return nil }
+            if let expWin = windowId, entry.windowId != expWin { return nil }
+            return entry.frame
+        }
+    }
+
+    // MARK: - SCStreamOutput & SCStreamDelegate (Change-Gated IOSurface Frame Cache)
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+        if DesktopAXInspector.isSecureEventInputActive() {
+            streamLock.withLock {
+                if activeStream === stream {
+                    latestPixelBuffer = nil
+                    latestCachedCGImage = nil
+                }
+            }
+            return
+        }
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let first = attachments.first,
+              let statusNum = first[.status] as? NSNumber,
+              let status = SCFrameStatus(rawValue: statusNum.intValue),
+              status == .complete else {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        streamLock.withLock {
+            guard activeStream === stream else { return }
+            latestPixelBuffer = pixelBuffer
+            latestCachedCGImage = nil
+            latestFrameUptime = nowUptime
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        _ = error
+        let timerToCancel: DispatchSourceTimer? = streamLock.withLock {
+            guard activeStream === stream else { return nil }
+            activeStream = nil
+            activeStreamKey = nil
+            latestPixelBuffer = nil
+            latestCachedCGImage = nil
+            latestFrameUptime = 0
+            let t = idleTeardownTimer
+            idleTeardownTimer = nil
+            return t
+        }
+        timerToCancel?.cancel()
+    }
+
+    private func currentStreamLifecycleGeneration() -> UInt64 {
+        streamLock.withLock { streamGeneration }
+    }
+
+    private func stopActiveStreamOnly() {
+        let (streamToStop, timerToCancel): (SCStream?, DispatchSourceTimer?) = streamLock.withLock {
+            streamGeneration &+= 1
+            let s = activeStream
+            activeStream = nil
+            activeStreamKey = nil
+            activeStreamWindowId = nil
+            activeStreamDisplayId = nil
+            activeStreamTargetFramePt = .zero
+            latestPixelBuffer = nil
+            latestCachedCGImage = nil
+            latestFrameUptime = 0
+            let t = idleTeardownTimer
+            idleTeardownTimer = nil
+            return (s, t)
+        }
+        timerToCancel?.cancel()
+        if let streamToStop {
+            Task.detached(priority: .utility) {
+                try? await streamToStop.stopCapture()
+            }
+        }
+    }
+
+    private func resetIdleTeardownTimer(expectedGeneration: UInt64? = nil) {
+        let timer = DispatchSource.makeTimerSource(queue: streamControlQueue)
+        timer.schedule(deadline: .now() + Self.streamIdleTeardownSeconds, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            self?.stopActiveStreamOnly()
+        }
+        let (installed, previous): (Bool, DispatchSourceTimer?) = streamLock.withLock {
+            if let expected = expectedGeneration, streamGeneration != expected {
+                return (false, nil)
+            }
+            guard activeStream != nil else { return (false, nil) }
+            let old = idleTeardownTimer
+            idleTeardownTimer = timer
+            return (true, old)
+        }
+        if installed {
+            previous?.cancel()
+            timer.resume()
+        } else {
+            timer.cancel()
+        }
+    }
+
+    /// When post-action observation requires pixels strictly newer than `minFrameUptime`, waits up to
+    /// `maxWaitMs` (60ms) for the active stream to deliver a fresh `.complete` frame before falling back
+    /// to a cold `SCScreenshotManager` capture.
+    private func waitForFreshStreamSampleIfNeeded(minFrameUptime: TimeInterval?, maxWaitMs: Double = 60.0) async {
+        guard let minUptime = minFrameUptime else { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + maxWaitMs / 1000.0
+        while ProcessInfo.processInfo.systemUptime < deadline && !Task.isCancelled {
+            let (hasStream, latestUptime): (Bool, TimeInterval) = streamLock.withLock {
+                (activeStream != nil, latestFrameUptime)
+            }
+            guard hasStream else { return }
+            if latestUptime >= minUptime {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    private func tryReadWarmWindowFrame(
+        pid: Int32,
+        requestedWindowId: UInt32?,
+        minFrameUptime: TimeInterval? = nil
+    ) -> DesktopRawCapturedFrame? {
+        let snapshot: (
+            key: StreamTargetKey?,
+            windowId: UInt32?,
+            displayId: UInt32?,
+            targetFramePt: CGRect,
+            scaleFactor: Double,
+            pixelBuffer: CVPixelBuffer?,
+            cachedCG: CGImage?,
+            frameUptime: TimeInterval,
+            hasStream: Bool
+        ) = streamLock.withLock {
+            (
+                activeStreamKey,
+                activeStreamWindowId,
+                activeStreamDisplayId,
+                activeStreamTargetFramePt,
+                activeStreamScaleFactor,
+                latestPixelBuffer,
+                latestCachedCGImage,
+                latestFrameUptime,
+                activeStream != nil
+            )
+        }
+        guard snapshot.hasStream,
+              case .window(let streamWid, let streamPid, _, _)? = snapshot.key,
+              streamPid == pid else {
+            return nil
+        }
+        if let reqWid = requestedWindowId, reqWid != streamWid {
+            return nil
+        }
+        if let minUptime = minFrameUptime, snapshot.frameUptime < minUptime {
+            return nil
+        }
+        // Verify live window bounds via lightweight CGWindowList query; invalidate if window disappeared or resized.
+        guard let liveBounds = Self.liveCGWindowBounds(windowId: streamWid, pid: pid),
+              liveBounds.width >= 32, liveBounds.height >= 32 else {
+            stopActiveStreamOnly()
+            return nil
+        }
+        if abs(liveBounds.width - snapshot.targetFramePt.width) > 2.0
+            || abs(liveBounds.height - snapshot.targetFramePt.height) > 2.0 {
+            stopActiveStreamOnly()
+            return nil
+        }
+        guard let cgImage = materializeCGImage(cachedCG: snapshot.cachedCG, pixelBuffer: snapshot.pixelBuffer) else {
+            return nil
+        }
+        resetIdleTeardownTimer()
+        let liveScale = Double(Self.backingScaleForRect(liveBounds))
+        let liveDisplayId = Self.activeDisplayID(containing: liveBounds) ?? snapshot.displayId
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let ageSec = snapshot.frameUptime > 0 ? max(0.0, nowUptime - snapshot.frameUptime) : 0.0
+        let sampleWallMs = (Date().timeIntervalSince1970 - ageSec) * 1000.0
+        return DesktopRawCapturedFrame(
+            cgImage: cgImage,
+            targetFramePt: liveBounds,
+            windowId: streamWid,
+            displayId: liveDisplayId,
+            scaleFactor: liveScale,
+            capturedAtMs: sampleWallMs
+        )
+    }
+
+    private func tryReadWarmDisplayFrame(
+        requestedDisplayId: UInt32?,
+        excludedPids: Set<Int32>,
+        minFrameUptime: TimeInterval? = nil
+    ) -> DesktopRawCapturedFrame? {
+        let activeDisplays = Self.activeDisplayBoundsList()
+        let cursorPt = CGEvent(source: nil)?.location
+        guard let targetDisplay = DesktopDisplayResolver.selectDisplay(
+            displays: activeDisplays,
+            requestedDisplayId: requestedDisplayId,
+            preferredRectPt: nil,
+            cursorGlobalPt: cursorPt,
+            mainDisplayId: CGMainDisplayID()
+        ) else {
+            return nil
+        }
+
+        let snapshot: (
+            key: StreamTargetKey?,
+            displayId: UInt32?,
+            targetFramePt: CGRect,
+            scaleFactor: Double,
+            pixelBuffer: CVPixelBuffer?,
+            cachedCG: CGImage?,
+            frameUptime: TimeInterval,
+            hasStream: Bool
+        ) = streamLock.withLock {
+            (
+                activeStreamKey,
+                activeStreamDisplayId,
+                activeStreamTargetFramePt,
+                activeStreamScaleFactor,
+                latestPixelBuffer,
+                latestCachedCGImage,
+                latestFrameUptime,
+                activeStream != nil
+            )
+        }
+        guard snapshot.hasStream,
+              case .display(let streamDisplayId, let streamExcluded, _, _)? = snapshot.key,
+              streamDisplayId == targetDisplay.displayId,
+              streamExcluded == excludedPids else {
+            return nil
+        }
+        if let minUptime = minFrameUptime, snapshot.frameUptime < minUptime {
+            return nil
+        }
+        guard abs(targetDisplay.framePt.width - snapshot.targetFramePt.width) <= 2.0,
+              abs(targetDisplay.framePt.height - snapshot.targetFramePt.height) <= 2.0 else {
+            stopActiveStreamOnly()
+            return nil
+        }
+        guard let cgImage = materializeCGImage(cachedCG: snapshot.cachedCG, pixelBuffer: snapshot.pixelBuffer) else {
+            return nil
+        }
+        resetIdleTeardownTimer()
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let ageSec = snapshot.frameUptime > 0 ? max(0.0, nowUptime - snapshot.frameUptime) : 0.0
+        let sampleWallMs = (Date().timeIntervalSince1970 - ageSec) * 1000.0
+        return DesktopRawCapturedFrame(
+            cgImage: cgImage,
+            targetFramePt: targetDisplay.framePt,
+            windowId: nil,
+            displayId: targetDisplay.displayId,
+            scaleFactor: snapshot.scaleFactor,
+            capturedAtMs: sampleWallMs
+        )
+    }
+
+    private func materializeCGImage(cachedCG: CGImage?, pixelBuffer: CVPixelBuffer?) -> CGImage? {
+        if let cachedCG {
+            return cachedCG
+        }
+        guard let pixelBuffer else { return nil }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = CGRect(
+            x: 0,
+            y: 0,
+            width: CVPixelBufferGetWidth(pixelBuffer),
+            height: CVPixelBufferGetHeight(pixelBuffer)
+        )
+        guard extent.width > 0, extent.height > 0,
+              let cg = ciContext.createCGImage(ciImage, from: extent) else {
+            return nil
+        }
+        streamLock.withLock {
+            if latestPixelBuffer === pixelBuffer {
+                latestCachedCGImage = cg
+            }
+        }
+        return cg
+    }
+
+    private func ensurePersistentStream(
+        key: StreamTargetKey,
+        filter: SCContentFilter,
+        widthPx: Int,
+        heightPx: Int,
+        windowId: UInt32?,
+        displayId: UInt32?,
+        targetFramePt: CGRect,
+        scaleFactor: Double,
+        expectedLifecycleGen: UInt64
+    ) {
+        guard !Task.isCancelled else { return }
+
+        enum StreamAction {
+            case alreadyActive(UInt64)
+            case superseded
+            case startNew(oldStream: SCStream?, newGen: UInt64)
+        }
+
+        let action: StreamAction = streamLock.withLock {
+            guard streamGeneration == expectedLifecycleGen else {
+                return .superseded
+            }
+            if activeStream != nil && activeStreamKey == key {
+                return .alreadyActive(streamGeneration)
+            }
+            streamGeneration &+= 1
+            let prev = activeStream
+            activeStream = nil
+            activeStreamKey = nil
+            latestPixelBuffer = nil
+            latestCachedCGImage = nil
+            latestFrameUptime = 0
+            return .startNew(oldStream: prev, newGen: streamGeneration)
+        }
+
+        switch action {
+        case .superseded:
+            return
+        case .alreadyActive(let activeGen):
+            resetIdleTeardownTimer(expectedGeneration: activeGen)
+            return
+        case .startNew(let oldStream, let expectedGen):
+            Task.detached(priority: .utility) { [weak self] in
+                if let oldStream {
+                    try? await oldStream.stopCapture()
+                }
+                guard let self else { return }
+                let stillCurrent: Bool = self.streamLock.withLock { self.streamGeneration == expectedGen }
+                guard stillCurrent else { return }
+
+                let cfg = SCStreamConfiguration()
+                cfg.showsCursor = false
+                cfg.scalesToFit = true
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA
+                cfg.width = max(2, widthPx)
+                cfg.height = max(2, heightPx)
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+                cfg.queueDepth = 2
+
+                let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
+                do {
+                    try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.sampleQueue)
+                    let installed: Bool = self.streamLock.withLock {
+                        guard self.streamGeneration == expectedGen else { return false }
+                        self.activeStream = stream
+                        self.activeStreamKey = key
+                        self.activeStreamWindowId = windowId
+                        self.activeStreamDisplayId = displayId
+                        self.activeStreamTargetFramePt = targetFramePt
+                        self.activeStreamScaleFactor = scaleFactor
+                        return true
+                    }
+                    guard installed else { return }
+                    try await stream.startCapture()
+
+                    // Re-check lifecycle generation AFTER startCapture() completes: if torn down or superseded
+                    // mid-startup, stop this orphan stream immediately and NEVER reset the shared idle timer!
+                    let postStartCurrent: Bool = self.streamLock.withLock {
+                        self.streamGeneration == expectedGen && self.activeStream === stream
+                    }
+                    if postStartCurrent {
+                        self.resetIdleTeardownTimer(expectedGeneration: expectedGen)
+                    } else {
+                        try? await stream.stopCapture()
+                    }
+                } catch {
+                    self.streamLock.withLock {
+                        if self.activeStream === stream {
+                            self.activeStream = nil
+                            self.activeStreamKey = nil
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func currentExcludedDisplayPIDs() -> Set<Int32> {
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+        var out: Set<Int32> = [ownPid]
+        for app in NSWorkspace.shared.runningApplications {
+            let pid = app.processIdentifier
+            guard pid > 0 else { continue }
+            if pid == ownPid {
+                out.insert(pid)
+                continue
+            }
+            if let ownBundle, !ownBundle.isEmpty, app.bundleIdentifier?.lowercased() == ownBundle {
+                out.insert(pid)
+                continue
+            }
+            if DesktopTargetDenylist.isDenied(bundleId: app.bundleIdentifier, appName: app.localizedName) {
+                out.insert(pid)
+            }
+        }
+        return out
+    }
+
+    private static func activeDisplayBoundsList() -> [DesktopDisplayBoundsInfo] {
+        var displayCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
+            let mainId = CGMainDisplayID()
+            return [DesktopDisplayBoundsInfo(displayId: mainId, framePt: CGDisplayBounds(mainId))]
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetActiveDisplayList(displayCount, &ids, &displayCount) == .success else {
+            let mainId = CGMainDisplayID()
+            return [DesktopDisplayBoundsInfo(displayId: mainId, framePt: CGDisplayBounds(mainId))]
+        }
+        return ids.prefix(Int(displayCount)).map { id in
+            DesktopDisplayBoundsInfo(displayId: id, framePt: CGDisplayBounds(id))
+        }
+    }
+
+    private static func activeDisplayID(containing rect: CGRect) -> UInt32? {
+        let displays = activeDisplayBoundsList()
+        return DesktopDisplayResolver.selectDisplay(
+            displays: displays,
+            requestedDisplayId: nil,
+            preferredRectPt: rect,
+            cursorGlobalPt: nil,
+            mainDisplayId: CGMainDisplayID()
+        )?.displayId
+    }
+
+    private static func resolveSCDisplay(
+        from displays: [SCDisplay],
+        requestedDisplayId: UInt32?,
+        preferredRectPt: CGRect?
+    ) -> SCDisplay? {
+        let descriptors = displays.map { DesktopDisplayBoundsInfo(displayId: $0.displayID, framePt: $0.frame) }
+        let cursorPt = CGEvent(source: nil)?.location
+        guard let selected = DesktopDisplayResolver.selectDisplay(
+            displays: descriptors,
+            requestedDisplayId: requestedDisplayId,
+            preferredRectPt: preferredRectPt,
+            cursorGlobalPt: cursorPt,
+            mainDisplayId: CGMainDisplayID()
+        ) else {
+            return nil
+        }
+        return displays.first(where: { $0.displayID == selected.displayId })
+    }
+
+    private static func liveCGWindowBounds(windowId: UInt32, pid: Int32) -> CGRect? {
+        guard let infoList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]] else {
+            return nil
+        }
+        for info in infoList {
+            guard let ownerPid = DesktopIntegerParsing.parsePID(info[kCGWindowOwnerPID as String]),
+                  ownerPid == pid else {
+                continue
+            }
+            if let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+               let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) {
+                return rect
+            }
+        }
+        return nil
+    }
 
     private static let systemExcludedAppNames: Set<String> = [
         "window server",
@@ -207,13 +810,16 @@ final class DesktopObserver: @unchecked Sendable {
 
     /// Captures a bounded overview JPEG (<= 1280px wide) or a cropped lossless 1:1 Retina PNG for
     /// the granted `(pid, optional windowId)` and writes it atomically to an owner-only `0600` temp file
-    /// strictly `<= 1,500,000` bytes.
+    /// strictly `<= 1,500,000` bytes. Reuses the persistent change-gated `SCStream` cache on warm
+    /// non-cropped captures (`<15ms`) and falls back gracefully to `SCScreenshotManager` on cold/cropped frames.
     func captureImage(
         pid: Int32,
         windowId: UInt32?,
         bundleId: String?,
         appName: String?,
-        cropRectPt: CGRect? = nil
+        cropRectPt: CGRect? = nil,
+        displayId: UInt32? = nil,
+        minFrameUptime: TimeInterval? = nil
     ) async throws -> DesktopCapturedImageFile {
         _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
         try DesktopAXInspector.assertNotSecureInput()
@@ -224,6 +830,40 @@ final class DesktopObserver: @unchecked Sendable {
                 code: "screen_recording_denied",
                 message: "Screen Recording permission is required to capture macOS app windows."
             )
+        }
+
+        let startLifecycleGen = currentStreamLifecycleGeneration()
+
+        // Fast path (<15ms): reuse warm GPU-backed SCStream frame when no cropRect zoom is requested.
+        if cropRectPt == nil {
+            await waitForFreshStreamSampleIfNeeded(minFrameUptime: minFrameUptime)
+            if let warm = tryReadWarmWindowFrame(pid: pid, requestedWindowId: windowId, minFrameUptime: minFrameUptime) {
+                try DesktopAXInspector.assertNotSecureInput()
+                guard let encoded = Self.encodeWithinByteBudget(
+                    image: warm.cgImage,
+                    preferPNG: false,
+                    maxBytes: Self.maxEncodedImageBytes
+                ) else {
+                    throw DesktopAXError(
+                        status: 413,
+                        code: "image_too_large",
+                        message: "Captured frame exceeded ephemeral image size limit (\(Self.maxEncodedImageBytes) bytes)."
+                    )
+                }
+                let path = try Self.writeOwnerOnlyTempImage(data: encoded.data, ext: encoded.ext)
+                return DesktopCapturedImageFile(
+                    imagePath: path,
+                    mimeType: encoded.mimeType,
+                    width: encoded.width,
+                    height: encoded.height,
+                    windowId: warm.windowId,
+                    displayId: warm.displayId,
+                    scaleFactor: warm.scaleFactor,
+                    windowFramePt: warm.targetFramePt,
+                    rawCGImage: warm.cgImage,
+                    capturedAtMs: warm.capturedAtMs
+                )
+            }
         }
 
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
@@ -253,6 +893,7 @@ final class DesktopObserver: @unchecked Sendable {
         let filter: SCContentFilter
         let targetFramePt: CGRect
         let resolvedWindowId: UInt32?
+        let resolvedDisplayId: UInt32?
 
         if let scWin = selectedWindow {
             if let owner = scWin.owningApplication,
@@ -262,14 +903,24 @@ final class DesktopObserver: @unchecked Sendable {
             filter = SCContentFilter(desktopIndependentWindow: scWin)
             targetFramePt = scWin.frame
             resolvedWindowId = scWin.windowID
+            resolvedDisplayId = Self.resolveSCDisplay(
+                from: content.displays,
+                requestedDisplayId: nil,
+                preferredRectPt: scWin.frame
+            )?.displayID ?? CGMainDisplayID()
         } else if let scApp = content.applications.first(where: { $0.processID == pid }),
-                  let primaryDisplay = content.displays.first {
+                  let targetDisplay = Self.resolveSCDisplay(
+                    from: content.displays,
+                    requestedDisplayId: displayId,
+                    preferredRectPt: cropRectPt
+                  ) {
             if DesktopTargetDenylist.isDenied(bundleId: scApp.bundleIdentifier, appName: scApp.applicationName) {
                 throw DesktopAXError(status: 403, code: "target_denied", message: "Target app is permanently denied.")
             }
-            filter = SCContentFilter(display: primaryDisplay, including: [scApp], exceptingWindows: [])
-            targetFramePt = primaryDisplay.frame
+            filter = SCContentFilter(display: targetDisplay, including: [scApp], exceptingWindows: [])
+            targetFramePt = targetDisplay.frame
             resolvedWindowId = nil
+            resolvedDisplayId = targetDisplay.displayID
         } else {
             throw DesktopAXError(
                 status: 404,
@@ -316,36 +967,79 @@ final class DesktopObserver: @unchecked Sendable {
 
         // Revalidate Secure Event Input right after capture before writing anything to disk.
         try DesktopAXInspector.assertNotSecureInput()
+        let capturedWallMs = Date().timeIntervalSince1970 * 1000.0
+
+        // Warm persistent SCStream asynchronously for subsequent <15ms non-crop captures (only if not torn down!).
+        if cropRectPt == nil, let wid = resolvedWindowId {
+            ensurePersistentStream(
+                key: .window(windowId: wid, pid: pid, widthPx: config.width, heightPx: config.height),
+                filter: filter,
+                widthPx: config.width,
+                heightPx: config.height,
+                windowId: wid,
+                displayId: resolvedDisplayId,
+                targetFramePt: targetFramePt,
+                scaleFactor: Double(backingScale),
+                expectedLifecycleGen: startLifecycleGen
+            )
+        }
 
         let finalImage: CGImage
         let preferPNG: Bool
-        if let cropPt = cropRectPt, cropPt.width > 0, cropPt.height > 0 {
+        let effectiveFramePt: CGRect
+        if let cropPt = cropRectPt {
+            guard cropPt.origin.x.isFinite,
+                  cropPt.origin.y.isFinite,
+                  cropPt.width.isFinite,
+                  cropPt.height.isFinite,
+                  cropPt.width >= 1.0,
+                  cropPt.height >= 1.0 else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_crop_rect",
+                    message: "Requested cropRect must specify finite global Quartz origin and positive dimensions."
+                )
+            }
+            // Host contract defines `cropRect` strictly in global Quartz coordinates: intersect cleanly
+            // with `targetFramePt` so partial edge overlaps preserve exact clipped width/height and
+            // non-overlapping crops fail closed with 400 invalid_crop_rect.
+            let clippedGlobal = targetFramePt.intersection(cropPt)
+            guard !clippedGlobal.isNull,
+                  clippedGlobal.width >= 1.0,
+                  clippedGlobal.height >= 1.0 else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_crop_rect",
+                    message: "Requested cropRect lies outside the target window bounds."
+                )
+            }
             let scaleX = CGFloat(capturedCG.width) / max(1, targetFramePt.width)
             let scaleY = CGFloat(capturedCG.height) / max(1, targetFramePt.height)
-            let localOriginX: CGFloat
-            let localOriginY: CGFloat
-            if targetFramePt.contains(cropPt.origin) {
-                localOriginX = cropPt.origin.x - targetFramePt.origin.x
-                localOriginY = cropPt.origin.y - targetFramePt.origin.y
-            } else {
-                localOriginX = cropPt.origin.x
-                localOriginY = cropPt.origin.y
-            }
+            let localOriginX = clippedGlobal.origin.x - targetFramePt.origin.x
+            let localOriginY = clippedGlobal.origin.y - targetFramePt.origin.y
             let cropPx = CGRect(
                 x: max(0, (localOriginX * scaleX).rounded(.down)),
                 y: max(0, (localOriginY * scaleY).rounded(.down)),
-                width: max(1, (cropPt.width * scaleX).rounded(.up)),
-                height: max(1, (cropPt.height * scaleY).rounded(.up))
+                width: max(1, (clippedGlobal.width * scaleX).rounded(.up)),
+                height: max(1, (clippedGlobal.height * scaleY).rounded(.up))
             ).intersection(CGRect(x: 0, y: 0, width: capturedCG.width, height: capturedCG.height))
 
-            if !cropPx.isNull, cropPx.width >= 1, cropPx.height >= 1, let cropped = capturedCG.cropping(to: cropPx) {
-                finalImage = cropped
-            } else {
-                finalImage = capturedCG
+            guard !cropPx.isNull,
+                  cropPx.width >= 1,
+                  cropPx.height >= 1,
+                  let cropped = capturedCG.cropping(to: cropPx) else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_crop_rect",
+                    message: "Requested cropRect could not be cropped within the captured window image."
+                )
             }
+            finalImage = cropped
+            effectiveFramePt = clippedGlobal
             preferPNG = true
         } else {
             finalImage = capturedCG
+            effectiveFramePt = targetFramePt
             preferPNG = false
         }
 
@@ -368,15 +1062,23 @@ final class DesktopObserver: @unchecked Sendable {
             width: encoded.width,
             height: encoded.height,
             windowId: resolvedWindowId,
+            displayId: resolvedDisplayId,
             scaleFactor: Double(backingScale),
-            windowFramePt: targetFramePt
+            windowFramePt: effectiveFramePt,
+            rawCGImage: finalImage,
+            capturedAtMs: capturedWallMs
         )
     }
 
-    /// Captures the primary display for explicit-opt-in `Desktop` posture while masking out Superspace
+    /// Captures the target display for explicit-opt-in `Desktop` posture (supporting explicit `displayId`,
+    /// `cropRectPt` display, cursor display, or main display fallback) while masking out Superspace
     /// itself AND every permanently denied application (`DesktopTargetDenylist`) at the WindowServer
     /// `SCContentFilter` level.
-    func captureDesktopDisplayImage(cropRectPt: CGRect? = nil) async throws -> DesktopCapturedImageFile {
+    func captureDesktopDisplayImage(
+        cropRectPt: CGRect? = nil,
+        displayId: UInt32? = nil,
+        minFrameUptime: TimeInterval? = nil
+    ) async throws -> DesktopCapturedImageFile {
         try DesktopAXInspector.assertNotSecureInput()
         guard CGPreflightScreenCaptureAccess() else {
             throw DesktopAXError(
@@ -386,12 +1088,58 @@ final class DesktopObserver: @unchecked Sendable {
             )
         }
 
+        let startLifecycleGen = currentStreamLifecycleGeneration()
+        let excludedPIDsNow = Self.currentExcludedDisplayPIDs()
+
+        // Fast path (<15ms): reuse warm GPU-backed SCStream frame when no cropRect zoom is requested
+        // and the set of excluded (Superspace + denied) PIDs has not changed.
+        if cropRectPt == nil {
+            await waitForFreshStreamSampleIfNeeded(minFrameUptime: minFrameUptime)
+            if let warm = tryReadWarmDisplayFrame(
+                requestedDisplayId: displayId,
+                excludedPids: excludedPIDsNow,
+                minFrameUptime: minFrameUptime
+            ) {
+                try DesktopAXInspector.assertNotSecureInput()
+                guard let encoded = Self.encodeWithinByteBudget(
+                    image: warm.cgImage,
+                    preferPNG: false,
+                    maxBytes: Self.maxEncodedImageBytes
+                ) else {
+                    throw DesktopAXError(
+                        status: 413,
+                        code: "image_too_large",
+                        message: "Captured desktop frame exceeded ephemeral image size limit (\(Self.maxEncodedImageBytes) bytes)."
+                    )
+                }
+                let path = try Self.writeOwnerOnlyTempImage(data: encoded.data, ext: encoded.ext)
+                return DesktopCapturedImageFile(
+                    imagePath: path,
+                    mimeType: encoded.mimeType,
+                    width: encoded.width,
+                    height: encoded.height,
+                    windowId: nil,
+                    displayId: warm.displayId,
+                    scaleFactor: warm.scaleFactor,
+                    windowFramePt: warm.targetFramePt,
+                    rawCGImage: warm.cgImage,
+                    capturedAtMs: warm.capturedAtMs
+                )
+            }
+        }
+
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let primaryDisplay = content.displays.first else {
+        guard let targetDisplay = Self.resolveSCDisplay(
+            from: content.displays,
+            requestedDisplayId: displayId,
+            preferredRectPt: cropRectPt
+        ) else {
             throw DesktopAXError(
                 status: 404,
                 code: "display_not_found",
-                message: "No active display available for Desktop posture observation."
+                message: displayId != nil
+                    ? "Requested display \(displayId!) is not active for Desktop posture observation."
+                    : "No active display available for Desktop posture observation."
             )
         }
 
@@ -404,11 +1152,11 @@ final class DesktopObserver: @unchecked Sendable {
         }
 
         let filter = SCContentFilter(
-            display: primaryDisplay,
+            display: targetDisplay,
             excludingApplications: excludedApps,
             exceptingWindows: []
         )
-        let targetFramePt = primaryDisplay.frame
+        let targetFramePt = targetDisplay.frame
         if let cropPt = cropRectPt {
             guard cropPt.origin.x.isFinite,
                   cropPt.origin.y.isFinite,
@@ -456,9 +1204,31 @@ final class DesktopObserver: @unchecked Sendable {
             )
         }
         try DesktopAXInspector.assertNotSecureInput()
+        let capturedWallMs = Date().timeIntervalSince1970 * 1000.0
+
+        if cropRectPt == nil {
+            let streamExcluded = Set(excludedApps.map { $0.processID }).union(excludedPIDsNow)
+            ensurePersistentStream(
+                key: .display(
+                    displayId: targetDisplay.displayID,
+                    excludedPids: streamExcluded,
+                    widthPx: config.width,
+                    heightPx: config.height
+                ),
+                filter: filter,
+                widthPx: config.width,
+                heightPx: config.height,
+                windowId: nil,
+                displayId: targetDisplay.displayID,
+                targetFramePt: targetFramePt,
+                scaleFactor: Double(backingScale),
+                expectedLifecycleGen: startLifecycleGen
+            )
+        }
 
         let finalImage: CGImage
         let preferPNG: Bool
+        let effectiveFramePt: CGRect
         if let cropPt = cropRectPt {
             let scaleX = CGFloat(capturedCG.width) / max(1, targetFramePt.width)
             let scaleY = CGFloat(capturedCG.height) / max(1, targetFramePt.height)
@@ -489,9 +1259,11 @@ final class DesktopObserver: @unchecked Sendable {
                 )
             }
             finalImage = cropped
+            effectiveFramePt = cropPt
             preferPNG = true
         } else {
             finalImage = capturedCG
+            effectiveFramePt = targetFramePt
             preferPNG = false
         }
 
@@ -514,14 +1286,17 @@ final class DesktopObserver: @unchecked Sendable {
             width: encoded.width,
             height: encoded.height,
             windowId: nil,
+            displayId: targetDisplay.displayID,
             scaleFactor: Double(backingScale),
-            windowFramePt: targetFramePt
+            windowFramePt: effectiveFramePt,
+            rawCGImage: finalImage,
+            capturedAtMs: capturedWallMs
         )
     }
 
     // MARK: - Phase 4: Masked Raw Capture (Vision OCR) & Mobile Peek JPEG (`<= 256 KB`)
 
-    /// Captures a masked in-memory `CGImage` for either a scoped window/app or the primary display,
+    /// Captures a masked in-memory `CGImage` for either a scoped window/app or the resolved display,
     /// enforcing `DesktopTargetDenylist`, `SCContentFilter` exclusion of Superspace & denied apps,
     /// and pre-/post-capture `IsSecureEventInputEnabled()` fail-closed checks.
     func captureMaskedCGImage(
@@ -530,7 +1305,8 @@ final class DesktopObserver: @unchecked Sendable {
         bundleId: String?,
         appName: String?,
         posture: String,
-        maxWidthPx: Int = DesktopObserver.maxOverviewWidthPx
+        maxWidthPx: Int = DesktopObserver.maxOverviewWidthPx,
+        displayId: UInt32? = nil
     ) async throws -> DesktopRawCapturedFrame {
         try DesktopAXInspector.assertNotSecureInput()
         guard CGPreflightScreenCaptureAccess() else {
@@ -546,17 +1322,40 @@ final class DesktopObserver: @unchecked Sendable {
             && (pid == nil || pid == 0)
             && windowId == nil
 
+        // Fast path: reuse warm persistent SCStream frame when available.
+        if isDisplayScope {
+            let excludedNow = Self.currentExcludedDisplayPIDs()
+            if let warm = tryReadWarmDisplayFrame(requestedDisplayId: displayId, excludedPids: excludedNow) {
+                try DesktopAXInspector.assertNotSecureInput()
+                return warm
+            }
+        } else {
+            let resolvedPid = try DesktopAXInspector.resolveTargetPID(explicitPid: pid, windowId: windowId)
+            _ = try DesktopAXInspector.validateTargetAllowed(pid: resolvedPid, bundleId: bundleId, appName: appName)
+            if let warm = tryReadWarmWindowFrame(pid: resolvedPid, requestedWindowId: windowId) {
+                try DesktopAXInspector.assertNotSecureInput()
+                return warm
+            }
+        }
+
         let filter: SCContentFilter
         let targetFramePt: CGRect
         let resolvedWindowId: UInt32?
+        let resolvedDisplayId: UInt32?
 
         if isDisplayScope {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let primaryDisplay = content.displays.first else {
+            guard let targetDisplay = Self.resolveSCDisplay(
+                from: content.displays,
+                requestedDisplayId: displayId,
+                preferredRectPt: nil
+            ) else {
                 throw DesktopAXError(
                     status: 404,
                     code: "display_not_found",
-                    message: "No active display available for capture."
+                    message: displayId != nil
+                        ? "Requested display \(displayId!) is not active for capture."
+                        : "No active display available for capture."
                 )
             }
             let ownPid = ProcessInfo.processInfo.processIdentifier
@@ -567,12 +1366,13 @@ final class DesktopObserver: @unchecked Sendable {
                 return DesktopTargetDenylist.isDenied(bundleId: app.bundleIdentifier, appName: app.applicationName)
             }
             filter = SCContentFilter(
-                display: primaryDisplay,
+                display: targetDisplay,
                 excludingApplications: excludedApps,
                 exceptingWindows: []
             )
-            targetFramePt = primaryDisplay.frame
+            targetFramePt = targetDisplay.frame
             resolvedWindowId = nil
+            resolvedDisplayId = targetDisplay.displayID
         } else {
             let resolvedPid = try DesktopAXInspector.resolveTargetPID(explicitPid: pid, windowId: windowId)
             _ = try DesktopAXInspector.validateTargetAllowed(pid: resolvedPid, bundleId: bundleId, appName: appName)
@@ -607,14 +1407,24 @@ final class DesktopObserver: @unchecked Sendable {
                 filter = SCContentFilter(desktopIndependentWindow: scWin)
                 targetFramePt = scWin.frame
                 resolvedWindowId = scWin.windowID
+                resolvedDisplayId = Self.resolveSCDisplay(
+                    from: content.displays,
+                    requestedDisplayId: nil,
+                    preferredRectPt: scWin.frame
+                )?.displayID ?? CGMainDisplayID()
             } else if let scApp = content.applications.first(where: { $0.processID == resolvedPid }),
-                      let primaryDisplay = content.displays.first {
+                      let targetDisplay = Self.resolveSCDisplay(
+                        from: content.displays,
+                        requestedDisplayId: displayId,
+                        preferredRectPt: nil
+                      ) {
                 if DesktopTargetDenylist.isDenied(bundleId: scApp.bundleIdentifier, appName: scApp.applicationName) {
                     throw DesktopAXError(status: 403, code: "target_denied", message: "Target app is permanently denied.")
                 }
-                filter = SCContentFilter(display: primaryDisplay, including: [scApp], exceptingWindows: [])
-                targetFramePt = primaryDisplay.frame
+                filter = SCContentFilter(display: targetDisplay, including: [scApp], exceptingWindows: [])
+                targetFramePt = targetDisplay.frame
                 resolvedWindowId = nil
+                resolvedDisplayId = targetDisplay.displayID
             } else {
                 throw DesktopAXError(
                     status: 404,
@@ -656,7 +1466,9 @@ final class DesktopObserver: @unchecked Sendable {
             cgImage: capturedCG,
             targetFramePt: targetFramePt,
             windowId: resolvedWindowId,
-            scaleFactor: Double(backingScale)
+            displayId: resolvedDisplayId,
+            scaleFactor: Double(backingScale),
+            capturedAtMs: Date().timeIntervalSince1970 * 1000.0
         )
     }
 
@@ -670,7 +1482,8 @@ final class DesktopObserver: @unchecked Sendable {
         bundleId: String?,
         appName: String?,
         posture: String,
-        maxBytes: Int? = nil
+        maxBytes: Int? = nil,
+        displayId: UInt32? = nil
     ) async throws -> DesktopPeekCapturedFile {
         let budget = DesktopPeekSizing.clampMaxBytes(maxBytes)
         let raw = try await captureMaskedCGImage(
@@ -679,7 +1492,8 @@ final class DesktopObserver: @unchecked Sendable {
             bundleId: bundleId,
             appName: appName,
             posture: posture,
-            maxWidthPx: DesktopPeekSizing.defaultMaxWidthPx
+            maxWidthPx: DesktopPeekSizing.defaultMaxWidthPx,
+            displayId: displayId
         )
 
         let plan = DesktopPeekSizing.planEncoding(
@@ -739,6 +1553,7 @@ final class DesktopObserver: @unchecked Sendable {
             width: finalEncoded.width,
             height: finalEncoded.height,
             windowId: raw.windowId,
+            displayId: raw.displayId,
             scaleFactor: raw.scaleFactor
         )
     }
