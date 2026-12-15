@@ -544,6 +544,43 @@ final class DesktopElementTableTests: XCTestCase {
         XCTAssertNil(machine.checkAndTrackGrant("grant-3"))
     }
 
+    func testTriggerDesktopEmergencyStopAbortsBeforeHTTPDispatchWhenHostSwitched() throws {
+        let hostA = URL(string: "http://localhost:4317")!
+        let hostB = URL(string: "http://localhost:4399")!
+
+        // Pure origin matcher checks:
+        XCTAssertTrue(SuperspaceClient.desktopStopTargetMatchesExpectedHost(
+            currentBaseURL: hostA,
+            expectedHostOrigin: "http://LOCALHOST:4317"
+        ))
+        XCTAssertTrue(SuperspaceClient.desktopStopTargetMatchesExpectedHost(
+            currentBaseURL: URL(string: "http://localhost")!,
+            expectedHostOrigin: "http://localhost:80"
+        ))
+        XCTAssertFalse(SuperspaceClient.desktopStopTargetMatchesExpectedHost(
+            currentBaseURL: hostB,
+            expectedHostOrigin: "http://localhost:4317"
+        ))
+        XCTAssertFalse(SuperspaceClient.desktopStopTargetMatchesExpectedHost(
+            currentBaseURL: hostB,
+            expectedHostOrigin: "not-a-valid-origin"
+        ))
+
+        // End-to-end client check: client is already pointed at hostB, stop was bound to hostA ->
+        // must immediately abort with `false` without dispatching HTTP to hostB!
+        let state = WorkspaceState(hostURL: hostB, demoMode: true)
+        let client = try SuperspaceClient(baseURL: hostB, stateDir: nil, state: state, offlineOnly: true)
+        let exp = expectation(description: "mismatched host stop aborts cleanly")
+        client.triggerDesktopEmergencyStop(
+            reason: "double_esc",
+            expectedHostOrigin: DesktopBridgeHostBinding.normalizedOrigin(hostA)
+        ) { ok in
+            XCTAssertFalse(ok)
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+    }
+
     func testFrameFenceCodableRoundTrip() throws {
         let fence = DesktopFrameFence(
             frameId: "frame-abc123",

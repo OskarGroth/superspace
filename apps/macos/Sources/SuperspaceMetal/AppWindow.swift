@@ -605,12 +605,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
             if !self.inHarnessMode {
-                let stopToken = token ?? self.desktopBridgeClient?.executor.suspendForEmergencyStop(
+                let executor = self.desktopBridgeClient?.executor
+                let stopToken = token ?? executor?.suspendForEmergencyStop(
                     hostOrigin: DesktopBridgeHostBinding.normalizedOrigin(self.client.baseURL)
                 )
-                self.client.triggerDesktopEmergencyStop(reason: reason) { [weak self] ok in
+                self.client.triggerDesktopEmergencyStop(
+                    reason: reason,
+                    expectedHostOrigin: stopToken?.hostOrigin
+                ) { ok in
                     guard let stopToken else { return }
-                    self?.desktopBridgeClient?.executor.recordHostEmergencyStopResult(
+                    executor?.recordHostEmergencyStopResult(
                         ok: ok,
                         stopGen: stopToken.stopGen,
                         hostOrigin: stopToken.hostOrigin
