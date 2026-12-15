@@ -467,24 +467,6 @@ public enum SettingsSurfaceView {
             hits.append(SettingsSurfaceHitRegion(rectPt: clipped, action: action, semantics: semantics, accessibilityLabel: label))
         }
 
-        // Unclipped ContentBlurLayer hugging the Settings block so the living backdrop stays sharp around margins.
-        var blurInstanceIndex: Int? = nil
-        if alpha > 0.01 && (usableW + 16) > 4 {
-            let initialBlurH = max(80, ah - topOffset - 12)
-            if initialBlurH > 4 {
-                blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
-                ctx.addContentBlur(
-                    x: originX - 8,
-                    y: ay + topOffset - 4,
-                    w: usableW + 16,
-                    h: initialBlurH,
-                    radius: 16,
-                    falloff: 32,
-                    opacity: alpha
-                )
-            }
-        }
-
         // MARK: 1. Pinned Header ("Settings" + quiet borderless "Done")
         let headerY = ay + topOffset
         do {
@@ -656,7 +638,6 @@ public enum SettingsSurfaceView {
         let bodyClipPx = SIMD4<Float>(ax * scale, bodyTopY * scale, aw * scale, bodyH * scale)
 
         let matchCounts = isSearching ? searchMatchCounts(query: trimmedQuery) : [:]
-        var railBottomY: Float = bodyTopY
 
         if isWide {
             var ry = bodyTopY
@@ -692,7 +673,6 @@ public enum SettingsSurfaceView {
                 )
                 ry += itemH + 3
             }
-            railBottomY = ry
         }
 
         // Scroll viewport for the right content column (and narrow category chips + rows)
@@ -1065,17 +1045,6 @@ public enum SettingsSurfaceView {
 
                 cursorY += cardH
             }
-        }
-
-        // Tighten ContentBlurLayer to hug the exact drawn Settings content height
-        if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
-            let contentBottom = bodyTopY + cursorY + 12 - scrollVP.scrollOffset
-            let maxVisibleBottom = max(railBottomY + 8, contentBottom)
-            let blurTop = ay + topOffset - 4
-            let blurBottom = min(ay + ah - 10, maxVisibleBottom)
-            let visibleContentH = max(84, blurBottom - blurTop)
-            ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.y = blurTop * scale
-            ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = visibleContentH * scale
         }
 
         scrollVP.contentHeight = cursorY + 24

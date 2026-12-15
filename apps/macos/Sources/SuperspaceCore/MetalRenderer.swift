@@ -39,6 +39,10 @@ public final class MetalRenderer {
     private let artifactTexturePipeline: MTLRenderPipelineState
     private let kawaseDownPipeline: MTLRenderPipelineState
     private let kawaseUpPipeline: MTLRenderPipelineState
+    private let cloudMaskTextPipeline: MTLRenderPipelineState
+    private let cloudMaskUIPipeline: MTLRenderPipelineState
+    private let cloudMaskBlurPipeline: MTLRenderPipelineState
+    private let contentCloudCompositePipeline: MTLRenderPipelineState
     private let blitPipeline: MTLRenderPipelineState
     private let uiPipeline: MTLRenderPipelineState
     private let textPipeline: MTLRenderPipelineState
@@ -73,6 +77,8 @@ public final class MetalRenderer {
     private var blurEighth: MTLTexture?
     private var blurSixteenth: MTLTexture?
     private var blur32nd: MTLTexture?
+    private var contentCloudMaskA: MTLTexture?
+    private var contentCloudMaskB: MTLTexture?
     private var captureTex: MTLTexture?
     private var cachedTexSize: (Int, Int) = (0, 0)
 
@@ -91,10 +97,22 @@ public final class MetalRenderer {
         blurQuarter.map { ($0.width, $0.height) }
     }
 
+    /// Exact pixel dimensions of the lazily allocated 1/8-res `R8Unorm` content cloud mask, if allocated.
+    public var contentCloudMaskSizePx: (width: Int, height: Int)? {
+        contentCloudMaskA.map { ($0.width, $0.height) }
+    }
+
     private struct BlurUniformsGPU {
         var texelSize: SIMD2<Float>
         var offset: Float
         var pad: Float = 0
+    }
+
+    private struct CloudMaskUniformsGPU {
+        var resolution: SIMD2<Float>
+        var expandPx: Float
+        var pad: Float = 0
+        var excludeRect: SIMD4<Float>
     }
 
     // Cached Contours state (GPU-private, never mutates WorkspaceState)
@@ -195,11 +213,30 @@ public final class MetalRenderer {
             return try device.makeRenderPipelineState(descriptor: desc)
         }
 
+        func makeMaxMaskPipe(vertex: String, fragment: String) throws -> MTLRenderPipelineState {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = library.makeFunction(name: vertex)
+            desc.fragmentFunction = library.makeFunction(name: fragment)
+            desc.colorAttachments[0].pixelFormat = .r8Unorm
+            desc.colorAttachments[0].isBlendingEnabled = true
+            desc.colorAttachments[0].rgbBlendOperation = .max
+            desc.colorAttachments[0].alphaBlendOperation = .max
+            desc.colorAttachments[0].sourceRGBBlendFactor = .one
+            desc.colorAttachments[0].destinationRGBBlendFactor = .one
+            desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+            desc.colorAttachments[0].destinationAlphaBlendFactor = .one
+            return try device.makeRenderPipelineState(descriptor: desc)
+        }
+
         self.contoursPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "contoursFragment", blending: false)
         self.artifactPipeline = try makePipe(vertex: "artifactVertex", fragment: "artifactSceneFragment", blending: true)
         self.artifactTexturePipeline = try makePipe(vertex: "artifactVertex", fragment: "artifactTextureFragment", blending: true)
         self.kawaseDownPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "kawaseDownFragment", blending: false)
         self.kawaseUpPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "kawaseUpFragment", blending: false)
+        self.cloudMaskTextPipeline = try makeMaxMaskPipe(vertex: "cloudMaskTextVertex", fragment: "cloudMaskCoverageFragment")
+        self.cloudMaskUIPipeline = try makeMaxMaskPipe(vertex: "cloudMaskUIVertex", fragment: "cloudMaskCoverageFragment")
+        self.cloudMaskBlurPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "cloudMaskBlurFragment", pixelFormat: .r8Unorm, blending: false)
+        self.contentCloudCompositePipeline = try makePipe(vertex: "fullscreenVertex", fragment: "contentCloudCompositeFragment", blending: true)
         self.blitPipeline = try makePipe(vertex: "fullscreenVertex", fragment: "blitSceneFragment", blending: true)
         self.uiPipeline = try makePipe(vertex: "uiSurfaceVertex", fragment: "uiSurfaceFragment", blending: true)
         self.textPipeline = try makePipe(vertex: "textVertex", fragment: "textFragment", blending: true)
@@ -310,6 +347,11 @@ public final class MetalRenderer {
         blurEighth = nextBlurEighth
         blurSixteenth = nextBlurSixteenth
         blur32nd = nextBlur32nd
+        if let maskA = contentCloudMaskA,
+           (maskA.width != max(1, w / 8) || maskA.height != max(1, h / 8)) {
+            contentCloudMaskA = nil
+            contentCloudMaskB = nil
+        }
         captureTex = nextCapture
         if contoursTargetChanged {
             contoursTargetGeneration &+= 1
@@ -318,6 +360,30 @@ public final class MetalRenderer {
             lastContoursDrawableSize = (0, 0)
         }
         return true
+    }
+
+    private func ensureContentCloudMasks(pxW: Int, pxH: Int) -> (MTLTexture, MTLTexture)? {
+        let mw = max(1, pxW / 8)
+        let mh = max(1, pxH / 8)
+        if let a = contentCloudMaskA, let b = contentCloudMaskB,
+           a.width == mw, a.height == mh, b.width == mw, b.height == mh {
+            return (a, b)
+        }
+        func makeMask() -> MTLTexture? {
+            let d = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r8Unorm,
+                width: mw,
+                height: mh,
+                mipmapped: false
+            )
+            d.usage = [.renderTarget, .shaderRead]
+            d.storageMode = .private
+            return device.makeTexture(descriptor: d)
+        }
+        guard let nextA = makeMask(), let nextB = makeMask() else { return nil }
+        contentCloudMaskA = nextA
+        contentCloudMaskB = nextB
+        return (nextA, nextB)
     }
 
     // MARK: - Phase 1: Pure CPU Scene Preparation (`Store -> SceneBuilder -> RenderScene`)
@@ -797,13 +863,101 @@ public final class MetalRenderer {
             }
         }
 
-        // Shared Pass 0B backdrop encoder (Contours + Native Companion Slots + Web IOSurface + Shaders)
+        // === PASS 2.5: Automatic Open-Canvas Coverage Raster + Unclipped 1/8-Res Soft-Cloud Blur ===
+        // Rasterizes visible `.nativeArtifact` (excluding bounded Terminal PTY) + `.base` text & solid UI quads
+        // into a tiny 1/8-res `R8Unorm` mask, then runs 4 unclipped Kawase passes so optical depth-of-field
+        // clouds flow organically behind all open-flow content with zero scissor edges or per-row staircases.
+        var activeCloudMaskTex: MTLTexture? = nil
+        let nativeRange = batchRanges[RenderLayer.nativeArtifact.rawValue]
+        let baseRange = batchRanges[RenderLayer.base.rawValue]
+        let hasOpenCanvasContent = (nativeRange.uiCount > 0 || nativeRange.textCount > 0
+            || baseRange.uiCount > 0 || baseRange.textCount > 0)
+        if backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot, contoursBlurTex != nil, hasOpenCanvasContent,
+           let (maskA, maskB) = ensureContentCloudMasks(pxW: pxW, pxH: pxH) {
+            let mrp = MTLRenderPassDescriptor()
+            mrp.colorAttachments[0].texture = maskA
+            mrp.colorAttachments[0].loadAction = .clear
+            mrp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            mrp.colorAttachments[0].storeAction = .store
+            var maskEncoded = false
+            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: mrp) {
+                let excludeRectPx: SIMD4<Float> = scene.terminalSlotRectPt.map {
+                    SIMD4<Float>(Float($0.minX) * scale, Float($0.minY) * scale, Float($0.width) * scale, Float($0.height) * scale)
+                } ?? .zero
+                var maskU = CloudMaskUniformsGPU(
+                    resolution: SIMD2<Float>(Float(pxW), Float(pxH)),
+                    expandPx: 7.0 * scale,
+                    excludeRect: excludeRectPx
+                )
+                for layerRange in [nativeRange, baseRange] {
+                    if layerRange.uiCount > 0 {
+                        enc.setRenderPipelineState(cloudMaskUIPipeline)
+                        enc.setVertexBuffer(uiBuffers[currentSlot], offset: layerRange.uiOffset * MemoryLayout<UIInstanceGPU>.stride, index: 0)
+                        enc.setVertexBytes(&maskU, length: MemoryLayout<CloudMaskUniformsGPU>.stride, index: 1)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: layerRange.uiCount)
+                    }
+                    if layerRange.textCount > 0 {
+                        enc.setRenderPipelineState(cloudMaskTextPipeline)
+                        enc.setVertexBuffer(textBuffers[currentSlot], offset: layerRange.textOffset * MemoryLayout<TextVertexGPU>.stride, index: 0)
+                        enc.setVertexBytes(&maskU, length: MemoryLayout<CloudMaskUniformsGPU>.stride, index: 1)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: layerRange.textCount)
+                    }
+                }
+                enc.endEncoding()
+                maskEncoded = true
+            }
+
+            if maskEncoded {
+                let offsetScale = max(0.5, min(1.25, scale * 0.5))
+                let blurOffsets: [Float] = [1.2 * offsetScale, 2.2 * offsetScale, 3.4 * offsetScale, 4.6 * offsetScale]
+                var srcTex = maskA
+                var dstTex = maskB
+                var blurOK = true
+                for off in blurOffsets {
+                    let brp = MTLRenderPassDescriptor()
+                    brp.colorAttachments[0].texture = dstTex
+                    brp.colorAttachments[0].loadAction = .dontCare
+                    brp.colorAttachments[0].storeAction = .store
+                    guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: brp) else {
+                        blurOK = false
+                        break
+                    }
+                    var u = BlurUniformsGPU(
+                        texelSize: SIMD2<Float>(1.0 / Float(max(1, srcTex.width)), 1.0 / Float(max(1, srcTex.height))),
+                        offset: off
+                    )
+                    enc.setRenderPipelineState(cloudMaskBlurPipeline)
+                    enc.setFragmentTexture(srcTex, index: 0)
+                    enc.setFragmentBytes(&u, length: MemoryLayout<BlurUniformsGPU>.stride, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    enc.endEncoding()
+                    swap(&srcTex, &dstTex)
+                }
+                if blurOK {
+                    activeCloudMaskTex = srcTex
+                }
+            }
+        }
+
+        // Shared Pass 0B backdrop encoder (Contours + Soft-Cloud Composite + Native Companion Slots + Web IOSurface + Shaders)
         let encodeBackdropContent: (MTLRenderCommandEncoder, Int, Int, MTLScissorRect?) -> Void = { enc, targetW, targetH, restoreScissor in
             if backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot, let cTex = activeBackdropTex {
                 var bAlpha = backdropAlpha
                 enc.setRenderPipelineState(self.blitPipeline)
                 enc.setFragmentTexture(cTex, index: 0)
                 enc.setFragmentBytes(&bAlpha, length: MemoryLayout<Float>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+
+            // Single fullscreen optical cloud composite strictly between Living Backdrop and foreground/foreign viewports
+            // so bounded viewports (Terminal, Web Preview, Live App Window, iOS Simulator, SwiftUI Preview) stay 100% crisp.
+            if backdropAlpha >= 0.005, !fullyCoveredByOpaqueSlot,
+               let cloudMask = activeCloudMaskTex, let cBlur = self.contoursBlurTex {
+                var cloudOpacity = backdropAlpha
+                enc.setRenderPipelineState(self.contentCloudCompositePipeline)
+                enc.setFragmentTexture(cBlur, index: 0)
+                enc.setFragmentTexture(cloudMask, index: 1)
+                enc.setFragmentBytes(&cloudOpacity, length: MemoryLayout<Float>.stride, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
 

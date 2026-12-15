@@ -384,7 +384,7 @@ public enum OrchestrationView {
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.88
             let washBg = mixColor(SIMD4<Float>(0.032, 0.040, 0.066, 1.0), SIMD4<Float>(0.962, 0.974, 0.992, 1.0), pal.light)
-            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
+            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
         }
 
         let contentW = min(max(120, aw - 44), min(max(120, aw), 880))
@@ -405,7 +405,6 @@ public enum OrchestrationView {
 
         // 1. Quiet Open-Canvas Header (sentence case, zero ALL-CAPS, zero border)
         let headerH: Float = 34
-        ctx.addContentBlur(x: leftX - 6, y: curY - 4, w: contentW + 12, h: headerH + 6, radius: 12, falloff: 14, opacity: alpha * 0.88, clipPx: clipPx)
 
         // Borderless circular `×` close button on top-right
         let closeSize: Float = 24
@@ -469,7 +468,6 @@ public enum OrchestrationView {
 
         guard let snap = snapshot else {
             curY += headerH + 28
-            ctx.addContentBlur(x: leftX - 6, y: curY - 8, w: contentW + 12, h: 66, radius: 14, falloff: 16, opacity: alpha * 0.85, clipPx: clipPx)
             ctx.drawLine(
                 "Single-agent thread",
                 x: leftX, y: curY,
@@ -521,7 +519,6 @@ public enum OrchestrationView {
         if let goal = snap.goal {
             let goalH: Float = 32
             let goalFill = mixColor(SIMD4<Float>(1, 1, 1, 0.042), SIMD4<Float>(0.07, 0.07, 0.08, 0.040), pal.light)
-            ctx.addContentBlur(x: leftX - 4, y: curY, w: contentW + 8, h: goalH, radius: 10, falloff: 12, opacity: alpha * 0.86, clipPx: clipPx)
             ctx.addSolidRect(x: leftX, y: curY, w: contentW, h: goalH, radius: 10, fill: goalFill, opacity: alpha, clipPx: clipPx)
 
             var goalRightX = leftX + contentW - 8
@@ -799,7 +796,6 @@ public enum OrchestrationView {
 
         // 3. Compact Replay Scrubber Row (single quiet horizontal bar)
         let scrubH: Float = 30
-        ctx.addContentBlur(x: leftX - 4, y: curY - 2, w: contentW + 8, h: scrubH + 4, radius: 10, falloff: 12, opacity: alpha * 0.85, clipPx: clipPx)
         let isLiveMode = (state.orchestrationReplayStep == nil)
         let playLabel = state.orchestrationReplayPlaying ? "Pause" : (isLiveMode ? "Replay" : "Play")
         let playW: Float = 58
@@ -905,7 +901,6 @@ public enum OrchestrationView {
             let focusedNeedsAttention = (fSt == "needs_you") || (state.sessions.first(where: { $0.id == focused.id })?.needsAttention == true)
 
             if bodyY + focusH >= bodyTop - 6 && bodyY <= bodyBottom + 6 {
-                ctx.addContentBlur(x: leftX - 4, y: bodyY - 4, w: contentW + 8, h: focusH + 6, radius: 12, falloff: 14, opacity: alpha * 0.88, clipPx: bodyClipPx)
                 let fDot: SIMD4<Float> = (fSt == "needs_you") ? pal.warnAmber : (fSt == "error" ? pal.badRose : (fSt == "working" ? pal.textPrimary : pal.textMuted))
                 ctx.addSolidRect(x: leftX, y: bodyY + 5, w: 7, h: 7, radius: 3.5, fill: fDot, opacity: alpha, clipPx: bodyClipPx)
 
@@ -994,7 +989,6 @@ public enum OrchestrationView {
             let cardH: Float = 36 + Float(labelLines.count) * 17 + (summaryLines.isEmpty ? 0 : (4 + Float(summaryLines.count) * 16.5)) + 12
 
             if bodyY + cardH >= bodyTop - 6 && bodyY <= bodyBottom + 6 {
-                ctx.addContentBlur(x: leftX - 4, y: bodyY - 2, w: contentW + 8, h: cardH + 4, radius: 12, falloff: 12, opacity: alpha * 0.86, clipPx: bodyClipPx)
                 UIPrimitives.drawSettingsGroup(
                     ctx: ctx,
                     x: leftX, y: bodyY, w: contentW, h: cardH,
@@ -1063,7 +1057,6 @@ public enum OrchestrationView {
                 if ry + rowH >= bodyTop - 4 && ry <= bodyBottom + 4 {
                     let isInspected = (state.selectedOrchestrationEventId == ev.id)
                     let isActive = (i == activeStepIdx)
-                    ctx.addContentBlur(x: leftX, y: ry, w: contentW, h: rowH, radius: 10, falloff: 10, opacity: alpha * 0.82, clipPx: bodyClipPx)
                     ctx.addSolidRect(
                         x: leftX, y: ry, w: contentW, h: rowH, radius: 10,
                         fill: isInspected ? selectedRowFill : (isActive ? activeRowFill : normalRowFill),

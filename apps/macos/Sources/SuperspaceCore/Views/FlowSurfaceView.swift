@@ -42,27 +42,13 @@ public enum FlowSurfaceView {
                 SIMD4<Float>(0.962, 0.974, 0.992, 1.0),
                 pal.light
             )
-            ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha)
+            ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
         }
 
         let maxStageW: Float = (state.flowDisplayMode == .overview) ? 840 : 700
         let contentW = min(max(200, fw - 44), maxStageW)
         let leftX = fx + (fw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : 12
-
-        // Content-hugging optical blur (adjusted to exact visible drawn height at the end of render)
-        var blurInstanceIndex: Int? = nil
-        if !(isFullscreenSlot && expClamped > 0.55) {
-            let blurOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
-            let initialBlurH = max(80, fh - topOffset - 16)
-            if blurOpacity > 0.01 && (contentW + 12) > 4 && initialBlurH > 4 {
-                blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
-                ctx.addContentBlur(
-                    x: leftX - 6, y: fy + topOffset, w: contentW + 12, h: initialBlurH,
-                    radius: 16, falloff: 32, opacity: blurOpacity
-                )
-            }
-        }
 
         // Fixed calm header (`Flow` + borderless segmented switch `Focus | Overview` + circular `×`)
         let headerH: Float = 36
@@ -271,10 +257,6 @@ public enum FlowSurfaceView {
                 role: .regular, sizePt: 12,
                 color: pal.textMuted, opacity: alpha * 0.84, clipPx: bodyClip
             )
-            if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
-                let h = max(120, (emptyY + 64) - (fy + topOffset))
-                ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = min(fh - topOffset - 12, h) * scale
-            }
             return 0
         }
 
@@ -590,12 +572,6 @@ public enum FlowSurfaceView {
                     cursorY += laneH + 16
                 }
             }
-        }
-
-        if let idx = blurInstanceIndex, idx < ctx.layerUI[ctx.activeLayer.rawValue].count {
-            let drawnBottom = headerH + 8 + max(60, cursorY - scrollVP.scrollOffset) + 16
-            let visibleBlurH = max(84, min(fh - topOffset - 12, drawnBottom))
-            ctx.layerUI[ctx.activeLayer.rawValue][idx].rect.w = visibleBlurH * scale
         }
 
         scrollVP.contentHeight = cursorY + 48
