@@ -14657,10 +14657,9 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(distinctProfileRowYs.count, 4, "Four-row overflow test must actually wrap to >=4 distinct profile rows")
         let sixteenSubmit = try XCTUnwrap(resSixteen.hitRegions.first { if case .submitNewSession = $0.action { return true }; return false })
         XCTAssertLessThanOrEqual(sixteenSubmit.rectPt.maxY, 540.0, "540pt + 4 profile rows + Browse open + login + error must keep Submit inside window")
-        if let localBtn = resSixteen.hitRegions.first(where: { if case .toggleNewSessionLocalBrowse = $0.action { return true }; return false }),
-           let firstFolderRow = resSixteen.hitRegions.first(where: { if case .selectNewSessionFolder = $0.action { return true }; return false }) {
-            XCTAssertLessThanOrEqual(localBtn.rectPt.maxY, firstFolderRow.rectPt.minY, "Tight Browse header button must never overlap first folder row")
-        }
+        let localBtn = try XCTUnwrap(resSixteen.hitRegions.first { if case .toggleNewSessionLocalBrowse = $0.action { return true }; return false })
+        let firstFolderRow = try XCTUnwrap(resSixteen.hitRegions.first { if case .selectNewSessionFolder = $0.action { return true }; return false })
+        XCTAssertLessThanOrEqual(localBtn.rectPt.maxY, firstFolderRow.rectPt.minY, "Tight Browse header button must never overlap first folder row")
 
         // Case 3: 640pt, 6 profiles, login required, multiple folders -> Submit <= 640
         sheet.reset(folders: sixFolders, activeCwd: sixFolders[0], backends: backends, profiles: sixProfiles)

@@ -1154,6 +1154,9 @@ describe('ThreadSwitchService', () => {
         }),
       (err: unknown) => err instanceof DriveError && err.status === 409,
     );
+    assert.equal(typeof receivedGuard, 'function');
+    assert.equal(driver.sendCalls.length, 0);
+
     // 3. Reused-segment target mode escalation rejected by assertTargetMode on driver.send
     codexSess.busySync = false;
     (driver as unknown as Record<string, unknown>).configure = async () => {};

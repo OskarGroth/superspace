@@ -987,7 +987,13 @@ export class Driver extends EventEmitter {
       await this.catchUp(d).catch(() => {});
       if (d.pendingCheckpoints) await d.pendingCheckpoints;
       await this.catchUp(d).catch(() => {});
-      if (clientId && d.state.sent.has(clientId)) return;
+      if (clientId && d.state.sent.has(clientId)) {
+        if (opts?.assertBeforeWrite || opts?.assertTargetMode) {
+          const check = await this.buildPreWriteCheck(d, opts);
+          check();
+        }
+        return;
+      }
 
       if (opts?.idleOnly) {
         const s = d.state;
@@ -1051,6 +1057,13 @@ export class Driver extends EventEmitter {
       } else {
         let check: () => void;
         try {
+          // Validate source invariants & desired target permission ceiling BEFORE replacing a stale
+          // runner so a target whose desired mode exceeds the caller's ceiling is never restarted.
+          opts?.assertBeforeWrite?.();
+          if (opts?.assertTargetMode) {
+            const desiredMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
+            opts.assertTargetMode(desiredMode);
+          }
           // Inside serializeSessionOp, other entries in `d.sending` are queued behind us (not active on
           // the runner), so ignore queued sends when checking whether the runner itself is idle to swap.
           await this.replaceRunnerIfStale(d, true, opts?.assertBeforeWrite);
@@ -1077,7 +1090,11 @@ export class Driver extends EventEmitter {
           if (!(err instanceof DriveError && err.status === 409 && err.beforeWrite === true)) throw err;
           try {
             await this.catchUp(d).catch(() => {});
-            if (clientId && d.state.sent.has(clientId)) return;
+            if (clientId && d.state.sent.has(clientId)) {
+              const dedupCheck = await revalidateBeforeWrite();
+              dedupCheck();
+              return;
+            }
             // The runner went away before any bytes were written: start it again once (only if still authorized).
             const preRetryCheck = await revalidateBeforeWrite();
             preRetryCheck();
