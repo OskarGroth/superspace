@@ -1937,6 +1937,19 @@ public final class WorkspaceController {
             state.currentPreferences.save(to: preferencesURL)
             state.markDirty()
 
+        case .setAmbientOrbMode(let mode):
+            state.ambientOrbMode = mode
+            if mode != .autoTuck {
+                state.ambientPointerHovering = false
+            }
+            state.syncAmbientPillSpring()
+            state.currentPreferences.save(to: preferencesURL)
+            state.markDirty()
+
+        case .resetAmbientAnchor:
+            state.resetAmbientAnchor()
+            state.currentPreferences.save(to: preferencesURL)
+
         case .toggleCommandPalette:
             toggleCommandPalette()
 
@@ -3135,6 +3148,9 @@ public final class WorkspaceController {
 
         case .toggleAmbientAutoTuck:
             handle(action: .toggleAmbientAutoTuck)
+
+        case .setAmbientOrbMode(let mode):
+            handle(action: .setAmbientOrbMode(mode))
 
         case .toggleFiveFingerSpaceGesture:
             state.fiveFingerSpaceGesture.toggle()

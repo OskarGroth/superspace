@@ -41,6 +41,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case setPresentationMode(WindowPresentationMode)
     case toggleSpaceSummon
     case toggleAmbientAutoTuck
+    case setAmbientOrbMode(AmbientOrbMode)
     case toggleFiveFingerSpaceGesture
     case setBackdropStyle(BackdropStyle)
     case setBackdropEnvironment(BackdropEnvironment)
@@ -178,9 +179,9 @@ public enum SettingsSurfaceView {
             id: .ambientAutoTuck,
             category: .general,
             group: "Space & window",
-            title: "Auto-tuck floating orb",
-            subtitle: "Collapses the floating bar to a compact orb when idle",
-            keywords: ["ambient", "orb", "tuck", "floating", "pill", "collapse"]
+            title: "Floating desktop orb",
+            subtitle: "Pure orb, hover-to-expand mini bar, or always-visible bar",
+            keywords: ["orb only", "ambient", "orb", "tuck", "floating", "pill", "bar", "collapse", "position"]
         ),
         SettingsRowDescriptor(
             id: .fiveFingerExpose,
@@ -1109,8 +1110,10 @@ public enum SettingsSurfaceView {
         let innerW = max(140, contentW - 28)
         let isNarrowCard = (contentW < 340)
         switch id {
-        case .ambientAutoTuck, .fiveFingerExpose, .autoCheckUpdates, .voiceHoldToTalk, .voiceAutoSend, .hostAllowDesktopMode, .hostMLXPointer, .advancedHud:
+        case .fiveFingerExpose, .autoCheckUpdates, .voiceHoldToTalk, .voiceAutoSend, .hostAllowDesktopMode, .hostMLXPointer, .advancedHud:
             return (36, 20)
+        case .ambientAutoTuck:
+            return (min(238, innerW), 28)
         case .softwareUpdate:
             let hasNotes = (state.updateStatus.manifest != nil)
             if hasNotes {
@@ -1283,15 +1286,26 @@ public enum SettingsSurfaceView {
             }
 
         case .ambientAutoTuck:
-            let rect = UIPrimitives.drawToggleSwitch(
+            let modes: [AmbientOrbMode] = [.orbOnly, .autoTuck, .alwaysBar]
+            let selectedIdx = modes.firstIndex(of: state.ambientOrbMode) ?? 1
+            let rects = UIPrimitives.drawSegmentedControl(
                 ctx: ctx,
-                isOn: state.ambientAutoTuck,
-                x: cx, y: cy, w: 36, h: 20,
-                hovered: isHovered(rowRect),
-                opacity: alpha,
+                labels: ["Orb only", "Auto-tuck", "Bar"],
+                selectedIndex: selectedIdx,
+                amberIndex: nil,
+                x: cx, y: cy, w: cw, h: ch,
                 clipPx: clipPx
             )
-            appendHit(rect.insetBy(dx: -4, dy: -4), .toggleAmbientAutoTuck, clipBounds, .switchToggle(isOn: state.ambientAutoTuck), "Auto-tuck Floating Orb")
+            for (idx, r) in rects.enumerated() where idx < modes.count {
+                let mode = modes[idx]
+                appendHit(
+                    r,
+                    .setAmbientOrbMode(mode),
+                    clipBounds,
+                    .radioOption(selected: mode == state.ambientOrbMode, groupId: "settings-ambient-orb-mode"),
+                    "Floating Desktop Orb: \(mode.label)"
+                )
+            }
 
         case .softwareUpdate:
             let twoRows = (ch >= 52)

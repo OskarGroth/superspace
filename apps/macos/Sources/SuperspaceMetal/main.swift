@@ -173,7 +173,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
         let isolatedPrefsURL: URL? = AppPreferences.preferencesFileURL(stateDir: effectiveStateDir)
         if !isAutomatedHarness {
             let savedPrefs = AppPreferences.load(from: isolatedPrefsURL)
-            wsState.ambientAutoTuck = savedPrefs.ambientAutoTuck
+            wsState.ambientOrbMode = savedPrefs.ambientOrbMode
             wsState.ambientAnchorNormX = savedPrefs.ambientAnchorNormX
             wsState.ambientAnchorNormY = savedPrefs.ambientAnchorNormY
             wsState.ambientOrbPositionsByDisplay = savedPrefs.ambientOrbPositionsByDisplay ?? [:]

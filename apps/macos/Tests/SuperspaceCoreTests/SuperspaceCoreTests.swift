@@ -15373,4 +15373,469 @@ final class SuperspaceCoreTests: XCTestCase {
             state.stepSprings(dt: 1.0 / 60.0)
         }
     }
+
+    // MARK: - Compact Desktop Orb, Orb-Only Mode & Direct Drag Polish
+
+    func testAmbientOrbModeOrbOnlyHoverVoiceApprovalAndRepositioningBehavior() throws {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.setPresentationMode(.osPlane, summoned: false, immediate: true)
+
+        // 1. Orb-only mode never expands on hover, still expands on voice recording or pending approval, then tucks back.
+        state.ambientOrbMode = .orbOnly
+        state.ambientPointerHovering = true
+        XCTAssertFalse(state.wantsAmbientPillExpanded, "orbOnly must NOT expand on pointer hover")
+        state.syncAmbientPillSpring(immediate: true)
+        XCTAssertEqual(state.ambientPillSpring.position, 0.0, accuracy: 0.001)
+
+        state.voiceRecording = true
+        XCTAssertTrue(state.wantsAmbientPillExpanded, "orbOnly must still expand while actively recording voice")
+        state.voiceRecording = false
+        XCTAssertFalse(state.wantsAmbientPillExpanded, "orbOnly must tuck back cleanly when recording stops")
+
+        let pending = PendingRequestModel(
+            requestId: "req-orb-only-1",
+            kind: "permission",
+            toolName: "Bash",
+            title: "Run tests",
+            description: "Run test suite",
+            blockedPath: nil,
+            decisionReason: "Requires approval",
+            defaultToNo: false,
+            suppressAlwaysAllowRule: true,
+            canCancelTurn: true,
+            ended: false,
+            revision: "rev-1",
+            plan: nil,
+            sessionRule: nil,
+            alwaysRule: nil,
+            inputSummary: "swift test",
+            questions: []
+        )
+        state.pendingRequests = [pending]
+        XCTAssertTrue(state.wantsAmbientPillExpanded, "orbOnly must expand when a pending approval arrives")
+        state.pendingRequests = []
+        XCTAssertFalse(state.wantsAmbientPillExpanded, "orbOnly must tuck back cleanly once approvals clear")
+
+        // 2. isRepositioningAmbientOrb collapses autoTuck to the tucked 44pt orb so corners are reachable, while alwaysBar stays expanded.
+        state.ambientOrbMode = .autoTuck
+        state.ambientPointerHovering = true
+        XCTAssertTrue(state.wantsAmbientPillExpanded, "autoTuck expands on pointer hover")
+        state.isRepositioningAmbientOrb = true
+        XCTAssertFalse(state.wantsAmbientPillExpanded, "isRepositioningAmbientOrb must tuck autoTuck back to 44pt orb during drag")
+        state.isRepositioningAmbientOrb = false
+        XCTAssertTrue(state.wantsAmbientPillExpanded)
+
+        state.ambientOrbMode = .alwaysBar
+        state.ambientPointerHovering = false
+        state.isRepositioningAmbientOrb = true
+        XCTAssertTrue(state.wantsAmbientPillExpanded, "alwaysBar stays expanded even while repositioning")
+        state.isRepositioningAmbientOrb = false
+    }
+
+    func testCompactExpandedAmbientBarWidthCornerPlacementAndHoverHalo() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let virt = ChatVirtualizer()
+        let palette = CommandPaletteController()
+        let web = StubWebProvider()
+        let term = StubTerminalProvider()
+        let imgCache = ChatImageTextureCache(device: device)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.setPresentationMode(.osPlane, summoned: false, immediate: true)
+        state.ambientOrbMode = .alwaysBar
+        state.syncAmbientPillSpring(immediate: true)
+
+        // 1. Expanded desktop bar must be compact <= 320pt (down from 580pt) and omit Snap app / Clipboard chips
+        let ctxExpanded = RenderContext(atlas: atlas, selection: sel)
+        let expandedScene = SceneBuilder.build(
+            ctx: ctxExpanded,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertLessThanOrEqual(expandedScene.capsuleRectPt.width, 320.0 + 0.01, "Expanded ambient desktop bar must be <= 320pt wide")
+        XCTAssertGreaterThanOrEqual(expandedScene.capsuleRectPt.width, 319.0, "Expanded ambient desktop bar should target 320pt on 1440pt screen")
+        XCTAssertFalse(expandedScene.hitRegions.contains(where: {
+            if case .stageClipboardContext = $0.action { return true }
+            if case .snapFrontmostExternalApp = $0.action { return true }
+            return false
+        }), "Compact 320pt desktop pill must keep Snap app & Clipboard chips out so composer text stays spacious")
+
+        // 2. Corner placement with 44pt orb bounds tucks cleanly in top-right corner & expands inward without clipping offscreen
+        let cornerNormX = Double((1440.0 - 16.0 - 22.0) / 1440.0)
+        let cornerNormY = Double((16.0 + 22.0) / 900.0)
+        state.setActiveDisplayKey("display-corner-test")
+        state.commitAmbientAnchor(normX: cornerNormX, normY: cornerNormY)
+        state.ambientOrbMode = .autoTuck
+        state.ambientPointerHovering = false
+        state.syncAmbientPillSpring(immediate: true)
+
+        let ctxTucked = RenderContext(atlas: atlas, selection: sel)
+        let tuckedScene = SceneBuilder.build(
+            ctx: ctxTucked,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertEqual(tuckedScene.capsuleRectPt.width, 44.0, accuracy: 0.5)
+        XCTAssertEqual(tuckedScene.capsuleRectPt.maxX, 1440.0 - 16.0, accuracy: 1.0, "Tucked orb must sit flush at right edgePad (16pt)")
+        XCTAssertEqual(tuckedScene.capsuleRectPt.minY, 16.0, accuracy: 1.0, "Tucked orb must sit flush at top edgePad (16pt)")
+        // Tucked hit halo must be tight (8pt pad -> 60pt square, down from 20pt pad -> 84pt square)
+        let hitHalo = try XCTUnwrap(tuckedScene.ambientInteractiveRectsPt.first)
+        XCTAssertEqual(hitHalo.width, 60.0, accuracy: 0.5, "Tucked ambient hit halo must use tight 8pt pad")
+
+        // Now expand at that exact corner anchor: 320pt bar must stay strictly inside [16, 1424] without clipping offscreen
+        state.ambientPointerHovering = true
+        state.syncAmbientPillSpring(immediate: true)
+        let ctxExpandedCorner = RenderContext(atlas: atlas, selection: sel)
+        let expandedCornerScene = SceneBuilder.build(
+            ctx: ctxExpandedCorner,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertEqual(expandedCornerScene.capsuleRectPt.width, 320.0, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(expandedCornerScene.capsuleRectPt.minX, 16.0 - 0.1)
+        XCTAssertLessThanOrEqual(expandedCornerScene.capsuleRectPt.maxX, 1440.0 - 16.0 + 0.1, "Corner-anchored expanded bar must expand inward without clipping offscreen")
+
+        // Hover whisper above orb draws when hovering normally, and MUST NOT draw while isRepositioningAmbientOrb is true
+        state.ambientPointerHovering = false
+        state.isRepositioningAmbientOrb = false
+        state.syncAmbientPillSpring(immediate: true)
+        state.hoverPointPt = CGPoint(x: tuckedScene.capsuleRectPt.midX, y: tuckedScene.capsuleRectPt.midY)
+        let ctxHoverIdle = RenderContext(atlas: atlas, selection: sel)
+        _ = SceneBuilder.build(
+            ctx: ctxHoverIdle,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertFalse(
+            ctxHoverIdle.layerText[RenderLayer.skyTop.rawValue].isEmpty,
+            "Hovering the tucked orb at rest should render the hover whisper pill"
+        )
+
+        state.isRepositioningAmbientOrb = true
+        state.syncAmbientPillSpring(immediate: true)
+        let ctxDragging = RenderContext(atlas: atlas, selection: sel)
+        _ = SceneBuilder.build(
+            ctx: ctxDragging,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertTrue(
+            ctxDragging.layerText[RenderLayer.skyTop.rawValue].isEmpty,
+            "Orb hover whisper pill must not show while repositioning the orb"
+        )
+
+        // 3. Compact 320pt bar wraps 3+ staged attachments into multiple rows so every attachment remains visible & removable
+        state.isRepositioningAmbientOrb = false
+        state.hoverPointPt = nil
+        state.ambientOrbMode = .alwaysBar
+        state.resetAmbientAnchor()
+        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47])
+        state.pendingAttachments = [
+            PendingAttachment(id: "att-1", name: "clipboard-screenshot-01.png", mimeType: "image/png", rawData: pngHeader, base64Data: pngHeader.base64EncodedString(), byteSize: 4, pixelWidth: 64, pixelHeight: 64, isImage: true),
+            PendingAttachment(id: "att-2", name: "clipboard-screenshot-02.png", mimeType: "image/png", rawData: pngHeader, base64Data: pngHeader.base64EncodedString(), byteSize: 4, pixelWidth: 64, pixelHeight: 64, isImage: true),
+            PendingAttachment(id: "att-3", name: "clipboard-screenshot-03.png", mimeType: "image/png", rawData: pngHeader, base64Data: pngHeader.base64EncodedString(), byteSize: 4, pixelWidth: 64, pixelHeight: 64, isImage: true)
+        ]
+        state.syncAmbientPillSpring(immediate: true)
+        let ctxAttach = RenderContext(atlas: atlas, selection: sel)
+        let attachScene = SceneBuilder.build(
+            ctx: ctxAttach,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let removeIds = Set(attachScene.hitRegions.compactMap { hit -> String? in
+            if case .removePendingAttachment(let id) = hit.action { return id }
+            return nil
+        })
+        XCTAssertEqual(removeIds, Set(["att-1", "att-2", "att-3"]), "All 3 staged attachments above the 320pt bar must remain visible and removable")
+        state.pendingAttachments = []
+
+        // 4. Question approval card above compact 320pt bar wraps all 4 long options across rows without dropping hit regions
+        let questionReq = PendingRequestModel(
+            requestId: "req-q-wrap-1",
+            kind: "question",
+            toolName: "AskUserQuestion",
+            title: "Choose configuration",
+            description: "Pick one option",
+            blockedPath: nil,
+            decisionReason: nil,
+            defaultToNo: false,
+            suppressAlwaysAllowRule: true,
+            canCancelTurn: false,
+            ended: false,
+            revision: "rev-q1",
+            plan: nil,
+            sessionRule: nil,
+            alwaysRule: nil,
+            inputSummary: "",
+            questions: [
+                PendingQuestion(
+                    question: "Which settings source should we use?",
+                    header: "Settings",
+                    multiSelect: false,
+                    options: [
+                        PendingQuestionOption(label: "Use local defaults", description: ""),
+                        PendingQuestionOption(label: "Use saved settings", description: ""),
+                        PendingQuestionOption(label: "Use project settings", description: ""),
+                        PendingQuestionOption(label: "Choose manually", description: "")
+                    ]
+                )
+            ]
+        )
+        state.pendingRequests = [questionReq]
+        let ctxQuestion = RenderContext(atlas: atlas, selection: sel)
+        let questionScene = SceneBuilder.build(
+            ctx: ctxQuestion,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let renderedOptions = Set(questionScene.hitRegions.compactMap { hit -> String? in
+            if case .selectQuestionOption(_, _, let opt, _, _) = hit.action { return opt }
+            return nil
+        })
+        XCTAssertEqual(
+            renderedOptions,
+            Set(["Use local defaults", "Use saved settings", "Use project settings", "Choose manually"]),
+            "All 4 long question options must wrap cleanly and emit hit regions above the compact 320pt bar"
+        )
+        state.pendingRequests = []
+
+        // 5. Orb-Only mode surfaces transient composerStatusNote (e.g. empty clipboard / missing Screen Recording) as a floating toast above the tucked orb
+        state.ambientOrbMode = .orbOnly
+        state.ambientPointerHovering = false
+        state.syncAmbientPillSpring(immediate: true)
+        state.elapsedTime = 1.0
+        state.composerStatusNote = "Clipboard is empty"
+        state.composerStatusExpiry = 4.0
+        let ctxOrbToast = RenderContext(atlas: atlas, selection: sel)
+        _ = SceneBuilder.build(
+            ctx: ctxOrbToast,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertFalse(
+            ctxOrbToast.layerText[RenderLayer.skyTop.rawValue].isEmpty,
+            "Orb-Only mode must render transient status feedback toast above the tucked orb"
+        )
+        state.composerStatusNote = nil
+    }
+
+    func testAppPreferencesAmbientOrbModeCodableAndLegacyMigration() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // 1. Round-trip all three AmbientOrbMode cases + verify legacy ambientAutoTuck key is encoded in sync
+        for mode in AmbientOrbMode.allCases {
+            let prefs = AppPreferences(presentationMode: .osPlane, ambientOrbMode: mode)
+            XCTAssertEqual(prefs.ambientOrbMode, mode)
+            XCTAssertEqual(prefs.ambientAutoTuck, mode != .alwaysBar)
+
+            let data = try encoder.encode(prefs)
+            let rawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(rawObj["ambientOrbMode"] as? String, mode.rawValue)
+            XCTAssertEqual(rawObj["ambientAutoTuck"] as? Bool, mode != .alwaysBar)
+
+            let decoded = try decoder.decode(AppPreferences.self, from: data)
+            XCTAssertEqual(decoded.ambientOrbMode, mode)
+            XCTAssertEqual(decoded.ambientAutoTuck, mode != .alwaysBar)
+        }
+
+        // 2. Legacy JSON without ambientOrbMode migrates ambientAutoTuck true -> .autoTuck, false -> .alwaysBar
+        let legacyTrue = Data(#"{"presentationMode":"osPlane","ambientAutoTuck":true}"#.utf8)
+        let decodedTrue = try decoder.decode(AppPreferences.self, from: legacyTrue)
+        XCTAssertEqual(decodedTrue.ambientOrbMode, .autoTuck)
+        XCTAssertTrue(decodedTrue.ambientAutoTuck)
+
+        let legacyFalse = Data(#"{"presentationMode":"osPlane","ambientAutoTuck":false}"#.utf8)
+        let decodedFalse = try decoder.decode(AppPreferences.self, from: legacyFalse)
+        XCTAssertEqual(decodedFalse.ambientOrbMode, .alwaysBar)
+        XCTAssertFalse(decodedFalse.ambientAutoTuck)
+
+        // 3. Explicit ambientOrbMode takes precedence over legacy ambientAutoTuck if both exist
+        let explicitOrbOnly = Data(#"{"presentationMode":"osPlane","ambientOrbMode":"orbOnly","ambientAutoTuck":true}"#.utf8)
+        let decodedOrbOnly = try decoder.decode(AppPreferences.self, from: explicitOrbOnly)
+        XCTAssertEqual(decodedOrbOnly.ambientOrbMode, .orbOnly)
+        XCTAssertTrue(decodedOrbOnly.ambientAutoTuck)
+
+        // 4. Unknown future ambientOrbMode string gracefully falls back to ambientAutoTuck without discarding unrelated preferences
+        let unknownOrbMode = Data(#"{"presentationMode":"osPlane","ambientOrbMode":"futureUnknownMode","ambientAutoTuck":false,"lightMode":true}"#.utf8)
+        let decodedUnknown = try decoder.decode(AppPreferences.self, from: unknownOrbMode)
+        XCTAssertEqual(decodedUnknown.ambientOrbMode, .alwaysBar, "Unknown ambientOrbMode must fall back to legacy ambientAutoTuck")
+        XCTAssertTrue(decodedUnknown.lightMode, "Unknown ambientOrbMode must not discard valid unrelated preferences like lightMode")
+    }
+
+    func testSettingsSurfaceFloatingDesktopOrbSegmentedControlAndResetAnchor() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.selectedSettingsCategory = .general
+        state.ambientOrbMode = .autoTuck
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-orb-settings-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let prefsURL = tmpDir.appendingPathComponent("preferences.json")
+
+        let controller = WorkspaceController(state: state)
+        controller.preferencesURL = prefsURL
+
+        // Search descriptor matches "orb only", "bar", and "position"
+        let searchHits = SettingsSurfaceView.filteredRows(category: .general, query: "orb only")
+        XCTAssertTrue(searchHits.contains(where: { $0.id == .ambientAutoTuck && $0.title == "Floating desktop orb" }))
+
+        // Render in both Dark Obsidian (light = 0) and Light Opal (light = 1), wide & narrow widths
+        for lightVal: Float in [0.0, 1.0] {
+            for slotW: CGFloat in [760, 320] {
+                ctx.clearFrameLists()
+                ctx.beginFrame(scale: 2.0, light: lightVal)
+                let res = SettingsSurfaceView.render(
+                    ctx: ctx,
+                    state: state,
+                    backdrop: state.backdropConfig,
+                    slotRect: CGRect(x: 0, y: 0, width: slotW, height: 700),
+                    scrollY: 0,
+                    alpha: 1.0,
+                    osrRunning: false,
+                    osrStatusNote: ""
+                )
+                let orbOnlyHit = res.hitRegions.first(where: { $0.action == .setAmbientOrbMode(.orbOnly) })
+                let autoTuckHit = res.hitRegions.first(where: { $0.action == .setAmbientOrbMode(.autoTuck) })
+                let alwaysBarHit = res.hitRegions.first(where: { $0.action == .setAmbientOrbMode(.alwaysBar) })
+                let r0 = try XCTUnwrap(orbOnlyHit?.rectPt, "Orb only segment hit missing at width \(slotW) light \(lightVal)")
+                let r1 = try XCTUnwrap(autoTuckHit?.rectPt, "Auto-tuck segment hit missing at width \(slotW) light \(lightVal)")
+                let r2 = try XCTUnwrap(alwaysBarHit?.rectPt, "Bar segment hit missing at width \(slotW) light \(lightVal)")
+                // Segments must be ordered left-to-right on a single line with zero overlap and wide enough to avoid truncation
+                XCTAssertEqual(r0.minY, r1.minY, accuracy: 0.5)
+                XCTAssertEqual(r1.minY, r2.minY, accuracy: 0.5)
+                XCTAssertLessThanOrEqual(r0.maxX, r1.minX + 0.5)
+                XCTAssertLessThanOrEqual(r1.maxX, r2.minX + 0.5)
+                let minSegW = min(r0.width, min(r1.width, r2.width))
+                let autoTuckTextW = atlas.measureWidth(text: "Auto-tuck", role: .semibold, sizePt: 11.8)
+                XCTAssertGreaterThan(minSegW, autoTuckTextW + 6.0, "Segmented labels must fit without ellipsis truncation")
+            }
+        }
+
+        // Dispatching SettingsSurfaceAction updates live state + persists to preferences.json
+        controller.handle(action: .settingsSurfaceAction(.setAmbientOrbMode(.orbOnly)))
+        XCTAssertEqual(state.ambientOrbMode, .orbOnly)
+        XCTAssertEqual(AppPreferences.load(from: prefsURL).ambientOrbMode, .orbOnly)
+
+        controller.handle(action: .settingsSurfaceAction(.setAmbientOrbMode(.alwaysBar)))
+        XCTAssertEqual(state.ambientOrbMode, .alwaysBar)
+        XCTAssertFalse(state.ambientAutoTuck)
+        XCTAssertEqual(AppPreferences.load(from: prefsURL).ambientOrbMode, .alwaysBar)
+
+        // .resetAmbientAnchor clears active display anchor + persists cleanly
+        state.setActiveDisplayKey("display-A")
+        state.commitAmbientAnchor(normX: 0.92, normY: 0.12)
+        state.setActiveDisplayKey("display-B")
+        state.commitAmbientAnchor(normX: 0.10, normY: 0.85)
+        state.setActiveDisplayKey("display-A")
+        XCTAssertNotNil(state.ambientAnchorNormX)
+
+        controller.handle(action: .resetAmbientAnchor)
+        XCTAssertNil(state.ambientAnchorNormX, ".resetAmbientAnchor must clear active display X anchor")
+        XCTAssertNil(state.ambientAnchorNormY, ".resetAmbientAnchor must clear active display Y anchor")
+        XCTAssertNil(state.ambientOrbPositionsByDisplay["display-A"], ".resetAmbientAnchor must clear active display map entry")
+        XCTAssertNotNil(state.ambientOrbPositionsByDisplay["display-B"], ".resetAmbientAnchor must preserve other displays' anchors")
+        let savedAfterReset = AppPreferences.load(from: prefsURL)
+        XCTAssertNil(savedAfterReset.ambientAnchorNormX)
+        XCTAssertNil(savedAfterReset.ambientOrbPositionsByDisplay?["display-A"])
+        XCTAssertNotNil(savedAfterReset.ambientOrbPositionsByDisplay?["display-B"])
+    }
 }

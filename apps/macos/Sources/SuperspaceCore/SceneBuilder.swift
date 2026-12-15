@@ -643,7 +643,7 @@ public enum SceneBuilder {
             height: CGFloat(composerH)
         )
         let workspaceCompRect = lerpRect(baseSplitCompRect, skyCompRect, t: CGFloat(expClamped))
-        let fullAmbientW: CGFloat = min(580, CGFloat(W) - 48)
+        let fullAmbientW: CGFloat = min(320, CGFloat(W) - 48)
         let tuckedOrbSize: CGFloat = 44
         let ambientCapsuleW: CGFloat = tuckedOrbSize + (fullAmbientW - tuckedOrbSize) * CGFloat(ambientPillExpand)
         let ambientCapsuleH: CGFloat = tuckedOrbSize + (CGFloat(composerH) - tuckedOrbSize) * CGFloat(ambientPillExpand)
@@ -662,17 +662,24 @@ public enum SceneBuilder {
             : workspaceCompRect
 
         // 4. Approval Card & Wallet Turn Deck (`.skyBack` / `.skyFront`)
-        let ambientHitPad: CGFloat = (ambientPillExpand < 0.5) ? 20 : 12
+        let ambientHitPad: CGFloat = (ambientPillExpand < 0.5) ? 8 : 12
         var ambientInteractiveRectsPt: [CGRect] = [capsuleRect.insetBy(dx: -ambientHitPad, dy: -ambientHitPad)]
-        if !state.pendingAttachments.isEmpty {
+        let pendingAttachmentStripH: Float = state.pendingAttachments.isEmpty
+            ? 0
+            : SkyOverlayView.layoutPendingAttachmentChips(
+                attachments: state.pendingAttachments,
+                capsuleWidthPt: Float(capsuleRect.width),
+                atlas: ctx.atlas
+            ).totalHeightPt
+        if pendingAttachmentStripH > 0 {
             ambientInteractiveRectsPt.append(CGRect(
                 x: capsuleRect.minX - 6,
-                y: capsuleRect.minY - 38,
+                y: capsuleRect.minY - CGFloat(pendingAttachmentStripH) - 2,
                 width: capsuleRect.width + 12,
-                height: 36
+                height: CGFloat(pendingAttachmentStripH)
             ))
         }
-        var approvalTopY = Float(capsuleRect.minY) - (state.pendingAttachments.isEmpty ? 0 : 36)
+        var approvalTopY = Float(capsuleRect.minY) - pendingAttachmentStripH
         var approvalCardRectPt: CGRect? = nil
         if let pendingReq = state.pendingRequests.first {
             let prevTop = approvalTopY

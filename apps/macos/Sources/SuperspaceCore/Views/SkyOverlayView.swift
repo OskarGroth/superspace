@@ -21,6 +21,59 @@ public enum SkyOverlayView {
         return raw
     }
 
+    /// Computes wrapped multi-row chip layout for pending attachments above the Sky Capsule so EVERY
+    /// staged attachment remains visible and removable even above the compact 320pt floating desktop bar.
+    public struct PendingAttachmentChipPlacement {
+        public let attachment: PendingAttachment
+        public let row: Int
+        public let offsetX: Float
+        public let width: Float
+    }
+
+    public static func layoutPendingAttachmentChips(
+        attachments: [PendingAttachment],
+        capsuleWidthPt: Float,
+        atlas: CoreTextAtlas
+    ) -> (placements: [PendingAttachmentChipPlacement], rowCount: Int, totalHeightPt: Float) {
+        guard !attachments.isEmpty else { return ([], 0, 0) }
+        let usableW = max(64.0, capsuleWidthPt - 8.0)
+        let closeBtnW: Float = 18
+        var placements: [PendingAttachmentChipPlacement] = []
+        placements.reserveCapacity(attachments.count)
+        var row = 0
+        var relX: Float = 0
+
+        for att in attachments {
+            let thumbW: Float = att.isImage ? 20 : 14
+            let truncName = atlas.truncateSingleLine(
+                text: att.name,
+                role: .medium,
+                sizePt: 10.8,
+                maxWidthPt: 116
+            )
+            let nameW = Float(atlas.measureWidth(text: truncName, role: .medium, sizePt: 10.8))
+            let rawChipW = 6 + thumbW + 6 + nameW + 6 + closeBtnW + 4
+            let chipW = min(rawChipW, usableW)
+            if relX > 0 && relX + chipW > usableW {
+                row += 1
+                relX = 0
+            }
+            placements.append(PendingAttachmentChipPlacement(
+                attachment: att,
+                row: row,
+                offsetX: relX,
+                width: chipW
+            ))
+            relX += chipW + 6
+        }
+
+        let rowCount = row + 1
+        let chipH: Float = 28
+        let rowGap: Float = 6
+        let totalHeightPt = Float(rowCount) * chipH + Float(max(0, rowCount - 1)) * rowGap + 8
+        return (placements, rowCount, totalHeightPt)
+    }
+
     /// Whisper-quiet 1-line status caption surfaced inside the expanded Ambient Floating Sky pill when idle.
     public static func ambientStatusCaption(for state: WorkspaceState) -> (text: String, isNeedsYou: Bool) {
         let needsYou = state.flowNeedsYouCount
@@ -1002,28 +1055,28 @@ public enum SkyOverlayView {
             ))
         }
 
-        // 5F-pre. Frosted Pending Attachment Chip Strip right above the Sky Capsule
+        // 5F-pre. Frosted Pending Attachment Chip Strip right above the Sky Capsule (wraps cleanly into rows
+        // so every staged attachment remains visible and removable even above the compact 320pt desktop bar).
+        var pendingAttachmentStripH: Float = 0
         if !state.pendingAttachments.isEmpty {
             let chipH: Float = 28
-            let chipY = Float(capsuleRect.minY) - chipH - 8
-            let maxX = Float(capsuleRect.maxX) - 4
-            var chipX = Float(capsuleRect.minX) + 4
+            let rowGap: Float = 6
             let closeBtnW: Float = 18
+            let layout = Self.layoutPendingAttachmentChips(
+                attachments: state.pendingAttachments,
+                capsuleWidthPt: Float(capsuleRect.width),
+                atlas: atlas
+            )
+            pendingAttachmentStripH = layout.totalHeightPt
+            let baseStartX = Float(capsuleRect.minX) + 4
 
-            for att in state.pendingAttachments {
+            for item in layout.placements {
+                let att = item.attachment
                 let thumbW: Float = att.isImage ? 20 : 14
-                let truncName = atlas.truncateSingleLine(
-                    text: att.name,
-                    role: .medium,
-                    sizePt: 10.8,
-                    maxWidthPt: 116
-                )
-                let nameW = Float(atlas.measureWidth(text: truncName, role: .medium, sizePt: 10.8))
-                let chipW = 6 + thumbW + 6 + nameW + 6 + closeBtnW + 4
-                if chipX + chipW > maxX && chipX > Float(capsuleRect.minX) + 8 {
-                    break
-                }
-                let clampedChipW = min(chipW, max(64, maxX - chipX))
+                let chipX = baseStartX + item.offsetX
+                // Row 0 sits closest to the capsule; additional rows stack smoothly upward.
+                let chipY = Float(capsuleRect.minY) - chipH - 8 - Float(item.row) * (chipH + rowGap)
+                let clampedChipW = item.width
                 let chipClip = SIMD4<Float>(chipX * scale, chipY * scale, clampedChipW * scale, chipH * scale)
 
                 ctx.addSkyGlassRect(
@@ -1079,8 +1132,6 @@ public enum SkyOverlayView {
                     accessibilityLabel: "Remove \(att.name)",
                     region: .composer
                 ))
-
-                chipX += clampedChipW + 6
             }
         }
 
@@ -1237,6 +1288,7 @@ public enum SkyOverlayView {
                let hoverPt = state.hoverPointPt,
                let activeOrbHitRect = orbHitRect,
                activeOrbHitRect.contains(hoverPt),
+               !state.isRepositioningAmbientOrb,
                !state.showOrbQuickMenu,
                !state.voiceModeActive,
                !state.newSessionSheet.isOpen,
@@ -1376,16 +1428,18 @@ public enum SkyOverlayView {
                     }
                     rightEdge -= 32
                 } else {
-                    let badge = state.activeSession?.backendBadge ?? "Claude"
-                    let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 11.0)) + 10
-                    let badgeX = rightEdge - badgeW
-                    ctx.drawLine(
-                        badge,
-                        x: badgeX + 5, y: cy + ch - 29,
-                        role: .medium, sizePt: 11.0,
-                        color: pal.skyTextMuted, opacity: 0.78 * pillContentReveal
-                    )
-                    rightEdge -= (badgeW + 4)
+                    if ambientBlend <= 0.5 {
+                        let badge = state.activeSession?.backendBadge ?? "Claude"
+                        let badgeW = Float(atlas.measureWidth(text: badge, role: .medium, sizePt: 11.0)) + 10
+                        let badgeX = rightEdge - badgeW
+                        ctx.drawLine(
+                            badge,
+                            x: badgeX + 5, y: cy + ch - 29,
+                            role: .medium, sizePt: 11.0,
+                            color: pal.skyTextMuted, opacity: 0.78 * pillContentReveal
+                        )
+                        rightEdge -= (badgeW + 4)
+                    }
 
                     if ambientBlend > 0.5 {
                         let spaceLbl = "Space"
@@ -1429,7 +1483,9 @@ public enum SkyOverlayView {
                     ]
                     for chip in ambientChips {
                         let chipW = Float(atlas.measureWidth(text: chip.label, role: .medium, sizePt: 10.5)) + 16
-                        if rightEdge - chipW <= cx + 150 { break }
+                        // Reserve room for Orb + text input + Voice + Mic so compact 320pt pills stay uncluttered
+                        // while wider ambient capsules (>= 420pt) still surface Snap app & Clipboard chips.
+                        if cw < 420 || rightEdge - chipW <= cx + 150 { break }
                         let chipRect = CGRect(
                             x: CGFloat(rightEdge - chipW),
                             y: CGFloat(cy + ch - 33),
@@ -1770,43 +1826,49 @@ public enum SkyOverlayView {
                     ))
                 }
 
-                // Surface transient status/permission whispers (e.g. Screen Recording denial or "Snapped Safari")
-                // above the capsule whenever the composer already holds a draft so feedback is NEVER hidden!
-                if !state.composerEditor.isEmpty,
-                   let statusNote = state.composerStatusNote,
-                   !statusNote.isEmpty,
-                   state.elapsedTime < state.composerStatusExpiry,
-                   pillContentReveal > 0.5 {
-                    let noteText = atlas.truncateSingleLine(
-                        text: statusNote,
-                        role: .medium,
-                        sizePt: 11.0,
-                        maxWidthPt: CGFloat(max(80, cw - 36))
-                    )
-                    let noteW = Float(atlas.measureWidth(text: noteText, role: .medium, sizePt: 11.0)) + 20
-                    let noteH: Float = 22
-                    let noteX = cx + (cw - noteW) * 0.5
-                    let noteY = max(8, cy - noteH - 8)
-                    let toastFill = mixColor(
-                        SIMD4<Float>(0.10, 0.11, 0.14, 0.90),
-                        SIMD4<Float>(0.96, 0.96, 0.98, 0.94),
-                        light
-                    )
-                    ctx.addSolidRect(
-                        x: noteX, y: noteY, w: noteW, h: noteH, radius: 11,
-                        fill: toastFill, border: .zero, borderWidth: 0,
-                        opacity: pillContentReveal
-                    )
-                    ctx.drawLine(
-                        noteText,
-                        x: noteX + 10,
-                        y: noteY + 4.5,
-                        role: .medium,
-                        sizePt: 11.0,
-                        color: pal.textSecondary,
-                        opacity: pillContentReveal
-                    )
-                }
+            }
+
+            // Surface transient status/permission whispers (e.g. empty clipboard, Screen Recording denial,
+            // or "Snapped Safari") above the orb/capsule whenever the composer holds a draft OR the orb is tucked
+            // (e.g. Orb-Only context menu actions) so user feedback is NEVER silently dropped!
+            if let statusNote = state.composerStatusNote,
+               !statusNote.isEmpty,
+               state.elapsedTime < state.composerStatusExpiry,
+               (!state.composerEditor.isEmpty || pillContentReveal <= 0.5),
+               !state.isRepositioningAmbientOrb {
+                let maxToastW = min(max(80, windowW - 24), max(280, cw - 20))
+                let noteText = atlas.truncateSingleLine(
+                    text: statusNote,
+                    role: .medium,
+                    sizePt: 11.0,
+                    maxWidthPt: CGFloat(max(60, maxToastW - 20))
+                )
+                let noteW = Float(atlas.measureWidth(text: noteText, role: .medium, sizePt: 11.0)) + 20
+                let noteH: Float = 22
+                let rawNoteX = cx + (cw - noteW) * 0.5
+                let noteX = max(12, min(max(12, windowW - noteW - 12), rawNoteX))
+                let aboveY = cy - pendingAttachmentStripH - noteH - 8
+                let noteY = (aboveY >= 12) ? aboveY : (cy + ch + 8)
+                let toastAlpha: Float = (pillContentReveal <= 0.5) ? 0.96 : pillContentReveal
+                let toastFill = mixColor(
+                    SIMD4<Float>(0.10, 0.11, 0.14, 0.90),
+                    SIMD4<Float>(0.96, 0.96, 0.98, 0.94),
+                    light
+                )
+                ctx.addSolidRect(
+                    x: noteX, y: noteY, w: noteW, h: noteH, radius: 11,
+                    fill: toastFill, border: .zero, borderWidth: 0,
+                    opacity: toastAlpha
+                )
+                ctx.drawLine(
+                    noteText,
+                    x: noteX + 10,
+                    y: noteY + 4.5,
+                    role: .medium,
+                    sizePt: 11.0,
+                    color: pal.textSecondary,
+                    opacity: toastAlpha
+                )
             }
         }
 
