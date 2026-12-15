@@ -13,11 +13,11 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { PERMISSION_MODES, type Effort, type ModelOption, type PermissionMode } from '../shared/types.ts';
 import type { AgentIO, AgentRun } from './backends.ts';
-import { INSTRUCTIONS, TOOL_SPECS, type ToolAnswer } from './agentTools.ts';
+import { INSTRUCTIONS, sanitizeToolAnswerImages, TOOL_SPECS, type ToolAnswer } from './agentTools.ts';
 import { isGuardedPermission } from './acp.ts';
 import { codexApprovalPolicy, codexEffort, codexGuardConfigArgs, type CodexLaunch } from './codex.ts';
 import { CODEX_CONTROL_RES, CODEX_INIT_ID, CODEX_MODELS_META, CODEX_RATE_LIMITS_META, CODEX_THREAD_META, resolveCodexItemExternalServer } from './codexState.ts';
-import { redactStructuredSecrets } from './acpState.ts';
+import { redactBinaryImageBlock, redactStructuredSecrets } from './acpState.ts';
 import { codexItemsPath } from './codexEntries.ts';
 import { attachedFileName } from './attachments.ts';
 import { lines, type Launch } from './runner.ts';
@@ -542,7 +542,7 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
           }
           const isToolItem = storedItem?.type === 'mcpToolCall' || storedItem?.type === 'dynamicToolCall';
           const safeStoredItem = redactStructuredSecrets(storedItem, { scrubJsonStrings: isToolItem });
-          const lineData = JSON.stringify({ t: Date.now(), item: safeStoredItem }) + '\n';
+          const lineData = JSON.stringify({ t: Date.now(), item: safeStoredItem }, (_key, value) => redactBinaryImageBlock(value)) + '\n';
           let persisted = false;
           for (let attempt = 0; attempt < 2 && !persisted; attempt++) {
             try {
@@ -832,8 +832,13 @@ export async function runCodex(launch: Launch, env: NodeJS.ProcessEnv, io: Agent
       if (!entry) return;
       toolCalls.delete(id);
       clearTimeout(entry.timer);
+      const images = sanitizeToolAnswerImages(answer?.images);
+      const contentItems: Array<{ type: 'inputText'; text: string } | { type: 'inputImage'; imageUrl: string }> = [
+        { type: 'inputText', text: String(answer?.text ?? '') },
+        ...images.map((img) => ({ type: 'inputImage' as const, imageUrl: `data:${img.mimeType};base64,${img.data}` })),
+      ];
       rpcRespond(entry.rawId, {
-        contentItems: [{ type: 'inputText', text: String(answer?.text ?? '') }],
+        contentItems,
         success: answer?.error !== true,
       });
     },

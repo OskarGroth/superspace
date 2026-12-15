@@ -34,9 +34,123 @@ export type ToolName = SuperspaceToolName;
 /** The names Claude Code knows them by; they are allowed without asking (they never approve anything). */
 export const ALLOWED = TOOLS.map((t) => `mcp__${SERVER}__${t}`);
 
+export type ToolAnswerImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp';
+
+export interface ToolAnswerImage {
+  mimeType: ToolAnswerImageMimeType;
+  data: string;
+  frameId?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface OmittedToolAnswerImage {
+  mimeType: ToolAnswerImageMimeType;
+  bytes: number;
+  frameId?: string;
+  width?: number;
+  height?: number;
+}
+
+export const MAX_TOOL_ANSWER_IMAGES = 4;
+/** 2 MiB base64 cap per image (~1.5 MiB decoded), comfortably within mcpBridge.ts's 8 MiB line limit. */
+export const MAX_TOOL_ANSWER_IMAGE_BASE64_CHARS = 2 * 1024 * 1024;
+
+const TOOL_ANSWER_IMAGE_MIME_SET = new Set<ToolAnswerImageMimeType>(['image/png', 'image/jpeg', 'image/webp']);
+const TOOL_ANSWER_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const MAX_TOOL_ANSWER_FRAME_ID_CHARS = 120;
+
 export interface ToolAnswer {
   text: string;
   error?: boolean;
+  images?: ToolAnswerImage[];
+  omittedImages?: OmittedToolAnswerImage[];
+}
+
+function sanitizeFrameId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let clean = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c >= 0x20 && c !== 0x7f) clean += raw[i];
+  }
+  const trimmed = clean.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, MAX_TOOL_ANSWER_FRAME_ID_CHARS) : undefined;
+}
+
+export function sanitizeToolAnswerImages(raw: unknown): ToolAnswerImage[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: ToolAnswerImage[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_TOOL_ANSWER_IMAGES) break;
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.mimeType !== 'string' || !TOOL_ANSWER_IMAGE_MIME_SET.has(rec.mimeType as ToolAnswerImageMimeType)) {
+      continue;
+    }
+    const mimeType = rec.mimeType as ToolAnswerImageMimeType;
+    const data = typeof rec.data === 'string' ? rec.data : '';
+    if (
+      data.length === 0 ||
+      data.length > MAX_TOOL_ANSWER_IMAGE_BASE64_CHARS ||
+      data.length % 4 !== 0 ||
+      !TOOL_ANSWER_BASE64_RE.test(data)
+    ) {
+      continue;
+    }
+    const img: ToolAnswerImage = { mimeType, data };
+    const frameId = sanitizeFrameId(rec.frameId);
+    if (frameId !== undefined) img.frameId = frameId;
+    if (typeof rec.width === 'number' && Number.isFinite(rec.width) && rec.width > 0) {
+      img.width = rec.width;
+    }
+    if (typeof rec.height === 'number' && Number.isFinite(rec.height) && rec.height > 0) {
+      img.height = rec.height;
+    }
+    out.push(img);
+  }
+  return out;
+}
+
+function sanitizeOmittedImages(raw: unknown): OmittedToolAnswerImage[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: OmittedToolAnswerImage[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_TOOL_ANSWER_IMAGES) break;
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.mimeType !== 'string' || !TOOL_ANSWER_IMAGE_MIME_SET.has(rec.mimeType as ToolAnswerImageMimeType)) {
+      continue;
+    }
+    if (typeof rec.bytes !== 'number' || !Number.isFinite(rec.bytes) || rec.bytes < 0) continue;
+    const entry: OmittedToolAnswerImage = {
+      mimeType: rec.mimeType as ToolAnswerImageMimeType,
+      bytes: Math.floor(rec.bytes),
+    };
+    const frameId = sanitizeFrameId(rec.frameId);
+    if (frameId !== undefined) entry.frameId = frameId;
+    if (typeof rec.width === 'number' && Number.isFinite(rec.width) && rec.width > 0) entry.width = rec.width;
+    if (typeof rec.height === 'number' && Number.isFinite(rec.height) && rec.height > 0) entry.height = rec.height;
+    out.push(entry);
+  }
+  return out;
+}
+
+export function stripToolAnswerImagesForStorage(answer: ToolAnswer): ToolAnswer {
+  const images = sanitizeToolAnswerImages(answer.images);
+  const omittedImages: OmittedToolAnswerImage[] = images.map((img) => ({
+    mimeType: img.mimeType,
+    bytes: Math.floor((img.data.length * 3) / 4),
+    ...(img.frameId !== undefined ? { frameId: img.frameId } : {}),
+    ...(img.width !== undefined ? { width: img.width } : {}),
+    ...(img.height !== undefined ? { height: img.height } : {}),
+  }));
+  const finalOmitted = omittedImages.length > 0 ? omittedImages : sanitizeOmittedImages(answer.omittedImages);
+  return {
+    text: typeof answer.text === 'string' ? answer.text : String(answer.text ?? ''),
+    ...(answer.error ? { error: true } : {}),
+    ...(finalOmitted.length > 0 ? { omittedImages: finalOmitted } : {}),
+  };
 }
 
 export interface ToolSpec {
@@ -798,7 +912,15 @@ export function superspaceTools(call: (tool: ToolName, args: Record<string, unkn
     // Claude Code cancels the call when its turn is stopped.
     const signal = (extra as { signal?: unknown } | undefined)?.signal;
     const answer = await call(name, args, signal instanceof AbortSignal ? signal : undefined);
-    return { content: [{ type: 'text' as const, text: answer.text }], ...(answer.error ? { isError: true } : {}) };
+    const images = sanitizeToolAnswerImages(answer.images);
+    const content: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; data: string; mimeType: ToolAnswerImageMimeType }
+    > = [
+      { type: 'text' as const, text: answer.text },
+      ...images.map((img) => ({ type: 'image' as const, data: img.data, mimeType: img.mimeType })),
+    ];
+    return { content, ...(answer.error ? { isError: true } : {}) };
   };
   return createSdkMcpServer({
     name: SERVER,

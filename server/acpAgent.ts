@@ -18,9 +18,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PERMISSION_MODES, type Effort, type ModelOption, type PermissionMode } from '../shared/types.ts';
 import type { AgentIO, AgentRun } from './backends.ts';
-import { INSTRUCTIONS, SERVER, TOOLS, type ToolAnswer } from './agentTools.ts';
+import { INSTRUCTIONS, sanitizeToolAnswerImages, SERVER, TOOLS, type ToolAnswer } from './agentTools.ts';
 import { acpInputsCompatible, acpMode, acpSeatbeltProfile, acpThoughtLevel, AcpToolTracker, classifyAcpPermission, extractAcpRawInput, fromAcpMode, isGuardedPermission, type AcpLaunch } from './acp.ts';
-import { ACP_CONTROL_RES, ACP_INIT_ID, ACP_MODELS_META, ACP_SESSION_META, redactStructuredSecrets } from './acpState.ts';
+import { ACP_CONTROL_RES, ACP_INIT_ID, ACP_MODELS_META, ACP_SESSION_META, redactBinaryImageBlock, redactStructuredSecrets } from './acpState.ts';
 import { attachedFileName } from './attachments.ts';
 import { codexItemsPath } from './codexEntries.ts';
 import { buildMcpBridgeSource } from './mcpBridge.ts';
@@ -486,7 +486,7 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
 
   const appendItem = (item: Record<string, unknown>) => {
     const safeItem = scrubMsgToken(redactStructuredSecrets(item, { scrubJsonStrings: true })) as Record<string, unknown>;
-    const lineData = JSON.stringify({ t: Date.now(), item: safeItem }) + '\n';
+    const lineData = JSON.stringify({ t: Date.now(), item: safeItem }, (_key, value) => redactBinaryImageBlock(value)) + '\n';
     let persisted = false;
     for (let attempt = 0; attempt < 2 && !persisted; attempt++) {
       try {
@@ -1446,7 +1446,14 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
       if (entry.bridgeReqId) activeBridgeReqIds.delete(entry.bridgeReqId);
       clearTimeout(entry.timer);
       if (!entry.sock.destroyed) {
-        entry.sock.end(JSON.stringify({ text: String(answer?.text ?? ''), error: answer?.error === true }) + '\n');
+        const images = sanitizeToolAnswerImages(answer?.images);
+        entry.sock.end(
+          JSON.stringify({
+            text: String(answer?.text ?? ''),
+            error: answer?.error === true,
+            ...(images.length ? { images } : {}),
+          }) + '\n',
+        );
       }
     },
     checkpointWait() {

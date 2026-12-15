@@ -62,7 +62,7 @@ import { computeReplyDigest, type BriefStore } from './briefs.ts';
 import type { Db } from './db.ts';
 import { DriveError, type Driver } from './driver.ts';
 import { captureSystemStatus } from './flow.ts';
-import type { ToolAnswer } from './agentTools.ts';
+import { sanitizeToolAnswerImages, stripToolAnswerImagesForStorage, type ToolAnswer } from './agentTools.ts';
 import { MAX_BATCHED_SUMMARY_CHARS, type BlockedMailSignal, type MissionEngine } from './missions.ts';
 import type { WidgetRegistry } from './widgets.ts';
 import type { ToolCall } from './streamState.ts';
@@ -549,7 +549,9 @@ export class Messaging extends EventEmitter {
       }
       for (const a of Array.isArray(raw?.answers) ? raw.answers : []) {
         if (!a?.id || !a?.answer) continue;
-        this.db.sql.prepare('INSERT OR IGNORE INTO agent_answers (call_key, answer_json, at) VALUES (?, ?, ?)').run(String(a.id), JSON.stringify(a.answer), Number(a.at) || Date.now());
+        this.db.sql
+          .prepare('INSERT OR IGNORE INTO agent_answers (call_key, answer_json, at) VALUES (?, ?, ?)')
+          .run(String(a.id), JSON.stringify(stripToolAnswerImagesForStorage(a.answer as ToolAnswer)), Number(a.at) || Date.now());
       }
       for (const w of Array.isArray(raw?.wakes) ? raw.wakes : []) {
         if (!w?.to) continue;
@@ -774,10 +776,11 @@ export class Messaging extends EventEmitter {
           const persistFailedNow = this.lastPersistError !== undefined && this.lastPersistError !== prevErr;
           if (!persistFailedNow && !this.closed) {
             try {
+              const storedAnswer = stripToolAnswerImagesForStorage(answer);
               this.tx(() => {
                 this.db.sql
                   .prepare('INSERT OR REPLACE INTO agent_answers (call_key, answer_json, at) VALUES (?, ?, ?)')
-                  .run(key, JSON.stringify(answer), Date.now());
+                  .run(key, JSON.stringify(storedAnswer), Date.now());
               });
             } catch {
               // Persist failure already logged and surfaced in /api/health; still return the answer to the runner.
@@ -1284,7 +1287,29 @@ export class Messaging extends EventEmitter {
         }
         try {
           const shot = await this.simAgent.screenshot(caller, udid);
-          return { text: JSON.stringify(shot, null, 2) };
+          const meta: Record<string, unknown> = {
+            udid: shot.udid,
+            ...(shot.width !== undefined ? { width: shot.width } : {}),
+            ...(shot.height !== undefined ? { height: shot.height } : {}),
+            mimeType: shot.mimeType,
+            bytes: shot.bytes,
+            truncated: shot.truncated,
+            ...(shot.note ? { note: shot.note } : {}),
+          };
+          const images = shot.screenshotBase64
+            ? sanitizeToolAnswerImages([
+                {
+                  mimeType: shot.mimeType,
+                  data: shot.screenshotBase64,
+                  ...(shot.width !== undefined ? { width: shot.width } : {}),
+                  ...(shot.height !== undefined ? { height: shot.height } : {}),
+                },
+              ])
+            : [];
+          return {
+            text: JSON.stringify(meta, null, 2),
+            ...(images.length ? { images } : {}),
+          };
         } catch (err) {
           return { text: (err as Error).message, error: true };
         }
@@ -1855,7 +1880,7 @@ export class Messaging extends EventEmitter {
           if (stopCallKey && reasonText) {
             this.db.sql
               .prepare('INSERT OR REPLACE INTO agent_answers (call_key, answer_json, at) VALUES (?, ?, ?)')
-              .run(stopCallKey, JSON.stringify({ text: reasonText, error: true } satisfies ToolAnswer), Date.now());
+              .run(stopCallKey, JSON.stringify(stripToolAnswerImagesForStorage({ text: reasonText, error: true })), Date.now());
           }
         });
         this.stoppedByParent.delete(sid);

@@ -423,17 +423,35 @@ export function redactStructuredSecrets(value: unknown, opts?: { scrubJsonString
   return changed ? root : value;
 }
 
+const DATA_IMAGE_B64_PREFIX_RE = /^data:(image\/[a-zA-Z0-9.+-]+)(?:;[^,;]*)*;base64,/i;
+
+/** Replaces Anthropic base64, MCP image, and Codex inputImage binary payloads with omittedBytes metadata. */
+export function redactBinaryImageBlock(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value;
+  const v = value as Record<string, unknown>;
+  if (v.type === 'base64' && typeof v.data === 'string') {
+    return { type: 'base64', media_type: v.media_type, omittedBytes: Math.floor((v.data.length * 3) / 4) };
+  }
+  if (v.type === 'image' && typeof v.data === 'string') {
+    return { type: 'image', mimeType: v.mimeType, omittedBytes: Math.floor((v.data.length * 3) / 4) };
+  }
+  if (v.type === 'inputImage' && typeof v.imageUrl === 'string') {
+    const m = DATA_IMAGE_B64_PREFIX_RE.exec(v.imageUrl.slice(0, 256));
+    if (m) {
+      const b64Len = v.imageUrl.length - m[0].length;
+      return { type: 'inputImage', mimeType: m[1]!.toLowerCase(), omittedBytes: Math.floor((b64Len * 3) / 4) };
+    }
+  }
+  return value;
+}
+
 export function acpRedactLog(line: LogLine): string {
   const safeLine = redactStructuredSecrets(line, { scrubJsonStrings: true });
   return JSON.stringify(safeLine, (_key, value) => {
+    const redactedImg = redactBinaryImageBlock(value);
+    if (redactedImg !== value) return redactedImg;
     if (typeof value === 'string' && value.startsWith('data:') && value.length > 256) {
       return `data:[omitted ${value.length} chars]`;
-    }
-    if (value && typeof value === 'object' && value.type === 'base64' && typeof value.data === 'string') {
-      return { type: 'base64', media_type: value.media_type, omittedBytes: Math.floor((value.data.length * 3) / 4) };
-    }
-    if (value && typeof value === 'object' && value.type === 'image' && typeof value.data === 'string') {
-      return { type: 'image', mimeType: value.mimeType, omittedBytes: Math.floor((value.data.length * 3) / 4) };
     }
     return value;
   });
