@@ -2252,26 +2252,6 @@ public enum ChatView {
                         }
                         ly += 15.5
                     }
-                } else if !thoughtLines.isEmpty {
-                    // Calm 2-line live reasoning whisper (whisper left hairline, zero box chrome)
-                    let wY = subY + 4
-                    let wH = max(14, Float(thoughtLines.count) * 15.0)
-                    ctx.addSolidRect(
-                        x: cx + 26, y: wY + 1, w: 1.5, h: wH - 2,
-                        radius: 0.75, fill: pal.hairlineColor,
-                        opacity: statusAlpha * 0.78, clipPx: threadClipPx
-                    )
-                    var ly = wY
-                    for tLine in thoughtLines {
-                        if ly + 15 >= threadTop - 16 && ly <= threadBottom + 16 {
-                            ctx.drawLine(
-                                tLine, x: cx + 34, y: ly,
-                                role: .regular, sizePt: 11.0,
-                                color: pal.textMuted, opacity: statusAlpha * 0.78, clipPx: threadClipPx
-                            )
-                        }
-                        ly += 15.0
-                    }
                 }
             }
         }

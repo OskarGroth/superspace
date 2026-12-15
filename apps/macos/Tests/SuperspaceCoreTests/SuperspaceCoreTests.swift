@@ -2969,7 +2969,7 @@ final class SuperspaceCoreTests: XCTestCase {
         ]
 
         // 2. While working without partial text: trailing activity group auto-shows last 3 steps,
-        //    and liveStatus shows 2-line reasoning whisper without clicking expand.
+        //    and collapsed liveStatus stays a crisp single line (zero dangling 2-line preview).
         virt.update(
             entries: entries,
             livePartialText: nil,
@@ -2979,7 +2979,8 @@ final class SuperspaceCoreTests: XCTestCase {
             isWorking: true,
             liveStatusLabel: "Thinking…",
             liveTurnStartedAt: 1000,
-            liveThoughtPreview: "Checking live progress rendering across ChatView and ChatVirtualizer to ensure streaming updates appear immediately."
+            liveThoughtPreview: "Checking live progress rendering across ChatView and ChatVirtualizer to ensure streaming updates appear immediately.",
+            liveThoughtExpanded: false
         )
         let workingBlks = virt.blocks
         guard let liveGrp = workingBlks.first(where: { if case .activityGroup = $0.kind { return true }; return false }),
@@ -2991,19 +2992,18 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(liveItems.count, 3)
         XCTAssertEqual(liveItems.map(\.id), ["t2", "t3", "t4"])
 
-        guard let whisperBlk = workingBlks.first(where: { if case .liveStatus = $0.kind { return true }; return false }),
-              case .liveStatus(_, _, let whisperLines, let isThoughtExp, let hasPreview, _, let outLines) = whisperBlk.kind else {
-            XCTFail("Expected liveStatus with reasoning whisper")
+        guard let collapsedBlk = workingBlks.first(where: { if case .liveStatus = $0.kind { return true }; return false }),
+              case .liveStatus(_, _, let collapsedLines, let isThoughtExp, let hasPreview, _, let outLines) = collapsedBlk.kind else {
+            XCTFail("Expected collapsed liveStatus")
             return
         }
         XCTAssertTrue(hasPreview)
         XCTAssertFalse(isThoughtExp)
-        XCTAssertFalse(whisperLines.isEmpty)
-        XCTAssertLessThanOrEqual(whisperLines.count, 2)
+        XCTAssertTrue(collapsedLines.isEmpty, "Collapsed Thinking row must render ONLY the single-line header with no dangling preview")
         XCTAssertTrue(outLines.isEmpty)
 
         // 3. Expanding a tool row inside a live-tail activity group actually expands its details
-        //    even before the group itself is manually expanded; long reasoning always shows trailing text.
+        //    even before the group itself is manually expanded; expanding liveThoughtExpanded shows full trailing reasoning.
         let longReasoning = String(repeating: "Inspecting older step details in background. ", count: 25) + "FINAL_LATEST_PROGRESS_MARKER"
         virt.update(
             entries: entries,
@@ -3016,7 +3016,8 @@ final class SuperspaceCoreTests: XCTestCase {
             isWorking: true,
             liveStatusLabel: "Thinking…",
             liveTurnStartedAt: 1000,
-            liveThoughtPreview: longReasoning
+            liveThoughtPreview: longReasoning,
+            liveThoughtExpanded: true
         )
         guard let expandedTailGrp = virt.blocks.first(where: { if case .activityGroup = $0.kind { return true }; return false }),
               case .activityGroup(_, _, let expandedTailItems, _, _, _) = expandedTailGrp.kind,
@@ -3027,12 +3028,15 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(t4Item.isExpanded)
         XCTAssertEqual(t4Item.outputLines.first, "Executed 48 tests, 0 failures")
 
-        guard let longWhisperBlk = virt.blocks.first(where: { if case .liveStatus = $0.kind { return true }; return false }),
-              case .liveStatus(_, _, let longWhisperLines, _, _, _, _) = longWhisperBlk.kind else {
-            XCTFail("Expected liveStatus")
+        guard let expandedThoughtBlk = virt.blocks.first(where: { if case .liveStatus = $0.kind { return true }; return false }),
+              case .liveStatus(_, _, let expandedThoughtLines, let isExpandedFlag, _, _, _) = expandedThoughtBlk.kind else {
+            XCTFail("Expected expanded liveStatus")
             return
         }
-        XCTAssertTrue(longWhisperLines.joined(separator: " ").contains("FINAL_LATEST_PROGRESS_MARKER"))
+        XCTAssertTrue(isExpandedFlag)
+        XCTAssertFalse(expandedThoughtLines.isEmpty)
+        XCTAssertLessThanOrEqual(expandedThoughtLines.count, 10)
+        XCTAssertTrue(expandedThoughtLines.joined(separator: " ").contains("FINAL_LATEST_PROGRESS_MARKER"))
 
         // 4. Single active tool with live outputTail surfaces compact monospace output lines
         virt.update(

@@ -3125,37 +3125,21 @@ public final class ChatVirtualizer {
                 }
             }
 
-            // Show a quiet 2-line live reasoning whisper automatically while thinking (before reply text streams),
-            // or expand up to 10 lines when explicitly toggled open.
+            // Collapsed thinking stays a crisp single line (`• Thinking…  5s ›`) with zero dangling preview;
+            // clicking the disclosure chevron expands up to 10 lines of full reasoning cleanly.
             let showExpandedThought = liveThoughtExpanded && hasPreview
-            let showWhisperThought = !showExpandedThought && hasPreview && (partial == nil) && toolOutputLines.isEmpty
             if showExpandedThought {
                 let wrapped = atlas.wrapLines(
                     text: trimmedPreview,
                     role: .regular,
                     sizePt: 11.0,
                     maxWidthPt: max(60, maxWidthPt - 30),
-                    maxLines: 10,
-                    ellipsisOnTruncate: true
-                )
-                thoughtLines = wrapped.isEmpty ? [trimmedPreview] : wrapped
-                h += 6.0 + Float(thoughtLines.count) * 15.5 + 10.0
-            } else if showWhisperThought {
-                // Take the newest trailing slice before wrapping so long reasoning (>12 lines) always shows fresh progress.
-                let tailSource = trimmedPreview.count > 320
-                    ? "…" + String(trimmedPreview.suffix(319))
-                    : trimmedPreview
-                let wrapped = atlas.wrapLines(
-                    text: tailSource,
-                    role: .regular,
-                    sizePt: 11.0,
-                    maxWidthPt: max(60, maxWidthPt - 34),
-                    maxLines: 16,
+                    maxLines: 32,
                     ellipsisOnTruncate: false
                 )
-                let tailWrapped = Array(wrapped.suffix(2))
-                thoughtLines = tailWrapped.isEmpty ? [tailSource] : tailWrapped
-                h += 4.0 + Float(thoughtLines.count) * 15.0 + 4.0
+                let visibleLines = wrapped.count > 10 ? Array(wrapped.suffix(10)) : wrapped
+                thoughtLines = visibleLines.isEmpty ? [trimmedPreview] : visibleLines
+                h += 6.0 + Float(thoughtLines.count) * 15.5 + 10.0
             }
 
             liveTailBlocks.append(MeasuredBlock(

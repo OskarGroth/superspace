@@ -1385,7 +1385,7 @@ public struct TurnCheckpointModel: Identifiable, Equatable, Hashable, Sendable {
 
 public struct SessionItem: Identifiable, Equatable, Sendable {
     public let id: String
-    public let title: String
+    public var title: String
     public let projectName: String
     public let cwd: String
     public let backend: String      // "claude", "codex", "antigravity"

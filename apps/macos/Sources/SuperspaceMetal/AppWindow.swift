@@ -105,6 +105,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         case consumed
     }
     private let voiceOutput = VoiceOutputEngine()
+    private let sessionAutoTitler = SessionAutoTitler()
     private var savedBriefsBySession: [String: [VoiceBriefEvent]] = [:]
     private var briefPlaybackStatus: [String: BriefPlaybackStatus] = [:]
     private var hydratedBriefSessionId: String? = nil
@@ -425,6 +426,24 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         client.onAssistantEntriesAppended = { [weak self] sessionId, newAssistants in
             self?.handleVoiceModeAssistantEntriesAppended(sessionId: sessionId, newAssistants: newAssistants)
+        }
+        client.onAutoTitleCandidate = { [weak self] sessionId, firstPrompt, initialTitleSnapshot, expectedHostGen in
+            guard let self, self.client.currentHostSwitchGen == expectedHostGen else { return }
+            self.sessionAutoTitler.scheduleAutoTitle(
+                sessionId: sessionId,
+                firstPrompt: firstPrompt,
+                initialTitleSnapshot: initialTitleSnapshot,
+                currentTitleProvider: { [weak self] in
+                    guard let self, self.client.currentHostSwitchGen == expectedHostGen else {
+                        return .abort
+                    }
+                    return .title(self.state.sessions.first(where: { $0.id == sessionId })?.title)
+                },
+                onTitle: { [weak self] sid, cleanTitle in
+                    guard let self, self.client.currentHostSwitchGen == expectedHostGen else { return }
+                    self.client.renameSession(sessionId: sid, title: cleanTitle, expectedHostGen: expectedHostGen)
+                }
+            )
         }
         voiceOutput.sharedAECNodesProvider = { [weak self] in
             self?.realtimeVoice.currentSharedAECPlaybackNodes()
