@@ -102,8 +102,17 @@ public final class CoreTextAtlas {
     private var entries: [TextKey: AtlasEntry] = [:]
     private var glyphEntries: [GlyphKey: GlyphEntry] = [:]
     private var fontCache: [FontCacheKey: CTFont] = [:]
-    private var wrapCache: [WrapCacheKey: [WrappedPlainLine]] = [:]
+    private var wrapCache: [WrapCacheKey: CachedWrap] = [:]
     private var lineCache: [LineCacheKey: CachedLine] = [:]
+    private var truncateCache: [TruncateCacheKey: CachedTruncate] = [:]
+    private var cacheTick: UInt64 = 0
+
+    public static let maxLineCacheEntries: Int = 2048
+    public static let maxWrapCacheEntries: Int = 1024
+    public static let maxTruncateCacheEntries: Int = 2048
+
+    private let deviceRGBColorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
+    private let whiteCGColor: CGColor = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
 
     private var cursorX: Int = 2
     private var cursorY: Int = 2
@@ -114,11 +123,57 @@ public final class CoreTextAtlas {
     public private(set) var resetCount: UInt64 = 0
 
     public var cachedGlyphCount: Int { glyphEntries.count }
+    public var cachedLineCount: Int { lineCache.count }
+    public var cachedWrapCount: Int { wrapCache.count }
+    public var cachedTruncateCount: Int { truncateCache.count }
 
-    private struct CachedLine {
+    private struct BakedGlyphQuad {
+        let offsetXPt: Float
+        let offsetYPt: Float
+        let widthPt: Float
+        let heightPt: Float
+        let u0: Float
+        let v0: Float
+        let u1: Float
+        let v1: Float
+        let isColorEmoji: Bool
+    }
+
+    private final class CachedLine {
         let line: CTLine
         let ascent: Float
         let width: CGFloat
+        var lastUsedTick: UInt64
+        var bakedScaleTenths: Int = -1
+        var bakedAtlasGeneration: UInt64 = .max
+        var bakedQuads: [BakedGlyphQuad] = []
+
+        init(line: CTLine, ascent: Float, width: CGFloat, tick: UInt64) {
+            self.line = line
+            self.ascent = ascent
+            self.width = width
+            self.lastUsedTick = tick
+        }
+    }
+
+    private final class CachedWrap {
+        let lines: [WrappedPlainLine]
+        var lastUsedTick: UInt64
+
+        init(lines: [WrappedPlainLine], tick: UInt64) {
+            self.lines = lines
+            self.lastUsedTick = tick
+        }
+    }
+
+    private final class CachedTruncate {
+        let result: String
+        var lastUsedTick: UInt64
+
+        init(result: String, tick: UInt64) {
+            self.result = result
+            self.lastUsedTick = tick
+        }
     }
 
     struct FontCacheKey: Hashable {
@@ -126,12 +181,70 @@ public final class CoreTextAtlas {
         let sizeTenths: Int
     }
 
+    /// Zero-allocation UTF-16-exact cache key: canonically equivalent strings with different
+    /// UTF-16 code units (e.g. precomposed "éXYZ" vs decomposed "e\u{0301}XYZ") NEVER alias.
     struct LineCacheKey: Hashable {
-        /// Keyed by exact UTF-16 code units so canonically equivalent strings with different UTF-16 lengths
-        /// (e.g. precomposed "éXYZ" vs decomposed "e\u{0301}XYZ") NEVER alias the same CTLine!
-        let utf16Units: [UInt16]
+        let text: String
         let role: FontRole
         let sizeTenths: Int
+        let utf16Hash: UInt64
+        let utf16Count: Int
+
+        init(text: String, role: FontRole, sizeTenths: Int) {
+            self.text = text
+            self.role = role
+            self.sizeTenths = sizeTenths
+            let (h, cnt) = Self.hashUTF16(text)
+            self.utf16Hash = h
+            self.utf16Count = cnt
+        }
+
+        @inline(__always)
+        static func hashUTF16(_ text: String) -> (hash: UInt64, count: Int) {
+            var hash: UInt64 = 0xcbf29ce484222325
+            let prime: UInt64 = 0x100000001b3
+            // Contiguous ASCII fast path (every UTF-8 byte < 0x80 is an identical UTF-16 code unit).
+            let asciiResult: (UInt64, Int)? = text.utf8.withContiguousStorageIfAvailable { buf in
+                var h: UInt64 = 0xcbf29ce484222325
+                let n = buf.count
+                for i in 0..<n {
+                    let b = buf[i]
+                    if b >= 0x80 {
+                        return nil
+                    }
+                    h ^= UInt64(b)
+                    h = h &* prime
+                }
+                return (h, n)
+            } ?? nil
+            if let fast = asciiResult {
+                return fast
+            }
+            var count = 0
+            for unit in text.utf16 {
+                hash ^= UInt64(unit)
+                hash = hash &* prime
+                count += 1
+            }
+            return (hash, count)
+        }
+
+        static func == (lhs: LineCacheKey, rhs: LineCacheKey) -> Bool {
+            guard lhs.role == rhs.role,
+                  lhs.sizeTenths == rhs.sizeTenths,
+                  lhs.utf16Count == rhs.utf16Count,
+                  lhs.utf16Hash == rhs.utf16Hash else {
+                return false
+            }
+            return lhs.text.utf16.elementsEqual(rhs.text.utf16)
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(utf16Hash)
+            hasher.combine(utf16Count)
+            hasher.combine(role)
+            hasher.combine(sizeTenths)
+        }
     }
 
     struct WrapCacheKey: Hashable {
@@ -141,6 +254,43 @@ public final class CoreTextAtlas {
         let maxWidthInt: Int
         let maxLines: Int
         let ellipsisOnTruncate: Bool
+    }
+
+    struct TruncateCacheKey: Hashable {
+        let text: String
+        let role: FontRole
+        let sizeTenths: Int
+        let maxWidthTenths: Int
+    }
+
+    private func nextTick() -> UInt64 {
+        cacheTick &+= 1
+        return cacheTick
+    }
+
+    private static func evictOldestQuarter<K: Hashable, V>(_ dict: inout [K: V], maxEntries: Int, tickOf: (V) -> UInt64) {
+        guard dict.count >= maxEntries else { return }
+        let removeTarget = max(1, dict.count - ((maxEntries * 3) / 4))
+        var ticks: [UInt64] = []
+        ticks.reserveCapacity(dict.count)
+        for v in dict.values {
+            ticks.append(tickOf(v))
+        }
+        ticks.sort()
+        let cutoff = ticks[min(removeTarget - 1, ticks.count - 1)]
+        var removed = 0
+        var keysToRemove: [K] = []
+        keysToRemove.reserveCapacity(removeTarget)
+        for (k, v) in dict {
+            if tickOf(v) <= cutoff {
+                keysToRemove.append(k)
+                removed += 1
+                if removed >= removeTarget { break }
+            }
+        }
+        for k in keysToRemove {
+            dict.removeValue(forKey: k)
+        }
     }
 
     private static func makeZeroedTexture(device: MTLDevice, width: Int, height: Int) -> MTLTexture {
@@ -285,8 +435,13 @@ public final class CoreTextAtlas {
             maxLines: maxLines,
             ellipsisOnTruncate: ellipsisOnTruncate
         )
-        if let cached = wrapCache[key] { return cached }
-        if wrapCache.count > 2048 { wrapCache.removeAll(keepingCapacity: true) }
+        if let cached = wrapCache[key] {
+            cached.lastUsedTick = nextTick()
+            return cached.lines
+        }
+        if wrapCache.count >= Self.maxWrapCacheEntries {
+            Self.evictOldestQuarter(&wrapCache, maxEntries: Self.maxWrapCacheEntries) { $0.lastUsedTick }
+        }
 
         let ctFont = font(role: role, sizePt: sizePt)
         let paragraphs = text.split(separator: "\n", omittingEmptySubsequences: false)
@@ -369,28 +524,52 @@ public final class CoreTextAtlas {
             }
             result[lastIdx] = WrappedPlainLine(text: updatedText, trailingJoin: .newline)
         }
-        wrapCache[key] = result
+        wrapCache[key] = CachedWrap(lines: result, tick: nextTick())
         return result
     }
 
     /// Truncates a single line with "…" to fit `maxWidthPt`.
     public func truncateSingleLine(text: String, role: FontRole, sizePt: CGFloat, maxWidthPt: CGFloat) -> String {
-        let trimmed = text.replacingOccurrences(of: "\n", with: " ")
-        if measureWidth(text: trimmed, role: role, sizePt: sizePt) <= maxWidthPt {
-            return trimmed
-        }
-        let ctFont = font(role: role, sizePt: sizePt)
-        let ellipsisWidth = measureWidth(text: "…", role: role, sizePt: sizePt)
-        let avail = max(12, maxWidthPt - ellipsisWidth)
-        let attr = NSAttributedString(
-            string: trimmed,
-            attributes: [NSAttributedString.Key(kCTFontAttributeName as String): ctFont]
+        if text.isEmpty { return "" }
+        let key = TruncateCacheKey(
+            text: text,
+            role: role,
+            sizeTenths: Int((sizePt * 10).rounded()),
+            maxWidthTenths: Int((maxWidthPt * 10).rounded())
         )
-        let typesetter = CTTypesetterCreateWithAttributedString(attr)
-        let count = CTTypesetterSuggestClusterBreak(typesetter, 0, Double(avail))
-        if count <= 0 { return "…" }
-        let sub = (trimmed as NSString).substring(to: min(count, (trimmed as NSString).length))
-        return sub.trimmingCharacters(in: .whitespaces) + "…"
+        if let cached = truncateCache[key] {
+            cached.lastUsedTick = nextTick()
+            return cached.result
+        }
+        let trimmed: String = text.utf8.contains(0x0A)
+            ? text.replacingOccurrences(of: "\n", with: " ")
+            : text
+        let result: String
+        if measureWidth(text: trimmed, role: role, sizePt: sizePt) <= maxWidthPt {
+            result = trimmed
+        } else {
+            let ctFont = font(role: role, sizePt: sizePt)
+            let ellipsisWidth = measureWidth(text: "…", role: role, sizePt: sizePt)
+            let avail = max(12, maxWidthPt - ellipsisWidth)
+            let attr = NSAttributedString(
+                string: trimmed,
+                attributes: [NSAttributedString.Key(kCTFontAttributeName as String): ctFont]
+            )
+            let typesetter = CTTypesetterCreateWithAttributedString(attr)
+            let count = CTTypesetterSuggestClusterBreak(typesetter, 0, Double(avail))
+            if count <= 0 {
+                result = "…"
+            } else {
+                let ns = trimmed as NSString
+                let sub = ns.substring(to: min(count, ns.length))
+                result = sub.trimmingCharacters(in: .whitespaces) + "…"
+            }
+        }
+        if truncateCache.count >= Self.maxTruncateCacheEntries {
+            Self.evictOldestQuarter(&truncateCache, maxEntries: Self.maxTruncateCacheEntries) { $0.lastUsedTick }
+        }
+        truncateCache[key] = CachedTruncate(result: result, tick: nextTick())
+        return result
     }
 
     /// Splits `text` at the longest cluster boundary fitting within `maxWidthPt`.
@@ -537,12 +716,17 @@ public final class CoreTextAtlas {
 
     private func cachedLine(text: String, role: FontRole, sizePt: CGFloat) -> CachedLine {
         let key = LineCacheKey(
-            utf16Units: Array(text.utf16),
+            text: text,
             role: role,
             sizeTenths: Int((sizePt * 10).rounded())
         )
-        if let cached = lineCache[key] { return cached }
-        if lineCache.count > 4096 { lineCache.removeAll(keepingCapacity: true) }
+        if let cached = lineCache[key] {
+            cached.lastUsedTick = nextTick()
+            return cached
+        }
+        if lineCache.count >= Self.maxLineCacheEntries {
+            Self.evictOldestQuarter(&lineCache, maxEntries: Self.maxLineCacheEntries) { $0.lastUsedTick }
+        }
         let ctFont = font(role: role, sizePt: sizePt)
         let attr = NSAttributedString(
             string: text,
@@ -553,7 +737,7 @@ public final class CoreTextAtlas {
         var descent: CGFloat = 0
         var leading: CGFloat = 0
         let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-        let built = CachedLine(line: line, ascent: Float(ascent), width: width)
+        let built = CachedLine(line: line, ascent: Float(ascent), width: width, tick: nextTick())
         lineCache[key] = built
         return built
     }
@@ -614,6 +798,7 @@ public final class CoreTextAtlas {
     /// Each unique `(CTFont, CGGlyph, size, scale)` is rasterized ONCE into the 2048x2048 RGBA8 atlas
     /// (white foreground for monochrome outlines so the shader tints cleanly; full native RGB for Apple Color Emoji).
     /// Matches exact baseline alignment (`baselineY = yPt + ascent`) of the legacy line renderer.
+    @discardableResult
     public func appendGlyphQuads(
         text: String,
         xPt: Float,
@@ -624,17 +809,58 @@ public final class CoreTextAtlas {
         clipPx: SIMD4<Float>,
         scale: Float,
         into verts: inout [TextVertexGPU]
-    ) {
-        guard !text.isEmpty, color.w > 0.004 else { return }
+    ) -> Float {
+        guard !text.isEmpty else { return 0 }
         let cached = cachedLine(text: text, role: role, sizePt: sizePt)
-        let primaryFont = font(role: role, sizePt: sizePt)
-        let baselineY = yPt + cached.ascent
+        let advanceW = Float(cached.width)
+        guard color.w > 0.004 else { return advanceW }
         let backingScale = CGFloat(scale)
         let scaleTenths = Int((backingScale * 10).rounded())
 
+        if cached.bakedScaleTenths != scaleTenths || cached.bakedAtlasGeneration != resetCount {
+            bakeGlyphQuads(for: cached, role: role, sizePt: sizePt, backingScale: backingScale, scaleTenths: scaleTenths)
+        }
+
+        let quads = cached.bakedQuads
+        guard !quads.isEmpty else { return advanceW }
+        verts.reserveCapacity(verts.count + quads.count * 6)
+        let emojiColor = SIMD4<Float>(-1.0, -1.0, -1.0, color.w)
+
+        for q in quads {
+            let x0 = (xPt + q.offsetXPt) * scale
+            let y0 = (yPt + q.offsetYPt) * scale
+            let x1 = x0 + q.widthPt * scale
+            let y1 = y0 + q.heightPt * scale
+            let vertColor = q.isColorEmoji ? emojiColor : color
+
+            verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y0), uv: SIMD2<Float>(q.u0, q.v0), color: vertColor, clipRect: clipPx))
+            verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(q.u1, q.v0), color: vertColor, clipRect: clipPx))
+            verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(q.u0, q.v1), color: vertColor, clipRect: clipPx))
+
+            verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(q.u1, q.v0), color: vertColor, clipRect: clipPx))
+            verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(q.u1, q.v1), color: vertColor, clipRect: clipPx))
+            verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(q.u0, q.v1), color: vertColor, clipRect: clipPx))
+        }
+        return advanceW
+    }
+
+    private func bakeGlyphQuads(
+        for cached: CachedLine,
+        role: FontRole,
+        sizePt: CGFloat,
+        backingScale: CGFloat,
+        scaleTenths: Int
+    ) {
+        let genBefore = resetCount
+        let primaryFont = font(role: role, sizePt: sizePt)
+        let ascent = cached.ascent
         let runsArray = CTLineGetGlyphRuns(cached.line)
         let runCount = CFArrayGetCount(runsArray)
-        guard runCount > 0 else { return }
+
+        var baked: [BakedGlyphQuad] = []
+        if runCount > 0 {
+            baked.reserveCapacity(Int(CTLineGetGlyphCount(cached.line)))
+        }
 
         let fontKeyPtr = Unmanaged.passUnretained(kCTFontAttributeName).toOpaque()
 
@@ -680,7 +906,6 @@ public final class CoreTextAtlas {
             let runSizeTenths = meta.sizeTenths
             let isColorEmoji = meta.isColorEmoji
 
-            // Fetch shaped glyph IDs (zero-copy pointer fast path with reusable scratch fallback)
             let glyphsPtr = CTRunGetGlyphsPtr(run)
             let positionsPtr = CTRunGetPositionsPtr(run)
 
@@ -722,28 +947,28 @@ public final class CoreTextAtlas {
 
                 guard entry.widthPt > 0 && entry.heightPt > 0 else { continue }
 
-                let gxPt = xPt + Float(pos.x)
-                let gyPt = baselineY - Float(pos.y)
-                let x0 = (gxPt + entry.offsetXPt) * scale
-                let y0 = (gyPt + entry.offsetYPt) * scale
-                let x1 = x0 + entry.widthPt * scale
-                let y1 = y0 + entry.heightPt * scale
-
-                // Signal full-color emoji glyphs (Apple Color Emoji) via negative RGB sentinel so
-                // `textFragment` preserves native dark handles, gray shading, and eyes untouched
-                // while still applying `color.w` opacity for smooth fades.
-                let vertColor = entry.isColorEmoji
-                    ? SIMD4<Float>(-1.0, -1.0, -1.0, color.w)
-                    : color
-
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y0), uv: SIMD2<Float>(entry.u0, entry.v0), color: vertColor, clipRect: clipPx))
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(entry.u1, entry.v0), color: vertColor, clipRect: clipPx))
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(entry.u0, entry.v1), color: vertColor, clipRect: clipPx))
-
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(entry.u1, entry.v0), color: vertColor, clipRect: clipPx))
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(entry.u1, entry.v1), color: vertColor, clipRect: clipPx))
-                verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(entry.u0, entry.v1), color: vertColor, clipRect: clipPx))
+                baked.append(BakedGlyphQuad(
+                    offsetXPt: Float(pos.x) + entry.offsetXPt,
+                    offsetYPt: (ascent - Float(pos.y)) + entry.offsetYPt,
+                    widthPt: entry.widthPt,
+                    heightPt: entry.heightPt,
+                    u0: entry.u0,
+                    v0: entry.v0,
+                    u1: entry.u1,
+                    v1: entry.v1,
+                    isColorEmoji: entry.isColorEmoji
+                ))
             }
+        }
+
+        cached.bakedQuads = baked
+        if resetCount == genBefore {
+            cached.bakedScaleTenths = scaleTenths
+            cached.bakedAtlasGeneration = resetCount
+        } else {
+            // An emergency mid-line atlas reset occurred; force re-bake on the fresh atlas rebuild pass.
+            cached.bakedScaleTenths = -1
+            cached.bakedAtlasGeneration = .max
         }
     }
 
@@ -806,7 +1031,7 @@ public final class CoreTextAtlas {
             }
         }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = deviceRGBColorSpace
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
         scratchBytes.withUnsafeMutableBytes { rawBuf in
@@ -829,7 +1054,7 @@ public final class CoreTextAtlas {
             ctx.setShouldSubpixelPositionFonts(true)
             ctx.scaleBy(x: backingScale, y: backingScale)
             ctx.textMatrix = .identity
-            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.setFillColor(whiteCGColor)
 
             var drawGlyph = glyph
             var drawPos = CGPoint(
@@ -883,7 +1108,7 @@ public final class CoreTextAtlas {
         // while Apple Color Emoji retains its native full RGB color!
         let attrs: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): whiteCGColor
         ]
         let attr = NSAttributedString(string: text, attributes: attrs)
         let line = CTLineCreateWithAttributedString(attr)
@@ -922,7 +1147,7 @@ public final class CoreTextAtlas {
             for i in 0..<byteCount { scratchBytes[i] = 0 }
         }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = deviceRGBColorSpace
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
 
         scratchBytes.withUnsafeMutableBytes { rawBuf in
@@ -957,6 +1182,9 @@ public final class CoreTextAtlas {
                 withBytes: ptr,
                 bytesPerRow: bytesPerRow
             )
+        }
+        if scratchBytes.count > 262_144 {
+            scratchBytes.removeAll(keepingCapacity: false)
         }
 
         let entry = AtlasEntry(

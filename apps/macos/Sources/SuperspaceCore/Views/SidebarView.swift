@@ -55,6 +55,21 @@ public enum SidebarView {
         return nil
     }
 
+    private static let lineageCacheLock = NSLock()
+    private static var cachedLineageSessions: [SessionItem] = []
+    private static var cachedLineageCollapsed: Set<String> = []
+    private static var cachedLineageRows: [SidebarSessionRow] = []
+
+    private static func sameSessionStorage(_ a: [SessionItem], _ b: [SessionItem]) -> Bool {
+        guard a.count == b.count else { return false }
+        if a.isEmpty { return true }
+        return a.withUnsafeBufferPointer { bufA in
+            b.withUnsafeBufferPointer { bufB in
+                bufA.baseAddress == bufB.baseAddress
+            }
+        }
+    }
+
     /// Builds deterministic lineage-ordered session rows:
     /// - Recursively traverses grandchildren and deeper worker trees (with cycle protection)
     /// - Aggregates `needsAttention`, `runningChildCount`, and `totalChildCount` upward across the entire subtree
@@ -65,9 +80,23 @@ public enum SidebarView {
         collapsedRootIds: Set<String> = []
     ) -> [SidebarSessionRow] {
         guard !sessions.isEmpty else { return [] }
-        let byId = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
+
+        lineageCacheLock.lock()
+        if collapsedRootIds == cachedLineageCollapsed,
+           sameSessionStorage(sessions, cachedLineageSessions) || sessions == cachedLineageSessions {
+            let hit = cachedLineageRows
+            lineageCacheLock.unlock()
+            return hit
+        }
+        lineageCacheLock.unlock()
+
+        var byId: [String: SessionItem] = [:]
+        byId.reserveCapacity(sessions.count)
+        for s in sessions { byId[s.id] = s }
+
         var childrenByParent: [String: [SessionItem]] = [:]
         var roots: [SessionItem] = []
+        roots.reserveCapacity(sessions.count)
 
         for s in sessions {
             if let pid = s.parentOrReviewId, pid != s.id, byId[pid] != nil {
@@ -79,6 +108,7 @@ public enum SidebarView {
 
         // Guard against any cyclic parent references by promoting unvisited cycle nodes to roots.
         var reachable = Set<String>()
+        reachable.reserveCapacity(sessions.count)
         func markReachable(_ id: String) {
             guard reachable.insert(id).inserted else { return }
             for child in childrenByParent[id] ?? [] {
@@ -91,8 +121,15 @@ public enum SidebarView {
             markReachable(s.id)
         }
 
-        func subtreeStats(_ id: String, seen: inout Set<String>) -> (anyAttention: Bool, runningDescendants: Int, totalDescendants: Int) {
-            guard seen.insert(id).inserted else { return (false, 0, 0) }
+        // Memoized O(N) subtree aggregation (with cycle guard via active stack).
+        typealias SubtreeStat = (anyAttention: Bool, runningDescendants: Int, totalDescendants: Int)
+        var statsMemo: [String: SubtreeStat] = [:]
+        statsMemo.reserveCapacity(sessions.count)
+        var visiting = Set<String>()
+
+        func subtreeStats(_ id: String) -> SubtreeStat {
+            if let cached = statsMemo[id] { return cached }
+            guard visiting.insert(id).inserted else { return (false, 0, 0) }
             let node = byId[id]
             var anyAttn = node?.needsAttention ?? false
             var running = 0
@@ -100,19 +137,22 @@ public enum SidebarView {
             for child in childrenByParent[id] ?? [] {
                 total += 1
                 if child.status == "working" { running += 1 }
-                let sub = subtreeStats(child.id, seen: &seen)
+                let sub = subtreeStats(child.id)
                 if sub.anyAttention { anyAttn = true }
                 running += sub.runningDescendants
                 total += sub.totalDescendants
             }
-            return (anyAttn, running, total)
+            visiting.remove(id)
+            let result: SubtreeStat = (anyAttn, running, total)
+            statsMemo[id] = result
+            return result
         }
 
         var urgentRoots: [(SessionItem, Int, Int, Bool)] = []
         var normalRoots: [(SessionItem, Int, Int, Bool)] = []
+        normalRoots.reserveCapacity(roots.count)
         for root in roots {
-            var seen = Set<String>()
-            let stats = subtreeStats(root.id, seen: &seen)
+            let stats = subtreeStats(root.id)
             if stats.anyAttention {
                 urgentRoots.append((root, stats.runningDescendants, stats.totalDescendants, stats.anyAttention))
             } else {
@@ -123,13 +163,13 @@ public enum SidebarView {
         var rows: [SidebarSessionRow] = []
         rows.reserveCapacity(sessions.count)
         var emitted = Set<String>()
+        emitted.reserveCapacity(sessions.count)
 
         func appendDescendants(of parentId: String, depth: Int) {
             let kids = childrenByParent[parentId] ?? []
             for (idx, child) in kids.enumerated() {
                 guard emitted.insert(child.id).inserted else { continue }
-                var seen = Set<String>()
-                let childStats = subtreeStats(child.id, seen: &seen)
+                let childStats = subtreeStats(child.id)
                 rows.append(SidebarSessionRow(
                     session: child,
                     depth: depth,
@@ -163,6 +203,13 @@ public enum SidebarView {
                 appendDescendants(of: root.id, depth: 1)
             }
         }
+
+        lineageCacheLock.lock()
+        cachedLineageSessions = sessions
+        cachedLineageCollapsed = collapsedRootIds
+        cachedLineageRows = rows
+        lineageCacheLock.unlock()
+
         return rows
     }
 

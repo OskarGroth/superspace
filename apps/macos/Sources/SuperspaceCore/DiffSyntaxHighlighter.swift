@@ -27,7 +27,7 @@ public struct SyntaxSpan: Equatable, Sendable {
 /// for the Metal GPU Diff Viewer and Markdown code blocks.
 public enum DiffSyntaxHighlighter {
 
-    private enum Language {
+    private enum Language: Hashable {
         case swift
         case tsJs
         case cCppMetal
@@ -38,6 +38,26 @@ public enum DiffSyntaxHighlighter {
         case generic
     }
 
+    private struct TokenCacheKey: Hashable {
+        let lang: Language
+        let line: String
+    }
+
+    private final class CachedTokens {
+        let spans: [SyntaxSpan]
+        var lastUsedTick: UInt64
+
+        init(spans: [SyntaxSpan], tick: UInt64) {
+            self.spans = spans
+            self.lastUsedTick = tick
+        }
+    }
+
+    private static let tokenCacheLock = NSLock()
+    private static var tokenCache: [TokenCacheKey: CachedTokens] = [:]
+    private static var tokenCacheTick: UInt64 = 0
+    public static let maxCachedTokenLines: Int = 2048
+
     // MARK: - Public API
 
     /// Tokenizes a single line of code for `fileExtension` (accepts `.swift`, `swift`, `tsx`, `metal`, `bash`, etc.).
@@ -45,9 +65,47 @@ public enum DiffSyntaxHighlighter {
         guard !line.isEmpty else { return [] }
         let lang = resolveLanguage(fileExtension)
 
-        if lang == .json {
-            return tokenizeJSON(line)
+        let cacheKey = TokenCacheKey(lang: lang, line: line)
+        tokenCacheLock.lock()
+        if let hit = tokenCache[cacheKey] {
+            tokenCacheTick &+= 1
+            hit.lastUsedTick = tokenCacheTick
+            let spans = hit.spans
+            tokenCacheLock.unlock()
+            return spans
         }
+        tokenCacheLock.unlock()
+
+        let result: [SyntaxSpan]
+        if lang == .json {
+            result = tokenizeJSON(line)
+        } else {
+            result = tokenizeGeneral(line, lang: lang)
+        }
+
+        tokenCacheLock.lock()
+        if tokenCache.count >= maxCachedTokenLines {
+            let removeTarget = max(1, tokenCache.count - ((maxCachedTokenLines * 3) / 4))
+            var ticks: [UInt64] = []
+            ticks.reserveCapacity(tokenCache.count)
+            for v in tokenCache.values { ticks.append(v.lastUsedTick) }
+            ticks.sort()
+            let cutoff = ticks[min(removeTarget - 1, ticks.count - 1)]
+            var keysToRemove: [TokenCacheKey] = []
+            keysToRemove.reserveCapacity(removeTarget)
+            for (k, v) in tokenCache where v.lastUsedTick <= cutoff {
+                keysToRemove.append(k)
+                if keysToRemove.count >= removeTarget { break }
+            }
+            for k in keysToRemove { tokenCache.removeValue(forKey: k) }
+        }
+        tokenCacheTick &+= 1
+        tokenCache[cacheKey] = CachedTokens(spans: result, tick: tokenCacheTick)
+        tokenCacheLock.unlock()
+        return result
+    }
+
+    private static func tokenizeGeneral(_ line: String, lang: Language) -> [SyntaxSpan] {
 
         let keywords = keywordSet(for: lang)
         let builtinTypes = typeSet(for: lang)
@@ -474,10 +532,15 @@ public enum DiffSyntaxHighlighter {
     // MARK: - Language Resolution & Tables
 
     private static func resolveLanguage(_ rawExt: String) -> Language {
-        let normalized = rawExt
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        var s = rawExt[...]
+        while let first = s.first, first == " " || first == "\t" || first == "\n" || first == "\r" || first == "." {
+            s = s.dropFirst()
+        }
+        while let last = s.last, last == " " || last == "\t" || last == "\n" || last == "\r" || last == "." {
+            s = s.dropLast()
+        }
+        guard !s.isEmpty else { return .generic }
+        let normalized = s.lowercased()
 
         switch normalized {
         case "swift":

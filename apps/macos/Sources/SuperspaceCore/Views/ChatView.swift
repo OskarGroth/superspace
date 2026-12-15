@@ -898,7 +898,9 @@ public enum ChatView {
             liveActiveTools: state.liveActiveTools,
             toolAgentIdsById: state.toolAgentIdsById,
             toolChildSessionIdsById: state.toolChildSessionIdsById,
-            sessionsById: Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) }),
+            sessionsById: (state.toolChildSessionIdsById.isEmpty && state.toolAgentIdsById.isEmpty)
+                ? [:]
+                : Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) }),
             expandedOverflowIds: state.expandedOverflowIds,
             toolMetadataVersion: state.toolMetadataVersion
         )
@@ -1011,7 +1013,7 @@ public enum ChatView {
                             built.reserveCapacity(richLine.segments.count)
                             var utf16Cursor = 0
                             for seg in richLine.segments {
-                                let segLen = (seg.text as NSString).length
+                                let segLen = seg.text.utf16.count
                                 let segRole: FontRole
                                 let segSize: CGFloat
                                 let leadPad: CGFloat
@@ -1834,14 +1836,13 @@ public enum ChatView {
                         for span in spans {
                             if spanX > codeMaxRightPt { break }
                             let col = DiffSyntaxHighlighter.color(for: span.kind, lightMode: light)
-                            ctx.drawLine(
+                            spanX += ctx.drawLine(
                                 span.text,
                                 x: spanX, y: ly,
                                 role: .mono, sizePt: ChatVirtualizer.codeFontSizePt,
                                 color: col, opacity: splitChatAlpha * 0.95,
                                 clipPx: codeTextClipPx
                             )
-                            spanX += Float(atlas.measureWidth(text: span.text, role: .mono, sizePt: ChatVirtualizer.codeFontSizePt))
                         }
                     }
                     ly += ChatVirtualizer.codeLineHeightPt

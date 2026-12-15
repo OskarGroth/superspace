@@ -190,21 +190,27 @@ public final class RenderContext {
     public var light: Float = 0.0
     public var pal: ThemePalette = ThemePalette.make(light: 0.0)
 
+    private var textLowUsageStreak: [Int]
+    private var uiLowUsageStreak: [Int]
+
     public init(atlas: CoreTextAtlas, selection: NativeTextSelectionController) {
         self.atlas = atlas
         self.selection = selection
-        self.layerUI = Array(repeating: [], count: RenderLayer.allCases.count)
-        self.layerText = Array(repeating: [], count: RenderLayer.allCases.count)
-        self.imageQuads = Array(repeating: [], count: RenderLayer.allCases.count)
+        let layerCount = RenderLayer.allCases.count
+        self.layerUI = Array(repeating: [], count: layerCount)
+        self.layerText = Array(repeating: [], count: layerCount)
+        self.imageQuads = Array(repeating: [], count: layerCount)
+        self.textLowUsageStreak = Array(repeating: 0, count: layerCount)
+        self.uiLowUsageStreak = Array(repeating: 0, count: layerCount)
         self.glassRectsPx = []
         self.hitRegions = []
         self.secondaryTextFields = []
         self.axStaticTexts = []
         self.axReadOnlyTextAreas = []
         for i in 0..<layerUI.count {
-            layerUI[i].reserveCapacity(512)
-            layerText[i].reserveCapacity(8192)
-            imageQuads[i].reserveCapacity(16)
+            layerUI[i].reserveCapacity(256)
+            layerText[i].reserveCapacity(4096)
+            imageQuads[i].reserveCapacity(8)
         }
         glassRectsPx.reserveCapacity(16)
         hitRegions.reserveCapacity(64)
@@ -215,8 +221,34 @@ public final class RenderContext {
 
     public func clearFrameLists() {
         for i in 0..<layerUI.count {
-            layerUI[i].removeAll(keepingCapacity: true)
-            layerText[i].removeAll(keepingCapacity: true)
+            if layerUI[i].capacity > 2048 && layerUI[i].count <= 512 {
+                uiLowUsageStreak[i] += 1
+                if uiLowUsageStreak[i] >= 60 {
+                    layerUI[i].removeAll(keepingCapacity: false)
+                    layerUI[i].reserveCapacity(512)
+                    uiLowUsageStreak[i] = 0
+                } else {
+                    layerUI[i].removeAll(keepingCapacity: true)
+                }
+            } else {
+                uiLowUsageStreak[i] = 0
+                layerUI[i].removeAll(keepingCapacity: true)
+            }
+
+            if layerText[i].capacity > 32768 && layerText[i].count <= 8192 {
+                textLowUsageStreak[i] += 1
+                if textLowUsageStreak[i] >= 60 {
+                    layerText[i].removeAll(keepingCapacity: false)
+                    layerText[i].reserveCapacity(8192)
+                    textLowUsageStreak[i] = 0
+                } else {
+                    layerText[i].removeAll(keepingCapacity: true)
+                }
+            } else {
+                textLowUsageStreak[i] = 0
+                layerText[i].removeAll(keepingCapacity: true)
+            }
+
             imageQuads[i].removeAll(keepingCapacity: true)
         }
         glassRectsPx.removeAll(keepingCapacity: true)
@@ -462,6 +494,7 @@ public final class RenderContext {
         )
     }
 
+    @discardableResult
     public func drawLine(
         _ text: String,
         x: Float, y: Float,
@@ -470,11 +503,11 @@ public final class RenderContext {
         color: SIMD4<Float>,
         opacity: Float,
         clipPx: SIMD4<Float> = .zero
-    ) {
-        guard !text.isEmpty, opacity > 0.005 else { return }
+    ) -> Float {
+        guard !text.isEmpty, opacity > 0.005 else { return 0 }
         let c = SIMD4<Float>(color.x, color.y, color.z, color.w * opacity)
         let idx = activeLayer.rawValue
-        atlas.appendGlyphQuads(
+        return atlas.appendGlyphQuads(
             text: text,
             xPt: x,
             yPt: y,
@@ -501,8 +534,7 @@ public final class RenderContext {
         var curX = x
         for span in spans {
             let col = DiffSyntaxHighlighter.color(for: span.kind, lightMode: light)
-            drawLine(span.text, x: curX, y: y, role: .mono, sizePt: sizePt, color: col, opacity: opacity, clipPx: clipPx)
-            curX += Float(atlas.measureWidth(text: span.text, role: .mono, sizePt: sizePt))
+            curX += drawLine(span.text, x: curX, y: y, role: .mono, sizePt: sizePt, color: col, opacity: opacity, clipPx: clipPx)
         }
     }
 
