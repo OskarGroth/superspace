@@ -157,6 +157,8 @@ interface Driven {
   answering: Set<string>;
   /** Client message ids being sent right now, with the attempt in progress. */
   sending: Map<string, Promise<void>>;
+  /** Count of all queued or in-flight deliver() calls, including sends without a clientId. */
+  activeSends: number;
   ticks: number;
   /** Being compacted or deleted: nothing may start its runner meanwhile. */
   maintaining?: boolean;
@@ -517,14 +519,14 @@ export class Driver extends EventEmitter {
    * launch-time Seatbelt/sandbox/bypass boundary, replaces the idle runner cleanly so the new
    * capability profile takes effect immediately without dormant privileges.
    */
-  async configure(id: string, change: SessionSettings, by?: string): Promise<void> {
+  async configure(id: string, change: SessionSettings, by?: string, assertBeforeSpawn?: () => void): Promise<void> {
     const d = this.need(id);
     if (change.permissionMode && !PERMISSION_MODES.includes(change.permissionMode)) throw new DriveError(400, 'Unknown permission mode');
     if (d.meta.reviewOf && change.permissionMode && change.permissionMode !== 'plan') {
       throw new DriveError(409, 'Second-opinion sessions are locked to read-only mode.');
     }
     if (change.effort && !EFFORTS.includes(change.effort)) throw new DriveError(400, 'Unknown effort');
-    return this.serializeSessionOp(d, () => this.configureSerial(d, change, by));
+    return this.serializeSessionOp(d, () => this.configureSerial(d, change, by, assertBeforeSpawn));
   }
 
   private isBusyForReplace(d: Driven, ignoreQueuedSends = false): boolean {
@@ -534,13 +536,17 @@ export class Driver extends EventEmitter {
       s.phase === 'starting' ||
       s.unconfirmed.size > 0 ||
       s.pendingTurnCount > 0 ||
-      (!ignoreQueuedSends && d.sending.size > 0) ||
+      (!ignoreQueuedSends && (d.sending.size > 0 || d.activeSends > 0)) ||
       d.pendingCheckpoints !== undefined
     );
   }
 
   /** Stops a live runner, waits for clean exit, and restarts it under the session's current saved settings. */
-  private async replaceRunnerNow(d: Driven, settingsChange?: SessionSettings): Promise<void> {
+  private async replaceRunnerNow(
+    d: Driven,
+    settingsChange?: SessionSettings,
+    assertBeforeSpawn?: () => void,
+  ): Promise<void> {
     try {
       await this.command(d, { op: 'stop' });
     } catch (err) {
@@ -556,13 +562,18 @@ export class Driver extends EventEmitter {
     }
     d.pendingRunnerReplace = false;
     if (settingsChange) await this.saveSettings(d, settingsChange);
-    await this.ensureRunning(d);
+    assertBeforeSpawn?.();
+    await this.ensureRunning(d, assertBeforeSpawn);
     await this.catchUp(d).catch(() => {});
     this.scheduleEmit(d);
   }
 
   /** Seamlessly swaps an idle runner if a prior mid-turn mode switch crossed a Seatbelt/sandbox launch class. */
-  private async replaceRunnerIfStale(d: Driven, ignoreQueuedSends = false): Promise<void> {
+  private async replaceRunnerIfStale(
+    d: Driven,
+    ignoreQueuedSends = false,
+    assertBeforeSpawn?: () => void,
+  ): Promise<void> {
     if (this.isBusyForReplace(d, ignoreQueuedSends)) return;
     if (!(await this.runnerUp(d))) {
       d.pendingRunnerReplace = false;
@@ -574,10 +585,15 @@ export class Driver extends EventEmitter {
       d.pendingRunnerReplace = false;
       return;
     }
-    await this.replaceRunnerNow(d);
+    await this.replaceRunnerNow(d, undefined, assertBeforeSpawn);
   }
 
-  private async configureSerial(d: Driven, change: SessionSettings, by?: string): Promise<void> {
+  private async configureSerial(
+    d: Driven,
+    change: SessionSettings,
+    by?: string,
+    assertBeforeSpawn?: () => void,
+  ): Promise<void> {
     // Each change is saved as soon as the runner accepts it, so a later refusal can't lose it.
     d.configuring++;
     try {
@@ -590,7 +606,7 @@ export class Driver extends EventEmitter {
       if (running && change.permissionMode && needsRunnerReplacement(d.meta.backend, runnerLaunchMode, change.permissionMode)) {
         if (!this.isBusyForReplace(d)) {
           // Idle: replace the runner right away so the new Seatbelt/sandbox class is active immediately.
-          await this.replaceRunnerNow(d, change);
+          await this.replaceRunnerNow(d, change, assertBeforeSpawn);
           return;
         }
         // Mid-turn: never block Oskar with a 409. Apply immediately to the live runner (auto-approving
@@ -909,6 +925,7 @@ export class Driver extends EventEmitter {
       s.unconfirmed.size > 0 ||
       s.pendingTurnCount > 0 ||
       d.sending.size > 0 ||
+      d.activeSends > 0 ||
       d.pendingCheckpoints !== undefined
     );
   }
@@ -940,7 +957,10 @@ export class Driver extends EventEmitter {
   }
 
   private deliver(d: Driven, content: string | unknown[], by?: string, clientId?: string, opts?: SendOptions): Promise<void> {
-    return this.serializeSessionOp(d, () => this.deliverSerial(d, content, by, clientId, opts));
+    d.activeSends++;
+    return this.serializeSessionOp(d, () => this.deliverSerial(d, content, by, clientId, opts)).finally(() => {
+      d.activeSends = Math.max(0, d.activeSends - 1);
+    });
   }
 
   private async deliverSerial(d: Driven, content: string | unknown[], by?: string, clientId?: string, opts?: SendOptions): Promise<void> {
@@ -1036,7 +1056,7 @@ export class Driver extends EventEmitter {
         try {
           // Inside serializeSessionOp, other entries in `d.sending` are queued behind us (not active on
           // the runner), so ignore queued sends when checking whether the runner itself is idle to swap.
-          await this.replaceRunnerIfStale(d, true);
+          await this.replaceRunnerIfStale(d, true, opts?.assertBeforeWrite);
           if (await this.runnerUp(d)) {
             const desiredMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
             const launchedMode = await this.launchedPermissionMode(d);
@@ -1637,7 +1657,7 @@ export class Driver extends EventEmitter {
     const dir = join(this.sessionsDir, meta.id);
     const initState = backendOf(meta.backend).initialState();
     if (meta.reviewOf) initState.review = true;
-    const d: Driven = { meta, dir, state: initState, offset: 0, answering: new Set(), sending: new Map(), ticks: 0, configuring: 0, toolsSeen: new Set() };
+    const d: Driven = { meta, dir, state: initState, offset: 0, answering: new Set(), sending: new Map(), activeSends: 0, ticks: 0, configuring: 0, toolsSeen: new Set() };
     this.sessions.set(meta.id, d);
     // Fail-closed protocol verification BEFORE catchUp emits any replayed tool calls:
     // indeterminate or mismatched (alive OR dead!) runner.json must NOT dispatch live or expired tool calls.

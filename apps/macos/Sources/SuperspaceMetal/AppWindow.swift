@@ -5875,8 +5875,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         case .selectNewSessionBackend(let idx):
             state.newSessionSheet.selectBackend(at: idx)
             state.markDirty()
-        case .selectNewSessionProfile(let idx):
-            state.newSessionSheet.selectProfile(at: idx)
+        case .selectNewSessionProfile(let name):
+            _ = state.newSessionSheet.selectProfile(named: name)
             state.markDirty()
         case .refreshNewSessionOptions:
             client.fetchStartOptions()

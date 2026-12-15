@@ -750,7 +750,12 @@ export class ThreadSwitchService {
           throw new DriveError(409, 'Cannot lower target segment permission mode safely.');
         }
       } else {
-        await this.driver.configure(priorSegment.sessionId, settingsPatch, req.by);
+        await this.driver.configure(
+          priorSegment.sessionId,
+          settingsPatch,
+          req.by,
+          () => this.assertSourceStillSafe(activeSessionId, activeMode),
+        );
       }
     }
 
@@ -934,6 +939,11 @@ export class ThreadSwitchService {
       clientId: req.clientId,
       handoffFrom: activeSessionId,
       assertBeforeWrite: () => this.assertSourceStillSafe(activeSessionId, permissionMode),
+      assertTargetMode: (effective) => {
+        if (permissionModeRank(effective) > permissionModeRank(permissionMode)) {
+          throw new DriveError(409, 'Target segment permission mode exceeds the active session ceiling.');
+        }
+      },
     };
     const newSessionId = await this.driver.start(startOpts);
 

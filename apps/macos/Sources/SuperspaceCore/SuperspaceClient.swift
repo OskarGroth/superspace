@@ -1104,6 +1104,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             let err = obj?["error"] as? String ?? "HTTP \(status)"
             return (false, err)
         } catch {
+            guard currentHostSwitchGen == expectedHostGen else {
+                return (false, "Host changed")
+            }
             return (false, "Host unreachable")
         }
     }
@@ -2141,6 +2144,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                 return (false, errMsg)
             }
         } catch {
+            guard currentHostSwitchGen == pinnedHostGen else {
+                return (false, "Host changed")
+            }
             setStatusNote("Create session failed", expectedHostGen: pinnedHostGen)
             return (false, "Host unreachable")
         }
@@ -2186,6 +2192,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             setStatusNote("Login: \(errMsg)", expectedHostGen: pinnedHostGen)
             return (false, errMsg)
         } catch {
+            guard currentHostSwitchGen == pinnedHostGen else {
+                return (false, "Host changed")
+            }
             return (false, "Host unreachable")
         }
     }
@@ -2311,6 +2320,10 @@ public final class SuperspaceClient: @unchecked Sendable {
                 return (true, "Opened active segment")
             }
         } catch {
+            guard currentHostSwitchGen == initialHostGen else {
+                cleanupOnMain()
+                return (false, "Host changed")
+            }
             cleanupOnMain(note: "Switch failed: host unreachable")
             return (false, "Host unreachable")
         }
@@ -2388,6 +2401,10 @@ public final class SuperspaceClient: @unchecked Sendable {
                 return (false, errMsg)
             }
         } catch {
+            guard currentHostSwitchGen == initialHostGen else {
+                cleanupOnMain()
+                return (false, "Host changed")
+            }
             cleanupOnMain(note: "Switch failed: host unreachable")
             return (false, "Host unreachable")
         }

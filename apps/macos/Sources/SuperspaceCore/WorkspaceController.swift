@@ -1834,16 +1834,17 @@ public final class WorkspaceController {
                 case .selectNewSessionBackend(let idx):
                     state.newSessionSheet.selectBackend(at: idx)
                     state.markDirty()
-                case .selectNewSessionProfile(let idx):
-                    state.newSessionSheet.selectProfile(at: idx)
+                case .selectNewSessionProfile(let name):
+                    _ = state.newSessionSheet.selectProfile(named: name)
                     state.markDirty()
                 case .refreshNewSessionOptions:
                     client?.fetchStartOptions()
                     client?.fetchQuota()
                 case .openProfileLogin(let name):
                     let apiClient = self.client
+                    let pinnedHostGen = apiClient?.currentHostSwitchGen
                     Task {
-                        _ = await apiClient?.openProfileLogin(name: name)
+                        _ = await apiClient?.openProfileLogin(name: name, expectedHostGen: pinnedHostGen)
                     }
                 case .copyProfileLoginCommand(let cmd):
                     hostDelegate?.copyToClipboard(cmd)

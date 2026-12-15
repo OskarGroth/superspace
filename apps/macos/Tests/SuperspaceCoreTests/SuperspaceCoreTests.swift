@@ -14549,9 +14549,22 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(sheet.canSubmit, "Empty profile refresh must not silently clear missing-profile warning")
         XCTAssertEqual(sheet.missingSelectedProfileName, "work")
 
-        // Explicit user selection of remaining Main profile clears warning and enables submit
+        // Clicking Claude again or switching away to Codex and back to Claude MUST preserve missing-profile warning!
         sheet.syncHostReadiness(backends: backends, profiles: [ProfileOptionModel(name: "main", ready: true)])
-        sheet.selectProfile(at: 0)
+        sheet.selectBackend(at: 0) // click Claude again
+        XCTAssertFalse(sheet.canSubmit, "Re-clicking Claude must not clear missing-profile warning")
+        sheet.selectBackend(at: 1) // switch to Codex (allowed)
+        XCTAssertTrue(sheet.canSubmit)
+        sheet.selectBackend(at: 0) // switch back to Claude (still blocked until explicit profile choice!)
+        XCTAssertFalse(sheet.canSubmit, "Switching away and back to Claude must preserve missing-profile warning")
+        XCTAssertEqual(sheet.missingSelectedProfileName, "work")
+
+        // Name-bound profile selection rejects missing/stale profile names without clearing warning
+        XCTAssertFalse(sheet.selectProfile(named: "work"))
+        XCTAssertFalse(sheet.canSubmit)
+
+        // Explicit user selection of remaining Main profile by name clears warning and enables submit
+        XCTAssertTrue(sheet.selectProfile(named: "main"))
         XCTAssertNil(sheet.missingSelectedProfileName)
         XCTAssertNil(sheet.missingProfileNotice)
         XCTAssertTrue(sheet.canSubmit)
@@ -14605,11 +14618,29 @@ final class SuperspaceCoreTests: XCTestCase {
             ctx: ctxNine, sheet: sheet, hostLabel: "localhost:4317", elapsedTime: 0,
             windowW: 960, windowH: 540, caretBlinkVisible: true, promptFocused: true, folderSearchFocused: false
         )
-        for i in 0..<9 {
-            XCTAssertTrue(resNine.hitRegions.contains { if case .selectNewSessionProfile(i) = $0.action { return true }; return false }, "Profile \(i) of 9 must be reachable")
+        for p in nineProfiles {
+            XCTAssertTrue(resNine.hitRegions.contains { if case .selectNewSessionProfile(p.name) = $0.action { return true }; return false }, "Profile \(p.name) of 9 must be reachable by name")
         }
         let nineSubmit = try XCTUnwrap(resNine.hitRegions.first { if case .submitNewSession = $0.action { return true }; return false })
         XCTAssertLessThanOrEqual(nineSubmit.rectPt.maxY, 540.0, "540pt + 9 profiles + login + error must keep Submit inside window")
+
+        // Case 2b: 540pt, 16 profiles (4 wrapped rows), Browse OPEN, login required, error message -> Submit still <= 540!
+        let sixteenProfiles = (1...16).map { idx in
+            let name = idx == 1 ? "main" : (idx == 16 ? "backup" : "acct-\(idx)")
+            return ProfileOptionModel(name: name, ready: name != "backup", reason: name == "backup" ? "not logged in" : nil, login: name == "backup" ? "claude auth login" : nil)
+        }
+        sheet.reset(folders: sixFolders, activeCwd: sixFolders[0], backends: backends, profiles: sixteenProfiles)
+        sheet.isOpen = true
+        _ = sheet.selectProfile(named: "backup")
+        sheet.folderBrowserOpen = true
+        sheet.errorMessage = "Login required"
+        let ctxSixteen = RenderContext(atlas: atlas, selection: sel)
+        let resSixteen = ModalSheetsView.renderNewSessionSheet(
+            ctx: ctxSixteen, sheet: sheet, hostLabel: "localhost:4317", elapsedTime: 0,
+            windowW: 960, windowH: 540, caretBlinkVisible: true, promptFocused: false, folderSearchFocused: true
+        )
+        let sixteenSubmit = try XCTUnwrap(resSixteen.hitRegions.first { if case .submitNewSession = $0.action { return true }; return false })
+        XCTAssertLessThanOrEqual(sixteenSubmit.rectPt.maxY, 540.0, "540pt + 4 profile rows + Browse open + login + error must keep Submit inside window")
 
         // Case 3: 640pt, 6 profiles, login required, multiple folders -> Submit <= 640
         sheet.reset(folders: sixFolders, activeCwd: sixFolders[0], backends: backends, profiles: sixProfiles)
@@ -14851,6 +14882,10 @@ final class SuperspaceCoreTests: XCTestCase {
         let loginStale = await client.openProfileLogin(name: "work", expectedHostGen: staleHostGen)
         XCTAssertFalse(loginStale.ok)
         XCTAssertEqual(loginStale.message, "Host changed")
+        let switchStale = await client.switchThread(sessionId: "s-main", targetBackend: "codex", expectedHostGen: staleHostGen)
+        XCTAssertFalse(switchStale.ok)
+        XCTAssertEqual(switchStale.message, "Host changed")
+        XCTAssertTrue(stub.switchPosts.isEmpty)
 
         // 2. Failed /segments preflight (500) fails CLOSED (must NOT POST /switch)
         stub.segmentsStatus = 500
@@ -14906,18 +14941,52 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertEqual(stub.switchPosts.count, 1)
         XCTAssertTrue(stub.switchPosts[0].body.contains(#""expectedActiveSessionId":"s-main""#), "POST /switch must include expectedActiveSessionId")
 
-        // 5. Controller rejects carryOverActiveThread when sourceSessionId != activeSessionId or liveLimit is absent
+        // 5. Independent controller rejection tests: (a) wrong sourceSessionId with valid liveLimit, (b) nil liveLimit with valid sourceSessionId
         let controller = WorkspaceController(
             state: state, client: client, selection: NativeTextSelectionController(),
             commandPalette: CommandPaletteController(), chatVirtualizer: ChatVirtualizer(),
             terminalProvider: StubTerminalProvider()
         )
         await MainActor.run {
+            state.startOptions = StartOptionsModel(
+                folders: ["/tmp/ss"],
+                backends: [BackendOptionModel(id: "claude", ready: true, reason: nil), BackendOptionModel(id: "codex", ready: true, reason: nil)],
+                profiles: [ProfileOptionModel(name: "main", ready: true)]
+            )
+            state.providerQuotas = [
+                ProviderQuotaModel(backend: "claude", profile: nil, status: "limited", remainingPercent: 0),
+                ProviderQuotaModel(backend: "codex", profile: nil, status: "ok", remainingPercent: 90)
+            ]
+            // (a) Wrong sourceSessionId rejected even when liveLimit & candidate are valid
             state.activeSessionId = "s-main"
-            state.liveLimit = nil
+            state.liveLimit = "Usage limit reached"
             controller.handle(action: .carryOverActiveThread(sourceSessionId: "s-other", backend: "codex", profile: nil))
             XCTAssertFalse(state.threadSwitchInFlightSessionIds.contains("s-main"))
             XCTAssertFalse(state.threadSwitchInFlightSessionIds.contains("s-other"))
+
+            // (b) Missing liveLimit rejected even when sourceSessionId & candidate match
+            state.liveLimit = nil
+            controller.handle(action: .carryOverActiveThread(sourceSessionId: "s-main", backend: "codex", profile: nil))
+            XCTAssertFalse(state.threadSwitchInFlightSessionIds.contains("s-main"))
         }
+
+        // 6. Real host switch mid-flight aborts switchThread before POST /switch
+        stub.segmentsDelayMs = 60
+        stub.segmentsBody = #"{"activeSessionId":"s-main"}"#
+        let resReserve4 = client.tryReserveThreadSwitch(sessionId: "s-main")
+        XCTAssertTrue(resReserve4.reserved)
+        let hostSwitchRaceTask = Task {
+            await client.switchThread(
+                sessionId: "s-main", targetBackend: "codex",
+                expectedHostGen: resReserve4.hostGen, expectedSelectionGen: resReserve4.selectionGen
+            )
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        // Switch host to a different loopback port while /segments is still delayed
+        _ = await client.switchHostAndPair(hostURLString: "http://127.0.0.1:1", secretInput: "")
+        let hostRaceRes = await hostSwitchRaceTask.value
+        XCTAssertFalse(hostRaceRes.ok)
+        XCTAssertEqual(hostRaceRes.message, "Host changed")
+        XCTAssertEqual(stub.switchPosts.count, 1, "Mid-flight host switch must prevent any POST /switch on the old or new host")
     }
 }

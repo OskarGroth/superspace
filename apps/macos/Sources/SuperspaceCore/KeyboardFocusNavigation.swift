@@ -520,7 +520,7 @@ public enum KeyboardFocusNavigator {
         case .navigateLocalDir(let p): return "ns-nav-\(p)"
         case .selectLocalDirAsFolder(let p): return "ns-use-\(p)"
         case .selectNewSessionBackend(let i): return "ns-backend-\(i)"
-        case .selectNewSessionProfile(let i): return "ns-profile-\(i)"
+        case .selectNewSessionProfile(let name): return "ns-profile-\(name)"
         case .refreshNewSessionOptions: return "ns-refresh-options"
         case .openProfileLogin(let p): return "ns-open-login-\(p)"
         case .copyProfileLoginCommand: return "ns-copy-login"

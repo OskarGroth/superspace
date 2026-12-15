@@ -10,6 +10,7 @@ import type {
   Entry,
   LiveState,
   PendingRequest,
+  PermissionMode,
   SessionSettings,
 } from '../shared/types.ts';
 import { Db } from '../server/db.ts';
@@ -72,6 +73,8 @@ class MockDriver implements ThreadSwitchDriver {
   private seq = 1;
   startDelayMs = 0;
   sendDelayMs = 0;
+  simulatedStartEffectiveMode?: PermissionMode;
+  simulatedSendEffectiveMode?: PermissionMode;
 
   seed(opts: {
     id: string;
@@ -140,6 +143,9 @@ class MockDriver implements ThreadSwitchDriver {
       await new Promise((r) => setTimeout(r, this.startDelayMs));
     }
     opts.assertBeforeWrite?.();
+    if (this.simulatedStartEffectiveMode) {
+      opts.assertTargetMode?.(this.simulatedStartEffectiveMode);
+    }
     this.startCalls.push(opts);
     const id = `sess-${opts.backend ?? 'claude'}-${this.seq++}`;
     const entries: Entry[] = [];
@@ -166,7 +172,7 @@ class MockDriver implements ThreadSwitchDriver {
     by?: string,
     clientId?: string,
     _attachments?: unknown[],
-    opts?: { assertBeforeWrite?: () => void },
+    opts?: { assertBeforeWrite?: () => void; assertTargetMode?: (effective: PermissionMode) => void },
   ): Promise<void> {
     const s = this.sessions.get(id);
     if (!s) throw new DriveError(404, 'Not found');
@@ -174,6 +180,9 @@ class MockDriver implements ThreadSwitchDriver {
       await new Promise((r) => setTimeout(r, this.sendDelayMs));
     }
     opts?.assertBeforeWrite?.();
+    if (this.simulatedSendEffectiveMode) {
+      opts?.assertTargetMode?.(this.simulatedSendEffectiveMode);
+    }
     this.sendCalls.push({ sessionId: id, text, by, clientId });
     // Simulate real runner transcripts recording the sent delta brief into the resumed session.
     s.entries.push({ id: `${id}-delta-${s.entries.length}`, kind: 'user', text, images: 0 });
@@ -1080,5 +1089,72 @@ describe('ThreadSwitchService', () => {
     );
     assert.equal(driver.sendCalls.length, 0);
     assert.equal(service.getState('s-race')?.activeSessionId, hop1.activeSessionId);
+  });
+
+  it('enforces assertTargetMode on both new-segment and reused-segment switches and passes assertBeforeSpawn into configure()', async () => {
+    const { driver, service } = createHarness();
+    const root = driver.seed({
+      id: 's-plan',
+      cwd: '/repo/plan',
+      backend: 'claude',
+      settings: { permissionMode: 'plan' },
+      live: { permissionMode: 'plan' },
+      entries: [{ id: 'u1', kind: 'user', text: 'Audit only', images: 0 }],
+    });
+
+    // 1. New-segment retry where existing runner has broader effective mode ('acceptEdits') must be rejected by assertTargetMode
+    driver.simulatedStartEffectiveMode = 'acceptEdits';
+    await assert.rejects(
+      () =>
+        service.switchBackend({
+          sessionId: 's-plan',
+          targetBackend: 'codex',
+          expectedActiveSessionId: 's-plan',
+          clientId: 'ceil-new-1',
+          by: 'oskar',
+        }),
+      (err: unknown) => err instanceof DriveError && err.status === 409,
+    );
+    assert.equal(driver.startCalls.length, 0);
+    driver.simulatedStartEffectiveMode = undefined;
+
+    // 2. Succeed under 'plan', then lower root and test configure() receiving assertBeforeSpawn guard
+    const hop1 = await service.switchBackend({
+      sessionId: 's-plan',
+      targetBackend: 'codex',
+      expectedActiveSessionId: 's-plan',
+      clientId: 'ceil-ok-2',
+      by: 'oskar',
+    });
+    const codexSess = driver.sessions.get(hop1.activeSessionId)!;
+    // Raise root back to acceptEdits so switching back triggers configure() downgrade with assertBeforeSpawn
+    root.meta.settings = { permissionMode: 'acceptEdits' };
+    root.live.permissionMode = 'acceptEdits';
+
+    let receivedGuard: (() => void) | undefined;
+    (driver as unknown as Record<string, unknown>).configure = async (
+      _id: string,
+      _settings: Record<string, unknown>,
+      _by?: string,
+      assertBeforeSpawn?: () => void,
+    ) => {
+      receivedGuard = assertBeforeSpawn;
+      // Simulate source becoming busy right before replacement spawn -> guard must throw 409!
+      codexSess.busySync = true;
+      assertBeforeSpawn?.();
+    };
+    await assert.rejects(
+      () =>
+        service.switchBackend({
+          sessionId: hop1.activeSessionId,
+          targetBackend: 'claude',
+          expectedActiveSessionId: hop1.activeSessionId,
+          clientId: 'ceil-cfg-3',
+          by: 'oskar',
+        }),
+      (err: unknown) => err instanceof DriveError && err.status === 409,
+    );
+    assert.equal(typeof receivedGuard, 'function');
+    assert.equal(driver.sendCalls.length, 0);
   });
 });

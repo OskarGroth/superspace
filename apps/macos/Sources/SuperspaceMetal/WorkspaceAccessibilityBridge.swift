@@ -1327,10 +1327,11 @@ final class WorkspaceAccessibilityBridge {
             let backends = state.newSessionSheet.backends
             if idx >= 0 && idx < backends.count { return "Backend: \(backends[idx].label)" }
             return "Select Backend"
-        case .selectNewSessionProfile(let idx):
-            let profiles = state.newSessionSheet.profiles
-            if idx >= 0 && idx < profiles.count { return "Profile: \(profiles[idx].displayLabel)" }
-            return "Select Profile"
+        case .selectNewSessionProfile(let name):
+            if let p = state.newSessionSheet.profiles.first(where: { $0.name == name }) {
+                return "Profile: \(p.displayLabel)"
+            }
+            return "Profile: \(name)"
         case .refreshNewSessionOptions:
             return "Check login readiness again"
         case .openProfileLogin(let name):

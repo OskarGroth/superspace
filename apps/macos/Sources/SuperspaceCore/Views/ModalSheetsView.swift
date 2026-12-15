@@ -341,8 +341,8 @@ public struct NewSessionSheetState {
             return
         }
         selectedBackendIndex = max(0, min(backends.count - 1, index))
-        missingSelectedProfileName = nil
-        missingProfileNotice = nil
+        // Keep `missingSelectedProfileName` / `missingProfileNotice` intact so clicking Claude again
+        // or switching away and back never silently clears a disappeared Claude profile warning.
         errorMessage = nil
     }
 
@@ -355,6 +355,20 @@ public struct NewSessionSheetState {
         missingSelectedProfileName = nil
         missingProfileNotice = nil
         errorMessage = nil
+    }
+
+    /// Selects a Claude profile by stable name (immune to background refresh reordering/removal).
+    /// Returns false without clearing any missing-profile warning if that profile no longer exists.
+    @discardableResult
+    public mutating func selectProfile(named name: String) -> Bool {
+        guard let idx = profiles.firstIndex(where: { $0.name == name }) else {
+            return false
+        }
+        selectedProfileIndex = idx
+        missingSelectedProfileName = nil
+        missingProfileNotice = nil
+        errorMessage = nil
+        return true
     }
 
     public mutating func syncHostReadiness(backends hostBackends: [BackendOptionModel], profiles hostProfiles: [ProfileOptionModel]) {
@@ -1252,7 +1266,7 @@ public enum ModalSheetHitAction: Equatable, Sendable {
     case navigateLocalDir(String)
     case selectLocalDirAsFolder(String)
     case selectNewSessionBackend(Int)
-    case selectNewSessionProfile(Int)
+    case selectNewSessionProfile(String)
     case refreshNewSessionOptions
     case openProfileLogin(String)
     case copyProfileLoginCommand(String)
@@ -1326,38 +1340,47 @@ public enum ModalSheetsView {
             && (sheet.profiles.count > 1 || (sheet.missingSelectedProfileName != nil && !sheet.profiles.isEmpty)))
         let readinessBlocker = sheet.selectedReadinessBlocker
 
-        // Pre-measure exact multi-row chip placement so height and rendering are always 100% identical for any profile count.
+        // Pre-measure exact multi-row chip placement using `UIPrimitives.drawQuietChip`'s exact 11.5pt metrics.
         struct ProfileChipSlot {
             let index: Int
+            let name: String
             let xOffset: Float
             let yOffset: Float
             let maxW: Float
             let label: String
         }
-        var wrappedProfileSlots: [ProfileChipSlot] = []
-        let measuredProfileContentH: Float = {
-            guard showProfileRow else { return 0 }
-            if sheet.profiles.count <= 4 { return 32 }
+        func layoutProfileChips(rowStep: Float, chipH: Float) -> (slots: [ProfileChipSlot], height: Float) {
+            guard showProfileRow else { return ([], 0) }
+            if sheet.profiles.count <= 4 { return ([], 32) }
+            var slots: [ProfileChipSlot] = []
+            slots.reserveCapacity(sheet.profiles.count)
             var px: Float = 0
             var py: Float = 2
             var rows = 1
             for (idx, p) in sheet.profiles.enumerated() {
                 let chipLabel = p.ready ? p.displayLabel : "\(p.displayLabel)!"
-                let textW = Float(atlas.measureWidth(text: chipLabel, role: .medium, sizePt: 11.2))
-                let chipW = min(116, max(44, textW + 20))
+                let isSelected = (idx == sheet.selectedProfileIndex && sheet.missingSelectedProfileName == nil)
+                let role: FontRole = isSelected ? .semibold : .medium
+                let fitted = atlas.truncateSingleLine(text: chipLabel, role: role, sizePt: 11.5, maxWidthPt: CGFloat(116 - 20))
+                let textW = Float(atlas.measureWidth(text: fitted, role: role, sizePt: 11.5))
+                let chipW = min(116, max(24, textW + 20))
                 if px > 0 && (px + chipW) > innerW {
                     px = 0
-                    py += 30
+                    py += rowStep
                     rows += 1
                 }
-                let availW = min(116, max(44, innerW - px))
-                wrappedProfileSlots.append(ProfileChipSlot(index: idx, xOffset: px, yOffset: py, maxW: availW, label: chipLabel))
-                px += min(availW, max(44, textW + 20)) + 6
+                let availW = min(116, max(24, innerW - px))
+                let actualW = min(availW, chipW)
+                slots.append(ProfileChipSlot(index: idx, name: p.name, xOffset: px, yOffset: py, maxW: availW, label: chipLabel))
+                px += actualW + 6
             }
-            return Float(rows) * 26 + Float(max(0, rows - 1)) * 4 + 4
-        }()
+            let totalH = Float(rows) * chipH + Float(max(0, rows - 1)) * max(2, rowStep - chipH) + 2
+            return (slots, totalH)
+        }
 
-        // Compute spacious height first; switch to compact layout whenever spacious height exceeds available window height.
+        let spaciousProfileLayout = layoutProfileChips(rowStep: 28, chipH: 24)
+
+        // Compute spacious height first; switch to compact / tight-compact layout whenever height exceeds available window height.
         let maxSheetH: Float = max(320, windowH - 24)
         let spaciousHeaderH: Float = subtitle != nil ? 62 : 52
         let spaciousFolderBlockH: Float = 20 + 34 + (sheet.folderBrowserOpen ? (8 + 196) : (sheet.folders.count > 1 ? 32 : 0))
@@ -1365,7 +1388,7 @@ public enum ModalSheetsView {
         let spaciousSheetH: Float = spaciousHeaderH + 14
             + spaciousFolderBlockH + 14
             + (20 + 32) + 14
-            + (showProfileRow ? (20 + measuredProfileContentH + 14) : 0)
+            + (showProfileRow ? (20 + spaciousProfileLayout.height + 14) : 0)
             + (readinessBlocker != nil ? (spaciousReadinessH + 14) : 0)
             + (20 + 32) + 14
             + (20 + 74 + 12)
@@ -1373,25 +1396,45 @@ public enum ModalSheetsView {
             + 54
         let compactForHeight = spaciousSheetH > maxSheetH
 
-        let hasQuickFolderChips = sheet.folders.count > 1 && !compactForHeight
-        let headerH: Float = subtitle != nil ? (compactForHeight ? 44 : 62) : (compactForHeight ? 38 : 52)
-        let bodyPadTop: Float = compactForHeight ? 6 : 14
-        let labelH: Float = compactForHeight ? 16 : 20
-        let folderBarH: Float = compactForHeight ? 26 : 34
-        let sectionGap: Float = compactForHeight ? 5 : 14
-        let segH: Float = compactForHeight ? 28 : 32
-        let backendBlockH: Float = labelH + segH
-        let profileContentH: Float = showProfileRow ? ((sheet.profiles.count <= 4) ? segH : measuredProfileContentH) : 0
-        let profileBlockH: Float = showProfileRow ? (labelH + profileContentH) : 0
-        let readinessBlockH: Float = (readinessBlocker != nil) ? ((readinessBlocker?.loginCommand != nil) ? (compactForHeight ? 40 : 54) : (compactForHeight ? 24 : 28)) : 0
-        let modeBlockH: Float = labelH + segH
-        let promptPadBot: Float = compactForHeight ? 5 : 12
-        let errorBlockH: Float = hasError ? (compactForHeight ? 16 : 20) : 0
-        let footerH: Float = compactForHeight ? 40 : 54
+        // Measure standard compact height to determine if tight-compact density is needed (e.g., 4+ profile rows + Browse + login + error at 540pt).
+        let compactProfileLayout = layoutProfileChips(rowStep: 26, chipH: 24)
+        let stdCompactHeaderH: Float = subtitle != nil ? 50 : 38
+        let stdCompactFixedH: Float = stdCompactHeaderH + 6
+            + (16 + 26 + (sheet.folderBrowserOpen ? 6 : 0)) + 5
+            + (16 + 28) + 5
+            + (showProfileRow ? (16 + ((sheet.profiles.count <= 4) ? 28 : compactProfileLayout.height) + 5) : 0)
+            + (readinessBlocker != nil ? (((readinessBlocker?.loginCommand != nil) ? 40 : 24) + 5) : 0)
+            + (16 + 28) + 5
+            + (16 + 5)
+            + (hasError ? 16 : 0)
+            + 40
+        let minFlexNeeded: Float = sheet.folderBrowserOpen ? (28 + 54) : 30
+        let tightCompact = compactForHeight && (stdCompactFixedH + minFlexNeeded > maxSheetH)
 
+        let hasQuickFolderChips = sheet.folders.count > 1 && !compactForHeight
+        let headerH: Float = subtitle != nil ? (compactForHeight ? 50 : 62) : (compactForHeight ? 38 : 52)
+        let bodyPadTop: Float = tightCompact ? 4 : (compactForHeight ? 6 : 14)
+        let labelH: Float = tightCompact ? 14 : (compactForHeight ? 16 : 20)
+        let folderBarH: Float = tightCompact ? 24 : (compactForHeight ? 26 : 34)
+        let sectionGap: Float = tightCompact ? 4 : (compactForHeight ? 5 : 14)
+        let segH: Float = tightCompact ? 24 : (compactForHeight ? 28 : 32)
+        let backendBlockH: Float = labelH + segH
+        let activeProfileLayout = compactForHeight ? compactProfileLayout : spaciousProfileLayout
+        let wrappedProfileSlots = activeProfileLayout.slots
+        let profileContentH: Float = showProfileRow ? ((sheet.profiles.count <= 4) ? segH : activeProfileLayout.height) : 0
+        let profileBlockH: Float = showProfileRow ? (labelH + profileContentH) : 0
+        let readinessBlockH: Float = (readinessBlocker != nil)
+            ? ((readinessBlocker?.loginCommand != nil) ? (tightCompact ? 36 : (compactForHeight ? 40 : 54)) : (compactForHeight ? 22 : 28))
+            : 0
+        let modeBlockH: Float = labelH + segH
+        let promptPadBot: Float = tightCompact ? 4 : (compactForHeight ? 5 : 12)
+        let errorBlockH: Float = hasError ? (tightCompact ? 14 : (compactForHeight ? 16 : 20)) : 0
+        let footerH: Float = tightCompact ? 36 : (compactForHeight ? 40 : 54)
+
+        let folderBoxGap: Float = tightCompact ? 4 : (compactForHeight ? 6 : 8)
         let fixedWithoutFlexH: Float = headerH
             + bodyPadTop
-            + (labelH + folderBarH + (sheet.folderBrowserOpen ? 6 : (hasQuickFolderChips ? 32 : 0))) + sectionGap
+            + (labelH + folderBarH + (sheet.folderBrowserOpen ? folderBoxGap : (hasQuickFolderChips ? 32 : 0))) + sectionGap
             + backendBlockH + sectionGap
             + (showProfileRow ? (profileBlockH + sectionGap) : 0)
             + (readinessBlocker != nil ? (readinessBlockH + sectionGap) : 0)
@@ -1400,7 +1443,7 @@ public enum ModalSheetsView {
             + errorBlockH
             + footerH
 
-        let flexBudget: Float = max(30, maxSheetH - fixedWithoutFlexH)
+        let flexBudget: Float = max(24, maxSheetH - fixedWithoutFlexH)
         let browserListH: Float
         let promptWellH: Float
         if !compactForHeight {
@@ -1408,15 +1451,15 @@ public enum ModalSheetsView {
             promptWellH = 74
         } else if sheet.folderBrowserOpen {
             // Split remaining budget cleanly between prompt well and scrollable folder browser.
-            let desiredPrompt: Float = min(42, max(28, flexBudget * 0.30))
-            promptWellH = desiredPrompt
-            browserListH = min(196, max(54, flexBudget - promptWellH))
+            let desiredPrompt: Float = min(42, max(24, flexBudget * 0.32))
+            promptWellH = min(desiredPrompt, max(24, flexBudget - 44))
+            browserListH = min(196, max(44, flexBudget - promptWellH))
         } else {
             browserListH = 0
-            promptWellH = min(74, max(30, flexBudget))
+            promptWellH = min(74, max(26, flexBudget))
         }
 
-        let folderBlockH: Float = labelH + folderBarH + (sheet.folderBrowserOpen ? ((compactForHeight ? 6 : 8) + browserListH) : (hasQuickFolderChips ? 32 : 0))
+        let folderBlockH: Float = labelH + folderBarH + (sheet.folderBrowserOpen ? (folderBoxGap + browserListH) : (hasQuickFolderChips ? 32 : 0))
         let promptBlockH: Float = labelH + promptWellH + promptPadBot
 
         let sheetH: Float = headerH
@@ -1589,11 +1632,11 @@ public enum ModalSheetsView {
         var renderedFolderListH: Float = 168
         if sheet.folderBrowserOpen {
             // Inline pure-Metal Directory & Workspace Browser (works over Tailscale & localhost)
-            let boxY = cy + folderBarH + (compactForHeight ? 6 : 8)
+            let boxY = cy + folderBarH + folderBoxGap
             let boxH = browserListH
-            let headerStripH: Float = compactForHeight ? 24 : 28
+            let headerStripH: Float = tightCompact ? 20 : (compactForHeight ? 24 : 28)
             let listY = boxY + headerStripH
-            let listH = max(30, boxH - headerStripH)
+            let listH = max(24, boxH - headerStripH)
             renderedFolderListH = listH
             let isRemoteHost = hostLabel.hasSuffix(".ts.net")
 
@@ -1820,7 +1863,7 @@ public enum ModalSheetsView {
                     let p = sheet.profiles[idx]
                     hits.append(ModalSheetHitRegion(
                         rectPt: rect,
-                        action: .selectNewSessionProfile(idx),
+                        action: .selectNewSessionProfile(p.name),
                         controlKey: "modal:ns-profile-\(p.name)",
                         accessibilityLabel: "Profile: \(p.displayLabel)\(p.ready ? "" : " (not logged in)")",
                         semantics: .radioOption(selected: idx == sheet.selectedProfileIndex && sheet.missingSelectedProfileName == nil, groupId: "ns-profile")
@@ -1843,7 +1886,7 @@ public enum ModalSheetsView {
                     )
                     hits.append(ModalSheetHitRegion(
                         rectPt: chipRect,
-                        action: .selectNewSessionProfile(slot.index),
+                        action: .selectNewSessionProfile(slot.name),
                         controlKey: "modal:ns-profile-\(p.name)",
                         accessibilityLabel: "Profile: \(p.displayLabel)\(p.ready ? "" : " (not logged in)")",
                         semantics: .radioOption(selected: isSelected, groupId: "ns-profile")
