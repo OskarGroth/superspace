@@ -3817,15 +3817,22 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    /// Pushes the user's explicit Embodied Desktop settings (`allowDesktopMode`, `mlxPointerEnabled`,
+    /// Pushes explicit partial Embodied Desktop settings (`allowDesktopMode`, `mlxPointerEnabled`,
     /// loopback-validated `mlxPointerURL`) to the Superspace Host (`PATCH /api/desktop/settings`).
+    /// Only non-nil fields are included in the JSON patch so toggling one field never clobbers another.
     public func updateDesktopSettings(
-        allowDesktopMode: Bool,
-        mlxPointerEnabled: Bool = false,
-        mlxPointerURL: String = "",
+        allowDesktopMode: Bool? = nil,
+        mlxPointerEnabled: Bool? = nil,
+        mlxPointerURL: String? = nil,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
-        let sanitizedURL = DesktopLoopbackURLValidator.normalizedURLString(mlxPointerURL) ?? ""
+        let sanitizedURL: String? = mlxPointerURL.map {
+            DesktopLoopbackURLValidator.normalizedURLString($0) ?? ""
+        }
+        guard allowDesktopMode != nil || mlxPointerEnabled != nil || sanitizedURL != nil else {
+            completion?(true)
+            return
+        }
         Task { [weak self] in
             guard let self else {
                 completion?(false)
@@ -3839,11 +3846,16 @@ public final class SuperspaceClient: @unchecked Sendable {
                 completion?(false)
                 return
             }
-            let body: [String: Any] = [
-                "allowDesktopMode": allowDesktopMode,
-                "mlxPointerEnabled": mlxPointerEnabled,
-                "mlxPointerURL": sanitizedURL
-            ]
+            var body: [String: Any] = [:]
+            if let allowDesktopMode {
+                body["allowDesktopMode"] = allowDesktopMode
+            }
+            if let mlxPointerEnabled {
+                body["mlxPointerEnabled"] = mlxPointerEnabled
+            }
+            if let sanitizedURL {
+                body["mlxPointerURL"] = sanitizedURL
+            }
             let req = self.makeAuthenticatedPatch(url: url, body: body)
             do {
                 let (_, response) = try await reqSession.data(for: req)

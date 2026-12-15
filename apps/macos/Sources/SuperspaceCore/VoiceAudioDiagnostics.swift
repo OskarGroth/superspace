@@ -501,7 +501,10 @@ public enum VoicePendingApprovalClassifier {
         "no", "nope", "nah", "deny", "decline", "reject", "cancel", "stop", "abort",
         "dont", "do not", "never mind", "nevermind", "skip", "dismiss", "no thanks",
         "no thank you", "dont do that", "do not do that", "dont do it", "do not do it",
-        "dont allow", "do not allow", "no dont", "no deny", "no cancel", "no stop",
+        "dont allow", "do not allow", "dont approve", "do not approve",
+        "never allow", "never approve", "dont confirm", "do not confirm",
+        "dont accept", "do not accept", "dont grant", "do not grant",
+        "not now", "no way", "no dont", "no deny", "no cancel", "no stop",
         "deny it", "reject it", "cancel it", "cancel that", "stop that", "skip it"
     ]
 
@@ -519,7 +522,7 @@ public enum VoicePendingApprovalClassifier {
     ]
 
     private static let declineLeadTokens: Set<String> = [
-        "no", "nope", "nah", "dont", "never", "deny", "decline", "reject", "cancel", "stop"
+        "no", "nope", "nah", "dont", "not", "never", "deny", "decline", "reject", "cancel", "stop"
     ]
 
     public static func classify(_ utterance: String) -> Intent {
@@ -540,25 +543,34 @@ public enum VoicePendingApprovalClassifier {
             "why", "what", "how", "where", "when", "who", "which", "can", "could", "would", "should"
         ].contains(tokens[0])
 
-        // 1. Explicit decline/cancel (always fail-closed safe!)
+        let hasNegation: Bool = {
+            if declineLeadTokens.contains(tokens[0]) { return true }
+            if tokens.contains("dont") || tokens.contains("never") || tokens.contains("not") {
+                return true
+            }
+            return false
+        }()
+
+        // 1. Explicit decline / negated approval ("no", "deny", "do not approve", "don't allow", "never approve")
+        //    ALWAYS checked BEFORE positive approval keywords so negations fail closed as `.decline`!
         if !isQuestion && tokens.count <= 5 {
             if declinePhrases.contains(normalized) {
                 return .decline
             }
-            if declineLeadTokens.contains(tokens[0]) && tokens.count <= 3 {
+            if hasNegation && (tokens.count <= 3 || tokens.contains(where: { approvalKeywords.contains($0) })) {
                 return .decline
             }
         }
 
         // 2. Spoken approval attempts (HARD SECURITY INVARIANT: NEVER auto-approve!)
-        if !isQuestion && tokens.count <= 5 {
+        if !isQuestion && !hasNegation && tokens.count <= 5 {
             if approvalPhrases.contains(normalized) {
                 return .approvalAttempt
             }
-            if tokens.contains(where: { approvalKeywords.contains($0) }) && !declineLeadTokens.contains(tokens[0]) {
+            if tokens.contains(where: { approvalKeywords.contains($0) }) {
                 return .approvalAttempt
             }
-            if VoicePulseCommand.isDisallowedApprovalUtterance(trimmed) && !declineLeadTokens.contains(tokens[0]) {
+            if VoicePulseCommand.isDisallowedApprovalUtterance(trimmed) {
                 return .approvalAttempt
             }
         }
@@ -568,9 +580,10 @@ public enum VoicePendingApprovalClassifier {
     }
 }
 
-/// Pure-Swift watchdog policy for dead microphone taps (2.0s) and AEC-silent-ASR self-healing (2.0s cumulative >= 0.08).
+/// Pure-Swift watchdog policy for dead/stalled microphone taps and AEC-silent-ASR self-healing (2.0s cumulative >= 0.08).
 public enum VoiceAudioWatchdogPolicy {
     public static let deadTapTimeoutSeconds: Double = 2.0
+    public static let stalledTapTimeoutSeconds: Double = 1.5
     public static let deadTapErrorMessage: String = "No microphone input detected — check input device"
     public static let aecSilentSpeechLevelThreshold: Float = 0.08
     public static let aecSilentASRTimeoutSeconds: Double = 2.0
@@ -587,13 +600,44 @@ public enum VoiceAudioWatchdogPolicy {
         isHardwareAECActive: Bool,
         aecDisabledForSession: Bool
     ) -> DeadTapAction {
-        guard buffersReceivedCount == 0, elapsedSinceEngineStart >= deadTapTimeoutSeconds else {
+        evaluateTapHealth(
+            elapsedSinceEngineStart: elapsedSinceEngineStart,
+            buffersReceivedCount: buffersReceivedCount,
+            elapsedSinceLastBuffer: nil,
+            isHardwareAECActive: isHardwareAECActive,
+            aecDisabledForSession: aecDisabledForSession
+        )
+    }
+
+    /// Evaluates both initial dead-tap (0 buffers after 2.0s) AND post-start tap stall (> 1.5s since last buffer).
+    public static func evaluateTapHealth(
+        elapsedSinceEngineStart: Double,
+        buffersReceivedCount: Int,
+        elapsedSinceLastBuffer: Double?,
+        isHardwareAECActive: Bool,
+        aecDisabledForSession: Bool
+    ) -> DeadTapAction {
+        let initialDead = (buffersReceivedCount == 0 && elapsedSinceEngineStart >= deadTapTimeoutSeconds)
+        let postStartStalled: Bool = {
+            guard buffersReceivedCount > 0, let sinceLast = elapsedSinceLastBuffer else { return false }
+            return sinceLast > stalledTapTimeoutSeconds
+        }()
+        guard initialDead || postStartStalled else {
             return .none
         }
         if isHardwareAECActive && !aecDisabledForSession {
             return .fallbackDisableAEC
         }
         return .failNoInput(message: deadTapErrorMessage)
+    }
+
+    /// True if a running engine has received a live audio buffer recently enough to treat a
+    /// CoreAudio configuration-change notification as benign (not stalled).
+    public static func isCaptureBufferFresh(
+        buffersReceivedCount: Int,
+        elapsedSinceLastBuffer: Double
+    ) -> Bool {
+        buffersReceivedCount > 0 && elapsedSinceLastBuffer >= 0 && elapsedSinceLastBuffer <= stalledTapTimeoutSeconds
     }
 
     /// Accumulates cumulative speech energy while `smoothedLevel >= 0.08` with NO decay between words.
@@ -607,5 +651,39 @@ public enum VoiceAudioWatchdogPolicy {
             currentCumulativeSeconds += max(0, tickSeconds)
         }
         return currentCumulativeSeconds >= aecSilentASRTimeoutSeconds
+    }
+}
+
+/// Pure-Swift policy determining whether Voice Mode must hard-gate microphone buffers, delayed ASR callbacks,
+/// and watchdog auto-commit while TTS is speaking without active Shared-AEC cancellation.
+public enum VoiceEchoGatePolicy {
+    public static let acousticTailSeconds: Double = 0.65
+
+    public static func isNonAECHardGateActive(
+        continuousMode: Bool,
+        isTTSPlaybackActive: Bool,
+        now: Double,
+        ttsAcousticTailUntil: Double,
+        isHardwareAECActive: Bool,
+        ttsUsingSharedAEC: Bool
+    ) -> Bool {
+        guard continuousMode else { return false }
+        let ttsGuarded = isTTSPlaybackActive || now < ttsAcousticTailUntil
+        return ttsGuarded && (!isHardwareAECActive || !ttsUsingSharedAEC)
+    }
+
+    /// Computes the acoustic tail expiry timestamp when TTS playback ends (`active == false`).
+    /// After a genuine Shared-AEC barge-in (`bargeInFired && isHardwareAECActive && ttsUsingSharedAEC`),
+    /// returns `0` so zero milliseconds of the user's interrupting sentence are muted.
+    public static func tailExpiryOnPlaybackEnd(
+        now: Double,
+        bargeInFiredForUtterance: Bool,
+        isHardwareAECActive: Bool,
+        ttsUsingSharedAEC: Bool
+    ) -> Double {
+        if bargeInFiredForUtterance && isHardwareAECActive && ttsUsingSharedAEC {
+            return 0
+        }
+        return now + acousticTailSeconds
     }
 }

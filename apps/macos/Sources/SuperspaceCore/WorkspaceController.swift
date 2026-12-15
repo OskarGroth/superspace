@@ -3288,24 +3288,18 @@ public final class WorkspaceController {
             hostDelegate?.openDesktopPermissionsCoach()
 
         case .setAllowDesktopMode(let enabled):
+            state.desktopSettingsMutationGen &+= 1
             state.allowDesktopMode = enabled
             state.currentPreferences.save(to: preferencesURL)
-            client?.updateDesktopSettings(
-                allowDesktopMode: enabled,
-                mlxPointerEnabled: state.mlxPointerEnabled,
-                mlxPointerURL: state.mlxPointerURL
-            )
+            client?.updateDesktopSettings(allowDesktopMode: enabled)
             state.onDesktopSettingsChanged?(enabled)
             state.markDirty()
 
         case .setMLXPointerEnabled(let enabled):
+            state.desktopSettingsMutationGen &+= 1
             state.mlxPointerEnabled = enabled
             state.currentPreferences.save(to: preferencesURL)
-            client?.updateDesktopSettings(
-                allowDesktopMode: state.allowDesktopMode,
-                mlxPointerEnabled: enabled,
-                mlxPointerURL: state.mlxPointerURL
-            )
+            client?.updateDesktopSettings(mlxPointerEnabled: enabled)
             state.onDesktopSettingsChanged?(state.allowDesktopMode)
             state.markDirty()
 

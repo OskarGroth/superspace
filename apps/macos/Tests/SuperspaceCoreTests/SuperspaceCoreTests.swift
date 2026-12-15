@@ -16500,4 +16500,165 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(parsedSettings.mlxPointerEnabled)
         XCTAssertEqual(parsedSettings.mlxPointerURL, "http://127.0.0.1:8123")
     }
+
+    func testVoiceEchoGateNegatedDeclineTapStallAndDesktopMutationGen() throws {
+        // 1. Negated approval phrases MUST classify as .decline (fail-closed!), NEVER .approvalAttempt
+        for phrase in [
+            "do not approve",
+            "don't approve",
+            "do not allow",
+            "don't allow",
+            "never approve",
+            "never allow",
+            "do not confirm",
+            "please don't allow that"
+        ] {
+            XCTAssertEqual(
+                VoicePendingApprovalClassifier.classify(phrase),
+                .decline,
+                "Negated approval '\(phrase)' must classify as .decline (never .approvalAttempt)"
+            )
+        }
+
+        // 2. VoiceEchoGatePolicy: non-AEC hard gate & Shared-AEC barge-in zero-tail preservation
+        XCTAssertTrue(
+            VoiceEchoGatePolicy.isNonAECHardGateActive(
+                continuousMode: true,
+                isTTSPlaybackActive: true,
+                now: 100.0,
+                ttsAcousticTailUntil: 100.65,
+                isHardwareAECActive: true,
+                ttsUsingSharedAEC: false
+            ),
+            "TTS playing outside SharedAECPlaybackNodes must activate non-AEC hard gate"
+        )
+        XCTAssertTrue(
+            VoiceEchoGatePolicy.isNonAECHardGateActive(
+                continuousMode: true,
+                isTTSPlaybackActive: false,
+                now: 100.40,
+                ttsAcousticTailUntil: 100.65,
+                isHardwareAECActive: false,
+                ttsUsingSharedAEC: false
+            ),
+            "Non-AEC hard gate must stay active through the 650ms acoustic tail"
+        )
+        XCTAssertFalse(
+            VoiceEchoGatePolicy.isNonAECHardGateActive(
+                continuousMode: true,
+                isTTSPlaybackActive: false,
+                now: 100.70,
+                ttsAcousticTailUntil: 100.65,
+                isHardwareAECActive: false,
+                ttsUsingSharedAEC: false
+            ),
+            "Non-AEC hard gate must open once acoustic tail expires"
+        )
+        XCTAssertFalse(
+            VoiceEchoGatePolicy.isNonAECHardGateActive(
+                continuousMode: true,
+                isTTSPlaybackActive: true,
+                now: 100.0,
+                ttsAcousticTailUntil: 100.65,
+                isHardwareAECActive: true,
+                ttsUsingSharedAEC: true
+            ),
+            "Full-duplex Hardware AEC + SharedAECPlaybackNodes must allow live barge-in"
+        )
+        // Genuine Shared-AEC barge-in returns 0 tail expiry so zero milliseconds of user speech are clipped
+        XCTAssertEqual(
+            VoiceEchoGatePolicy.tailExpiryOnPlaybackEnd(
+                now: 100.0,
+                bargeInFiredForUtterance: true,
+                isHardwareAECActive: true,
+                ttsUsingSharedAEC: true
+            ),
+            0,
+            "Genuine Shared-AEC barge-in must not apply a 650ms non-AEC mute tail"
+        )
+        // Normal end or non-AEC end still applies the 650ms acoustic tail
+        XCTAssertEqual(
+            VoiceEchoGatePolicy.tailExpiryOnPlaybackEnd(
+                now: 100.0,
+                bargeInFiredForUtterance: false,
+                isHardwareAECActive: true,
+                ttsUsingSharedAEC: true
+            ),
+            100.65,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            VoiceEchoGatePolicy.tailExpiryOnPlaybackEnd(
+                now: 100.0,
+                bargeInFiredForUtterance: true,
+                isHardwareAECActive: true,
+                ttsUsingSharedAEC: false
+            ),
+            100.65,
+            accuracy: 0.001
+        )
+
+        // 3. Post-start dead-tap stall detection (> 1.5s without buffers while running)
+        XCTAssertEqual(
+            VoiceAudioWatchdogPolicy.evaluateTapHealth(
+                elapsedSinceEngineStart: 10.0,
+                buffersReceivedCount: 42,
+                elapsedSinceLastBuffer: 0.2,
+                isHardwareAECActive: true,
+                aecDisabledForSession: false
+            ),
+            .none
+        )
+        XCTAssertTrue(
+            VoiceAudioWatchdogPolicy.isCaptureBufferFresh(
+                buffersReceivedCount: 42,
+                elapsedSinceLastBuffer: 0.4
+            )
+        )
+        XCTAssertEqual(
+            VoiceAudioWatchdogPolicy.evaluateTapHealth(
+                elapsedSinceEngineStart: 10.0,
+                buffersReceivedCount: 42,
+                elapsedSinceLastBuffer: 1.8,
+                isHardwareAECActive: true,
+                aecDisabledForSession: false
+            ),
+            .fallbackDisableAEC,
+            "Post-start tap stall >1.5s under Hardware AEC must trigger AEC fallback"
+        )
+        XCTAssertEqual(
+            VoiceAudioWatchdogPolicy.evaluateTapHealth(
+                elapsedSinceEngineStart: 10.0,
+                buffersReceivedCount: 42,
+                elapsedSinceLastBuffer: 1.8,
+                isHardwareAECActive: false,
+                aecDisabledForSession: true
+            ),
+            .failNoInput(message: VoiceAudioWatchdogPolicy.deadTapErrorMessage),
+            "Post-start tap stall >1.5s without AEC must surface honest no-input failure"
+        )
+        XCTAssertFalse(
+            VoiceAudioWatchdogPolicy.isCaptureBufferFresh(
+                buffersReceivedCount: 42,
+                elapsedSinceLastBuffer: 1.8
+            )
+        )
+
+        // 4. Local Desktop settings toggles increment desktopSettingsMutationGen so stale GETs cannot overwrite user opt-out
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let isolatedPrefsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("superspace-test-desktop-gen-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: isolatedPrefsURL) }
+        let controller = WorkspaceController(state: state)
+        controller.preferencesURL = isolatedPrefsURL
+
+        XCTAssertEqual(state.desktopSettingsMutationGen, 0)
+        controller.handle(action: .settingsSurfaceAction(.setAllowDesktopMode(false)))
+        XCTAssertFalse(state.allowDesktopMode)
+        XCTAssertEqual(state.desktopSettingsMutationGen, 1)
+
+        controller.handle(action: .settingsSurfaceAction(.setMLXPointerEnabled(true)))
+        XCTAssertTrue(state.mlxPointerEnabled)
+        XCTAssertEqual(state.desktopSettingsMutationGen, 2)
+    }
 }

@@ -1413,7 +1413,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.realtimeVoice.setTTSPlaybackActive(
                 isSpeaking,
                 spokenText: spokenText,
-                usingSharedAEC: isSpeaking ? self.voiceOutput.isUsingSharedAECEngine : false
+                usingSharedAEC: isSpeaking ? self.voiceOutput.isUsingSharedAECEngine : nil
             )
             self.state.markDirty()
             self.requestRender()
@@ -3264,10 +3264,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private func syncDesktopSettingsFromHost() {
         guard !inHarnessMode else { return }
         let expectedOrigin = DesktopBridgeHostBinding.normalizedOrigin(client.baseURL)
+        let capturedMutationGen = state.desktopSettingsMutationGen
         client.fetchDesktopSettings(expectedHostOrigin: expectedOrigin) { [weak self] settings in
             DispatchQueue.main.async { [weak self] in
                 guard let self, let settings else { return }
                 guard DesktopBridgeHostBinding.normalizedOrigin(self.client.baseURL) == expectedOrigin else { return }
+                // Discard stale in-flight GET if the user explicitly toggled a Desktop setting locally.
+                guard self.state.desktopSettingsMutationGen == capturedMutationGen else { return }
                 self.state.allowDesktopMode = settings.allowDesktopMode
                 self.state.mlxPointerEnabled = settings.mlxPointerEnabled
                 self.state.mlxPointerURL = settings.mlxPointerURL ?? ""
@@ -6854,46 +6857,84 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         // - `.followUpMessage`: fail-closed deny WITH the user's exact utterance as feedback so the agent
         //   unblocks and answers their question/redirect immediately without ever executing the unapproved action!
         if state.voiceModeActive, let pending = state.pendingRequests.first {
+            let capturedTarget = voiceModeApprovalTarget
             voiceModeApprovalTarget = nil
             let sid = state.activeSessionId ?? ""
-            switch VoicePendingApprovalClassifier.classify(trimmed) {
-            case .approvalAttempt:
-                state.composerStatusNote = "Tap Allow on screen to confirm"
+            let matchesSpeechStartCard: Bool = {
+                guard let target = capturedTarget else { return false }
+                return target.sessionId == sid
+                    && target.requestId == pending.requestId
+                    && target.revision == pending.revision
+            }()
+            if !matchesSpeechStartCard {
+                // Speech started before this approval card appeared (or while a different card/revision was visible):
+                // never auto-deny a newly arrived card from unrelated mid-sentence speech!
+                state.composerStatusNote = "Tap Allow or Deny on screen"
                 state.composerStatusExpiry = state.elapsedTime + 3.5
-            case .decline:
-                voiceOutput.stop(fadeMs: 20)
-                if !sid.isEmpty {
-                    client.answerRequest(
-                        sessionId: sid,
-                        requestId: pending.requestId,
-                        behavior: "deny",
-                        message: "Declined by user via voice",
-                        expectedRevision: pending.revision,
-                        ended: pending.ended
-                    )
+            } else if pending.kind == "question" {
+                // Multi-option question cards must be answered explicitly on screen, never auto-denied by arbitrary speech.
+                state.composerStatusNote = "Tap an option on screen"
+                state.composerStatusExpiry = state.elapsedTime + 3.5
+            } else if pending.ended {
+                switch VoicePendingApprovalClassifier.classify(trimmed) {
+                case .decline:
+                    voiceOutput.stop(fadeMs: 20)
+                    if !sid.isEmpty {
+                        client.answerRequest(
+                            sessionId: sid,
+                            requestId: pending.requestId,
+                            behavior: "deny",
+                            message: "Declined by user via voice",
+                            expectedRevision: pending.revision,
+                            ended: true
+                        )
+                    }
+                    state.composerStatusNote = "Dismissed"
+                    state.composerStatusExpiry = state.elapsedTime + 2.5
+                case .approvalAttempt, .followUpMessage:
+                    state.composerStatusNote = "Request ended — tap Dismiss"
+                    state.composerStatusExpiry = state.elapsedTime + 3.0
                 }
-                state.composerStatusNote = "Declined"
-                state.composerStatusExpiry = state.elapsedTime + 2.5
-            case .followUpMessage(let userReply):
-                voiceOutput.stop(fadeMs: 20)
-                if !sid.isEmpty {
-                    client.answerRequest(
-                        sessionId: sid,
-                        requestId: pending.requestId,
-                        behavior: "deny",
-                        message: "User replied instead of approving: \(userReply)",
-                        expectedRevision: pending.revision,
-                        ended: pending.ended
-                    )
+            } else {
+                switch VoicePendingApprovalClassifier.classify(trimmed) {
+                case .approvalAttempt:
+                    state.composerStatusNote = "Tap Allow on screen to confirm"
+                    state.composerStatusExpiry = state.elapsedTime + 3.5
+                case .decline:
+                    voiceOutput.stop(fadeMs: 20)
+                    if !sid.isEmpty {
+                        client.answerRequest(
+                            sessionId: sid,
+                            requestId: pending.requestId,
+                            behavior: "deny",
+                            message: "Declined by user via voice",
+                            expectedRevision: pending.revision,
+                            ended: false
+                        )
+                    }
+                    state.composerStatusNote = "Declined"
+                    state.composerStatusExpiry = state.elapsedTime + 2.5
+                case .followUpMessage(let userReply):
+                    voiceOutput.stop(fadeMs: 20)
+                    if !sid.isEmpty {
+                        client.answerRequest(
+                            sessionId: sid,
+                            requestId: pending.requestId,
+                            behavior: "deny",
+                            message: "User replied instead of approving: \(userReply)",
+                            expectedRevision: pending.revision,
+                            ended: false
+                        )
+                    }
+                    if state.presentationMode == .osPlane && !state.isSummonedTarget {
+                        state.ambientDialogueOpen = true
+                        state.skyCardsVisible = true
+                        state.skyCardsSpring.animate(to: 1.0)
+                        state.syncAmbientPillSpring()
+                    }
+                    state.composerStatusNote = "Sent reply to Ari"
+                    state.composerStatusExpiry = state.elapsedTime + 2.5
                 }
-                if state.presentationMode == .osPlane && !state.isSummonedTarget {
-                    state.ambientDialogueOpen = true
-                    state.skyCardsVisible = true
-                    state.skyCardsSpring.animate(to: 1.0)
-                    state.syncAmbientPillSpring()
-                }
-                state.composerStatusNote = "Sent reply to Ari"
-                state.composerStatusExpiry = state.elapsedTime + 2.5
             }
             if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
                 scheduleVoiceModeAutoResume(delay: 0.25)
@@ -7104,11 +7145,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let hint = state.activeSession?.title
         let wasRecording = voiceRecorder.isRecording
         if !wasRecording {
-            // Starting a fresh legacy capture: bind session identity now so mid-upload switches never misroute!
+            // Starting a fresh legacy capture: bind session & approval card identity now so mid-upload switches never misroute!
             if state.voiceModeActive && voiceOutput.isSpeaking {
                 return
             }
             legacyVoiceCaptureSessionId = state.activeSessionId
+            if state.voiceModeActive, let sid = state.activeSessionId, let pending = state.pendingRequests.first {
+                voiceModeApprovalTarget = (sessionId: sid, requestId: pending.requestId, revision: pending.revision)
+            } else {
+                voiceModeApprovalTarget = nil
+            }
         } else {
             legacyVoiceTranscribing = true
         }

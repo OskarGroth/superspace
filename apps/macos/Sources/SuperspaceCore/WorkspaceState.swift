@@ -3781,6 +3781,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public var allowDesktopMode: Bool = true
     public var mlxPointerEnabled: Bool = false
     public var mlxPointerURL: String = ""
+    /// Monotonic generation counter incremented on every local Settings toggle for Embodied Desktop,
+    /// so stale in-flight `GET /api/desktop/settings` responses can never overwrite a user's opt-out.
+    public var desktopSettingsMutationGen: UInt64 = 0
     public var onGrantCapturedAppWindow: (() -> Void)?
     public var onRevokeDesktopControl: (() -> Void)?
     public var onDesktopSettingsChanged: ((Bool) -> Void)?

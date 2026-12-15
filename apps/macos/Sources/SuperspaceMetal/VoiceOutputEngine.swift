@@ -128,13 +128,14 @@ final class VoiceOutputEngine: @unchecked Sendable {
         stop(fadeMs: 0)
 
         let rate = Self.playbackRate(for: voice)
-        let precheckShared = (sharedAECNodesProvider?()?.engine.isRunning == true)
+        // Stay conservatively `usingSharedAECEngine = false` until `ensurePlaybackNodeLocked` actually locks onto
+        // `shared.playerNode`, so standalone fallbacks never prematurely reopen capture during a prior tail!
         let gen: UInt64 = lock.withLock {
             generation &+= 1
             activeEntryId = entryId
             activePlaybackRate = rate
             playbackEngineLockedForGeneration = false
-            usingSharedAECEngine = precheckShared
+            usingSharedAECEngine = false
             isAcousticSoftDucked = false
             isSpeakingFlag = true
             hasStartedPlaying = false
@@ -147,10 +148,11 @@ final class VoiceOutputEngine: @unchecked Sendable {
             clearSequenceStateLocked()
             return generation
         }
-        onPlaybackAECModeChanged?(precheckShared)
+        onPlaybackAECModeChanged?(false)
 
         let stateCallback = onSpeakingStateChanged
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lock.withLock({ self.generation == gen && self.isSpeakingFlag }) else { return }
             // Pass nil spokenText initially until host returns exact `X-Superspace-TTS-Spoken`
             stateCallback?(true, entryId, sanitize ? nil : trimmed)
         }
@@ -214,13 +216,12 @@ final class VoiceOutputEngine: @unchecked Sendable {
         stop(fadeMs: 0)
 
         let rate = Self.playbackRate(for: voice)
-        let precheckShared = (sharedAECNodesProvider?()?.engine.isRunning == true)
         let gen: UInt64 = lock.withLock {
             generation &+= 1
             activeEntryId = entryId
             activePlaybackRate = rate
             playbackEngineLockedForGeneration = false
-            usingSharedAECEngine = precheckShared
+            usingSharedAECEngine = false
             isAcousticSoftDucked = false
             isSpeakingFlag = true
             hasStartedPlaying = false
@@ -239,11 +240,12 @@ final class VoiceOutputEngine: @unchecked Sendable {
             itemPlaybackNotified = false
             return generation
         }
-        onPlaybackAECModeChanged?(precheckShared)
+        onPlaybackAECModeChanged?(false)
 
         let stateCallback = onSpeakingStateChanged
         let firstText = validItems[0].text
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lock.withLock({ self.generation == gen && self.isSpeakingFlag }) else { return }
             stateCallback?(true, entryId, firstText)
         }
 
@@ -623,7 +625,8 @@ final class VoiceOutputEngine: @unchecked Sendable {
     /// Immediately stops playback with an optional brief fade-out (default 25ms for click-free barge-in)
     /// and cancels the upstream HTTP request so Mac Studio halts MLX GPU synthesis.
     func stop(fadeMs: Int = 25) {
-        let (handleToCancel, prefetchToCancel, wasSpeaking, sharedNodeToStop, standaloneNodeToStop, standaloneEngToStop, pendingComp): (
+        let (stopGen, handleToCancel, prefetchToCancel, wasSpeaking, sharedNodeToStop, standaloneNodeToStop, standaloneEngToStop, pendingComp): (
+            UInt64,
             SuperspaceClient.TTSStreamHandle?,
             SuperspaceClient.TTSStreamHandle?,
             Bool,
@@ -633,6 +636,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
             (@MainActor @Sendable (Bool) -> Void)?
         ) = lock.withLock {
             generation &+= 1
+            let g = generation
             let h = activeHandle
             activeHandle = nil
             let ph = prefetchHandle
@@ -652,7 +656,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
             let comp = activeCompletion
             activeCompletion = nil
             let sharedNode = activeSharedNodes?.playerNode
-            return (h, ph, was, sharedNode, playerNode, engine, comp)
+            return (g, h, ph, was, sharedNode, playerNode, engine, comp)
         }
 
         handleToCancel?.cancel()
@@ -696,7 +700,8 @@ final class VoiceOutputEngine: @unchecked Sendable {
         if wasSpeaking {
             let stateCallback = onSpeakingStateChanged
             let levelCallback = onAudioLevel
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lock.withLock({ self.generation == stopGen }) else { return }
                 levelCallback?(0.0)
                 stateCallback?(false, nil, nil)
             }
@@ -861,9 +866,15 @@ final class VoiceOutputEngine: @unchecked Sendable {
         let normalizedLevel = min(1.0 as Float, rms * 3.8)
 
         playerGraphLock.lock()
-        guard let node = ensurePlaybackNodeLocked(sampleRate: sampleRate) else {
+        guard lock.withLock({ generation == gen && isSpeakingFlag }) else {
             playerGraphLock.unlock()
-            stop(fadeMs: 0)
+            return
+        }
+        guard let node = ensurePlaybackNodeLocked(sampleRate: sampleRate, generation: gen) else {
+            playerGraphLock.unlock()
+            if lock.withLock({ generation == gen && isSpeakingFlag }) {
+                stop(fadeMs: 0)
+            }
             return
         }
 
@@ -908,14 +919,16 @@ final class VoiceOutputEngine: @unchecked Sendable {
 
         if let (idx, item, itemStartCb) = itemNotification {
             let spokenCb = onSpokenTextResolved
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
+                guard let self, self.lock.withLock({ self.generation == gen && self.isSpeakingFlag }) else { return }
                 spokenCb?(item.text)
                 itemStartCb?(idx, item)
             }
         }
 
         if let levelCb = onAudioLevel {
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.lock.withLock({ self.generation == gen && self.isSpeakingFlag }) else { return }
                 levelCb(normalizedLevel)
             }
         }
@@ -924,9 +937,13 @@ final class VoiceOutputEngine: @unchecked Sendable {
     /// Caller MUST hold `playerGraphLock`.
     /// Locks the playback engine choice once per active generation so an in-flight sentence
     /// never splits audio across both the standalone player and the shared AEC player.
-    private func ensurePlaybackNodeLocked(sampleRate: Double) -> AVAudioPlayerNode? {
-        let (targetRate, alreadyLocked, currentlyUsingShared, existingShared) = lock.withLock {
-            (activePlaybackRate, playbackEngineLockedForGeneration, usingSharedAECEngine, activeSharedNodes)
+    private func ensurePlaybackNodeLocked(sampleRate: Double, generation gen: UInt64) -> AVAudioPlayerNode? {
+        let stateSnapshot: (Float, Bool, Bool, RealtimeVoiceEngine.SharedAECPlaybackNodes?)? = lock.withLock {
+            guard generation == gen, isSpeakingFlag else { return nil }
+            return (activePlaybackRate, playbackEngineLockedForGeneration, usingSharedAECEngine, activeSharedNodes)
+        }
+        guard let (targetRate, alreadyLocked, currentlyUsingShared, existingShared) = stateSnapshot else {
+            return nil
         }
 
         // If we already committed to the shared AEC engine for this generation and it's still running, keep using it!
@@ -960,20 +977,26 @@ final class VoiceOutputEngine: @unchecked Sendable {
             if shared.timePitchNode.bypass != desiredBypass {
                 shared.timePitchNode.bypass = desiredBypass
             }
-            lock.withLock {
+            let committedShared = lock.withLock { () -> Bool in
+                guard generation == gen, isSpeakingFlag else { return false }
                 activeSharedNodes = shared
                 usingSharedAECEngine = true
                 playbackEngineLockedForGeneration = true
+                return true
             }
+            guard committedShared else { return nil }
             onPlaybackAECModeChanged?(true)
             return shared.playerNode
         }
 
-        lock.withLock {
+        let committedStandalone = lock.withLock { () -> Bool in
+            guard generation == gen, isSpeakingFlag else { return false }
             activeSharedNodes = nil
             usingSharedAECEngine = false
             playbackEngineLockedForGeneration = true
+            return true
         }
+        guard committedStandalone else { return nil }
         onPlaybackAECModeChanged?(false)
 
         let needsRebuild = lock.withLock {
@@ -1076,9 +1099,13 @@ final class VoiceOutputEngine: @unchecked Sendable {
             }
             let stateCb = onSpeakingStateChanged
             let levelCb = onAudioLevel
-            Task { @MainActor in
-                levelCb?(0.0)
-                stateCb?(false, nil, nil)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let stillCurrent = self.lock.withLock { self.generation == gen && !self.isSpeakingFlag }
+                if stillCurrent {
+                    levelCb?(0.0)
+                    stateCb?(false, nil, nil)
+                }
                 comp?(hadAudio)
             }
         }

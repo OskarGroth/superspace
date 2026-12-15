@@ -164,6 +164,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _aecDisabledFallbackForSession: Bool = false
     private var _configChangeGuard = VoiceConfigChangeGuard()
     private var _engineStartedAt: CFAbsoluteTime = 0
+    private var _lastAudioBufferTime: CFAbsoluteTime = 0
     private var _audioBuffersReceivedCount: Int = 0
     private var _didFireCaptureReadyForGeneration: Bool = false
     private var _transcriberRecoveryAttemptedForSession: Bool = false
@@ -306,15 +307,35 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _isTTSPlaybackActive = active
             if let usingSharedAEC {
                 _ttsUsingSharedAEC = usingSharedAEC
-            } else if !active {
-                _ttsUsingSharedAEC = false
             }
-            _ttsAcousticTailUntil = now + 0.65
-            if active, let spokenText, !spokenText.isEmpty {
-                let words = VoiceBargeInFilter.words(in: spokenText, minLength: 2)
-                _ttsRecentWords = Set(words)
+            if active {
+                _ttsAcousticTailUntil = now + VoiceEchoGatePolicy.acousticTailSeconds
+                if let spokenText, !spokenText.isEmpty {
+                    let words = VoiceBargeInFilter.words(in: spokenText, minLength: 2)
+                    _ttsRecentWords = Set(words)
+                }
+            } else {
+                // Preserve `_ttsUsingSharedAEC` for the ending playback and skip the 650ms tail
+                // on genuine Shared-AEC barge-in so zero milliseconds of the user's interrupting sentence are muted!
+                _ttsAcousticTailUntil = VoiceEchoGatePolicy.tailExpiryOnPlaybackEnd(
+                    now: now,
+                    bargeInFiredForUtterance: _bargeInFiredForUtterance,
+                    isHardwareAECActive: _isHardwareAECActive,
+                    ttsUsingSharedAEC: _ttsUsingSharedAEC
+                )
             }
         }
+    }
+
+    private func isNonAECHardGateActiveLocked(now: CFAbsoluteTime) -> Bool {
+        VoiceEchoGatePolicy.isNonAECHardGateActive(
+            continuousMode: _continuousMode,
+            isTTSPlaybackActive: _isTTSPlaybackActive,
+            now: now,
+            ttsAcousticTailUntil: _ttsAcousticTailUntil,
+            isHardwareAECActive: _isHardwareAECActive,
+            ttsUsingSharedAEC: _ttsUsingSharedAEC
+        )
     }
 
     /// Synchronously updates whether the active TTS playback graph is attached to `SharedAECPlaybackNodes`.
@@ -1599,6 +1620,16 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
                 var shouldBargeIn = false
                 if _continuousMode {
+                    // Hard fail-safe echo gate: suppress ALL delayed ASR callbacks while non-AEC TTS
+                    // (or its 650ms acoustic tail) is active — NEVER call VoiceBargeInFilter or clear `_isTTSPlaybackActive`!
+                    if isNonAECHardGateActiveLocked(now: now) {
+                        _consumedCommittedCount = _rawCommitted.count
+                        _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                        _hasUnconfirmedEchoCandidate = false
+                        _lastDisplayFinal = ""
+                        _lastDisplayVolatile = ""
+                        return .none
+                    }
                     let ttsGuarded = _isTTSPlaybackActive || now < _ttsAcousticTailUntil
                     if ttsGuarded {
                         if _isHardwareAECActive {
@@ -1809,6 +1840,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         _receivedAnyTranscriptInSession = false
         _aecLoudWithoutTranscriptSeconds = 0
         _engineStartedAt = 0
+        _lastAudioBufferTime = 0
         _audioBuffersReceivedCount = 0
         _didFireCaptureReadyForGeneration = false
         _lastActiveChannel = 0
@@ -1863,14 +1895,18 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 return .stopTimer
 
             case .streaming:
-                if !_isCommitting && _engineStartedAt > 0 && _audioBuffersReceivedCount == 0 {
-                    let deadTap = VoiceAudioWatchdogPolicy.evaluateDeadTap(
+                if !_isCommitting && _engineStartedAt > 0 {
+                    let sinceLastBuf: Double? = (_audioBuffersReceivedCount > 0 && _lastAudioBufferTime > 0)
+                        ? (now - _lastAudioBufferTime)
+                        : nil
+                    let tapHealth = VoiceAudioWatchdogPolicy.evaluateTapHealth(
                         elapsedSinceEngineStart: now - _engineStartedAt,
                         buffersReceivedCount: _audioBuffersReceivedCount,
+                        elapsedSinceLastBuffer: sinceLastBuf,
                         isHardwareAECActive: _isHardwareAECActive,
                         aecDisabledForSession: _aecDisabledFallbackForSession
                     )
-                    switch deadTap {
+                    switch tapHealth {
                     case .none:
                         break
                     case .fallbackDisableAEC:
@@ -1896,6 +1932,10 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     .isEmpty
 
                 if _continuousMode {
+                    // Block watchdog auto-commit while non-AEC TTS hard gate is active
+                    if isNonAECHardGateActiveLocked(now: now) {
+                        return .none
+                    }
                     if _hasUnconfirmedEchoCandidate {
                         if !_isTTSPlaybackActive && now >= _ttsAcousticTailUntil {
                             // Unconfirmed single-word echo artifact after TTS ended — discard silently instead of sending!
@@ -2201,10 +2241,13 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 let tapFormat = liveBusFormat
                 _ = hardwareFormat
 
+                let isHardwareAEC = (sharedNodes != nil)
                 let needsConversion = (tapFormat != targetFormat)
                 var converter: AVAudioConverter? = nil
                 var fallbackMonoFormat: AVAudioFormat? = nil
-                let directFallbackConverter: AVAudioConverter? = needsConversion
+                // Under Hardware AEC with multi-channel VPIO (9ch), NEVER allow a direct multichannel fallback converter
+                // that could leak uncancelled channels 1..8 into SpeechAnalyzer!
+                let directFallbackConverter: AVAudioConverter? = (needsConversion && !(isHardwareAEC && tapFormat.channelCount > 1))
                     ? AVAudioConverter(from: tapFormat, to: targetFormat)
                     : nil
 
@@ -2232,7 +2275,6 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     }
                 }
 
-                let isHardwareAEC = (sharedNodes != nil)
                 let tapBufferSize: AVAudioFrameCount = 1024
                 inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: tapFormat) { [weak self] buffer, _ in
                     self?.handleAudioTap(
@@ -2293,11 +2335,18 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             self._pendingConfigRecycleWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
+                let nowCheck = CFAbsoluteTimeGetCurrent()
                 if let activeEngine = engineBox.value,
                    self._engine === activeEngine,
                    activeEngine.isRunning,
-                   self.withLock({ self._generation == expectedGeneration && self._audioBuffersReceivedCount > 0 }) {
-                    // Engine stayed running and delivering live buffers through a benign CoreAudio notification.
+                   self.withLock({
+                       self._generation == expectedGeneration
+                           && VoiceAudioWatchdogPolicy.isCaptureBufferFresh(
+                               buffersReceivedCount: self._audioBuffersReceivedCount,
+                               elapsedSinceLastBuffer: self._lastAudioBufferTime > 0 ? (nowCheck - self._lastAudioBufferTime) : .infinity
+                           )
+                   }) {
+                    // Engine stayed running and delivered a fresh audio buffer within 1.5s — benign CoreAudio notification.
                     return
                 }
                 enum RecycleOutcome {
@@ -2407,6 +2456,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         if _generation == generation && !_isShuttingDown && !_isCommitting {
             active = true
             _audioBuffersReceivedCount += 1
+            _lastAudioBufferTime = now
             let chCount = max(1, Int(buffer.format.channelCount))
             if isHardwareAEC {
                 _lastActiveChannel = 0
@@ -2426,8 +2476,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 // Hard fail-safe echo gate: whenever TTS is speaking (plus 650ms acoustic tail) AND
                 // either Hardware AEC is inactive OR TTS is playing outside `SharedAECPlaybackNodes`,
                 // DO NOT feed mic buffers to `SpeechAnalyzer` and hold meter level at 0 so self-hearing is impossible!
-                let ttsGuarded = _isTTSPlaybackActive || now < _ttsAcousticTailUntil
-                if _continuousMode && ttsGuarded && (!_isHardwareAECActive || !_ttsUsingSharedAEC) {
+                if isNonAECHardGateActiveLocked(now: now) {
                     hardGatedForNonAECTTS = true
                     _ttsHardGateWasActive = true
                     if _smoothedLevel > 0.001 {
@@ -2517,14 +2566,19 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     monoFormat: monoFormat
                 ) {
                     sourceBuffer = extracted
-                } else if let direct = directFallbackConverter ?? AVAudioConverter(from: buffer.format, to: targetFormat) {
-                    // Clean fallback for exotic PCM formats (e.g. Float64 / non-standard) instead of silently dropping frames!
+                } else if !isHardwareAEC,
+                          let direct = directFallbackConverter ?? AVAudioConverter(from: buffer.format, to: targetFormat) {
+                    // Clean fallback for exotic PCM formats ONLY when Hardware AEC is inactive.
+                    // Under Hardware AEC, NEVER feed multichannel buffer directly (would leak channels 1..8 echo!).
                     activeConverter = direct
                     sourceBuffer = buffer
                 } else {
                     return
                 }
             } else {
+                if isHardwareAEC && buffer.format.channelCount > 1 {
+                    return
+                }
                 sourceBuffer = buffer
             }
 
