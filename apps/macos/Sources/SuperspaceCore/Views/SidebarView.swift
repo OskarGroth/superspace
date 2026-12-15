@@ -313,8 +313,15 @@ public enum SidebarView {
         let maxScrollY = Double(max(0, totalContentH - viewportH + 8))
         let scrollY = Float(max(0, min(maxScrollY, state.sidebarScrollY)))
 
-        // Keep sculptural living backdrops (e.g. Fold) 100% razor-sharp right up to sidebar typography —
-        // zero per-row blur smudge cutouts and zero pane veils.
+        // Unified soft-cloud ContentBlurLayer (`falloff: 32`) bounded strictly to actual sidebar content
+        // height so text floats forward in 3D space over any living backdrop without boxy edges or stair-steps.
+        let cloudTopY = headerBaseY - 6
+        let cloudH = min(max(36, windowH - cloudTopY - 8), max(36, (listTopY - cloudTopY) + totalContentH + 8))
+        ctx.addContentBlur(
+            x: 10 + sideShift, y: cloudTopY, w: max(40, sW - 22), h: cloudH,
+            radius: 16, falloff: 32, opacity: splitChromeAlpha
+        )
+
         let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.065), pal.light)
         let childWhisperColor = mixColor(SIMD4<Float>(1, 1, 1, 0.62), SIMD4<Float>(0.10, 0.11, 0.14, 0.62), pal.light)
 

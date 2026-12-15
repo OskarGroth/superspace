@@ -930,7 +930,7 @@ public enum NativeSurfaceView {
             if !(isFullscreenSlot && expClamped > 0.55) && blurOpacity > 0.01 && (contentW + 8) > 4 {
                 ctx.addContentBlur(
                     x: leftX - 4, y: emptyY - 12, w: contentW + 8, h: emptyH + 24,
-                    radius: 16, falloff: 28, opacity: blurOpacity
+                    radius: 16, falloff: 32, opacity: blurOpacity
                 )
             }
             let titleText = atlas.truncateSingleLine(
@@ -979,7 +979,7 @@ public enum NativeSurfaceView {
                 blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
                 ctx.addContentBlur(
                     x: leftX - 4, y: ay + topOffset, w: contentW + 8, h: initialBlurH,
-                    radius: 16, falloff: 28, opacity: blurOpacity
+                    radius: 16, falloff: 32, opacity: blurOpacity
                 )
             }
         }

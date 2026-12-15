@@ -184,7 +184,7 @@ public enum FileViewerView {
                 blurInstanceIndex = ctx.layerUI[ctx.activeLayer.rawValue].count
                 ctx.addContentBlur(
                     x: innerX - 4, y: headerY - 4, w: innerW + 8, h: initH,
-                    radius: 16, falloff: 28, opacity: blurOpacity
+                    radius: 16, falloff: 32, opacity: blurOpacity
                 )
             }
         }
