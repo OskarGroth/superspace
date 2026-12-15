@@ -37,7 +37,14 @@
             }
           ],
           "image-name" : "monocle-light.png",
-          "name" : "monocle-light"
+          "name" : "monocle-light",
+          "position" : {
+            "scale" : 1.1,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
         },
         {
           "glass" : true,
@@ -55,7 +62,14 @@
             }
           ],
           "image-name" : "monocle.png",
-          "name" : "monocle-dark"
+          "name" : "monocle-dark",
+          "position" : {
+            "scale" : 1.1,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
         }
       ],
       "shadow" : {
