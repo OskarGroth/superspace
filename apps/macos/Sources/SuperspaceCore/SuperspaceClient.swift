@@ -649,11 +649,12 @@ public final class SuperspaceClient: @unchecked Sendable {
                 await self.verifyPairingSecret()
             }
             async let opts: () = self.performFetchStartOptions()
+            async let quota: () = self.performFetchQuota()
             async let prevs: () = self.performFetchPreviews()
             async let wsEnv: () = self.fetchWorkspaceEnvironment()
             async let ev: () = self.runEventsStreamLoop()
             async let sp: () = self.runSpacesRefreshLoop()
-            _ = await (opts, prevs, wsEnv, ev, sp)
+            _ = await (opts, quota, prevs, wsEnv, ev, sp)
         }
         stateLock.lock()
         eventsTask = task
@@ -849,7 +850,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.spaceArtifacts = []
             s.selectedArtifactId = nil
             s.previewStatus = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
-            s.startOptions = StartOptionsModel(folders: [], backends: [])
+            s.startOptions = StartOptionsModel(folders: [], backends: [], profiles: [])
+            s.providerQuotas = []
+            s.threadSwitchInFlightSessionId = nil
             s.inlineVisualHTML = nil
             s.scrollSpring.snap(to: 0)
             s.threadScrollY = 0
@@ -974,8 +977,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                 async let sp: () = fetchSpaceSnapshot()
                 async let wsEnv: () = fetchWorkspaceEnvironment()
                 async let op: () = performFetchStartOptions()
+                async let qt: () = performFetchQuota()
                 async let pr: () = performFetchPreviews()
-                _ = await (sp, wsEnv, op, pr)
+                _ = await (sp, wsEnv, op, qt, pr)
                 DispatchQueue.main.async { [weak self] in
                     guard let s = self?.state else { return }
                     s.paired = true
@@ -1909,14 +1913,23 @@ public final class SuperspaceClient: @unchecked Sendable {
                 return BackendOptionModel(id: id, ready: ready, reason: reason)
             }
 
-            let model = StartOptionsModel(folders: folders, backends: backends)
+            let profiles: [ProfileOptionModel] = (obj["profiles"] as? [[String: Any]] ?? []).compactMap { p in
+                guard let name = p["name"] as? String, !name.isEmpty else { return nil }
+                let ready = (p["ready"] as? Bool) ?? false
+                let reason = p["reason"] as? String
+                let login = p["login"] as? String
+                return ProfileOptionModel(name: name, ready: ready, reason: reason, login: login)
+            }
+
+            let model = StartOptionsModel(folders: folders, backends: backends, profiles: profiles)
             DispatchQueue.main.async { [weak self] in
                 guard let s = self?.state else { return }
                 s.startOptions = model
-                if s.newSessionSheet.isOpen && !folders.isEmpty {
+                if s.newSessionSheet.isOpen {
                     for f in folders where !s.newSessionSheet.folders.contains(f) {
                         s.newSessionSheet.folders.append(f)
                     }
+                    s.newSessionSheet.syncHostReadiness(backends: backends, profiles: profiles)
                 }
                 s.markDirty()
             }
@@ -1925,10 +1938,55 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    /// Starts a new session (`POST /api/sessions`) and automatically selects the returned session id.
-    public func createSession(cwd: String, backend: String, prompt: String, permissionMode: String) {
+    /// Fetches per-backend / per-profile quota snapshots (`GET /api/quota`) for limit-aware carry-over ranking.
+    public func fetchQuota() {
+        guard !offlineOnly else { return }
+        scheduledNetworkRequestCount += 1
         Task { [weak self] in
-            _ = await self?.createSessionResult(cwd: cwd, backend: backend, prompt: prompt, permissionMode: permissionMode)
+            await self?.performFetchQuota()
+        }
+    }
+
+    private func performFetchQuota() async {
+        guard !offlineOnly,
+              let url = URL(string: "/api/quota", relativeTo: baseURL) else { return }
+        var req = URLRequest(url: url)
+        applyAuthHeaders(to: &req)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawProviders = obj["providers"] as? [[String: Any]] else { return }
+            let quotas: [ProviderQuotaModel] = rawProviders.compactMap { p in
+                guard let backend = p["backend"] as? String, !backend.isEmpty,
+                      let status = p["status"] as? String else { return nil }
+                let profile = (p["profile"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rem = (p["remainingPercent"] as? NSNumber)?.doubleValue
+                let resetsAt = (p["resetsAt"] as? NSNumber)?.doubleValue
+                let stale = (p["stale"] as? Bool) ?? false
+                return ProviderQuotaModel(
+                    backend: backend,
+                    profile: (profile?.isEmpty == false) ? profile : nil,
+                    status: status,
+                    remainingPercent: rem,
+                    resetsAt: resetsAt,
+                    stale: stale
+                )
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                s.providerQuotas = quotas
+                s.markDirty()
+            }
+        } catch {
+            // Host offline or unpaired
+        }
+    }
+
+    /// Starts a new session (`POST /api/sessions`) and automatically selects the returned session id.
+    public func createSession(cwd: String, backend: String, prompt: String, permissionMode: String, profile: String? = nil) {
+        Task { [weak self] in
+            _ = await self?.createSessionResult(cwd: cwd, backend: backend, prompt: prompt, permissionMode: permissionMode, profile: profile)
         }
     }
 
@@ -1938,8 +1996,10 @@ public final class SuperspaceClient: @unchecked Sendable {
         cwd: String,
         backend: String,
         prompt: String,
-        permissionMode: String
+        permissionMode: String,
+        profile: String? = nil
     ) async -> (ok: Bool, message: String) {
+        guard !offlineOnly else { return (false, "Offline mode — cannot start session") }
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else { return (false, "Enter a prompt to start the session") }
         let resolvedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1951,13 +2011,19 @@ public final class SuperspaceClient: @unchecked Sendable {
         guard let url = URL(string: "/api/sessions", relativeTo: baseURL) else {
             return (false, "Invalid host URL")
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "cwd": resolvedCwd,
             "backend": backend,
             "prompt": trimmedPrompt,
             "permissionMode": permissionMode,
             "clientId": UUID().uuidString
         ]
+        if backend.lowercased() == "claude",
+           let trimmedProfile = profile?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedProfile.isEmpty,
+           trimmedProfile != "main" {
+            body["profile"] = trimmedProfile
+        }
         let req = makeAuthenticatedPost(url: url, body: body)
         do {
             let (data, resp) = try await session.data(for: req)
@@ -1975,6 +2041,138 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
         } catch {
             setStatusNote("Create session failed")
+            return (false, "Host unreachable")
+        }
+    }
+
+    /// Launches the official interactive CLI login flow in Terminal on the Mac host (`POST /api/profiles/:name/login`).
+    @discardableResult
+    public func openProfileLogin(name: String) async -> (ok: Bool, message: String) {
+        guard !offlineOnly else { return (false, "Offline mode — login unavailable") }
+        guard !isTailnetHost else { return (false, "Run the login command on your Mac host") }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let encoded = Self.encodePathSegment(trimmed),
+              let url = URL(string: "/api/profiles/\(encoded)/login", relativeTo: baseURL) else {
+            return (false, "Invalid profile name")
+        }
+        if verifiedSecret == nil {
+            await verifyPairingSecret()
+        }
+        let req = makeAuthenticatedPost(url: url, body: [:])
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(status) {
+                setStatusNote("Opened login in Terminal for \(trimmed)")
+                return (true, "Opened login in Terminal")
+            }
+            let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+            if status == 401 { markNeedsPairing() }
+            setStatusNote("Login: \(errMsg)")
+            return (false, errMsg)
+        } catch {
+            return (false, "Host unreachable")
+        }
+    }
+
+    /// Explicitly carries over a thread to another ready profile or model (`POST /api/threads/:id/switch`).
+    /// Never runs automatically or pools tokens; strictly preserves draft text if the target segment has none.
+    @discardableResult
+    public func switchThread(
+        sessionId: String,
+        targetBackend: String,
+        profile: String? = nil,
+        clientId: String = UUID().uuidString
+    ) async -> (ok: Bool, message: String) {
+        guard !offlineOnly else { return (false, "Offline mode — cannot switch thread") }
+        let trimmedSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSid.isEmpty,
+              !trimmedSid.hasPrefix("offline-"),
+              let encodedSid = Self.encodePathSegment(trimmedSid),
+              let url = URL(string: "/api/threads/\(encodedSid)/switch", relativeTo: baseURL) else {
+            return (false, "Invalid session")
+        }
+        if verifiedSecret == nil {
+            await verifyPairingSecret()
+        }
+        var body: [String: Any] = [
+            "targetBackend": targetBackend,
+            "clientId": clientId
+        ]
+        if targetBackend.lowercased() == "claude",
+           let trimmedProfile = profile?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedProfile.isEmpty,
+           trimmedProfile != "main" {
+            body["profile"] = trimmedProfile
+        }
+        let req = makeAuthenticatedPost(url: url, body: body)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(status),
+               let nextSid = obj?["activeSessionId"] as? String, !nextSid.isEmpty {
+                let targetLabel: String = {
+                    switch targetBackend.lowercased() {
+                    case "codex": return "Codex"
+                    case "antigravity": return "Gemini"
+                    default:
+                        if let p = profile, !p.isEmpty, p != "main" {
+                            return "Claude (\(p))"
+                        }
+                        return "Claude"
+                    }
+                }()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let s = self.state else { return }
+                    if s.threadSwitchInFlightSessionId == trimmedSid {
+                        s.threadSwitchInFlightSessionId = nil
+                    }
+                    // Carry unsent composer draft across only if the user is still viewing the source session
+                    // and the target segment has no existing draft of its own.
+                    if s.activeSessionId == trimmedSid && nextSid != trimmedSid {
+                        let sourceDraft = s.composerEditor.text
+                        if !sourceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                           (s.composerDraftBySession[nextSid]?.isEmpty ?? true) {
+                            s.composerDraftBySession[nextSid] = sourceDraft
+                            s.composerDraftContainsRepoCodeBySession[nextSid] = s.composerContainsRepoCode
+                            s.composerEditor.reset(text: "")
+                            s.composerContainsRepoCode = false
+                        }
+                        self.selectSession(nextSid)
+                    }
+                    s.composerStatusNote = "Continued in \(targetLabel)"
+                    s.composerStatusExpiry = s.elapsedTime + 3.2
+                    s.markDirty()
+                }
+                fetchQuota()
+                return (true, "Continued in \(targetLabel)")
+            } else {
+                let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                if status == 401 { markNeedsPairing() }
+                DispatchQueue.main.async { [weak self] in
+                    guard let s = self?.state else { return }
+                    if s.threadSwitchInFlightSessionId == trimmedSid {
+                        s.threadSwitchInFlightSessionId = nil
+                    }
+                    s.composerStatusNote = "Switch failed: \(errMsg)"
+                    s.composerStatusExpiry = s.elapsedTime + 3.5
+                    s.markDirty()
+                }
+                return (false, errMsg)
+            }
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let s = self?.state else { return }
+                if s.threadSwitchInFlightSessionId == trimmedSid {
+                    s.threadSwitchInFlightSessionId = nil
+                }
+                s.composerStatusNote = "Switch failed: host unreachable"
+                s.composerStatusExpiry = s.elapsedTime + 3.5
+                s.markDirty()
+            }
             return (false, "Host unreachable")
         }
     }
@@ -5766,7 +5964,12 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.liveAgentNote = (agentNote?.isEmpty == false) ? agentNote : nil
                 s.liveModel = (liveModel?.isEmpty == false) ? liveModel : nil
                 s.liveError = (liveError?.isEmpty == false) ? liveError : nil
+                let hadLimit = (s.liveLimit?.isEmpty == false)
                 s.liveLimit = liveLimit
+                if !hadLimit && (liveLimit?.isEmpty == false) {
+                    self.fetchQuota()
+                    self.fetchStartOptions()
+                }
                 s.liveMcpServers = liveMcpServers
                 s.activeSessionDeviceId = (activeDeviceId?.isEmpty == false) ? activeDeviceId : nil
                 if phase != "working" {

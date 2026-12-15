@@ -975,13 +975,74 @@ public struct BackendOptionModel: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct ProfileOptionModel: Identifiable, Equatable, Sendable {
+    public let name: String
+    public let ready: Bool
+    public let reason: String?
+    public let login: String?
+
+    public var id: String { name }
+
+    public var displayLabel: String {
+        name == "main" ? "Main" : name
+    }
+
+    public init(name: String, ready: Bool, reason: String? = nil, login: String? = nil) {
+        self.name = name
+        self.ready = ready
+        self.reason = reason
+        self.login = login
+    }
+}
+
+public struct ProviderQuotaModel: Equatable, Sendable {
+    public let backend: String
+    public let profile: String?
+    public let status: String
+    public let remainingPercent: Double?
+    public let resetsAt: Double?
+    public let stale: Bool
+
+    public init(
+        backend: String,
+        profile: String? = nil,
+        status: String,
+        remainingPercent: Double? = nil,
+        resetsAt: Double? = nil,
+        stale: Bool = false
+    ) {
+        self.backend = backend
+        self.profile = profile
+        self.status = status
+        self.remainingPercent = remainingPercent
+        self.resetsAt = resetsAt
+        self.stale = stale
+    }
+}
+
+public struct CarryOverCandidateModel: Equatable, Sendable {
+    public let backend: String
+    public let profile: String?
+    public let label: String
+    public let remainingPercent: Double?
+
+    public init(backend: String, profile: String? = nil, label: String, remainingPercent: Double? = nil) {
+        self.backend = backend
+        self.profile = profile
+        self.label = label
+        self.remainingPercent = remainingPercent
+    }
+}
+
 public struct StartOptionsModel: Equatable, Sendable {
     public let folders: [String]
     public let backends: [BackendOptionModel]
+    public let profiles: [ProfileOptionModel]
 
-    public init(folders: [String], backends: [BackendOptionModel]) {
+    public init(folders: [String], backends: [BackendOptionModel], profiles: [ProfileOptionModel] = []) {
         self.folders = folders
         self.backends = backends
+        self.profiles = profiles
     }
 }
 
@@ -1332,6 +1393,19 @@ public struct SessionItem: Identifiable, Equatable, Sendable {
         default: return "Claude"
         }
     }
+
+    /// Formats the backend badge with an optional profile tag when non-main or when multiple profiles exist.
+    public func backendBadgeWithProfile(showMainProfile: Bool = false) -> String {
+        guard backend == "claude" else { return backendBadge }
+        let rawProfile = profile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !rawProfile.isEmpty && rawProfile != "main" {
+            return "Claude (\(rawProfile))"
+        }
+        if showMainProfile {
+            return "Claude (Main)"
+        }
+        return backendBadge
+    }
 }
 
 public struct ChatEntry: Identifiable, Equatable, Sendable {
@@ -1405,6 +1479,7 @@ public struct SkyTurnCardModel: Equatable, Sendable {
 /// Hit-testable interactive UI regions emitted by the Metal layout pass each frame.
 public enum HitAction: Equatable {
     case selectSession(String)
+    case carryOverActiveThread(backend: String, profile: String?)
     case selectArtifact(String)
     case focusComposer
     case selectScene(ArtifactSceneMode)
@@ -2993,7 +3068,87 @@ public final class WorkspaceState: @unchecked Sendable {
         }
     }
     public var previewStatus: PreviewStatusModel = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
-    public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [])
+    public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [], profiles: [])
+    public var providerQuotas: [ProviderQuotaModel] = []
+    /// Tracks an in-flight `/api/threads/:id/switch` carry-over call for the active session to prevent duplicate submits.
+    public var threadSwitchInFlightSessionId: String? = nil
+
+    /// Selects the highest-headroom ready carry-over target for `session` (excluding current backend/profile and any limited providers).
+    public func bestCarryOverCandidate(for session: SessionItem? = nil) -> CarryOverCandidateModel? {
+        guard let sess = session ?? activeSession else { return nil }
+        let currentBackend = sess.backend.lowercased()
+        let currentProfile: String = {
+            let p = sess.profile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return p.isEmpty ? "main" : p
+        }()
+
+        func quota(for backend: String, profile: String?) -> ProviderQuotaModel? {
+            let normProf = (profile?.isEmpty == false && profile != "main") ? profile : nil
+            return providerQuotas.first { q in
+                q.backend.lowercased() == backend &&
+                ((q.profile?.isEmpty == false && q.profile != "main") ? q.profile : nil) == normProf
+            }
+        }
+
+        func isLimited(_ q: ProviderQuotaModel?) -> Bool {
+            guard let q else { return false }
+            return q.status == "limited" && !q.stale
+        }
+
+        var candidates: [(candidate: CarryOverCandidateModel, score: Double, sameFamily: Bool)] = []
+
+        // 1. Alternate ready Claude profiles (only when Claude backend itself is not explicitly unready)
+        let claudeBackendOption = startOptions.backends.first(where: { $0.id == "claude" })
+        let claudeBackendAvailable = (claudeBackendOption?.ready ?? true) || !startOptions.profiles.isEmpty
+        if claudeBackendAvailable {
+            for prof in startOptions.profiles where prof.ready {
+                if currentBackend == "claude" && prof.name == currentProfile { continue }
+                let q = quota(for: "claude", profile: prof.name)
+                if isLimited(q) { continue }
+                let rem = q?.remainingPercent
+                let score = rem ?? 50.0
+                let label = startOptions.profiles.count > 1 ? "Claude (\(prof.displayLabel))" : "Claude"
+                candidates.append((
+                    CarryOverCandidateModel(backend: "claude", profile: prof.name, label: label, remainingPercent: rem),
+                    score,
+                    currentBackend == "claude"
+                ))
+            }
+        }
+
+        // 2. Alternate ready backends (Codex, Gemini/Antigravity, or Claude when profiles array is empty)
+        for b in startOptions.backends where b.ready {
+            let bid = b.id.lowercased()
+            if bid == "claude" {
+                if !startOptions.profiles.isEmpty { continue }
+                if currentBackend == "claude" { continue }
+            } else if bid == currentBackend {
+                continue
+            }
+            let q = quota(for: bid, profile: nil)
+            if isLimited(q) { continue }
+            let rem = q?.remainingPercent
+            let score = rem ?? 50.0
+            let label: String
+            switch bid {
+            case "codex": label = "Codex"
+            case "antigravity": label = "Gemini"
+            default: label = "Claude"
+            }
+            candidates.append((
+                CarryOverCandidateModel(backend: bid, profile: nil, label: label, remainingPercent: rem),
+                score,
+                false
+            ))
+        }
+
+        candidates.sort { a, b in
+            if abs(a.score - b.score) > 0.01 { return a.score > b.score }
+            if a.sameFamily != b.sameFamily { return a.sameFamily }
+            return a.candidate.label < b.candidate.label
+        }
+        return candidates.first?.candidate
+    }
 
     // Multi-Slot Living Canvas state (0, 1, or 2 simultaneous companion slots beside Chat — clean open canvas by default)
     public var companionSlots: [CompanionSlotKind] = [] {

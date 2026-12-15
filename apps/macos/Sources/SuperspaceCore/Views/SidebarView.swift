@@ -412,6 +412,8 @@ public enum SidebarView {
                     )
                 }
 
+                let showMainProf = state.startOptions.profiles.count > 1
+                let badgeWithProf = session.backendBadgeWithProfile(showMainProfile: showMainProf)
                 let subStr: String
                 if row.isCollapsed {
                     let countText = "\(row.totalChildCount) \(row.totalChildCount == 1 ? "worker" : "workers")"
@@ -421,13 +423,13 @@ public enum SidebarView {
                         subStr = "\(session.projectName) · \(countText)"
                     }
                 } else if row.isReview {
-                    subStr = "Blind review · \(session.backendBadge)"
+                    subStr = "Blind review · \(badgeWithProf)"
                 } else if row.runningChildCount > 0 {
-                    subStr = "\(session.backendBadge) · \(row.runningChildCount) running"
+                    subStr = "\(badgeWithProf) · \(row.runningChildCount) running"
                 } else if isChild {
-                    subStr = session.status == "working" ? "\(session.backendBadge) · working" : session.backendBadge
+                    subStr = session.status == "working" ? "\(badgeWithProf) · working" : badgeWithProf
                 } else {
-                    subStr = "\(session.projectName) · \(session.backendBadge)"
+                    subStr = "\(session.projectName) · \(badgeWithProf)"
                 }
                 let subY: Float = (metrics.whisper != nil) ? (cursorY + 35.0) : (cursorY + (isChild ? 21 : 24))
                 ctx.drawLine(

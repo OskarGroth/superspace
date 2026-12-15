@@ -1212,7 +1212,12 @@ public final class WorkspaceController {
         pushFocusRestorationPoint()
         setFocus(.newSessionSheet)
         state.bumpModalInstanceEpoch()
-        state.newSessionSheet.reset(folders: state.startOptions.folders, activeCwd: state.activeSessionCwd)
+        state.newSessionSheet.reset(
+            folders: state.startOptions.folders,
+            activeCwd: state.activeSessionCwd,
+            backends: state.startOptions.backends,
+            profiles: state.startOptions.profiles
+        )
         state.newSessionSheet.isOpen = true
         client?.fetchStartOptions()
         hostDelegate?.openNewSessionSheet()
@@ -1241,6 +1246,22 @@ public final class WorkspaceController {
         switch action {
         case .selectSession(let sid):
             selectSessionInternal(sid, dismissStandalonePostures: true)
+
+        case .carryOverActiveThread(let targetBackend, let profile):
+            guard let sid = state.activeSessionId, !sid.isEmpty, !sid.hasPrefix("offline-") else { break }
+            guard state.threadSwitchInFlightSessionId != sid else { break }
+            guard state.livePhase != "working" && state.livePhase != "starting" && state.pendingRequests.isEmpty else {
+                state.composerStatusNote = "Finish current turn or pending approvals before switching"
+                state.composerStatusExpiry = state.elapsedTime + 3.0
+                state.markDirty()
+                break
+            }
+            state.threadSwitchInFlightSessionId = sid
+            state.markDirty()
+            let apiClient = self.client
+            Task {
+                _ = await apiClient?.switchThread(sessionId: sid, targetBackend: targetBackend, profile: profile)
+            }
 
         case .selectArtifact(let aid):
             if aid != state.selectedArtifactId {
@@ -1794,6 +1815,19 @@ public final class WorkspaceController {
                 case .selectNewSessionBackend(let idx):
                     state.newSessionSheet.selectBackend(at: idx)
                     state.markDirty()
+                case .selectNewSessionProfile(let idx):
+                    state.newSessionSheet.selectProfile(at: idx)
+                    state.markDirty()
+                case .refreshNewSessionOptions:
+                    client?.fetchStartOptions()
+                    client?.fetchQuota()
+                case .openProfileLogin(let name):
+                    let apiClient = self.client
+                    Task {
+                        _ = await apiClient?.openProfileLogin(name: name)
+                    }
+                case .copyProfileLoginCommand(let cmd):
+                    hostDelegate?.copyToClipboard(cmd)
                 case .selectNewSessionMode(let idx):
                     state.newSessionSheet.selectMode(at: idx)
                     state.markDirty()

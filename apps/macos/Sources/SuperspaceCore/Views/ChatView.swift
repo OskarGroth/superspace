@@ -201,11 +201,12 @@ public enum ChatView {
 
         // Subtle monochrome active model/backend (+ connected MCP count) left of Permission Mode pill (zero boxed pill!)
         if let activeSess = state.activeSession {
+            let activeBadge = activeSess.backendBadgeWithProfile(showMainProfile: state.startOptions.profiles.count > 1)
             var modelTag: String
             if let lm = state.liveModel, !lm.isEmpty {
-                modelTag = "\(activeSess.backendBadge) · \(lm)"
+                modelTag = "\(activeBadge) · \(lm)"
             } else {
-                modelTag = activeSess.backendBadge
+                modelTag = activeBadge
             }
             if !state.liveMcpServers.isEmpty {
                 modelTag += " · \(state.liveMcpServers.count) MCP"
@@ -677,7 +678,7 @@ public enum ChatView {
         }
 
         if let limitMsg = state.liveLimit, !limitMsg.isEmpty {
-            let banH: Float = 26
+            let banH: Float = 28
             let bY = dockCursorY - banH
             ctx.addContentBlur(x: dockX - 2, y: bY - 2, w: dockW + 4, h: banH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
             ctx.addSolidRect(
@@ -685,9 +686,36 @@ public enum ChatView {
                 radius: 9, fill: SIMD4<Float>(0.98, 0.64, 0.14, 0.14), border: .zero, borderWidth: 0,
                 opacity: splitChatAlpha
             )
+            let isTurnActive = (state.livePhase == "working" || state.livePhase == "starting")
+            let canOfferCarryOver = !isTurnActive && state.pendingRequests.isEmpty
+            let carryCandidate = canOfferCarryOver ? state.bestCarryOverCandidate() : nil
+            let isSwitching = (state.threadSwitchInFlightSessionId != nil && state.threadSwitchInFlightSessionId == state.activeSessionId)
+            var textMaxW = max(40, dockW - 20)
+            if let carry = carryCandidate, dockW >= 240 {
+                let btnLabel = isSwitching ? "Switching…" : "Continue in \(carry.label)"
+                let btnTextW = Float(atlas.measureWidth(text: btnLabel, role: .medium, sizePt: 10.5))
+                let btnW = min(max(84, btnTextW + 18), dockW * 0.48)
+                let btnX = dockX + dockW - btnW - 4
+                let btnRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: btnLabel,
+                    x: btnX, y: bY + 3, w: btnW, h: banH - 6,
+                    tone: .amber,
+                    clipPx: .zero
+                )
+                if !isSwitching {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: btnRect,
+                        action: .carryOverActiveThread(backend: carry.backend, profile: carry.profile),
+                        accessibilityLabel: "Continue thread in \(carry.label)",
+                        region: .chatBody
+                    ))
+                }
+                textMaxW = max(40, (btnX - 8) - (dockX + 10))
+            }
             ctx.drawLine(
-                atlas.truncateSingleLine(text: limitMsg, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(max(40, dockW - 20))),
-                x: dockX + 10, y: bY + 6,
+                atlas.truncateSingleLine(text: limitMsg, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(textMaxW)),
+                x: dockX + 10, y: bY + 7,
                 role: .medium, sizePt: 11.0,
                 color: pal.warnAmber, opacity: splitChatAlpha * 0.96
             )

@@ -5875,6 +5875,31 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         case .selectNewSessionBackend(let idx):
             state.newSessionSheet.selectBackend(at: idx)
             state.markDirty()
+        case .selectNewSessionProfile(let idx):
+            state.newSessionSheet.selectProfile(at: idx)
+            state.markDirty()
+        case .refreshNewSessionOptions:
+            client.fetchStartOptions()
+            client.fetchQuota()
+            state.composerStatusNote = "Checking account readiness…"
+            state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.markDirty()
+        case .openProfileLogin(let name):
+            Task { [weak self] in
+                guard let self else { return }
+                let res = await self.client.openProfileLogin(name: name)
+                DispatchQueue.main.async {
+                    if !res.ok {
+                        self.state.newSessionSheet.errorMessage = res.message
+                    }
+                    self.state.markDirty()
+                }
+            }
+        case .copyProfileLoginCommand(let cmd):
+            copyToClipboard(cmd)
+            state.composerStatusNote = "Copied login command"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
         case .selectNewSessionMode(let idx):
             state.newSessionSheet.selectMode(at: idx)
             state.markDirty()
@@ -5908,10 +5933,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.markDirty()
             return
         }
+        if let blocker = state.newSessionSheet.selectedReadinessBlocker {
+            state.newSessionSheet.errorMessage = blocker.message
+            state.markDirty()
+            return
+        }
         let cwd = state.newSessionSheet.selectedFolder.isEmpty
             ? FileManager.default.currentDirectoryPath
             : state.newSessionSheet.selectedFolder
         let backend = state.newSessionSheet.selectedBackendId
+        let profile = state.newSessionSheet.selectedProfileName
         let mode = state.newSessionSheet.selectedModeId
 
         let submitEpoch = state.modalInstanceEpoch
@@ -5925,7 +5956,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 cwd: cwd,
                 backend: backend,
                 prompt: prompt,
-                permissionMode: mode
+                permissionMode: mode,
+                profile: profile
             )
             DispatchQueue.main.async {
                 guard self.state.modalInstanceEpoch == submitEpoch else { return }

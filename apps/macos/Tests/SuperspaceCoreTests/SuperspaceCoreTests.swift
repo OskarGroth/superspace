@@ -14430,4 +14430,141 @@ final class SuperspaceCoreTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: symlinkPrefsFile, withDestinationURL: realPrefsFile)
         XCTAssertFalse(AppPreferences.load(from: symlinkPrefsFile).lightMode, "Symlinked preferences.json must be rejected")
     }
+
+    func testMultiAccountProfilesReadinessAndSafeCarryOverRankingAndRendering() throws {
+        // 1. Session badge formatting stays uncluttered for single-profile users and labels multi-profile clearly
+        let mainSess = SessionItem(
+            id: "s-main", title: "Main thread", projectName: "superspace", cwd: "/tmp/ss",
+            backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 1, pendingCount: 0, profile: nil
+        )
+        let workSess = SessionItem(
+            id: "s-work", title: "Work thread", projectName: "superspace", cwd: "/tmp/ss",
+            backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 2, pendingCount: 0, profile: "work"
+        )
+        XCTAssertEqual(mainSess.backendBadgeWithProfile(showMainProfile: false), "Claude")
+        XCTAssertEqual(mainSess.backendBadgeWithProfile(showMainProfile: true), "Claude (Main)")
+        XCTAssertEqual(workSess.backendBadgeWithProfile(showMainProfile: false), "Claude (work)")
+        XCTAssertEqual(workSess.backendBadgeWithProfile(showMainProfile: true), "Claude (work)")
+
+        // 2. NewSessionSheet readiness blocks unready profiles and restores submit on ready profile
+        let profiles = [
+            ProfileOptionModel(name: "main", ready: true),
+            ProfileOptionModel(name: "work", ready: false, reason: "work isn't logged in", login: "CLAUDE_CONFIG_DIR=~/.claude-profiles/work claude auth login")
+        ]
+        let backends = [
+            BackendOptionModel(id: "claude", ready: true, reason: nil),
+            BackendOptionModel(id: "codex", ready: true, reason: nil),
+            BackendOptionModel(id: "antigravity", ready: false, reason: "agy not signed in")
+        ]
+        var sheet = NewSessionSheetState(isOpen: true, folders: ["/tmp/ss"], promptText: "Ship profiles")
+        sheet.syncHostReadiness(backends: backends, profiles: profiles)
+        XCTAssertEqual(sheet.selectedProfileName, "main")
+        XCTAssertTrue(sheet.canSubmit)
+        XCTAssertNil(sheet.selectedReadinessBlocker)
+
+        sheet.selectProfile(at: 1) // unready "work" profile
+        XCTAssertEqual(sheet.selectedProfileName, "work")
+        XCTAssertFalse(sheet.canSubmit, "Must block submit when selected Claude profile is not logged in")
+        XCTAssertEqual(sheet.selectedReadinessBlocker?.profileName, "work")
+        XCTAssertNotNil(sheet.selectedReadinessBlocker?.loginCommand)
+
+        // Switching to unready Gemini backend blocks submit too; switching to ready Codex re-enables submit
+        sheet.selectBackend(at: 2)
+        XCTAssertFalse(sheet.canSubmit)
+        sheet.selectBackend(at: 1)
+        XCTAssertTrue(sheet.canSubmit)
+
+        // 3. Carry-over candidate ranking excludes current profile, unready targets, and fresh limited providers
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.sessions = [mainSess, workSess]
+        state.activeSessionId = "s-main"
+        state.startOptions = StartOptionsModel(
+            folders: ["/tmp/ss"],
+            backends: [
+                BackendOptionModel(id: "claude", ready: true, reason: nil),
+                BackendOptionModel(id: "codex", ready: true, reason: nil),
+                BackendOptionModel(id: "antigravity", ready: true, reason: nil)
+            ],
+            profiles: [
+                ProfileOptionModel(name: "main", ready: true),
+                ProfileOptionModel(name: "work", ready: true),
+                ProfileOptionModel(name: "backup", ready: false, reason: "not logged in")
+            ]
+        )
+        state.providerQuotas = [
+            ProviderQuotaModel(backend: "claude", profile: nil, status: "limited", remainingPercent: 0),
+            ProviderQuotaModel(backend: "claude", profile: "work", status: "ok", remainingPercent: 84),
+            ProviderQuotaModel(backend: "codex", profile: nil, status: "limited", remainingPercent: 0),
+            ProviderQuotaModel(backend: "antigravity", profile: nil, status: "ok", remainingPercent: 40)
+        ]
+        let best = state.bestCarryOverCandidate()
+        XCTAssertEqual(best?.backend, "claude")
+        XCTAssertEqual(best?.profile, "work")
+        XCTAssertEqual(best?.label, "Claude (work)")
+
+        // If work also becomes limited, must skip limited Codex and pick Gemini (40%)
+        state.providerQuotas = [
+            ProviderQuotaModel(backend: "claude", profile: nil, status: "limited", remainingPercent: 0),
+            ProviderQuotaModel(backend: "claude", profile: "work", status: "limited", remainingPercent: 0),
+            ProviderQuotaModel(backend: "codex", profile: nil, status: "limited", remainingPercent: 0),
+            ProviderQuotaModel(backend: "antigravity", profile: nil, status: "ok", remainingPercent: 40)
+        ]
+        let fallback = state.bestCarryOverCandidate()
+        XCTAssertEqual(fallback?.backend, "antigravity")
+        XCTAssertNil(fallback?.profile)
+        XCTAssertEqual(fallback?.label, "Gemini")
+
+        // 4. Verify liveLimit banner emits clickable carryOverActiveThread hit region & NewSession renders profile/login controls
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        state.entries = [ChatEntry(id: "m1", kind: "user", text: "Hi", toolName: nil, isError: false)]
+        state.liveLimit = "Usage limit reached — resets in 2h"
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+        let scene = SceneBuilder.build(
+            ctx: ctx,
+            state: state,
+            chatVirtualizer: ChatVirtualizer(),
+            commandPalette: CommandPaletteController(),
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1280,
+            windowH: 820,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertTrue(
+            scene.hitRegions.contains {
+                if case .carryOverActiveThread(let b, _) = $0.action { return b == "antigravity" }
+                return false
+            },
+            "liveLimit banner must expose explicit Continue in <target> button when a ready non-limited target exists"
+        )
+
+        // Render New Session sheet with multi-profile + unready profile -> exposes profile selector, Open login, and Check again
+        state.newSessionSheet.reset(folders: ["/tmp/ss"], activeCwd: "/tmp/ss", backends: backends, profiles: profiles)
+        state.newSessionSheet.isOpen = true
+        state.newSessionSheet.selectProfile(at: 1)
+        let modalCtx = RenderContext(atlas: atlas, selection: sel)
+        let modalHits = ModalSheetsView.renderNewSessionSheet(
+            ctx: modalCtx,
+            sheet: state.newSessionSheet,
+            hostLabel: "localhost:4317",
+            elapsedTime: 0,
+            windowW: 1280,
+            windowH: 820,
+            caretBlinkVisible: true,
+            promptFocused: true,
+            folderSearchFocused: false
+        ).hitRegions
+        XCTAssertTrue(modalHits.contains { if case .selectNewSessionProfile(1) = $0.action { return true }; return false })
+        XCTAssertTrue(modalHits.contains { if case .openProfileLogin("work") = $0.action { return true }; return false })
+        XCTAssertTrue(modalHits.contains { if case .refreshNewSessionOptions = $0.action { return true }; return false })
+    }
 }
