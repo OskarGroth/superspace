@@ -563,6 +563,7 @@ public enum KeyboardFocusNavigator {
         case .auditionVoicePersona(let p): return "voice-audition:\(p.rawValue)"
         case .openPairing: return "open-pairing"
         case .openDesktopPermissions: return "open-desktop-permissions"
+        case .setAllowDesktopMode(let enabled): return "desktop-mode:\(enabled)"
         case .toggleSlot(let k): return "slot:\(k.rawValue)"
         case .toggleFullscreen: return "fullscreen"
         case .toggleVoice: return "voice"

@@ -3594,6 +3594,41 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Pushes the user's explicit `"Allow Desktop Mode"` opt-in toggle to the Superspace Host
+    /// (`PATCH /api/desktop/settings` with `{ "allowDesktopMode": Bool }`).
+    public func updateDesktopSettings(
+        allowDesktopMode: Bool,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        Task { [weak self] in
+            guard let self else {
+                completion?(false)
+                return
+            }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            let (base, reqSession): (URL, URLSession) = self.stateLock.withLock { (self._baseURL, self._session) }
+            guard let url = URL(string: "/api/desktop/settings", relativeTo: base) else {
+                completion?(false)
+                return
+            }
+            let req = self.makeAuthenticatedPatch(url: url, body: ["allowDesktopMode": allowDesktopMode])
+            do {
+                let (_, response) = try await reqSession.data(for: req)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let ok = (200..<300).contains(status)
+                if !ok {
+                    fputs("[Superspace] PATCH /api/desktop/settings returned HTTP \(status).\n", stderr)
+                }
+                completion?(ok)
+            } catch {
+                fputs("[Superspace] PATCH /api/desktop/settings failed (\(error.localizedDescription)).\n", stderr)
+                completion?(false)
+            }
+        }
+    }
+
     /// Handle for an active streaming `/api/tts/stream` synthesis request; call `cancel()` for instant barge-in.
     public final class TTSStreamHandle: @unchecked Sendable {
         private let lock = NSLock()
@@ -3824,8 +3859,16 @@ public final class SuperspaceClient: @unchecked Sendable {
     // MARK: - Authenticated Request & Status Helpers
 
     internal func makeAuthenticatedPost(url: URL, body: [String: Any]) -> URLRequest {
+        makeAuthenticatedRequest(url: url, method: "POST", body: body)
+    }
+
+    internal func makeAuthenticatedPatch(url: URL, body: [String: Any]) -> URLRequest {
+        makeAuthenticatedRequest(url: url, method: "PATCH", body: body)
+    }
+
+    private func makeAuthenticatedRequest(url: URL, method: String, body: [String: Any]) -> URLRequest {
         var req = URLRequest(url: url)
-        req.httpMethod = "POST"
+        req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(originString, forHTTPHeaderField: "Origin")
         if let devId = clientDeviceId, !devId.isEmpty {

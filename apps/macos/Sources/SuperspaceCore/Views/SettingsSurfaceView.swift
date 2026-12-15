@@ -55,6 +55,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case auditionVoicePersona(VoiceReplyPersona)
     case openPairing
     case openDesktopPermissions
+    case setAllowDesktopMode(Bool)
     case toggleSlot(CompanionSlotKind)
     case toggleFullscreen
     case toggleVoice
@@ -113,6 +114,7 @@ public enum SettingsRowID: String, Equatable, Sendable {
     case voicePersona
     case hostConnection
     case hostDesktopPermissions
+    case hostAllowDesktopMode
     case hostPrivacy
     case advancedHud
     case advancedOSR
@@ -329,6 +331,14 @@ public enum SettingsSurfaceView {
             title: "Desktop permissions",
             subtitle: "Check Screen Recording, Accessibility, Microphone, and Input Monitoring",
             keywords: ["permissions", "tcc", "screen recording", "accessibility", "microphone", "input monitoring", "desktop", "coach", "privacy"]
+        ),
+        SettingsRowDescriptor(
+            id: .hostAllowDesktopMode,
+            category: .host,
+            group: "Desktop & permissions",
+            title: "Allow Desktop Mode",
+            subtitle: "Opt in to full-screen Ari cursor control across apps (still requires per-session grant)",
+            keywords: ["desktop", "mode", "cursor", "ari", "control", "opt-in", "full-screen", "safety", "grant"]
         ),
         SettingsRowDescriptor(
             id: .hostPrivacy,
@@ -1089,7 +1099,7 @@ public enum SettingsSurfaceView {
         let innerW = max(140, contentW - 28)
         let isNarrowCard = (contentW < 340)
         switch id {
-        case .ambientAutoTuck, .fiveFingerExpose, .autoCheckUpdates, .voiceHoldToTalk, .voiceAutoSend, .advancedHud:
+        case .ambientAutoTuck, .fiveFingerExpose, .autoCheckUpdates, .voiceHoldToTalk, .voiceAutoSend, .hostAllowDesktopMode, .advancedHud:
             return (36, 20)
         case .softwareUpdate:
             let hasNotes = (state.updateStatus.manifest != nil)
@@ -1887,6 +1897,23 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             appendHit(permRect, .openDesktopPermissions, clipBounds, .button, "Desktop Permissions…")
+
+        case .hostAllowDesktopMode:
+            let rect = UIPrimitives.drawToggleSwitch(
+                ctx: ctx,
+                isOn: state.allowDesktopMode,
+                x: cx, y: cy, w: 36, h: 20,
+                hovered: isHovered(rowRect),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(
+                rect.insetBy(dx: -4, dy: -4),
+                .setAllowDesktopMode(!state.allowDesktopMode),
+                clipBounds,
+                .switchToggle(isOn: state.allowDesktopMode),
+                "Allow Desktop Mode"
+            )
 
         case .hostPrivacy:
             let dotSize: Float = 5.5

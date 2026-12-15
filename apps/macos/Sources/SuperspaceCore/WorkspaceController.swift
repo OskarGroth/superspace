@@ -3242,6 +3242,13 @@ public final class WorkspaceController {
         case .openDesktopPermissions:
             hostDelegate?.openDesktopPermissionsCoach()
 
+        case .setAllowDesktopMode(let enabled):
+            state.allowDesktopMode = enabled
+            state.currentPreferences.save(to: preferencesURL)
+            client?.updateDesktopSettings(allowDesktopMode: enabled)
+            state.onDesktopSettingsChanged?(enabled)
+            state.markDirty()
+
         case .toggleSlot(let kind):
             handle(action: .toggleSlot(kind))
 

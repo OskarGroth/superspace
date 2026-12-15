@@ -353,6 +353,123 @@ final class DesktopObserver: @unchecked Sendable {
         )
     }
 
+    /// Captures the primary display for explicit-opt-in `Desktop` posture while masking out Superspace
+    /// itself AND every permanently denied application (`DesktopTargetDenylist`) at the WindowServer
+    /// `SCContentFilter` level.
+    func captureDesktopDisplayImage(cropRectPt: CGRect? = nil) async throws -> DesktopCapturedImageFile {
+        try DesktopAXInspector.assertNotSecureInput()
+        guard CGPreflightScreenCaptureAccess() else {
+            throw DesktopAXError(
+                status: 403,
+                code: "screen_recording_denied",
+                message: "Screen Recording permission is required to capture the desktop display."
+            )
+        }
+
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let primaryDisplay = content.displays.first else {
+            throw DesktopAXError(
+                status: 404,
+                code: "display_not_found",
+                message: "No active display available for Desktop posture observation."
+            )
+        }
+
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        let ownBundle = Bundle.main.bundleIdentifier?.lowercased()
+        let excludedApps = content.applications.filter { app in
+            if app.processID == ownPid { return true }
+            if let ownBundle, !ownBundle.isEmpty, app.bundleIdentifier.lowercased() == ownBundle { return true }
+            return DesktopTargetDenylist.isDenied(bundleId: app.bundleIdentifier, appName: app.applicationName)
+        }
+
+        let filter = SCContentFilter(
+            display: primaryDisplay,
+            excludingApplications: excludedApps,
+            exceptingWindows: []
+        )
+        let targetFramePt = primaryDisplay.frame
+        let backingScale = Self.backingScaleForRect(targetFramePt)
+
+        let config = SCStreamConfiguration()
+        config.showsCursor = false
+        config.scalesToFit = true
+
+        let nativeW = max(1, Int((targetFramePt.width * backingScale).rounded()))
+        let nativeH = max(1, Int((targetFramePt.height * backingScale).rounded()))
+        if cropRectPt != nil {
+            config.width = min(4096, nativeW)
+            config.height = min(4096, nativeH)
+        } else if nativeW > Self.maxOverviewWidthPx {
+            let ratio = Double(Self.maxOverviewWidthPx) / Double(nativeW)
+            config.width = Self.maxOverviewWidthPx
+            config.height = max(1, Int((Double(nativeH) * ratio).rounded()))
+        } else {
+            config.width = nativeW
+            config.height = nativeH
+        }
+
+        try DesktopAXInspector.assertNotSecureInput()
+        let capturedCG: CGImage
+        do {
+            capturedCG = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        } catch {
+            throw DesktopAXError(
+                status: 502,
+                code: "capture_failed",
+                message: "ScreenCaptureKit desktop display capture failed: \(error.localizedDescription)"
+            )
+        }
+        try DesktopAXInspector.assertNotSecureInput()
+
+        let finalImage: CGImage
+        let preferPNG: Bool
+        if let cropPt = cropRectPt, cropPt.width > 0, cropPt.height > 0 {
+            let scaleX = CGFloat(capturedCG.width) / max(1, targetFramePt.width)
+            let scaleY = CGFloat(capturedCG.height) / max(1, targetFramePt.height)
+            let localOriginX = cropPt.origin.x - targetFramePt.origin.x
+            let localOriginY = cropPt.origin.y - targetFramePt.origin.y
+            let cropPx = CGRect(
+                x: max(0, (localOriginX * scaleX).rounded(.down)),
+                y: max(0, (localOriginY * scaleY).rounded(.down)),
+                width: max(1, (cropPt.width * scaleX).rounded(.up)),
+                height: max(1, (cropPt.height * scaleY).rounded(.up))
+            ).intersection(CGRect(x: 0, y: 0, width: capturedCG.width, height: capturedCG.height))
+            if !cropPx.isNull, cropPx.width >= 1, cropPx.height >= 1, let cropped = capturedCG.cropping(to: cropPx) {
+                finalImage = cropped
+            } else {
+                finalImage = capturedCG
+            }
+            preferPNG = true
+        } else {
+            finalImage = capturedCG
+            preferPNG = false
+        }
+
+        guard let encoded = Self.encodeWithinByteBudget(
+            image: finalImage,
+            preferPNG: preferPNG,
+            maxBytes: Self.maxEncodedImageBytes
+        ) else {
+            throw DesktopAXError(
+                status: 413,
+                code: "image_too_large",
+                message: "Captured desktop frame exceeded ephemeral image size limit (\(Self.maxEncodedImageBytes) bytes)."
+            )
+        }
+
+        let path = try Self.writeOwnerOnlyTempImage(data: encoded.data, ext: encoded.ext)
+        return DesktopCapturedImageFile(
+            imagePath: path,
+            mimeType: encoded.mimeType,
+            width: encoded.width,
+            height: encoded.height,
+            windowId: nil,
+            scaleFactor: Double(backingScale),
+            windowFramePt: targetFramePt
+        )
+    }
+
     // MARK: - Ephemeral Temp File Cleanup & Orphan Sweep
 
     /// Safely unlinks an ephemeral screenshot file if it resides inside `ss-desktop-frames/`.
