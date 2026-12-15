@@ -5,7 +5,7 @@
 import type { Answer, ChecklistItem, PendingRequest, Question } from '../shared/types.ts';
 import type { AnswerPayload } from './backends.ts';
 import type { LogLine } from './runner.ts';
-import { appendActiveToolOutput, byOskar, capInputWithFlag, cleanMetaString, clearLiveTurn, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, startActiveTool, summarizeToolInput, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
+import { appendActiveToolOutput, byOskar, capInputWithFlag, cleanMetaString, clearLiveTurn, clearUnconfirmed, confirmUnconfirmedThrough, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, promoteNextUnconfirmed, recordUnconfirmedUser, startActiveTool, summarizeToolInput, takeUnconfirmed, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
 import { parseCodexRateLimits } from './quota.ts';
 import { redactBinaryImageBlock, redactStructuredSecrets } from './acpState.ts';
 
@@ -217,7 +217,7 @@ export function codexReduce(s: StreamState, line: LogLine): void {
     s.phase = 'exited';
     s.lastExit = { code: line.code ?? null, signal: line.signal ?? null, requested: line.requested };
     if (s.unconfirmed.size) s.lost = [...(s.lost ?? []), ...s.unconfirmed.values()].slice(-20);
-    s.unconfirmed.clear();
+    clearUnconfirmed(s);
     const unexpected = line.requested === false && line.code !== 0;
     if (unexpected) {
       const why = line.code != null ? `exit code ${line.code}` : `signal ${line.signal ?? 'unknown'}`;
@@ -262,12 +262,13 @@ export function codexReduce(s: StreamState, line: LogLine): void {
     } else if (m.type === 'control_request' && m.request?.subtype === 'interrupt') {
       s.interrupted = true;
     } else if (m.type === 'user') {
-      if (s.phase !== 'working') clearLiveTurn(s);
+      const wasWorking = s.phase === 'working';
+      if (!wasWorking) clearLiveTurn(s);
       active(s, line.t);
       if (line.cid) s.sent.add(line.cid);
       if (byOskar(line.by)) s.oskarAt = line.t;
       const text = textOfContent(m.message?.content).slice(0, 2000);
-      if (typeof m.uuid === 'string') s.unconfirmed.set(m.uuid, { text, cid: line.cid, at: line.t });
+      if (typeof m.uuid === 'string') recordUnconfirmedUser(s, m.uuid, { text, cid: line.cid, at: line.t }, wasWorking);
       if (s.lost && text) s.lost = s.lost.filter((l) => l.text !== text);
     } else if (m.type === 'codex_answer' && typeof m.requestId === 'string') {
       if (byOskar(line.by)) s.oskarAt = line.t;
@@ -293,11 +294,11 @@ export function codexReduce(s: StreamState, line: LogLine): void {
     clearLiveTurn(s);
     s.interrupted = false;
     const cid = typeof m.clientUserMessageId === 'string' ? m.clientUserMessageId : undefined;
-    if (cid && s.unconfirmed.has(cid)) {
-      const lostMsg = s.unconfirmed.get(cid)!;
-      s.unconfirmed.delete(cid);
+    const lostMsg = cid ? takeUnconfirmed(s, cid) : undefined;
+    if (lostMsg) {
       s.lost = [...(s.lost ?? []), lostMsg].slice(-20);
     }
+    promoteNextUnconfirmed(s);
     const errText = typeof m.error === 'string' ? m.error.slice(0, 300) : 'Turn failed to start';
     s.error = /rate limit|usage limit|quota/i.test(errText) ? ((s.limit = { kind: 'usage' }), 'Usage limit reached') : `The turn failed: ${errText}`;
     return finish(s);
@@ -457,12 +458,7 @@ export function codexReduce(s: StreamState, line: LogLine): void {
       s.lastTurnInterrupted = false;
         // Echo confirmation via clientUserMessageId -> userMessage.clientId.
         const cid = typeof item.clientId === 'string' ? item.clientId : undefined;
-        if (cid && s.unconfirmed.has(cid)) {
-          for (const key of [...s.unconfirmed.keys()]) {
-            s.unconfirmed.delete(key);
-            if (key === cid) break;
-          }
-        }
+        if (cid) confirmUnconfirmedThrough(s, cid);
       } else if (m.method === 'item/started') {
         if (item.type === 'commandExecution') {
           startActiveTool(s, itemId ?? `cmd:${line.t}`, 'Command', summarizeToolInput('Command', item), line.t);
@@ -540,6 +536,7 @@ export function codexReduce(s: StreamState, line: LogLine): void {
           active(s, line.t);
           s.partial = undefined;
           s.thoughtPreview = undefined;
+          s.thoughtBuffer = undefined;
           if (typeof item.text === 'string' && item.text.trim()) s.reply = item.text.trim().slice(0, MAX_REPLY);
         }
       }
@@ -605,6 +602,7 @@ export function codexReduce(s: StreamState, line: LogLine): void {
       s.lastTurnAt = line.t;
       s.lastTurnStartedAt = s.turnStartedAt;
       clearLiveTurn(s);
+      promoteNextUnconfirmed(s);
       const turn = p.turn ?? {};
       const status = String(turn.status ?? 'completed');
       const stopped = s.interrupted && (status === 'interrupted' || status === 'cancelled');

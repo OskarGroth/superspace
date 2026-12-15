@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { initialState, publicState, reduce } from '../server/streamState.ts';
+import { formatThoughtPreview, initialState, markThinking, publicState, reduce } from '../server/streamState.ts';
 import { codexReduce as reduceCodex } from '../server/codexState.ts';
 import { acpReduce as reduceAcp } from '../server/acpState.ts';
 
@@ -190,5 +190,107 @@ describe('live active tool outputTail & subagent progress', () => {
     reduce(claude, { t: 330, dir: 'out', msg: { type: 'tool_progress', tool_use_id: 'p1', output: 'late progress' } });
     expect(publicState(claude).phase).toBe('idle');
     expect(publicState(claude).activeTools).toBeUndefined();
+  });
+});
+
+describe('queued user messages & thought preview formatting', () => {
+  it('never labels an initiating prompt to an idle or booting ACP/Claude/Codex session as queued', () => {
+    // 1. Gemini ACP booting from starting -> working on first prompt
+    const acp = initialState();
+    reduceAcp(acp, {
+      t: 1000,
+      dir: 'in',
+      cid: 'c1',
+      msg: { type: 'user', uuid: 'u1', message: { content: 'Check the SwiftUI preview host' } },
+    });
+    expect(publicState(acp).phase).toBe('working');
+    expect(acp.unconfirmed.size).toBe(1);
+    expect(publicState(acp).queued).toBeUndefined();
+
+    // 2. Sending a second follow-up while the first ACP turn is still booting queues ONLY the follow-up
+    reduceAcp(acp, {
+      t: 1100,
+      dir: 'in',
+      cid: 'c2',
+      msg: { type: 'user', uuid: 'u2', message: { content: 'Also run swift test afterwards' } },
+    });
+    expect(publicState(acp).queued?.map((q) => q.text)).toEqual(['Also run swift test afterwards']);
+
+    // Once the first prompt is acknowledged, the follow-up remains queued
+    reduceAcp(acp, { t: 1200, dir: 'out', msg: { type: 'acp_turn_ack', clientUserMessageId: 'u1' } });
+    expect(publicState(acp).queued?.map((q) => q.text)).toEqual(['Also run swift test afterwards']);
+
+    // Once the first turn finishes and the second is acknowledged, queued clears
+    reduceAcp(acp, { t: 1300, dir: 'out', msg: { type: 'acp_turn_done', clientUserMessageId: 'u1', stopReason: 'end_turn' } });
+    expect(publicState(acp).queued).toBeUndefined();
+    reduceAcp(acp, { t: 1350, dir: 'out', msg: { type: 'acp_turn_ack', clientUserMessageId: 'u2' } });
+    expect(publicState(acp).queued).toBeUndefined();
+
+    // 3. Claude idle session -> first prompt not queued, second follow-up while working IS queued
+    const claude = initialState();
+    claude.phase = 'idle';
+    reduce(claude, {
+      t: 2000,
+      dir: 'in',
+      cid: 'cl-1',
+      msg: { type: 'user', uuid: 'cu-1', message: { content: 'Refactor stream state' } },
+    });
+    expect(publicState(claude).phase).toBe('working');
+    expect(publicState(claude).queued).toBeUndefined();
+
+    // Echo confirms cu-1; sending cu-2 while working queues cu-2
+    reduce(claude, { t: 2050, dir: 'out', msg: { type: 'user', isReplay: true, uuid: 'cu-1' } });
+    expect(publicState(claude).queued).toBeUndefined();
+
+    reduce(claude, {
+      t: 2100,
+      dir: 'in',
+      cid: 'cl-2',
+      msg: { type: 'user', uuid: 'cu-2', message: { content: 'Add Vitest coverage too' } },
+    });
+    expect(publicState(claude).queued?.map((q) => q.text)).toEqual(['Add Vitest coverage too']);
+
+    // 4. Codex idle session -> first prompt not queued, second follow-up IS queued, exit still preserves unconfirmed in lost
+    const codex = initialState();
+    codex.phase = 'idle';
+    reduceCodex(codex, {
+      t: 3000,
+      dir: 'in',
+      cid: 'cx-1',
+      msg: { type: 'user', uuid: 'xu-1', message: { content: 'Inspect codex state' } },
+    });
+    expect(publicState(codex).queued).toBeUndefined();
+    reduceCodex(codex, {
+      t: 3050,
+      dir: 'in',
+      cid: 'cx-2',
+      msg: { type: 'user', uuid: 'xu-2', message: { content: 'Check follow-up queue' } },
+    });
+    expect(publicState(codex).queued?.map((q) => q.text)).toEqual(['Check follow-up queue']);
+    reduceCodex(codex, { t: 3100, dir: 'exit', code: 1, signal: null, requested: false });
+    expect(publicState(codex).queued).toBeUndefined();
+    expect(publicState(codex).lost?.map((m) => m.text)).toEqual(['Inspect codex state', 'Check follow-up queue']);
+  });
+
+  it('formats long thought previews on clean heading, sentence, or word boundaries without mid-word slicing', () => {
+    // 1. Markdown heading near head of trailing window becomes the clean start
+    const preamble = 'Inspecting older background files before planning. '.repeat(25);
+    const headingSection = `\n**Checking implementation details**\nVerifying how ChatView renders collapsed thinking rows cleanly.`;
+    const withHeading = formatThoughtPreview(preamble + headingSection, 400);
+    expect(withHeading.startsWith('**Checking implementation details**')).toBe(true);
+    expect(withHeading).toContain('Verifying how ChatView renders');
+
+    // 2. Long prose without headings starts on a clean sentence or word boundary — never mid-word
+    const s = initialState();
+    const longProse =
+      'Analyzing the streaming state machine and verifying word boundary slicing across long thinking traces. '.repeat(30) +
+      'Final verification step completed cleanly.';
+    markThinking(s, 1000, longProse);
+    const preview = publicState(s).thoughtPreview ?? '';
+    expect(preview.length).toBeGreaterThan(0);
+    expect(preview.length).toBeLessThanOrEqual(1500);
+    // Must not start with a chopped word fragment like "…mplementation" or "…zing"
+    expect(preview).not.toMatch(/^…[a-z]/);
+    expect(preview).toContain('Final verification step completed cleanly.');
   });
 });

@@ -351,6 +351,9 @@ public final class SuperspaceClient: @unchecked Sendable {
     public var onLiveStateUpdated: ((_ sessionId: String, _ isBaseline: Bool) -> Void)?
     public var onAssistantEntriesAppended: ((_ sessionId: String, _ newAssistantEntries: [ChatEntry]) -> Void)?
 
+    /// Optional hook called on the main queue when a brand-new or untitled session receives its first user prompt.
+    public var onAutoTitleCandidate: ((_ sessionId: String, _ firstPrompt: String, _ currentTitle: String?) -> Void)?
+
     /// Stable client device ID advertised via `X-Superspace-Device-Id` on prompts and heartbeats.
     public var clientDeviceId: String? {
         get {
@@ -1541,6 +1544,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         let optimisticEntry = outboxMessage.toChatEntry()
         let applyOptimisticUI = { [weak self] in
             guard let self, let s = self.state else { return }
+            let existingTitle = s.sessions.first(where: { $0.id == sid })?.title
+            let shouldConsiderAutoTitle = !trimmed.isEmpty
+                && SessionTitleFormatter.needsAutoTitle(currentTitle: existingTitle, firstPrompt: trimmed)
             if s.activeSessionId == sid {
                 if !s.entries.contains(where: { $0.id == optimisticEntry.id }) {
                     s.entries.append(optimisticEntry)
@@ -1573,6 +1579,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.markedText = ""
             }
             s.markDirty()
+            if shouldConsiderAutoTitle {
+                self.onAutoTitleCandidate?(sid, trimmed, existingTitle)
+            }
         }
         if Thread.isMainThread {
             applyOptimisticUI()
@@ -2156,6 +2165,10 @@ public final class SuperspaceClient: @unchecked Sendable {
             if (200..<300).contains(status), let newId = obj?["id"] as? String, !newId.isEmpty {
                 setStatusNote("Started \(backend) session", expectedHostGen: pinnedHostGen)
                 selectSession(newId, expectedHostGen: pinnedHostGen)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentHostSwitchGen == pinnedHostGen else { return }
+                    self.onAutoTitleCandidate?(newId, trimmedPrompt, nil)
+                }
                 return (true, "Started")
             } else {
                 let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
@@ -2523,6 +2536,65 @@ public final class SuperspaceClient: @unchecked Sendable {
             } catch {
                 self.setStatusNote("Interrupt failed")
             }
+        }
+    }
+
+    /// Renames a session on the host (`POST /api/sessions/:id/title` with `["title": title]`).
+    public func renameSession(sessionId: String, title: String) {
+        let cleanTitle = SessionTitleFormatter.collapseWhitespace(title)
+        guard !sessionId.isEmpty, !cleanTitle.isEmpty, !sessionId.hasPrefix("offline-"), !offlineOnly else { return }
+        let pinnedHostGen = currentHostSwitchGen
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.renameSessionResult(
+                sessionId: sessionId,
+                title: cleanTitle,
+                expectedHostGen: pinnedHostGen
+            )
+        }
+    }
+
+    /// Renames a session on the host (`POST /api/sessions/:id/title`) and updates local session state on success.
+    @discardableResult
+    public func renameSessionResult(
+        sessionId: String,
+        title: String,
+        expectedHostGen: UInt64? = nil
+    ) async -> Bool {
+        let pinnedHostGen = expectedHostGen ?? currentHostSwitchGen
+        let cleanTitle = SessionTitleFormatter.collapseWhitespace(title)
+        guard !offlineOnly, !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), !cleanTitle.isEmpty else {
+            return false
+        }
+        if verifiedSecret == nil {
+            await verifyPairingSecret()
+        }
+        let (reqCtx, snapshotHostGen) = snapshotRequestContextWithHostGen()
+        guard snapshotHostGen == pinnedHostGen else { return false }
+        guard let encodedSid = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encodedSid)/title", relativeTo: reqCtx.baseURL) else {
+            return false
+        }
+        let req = Self.makeAuthenticatedPost(url: url, body: ["title": cleanTitle], context: reqCtx)
+        do {
+            let (_, resp) = try await reqCtx.session.data(for: req)
+            guard currentHostSwitchGen == pinnedHostGen else { return false }
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(status) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentHostSwitchGen == pinnedHostGen, let s = self.state else { return }
+                    if let idx = s.sessions.firstIndex(where: { $0.id == sessionId }) {
+                        s.sessions[idx].title = cleanTitle
+                        s.markDirty()
+                    }
+                }
+                return true
+            } else if status == 401 {
+                markNeedsPairing(expectedHostGen: pinnedHostGen)
+            }
+            return false
+        } catch {
+            return false
         }
     }
 

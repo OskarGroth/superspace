@@ -1730,10 +1730,10 @@ public enum SkyOverlayView {
                         placeholder = note
                     } else if let whisper = ambientWhisper {
                         placeholder = whisper.text
+                    } else if state.activeSession != nil && !state.entries.isEmpty {
+                        placeholder = "Ask Ari…"
                     } else {
-                        let rawTitle = (state.activeSession?.title ?? "Superspace").replacingOccurrences(of: "\n", with: " ")
-                        let truncated = atlas.truncateSingleLine(text: rawTitle, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, inputMaxW - 44)))
-                        placeholder = (truncated == rawTitle && !truncated.hasSuffix("…")) ? "Ask \(truncated)…" : "Ask \(truncated)"
+                        placeholder = "Ask Ari anything…"
                     }
 
                     let voicePlaceholderCol = mixColor(

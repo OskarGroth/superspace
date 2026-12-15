@@ -11,6 +11,7 @@ import { mergeProviderQuota, parseClaudeRateLimit } from './quota.ts';
 
 const MAX_INPUT_STRING = 4000;
 const MAX_THOUGHT_PREVIEW = 1500;
+const MAX_THOUGHT_BUFFER = 4096;
 const MAX_ACTIVE_TOOLS = 12;
 const OMITTED_INPUT_MARKER = /\[omitted \d+ chars\]/i;
 // Strip ANSI CSI/OSC escape sequences from untrusted CLI metadata before display.
@@ -557,6 +558,10 @@ export interface StreamState extends Omit<LiveState, 'settings'> {
   inputs: Map<string, unknown>;
   /** Messages sent but not yet echoed back by Claude (read), by message uuid, in order. */
   unconfirmed: Map<string, LostMessage>;
+  /** UUIDs in `unconfirmed` that were submitted while a turn was already running (genuinely queued). */
+  queuedIds: Set<string>;
+  /** Bounded raw reasoning delta buffer used to derive clean word/sentence-boundary `thoughtPreview`. */
+  thoughtBuffer?: string;
   /** Count of logged user turns (including slash commands) awaiting completion; keeps checkout busy. */
   pendingTurnCount: number;
   /** Oskar stopped the current turn: its ending isn't a failure. */
@@ -654,7 +659,104 @@ export function byOskar(by: string | undefined): boolean {
 }
 
 export function initialState(): StreamState {
-  return { phase: 'starting', pending: [], runnerGen: 0, runnerIncarnation: '0:0', turnSeq: 0, inputs: new Map(), suggestions: new Map(), controls: new Map(), unconfirmed: new Map(), pendingTurnCount: 0, pendingById: new Map(), answered: new Set(), matchedAnswers: new Set(), stale: new Set(), sent: new Set(), toolCalls: new Map(), activeToolsMap: new Map() };
+  return { phase: 'starting', pending: [], runnerGen: 0, runnerIncarnation: '0:0', turnSeq: 0, inputs: new Map(), suggestions: new Map(), controls: new Map(), unconfirmed: new Map(), queuedIds: new Set(), pendingTurnCount: 0, pendingById: new Map(), answered: new Set(), matchedAnswers: new Set(), stale: new Set(), sent: new Set(), toolCalls: new Map(), activeToolsMap: new Map() };
+}
+
+/** Records an unconfirmed user send, marking it queued only if submitted while a turn is already running. */
+export function recordUnconfirmedUser(s: StreamState, id: string, msg: LostMessage, wasWorking: boolean): void {
+  s.unconfirmed.set(id, msg);
+  if (wasWorking) s.queuedIds.add(id);
+  else s.queuedIds.delete(id);
+}
+
+/** Confirms an unconfirmed user send (and any older sends before it) once echoed/acknowledged by the backend. */
+export function confirmUnconfirmedThrough(s: StreamState, id: string): void {
+  if (!s.unconfirmed.has(id)) return;
+  for (const key of [...s.unconfirmed.keys()]) {
+    s.unconfirmed.delete(key);
+    s.queuedIds.delete(key);
+    if (key === id) break;
+  }
+}
+
+/** Removes a single failed unconfirmed send and returns it so callers can preserve it in `s.lost`. */
+export function takeUnconfirmed(s: StreamState, id: string): LostMessage | undefined {
+  const msg = s.unconfirmed.get(id);
+  if (!msg) return undefined;
+  s.unconfirmed.delete(id);
+  s.queuedIds.delete(id);
+  return msg;
+}
+
+/** Clears all unconfirmed sends (e.g. when a runner exits). */
+export function clearUnconfirmed(s: StreamState): void {
+  s.unconfirmed.clear();
+  s.queuedIds.clear();
+}
+
+/** When a turn ends, the oldest remaining unconfirmed send (if any) becomes the next active turn rather than queued. */
+export function promoteNextUnconfirmed(s: StreamState): void {
+  const nextKey = s.unconfirmed.keys().next().value;
+  if (nextKey !== undefined) s.queuedIds.delete(nextKey);
+}
+
+/**
+ * Formats a bounded reasoning preview cleanly on a heading, paragraph, sentence, or word boundary
+ * so live reasoning never starts mid-word (e.g. `…mplementation`).
+ */
+export function formatThoughtPreview(raw: string, maxLen: number = MAX_THOUGHT_PREVIEW): string {
+  const cleaned = raw.replace(ANSI_ESCAPE, '').trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+
+  const tail = cleaned.slice(-maxLen);
+  const sectionWindow = Math.min(tail.length, Math.floor(maxLen * 0.45));
+
+  // 1. Prefer starting at a markdown heading (`**...**` or `# ...`) or paragraph break near the head of the window.
+  const sectionMatch = /\n(?:\*\*[^\n*]{2,80}\*\*|#{1,3}\s+\S|\n\s*\S)/.exec(tail.slice(0, sectionWindow));
+  if (sectionMatch) {
+    const candidate = tail.slice(sectionMatch.index).trimStart();
+    if (candidate.length >= Math.floor(maxLen * 0.35)) {
+      return candidate.slice(0, maxLen);
+    }
+  }
+
+  // 1b. If a markdown heading appears later in the trailing window with substantive content after it, start there.
+  const headingMatches = [...tail.matchAll(/\n(?:\*\*[^\n*]{2,80}\*\*|#{1,3}\s+\S)/g)];
+  if (headingMatches.length > 0) {
+    const latestHeading = headingMatches[headingMatches.length - 1];
+    if (latestHeading.index !== undefined) {
+      const candidate = tail.slice(latestHeading.index).trimStart();
+      if (candidate.length >= 20) {
+        return candidate.slice(0, maxLen);
+      }
+    }
+  }
+
+  // 2. Next prefer starting at a clean sentence boundary near the head of the window.
+  const sentenceWindow = Math.min(tail.length, Math.floor(maxLen * 0.35));
+  const sentenceMatch = /[.!?]\s+(?=\S)/.exec(tail.slice(0, sentenceWindow));
+  if (sentenceMatch) {
+    const startIdx = sentenceMatch.index + sentenceMatch[0].length;
+    const candidate = tail.slice(startIdx).trimStart();
+    if (candidate.length >= Math.floor(maxLen * 0.35)) {
+      return candidate.slice(0, maxLen);
+    }
+  }
+
+  // 3. Otherwise advance to the first word boundary so we never chop mid-word.
+  const budget = Math.max(1, maxLen - 2);
+  const wordTail = cleaned.slice(-budget);
+  const wsMatch = /\s+(?=\S)/.exec(wordTail.slice(0, Math.min(wordTail.length, 160)));
+  if (wsMatch) {
+    const startIdx = wsMatch.index + wsMatch[0].length;
+    const candidate = wordTail.slice(startIdx).trimStart();
+    if (candidate.length > 0) {
+      return `… ${candidate}`;
+    }
+  }
+
+  return `…${cleaned.slice(-(maxLen - 1))}`;
 }
 
 /** Marks the session working and initializes live turn/phase timestamps. */
@@ -670,13 +772,15 @@ export function markThinking(s: StreamState, t: number, delta?: string): void {
   markWorking(s, t);
   if (!s.partial?.thinking) {
     s.phaseStartedAt = t;
+    s.thoughtBuffer = '';
     s.thoughtPreview = '';
   }
   s.partial = { text: s.partial?.text ?? '', thinking: true };
   if (delta) {
     const clean = delta.replace(ANSI_ESCAPE, '');
-    const combined = (s.thoughtPreview ?? '') + clean;
-    s.thoughtPreview = combined.length > MAX_THOUGHT_PREVIEW ? `…${combined.slice(-(MAX_THOUGHT_PREVIEW - 1))}` : combined;
+    const combined = (s.thoughtBuffer ?? '') + clean;
+    s.thoughtBuffer = combined.length > MAX_THOUGHT_BUFFER ? combined.slice(-MAX_THOUGHT_BUFFER) : combined;
+    s.thoughtPreview = formatThoughtPreview(s.thoughtBuffer, MAX_THOUGHT_PREVIEW);
   }
 }
 
@@ -808,6 +912,7 @@ export function clearLiveTurn(s: StreamState): void {
   s.turnStartedAt = undefined;
   s.phaseStartedAt = undefined;
   s.thoughtPreview = undefined;
+  s.thoughtBuffer = undefined;
   s.focus = undefined;
   s.focusToolCallId = undefined;
   s.checklistToolCallId = undefined;
@@ -851,7 +956,7 @@ export function reduce(s: StreamState, line: LogLine): void {
     // Messages Claude never echoed back were never read: say so, and keep them (with any
     // still kept from before) to send again.
     if (s.unconfirmed.size) s.lost = [...(s.lost ?? []), ...s.unconfirmed.values()].slice(-20);
-    s.unconfirmed.clear();
+    clearUnconfirmed(s);
     s.pendingTurnCount = 0;
     // Only runners that say whether they were asked to stop (newer ones) can tell; an exit
     // logged by an older runner is never called unexpected.
@@ -897,7 +1002,8 @@ export function reduce(s: StreamState, line: LogLine): void {
     }
     if (m.type === 'user') {
       // Preserve live telemetry when queuing a follow-up while a turn is already running.
-      if (s.phase !== 'working') clearLiveTurn(s);
+      const wasWorking = s.phase === 'working';
+      if (!wasWorking) clearLiveTurn(s);
       active(s, line.t);
       s.pendingTurnCount++;
       if (line.cid) s.sent.add(line.cid);
@@ -906,7 +1012,9 @@ export function reduce(s: StreamState, line: LogLine): void {
       const text = textOf(m.message?.content).slice(0, 2000);
       // Slash commands Claude Code runs itself (/context, /compact) aren't echoed back; a
       // message that only starts with a path ("/Users/…") is.
-      if (typeof m.uuid === 'string' && !/^\/[\w:-]+(\s|$)/.test(text.trimStart())) s.unconfirmed.set(m.uuid, { text, cid: line.cid, at: line.t });
+      if (typeof m.uuid === 'string' && !/^\/[\w:-]+(\s|$)/.test(text.trimStart())) {
+        recordUnconfirmedUser(s, m.uuid, { text, cid: line.cid, at: line.t }, wasWorking);
+      }
       // Sending a kept message again takes it off the list.
       if (s.lost && text) s.lost = s.lost.filter((l) => l.text !== text);
     }
@@ -1050,11 +1158,8 @@ export function reduce(s: StreamState, line: LogLine): void {
         s.reply = undefined;
         s.lastTurnInterrupted = false;
         // Echoes come in order: this one, and anything sent before it, has been read.
-        if (typeof m.uuid === 'string' && s.unconfirmed.has(m.uuid)) {
-          for (const key of [...s.unconfirmed.keys()]) {
-            s.unconfirmed.delete(key);
-            if (key === m.uuid) break;
-          }
+        if (typeof m.uuid === 'string') {
+          confirmUnconfirmedThrough(s, m.uuid);
         }
       }
       // Tool results returned to Claude complete the matching active tool call(s).
@@ -1116,6 +1221,7 @@ export function reduce(s: StreamState, line: LogLine): void {
       if (!m.parent_tool_use_id) {
         s.partial = undefined;
         s.thoughtPreview = undefined;
+  s.thoughtBuffer = undefined;
         if (Array.isArray(m.message?.content)) {
           for (const b of m.message.content) {
             if (b?.type === 'tool_use' && typeof b.id === 'string' && typeof b.name === 'string') {
@@ -1153,6 +1259,7 @@ export function reduce(s: StreamState, line: LogLine): void {
       s.lastTurnAt = line.t;
       s.lastTurnStartedAt = s.turnStartedAt;
       clearLiveTurn(s);
+      promoteNextUnconfirmed(s);
       // A turn Oskar stopped ends as error_during_execution: that's no failure.
       const stopped = s.interrupted && m.subtype === 'error_during_execution';
       s.interrupted = false;
@@ -1214,7 +1321,11 @@ function textOf(content: unknown): string {
 }
 
 export function publicState(s: StreamState, settings: SessionSettings = {}): LiveState {
-  const queued = s.phase === 'working' && s.unconfirmed.size > 0 ? [...s.unconfirmed.values()].slice(-10) : undefined;
+  const queuedList =
+    s.phase === 'working' && s.unconfirmed.size > 0
+      ? [...s.unconfirmed.entries()].filter(([id]) => s.queuedIds.has(id)).map(([, msg]) => msg).slice(-10)
+      : [];
+  const queued = queuedList.length > 0 ? queuedList : undefined;
   return {
     phase: s.phase,
     pending: s.pending,

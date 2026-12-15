@@ -6,7 +6,7 @@ import type { Answer, ChecklistItem, CommandOption, ModelOption, PendingRequest,
 import type { AnswerPayload } from './backends.ts';
 import { acpInputsCompatible, AcpToolTracker, classifyAcpPermission, extractAcpRawInput, fromAcpMode } from './acp.ts';
 import type { LogLine } from './runner.ts';
-import { byOskar, capInputWithFlag, cleanLiveLine, clearLiveTurn, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, setActiveToolOutput, startActiveTool, summarizeToolInput, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
+import { byOskar, capInputWithFlag, cleanLiveLine, clearLiveTurn, clearUnconfirmed, confirmUnconfirmedThrough, endActiveTool, finalizePending, initialState, markStreamingText, markThinking, markWorking, NOT_READ, promoteNextUnconfirmed, recordUnconfirmedUser, setActiveToolOutput, startActiveTool, summarizeToolInput, takeUnconfirmed, TOOL_CALL, TOOL_DONE, type StreamState } from './streamState.ts';
 
 const MAX_REPLY = 30_000;
 
@@ -651,7 +651,7 @@ export function acpReduce(s: StreamState, line: LogLine): void {
     s.phase = 'exited';
     s.lastExit = { code: line.code ?? null, signal: line.signal ?? null, requested: line.requested };
     if (s.unconfirmed.size) s.lost = [...(s.lost ?? []), ...s.unconfirmed.values()].slice(-20);
-    s.unconfirmed.clear();
+    clearUnconfirmed(s);
     const unexpected = line.requested === false && line.code !== 0;
     if (unexpected) {
       const why = line.code != null ? `exit code ${line.code}` : `signal ${line.signal ?? 'unknown'}`;
@@ -696,12 +696,13 @@ export function acpReduce(s: StreamState, line: LogLine): void {
     } else if (m.type === 'control_request' && m.request?.subtype === 'interrupt') {
       s.interrupted = true;
     } else if (m.type === 'user') {
-      if (s.phase !== 'working') clearLiveTurn(s);
+      const wasWorking = s.phase === 'working';
+      if (!wasWorking) clearLiveTurn(s);
       active(s, line.t);
       if (line.cid) s.sent.add(line.cid);
       if (byOskar(line.by)) s.oskarAt = line.t;
       const text = textOfContent(m.message?.content).slice(0, 2000);
-      if (typeof m.uuid === 'string') s.unconfirmed.set(m.uuid, { text, cid: line.cid, at: line.t });
+      if (typeof m.uuid === 'string') recordUnconfirmedUser(s, m.uuid, { text, cid: line.cid, at: line.t }, wasWorking);
       if (s.lost && text) s.lost = s.lost.filter((l) => l.text !== text);
     } else if (m.type === 'acp_host_allow') {
       const tcId = typeof m.toolCallId === 'string' && m.toolCallId ? m.toolCallId : undefined;
@@ -784,12 +785,7 @@ export function acpReduce(s: StreamState, line: LogLine): void {
       s.checklistMeta = { ...(s.checklistMeta ?? { source: 'antigravity' }), source: 'antigravity', stale: true };
     }
     const cid = typeof m.clientUserMessageId === 'string' ? m.clientUserMessageId : undefined;
-    if (cid && s.unconfirmed.has(cid)) {
-      for (const key of [...s.unconfirmed.keys()]) {
-        s.unconfirmed.delete(key);
-        if (key === cid) break;
-      }
-    }
+    if (cid) confirmUnconfirmedThrough(s, cid);
     return finish(s);
   }
 
@@ -798,11 +794,11 @@ export function acpReduce(s: StreamState, line: LogLine): void {
     clearLiveTurn(s);
     s.interrupted = false;
     const cid = typeof m.clientUserMessageId === 'string' ? m.clientUserMessageId : undefined;
-    if (cid && s.unconfirmed.has(cid)) {
-      const lostMsg = s.unconfirmed.get(cid)!;
-      s.unconfirmed.delete(cid);
+    const lostMsg = cid ? takeUnconfirmed(s, cid) : undefined;
+    if (lostMsg) {
       s.lost = [...(s.lost ?? []), lostMsg].slice(-20);
     }
+    promoteNextUnconfirmed(s);
     const errText = typeof m.error === 'string' ? m.error.slice(0, 300) : 'Turn failed';
     s.error = /rate limit|usage limit|quota|resource_exhausted/i.test(errText) ? ((s.limit = { kind: 'usage' }), 'Usage limit reached') : `The turn failed: ${errText}`;
     for (const [id, pending] of s.pendingById) {
@@ -818,12 +814,8 @@ export function acpReduce(s: StreamState, line: LogLine): void {
     s.lastTurnStartedAt = s.turnStartedAt;
     clearLiveTurn(s);
     const cid = typeof m.clientUserMessageId === 'string' ? m.clientUserMessageId : undefined;
-    if (cid && s.unconfirmed.has(cid)) {
-      for (const key of [...s.unconfirmed.keys()]) {
-        s.unconfirmed.delete(key);
-        if (key === cid) break;
-      }
-    }
+    if (cid) confirmUnconfirmedThrough(s, cid);
+    promoteNextUnconfirmed(s);
     if (typeof m.reply === 'string' && m.reply.trim()) s.reply = m.reply.trim().slice(0, MAX_REPLY);
     const stopReason = String(m.stopReason ?? 'end_turn');
     const stopped = s.interrupted && (stopReason === 'cancelled' || stopReason === 'interrupted');
