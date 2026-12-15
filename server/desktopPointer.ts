@@ -8,7 +8,12 @@
 // - Pure read-only grounding: returns coordinates + confidence + honest AX verification metadata;
 //   never injects clicks or persists screenshots.
 
-import type { DesktopElementRef } from '../shared/types.ts';
+import {
+  MAX_DESKTOP_COORD_PT,
+  MIN_DESKTOP_COORD_PT,
+  type DesktopElementRef,
+  type DesktopRect,
+} from '../shared/types.ts';
 import type { ToolAnswerImageMimeType } from './agentTools.ts';
 import { DesktopControlError } from './desktopGrants.ts';
 
@@ -164,17 +169,70 @@ export interface GroundingVerificationResult {
   distancePt?: number;
 }
 
+export interface ImageToPointSpaceOptions {
+  scaleFactor?: number;
+  capturedWidth?: number;
+  capturedHeight?: number;
+  windowFrame?: DesktopRect;
+}
+
 /**
- * Converts MLX predicted image pixel coordinates `(xPx, yPx)` into window-local / AX logical
- * point coordinates `(xPt, yPt)` using `scaleFactor` (e.g. `2` on Retina displays).
+ * Converts MLX predicted image pixel coordinates `(xPx, yPx)` into canonical global Quartz
+ * point coordinates `(xPt, yPt)`.
+ *
+ * When both actual captured image dimensions (`capturedWidth`, `capturedHeight`) and the
+ * captured `windowFrame` (`{ x, y, width, height }` in global Quartz points) are supplied,
+ * maps proportionally across downscaled Retina captures:
+ *   `globalX = windowFrame.x + (px / capturedWidth) * windowFrame.width`
+ *   `globalY = windowFrame.y + (py / capturedHeight) * windowFrame.height`
+ *
+ * Falls back to `scaleFactor` division ONLY when `capturedWidth`/`capturedHeight`/`windowFrame`
+ * are unavailable (preserving backwards compatibility with legacy callers/tests).
  */
 export function convertImageCoordsToPointSpace(
   coords: { x: number; y: number },
-  scaleFactor = 1,
+  scaleFactorOrOpts: number | ImageToPointSpaceOptions = 1,
 ): { x: number; y: number } {
+  if (typeof scaleFactorOrOpts === 'object' && scaleFactorOrOpts !== null) {
+    const { scaleFactor, capturedWidth, capturedHeight, windowFrame } = scaleFactorOrOpts;
+    if (
+      windowFrame &&
+      typeof windowFrame.x === 'number' &&
+      Number.isFinite(windowFrame.x) &&
+      typeof windowFrame.y === 'number' &&
+      Number.isFinite(windowFrame.y) &&
+      typeof windowFrame.width === 'number' &&
+      Number.isFinite(windowFrame.width) &&
+      windowFrame.width > 0 &&
+      typeof windowFrame.height === 'number' &&
+      Number.isFinite(windowFrame.height) &&
+      windowFrame.height > 0 &&
+      typeof capturedWidth === 'number' &&
+      Number.isFinite(capturedWidth) &&
+      capturedWidth > 0 &&
+      typeof capturedHeight === 'number' &&
+      Number.isFinite(capturedHeight) &&
+      capturedHeight > 0
+    ) {
+      const globalX = windowFrame.x + (coords.x / capturedWidth) * windowFrame.width;
+      const globalY = windowFrame.y + (coords.y / capturedHeight) * windowFrame.height;
+      return {
+        x: Math.round(globalX * 100) / 100,
+        y: Math.round(globalY * 100) / 100,
+      };
+    }
+    const scale =
+      typeof scaleFactor === 'number' && Number.isFinite(scaleFactor) && scaleFactor > 0
+        ? scaleFactor
+        : 1;
+    return {
+      x: Math.round((coords.x / scale) * 100) / 100,
+      y: Math.round((coords.y / scale) * 100) / 100,
+    };
+  }
   const scale =
-    typeof scaleFactor === 'number' && Number.isFinite(scaleFactor) && scaleFactor > 0
-      ? scaleFactor
+    typeof scaleFactorOrOpts === 'number' && Number.isFinite(scaleFactorOrOpts) && scaleFactorOrOpts > 0
+      ? scaleFactorOrOpts
       : 1;
   return {
     x: Math.round((coords.x / scale) * 100) / 100,
@@ -317,11 +375,28 @@ function extractPointFromObject(
 
   let x = rawX;
   let y = rawY;
-  if (obj.normalized === true && dims.width && dims.height) {
+  const isImplicitNormalized =
+    obj.normalized !== false &&
+    dims.width !== undefined &&
+    dims.height !== undefined &&
+    dims.width > 1 &&
+    dims.height > 1 &&
+    x >= 0 &&
+    x <= 1 &&
+    y >= 0 &&
+    y <= 1;
+  if ((obj.normalized === true || isImplicitNormalized) && dims.width && dims.height) {
     x = x * dims.width;
     y = y * dims.height;
   }
-  if (x < 0 || y < 0) return null;
+  if (
+    x < MIN_DESKTOP_COORD_PT ||
+    x > MAX_DESKTOP_COORD_PT ||
+    y < MIN_DESKTOP_COORD_PT ||
+    y > MAX_DESKTOP_COORD_PT
+  ) {
+    return null;
+  }
 
   const rawLabel =
     typeof obj.label === 'string'
@@ -422,6 +497,7 @@ export async function queryLocalMlxPointer(
     : {
         instruction,
         image: params.imageBase64,
+        imageBase64: params.imageBase64,
         mimeType: params.mimeType,
         ...(params.width !== undefined ? { width: params.width } : {}),
         ...(params.height !== undefined ? { height: params.height } : {}),

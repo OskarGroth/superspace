@@ -22,6 +22,11 @@ import {
   DESKTOP_KEY_MODIFIERS,
   DESKTOP_MOUSE_BUTTONS,
   DESKTOP_SCRIPTING_OPS,
+  MAX_DESKTOP_COORD_PT,
+  MAX_DESKTOP_CROP_DIM_PT,
+  MAX_DESKTOP_DISPLAY_ID,
+  MIN_DESKTOP_COORD_PT,
+  MIN_DESKTOP_CROP_DIM_PT,
   permissionModeRank,
   type DesktopActionSpec,
   type DesktopAllowedKey,
@@ -31,10 +36,19 @@ import {
   type DesktopKeyModifier,
   type DesktopMouseButton,
   type DesktopPosture,
+  type DesktopRect,
   type DesktopScriptingOp,
   type PermissionMode,
   type PhysicalPointerLeaseRecord,
 } from '../shared/types.ts';
+
+export {
+  MAX_DESKTOP_COORD_PT,
+  MAX_DESKTOP_CROP_DIM_PT,
+  MAX_DESKTOP_DISPLAY_ID,
+  MIN_DESKTOP_COORD_PT,
+  MIN_DESKTOP_CROP_DIM_PT,
+};
 
 export const DESKTOP_SCRIPTING_BUNDLE_MAP: Readonly<Record<DesktopScriptingOp, string>> = {
   finder_selection: 'com.apple.finder',
@@ -1208,7 +1222,92 @@ export interface ValidateAndClassifyDesktopActionsOptions {
   allowDesktopMode?: boolean;
   grantBundleId?: string;
   allowFocusEscalation?: boolean;
+  /**
+   * When true (host approval queue is wired), `confirm` and `Always-Confirm` steps are returned
+   * in `confirmReasons` instead of throwing `403 always_confirm` so the host controller can pause
+   * on a real Touch ID / Approval Card. Hard-denied targets (`hard_deny`) ALWAYS throw `403`.
+   */
+  allowConfirmGate?: boolean;
   resolveElement?: (ref: number) => DesktopElementContext | undefined;
+}
+
+export interface ValidatedDesktopActionsResult {
+  effectivePosture: DesktopPosture;
+  actions: DesktopActionSpec[];
+  /** Map from 0-based action index to its human-readable Always-Confirm reason. */
+  confirmReasons: Map<number, string>;
+}
+
+/**
+ * Validates an optional `cropRect` (`{ x, y, width, height }` in global Quartz points) for
+ * 1:1 Retina zoom captures in `desktop_observe`. Allows negative secondary-display origins in
+ * `[-32768, 32768]` and requires `width`/`height` in `[16, 4096]`.
+ */
+export function validateDesktopCropRect(raw: unknown): DesktopRect {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new DesktopControlError(
+      400,
+      'cropRect must be an object with finite x, y, width, and height.',
+      'invalid_crop_rect',
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (k !== 'x' && k !== 'y' && k !== 'width' && k !== 'height') {
+      throw new DesktopControlError(400, `Unexpected field in cropRect: ${k}.`, 'invalid_crop_rect');
+    }
+  }
+  const x = obj.x;
+  const y = obj.y;
+  const width = obj.width;
+  const height = obj.height;
+  if (
+    typeof x !== 'number' ||
+    !Number.isFinite(x) ||
+    x < MIN_DESKTOP_COORD_PT ||
+    x > MAX_DESKTOP_COORD_PT ||
+    typeof y !== 'number' ||
+    !Number.isFinite(y) ||
+    y < MIN_DESKTOP_COORD_PT ||
+    y > MAX_DESKTOP_COORD_PT
+  ) {
+    throw new DesktopControlError(
+      400,
+      `cropRect x and y must be finite numbers in [${MIN_DESKTOP_COORD_PT}, ${MAX_DESKTOP_COORD_PT}].`,
+      'invalid_crop_rect',
+    );
+  }
+  if (
+    typeof width !== 'number' ||
+    !Number.isFinite(width) ||
+    width < MIN_DESKTOP_CROP_DIM_PT ||
+    width > MAX_DESKTOP_CROP_DIM_PT ||
+    typeof height !== 'number' ||
+    !Number.isFinite(height) ||
+    height < MIN_DESKTOP_CROP_DIM_PT ||
+    height > MAX_DESKTOP_CROP_DIM_PT
+  ) {
+    throw new DesktopControlError(
+      400,
+      `cropRect width and height must be finite numbers in [${MIN_DESKTOP_CROP_DIM_PT}, ${MAX_DESKTOP_CROP_DIM_PT}].`,
+      'invalid_crop_rect',
+    );
+  }
+  return { x, y, width, height };
+}
+
+/**
+ * Validates an optional macOS `CGDirectDisplayID` (`displayId`) for Desktop-posture captures.
+ */
+export function validateDesktopDisplayId(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > MAX_DESKTOP_DISPLAY_ID) {
+    throw new DesktopControlError(
+      400,
+      `displayId must be a positive integer (1..${MAX_DESKTOP_DISPLAY_ID}).`,
+      'invalid_display_id',
+    );
+  }
+  return raw;
 }
 
 export class DesktopSafetyGate {
@@ -1237,7 +1336,7 @@ export class DesktopSafetyGate {
 
   validateAndGateActions(
     opts: ValidateAndClassifyDesktopActionsOptions,
-  ): { effectivePosture: DesktopPosture; actions: DesktopActionSpec[] } {
+  ): ValidatedDesktopActionsResult {
     const effectivePosture = this.resolveEffectivePosture(opts.permissionMode, opts.grantPosture, {
       allowDesktopMode: opts.allowDesktopMode,
     });
@@ -1253,6 +1352,7 @@ export class DesktopSafetyGate {
     }
 
     const validated: DesktopActionSpec[] = [];
+    const confirmReasons = new Map<number, string>();
 
     for (let i = 0; i < opts.actions.length; i++) {
       const raw = opts.actions[i];
@@ -1308,8 +1408,8 @@ export class DesktopSafetyGate {
               `Action #${i + 1}: callout kind must be one of ${DESKTOP_CALLOUT_KINDS.join(', ')}.`,
             );
           }
-          const x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
-          const y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+          const x = validateFiniteNumber(obj.x, 'x', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
+          const y = validateFiniteNumber(obj.y, 'y', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
           const w = obj.w !== undefined ? validateFiniteNumber(obj.w, 'w', i, { min: 1 }) : undefined;
           const h = obj.h !== undefined ? validateFiniteNumber(obj.h, 'h', i, { min: 1 }) : undefined;
           let label: string | undefined;
@@ -1376,8 +1476,8 @@ export class DesktopSafetyGate {
             min: -MAX_DESKTOP_SCROLL_DELTA,
             max: MAX_DESKTOP_SCROLL_DELTA,
           });
-          const x = obj.x !== undefined ? validateFiniteNumber(obj.x, 'x', i, { min: 0 }) : undefined;
-          const y = obj.y !== undefined ? validateFiniteNumber(obj.y, 'y', i, { min: 0 }) : undefined;
+          const x = obj.x !== undefined ? validateFiniteNumber(obj.x, 'x', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT }) : undefined;
+          const y = obj.y !== undefined ? validateFiniteNumber(obj.y, 'y', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT }) : undefined;
           spec = {
             type: 'scroll',
             dx,
@@ -1477,13 +1577,13 @@ export class DesktopSafetyGate {
           let x: number | undefined;
           let y: number | undefined;
           if (obj.x !== undefined || obj.y !== undefined) {
-            x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
-            y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+            x = validateFiniteNumber(obj.x, 'x', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
+            y = validateFiniteNumber(obj.y, 'y', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
           }
           if (ref === undefined && (x === undefined || y === undefined)) {
             throw new DesktopControlError(
               400,
-              `Action #${i + 1}: request_focus_escalation requires either a valid ref or finite non-negative x and y coordinates.`,
+              `Action #${i + 1}: request_focus_escalation requires either a valid ref or finite x and y coordinates.`,
             );
           }
           let text: string | undefined;
@@ -1519,8 +1619,8 @@ export class DesktopSafetyGate {
           break;
         }
         case 'move': {
-          const x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
-          const y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+          const x = validateFiniteNumber(obj.x, 'x', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
+          const y = validateFiniteNumber(obj.y, 'y', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
           const paced = validateOptionalBoolean(obj.paced, 'paced', i);
           spec = {
             type: 'move',
@@ -1532,8 +1632,8 @@ export class DesktopSafetyGate {
           break;
         }
         case 'click': {
-          const x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
-          const y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+          const x = validateFiniteNumber(obj.x, 'x', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
+          const y = validateFiniteNumber(obj.y, 'y', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
           const button = validateOptionalMouseButton(obj.button, i);
           const modifiers = validateOptionalModifiers(obj.modifiers, i);
           const paced = validateOptionalBoolean(obj.paced, 'paced', i);
@@ -1549,8 +1649,8 @@ export class DesktopSafetyGate {
           break;
         }
         case 'double': {
-          const x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
-          const y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+          const x = validateFiniteNumber(obj.x, 'x', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
+          const y = validateFiniteNumber(obj.y, 'y', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
           const modifiers = validateOptionalModifiers(obj.modifiers, i);
           const paced = validateOptionalBoolean(obj.paced, 'paced', i);
           spec = {
@@ -1564,10 +1664,10 @@ export class DesktopSafetyGate {
           break;
         }
         case 'drag': {
-          const fromX = validateFiniteNumber(obj.fromX, 'fromX', i, { min: 0 });
-          const fromY = validateFiniteNumber(obj.fromY, 'fromY', i, { min: 0 });
-          const toX = validateFiniteNumber(obj.toX, 'toX', i, { min: 0 });
-          const toY = validateFiniteNumber(obj.toY, 'toY', i, { min: 0 });
+          const fromX = validateFiniteNumber(obj.fromX, 'fromX', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
+          const fromY = validateFiniteNumber(obj.fromY, 'fromY', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
+          const toX = validateFiniteNumber(obj.toX, 'toX', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
+          const toY = validateFiniteNumber(obj.toY, 'toY', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
           const durationMs =
             obj.durationMs !== undefined
               ? validateFiniteNumber(obj.durationMs, 'durationMs', i, {
@@ -1623,8 +1723,8 @@ export class DesktopSafetyGate {
           let x: number | undefined;
           let y: number | undefined;
           if (obj.x !== undefined || obj.y !== undefined) {
-            x = validateFiniteNumber(obj.x, 'x', i, { min: 0 });
-            y = validateFiniteNumber(obj.y, 'y', i, { min: 0 });
+            x = validateFiniteNumber(obj.x, 'x', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
+            y = validateFiniteNumber(obj.y, 'y', i, { min: MIN_DESKTOP_COORD_PT, max: MAX_DESKTOP_COORD_PT });
           }
           if (key === undefined && button === undefined) {
             throw new DesktopControlError(
@@ -1707,12 +1807,14 @@ export class DesktopSafetyGate {
         );
       }
       if (verdict.decision === 'confirm') {
-        throw new DesktopControlError(
-          403,
+        const confirmReason =
           verdict.reason ??
-            `Action #${i + 1} requires explicit user confirmation; ask the user directly rather than executing it silently.`,
-          'always_confirm',
-        );
+          `Action #${i + 1} requires explicit user confirmation; ask the user directly rather than executing it silently.`;
+        if (opts.allowConfirmGate === true) {
+          confirmReasons.set(i, confirmReason);
+        } else {
+          throw new DesktopControlError(403, confirmReason, 'always_confirm');
+        }
       }
 
       // Focus escalation contract: Ask (default / acceptEdits) requires explicit allowFocusEscalation on the grant;
@@ -1733,7 +1835,7 @@ export class DesktopSafetyGate {
       validated.push(spec);
     }
 
-    return { effectivePosture, actions: validated };
+    return { effectivePosture, actions: validated, confirmReasons };
   }
 }
 
@@ -1745,6 +1847,6 @@ const DEFAULT_SAFETY_GATE = new DesktopSafetyGate();
  */
 export function validateAndClassifyDesktopActions(
   opts: ValidateAndClassifyDesktopActionsOptions,
-): { effectivePosture: DesktopPosture; actions: DesktopActionSpec[] } {
+): ValidatedDesktopActionsResult {
   return DEFAULT_SAFETY_GATE.validateAndGateActions(opts);
 }

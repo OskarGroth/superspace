@@ -25,29 +25,32 @@ import {
 import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import type {
-  DesktopActionSpec,
-  DesktopBridgeCapabilities,
-  DesktopConnectedClientInfo,
-  DesktopDeicticContext,
-  DesktopElementRef,
-  DesktopFrameFence,
-  DesktopGrantRecord,
-  DesktopPointResult,
-  DesktopPointSource,
-  DesktopPosture,
-  DesktopRemoteRpcEnvelope,
-  DesktopReversibility,
-  DesktopScriptingOp,
-  DesktopScriptingOutput,
-  DesktopScriptingPrimitive,
-  DesktopScriptingRecord,
-  DesktopStoryboardClassification,
-  DesktopStoryboardEntry,
-  DesktopStoryboardKind,
-  DesktopTargetInfo,
-  PendingRequest,
-  PermissionMode,
+import {
+  MAX_DESKTOP_COORD_PT,
+  MIN_DESKTOP_COORD_PT,
+  type DesktopActionSpec,
+  type DesktopBridgeCapabilities,
+  type DesktopConnectedClientInfo,
+  type DesktopDeicticContext,
+  type DesktopElementRef,
+  type DesktopFrameFence,
+  type DesktopGrantRecord,
+  type DesktopPointResult,
+  type DesktopPointSource,
+  type DesktopPosture,
+  type DesktopRect,
+  type DesktopRemoteRpcEnvelope,
+  type DesktopReversibility,
+  type DesktopScriptingOp,
+  type DesktopScriptingOutput,
+  type DesktopScriptingPrimitive,
+  type DesktopScriptingRecord,
+  type DesktopStoryboardClassification,
+  type DesktopStoryboardEntry,
+  type DesktopStoryboardKind,
+  type DesktopTargetInfo,
+  type PendingRequest,
+  type PermissionMode,
 } from '../shared/types.ts';
 import { redactStructuredSecrets } from './acpState.ts';
 import {
@@ -64,6 +67,8 @@ import {
   DesktopSafetyGate,
   isDeniedDesktopTarget,
   minPermissionMode,
+  validateDesktopCropRect,
+  validateDesktopDisplayId,
 } from './desktopGrants.ts';
 import {
   DEFAULT_GROUNDING_TOLERANCE_PT,
@@ -94,6 +99,10 @@ const MAX_DECODED_IMAGE_BYTES = Math.floor((MAX_TOOL_ANSWER_IMAGE_BASE64_CHARS *
 const ALLOWED_IMAGE_MIMES = new Set<ToolAnswerImageMimeType>(['image/png', 'image/jpeg', 'image/webp']);
 const SECURE_ROLE_RE = /AXSecureTextField|secure.*text/i;
 const ELEMENT_CACHE_TTL_MS = 60_000;
+const HOST_APPROVAL_PREFIX = 'host-approval-';
+const APPROVAL_CROP_WIDTH_PT = 320;
+const APPROVAL_CROP_HEIGHT_PT = 200;
+const APPROVAL_CROP_TIMEOUT_MS = 2_500;
 
 export function desktopExecTokenPath(stateDir: string): string {
   return join(stateDir, 'desktop-exec.token');
@@ -245,6 +254,16 @@ export function consumeEphemeralImageFile(
   }
 }
 
+export type DesktopBridgeActionStep = DesktopActionSpec & {
+  /** Host-only flag attached strictly AFTER explicit human Touch ID / Approval Card Allow. */
+  approved?: boolean;
+};
+
+export type DesktopApprovalHandler = (
+  req: Omit<PendingRequest, 'requestId' | 'revision' | 'ended'>,
+  opts?: { timeoutMs?: number; requestId?: string },
+) => Promise<{ behavior: 'allow' | 'deny'; by?: string; reason?: string }>;
+
 export interface DesktopBridgeObserveParams {
   grantId: string;
   deviceId: string;
@@ -255,12 +274,21 @@ export interface DesktopBridgeObserveParams {
   windowId?: number;
   includeScreenshot?: boolean;
   includeElements?: boolean;
+  cropRect?: DesktopRect;
+  displayId?: number;
 }
 
 export interface DesktopBridgeObserveResult {
   fence: DesktopFrameFence;
   elements: DesktopElementRef[];
   image?: ToolAnswerImage;
+  windowFrame?: DesktopRect;
+  capturedWidth?: number;
+  capturedHeight?: number;
+  displayId?: number;
+  observeStartMs?: number;
+  frameCapturedMs?: number;
+  axSnapshotMs?: number;
   omittedReason?: string;
   deicticContext?: DesktopDeicticContext;
   physicalYielded?: boolean;
@@ -278,7 +306,18 @@ export interface DesktopBridgeActParams {
   frameId?: string;
   /** When false on intermediate steps of a multi-step batch, skips post-action capture so the batch's `frameId` stays valid. */
   includePostObserve?: boolean;
-  actions: DesktopActionSpec[];
+  /** Real 6-clock telemetry timestamps forwarded from the latest host observe + RPC dispatch. */
+  observeStartMs?: number;
+  frameCapturedMs?: number;
+  axSnapshotMs?: number;
+  rpcSentMs?: number;
+  actions: DesktopBridgeActionStep[];
+}
+
+export interface DesktopConfirmationReceipt {
+  confirmed: boolean;
+  prompt: string;
+  confirmedAtMs: number;
 }
 
 export interface DesktopBridgeActResult {
@@ -293,6 +332,8 @@ export interface DesktopBridgeActResult {
   assertionPassed?: boolean;
   /** Structured read-only output returned by Tier-0 `scripting` operations. */
   scriptingOutput?: DesktopScriptingOutput;
+  /** Structured confirmation receipt returned by Swift `performDesktopConfirm`. */
+  confirmation?: DesktopConfirmationReceipt;
   deicticContext?: DesktopDeicticContext;
   physicalYielded?: boolean;
   yieldCooldownMs?: number;
@@ -450,6 +491,56 @@ function parseElements(raw: unknown): DesktopElementRef[] {
     });
   }
   return out;
+}
+
+function parseWindowFrame(raw: unknown): DesktopRect | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const x = obj.x;
+  const y = obj.y;
+  const width = obj.width ?? obj.w;
+  const height = obj.height ?? obj.h;
+  if (
+    typeof x !== 'number' ||
+    !Number.isFinite(x) ||
+    x < MIN_DESKTOP_COORD_PT ||
+    x > MAX_DESKTOP_COORD_PT ||
+    typeof y !== 'number' ||
+    !Number.isFinite(y) ||
+    y < MIN_DESKTOP_COORD_PT ||
+    y > MAX_DESKTOP_COORD_PT ||
+    typeof width !== 'number' ||
+    !Number.isFinite(width) ||
+    width <= 0 ||
+    typeof height !== 'number' ||
+    !Number.isFinite(height) ||
+    height <= 0
+  ) {
+    return undefined;
+  }
+  return { x, y, width, height };
+}
+
+function parsePositiveDimension(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return Math.round(raw);
+}
+
+function parseOptionalTimestamp(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return raw;
+}
+
+function parseConfirmationReceipt(raw: unknown): DesktopConfirmationReceipt | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.confirmed !== 'boolean') return undefined;
+  const prompt = typeof obj.prompt === 'string' ? scrubDesktopText(obj.prompt, 200) : '';
+  const confirmedAtMs =
+    typeof obj.confirmedAtMs === 'number' && Number.isFinite(obj.confirmedAtMs) && obj.confirmedAtMs > 0
+      ? obj.confirmedAtMs
+      : Date.now();
+  return { confirmed: obj.confirmed, prompt, confirmedAtMs };
 }
 
 function parseFence(raw: unknown, fallbackDeviceId: string): DesktopFrameFence {
@@ -1057,6 +1148,16 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       const fence = parseFence(obj.fence, client.deviceId);
       const elements = parseElements(obj.elements);
       const image = resolveResultImage(obj, fence, { allowImagePath });
+      const windowFrame = parseWindowFrame(obj.windowFrame);
+      const capturedWidth = parsePositiveDimension(obj.capturedWidth ?? obj.imageWidth ?? image?.width);
+      const capturedHeight = parsePositiveDimension(obj.capturedHeight ?? obj.imageHeight ?? image?.height);
+      const displayId =
+        typeof obj.displayId === 'number' && Number.isInteger(obj.displayId) && obj.displayId >= 1
+          ? obj.displayId
+          : undefined;
+      const observeStartMs = parseOptionalTimestamp(obj.observeStartMs);
+      const frameCapturedMs = parseOptionalTimestamp(obj.frameCapturedMs);
+      const axSnapshotMs = parseOptionalTimestamp(obj.axSnapshotMs);
       const omittedReason = typeof obj.omittedReason === 'string' && obj.omittedReason.trim() ? obj.omittedReason.trim() : undefined;
       const deicticContext = sanitizeDeicticContext(obj.deicticContext);
       const yieldFields = parsePhysicalYieldFields(obj);
@@ -1064,6 +1165,13 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
         fence,
         elements,
         ...(image ? { image } : {}),
+        ...(windowFrame ? { windowFrame } : {}),
+        ...(capturedWidth !== undefined ? { capturedWidth } : {}),
+        ...(capturedHeight !== undefined ? { capturedHeight } : {}),
+        ...(displayId !== undefined ? { displayId } : {}),
+        ...(observeStartMs !== undefined ? { observeStartMs } : {}),
+        ...(frameCapturedMs !== undefined ? { frameCapturedMs } : {}),
+        ...(axSnapshotMs !== undefined ? { axSnapshotMs } : {}),
         ...(omittedReason ? { omittedReason } : {}),
         ...(deicticContext ? { deicticContext } : {}),
         ...yieldFields,
@@ -1101,6 +1209,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : undefined;
       const scriptingOutput =
         obj.scriptingOutput !== undefined ? sanitizeScriptingOutput(obj.scriptingOutput) : undefined;
+      const confirmation = parseConfirmationReceipt(obj.confirmation);
       const deicticContext = sanitizeDeicticContext(obj.deicticContext);
       const yieldFields = parsePhysicalYieldFields(obj);
       return {
@@ -1114,6 +1223,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
         ...(typeof obj.changed === 'boolean' ? { changed: obj.changed } : {}),
         ...(typeof obj.assertionPassed === 'boolean' ? { assertionPassed: obj.assertionPassed } : {}),
         ...(scriptingOutput !== undefined ? { scriptingOutput } : {}),
+        ...(confirmation !== undefined ? { confirmation } : {}),
         ...(deicticContext ? { deicticContext } : {}),
         ...yieldFields,
       };
@@ -1138,12 +1248,24 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       throw new DesktopControlError(502, 'Desktop client returned an invalid point response.', 'invalid_point_response');
     }
     const obj = raw as Record<string, unknown>;
-    const x = typeof obj.x === 'number' && Number.isFinite(obj.x) && obj.x >= 0 ? obj.x : undefined;
-    const y = typeof obj.y === 'number' && Number.isFinite(obj.y) && obj.y >= 0 ? obj.y : undefined;
+    const x =
+      typeof obj.x === 'number' &&
+      Number.isFinite(obj.x) &&
+      obj.x >= MIN_DESKTOP_COORD_PT &&
+      obj.x <= MAX_DESKTOP_COORD_PT
+        ? obj.x
+        : undefined;
+    const y =
+      typeof obj.y === 'number' &&
+      Number.isFinite(obj.y) &&
+      obj.y >= MIN_DESKTOP_COORD_PT &&
+      obj.y <= MAX_DESKTOP_COORD_PT
+        ? obj.y
+        : undefined;
     if (x === undefined || y === undefined) {
       throw new DesktopControlError(
         502,
-        'Desktop client point response omitted valid non-negative x and y coordinates.',
+        'Desktop client point response omitted valid finite x and y coordinates.',
         'invalid_point_response',
       );
     }
@@ -1871,6 +1993,7 @@ interface CachedObserveElements {
   frameId: string;
   capturedAt: number;
   byN: Map<number, DesktopElementRef>;
+  windowFrame?: DesktopRect;
 }
 
 interface TrackedGrantElements {
@@ -2037,11 +2160,21 @@ export class DesktopApprovalCropCache {
   }
 }
 
+interface TrackedGrantClocks {
+  sessionId: string;
+  frameId: string;
+  recordedAt: number;
+  observeStartMs: number;
+  frameCapturedMs: number;
+  axSnapshotMs: number;
+}
+
 export interface DesktopAgentControllerOptions {
   grants: DesktopGrantStore;
   bridge: DesktopBridgeDriver;
   safetyGate?: DesktopSafetyGate;
   storyboard?: DesktopStoryboardStore;
+  approvalCrops?: DesktopApprovalCropCache;
   nowFn?: () => number;
   fetchImpl?: typeof fetch;
 }
@@ -2068,10 +2201,7 @@ export interface DesktopGrantRequestContext {
   isSessionActive: () => boolean;
   isCancelled?: () => boolean;
   resolvePermissionMode?: () => PermissionMode;
-  requestApproval: (
-    req: Omit<PendingRequest, 'requestId' | 'revision' | 'ended'>,
-    opts?: { timeoutMs?: number },
-  ) => Promise<{ behavior: 'allow' | 'deny'; by?: string; reason?: string }>;
+  requestApproval: DesktopApprovalHandler;
   onGrantMinted?: (grant: DesktopGrantRecord, by?: string) => void;
 }
 
@@ -2249,6 +2379,78 @@ function storyboardSummaryForAction(action: DesktopActionSpec): string {
   return `[${action.type}] ${action.summary}`;
 }
 
+function resolveStepTargetCenter(
+  step: DesktopActionSpec,
+  obs?: CachedObserveElements,
+): { x: number; y: number } | undefined {
+  switch (step.type) {
+    case 'click':
+    case 'double':
+    case 'move':
+    case 'callout':
+      return { x: step.x, y: step.y };
+    case 'drag':
+      return { x: step.toX, y: step.toY };
+    case 'hold':
+    case 'scroll':
+      if (step.x !== undefined && step.y !== undefined) {
+        return { x: step.x, y: step.y };
+      }
+      return undefined;
+    case 'request_focus_escalation': {
+      if (step.ref !== undefined) {
+        const el = obs?.byN.get(step.ref);
+        if (el) return { x: el.x + el.w / 2, y: el.y + el.h / 2 };
+      }
+      if (step.x !== undefined && step.y !== undefined) {
+        return { x: step.x, y: step.y };
+      }
+      return undefined;
+    }
+    case 'el_press':
+    case 'el_type':
+    case 'el_focus': {
+      const el = obs?.byN.get(step.ref);
+      return el ? { x: el.x + el.w / 2, y: el.y + el.h / 2 } : undefined;
+    }
+    case 'assert_text': {
+      if (step.ref === undefined) return undefined;
+      const el = obs?.byN.get(step.ref);
+      return el ? { x: el.x + el.w / 2, y: el.y + el.h / 2 } : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function buildApprovalCropRect(center: { x: number; y: number }, windowFrame?: DesktopRect): DesktopRect {
+  let width = APPROVAL_CROP_WIDTH_PT;
+  let height = APPROVAL_CROP_HEIGHT_PT;
+  let x = Math.round(center.x - width / 2);
+  let y = Math.round(center.y - height / 2);
+
+  if (windowFrame && windowFrame.width > 0 && windowFrame.height > 0) {
+    // Clamp the approval preview inside the known window bounds so buttons near edges
+    // never produce an out-of-window crop origin that Swift would reject or misinterpret.
+    width = Math.max(16, Math.min(APPROVAL_CROP_WIDTH_PT, Math.floor(windowFrame.width)));
+    height = Math.max(16, Math.min(APPROVAL_CROP_HEIGHT_PT, Math.floor(windowFrame.height)));
+    const minX = Math.ceil(windowFrame.x);
+    const maxX = Math.floor(windowFrame.x + windowFrame.width - width);
+    const minY = Math.ceil(windowFrame.y);
+    const maxY = Math.floor(windowFrame.y + windowFrame.height - height);
+    x = Math.round(center.x - width / 2);
+    y = Math.round(center.y - height / 2);
+    if (maxX >= minX) x = Math.max(minX, Math.min(maxX, x));
+    else x = Math.round(windowFrame.x);
+    if (maxY >= minY) y = Math.max(minY, Math.min(maxY, y));
+    else y = Math.round(windowFrame.y);
+  }
+
+  x = Math.max(MIN_DESKTOP_COORD_PT, Math.min(MAX_DESKTOP_COORD_PT, x));
+  y = Math.max(MIN_DESKTOP_COORD_PT, Math.min(MAX_DESKTOP_COORD_PT, y));
+  return { x, y, width, height };
+}
+
 /**
  * Host-owned controller backing `desktop_targets`, `desktop_observe`, and `desktop_act`.
  * Enforces fail-closed human grants, permanent non-interference denylist, Permission Mode × Posture
@@ -2259,10 +2461,12 @@ export class DesktopAgentController {
   readonly bridge: DesktopBridgeDriver;
   readonly safetyGate: DesktopSafetyGate;
   readonly storyboard: DesktopStoryboardStore;
+  readonly approvalCrops?: DesktopApprovalCropCache;
   private readonly nowFn: () => number;
   private readonly fetchImpl?: typeof fetch;
   private readonly observedElements = new Map<string, CachedObserveElements>();
   private readonly previousElementsByGrant = new Map<string, TrackedGrantElements>();
+  private readonly observeClocksByGrant = new Map<string, TrackedGrantClocks>();
   private readonly grantRequestQueue = new Map<string, Promise<unknown>>();
 
   constructor(opts: DesktopAgentControllerOptions) {
@@ -2270,6 +2474,7 @@ export class DesktopAgentController {
     this.bridge = opts.bridge;
     this.safetyGate = opts.safetyGate ?? new DesktopSafetyGate();
     this.storyboard = opts.storyboard ?? new DesktopStoryboardStore();
+    this.approvalCrops = opts.approvalCrops;
     this.nowFn = opts.nowFn ?? (() => Date.now());
     this.fetchImpl = opts.fetchImpl;
   }
@@ -2291,11 +2496,15 @@ export class DesktopAgentController {
     const clean = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!clean) return;
     this.storyboard.clear(clean);
+    this.approvalCrops?.clearSession(clean);
     for (const [grantId, entry] of this.observedElements) {
       if (entry.sessionId === clean) this.observedElements.delete(grantId);
     }
     for (const [grantId, entry] of this.previousElementsByGrant) {
       if (entry.sessionId === clean) this.previousElementsByGrant.delete(grantId);
+    }
+    for (const [grantId, entry] of this.observeClocksByGrant) {
+      if (entry.sessionId === clean) this.observeClocksByGrant.delete(grantId);
     }
   }
 
@@ -2349,9 +2558,18 @@ export class DesktopAgentController {
 
   async observe(
     sessionId: string,
-    input: { grantId: string; includeScreenshot?: boolean; includeElements?: boolean; isCancelled?: () => boolean },
+    input: {
+      grantId: string;
+      includeScreenshot?: boolean;
+      includeElements?: boolean;
+      cropRect?: unknown;
+      displayId?: unknown;
+      isCancelled?: () => boolean;
+    },
   ): Promise<ToolAnswer> {
     const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
+    const cropRect = input.cropRect !== undefined ? validateDesktopCropRect(input.cropRect) : undefined;
+    const displayId = input.displayId !== undefined ? validateDesktopDisplayId(input.displayId) : undefined;
     if (input.isCancelled?.()) {
       return {
         text: JSON.stringify(
@@ -2376,6 +2594,7 @@ export class DesktopAgentController {
       );
     }
 
+    const hostObserveStartMs = this.nowFn();
     const res = await this.bridge.observe({
       grantId: grant.id,
       deviceId: grant.deviceId,
@@ -2386,7 +2605,10 @@ export class DesktopAgentController {
       windowId: grant.windowId,
       includeScreenshot: input.includeScreenshot !== false,
       includeElements: input.includeElements !== false,
+      ...(cropRect ? { cropRect } : {}),
+      ...(displayId !== undefined ? { displayId } : {}),
     });
+    const hostObserveEndMs = this.nowFn();
 
     if (input.isCancelled?.()) {
       return {
@@ -2422,10 +2644,23 @@ export class DesktopAgentController {
     if (includeElements) {
       this.rememberElementsForDiff(sessionId, grant.id, elements);
     }
-    this.cacheObservedElements(sessionId, grant.id, res.fence.frameId, elements);
+    const windowFrame = parseWindowFrame(res.windowFrame);
+    this.cacheObservedElements(sessionId, grant.id, res.fence.frameId, elements, windowFrame);
+    this.recordObserveClocks(sessionId, grant.id, res.fence.frameId, {
+      observeStartMs: parseOptionalTimestamp(res.observeStartMs) ?? hostObserveStartMs,
+      frameCapturedMs: parseOptionalTimestamp(res.frameCapturedMs) ?? res.fence.displayTimeMs,
+      axSnapshotMs: parseOptionalTimestamp(res.axSnapshotMs) ?? hostObserveEndMs,
+    });
 
     const images = res.image ? sanitizeToolAnswerImages([res.image]) : [];
     const imageBytes = approxImageBytes(images[0]);
+    const capturedWidth = parsePositiveDimension(res.capturedWidth ?? images[0]?.width);
+    const capturedHeight = parsePositiveDimension(res.capturedHeight ?? images[0]?.height);
+    // Only report displayId when the desktop client explicitly confirms which display was captured.
+    const resolvedDisplayId =
+      typeof res.displayId === 'number' && Number.isInteger(res.displayId) && res.displayId >= 1
+        ? res.displayId
+        : undefined;
 
     this.storyboard.record({
       sessionId,
@@ -2454,6 +2689,10 @@ export class DesktopAgentController {
       appName: grant.appName,
       ...(grant.delegatedFromSessionId ? { delegatedFromSessionId: grant.delegatedFromSessionId } : {}),
       fence: res.fence,
+      ...(windowFrame ? { windowFrame } : {}),
+      ...(capturedWidth !== undefined ? { capturedWidth } : {}),
+      ...(capturedHeight !== undefined ? { capturedHeight } : {}),
+      ...(resolvedDisplayId !== undefined ? { displayId: resolvedDisplayId } : {}),
       elements,
       ...(res.omittedReason ? { omittedReason: res.omittedReason } : {}),
       ...(deicticContext ? { deicticContext } : {}),
@@ -2468,7 +2707,14 @@ export class DesktopAgentController {
   async act(
     sessionId: string,
     permissionMode: PermissionMode,
-    input: { grantId: string; frameId?: string; actions: unknown; isCancelled?: () => boolean },
+    input: {
+      grantId: string;
+      frameId?: string;
+      actions: unknown;
+      toolUseId?: string;
+      requestApproval?: DesktopApprovalHandler;
+      isCancelled?: () => boolean;
+    },
   ): Promise<ToolAnswer> {
     const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
     const effectivePermissionMode = this.grants.resolveEffectivePermissionMode(sessionId, permissionMode, grant);
@@ -2480,13 +2726,14 @@ export class DesktopAgentController {
         ? cachedObservation
         : undefined;
 
-    const { effectivePosture, actions } = this.safetyGate.validateAndGateActions({
+    const { effectivePosture, actions, confirmReasons } = this.safetyGate.validateAndGateActions({
       actions: input.actions,
       permissionMode: effectivePermissionMode,
       grantPosture: grant.posture,
       allowDesktopMode: this.grants.isDesktopModeAllowed(),
       grantBundleId: grant.bundleId,
       allowFocusEscalation: grant.allowFocusEscalation,
+      allowConfirmGate: typeof input.requestApproval === 'function',
       resolveElement: (ref) => {
         const el = matchedObservation?.byN.get(ref);
         return el ? { role: el.role, name: el.name } : undefined;
@@ -2597,6 +2844,156 @@ export class DesktopAgentController {
         );
       }
       const stepMeta = storyboardMetaForAction(step);
+      let stepApproved = false;
+
+      // Host-owned Touch ID / Approval Card gate for `confirm` and `Always-Confirm` steps
+      // (NEVER auto-approved regardless of permissionMode; hard-denied targets already threw 403 above).
+      const confirmReason = confirmReasons.get(i);
+      if (confirmReason !== undefined) {
+        if (typeof input.requestApproval !== 'function') {
+          throw new DesktopControlError(403, confirmReason, 'always_confirm');
+        }
+        const approvalRequestId = `${HOST_APPROVAL_PREFIX}${randomUUID()}`;
+        const targetCenter = resolveStepTargetCenter(step, matchedObservation);
+        const targetCropRect = targetCenter
+          ? buildApprovalCropRect(targetCenter, matchedObservation?.windowFrame ?? cachedObservation?.windowFrame)
+          : undefined;
+
+        let decision: { behavior: 'allow' | 'deny'; by?: string; reason?: string };
+        try {
+          if (targetCropRect && this.approvalCrops) {
+            await this.captureApprovalTargetCrop({
+              requestId: approvalRequestId,
+              sessionId,
+              grant: freshGrant,
+              cropRect: targetCropRect,
+            });
+          }
+          if (input.isCancelled?.()) {
+            return buildCancelledAnswer(
+              `Desktop action batch cancelled before approval for step #${i + 1} because the turn or tool call is no longer active.`,
+            );
+          }
+          const approvalTitle =
+            step.type === 'confirm'
+              ? 'Confirm Desktop Action'
+              : `Confirm ${freshGrant.appName} Action`;
+          const approvalDescription =
+            step.type === 'confirm'
+              ? step.prompt
+              : `${step.summary} (${freshGrant.appName})`;
+          decision = await input.requestApproval(
+            {
+              kind: 'permission',
+              toolName: 'desktop_act',
+              ...(input.toolUseId ? { toolUseId: input.toolUseId } : {}),
+              title: approvalTitle,
+              description: approvalDescription,
+              decisionReason: confirmReason,
+              requiresBiometric: true,
+              defaultToNo: true,
+              suppressAlwaysAllowRule: true,
+              input: {
+                grantId: grant.id,
+                deviceId: grant.deviceId,
+                posture: effectivePosture,
+                appName: freshGrant.appName,
+                stepIndex: i,
+                actionType: step.type,
+                summary: step.summary,
+                ...(step.type === 'confirm' ? { prompt: step.prompt } : {}),
+                ...(targetCenter ? { target: targetCenter } : {}),
+              },
+              since: this.nowFn(),
+            },
+            { requestId: approvalRequestId },
+          );
+        } finally {
+          this.approvalCrops?.delete(approvalRequestId);
+        }
+
+        if (decision.behavior !== 'allow' || input.isCancelled?.()) {
+          const denyReason =
+            decision.reason ??
+            (input.isCancelled?.() ? 'cancelled' : 'denied_by_user');
+          if (effectivePosture === 'desktop') {
+            this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id, denyReason);
+          }
+          this.storyboard.record({
+            sessionId,
+            grantId: grant.id,
+            at: this.nowFn(),
+            kind: stepMeta.kind,
+            reversibility: stepMeta.reversibility,
+            classification: stepMeta.classification,
+            appName: grant.appName,
+            ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
+            posture: effectivePosture,
+            actionType: step.type,
+            ...(stepMeta.operation ? { operation: stepMeta.operation } : {}),
+            executedCount: 0,
+            hasScreenshot: false,
+            imageBytes: 0,
+            summary: storyboardSummaryForAction(step),
+            ok: false,
+          });
+          return {
+            text: JSON.stringify(
+              {
+                ok: false,
+                denied: true,
+                ...(input.isCancelled?.() ? { cancelled: true } : {}),
+                grantId: grant.id,
+                deviceId: grant.deviceId,
+                posture: effectivePosture,
+                appName: grant.appName,
+                ...(grant.delegatedFromSessionId ? { delegatedFromSessionId: grant.delegatedFromSessionId } : {}),
+                executedCount: completedSummaries.length,
+                completedSummaries,
+                summaries: completedSummaries,
+                deniedStep: i,
+                reason: denyReason,
+              },
+              null,
+              2,
+            ),
+            error: true,
+          };
+        }
+
+        // Strict TOCTOU revalidation AFTER human approval before dispatching the action!
+        const postApprovalNow = this.nowFn();
+        const postGrant = this.grants.assertGrantById(grant.id, sessionId, postApprovalNow);
+        const postMode = this.grants.resolveEffectivePermissionMode(sessionId, permissionMode, postGrant);
+        const postPosture = this.safetyGate.resolveEffectivePosture(postMode, postGrant.posture, {
+          allowDesktopMode: this.grants.isDesktopModeAllowed(),
+        });
+        if (postPosture !== effectivePosture) {
+          if (effectivePosture === 'desktop') {
+            this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id, 'posture_changed');
+          }
+          throw new DesktopControlError(
+            403,
+            `Desktop effective posture changed from "${effectivePosture}" to "${postPosture}" while awaiting approval; aborting remaining steps.`,
+            'posture_changed',
+          );
+        }
+        if (!this.bridge.isConnected(grant.deviceId)) {
+          throw new DesktopControlError(
+            503,
+            `Desktop execution client for device "${grant.deviceId}" disconnected while awaiting approval.`,
+            'device_offline',
+          );
+        }
+        if (effectivePosture === 'desktop') {
+          this.grants.acquirePointerLease(grant.deviceId, sessionId, grant.id, undefined, postApprovalNow);
+        }
+        stepApproved = true;
+      }
+
+      const wireStep: DesktopBridgeActionStep = stepApproved ? { ...step, approved: true } : step;
+      const observeClocks = this.getObserveClocks(sessionId, grant.id, effectiveFrameId);
+      const rpcSentMs = this.nowFn();
       const isLastStep = i === actions.length - 1;
       let stepResult: DesktopBridgeActResult;
       try {
@@ -2610,7 +3007,15 @@ export class DesktopAgentController {
           windowId: grant.windowId,
           ...(effectiveFrameId !== undefined ? { frameId: effectiveFrameId } : {}),
           includePostObserve: isLastStep,
-          actions: [step],
+          ...(observeClocks
+            ? {
+                observeStartMs: observeClocks.observeStartMs,
+                frameCapturedMs: observeClocks.frameCapturedMs,
+                axSnapshotMs: observeClocks.axSnapshotMs,
+              }
+            : {}),
+          rpcSentMs,
+          actions: [wireStep],
         });
       } catch (err) {
         if (input.isCancelled?.()) {
@@ -2858,6 +3263,14 @@ export class DesktopAgentController {
     if (lastResult?.fence && elements) {
       this.cacheObservedElements(sessionId, grant.id, lastResult.fence.frameId, elements);
     }
+    if (lastResult?.fence) {
+      const postNow = this.nowFn();
+      this.recordObserveClocks(sessionId, grant.id, lastResult.fence.frameId, {
+        observeStartMs: lastResult.fence.displayTimeMs,
+        frameCapturedMs: lastResult.fence.displayTimeMs,
+        axSnapshotMs: postNow,
+      });
+    }
 
     const images = lastResult?.image ? sanitizeToolAnswerImages([lastResult.image]) : [];
     const stoppedEarlyByYield =
@@ -2879,6 +3292,7 @@ export class DesktopAgentController {
       ...(elements ? { elements } : {}),
       ...(lastResult?.changed !== undefined ? { changed: lastResult.changed } : {}),
       ...(lastResult?.assertionPassed !== undefined ? { assertionPassed: lastResult.assertionPassed } : {}),
+      ...(lastResult?.confirmation !== undefined ? { confirmation: lastResult.confirmation } : {}),
       ...(scriptingOutputs.length > 0
         ? {
             scriptingOutput: scriptingOutputs[scriptingOutputs.length - 1]!.output,
@@ -2942,6 +3356,7 @@ export class DesktopAgentController {
 
     if (settings.mlxPointerEnabled && settings.mlxPointerURL) {
       try {
+        const hostObserveStartMs = this.nowFn();
         const obs = await this.bridge.observe({
           grantId: grant.id,
           deviceId: grant.deviceId,
@@ -2953,6 +3368,7 @@ export class DesktopAgentController {
           includeScreenshot: true,
           includeElements: true,
         });
+        const hostObserveEndMs = this.nowFn();
 
         if (input.isCancelled?.()) {
           return {
@@ -2974,17 +3390,26 @@ export class DesktopAgentController {
         this.assertFenceMatchesGrant(obs.fence, grant);
         observedFrameId = obs.fence.frameId;
         observedElements = parseElements(obs.elements);
-        this.cacheObservedElements(sessionId, grant.id, obs.fence.frameId, observedElements);
+        const obsWindowFrame = parseWindowFrame(obs.windowFrame);
+        this.cacheObservedElements(sessionId, grant.id, obs.fence.frameId, observedElements, obsWindowFrame);
+        this.recordObserveClocks(sessionId, grant.id, obs.fence.frameId, {
+          observeStartMs: parseOptionalTimestamp(obs.observeStartMs) ?? hostObserveStartMs,
+          frameCapturedMs: parseOptionalTimestamp(obs.frameCapturedMs) ?? obs.fence.displayTimeMs,
+          axSnapshotMs: parseOptionalTimestamp(obs.axSnapshotMs) ?? hostObserveEndMs,
+        });
 
         const images = obs.image ? sanitizeToolAnswerImages([obs.image]) : [];
         const frameImg = images[0];
         if (frameImg) {
+          const capturedWidth = parsePositiveDimension(obs.capturedWidth ?? frameImg.width);
+          const capturedHeight = parsePositiveDimension(obs.capturedHeight ?? frameImg.height);
+          const windowFrame = parseWindowFrame(obs.windowFrame);
           const predicted = await queryLocalMlxPointer({
             endpointUrl: settings.mlxPointerURL,
             imageBase64: frameImg.data,
             mimeType: frameImg.mimeType,
-            width: frameImg.width,
-            height: frameImg.height,
+            width: capturedWidth,
+            height: capturedHeight,
             instruction,
             fetchImpl: this.fetchImpl,
           });
@@ -3006,8 +3431,14 @@ export class DesktopAgentController {
           }
 
           this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
-          // Convert MLX image pixel coordinates into window-local / AX logical point coordinates using scaleFactor.
-          const pointCoords = convertImageCoordsToPointSpace(predicted, obs.fence.scaleFactor);
+          // Map MLX image pixel coordinates into canonical global Quartz points using actual
+          // captured image dimensions + windowFrame (falling back to scaleFactor only when absent).
+          const pointCoords = convertImageCoordsToPointSpace(predicted, {
+            scaleFactor: obs.fence.scaleFactor,
+            capturedWidth,
+            capturedHeight,
+            windowFrame,
+          });
           const verification = verifyGroundingWithinTolerance(
             pointCoords,
             observedElements,
@@ -3676,6 +4107,95 @@ export class DesktopAgentController {
     };
   }
 
+  private async captureApprovalTargetCrop(params: {
+    requestId: string;
+    sessionId: string;
+    grant: DesktopGrantRecord;
+    cropRect: DesktopRect;
+  }): Promise<void> {
+    if (!this.approvalCrops || !this.bridge.isConnected(params.grant.deviceId)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const obsPromise = this.bridge.observe({
+        grantId: params.grant.id,
+        deviceId: params.grant.deviceId,
+        posture: params.grant.posture,
+        appName: params.grant.appName,
+        bundleId: params.grant.bundleId,
+        pid: params.grant.pid,
+        windowId: params.grant.windowId,
+        includeScreenshot: true,
+        includeElements: false,
+        cropRect: params.cropRect,
+      });
+      const timeoutPromise = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), APPROVAL_CROP_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const res = await Promise.race([obsPromise.catch(() => undefined), timeoutPromise]);
+      if (!res?.image) return;
+      if (!this.grants.hasGrantAccess(params.grant.id, params.sessionId, this.nowFn())) return;
+      this.assertFenceMatchesGrant(res.fence, params.grant);
+      const sanitized = sanitizeToolAnswerImages([res.image])[0];
+      if (!sanitized) return;
+      const data = Buffer.from(sanitized.data, 'base64');
+      if (data.byteLength <= 0 || data.byteLength > MAX_EPHEMERAL_CROP_BYTES) return;
+      this.approvalCrops.set({
+        requestId: params.requestId,
+        sessionId: params.sessionId,
+        grantId: params.grant.id,
+        mimeType: sanitized.mimeType,
+        data,
+        width: sanitized.width,
+        height: sanitized.height,
+      });
+    } catch {
+      // Best-effort only: missing or oversized crop must never block human approval.
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private recordObserveClocks(
+    sessionId: string,
+    grantId: string,
+    frameId: string,
+    clocks: { observeStartMs: number; frameCapturedMs: number; axSnapshotMs: number },
+  ): void {
+    const key = this.cacheKey(sessionId, grantId);
+    this.observeClocksByGrant.delete(key);
+    this.observeClocksByGrant.set(key, {
+      sessionId,
+      frameId,
+      recordedAt: this.nowFn(),
+      observeStartMs: clocks.observeStartMs,
+      frameCapturedMs: clocks.frameCapturedMs,
+      axSnapshotMs: clocks.axSnapshotMs,
+    });
+    if (this.observeClocksByGrant.size > MAX_TRACKED_ELEMENT_GRANTS) {
+      const oldest = this.observeClocksByGrant.keys().next().value;
+      if (oldest !== undefined) this.observeClocksByGrant.delete(oldest);
+    }
+  }
+
+  private getObserveClocks(
+    sessionId: string,
+    grantId: string,
+    expectedFrameId?: string,
+  ): TrackedGrantClocks | undefined {
+    const key = this.cacheKey(sessionId, grantId);
+    const entry = this.observeClocksByGrant.get(key);
+    if (!entry) return undefined;
+    if (this.nowFn() - entry.recordedAt > ELEMENT_CACHE_TTL_MS) {
+      this.observeClocksByGrant.delete(key);
+      return undefined;
+    }
+    if (expectedFrameId !== undefined && entry.frameId !== expectedFrameId) {
+      return undefined;
+    }
+    return entry;
+  }
+
   private cacheKey(sessionId: string, grantId: string): string {
     return `${sessionId}\u0000${grantId}`;
   }
@@ -3722,6 +4242,7 @@ export class DesktopAgentController {
     grantId: string,
     frameId: string,
     elements: DesktopElementRef[],
+    windowFrame?: DesktopRect,
   ): void {
     const byN = new Map<number, DesktopElementRef>();
     for (const el of elements) byN.set(el.n, el);
@@ -3730,6 +4251,7 @@ export class DesktopAgentController {
       frameId,
       capturedAt: this.nowFn(),
       byN,
+      ...(windowFrame ? { windowFrame } : {}),
     });
   }
 
