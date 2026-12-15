@@ -205,7 +205,20 @@ public enum SkyOverlayView {
             : Float(capsuleRect.minX)
 
         let replyMaxW = CGFloat(max(80, cardW - 46))
-        let frontReplyLines = atlas.wrapLines(text: frontTurn.reply, role: .regular, sizePt: 13.0, maxWidthPt: replyMaxW, maxLines: 5)
+        let maxFrontLines: Int = {
+            guard isAmbientSky && windowH > 0 else { return 12 }
+            // Reserve space for the floating capsule, optional back card, and safe top margin
+            let usableH = max(140, windowH * 0.52 - 92)
+            return max(6, min(16, Int(floor(usableH / 18.5))))
+        }()
+        let frontReplyLines = atlas.wrapLines(
+            text: frontTurn.reply,
+            role: .regular,
+            sizePt: 13.0,
+            maxWidthPt: replyMaxW,
+            maxLines: maxFrontLines,
+            ellipsisOnTruncate: true
+        )
         let hasTools = !frontTurn.tools.isEmpty
         let frontH: Float = 36 + (hasTools ? 28 : 0) + Float(max(1, frontReplyLines.count)) * 18.5 + 14
 
@@ -213,7 +226,14 @@ public enum SkyOverlayView {
         // governs above vs. below placement and keeps both cards strictly onscreen!
         let fanT = Float(clamp01(state.deckFanSpring.position))
         let backReplyLines: [String] = backTurn.map {
-            atlas.wrapLines(text: $0.reply, role: .regular, sizePt: 12.5, maxWidthPt: replyMaxW, maxLines: 3)
+            atlas.wrapLines(
+                text: $0.reply,
+                role: .regular,
+                sizePt: 12.5,
+                maxWidthPt: replyMaxW,
+                maxLines: 6,
+                ellipsisOnTruncate: true
+            )
         } ?? []
         let backFullH: Float = 34 + Float(max(1, backReplyLines.count)) * 17.5 + 12
         let backH: Float = mixFloat(42, backFullH, fanT)
@@ -391,12 +411,13 @@ public enum SkyOverlayView {
         if hasTools {
             var tx = cardX + 32
             for tool in frontTurn.tools.prefix(4) {
-                let tw = Float(atlas.measureWidth(text: tool, role: .monoMedium, sizePt: 10.5)) + 20
+                let displayTool = Self.displayLabelForDeckTool(tool)
+                let tw = Float(atlas.measureWidth(text: displayTool, role: .monoMedium, sizePt: 10.5)) + 20
                 if tx + tw > cardX + cardW - 14 { break }
                 let pillBg = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.055), light)
                 ctx.addSolidRect(x: tx, y: cy, w: tw, h: 20, radius: 10, fill: pillBg, border: .zero, borderWidth: 0, opacity: cardsReveal)
                 ctx.addSolidRect(x: tx + 7, y: cy + 7.5, w: 5, h: 5, radius: 2.5, fill: pal.goodGreen, opacity: cardsReveal)
-                ctx.drawLine(tool, x: tx + 15, y: cy + 3.5, role: .monoMedium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: cardsReveal * 0.9, clipPx: frontClip)
+                ctx.drawLine(displayTool, x: tx + 15, y: cy + 3.5, role: .monoMedium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: cardsReveal * 0.9, clipPx: frontClip)
                 tx += tw + 6
             }
             cy += 28
@@ -407,6 +428,17 @@ public enum SkyOverlayView {
             cy += 18.5
         }
         return boundsRect
+    }
+
+    private static func displayLabelForDeckTool(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "desktop_observe": return "Observed screen"
+        case "desktop_act": return "Desktop action"
+        case "desktop_point": return "Located target"
+        case "desktop_targets": return "Checked apps"
+        case "desktop_request_grant": return "Access request"
+        default: return raw
+        }
     }
 
     public struct ComposerRenderOutput {
