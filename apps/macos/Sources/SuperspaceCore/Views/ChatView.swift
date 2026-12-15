@@ -993,7 +993,7 @@ public enum ChatView {
                 ctx.addContentBlur(
                     x: cx + 16, y: firstY,
                     w: max(40, cw - 32), h: lastBottom - firstY,
-                    radius: 16, falloff: 32, opacity: splitChatAlpha, clipPx: threadClipPx
+                    radius: 16, falloff: 32, opacity: splitChatAlpha
                 )
             }
         }
