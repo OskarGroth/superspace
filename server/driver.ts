@@ -261,6 +261,8 @@ export class Driver extends EventEmitter {
   private sessions = new Map<string, Driven>();
   /** Active stop operations per session (human OR agent) tracked immediately before dispatch until confirmed exit. */
   private stopping = new Map<string, number>();
+  /** Synchronous per-session interruption counter incremented immediately in interrupt()/stop()/cancel-deny for 0ms cancellation checks. */
+  private interruptEpochs = new Map<string, number>();
   private compactTimer?: NodeJS.Timeout;
   /** Starts in progress, by client id, with their request signature so conflicting reuse throws 409. */
   private starting = new Map<string, { sig: string; promise: Promise<string> }>();
@@ -401,6 +403,7 @@ export class Driver extends EventEmitter {
     this.unwatch(d);
     clearTimeout(d.emitTimer);
     this.sessions.delete(id);
+    this.interruptEpochs.delete(id);
     await rm(d.dir, { recursive: true, force: true });
     oplog('session-deleted', { session: id, by });
     this.emit('sessions');
@@ -1155,6 +1158,7 @@ export class Driver extends EventEmitter {
       if ('error' in built) throw new DriveError(400, built.error);
       const response = built.response;
       if (answer.behavior === 'deny' && answer.cancel === true) {
+        this.bumpInterruptEpoch(id);
         this.emit('turn-interrupted', id);
       }
       await this.command(d, { op: 'answer', by, requestId, response }, info);
@@ -1212,8 +1216,23 @@ export class Driver extends EventEmitter {
     return 'read';
   }
 
+  /** Monotonic per-session interruption counter incremented synchronously on interrupt/stop/cancel. */
+  interruptEpoch(id: string): number {
+    return this.interruptEpochs.get(id) ?? 0;
+  }
+
+  /** True when the session's live StreamState currently records an interrupted turn. */
+  isTurnInterrupted(id: string): boolean {
+    return Boolean(this.sessions.get(id)?.state.interrupted);
+  }
+
+  private bumpInterruptEpoch(id: string): void {
+    this.interruptEpochs.set(id, (this.interruptEpochs.get(id) ?? 0) + 1);
+  }
+
   async interrupt(id: string, by?: string): Promise<void> {
     const d = this.need(id);
+    this.bumpInterruptEpoch(id);
     this.emit('turn-interrupted', id);
     await this.command(d, { op: 'control', by, requestId: `interrupt-${randomUUID()}`, request: { subtype: 'interrupt' } });
   }
@@ -1248,6 +1267,7 @@ export class Driver extends EventEmitter {
     const d = this.need(id);
     // Establish the stopping barrier IMMEDIATELY before awaiting serialization or socket write so
     // autonomous continuations and blind audits cannot slip through while stop is in flight!
+    this.bumpInterruptEpoch(id);
     this.enterStopping(id);
     let enteredBarrier = true;
     const rollbackBarrier = () => {

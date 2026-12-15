@@ -126,6 +126,23 @@ function tokenMatches(expected: string, given: unknown): boolean {
 }
 
 /**
+ * Safely discards an owner-only `0600` regular ephemeral image file when a bridge response
+ * fails validation so malformed acks never leave orphaned screenshots on disk.
+ */
+function discardEphemeralImageFile(rawPath: unknown): void {
+  if (typeof rawPath !== 'string' || !rawPath || rawPath.includes('\0') || !isAbsolute(rawPath)) return;
+  try {
+    const st = lstatSync(rawPath);
+    if (st.isSymbolicLink() || !st.isFile()) return;
+    if ((st.mode & 0o077) !== 0) return;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return;
+    rmSync(rawPath, { force: true });
+  } catch {
+    // Best-effort cleanup of orphaned ephemeral screenshot file.
+  }
+}
+
+/**
  * Atomically reads an owner-only `0600` regular image file handed off by the local macOS client,
  * validates MIME & size bounds, and ALWAYS unlinks the file in `finally` so screenshots stay ephemeral.
  */
@@ -535,17 +552,22 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
   async observe(params: DesktopBridgeObserveParams): Promise<DesktopBridgeObserveResult> {
     const client = this.requireClient(params.deviceId);
     const raw = await this.rpc(client, 'observe', params, this.rpcTimeoutMs);
-    const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-    const fence = parseFence(obj.fence, client.deviceId);
-    const elements = parseElements(obj.elements);
-    const image = resolveResultImage(obj, fence);
-    const omittedReason = typeof obj.omittedReason === 'string' && obj.omittedReason.trim() ? obj.omittedReason.trim() : undefined;
-    return {
-      fence,
-      elements,
-      ...(image ? { image } : {}),
-      ...(omittedReason ? { omittedReason } : {}),
-    };
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    try {
+      const fence = parseFence(obj.fence, client.deviceId);
+      const elements = parseElements(obj.elements);
+      const image = resolveResultImage(obj, fence);
+      const omittedReason = typeof obj.omittedReason === 'string' && obj.omittedReason.trim() ? obj.omittedReason.trim() : undefined;
+      return {
+        fence,
+        elements,
+        ...(image ? { image } : {}),
+        ...(omittedReason ? { omittedReason } : {}),
+      };
+    } catch (err) {
+      discardEphemeralImageFile(obj.imagePath);
+      throw err;
+    }
   }
 
   async act(params: DesktopBridgeActParams): Promise<DesktopBridgeActResult> {
@@ -555,32 +577,38 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       throw new DesktopControlError(502, 'Desktop client returned an invalid act response.', 'invalid_act_ack');
     }
     const obj = raw as Record<string, unknown>;
-    const rawExecuted = obj.executedCount !== undefined ? obj.executedCount : obj.executed;
+    const rawExecuted = obj.executedCount;
     if (typeof rawExecuted !== 'number' || !Number.isInteger(rawExecuted) || rawExecuted < 0) {
+      discardEphemeralImageFile(obj.imagePath);
       throw new DesktopControlError(
         502,
         'Desktop client act response omitted a valid non-negative integer executedCount acknowledgement.',
         'invalid_act_ack',
       );
     }
-    const fence = obj.fence !== undefined ? parseFence(obj.fence, client.deviceId) : undefined;
-    const elements = obj.elements !== undefined ? parseElements(obj.elements) : undefined;
-    const image = resolveResultImage(obj, fence);
-    const summaries = Array.isArray(obj.summaries)
-      ? obj.summaries.filter((s): s is string => typeof s === 'string')
-      : [];
-    const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : undefined;
-    return {
-      ...(typeof obj.ok === 'boolean' ? { ok: obj.ok } : {}),
-      executedCount: rawExecuted,
-      summaries,
-      ...(error ? { error } : {}),
-      ...(fence ? { fence } : {}),
-      ...(elements ? { elements } : {}),
-      ...(image ? { image } : {}),
-      ...(typeof obj.changed === 'boolean' ? { changed: obj.changed } : {}),
-      ...(typeof obj.assertionPassed === 'boolean' ? { assertionPassed: obj.assertionPassed } : {}),
-    };
+    try {
+      const fence = obj.fence !== undefined ? parseFence(obj.fence, client.deviceId) : undefined;
+      const elements = obj.elements !== undefined ? parseElements(obj.elements) : undefined;
+      const image = resolveResultImage(obj, fence);
+      const summaries = Array.isArray(obj.summaries)
+        ? obj.summaries.filter((s): s is string => typeof s === 'string')
+        : [];
+      const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : undefined;
+      return {
+        ...(typeof obj.ok === 'boolean' ? { ok: obj.ok } : {}),
+        executedCount: rawExecuted,
+        summaries,
+        ...(error ? { error } : {}),
+        ...(fence ? { fence } : {}),
+        ...(elements ? { elements } : {}),
+        ...(image ? { image } : {}),
+        ...(typeof obj.changed === 'boolean' ? { changed: obj.changed } : {}),
+        ...(typeof obj.assertionPassed === 'boolean' ? { assertionPassed: obj.assertionPassed } : {}),
+      };
+    } catch (err) {
+      discardEphemeralImageFile(obj.imagePath);
+      throw err;
+    }
   }
 
   private parseTargetsResponse(raw: unknown, deviceId: string): DesktopTargetInfo[] {
@@ -1014,17 +1042,48 @@ export class DesktopAgentController {
         );
       }
       this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
-      const stepResult = await this.bridge.act({
-        grantId: grant.id,
-        deviceId: grant.deviceId,
-        posture: effectivePosture,
-        appName: grant.appName,
-        bundleId: grant.bundleId,
-        pid: grant.pid,
-        windowId: grant.windowId,
-        frameId: input.frameId,
-        actions: [step],
-      });
+      let stepResult: DesktopBridgeActResult;
+      try {
+        stepResult = await this.bridge.act({
+          grantId: grant.id,
+          deviceId: grant.deviceId,
+          posture: effectivePosture,
+          appName: grant.appName,
+          bundleId: grant.bundleId,
+          pid: grant.pid,
+          windowId: grant.windowId,
+          frameId: input.frameId,
+          actions: [step],
+        });
+      } catch (err) {
+        if (input.isCancelled?.()) {
+          return buildCancelledAnswer(
+            `Desktop action batch cancelled during step #${i + 1} because the turn or tool call is no longer active.`,
+          );
+        }
+        // Surface grant revocation/expiry immediately if the grant became invalid while the step was in flight.
+        this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
+        const reason = err instanceof Error ? err.message : String(err);
+        return {
+          text: JSON.stringify(
+            {
+              ok: false,
+              grantId: grant.id,
+              deviceId: grant.deviceId,
+              posture: effectivePosture,
+              appName: grant.appName,
+              executedCount: completedSummaries.length,
+              completedSummaries,
+              summaries: completedSummaries,
+              failedStep: i,
+              reason,
+            },
+            null,
+            2,
+          ),
+          error: true,
+        };
+      }
       lastResult = stepResult;
 
       const rawExecuted = stepResult?.executedCount;
@@ -1075,7 +1134,7 @@ export class DesktopAgentController {
           executedCount: completedSummaries.length,
           completedSummaries,
           summaries: completedSummaries,
-          failedStep: i + 1,
+          failedStep: i,
           reason,
           ...(assertionFailed ? { assertionPassed: false } : {}),
           ...(failureFence ? { fence: failureFence } : {}),

@@ -1432,7 +1432,12 @@ export class Messaging extends EventEmitter {
         }
         const includeScreenshot = typeof args.includeScreenshot === 'boolean' ? args.includeScreenshot : undefined;
         const includeElements = typeof args.includeElements === 'boolean' ? args.includeElements : undefined;
-        const isCancelled = () => this.closed || !this.driver.toolCallWaiting(caller, call.id);
+        const startInterruptEpoch = this.driver.interruptEpoch?.(caller) ?? 0;
+        const isCancelled = () =>
+          this.closed ||
+          !this.driver.toolCallWaiting(caller, call.id) ||
+          (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
+          Boolean(this.driver.isTurnInterrupted?.(caller));
         try {
           return await this.desktopAgent.observe(caller, { grantId, includeScreenshot, includeElements, isCancelled });
         } catch (err) {
@@ -1456,7 +1461,12 @@ export class Messaging extends EventEmitter {
           return { text: 'Provide a valid human-issued desktop grantId.', error: true };
         }
         const frameId = typeof args.frameId === 'string' && args.frameId.trim() ? args.frameId.trim() : undefined;
-        const isCancelled = () => this.closed || !this.driver.toolCallWaiting(caller, call.id);
+        const startInterruptEpoch = this.driver.interruptEpoch?.(caller) ?? 0;
+        const isCancelled = () =>
+          this.closed ||
+          !this.driver.toolCallWaiting(caller, call.id) ||
+          (this.driver.interruptEpoch?.(caller) ?? 0) !== startInterruptEpoch ||
+          Boolean(this.driver.isTurnInterrupted?.(caller));
         try {
           return await this.desktopAgent.act(caller, this.callerModeOf(caller), {
             grantId,

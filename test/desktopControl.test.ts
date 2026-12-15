@@ -658,7 +658,7 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
       ok: false,
       executedCount: 0,
       completedSummaries: [],
-      failedStep: 1,
+      failedStep: 0,
       assertionPassed: false,
     });
 
@@ -678,7 +678,7 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
       ok: false,
       executedCount: 1,
       completedSummaries: ['Focus editor'],
-      failedStep: 2,
+      failedStep: 1,
       assertionPassed: false,
     });
 
@@ -698,7 +698,7 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
       ok: false,
       executedCount: 0,
       completedSummaries: [],
-      failedStep: 1,
+      failedStep: 0,
     });
 
     // (c) Bridge returning ok: false stops batch immediately and surfaces failure reason
@@ -717,7 +717,7 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
       ok: false,
       executedCount: 0,
       completedSummaries: [],
-      failedStep: 1,
+      failedStep: 0,
       reason: 'Target window closed before click',
     });
   });
@@ -764,6 +764,9 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
     const tempImgPath = join(tempImgDir, 'frame-1.png');
     writeFileSync(tempImgPath, PNG_BUF, { mode: 0o600 });
     chmodSync(tempImgPath, 0o600);
+    const orphanImgPath = join(tempImgDir, 'orphan-bad-ack.png');
+    writeFileSync(orphanImgPath, PNG_BUF, { mode: 0o600 });
+    chmodSync(orphanImgPath, 0o600);
 
     const clientSock = connect(bridge.socketPath);
     sockets.push(clientSock);
@@ -825,12 +828,13 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
             } else if (msg.method === 'act') {
               const params = msg.params as DesktopBridgeActParams;
               if (params.actions[0]?.summary === 'OMIT_EXECUTED') {
+                // Intentionally sends legacy alias `executed: 1` (without `executedCount`) + an ephemeral imagePath!
                 clientSock.write(
                   JSON.stringify({
                     op: 'res',
                     reqId,
                     ok: true,
-                    result: { changed: true },
+                    result: { executed: 1, changed: true, imagePath: orphanImgPath, imageMimeType: 'image/png' },
                   }) + '\n',
                 );
               } else {
@@ -921,18 +925,39 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
     expect(acted.executedCount).toBe(1);
     expect(acted.changed).toBe(true);
 
-    // RPC: act response omitting executedCount/executed MUST fail closed (never default to actions.length!)
-    await expect(
-      bridge.act({
-        grantId: 'dgrant-sock',
-        deviceId: 'mac-studio-local',
-        posture: 'app',
-        appName: 'Safari',
-        pid: 9001,
-        windowId: 42,
-        actions: [{ type: 'el_press', ref: 1, summary: 'OMIT_EXECUTED' }],
-      }),
-    ).rejects.toThrow(/omitted a valid non-negative integer executedCount/);
+    // RPC: act response omitting executedCount (even if `executed` alias is present) MUST fail closed
+    // AND unlink any attached ephemeral `imagePath` temp file, AND controller preserves completed prefix!
+    expect(existsSync(orphanImgPath)).toBe(true);
+    const grants = new DesktopGrantStore();
+    const gSock = grants.grant({
+      sessionId: 'sess-sock',
+      deviceId: 'mac-studio-local',
+      posture: 'app',
+      appName: 'Safari',
+      bundleId: 'com.apple.Safari',
+      pid: 9001,
+      windowId: 42,
+    });
+    const controller = new DesktopAgentController({ grants, bridge });
+    const midBatchErr = await controller.act('sess-sock', 'default', {
+      grantId: gSock.id,
+      actions: [
+        { type: 'el_press', ref: 1, summary: 'Step 1: Click Reload' },
+        { type: 'el_press', ref: 1, summary: 'OMIT_EXECUTED' },
+        { type: 'el_press', ref: 1, summary: 'Step 3: Must not run' },
+      ],
+    });
+    expect(existsSync(orphanImgPath)).toBe(false);
+    expect(midBatchErr.error).toBe(true);
+    expect(midBatchErr.images).toBeUndefined();
+    expect(JSON.parse(midBatchErr.text)).toMatchObject({
+      ok: false,
+      executedCount: 1,
+      completedSummaries: ['Step 1: Click Reload'],
+      summaries: ['Step 1: Click Reload'],
+      failedStep: 1,
+    });
+    expect(JSON.parse(midBatchErr.text).reason).toMatch(/omitted a valid non-negative integer executedCount/);
   });
 
   it('rejects symlinks and non-0600 files on ephemeral image handoff without unlinking symlink targets', () => {
@@ -964,12 +989,20 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
       }
     >();
     waitingCalls = new Map<string, Set<string>>();
+    private interruptEpochs = new Map<string, number>();
 
     add(id: string, cwd: string, permissionMode: PermissionMode = 'default') {
       this.sessions.set(id, {
         meta: { id, cwd, backend: 'claude', settings: { permissionMode } },
         live: { phase: 'working', pending: [], permissionMode },
       });
+    }
+    interruptEpoch(id: string) {
+      return this.interruptEpochs.get(id) ?? 0;
+    }
+    async interrupt(id: string) {
+      this.interruptEpochs.set(id, (this.interruptEpochs.get(id) ?? 0) + 1);
+      this.emit('turn-interrupted', id);
     }
     ids() {
       return [...this.sessions.keys()];
@@ -1348,9 +1381,12 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
       t: Date.now(),
     });
 
-    // Wait until step 1 is in flight, then cancel/retire the waiting tool call!
+    // Wait until step 1 is in flight, then call driver.interrupt() while toolCallWaiting is STILL true!
+    // Proves 0ms synchronous interruptEpoch cancellation stops step 2 before runner logs TOOL_DONE.
     await step1StartedPromise;
-    driver.waitingCalls.get('s-cancel')!.delete(callId);
+    expect(driver.toolCallWaiting('s-cancel', callId)).toBe(true);
+    await driver.interrupt('s-cancel');
+    expect(driver.toolCallWaiting('s-cancel', callId)).toBe(true);
     releaseStep1();
 
     const answer = await answerPromise;
@@ -1364,7 +1400,64 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
       completedSummaries: ['Step 1: focus search'],
     });
 
+    // Also verify 0ms driver.interrupt() during desktop_observe while toolCallWaiting is still true returns ZERO image!
+    let releaseObserve!: () => void;
+    let observeStarted!: () => void;
+    const observeStartedPromise = new Promise<void>((r) => {
+      observeStarted = r;
+    });
+    const slowObsBridge: DesktopBridgeDriver = {
+      ...slowBridge,
+      observe: async (params) => {
+        observeStarted();
+        await new Promise<void>((r) => {
+          releaseObserve = r;
+        });
+        return {
+          fence: {
+            frameId: 'fr-interrupted',
+            displayTimeMs: Date.now(),
+            deviceId: params.deviceId,
+            pid: params.pid ?? 777,
+            axRevision: 1,
+            scaleFactor: 2,
+          },
+          elements: [],
+          image: { mimeType: 'image/png', data: PNG_B64, frameId: 'fr-interrupted', width: 800, height: 600 },
+        };
+      },
+    };
+    const obsMessaging = new Messaging(driver as unknown as Driver, {
+      db,
+      desktopAgent: new DesktopAgentController({ grants, bridge: slowObsBridge }),
+    });
     messaging.close();
+    await obsMessaging.load();
+    obsMessaging.start();
+
+    const obsCallId = 'cancel-obs-1';
+    driver.waitingCalls.set('s-cancel', new Set([obsCallId]));
+    const obsAnswerPromise = new Promise<ToolAnswer>((resolve) => {
+      driver.once(`ans:${obsCallId}`, resolve);
+    });
+    driver.emit('tool-call', 's-cancel', {
+      id: obsCallId,
+      tool: 'desktop_observe',
+      args: { grantId: grant.id },
+      t: Date.now(),
+    });
+    await observeStartedPromise;
+    expect(driver.toolCallWaiting('s-cancel', obsCallId)).toBe(true);
+    await driver.interrupt('s-cancel');
+    expect(driver.toolCallWaiting('s-cancel', obsCallId)).toBe(true);
+    releaseObserve();
+
+    const obsAnswer = await obsAnswerPromise;
+    expect(obsAnswer.error).toBe(true);
+    expect(obsAnswer.images).toBeUndefined();
+    expect(JSON.parse(obsAnswer.text)).toMatchObject({ ok: false, cancelled: true });
+
+    obsMessaging.close();
     db.close();
   });
 
