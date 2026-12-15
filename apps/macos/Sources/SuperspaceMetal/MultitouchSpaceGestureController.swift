@@ -60,6 +60,7 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
     ]
     private static let claimedDockDefaultsKey = "dev.superspace.claimedDockGestures"
     private static let claimedTrackpadPinchDefaultsKey = "dev.superspace.claimedTrackpadPinchPrefs"
+    private static let claimedMTTMultiFingerPinchKey = "dev.superspace.claimedMTTMultiFingerPinch"
     private static let trackpadDidChangeNotification = Notification.Name("com.apple.IOTrackpadPropertyDidChangeNotification")
 
     private static let stateLock = NSLock()
@@ -68,6 +69,7 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
     private let lock = NSLock()
     private var dlHandle: UnsafeMutableRawPointer?
     private var appServicesHandle: UnsafeMutableRawPointer?
+    private var prefPanesSupportHandle: UnsafeMutableRawPointer?
     private var devices: [MTDeviceRef] = []
     private var isStarted: Bool = false
     private var recognizer = FiveFingerGestureRecognizer()
@@ -106,6 +108,10 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         if let h = appServicesHandle {
             dlclose(h)
             appServicesHandle = nil
+        }
+        if let h = prefPanesSupportHandle {
+            dlclose(h)
+            prefPanesSupportHandle = nil
         }
     }
 
@@ -287,6 +293,76 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
                 fnCoreDockSetPrefs = unsafeBitCast(sym, to: CoreDockSetPreferencesFn.self)
             }
         }
+
+        let prefPanesSupportPath = "/System/Library/PrivateFrameworks/PreferencePanesSupport.framework/Versions/A/PreferencePanesSupport"
+        if let ppsHandle = dlopen(prefPanesSupportPath, RTLD_LAZY) {
+            prefPanesSupportHandle = ppsHandle
+        }
+    }
+
+    /// Reads and/or updates `MTTGestureBackEnd.sharedInstance().multiFingerPinch` via dynamic ObjC
+    /// runtime dispatch (zero build-time private framework linking). macOS 26 Tahoe's Trackpad
+    /// Settings uses `MTTGestureBackEnd` to push 4/5-finger pinch changes straight into the live
+    /// HID driver so Spotlight's fluid pinch stops triggering without a restart or manual Settings trip.
+    @discardableResult
+    private func updateLiveMTTMultiFingerPinch(newValue: Int?) -> Int? {
+        guard let cls: AnyClass = NSClassFromString("MTTGestureBackEnd") else { return nil }
+        let sharedSel = NSSelectorFromString("sharedInstance")
+        let fallbackSel = NSSelectorFromString("shared")
+        let resolvedSharedSel: Selector
+        let sharedMethod: Method
+        if let m = class_getClassMethod(cls, sharedSel) {
+            resolvedSharedSel = sharedSel
+            sharedMethod = m
+        } else if let m = class_getClassMethod(cls, fallbackSel) {
+            resolvedSharedSel = fallbackSel
+            sharedMethod = m
+        } else {
+            return nil
+        }
+        typealias SharedFn = @convention(c) (AnyClass, Selector) -> AnyObject?
+        let sharedFn = unsafeBitCast(method_getImplementation(sharedMethod), to: SharedFn.self)
+        guard let backend = sharedFn(cls, resolvedSharedSel) else { return nil }
+
+        let getSel = NSSelectorFromString("multiFingerPinch")
+        guard let getMethod = class_getInstanceMethod(cls, getSel) else { return nil }
+        typealias GetIntFn = @convention(c) (AnyObject, Selector) -> Int
+        let getFn = unsafeBitCast(method_getImplementation(getMethod), to: GetIntFn.self)
+        let currentValue = getFn(backend, getSel)
+
+        guard let targetValue = newValue, targetValue != currentValue else {
+            return currentValue
+        }
+
+        let setSel = NSSelectorFromString("setMultiFingerPinch:")
+        guard let setMethod = class_getInstanceMethod(cls, setSel) else { return currentValue }
+        typealias SetIntFn = @convention(c) (AnyObject, Selector, Int) -> Void
+        let setFn = unsafeBitCast(method_getImplementation(setMethod), to: SetIntFn.self)
+
+        // Avoid pushing our temporary local gesture claim to iCloud preferences if supported.
+        let getCloudSel = NSSelectorFromString("shouldSyncChangesToCloud")
+        let setCloudSel = NSSelectorFromString("setShouldSyncChangesToCloud:")
+        var prevCloudSync: Bool? = nil
+        var setCloudFn: (@convention(c) (AnyObject, Selector, Bool) -> Void)? = nil
+        if let gm = class_getInstanceMethod(cls, getCloudSel),
+           let sm = class_getInstanceMethod(cls, setCloudSel) {
+            typealias GetBoolFn = @convention(c) (AnyObject, Selector) -> Bool
+            typealias SetBoolFn = @convention(c) (AnyObject, Selector, Bool) -> Void
+            let gfn = unsafeBitCast(method_getImplementation(gm), to: GetBoolFn.self)
+            let sfn = unsafeBitCast(method_getImplementation(sm), to: SetBoolFn.self)
+            prevCloudSync = gfn(backend, getCloudSel)
+            setCloudFn = sfn
+            if prevCloudSync == true {
+                sfn(backend, setCloudSel, false)
+            }
+        }
+
+        setFn(backend, setSel, targetValue)
+
+        if let prev = prevCloudSync, prev == true {
+            setCloudFn?(backend, setCloudSel, true)
+        }
+        return currentValue
     }
 
     // MARK: - Live macOS Dock Show Desktop / Spotlight Handoff (CoreDockSetPreferences)
@@ -327,10 +403,24 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
 
             if !updates.isEmpty {
                 UserDefaults.standard.set(Array(persisted).sorted(), forKey: Self.claimedDockDefaultsKey)
-                if setPrefs(updates as CFDictionary) == 0 {
-                    didChangeAny = true
+                // Apply keys individually so an unrecognized legacy key on newer macOS versions
+                // (e.g. `showLaunchpadGestureEnabled` on macOS 26) never blocks valid keys.
+                for (key, value) in updates {
+                    if setPrefs([key: value] as CFDictionary) == 0 {
+                        didChangeAny = true
+                    }
                 }
             }
+        }
+
+        // 1b. Live macOS Trackpad HID gesture engine (`MTTGestureBackEnd.multiFingerPinch = 0`):
+        //     Actually pushes the change into the live multitouch driver (what System Settings calls)
+        //     so Spotlight's 4/5-finger fluid pinch stops firing immediately without manual toggles.
+        if let prevMTT = updateLiveMTTMultiFingerPinch(newValue: 0), prevMTT != 0 {
+            if UserDefaults.standard.object(forKey: Self.claimedMTTMultiFingerPinchKey) == nil {
+                UserDefaults.standard.set(prevMTT, forKey: Self.claimedMTTMultiFingerPinchKey)
+            }
+            didChangeAny = true
         }
 
         // 2. Trackpad HID driver 4/5-finger pinch flags (stops macOS from synthesizing Spotlight / Show Desktop
@@ -383,15 +473,23 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         if let setPrefs = fnCoreDockSetPrefs {
             let claimed = UserDefaults.standard.stringArray(forKey: Self.claimedDockDefaultsKey) ?? []
             if !claimed.isEmpty {
-                var updates: [String: CFBoolean] = [:]
+                var anyRestored = false
                 for key in claimed {
-                    updates[key] = kCFBooleanTrue
+                    if setPrefs([key: kCFBooleanTrue] as CFDictionary) == 0 {
+                        anyRestored = true
+                    }
                 }
-                if setPrefs(updates as CFDictionary) == 0 {
+                if anyRestored {
                     UserDefaults.standard.removeObject(forKey: Self.claimedDockDefaultsKey)
                     didRestoreAny = true
                 }
             }
+        }
+
+        if let origMTT = UserDefaults.standard.object(forKey: Self.claimedMTTMultiFingerPinchKey) as? Int {
+            _ = updateLiveMTTMultiFingerPinch(newValue: origMTT)
+            UserDefaults.standard.removeObject(forKey: Self.claimedMTTMultiFingerPinchKey)
+            didRestoreAny = true
         }
 
         if let savedTrackpad = UserDefaults.standard.dictionary(forKey: Self.claimedTrackpadPinchDefaultsKey) as? [String: Int],
