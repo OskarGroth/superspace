@@ -608,6 +608,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.onDesktopSettingsChanged = { [weak self] enabled in
             guard let self else { return }
             self.desktopBridgeClient?.executor.setAllowDesktopMode(enabled)
+            self.desktopBridgeClient?.setMLXPointerConfig(
+                enabled: self.state.mlxPointerEnabled,
+                url: self.state.mlxPointerURL
+            )
         }
         desktopInterruptGuard.onPhysicalYield = { [weak self] _, _ in
             guard let self else { return }
@@ -675,10 +679,25 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             clockLogger: self.desktopClockLogger
         )
         desktopBridge.executor.setAllowDesktopMode(self.state.allowDesktopMode)
+        desktopBridge.setMLXPointerConfig(
+            enabled: self.state.mlxPointerEnabled,
+            url: self.state.mlxPointerURL
+        )
+        desktopBridge.secretProvider = { [weak self] in
+            self?.client.currentVerifiedSecret()
+        }
         desktopBridge.onConnectionChanged = { [weak self] connected in
             guard let self, connected, !self.inHarnessMode else { return }
             self.desktopBridgeClient?.executor.setAllowDesktopMode(self.state.allowDesktopMode)
-            self.client.updateDesktopSettings(allowDesktopMode: self.state.allowDesktopMode)
+            self.desktopBridgeClient?.setMLXPointerConfig(
+                enabled: self.state.mlxPointerEnabled,
+                url: self.state.mlxPointerURL
+            )
+            self.client.updateDesktopSettings(
+                allowDesktopMode: self.state.allowDesktopMode,
+                mlxPointerEnabled: self.state.mlxPointerEnabled,
+                mlxPointerURL: self.state.mlxPointerURL
+            )
         }
         desktopBridge.liveRunnerTargetProvider = { [weak self] in
             guard let self else { return nil }

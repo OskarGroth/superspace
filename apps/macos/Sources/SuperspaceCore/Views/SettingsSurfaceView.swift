@@ -56,6 +56,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case openPairing
     case openDesktopPermissions
     case setAllowDesktopMode(Bool)
+    case setMLXPointerEnabled(Bool)
     case toggleSlot(CompanionSlotKind)
     case toggleFullscreen
     case toggleVoice
@@ -115,6 +116,7 @@ public enum SettingsRowID: String, Equatable, Sendable {
     case hostConnection
     case hostDesktopPermissions
     case hostAllowDesktopMode
+    case hostMLXPointer
     case hostPrivacy
     case advancedHud
     case advancedOSR
@@ -339,6 +341,14 @@ public enum SettingsSurfaceView {
             title: "Allow Desktop Mode",
             subtitle: "Opt in to full-screen Ari cursor control across apps (still requires per-session grant)",
             keywords: ["desktop", "mode", "cursor", "ari", "control", "opt-in", "full-screen", "safety", "grant"]
+        ),
+        SettingsRowDescriptor(
+            id: .hostMLXPointer,
+            category: .host,
+            group: "Desktop & permissions",
+            title: "Local MLX pointer (loopback)",
+            subtitle: "Optional loopback-only local grounding server; falls back to on-device Vision OCR",
+            keywords: ["mlx", "pointer", "loopback", "grounding", "ocr", "vision", "dexter", "local", "desktop"]
         ),
         SettingsRowDescriptor(
             id: .hostPrivacy,
@@ -1099,7 +1109,7 @@ public enum SettingsSurfaceView {
         let innerW = max(140, contentW - 28)
         let isNarrowCard = (contentW < 340)
         switch id {
-        case .ambientAutoTuck, .fiveFingerExpose, .autoCheckUpdates, .voiceHoldToTalk, .voiceAutoSend, .hostAllowDesktopMode, .advancedHud:
+        case .ambientAutoTuck, .fiveFingerExpose, .autoCheckUpdates, .voiceHoldToTalk, .voiceAutoSend, .hostAllowDesktopMode, .hostMLXPointer, .advancedHud:
             return (36, 20)
         case .softwareUpdate:
             let hasNotes = (state.updateStatus.manifest != nil)
@@ -1215,6 +1225,11 @@ public enum SettingsSurfaceView {
                 status = note.isEmpty ? "Offline" : note
             }
             return "\(status) · \(state.hostURL.absoluteString)"
+        case .hostMLXPointer:
+            if state.mlxPointerEnabled, let validURL = DesktopLoopbackURLValidator.normalizedURLString(state.mlxPointerURL) {
+                return "\(validURL) · falls back to on-device Vision OCR"
+            }
+            return desc.subtitle
         case .advancedOSR:
             let note = osrStatusNote.trimmingCharacters(in: .whitespacesAndNewlines)
             if osrRunning {
@@ -1913,6 +1928,23 @@ public enum SettingsSurfaceView {
                 clipBounds,
                 .switchToggle(isOn: state.allowDesktopMode),
                 "Allow Desktop Mode"
+            )
+
+        case .hostMLXPointer:
+            let rect = UIPrimitives.drawToggleSwitch(
+                ctx: ctx,
+                isOn: state.mlxPointerEnabled,
+                x: cx, y: cy, w: 36, h: 20,
+                hovered: isHovered(rowRect),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(
+                rect.insetBy(dx: -4, dy: -4),
+                .setMLXPointerEnabled(!state.mlxPointerEnabled),
+                clipBounds,
+                .switchToggle(isOn: state.mlxPointerEnabled),
+                "Local MLX pointer (loopback)"
             )
 
         case .hostPrivacy:

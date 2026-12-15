@@ -3245,8 +3245,23 @@ public final class WorkspaceController {
         case .setAllowDesktopMode(let enabled):
             state.allowDesktopMode = enabled
             state.currentPreferences.save(to: preferencesURL)
-            client?.updateDesktopSettings(allowDesktopMode: enabled)
+            client?.updateDesktopSettings(
+                allowDesktopMode: enabled,
+                mlxPointerEnabled: state.mlxPointerEnabled,
+                mlxPointerURL: state.mlxPointerURL
+            )
             state.onDesktopSettingsChanged?(enabled)
+            state.markDirty()
+
+        case .setMLXPointerEnabled(let enabled):
+            state.mlxPointerEnabled = enabled
+            state.currentPreferences.save(to: preferencesURL)
+            client?.updateDesktopSettings(
+                allowDesktopMode: state.allowDesktopMode,
+                mlxPointerEnabled: enabled,
+                mlxPointerURL: state.mlxPointerURL
+            )
+            state.onDesktopSettingsChanged?(state.allowDesktopMode)
             state.markDirty()
 
         case .toggleSlot(let kind):

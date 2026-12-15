@@ -89,6 +89,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var companionIdleStyle: LivingOrbIdleStyle
     public var autoCheckUpdates: Bool
     public var allowDesktopMode: Bool
+    public var mlxPointerEnabled: Bool
+    public var mlxPointerURL: String
 
     public init(
         presentationMode: WindowPresentationMode = .window,
@@ -111,7 +113,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         companionExpressivity: LivingOrbExpressivity = .balanced,
         companionIdleStyle: LivingOrbIdleStyle = .eyes,
         autoCheckUpdates: Bool = true,
-        allowDesktopMode: Bool = false
+        allowDesktopMode: Bool = false,
+        mlxPointerEnabled: Bool = false,
+        mlxPointerURL: String = ""
     ) {
         self.presentationMode = presentationMode
         self.ambientAutoTuck = ambientAutoTuck
@@ -144,6 +148,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.companionIdleStyle = companionIdleStyle
         self.autoCheckUpdates = autoCheckUpdates
         self.allowDesktopMode = allowDesktopMode
+        self.mlxPointerEnabled = mlxPointerEnabled
+        self.mlxPointerURL = mlxPointerURL.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -168,6 +174,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case companionIdleStyle
         case autoCheckUpdates
         case allowDesktopMode
+        case mlxPointerEnabled
+        case mlxPointerURL
     }
 
     public init(from decoder: Decoder) throws {
@@ -207,6 +215,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.companionIdleStyle = try container.decodeIfPresent(LivingOrbIdleStyle.self, forKey: .companionIdleStyle) ?? .eyes
         self.autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         self.allowDesktopMode = try container.decodeIfPresent(Bool.self, forKey: .allowDesktopMode) ?? false
+        self.mlxPointerEnabled = try container.decodeIfPresent(Bool.self, forKey: .mlxPointerEnabled) ?? false
+        self.mlxPointerURL = (try container.decodeIfPresent(String.self, forKey: .mlxPointerURL) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static var defaultFileURL: URL {
@@ -3668,10 +3679,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var onStopAppWindowCapture: (() -> Void)?
     public var onSnapCapturedAppWindow: (() -> Void)?
 
-    // Embodied Desktop active grant, Phase 3 opt-in & emergency revoke state
+    // Embodied Desktop active grant, Phase 3/4 opt-in & emergency revoke state
     public var desktopControlActive: Bool = false
     public var activeDesktopGrantSummary: String? = nil
     public var allowDesktopMode: Bool = false
+    public var mlxPointerEnabled: Bool = false
+    public var mlxPointerURL: String = ""
     public var onRevokeDesktopControl: (() -> Void)?
     public var onDesktopSettingsChanged: ((Bool) -> Void)?
 
@@ -4617,6 +4630,8 @@ public final class WorkspaceState: @unchecked Sendable {
         fiveFingerSpaceGesture = prefs.fiveFingerSpaceGesture
         autoCheckUpdates = prefs.autoCheckUpdates
         allowDesktopMode = prefs.allowDesktopMode
+        mlxPointerEnabled = prefs.mlxPointerEnabled
+        mlxPointerURL = prefs.mlxPointerURL
         wakeWordEnabled = prefs.wakeWordEnabled
         wakePhrase = prefs.wakePhrase
         voiceAutoSend = prefs.voiceAutoSend
@@ -4660,7 +4675,9 @@ public final class WorkspaceState: @unchecked Sendable {
             companionExpressivity: companionExpressivity,
             companionIdleStyle: companionIdleStyle,
             autoCheckUpdates: autoCheckUpdates,
-            allowDesktopMode: allowDesktopMode
+            allowDesktopMode: allowDesktopMode,
+            mlxPointerEnabled: mlxPointerEnabled,
+            mlxPointerURL: mlxPointerURL
         )
     }
 
