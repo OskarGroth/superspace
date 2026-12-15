@@ -270,7 +270,7 @@ final class DesktopInterruptGuard: @unchecked Sendable {
             return
         }
 
-        guard let executor = actionExecutor, executor.isDesktopPostureExecuting else {
+        guard let executor = actionExecutor, executor.shouldMonitorPhysicalYield else {
             return
         }
 
@@ -285,7 +285,7 @@ final class DesktopInterruptGuard: @unchecked Sendable {
     }
 
     private func handleMouseMove(to point: CGPoint, userData: Int64) {
-        guard let executor = actionExecutor, executor.isDesktopPostureExecuting else {
+        guard let executor = actionExecutor, executor.shouldMonitorPhysicalYield else {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
@@ -299,7 +299,7 @@ final class DesktopInterruptGuard: @unchecked Sendable {
     }
 
     private func handleMouseClick(userData: Int64) {
-        guard let executor = actionExecutor, executor.isDesktopPostureExecuting else {
+        guard let executor = actionExecutor, executor.shouldMonitorPhysicalYield else {
             return
         }
         let now = ProcessInfo.processInfo.systemUptime

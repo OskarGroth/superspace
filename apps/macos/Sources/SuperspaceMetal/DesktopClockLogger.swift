@@ -68,7 +68,16 @@ final class DesktopClockLogger: @unchecked Sendable {
         let fd = Darwin.open(fileURL.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { return }
         defer { _ = Darwin.close(fd) }
-        _ = fchmod(fd, 0o600)
+
+        var fdSt = stat()
+        guard fstat(fd, &fdSt) == 0,
+              (fdSt.st_mode & S_IFMT) == S_IFREG,
+              fdSt.st_uid == getuid() else {
+            return
+        }
+        guard fchmod(fd, 0o600) == 0 else {
+            return
+        }
 
         let bytes = Array(line.utf8)
         bytes.withUnsafeBytes { rawBuf in

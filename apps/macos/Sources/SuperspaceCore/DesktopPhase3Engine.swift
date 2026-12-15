@@ -28,13 +28,45 @@ public struct DesktopTrajectoryPoint: Equatable, Sendable, Codable {
 public enum DesktopClickPacing {
     public static let minDurationMs: Double = 80.0
     public static let maxDurationMs: Double = 450.0
+    public static let minDragDurationMs: Double = 50.0
+    public static let maxDragDurationMs: Double = 5000.0
     public static let minSteps: Int = 6
     public static let maxSteps: Int = 60
+    public static let maxDragSteps: Int = 120
 
     /// Clamps a requested trajectory duration to `[80ms, 450ms]`, falling back cleanly on non-finite input.
     public static func clampDurationMs(_ rawMs: Double) -> Double {
         guard rawMs.isFinite else { return 220.0 }
         return max(minDurationMs, min(maxDurationMs, rawMs))
+    }
+
+    /// Clamps an explicit drag duration to `[50ms, 5000ms]` matching the Host `drag` schema.
+    public static func clampDragDurationMs(_ rawMs: Double) -> Double {
+        guard rawMs.isFinite else { return 260.0 }
+        return max(minDragDurationMs, min(maxDragDurationMs, rawMs))
+    }
+
+    /// Plans a paced drag trajectory with explicit duration clamped to `[50ms, 5000ms]` (matching Host schema).
+    public static func planDragTrajectory(
+        from start: CGPoint,
+        to end: CGPoint,
+        durationMs: Double? = nil,
+        steps: Int? = nil
+    ) -> [DesktopTrajectoryPoint] {
+        let resolvedDuration = durationMs.map(clampDragDurationMs) ?? defaultDurationMs(from: start, to: end)
+        let autoSteps = Int((resolvedDuration / 16.0).rounded())
+        let resolvedSteps: Int
+        if let explicitSteps = steps {
+            resolvedSteps = max(2, min(maxDragSteps, explicitSteps))
+        } else {
+            resolvedSteps = max(minSteps, min(maxDragSteps, autoSteps))
+        }
+        return buildTrajectory(
+            from: start,
+            to: end,
+            resolvedDuration: resolvedDuration,
+            stepCount: resolvedSteps
+        )
     }
 
     /// Computes a natural default duration scaled by Euclidean travel distance in points, clamped to `[80ms, 450ms]`.
@@ -81,10 +113,6 @@ public enum DesktopClickPacing {
         )
 
         let resolvedDuration = durationMs.map(clampDurationMs) ?? defaultDurationMs(from: safeStart, to: safeEnd)
-        let dx = Double(safeEnd.x - safeStart.x)
-        let dy = Double(safeEnd.y - safeStart.y)
-        let dist = hypot(dx, dy)
-
         let autoSteps = Int((resolvedDuration / 12.0).rounded())
         let stepCount: Int
         if let explicitSteps = steps {
@@ -92,6 +120,32 @@ public enum DesktopClickPacing {
         } else {
             stepCount = max(minSteps, min(maxSteps, autoSteps))
         }
+
+        return buildTrajectory(
+            from: safeStart,
+            to: safeEnd,
+            resolvedDuration: resolvedDuration,
+            stepCount: stepCount
+        )
+    }
+
+    private static func buildTrajectory(
+        from start: CGPoint,
+        to end: CGPoint,
+        resolvedDuration: Double,
+        stepCount: Int
+    ) -> [DesktopTrajectoryPoint] {
+        let safeStart = CGPoint(
+            x: start.x.isFinite ? start.x : 0,
+            y: start.y.isFinite ? start.y : 0
+        )
+        let safeEnd = CGPoint(
+            x: end.x.isFinite ? end.x : safeStart.x,
+            y: end.y.isFinite ? end.y : safeStart.y
+        )
+        let dx = Double(safeEnd.x - safeStart.x)
+        let dy = Double(safeEnd.y - safeStart.y)
+        let dist = hypot(dx, dy)
 
         if dist < 0.5 {
             return [

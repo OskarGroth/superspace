@@ -128,6 +128,23 @@ final class DesktopActionExecutor: @unchecked Sendable {
         lock.withLock { desktopPostureExecuting }
     }
 
+    var hasHeldSyntheticInputs: Bool {
+        lock.withLock {
+            !ownedSyntheticHeldMouseButtons.isEmpty
+                || !ownedSyntheticHeldKeyCodes.isEmpty
+                || !ownedSyntheticModifierKeyCodes.isEmpty
+        }
+    }
+
+    var shouldMonitorPhysicalYield: Bool {
+        lock.withLock {
+            desktopPostureExecuting
+                || !ownedSyntheticHeldMouseButtons.isEmpty
+                || !ownedSyntheticHeldKeyCodes.isEmpty
+                || !ownedSyntheticModifierKeyCodes.isEmpty
+        }
+    }
+
     var activeSyntheticEventTag: Int64 {
         currentSyntheticEventTag()
     }
@@ -158,6 +175,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         }
         calloutOverlay.dismissAll(animated: false)
         ariCursor.hide(animated: false)
+        inkOverlay.clear(animated: false)
         releaseAll()
     }
 
@@ -216,48 +234,54 @@ final class DesktopActionExecutor: @unchecked Sendable {
     }
 
     /// Guaranteed cleanup releasing EVERY synthetic mouse button, regular key, and modifier key
-    /// owned by this executor. Never synthesizes releases for physical user input!
+    /// owned by this executor. Serialized under `lock` against synthetic Down registration/posting so
+    /// concurrent cancellation, emergency stop, or physical yield can NEVER leak a held input.
+    /// Never synthesizes releases for physical user input!
     func releaseAll() {
-        let (mouseButtons, heldKeys, modKeys, tag): ([(CGMouseButton, CGPoint)], [CGKeyCode], [CGKeyCode], Int64) = lock.withLock {
-            let btns = Array(ownedSyntheticHeldMouseButtons)
+        lock.withLock {
+            let mouseButtons = Array(ownedSyntheticHeldMouseButtons)
             ownedSyntheticHeldMouseButtons.removeAll()
-            let keys = Array(ownedSyntheticHeldKeyCodes)
+            let heldKeys = Array(ownedSyntheticHeldKeyCodes)
             ownedSyntheticHeldKeyCodes.removeAll()
-            let mods = Array(ownedSyntheticModifierKeyCodes)
+            let modKeys = Array(ownedSyntheticModifierKeyCodes)
             ownedSyntheticModifierKeyCodes.removeAll()
-            return (btns, keys, mods, syntheticEventMagicTag)
-        }
+            let tag = syntheticEventMagicTag
 
-        let source = CGEventSource(stateID: .privateState)
-        source?.userData = tag
+            guard !mouseButtons.isEmpty || !heldKeys.isEmpty || !modKeys.isEmpty else {
+                return
+            }
 
-        for (button, pt) in mouseButtons {
-            let upType: CGEventType = {
-                switch button {
-                case .left: return .leftMouseUp
-                case .right: return .rightMouseUp
-                default: return .otherMouseUp
+            let source = CGEventSource(stateID: .privateState)
+            source?.userData = tag
+
+            for (button, pt) in mouseButtons {
+                let upType: CGEventType = {
+                    switch button {
+                    case .left: return .leftMouseUp
+                    case .right: return .rightMouseUp
+                    default: return .otherMouseUp
+                    }
+                }()
+                if let ev = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: pt, mouseButton: button) {
+                    ev.setIntegerValueField(.eventSourceUserData, value: tag)
+                    ev.post(tap: .cghidEventTap)
                 }
-            }()
-            if let ev = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: pt, mouseButton: button) {
-                ev.setIntegerValueField(.eventSourceUserData, value: tag)
-                ev.post(tap: .cghidEventTap)
             }
-        }
 
-        for keyCode in heldKeys {
-            if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-                ev.flags = []
-                ev.setIntegerValueField(.eventSourceUserData, value: tag)
-                ev.post(tap: .cghidEventTap)
+            for keyCode in heldKeys {
+                if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                    ev.flags = []
+                    ev.setIntegerValueField(.eventSourceUserData, value: tag)
+                    ev.post(tap: .cghidEventTap)
+                }
             }
-        }
 
-        for keyCode in modKeys {
-            if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-                ev.flags = []
-                ev.setIntegerValueField(.eventSourceUserData, value: tag)
-                ev.post(tap: .cghidEventTap)
+            for keyCode in modKeys {
+                if let ev = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                    ev.flags = []
+                    ev.setIntegerValueField(.eventSourceUserData, value: tag)
+                    ev.post(tap: .cghidEventTap)
+                }
             }
         }
     }
@@ -411,9 +435,14 @@ final class DesktopActionExecutor: @unchecked Sendable {
         let frameId = params["frameId"] as? String
         let includePostObserve = DesktopIntegerParsing.parseJSONBoolean(params["includePostObserve"]) ?? true
 
+        let isDisplayWideGuide = (posture == "guide" && explicitPid == nil && windowId == nil)
         let pid: Int32
         if requiresDesktopMode && explicitPid == nil && windowId == nil {
             pid = resolveFrontmostSafePIDOrZero()
+        } else if isDisplayWideGuide {
+            // Plan-capped Desktop grant (`posture == "guide"`, no pid/windowId): allow read-only `wait`
+            // and display-wide `callout` without failing with `invalid_target`.
+            pid = 0
         } else {
             pid = try DesktopAXInspector.resolveTargetPID(explicitPid: explicitPid, windowId: windowId)
             _ = try DesktopAXInspector.validateTargetAllowed(pid: pid, bundleId: bundleId, appName: appName)
@@ -444,6 +473,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     desktopPostureExecuting = false
                 }
             }
+            // Guarantee `releaseAll()` on ANY thrown error path across the entire lifecycle
+            // (including Secure Input or post-observe errors after a `hold`!).
+            if !telemetryOk {
+                ariCursor.hide(animated: false)
+                releaseAll()
+            }
             let actionEndMs = Date().timeIntervalSince1970 * 1000.0
             clockLogger.record(DesktopClockTelemetry(
                 observeStartMs: observeStartMs,
@@ -473,8 +508,13 @@ final class DesktopActionExecutor: @unchecked Sendable {
                     "physicalYielded": true,
                     "yieldCooldownMs": yieldCooldownMs
                 ]
-                if let deictic = inkOverlay.latestDeicticSnapshot {
-                    yieldResult["deicticContext"] = deictic.wireDictionary
+                if let deictic = inkOverlay.deicticContextMatching(
+                    posture: posture,
+                    pid: pid,
+                    windowId: windowId,
+                    bundleId: bundleId
+                ) {
+                    yieldResult["deicticContext"] = deictic
                 }
                 telemetryOk = true
                 return yieldResult
@@ -495,6 +535,13 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
             guard let type = action["type"] as? String else {
                 throw DesktopAXError(status: 400, code: "invalid_action", message: "Action is missing 'type'.")
+            }
+            if isDisplayWideGuide && type != "callout" && type != "wait" {
+                throw DesktopAXError(
+                    status: 403,
+                    code: "posture_denied",
+                    message: "Display-wide guide posture permits only callout and wait actions."
+                )
             }
             let summary = (action["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? type
 
@@ -826,8 +873,13 @@ final class DesktopActionExecutor: @unchecked Sendable {
             "physicalYielded": physicalYielded,
             "yieldCooldownMs": yieldCooldownMs
         ]
-        if let deictic = inkOverlay.latestDeicticSnapshot {
-            result["deicticContext"] = deictic.wireDictionary
+        if let deictic = inkOverlay.deicticContextMatching(
+            posture: posture,
+            pid: pid,
+            windowId: windowId,
+            bundleId: bundleId
+        ) {
+            result["deicticContext"] = deictic
         }
         if let changedResult {
             result["changed"] = changedResult
@@ -853,7 +905,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         // Capture fresh post-action overview image + AX frame fence; NEVER swallow secure_input_active!
         var capturedImage: DesktopCapturedImageFile? = nil
         do {
-            if requiresDesktopMode && explicitPid == nil && windowId == nil {
+            if (requiresDesktopMode || isDisplayWideGuide) && explicitPid == nil && windowId == nil {
                 capturedImage = try await observer.captureDesktopDisplayImage(cropRectPt: nil)
             } else if pid > 0 {
                 capturedImage = try await observer.captureImage(
@@ -1419,13 +1471,28 @@ final class DesktopActionExecutor: @unchecked Sendable {
             ttlSec = DesktopCalloutState.defaultTTLSec
         }
 
-        guard let winBounds = inspector.resolveWindowBounds(pid: pid, windowId: windowId),
-              winBounds.width > 1, winBounds.height > 1 else {
-            throw DesktopAXError(
-                status: 404,
-                code: "window_not_found",
-                message: "Cannot resolve target window bounds for callout."
-            )
+        let winBounds: CGRect
+        if pid == 0 && windowId == nil {
+            // Display-wide Plan-capped `guide` callout using global Quartz display bounds.
+            let displayBounds = CGDisplayBounds(CGMainDisplayID())
+            guard !displayBounds.isEmpty, displayBounds.width > 1, displayBounds.height > 1 else {
+                throw DesktopAXError(
+                    status: 404,
+                    code: "display_not_found",
+                    message: "Cannot resolve main display bounds for display-wide callout."
+                )
+            }
+            winBounds = displayBounds
+        } else {
+            guard let resolved = inspector.resolveWindowBounds(pid: pid, windowId: windowId),
+                  resolved.width > 1, resolved.height > 1 else {
+                throw DesktopAXError(
+                    status: 404,
+                    code: "window_not_found",
+                    message: "Cannot resolve target window bounds for callout."
+                )
+            }
+            winBounds = resolved
         }
 
         try assertNotCancelledOrExpired(
@@ -1912,13 +1979,32 @@ final class DesktopActionExecutor: @unchecked Sendable {
         try DesktopAXInspector.assertNotSecureInput()
     }
 
-    /// Resolves the owner PID of the topmost on-screen window containing `point` (excluding desktop overlays),
-    /// validating that the point hits neither Superspace's interactive rects nor any permanently denied app!
+    /// Resolves the owner PID of the topmost on-screen window containing `point` (including nonzero-layer
+    /// floating protected windows such as 1Password, Keychain, SecurityAgent, and Powerbox), validating
+    /// that the point hits neither Superspace's interactive rects nor any permanently denied app!
     private func assertDesktopPointSafe(point: CGPoint) throws {
         try DesktopAXInspector.assertNotSecureInput()
         let imm = selfImmunityProvider()
 
-        let hitOwner = Self.windowOwnerAtGlobalPoint(point, ownPid: imm.ownPid)
+        // 1. Unconditionally check Superspace's own `.osPlane`-safe interactive rects & visible standard window first.
+        let probeExternalPid: Int32 = (imm.ownPid == 1) ? 2 : 1
+        if DesktopSelfImmunity.isPointBlockedBySuperspace(
+            pointPt: point,
+            ownPid: imm.ownPid,
+            targetPid: probeExternalPid,
+            ambientInteractiveRectsPt: imm.ambientInteractiveRectsPt,
+            approvalCardRectsPt: imm.approvalCardRectsPt,
+            visibleStandardWindowFramePt: imm.visibleStandardWindowFramePt
+        ) {
+            throw DesktopAXError(
+                status: 409,
+                code: "self_immunity_blocked",
+                message: "Refused desktop action overlapping Superspace UI or own process."
+            )
+        }
+
+        // 2. Inspect actual window ownership beneath `point` (including floating protected layers!).
+        let hitOwner = Self.windowOwnerAtGlobalPoint(point, ownPid: imm.ownPid, selfImmunity: imm)
         if let owner = hitOwner {
             if owner.pid == imm.ownPid {
                 throw DesktopAXError(
@@ -1930,29 +2016,27 @@ final class DesktopActionExecutor: @unchecked Sendable {
             if let reason = DesktopTargetDenylist.denialReason(bundleId: owner.bundleId, appName: owner.appName) {
                 throw DesktopAXError(status: 403, code: "target_denied", message: reason)
             }
+            if DesktopSelfImmunity.isPointBlockedBySuperspace(
+                pointPt: point,
+                ownPid: imm.ownPid,
+                targetPid: owner.pid,
+                ambientInteractiveRectsPt: imm.ambientInteractiveRectsPt,
+                approvalCardRectsPt: imm.approvalCardRectsPt,
+                visibleStandardWindowFramePt: imm.visibleStandardWindowFramePt
+            ) {
+                throw DesktopAXError(
+                    status: 409,
+                    code: "self_immunity_blocked",
+                    message: "Refused desktop action overlapping Superspace UI or own process."
+                )
+            }
+            return
         }
 
-        let effectiveTargetPid: Int32
-        if let ownerPid = hitOwner?.pid, ownerPid > 0 {
-            effectiveTargetPid = ownerPid
-        } else {
-            let frontSafe = resolveFrontmostSafePIDOrZero()
-            effectiveTargetPid = frontSafe > 0 ? frontSafe : (imm.ownPid == 1 ? 2 : 1)
-        }
-
-        if DesktopSelfImmunity.isPointBlockedBySuperspace(
-            pointPt: point,
-            ownPid: imm.ownPid,
-            targetPid: effectiveTargetPid,
-            ambientInteractiveRectsPt: imm.ambientInteractiveRectsPt,
-            approvalCardRectsPt: imm.approvalCardRectsPt,
-            visibleStandardWindowFramePt: imm.visibleStandardWindowFramePt
-        ) {
-            throw DesktopAXError(
-                status: 409,
-                code: "self_immunity_blocked",
-                message: "Refused desktop action overlapping Superspace UI or own process."
-            )
+        // 3. No visible window owned the point (e.g. empty desktop space): fail closed if frontmost app is denied.
+        if let front = NSWorkspace.shared.frontmostApplication,
+           let reason = DesktopTargetDenylist.denialReason(bundleId: front.bundleIdentifier, appName: front.localizedName) {
+            throw DesktopAXError(status: 403, code: "target_denied", message: reason)
         }
     }
 
@@ -1989,35 +2073,66 @@ final class DesktopActionExecutor: @unchecked Sendable {
         return fPid
     }
 
-    private static func windowOwnerAtGlobalPoint(
+    static func windowOwnerAtGlobalPoint(
         _ point: CGPoint,
-        ownPid: Int32
+        ownPid: Int32,
+        selfImmunity: DesktopSelfImmunitySnapshot? = nil
     ) -> (pid: Int32, bundleId: String?, appName: String?)? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] else {
             return nil
         }
         for info in list {
-            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
-            // Ignore transparent non-interactive overlay layers above standard app windows unless it's a denied app.
-            guard layer == 0 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard alpha > 0.01 else { continue }
             guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
-                  bounds.width >= 8, bounds.height >= 8,
+                  bounds.width >= 4, bounds.height >= 4,
                   bounds.contains(point) else {
                 continue
             }
             guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
             let pid = pidNum.int32Value
             guard pid > 0 else { continue }
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+
             if pid == ownPid {
-                // In `.osPlane` mode, `SpaceSurfaceController` spans `screen.frame` at layer > 0;
-                // a layer-0 Superspace window is a standard window whose rect is already checked by `DesktopSelfImmunity`.
+                // Distinguish interactive Superspace windows/rects from transparent click-through `.osPlane`
+                // and floating Ari cursor / Guide callout overlays:
+                if layer == 0 {
+                    return (pid: ownPid, bundleId: Bundle.main.bundleIdentifier, appName: "Superspace")
+                }
+                if let imm = selfImmunity {
+                    let probeExternalPid: Int32 = (ownPid == 1) ? 2 : 1
+                    if DesktopSelfImmunity.isPointBlockedBySuperspace(
+                        pointPt: point,
+                        ownPid: ownPid,
+                        targetPid: probeExternalPid,
+                        ambientInteractiveRectsPt: imm.ambientInteractiveRectsPt,
+                        approvalCardRectsPt: imm.approvalCardRectsPt,
+                        visibleStandardWindowFramePt: imm.visibleStandardWindowFramePt
+                    ) {
+                        return (pid: ownPid, bundleId: Bundle.main.bundleIdentifier, appName: "Superspace")
+                    }
+                }
+                // Click-through pass-through Superspace overlay layer outside interactive rects: inspect behind it.
                 continue
             }
+
             let running = NSRunningApplication(processIdentifier: pid)
             let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? running?.localizedName
-            return (pid: pid, bundleId: running?.bundleIdentifier, appName: ownerName)
+            let bundleId = running?.bundleIdentifier
+
+            // ALWAYS flag permanently denied apps (1Password, Keychain, SecurityAgent, Powerbox, Claude, System Settings)
+            // at ANY window layer (including nonzero floating overlays/sheets/popovers!).
+            if DesktopTargetDenylist.isDenied(bundleId: bundleId, appName: ownerName) {
+                return (pid: pid, bundleId: bundleId, appName: ownerName)
+            }
+
+            // Standard interactive app windows, sheets, dialogs, and popovers (excluding system menu-bar/cursor chrome).
+            if layer >= 0 && layer <= 101 {
+                return (pid: pid, bundleId: bundleId, appName: ownerName)
+            }
         }
         return nil
     }
@@ -2066,7 +2181,9 @@ final class DesktopActionExecutor: @unchecked Sendable {
             return
         }
 
-        let waypoints = DesktopClickPacing.planTrajectory(from: currentPt, to: targetPt, durationMs: durationMs)
+        let waypoints = asDrag
+            ? DesktopClickPacing.planDragTrajectory(from: currentPt, to: targetPt, durationMs: durationMs)
+            : DesktopClickPacing.planTrajectory(from: currentPt, to: targetPt, durationMs: durationMs)
         var prevOffsetMs: Double = 0.0
         for wp in waypoints {
             let deltaMs = max(0.0, wp.offsetMs - prevOffsetMs)
@@ -2080,10 +2197,8 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 deadlineUptime: deadlineUptime,
                 connectionValid: connectionValid
             )
-            // Enforce self-immunity on the endpoint and intermediate drag points
-            if asDrag || wp == waypoints.last {
-                try assertDesktopPointSafe(point: wp.point)
-            }
+            // Validate EVERY posted waypoint against self-immunity, floating denied windows, and Secure Input!
+            try assertDesktopPointSafe(point: wp.point)
             ariCursor.moveTo(globalQuartzPt: wp.point, autoHideAfterIdle: !asDrag)
             interruptGuard?.recordSyntheticPointerLocation(wp.point)
             if let ev = CGEvent(mouseEventSource: source, mouseType: eventType, mouseCursorPosition: wp.point, mouseButton: button) {
@@ -2157,7 +2272,13 @@ final class DesktopActionExecutor: @unchecked Sendable {
         try assertDesktopPointSafe(point: targetPt)
 
         let combinedFlags = modifierSpecs.reduce(CGEventFlags()) { $0.union($1.flag) }
-        pressOwnedModifiers(modifierSpecs, source: source, magicTag: tag)
+        try pressOwnedModifiers(
+            modifierSpecs,
+            source: source,
+            magicTag: tag,
+            startGen: startGen,
+            grantId: grantId
+        )
         defer { releaseOwnedModifiers(modifierSpecs, source: source, magicTag: tag) }
 
         ariCursor.triggerClickRipple(at: targetPt)
@@ -2169,6 +2290,8 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 deadlineUptime: deadlineUptime,
                 connectionValid: connectionValid
             )
+            // Re-validate self-immunity & target denylist right before EVERY click (including click #2 of `double`!).
+            try assertDesktopPointSafe(point: targetPt)
             guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: targetPt, mouseButton: button),
                   let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: targetPt, mouseButton: button) else {
                 throw DesktopAXError(status: 502, code: "click_event_failed", message: "Failed to build desktop mouse click events.")
@@ -2225,14 +2348,16 @@ final class DesktopActionExecutor: @unchecked Sendable {
             deadlineUptime: deadlineUptime,
             connectionValid: connectionValid
         )
-        guard let mouseDown = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: fromPt, mouseButton: .left) else {
-            throw DesktopAXError(status: 502, code: "drag_event_failed", message: "Failed to build drag mouseDown event.")
-        }
-        mouseDown.setIntegerValueField(.eventSourceUserData, value: tag)
-        lock.withLock {
-            ownedSyntheticHeldMouseButtons[.left] = fromPt
-        }
-        mouseDown.post(tap: .cghidEventTap)
+        try assertDesktopPointSafe(point: fromPt)
+        try postHeldMouseDownLocked(
+            button: .left,
+            downType: .leftMouseDown,
+            at: fromPt,
+            source: source,
+            magicTag: tag,
+            startGen: startGen,
+            grantId: grantId
+        )
         try? await Task.sleep(nanoseconds: 20_000_000)
 
         do {
@@ -2249,14 +2374,11 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 connectionValid: connectionValid
             )
             lock.withLock {
-                ownedSyntheticHeldMouseButtons[.left] = toPt
-            }
-            if let mouseUp = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: toPt, mouseButton: .left) {
-                mouseUp.setIntegerValueField(.eventSourceUserData, value: tag)
-                mouseUp.post(tap: .cghidEventTap)
-            }
-            lock.withLock {
-                _ = ownedSyntheticHeldMouseButtons.removeValue(forKey: .left)
+                if ownedSyntheticHeldMouseButtons.removeValue(forKey: .left) != nil,
+                   let mouseUp = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: toPt, mouseButton: .left) {
+                    mouseUp.setIntegerValueField(.eventSourceUserData, value: tag)
+                    mouseUp.post(tap: .cghidEventTap)
+                }
             }
         } catch {
             releaseAll()
@@ -2337,7 +2459,13 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
         let (source, tag) = try makeTaggedEventSource()
         let combinedFlags = modifierSpecs.reduce(CGEventFlags()) { $0.union($1.flag) }
-        pressOwnedModifiers(modifierSpecs, source: source, magicTag: tag)
+        try pressOwnedModifiers(
+            modifierSpecs,
+            source: source,
+            magicTag: tag,
+            startGen: startGen,
+            grantId: grantId
+        )
         defer { releaseOwnedModifiers(modifierSpecs, source: source, magicTag: tag) }
 
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
@@ -2379,18 +2507,14 @@ final class DesktopActionExecutor: @unchecked Sendable {
             guard let keyCode = Self.resolveVirtualKeyCode(rawKey) else {
                 throw DesktopAXError(status: 400, code: "invalid_key", message: "hold received unrecognized key \"\(rawKey)\".")
             }
-            guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) else {
-                throw DesktopAXError(status: 502, code: "key_event_failed", message: "Failed to construct key hold event.")
-            }
-            down.setIntegerValueField(.eventSourceUserData, value: tag)
-            lock.withLock {
-                if Self.isModifierKeyCode(keyCode) {
-                    _ = ownedSyntheticModifierKeyCodes.insert(keyCode)
-                } else {
-                    _ = ownedSyntheticHeldKeyCodes.insert(keyCode)
-                }
-            }
-            down.post(tap: .cghidEventTap)
+            try postHeldKeyDownLocked(
+                keyCode: keyCode,
+                flags: [],
+                source: source,
+                magicTag: tag,
+                startGen: startGen,
+                grantId: grantId
+            )
         }
 
         if let rawButton {
@@ -2403,15 +2527,16 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 targetPt = CGEvent(source: nil)?.location ?? .zero
             }
             try assertDesktopPointSafe(point: targetPt)
-            guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: targetPt, mouseButton: button) else {
-                throw DesktopAXError(status: 502, code: "mouse_event_failed", message: "Failed to construct mouse hold event.")
-            }
-            down.setIntegerValueField(.eventSourceUserData, value: tag)
-            lock.withLock {
-                ownedSyntheticHeldMouseButtons[button] = targetPt
-            }
             ariCursor.moveTo(globalQuartzPt: targetPt, autoHideAfterIdle: false)
-            down.post(tap: .cghidEventTap)
+            try postHeldMouseDownLocked(
+                button: button,
+                downType: downType,
+                at: targetPt,
+                source: source,
+                magicTag: tag,
+                startGen: startGen,
+                grantId: grantId
+            )
         }
     }
 
@@ -2430,27 +2555,26 @@ final class DesktopActionExecutor: @unchecked Sendable {
             guard let keyCode = Self.resolveVirtualKeyCode(rawKey) else {
                 throw DesktopAXError(status: 400, code: "invalid_key", message: "release received unrecognized key \"\(rawKey)\".")
             }
-            let wasOwned: Bool = lock.withLock {
+            lock.withLock {
                 let removedHeld = ownedSyntheticHeldKeyCodes.remove(keyCode) != nil
                 let removedMod = ownedSyntheticModifierKeyCodes.remove(keyCode) != nil
-                return removedHeld || removedMod
-            }
-            if wasOwned, let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
-                up.flags = []
-                up.setIntegerValueField(.eventSourceUserData, value: tag)
-                up.post(tap: .cghidEventTap)
+                if (removedHeld || removedMod),
+                   let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) {
+                    up.flags = []
+                    up.setIntegerValueField(.eventSourceUserData, value: tag)
+                    up.post(tap: .cghidEventTap)
+                }
             }
         }
 
         if let rawButton {
             let (button, _, upType) = try Self.parseMouseButton(rawButton.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-            let heldPt: CGPoint? = lock.withLock {
-                ownedSyntheticHeldMouseButtons.removeValue(forKey: button)
-            }
-            if let pt = heldPt,
-               let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: pt, mouseButton: button) {
-                up.setIntegerValueField(.eventSourceUserData, value: tag)
-                up.post(tap: .cghidEventTap)
+            lock.withLock {
+                if let pt = ownedSyntheticHeldMouseButtons.removeValue(forKey: button),
+                   let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: pt, mouseButton: button) {
+                    up.setIntegerValueField(.eventSourceUserData, value: tag)
+                    up.post(tap: .cghidEventTap)
+                }
             }
         }
     }
@@ -2463,12 +2587,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
         guard !prompt.isEmpty else {
             throw DesktopAXError(status: 400, code: "invalid_confirm", message: "confirm requires a non-empty prompt string.")
         }
-        // Fail-closed: NEVER execute autonomously if host explicitly flags unapproved!
-        if DesktopIntegerParsing.parseJSONBoolean(action["approved"]) == false {
+        // Strict fail-closed: require explicit JSON boolean `approved == true` (missing, null, malformed, or false -> reject!).
+        guard DesktopIntegerParsing.parseJSONBoolean(action["approved"]) == true else {
             throw DesktopAXError(
                 status: 403,
                 code: "approval_required",
-                message: "Desktop confirmation requires explicit human approval."
+                message: "Desktop confirmation requires explicit human approval (approved: true)."
             )
         }
         return [
@@ -2485,30 +2609,90 @@ final class DesktopActionExecutor: @unchecked Sendable {
         let flag: CGEventFlags
     }
 
-    private func pressOwnedModifiers(_ specs: [ModifierSpec], source: CGEventSource, magicTag: Int64) {
+    private func postHeldKeyDownLocked(
+        keyCode: CGKeyCode,
+        flags: CGEventFlags,
+        source: CGEventSource,
+        magicTag: Int64,
+        startGen: UInt64,
+        grantId: String
+    ) throws {
+        try lock.withLock {
+            if cancelGeneration != startGen || stopMachine.isGrantBlocked(grantId) {
+                throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Desktop action aborted before key hold.")
+            }
+            if physicalYieldFlagged {
+                throw DesktopPhysicalYieldInterrupt(cooldownMs: Int(DesktopPhysicalYieldGuard.defaultCooldownSec * 1000.0))
+            }
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true) else {
+                throw DesktopAXError(status: 502, code: "key_event_failed", message: "Failed to construct key hold event.")
+            }
+            down.flags = flags
+            down.setIntegerValueField(.eventSourceUserData, value: magicTag)
+            if Self.isModifierKeyCode(keyCode) {
+                _ = ownedSyntheticModifierKeyCodes.insert(keyCode)
+            } else {
+                _ = ownedSyntheticHeldKeyCodes.insert(keyCode)
+            }
+            down.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postHeldMouseDownLocked(
+        button: CGMouseButton,
+        downType: CGEventType,
+        at point: CGPoint,
+        source: CGEventSource,
+        magicTag: Int64,
+        startGen: UInt64,
+        grantId: String
+    ) throws {
+        try lock.withLock {
+            if cancelGeneration != startGen || stopMachine.isGrantBlocked(grantId) {
+                throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Desktop action aborted before mouse hold.")
+            }
+            if physicalYieldFlagged {
+                throw DesktopPhysicalYieldInterrupt(cooldownMs: Int(DesktopPhysicalYieldGuard.defaultCooldownSec * 1000.0))
+            }
+            guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: point, mouseButton: button) else {
+                throw DesktopAXError(status: 502, code: "mouse_event_failed", message: "Failed to construct mouse hold event.")
+            }
+            down.setIntegerValueField(.eventSourceUserData, value: magicTag)
+            ownedSyntheticHeldMouseButtons[button] = point
+            down.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func pressOwnedModifiers(
+        _ specs: [ModifierSpec],
+        source: CGEventSource,
+        magicTag: Int64,
+        startGen: UInt64,
+        grantId: String
+    ) throws {
         guard !specs.isEmpty else { return }
         for spec in specs {
-            lock.withLock {
-                _ = ownedSyntheticModifierKeyCodes.insert(spec.keyCode)
-            }
-            if let ev = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: true) {
-                ev.flags = spec.flag
-                ev.setIntegerValueField(.eventSourceUserData, value: magicTag)
-                ev.post(tap: .cghidEventTap)
-            }
+            try postHeldKeyDownLocked(
+                keyCode: spec.keyCode,
+                flags: spec.flag,
+                source: source,
+                magicTag: magicTag,
+                startGen: startGen,
+                grantId: grantId
+            )
         }
     }
 
     private func releaseOwnedModifiers(_ specs: [ModifierSpec], source: CGEventSource, magicTag: Int64) {
         guard !specs.isEmpty else { return }
-        for spec in specs.reversed() {
-            let shouldRelease: Bool = lock.withLock {
-                ownedSyntheticModifierKeyCodes.remove(spec.keyCode) != nil
-            }
-            if shouldRelease, let ev = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: false) {
-                ev.flags = []
-                ev.setIntegerValueField(.eventSourceUserData, value: magicTag)
-                ev.post(tap: .cghidEventTap)
+        lock.withLock {
+            for spec in specs.reversed() {
+                if ownedSyntheticModifierKeyCodes.remove(spec.keyCode) != nil,
+                   let ev = CGEvent(keyboardEventSource: source, virtualKey: spec.keyCode, keyDown: false) {
+                    ev.flags = []
+                    ev.setIntegerValueField(.eventSourceUserData, value: magicTag)
+                    ev.post(tap: .cghidEventTap)
+                }
             }
         }
     }

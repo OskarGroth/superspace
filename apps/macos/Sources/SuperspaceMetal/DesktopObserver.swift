@@ -389,6 +389,21 @@ final class DesktopObserver: @unchecked Sendable {
             exceptingWindows: []
         )
         let targetFramePt = primaryDisplay.frame
+        if let cropPt = cropRectPt {
+            guard cropPt.origin.x.isFinite,
+                  cropPt.origin.y.isFinite,
+                  cropPt.width.isFinite,
+                  cropPt.height.isFinite,
+                  cropPt.width >= 1.0,
+                  cropPt.height >= 1.0,
+                  targetFramePt.contains(cropPt) else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_crop_rect",
+                    message: "Requested cropRect is invalid or lies outside the display bounds."
+                )
+            }
+        }
         let backingScale = Self.backingScaleForRect(targetFramePt)
 
         let config = SCStreamConfiguration()
@@ -424,22 +439,36 @@ final class DesktopObserver: @unchecked Sendable {
 
         let finalImage: CGImage
         let preferPNG: Bool
-        if let cropPt = cropRectPt, cropPt.width > 0, cropPt.height > 0 {
+        if let cropPt = cropRectPt {
             let scaleX = CGFloat(capturedCG.width) / max(1, targetFramePt.width)
             let scaleY = CGFloat(capturedCG.height) / max(1, targetFramePt.height)
             let localOriginX = cropPt.origin.x - targetFramePt.origin.x
             let localOriginY = cropPt.origin.y - targetFramePt.origin.y
-            let cropPx = CGRect(
-                x: max(0, (localOriginX * scaleX).rounded(.down)),
-                y: max(0, (localOriginY * scaleY).rounded(.down)),
-                width: max(1, (cropPt.width * scaleX).rounded(.up)),
-                height: max(1, (cropPt.height * scaleY).rounded(.up))
-            ).intersection(CGRect(x: 0, y: 0, width: capturedCG.width, height: capturedCG.height))
-            if !cropPx.isNull, cropPx.width >= 1, cropPx.height >= 1, let cropped = capturedCG.cropping(to: cropPx) {
-                finalImage = cropped
-            } else {
-                finalImage = capturedCG
+            guard localOriginX >= 0, localOriginY >= 0 else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_crop_rect",
+                    message: "Requested cropRect origin lies outside the display bounds."
+                )
             }
+            let rawCropPx = CGRect(
+                x: (localOriginX * scaleX).rounded(.down),
+                y: (localOriginY * scaleY).rounded(.down),
+                width: (cropPt.width * scaleX).rounded(.up),
+                height: (cropPt.height * scaleY).rounded(.up)
+            )
+            let imageBounds = CGRect(x: 0, y: 0, width: capturedCG.width, height: capturedCG.height)
+            guard imageBounds.contains(rawCropPx),
+                  rawCropPx.width >= 1,
+                  rawCropPx.height >= 1,
+                  let cropped = capturedCG.cropping(to: rawCropPx) else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_crop_rect",
+                    message: "Requested cropRect could not be cropped within the captured display image."
+                )
+            }
+            finalImage = cropped
             preferPNG = true
         } else {
             finalImage = capturedCG

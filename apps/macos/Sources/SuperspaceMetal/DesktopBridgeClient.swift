@@ -409,6 +409,15 @@ final class DesktopBridgeClient: @unchecked Sendable {
             return
         }
 
+        // Host-initiated control events (`{ op: "event", event: "release_all" }`) on pointer lease expiry/revocation/disable:
+        if op == "event",
+           let eventName = obj["event"] as? String,
+           eventName == "release_all" {
+            executor.ariCursor.hide(animated: false)
+            executor.releaseAll()
+            return
+        }
+
         // Canonical Host RPC envelope (`server/desktopBridge.ts`):
         // { op: "req", reqId: "dreq-...", method: "list_targets" | "observe" | "act", params: {...} }
         if op == "req",
@@ -552,6 +561,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
 
         let posture = ((params["posture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? "app"
         let isDesktopDisplayObserve = (posture == "desktop")
+        let isDisplayWideGuideObserve = (posture == "guide")
         if isDesktopDisplayObserve && !executor.isAllowDesktopModeEnabled {
             throw DesktopAXError(
                 status: 403,
@@ -575,7 +585,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
         let includeElements = DesktopIntegerParsing.parseJSONBoolean(params["includeElements"]) ?? true
 
         let pid: Int32
-        if isDesktopDisplayObserve && explicitPid == nil && windowId == nil {
+        if (isDesktopDisplayObserve || isDisplayWideGuideObserve) && explicitPid == nil && windowId == nil {
             pid = 0
         } else {
             pid = try DesktopAXInspector.resolveTargetPID(explicitPid: explicitPid, windowId: windowId)
@@ -583,13 +593,25 @@ final class DesktopBridgeClient: @unchecked Sendable {
         }
         try DesktopAXInspector.assertNotSecureInput()
 
-        let cropRectPt = Self.parseCropRect(params["cropRect"])
+        let cropRectPt: CGRect?
+        if let rawCrop = params["cropRect"], !(rawCrop is NSNull) {
+            guard let parsedCrop = Self.parseCropRect(rawCrop) else {
+                throw DesktopAXError(
+                    status: 400,
+                    code: "invalid_crop_rect",
+                    message: "cropRect must specify finite x, y and positive w, h."
+                )
+            }
+            cropRectPt = parsedCrop
+        } else {
+            cropRectPt = nil
+        }
 
         var capturedImage: DesktopCapturedImageFile? = nil
         var screenshotError: DesktopAXError? = nil
         if includeScreenshot {
             do {
-                if isDesktopDisplayObserve && pid == 0 {
+                if (isDesktopDisplayObserve || isDisplayWideGuideObserve) && pid == 0 {
                     capturedImage = try await observer.captureDesktopDisplayImage(cropRectPt: cropRectPt)
                 } else {
                     capturedImage = try await observer.captureImage(
@@ -604,7 +626,8 @@ final class DesktopBridgeClient: @unchecked Sendable {
                 if err.code == "target_denied"
                     || err.code == "secure_input_active"
                     || err.code == "window_not_found"
-                    || err.code == "window_identity_unverified" {
+                    || err.code == "window_identity_unverified"
+                    || err.code == "invalid_crop_rect" {
                     throw err
                 }
                 screenshotError = err
@@ -670,8 +693,13 @@ final class DesktopBridgeClient: @unchecked Sendable {
             "elements": (axFrame?.elements ?? []).map(DesktopActionExecutor.encodeElement)
         ]
 
-        if let deictic = executor.inkOverlay.latestDeicticSnapshot {
-            payload["deicticContext"] = deictic.wireDictionary
+        if let deictic = executor.inkOverlay.deicticContextMatching(
+            posture: posture,
+            pid: pid,
+            windowId: windowId,
+            bundleId: bundleId
+        ) {
+            payload["deicticContext"] = deictic
         }
 
         if let img = capturedImage {

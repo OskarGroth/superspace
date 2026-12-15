@@ -624,6 +624,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self else { return }
             self.state.desktopControlActive = false
             self.state.activeDesktopGrantSummary = nil
+            self.desktopInkOverlay.clear(animated: false)
+            self.desktopAriCursor.hide(animated: false)
             self.state.markDirty()
             self.requestRender()
             if !self.inHarnessMode {
@@ -648,6 +650,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self else { return }
             self.state.desktopControlActive = false
             self.state.activeDesktopGrantSummary = nil
+            self.desktopInkOverlay.clear(animated: false)
+            self.desktopAriCursor.hide(animated: false)
             self.desktopBridgeClient?.rebindForHostChange(newHostURL: newURL)
         }
         let desktopBridge = DesktopBridgeClient(
@@ -1035,8 +1039,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             let wasStreaming = (self.state.voiceListeningMode == .streaming)
             self.state.voiceListeningMode = mode
             self.state.voiceRecording = (mode == .streaming)
-            if mode == .streaming && !wasStreaming && !self.inHarnessMode {
-                // Freeze exact deictic pointer + AX target the millisecond speech begins!
+            if mode == .streaming && !wasStreaming && !self.inHarnessMode
+                && (self.state.desktopControlActive || self.desktopInkOverlay.isDrawingModeActive) {
+                // Freeze exact deictic pointer + AX target ONLY when Desktop control or Ink is active!
                 _ = self.desktopInkOverlay.freezeDeicticSnapshotNow()
             }
             if mode != .streaming {
@@ -1054,9 +1059,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             guard let self else { return }
             self.state.voiceLiveFinalText = finalText
             self.state.voiceLiveVolatileText = volatileText
-            // <30ms local voice reflex: immediately trip emergency stop on "stop" / "abort" / "cancel desktop"
-            // during active desktop control without waiting for silence commit or an LLM turn!
-            if self.state.desktopControlActive {
+            // <30ms local voice reflex: unconditionally trip emergency stop on "stop" / "abort" / "cancel desktop"
+            // whenever desktop control is active or any synthetic inputs are in flight/held!
+            if self.state.desktopControlActive || (self.desktopBridgeClient?.executor.shouldMonitorPhysicalYield == true) {
                 let combined = [finalText, volatileText]
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
@@ -1087,7 +1092,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             // SECURITY (P1-5): Never dismiss active modal sheets, Command Palette, Settings, or Document Review on wake phrase!
             let scope = KeyboardFocusNavigator.activeScope(state: self.state, commandPalette: self.renderer.commandPalette)
             guard scope == .main, !self.state.voiceModeActive else { return }
-            if !self.inHarnessMode {
+            if !self.inHarnessMode && (self.state.desktopControlActive || self.desktopInkOverlay.isDrawingModeActive) {
                 _ = self.desktopInkOverlay.freezeDeicticSnapshotNow()
             }
             self.voiceOutput.stop(fadeMs: 25)
@@ -1915,7 +1920,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// Preserves any already-committed `voiceModePendingSend` until a replacement utterance actually commits.
     private func handleVoiceModeBargeIn() {
         guard state.voiceModeActive else { return }
-        if !inHarnessMode {
+        if !inHarnessMode && (state.desktopControlActive || desktopInkOverlay.isDrawingModeActive) {
             _ = desktopInkOverlay.freezeDeicticSnapshotNow()
         }
         voiceModeAutoResumeWorkItem?.cancel()
@@ -5783,24 +5788,47 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     /// Executes deterministic `<30ms` local Swift reflexes (`stop` / `scroll down` / `open <AppName>`)
-    /// without waiting for an LLM turn, honoring `DesktopTargetDenylist` and `IsSecureEventInputEnabled()`.
+    /// without waiting for an LLM turn:
+    /// - `.emergencyStop` is ALWAYS 100% unconditional and trips `DesktopEmergencyStopMachine` immediately.
+    /// - `.scroll` requires active desktop control, `!IsSecureEventInputEnabled()`, and verifies the
+    ///   actual window beneath the pointer against `DesktopSelfImmunity` and `DesktopTargetDenylist`.
+    /// - `.openApp` requires active desktop control, `!IsSecureEventInputEnabled()`, and verifies the
+    ///   resolved app's bundle ID & display name against `DesktopTargetDenylist` before launching.
     private func handleDesktopLocalReflexIfMatched(_ transcript: String) -> Bool {
         guard let reflex = DesktopLocalReflexMatcher.match(transcript) else {
             return false
         }
         switch reflex {
         case .emergencyStop:
-            guard state.desktopControlActive else { return false }
+            // 100% unconditional: always trip DesktopEmergencyStopMachine immediately!
             desktopInterruptGuard.triggerEmergencyStop(reason: "voice_reflex_stop")
             state.composerStatusNote = "Desktop control stopped"
             state.composerStatusExpiry = state.elapsedTime + 2.4
             return true
 
         case .scroll(let deltaY):
-            guard state.desktopControlActive || isCollapsedAmbientSky else { return false }
+            guard state.desktopControlActive else { return false }
             guard !DesktopAXInspector.isSecureEventInputActive() else { return false }
-            if let front = NSWorkspace.shared.frontmostApplication,
-               DesktopTargetDenylist.isDenied(bundleId: front.bundleIdentifier, appName: front.localizedName) {
+            guard let cursorPt = CGEvent(source: nil)?.location else { return false }
+            let imm = currentDesktopSelfImmunitySnapshot()
+            let probeExternalPid: Int32 = (imm.ownPid == 1) ? 2 : 1
+            if DesktopSelfImmunity.isPointBlockedBySuperspace(
+                pointPt: cursorPt,
+                ownPid: imm.ownPid,
+                targetPid: probeExternalPid,
+                ambientInteractiveRectsPt: imm.ambientInteractiveRectsPt,
+                approvalCardRectsPt: imm.approvalCardRectsPt,
+                visibleStandardWindowFramePt: imm.visibleStandardWindowFramePt
+            ) {
+                return false
+            }
+            if let owner = DesktopActionExecutor.windowOwnerAtGlobalPoint(cursorPt, ownPid: imm.ownPid, selfImmunity: imm) {
+                if owner.pid == imm.ownPid || DesktopTargetDenylist.isDenied(bundleId: owner.bundleId, appName: owner.appName) {
+                    return false
+                }
+            } else if let front = NSWorkspace.shared.frontmostApplication,
+                      front.processIdentifier == imm.ownPid
+                        || DesktopTargetDenylist.isDenied(bundleId: front.bundleIdentifier, appName: front.localizedName) {
                 return false
             }
             if let ev = CGEvent(
@@ -5811,9 +5839,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 wheel2: 0,
                 wheel3: 0
             ) {
-                if let cursorPt = CGEvent(source: nil)?.location {
-                    ev.location = cursorPt
-                }
+                ev.location = cursorPt
                 ev.post(tap: .cghidEventTap)
             }
             state.composerStatusNote = deltaY < 0 ? "Scrolled down" : "Scrolled up"
@@ -5821,23 +5847,26 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return true
 
         case .openApp(let name):
-            // Never launch or touch permanently denied apps (Claude Desktop, 1Password, Keychain, System Settings, etc.)
+            guard state.desktopControlActive else { return false }
+            guard !DesktopAXInspector.isSecureEventInputActive() else { return false }
             guard !DesktopTargetDenylist.isDenied(bundleId: nil, appName: name) else {
                 return false
             }
             let targetLower = name.lowercased()
-            // 1. Check already-running regular apps first
+            // 1. Check already-running regular apps first (verifying resolved bundle ID against denylist)
             if let running = NSWorkspace.shared.runningApplications.first(where: { app in
-                app.activationPolicy == .regular
-                    && !DesktopTargetDenylist.isDenied(bundleId: app.bundleIdentifier, appName: app.localizedName)
-                    && (app.localizedName?.lowercased() == targetLower)
+                app.activationPolicy == .regular && (app.localizedName?.lowercased() == targetLower)
             }) {
+                guard let bundleId = running.bundleIdentifier, !bundleId.isEmpty,
+                      !DesktopTargetDenylist.isDenied(bundleId: bundleId, appName: running.localizedName) else {
+                    return false
+                }
                 _ = running.activate()
                 state.composerStatusNote = "Opened \(running.localizedName ?? name)"
                 state.composerStatusExpiry = state.elapsedTime + 2.0
                 return true
             }
-            // 2. Check standard macOS application directories for an exact `<Name>.app` bundle
+            // 2. Check standard macOS application directories, verifying bundle ID & CFBundleName against denylist!
             let appDirs = [
                 "/Applications",
                 "/System/Applications",
@@ -5847,6 +5876,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let candidate = URL(fileURLWithPath: dir, isDirectory: true)
                     .appendingPathComponent("\(name).app", isDirectory: true)
                 if FileManager.default.fileExists(atPath: candidate.path) {
+                    guard let bundle = Bundle(url: candidate),
+                          let bundleId = bundle.bundleIdentifier, !bundleId.isEmpty else {
+                        return false
+                    }
+                    let bundleDisplayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                        ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                        ?? name
+                    guard !DesktopTargetDenylist.isDenied(bundleId: bundleId, appName: bundleDisplayName),
+                          !DesktopTargetDenylist.isDenied(bundleId: bundleId, appName: name) else {
+                        return false
+                    }
                     let config = NSWorkspace.OpenConfiguration()
                     config.activates = true
                     NSWorkspace.shared.openApplication(at: candidate, configuration: config, completionHandler: nil)

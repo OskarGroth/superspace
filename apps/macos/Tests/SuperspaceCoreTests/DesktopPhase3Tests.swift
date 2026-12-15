@@ -86,6 +86,19 @@ final class DesktopPhase3Tests: XCTestCase {
         XCTAssertEqual(stationary.first?.point, CGPoint(x: 400, y: 300))
         XCTAssertEqual(stationary.last?.point, CGPoint(x: 400, y: 300))
         XCTAssertEqual(stationary.last?.offsetMs, 120.0)
+
+        // Drag durationMs parity: 50ms..5000ms (distinct from move/click 80ms..450ms)
+        XCTAssertEqual(DesktopClickPacing.clampDragDurationMs(10), 50.0)
+        XCTAssertEqual(DesktopClickPacing.clampDragDurationMs(1250), 1250.0)
+        XCTAssertEqual(DesktopClickPacing.clampDragDurationMs(9999), 5000.0)
+        let dragPath = DesktopClickPacing.planDragTrajectory(
+            from: CGPoint(x: 100, y: 100),
+            to: CGPoint(x: 900, y: 400),
+            durationMs: 2500
+        )
+        XCTAssertEqual(dragPath.first?.point, CGPoint(x: 100, y: 100))
+        XCTAssertEqual(dragPath.last?.point, CGPoint(x: 900, y: 400))
+        XCTAssertEqual(dragPath.last?.offsetMs ?? -1, 2500.0, accuracy: 0.001)
     }
 
     // MARK: - 2. DesktopPhysicalYieldGuard: Synthetic Tag Ignoring, Physical Yield, Cooldown & Reset

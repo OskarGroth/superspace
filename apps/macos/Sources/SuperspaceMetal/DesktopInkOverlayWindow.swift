@@ -91,6 +91,42 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         lock.withLock { deicticFreeze.latestSnapshot }
     }
 
+    /// Returns the frozen `deicticContext` wire dictionary ONLY when its target matches the active
+    /// grant's posture & scope — never leaking an unrelated app or window's AX title onto a scoped
+    /// `App` or `Guide` RPC.
+    func deicticContextMatching(
+        posture: String,
+        pid: Int32,
+        windowId: UInt32?,
+        bundleId: String?
+    ) -> [String: Any]? {
+        guard let snap = latestDeicticSnapshot else { return nil }
+        if DesktopTargetDenylist.isDenied(bundleId: snap.bundleId, appName: snap.appName) {
+            return nil
+        }
+
+        let normPosture = posture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normPosture == "desktop" {
+            return snap.wireDictionary
+        }
+
+        // For window-scoped App/Guide grants, strictly require exact windowId match.
+        if let grantedWid = windowId {
+            guard snap.windowId == grantedWid else { return nil }
+            return snap.wireDictionary
+        }
+
+        // For app-scoped grants, strictly require matching bundleId (resolved via explicit bundleId or PID).
+        let expectedBundle = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            ?? (pid > 0 ? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.lowercased() : nil)
+        guard let expected = expectedBundle, !expected.isEmpty,
+              let snapBundle = snap.bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              snapBundle == expected else {
+            return nil
+        }
+        return snap.wireDictionary
+    }
+
     func setSuppressPresentation(_ suppress: Bool) {
         lock.withLock {
             suppressPresentation = suppress
@@ -209,11 +245,12 @@ final class DesktopInkOverlayWindow: @unchecked Sendable {
         }
     }
 
-    /// Immediately clears all strokes, disarms mouse capture, and hides the ink panel.
+    /// Immediately clears all strokes, frozen deictic snapshot, disarms mouse capture, and hides the ink panel.
     func clear(animated: Bool = false) {
         lock.withLock {
             drawingModeActive = false
             inkState.clear()
+            deicticFreeze.clear()
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
