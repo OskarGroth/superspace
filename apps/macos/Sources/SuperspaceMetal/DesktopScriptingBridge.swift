@@ -193,12 +193,22 @@ final class DesktopScriptingBridge: @unchecked Sendable {
         private var process: Process?
         private var cancelled: Bool = false
 
-        func attach(_ process: Process) -> Bool {
-            lock.withLock {
-                if cancelled { return false }
-                self.process = process
-                return true
+        /// Atomically checks `cancelled`, stores `process`, and calls `process.run()` under `lock`
+        /// so `terminateNow()` can NEVER race between cancellation check and process launch.
+        func launchIfNotCancelled(_ process: Process) throws -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled {
+                return false
             }
+            self.process = process
+            do {
+                try process.run()
+            } catch {
+                self.process = nil
+                throw error
+            }
+            return true
         }
 
         func terminateNow() {
@@ -298,28 +308,22 @@ final class DesktopScriptingBridge: @unchecked Sendable {
                 cancelBox.clear()
             }
 
-            guard cancelBox.attach(process) else {
-                throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Scripting query cancelled before launch.")
-            }
+            // Final check immediately prior to atomic launch under lock.
+            try checkStillAllowed()
+            try DesktopAXInspector.assertNotSecureInput()
 
-            // Final check immediately prior to `process.run()`.
+            let launched: Bool
             do {
-                try checkStillAllowed()
-                try DesktopAXInspector.assertNotSecureInput()
+                launched = try cancelBox.launchIfNotCancelled(process)
             } catch {
-                cancelBox.clear()
-                throw error
-            }
-
-            do {
-                try process.run()
-            } catch {
-                cancelBox.clear()
                 throw DesktopAXError(
                     status: 502,
                     code: "scripting_launch_failed",
                     message: "Failed to launch /usr/bin/osascript: \(error.localizedDescription)"
                 )
+            }
+            guard launched else {
+                throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Scripting query cancelled before launch.")
             }
 
             let deadline = ProcessInfo.processInfo.systemUptime + timeoutSec
