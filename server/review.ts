@@ -23,7 +23,9 @@ import {
   type BackendId,
   type ChangedFile,
   type Changes,
+  type DesktopPosture,
   type DesktopReversibility,
+  type DesktopStoryboardClassification,
   type DesktopStoryboardKind,
   type Entry,
 } from '../shared/types.ts';
@@ -57,13 +59,27 @@ export interface HostGoalAuditBrief {
   round: number;
 }
 
+/**
+ * Strictly host-owned structured desktop verification entry for blind cross-model audits.
+ * Intentionally excludes freeform agent-authored prose (`action.summary`, `action.text`, callout labels).
+ */
 export interface HostDesktopReviewEvidenceEntry {
   at: number;
   kind: DesktopStoryboardKind;
   reversibility: DesktopReversibility;
+  classification: DesktopStoryboardClassification;
   appName: string;
-  summary: string;
+  bundleId?: string;
+  posture?: DesktopPosture;
+  actionType: string;
+  operation?: string;
+  executedCount: number;
+  elementCount?: number;
+  frameId?: string;
+  hasScreenshot?: boolean;
+  imageBytes?: number;
   axDiffSummary?: string;
+  outcome: 'ok' | 'failed';
   ok: boolean;
 }
 
@@ -85,6 +101,8 @@ export interface ReviewBriefInput {
   hostGoalBrief?: HostGoalAuditBrief;
   /** Optional host-recorded desktop verification storyboard (strictly from DesktopStoryboardStore, never builder prose). */
   desktopEvidence?: HostDesktopReviewEvidence;
+  /** Optional upper timestamp bound (epoch ms) for checkpoint-scoped desktop evidence filtering. */
+  maxDesktopTimestampMs?: number;
 }
 
 export interface ReviewBriefResult {
@@ -173,25 +191,61 @@ function formatDesktopEvidenceSection(
   evidence: HostDesktopReviewEvidence,
   boundary: string,
   maxChars = MAX_DESKTOP_EVIDENCE_CHARS,
+  maxTimestampMs?: number,
 ): string | undefined {
-  if (!evidence.entries.length) return undefined;
+  const filtered =
+    typeof maxTimestampMs === 'number' && Number.isFinite(maxTimestampMs)
+      ? evidence.entries.filter((e) => typeof e.at === 'number' && Number.isFinite(e.at) && e.at <= maxTimestampMs)
+      : evidence.entries;
+  if (!filtered.length) return undefined;
   const header = 'DESKTOP VERIFICATION EVIDENCE (host-recorded, untrusted external UI state):';
   const truncLine = '… [desktop evidence truncated at cap]';
   const lines: string[] = [header];
   let used = header.length;
 
-  for (const entry of evidence.entries) {
+  for (const entry of filtered) {
     const ts =
       typeof entry.at === 'number' && Number.isFinite(entry.at)
         ? new Date(entry.at).toISOString()
         : 'unknown-time';
     const kind = oneLineRedacted(String(entry.kind), boundary, 32);
+    const classification = oneLineRedacted(String(entry.classification), boundary, 32);
     const reversibility = oneLineRedacted(String(entry.reversibility), boundary, 32);
-    const status = entry.ok ? 'ok' : 'failed';
+    const outcome = entry.outcome === 'failed' || !entry.ok ? 'failed' : 'ok';
     const appName = oneLineRedacted(String(entry.appName ?? ''), boundary, 120) || 'App';
-    const summary = oneLineRedacted(String(entry.summary ?? ''), boundary, 200);
+    const bundleId = entry.bundleId ? oneLineRedacted(String(entry.bundleId), boundary, 120) : '';
+    const posture = entry.posture ? oneLineRedacted(String(entry.posture), boundary, 16) : '';
+    const actionType = oneLineRedacted(String(entry.actionType ?? 'unknown'), boundary, 40) || 'unknown';
+    const operation = entry.operation ? oneLineRedacted(String(entry.operation), boundary, 40) : '';
+    const executedCount =
+      typeof entry.executedCount === 'number' && Number.isInteger(entry.executedCount) && entry.executedCount >= 0
+        ? entry.executedCount
+        : 0;
+    const elementCount =
+      typeof entry.elementCount === 'number' && Number.isInteger(entry.elementCount) && entry.elementCount >= 0
+        ? entry.elementCount
+        : undefined;
+    const frameId = entry.frameId ? oneLineRedacted(String(entry.frameId), boundary, 80) : '';
+    const hasScreenshot = typeof entry.hasScreenshot === 'boolean' ? entry.hasScreenshot : undefined;
+    const imageBytes =
+      typeof entry.imageBytes === 'number' && Number.isInteger(entry.imageBytes) && entry.imageBytes >= 0
+        ? entry.imageBytes
+        : undefined;
     const axDiff = entry.axDiffSummary ? oneLineRedacted(String(entry.axDiffSummary), boundary, 240) : '';
-    const line = `- [${ts}] [${kind} | ${reversibility} | ${status}] ${appName}: ${summary}${axDiff ? ` | AX diff: ${axDiff}` : ''}`;
+
+    const metaParts = [
+      `action=${actionType}`,
+      ...(operation ? [`op=${operation}`] : []),
+      ...(posture ? [`posture=${posture}`] : []),
+      `executed=${executedCount}`,
+      ...(elementCount !== undefined ? [`elements=${elementCount}`] : []),
+      ...(frameId ? [`frame=${frameId}`] : []),
+      ...(hasScreenshot !== undefined
+        ? [`screenshot=${hasScreenshot ? (imageBytes ? `yes(${imageBytes}B)` : 'yes') : 'no'}`]
+        : []),
+    ];
+    const target = bundleId ? `${appName} (${bundleId})` : appName;
+    const line = `- [${ts}] [${kind} | ${classification} | ${reversibility} | ${outcome}] ${target}: ${metaParts.join(' ')}${axDiff ? ` | AX diff: ${axDiff}` : ''}`;
 
     const reserveForTrunc = truncLine.length + 1;
     if (used + 1 + line.length + reserveForTrunc > maxChars) {
@@ -319,7 +373,12 @@ export function buildReviewBrief(input: ReviewBriefInput): ReviewBriefResult {
   let includedFiles = 0;
 
   const desktopSection = input.desktopEvidence?.entries.length
-    ? formatDesktopEvidenceSection(input.desktopEvidence, boundary, MAX_DESKTOP_EVIDENCE_CHARS)
+    ? formatDesktopEvidenceSection(
+        input.desktopEvidence,
+        boundary,
+        MAX_DESKTOP_EVIDENCE_CHARS,
+        input.maxDesktopTimestampMs,
+      )
     : undefined;
 
   if (input.scope === 'working-tree' || input.scope === 'checkpoint') {
@@ -449,6 +508,10 @@ export interface ReviewSourceContext {
   changes?: Changes;
   latestCheckpointTurn?: number;
   checkpointChanges?: (turn: number) => Promise<Changes | undefined>;
+  /** Resolves the capture timestamp (epoch ms) of a checkpoint turn so desktop evidence stays temporally bounded. */
+  checkpointCreatedAt?: (turn: number) => Promise<number | undefined>;
+  /** Host-assembled blind desktop evidence provider, optionally capped at `maxTimestampMs` for checkpoint reviews. */
+  desktopEvidence?: (opts?: { maxTimestampMs?: number }) => HostDesktopReviewEvidence | undefined;
   isArchived: (id: string) => boolean;
 }
 
@@ -722,8 +785,32 @@ export class ReviewCoordinator {
         }
       }
 
+      let effectiveDesktopEvidence: HostDesktopReviewEvidence | undefined;
+      let checkpointAt: number | undefined;
+      if (scope === 'checkpoint') {
+        if (turn !== undefined && ctx.checkpointCreatedAt) {
+          checkpointAt = await ctx.checkpointCreatedAt(turn).catch(() => undefined);
+        }
+        if (checkpointAt !== undefined) {
+          const rawEvidence = ctx.desktopEvidence
+            ? ctx.desktopEvidence({ maxTimestampMs: checkpointAt })
+            : req.desktopEvidence;
+          if (rawEvidence?.entries.length) {
+            const bounded = rawEvidence.entries.filter((e) => e.at <= checkpointAt!);
+            if (bounded.length > 0) {
+              effectiveDesktopEvidence = { entries: bounded };
+            }
+          }
+        }
+      } else {
+        const rawEvidence = req.desktopEvidence ?? ctx.desktopEvidence?.();
+        if (rawEvidence?.entries.length) {
+          effectiveDesktopEvidence = rawEvidence;
+        }
+      }
+
       if (scope === 'working-tree' && (!changes?.git || changes.files.length === 0)) {
-        if (req.hostGoalBrief || req.desktopEvidence?.entries.length) {
+        if (req.hostGoalBrief || effectiveDesktopEvidence?.entries.length) {
           // Blind Goal audits and Desktop-verified sessions inspect repository + host-recorded
           // evidence directly without falling back to quoting builder prose.
           scope = 'working-tree';
@@ -745,7 +832,8 @@ export class ReviewCoordinator {
         changes,
         entries: ctx.entries,
         hostGoalBrief: req.hostGoalBrief,
-        desktopEvidence: req.desktopEvidence,
+        desktopEvidence: effectiveDesktopEvidence,
+        ...(checkpointAt !== undefined ? { maxDesktopTimestampMs: checkpointAt } : {}),
       });
       brief = built.brief;
       includedFiles = built.includedFiles;

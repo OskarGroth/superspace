@@ -1575,8 +1575,17 @@ export type DesktopCalloutKind = (typeof DESKTOP_CALLOUT_KINDS)[number];
 export const DESKTOP_SCRIPTING_OPS = ['finder_selection', 'safari_current_tab', 'notes_list', 'calendar_today'] as const;
 export type DesktopScriptingOp = (typeof DESKTOP_SCRIPTING_OPS)[number];
 
+export type DesktopScriptingPrimitive = string | number | boolean | null;
+export type DesktopScriptingRecord = Record<string, DesktopScriptingPrimitive>;
+export type DesktopScriptingOutput =
+  | string
+  | DesktopScriptingPrimitive[]
+  | DesktopScriptingRecord[]
+  | Record<string, DesktopScriptingPrimitive | DesktopScriptingPrimitive[] | DesktopScriptingRecord[]>;
+
 export type DesktopStoryboardKind = 'observation' | 'workspace_edit' | 'external_action';
 export type DesktopReversibility = 'none' | 'git_checkpoint' | 'irreversible_external';
+export type DesktopStoryboardClassification = 'observation' | 'non_destructive' | 'irreversible_external';
 
 export interface DesktopStoryboardEntry {
   id: string;
@@ -1585,7 +1594,16 @@ export interface DesktopStoryboardEntry {
   at: number;
   kind: DesktopStoryboardKind;
   reversibility: DesktopReversibility;
+  classification?: DesktopStoryboardClassification;
   appName: string;
+  bundleId?: string;
+  posture?: DesktopPosture;
+  actionType?: string;
+  operation?: string;
+  executedCount?: number;
+  elementCount?: number;
+  hasScreenshot?: boolean;
+  imageBytes?: number;
   summary: string;
   frameId?: string;
   axDiffSummary?: string;

@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { PERMISSION_MODES, SUPERSPACE_TOOLS, type ChecklistItem, type ChecklistMeta, type LiveActiveTool, type LiveMcpServer, type LostMessage, type CommandOption, type LiveState, type ModelOption, type PendingRequest, type Question, type SessionSettings } from '../shared/types.ts';
 import { fromClaudePermissionMode } from './claude.ts';
+import { classifyAlwaysConfirmAction } from './desktopGrants.ts';
 import type { AcpToolTracker } from './acp.ts';
 import type { LogLine } from './runner.ts';
 import { mergeProviderQuota, parseClaudeRateLimit } from './quota.ts';
@@ -385,6 +386,59 @@ export function capInputWithFlag(input: unknown): { input: Record<string, unknow
   return { input: r.value as Record<string, unknown>, truncated: r.truncated };
 }
 
+const IRREVERSIBLE_DESKTOP_ACTION_TYPES = new Set([
+  'el_press',
+  'el_type',
+  'el_focus',
+  'scroll',
+  'request_focus_escalation',
+]);
+const DESKTOP_ACT_TOOL_RE = /(?:^|__)desktop_act$/i;
+const DESKTOP_ESCALATION_TOOL_RE = /desktop.*(?:grant|escalat)/i;
+const DESKTOP_BIOMETRIC_REASON_RE = /\b(?:always-confirm|irreversible_external|needs_focus_escalation_approval|focus\s+escalation)\b/i;
+
+/**
+ * Determines whether a pending approval requires Touch ID / biometric confirmation on capable
+ * native clients (irreversible external / Always-Confirm desktop actions or desktop grant escalation).
+ */
+export function pendingRequiresBiometric(p: PendingRequest): boolean {
+  if (p.requiresBiometric === true) return true;
+  if (p.kind !== 'permission') return false;
+
+  const toolName = p.toolName ?? '';
+  const isDesktopAct = DESKTOP_ACT_TOOL_RE.test(toolName);
+  const isDesktopEscalation = DESKTOP_ESCALATION_TOOL_RE.test(toolName);
+
+  if (isDesktopEscalation) return true;
+
+  if (isDesktopAct) {
+    const actions = Array.isArray(p.input?.actions) ? p.input.actions : [];
+    for (const raw of actions) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      const type = typeof obj.type === 'string' ? obj.type.trim() : '';
+      if (IRREVERSIBLE_DESKTOP_ACTION_TYPES.has(type)) return true;
+      const summary = typeof obj.summary === 'string' ? obj.summary : '';
+      if (summary) {
+        const verdict = classifyAlwaysConfirmAction({
+          type: 'el_press',
+          ref: 1,
+          summary,
+        });
+        if (verdict.decision === 'confirm' || verdict.decision === 'deny') return true;
+      }
+    }
+    if (p.input?.allowFocusEscalation === true) return true;
+  }
+
+  if (isDesktopAct || /desktop/i.test(toolName)) {
+    const metaText = `${p.title ?? ''} ${p.description ?? ''} ${p.decisionReason ?? ''}`;
+    if (DESKTOP_BIOMETRIC_REASON_RE.test(metaText)) return true;
+  }
+
+  return false;
+}
+
 /** Deterministic host revision binding durable runner incarnation, request identity, timestamp, payload, safety metadata, and ended bit. */
 export function pendingRequestRevision(runnerIncarnation: string, p: PendingRequest): string {
   const payload = JSON.stringify({
@@ -401,6 +455,7 @@ export function pendingRequestRevision(runnerIncarnation: string, p: PendingRequ
     ms: p.mcpServer ?? null,
     nc: p.networkContext ?? null,
     dn: p.defaultToNo === true,
+    rb: p.requiresBiometric === true,
     sa: p.suppressAlwaysAllowRule === true,
     ai: p.approvalId ?? null,
     cc: p.canCancelTurn === true,
@@ -415,12 +470,16 @@ export function pendingRequestRevision(runnerIncarnation: string, p: PendingRequ
   return createHash('sha256').update(payload).digest('hex').slice(0, 16);
 }
 
-/** Stamps deterministic revisions onto all pending requests and synchronizes `s.pending`. */
+/** Stamps biometric requirement & deterministic revisions onto all pending requests and synchronizes `s.pending`. */
 export function finalizePending(s: StreamState): void {
   const out: PendingRequest[] = [];
   for (const [id, p] of s.pendingById) {
-    const rev = pendingRequestRevision(s.runnerIncarnation, p);
-    const stamped = p.revision === rev ? p : { ...p, revision: rev };
+    const needsBiometric = pendingRequiresBiometric(p);
+    const withBiometric =
+      needsBiometric && p.requiresBiometric !== true ? { ...p, requiresBiometric: true } : p;
+    const rev = pendingRequestRevision(s.runnerIncarnation, withBiometric);
+    const stamped =
+      withBiometric.revision === rev ? withBiometric : { ...withBiometric, revision: rev };
     if (stamped !== p) s.pendingById.set(id, stamped);
     out.push(stamped);
   }
@@ -920,6 +979,7 @@ export function reduce(s: StreamState, line: LogLine): void {
         const plan = r.tool_name === 'ExitPlanMode';
         const suppressAlwaysAllowRule = r.suppress_always_allow_rule === true || r.suppressAlwaysAllowRule === true;
         const defaultToNo = r.default_to_no === true || r.defaultToNo === true;
+        const requiresBiometric = r.requires_biometric === true || r.requiresBiometric === true;
         const title = cleanMetaString(r.title, 300);
         const blockedPath = cleanMetaString(r.blocked_path ?? r.blockedPath, 500);
         const decisionReason = cleanMetaString(r.decision_reason ?? r.decisionReason, 300);
@@ -950,6 +1010,7 @@ export function reduce(s: StreamState, line: LogLine): void {
           ...(decisionReason ? { decisionReason } : {}),
           ...(mcpServer ? { mcpServer } : {}),
           ...(defaultToNo || permMcp.conflicted ? { defaultToNo: true } : {}),
+          ...(requiresBiometric ? { requiresBiometric: true } : {}),
           ...(permMcp.conflicted ? { ended: true } : {}),
           ...(suppressAlwaysAllowRule ? { suppressAlwaysAllowRule: true } : {}),
           input: capped.input,

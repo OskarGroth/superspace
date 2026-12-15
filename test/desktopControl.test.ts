@@ -40,7 +40,9 @@ import {
   DesktopBridgeServer,
   desktopExecSocketPath,
   DesktopStoryboardStore,
+  MAX_SCRIPTING_OUTPUT_BYTES,
   MAX_STORYBOARD_ENTRIES_PER_SESSION,
+  sanitizeScriptingOutput,
   type DesktopBridgeActParams,
   type DesktopBridgeActResult,
   type DesktopBridgeDriver,
@@ -61,6 +63,13 @@ import {
 } from '../server/desktopGrants.ts';
 import type { Driver } from '../server/driver.ts';
 import { Messaging } from '../server/messaging.ts';
+import {
+  initialState as initialStreamState,
+  pendingRequestRevision,
+  pendingRequiresBiometric,
+  publicState as publicStreamState,
+  reduce as reduceStreamLine,
+} from '../server/streamState.ts';
 
 const dirs: string[] = [];
 const bridges: DesktopBridgeServer[] = [];
@@ -2747,5 +2756,131 @@ describe('Embodied Desktop Phase 2: Focus escalation, Tier-0 scripting & Honest 
     const evidence = controller.getReviewEvidence('sess-story');
     expect(evidence.entries).toHaveLength(5);
     expect(JSON.stringify(evidence)).not.toContain(PNG_B64);
+
+    // 4. clearSession cleans up storyboard records and cached elements for that session only
+    controller.clearSession('sess-story');
+    expect(controller.storyboard.list('sess-story')).toHaveLength(0);
+    expect(controller.getReviewEvidence('sess-story').entries).toHaveLength(0);
+  });
+
+  it('enforces tight scriptingOutput contract, deep recursive secret redaction, and rejects unbounded/invalid payloads', () => {
+    // Plain string with Bearer token & URL credentials
+    expect(
+      sanitizeScriptingOutput('Tab https://alice:hunter2@example.com/app Bearer supersecretbearer12345'),
+    ).toBe('Tab https://[redacted]@example.com/app [redacted]');
+
+    // Array of strings (e.g. finder_selection) with embedded sk- key
+    expect(
+      sanitizeScriptingOutput(['/Users/oskar/notes.md', 'sk-1234567890abcdef1234567890']),
+    ).toEqual(['/Users/oskar/notes.md', '[redacted]']);
+
+    // Shallow object with array of shallow records (e.g. notes_list / calendar_today)
+    const sanitizedNotes = sanitizeScriptingOutput({
+      source: 'Notes',
+      items: [
+        {
+          title: 'Sprint Plan ghp_1234567890abcdef1234567890',
+          api_key: 'plain-key-should-redact',
+          pinned: true,
+          count: 3,
+        },
+      ],
+    });
+    expect(sanitizedNotes).toEqual({
+      source: 'Notes',
+      items: [
+        {
+          title: 'Sprint Plan [redacted]',
+          api_key: '[redacted]',
+          pinned: true,
+          count: 3,
+        },
+      ],
+    });
+
+    // Rejects deeply nested objects, non-finite numbers, oversized arrays, and oversized byte payloads
+    expect(() => sanitizeScriptingOutput({ a: { nested: { deep: 'bad' } } })).toThrow(DesktopControlError);
+    expect(() => sanitizeScriptingOutput({ bad: Number.NaN })).toThrow(DesktopControlError);
+    expect(() => sanitizeScriptingOutput(Array.from({ length: 101 }, (_, i) => `item-${i}`))).toThrow(
+      DesktopControlError,
+    );
+    expect(() =>
+      sanitizeScriptingOutput(
+        Array.from({ length: 20 }, () => 'x'.repeat(Math.ceil(MAX_SCRIPTING_OUTPUT_BYTES / 10))),
+      ),
+    ).toThrow(DesktopControlError);
+  });
+
+  it('sets PendingRequest.requiresBiometric for irreversible/Always-Confirm desktop approvals and binds it into revision', () => {
+    const s = initialStreamState();
+    const now = 1_700_000_800_000;
+
+    // 1. Irreversible external desktop_act permission sets requiresBiometric: true
+    reduceStreamLine(s, {
+      t: now,
+      dir: 'out',
+      msg: {
+        type: 'control_request',
+        request_id: 'req-bio-1',
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'mcp__superspace__desktop_act',
+          input: {
+            grantId: 'dgrant-1',
+            actions: [{ type: 'request_focus_escalation', action: 'click', x: 10, y: 20, summary: 'Click Filter' }],
+          },
+        },
+      },
+    });
+    const req1 = publicStreamState(s).pending.find((p) => p.requestId === 'req-bio-1');
+    expect(req1).toBeDefined();
+    expect(req1?.requiresBiometric).toBe(true);
+    expect(JSON.parse(JSON.stringify(req1))).toMatchObject({ requiresBiometric: true });
+
+    // Revision hash changes when requiresBiometric flips
+    const revTrue = pendingRequestRevision(s.runnerIncarnation, { ...req1!, requiresBiometric: true });
+    const revFalse = pendingRequestRevision(s.runnerIncarnation, { ...req1!, requiresBiometric: false });
+    expect(revTrue).not.toBe(revFalse);
+    expect(req1?.revision).toBe(revTrue);
+
+    // 2. Non-destructive read-only scripting action does NOT require biometric
+    reduceStreamLine(s, {
+      t: now + 10,
+      dir: 'out',
+      msg: {
+        type: 'control_request',
+        request_id: 'req-bio-2',
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'mcp__superspace__desktop_act',
+          input: {
+            grantId: 'dgrant-1',
+            actions: [{ type: 'scripting', op: 'safari_current_tab', summary: 'Read current tab' }],
+          },
+        },
+      },
+    });
+    const req2 = publicStreamState(s).pending.find((p) => p.requestId === 'req-bio-2');
+    expect(req2).toBeDefined();
+    expect(req2?.requiresBiometric).toBeUndefined();
+    expect(pendingRequiresBiometric(req2!)).toBe(false);
+
+    // 3. Explicit requires_biometric flag or desktop grant escalation sets requiresBiometric: true
+    reduceStreamLine(s, {
+      t: now + 20,
+      dir: 'out',
+      msg: {
+        type: 'control_request',
+        request_id: 'req-bio-3',
+        request: {
+          subtype: 'can_use_tool',
+          tool_name: 'desktop_grant_escalation',
+          requires_biometric: true,
+          input: { grantId: 'dgrant-1', allowFocusEscalation: true },
+        },
+      },
+    });
+    const req3 = publicStreamState(s).pending.find((p) => p.requestId === 'req-bio-3');
+    expect(req3?.requiresBiometric).toBe(true);
   });
 });

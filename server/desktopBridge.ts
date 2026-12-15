@@ -34,6 +34,10 @@ import type {
   DesktopPosture,
   DesktopReversibility,
   DesktopScriptingOp,
+  DesktopScriptingOutput,
+  DesktopScriptingPrimitive,
+  DesktopScriptingRecord,
+  DesktopStoryboardClassification,
   DesktopStoryboardEntry,
   DesktopStoryboardKind,
   DesktopTargetInfo,
@@ -263,7 +267,7 @@ export interface DesktopBridgeActResult {
   changed?: boolean;
   assertionPassed?: boolean;
   /** Structured read-only output returned by Tier-0 `scripting` operations. */
-  scriptingOutput?: unknown;
+  scriptingOutput?: DesktopScriptingOutput;
 }
 
 /** Injectable driver contract for `DesktopAgentController` (implemented by `DesktopBridgeServer` and unit-test mocks). */
@@ -606,7 +610,8 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
         ? obj.summaries.filter((s): s is string => typeof s === 'string')
         : [];
       const error = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : undefined;
-      const scriptingOutput = obj.scriptingOutput !== undefined ? obj.scriptingOutput : obj.output;
+      const scriptingOutput =
+        obj.scriptingOutput !== undefined ? sanitizeScriptingOutput(obj.scriptingOutput) : undefined;
       return {
         ...(typeof obj.ok === 'boolean' ? { ok: obj.ok } : {}),
         executedCount: rawExecuted,
@@ -843,6 +848,150 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
   }
 }
 
+// ---- Tier-0 Scripting Output Sanitizer & Recursive Secret Redaction --------------------
+
+export const MAX_SCRIPTING_OUTPUT_BYTES = 32 * 1024;
+export const MAX_SCRIPTING_STRING_CHARS = 4_096;
+export const MAX_SCRIPTING_ARRAY_ITEMS = 100;
+export const MAX_SCRIPTING_OBJECT_KEYS = 32;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeScriptingString(raw: string): string {
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if ((c >= 0x20 && c !== 0x7f) || c === 0x09 || c === 0x0a) cleaned += raw[i];
+  }
+  const redacted = redactLiveOutputText(cleaned);
+  return redacted.length > MAX_SCRIPTING_STRING_CHARS
+    ? `${redacted.slice(0, MAX_SCRIPTING_STRING_CHARS - 1)}…`
+    : redacted;
+}
+
+function sanitizeScriptingPrimitive(value: unknown): DesktopScriptingPrimitive {
+  if (typeof value === 'string') return sanitizeScriptingString(value);
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new DesktopControlError(
+        502,
+        'Desktop scriptingOutput contained a non-finite number.',
+        'invalid_scripting_output',
+      );
+    }
+    return value;
+  }
+  if (typeof value === 'boolean' || value === null) return value;
+  throw new DesktopControlError(
+    502,
+    'Desktop scriptingOutput contained an unsupported nested or non-JSON value.',
+    'invalid_scripting_output',
+  );
+}
+
+function sanitizeScriptingRecord(raw: unknown): DesktopScriptingRecord {
+  if (!isPlainRecord(raw)) {
+    throw new DesktopControlError(
+      502,
+      'Desktop scriptingOutput record must be a plain object.',
+      'invalid_scripting_output',
+    );
+  }
+  const keys = Object.keys(raw);
+  if (keys.length > MAX_SCRIPTING_OBJECT_KEYS) {
+    throw new DesktopControlError(
+      502,
+      `Desktop scriptingOutput record exceeds ${MAX_SCRIPTING_OBJECT_KEYS} keys.`,
+      'invalid_scripting_output',
+    );
+  }
+  const keyRedacted = redactStructuredSecrets(raw, { scrubJsonStrings: true, inOutput: true });
+  if (!isPlainRecord(keyRedacted)) {
+    throw new DesktopControlError(502, 'Desktop scriptingOutput failed redaction.', 'invalid_scripting_output');
+  }
+  const out: DesktopScriptingRecord = {};
+  for (const [k, v] of Object.entries(keyRedacted)) {
+    const safeKey = sanitizeScriptingString(k).slice(0, 80);
+    if (!safeKey) continue;
+    out[safeKey] = sanitizeScriptingPrimitive(v);
+  }
+  return out;
+}
+
+function sanitizeScriptingArray(raw: unknown[]): DesktopScriptingPrimitive[] | DesktopScriptingRecord[] {
+  if (raw.length > MAX_SCRIPTING_ARRAY_ITEMS) {
+    throw new DesktopControlError(
+      502,
+      `Desktop scriptingOutput array exceeds ${MAX_SCRIPTING_ARRAY_ITEMS} items.`,
+      'invalid_scripting_output',
+    );
+  }
+  if (raw.length === 0) return [];
+  const firstIsRecord = isPlainRecord(raw[0]);
+  if (firstIsRecord) {
+    return raw.map((item) => sanitizeScriptingRecord(item));
+  }
+  return raw.map((item) => sanitizeScriptingPrimitive(item));
+}
+
+/**
+ * Validates and recursively redacts Tier-0 `scriptingOutput` payloads against a tight JSON-safe
+ * contract (string, array of primitives/shallow records, or shallow object of primitives/arrays)
+ * with strict size, item, key, and depth bounds.
+ */
+export function sanitizeScriptingOutput(raw: unknown): DesktopScriptingOutput {
+  let sanitized: DesktopScriptingOutput;
+  if (typeof raw === 'string') {
+    sanitized = sanitizeScriptingString(raw);
+  } else if (Array.isArray(raw)) {
+    sanitized = sanitizeScriptingArray(raw);
+  } else if (isPlainRecord(raw)) {
+    const keys = Object.keys(raw);
+    if (keys.length > MAX_SCRIPTING_OBJECT_KEYS) {
+      throw new DesktopControlError(
+        502,
+        `Desktop scriptingOutput object exceeds ${MAX_SCRIPTING_OBJECT_KEYS} keys.`,
+        'invalid_scripting_output',
+      );
+    }
+    const keyRedacted = redactStructuredSecrets(raw, { scrubJsonStrings: true, inOutput: true });
+    if (!isPlainRecord(keyRedacted)) {
+      throw new DesktopControlError(502, 'Desktop scriptingOutput failed redaction.', 'invalid_scripting_output');
+    }
+    const out: Record<string, DesktopScriptingPrimitive | DesktopScriptingPrimitive[] | DesktopScriptingRecord[]> = {};
+    for (const [k, v] of Object.entries(keyRedacted)) {
+      const safeKey = sanitizeScriptingString(k).slice(0, 80);
+      if (!safeKey) continue;
+      if (Array.isArray(v)) {
+        out[safeKey] = sanitizeScriptingArray(v);
+      } else {
+        out[safeKey] = sanitizeScriptingPrimitive(v);
+      }
+    }
+    sanitized = out;
+  } else {
+    throw new DesktopControlError(
+      502,
+      'Desktop scriptingOutput must be a string, array of primitives/records, or shallow object.',
+      'invalid_scripting_output',
+    );
+  }
+
+  const encodedBytes = Buffer.byteLength(JSON.stringify(sanitized), 'utf8');
+  if (encodedBytes > MAX_SCRIPTING_OUTPUT_BYTES) {
+    throw new DesktopControlError(
+      502,
+      `Desktop scriptingOutput exceeds ${MAX_SCRIPTING_OUTPUT_BYTES} bytes.`,
+      'invalid_scripting_output',
+    );
+  }
+  return sanitized;
+}
+
 // ---- Honest Desktop Storyboard Store & AX Diff Summaries -------------------------------
 
 export const MAX_STORYBOARD_ENTRIES_PER_SESSION = 50;
@@ -943,6 +1092,10 @@ export class DesktopStoryboardStore {
         ? scrubDesktopText(entry.id, 64)
         : `dstory-${randomUUID().slice(0, 12)}`;
     const appName = scrubDesktopText(String(entry.appName ?? ''), 120) || 'App';
+    const bundleId =
+      typeof entry.bundleId === 'string' && entry.bundleId.trim()
+        ? scrubDesktopText(entry.bundleId, 160)
+        : undefined;
     const summary = scrubDesktopText(String(entry.summary ?? ''), 240);
     const frameId =
       typeof entry.frameId === 'string' && entry.frameId.trim()
@@ -952,6 +1105,14 @@ export class DesktopStoryboardStore {
       typeof entry.axDiffSummary === 'string' && entry.axDiffSummary.trim()
         ? scrubDesktopText(entry.axDiffSummary, MAX_AX_DIFF_SUMMARY_CHARS)
         : undefined;
+    const actionType =
+      typeof entry.actionType === 'string' && entry.actionType.trim()
+        ? scrubDesktopText(entry.actionType, 40)
+        : undefined;
+    const operation =
+      typeof entry.operation === 'string' && entry.operation.trim()
+        ? scrubDesktopText(entry.operation, 40)
+        : undefined;
 
     const stored: DesktopStoryboardEntry = {
       id,
@@ -960,7 +1121,22 @@ export class DesktopStoryboardStore {
       at: typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : Date.now(),
       kind: entry.kind,
       reversibility: entry.reversibility,
+      ...(entry.classification !== undefined ? { classification: entry.classification } : {}),
       appName,
+      ...(bundleId !== undefined ? { bundleId } : {}),
+      ...(entry.posture !== undefined ? { posture: entry.posture } : {}),
+      ...(actionType !== undefined ? { actionType } : {}),
+      ...(operation !== undefined ? { operation } : {}),
+      ...(typeof entry.executedCount === 'number' && Number.isInteger(entry.executedCount) && entry.executedCount >= 0
+        ? { executedCount: entry.executedCount }
+        : {}),
+      ...(typeof entry.elementCount === 'number' && Number.isInteger(entry.elementCount) && entry.elementCount >= 0
+        ? { elementCount: entry.elementCount }
+        : {}),
+      ...(typeof entry.hasScreenshot === 'boolean' ? { hasScreenshot: entry.hasScreenshot } : {}),
+      ...(typeof entry.imageBytes === 'number' && Number.isInteger(entry.imageBytes) && entry.imageBytes >= 0
+        ? { imageBytes: entry.imageBytes }
+        : {}),
       summary,
       ...(frameId !== undefined ? { frameId } : {}),
       ...(axDiffSummary !== undefined ? { axDiffSummary } : {}),
@@ -992,6 +1168,49 @@ export class DesktopStoryboardStore {
     return ring ? ring.map((e) => ({ ...e })) : [];
   }
 
+  /**
+   * Builds strictly host-owned desktop verification evidence for blind cross-model review.
+   * NEVER copies agent-authored prose (`entry.summary`, `action.text`, callout `label`) into the
+   * evidence packet, and enforces an optional `maxTimestampMs` upper bound for checkpoint audits.
+   */
+  buildEvidenceForBlindReview(
+    sessionId: string,
+    opts?: { maxTimestampMs?: number },
+  ): HostDesktopReviewEvidence {
+    const maxTs =
+      typeof opts?.maxTimestampMs === 'number' && Number.isFinite(opts.maxTimestampMs)
+        ? opts.maxTimestampMs
+        : undefined;
+    const entries = this.list(sessionId)
+      .filter((e) => (maxTs !== undefined ? e.at <= maxTs : true))
+      .map((e) => {
+        const classification: DesktopStoryboardClassification =
+          e.classification ??
+          (e.reversibility === 'irreversible_external' ? 'irreversible_external' : 'observation');
+        const axDiff = e.axDiffSummary ? scrubDesktopText(e.axDiffSummary, MAX_AX_DIFF_SUMMARY_CHARS) : undefined;
+        return {
+          at: e.at,
+          kind: e.kind,
+          reversibility: e.reversibility,
+          classification,
+          appName: scrubDesktopText(e.appName, 120) || 'App',
+          ...(e.bundleId ? { bundleId: scrubDesktopText(e.bundleId, 160) } : {}),
+          ...(e.posture ? { posture: e.posture } : {}),
+          actionType: e.actionType ? scrubDesktopText(e.actionType, 40) : e.kind === 'observation' ? 'observe' : 'act',
+          ...(e.operation ? { operation: scrubDesktopText(e.operation, 40) } : {}),
+          executedCount: e.executedCount ?? (e.kind === 'observation' ? 0 : e.ok ? 1 : 0),
+          ...(e.elementCount !== undefined ? { elementCount: e.elementCount } : {}),
+          ...(e.frameId ? { frameId: scrubDesktopText(e.frameId, 120) } : {}),
+          ...(e.hasScreenshot !== undefined ? { hasScreenshot: e.hasScreenshot } : {}),
+          ...(e.imageBytes !== undefined ? { imageBytes: e.imageBytes } : {}),
+          ...(axDiff ? { axDiffSummary: axDiff } : {}),
+          outcome: (e.ok ? 'ok' : 'failed') as 'ok' | 'failed',
+          ok: e.ok,
+        };
+      });
+    return { entries };
+  }
+
   clear(sessionId: string): void {
     const clean = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!clean) return;
@@ -1009,9 +1228,15 @@ export interface DesktopTargetListEntry extends DesktopTargetInfo {
 }
 
 interface CachedObserveElements {
+  sessionId: string;
   frameId: string;
   capturedAt: number;
   byN: Map<number, DesktopElementRef>;
+}
+
+interface TrackedGrantElements {
+  sessionId: string;
+  elements: DesktopElementRef[];
 }
 
 export interface DesktopAgentControllerOptions {
@@ -1036,21 +1261,59 @@ function hasElementRefAction(actions: DesktopActionSpec[]): boolean {
 function storyboardMetaForAction(action: DesktopActionSpec): {
   kind: DesktopStoryboardKind;
   reversibility: DesktopReversibility;
+  classification: DesktopStoryboardClassification;
+  operation?: string;
 } {
   switch (action.type) {
     case 'el_press':
     case 'el_type':
     case 'el_focus':
     case 'scroll':
+      return {
+        kind: 'external_action',
+        reversibility: 'irreversible_external',
+        classification: 'irreversible_external',
+      };
     case 'request_focus_escalation':
-      return { kind: 'external_action', reversibility: 'irreversible_external' };
+      return {
+        kind: 'external_action',
+        reversibility: 'irreversible_external',
+        classification: 'irreversible_external',
+        operation: action.action,
+      };
     case 'callout':
+      return {
+        kind: 'observation',
+        reversibility: 'none',
+        classification: 'non_destructive',
+        operation: action.kind,
+      };
     case 'wait':
+      return {
+        kind: 'observation',
+        reversibility: 'none',
+        classification: 'non_destructive',
+      };
     case 'scripting':
+      return {
+        kind: 'observation',
+        reversibility: 'none',
+        classification: 'observation',
+        operation: action.op,
+      };
     case 'assert_text':
     case 'wait_for_change':
-      return { kind: 'observation', reversibility: 'none' };
+      return {
+        kind: 'observation',
+        reversibility: 'none',
+        classification: 'observation',
+      };
   }
+}
+
+function approxImageBytes(image?: ToolAnswerImage): number {
+  if (!image?.data) return 0;
+  return Math.floor((image.data.length * 3) / 4);
 }
 
 function storyboardSummaryForAction(action: DesktopActionSpec): string {
@@ -1075,7 +1338,7 @@ export class DesktopAgentController {
   readonly storyboard: DesktopStoryboardStore;
   private readonly nowFn: () => number;
   private readonly observedElements = new Map<string, CachedObserveElements>();
-  private readonly previousElementsByGrant = new Map<string, DesktopElementRef[]>();
+  private readonly previousElementsByGrant = new Map<string, TrackedGrantElements>();
 
   constructor(opts: DesktopAgentControllerOptions) {
     this.grants = opts.grants;
@@ -1087,22 +1350,27 @@ export class DesktopAgentController {
 
   /**
    * Returns strictly host-recorded desktop verification evidence for blind cross-model audits.
-   * Contains ZERO builder prose and ZERO binary screenshot bytes; every string is scrubbed.
+   * Contains ZERO builder prose and ZERO binary screenshot bytes; supports optional `maxTimestampMs`
+   * upper bound for checkpoint-scoped reviews.
    */
-  getReviewEvidence(sessionId: string): HostDesktopReviewEvidence {
-    const entries = this.storyboard.list(sessionId).map((e) => {
-      const axDiff = e.axDiffSummary ? scrubDesktopText(e.axDiffSummary, MAX_AX_DIFF_SUMMARY_CHARS) : undefined;
-      return {
-        at: e.at,
-        kind: e.kind,
-        reversibility: e.reversibility,
-        appName: scrubDesktopText(e.appName, 120) || 'App',
-        summary: scrubDesktopText(e.summary, 200),
-        ...(axDiff ? { axDiffSummary: axDiff } : {}),
-        ok: e.ok,
-      };
-    });
-    return { entries };
+  getReviewEvidence(
+    sessionId: string,
+    opts?: { maxTimestampMs?: number },
+  ): HostDesktopReviewEvidence {
+    return this.storyboard.buildEvidenceForBlindReview(sessionId, opts);
+  }
+
+  /** Clears storyboard records and cached AX element snapshots for a deleted session. */
+  clearSession(sessionId: string): void {
+    const clean = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!clean) return;
+    this.storyboard.clear(clean);
+    for (const [grantId, entry] of this.observedElements) {
+      if (entry.sessionId === clean) this.observedElements.delete(grantId);
+    }
+    for (const [grantId, entry] of this.previousElementsByGrant) {
+      if (entry.sessionId === clean) this.previousElementsByGrant.delete(grantId);
+    }
   }
 
   async targets(
@@ -1212,12 +1480,15 @@ export class DesktopAgentController {
 
     const elements = parseElements(res.elements);
     const includeElements = input.includeElements !== false;
-    const prevElements = includeElements ? this.previousElementsByGrant.get(grant.id) : undefined;
+    const prevElements = includeElements ? this.previousElementsByGrant.get(grant.id)?.elements : undefined;
     const axDiffSummary = includeElements ? computeAxDiffSummary(prevElements, elements) : undefined;
     if (includeElements) {
-      this.rememberElementsForDiff(grant.id, elements);
+      this.rememberElementsForDiff(sessionId, grant.id, elements);
     }
-    this.cacheObservedElements(grant.id, res.fence.frameId, elements);
+    this.cacheObservedElements(sessionId, grant.id, res.fence.frameId, elements);
+
+    const images = res.image ? sanitizeToolAnswerImages([res.image]) : [];
+    const imageBytes = approxImageBytes(images[0]);
 
     this.storyboard.record({
       sessionId,
@@ -1225,14 +1496,20 @@ export class DesktopAgentController {
       at: this.nowFn(),
       kind: 'observation',
       reversibility: 'none',
+      classification: 'observation',
       appName: grant.appName,
+      ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
+      posture: grant.posture,
+      actionType: 'observe',
+      executedCount: 0,
+      elementCount: elements.length,
+      hasScreenshot: images.length > 0,
+      imageBytes,
       summary: `Observed ${grant.appName} (${elements.length} elements)`,
       frameId: res.fence.frameId,
       ...(axDiffSummary ? { axDiffSummary } : {}),
       ok: true,
     });
-
-    const images = res.image ? sanitizeToolAnswerImages([res.image]) : [];
     const payload: Record<string, unknown> = {
       grantId: grant.id,
       deviceId: grant.deviceId,
@@ -1303,7 +1580,7 @@ export class DesktopAgentController {
 
     let lastResult: DesktopBridgeActResult | undefined;
     const completedSummaries: string[] = [];
-    const scriptingOutputs: Array<{ op: DesktopScriptingOp; output: unknown }> = [];
+    const scriptingOutputs: Array<{ op: DesktopScriptingOp; output: DesktopScriptingOutput }> = [];
 
     const buildCancelledAnswer = (reason: string): ToolAnswer => ({
       text: JSON.stringify(
@@ -1377,7 +1654,15 @@ export class DesktopAgentController {
           at: this.nowFn(),
           kind: stepMeta.kind,
           reversibility: stepMeta.reversibility,
+          classification: stepMeta.classification,
           appName: grant.appName,
+          ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
+          posture: effectivePosture,
+          actionType: step.type,
+          ...(stepMeta.operation ? { operation: stepMeta.operation } : {}),
+          executedCount: 0,
+          hasScreenshot: false,
+          imageBytes: 0,
           summary: storyboardSummaryForAction(step),
           ok: false,
         });
@@ -1437,11 +1722,14 @@ export class DesktopAgentController {
           }
           failureElements = stepResult?.elements ? parseElements(stepResult.elements) : undefined;
           if (failureElements) {
-            failureAxDiff = computeAxDiffSummary(this.previousElementsByGrant.get(grant.id), failureElements);
-            this.rememberElementsForDiff(grant.id, failureElements);
+            failureAxDiff = computeAxDiffSummary(
+              this.previousElementsByGrant.get(grant.id)?.elements,
+              failureElements,
+            );
+            this.rememberElementsForDiff(sessionId, grant.id, failureElements);
           }
           if (failureFence && failureElements) {
-            this.cacheObservedElements(grant.id, failureFence.frameId, failureElements);
+            this.cacheObservedElements(sessionId, grant.id, failureFence.frameId, failureElements);
           }
           const imgs = stepResult?.image ? sanitizeToolAnswerImages([stepResult.image]) : [];
           if (imgs.length > 0) failureImages = imgs;
@@ -1453,7 +1741,16 @@ export class DesktopAgentController {
           at: this.nowFn(),
           kind: stepMeta.kind,
           reversibility: stepMeta.reversibility,
+          classification: stepMeta.classification,
           appName: grant.appName,
+          ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
+          posture: effectivePosture,
+          actionType: step.type,
+          ...(stepMeta.operation ? { operation: stepMeta.operation } : {}),
+          executedCount: 0,
+          ...(failureElements ? { elementCount: failureElements.length } : {}),
+          hasScreenshot: Boolean(failureImages && failureImages.length > 0),
+          imageBytes: approxImageBytes(failureImages?.[0]),
           summary: storyboardSummaryForAction(step),
           ...(failureFence?.frameId ? { frameId: failureFence.frameId } : {}),
           ...(failureAxDiff ? { axDiffSummary: failureAxDiff } : {}),
@@ -1484,6 +1781,9 @@ export class DesktopAgentController {
 
       let stepAxDiff: string | undefined;
       let stepFrameId: string | undefined;
+      let stepElementCount: number | undefined;
+      let stepImageBytes = 0;
+      let stepHasScreenshot = false;
       if (
         !input.isCancelled?.() &&
         this.grants.getById(grant.id, this.nowFn())?.sessionId === sessionId
@@ -1494,16 +1794,24 @@ export class DesktopAgentController {
         }
         if (stepResult.elements) {
           const parsedStepElements = parseElements(stepResult.elements);
-          stepAxDiff = computeAxDiffSummary(this.previousElementsByGrant.get(grant.id), parsedStepElements);
-          this.rememberElementsForDiff(grant.id, parsedStepElements);
+          stepElementCount = parsedStepElements.length;
+          stepAxDiff = computeAxDiffSummary(
+            this.previousElementsByGrant.get(grant.id)?.elements,
+            parsedStepElements,
+          );
+          this.rememberElementsForDiff(sessionId, grant.id, parsedStepElements);
+        }
+        if (stepResult.image) {
+          const imgs = sanitizeToolAnswerImages([stepResult.image]);
+          if (imgs.length > 0) {
+            stepHasScreenshot = true;
+            stepImageBytes = approxImageBytes(imgs[0]);
+          }
         }
       }
 
       if (step.type === 'scripting' && stepResult.scriptingOutput !== undefined) {
-        const safeOutput = redactStructuredSecrets(stepResult.scriptingOutput, {
-          scrubJsonStrings: true,
-          inOutput: true,
-        });
+        const safeOutput = sanitizeScriptingOutput(stepResult.scriptingOutput);
         scriptingOutputs.push({ op: step.op, output: safeOutput });
       }
 
@@ -1513,7 +1821,16 @@ export class DesktopAgentController {
         at: this.nowFn(),
         kind: stepMeta.kind,
         reversibility: stepMeta.reversibility,
+        classification: stepMeta.classification,
         appName: grant.appName,
+        ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
+        posture: effectivePosture,
+        actionType: step.type,
+        ...(stepMeta.operation ? { operation: stepMeta.operation } : {}),
+        executedCount: 1,
+        ...(stepElementCount !== undefined ? { elementCount: stepElementCount } : {}),
+        hasScreenshot: stepHasScreenshot,
+        imageBytes: stepImageBytes,
         summary: storyboardSummaryForAction(step),
         ...(stepFrameId ? { frameId: stepFrameId } : {}),
         ...(stepAxDiff ? { axDiffSummary: stepAxDiff } : {}),
@@ -1537,7 +1854,7 @@ export class DesktopAgentController {
 
     const elements = lastResult?.elements ? parseElements(lastResult.elements) : undefined;
     if (lastResult?.fence && elements) {
-      this.cacheObservedElements(grant.id, lastResult.fence.frameId, elements);
+      this.cacheObservedElements(sessionId, grant.id, lastResult.fence.frameId, elements);
     }
 
     const images = lastResult?.image ? sanitizeToolAnswerImages([lastResult.image]) : [];
@@ -1594,19 +1911,25 @@ export class DesktopAgentController {
     }
   }
 
-  private rememberElementsForDiff(grantId: string, elements: DesktopElementRef[]): void {
+  private rememberElementsForDiff(sessionId: string, grantId: string, elements: DesktopElementRef[]): void {
     this.previousElementsByGrant.delete(grantId);
-    this.previousElementsByGrant.set(grantId, elements);
+    this.previousElementsByGrant.set(grantId, { sessionId, elements });
     if (this.previousElementsByGrant.size > MAX_TRACKED_ELEMENT_GRANTS) {
       const oldest = this.previousElementsByGrant.keys().next().value;
       if (oldest !== undefined) this.previousElementsByGrant.delete(oldest);
     }
   }
 
-  private cacheObservedElements(grantId: string, frameId: string, elements: DesktopElementRef[]): void {
+  private cacheObservedElements(
+    sessionId: string,
+    grantId: string,
+    frameId: string,
+    elements: DesktopElementRef[],
+  ): void {
     const byN = new Map<number, DesktopElementRef>();
     for (const el of elements) byN.set(el.n, el);
     this.observedElements.set(grantId, {
+      sessionId,
       frameId,
       capturedAt: this.nowFn(),
       byN,

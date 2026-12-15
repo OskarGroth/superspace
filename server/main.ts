@@ -1543,15 +1543,21 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
     turn !== undefined
       ? checkpointDiff(meta.cwd, id, turn).catch(() => undefined)
       : changesIn(meta.cwd).catch(() => undefined),
-    turn === undefined ? listCheckpoints(meta.cwd, id).catch(() => undefined) : Promise.resolve(undefined),
+    listCheckpoints(meta.cwd, id).catch(() => undefined),
   ]);
-  const latestCheckpointTurn = cpList?.checkpoints?.length ? cpList.checkpoints[cpList.checkpoints.length - 1]!.turn : undefined;
+  const checkpoints = cpList?.checkpoints ?? [];
+  const latestCheckpointTurn = checkpoints.length ? checkpoints[checkpoints.length - 1]!.turn : undefined;
   return {
     title: loaded.title,
     entries: loaded.entries,
     changes,
     latestCheckpointTurn,
     checkpointChanges: (t) => checkpointDiff(meta.cwd, id, t).catch(() => undefined),
+    checkpointCreatedAt: async (t) => checkpoints.find((c) => c.turn === t)?.createdAt,
+    desktopEvidence: (opts) => {
+      const ev = desktopAgent.storyboard.buildEvidenceForBlindReview(id, opts);
+      return ev.entries.length > 0 ? ev : undefined;
+    },
     isArchived: (sid) => archive.has(sid),
   };
 }, db);
@@ -2705,7 +2711,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           : (() => {
               throw new DriveError(400, 'Invalid checkpoint turn');
             })();
-    const desktopEvidence = desktopAgent.getReviewEvidence(id);
+    const desktopEvidence = turn === undefined ? desktopAgent.getReviewEvidence(id) : undefined;
     const result = await reviews.startReview({
       sourceId: id,
       targetBackend: backend,
@@ -2713,7 +2719,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       profile,
       clientId,
       by,
-      ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
+      ...(desktopEvidence && desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
     });
     scheduleList(0);
     return json(res, result);
@@ -2797,6 +2803,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     swiftuiHostPreviews.stopSession(id);
     simGrants.revokeForSession(id);
     desktopGrants.revokeSession(id);
+    desktopAgent.clearSession(id);
     orchestration.deleteForSession(id);
     await driver.remove(id, by);
     scheduleList(0);
