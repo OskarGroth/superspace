@@ -32,7 +32,10 @@ import type {
   DesktopDeicticContext,
   DesktopElementRef,
   DesktopFrameFence,
+  DesktopPointResult,
+  DesktopPointSource,
   DesktopPosture,
+  DesktopRemoteRpcEnvelope,
   DesktopReversibility,
   DesktopScriptingOp,
   DesktopScriptingOutput,
@@ -59,6 +62,12 @@ import {
   DesktopSafetyGate,
   isDeniedDesktopTarget,
 } from './desktopGrants.ts';
+import {
+  DEFAULT_GROUNDING_TOLERANCE_PT,
+  queryLocalMlxPointer,
+  sanitizePointInstruction,
+  verifyGroundingWithinTolerance,
+} from './desktopPointer.ts';
 import { scrub } from './handoff.ts';
 import type { HostDesktopReviewEvidence } from './review.ts';
 import { redactLiveOutputText } from './streamState.ts';
@@ -69,6 +78,14 @@ const MAX_BRIDGE_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 3_000;
 const DEFAULT_RPC_TIMEOUT_MS = 10_000;
 const DEFAULT_ACT_TIMEOUT_MS = 15_000;
+const DEFAULT_REMOTE_IDLE_TIMEOUT_MS = 45_000;
+const DEFAULT_REMOTE_POLL_TIMEOUT_MS = 20_000;
+const MAX_REMOTE_POLL_TIMEOUT_MS = 25_000;
+const MAX_REMOTE_QUEUE_ITEMS = 64;
+export const DEFAULT_PEEK_MAX_BYTES = 262_144;
+export const MAX_EPHEMERAL_APPROVAL_CROPS = 16;
+export const EPHEMERAL_APPROVAL_CROP_TTL_MS = 5 * 60_000;
+export const MAX_EPHEMERAL_CROP_BYTES = 262_144;
 const MAX_DECODED_IMAGE_BYTES = Math.floor((MAX_TOOL_ANSWER_IMAGE_BASE64_CHARS * 3) / 4);
 const ALLOWED_IMAGE_MIMES = new Set<ToolAnswerImageMimeType>(['image/png', 'image/jpeg', 'image/webp']);
 const SECURE_ROLE_RE = /AXSecureTextField|secure.*text/i;
@@ -277,6 +294,46 @@ export interface DesktopBridgeActResult {
   yieldCooldownMs?: number;
 }
 
+export interface DesktopBridgePointParams {
+  grantId: string;
+  deviceId: string;
+  instruction: string;
+  frameId?: string;
+  windowId?: number;
+  pid?: number;
+  posture: DesktopPosture;
+}
+
+export interface DesktopBridgePointResult {
+  ok: boolean;
+  frameId: string;
+  x: number;
+  y: number;
+  confidence: number;
+  matchedText?: string;
+  verifiedWithinPt?: boolean;
+  source: 'vision_ocr' | 'ax_fallback';
+}
+
+export interface DesktopBridgePeekParams {
+  grantId: string;
+  deviceId: string;
+  posture: DesktopPosture;
+  windowId?: number;
+  pid?: number;
+  maxBytes?: number;
+}
+
+export interface DesktopBridgePeekResult {
+  ok: boolean;
+  frameId: string;
+  mimeType: ToolAnswerImageMimeType;
+  data: Buffer;
+  bytes: number;
+  width?: number;
+  height?: number;
+}
+
 /** Injectable driver contract for `DesktopAgentController` (implemented by `DesktopBridgeServer` and unit-test mocks). */
 export interface DesktopBridgeDriver {
   connectedClients(): DesktopConnectedClientInfo[];
@@ -284,6 +341,8 @@ export interface DesktopBridgeDriver {
   listTargets(deviceId?: string): Promise<DesktopTargetInfo[]>;
   observe(params: DesktopBridgeObserveParams): Promise<DesktopBridgeObserveResult>;
   act(params: DesktopBridgeActParams): Promise<DesktopBridgeActResult>;
+  point?(params: DesktopBridgePointParams): Promise<DesktopBridgePointResult>;
+  peek?(params: DesktopBridgePeekParams): Promise<DesktopBridgePeekResult>;
 }
 
 interface PendingRpc {
@@ -293,12 +352,65 @@ interface PendingRpc {
 }
 
 interface ConnectedDesktopClient {
+  transport: 'unix';
   deviceId: string;
   socket: Socket;
   connectedAt: number;
   capabilities: DesktopBridgeCapabilities;
   pending: Map<string, PendingRpc>;
   disconnectNotified?: boolean;
+}
+
+interface ConnectedRemoteClient {
+  transport: 'remote';
+  deviceId: string;
+  remoteToken: string;
+  connectedAt: number;
+  lastSeenAt: number;
+  idleTimeoutMs: number;
+  capabilities: DesktopBridgeCapabilities;
+  pending: Map<string, PendingRpc>;
+  queue: DesktopRemoteRpcEnvelope[];
+  pollWaiter?: {
+    resolve: (messages: DesktopRemoteRpcEnvelope[]) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  idleTimer?: ReturnType<typeof setTimeout>;
+  disconnectNotified?: boolean;
+}
+
+type AnyDesktopClient = ConnectedDesktopClient | ConnectedRemoteClient;
+
+export interface RegisterRemoteDesktopClientInput {
+  deviceId: string;
+  capabilities?: unknown;
+  idleTimeoutMs?: number;
+}
+
+export interface RegisterRemoteDesktopClientResult {
+  ok: true;
+  deviceId: string;
+  remoteToken: string;
+  pollTimeoutMs: number;
+  expiresAt: number;
+}
+
+export interface PollRemoteDesktopClientInput {
+  deviceId: string;
+  remoteToken: string;
+  timeoutMs?: number;
+  capabilities?: unknown;
+}
+
+export interface RespondRemoteDesktopClientInput {
+  deviceId: string;
+  remoteToken: string;
+  reqId: string;
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+  status?: number;
+  code?: string;
 }
 
 function parseCapabilities(raw: unknown): DesktopBridgeCapabilities {
@@ -460,11 +572,14 @@ export interface DesktopBridgeServerOptions {
   handshakeTimeoutMs?: number;
   rpcTimeoutMs?: number;
   actTimeoutMs?: number;
+  remoteIdleTimeoutMs?: number;
   onDeviceDisconnect?: (deviceId: string) => void;
 }
 
 /**
- * Dedicated local Unix domain socket RPC server for macOS Embodied Desktop execution.
+ * Dedicated execution RPC server for macOS Embodied Desktop supporting BOTH:
+ * - local token-authenticated `0700` Unix domain socket (`desktop-exec.sock`), and
+ * - dedicated device-bound Tailscale authenticated remote RPC (`register`/`poll`/`respond`).
  * Completely independent from `ClientDeviceRegistry` SSE presentation broadcasts.
  */
 export class DesktopBridgeServer implements DesktopBridgeDriver {
@@ -476,9 +591,11 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
   private readonly handshakeTimeoutMs: number;
   private readonly rpcTimeoutMs: number;
   private readonly actTimeoutMs: number;
+  private readonly remoteIdleTimeoutMs: number;
   private readonly onDeviceDisconnect?: (deviceId: string) => void;
   private server?: Server;
   private readonly clients = new Map<string, ConnectedDesktopClient>();
+  private readonly remoteClients = new Map<string, ConnectedRemoteClient>();
   private readonly activeSockets = new Set<Socket>();
   private closed = false;
 
@@ -492,6 +609,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     this.rpcTimeoutMs = opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.actTimeoutMs = opts.actTimeoutMs ?? DEFAULT_ACT_TIMEOUT_MS;
+    this.remoteIdleTimeoutMs = opts.remoteIdleTimeoutMs ?? DEFAULT_REMOTE_IDLE_TIMEOUT_MS;
     this.onDeviceDisconnect = opts.onDeviceDisconnect;
   }
 
@@ -537,6 +655,10 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       this.disconnectClient(client, new DesktopControlError(503, 'Desktop execution bridge closed.'));
     }
     this.clients.clear();
+    for (const remote of [...this.remoteClients.values()]) {
+      this.disconnectRemoteInternal(remote, new DesktopControlError(503, 'Desktop execution bridge closed.'));
+    }
+    this.remoteClients.clear();
     for (const sock of [...this.activeSockets]) {
       try {
         sock.destroy();
@@ -559,6 +681,10 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       this.disconnectClient(client, new DesktopControlError(503, 'Desktop execution bridge closed.'));
     }
     this.clients.clear();
+    for (const remote of [...this.remoteClients.values()]) {
+      this.disconnectRemoteInternal(remote, new DesktopControlError(503, 'Desktop execution bridge closed.'));
+    }
+    this.remoteClients.clear();
     for (const sock of [...this.activeSockets]) {
       try {
         sock.destroy();
@@ -592,38 +718,304 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
   }
 
   connectedClients(): DesktopConnectedClientInfo[] {
-    return [...this.clients.values()].map((c) => ({
-      deviceId: c.deviceId,
-      connectedAt: c.connectedAt,
-      capabilities: { ...c.capabilities },
-    }));
+    const out: DesktopConnectedClientInfo[] = [];
+    for (const c of this.clients.values()) {
+      if (c.socket.destroyed || c.socket.writableEnded) continue;
+      out.push({
+        deviceId: c.deviceId,
+        connectedAt: c.connectedAt,
+        capabilities: { ...c.capabilities },
+        transport: 'unix',
+      });
+    }
+    for (const r of this.remoteClients.values()) {
+      out.push({
+        deviceId: r.deviceId,
+        connectedAt: r.connectedAt,
+        capabilities: { ...r.capabilities },
+        transport: 'remote',
+      });
+    }
+    return out;
   }
 
   isConnected(deviceId: string): boolean {
     const clean = typeof deviceId === 'string' ? deviceId.trim() : '';
     if (!clean) return false;
     const c = this.clients.get(clean);
-    return Boolean(c && !c.socket.destroyed && !c.socket.writableEnded);
+    if (c && !c.socket.destroyed && !c.socket.writableEnded) return true;
+    return this.remoteClients.has(clean);
+  }
+
+  // ---- Dedicated Device-Bound Tailscale Remote Execution Transport ---------------------
+
+  registerRemoteClient(input: RegisterRemoteDesktopClientInput): RegisterRemoteDesktopClientResult {
+    if (this.closed) {
+      throw new DesktopControlError(503, 'Desktop execution bridge is closed.');
+    }
+    const deviceId = typeof input.deviceId === 'string' ? input.deviceId.trim() : '';
+    if (!DESKTOP_DEVICE_ID_RE.test(deviceId)) {
+      throw new DesktopControlError(400, 'Provide a valid deviceId for remote desktop registration.');
+    }
+
+    const existingUnix = this.clients.get(deviceId);
+    if (existingUnix) {
+      this.disconnectClient(
+        existingUnix,
+        new DesktopControlError(409, `Desktop execution client "${deviceId}" was superseded by a remote registration.`),
+      );
+    }
+    const existingRemote = this.remoteClients.get(deviceId);
+    if (existingRemote) {
+      this.disconnectRemoteInternal(
+        existingRemote,
+        new DesktopControlError(409, `Remote desktop execution client "${deviceId}" was superseded by a newer registration.`),
+      );
+    }
+
+    const now = Date.now();
+    const idleTimeoutMs =
+      typeof input.idleTimeoutMs === 'number' && Number.isFinite(input.idleTimeoutMs)
+        ? Math.max(50, Math.min(5 * 60_000, Math.round(input.idleTimeoutMs)))
+        : this.remoteIdleTimeoutMs;
+    const remoteToken = randomBytes(32).toString('hex');
+
+    const remote: ConnectedRemoteClient = {
+      transport: 'remote',
+      deviceId,
+      remoteToken,
+      connectedAt: now,
+      lastSeenAt: now,
+      idleTimeoutMs,
+      capabilities: parseCapabilities(input.capabilities),
+      pending: new Map(),
+      queue: [],
+    };
+    this.remoteClients.set(deviceId, remote);
+    this.refreshRemoteIdleTimer(remote);
+
+    return {
+      ok: true,
+      deviceId,
+      remoteToken,
+      pollTimeoutMs: DEFAULT_REMOTE_POLL_TIMEOUT_MS,
+      expiresAt: now + idleTimeoutMs,
+    };
+  }
+
+  async pollRemoteClient(
+    input: PollRemoteDesktopClientInput,
+  ): Promise<{ ok: true; messages: DesktopRemoteRpcEnvelope[] }> {
+    const remote = this.requireAuthenticatedRemote(input.deviceId, input.remoteToken);
+    remote.lastSeenAt = Date.now();
+    if (input.capabilities !== undefined) {
+      remote.capabilities = parseCapabilities(input.capabilities);
+    }
+    this.refreshRemoteIdleTimer(remote);
+
+    if (remote.queue.length > 0) {
+      const messages = remote.queue.splice(0, remote.queue.length);
+      return { ok: true, messages };
+    }
+
+    const requestedTimeout =
+      typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs)
+        ? Math.round(input.timeoutMs)
+        : DEFAULT_REMOTE_POLL_TIMEOUT_MS;
+    const timeoutMs = Math.max(20, Math.min(MAX_REMOTE_POLL_TIMEOUT_MS, requestedTimeout));
+
+    // If a previous poll is still parked for this device, release it cleanly.
+    if (remote.pollWaiter) {
+      clearTimeout(remote.pollWaiter.timer);
+      const prev = remote.pollWaiter.resolve;
+      remote.pollWaiter = undefined;
+      prev([]);
+    }
+
+    const messages = await new Promise<DesktopRemoteRpcEnvelope[]>((resolve) => {
+      const timer = setTimeout(() => {
+        if (remote.pollWaiter?.timer === timer) {
+          remote.pollWaiter = undefined;
+        }
+        resolve([]);
+      }, timeoutMs);
+      timer.unref?.();
+      remote.pollWaiter = { resolve, timer };
+    });
+
+    if (this.remoteClients.get(remote.deviceId) === remote) {
+      remote.lastSeenAt = Date.now();
+      this.refreshRemoteIdleTimer(remote);
+    }
+    return { ok: true, messages };
+  }
+
+  respondRemoteClient(input: RespondRemoteDesktopClientInput): { ok: true } {
+    const remote = this.requireAuthenticatedRemote(input.deviceId, input.remoteToken);
+    remote.lastSeenAt = Date.now();
+    this.refreshRemoteIdleTimer(remote);
+
+    const reqId = typeof input.reqId === 'string' ? input.reqId.trim() : '';
+    if (!reqId) {
+      throw new DesktopControlError(400, 'Provide a valid reqId for remote desktop RPC response.');
+    }
+
+    const waiter = remote.pending.get(reqId);
+    if (!waiter) {
+      return { ok: true };
+    }
+    clearTimeout(waiter.timer);
+    remote.pending.delete(reqId);
+
+    if (input.ok === true) {
+      waiter.resolve(input.result);
+    } else {
+      const errMsg =
+        typeof input.error === 'string' && input.error.trim()
+          ? input.error.trim().slice(0, 500)
+          : 'Remote desktop client RPC failed.';
+      const status =
+        typeof input.status === 'number' &&
+        Number.isInteger(input.status) &&
+        input.status >= 400 &&
+        input.status < 600
+          ? input.status
+          : 502;
+      const code = typeof input.code === 'string' && input.code.trim() ? input.code.trim().slice(0, 80) : undefined;
+      waiter.reject(new DesktopControlError(status, errMsg, code));
+    }
+    return { ok: true };
+  }
+
+  disconnectRemoteClient(deviceId: string, remoteToken?: string): boolean {
+    const clean = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (!clean) return false;
+    const remote = this.remoteClients.get(clean);
+    if (!remote) return false;
+    if (remoteToken !== undefined && !tokenMatches(remote.remoteToken, remoteToken)) {
+      throw new DesktopControlError(401, 'Invalid remote desktop execution token.', 'remote_auth_invalid');
+    }
+    this.disconnectRemoteInternal(
+      remote,
+      new DesktopControlError(503, `Remote desktop execution client "${clean}" disconnected.`, 'device_offline'),
+    );
+    return true;
+  }
+
+  private requireAuthenticatedRemote(deviceId: string, remoteToken: string): ConnectedRemoteClient {
+    const clean = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (!DESKTOP_DEVICE_ID_RE.test(clean)) {
+      throw new DesktopControlError(400, 'Provide a valid deviceId.');
+    }
+    const remote = this.remoteClients.get(clean);
+    if (!remote) {
+      throw new DesktopControlError(
+        404,
+        `Remote desktop execution client "${clean}" is not registered.`,
+        'device_offline',
+      );
+    }
+    if (!tokenMatches(remote.remoteToken, remoteToken)) {
+      throw new DesktopControlError(401, 'Invalid remote desktop execution token.', 'remote_auth_invalid');
+    }
+    return remote;
+  }
+
+  private refreshRemoteIdleTimer(remote: ConnectedRemoteClient): void {
+    if (remote.idleTimer !== undefined) {
+      clearTimeout(remote.idleTimer);
+    }
+    const timer = setTimeout(() => {
+      if (this.remoteClients.get(remote.deviceId) !== remote) return;
+      this.disconnectRemoteInternal(
+        remote,
+        new DesktopControlError(
+          503,
+          `Remote desktop execution client "${remote.deviceId}" timed out without polling.`,
+          'device_offline',
+        ),
+      );
+    }, remote.idleTimeoutMs);
+    timer.unref?.();
+    remote.idleTimer = timer;
+  }
+
+  private enqueueRemoteMessage(remote: ConnectedRemoteClient, envelope: DesktopRemoteRpcEnvelope): void {
+    if (remote.pollWaiter) {
+      clearTimeout(remote.pollWaiter.timer);
+      const resolve = remote.pollWaiter.resolve;
+      remote.pollWaiter = undefined;
+      resolve([envelope]);
+      return;
+    }
+    remote.queue.push(envelope);
+    if (remote.queue.length > MAX_REMOTE_QUEUE_ITEMS) {
+      remote.queue.splice(0, remote.queue.length - MAX_REMOTE_QUEUE_ITEMS);
+    }
+  }
+
+  private disconnectRemoteInternal(remote: ConnectedRemoteClient, err: Error): void {
+    if (remote.idleTimer !== undefined) {
+      clearTimeout(remote.idleTimer);
+      remote.idleTimer = undefined;
+    }
+    const current = this.remoteClients.get(remote.deviceId);
+    if (current === remote) {
+      this.remoteClients.delete(remote.deviceId);
+    }
+    if (remote.pollWaiter) {
+      clearTimeout(remote.pollWaiter.timer);
+      const resolve = remote.pollWaiter.resolve;
+      remote.pollWaiter = undefined;
+      resolve([]);
+    }
+    remote.queue.length = 0;
+    if (!remote.disconnectNotified) {
+      remote.disconnectNotified = true;
+      this.onDeviceDisconnect?.(remote.deviceId);
+    }
+    this.rejectPending(remote, err);
   }
 
   /**
    * Sends a fire-and-forget `release_all` event to the connected macOS client for `deviceId`
-   * so any held keyboard keys or mouse buttons are guaranteed to be released when a pointer
-   * lease ends, expires, is revoked, or `allowDesktopMode` is disabled.
+   * (either local Unix socket OR dedicated remote Tailscale channel) so any held keyboard keys
+   * or mouse buttons are guaranteed to be released when a pointer lease ends, expires, is revoked,
+   * or `allowDesktopMode` is disabled.
    */
   notifyReleaseAll(deviceId: string, reason: string): boolean {
     const clean = typeof deviceId === 'string' ? deviceId.trim() : '';
     if (!clean) return false;
-    const client = this.clients.get(clean);
-    if (!client || client.socket.destroyed || client.socket.writableEnded) return false;
     const safeReason =
       typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 120) : 'lease_released';
-    try {
-      client.socket.write(JSON.stringify({ op: 'event', event: 'release_all', reason: safeReason }) + '\n');
-      return true;
-    } catch {
-      return false;
+    const unixClient = this.clients.get(clean);
+    if (unixClient && !unixClient.socket.destroyed && !unixClient.socket.writableEnded) {
+      try {
+        unixClient.socket.write(JSON.stringify({ op: 'event', event: 'release_all', reason: safeReason }) + '\n');
+        return true;
+      } catch {
+        return false;
+      }
     }
+    const remoteClient = this.remoteClients.get(clean);
+    if (remoteClient) {
+      this.enqueueRemoteMessage(remoteClient, { op: 'event', event: 'release_all', reason: safeReason });
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Broadcasts `release_all` to ALL currently connected desktop execution clients (both local
+   * Unix socket and remote Tailscale clients) on emergency stop.
+   */
+  notifyReleaseAllConnected(reason: string): number {
+    let notified = 0;
+    const deviceIds = new Set<string>([...this.clients.keys(), ...this.remoteClients.keys()]);
+    for (const deviceId of deviceIds) {
+      if (this.notifyReleaseAll(deviceId, reason)) notified += 1;
+    }
+    return notified;
   }
 
   async listTargets(deviceId?: string): Promise<DesktopTargetInfo[]> {
@@ -634,7 +1026,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       return this.parseTargetsResponse(raw, client.deviceId);
     }
 
-    const active = [...this.clients.values()];
+    const active: AnyDesktopClient[] = [...this.clients.values(), ...this.remoteClients.values()];
     if (active.length === 0) return [];
     const results = await Promise.all(
       active.map(async (client) => {
@@ -718,6 +1110,124 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     }
   }
 
+  async point(params: DesktopBridgePointParams): Promise<DesktopBridgePointResult> {
+    const client = this.requireClient(params.deviceId);
+    const wireParams = {
+      grantId: params.grantId,
+      instruction: params.instruction,
+      ...(params.frameId !== undefined ? { frameId: params.frameId } : {}),
+      ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+      posture: params.posture,
+    };
+    const raw = await this.rpc(client, 'point', wireParams, this.rpcTimeoutMs);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new DesktopControlError(502, 'Desktop client returned an invalid point response.', 'invalid_point_response');
+    }
+    const obj = raw as Record<string, unknown>;
+    const x = typeof obj.x === 'number' && Number.isFinite(obj.x) && obj.x >= 0 ? obj.x : undefined;
+    const y = typeof obj.y === 'number' && Number.isFinite(obj.y) && obj.y >= 0 ? obj.y : undefined;
+    if (x === undefined || y === undefined) {
+      throw new DesktopControlError(
+        502,
+        'Desktop client point response omitted valid non-negative x and y coordinates.',
+        'invalid_point_response',
+      );
+    }
+    const frameId =
+      typeof obj.frameId === 'string' && obj.frameId.trim()
+        ? obj.frameId.trim().slice(0, 120)
+        : params.frameId ?? `frame-${randomUUID().slice(0, 10)}`;
+    const confidence =
+      typeof obj.confidence === 'number' && Number.isFinite(obj.confidence)
+        ? Math.max(0, Math.min(1, obj.confidence))
+        : 0.5;
+    const source: 'vision_ocr' | 'ax_fallback' = obj.source === 'ax_fallback' ? 'ax_fallback' : 'vision_ocr';
+    const matchedText =
+      typeof obj.matchedText === 'string' && obj.matchedText.trim()
+        ? scrubDesktopText(obj.matchedText, 120)
+        : undefined;
+    return {
+      ok: obj.ok !== false,
+      frameId,
+      x: Math.round(x * 100) / 100,
+      y: Math.round(y * 100) / 100,
+      confidence: Math.round(confidence * 1000) / 1000,
+      ...(matchedText ? { matchedText } : {}),
+      ...(typeof obj.verifiedWithinPt === 'boolean' ? { verifiedWithinPt: obj.verifiedWithinPt } : {}),
+      source,
+    };
+  }
+
+  async peek(params: DesktopBridgePeekParams): Promise<DesktopBridgePeekResult> {
+    const client = this.requireClient(params.deviceId);
+    const maxBytes =
+      typeof params.maxBytes === 'number' && Number.isFinite(params.maxBytes)
+        ? Math.max(1024, Math.min(DEFAULT_PEEK_MAX_BYTES, Math.round(params.maxBytes)))
+        : DEFAULT_PEEK_MAX_BYTES;
+    const wireParams = {
+      grantId: params.grantId,
+      posture: params.posture,
+      ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+      maxBytes,
+    };
+    const raw = await this.rpc(client, 'peek', wireParams, this.rpcTimeoutMs);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new DesktopControlError(502, 'Desktop client returned an invalid peek response.', 'invalid_peek_response');
+    }
+    const obj = raw as Record<string, unknown>;
+    try {
+      const frameId =
+        typeof obj.frameId === 'string' && obj.frameId.trim()
+          ? obj.frameId.trim().slice(0, 120)
+          : `peek-${randomUUID().slice(0, 10)}`;
+      const width =
+        typeof obj.width === 'number' && Number.isFinite(obj.width) && obj.width > 0
+          ? Math.round(obj.width)
+          : undefined;
+      const height =
+        typeof obj.height === 'number' && Number.isFinite(obj.height) && obj.height > 0
+          ? Math.round(obj.height)
+          : undefined;
+      const rawMime = obj.mimeType ?? obj.imageMimeType ?? 'image/jpeg';
+
+      let img: ToolAnswerImage | undefined;
+      if (typeof obj.imagePath === 'string' && obj.imagePath.length > 0) {
+        img = consumeEphemeralImageFile(obj.imagePath, rawMime, { frameId, width, height });
+      } else if (typeof obj.imageBase64 === 'string' && obj.imageBase64.length > 0) {
+        const mimeType: ToolAnswerImageMimeType =
+          typeof rawMime === 'string' && ALLOWED_IMAGE_MIMES.has(rawMime as ToolAnswerImageMimeType)
+            ? (rawMime as ToolAnswerImageMimeType)
+            : 'image/jpeg';
+        img = sanitizeToolAnswerImages([{ mimeType, data: obj.imageBase64, frameId, width, height }])[0];
+      }
+      if (!img) {
+        throw new DesktopControlError(502, 'Desktop client peek response omitted image data.', 'invalid_peek_response');
+      }
+      const data = Buffer.from(img.data, 'base64');
+      if (data.byteLength <= 0 || data.byteLength > maxBytes) {
+        throw new DesktopControlError(
+          413,
+          `Desktop peek snapshot (${data.byteLength} bytes) exceeds maxBytes (${maxBytes}).`,
+          'peek_too_large',
+        );
+      }
+      return {
+        ok: obj.ok !== false,
+        frameId,
+        mimeType: img.mimeType,
+        data,
+        bytes: data.byteLength,
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+      };
+    } catch (err) {
+      discardEphemeralImageFile(obj.imagePath);
+      throw err;
+    }
+  }
+
   private parseTargetsResponse(raw: unknown, deviceId: string): DesktopTargetInfo[] {
     const list =
       Array.isArray(raw)
@@ -733,29 +1243,33 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     return out;
   }
 
-  private requireClient(deviceId: string): ConnectedDesktopClient {
+  private requireClient(deviceId: string): AnyDesktopClient {
     const clean = typeof deviceId === 'string' ? deviceId.trim() : '';
     if (!clean || !DESKTOP_DEVICE_ID_RE.test(clean)) {
       throw new DesktopControlError(400, 'Invalid target deviceId.');
     }
-    const client = this.clients.get(clean);
-    if (!client || client.socket.destroyed || client.socket.writableEnded) {
-      throw new DesktopControlError(
-        503,
-        `Desktop execution client for device "${clean}" is not connected.`,
-        'device_offline',
-      );
+    const unixClient = this.clients.get(clean);
+    if (unixClient && !unixClient.socket.destroyed && !unixClient.socket.writableEnded) {
+      return unixClient;
     }
-    return client;
+    const remoteClient = this.remoteClients.get(clean);
+    if (remoteClient) {
+      return remoteClient;
+    }
+    throw new DesktopControlError(
+      503,
+      `Desktop execution client for device "${clean}" is not connected.`,
+      'device_offline',
+    );
   }
 
   private rpc(
-    client: ConnectedDesktopClient,
-    method: 'list_targets' | 'observe' | 'act',
+    client: AnyDesktopClient,
+    method: 'list_targets' | 'observe' | 'act' | 'point' | 'peek',
     params: unknown,
     timeoutMs: number,
   ): Promise<unknown> {
-    if (client.socket.destroyed || client.socket.writableEnded) {
+    if (client.transport === 'unix' && (client.socket.destroyed || client.socket.writableEnded)) {
       return Promise.reject(
         new DesktopControlError(503, `Desktop execution client "${client.deviceId}" disconnected.`, 'device_offline'),
       );
@@ -769,7 +1283,11 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       timer.unref?.();
       client.pending.set(reqId, { resolve, reject, timer });
       try {
-        client.socket.write(JSON.stringify({ op: 'req', reqId, method, params }) + '\n');
+        if (client.transport === 'unix') {
+          client.socket.write(JSON.stringify({ op: 'req', reqId, method, params }) + '\n');
+        } else {
+          this.enqueueRemoteMessage(client, { op: 'req', reqId, method, params });
+        }
       } catch (err) {
         clearTimeout(timer);
         client.pending.delete(reqId);
@@ -867,7 +1385,15 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
               new DesktopControlError(409, `Desktop execution client "${deviceId}" was superseded by a newer connection.`),
             );
           }
+          const existingRemote = this.remoteClients.get(deviceId);
+          if (existingRemote) {
+            this.disconnectRemoteInternal(
+              existingRemote,
+              new DesktopControlError(409, `Remote desktop execution client "${deviceId}" was superseded by a local socket connection.`),
+            );
+          }
           authenticatedClient = {
+            transport: 'unix',
             deviceId,
             socket,
             connectedAt: Date.now(),
@@ -919,7 +1445,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     });
   }
 
-  private rejectPending(client: ConnectedDesktopClient, err: Error): void {
+  private rejectPending(client: AnyDesktopClient, err: Error): void {
     for (const waiter of client.pending.values()) {
       clearTimeout(waiter.timer);
       waiter.reject(err);
@@ -1338,12 +1864,172 @@ interface TrackedGrantElements {
   elements: DesktopElementRef[];
 }
 
+// ---- In-Memory Ephemeral Approval Crop Cache (ZERO Disk/JSONL/SQLite Persistence) ------
+
+export interface EphemeralApprovalCrop {
+  requestId: string;
+  sessionId?: string;
+  grantId?: string;
+  mimeType: ToolAnswerImageMimeType;
+  data: Buffer;
+  width?: number;
+  height?: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface SetEphemeralApprovalCropInput {
+  requestId: string;
+  sessionId?: string;
+  grantId?: string;
+  mimeType: ToolAnswerImageMimeType;
+  data: Buffer;
+  width?: number;
+  height?: number;
+  ttlMs?: number;
+  now?: number;
+}
+
+/**
+ * Strictly in-memory bounded cache for cropped mobile/web approval target previews
+ * (max 16 entries, 5-minute TTL, max 256 KiB per crop).
+ * Cleared immediately on approval resolve, grant revoke, session delete, or emergency stop.
+ * NEVER persisted to disk, JSONL, or SQLite.
+ */
+export class DesktopApprovalCropCache {
+  private readonly entries = new Map<string, EphemeralApprovalCrop>();
+  private readonly maxEntries: number;
+  private readonly defaultTtlMs: number;
+  private readonly nowFn: () => number;
+
+  constructor(opts?: { maxEntries?: number; ttlMs?: number; nowFn?: () => number }) {
+    this.maxEntries = opts?.maxEntries ?? MAX_EPHEMERAL_APPROVAL_CROPS;
+    this.defaultTtlMs = opts?.ttlMs ?? EPHEMERAL_APPROVAL_CROP_TTL_MS;
+    this.nowFn = opts?.nowFn ?? (() => Date.now());
+  }
+
+  private purgeExpired(now: number): void {
+    for (const [id, entry] of this.entries) {
+      if (now >= entry.expiresAt) {
+        this.entries.delete(id);
+      }
+    }
+  }
+
+  set(input: SetEphemeralApprovalCropInput): EphemeralApprovalCrop {
+    const requestId = typeof input.requestId === 'string' ? input.requestId.trim() : '';
+    if (!requestId || requestId.length > 128) {
+      throw new DesktopControlError(400, 'Provide a valid requestId for the ephemeral approval crop.');
+    }
+    if (!ALLOWED_IMAGE_MIMES.has(input.mimeType)) {
+      throw new DesktopControlError(400, 'Approval crop mimeType must be image/jpeg, image/png, or image/webp.');
+    }
+    if (!Buffer.isBuffer(input.data) || input.data.byteLength <= 0 || input.data.byteLength > MAX_EPHEMERAL_CROP_BYTES) {
+      throw new DesktopControlError(
+        413,
+        `Approval crop must be between 1 and ${MAX_EPHEMERAL_CROP_BYTES} bytes.`,
+      );
+    }
+
+    const now = typeof input.now === 'number' && Number.isFinite(input.now) ? input.now : this.nowFn();
+    this.purgeExpired(now);
+
+    const ttlMs =
+      typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs)
+        ? Math.max(1_000, Math.min(this.defaultTtlMs, Math.round(input.ttlMs)))
+        : this.defaultTtlMs;
+
+    this.entries.delete(requestId);
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+
+    const record: EphemeralApprovalCrop = {
+      requestId,
+      ...(input.sessionId ? { sessionId: input.sessionId.trim() } : {}),
+      ...(input.grantId ? { grantId: input.grantId.trim() } : {}),
+      mimeType: input.mimeType,
+      data: Buffer.from(input.data),
+      ...(typeof input.width === 'number' && Number.isFinite(input.width) && input.width > 0
+        ? { width: Math.round(input.width) }
+        : {}),
+      ...(typeof input.height === 'number' && Number.isFinite(input.height) && input.height > 0
+        ? { height: Math.round(input.height) }
+        : {}),
+      createdAt: now,
+      expiresAt: now + ttlMs,
+    };
+    this.entries.set(requestId, record);
+    return record;
+  }
+
+  get(requestId: string, now?: number): EphemeralApprovalCrop | undefined {
+    const clean = typeof requestId === 'string' ? requestId.trim() : '';
+    if (!clean) return undefined;
+    const entry = this.entries.get(clean);
+    if (!entry) return undefined;
+    const ts = typeof now === 'number' && Number.isFinite(now) ? now : this.nowFn();
+    if (ts >= entry.expiresAt) {
+      this.entries.delete(clean);
+      return undefined;
+    }
+    return entry;
+  }
+
+  delete(requestId: string): boolean {
+    const clean = typeof requestId === 'string' ? requestId.trim() : '';
+    if (!clean) return false;
+    return this.entries.delete(clean);
+  }
+
+  clearSession(sessionId: string): number {
+    const clean = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!clean) return 0;
+    let removed = 0;
+    for (const [id, entry] of this.entries) {
+      if (entry.sessionId === clean) {
+        this.entries.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  clearGrant(grantId: string): number {
+    const clean = typeof grantId === 'string' ? grantId.trim() : '';
+    if (!clean) return 0;
+    let removed = 0;
+    for (const [id, entry] of this.entries) {
+      if (entry.grantId === clean) {
+        this.entries.delete(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  clearAll(): number {
+    const count = this.entries.size;
+    this.entries.clear();
+    return count;
+  }
+
+  size(now?: number): number {
+    const ts = typeof now === 'number' && Number.isFinite(now) ? now : this.nowFn();
+    this.purgeExpired(ts);
+    return this.entries.size;
+  }
+}
+
 export interface DesktopAgentControllerOptions {
   grants: DesktopGrantStore;
   bridge: DesktopBridgeDriver;
   safetyGate?: DesktopSafetyGate;
   storyboard?: DesktopStoryboardStore;
   nowFn?: () => number;
+  fetchImpl?: typeof fetch;
 }
 
 function hasElementRefAction(actions: DesktopActionSpec[]): boolean {
@@ -1499,6 +2185,7 @@ export class DesktopAgentController {
   readonly safetyGate: DesktopSafetyGate;
   readonly storyboard: DesktopStoryboardStore;
   private readonly nowFn: () => number;
+  private readonly fetchImpl?: typeof fetch;
   private readonly observedElements = new Map<string, CachedObserveElements>();
   private readonly previousElementsByGrant = new Map<string, TrackedGrantElements>();
 
@@ -1508,6 +2195,7 @@ export class DesktopAgentController {
     this.safetyGate = opts.safetyGate ?? new DesktopSafetyGate();
     this.storyboard = opts.storyboard ?? new DesktopStoryboardStore();
     this.nowFn = opts.nowFn ?? (() => Date.now());
+    this.fetchImpl = opts.fetchImpl;
   }
 
   /**
@@ -2129,6 +2817,311 @@ export class DesktopAgentController {
       ...(stoppedEarlyByYield ? { error: true } : {}),
       ...(images.length > 0 ? { images } : {}),
     };
+  }
+
+  /**
+   * Read-only UI coordinate grounding (`desktop_point`), permitted in `guide`, `app`, and `desktop`
+   * postures (NEVER injects clicks!).
+   * - If `mlxPointerEnabled && mlxPointerURL` is configured, captures a fresh masked frame via
+   *   `bridge.observe`, queries `queryLocalMlxPointer`, and verifies grounding within 16pt of live AX elements.
+   * - If MLX is not configured or unavailable, seamlessly falls back to native macOS `bridge.point(...)`
+   *   (Apple Vision OCR / AX fallback).
+   * - Strips ALL binary images — returns compact grounding JSON only (zero images in storyboard/JSONL/SQLite).
+   */
+  async point(
+    sessionId: string,
+    input: { grantId: string; instruction: string; frameId?: string; isCancelled?: () => boolean },
+  ): Promise<ToolAnswer> {
+    const instruction = sanitizePointInstruction(input.instruction);
+    const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
+
+    if (input.isCancelled?.()) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: false,
+            cancelled: true,
+            grantId: grant.id,
+            reason: 'Desktop point cancelled because the turn or tool call is no longer active.',
+          },
+          null,
+          2,
+        ),
+        error: true,
+      };
+    }
+
+    if (!this.bridge.isConnected(grant.deviceId)) {
+      throw new DesktopControlError(
+        503,
+        `Desktop execution client for device "${grant.deviceId}" is not connected.`,
+        'device_offline',
+      );
+    }
+
+    const settings = this.grants.getSettings();
+    let observedFrameId: string | undefined =
+      typeof input.frameId === 'string' && input.frameId.trim() ? input.frameId.trim() : undefined;
+    let observedElements: DesktopElementRef[] | undefined;
+
+    if (settings.mlxPointerEnabled && settings.mlxPointerURL) {
+      try {
+        const obs = await this.bridge.observe({
+          grantId: grant.id,
+          deviceId: grant.deviceId,
+          posture: grant.posture,
+          appName: grant.appName,
+          bundleId: grant.bundleId,
+          pid: grant.pid,
+          windowId: grant.windowId,
+          includeScreenshot: true,
+          includeElements: true,
+        });
+
+        if (input.isCancelled?.()) {
+          return {
+            text: JSON.stringify(
+              {
+                ok: false,
+                cancelled: true,
+                grantId: grant.id,
+                reason: 'Desktop point cancelled before querying local MLX pointer.',
+              },
+              null,
+              2,
+            ),
+            error: true,
+          };
+        }
+
+        this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
+        this.assertFenceMatchesGrant(obs.fence, grant);
+        observedFrameId = obs.fence.frameId;
+        observedElements = parseElements(obs.elements);
+        this.cacheObservedElements(sessionId, grant.id, obs.fence.frameId, observedElements);
+
+        const images = obs.image ? sanitizeToolAnswerImages([obs.image]) : [];
+        const frameImg = images[0];
+        if (frameImg) {
+          const predicted = await queryLocalMlxPointer({
+            endpointUrl: settings.mlxPointerURL,
+            imageBase64: frameImg.data,
+            mimeType: frameImg.mimeType,
+            width: frameImg.width,
+            height: frameImg.height,
+            instruction,
+            fetchImpl: this.fetchImpl,
+          });
+
+          if (input.isCancelled?.()) {
+            return {
+              text: JSON.stringify(
+                {
+                  ok: false,
+                  cancelled: true,
+                  grantId: grant.id,
+                  reason: 'Desktop point cancelled before returning grounding result.',
+                },
+                null,
+                2,
+              ),
+              error: true,
+            };
+          }
+
+          this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
+          const verification = verifyGroundingWithinTolerance(
+            predicted,
+            observedElements,
+            DEFAULT_GROUNDING_TOLERANCE_PT,
+          );
+
+          const result: DesktopPointResult = {
+            ok: true,
+            grantId: grant.id,
+            frameId: obs.fence.frameId,
+            x: predicted.x,
+            y: predicted.y,
+            confidence: predicted.confidence,
+            source: 'mlx_pointer',
+            ...(predicted.label ? { label: predicted.label } : {}),
+            verifiedWithinPt: verification.verifiedWithinPt,
+            ...(verification.matchedElementRef !== undefined ? { matchedRef: verification.matchedElementRef } : {}),
+            ...(verification.distancePt !== undefined ? { distancePt: verification.distancePt } : {}),
+          };
+
+          this.storyboard.record({
+            sessionId,
+            grantId: grant.id,
+            at: this.nowFn(),
+            kind: 'observation',
+            reversibility: 'none',
+            classification: 'observation',
+            appName: grant.appName,
+            ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
+            posture: grant.posture,
+            actionType: 'point',
+            operation: 'mlx_pointer',
+            executedCount: 0,
+            hasScreenshot: false,
+            imageBytes: 0,
+            summary: `Grounded point in ${grant.appName} via mlx_pointer`,
+            frameId: result.frameId,
+            ok: true,
+          });
+
+          return { text: JSON.stringify(result, null, 2) };
+        }
+      } catch (err) {
+        // Re-throw authorization / cancellation errors immediately; fall back to native Vision OCR on MLX failure.
+        if (
+          err instanceof DesktopControlError &&
+          (err.code === 'grant_invalid' ||
+            err.code === 'grant_missing' ||
+            err.code === 'desktop_mode_disabled' ||
+            err.code === 'denied_target' ||
+            err.code === 'device_mismatch' ||
+            err.code === 'pid_mismatch' ||
+            err.code === 'window_mismatch' ||
+            err.code === 'device_offline')
+        ) {
+          throw err;
+        }
+        // Seamless fallback to native macOS `bridge.point(...)` below.
+      }
+    }
+
+    if (typeof this.bridge.point !== 'function') {
+      throw new DesktopControlError(
+        501,
+        'Desktop point grounding is unavailable: local MLX pointer failed or is disabled, and the connected bridge does not support native point grounding.',
+        'point_unavailable',
+      );
+    }
+
+    const nativeRes = await this.bridge.point({
+      grantId: grant.id,
+      deviceId: grant.deviceId,
+      instruction,
+      ...(observedFrameId ? { frameId: observedFrameId } : {}),
+      ...(grant.windowId !== undefined ? { windowId: grant.windowId } : {}),
+      ...(grant.pid !== undefined ? { pid: grant.pid } : {}),
+      posture: grant.posture,
+    });
+
+    if (input.isCancelled?.()) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: false,
+            cancelled: true,
+            grantId: grant.id,
+            reason: 'Desktop point cancelled before returning native grounding result.',
+          },
+          null,
+          2,
+        ),
+        error: true,
+      };
+    }
+
+    this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
+
+    const cachedElements =
+      observedElements ??
+      (() => {
+        const cached = this.getCachedObservation(sessionId, grant.id);
+        return cached ? [...cached.byN.values()] : [];
+      })();
+    const verification =
+      cachedElements.length > 0
+        ? verifyGroundingWithinTolerance(
+            { x: nativeRes.x, y: nativeRes.y },
+            cachedElements,
+            DEFAULT_GROUNDING_TOLERANCE_PT,
+          )
+        : undefined;
+
+    const source: DesktopPointSource = nativeRes.source === 'ax_fallback' ? 'ax_fallback' : 'vision_ocr';
+    const verifiedWithinPt =
+      nativeRes.verifiedWithinPt !== undefined ? nativeRes.verifiedWithinPt : verification?.verifiedWithinPt;
+
+    const result: DesktopPointResult = {
+      ok: nativeRes.ok,
+      grantId: grant.id,
+      frameId: nativeRes.frameId,
+      x: nativeRes.x,
+      y: nativeRes.y,
+      confidence: nativeRes.confidence,
+      source,
+      ...(nativeRes.matchedText ? { matchedText: nativeRes.matchedText } : {}),
+      ...(verifiedWithinPt !== undefined ? { verifiedWithinPt } : {}),
+      ...(verification?.matchedElementRef !== undefined ? { matchedRef: verification.matchedElementRef } : {}),
+      ...(verification?.distancePt !== undefined ? { distancePt: verification.distancePt } : {}),
+    };
+
+    this.storyboard.record({
+      sessionId,
+      grantId: grant.id,
+      at: this.nowFn(),
+      kind: 'observation',
+      reversibility: 'none',
+      classification: 'observation',
+      appName: grant.appName,
+      ...(grant.bundleId ? { bundleId: grant.bundleId } : {}),
+      posture: grant.posture,
+      actionType: 'point',
+      operation: source,
+      executedCount: 0,
+      hasScreenshot: false,
+      imageBytes: 0,
+      summary: `Grounded point in ${grant.appName} via ${source}`,
+      frameId: result.frameId,
+      ok: result.ok,
+    });
+
+    return { text: JSON.stringify(result, null, 2) };
+  }
+
+  /**
+   * Human-only single-frame `"Peek Live"` snapshot for an active desktop grant.
+   * Ephemeral in-memory only — NEVER persisted to disk, storyboard, JSONL, or SQLite.
+   */
+  async peek(
+    grantId: string,
+    opts?: { maxBytes?: number },
+  ): Promise<DesktopBridgePeekResult> {
+    const grant = this.grants.getById(grantId, this.nowFn());
+    if (!grant) {
+      throw new DesktopControlError(404, 'Desktop grant is missing, expired, or revoked.', 'grant_invalid');
+    }
+    if (!this.bridge.isConnected(grant.deviceId)) {
+      throw new DesktopControlError(
+        503,
+        `Desktop execution client for device "${grant.deviceId}" is not connected.`,
+        'device_offline',
+      );
+    }
+    if (typeof this.bridge.peek !== 'function') {
+      throw new DesktopControlError(501, 'Desktop peek is not supported by the connected bridge.', 'peek_unavailable');
+    }
+    const maxBytes =
+      typeof opts?.maxBytes === 'number' && Number.isFinite(opts.maxBytes)
+        ? Math.max(1024, Math.min(DEFAULT_PEEK_MAX_BYTES, Math.round(opts.maxBytes)))
+        : DEFAULT_PEEK_MAX_BYTES;
+    const res = await this.bridge.peek({
+      grantId: grant.id,
+      deviceId: grant.deviceId,
+      posture: grant.posture,
+      windowId: grant.windowId,
+      pid: grant.pid,
+      maxBytes,
+    });
+    // Fail-closed recheck right before returning frame bytes to the human viewer.
+    if (!this.grants.getById(grant.id, this.nowFn())) {
+      throw new DesktopControlError(404, 'Desktop grant was revoked while capturing peek snapshot.', 'grant_invalid');
+    }
+    return res;
   }
 
   private cacheKey(sessionId: string, grantId: string): string {

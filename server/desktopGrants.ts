@@ -15,6 +15,7 @@
 //   capped at `minPermissionMode(child, parent)`, with zero stale copies outliving the parent grant.
 
 import { randomUUID } from 'node:crypto';
+import { validateLoopbackPointerURL } from './desktopPointer.ts';
 import {
   DESKTOP_ALLOWED_KEYS,
   DESKTOP_CALLOUT_KINDS,
@@ -85,6 +86,8 @@ export type DesktopPointerLeaseReleasedHandler = (
 
 export interface DesktopGrantStoreOptions {
   allowDesktopMode?: boolean;
+  mlxPointerEnabled?: boolean;
+  mlxPointerURL?: string;
   resolveSessionLineage?: DesktopSessionLineageResolver;
   onPointerLeaseReleased?: DesktopPointerLeaseReleasedHandler;
 }
@@ -227,12 +230,18 @@ export class DesktopGrantStore {
   private readonly pointerLeaseTokens = new Map<string, number>();
   private nextLeaseToken = 1;
   private allowDesktopMode: boolean;
+  private mlxPointerEnabled: boolean;
+  private mlxPointerURL?: string;
   private resolveSessionLineage?: DesktopSessionLineageResolver;
   private onPointerLeaseReleased?: DesktopPointerLeaseReleasedHandler;
 
   constructor(opts?: DesktopGrantStoreOptions) {
-    // Fail closed by default: full Desktop posture requires explicit human opt-in.
+    // Fail closed by default: full Desktop posture and local MLX pointer require explicit human opt-in.
     this.allowDesktopMode = opts?.allowDesktopMode === true;
+    this.mlxPointerEnabled = opts?.mlxPointerEnabled === true;
+    if (typeof opts?.mlxPointerURL === 'string' && opts.mlxPointerURL.trim()) {
+      this.mlxPointerURL = validateLoopbackPointerURL(opts.mlxPointerURL);
+    }
     this.resolveSessionLineage = opts?.resolveSessionLineage;
     this.onPointerLeaseReleased = opts?.onPointerLeaseReleased;
   }
@@ -250,7 +259,40 @@ export class DesktopGrantStore {
   }
 
   getSettings(): DesktopControlSettings {
-    return { allowDesktopMode: this.allowDesktopMode };
+    return {
+      allowDesktopMode: this.allowDesktopMode,
+      mlxPointerEnabled: this.mlxPointerEnabled,
+      ...(this.mlxPointerURL !== undefined ? { mlxPointerURL: this.mlxPointerURL } : {}),
+    };
+  }
+
+  /**
+   * Human-only update for host-wide desktop control settings:
+   * - `allowDesktopMode`: disabling immediately revokes active `'desktop'` grants & pointer leases.
+   * - `mlxPointerEnabled`: toggles optional local loopback MLX pointer lane.
+   * - `mlxPointerURL`: strictly validated as loopback `http://` (`400 / loopback_required` otherwise);
+   *   passing `null` or `""` clears the URL.
+   */
+  updateSettings(
+    patch: { allowDesktopMode?: boolean; mlxPointerEnabled?: boolean; mlxPointerURL?: string | null },
+    now = Date.now(),
+  ): DesktopControlSettings {
+    let nextUrl = this.mlxPointerURL;
+    if (patch.mlxPointerURL !== undefined) {
+      if (patch.mlxPointerURL === null || (typeof patch.mlxPointerURL === 'string' && patch.mlxPointerURL.trim() === '')) {
+        nextUrl = undefined;
+      } else {
+        nextUrl = validateLoopbackPointerURL(patch.mlxPointerURL);
+      }
+    }
+    if (patch.allowDesktopMode !== undefined) {
+      this.setAllowDesktopMode(patch.allowDesktopMode, now);
+    }
+    if (patch.mlxPointerEnabled !== undefined) {
+      this.mlxPointerEnabled = Boolean(patch.mlxPointerEnabled);
+    }
+    this.mlxPointerURL = nextUrl;
+    return this.getSettings();
   }
 
   /**

@@ -17,6 +17,7 @@ import { ReviewForwardBar } from './ReviewForwardBar.tsx';
 import { ThreadSwitchPopover } from './ThreadSwitchPopover.tsx';
 import { Collapsible, EntryView } from './Entries.tsx';
 import { GoalStrip } from './GoalStrip.tsx';
+import { DesktopSupervisionBar } from './DesktopSupervisionBar.tsx';
 import { Changes } from './Changes.tsx';
 import { Composer, PendingCards, StreamingRow } from './Live.tsx';
 import { toRows, workedFor, type Row, type ToolResult } from './rows.ts';
@@ -714,6 +715,11 @@ export function Conversation(props: {
         </div>
       </Show>
       <Show when={!isReviewSession()}>
+        <DesktopSupervisionBar
+          sessionId={props.session.id}
+          pending={live()?.pending}
+          snapshotSeq={feed().snapshotSeq}
+        />
         <GoalStrip session={props.session} live={live() ?? undefined} onOpenSession={props.onOpenCompanionSession} />
       </Show>
       <Show when={isReviewSession()}>
