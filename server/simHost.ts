@@ -1474,7 +1474,8 @@ export class SimAgentController {
     // Revalidate grant right before returning sensitive screenshot bytes
     this.grants.assertGrantById(grant.id, sessionId, cleanUdid, this.nowFn());
     const b64 = shot.screenshotBase64 ?? '';
-    const bytes = Math.floor((b64.length * 3) / 4);
+    const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+    const bytes = Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
     const pngDims = parsePngDimensions(b64);
     const width = typeof shot.width === 'number' && Number.isFinite(shot.width) && shot.width > 0 ? shot.width : pngDims?.width;
     const height = typeof shot.height === 'number' && Number.isFinite(shot.height) && shot.height > 0 ? shot.height : pngDims?.height;

@@ -151,8 +151,8 @@ function extractToolOutput(u: any): string {
   const parts: string[] = [];
   if (Array.isArray(u?.content)) {
     for (const c of u.content) {
-      if (typeof c?.text === 'string' && c.text) parts.push(c.text);
-      else if (c?.content?.type === 'text' && typeof c.content.text === 'string' && c.content.text) parts.push(c.content.text);
+      if (typeof c?.text === 'string' && c.text) parts.push(redactJsonText(c.text));
+      else if (c?.content?.type === 'text' && typeof c.content.text === 'string' && c.content.text) parts.push(redactJsonText(c.content.text));
       else if (typeof c?.diff === 'string' && c.diff) parts.push(c.diff);
     }
   }

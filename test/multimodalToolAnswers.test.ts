@@ -57,9 +57,12 @@ function makeFakePngBase64(width: number, height: number, extraBytes = 32): stri
   return buf.toString('base64');
 }
 
-const PNG_B64 = makeFakePngBase64(393, 852, 64);
-const JPEG_B64 = Buffer.from('fake-jpeg-frame-bytes-1234').toString('base64');
-const WEBP_B64 = Buffer.from('fake-webp-frame-bytes-5678').toString('base64');
+const PNG_B64 = makeFakePngBase64(393, 852, 64); // 88 bytes -> ends with '=='
+const JPEG_B64 = Buffer.from('fake-jpeg-frame-bytes-1234').toString('base64'); // 26 bytes -> ends with '='
+const WEBP_B64 = Buffer.from('fake-webp-frame-bytes-5678').toString('base64'); // 26 bytes -> ends with '='
+const PNG_BYTES = Buffer.from(PNG_B64, 'base64').length;
+const JPEG_BYTES = Buffer.from(JPEG_B64, 'base64').length;
+const WEBP_BYTES = Buffer.from(WEBP_B64, 'base64').length;
 
 describe('Multimodal ToolAnswer sanitization & storage hygiene (agentTools.ts)', () => {
   it('enforces MIME allowlist, base64 validity, size cap, count cap (4), finite dims, and bounded frameId', () => {
@@ -115,14 +118,14 @@ describe('Multimodal ToolAnswer sanitization & storage hygiene (agentTools.ts)',
     expect(stripped.omittedImages).toEqual([
       {
         mimeType: 'image/png',
-        bytes: Math.floor((PNG_B64.length * 3) / 4),
+        bytes: PNG_BYTES,
         frameId: 'fr-1',
         width: 393,
         height: 852,
       },
       {
         mimeType: 'image/webp',
-        bytes: Math.floor((WEBP_B64.length * 3) / 4),
+        bytes: WEBP_BYTES,
       },
     ]);
     // Idempotent when called again on an already-stripped answer.
@@ -170,7 +173,7 @@ describe('Strict Ephemeral Frame Hygiene in stream.jsonl log redaction', () => {
     expect(anthropicLine).not.toContain(PNG_B64);
     expect(JSON.parse(anthropicLine).msg.content[0]).toEqual({
       type: 'image',
-      source: { type: 'base64', media_type: 'image/png', omittedBytes: Math.floor((PNG_B64.length * 3) / 4) },
+      source: { type: 'base64', media_type: 'image/png', omittedBytes: PNG_BYTES },
     });
 
     // 2. MCP image block (notice NO "base64" token appears anywhere in this JSON!)
@@ -183,7 +186,7 @@ describe('Strict Ephemeral Frame Hygiene in stream.jsonl log redaction', () => {
     expect(JSON.parse(mcpLine).msg.result.content[1]).toEqual({
       type: 'image',
       mimeType: 'image/png',
-      omittedBytes: Math.floor((PNG_B64.length * 3) / 4),
+      omittedBytes: PNG_BYTES,
     });
 
     // 3. Codex inputImage block with data URL (including small base64 payloads)
@@ -202,8 +205,8 @@ describe('Strict Ephemeral Frame Hygiene in stream.jsonl log redaction', () => {
     expect(codexLine).not.toContain(WEBP_B64);
     expect(JSON.parse(codexLine).msg.contentItems).toEqual([
       { type: 'inputText', text: 'meta' },
-      { type: 'inputImage', mimeType: 'image/jpeg', omittedBytes: Math.floor((JPEG_B64.length * 3) / 4) },
-      { type: 'inputImage', mimeType: 'image/webp', omittedBytes: Math.floor((WEBP_B64.length * 3) / 4) },
+      { type: 'inputImage', mimeType: 'image/jpeg', omittedBytes: JPEG_BYTES },
+      { type: 'inputImage', mimeType: 'image/webp', omittedBytes: WEBP_BYTES },
     ]);
 
     // 4. codexRedactLog and acpRedactLog also strip MCP image & Codex inputImage blocks
@@ -216,7 +219,7 @@ describe('Strict Ephemeral Frame Hygiene in stream.jsonl log redaction', () => {
     expect(JSON.parse(codexRedacted).msg.contentItems[0]).toEqual({
       type: 'inputImage',
       mimeType: 'image/png',
-      omittedBytes: Math.floor((JPEG_B64.length * 3) / 4),
+      omittedBytes: JPEG_BYTES,
     });
 
     const acpRedacted = acpRedactLog({
@@ -228,7 +231,7 @@ describe('Strict Ephemeral Frame Hygiene in stream.jsonl log redaction', () => {
     expect(JSON.parse(acpRedacted).msg.contentItems[0]).toEqual({
       type: 'inputImage',
       mimeType: 'image/webp',
-      omittedBytes: Math.floor((WEBP_B64.length * 3) / 4),
+      omittedBytes: WEBP_BYTES,
     });
 
     // 5. Runner protocol bumped to 4 so pre-multimodal protocol-3 runners never silently drop images.
@@ -267,9 +270,9 @@ describe('Strict Ephemeral Frame Hygiene in stream.jsonl log redaction', () => {
     const parsedRawOutput = JSON.parse(parsedOuter.msg.params.update.rawOutput);
     expect(parsedRawOutput.content).toEqual([
       { type: 'text', text: '{"udid":"u1"}' },
-      { type: 'image', mimeType: 'image/png', omittedBytes: Math.floor((PNG_B64.length * 3) / 4) },
-      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', omittedBytes: Math.floor((JPEG_B64.length * 3) / 4) } },
-      { type: 'inputImage', mimeType: 'image/webp', omittedBytes: Math.floor((WEBP_B64.length * 3) / 4) },
+      { type: 'image', mimeType: 'image/png', omittedBytes: PNG_BYTES },
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', omittedBytes: JPEG_BYTES } },
+      { type: 'inputImage', mimeType: 'image/webp', omittedBytes: WEBP_BYTES },
     ]);
 
     // Double-encoded JSON string literal inside rawOutput is also scrubbed.
@@ -287,6 +290,53 @@ describe('Strict Ephemeral Frame Hygiene in stream.jsonl log redaction', () => {
     });
     expect(doubleEncoded).not.toContain(PNG_B64);
     expect(doubleEncoded).toContain('omittedBytes');
+
+    // Prefixed mixed-text rawOutput (MCP image block, reversed key order, and inline data URL) is scrubbed in place.
+    const mixedPrefixed = acpRedactLog({
+      t: 12,
+      dir: 'out',
+      msg: {
+        params: {
+          update: {
+            sessionUpdate: 'tool_call_update',
+            rawOutput:
+              `Screenshot captured: {"type":"image","mimeType":"image/png","data":"${PNG_B64}"}\n` +
+              `Reversed: {"data":"${JPEG_B64}","mimeType":"image/jpeg","type":"image"}\n` +
+              `Preview: data:image/webp;base64,${WEBP_B64}`,
+          },
+        },
+      },
+    });
+    expect(mixedPrefixed).not.toContain(PNG_B64);
+    expect(mixedPrefixed).not.toContain(JPEG_B64);
+    expect(mixedPrefixed).not.toContain(WEBP_B64);
+    expect(mixedPrefixed).toContain(`omitted-image-base64:${PNG_BYTES}B`);
+    expect(mixedPrefixed).toContain(`omitted-image-base64:${JPEG_BYTES}B`);
+    expect(mixedPrefixed).toContain(`omitted-image-data-url:${WEBP_BYTES}B`);
+
+    // Deeply nested JSON string exceeding MAX_JSON_STRING_DEPTH (depth 6) still strips both MCP and Codex image payloads.
+    let deepMcp = JSON.stringify({ type: 'image', mimeType: 'image/png', data: PNG_B64 });
+    let deepDataUrl = JSON.stringify({ type: 'inputImage', imageUrl: `data:image/jpeg;base64,${JPEG_B64}` });
+    for (let i = 0; i < 6; i++) {
+      deepMcp = JSON.stringify(deepMcp);
+      deepDataUrl = JSON.stringify(deepDataUrl);
+    }
+    const deepRedacted = acpRedactLog({
+      t: 13,
+      dir: 'out',
+      msg: {
+        params: {
+          update: {
+            sessionUpdate: 'tool_call_update',
+            rawOutput: { output: deepMcp, text: deepDataUrl },
+          },
+        },
+      },
+    });
+    expect(deepRedacted).not.toContain(PNG_B64);
+    expect(deepRedacted).not.toContain(JPEG_B64);
+    expect(deepRedacted).toContain(`omitted-image-base64:${PNG_BYTES}B`);
+    expect(deepRedacted).toContain(`omitted-image-data-url:${JPEG_BYTES}B`);
   });
 });
 
@@ -332,7 +382,7 @@ describe('Codex & ACP/mcpBridge multimodal ToolAnswer wire plumbing', () => {
     const io: AgentIO = {
       dir,
       log(line) {
-        loggedStreamLines.push(acpRedactLog({ t: Date.now(), ...line }));
+        loggedStreamLines.push(codexRedactLog({ t: Date.now(), ...line }));
         if (line.dir === 'meta' && line.msg?.type === TOOL_CALL) {
           loggedCalls.push({ id: line.msg.id, tool: line.msg.tool });
         }
@@ -400,7 +450,9 @@ describe('Codex & ACP/mcpBridge multimodal ToolAnswer wire plumbing', () => {
     await new Promise((r) => setTimeout(r, 20));
     const itemsRaw = readFileSync(join(dir, 'items.jsonl'), 'utf8');
     expect(itemsRaw).not.toContain(PNG_B64);
-    expect(itemsRaw).toContain('"omittedBytes"');
+    expect(itemsRaw).toContain(`"omittedBytes":${PNG_BYTES}`);
+    expect(loggedStreamLines.join('\n')).not.toContain(PNG_B64);
+    expect(loggedStreamLines.join('\n')).not.toContain(WEBP_B64);
 
     run.end();
     stdout.end();
@@ -521,7 +573,8 @@ describe('Codex & ACP/mcpBridge multimodal ToolAnswer wire plumbing', () => {
       images: [{ mimeType: 'image/png', data: PNG_B64, frameId: 'f1', width: 393, height: 852 }],
     });
 
-    // Simulate ACP reporting the completed MCP tool call with a JSON-encoded rawOutput containing base64 image blocks.
+    // Simulate ACP reporting a completed MCP tool call whose `content` mixes descriptive prose
+    // with a pretty-printed JSON image block, alongside JSON-encoded `rawOutput`.
     stdout.write(
       JSON.stringify({
         jsonrpc: '2.0',
@@ -531,7 +584,13 @@ describe('Codex & ACP/mcpBridge multimodal ToolAnswer wire plumbing', () => {
             sessionUpdate: 'tool_call_update',
             toolCallId: 'acp-tc-shot',
             status: 'completed',
-            content: [{ type: 'text', text: 'Screenshot captured' }],
+            content: [
+              { type: 'text', text: 'Screenshot captured' },
+              {
+                type: 'text',
+                text: JSON.stringify({ type: 'image', mimeType: 'image/jpeg', data: JPEG_B64 }, null, 2),
+              },
+            ],
             rawOutput: JSON.stringify(
               {
                 content: [
@@ -549,8 +608,10 @@ describe('Codex & ACP/mcpBridge multimodal ToolAnswer wire plumbing', () => {
     await new Promise((r) => setTimeout(r, 20));
     const acpItemsRaw = readFileSync(join(dir, 'items.jsonl'), 'utf8');
     expect(acpItemsRaw).not.toContain(PNG_B64);
+    expect(acpItemsRaw).not.toContain(JPEG_B64);
     expect(acpItemsRaw).toContain('omittedBytes');
     expect(loggedStreamLines.join('\n')).not.toContain(PNG_B64);
+    expect(loggedStreamLines.join('\n')).not.toContain(JPEG_B64);
 
     stdout.write(JSON.stringify({ jsonrpc: '2.0', id: promptRpcId, result: { stopReason: 'end_turn' } }) + '\n');
     await new Promise((r) => setTimeout(r, 20));
@@ -731,7 +792,7 @@ describe('Messaging SQLite frame hygiene & multimodal ios_simulator_screenshot',
     expect(stored.omittedImages).toEqual([
       {
         mimeType: 'image/png',
-        bytes: Math.floor((PNG_B64.length * 3) / 4),
+        bytes: PNG_BYTES,
         width: 393,
         height: 852,
       },

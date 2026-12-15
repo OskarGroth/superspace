@@ -136,11 +136,18 @@ function sanitizeOmittedImages(raw: unknown): OmittedToolAnswerImage[] {
   return out;
 }
 
+function base64DecodedBytes(data: string): number {
+  const len = data.length;
+  if (len === 0) return 0;
+  const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((len * 3) / 4) - pad);
+}
+
 export function stripToolAnswerImagesForStorage(answer: ToolAnswer): ToolAnswer {
   const images = sanitizeToolAnswerImages(answer.images);
   const omittedImages: OmittedToolAnswerImage[] = images.map((img) => ({
     mimeType: img.mimeType,
-    bytes: Math.floor((img.data.length * 3) / 4),
+    bytes: base64DecodedBytes(img.data),
     ...(img.frameId !== undefined ? { frameId: img.frameId } : {}),
     ...(img.width !== undefined ? { width: img.width } : {}),
     ...(img.height !== undefined ? { height: img.height } : {}),

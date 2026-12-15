@@ -147,10 +147,47 @@ function isSecretKeyName(key: string): boolean {
   return norm === 'auth' || NORMALIZED_SECRET_KEY.test(norm);
 }
 
+function base64DecodedBytes(data: string): number {
+  const len = data.length;
+  if (len === 0) return 0;
+  const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((len * 3) / 4) - pad);
+}
+
+const DATA_IMG_INLINE_RE = /data:image\\?\/(?:png|jpe?g|webp|gif)(?:;[^,;'"\s\\]*)*;base64,([A-Za-z0-9+/=]+)/gi;
+const INLINE_B64_DATA_RE =
+  /((?:\\*)"data(?:\\*)"(?:[\s]|\\[tnr])*:(?:[\s]|\\[tnr])*)(\\*)"([A-Za-z0-9+/=]{32,})((?:\\*)")?/g;
+const INLINE_IMAGE_MARKER_RE =
+  /(?:\\*)"(?:type(?:\\*)"(?:[\s]|\\[tnr])*:(?:[\s]|\\[tnr])*(?:\\*)"(?:image|base64)(?:\\*)"|(?:mimeType|media_type)(?:\\*)"(?:[\s]|\\[tnr])*:(?:[\s]|\\[tnr])*(?:\\*)"image\\?\/)/i;
+
+/** Scrubs inline image data URLs and base64 image payloads from mixed-text or depth-capped strings. */
+function scrubInlineImagePayloads(s: string): string {
+  let out = s.replace(DATA_IMG_INLINE_RE, (_match, b64: string) => `[omitted-image-data-url:${base64DecodedBytes(b64)}B]`);
+  if (!out.includes('data') || !/(?:image|base64)/i.test(out)) return out;
+  out = out.replace(
+    INLINE_B64_DATA_RE,
+    (full: string, prefix: string, openEsc: string, b64: string, closeTok: string | undefined, offset: number) => {
+      const rawBefore = out.slice(Math.max(0, offset - 256), offset);
+      const lb = rawBefore.lastIndexOf('{');
+      const scopedBefore = lb >= 0 ? rawBefore.slice(lb) : rawBefore;
+      const rawAfter = out.slice(offset + full.length, offset + full.length + 256);
+      const rb = rawAfter.indexOf('}');
+      const scopedAfter = rb >= 0 ? rawAfter.slice(0, rb + 1) : rawAfter;
+      if (!INLINE_IMAGE_MARKER_RE.test(scopedBefore) && !INLINE_IMAGE_MARKER_RE.test(scopedAfter)) {
+        return full;
+      }
+      const closeQuote = closeTok ?? `${openEsc}"`;
+      return `${prefix}${openEsc}"[omitted-image-base64:${base64DecodedBytes(b64)}B]${closeQuote}`;
+    },
+  );
+  return out;
+}
+
 /**
  * Targeted inline secret scrubber for truncated/malformed JSON, NDJSON, or mixed prose/code
  * tool output. Replaces ONLY values of keys matching `isSecretKeyName` (and `{ name, value }`
- * secret entries) with `[redacted]`, preserving all legitimate non-secret output cleanly.
+ * secret entries) with `[redacted]`, and strips inline binary image payloads, preserving all
+ * legitimate non-secret output cleanly.
  */
 function scrubInlineSecrets(s: string): string {
   // Match `"key": value` and JSON-escaped `\"key\": \"value\"` (including tabs/newlines/escapes
@@ -178,7 +215,7 @@ function scrubInlineSecrets(s: string): string {
     return `${prefix}${esc}"[redacted]${esc}"`;
   });
 
-  return out;
+  return scrubInlineImagePayloads(out);
 }
 
 /**
@@ -444,16 +481,17 @@ export function redactBinaryImageBlock(value: unknown): unknown {
   if (!value || typeof value !== 'object') return value;
   const v = value as Record<string, unknown>;
   if (v.type === 'base64' && typeof v.data === 'string') {
-    return { type: 'base64', media_type: v.media_type, omittedBytes: Math.floor((v.data.length * 3) / 4) };
+    return { type: 'base64', media_type: v.media_type, omittedBytes: base64DecodedBytes(v.data) };
   }
   if (v.type === 'image' && typeof v.data === 'string') {
-    return { type: 'image', mimeType: v.mimeType, omittedBytes: Math.floor((v.data.length * 3) / 4) };
+    return { type: 'image', mimeType: v.mimeType, omittedBytes: base64DecodedBytes(v.data) };
   }
   if (v.type === 'inputImage' && typeof v.imageUrl === 'string') {
     const m = DATA_IMAGE_B64_PREFIX_RE.exec(v.imageUrl.slice(0, 256));
     if (m) {
       const b64Len = v.imageUrl.length - m[0].length;
-      return { type: 'inputImage', mimeType: m[1]!.toLowerCase(), omittedBytes: Math.floor((b64Len * 3) / 4) };
+      const pad = b64Len >= 2 && v.imageUrl.endsWith('==') ? 2 : b64Len >= 1 && v.imageUrl.endsWith('=') ? 1 : 0;
+      return { type: 'inputImage', mimeType: m[1]!.toLowerCase(), omittedBytes: Math.max(0, Math.floor((b64Len * 3) / 4) - pad) };
     }
   }
   return value;
