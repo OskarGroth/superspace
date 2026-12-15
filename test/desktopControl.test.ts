@@ -3877,4 +3877,31 @@ describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth
     }
     expect(releasedReasons).toEqual(['emergency_stopped', 'emergency_stop', 'physical_yield']);
   });
+
+  it('automatically fires onPointerLeaseReleased on passive idle lease expiry without polling and never lets stale timers release replacement leases', async () => {
+    const released: Array<{ deviceId: string; sessionId: string; grantId: string; reason: string }> = [];
+    const grants = new DesktopGrantStore({
+      allowDesktopMode: true,
+      onPointerLeaseReleased: (lease, reason) => {
+        released.push({ deviceId: lease.deviceId, sessionId: lease.sessionId, grantId: lease.grantId, reason });
+      },
+    });
+
+    const g1 = grants.grant({ sessionId: 's-idle-1', deviceId: 'mac-idle', posture: 'desktop' });
+    grants.acquirePointerLease('mac-idle', 's-idle-1', g1.id, 40);
+
+    // Refresh with longer TTL before the initial 40ms timer expires -> old timer MUST NOT fire!
+    await new Promise((r) => setTimeout(r, 15));
+    grants.acquirePointerLease('mac-idle', 's-idle-1', g1.id, 90);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(released).toHaveLength(0);
+    expect(grants.getPointerLease('mac-idle')?.grantId).toBe(g1.id);
+
+    // Now wait passively (without calling getPointerLease) past the refreshed 90ms TTL -> auto-expires!
+    await new Promise((r) => setTimeout(r, 100));
+    expect(released).toEqual([
+      { deviceId: 'mac-idle', sessionId: 's-idle-1', grantId: g1.id, reason: 'lease_expired' },
+    ]);
+    expect(grants.getPointerLease('mac-idle')).toBeUndefined();
+  });
 });

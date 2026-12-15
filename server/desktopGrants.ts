@@ -47,7 +47,7 @@ export const MIN_DESKTOP_GRANT_TTL_MS = 60_000;
 export const MAX_DESKTOP_GRANT_TTL_MS = 60 * 60_000;
 
 export const DEFAULT_POINTER_LEASE_TTL_MS = 30_000;
-export const MIN_POINTER_LEASE_TTL_MS = 1_000;
+export const MIN_POINTER_LEASE_TTL_MS = 20;
 export const MAX_POINTER_LEASE_TTL_MS = 5 * 60_000;
 
 export const MAX_ACTIONS_PER_BATCH = 10;
@@ -223,6 +223,9 @@ function validatePositiveInt(value: unknown, fieldName: string): number | undefi
 export class DesktopGrantStore {
   private readonly grants = new Map<string, DesktopGrantRecord>();
   private readonly pointerLeases = new Map<string, PhysicalPointerLeaseRecord>();
+  private readonly pointerLeaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly pointerLeaseTokens = new Map<string, number>();
+  private nextLeaseToken = 1;
   private allowDesktopMode: boolean;
   private resolveSessionLineage?: DesktopSessionLineageResolver;
   private onPointerLeaseReleased?: DesktopPointerLeaseReleasedHandler;
@@ -600,7 +603,30 @@ export class DesktopGrantStore {
 
   // ---- Exclusive Per-Device PhysicalPointerLease Mutex ----------------------------------
 
+  private clearPointerLeaseTimer(deviceId: string): void {
+    const timer = this.pointerLeaseTimers.get(deviceId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.pointerLeaseTimers.delete(deviceId);
+    }
+    this.pointerLeaseTokens.delete(deviceId);
+  }
+
+  private schedulePointerLeaseExpiry(deviceId: string, token: number, delayMs: number): void {
+    this.clearPointerLeaseTimer(deviceId);
+    this.pointerLeaseTokens.set(deviceId, token);
+    const timer = setTimeout(() => {
+      if (this.pointerLeaseTokens.get(deviceId) !== token) return;
+      this.pointerLeaseTimers.delete(deviceId);
+      this.pointerLeaseTokens.delete(deviceId);
+      this.deletePointerLease(deviceId, 'lease_expired');
+    }, Math.max(1, delayMs));
+    timer.unref?.();
+    this.pointerLeaseTimers.set(deviceId, timer);
+  }
+
   private deletePointerLease(deviceId: string, reason: string): PhysicalPointerLeaseRecord | undefined {
+    this.clearPointerLeaseTimer(deviceId);
     const lease = this.pointerLeases.get(deviceId);
     if (!lease) return undefined;
     this.pointerLeases.delete(deviceId);
@@ -751,6 +777,7 @@ export class DesktopGrantStore {
       expiresAt,
     };
     this.pointerLeases.set(cleanDevice, record);
+    this.schedulePointerLeaseExpiry(cleanDevice, this.nextLeaseToken++, Math.max(1, expiresAt - now));
     return { ...record };
   }
 
