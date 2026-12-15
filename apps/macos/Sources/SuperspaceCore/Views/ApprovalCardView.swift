@@ -124,7 +124,18 @@ public enum ApprovalCardView {
         if req.kind == "question" {
             for q in req.questions.prefix(2) {
                 let qLines = atlas.wrapLines(text: q.question, role: .medium, sizePt: 12, maxWidthPt: CGFloat(innerW), maxLines: 2)
-                bodyH += Float(qLines.count) * 17 + 34
+                var rowCount = 1
+                var rowX: Float = 0
+                for opt in q.options.prefix(4) {
+                    let ow = min(innerW, Float(atlas.measureWidth(text: opt.label, role: .medium, sizePt: 11)) + 18)
+                    if rowX > 0 && rowX + ow > innerW {
+                        rowCount += 1
+                        rowX = 0
+                    }
+                    rowX += ow + 6
+                }
+                let optionsBlockH = Float(rowCount) * 24 + Float(max(0, rowCount - 1)) * 6 + 10
+                bodyH += Float(qLines.count) * 17 + optionsBlockH
             }
         }
         bodyH += 44 // action buttons row + bottom pad
@@ -295,10 +306,19 @@ public enum ApprovalCardView {
                     cy += 17
                 }
                 var ox = cardX + 16
+                let rowRightLimit = cardX + cardW - 16
                 let selectedVal = draft[q.question] ?? ""
                 for opt in q.options.prefix(4) {
-                    let ow = Float(atlas.measureWidth(text: opt.label, role: .medium, sizePt: 11)) + 18
-                    if ox + ow > cardX + cardW - 16 { break }
+                    let rawW = Float(atlas.measureWidth(text: opt.label, role: .medium, sizePt: 11)) + 18
+                    let ow = min(innerW, rawW)
+                    if ox > cardX + 16 && ox + ow > rowRightLimit {
+                        ox = cardX + 16
+                        cy += 30
+                    }
+                    if cy + 26 > buttonsTopY { break }
+                    let fittedOpt = (rawW > innerW)
+                        ? atlas.truncateSingleLine(text: opt.label, role: .medium, sizePt: 11, maxWidthPt: CGFloat(max(24, ow - 18)))
+                        : opt.label
                     let isPicked = selectedVal.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.contains(opt.label)
                     let oRect = CGRect(x: CGFloat(ox), y: CGFloat(cy + 2), width: CGFloat(ow), height: 24)
                     ctx.addSolidRect(
@@ -307,7 +327,7 @@ public enum ApprovalCardView {
                         border: .zero,
                         borderWidth: 0, opacity: req.ended ? 0.55 : 1.0, clipPx: cardClip
                     )
-                    ctx.drawLine(opt.label, x: ox + 9, y: cy + 7.5, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: req.ended ? 0.55 : 1.0, clipPx: cardClip)
+                    ctx.drawLine(fittedOpt, x: ox + 9, y: cy + 7.5, role: .medium, sizePt: 11, color: pal.skyTextPrimary, opacity: req.ended ? 0.55 : 1.0, clipPx: cardClip)
                     if !req.ended {
                         ctx.hitRegions.append(HitRegion(
                             rectPt: oRect,

@@ -205,7 +205,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.presentationMode = try container.decodeIfPresent(WindowPresentationMode.self, forKey: .presentationMode) ?? .window
-        if let decodedOrbMode = try container.decodeIfPresent(AmbientOrbMode.self, forKey: .ambientOrbMode) {
+        if let rawOrbMode = try? container.decodeIfPresent(String.self, forKey: .ambientOrbMode),
+           let decodedOrbMode = AmbientOrbMode(rawValue: rawOrbMode) {
             self.ambientOrbMode = decodedOrbMode
         } else {
             let legacyAutoTuck = try container.decodeIfPresent(Bool.self, forKey: .ambientAutoTuck) ?? true

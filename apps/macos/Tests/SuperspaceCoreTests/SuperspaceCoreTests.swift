@@ -15582,6 +15582,133 @@ final class SuperspaceCoreTests: XCTestCase {
             ctxDragging.layerText[RenderLayer.skyTop.rawValue].isEmpty,
             "Orb hover whisper pill must not show while repositioning the orb"
         )
+
+        // 3. Compact 320pt bar wraps 3+ staged attachments into multiple rows so every attachment remains visible & removable
+        state.isRepositioningAmbientOrb = false
+        state.hoverPointPt = nil
+        state.ambientOrbMode = .alwaysBar
+        state.resetAmbientAnchor()
+        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47])
+        state.pendingAttachments = [
+            PendingAttachment(id: "att-1", name: "clipboard-screenshot-01.png", mimeType: "image/png", rawData: pngHeader, base64Data: pngHeader.base64EncodedString(), byteSize: 4, pixelWidth: 64, pixelHeight: 64, isImage: true),
+            PendingAttachment(id: "att-2", name: "clipboard-screenshot-02.png", mimeType: "image/png", rawData: pngHeader, base64Data: pngHeader.base64EncodedString(), byteSize: 4, pixelWidth: 64, pixelHeight: 64, isImage: true),
+            PendingAttachment(id: "att-3", name: "clipboard-screenshot-03.png", mimeType: "image/png", rawData: pngHeader, base64Data: pngHeader.base64EncodedString(), byteSize: 4, pixelWidth: 64, pixelHeight: 64, isImage: true)
+        ]
+        state.syncAmbientPillSpring(immediate: true)
+        let ctxAttach = RenderContext(atlas: atlas, selection: sel)
+        let attachScene = SceneBuilder.build(
+            ctx: ctxAttach,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let removeIds = Set(attachScene.hitRegions.compactMap { hit -> String? in
+            if case .removePendingAttachment(let id) = hit.action { return id }
+            return nil
+        })
+        XCTAssertEqual(removeIds, Set(["att-1", "att-2", "att-3"]), "All 3 staged attachments above the 320pt bar must remain visible and removable")
+        state.pendingAttachments = []
+
+        // 4. Question approval card above compact 320pt bar wraps all 4 long options across rows without dropping hit regions
+        let questionReq = PendingRequestModel(
+            requestId: "req-q-wrap-1",
+            kind: "question",
+            toolName: "AskUserQuestion",
+            title: "Choose configuration",
+            description: "Pick one option",
+            blockedPath: nil,
+            decisionReason: nil,
+            defaultToNo: false,
+            suppressAlwaysAllowRule: true,
+            canCancelTurn: false,
+            ended: false,
+            revision: "rev-q1",
+            plan: nil,
+            sessionRule: nil,
+            alwaysRule: nil,
+            inputSummary: "",
+            questions: [
+                PendingQuestion(
+                    question: "Which settings source should we use?",
+                    header: "Settings",
+                    multiSelect: false,
+                    options: [
+                        PendingQuestionOption(label: "Use local defaults", description: ""),
+                        PendingQuestionOption(label: "Use saved settings", description: ""),
+                        PendingQuestionOption(label: "Use project settings", description: ""),
+                        PendingQuestionOption(label: "Choose manually", description: "")
+                    ]
+                )
+            ]
+        )
+        state.pendingRequests = [questionReq]
+        let ctxQuestion = RenderContext(atlas: atlas, selection: sel)
+        let questionScene = SceneBuilder.build(
+            ctx: ctxQuestion,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let renderedOptions = Set(questionScene.hitRegions.compactMap { hit -> String? in
+            if case .selectQuestionOption(_, _, let opt, _, _) = hit.action { return opt }
+            return nil
+        })
+        XCTAssertEqual(
+            renderedOptions,
+            Set(["Use local defaults", "Use saved settings", "Use project settings", "Choose manually"]),
+            "All 4 long question options must wrap cleanly and emit hit regions above the compact 320pt bar"
+        )
+        state.pendingRequests = []
+
+        // 5. Orb-Only mode surfaces transient composerStatusNote (e.g. empty clipboard / missing Screen Recording) as a floating toast above the tucked orb
+        state.ambientOrbMode = .orbOnly
+        state.ambientPointerHovering = false
+        state.syncAmbientPillSpring(immediate: true)
+        state.elapsedTime = 1.0
+        state.composerStatusNote = "Clipboard is empty"
+        state.composerStatusExpiry = 4.0
+        let ctxOrbToast = RenderContext(atlas: atlas, selection: sel)
+        _ = SceneBuilder.build(
+            ctx: ctxOrbToast,
+            state: state,
+            chatVirtualizer: virt,
+            commandPalette: palette,
+            webProvider: web,
+            terminalProvider: term,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 1440,
+            windowH: 900,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertFalse(
+            ctxOrbToast.layerText[RenderLayer.skyTop.rawValue].isEmpty,
+            "Orb-Only mode must render transient status feedback toast above the tucked orb"
+        )
+        state.composerStatusNote = nil
     }
 
     func testAppPreferencesAmbientOrbModeCodableAndLegacyMigration() throws {
@@ -15620,6 +15747,12 @@ final class SuperspaceCoreTests: XCTestCase {
         let decodedOrbOnly = try decoder.decode(AppPreferences.self, from: explicitOrbOnly)
         XCTAssertEqual(decodedOrbOnly.ambientOrbMode, .orbOnly)
         XCTAssertTrue(decodedOrbOnly.ambientAutoTuck)
+
+        // 4. Unknown future ambientOrbMode string gracefully falls back to ambientAutoTuck without discarding unrelated preferences
+        let unknownOrbMode = Data(#"{"presentationMode":"osPlane","ambientOrbMode":"futureUnknownMode","ambientAutoTuck":false,"lightMode":true}"#.utf8)
+        let decodedUnknown = try decoder.decode(AppPreferences.self, from: unknownOrbMode)
+        XCTAssertEqual(decodedUnknown.ambientOrbMode, .alwaysBar, "Unknown ambientOrbMode must fall back to legacy ambientAutoTuck")
+        XCTAssertTrue(decodedUnknown.lightMode, "Unknown ambientOrbMode must not discard valid unrelated preferences like lightMode")
     }
 
     func testSettingsSurfaceFloatingDesktopOrbSegmentedControlAndResetAnchor() throws {
