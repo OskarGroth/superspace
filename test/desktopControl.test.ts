@@ -3664,4 +3664,217 @@ describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth
       expect(pending?.requiresBiometric).toBe(true);
     }
   });
+
+  it('pushes fire-and-forget release_all events over desktop-exec.sock on lease revoke, expiry, session revoke, and allowDesktopMode disable', async () => {
+    const stateDir = mkTmp('ss-desk-relall-');
+    const bridge = new DesktopBridgeServer({ stateDir });
+    bridges.push(bridge);
+    await bridge.start();
+    const token = readFileSync(bridge.tokenPath, 'utf8').trim();
+
+    const grants = new DesktopGrantStore({
+      allowDesktopMode: true,
+      onPointerLeaseReleased: (lease, reason) => {
+        bridge.notifyReleaseAll(lease.deviceId, reason);
+      },
+    });
+
+    const received: Array<Record<string, unknown>> = [];
+    const sock = connect(bridge.socketPath);
+    sockets.push(sock);
+    sock.setEncoding('utf8');
+    let buf = '';
+    const waitForMsg = (predicate: (msg: Record<string, unknown>) => boolean) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const existing = received.find(predicate);
+        if (existing) return resolve(existing);
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for bridge event')), 2000);
+        const onLine = () => {
+          const match = received.find(predicate);
+          if (match) {
+            clearTimeout(timer);
+            sock.off('data', onData);
+            resolve(match);
+          }
+        };
+        const onData = () => onLine();
+        sock.on('data', onData);
+      });
+
+    sock.on('data', (chunk: string) => {
+      buf += chunk;
+      let nl = buf.indexOf('\n');
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        nl = buf.indexOf('\n');
+        if (!line) continue;
+        received.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    sock.write(
+      JSON.stringify({
+        op: 'hello',
+        token,
+        deviceId: 'mac-release-test',
+        capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+      }) + '\n',
+    );
+    await waitForMsg((m) => m.op === 'hello_ack');
+
+    const t0 = 1_700_002_000_000;
+    // 1. Grant revoke triggers release_all(grant_revoked)
+    const g1 = grants.grant({ sessionId: 's-1', deviceId: 'mac-release-test', posture: 'desktop', now: t0 });
+    grants.acquirePointerLease('mac-release-test', 's-1', g1.id, 30_000, t0);
+    grants.revoke(g1.id, t0 + 100);
+    const evRevoke = await waitForMsg((m) => m.op === 'event' && m.event === 'release_all' && m.reason === 'grant_revoked');
+    expect(evRevoke).toEqual({ op: 'event', event: 'release_all', reason: 'grant_revoked' });
+
+    // 2. Lease expiry sweep triggers release_all(lease_expired)
+    const g2 = grants.grant({ sessionId: 's-2', deviceId: 'mac-release-test', posture: 'desktop', now: t0 });
+    grants.acquirePointerLease('mac-release-test', 's-2', g2.id, 5_000, t0);
+    expect(grants.getPointerLease('mac-release-test', t0 + 5_000)).toBeUndefined();
+    const evExpire = await waitForMsg((m) => m.op === 'event' && m.event === 'release_all' && m.reason === 'lease_expired');
+    expect(evExpire).toEqual({ op: 'event', event: 'release_all', reason: 'lease_expired' });
+
+    // 3. Disabling allowDesktopMode triggers release_all(desktop_mode_disabled)
+    grants.acquirePointerLease('mac-release-test', 's-2', g2.id, 30_000, t0);
+    grants.setAllowDesktopMode(false, t0 + 200);
+    const evDisable = await waitForMsg(
+      (m) => m.op === 'event' && m.event === 'release_all' && m.reason === 'desktop_mode_disabled',
+    );
+    expect(evDisable).toEqual({ op: 'event', event: 'release_all', reason: 'desktop_mode_disabled' });
+
+    // 4. Session revoke & emergency revokeAll trigger release_all too
+    grants.setAllowDesktopMode(true, t0 + 300);
+    const g3 = grants.grant({ sessionId: 's-3', deviceId: 'mac-release-test', posture: 'desktop', now: t0 + 300 });
+    grants.acquirePointerLease('mac-release-test', 's-3', g3.id, 30_000, t0 + 300);
+    grants.revokeSession('s-3', t0 + 400);
+    const evSession = await waitForMsg(
+      (m) => m.op === 'event' && m.event === 'release_all' && m.reason === 'session_revoked',
+    );
+    expect(evSession).toEqual({ op: 'event', event: 'release_all', reason: 'session_revoked' });
+
+    const g4 = grants.grant({ sessionId: 's-4', deviceId: 'mac-release-test', posture: 'desktop', now: t0 + 500 });
+    grants.acquirePointerLease('mac-release-test', 's-4', g4.id, 30_000, t0 + 500);
+    grants.revokeAll(t0 + 600);
+    const evStop = await waitForMsg(
+      (m) => m.op === 'event' && m.event === 'release_all' && m.reason === 'emergency_stop',
+    );
+    expect(evStop).toEqual({ op: 'event', event: 'release_all', reason: 'emergency_stop' });
+  });
+
+  it('releases active pointer lease cleanly once on same-device reconnection without double-fire clobbering the new lease', async () => {
+    const stateDir = mkTmp('ss-desk-reconn-');
+    const disconnectCalls: string[] = [];
+    const grants = new DesktopGrantStore({ allowDesktopMode: true });
+    const bridge = new DesktopBridgeServer({
+      stateDir,
+      onDeviceDisconnect: (deviceId) => {
+        disconnectCalls.push(deviceId);
+        grants.releasePointerLease(deviceId, undefined, undefined, 'device_disconnected');
+      },
+    });
+    bridges.push(bridge);
+    await bridge.start();
+    const token = readFileSync(bridge.tokenPath, 'utf8').trim();
+
+    const connectClient = async (deviceId: string): Promise<Socket> => {
+      const sock = connect(bridge.socketPath);
+      sockets.push(sock);
+      sock.setEncoding('utf8');
+      const acked = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('hello_ack timeout')), 2000);
+        sock.on('data', (chunk: string) => {
+          if (chunk.includes('"hello_ack"')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+      sock.write(
+        JSON.stringify({
+          op: 'hello',
+          token,
+          deviceId,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        }) + '\n',
+      );
+      await acked;
+      return sock;
+    };
+
+    const sock1 = await connectClient('mac-reconn');
+    const t0 = 1_700_002_100_000;
+    const g1 = grants.grant({ sessionId: 's-old', deviceId: 'mac-reconn', posture: 'desktop', now: t0 });
+    grants.acquirePointerLease('mac-reconn', 's-old', g1.id, 30_000, t0);
+    expect(grants.getPointerLease('mac-reconn', t0 + 100)?.sessionId).toBe('s-old');
+
+    const sock1Closed = new Promise<void>((resolve) => sock1.once('close', () => resolve()));
+
+    // Reconnect same deviceId -> disconnects sock1, immediately releases s-old's lease!
+    const sock2 = await connectClient('mac-reconn');
+    expect(disconnectCalls).toEqual(['mac-reconn']);
+    expect(grants.getPointerLease('mac-reconn', t0 + 200)).toBeUndefined();
+
+    // Acquire a new lease immediately on sock2 BEFORE sock1's async close event finishes draining
+    const g2 = grants.grant({ sessionId: 's-new', deviceId: 'mac-reconn', posture: 'desktop', now: t0 + 200 });
+    grants.acquirePointerLease('mac-reconn', 's-new', g2.id, 30_000, t0 + 200);
+
+    await sock1Closed;
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Must NOT have double-fired onDeviceDisconnect or clobbered s-new's lease!
+    expect(disconnectCalls).toEqual(['mac-reconn']);
+    expect(grants.getPointerLease('mac-reconn', t0 + 300)?.sessionId).toBe('s-new');
+    expect(bridge.isConnected('mac-reconn')).toBe(true);
+    sock2.destroy();
+  });
+
+  it('releases pointer lease immediately and halts batch when bridge returns emergency_stopped, emergency_stop, or physical_yield errors', async () => {
+    const now = 1_700_002_200_000;
+    const releasedReasons: string[] = [];
+    const grants = new DesktopGrantStore({
+      allowDesktopMode: true,
+      onPointerLeaseReleased: (_lease, reason) => {
+        releasedReasons.push(reason);
+      },
+    });
+    const g = grants.grant({ sessionId: 's-estop', deviceId: 'mac-studio', posture: 'desktop', now });
+
+    for (const code of ['emergency_stopped', 'emergency_stop', 'physical_yield'] as const) {
+      const executed: string[] = [];
+      const bridge: DesktopBridgeDriver = {
+        connectedClients: () => [
+          {
+            deviceId: 'mac-studio',
+            connectedAt: now,
+            capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+          },
+        ],
+        isConnected: (d) => d === 'mac-studio',
+        listTargets: async () => [],
+        observe: async () => {
+          throw new Error('unused');
+        },
+        act: async (params) => {
+          executed.push(params.actions[0]!.summary);
+          throw new DesktopControlError(409, `Executor halted (${code})`, code);
+        },
+      };
+      const controller = new DesktopAgentController({ grants, bridge, nowFn: () => now });
+      const res = await controller.act('s-estop', 'auto', {
+        grantId: g.id,
+        actions: [
+          { type: 'move', x: 100, y: 100, summary: 'Step 1 triggers halt' },
+          { type: 'click', x: 100, y: 100, summary: 'Step 2 must never execute' },
+        ],
+      });
+      expect(res.error).toBe(true);
+      expect(executed).toEqual(['Step 1 triggers halt']);
+      expect(grants.getPointerLease('mac-studio', now + 10)).toBeUndefined();
+    }
+    expect(releasedReasons).toEqual(['emergency_stopped', 'emergency_stop', 'physical_yield']);
+  });
 });

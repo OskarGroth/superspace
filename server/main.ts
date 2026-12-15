@@ -398,8 +398,11 @@ const desktopGrants = new DesktopGrantStore({
 const desktopBridge = new DesktopBridgeServer({
   stateDir: STATE_DIR,
   onDeviceDisconnect: (deviceId) => {
-    desktopGrants.releasePointerLease(deviceId);
+    desktopGrants.releasePointerLease(deviceId, undefined, undefined, 'device_disconnected');
   },
+});
+desktopGrants.setOnPointerLeaseReleased((lease, reason) => {
+  desktopBridge.notifyReleaseAll(lease.deviceId, reason);
 });
 const desktopAgent = new DesktopAgentController({
   grants: desktopGrants,

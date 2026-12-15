@@ -78,9 +78,15 @@ export interface DesktopSessionLineage {
 
 export type DesktopSessionLineageResolver = (sessionId: string) => DesktopSessionLineage | null;
 
+export type DesktopPointerLeaseReleasedHandler = (
+  lease: PhysicalPointerLeaseRecord,
+  reason: string,
+) => void;
+
 export interface DesktopGrantStoreOptions {
   allowDesktopMode?: boolean;
   resolveSessionLineage?: DesktopSessionLineageResolver;
+  onPointerLeaseReleased?: DesktopPointerLeaseReleasedHandler;
 }
 
 export const DESKTOP_DEVICE_ID_RE = /^[\w-]{1,80}$/;
@@ -219,15 +225,21 @@ export class DesktopGrantStore {
   private readonly pointerLeases = new Map<string, PhysicalPointerLeaseRecord>();
   private allowDesktopMode: boolean;
   private resolveSessionLineage?: DesktopSessionLineageResolver;
+  private onPointerLeaseReleased?: DesktopPointerLeaseReleasedHandler;
 
   constructor(opts?: DesktopGrantStoreOptions) {
     // Fail closed by default: full Desktop posture requires explicit human opt-in.
     this.allowDesktopMode = opts?.allowDesktopMode === true;
     this.resolveSessionLineage = opts?.resolveSessionLineage;
+    this.onPointerLeaseReleased = opts?.onPointerLeaseReleased;
   }
 
   setSessionLineageResolver(resolver?: DesktopSessionLineageResolver): void {
     this.resolveSessionLineage = resolver;
+  }
+
+  setOnPointerLeaseReleased(handler?: DesktopPointerLeaseReleasedHandler): void {
+    this.onPointerLeaseReleased = handler;
   }
 
   isDesktopModeAllowed(): boolean {
@@ -251,7 +263,7 @@ export class DesktopGrantStore {
           g.revokedAt = now;
         }
       }
-      this.pointerLeases.clear();
+      this.clearAllPointerLeases('desktop_mode_disabled');
     }
     return this.getSettings();
   }
@@ -328,7 +340,7 @@ export class DesktopGrantStore {
       if (g.revokedAt !== undefined) continue;
       if (g.sessionId === sessionId && g.deviceId === deviceId && g.pid === pid && g.windowId === windowId) {
         g.revokedAt = now;
-        this.releasePointerLeaseByGrantId(g.id);
+        this.releasePointerLeaseByGrantId(g.id, 'grant_superseded');
       }
     }
 
@@ -449,7 +461,7 @@ export class DesktopGrantStore {
     const g = this.grants.get(cleanId);
     if (!g || g.revokedAt !== undefined) return false;
     g.revokedAt = now;
-    this.releasePointerLeaseByGrantId(cleanId);
+    this.releasePointerLeaseByGrantId(cleanId, 'grant_revoked');
     return true;
   }
 
@@ -463,7 +475,7 @@ export class DesktopGrantStore {
         count += 1;
       }
     }
-    this.releasePointerLeasesForSession(cleanSession);
+    this.releasePointerLeasesForSession(cleanSession, 'session_revoked');
     return count;
   }
 
@@ -475,7 +487,7 @@ export class DesktopGrantStore {
         count += 1;
       }
     }
-    this.pointerLeases.clear();
+    this.clearAllPointerLeases('emergency_stop');
     return count;
   }
 
@@ -588,18 +600,39 @@ export class DesktopGrantStore {
 
   // ---- Exclusive Per-Device PhysicalPointerLease Mutex ----------------------------------
 
-  private releasePointerLeaseByGrantId(grantId: string): void {
-    for (const [deviceId, lease] of this.pointerLeases) {
+  private deletePointerLease(deviceId: string, reason: string): PhysicalPointerLeaseRecord | undefined {
+    const lease = this.pointerLeases.get(deviceId);
+    if (!lease) return undefined;
+    this.pointerLeases.delete(deviceId);
+    try {
+      this.onPointerLeaseReleased?.({ ...lease }, reason);
+    } catch {
+      // Never allow a notification hook error to leave a lease stuck or break revocation.
+    }
+    return lease;
+  }
+
+  private clearAllPointerLeases(reason: string): number {
+    const deviceIds = [...this.pointerLeases.keys()];
+    let count = 0;
+    for (const deviceId of deviceIds) {
+      if (this.deletePointerLease(deviceId, reason)) count += 1;
+    }
+    return count;
+  }
+
+  private releasePointerLeaseByGrantId(grantId: string, reason: string): void {
+    for (const [deviceId, lease] of [...this.pointerLeases.entries()]) {
       if (lease.grantId === grantId) {
-        this.pointerLeases.delete(deviceId);
+        this.deletePointerLease(deviceId, reason);
       }
     }
   }
 
-  private releasePointerLeasesForSession(sessionId: string): void {
-    for (const [deviceId, lease] of this.pointerLeases) {
+  private releasePointerLeasesForSession(sessionId: string, reason: string): void {
+    for (const [deviceId, lease] of [...this.pointerLeases.entries()]) {
       if (lease.sessionId === sessionId) {
-        this.pointerLeases.delete(deviceId);
+        this.deletePointerLease(deviceId, reason);
       }
     }
   }
@@ -613,20 +646,25 @@ export class DesktopGrantStore {
     if (!cleanDevice) return undefined;
     const lease = this.pointerLeases.get(cleanDevice);
     if (!lease) return undefined;
-    if (!this.allowDesktopMode || now >= lease.expiresAt) {
-      this.pointerLeases.delete(cleanDevice);
+    if (!this.allowDesktopMode) {
+      this.deletePointerLease(cleanDevice, 'desktop_mode_disabled');
+      return undefined;
+    }
+    if (now >= lease.expiresAt) {
+      this.deletePointerLease(cleanDevice, 'lease_expired');
       return undefined;
     }
     const grant = this.grants.get(lease.grantId);
-    if (
-      !grant ||
-      grant.revokedAt !== undefined ||
-      now >= grant.expiresAt ||
-      grant.posture !== 'desktop' ||
-      grant.sessionId !== lease.sessionId ||
-      grant.deviceId !== cleanDevice
-    ) {
-      this.pointerLeases.delete(cleanDevice);
+    if (!grant || grant.revokedAt !== undefined) {
+      this.deletePointerLease(cleanDevice, 'grant_revoked');
+      return undefined;
+    }
+    if (now >= grant.expiresAt) {
+      this.deletePointerLease(cleanDevice, 'grant_expired');
+      return undefined;
+    }
+    if (grant.posture !== 'desktop' || grant.sessionId !== lease.sessionId || grant.deviceId !== cleanDevice) {
+      this.deletePointerLease(cleanDevice, 'grant_invalid');
       return undefined;
     }
     return { ...lease };
@@ -719,21 +757,24 @@ export class DesktopGrantStore {
   /**
    * Releases the pointer lease for `deviceId` (optionally scoped to exact `sessionId` and/or `grantId`).
    */
-  releasePointerLease(deviceId: string, sessionId?: string, grantId?: string): boolean {
+  releasePointerLease(
+    deviceId: string,
+    sessionId?: string,
+    grantId?: string,
+    reason = 'explicit_release',
+  ): boolean {
     const cleanDevice = typeof deviceId === 'string' ? deviceId.trim() : '';
     if (!cleanDevice) return false;
     const lease = this.pointerLeases.get(cleanDevice);
     if (!lease) return false;
     if (sessionId !== undefined && lease.sessionId !== sessionId.trim()) return false;
     if (grantId !== undefined && lease.grantId !== grantId.trim()) return false;
-    this.pointerLeases.delete(cleanDevice);
+    this.deletePointerLease(cleanDevice, reason);
     return true;
   }
 
-  releaseAllPointerLeases(): number {
-    const count = this.pointerLeases.size;
-    this.pointerLeases.clear();
-    return count;
+  releaseAllPointerLeases(reason = 'explicit_release'): number {
+    return this.clearAllPointerLeases(reason);
   }
 
   /**

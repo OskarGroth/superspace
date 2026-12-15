@@ -298,6 +298,7 @@ interface ConnectedDesktopClient {
   connectedAt: number;
   capabilities: DesktopBridgeCapabilities;
   pending: Map<string, PendingRpc>;
+  disconnectNotified?: boolean;
 }
 
 function parseCapabilities(raw: unknown): DesktopBridgeCapabilities {
@@ -605,6 +606,26 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     return Boolean(c && !c.socket.destroyed && !c.socket.writableEnded);
   }
 
+  /**
+   * Sends a fire-and-forget `release_all` event to the connected macOS client for `deviceId`
+   * so any held keyboard keys or mouse buttons are guaranteed to be released when a pointer
+   * lease ends, expires, is revoked, or `allowDesktopMode` is disabled.
+   */
+  notifyReleaseAll(deviceId: string, reason: string): boolean {
+    const clean = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (!clean) return false;
+    const client = this.clients.get(clean);
+    if (!client || client.socket.destroyed || client.socket.writableEnded) return false;
+    const safeReason =
+      typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 120) : 'lease_released';
+    try {
+      client.socket.write(JSON.stringify({ op: 'event', event: 'release_all', reason: safeReason }) + '\n');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async listTargets(deviceId?: string): Promise<DesktopTargetInfo[]> {
     if (deviceId !== undefined) {
       const cleanId = deviceId.trim();
@@ -783,17 +804,20 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       clearTimeout(authTimer);
       this.activeSockets.delete(socket);
       if (authenticatedClient) {
-        const disconnectedDeviceId = authenticatedClient.deviceId;
-        const current = this.clients.get(disconnectedDeviceId);
-        if (current === authenticatedClient) {
-          this.clients.delete(disconnectedDeviceId);
-          this.onDeviceDisconnect?.(disconnectedDeviceId);
+        const client = authenticatedClient;
+        authenticatedClient = null;
+        const current = this.clients.get(client.deviceId);
+        if (current === client) {
+          this.clients.delete(client.deviceId);
+        }
+        if (!client.disconnectNotified) {
+          client.disconnectNotified = true;
+          this.onDeviceDisconnect?.(client.deviceId);
         }
         this.rejectPending(
-          authenticatedClient,
-          new DesktopControlError(503, `Desktop execution client "${disconnectedDeviceId}" disconnected.`, 'device_offline'),
+          client,
+          new DesktopControlError(503, `Desktop execution client "${client.deviceId}" disconnected.`, 'device_offline'),
         );
-        authenticatedClient = null;
       }
     };
 
@@ -907,6 +931,10 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     const current = this.clients.get(client.deviceId);
     if (current === client) {
       this.clients.delete(client.deviceId);
+    }
+    if (!client.disconnectNotified) {
+      client.disconnectNotified = true;
+      this.onDeviceDisconnect?.(client.deviceId);
     }
     this.rejectPending(client, err);
     try {
@@ -1620,7 +1648,7 @@ export class DesktopAgentController {
     const deicticContext = sanitizeDeicticContext(res.deicticContext);
     const yieldFields = parsePhysicalYieldFields(res as unknown as Record<string, unknown>);
     if (yieldFields.physicalYielded === true && grant.posture === 'desktop') {
-      this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+      this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id, 'physical_yield');
     }
 
     const elements = parseElements(res.elements);
@@ -1741,7 +1769,7 @@ export class DesktopAgentController {
 
     const buildCancelledAnswer = (reason: string): ToolAnswer => {
       if (effectivePosture === 'desktop') {
-        this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+        this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id, 'cancelled');
       }
       return {
         text: JSON.stringify(
@@ -1781,7 +1809,7 @@ export class DesktopAgentController {
       });
       if (freshPosture !== effectivePosture) {
         if (effectivePosture === 'desktop') {
-          this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+          this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id, 'posture_changed');
         }
         throw new DesktopControlError(
           403,
@@ -1829,9 +1857,12 @@ export class DesktopAgentController {
         const errCode = err instanceof DesktopControlError ? err.code : undefined;
         if (
           effectivePosture === 'desktop' &&
-          (errCode === 'physical_interrupt' || errCode === 'physical_yield' || errCode === 'emergency_stop')
+          (errCode === 'physical_interrupt' ||
+            errCode === 'physical_yield' ||
+            errCode === 'emergency_stop' ||
+            errCode === 'emergency_stopped')
         ) {
-          this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+          this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id, errCode);
         }
         // Surface grant revocation/expiry immediately if the grant became invalid while the step was in flight.
         this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
@@ -1884,7 +1915,7 @@ export class DesktopAgentController {
         lastYieldFields = stepYield;
       }
       if (stepYield.physicalYielded === true && effectivePosture === 'desktop') {
-        this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id);
+        this.grants.releasePointerLease(grant.deviceId, sessionId, grant.id, 'physical_yield');
       }
 
       const rawExecuted = stepResult?.executedCount;
