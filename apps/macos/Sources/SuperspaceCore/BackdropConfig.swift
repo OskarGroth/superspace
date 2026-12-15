@@ -5,7 +5,6 @@ import simd
 
 /// Procedural living backdrop shader styles supported by Superspace's Metal compositor.
 public enum BackdropStyle: String, CaseIterable, Codable, Equatable, Sendable {
-    case contours
     case void
     case aurora
     case fold
@@ -14,7 +13,6 @@ public enum BackdropStyle: String, CaseIterable, Codable, Equatable, Sendable {
 
     public var label: String {
         switch self {
-        case .contours: return "Contours"
         case .void: return "Void"
         case .aurora: return "Aurora"
         case .fold: return "Fold"
@@ -25,7 +23,6 @@ public enum BackdropStyle: String, CaseIterable, Codable, Equatable, Sendable {
 
     public var shaderStyleCode: Float {
         switch self {
-        case .contours: return 1.0
         case .void: return 2.0
         case .aurora: return 3.0
         case .fold: return 4.0
@@ -34,7 +31,18 @@ public enum BackdropStyle: String, CaseIterable, Codable, Equatable, Sendable {
         }
     }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let parsed = Self.parse(raw) {
+            self = parsed
+        } else {
+            self = .void
+        }
+    }
+
     /// Parses canonical raw values as well as friendly agent aliases (e.g. `"obsidian-fold"`, `"opal-horizon"`).
+    /// Legacy `"contours"` values migrate cleanly to `.void`.
     public static func parse(_ raw: String) -> BackdropStyle? {
         let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -44,6 +52,8 @@ public enum BackdropStyle: String, CaseIterable, Codable, Equatable, Sendable {
             return exact
         }
         switch norm {
+        case "contours":
+            return .void
         case "obsidian-fold", "liquid-fold", "obsidianfold":
             return .fold
         case "caustic-veil", "caustic", "causticveil":

@@ -95,6 +95,16 @@ public struct TextVertexGPU {
     }
 }
 
+public struct CloudRegionGPU {
+    public var rect: SIMD4<Float>    // x, y, w, h in framebuffer pixels (never scissor-clipped)
+    public var params: SIMD4<Float>  // x: cornerRadiusPx, y: opacity, z: 0, w: 0
+
+    public init(rect: SIMD4<Float>, params: SIMD4<Float>) {
+        self.rect = rect
+        self.params = params
+    }
+}
+
 public struct ImageQuadCommand {
     public let texture: MTLTexture
     public let rectPx: SIMD4<Float>
@@ -180,6 +190,7 @@ public final class RenderContext {
     public var layerText: [[TextVertexGPU]]
     public var imageQuads: [[ImageQuadCommand]]
     public var glassRectsPx: [CGRect]
+    public var cloudRegions: [CloudRegionGPU]
     public var hitRegions: [HitRegion]
     public var secondaryTextFields: [RenderedSecondaryTextField]
     public var axStaticTexts: [AXStaticTextDescriptor]
@@ -203,6 +214,7 @@ public final class RenderContext {
         self.textLowUsageStreak = Array(repeating: 0, count: layerCount)
         self.uiLowUsageStreak = Array(repeating: 0, count: layerCount)
         self.glassRectsPx = []
+        self.cloudRegions = []
         self.hitRegions = []
         self.secondaryTextFields = []
         self.axStaticTexts = []
@@ -252,6 +264,7 @@ public final class RenderContext {
             imageQuads[i].removeAll(keepingCapacity: true)
         }
         glassRectsPx.removeAll(keepingCapacity: true)
+        cloudRegions.removeAll(keepingCapacity: true)
         hitRegions.removeAll(keepingCapacity: true)
         secondaryTextFields.removeAll(keepingCapacity: true)
         axStaticTexts.removeAll(keepingCapacity: true)
@@ -309,6 +322,21 @@ public final class RenderContext {
 
     // MARK: - Primitive Builders (Write into Active Z-Layer)
 
+    /// Registers an unclipped content-column mist region for Pass 2.5's unified fullscreen optical blur cloud.
+    /// Regions merge seamlessly into a single 1/8-res `R8Unorm` field with a wide velvety Kawase falloff —
+    /// zero scissor walls, zero per-word staggering, and zero hover bulging.
+    public func addCloudRegion(
+        x: Float, y: Float, w: Float, h: Float,
+        radius: Float = 28,
+        opacity: Float = 1.0
+    ) {
+        guard opacity > 0.01, w > 4, h > 4 else { return }
+        cloudRegions.append(CloudRegionGPU(
+            rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
+            params: SIMD4<Float>(min(radius, min(w, h) * 0.5) * scale, min(1.0, opacity), 0, 0)
+        ))
+    }
+
     public func addSolidRect(
         x: Float, y: Float, w: Float, h: Float,
         radius: Float,
@@ -316,8 +344,7 @@ public final class RenderContext {
         border: SIMD4<Float> = .zero,
         borderWidth: Float = 0,
         opacity: Float = 1.0,
-        clipPx: SIMD4<Float> = .zero,
-        excludeFromCloudMask: Bool = false
+        clipPx: SIMD4<Float> = .zero
     ) {
         layerUI[activeLayer.rawValue].append(UIInstanceGPU(
             rect: SIMD4<Float>(x * scale, y * scale, w * scale, h * scale),
@@ -325,7 +352,7 @@ public final class RenderContext {
             fillColor: fill,
             borderColor: border,
             params0: SIMD4<Float>(radius * scale, borderWidth * scale, 0, opacity),
-            params1: excludeFromCloudMask ? SIMD4<Float>(0, 0, 0, 1) : .zero
+            params1: .zero
         ))
     }
 

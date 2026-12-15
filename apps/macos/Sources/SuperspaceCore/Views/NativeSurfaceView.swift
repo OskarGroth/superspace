@@ -902,7 +902,7 @@ public enum NativeSurfaceView {
         if isFullscreenSlot && expClamped > 0.04 {
             let washAlpha = smoothstep(0.04, 0.55, expClamped) * 0.88
             let washBg = mixColor(SIMD4<Float>(0.032, 0.040, 0.066, 1.0), SIMD4<Float>(0.962, 0.974, 0.992, 1.0), pal.light)
-            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
+            ctx.addSolidRect(x: ax, y: ay, w: aw, h: ah, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
         let isNativeArtifact: (SpaceArtifact) -> Bool = { art in
@@ -926,6 +926,8 @@ public enum NativeSurfaceView {
             // Calm, borderless, quiet obsidian empty state in production mode (zero fake telemetry).
             let emptyH: Float = 72
             let emptyY = ay + max(topOffset + 12, (ah - emptyH) * 0.42)
+            let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+            ctx.addCloudRegion(x: leftX - 8, y: emptyY - 12, w: contentW + 16, h: emptyH + 24, radius: 26, opacity: cloudOpacity)
             let titleText = atlas.truncateSingleLine(
                 text: "No active surface yet",
                 role: .medium,
@@ -1356,6 +1358,10 @@ public enum NativeSurfaceView {
                 cursorY += reviewConsumed
             }
         }
+
+        let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+        let visibleSurfaceH = max(84, min(ah - topOffset - 10, cursorY + 24 - scrollVP.scrollOffset))
+        ctx.addCloudRegion(x: leftX - 10, y: ay + topOffset - 4, w: contentW + 20, h: visibleSurfaceH, radius: 28, opacity: cloudOpacity)
 
         scrollVP.contentHeight = cursorY + 84
         if scrollVP.maxOffset > 2 {

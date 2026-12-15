@@ -638,6 +638,7 @@ public enum SettingsSurfaceView {
         let bodyClipPx = SIMD4<Float>(ax * scale, bodyTopY * scale, aw * scale, bodyH * scale)
 
         let matchCounts = isSearching ? searchMatchCounts(query: trimmedQuery) : [:]
+        var railBottomY: Float = bodyTopY
 
         if isWide {
             var ry = bodyTopY
@@ -673,6 +674,7 @@ public enum SettingsSurfaceView {
                 )
                 ry += itemH + 3
             }
+            railBottomY = ry
         }
 
         // Scroll viewport for the right content column (and narrow category chips + rows)
@@ -1044,6 +1046,21 @@ public enum SettingsSurfaceView {
                 }
 
                 cursorY += cardH
+            }
+        }
+
+        // Unified content-column mist regions: uniform column widths (never staggered by label length or hover pills)
+        if alpha > 0.01 {
+            let headerTop = ay + topOffset - 6
+            let headerCloudH = max(44, (bodyTopY - headerTop))
+            ctx.addCloudRegion(x: originX - 8, y: headerTop, w: usableW + 16, h: headerCloudH, radius: 26, opacity: alpha)
+            let visibleBodyH = max(60, min(bodyH - 8, cursorY + 12 - scrollVP.scrollOffset))
+            if isWide {
+                let railCloudH = max(60, min(bodyH - 8, railBottomY - bodyTopY + 8))
+                ctx.addCloudRegion(x: originX - 8, y: bodyTopY - 4, w: railW + 16, h: railCloudH, radius: 26, opacity: alpha)
+                ctx.addCloudRegion(x: contentX - 10, y: bodyTopY - 4, w: contentW + 20, h: visibleBodyH, radius: 28, opacity: alpha)
+            } else {
+                ctx.addCloudRegion(x: originX - 8, y: bodyTopY - 4, w: usableW + 16, h: visibleBodyH, radius: 28, opacity: alpha)
             }
         }
 

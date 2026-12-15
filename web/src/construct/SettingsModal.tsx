@@ -91,7 +91,6 @@ const APP_ICON_OPTIONS: readonly { id: AppIconMode; label: string; hint: string 
 ];
 
 const BACKGROUND_OPTIONS: readonly { id: BackgroundStyle; label: string; hint: string }[] = [
-  { id: 'contours', label: 'Contours', hint: '3D sculpted relief' },
   { id: 'depth', label: 'Depth', hint: '3D shafts & bokeh' },
   { id: 'quiet', label: 'Quiet', hint: 'Soft silk aurora' },
   { id: 'solid', label: 'Solid', hint: 'Static calm canvas' },
@@ -895,7 +894,7 @@ export function SettingsModal(props: SettingsModalProps) {
                   <div class="smodal-visual-meta">
                     <span class="smodal-visual-name">
                       <Switch fallback={<SparklesIcon size={12} />}>
-                        <Match when={opt.id === 'contours' || opt.id === 'depth'}>
+                        <Match when={opt.id === 'depth'}>
                           <LayersIcon size={12} />
                         </Match>
                         <Match when={opt.id === 'solid'}>

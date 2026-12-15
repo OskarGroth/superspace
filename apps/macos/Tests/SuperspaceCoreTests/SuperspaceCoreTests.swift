@@ -1290,8 +1290,8 @@ final class SuperspaceCoreTests: XCTestCase {
         let state = WorkspaceState(hostURL: hostURL, demoMode: false)
         state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
 
-        // Living Contours backdrop stays smoothly alive in foreground (does NOT freeze when pointer stops)
-        state.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian, speed: 1.0)
+        // Living Caustics backdrop stays smoothly alive in foreground (does NOT freeze when pointer stops)
+        state.backdropConfig = BackdropConfig(style: .caustics, environment: .obsidian, speed: 1.0)
         XCTAssertFalse(state.canSuspendTo0Hz)
 
         // Switching to static Void suspends cleanly to 0Hz once springs settle
@@ -1540,9 +1540,9 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         XCTAssertTrue(state.isAmbientSkyMode)
         XCTAssertEqual(state.spaceSummonSpring.position, 0.0, accuracy: 0.02)
-        // Collapsed Ambient Floating Sky suspends cleanly to 0Hz once idle settle window elapses, even with Contours selected!
+        // Collapsed Ambient Floating Sky suspends cleanly to 0Hz once idle settle window elapses, even with Caustics selected!
         state.lastActivityWallTime = CFAbsoluteTimeGetCurrent() - 10.0
-        state.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian, speed: 1.0)
+        state.backdropConfig = BackdropConfig(style: .caustics, environment: .obsidian, speed: 1.0)
         XCTAssertTrue(state.canSuspendTo0Hz)
 
         // Switching back to standard Window mode restores summoned state
@@ -6396,10 +6396,10 @@ final class SuperspaceCoreTests: XCTestCase {
         let decodedEmpty = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
         XCTAssertEqual(decodedEmpty, defaults)
 
-        // 3. Explicit legacy `"backdropStyle":"contours"` in saved preferences.json still decodes cleanly
+        // 3. Explicit legacy `"backdropStyle":"contours"` in saved preferences.json migrates cleanly to `.void`
         let savedContoursJSON = #"{"backdropStyle":"contours","lightMode":true}"#
         let decodedContours = try JSONDecoder().decode(AppPreferences.self, from: Data(savedContoursJSON.utf8))
-        XCTAssertEqual(decodedContours.backdropStyle, .contours)
+        XCTAssertEqual(decodedContours.backdropStyle, .void)
         XCTAssertTrue(decodedContours.lightMode)
         XCTAssertEqual(decodedContours.companionVesselFinish, .obsidian)
         XCTAssertEqual(decodedContours.companionExpressivity, .balanced)
@@ -15042,9 +15042,9 @@ final class SuperspaceCoreTests: XCTestCase {
             "Content cloud masks must NOT allocate when backdropAlpha < 0.005"
         )
 
-        // 2. Zero allocation when .base and .nativeArtifact layers are empty
+        // 2. Zero allocation when cloudRegions is empty
         let emptyState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
-        emptyState.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian)
+        emptyState.backdropConfig = BackdropConfig(style: .fold, environment: .obsidian)
         let emptyScene = RenderScene(
             hitRegions: [],
             composerRectPt: .zero,
@@ -15065,6 +15065,7 @@ final class SuperspaceCoreTests: XCTestCase {
             webSlotGeo: nil,
             shaderSlotGeo: nil,
             glassBandsPx: [],
+            cloudRegions: [],
             fullyCoveredByOpaqueSlot: false,
             webSlotSizePt: nil,
             terminalGridSize: nil,
@@ -15091,7 +15092,7 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         XCTAssertNil(
             renderer.contentCloudMaskSizePx,
-            "Content cloud masks must NOT allocate when .base and .nativeArtifact layers are empty"
+            "Content cloud masks must NOT allocate when cloudRegions is empty"
         )
 
         func readBGRA(_ tex: MTLTexture) -> [UInt8] {
@@ -15101,35 +15102,55 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         let baselineBytes = readBGRA(baselineTex)
 
-        // 3. Optical cloud blur active around visible .base text, ZERO ghost cloud for clipped scrolled-off text,
+        // 3. Optical mist cloud active around a registered content-column region (`addCloudRegion`),
+        //    ZERO cloud bleed in empty regions (including arbitrary un-registered hover pills / washes!),
         //    and exact 1/8-res allocation (`1280/8 = 160, 800/8 = 100`).
         renderer.ctx.clearFrameLists()
         renderer.ctx.beginFrame(scale: 2.0, light: 0.0)
         renderer.ctx.activeLayer = .base
-        // Visible block in top-left quadrant (points: x=60..280, y=60..140 -> px: x=120..560, y=120..280)
-        for row in 0..<5 {
-            renderer.ctx.drawLine(
-                "Unified soft-cloud optical depth separation test line \(row)",
-                x: 60, y: 60 + Float(row) * 16,
-                role: .regular, sizePt: 13,
-                color: SIMD4<Float>(0.95, 0.95, 0.97, 1.0),
-                opacity: 1.0
-            )
-        }
-        // Completely clipped-off text in bottom-right quadrant (clipPx is at top-left, text is at x=420, y=300)
-        let disjointClipPx = SIMD4<Float>(0, 0, 20, 20)
-        for row in 0..<4 {
-            renderer.ctx.drawLine(
-                "Scrolled off text that must never produce a ghost cloud \(row)",
-                x: 420, y: 300 + Float(row) * 16,
-                role: .regular, sizePt: 13,
-                color: SIMD4<Float>(0.95, 0.95, 0.97, 1.0),
-                opacity: 1.0,
-                clipPx: disjointClipPx
-            )
-        }
+        // Register ONE column region in left half (x=60..280pt, y=60..200pt -> px: x=120..560, y=120..400)
+        renderer.ctx.addCloudRegion(x: 60, y: 60, w: 220, h: 140, radius: 28, opacity: 1.0)
+        // Also emit a hover pill / wash rect in bottom-right (must NEVER create a cloud halo!)
+        renderer.ctx.addSolidRect(
+            x: 420, y: 280, w: 180, h: 32, radius: 10,
+            fill: SIMD4<Float>(1, 1, 1, 0.12), opacity: 1.0
+        )
+        let regionScene = RenderScene(
+            hitRegions: [],
+            composerRectPt: .zero,
+            capsuleRectPt: .zero,
+            modalPromptRectPt: nil,
+            commandPaletteRectPt: .zero,
+            settingsSheetRectPt: .zero,
+            webSlotRectPt: nil,
+            terminalSlotRectPt: nil,
+            diffsSlotRectPt: nil,
+            surfaceSlotRectPt: nil,
+            slotRectsPt: [],
+            activeArtifactRectPt: .zero,
+            chatColumnRectPt: .zero,
+            chatThreadViewportRectPt: .zero,
+            activeSessionId: nil,
+            sidebarWidthPt: 0,
+            webSlotGeo: nil,
+            shaderSlotGeo: nil,
+            glassBandsPx: [],
+            cloudRegions: renderer.ctx.cloudRegions,
+            fullyCoveredByOpaqueSlot: false,
+            webSlotSizePt: nil,
+            terminalGridSize: nil,
+            backdropConfig: emptyState.backdropConfig,
+            backdropAlpha: 1.0,
+            windowSizePx: (1280, 800),
+            scale: 2.0,
+            lightMode: 0.0,
+            expansion: 0.0,
+            elapsedTime: 1.0,
+            isWorking: false,
+            shaderSceneIndex: 0
+        )
         guard let cloudTex = renderer.encodeOffscreen(
-            scene: emptyScene,
+            scene: regionScene,
             state: emptyState,
             widthPx: 1280,
             heightPx: 800,
@@ -15158,80 +15179,26 @@ final class SuperspaceCoreTests: XCTestCase {
             return count > 0 ? (sum / Double(count)) : 0
         }
 
-        // Sample soft-cloud bleed ring directly below visible text (y=300..324px, x=140..500px — outside glyphs, inside cloud!)
-        let cloudRingDiff = meanAbsDiff(x0: 140, y0: 300, x1: 500, y1: 324)
-        // Sample bottom-right quadrant where ONLY clipped-off text was submitted (x=860..1180px, y=600..720px)
-        let clippedRegionDiff = meanAbsDiff(x0: 860, y0: 600, x1: 1180, y1: 720)
+        // Sample soft-cloud optical mist inside/around the registered region (x=140..540px, y=140..420px)
+        let cloudRegionDiff = meanAbsDiff(x0: 140, y0: 140, x1: 540, y1: 420)
+        // Sample empty space directly above the un-registered hover pill (x=860..1180px, y=510..540px)
+        let hoverHaloDiff = meanAbsDiff(x0: 860, y0: 510, x1: 1180, y1: 540)
         XCTAssertGreaterThan(
-            cloudRingDiff, 0.25,
-            "Soft-cloud optical blur halo must visibly defocus sharp Contours backdrop around visible .base text"
+            cloudRegionDiff, 0.20,
+            "Unified content-column mist must visibly defocus sharp Fold backdrop inside registered cloud region"
         )
         XCTAssertLessThan(
-            clippedRegionDiff, 0.05,
-            "Clipped scrolled-off text must produce ZERO ghost cloud (empty open canvas stays 100% sharp)"
-        )
-
-        // 3b. Intermediate-expansion fullscreen wash rect (40% of viewport) with `excludeFromCloudMask: true`
-        //     must produce ZERO cloud halo in empty space outside the wash, whereas a regular solid panel DOES.
-        func encodeWashTest(excludeFromCloudMask: Bool) -> [UInt8]? {
-            renderer.ctx.clearFrameLists()
-            renderer.ctx.beginFrame(scale: 2.0, light: 0.0)
-            renderer.ctx.activeLayer = .nativeArtifact
-            // 40% of 640x400pt viewport -> x=320..576pt (px 640..1152), y=120..280pt (px 240..560)
-            renderer.ctx.addSolidRect(
-                x: 320, y: 120, w: 256, h: 160,
-                radius: 0,
-                fill: SIMD4<Float>(0.032, 0.033, 0.036, 1.0),
-                opacity: 0.45,
-                excludeFromCloudMask: excludeFromCloudMask
-            )
-            guard let tex = renderer.encodeOffscreen(
-                scene: emptyScene,
-                state: emptyState,
-                widthPx: 1280,
-                heightPx: 800,
-                forceContoursRefresh: false
-            ) else { return nil }
-            return readBGRA(tex)
-        }
-        guard let excludedWashBytes = encodeWashTest(excludeFromCloudMask: true),
-              let includedWashBytes = encodeWashTest(excludeFromCloudMask: false) else {
-            XCTFail("Intermediate wash offscreen encode failed")
-            return
-        }
-        func meanAbsDiffBytes(_ a: [UInt8], _ b: [UInt8], x0: Int, y0: Int, x1: Int, y1: Int) -> Double {
-            var sum = 0.0
-            var count = 0
-            for y in y0..<y1 {
-                for x in x0..<x1 {
-                    let i = (y * 1280 + x) * 4
-                    sum += abs(Double(a[i]) - Double(b[i]))
-                    sum += abs(Double(a[i + 1]) - Double(b[i + 1]))
-                    sum += abs(Double(a[i + 2]) - Double(b[i + 2]))
-                    count += 3
-                }
-            }
-            return count > 0 ? (sum / Double(count)) : 0
-        }
-        // Sample empty space 8..32px above the wash rect (`y=208..232`, `x=660..1130`)
-        let excludedHaloDiff = meanAbsDiffBytes(excludedWashBytes, baselineBytes, x0: 660, y0: 208, x1: 1130, y1: 232)
-        let includedHaloDiff = meanAbsDiffBytes(includedWashBytes, baselineBytes, x0: 660, y0: 208, x1: 1130, y1: 232)
-        XCTAssertLessThan(
-            excludedHaloDiff, 0.05,
-            "Wash rect with excludeFromCloudMask=true at intermediate expansion (40% viewport) must produce ZERO cloud halo"
-        )
-        XCTAssertGreaterThan(
-            includedHaloDiff, 0.25,
-            "Control solid rect without excludeFromCloudMask must produce a visible cloud halo"
+            hoverHaloDiff, 0.05,
+            "Un-registered hover pills / solid washes must produce ZERO cloud halo in empty space"
         )
 
         // 4. Clean resize updates 1/8-res cloud mask dimensions and zero legacy Mode 5 UI instances exist
         let demoState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
-        demoState.backdropConfig = BackdropConfig(style: .contours, environment: .obsidian)
+        demoState.backdropConfig = BackdropConfig(style: .fold, environment: .obsidian)
         demoState.companionSlots = [.diffs, .terminal]
         demoState.snapSpaceSlotTransitions()
         let proofDir = ProcessInfo.processInfo.environment["SUPERSPACE_CLOUD_PROOF_DIR"]
-        let darkProofPath = proofDir.map { "\($0)/contours-dark-diffs-terminal.png" }
+        let darkProofPath = proofDir.map { "\($0)/fold-dark-diffs-terminal.png" }
         let darkTex = renderer.renderToTexture(
             state: demoState,
             sizePt: CGSize(width: 1280, height: 800),
@@ -15248,12 +15215,23 @@ final class SuperspaceCoreTests: XCTestCase {
             )
         }
 
-        // Resize to 960x640@2x (1920x1280 -> 240x160 mask) + Light Opal parity check
+        // Capture Settings over Dark Fold to prove zero rail hover-bulge / zero word stair-step
+        demoState.companionSlots = [.settings]
+        demoState.snapSpaceSlotTransitions()
+        let settingsProofPath = proofDir.map { "\($0)/fold-dark-settings.png" }
+        _ = renderer.renderToTexture(
+            state: demoState,
+            sizePt: CGSize(width: 1280, height: 800),
+            backingScale: 2.0,
+            captureToPNGPath: settingsProofPath
+        )
+
+        // Resize to 960x640@2x (1920x1280 -> 240x160 mask) + Light Opal Fold parity check
         demoState.setLightMode(true)
         demoState.themeSpring.snap(to: 1.0)
         demoState.companionSlots = [.diffs, .surface]
         demoState.snapSpaceSlotTransitions()
-        let lightProofPath = proofDir.map { "\($0)/contours-light-diffs-surface.png" }
+        let lightProofPath = proofDir.map { "\($0)/fold-light-diffs-surface.png" }
         let lightTex = renderer.renderToTexture(
             state: demoState,
             sizePt: CGSize(width: 960, height: 640),
@@ -15263,5 +15241,80 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertNotNil(lightTex)
         XCTAssertEqual(renderer.contentCloudMaskSizePx?.width, 240)
         XCTAssertEqual(renderer.contentCloudMaskSizePx?.height, 160)
+    }
+
+    func testColdLaunchDoesNotBounceHeroOrbBeforeInitialSessionsArrive() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let virt = ChatVirtualizer()
+        let palette = CommandPaletteController()
+        let web = StubWebProvider()
+        let term = StubTerminalProvider()
+        let imgCache = ChatImageTextureCache(device: device)
+
+        func renderAndStep(frames: Int = 8) {
+            for _ in 0..<frames {
+                let ctx = RenderContext(atlas: atlas, selection: sel)
+                _ = SceneBuilder.build(
+                    ctx: ctx,
+                    state: state,
+                    chatVirtualizer: virt,
+                    commandPalette: palette,
+                    webProvider: web,
+                    terminalProvider: term,
+                    imageCache: imgCache,
+                    isRemoteTerminalConnected: false,
+                    remoteTerminalStatusLabel: nil,
+                    windowW: 1280,
+                    windowH: 820,
+                    scale: 2.0,
+                    useNativeOverlayComposer: false,
+                    onRequestSessionImage: nil
+                )
+                state.stepSprings(dt: 1.0 / 60.0)
+            }
+        }
+
+        // 1. Cold launch: `SuperspaceClient.start()` marks `loadingInitialSessions = true` before frame 0.
+        //    Ari MUST stay docked in the composer (`flight == 0.0`) rather than jumping toward center!
+        state.loadingInitialSessions = true
+        state.activeSessionId = nil
+        state.entries = []
+        renderAndStep(frames: 16)
+        XCTAssertFalse(state.heroCompanionVisible, "Cold launch before initial sessions list arrives must not launch hero orb")
+        XCTAssertEqual(state.heroOrbFlightSpring.target, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(state.heroOrbFlightSpring.position, 0.0, accuracy: 0.0001)
+
+        // 2. Initial `sessions` SSE list arrives and picks a populated thread: `selectSession` sets
+        //    `loadingSessionHistory = true` before `loadingInitialSessions` clears -> zero 1-frame gap!
+        state.activeSessionId = "thread-initial"
+        state.loadingSessionHistory = true
+        state.loadingInitialSessions = false
+        renderAndStep(frames: 12)
+        XCTAssertFalse(state.heroCompanionVisible)
+        XCTAssertEqual(state.heroOrbFlightSpring.position, 0.0, accuracy: 0.0001)
+
+        // 3. Initial thread's transcript arrives -> orb remains cleanly docked at 0.0
+        state.loadingSessionHistory = false
+        state.entries = [
+            ChatEntry(id: "e1", kind: "user", text: "Welcome back", toolName: nil, isError: false)
+        ]
+        renderAndStep(frames: 8)
+        XCTAssertFalse(state.heroCompanionVisible)
+        XCTAssertEqual(state.heroOrbFlightSpring.position, 0.0, accuracy: 0.0001)
+
+        // 4. Genuine brand-new user with 0 threads: once `loadingInitialSessions` clears with empty entries,
+        //    Ari smoothly flies up to the center hero stage as designed.
+        state.activeSessionId = nil
+        state.entries = []
+        state.loadingInitialSessions = true
+        renderAndStep(frames: 6)
+        XCTAssertFalse(state.heroCompanionVisible)
+        state.loadingInitialSessions = false
+        renderAndStep(frames: 6)
+        XCTAssertTrue(state.heroCompanionVisible)
+        XCTAssertEqual(state.heroOrbFlightSpring.target, 1.0, accuracy: 0.0001)
     }
 }

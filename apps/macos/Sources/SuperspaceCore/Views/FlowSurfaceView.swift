@@ -42,13 +42,15 @@ public enum FlowSurfaceView {
                 SIMD4<Float>(0.962, 0.974, 0.992, 1.0),
                 pal.light
             )
-            ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha, excludeFromCloudMask: true)
+            ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
         let maxStageW: Float = (state.flowDisplayMode == .overview) ? 840 : 700
         let contentW = min(max(200, fw - 44), maxStageW)
         let leftX = fx + (fw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : 12
+        let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
+        ctx.addCloudRegion(x: leftX - 10, y: fy + topOffset - 4, w: contentW + 20, h: max(84, fh - topOffset - 12), radius: 28, opacity: cloudOpacity)
 
         // Fixed calm header (`Flow` + borderless segmented switch `Focus | Overview` + circular `×`)
         let headerH: Float = 36
