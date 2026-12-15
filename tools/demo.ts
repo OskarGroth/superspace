@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync, appendFileSync, rmSy
 import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { RUNNER_PROTOCOL } from '../server/runner.ts';
 import { Conversation, jsonl, slugOf, type Rec } from './fixtures.ts';
 
 const dir = resolve(process.argv[2] ?? join(tmpdir(), 'superspace-demo'));
@@ -71,7 +72,7 @@ function own(c: Conversation, how: 'ended' | 'needs-you' | 'working', extra: Rec
             },
           ];
   writeFileSync(join(folder, 'stream.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
-  if (how !== 'ended') writeFileSync(join(folder, 'runner.json'), JSON.stringify({ pid: process.pid, socket: join(folder, 'no-runner.sock'), protocol: 3, key: 'demo' }));
+  if (how !== 'ended') writeFileSync(join(folder, 'runner.json'), JSON.stringify({ pid: process.pid, socket: join(folder, 'no-runner.sock'), protocol: RUNNER_PROTOCOL, key: 'demo' }));
 }
 
 const ACME = '/Users/demo/acme-app';
@@ -205,7 +206,7 @@ const NOTES = '/Users/demo/field-notes';
       { t: Date.now() - 1 * 60_000, dir: 'in', msg: { type: 'user', uuid: randomUUID(), message: { role: 'user', content: 'Run stress pass' } } },
     ].map((x) => JSON.stringify(x)).join('\n') + '\n',
   );
-  writeFileSync(join(codexDir, 'runner.json'), JSON.stringify({ pid: process.pid, socket: join(codexDir, 'no-runner.sock'), protocol: 3, key: 'demo' }));
+  writeFileSync(join(codexDir, 'runner.json'), JSON.stringify({ pid: process.pid, socket: join(codexDir, 'no-runner.sock'), protocol: RUNNER_PROTOCOL, key: 'demo' }));
 
   const agyChildId = randomUUID();
   const agyDir = join(dir, 'state', 'sessions', agyChildId);
@@ -247,7 +248,7 @@ const NOTES = '/Users/demo/field-notes';
       { t: Date.now() - 3 * 60_000, dir: 'out', msg: { type: 'acp_turn_done', stopReason: 'end_turn', reply: 'Verified all three model backends.' } },
     ].map((x) => JSON.stringify(x)).join('\n') + '\n',
   );
-  writeFileSync(join(agyDir, 'runner.json'), JSON.stringify({ pid: process.pid, socket: join(agyDir, 'no-runner.sock'), protocol: 3, key: 'demo' }));
+  writeFileSync(join(agyDir, 'runner.json'), JSON.stringify({ pid: process.pid, socket: join(agyDir, 'no-runner.sock'), protocol: RUNNER_PROTOCOL, key: 'demo' }));
 
   // Grandchild spawned by Codex worker (verifies depth-1 flattening under the root).
   const grandchild = new Conversation(randomUUID(), ACME);

@@ -168,11 +168,14 @@ function scrubInlineImagePayloads(s: string): string {
     INLINE_B64_DATA_RE,
     (full: string, prefix: string, openEsc: string, b64: string, closeTok: string | undefined, offset: number) => {
       const rawBefore = out.slice(Math.max(0, offset - 256), offset);
-      const lb = rawBefore.lastIndexOf('{');
-      const scopedBefore = lb >= 0 ? rawBefore.slice(lb) : rawBefore;
+      const stopBefore = Math.max(rawBefore.lastIndexOf('{'), rawBefore.lastIndexOf('}'));
+      const scopedBefore = stopBefore >= 0 ? rawBefore.slice(stopBefore + 1) : rawBefore;
       const rawAfter = out.slice(offset + full.length, offset + full.length + 256);
-      const rb = rawAfter.indexOf('}');
-      const scopedAfter = rb >= 0 ? rawAfter.slice(0, rb + 1) : rawAfter;
+      const nextOpen = rawAfter.indexOf('{');
+      const nextClose = rawAfter.indexOf('}');
+      const stopAfter =
+        nextOpen >= 0 && nextClose >= 0 ? Math.min(nextOpen, nextClose) : nextOpen >= 0 ? nextOpen : nextClose;
+      const scopedAfter = stopAfter >= 0 ? rawAfter.slice(0, stopAfter) : rawAfter;
       if (!INLINE_IMAGE_MARKER_RE.test(scopedBefore) && !INLINE_IMAGE_MARKER_RE.test(scopedAfter)) {
         return full;
       }

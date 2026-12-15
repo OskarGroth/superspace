@@ -337,6 +337,36 @@ describe('Strict Ephemeral Frame Hygiene in stream.jsonl log redaction', () => {
     expect(deepRedacted).not.toContain(JPEG_B64);
     expect(deepRedacted).toContain(`omitted-image-base64:${PNG_BYTES}B`);
     expect(deepRedacted).toContain(`omitted-image-data-url:${JPEG_BYTES}B`);
+
+    // Sibling/nested object containing "type":"image" must NOT cause unrelated "data" in parent object to be scrubbed.
+    const nonImageData = '0123456789abcdef0123456789abcdef';
+    const siblingPreserved = acpRedactLog({
+      t: 14,
+      dir: 'out',
+      msg: {
+        params: {
+          update: {
+            sessionUpdate: 'tool_call_update',
+            rawOutput: `Report: {"preview":{"type":"image","url":"/preview.png"},"data":"${nonImageData}"}`,
+          },
+        },
+      },
+    });
+    expect(siblingPreserved).toContain(nonImageData);
+
+    const reverseSiblingPreserved = acpRedactLog({
+      t: 15,
+      dir: 'out',
+      msg: {
+        params: {
+          update: {
+            sessionUpdate: 'tool_call_update',
+            rawOutput: `Report: {"data":"${nonImageData}","preview":{"type":"image","url":"/preview.png"}}`,
+          },
+        },
+      },
+    });
+    expect(reverseSiblingPreserved).toContain(nonImageData);
   });
 });
 
