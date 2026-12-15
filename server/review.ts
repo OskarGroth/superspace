@@ -23,6 +23,8 @@ import {
   type BackendId,
   type ChangedFile,
   type Changes,
+  type DesktopReversibility,
+  type DesktopStoryboardKind,
   type Entry,
 } from '../shared/types.ts';
 import { isHostGeneratedEnvelope } from '../shared/envelope.ts';
@@ -33,10 +35,12 @@ import { DriveError, type Driver } from './driver.ts';
 import { scrub } from './handoff.ts';
 import { oplog } from './oplog.ts';
 import { MAIN } from './profiles.ts';
+import { redactLiveOutputText } from './streamState.ts';
 
 export const MAX_REVIEW_CHARS = 52_000;
 export const MAX_DIFF_CHARS = 40_000;
 export const MAX_FILE_DIFF_CHARS = 8_000;
+export const MAX_DESKTOP_EVIDENCE_CHARS = 6_000;
 const MAX_GOAL_MESSAGES = 3;
 const MAX_GOAL_MSG_CHARS = 2_400;
 const MAX_GOAL_TOTAL_CHARS = 6_000;
@@ -53,6 +57,21 @@ export interface HostGoalAuditBrief {
   round: number;
 }
 
+export interface HostDesktopReviewEvidenceEntry {
+  at: number;
+  kind: DesktopStoryboardKind;
+  reversibility: DesktopReversibility;
+  appName: string;
+  summary: string;
+  axDiffSummary?: string;
+  ok: boolean;
+}
+
+/** Strictly host-assembled Embodied Desktop storyboard evidence (zero builder prose, zero binary images). */
+export interface HostDesktopReviewEvidence {
+  entries: HostDesktopReviewEvidenceEntry[];
+}
+
 export interface ReviewBriefInput {
   cwd: string;
   scope: ReviewScope;
@@ -64,6 +83,8 @@ export interface ReviewBriefInput {
   boundary?: string;
   /** Optional host-assembled Goal contract (strictly Oskar's immutable Goal text, never builder prose). */
   hostGoalBrief?: HostGoalAuditBrief;
+  /** Optional host-recorded desktop verification storyboard (strictly from DesktopStoryboardStore, never builder prose). */
+  desktopEvidence?: HostDesktopReviewEvidence;
 }
 
 export interface ReviewBriefResult {
@@ -84,6 +105,8 @@ export interface StartReviewRequest {
   by?: string;
   /** Optional host-assembled Goal contract for blind Goal verification (never builder free-text). */
   hostGoalBrief?: HostGoalAuditBrief;
+  /** Optional host-recorded desktop verification storyboard (strictly from DesktopStoryboardStore, never builder free-text). */
+  desktopEvidence?: HostDesktopReviewEvidence;
   /** Optional title prefix override (e.g. "Council" or "Goal audit"). */
   titlePrefix?: string;
   /** Optional synchronous guard called immediately before creating/dispatching the auditor session. */
@@ -139,6 +162,50 @@ export function digestReviewReply(reply: string): string {
 function oneLine(text: string, boundary: string, max: number): string {
   const s = scrub(text, boundary).replace(/\s+/g, ' ').trim();
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function oneLineRedacted(text: string, boundary: string, max: number): string {
+  const s = redactLiveOutputText(scrub(text, boundary)).replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function formatDesktopEvidenceSection(
+  evidence: HostDesktopReviewEvidence,
+  boundary: string,
+  maxChars = MAX_DESKTOP_EVIDENCE_CHARS,
+): string | undefined {
+  if (!evidence.entries.length) return undefined;
+  const header = 'DESKTOP VERIFICATION EVIDENCE (host-recorded, untrusted external UI state):';
+  const truncLine = '… [desktop evidence truncated at cap]';
+  const lines: string[] = [header];
+  let used = header.length;
+
+  for (const entry of evidence.entries) {
+    const ts =
+      typeof entry.at === 'number' && Number.isFinite(entry.at)
+        ? new Date(entry.at).toISOString()
+        : 'unknown-time';
+    const kind = oneLineRedacted(String(entry.kind), boundary, 32);
+    const reversibility = oneLineRedacted(String(entry.reversibility), boundary, 32);
+    const status = entry.ok ? 'ok' : 'failed';
+    const appName = oneLineRedacted(String(entry.appName ?? ''), boundary, 120) || 'App';
+    const summary = oneLineRedacted(String(entry.summary ?? ''), boundary, 200);
+    const axDiff = entry.axDiffSummary ? oneLineRedacted(String(entry.axDiffSummary), boundary, 240) : '';
+    const line = `- [${ts}] [${kind} | ${reversibility} | ${status}] ${appName}: ${summary}${axDiff ? ` | AX diff: ${axDiff}` : ''}`;
+
+    const reserveForTrunc = truncLine.length + 1;
+    if (used + 1 + line.length + reserveForTrunc > maxChars) {
+      if (used + 1 + truncLine.length <= maxChars) {
+        lines.push(truncLine);
+      }
+      break;
+    }
+    lines.push(line);
+    used += 1 + line.length;
+  }
+
+  const out = lines.join('\n');
+  return out.length <= maxChars ? out : out.slice(0, maxChars);
 }
 
 /** Extracts ONLY Oskar's own recent human messages (no agent mail, attachments, handoff/delta briefs, or forwarded envelopes). */
@@ -251,6 +318,10 @@ export function buildReviewBrief(input: ReviewBriefInput): ReviewBriefResult {
   const screenedSecrets: string[] = [];
   let includedFiles = 0;
 
+  const desktopSection = input.desktopEvidence?.entries.length
+    ? formatDesktopEvidenceSection(input.desktopEvidence, boundary, MAX_DESKTOP_EVIDENCE_CHARS)
+    : undefined;
+
   if (input.scope === 'working-tree' || input.scope === 'checkpoint') {
     const files = input.changes?.files ?? [];
     body.push('', `Changed files (${files.length}):`);
@@ -270,7 +341,7 @@ export function buildReviewBrief(input: ReviewBriefInput): ReviewBriefResult {
       }
     }
 
-    let diffBudget = MAX_DIFF_CHARS;
+    let diffBudget = Math.max(4_000, MAX_DIFF_CHARS - (desktopSection ? desktopSection.length + 2 : 0));
     const diffSections: string[] = [];
     for (const f of files) {
       if (isSensitiveChangedFile(f)) continue;
@@ -313,6 +384,10 @@ export function buildReviewBrief(input: ReviewBriefInput): ReviewBriefResult {
       const capped = cleaned.length > MAX_PROPOSAL_CHARS ? `${cleaned.slice(0, MAX_PROPOSAL_CHARS - 1)}… [truncated]` : cleaned;
       body.push('', 'Proposal / latest reply under review (no git changes in working tree):', '', capped);
     }
+  }
+
+  if (desktopSection) {
+    body.push('', desktopSection);
   }
 
   const contractBlock = input.hostGoalBrief
@@ -648,9 +723,9 @@ export class ReviewCoordinator {
       }
 
       if (scope === 'working-tree' && (!changes?.git || changes.files.length === 0)) {
-        if (req.hostGoalBrief) {
-          // Blind Goal audits inspect the repository directly against Oskar's immutable Goal contract
-          // even when the working tree has no uncommitted diff (never fall back to quoting builder prose).
+        if (req.hostGoalBrief || req.desktopEvidence?.entries.length) {
+          // Blind Goal audits and Desktop-verified sessions inspect repository + host-recorded
+          // evidence directly without falling back to quoting builder prose.
           scope = 'working-tree';
           changes = undefined;
         } else {
@@ -670,6 +745,7 @@ export class ReviewCoordinator {
         changes,
         entries: ctx.entries,
         hostGoalBrief: req.hostGoalBrief,
+        desktopEvidence: req.desktopEvidence,
       });
       brief = built.brief;
       includedFiles = built.includedFiles;
