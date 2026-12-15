@@ -987,6 +987,7 @@ public enum SceneBuilder {
                 promptFocused: promptFocused,
                 folderSearchFocused: folderSearchFocused
             )
+            state.newSessionSheet.folderListViewportH = result.folderListViewportH
             for hit in result.hitRegions {
                 ctx.hitRegions.append(HitRegion(
                     rectPt: hit.rectPt,

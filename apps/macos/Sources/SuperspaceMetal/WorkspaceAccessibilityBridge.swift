@@ -964,6 +964,9 @@ final class WorkspaceAccessibilityBridge {
         case .selectSession(let targetSid):
             let title = explicit ?? (state.sessions.first(where: { $0.id == targetSid })?.title ?? "Session")
             return ButtonDescriptor(key: "session:\(targetSid)", title: "Session: \(title)", approvalSnapshot: nil)
+        case .carryOverActiveThread(let sourceSid, let backend, let profile):
+            let label = explicit ?? "Continue thread in \(backend)\(profile.map { " (\($0))" } ?? "")"
+            return ButtonDescriptor(key: "carry-over:\(sourceSid):\(backend):\(profile ?? "main")", title: label, approvalSnapshot: nil)
         case .selectArtifact(let aid):
             return ButtonDescriptor(key: "artifact:\(sid):\(aid)", title: explicit ?? "Artifact", approvalSnapshot: nil)
         case .selectScene(let mode):
@@ -1322,8 +1325,19 @@ final class WorkspaceAccessibilityBridge {
             return "Use Folder \(URL(fileURLWithPath: path).lastPathComponent)"
         case .selectNewSessionBackend(let idx):
             let backends = state.newSessionSheet.backends
-            if idx >= 0 && idx < backends.count { return "Backend: \(backends[idx])" }
+            if idx >= 0 && idx < backends.count { return "Backend: \(backends[idx].label)" }
             return "Select Backend"
+        case .selectNewSessionProfile(let name):
+            if let p = state.newSessionSheet.profiles.first(where: { $0.name == name }) {
+                return "Profile: \(p.displayLabel)"
+            }
+            return "Profile: \(name)"
+        case .refreshNewSessionOptions:
+            return "Check login readiness again"
+        case .openProfileLogin(let name):
+            return "Open login in Terminal for \(name)"
+        case .copyProfileLoginCommand:
+            return "Copy login command"
         case .selectNewSessionMode(let idx):
             let modes = ["Super", "Auto", "Ask", "Plan"]
             if idx >= 0 && idx < modes.count { return "Permission Mode: \(modes[idx])" }

@@ -14430,4 +14430,590 @@ final class SuperspaceCoreTests: XCTestCase {
         try FileManager.default.createSymbolicLink(at: symlinkPrefsFile, withDestinationURL: realPrefsFile)
         XCTAssertFalse(AppPreferences.load(from: symlinkPrefsFile).lightMode, "Symlinked preferences.json must be rejected")
     }
+
+    func testMultiAccountProfileBadgesAndFreshnessFirstCarryOverRanking() {
+        // 1. Session badge formatting stays uncluttered for single-profile users and labels multi-profile clearly
+        let mainSess = SessionItem(
+            id: "s-main", title: "Deploy check", projectName: "superspace", cwd: "/tmp/ss",
+            backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 1, pendingCount: 0, profile: nil
+        )
+        let workSess = SessionItem(
+            id: "s-work", title: "Deploy check", projectName: "superspace", cwd: "/tmp/ss",
+            backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 2, pendingCount: 0, profile: "work"
+        )
+        XCTAssertEqual(mainSess.backendBadgeWithProfile(showMainProfile: false), "Claude")
+        XCTAssertEqual(mainSess.backendBadgeWithProfile(showMainProfile: true), "Claude (Main)")
+        XCTAssertEqual(workSess.backendBadgeWithProfile(showMainProfile: false), "Claude (work)")
+        XCTAssertEqual(workSess.backendBadgeWithProfile(showMainProfile: true), "Claude (work)")
+
+        // 2. Fresh 40% strictly outranks unknown AND stale 99%; expired resetsAt is no longer limited; reviewOf returns nil
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.sessions = [mainSess, workSess]
+        state.activeSessionId = "s-main"
+        state.startOptions = StartOptionsModel(
+            folders: ["/tmp/ss"],
+            backends: [
+                BackendOptionModel(id: "claude", ready: true, reason: nil),
+                BackendOptionModel(id: "codex", ready: true, reason: nil),
+                BackendOptionModel(id: "antigravity", ready: true, reason: nil)
+            ],
+            profiles: [
+                ProfileOptionModel(name: "main", ready: true),
+                ProfileOptionModel(name: "work", ready: true),
+                ProfileOptionModel(name: "backup", ready: false, reason: "not logged in")
+            ]
+        )
+        let nowMs = 1_700_000_000_000.0
+        state.providerQuotas = [
+            ProviderQuotaModel(backend: "claude", profile: nil, status: "limited", remainingPercent: 0, resetsAt: nowMs + 3_600_000),
+            ProviderQuotaModel(backend: "claude", profile: "work", status: "ok", remainingPercent: 99, stale: true),
+            ProviderQuotaModel(backend: "codex", profile: nil, status: "ok", remainingPercent: 40, stale: false)
+            // antigravity omitted -> unknown freshness tier (1)
+        ]
+        let freshWinner = state.bestCarryOverCandidate(nowMs: nowMs)
+        XCTAssertEqual(freshWinner?.backend, "codex", "Fresh 40% Codex must outrank both unknown Gemini and stale 99% Claude (work)")
+
+        // When Codex is limited and Antigravity's limit already expired (resetsAt <= nowMs), Antigravity is eligible again
+        state.providerQuotas = [
+            ProviderQuotaModel(backend: "claude", profile: nil, status: "limited", remainingPercent: 0, resetsAt: nowMs + 3_600_000),
+            ProviderQuotaModel(backend: "claude", profile: "work", status: "limited", remainingPercent: 0, resetsAt: nowMs + 3_600_000),
+            ProviderQuotaModel(backend: "codex", profile: nil, status: "limited", remainingPercent: 0, resetsAt: nowMs + 3_600_000),
+            ProviderQuotaModel(backend: "antigravity", profile: nil, status: "limited", remainingPercent: 0, resetsAt: nowMs - 10_000)
+        ]
+        let expiredRecovery = state.bestCarryOverCandidate(nowMs: nowMs)
+        XCTAssertEqual(expiredRecovery?.backend, "antigravity")
+        XCTAssertEqual(expiredRecovery?.label, "Gemini")
+
+        let reviewSess = SessionItem(
+            id: "s-rev", title: "Review", projectName: "superspace", cwd: "/tmp/ss",
+            backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil,
+            lastActivity: 3, pendingCount: 0, reviewOf: "s-main"
+        )
+        XCTAssertNil(state.bestCarryOverCandidate(for: reviewSess, nowMs: nowMs), "Read-only review sessions must never suggest carry-over")
+
+        // 3. Atomic draft transfer moves text+attachments together and refuses to merge into a target with existing attachments or text
+        let att1 = PendingAttachment(id: "a1", name: "shot.png", mimeType: "image/png", rawData: Data([0, 1]), base64Data: "AAE=", byteSize: 2, pixelWidth: 1, pixelHeight: 1, isImage: true)
+        let att2 = PendingAttachment(id: "a2", name: "existing.png", mimeType: "image/png", rawData: Data([2, 3]), base64Data: "AgM=", byteSize: 2, pixelWidth: 1, pixelHeight: 1, isImage: true)
+        state.activeSessionId = "s-main"
+        state.composerEditor.reset(text: "Please continue")
+        state.pendingAttachments = [att1]
+        state.pendingAttachmentsBySession["s-work"] = [att2]
+        XCTAssertFalse(state.transferCarryOverDraft(from: "s-main", to: "s-work"), "Must never merge source text into target that already has staged attachments")
+        XCTAssertEqual(state.composerEditor.text, "Please continue")
+        XCTAssertEqual(state.pendingAttachments.count, 1)
+
+        state.pendingAttachmentsBySession.removeValue(forKey: "s-work")
+        XCTAssertTrue(state.transferCarryOverDraft(from: "s-main", to: "s-work"))
+        XCTAssertEqual(state.composerDraftBySession["s-work"], "Please continue")
+        XCTAssertEqual(state.pendingAttachmentsBySession["s-work"]?.map(\.id), ["a1"])
+        XCTAssertEqual(state.composerEditor.text, "")
+        XCTAssertTrue(state.pendingAttachments.isEmpty)
+    }
+
+    func testNewSessionMissingProfilePersistsAcrossRepeatedRefreshesAndEmptyList() {
+        let profiles = [
+            ProfileOptionModel(name: "main", ready: true),
+            ProfileOptionModel(name: "work", ready: false, reason: "work isn't logged in", login: "CLAUDE_CONFIG_DIR=~/.claude-profiles/work claude auth login")
+        ]
+        let backends = [
+            BackendOptionModel(id: "claude", ready: true, reason: nil),
+            BackendOptionModel(id: "codex", ready: true, reason: nil),
+            BackendOptionModel(id: "antigravity", ready: false, reason: "agy not signed in")
+        ]
+        var sheet = NewSessionSheetState(isOpen: true, folders: ["/tmp/ss"], promptText: "Important prompt")
+        sheet.syncHostReadiness(backends: backends, profiles: profiles)
+        XCTAssertEqual(sheet.selectedProfileName, "main")
+        XCTAssertTrue(sheet.canSubmit)
+
+        // Select unready work profile -> blocked with login command
+        sheet.selectProfile(at: 1)
+        XCTAssertFalse(sheet.canSubmit)
+        XCTAssertEqual(sheet.selectedReadinessBlocker?.profileName, "work")
+        XCTAssertNotNil(sheet.selectedReadinessBlocker?.loginCommand)
+
+        // Work vanishes on refresh -> blocks submit and records missingSelectedProfileName
+        sheet.syncHostReadiness(backends: backends, profiles: [ProfileOptionModel(name: "main", ready: true)])
+        XCTAssertFalse(sheet.canSubmit)
+        XCTAssertEqual(sheet.missingSelectedProfileName, "work")
+        XCTAssertNotNil(sheet.missingProfileNotice)
+
+        // Second identical refresh MUST NOT silently clear the warning and enable submit on Main
+        sheet.syncHostReadiness(backends: backends, profiles: [ProfileOptionModel(name: "main", ready: true)])
+        XCTAssertFalse(sheet.canSubmit, "Repeated refresh must not silently clear missing-profile warning")
+        XCTAssertEqual(sheet.missingSelectedProfileName, "work")
+
+        // Empty profile list refresh MUST ALSO preserve the missing-profile block
+        sheet.syncHostReadiness(backends: backends, profiles: [])
+        XCTAssertFalse(sheet.canSubmit, "Empty profile refresh must not silently clear missing-profile warning")
+        XCTAssertEqual(sheet.missingSelectedProfileName, "work")
+
+        // Clicking Claude again or switching away to Codex and back to Claude MUST preserve missing-profile warning!
+        sheet.syncHostReadiness(backends: backends, profiles: [ProfileOptionModel(name: "main", ready: true)])
+        sheet.selectBackend(at: 0) // click Claude again
+        XCTAssertFalse(sheet.canSubmit, "Re-clicking Claude must not clear missing-profile warning")
+        sheet.selectBackend(at: 1) // switch to Codex (allowed)
+        XCTAssertTrue(sheet.canSubmit)
+        sheet.selectBackend(at: 0) // switch back to Claude (still blocked until explicit profile choice!)
+        XCTAssertFalse(sheet.canSubmit, "Switching away and back to Claude must preserve missing-profile warning")
+        XCTAssertEqual(sheet.missingSelectedProfileName, "work")
+
+        // Name-bound profile selection rejects missing/stale profile names without clearing warning
+        XCTAssertFalse(sheet.selectProfile(named: "work"))
+        XCTAssertFalse(sheet.canSubmit)
+
+        // Switching to Codex, then receiving a readiness refresh that removes 'work', then returning to Claude
+        // MUST preserve 'work' as the missing profile and keep submit blocked!
+        var roundTripSheet = NewSessionSheetState(isOpen: true, folders: ["/tmp/ss"], promptText: "Round trip prompt")
+        roundTripSheet.syncHostReadiness(backends: backends, profiles: profiles)
+        XCTAssertTrue(roundTripSheet.selectProfile(named: "work"))
+        roundTripSheet.selectBackend(at: 1) // switch to Codex while work is selected
+        roundTripSheet.syncHostReadiness(backends: backends, profiles: [ProfileOptionModel(name: "main", ready: true)])
+        roundTripSheet.selectBackend(at: 0) // return to Claude
+        XCTAssertFalse(roundTripSheet.canSubmit, "Removing selected Claude profile while viewing Codex must still block Claude submit upon return")
+        XCTAssertEqual(roundTripSheet.missingSelectedProfileName, "work")
+
+        // Explicit user selection of remaining Main profile by name clears warning and enables submit
+        XCTAssertTrue(sheet.selectProfile(named: "main"))
+        XCTAssertNil(sheet.missingSelectedProfileName)
+        XCTAssertNil(sheet.missingProfileNotice)
+        XCTAssertTrue(sheet.canSubmit)
+    }
+
+    func testMultiAccountCompactLayoutBoundsBrowseScrollAndNarrowContinueBanner() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let backends = [
+            BackendOptionModel(id: "claude", ready: true, reason: nil),
+            BackendOptionModel(id: "codex", ready: true, reason: nil),
+            BackendOptionModel(id: "antigravity", ready: true, reason: nil)
+        ]
+        let sixFolders = (1...6).map { "/tmp/workspace-\($0)" }
+        let sixProfiles = ["main", "work", "personal", "team", "oss", "backup"].map {
+            ProfileOptionModel(name: $0, ready: $0 != "backup", reason: $0 == "backup" ? "not logged in" : nil, login: $0 == "backup" ? "claude auth login" : nil)
+        }
+        let nineProfiles = ["main", "work", "personal", "team", "oss", "infra", "ios", "web", "backup"].map {
+            ProfileOptionModel(name: $0, ready: $0 != "backup", reason: $0 == "backup" ? "not logged in" : nil, login: $0 == "backup" ? "claude auth login" : nil)
+        }
+
+        // Case 1: 540pt, 6 profiles, login required, Browse OPEN -> Submit fits AND Browse viewport scrolls all 6 folders
+        var sheet = NewSessionSheetState(isOpen: true, folders: sixFolders, promptText: "Test")
+        sheet.reset(folders: sixFolders, activeCwd: sixFolders[0], backends: backends, profiles: sixProfiles)
+        sheet.isOpen = true
+        sheet.selectProfile(at: 5)
+        sheet.folderBrowserOpen = true
+        let ctxBrowse = RenderContext(atlas: atlas, selection: sel)
+        let resBrowse = ModalSheetsView.renderNewSessionSheet(
+            ctx: ctxBrowse, sheet: sheet, hostLabel: "localhost:4317", elapsedTime: 0,
+            windowW: 960, windowH: 540, caretBlinkVisible: true, promptFocused: false, folderSearchFocused: true
+        )
+        let browseSubmit = try XCTUnwrap(resBrowse.hitRegions.first { if case .submitNewSession = $0.action { return true }; return false })
+        XCTAssertLessThanOrEqual(browseSubmit.rectPt.maxY, 540.0, "540pt + 6 profiles + login + Browse open must keep Submit inside window")
+        sheet.folderListViewportH = resBrowse.folderListViewportH
+        XCTAssertLessThan(sheet.folderListViewportH, 168.0, "Compact Browse viewport height must reflect actual compact list height")
+        for _ in 0..<5 { sheet.stepFolderHighlight(delta: 1) }
+        XCTAssertEqual(sheet.folderHighlightIndex, 5)
+        XCTAssertGreaterThan(sheet.folderScrollY, 0, "Stepping to 6th folder in compact Browse must scroll it into view")
+
+        // Case 2: 540pt, 9 profiles, login required, error message -> all 9 profiles reachable & Submit <= 540
+        sheet.reset(folders: sixFolders, activeCwd: sixFolders[0], backends: backends, profiles: nineProfiles)
+        sheet.isOpen = true
+        sheet.selectProfile(at: 8)
+        sheet.errorMessage = "Login required before starting"
+        let ctxNine = RenderContext(atlas: atlas, selection: sel)
+        let resNine = ModalSheetsView.renderNewSessionSheet(
+            ctx: ctxNine, sheet: sheet, hostLabel: "localhost:4317", elapsedTime: 0,
+            windowW: 960, windowH: 540, caretBlinkVisible: true, promptFocused: true, folderSearchFocused: false
+        )
+        for p in nineProfiles {
+            XCTAssertTrue(resNine.hitRegions.contains { if case .selectNewSessionProfile(p.name) = $0.action { return true }; return false }, "Profile \(p.name) of 9 must be reachable by name")
+        }
+        let nineSubmit = try XCTUnwrap(resNine.hitRegions.first { if case .submitNewSession = $0.action { return true }; return false })
+        XCTAssertLessThanOrEqual(nineSubmit.rectPt.maxY, 540.0, "540pt + 9 profiles + login + error must keep Submit inside window")
+
+        // Case 2b: 540pt, 16 longer-named profiles (verified >=4 wrapped rows), Browse OPEN, login required, error message -> Submit <= 540 AND zero Browse header/list overlap!
+        let sixteenProfiles = (1...16).map { idx in
+            let name = idx == 1 ? "main" : (idx == 16 ? "backup-prod" : "workspace-acct-\(idx)")
+            return ProfileOptionModel(name: name, ready: name != "backup-prod", reason: name == "backup-prod" ? "not logged in" : nil, login: name == "backup-prod" ? "claude auth login" : nil)
+        }
+        sheet.reset(folders: sixFolders, activeCwd: sixFolders[0], backends: backends, profiles: sixteenProfiles)
+        sheet.isOpen = true
+        _ = sheet.selectProfile(named: "backup-prod")
+        sheet.folderBrowserOpen = true
+        sheet.errorMessage = "Login required"
+        let ctxSixteen = RenderContext(atlas: atlas, selection: sel)
+        let resSixteen = ModalSheetsView.renderNewSessionSheet(
+            ctx: ctxSixteen, sheet: sheet, hostLabel: "localhost:4317", elapsedTime: 0,
+            windowW: 960, windowH: 540, caretBlinkVisible: true, promptFocused: false, folderSearchFocused: true
+        )
+        let distinctProfileRowYs = Set(resSixteen.hitRegions.compactMap { hit -> Int? in
+            if case .selectNewSessionProfile = hit.action { return Int(hit.rectPt.minY.rounded()) }
+            return nil
+        })
+        XCTAssertGreaterThanOrEqual(distinctProfileRowYs.count, 4, "Four-row overflow test must actually wrap to >=4 distinct profile rows")
+        let sixteenSubmit = try XCTUnwrap(resSixteen.hitRegions.first { if case .submitNewSession = $0.action { return true }; return false })
+        XCTAssertLessThanOrEqual(sixteenSubmit.rectPt.maxY, 540.0, "540pt + 4 profile rows + Browse open + login + error must keep Submit inside window")
+        let localBtn = try XCTUnwrap(resSixteen.hitRegions.first { if case .toggleNewSessionLocalBrowse = $0.action { return true }; return false })
+        let firstFolderRow = try XCTUnwrap(resSixteen.hitRegions.first { if case .selectNewSessionFolder = $0.action { return true }; return false })
+        XCTAssertLessThanOrEqual(localBtn.rectPt.maxY, firstFolderRow.rectPt.minY, "Tight Browse header button must never overlap first folder row")
+
+        // Case 3: 640pt, 6 profiles, login required, multiple folders -> Submit <= 640
+        sheet.reset(folders: sixFolders, activeCwd: sixFolders[0], backends: backends, profiles: sixProfiles)
+        sheet.isOpen = true
+        sheet.selectProfile(at: 5)
+        let ctx640 = RenderContext(atlas: atlas, selection: sel)
+        let res640 = ModalSheetsView.renderNewSessionSheet(
+            ctx: ctx640, sheet: sheet, hostLabel: "localhost:4317", elapsedTime: 0,
+            windowW: 960, windowH: 640, caretBlinkVisible: true, promptFocused: true, folderSearchFocused: false
+        )
+        let submit640 = try XCTUnwrap(res640.hitRegions.first { if case .submitNewSession = $0.action { return true }; return false })
+        XCTAssertLessThanOrEqual(submit640.rectPt.maxY, 640.0, "640pt + 6 profiles + login + folder chips must keep Submit inside window")
+
+        // Case 4: Narrow 290pt chat column with long profile name -> Continue button stacks on row 2 with full untruncated label
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.sidebarWidthPt = 0
+        state.sessions = [
+            SessionItem(id: "s-main", title: "Thread", projectName: "ss", cwd: "/tmp/ss", backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 1, pendingCount: 0, profile: nil)
+        ]
+        state.activeSessionId = "s-main"
+        state.entries = [ChatEntry(id: "m1", kind: "user", text: "Hi", toolName: nil, isError: false)]
+        state.liveLimit = "Usage limit reached — resets in 2h"
+        state.startOptions = StartOptionsModel(
+            folders: ["/tmp/ss"],
+            backends: [BackendOptionModel(id: "claude", ready: true, reason: nil)],
+            profiles: [
+                ProfileOptionModel(name: "main", ready: true),
+                ProfileOptionModel(name: "work-enterprise-prod", ready: true)
+            ]
+        )
+        state.providerQuotas = [
+            ProviderQuotaModel(backend: "claude", profile: nil, status: "limited", remainingPercent: 0),
+            ProviderQuotaModel(backend: "claude", profile: "work-enterprise-prod", status: "ok", remainingPercent: 90)
+        ]
+        let narrowCtx = RenderContext(atlas: atlas, selection: sel)
+        let narrowScene = SceneBuilder.build(
+            ctx: narrowCtx, state: state, chatVirtualizer: ChatVirtualizer(),
+            commandPalette: CommandPaletteController(), webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(), imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false, remoteTerminalStatusLabel: nil,
+            windowW: 290, windowH: 600, scale: 2.0, useNativeOverlayComposer: false, onRequestSessionImage: nil
+        )
+        let carryHit = try XCTUnwrap(narrowScene.hitRegions.first {
+            if case .carryOverActiveThread(let sid, let b, let p) = $0.action {
+                return sid == "s-main" && b == "claude" && p == "work-enterprise-prod"
+            }
+            return false
+        })
+        let expectedTextW = Float(atlas.measureWidth(text: "Continue in Claude (work-enterprise-prod)", role: .medium, sizePt: 12.0))
+        XCTAssertGreaterThanOrEqual(Float(carryHit.rectPt.width), expectedTextW + 16.0, "Narrow chat banner must stack Continue button so full destination profile name is never truncated")
+
+        // Keyboard focus navigation includes source-bound carry-over control
+        let focusItems = KeyboardFocusNavigator.focusableItems(in: narrowScene, state: state, commandPalette: CommandPaletteController())
+        XCTAssertTrue(focusItems.contains { $0.target == .control("carry-over:s-main:claude:work-enterprise-prod") })
+    }
+
+    func testMultiAccountAccessibilityIdentityForSidebarHeaderAndModal() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.sidebarWidthPt = 228
+        state.sessions = [
+            SessionItem(id: "s-main", title: "Release", projectName: "ss", cwd: "/tmp/ss", backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 2, pendingCount: 0, profile: nil),
+            SessionItem(id: "s-work", title: "Release", projectName: "ss", cwd: "/tmp/ss", backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 1, pendingCount: 0, profile: "work")
+        ]
+        state.activeSessionId = "s-work"
+        state.entries = [ChatEntry(id: "m1", kind: "user", text: "Hi", toolName: nil, isError: false)]
+        state.liveLimit = "Usage limit reached"
+        state.startOptions = StartOptionsModel(
+            folders: ["/tmp/ss"],
+            backends: [BackendOptionModel(id: "claude", ready: true, reason: nil)],
+            profiles: [
+                ProfileOptionModel(name: "main", ready: true),
+                ProfileOptionModel(name: "work", ready: false, reason: "work isn't logged in", login: "claude auth login")
+            ]
+        )
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+        let scene = SceneBuilder.build(
+            ctx: ctx, state: state, chatVirtualizer: ChatVirtualizer(),
+            commandPalette: CommandPaletteController(), webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(), imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false, remoteTerminalStatusLabel: nil,
+            windowW: 1280, windowH: 800, scale: 2.0, useNativeOverlayComposer: false, onRequestSessionImage: nil
+        )
+        let mainRowHit = try XCTUnwrap(scene.hitRegions.first { if case .selectSession("s-main") = $0.action { return true }; return false })
+        let workRowHit = try XCTUnwrap(scene.hitRegions.first { if case .selectSession("s-work") = $0.action { return true }; return false })
+        XCTAssertEqual(mainRowHit.accessibilityLabel, "Release, Claude (Main)")
+        XCTAssertEqual(workRowHit.accessibilityLabel, "Release, Claude (work)")
+        XCTAssertTrue(ctx.axStaticTexts.contains { $0.id == "chat-header-badge" && $0.text.contains("Claude (work)") })
+        XCTAssertTrue(ctx.axStaticTexts.contains { $0.id == "chat-live-limit" })
+
+        state.newSessionSheet.reset(folders: ["/tmp/ss"], activeCwd: "/tmp/ss", backends: state.startOptions.backends, profiles: state.startOptions.profiles)
+        state.newSessionSheet.isOpen = true
+        state.newSessionSheet.selectProfile(at: 1)
+        let modalCtx = RenderContext(atlas: atlas, selection: sel)
+        _ = ModalSheetsView.renderNewSessionSheet(
+            ctx: modalCtx, sheet: state.newSessionSheet, hostLabel: "localhost:4317", elapsedTime: 0,
+            windowW: 1280, windowH: 800, caretBlinkVisible: true, promptFocused: true, folderSearchFocused: false
+        )
+        XCTAssertTrue(modalCtx.axStaticTexts.contains { $0.id == "modal-ns-readiness" })
+    }
+
+    func testThreadSwitchFailClosedPreflightHostGenAndSelectionRace() async throws {
+        // Ephemeral POSIX loopback HTTP stub to exercise real SuperspaceClient URLSession + host-gen + /segments + /switch contracts
+        final class LoopbackStub: @unchecked Sendable {
+            let listenFD: Int32
+            let port: UInt16
+            private let lock = NSLock()
+            private var stopped = false
+            var segmentsStatus: Int = 200
+            var segmentsBody: String = #"{"activeSessionId":"s-main"}"#
+            var segmentsDelayMs: UInt32 = 0
+            var onSegmentsReceived: DispatchSemaphore? = nil
+            var switchPosts: [(path: String, body: String)] = []
+
+            init() throws {
+                let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+                guard fd >= 0 else { throw NSError(domain: "Stub", code: 1) }
+                var yes: Int32 = 1
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = 0
+                addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+                let bindRes = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard bindRes == 0, Darwin.listen(fd, 16) == 0 else {
+                    Darwin.close(fd)
+                    throw NSError(domain: "Stub", code: 2)
+                }
+                var bound = sockaddr_in()
+                var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                _ = withUnsafeMutablePointer(to: &bound) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.getsockname(fd, $0, &boundLen)
+                    }
+                }
+                self.listenFD = fd
+                self.port = UInt16(bigEndian: bound.sin_port)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.acceptLoop()
+                }
+            }
+
+            func stop() {
+                lock.withLock { stopped = true }
+                Darwin.close(listenFD)
+            }
+
+            private func acceptLoop() {
+                while true {
+                    let isStopped = lock.withLock { stopped }
+                    if isStopped { return }
+                    let clientFD = Darwin.accept(listenFD, nil, nil)
+                    if clientFD < 0 { return }
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        self?.handle(clientFD)
+                    }
+                }
+            }
+
+            private func handle(_ fd: Int32) {
+                defer { Darwin.close(fd) }
+                var data = Data()
+                var buf = [UInt8](repeating: 0, count: 16_384)
+                var headerEnd: Data.Index? = nil
+                var contentLength = 0
+                while true {
+                    let n = Darwin.recv(fd, &buf, buf.count, 0)
+                    if n <= 0 { break }
+                    data.append(contentsOf: buf[0..<n])
+                    if headerEnd == nil, let range = data.range(of: Data("\r\n\r\n".utf8)) {
+                        headerEnd = range.upperBound
+                        let hdrText = String(decoding: data[..<range.lowerBound], as: UTF8.self)
+                        for line in hdrText.split(separator: "\r\n") {
+                            if line.lowercased().hasPrefix("content-length:") {
+                                contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                            }
+                        }
+                    }
+                    if let bodyStart = headerEnd, data.count >= bodyStart + contentLength {
+                        break
+                    }
+                }
+                guard let bodyStart = headerEnd else { return }
+                let hdrText = String(decoding: data[..<bodyStart], as: UTF8.self)
+                let firstLine = hdrText.split(separator: "\r\n", maxSplits: 1).first ?? ""
+                let parts = firstLine.split(separator: " ")
+                let method = parts.count > 0 ? String(parts[0]) : "GET"
+                let path = parts.count > 1 ? String(parts[1]) : "/"
+                let bodyStr = String(decoding: data[bodyStart...], as: UTF8.self)
+
+                let (status, respBody): (Int, String)
+                if path.contains("/segments") {
+                    let (delay, sem) = lock.withLock { (segmentsDelayMs, onSegmentsReceived) }
+                    sem?.signal()
+                    if delay > 0 { usleep(delay * 1000) }
+                    (status, respBody) = lock.withLock { (segmentsStatus, segmentsBody) }
+                } else if method == "POST" && path.contains("/switch") {
+                    lock.withLock { switchPosts.append((path, bodyStr)) }
+                    (status, respBody) = (200, #"{"ok":true,"activeSessionId":"s-next"}"#)
+                } else if path.contains("/api/quota") {
+                    (status, respBody) = (200, #"{"providers":[]}"#)
+                } else {
+                    (status, respBody) = (404, #"{"error":"not found"}"#)
+                }
+
+                let response = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nContent-Length: \(respBody.utf8.count)\r\nConnection: close\r\n\r\n\(respBody)"
+                let bytes = Array(response.utf8)
+                _ = bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, bytes.count, 0) }
+            }
+        }
+
+        let stub = try LoopbackStub()
+        defer { stub.stop() }
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-switch-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let baseURL = URL(string: "http://127.0.0.1:\(stub.port)")!
+        let state = WorkspaceState(hostURL: baseURL, demoMode: false)
+        let client = try SuperspaceClient(baseURL: baseURL, stateDir: tmpDir.path, state: state, offlineOnly: false)
+        state.sessions = [
+            SessionItem(id: "s-main", title: "Main", projectName: "ss", cwd: "/tmp/ss", backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 1, pendingCount: 0),
+            SessionItem(id: "s-other", title: "Other", projectName: "ss", cwd: "/tmp/ss", backend: "codex", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 2, pendingCount: 0)
+        ]
+        state.activeSessionId = "s-main"
+
+        // 1. Stale expectedHostGen aborts createSessionResult, openProfileLogin, and switchThread with zero network calls
+        let staleHostGen = client.currentHostSwitchGen &+ 99
+        let createStale = await client.createSessionResult(cwd: "/tmp/ss", backend: "claude", prompt: "Hi", permissionMode: "default", expectedHostGen: staleHostGen)
+        XCTAssertFalse(createStale.ok)
+        XCTAssertEqual(createStale.message, "Host changed")
+        let loginStale = await client.openProfileLogin(name: "work", expectedHostGen: staleHostGen)
+        XCTAssertFalse(loginStale.ok)
+        XCTAssertEqual(loginStale.message, "Host changed")
+        let switchStale = await client.switchThread(sessionId: "s-main", targetBackend: "codex", expectedHostGen: staleHostGen)
+        XCTAssertFalse(switchStale.ok)
+        XCTAssertEqual(switchStale.message, "Host changed")
+        XCTAssertTrue(stub.switchPosts.isEmpty)
+
+        // 2. Failed /segments preflight (500) fails CLOSED (must NOT POST /switch)
+        stub.segmentsStatus = 500
+        stub.segmentsBody = #"{"error":"db busy"}"#
+        let resReserve1 = client.tryReserveThreadSwitch(sessionId: "s-main")
+        XCTAssertTrue(resReserve1.reserved)
+        await MainActor.run { _ = state.threadSwitchInFlightSessionIds.insert("s-main") }
+        let failClosed = await client.switchThread(
+            sessionId: "s-main", targetBackend: "codex",
+            expectedHostGen: resReserve1.hostGen, expectedSelectionGen: resReserve1.selectionGen
+        )
+        XCTAssertFalse(failClosed.ok)
+        XCTAssertTrue(stub.switchPosts.isEmpty, "Failed /segments preflight must abort and never call POST /switch")
+
+        // 3. Inactive segment + user navigates away mid-flight: synchronized on /segments receipt, clears UI in-flight marker without hijacking selection,
+        //    AND selectSession must NOT drop an in-flight tryReserveThreadSwitch reservation!
+        let segSem1 = DispatchSemaphore(value: 0)
+        stub.onSegmentsReceived = segSem1
+        stub.segmentsStatus = 200
+        stub.segmentsBody = #"{"activeSessionId":"s-newer"}"#
+        stub.segmentsDelayMs = 80
+        let resReserve2 = client.tryReserveThreadSwitch(sessionId: "s-main")
+        XCTAssertTrue(resReserve2.reserved)
+        await MainActor.run { _ = state.threadSwitchInFlightSessionIds.insert("s-main") }
+        let switchTask = Task {
+            await client.switchThread(
+                sessionId: "s-main", targetBackend: "codex",
+                expectedHostGen: resReserve2.hostGen, expectedSelectionGen: resReserve2.selectionGen
+            )
+        }
+        XCTAssertEqual(segSem1.wait(timeout: .now() + 2.0), .success, "Expected /segments request to reach loopback stub")
+        stub.onSegmentsReceived = nil
+        client.selectSession("s-other")
+        // Reservation for s-main must STILL be held while switchTask is in flight!
+        XCTAssertFalse(client.tryReserveThreadSwitch(sessionId: "s-main").reserved, "selectSession must not clear active thread-switch reservation")
+        let inactiveRes = await switchTask.value
+        XCTAssertTrue(inactiveRes.ok)
+        XCTAssertTrue(stub.switchPosts.isEmpty, "Inactive segment must never POST /switch")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let stillInFlight = await MainActor.run { state.threadSwitchInFlightSessionIds.contains("s-main") }
+        let curActive = await MainActor.run { state.activeSessionId }
+        XCTAssertFalse(stillInFlight, "Navigating away must still clear s-main from threadSwitchInFlightSessionIds")
+        XCTAssertEqual(curActive, "s-other", "Inactive-segment response must not yank selection away from s-other")
+
+        // 4. Active segment succeeds and sends expectedActiveSessionId in POST /switch body
+        stub.segmentsDelayMs = 0
+        stub.segmentsBody = #"{"activeSessionId":"s-main"}"#
+        client.selectSession("s-main")
+        let resReserve3 = client.tryReserveThreadSwitch(sessionId: "s-main")
+        XCTAssertTrue(resReserve3.reserved)
+        let okRes = await client.switchThread(
+            sessionId: "s-main", targetBackend: "codex",
+            expectedHostGen: resReserve3.hostGen, expectedSelectionGen: resReserve3.selectionGen
+        )
+        XCTAssertTrue(okRes.ok)
+        XCTAssertEqual(stub.switchPosts.count, 1)
+        XCTAssertTrue(stub.switchPosts[0].body.contains(#""expectedActiveSessionId":"s-main""#), "POST /switch must include expectedActiveSessionId")
+
+        // 5. Independent controller rejection tests: (a) wrong sourceSessionId with valid liveLimit, (b) nil liveLimit with valid sourceSessionId
+        let controller = WorkspaceController(
+            state: state, client: client, selection: NativeTextSelectionController(),
+            commandPalette: CommandPaletteController(), chatVirtualizer: ChatVirtualizer(),
+            terminalProvider: StubTerminalProvider()
+        )
+        await MainActor.run {
+            state.startOptions = StartOptionsModel(
+                folders: ["/tmp/ss"],
+                backends: [BackendOptionModel(id: "claude", ready: true, reason: nil), BackendOptionModel(id: "codex", ready: true, reason: nil)],
+                profiles: [ProfileOptionModel(name: "main", ready: true)]
+            )
+            state.providerQuotas = [
+                ProviderQuotaModel(backend: "claude", profile: nil, status: "limited", remainingPercent: 0),
+                ProviderQuotaModel(backend: "codex", profile: nil, status: "ok", remainingPercent: 90)
+            ]
+            // (a) Wrong sourceSessionId rejected even when liveLimit & candidate are valid
+            state.activeSessionId = "s-main"
+            state.liveLimit = "Usage limit reached"
+            controller.handle(action: .carryOverActiveThread(sourceSessionId: "s-other", backend: "codex", profile: nil))
+            XCTAssertFalse(state.threadSwitchInFlightSessionIds.contains("s-main"))
+            XCTAssertFalse(state.threadSwitchInFlightSessionIds.contains("s-other"))
+
+            // (b) Missing liveLimit rejected even when sourceSessionId & candidate match
+            state.liveLimit = nil
+            controller.handle(action: .carryOverActiveThread(sourceSessionId: "s-main", backend: "codex", profile: nil))
+            XCTAssertFalse(state.threadSwitchInFlightSessionIds.contains("s-main"))
+        }
+
+        // 6. Real host switch mid-flight (synchronized on /segments receipt) aborts switchThread before POST /switch
+        let segSem2 = DispatchSemaphore(value: 0)
+        stub.onSegmentsReceived = segSem2
+        stub.segmentsDelayMs = 80
+        stub.segmentsBody = #"{"activeSessionId":"s-main"}"#
+        let resReserve4 = client.tryReserveThreadSwitch(sessionId: "s-main")
+        XCTAssertTrue(resReserve4.reserved)
+        let hostSwitchRaceTask = Task {
+            await client.switchThread(
+                sessionId: "s-main", targetBackend: "codex",
+                expectedHostGen: resReserve4.hostGen, expectedSelectionGen: resReserve4.selectionGen
+            )
+        }
+        XCTAssertEqual(segSem2.wait(timeout: .now() + 2.0), .success, "Expected /segments request to reach loopback stub before host switch")
+        stub.onSegmentsReceived = nil
+        // Switch host to a different loopback port while /segments is still delayed
+        _ = await client.switchHostAndPair(hostURLString: "http://127.0.0.1:1", secretInput: "")
+        let hostRaceRes = await hostSwitchRaceTask.value
+        XCTAssertFalse(hostRaceRes.ok)
+        XCTAssertEqual(hostRaceRes.message, "Host changed")
+        XCTAssertEqual(stub.switchPosts.count, 1, "Mid-flight host switch must prevent any POST /switch on the old or new host")
+    }
 }

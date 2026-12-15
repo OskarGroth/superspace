@@ -201,11 +201,12 @@ public enum ChatView {
 
         // Subtle monochrome active model/backend (+ connected MCP count) left of Permission Mode pill (zero boxed pill!)
         if let activeSess = state.activeSession {
+            let activeBadge = activeSess.backendBadgeWithProfile(showMainProfile: state.startOptions.profiles.count > 1)
             var modelTag: String
             if let lm = state.liveModel, !lm.isEmpty {
-                modelTag = "\(activeSess.backendBadge) · \(lm)"
+                modelTag = "\(activeBadge) · \(lm)"
             } else {
-                modelTag = activeSess.backendBadge
+                modelTag = activeBadge
             }
             if !state.liveMcpServers.isEmpty {
                 modelTag += " · \(state.liveMcpServers.count) MCP"
@@ -214,11 +215,19 @@ public enum ChatView {
             if modelMaxW > 46 {
                 let fittedModel = atlas.truncateSingleLine(text: modelTag, role: .regular, sizePt: 10.5, maxWidthPt: modelMaxW)
                 let mw = Float(atlas.measureWidth(text: fittedModel, role: .regular, sizePt: 10.5))
+                let badgeX = headerRightX - mw
                 ctx.drawLine(
                     fittedModel,
-                    x: headerRightX - mw, y: headerY + 4.5,
+                    x: badgeX, y: headerY + 4.5,
                     role: .regular, sizePt: 10.5,
                     color: pal.textMuted, opacity: splitChatAlpha * 0.80
+                )
+                ctx.addAXStaticText(
+                    id: "chat-header-badge",
+                    region: .chatHeader,
+                    text: modelTag,
+                    rectPt: CGRect(x: CGFloat(badgeX), y: CGFloat(headerY), width: CGFloat(mw), height: 20),
+                    isHeading: false
                 )
                 headerRightX -= (mw + 10)
             }
@@ -677,19 +686,76 @@ public enum ChatView {
         }
 
         if let limitMsg = state.liveLimit, !limitMsg.isEmpty {
-            let banH: Float = 26
+            let isTurnActive = (state.livePhase == "working" || state.livePhase == "starting")
+            let isReadOnlyReview = (state.activeSession?.reviewOf?.isEmpty == false)
+            let canOfferCarryOver = !isTurnActive && !isReadOnlyReview && state.pendingRequests.isEmpty
+            let carryCandidate = canOfferCarryOver ? state.bestCarryOverCandidate() : nil
+            let activeSid = state.activeSessionId
+            let isSwitching = activeSid.map { state.threadSwitchInFlightSessionIds.contains($0) } ?? false
+
+            let btnLabel = carryCandidate.map { isSwitching ? "Switching…" : "Continue in \($0.label)" }
+            let measuredBtnW: Float = btnLabel.map {
+                max(92, Float(atlas.measureWidth(text: $0, role: .medium, sizePt: 12.0)) + 22)
+            } ?? 0
+            // Stack the Continue button on a second row whenever single-line layout would truncate the destination account name.
+            let fitsSingleRow = (carryCandidate != nil && measuredBtnW <= dockW * 0.56 && (dockW - measuredBtnW - 28) >= 90)
+            let stackCarryRow = (carryCandidate != nil && !fitsSingleRow)
+            let banH: Float = stackCarryRow ? 54 : 28
             let bY = dockCursorY - banH
+
             ctx.addContentBlur(x: dockX - 2, y: bY - 2, w: dockW + 4, h: banH + 4, radius: 10, falloff: 16, opacity: splitChatAlpha)
             ctx.addSolidRect(
                 x: dockX, y: bY, w: dockW, h: banH,
                 radius: 9, fill: SIMD4<Float>(0.98, 0.64, 0.14, 0.14), border: .zero, borderWidth: 0,
                 opacity: splitChatAlpha
             )
+
+            var textMaxW = max(40, dockW - 20)
+            if let carry = carryCandidate, let label = btnLabel, let sid = activeSid, !sid.isEmpty {
+                let btnW: Float
+                let btnX: Float
+                let btnY: Float
+                let btnH: Float
+                if stackCarryRow {
+                    btnW = min(measuredBtnW, max(92, dockW - 16))
+                    btnX = dockX + 8
+                    btnY = bY + 26
+                    btnH = 22
+                } else {
+                    btnW = measuredBtnW
+                    btnX = dockX + dockW - btnW - 4
+                    btnY = bY + 3
+                    btnH = banH - 6
+                    textMaxW = max(40, (btnX - 8) - (dockX + 10))
+                }
+                let btnRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: label,
+                    x: btnX, y: btnY, w: btnW, h: btnH,
+                    tone: .amber,
+                    clipPx: .zero
+                )
+                if !isSwitching {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: btnRect,
+                        action: .carryOverActiveThread(sourceSessionId: sid, backend: carry.backend, profile: carry.profile),
+                        accessibilityLabel: "Continue thread in \(carry.label)",
+                        region: .chatBody
+                    ))
+                }
+            }
             ctx.drawLine(
-                atlas.truncateSingleLine(text: limitMsg, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(max(40, dockW - 20))),
-                x: dockX + 10, y: bY + 6,
+                atlas.truncateSingleLine(text: limitMsg, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(textMaxW)),
+                x: dockX + 10, y: bY + 7,
                 role: .medium, sizePt: 11.0,
                 color: pal.warnAmber, opacity: splitChatAlpha * 0.96
+            )
+            ctx.addAXStaticText(
+                id: "chat-live-limit",
+                region: .chatBody,
+                text: limitMsg,
+                rectPt: CGRect(x: CGFloat(dockX + 10), y: CGFloat(bY), width: CGFloat(textMaxW), height: stackCarryRow ? 24 : CGFloat(banH)),
+                isHeading: false
             )
             dockCursorY = bY - 6
         } else if let errMsg = state.liveError, !errMsg.isEmpty {

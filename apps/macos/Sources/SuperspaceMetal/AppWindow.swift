@@ -5875,6 +5875,35 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         case .selectNewSessionBackend(let idx):
             state.newSessionSheet.selectBackend(at: idx)
             state.markDirty()
+        case .selectNewSessionProfile(let name):
+            _ = state.newSessionSheet.selectProfile(named: name)
+            state.markDirty()
+        case .refreshNewSessionOptions:
+            client.fetchStartOptions()
+            client.fetchQuota()
+            state.composerStatusNote = "Checking account readiness…"
+            state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.markDirty()
+        case .openProfileLogin(let name):
+            let loginEpoch = state.modalInstanceEpoch
+            let pinnedHostGen = client.currentHostSwitchGen
+            Task { [weak self] in
+                guard let self else { return }
+                let res = await self.client.openProfileLogin(name: name, expectedHostGen: pinnedHostGen)
+                DispatchQueue.main.async {
+                    guard self.state.modalInstanceEpoch == loginEpoch,
+                          self.client.currentHostSwitchGen == pinnedHostGen else { return }
+                    if !res.ok {
+                        self.state.newSessionSheet.errorMessage = res.message
+                    }
+                    self.state.markDirty()
+                }
+            }
+        case .copyProfileLoginCommand(let cmd):
+            copyToClipboard(cmd)
+            state.composerStatusNote = "Copied login command"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
         case .selectNewSessionMode(let idx):
             state.newSessionSheet.selectMode(at: idx)
             state.markDirty()
@@ -5908,13 +5937,20 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.markDirty()
             return
         }
+        if let blocker = state.newSessionSheet.selectedReadinessBlocker {
+            state.newSessionSheet.errorMessage = blocker.message
+            state.markDirty()
+            return
+        }
         let cwd = state.newSessionSheet.selectedFolder.isEmpty
             ? FileManager.default.currentDirectoryPath
             : state.newSessionSheet.selectedFolder
         let backend = state.newSessionSheet.selectedBackendId
+        let profile = state.newSessionSheet.selectedProfileName
         let mode = state.newSessionSheet.selectedModeId
 
         let submitEpoch = state.modalInstanceEpoch
+        let pinnedHostGen = client.currentHostSwitchGen
         state.newSessionSheet.isSubmitting = true
         state.newSessionSheet.errorMessage = nil
         state.markDirty()
@@ -5925,10 +5961,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 cwd: cwd,
                 backend: backend,
                 prompt: prompt,
-                permissionMode: mode
+                permissionMode: mode,
+                profile: profile,
+                expectedHostGen: pinnedHostGen
             )
             DispatchQueue.main.async {
-                guard self.state.modalInstanceEpoch == submitEpoch else { return }
+                guard self.state.modalInstanceEpoch == submitEpoch,
+                      self.client.currentHostSwitchGen == pinnedHostGen else { return }
                 self.state.newSessionSheet.isSubmitting = false
                 if result.ok {
                     self.state.newSessionSheet.promptText = ""

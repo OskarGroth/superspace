@@ -975,13 +975,74 @@ public struct BackendOptionModel: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct ProfileOptionModel: Identifiable, Equatable, Sendable {
+    public let name: String
+    public let ready: Bool
+    public let reason: String?
+    public let login: String?
+
+    public var id: String { name }
+
+    public var displayLabel: String {
+        name == "main" ? "Main" : name
+    }
+
+    public init(name: String, ready: Bool, reason: String? = nil, login: String? = nil) {
+        self.name = name
+        self.ready = ready
+        self.reason = reason
+        self.login = login
+    }
+}
+
+public struct ProviderQuotaModel: Equatable, Sendable {
+    public let backend: String
+    public let profile: String?
+    public let status: String
+    public let remainingPercent: Double?
+    public let resetsAt: Double?
+    public let stale: Bool
+
+    public init(
+        backend: String,
+        profile: String? = nil,
+        status: String,
+        remainingPercent: Double? = nil,
+        resetsAt: Double? = nil,
+        stale: Bool = false
+    ) {
+        self.backend = backend
+        self.profile = profile
+        self.status = status
+        self.remainingPercent = remainingPercent
+        self.resetsAt = resetsAt
+        self.stale = stale
+    }
+}
+
+public struct CarryOverCandidateModel: Equatable, Sendable {
+    public let backend: String
+    public let profile: String?
+    public let label: String
+    public let remainingPercent: Double?
+
+    public init(backend: String, profile: String? = nil, label: String, remainingPercent: Double? = nil) {
+        self.backend = backend
+        self.profile = profile
+        self.label = label
+        self.remainingPercent = remainingPercent
+    }
+}
+
 public struct StartOptionsModel: Equatable, Sendable {
     public let folders: [String]
     public let backends: [BackendOptionModel]
+    public let profiles: [ProfileOptionModel]
 
-    public init(folders: [String], backends: [BackendOptionModel]) {
+    public init(folders: [String], backends: [BackendOptionModel], profiles: [ProfileOptionModel] = []) {
         self.folders = folders
         self.backends = backends
+        self.profiles = profiles
     }
 }
 
@@ -1332,6 +1393,19 @@ public struct SessionItem: Identifiable, Equatable, Sendable {
         default: return "Claude"
         }
     }
+
+    /// Formats the backend badge with an optional profile tag when non-main or when multiple profiles exist.
+    public func backendBadgeWithProfile(showMainProfile: Bool = false) -> String {
+        guard backend == "claude" else { return backendBadge }
+        let rawProfile = profile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !rawProfile.isEmpty && rawProfile != "main" {
+            return "Claude (\(rawProfile))"
+        }
+        if showMainProfile {
+            return "Claude (Main)"
+        }
+        return backendBadge
+    }
 }
 
 public struct ChatEntry: Identifiable, Equatable, Sendable {
@@ -1405,6 +1479,7 @@ public struct SkyTurnCardModel: Equatable, Sendable {
 /// Hit-testable interactive UI regions emitted by the Metal layout pass each frame.
 public enum HitAction: Equatable {
     case selectSession(String)
+    case carryOverActiveThread(sourceSessionId: String, backend: String, profile: String?)
     case selectArtifact(String)
     case focusComposer
     case selectScene(ArtifactSceneMode)
@@ -2993,7 +3068,142 @@ public final class WorkspaceState: @unchecked Sendable {
         }
     }
     public var previewStatus: PreviewStatusModel = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
-    public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [])
+    public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [], profiles: [])
+    public var providerQuotas: [ProviderQuotaModel] = []
+    /// Tracks in-flight `/api/threads/:id/switch` carry-over calls per session to prevent A->B->A re-entrancy.
+    public var threadSwitchInFlightSessionIds: Set<String> = []
+
+    /// Atomically transfers an unsent composer draft (text + pending attachments) from `sourceSid` to `targetSid`
+    /// ONLY when `targetSid` has neither existing draft text nor staged attachments (never merges unrelated drafts).
+    /// Returns `true` if the draft was transferred, `false` if skipped or empty.
+    @discardableResult
+    public func transferCarryOverDraft(from sourceSid: String, to targetSid: String) -> Bool {
+        guard sourceSid != targetSid, activeSessionId == sourceSid else { return false }
+        let sourceText = composerEditor.text
+        let hasSourceText = !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let sourceAttachments = pendingAttachments
+        let hasSourceAttachments = !sourceAttachments.isEmpty
+        guard hasSourceText || hasSourceAttachments else { return false }
+
+        let targetHasText = !(composerDraftBySession[targetSid]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let targetHasAttachments = !(pendingAttachmentsBySession[targetSid]?.isEmpty ?? true)
+        guard !targetHasText && !targetHasAttachments else { return false }
+
+        if hasSourceText {
+            composerDraftBySession[targetSid] = sourceText
+            composerDraftContainsRepoCodeBySession[targetSid] = composerContainsRepoCode
+            composerEditor.reset(text: "")
+            composerContainsRepoCode = false
+        }
+        if hasSourceAttachments {
+            pendingAttachmentsBySession[targetSid] = sourceAttachments
+            pendingAttachments = []
+        }
+        return true
+    }
+
+    /// Selects the highest-headroom ready carry-over target for `session` (excluding current backend/profile and fresh limited providers).
+    /// Respects `resetsAt` expiration and discounts `stale` quota readings so stale observations never outrank fresh headroom.
+    public func bestCarryOverCandidate(
+        for session: SessionItem? = nil,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000.0
+    ) -> CarryOverCandidateModel? {
+        guard let sess = session ?? activeSession else { return nil }
+        // Read-only second-opinion / blind review sessions cannot be switched on the host.
+        if let rev = sess.reviewOf, !rev.isEmpty { return nil }
+        let currentBackend = sess.backend.lowercased()
+        let currentProfile: String = {
+            let p = sess.profile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return p.isEmpty ? "main" : p
+        }()
+
+        func quota(for backend: String, profile: String?) -> ProviderQuotaModel? {
+            let normProf = (profile?.isEmpty == false && profile != "main") ? profile : nil
+            return providerQuotas.first { q in
+                q.backend.lowercased() == backend &&
+                ((q.profile?.isEmpty == false && q.profile != "main") ? q.profile : nil) == normProf
+            }
+        }
+
+        func isCurrentlyLimited(_ q: ProviderQuotaModel?) -> Bool {
+            guard let q else { return false }
+            guard q.status == "limited" && !q.stale else { return false }
+            if let resetsAt = q.resetsAt, resetsAt > 0, resetsAt <= nowMs {
+                return false
+            }
+            return true
+        }
+
+        // Freshness strictly outranks stale/unknown observations (tier 2 = fresh known %, tier 1 = unknown, tier 0 = stale).
+        func effectiveRank(_ q: ProviderQuotaModel?) -> (freshnessTier: Int, score: Double) {
+            guard let q else { return (1, 50.0) }
+            if q.stale {
+                return (0, q.remainingPercent ?? 0.0)
+            }
+            if let resetsAt = q.resetsAt, resetsAt > 0, resetsAt <= nowMs, q.status == "limited" {
+                return (1, 50.0)
+            }
+            if let rem = q.remainingPercent {
+                return (2, rem)
+            }
+            return (1, 50.0)
+        }
+
+        var candidates: [(candidate: CarryOverCandidateModel, freshnessTier: Int, score: Double, sameFamily: Bool)] = []
+
+        // 1. Alternate ready Claude profiles (only when Claude backend itself is not explicitly unready)
+        let claudeBackendOption = startOptions.backends.first(where: { $0.id == "claude" })
+        let claudeBackendAvailable = (claudeBackendOption?.ready ?? true) || !startOptions.profiles.isEmpty
+        if claudeBackendAvailable {
+            for prof in startOptions.profiles where prof.ready {
+                if currentBackend == "claude" && prof.name == currentProfile { continue }
+                let q = quota(for: "claude", profile: prof.name)
+                if isCurrentlyLimited(q) { continue }
+                let ranked = effectiveRank(q)
+                let label = startOptions.profiles.count > 1 ? "Claude (\(prof.displayLabel))" : "Claude"
+                candidates.append((
+                    CarryOverCandidateModel(backend: "claude", profile: prof.name, label: label, remainingPercent: q?.stale == true ? nil : q?.remainingPercent),
+                    ranked.freshnessTier,
+                    ranked.score,
+                    currentBackend == "claude"
+                ))
+            }
+        }
+
+        // 2. Alternate ready backends (Codex, Gemini/Antigravity, or Claude when profiles array is empty)
+        for b in startOptions.backends where b.ready {
+            let bid = b.id.lowercased()
+            if bid == "claude" {
+                if !startOptions.profiles.isEmpty { continue }
+                if currentBackend == "claude" { continue }
+            } else if bid == currentBackend {
+                continue
+            }
+            let q = quota(for: bid, profile: nil)
+            if isCurrentlyLimited(q) { continue }
+            let ranked = effectiveRank(q)
+            let label: String
+            switch bid {
+            case "codex": label = "Codex"
+            case "antigravity": label = "Gemini"
+            default: label = "Claude"
+            }
+            candidates.append((
+                CarryOverCandidateModel(backend: bid, profile: nil, label: label, remainingPercent: q?.stale == true ? nil : q?.remainingPercent),
+                ranked.freshnessTier,
+                ranked.score,
+                false
+            ))
+        }
+
+        candidates.sort { a, b in
+            if a.freshnessTier != b.freshnessTier { return a.freshnessTier > b.freshnessTier }
+            if abs(a.score - b.score) > 0.01 { return a.score > b.score }
+            if a.sameFamily != b.sameFamily { return a.sameFamily }
+            return a.candidate.label < b.candidate.label
+        }
+        return candidates.first?.candidate
+    }
 
     // Multi-Slot Living Canvas state (0, 1, or 2 simultaneous companion slots beside Chat — clean open canvas by default)
     public var companionSlots: [CompanionSlotKind] = [] {

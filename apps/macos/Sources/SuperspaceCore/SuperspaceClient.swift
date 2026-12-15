@@ -386,6 +386,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var reviewForwardInfoGen: UInt64 = 0
     internal var reviewForwardSendGen: UInt64 = 0
     internal var inFlightCouncilSessionIds: Set<String> = []
+    internal var inFlightThreadSwitchSessionIds: Set<String> = []
     internal var flowDebounceTask: Task<Void, Never>?
     private var sessionFilesFetchGen: UInt64 = 0
     private var filePreviewFetchGen: UInt64 = 0
@@ -623,7 +624,13 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// When `true` (e.g. `--verify-ax` or offline unit harnesses), strictly forbids ALL network requests and persisted outbox loads.
     public var offlineOnly: Bool = false
     /// Counter of network requests attempted while running (asserted `== 0` in `--verify-ax`).
-    public private(set) var scheduledNetworkRequestCount: Int = 0
+    private var _scheduledNetworkRequestCount: Int = 0
+    public var scheduledNetworkRequestCount: Int {
+        stateLock.withLock { _scheduledNetworkRequestCount }
+    }
+    private func recordScheduledNetworkRequest() {
+        stateLock.withLock { _scheduledNetworkRequestCount += 1 }
+    }
 
     public func start(initialPairCode: String? = nil) {
         guard !offlineOnly else { return }
@@ -649,11 +656,12 @@ public final class SuperspaceClient: @unchecked Sendable {
                 await self.verifyPairingSecret()
             }
             async let opts: () = self.performFetchStartOptions()
+            async let quota: () = self.performFetchQuota()
             async let prevs: () = self.performFetchPreviews()
             async let wsEnv: () = self.fetchWorkspaceEnvironment()
             async let ev: () = self.runEventsStreamLoop()
             async let sp: () = self.runSpacesRefreshLoop()
-            _ = await (opts, prevs, wsEnv, ev, sp)
+            _ = await (opts, quota, prevs, wsEnv, ev, sp)
         }
         stateLock.lock()
         eventsTask = task
@@ -727,6 +735,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         reviewForwardInfoGen &+= 1
         reviewForwardSendGen &+= 1
         inFlightCouncilSessionIds.removeAll()
+        inFlightThreadSwitchSessionIds.removeAll()
         sessionFilesFetchGen &+= 1
         filePreviewFetchGen &+= 1
         let prevFlowTask = flowDebounceTask
@@ -849,7 +858,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.spaceArtifacts = []
             s.selectedArtifactId = nil
             s.previewStatus = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
-            s.startOptions = StartOptionsModel(folders: [], backends: [])
+            s.startOptions = StartOptionsModel(folders: [], backends: [], profiles: [])
+            s.providerQuotas = []
+            s.threadSwitchInFlightSessionIds = []
             s.inlineVisualHTML = nil
             s.scrollSpring.snap(to: 0)
             s.threadScrollY = 0
@@ -964,20 +975,28 @@ public final class SuperspaceClient: @unchecked Sendable {
         } else {
             _ = ensureActiveSession()
         }
+        let (reqCtx, expectedHostGen) = snapshotRequestContextWithHostGen()
+        guard reqCtx.origin == targetOrigin else {
+            return (false, "Host changed")
+        }
 
         let credential = Self.parseSecretCredential(trimmedSecret)
         switch credential {
         case .empty:
             await verifyPairingSecret()
+            guard currentHostSwitchGen == expectedHostGen else {
+                return (false, "Host changed")
+            }
             if verifiedSecret != nil {
                 startStreams(initialPairCode: nil, skipInitialVerify: true)
                 async let sp: () = fetchSpaceSnapshot()
                 async let wsEnv: () = fetchWorkspaceEnvironment()
                 async let op: () = performFetchStartOptions()
+                async let qt: () = performFetchQuota()
                 async let pr: () = performFetchPreviews()
-                _ = await (sp, wsEnv, op, pr)
+                _ = await (sp, wsEnv, op, qt, pr)
                 DispatchQueue.main.async { [weak self] in
-                    guard let s = self?.state else { return }
+                    guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
                     s.paired = true
                     s.needsPairing = false
                     s.composerStatusNote = "Connected to \(hostDisplay)"
@@ -988,21 +1007,29 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
 
             // Probe host reachability so we report either pairing-required vs unreachable clearly.
-            let reachable = await probeHostReachable(baseURL: targetURL)
+            let reachable = await probeHostReachable(baseURL: targetURL, session: reqCtx.session)
+            guard currentHostSwitchGen == expectedHostGen else {
+                return (false, "Host changed")
+            }
             if hostChanged {
                 startStreams(initialPairCode: nil, skipInitialVerify: true)
             }
             if reachable {
-                markNeedsPairing()
+                markNeedsPairing(expectedHostGen: expectedHostGen)
                 return (false, "Host requires a 6-digit pairing code")
             }
             return (false, "Host unreachable")
 
         case .directKey(let key):
-            let outcome = await proveSecretOutcome(key)
+            let outcome = await proveSecretOutcome(key, context: reqCtx)
             switch outcome {
             case .matched:
-                return await completePairingSuccess(key: key, targetOrigin: targetOrigin, hostDisplay: hostDisplay)
+                return await completePairingSuccess(
+                    key: key,
+                    targetOrigin: targetOrigin,
+                    hostDisplay: hostDisplay,
+                    expectedHostGen: expectedHostGen
+                )
             case .mismatched:
                 return (false, "Install key did not match \(hostDisplay)")
             case .unreachable:
@@ -1010,22 +1037,35 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
 
         case .pairToken(let token):
-            return await redeemPairingPayload(["token": token], targetURL: targetURL, targetOrigin: targetOrigin, hostDisplay: hostDisplay)
+            return await redeemPairingPayload(
+                ["token": token],
+                context: reqCtx,
+                targetOrigin: targetOrigin,
+                hostDisplay: hostDisplay,
+                expectedHostGen: expectedHostGen
+            )
 
         case .sixDigitCode(let digits):
-            return await redeemPairingPayload(["code": digits], targetURL: targetURL, targetOrigin: targetOrigin, hostDisplay: hostDisplay)
+            return await redeemPairingPayload(
+                ["code": digits],
+                context: reqCtx,
+                targetOrigin: targetOrigin,
+                hostDisplay: hostDisplay,
+                expectedHostGen: expectedHostGen
+            )
 
         case .invalid:
             return (false, "Enter a 6-digit code, #pair-code link, or 64-hex key")
         }
     }
 
-    private func probeHostReachable(baseURL targetURL: URL) async -> Bool {
+    private func probeHostReachable(baseURL targetURL: URL, session targetSession: URLSession? = nil) async -> Bool {
         guard let url = URL(string: "/api/health", relativeTo: targetURL) else { return false }
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
+        let effectiveSession = targetSession ?? session
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (_, resp) = try await effectiveSession.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             return status > 0
         } catch {
@@ -1035,11 +1075,12 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private func redeemPairingPayload(
         _ payload: [String: Any],
-        targetURL: URL,
+        context reqCtx: AtomicRequestContext,
         targetOrigin: String,
-        hostDisplay: String
+        hostDisplay: String,
+        expectedHostGen: UInt64
     ) async -> (ok: Bool, message: String) {
-        guard let url = URL(string: "/api/pair/redeem", relativeTo: targetURL) else {
+        guard let url = URL(string: "/api/pair/redeem", relativeTo: reqCtx.baseURL) else {
             return (false, "Invalid host URL")
         }
         var req = URLRequest(url: url)
@@ -1049,41 +1090,75 @@ public final class SuperspaceClient: @unchecked Sendable {
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await reqCtx.session.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             if (200..<300).contains(status), let key = obj?["key"] as? String, !key.isEmpty {
-                return await completePairingSuccess(key: key, targetOrigin: targetOrigin, hostDisplay: hostDisplay)
+                return await completePairingSuccess(
+                    key: key,
+                    targetOrigin: targetOrigin,
+                    hostDisplay: hostDisplay,
+                    expectedHostGen: expectedHostGen
+                )
             }
             let err = obj?["error"] as? String ?? "HTTP \(status)"
             return (false, err)
         } catch {
+            guard currentHostSwitchGen == expectedHostGen else {
+                return (false, "Host changed")
+            }
             return (false, "Host unreachable")
+        }
+    }
+
+    private func installVerifiedSecretIfMatching(
+        _ key: String,
+        expectedOrigin: String,
+        expectedHostGen: UInt64
+    ) -> Bool {
+        stateLock.withLock {
+            guard hostSwitchGen == expectedHostGen,
+                  Self.canonicalOrigin(for: _baseURL) == expectedOrigin else {
+                return false
+            }
+            _verifiedSecret = key
+            return true
         }
     }
 
     private func completePairingSuccess(
         key: String,
         targetOrigin: String,
-        hostDisplay: String
+        hostDisplay: String,
+        expectedHostGen: UInt64
     ) async -> (ok: Bool, message: String) {
-        self.verifiedSecret = key
+        guard installVerifiedSecretIfMatching(
+            key,
+            expectedOrigin: targetOrigin,
+            expectedHostGen: expectedHostGen
+        ) else {
+            return (false, "Host changed")
+        }
         self.saveStoredKey(key, forOrigin: targetOrigin)
         DispatchQueue.main.async { [weak self] in
-            guard let s = self?.state else { return }
+            guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
             s.paired = true
             s.needsPairing = false
             s.composerStatusNote = "Paired with \(hostDisplay)"
             s.composerStatusExpiry = s.elapsedTime + 3.5
             s.markDirty()
         }
+        guard currentHostSwitchGen == expectedHostGen else {
+            return (false, "Host changed")
+        }
         // Restart SSE streams with the newly verified pairing key and refresh initial snapshots.
         self.startStreams(initialPairCode: nil, skipInitialVerify: true)
         async let sp: () = fetchSpaceSnapshot()
         async let wsEnv: () = fetchWorkspaceEnvironment()
         async let op: () = performFetchStartOptions()
+        async let qt: () = performFetchQuota()
         async let pr: () = performFetchPreviews()
-        _ = await (sp, wsEnv, op, pr)
+        _ = await (sp, wsEnv, op, qt, pr)
         return (true, "Paired with \(hostDisplay)")
     }
 
@@ -1106,8 +1181,16 @@ public final class SuperspaceClient: @unchecked Sendable {
         return sessionSelectionGen == generation
     }
 
-    public func selectSession(_ sessionId: String, expectedGeneration: UInt64? = nil) {
+    public func selectSession(
+        _ sessionId: String,
+        expectedGeneration: UInt64? = nil,
+        expectedHostGen: UInt64? = nil
+    ) {
         stateLock.lock()
+        if let expectedHost = expectedHostGen, hostSwitchGen != expectedHost {
+            stateLock.unlock()
+            return
+        }
         if let expected = expectedGeneration, sessionSelectionGen != expected {
             stateLock.unlock()
             return
@@ -1880,18 +1963,19 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Fetches available folders and ready agent backends (`GET /api/options`).
     public func fetchStartOptions() {
         guard !offlineOnly else { return }
-        scheduledNetworkRequestCount += 1
+        recordScheduledNetworkRequest()
         Task { [weak self] in
             await self?.performFetchStartOptions()
         }
     }
 
     private func performFetchStartOptions() async {
-        guard let url = URL(string: "/api/options", relativeTo: baseURL) else { return }
-        var req = URLRequest(url: url)
-        applyAuthHeaders(to: &req)
+        guard !offlineOnly else { return }
+        let (reqCtx, expectedHostGen) = snapshotRequestContextWithHostGen()
+        guard let url = URL(string: "/api/options", relativeTo: reqCtx.baseURL) else { return }
+        let req = Self.makeAuthenticatedGet(url: url, context: reqCtx)
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await reqCtx.session.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
 
@@ -1909,14 +1993,23 @@ public final class SuperspaceClient: @unchecked Sendable {
                 return BackendOptionModel(id: id, ready: ready, reason: reason)
             }
 
-            let model = StartOptionsModel(folders: folders, backends: backends)
+            let profiles: [ProfileOptionModel] = (obj["profiles"] as? [[String: Any]] ?? []).compactMap { p in
+                guard let name = p["name"] as? String, !name.isEmpty else { return nil }
+                let ready = (p["ready"] as? Bool) ?? false
+                let reason = p["reason"] as? String
+                let login = p["login"] as? String
+                return ProfileOptionModel(name: name, ready: ready, reason: reason, login: login)
+            }
+
+            let model = StartOptionsModel(folders: folders, backends: backends, profiles: profiles)
             DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state else { return }
+                guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
                 s.startOptions = model
-                if s.newSessionSheet.isOpen && !folders.isEmpty {
+                if s.newSessionSheet.isOpen {
                     for f in folders where !s.newSessionSheet.folders.contains(f) {
                         s.newSessionSheet.folders.append(f)
                     }
+                    s.newSessionSheet.syncHostReadiness(backends: backends, profiles: profiles)
                 }
                 s.markDirty()
             }
@@ -1925,10 +2018,70 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    /// Starts a new session (`POST /api/sessions`) and automatically selects the returned session id.
-    public func createSession(cwd: String, backend: String, prompt: String, permissionMode: String) {
+    /// Fetches per-backend / per-profile quota snapshots (`GET /api/quota`) for limit-aware carry-over ranking.
+    public func fetchQuota() {
+        guard !offlineOnly else { return }
+        recordScheduledNetworkRequest()
         Task { [weak self] in
-            _ = await self?.createSessionResult(cwd: cwd, backend: backend, prompt: prompt, permissionMode: permissionMode)
+            await self?.performFetchQuota()
+        }
+    }
+
+    private func performFetchQuota() async {
+        guard !offlineOnly else { return }
+        let (reqCtx, expectedHostGen) = snapshotRequestContextWithHostGen()
+        guard let url = URL(string: "/api/quota", relativeTo: reqCtx.baseURL) else { return }
+        let req = Self.makeAuthenticatedGet(url: url, context: reqCtx)
+        do {
+            let (data, resp) = try await reqCtx.session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawProviders = obj["providers"] as? [[String: Any]] else { return }
+            let quotas: [ProviderQuotaModel] = rawProviders.compactMap { p -> ProviderQuotaModel? in
+                guard let backend = p["backend"] as? String, !backend.isEmpty,
+                      let status = p["status"] as? String else { return nil }
+                let profile = (p["profile"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rem = (p["remainingPercent"] as? NSNumber)?.doubleValue
+                let resetsAt = (p["resetsAt"] as? NSNumber)?.doubleValue
+                let stale = (p["stale"] as? Bool) ?? false
+                return ProviderQuotaModel(
+                    backend: backend,
+                    profile: (profile?.isEmpty == false) ? profile : nil,
+                    status: status,
+                    remainingPercent: rem,
+                    resetsAt: resetsAt,
+                    stale: stale
+                )
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
+                s.providerQuotas = quotas
+                s.markDirty()
+            }
+        } catch {
+            // Host offline or unpaired
+        }
+    }
+
+    /// Starts a new session (`POST /api/sessions`) and automatically selects the returned session id.
+    public func createSession(
+        cwd: String,
+        backend: String,
+        prompt: String,
+        permissionMode: String,
+        profile: String? = nil,
+        expectedHostGen: UInt64? = nil
+    ) {
+        let pinnedHostGen = expectedHostGen ?? currentHostSwitchGen
+        Task { [weak self] in
+            _ = await self?.createSessionResult(
+                cwd: cwd,
+                backend: backend,
+                prompt: prompt,
+                permissionMode: permissionMode,
+                profile: profile,
+                expectedHostGen: pinnedHostGen
+            )
         }
     }
 
@@ -1938,8 +2091,12 @@ public final class SuperspaceClient: @unchecked Sendable {
         cwd: String,
         backend: String,
         prompt: String,
-        permissionMode: String
+        permissionMode: String,
+        profile: String? = nil,
+        expectedHostGen: UInt64? = nil
     ) async -> (ok: Bool, message: String) {
+        let pinnedHostGen = expectedHostGen ?? currentHostSwitchGen
+        guard !offlineOnly else { return (false, "Offline mode — cannot start session") }
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else { return (false, "Enter a prompt to start the session") }
         let resolvedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1948,33 +2105,307 @@ public final class SuperspaceClient: @unchecked Sendable {
         if verifiedSecret == nil {
             await verifyPairingSecret()
         }
-        guard let url = URL(string: "/api/sessions", relativeTo: baseURL) else {
+        let (reqCtx, snapshotHostGen) = snapshotRequestContextWithHostGen()
+        guard snapshotHostGen == pinnedHostGen else {
+            return (false, "Host changed")
+        }
+        guard let url = URL(string: "/api/sessions", relativeTo: reqCtx.baseURL) else {
             return (false, "Invalid host URL")
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "cwd": resolvedCwd,
             "backend": backend,
             "prompt": trimmedPrompt,
             "permissionMode": permissionMode,
             "clientId": UUID().uuidString
         ]
-        let req = makeAuthenticatedPost(url: url, body: body)
+        if backend.lowercased() == "claude",
+           let trimmedProfile = profile?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedProfile.isEmpty,
+           trimmedProfile != "main" {
+            body["profile"] = trimmedProfile
+        }
+        let req = Self.makeAuthenticatedPost(url: url, body: body, context: reqCtx)
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await reqCtx.session.data(for: req)
+            guard currentHostSwitchGen == pinnedHostGen else {
+                return (false, "Host changed")
+            }
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             if (200..<300).contains(status), let newId = obj?["id"] as? String, !newId.isEmpty {
-                setStatusNote("Started \(backend) session")
-                selectSession(newId)
+                setStatusNote("Started \(backend) session", expectedHostGen: pinnedHostGen)
+                selectSession(newId, expectedHostGen: pinnedHostGen)
                 return (true, "Started")
             } else {
                 let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
-                if status == 401 { markNeedsPairing() }
-                setStatusNote("Host: \(errMsg)")
+                if status == 401 { markNeedsPairing(expectedHostGen: pinnedHostGen) }
+                setStatusNote("Host: \(errMsg)", expectedHostGen: pinnedHostGen)
                 return (false, errMsg)
             }
         } catch {
-            setStatusNote("Create session failed")
+            guard currentHostSwitchGen == pinnedHostGen else {
+                return (false, "Host changed")
+            }
+            setStatusNote("Create session failed", expectedHostGen: pinnedHostGen)
+            return (false, "Host unreachable")
+        }
+    }
+
+    /// Launches the official interactive CLI login flow in Terminal on the Mac host (`POST /api/profiles/:name/login`).
+    @discardableResult
+    public func openProfileLogin(
+        name: String,
+        expectedHostGen: UInt64? = nil
+    ) async -> (ok: Bool, message: String) {
+        let pinnedHostGen = expectedHostGen ?? currentHostSwitchGen
+        guard !offlineOnly else { return (false, "Offline mode — login unavailable") }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let encoded = Self.encodePathSegment(trimmed) else {
+            return (false, "Invalid profile name")
+        }
+        if verifiedSecret == nil {
+            await verifyPairingSecret()
+        }
+        let (reqCtx, snapshotHostGen) = snapshotRequestContextWithHostGen()
+        guard snapshotHostGen == pinnedHostGen else {
+            return (false, "Host changed")
+        }
+        if let host = reqCtx.baseURL.host, reqCtx.baseURL.scheme?.lowercased() == "https", Self.isRealTailnetHost(host) {
+            return (false, "Run the login command on your Mac host")
+        }
+        guard let url = URL(string: "/api/profiles/\(encoded)/login", relativeTo: reqCtx.baseURL) else {
+            return (false, "Invalid host URL")
+        }
+        let req = Self.makeAuthenticatedPost(url: url, body: [:], context: reqCtx)
+        do {
+            let (data, resp) = try await reqCtx.session.data(for: req)
+            guard currentHostSwitchGen == pinnedHostGen else { return (false, "Host changed") }
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(status) {
+                setStatusNote("Opened login in Terminal for \(trimmed)", expectedHostGen: pinnedHostGen)
+                return (true, "Opened login in Terminal")
+            }
+            let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+            if status == 401 { markNeedsPairing(expectedHostGen: pinnedHostGen) }
+            setStatusNote("Login: \(errMsg)", expectedHostGen: pinnedHostGen)
+            return (false, errMsg)
+        } catch {
+            guard currentHostSwitchGen == pinnedHostGen else {
+                return (false, "Host changed")
+            }
+            return (false, "Host unreachable")
+        }
+    }
+
+    public func tryReserveThreadSwitch(
+        sessionId: String,
+        expectedHostGen: UInt64? = nil
+    ) -> (reserved: Bool, hostGen: UInt64, selectionGen: UInt64) {
+        stateLock.withLock {
+            if let expected = expectedHostGen, hostSwitchGen != expected {
+                return (false, hostSwitchGen, sessionSelectionGen)
+            }
+            guard !inFlightThreadSwitchSessionIds.contains(sessionId) else {
+                return (false, hostSwitchGen, sessionSelectionGen)
+            }
+            inFlightThreadSwitchSessionIds.insert(sessionId)
+            return (true, hostSwitchGen, sessionSelectionGen)
+        }
+    }
+
+    private func releaseThreadSwitch(sessionId: String, expectedHostGen: UInt64) {
+        stateLock.withLock {
+            if hostSwitchGen == expectedHostGen {
+                inFlightThreadSwitchSessionIds.remove(sessionId)
+            }
+        }
+    }
+
+    /// Explicitly carries over a thread to another ready profile or model (`POST /api/threads/:id/switch`).
+    /// Pins atomic request credentials/host generation + selection generation from user activation,
+    /// fails closed if `/segments` preflight fails, refuses to silently switch an inactive historical
+    /// segment (jumps to its active segment instead), sends `expectedActiveSessionId` for server-side
+    /// optimistic locking, and transfers draft text + attachments only when the target has neither.
+    @discardableResult
+    public func switchThread(
+        sessionId: String,
+        targetBackend: String,
+        profile: String? = nil,
+        clientId: String = UUID().uuidString,
+        expectedHostGen: UInt64? = nil,
+        expectedSelectionGen: UInt64? = nil
+    ) async -> (ok: Bool, message: String) {
+        let trimmedSid = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (capturedHostGen, capturedSelectionGen): (UInt64, UInt64) = stateLock.withLock {
+            (hostSwitchGen, sessionSelectionGen)
+        }
+        let initialHostGen = expectedHostGen ?? capturedHostGen
+        let pinnedSelectionGen = expectedSelectionGen ?? capturedSelectionGen
+
+        func cleanupOnMain(note: String? = nil) {
+            releaseThreadSwitch(sessionId: trimmedSid, expectedHostGen: initialHostGen)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentHostSwitchGen == initialHostGen, let s = self.state else { return }
+                s.threadSwitchInFlightSessionIds.remove(trimmedSid)
+                if let note {
+                    s.composerStatusNote = note
+                    s.composerStatusExpiry = s.elapsedTime + 3.5
+                }
+                s.markDirty()
+            }
+        }
+
+        guard !offlineOnly else {
+            cleanupOnMain()
+            return (false, "Offline mode — cannot switch thread")
+        }
+        guard !trimmedSid.isEmpty,
+              !trimmedSid.hasPrefix("offline-"),
+              let encodedSid = Self.encodePathSegment(trimmedSid) else {
+            cleanupOnMain()
+            return (false, "Invalid session")
+        }
+        if verifiedSecret == nil {
+            await verifyPairingSecret()
+        }
+        let (reqCtx, snapshotHostGen) = snapshotRequestContextWithHostGen()
+        guard snapshotHostGen == initialHostGen else {
+            cleanupOnMain()
+            return (false, "Host changed")
+        }
+
+        // Fail-closed `/segments` preflight: verify the viewed session is still the thread's active segment.
+        // If preflight fails or is malformed, abort rather than silently switching an unknown active segment.
+        guard let segURL = URL(string: "/api/threads/\(encodedSid)/segments", relativeTo: reqCtx.baseURL) else {
+            cleanupOnMain(note: "Switch failed: invalid host URL")
+            return (false, "Invalid host URL")
+        }
+        do {
+            let segReq = Self.makeAuthenticatedGet(url: segURL, context: reqCtx)
+            let (segData, segResp) = try await reqCtx.session.data(for: segReq)
+            guard currentHostSwitchGen == initialHostGen else {
+                cleanupOnMain()
+                return (false, "Host changed")
+            }
+            let segStatus = (segResp as? HTTPURLResponse)?.statusCode ?? 0
+            guard segStatus == 200,
+                  let segObj = try? JSONSerialization.jsonObject(with: segData) as? [String: Any],
+                  let activeSegId = segObj["activeSessionId"] as? String,
+                  !activeSegId.isEmpty else {
+                if segStatus == 401 { markNeedsPairing(expectedHostGen: initialHostGen) }
+                let errMsg = ((try? JSONSerialization.jsonObject(with: segData)) as? [String: Any])?["error"] as? String
+                    ?? (segStatus > 0 ? "HTTP \(segStatus)" : "Unable to verify active segment")
+                cleanupOnMain(note: "Switch failed: \(errMsg)")
+                return (false, errMsg)
+            }
+            if activeSegId != trimmedSid {
+                releaseThreadSwitch(sessionId: trimmedSid, expectedHostGen: initialHostGen)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentHostSwitchGen == initialHostGen, let s = self.state else { return }
+                    // Always clear the in-flight marker even if user navigated away before preflight returned.
+                    s.threadSwitchInFlightSessionIds.remove(trimmedSid)
+                    if self.currentSessionSelectionGen == pinnedSelectionGen && s.activeSessionId == trimmedSid {
+                        self.selectSession(
+                            activeSegId,
+                            expectedGeneration: pinnedSelectionGen,
+                            expectedHostGen: initialHostGen
+                        )
+                        s.composerStatusNote = "Thread already continued — opened active segment"
+                        s.composerStatusExpiry = s.elapsedTime + 3.2
+                    }
+                    s.markDirty()
+                }
+                return (true, "Opened active segment")
+            }
+        } catch {
+            guard currentHostSwitchGen == initialHostGen else {
+                cleanupOnMain()
+                return (false, "Host changed")
+            }
+            cleanupOnMain(note: "Switch failed: host unreachable")
+            return (false, "Host unreachable")
+        }
+
+        guard currentHostSwitchGen == initialHostGen else {
+            cleanupOnMain()
+            return (false, "Host changed")
+        }
+        guard let url = URL(string: "/api/threads/\(encodedSid)/switch", relativeTo: reqCtx.baseURL) else {
+            cleanupOnMain()
+            return (false, "Invalid host URL")
+        }
+        var body: [String: Any] = [
+            "targetBackend": targetBackend,
+            "clientId": clientId,
+            "expectedActiveSessionId": trimmedSid
+        ]
+        if targetBackend.lowercased() == "claude",
+           let trimmedProfile = profile?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedProfile.isEmpty,
+           trimmedProfile != "main" {
+            body["profile"] = trimmedProfile
+        }
+        let req = Self.makeAuthenticatedPost(url: url, body: body, context: reqCtx)
+        do {
+            let (data, resp) = try await reqCtx.session.data(for: req)
+            guard currentHostSwitchGen == initialHostGen else {
+                cleanupOnMain()
+                return (false, "Host changed")
+            }
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(status),
+               let nextSid = obj?["activeSessionId"] as? String, !nextSid.isEmpty {
+                let targetLabel: String = {
+                    switch targetBackend.lowercased() {
+                    case "codex": return "Codex"
+                    case "antigravity": return "Gemini"
+                    default:
+                        if let p = profile, !p.isEmpty, p != "main" {
+                            return "Claude (\(p))"
+                        }
+                        return "Claude"
+                    }
+                }()
+                releaseThreadSwitch(sessionId: trimmedSid, expectedHostGen: initialHostGen)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentHostSwitchGen == initialHostGen, let s = self.state else { return }
+                    s.threadSwitchInFlightSessionIds.remove(trimmedSid)
+                    var draftKeptOnPrior = false
+                    // Only migrate unsent draft & switch view if the user never navigated away (guards A->B->A race).
+                    if self.currentSessionSelectionGen == pinnedSelectionGen && s.activeSessionId == trimmedSid && nextSid != trimmedSid {
+                        let sourceHadDraft = !s.composerEditor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || !s.pendingAttachments.isEmpty
+                        let transferred = s.transferCarryOverDraft(from: trimmedSid, to: nextSid)
+                        draftKeptOnPrior = sourceHadDraft && !transferred
+                        self.selectSession(
+                            nextSid,
+                            expectedGeneration: pinnedSelectionGen,
+                            expectedHostGen: initialHostGen
+                        )
+                    }
+                    s.composerStatusNote = draftKeptOnPrior
+                        ? "Continued in \(targetLabel) — previous draft kept on prior segment"
+                        : "Continued in \(targetLabel)"
+                    s.composerStatusExpiry = s.elapsedTime + 3.5
+                    s.markDirty()
+                }
+                fetchQuota()
+                return (true, "Continued in \(targetLabel)")
+            } else {
+                let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                if status == 401 { markNeedsPairing(expectedHostGen: initialHostGen) }
+                cleanupOnMain(note: "Switch failed: \(errMsg)")
+                return (false, errMsg)
+            }
+        } catch {
+            guard currentHostSwitchGen == initialHostGen else {
+                cleanupOnMain()
+                return (false, "Host changed")
+            }
+            cleanupOnMain(note: "Switch failed: host unreachable")
             return (false, "Host unreachable")
         }
     }
@@ -2336,8 +2767,12 @@ public final class SuperspaceClient: @unchecked Sendable {
         return (ctx, hostSwitchGen)
     }
 
-    internal var currentHostSwitchGen: UInt64 {
+    public var currentHostSwitchGen: UInt64 {
         stateLock.withLock { hostSwitchGen }
+    }
+
+    public var currentSessionSelectionGen: UInt64 {
+        stateLock.withLock { sessionSelectionGen }
     }
 
     internal func invalidateReviewForwardGenerations() {
@@ -2378,6 +2813,23 @@ public final class SuperspaceClient: @unchecked Sendable {
         return req
     }
 
+    internal static func makeAuthenticatedGet(
+        url: URL,
+        context: AtomicRequestContext
+    ) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue(context.origin, forHTTPHeaderField: "Origin")
+        if let devId = context.clientDeviceId, !devId.isEmpty {
+            req.setValue(devId, forHTTPHeaderField: "X-Superspace-Device-Id")
+        }
+        if let key = context.verifiedSecret {
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+        return req
+    }
+
     /// Percent-encodes a single URL query parameter value, explicitly encoding literal `+` as `%2B`
     /// so Express/URLSearchParams never decode `+` as a space.
     public static func percentEncodeQueryValue(_ value: String) -> String {
@@ -2407,7 +2859,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Debounces live query fetches while typing in `⌘P` Quick File Picker.
     public func scheduleSessionFilesFetch(sessionId: String, query: String) {
         guard !offlineOnly, !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
-        scheduledNetworkRequestCount += 1
+        recordScheduledNetworkRequest()
         let gen = beginSessionFilesFetch()
         let prevTask: Task<Void, Never>? = stateLock.withLock {
             let old = sessionFilesDebounceTask
@@ -2434,7 +2886,7 @@ public final class SuperspaceClient: @unchecked Sendable {
               let encodedSid = Self.encodePathSegment(sessionId) else {
             return nil
         }
-        scheduledNetworkRequestCount += 1
+        recordScheduledNetworkRequest()
         let ctx = snapshotRequestContext()
         let myGen = generation ?? beginSessionFilesFetch()
         guard var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else {
@@ -3290,16 +3742,20 @@ public final class SuperspaceClient: @unchecked Sendable {
         return req
     }
 
-    private func markNeedsPairing() {
+    private func markNeedsPairing(expectedHostGen: UInt64? = nil) {
         DispatchQueue.main.async { [weak self] in
-            self?.state?.needsPairing = true
-            self?.state?.markDirty()
+            guard let self else { return }
+            if let expected = expectedHostGen, self.currentHostSwitchGen != expected { return }
+            self.state?.needsPairing = true
+            self.state?.markDirty()
         }
     }
 
-    private func setStatusNote(_ note: String, duration: Double = 3.2) {
+    private func setStatusNote(_ note: String, duration: Double = 3.2, expectedHostGen: UInt64? = nil) {
         DispatchQueue.main.async { [weak self] in
-            guard let s = self?.state else { return }
+            guard let self else { return }
+            if let expected = expectedHostGen, self.currentHostSwitchGen != expected { return }
+            guard let s = self.state else { return }
             s.composerStatusNote = note
             s.composerStatusExpiry = s.elapsedTime + duration
             s.markDirty()
@@ -3718,8 +4174,9 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private func verifyPairingSecret() async {
         guard !offlineOnly else { return }
-        let currentBase = baseURL
-        let currentOrigin = Self.canonicalOrigin(for: currentBase)
+        let (reqCtx, expectedHostGen) = snapshotRequestContextWithHostGen()
+        let currentBase = reqCtx.baseURL
+        let currentOrigin = reqCtx.origin
         let currentIsTailnet: Bool = {
             guard let host = currentBase.host, let scheme = currentBase.scheme?.lowercased() else { return false }
             return scheme == "https" && Self.isRealTailnetHost(host)
@@ -3727,13 +4184,13 @@ public final class SuperspaceClient: @unchecked Sendable {
 
         // 1. Check per-origin stored key from explicit pairing (`hosts.json`)
         if let stored = loadStoredKey(forOrigin: currentOrigin) {
-            if await proveSecretMatchesHost(stored) {
-                if originString == currentOrigin {
-                    verifiedSecret = stored
+            if await proveSecretMatchesHost(stored, context: reqCtx) {
+                if installVerifiedSecretIfMatching(stored, expectedOrigin: currentOrigin, expectedHostGen: expectedHostGen) {
                     DispatchQueue.main.async { [weak self] in
-                        self?.state?.paired = true
-                        self?.state?.needsPairing = false
-                        self?.state?.markDirty()
+                        guard let self, self.currentHostSwitchGen == expectedHostGen else { return }
+                        self.state?.paired = true
+                        self.state?.needsPairing = false
+                        self.state?.markDirty()
                     }
                 }
                 return
@@ -3758,20 +4215,20 @@ public final class SuperspaceClient: @unchecked Sendable {
             if Self.isSafeReadableFile(secretURL),
                let rawSecret = try? String(contentsOfFile: secretURL.path, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                rawSecret.count == 64,
-               await proveSecretMatchesHost(rawSecret) {
-                if originString == currentOrigin {
-                    verifiedSecret = rawSecret
+               await proveSecretMatchesHost(rawSecret, context: reqCtx) {
+                if installVerifiedSecretIfMatching(rawSecret, expectedOrigin: currentOrigin, expectedHostGen: expectedHostGen) {
                     DispatchQueue.main.async { [weak self] in
-                        self?.state?.paired = true
-                        self?.state?.needsPairing = false
-                        self?.state?.markDirty()
+                        guard let self, self.currentHostSwitchGen == expectedHostGen else { return }
+                        self.state?.paired = true
+                        self.state?.needsPairing = false
+                        self.state?.markDirty()
                     }
                 }
                 return
             }
         } else {
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.originString == currentOrigin else { return }
+                guard let self, self.currentHostSwitchGen == expectedHostGen, self.originString == currentOrigin else { return }
                 self.state?.needsPairing = true
                 self.state?.markDirty()
             }
@@ -3806,15 +4263,16 @@ public final class SuperspaceClient: @unchecked Sendable {
         return out
     }
 
-    private func proveSecretOutcome(_ candidateSecret: String) async -> ProofOutcome {
+    private func proveSecretOutcome(_ candidateSecret: String, context: AtomicRequestContext? = nil) async -> ProofOutcome {
         var nonceBytes = [UInt8](repeating: 0, count: 16)
         guard SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes) == errSecSuccess else {
             return .mismatched
         }
         let nonce = nonceBytes.map { String(format: "%02x", $0) }.joined()
-        guard let url = URL(string: "/api/pair/prove?nonce=\(nonce)", relativeTo: baseURL) else { return .unreachable }
+        let reqCtx = context ?? snapshotRequestContext()
+        guard let url = URL(string: "/api/pair/prove?nonce=\(nonce)", relativeTo: reqCtx.baseURL) else { return .unreachable }
         do {
-            let (data, resp) = try await session.data(from: url)
+            let (data, resp) = try await reqCtx.session.data(from: url)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let proof = obj["proof"] as? String,
@@ -3832,8 +4290,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    private func proveSecretMatchesHost(_ candidateSecret: String) async -> Bool {
-        await proveSecretOutcome(candidateSecret) == .matched
+    private func proveSecretMatchesHost(_ candidateSecret: String, context: AtomicRequestContext? = nil) async -> Bool {
+        await proveSecretOutcome(candidateSecret, context: context) == .matched
     }
 
     internal func applyAuthHeaders(to req: inout URLRequest) {
@@ -5766,7 +6224,12 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.liveAgentNote = (agentNote?.isEmpty == false) ? agentNote : nil
                 s.liveModel = (liveModel?.isEmpty == false) ? liveModel : nil
                 s.liveError = (liveError?.isEmpty == false) ? liveError : nil
+                let hadLimit = (s.liveLimit?.isEmpty == false)
                 s.liveLimit = liveLimit
+                if !hadLimit && (liveLimit?.isEmpty == false) {
+                    self.fetchQuota()
+                    self.fetchStartOptions()
+                }
                 s.liveMcpServers = liveMcpServers
                 s.activeSessionDeviceId = (activeDeviceId?.isEmpty == false) ? activeDeviceId : nil
                 if phase != "working" {

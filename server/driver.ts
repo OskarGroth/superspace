@@ -157,6 +157,8 @@ interface Driven {
   answering: Set<string>;
   /** Client message ids being sent right now, with the attempt in progress. */
   sending: Map<string, Promise<void>>;
+  /** Count of all queued or in-flight deliver() calls, including sends without a clientId. */
+  activeSends: number;
   ticks: number;
   /** Being compacted or deleted: nothing may start its runner meanwhile. */
   maintaining?: boolean;
@@ -517,14 +519,14 @@ export class Driver extends EventEmitter {
    * launch-time Seatbelt/sandbox/bypass boundary, replaces the idle runner cleanly so the new
    * capability profile takes effect immediately without dormant privileges.
    */
-  async configure(id: string, change: SessionSettings, by?: string): Promise<void> {
+  async configure(id: string, change: SessionSettings, by?: string, assertBeforeSpawn?: () => void): Promise<void> {
     const d = this.need(id);
     if (change.permissionMode && !PERMISSION_MODES.includes(change.permissionMode)) throw new DriveError(400, 'Unknown permission mode');
     if (d.meta.reviewOf && change.permissionMode && change.permissionMode !== 'plan') {
       throw new DriveError(409, 'Second-opinion sessions are locked to read-only mode.');
     }
     if (change.effort && !EFFORTS.includes(change.effort)) throw new DriveError(400, 'Unknown effort');
-    return this.serializeSessionOp(d, () => this.configureSerial(d, change, by));
+    return this.serializeSessionOp(d, () => this.configureSerial(d, change, by, assertBeforeSpawn));
   }
 
   private isBusyForReplace(d: Driven, ignoreQueuedSends = false): boolean {
@@ -534,13 +536,17 @@ export class Driver extends EventEmitter {
       s.phase === 'starting' ||
       s.unconfirmed.size > 0 ||
       s.pendingTurnCount > 0 ||
-      (!ignoreQueuedSends && d.sending.size > 0) ||
+      (!ignoreQueuedSends && (d.sending.size > 0 || d.activeSends > 0)) ||
       d.pendingCheckpoints !== undefined
     );
   }
 
   /** Stops a live runner, waits for clean exit, and restarts it under the session's current saved settings. */
-  private async replaceRunnerNow(d: Driven, settingsChange?: SessionSettings): Promise<void> {
+  private async replaceRunnerNow(
+    d: Driven,
+    settingsChange?: SessionSettings,
+    assertBeforeSpawn?: () => void,
+  ): Promise<void> {
     try {
       await this.command(d, { op: 'stop' });
     } catch (err) {
@@ -556,13 +562,18 @@ export class Driver extends EventEmitter {
     }
     d.pendingRunnerReplace = false;
     if (settingsChange) await this.saveSettings(d, settingsChange);
-    await this.ensureRunning(d);
+    assertBeforeSpawn?.();
+    await this.ensureRunning(d, assertBeforeSpawn);
     await this.catchUp(d).catch(() => {});
     this.scheduleEmit(d);
   }
 
   /** Seamlessly swaps an idle runner if a prior mid-turn mode switch crossed a Seatbelt/sandbox launch class. */
-  private async replaceRunnerIfStale(d: Driven, ignoreQueuedSends = false): Promise<void> {
+  private async replaceRunnerIfStale(
+    d: Driven,
+    ignoreQueuedSends = false,
+    assertBeforeSpawn?: () => void,
+  ): Promise<void> {
     if (this.isBusyForReplace(d, ignoreQueuedSends)) return;
     if (!(await this.runnerUp(d))) {
       d.pendingRunnerReplace = false;
@@ -574,10 +585,15 @@ export class Driver extends EventEmitter {
       d.pendingRunnerReplace = false;
       return;
     }
-    await this.replaceRunnerNow(d);
+    await this.replaceRunnerNow(d, undefined, assertBeforeSpawn);
   }
 
-  private async configureSerial(d: Driven, change: SessionSettings, by?: string): Promise<void> {
+  private async configureSerial(
+    d: Driven,
+    change: SessionSettings,
+    by?: string,
+    assertBeforeSpawn?: () => void,
+  ): Promise<void> {
     // Each change is saved as soon as the runner accepts it, so a later refusal can't lose it.
     d.configuring++;
     try {
@@ -590,8 +606,13 @@ export class Driver extends EventEmitter {
       if (running && change.permissionMode && needsRunnerReplacement(d.meta.backend, runnerLaunchMode, change.permissionMode)) {
         if (!this.isBusyForReplace(d)) {
           // Idle: replace the runner right away so the new Seatbelt/sandbox class is active immediately.
-          await this.replaceRunnerNow(d, change);
+          await this.replaceRunnerNow(d, change, assertBeforeSpawn);
           return;
+        }
+        // Guarded callers (e.g. thread switches) must never drop their pre-spawn guard onto an
+        // unguarded deferred replacement; reject cleanly while the target is busy.
+        if (assertBeforeSpawn) {
+          throw new DriveError(409, 'Target segment is busy and cannot safely replace its runner right now.');
         }
         // Mid-turn: never block Oskar with a 409. Apply immediately to the live runner (auto-approving
         // or guarding pending & upcoming tool calls) and seamlessly swap the runner once this turn idles.
@@ -791,7 +812,7 @@ export class Driver extends EventEmitter {
         opts.assertBeforeWrite?.();
         await mkdir(dir, { recursive: true });
         await writeFile(join(dir, 'meta.json'), JSON.stringify(meta, null, 2));
-        await this.launch(dir, meta, this.firstMode(meta), spawned);
+        await this.launch(dir, meta, this.firstMode(meta), spawned, opts.assertBeforeWrite);
       } catch (err) {
         // Never delete a session dir or worktree while any runner or descendant in its process group is alive.
         const runnerLive =
@@ -843,7 +864,15 @@ export class Driver extends EventEmitter {
     // Registered before any await, so a resend arriving meanwhile joins this attempt.
     const attempt = (async () => {
       await this.catchUp(d);
-      if (d.state.sent.has(clientId)) return;
+      if (d.state.sent.has(clientId)) {
+        // Even on an idempotent dedup hit (e.g., retry after a DB rollback), re-verify pre-write
+        // and target-mode ceilings so a downgraded source never activates a broader target segment.
+        if (opts?.assertBeforeWrite || opts?.assertTargetMode) {
+          const check = await this.buildPreWriteCheck(d, opts);
+          check();
+        }
+        return;
+      }
       await this.deliver(d, content, by, clientId, opts);
       await this.untilLogged(d, () => d.state.sent.has(clientId));
       // Not in the log after socket write means delivery is uncertain: never classify as proven pre-write!
@@ -894,14 +923,13 @@ export class Driver extends EventEmitter {
   }
 
   /**
-   * Returns true if session `id` is actively running, starting, waiting on an approval, has
-   * queued/unconfirmed user turns, is mid-send, or has an in-flight checkpoint capture/barrier
-   * release — used inside checkout reservations before destructive git revert/commit.
+   * Synchronous snapshot of whether session `id` is busy (working, starting, open prompts,
+   * queued/unconfirmed turns, mid-send, or pending checkpoint) — used inside synchronous
+   * `assertBeforeWrite` / pre-spawn hooks right before process launch or socket dispatch.
    */
-  async isBusy(id: string): Promise<boolean> {
+  isBusySync(id: string): boolean {
     const d = this.sessions.get(id);
     if (!d) return false;
-    await this.catchUp(d).catch(() => {});
     const s = d.state;
     return (
       s.phase === 'working' ||
@@ -910,8 +938,21 @@ export class Driver extends EventEmitter {
       s.unconfirmed.size > 0 ||
       s.pendingTurnCount > 0 ||
       d.sending.size > 0 ||
+      d.activeSends > 0 ||
       d.pendingCheckpoints !== undefined
     );
+  }
+
+  /**
+   * Returns true if session `id` is actively running, starting, waiting on an approval, has
+   * queued/unconfirmed user turns, is mid-send, or has an in-flight checkpoint capture/barrier
+   * release — used inside checkout reservations before destructive git revert/commit.
+   */
+  async isBusy(id: string): Promise<boolean> {
+    const d = this.sessions.get(id);
+    if (!d) return false;
+    await this.catchUp(d).catch(() => {});
+    return this.isBusySync(id);
   }
 
   private serializeSessionOp<T>(d: Driven, fn: () => Promise<T>): Promise<T> {
@@ -929,7 +970,10 @@ export class Driver extends EventEmitter {
   }
 
   private deliver(d: Driven, content: string | unknown[], by?: string, clientId?: string, opts?: SendOptions): Promise<void> {
-    return this.serializeSessionOp(d, () => this.deliverSerial(d, content, by, clientId, opts));
+    d.activeSends++;
+    return this.serializeSessionOp(d, () => this.deliverSerial(d, content, by, clientId, opts)).finally(() => {
+      d.activeSends = Math.max(0, d.activeSends - 1);
+    });
   }
 
   private async deliverSerial(d: Driven, content: string | unknown[], by?: string, clientId?: string, opts?: SendOptions): Promise<void> {
@@ -943,7 +987,13 @@ export class Driver extends EventEmitter {
       await this.catchUp(d).catch(() => {});
       if (d.pendingCheckpoints) await d.pendingCheckpoints;
       await this.catchUp(d).catch(() => {});
-      if (clientId && d.state.sent.has(clientId)) return;
+      if (clientId && d.state.sent.has(clientId)) {
+        if (opts?.assertBeforeWrite || opts?.assertTargetMode) {
+          const check = await this.buildPreWriteCheck(d, opts);
+          check();
+        }
+        return;
+      }
 
       if (opts?.idleOnly) {
         const s = d.state;
@@ -976,23 +1026,7 @@ export class Driver extends EventEmitter {
       }
       // A uuid Claude echoes back once it reads the message: only then is it delivered.
       const cmd = { op: 'send', by, cid: clientId, msg: { type: 'user', uuid: randomUUID(), message: { role: 'user', content } } };
-      const revalidateBeforeWrite = async (): Promise<() => void> => {
-        if (!opts?.assertTargetMode && !opts?.assertBeforeWrite) return () => {};
-        const launched = opts.assertTargetMode ? await this.launchedPermissionMode(d) : undefined;
-        return () => {
-          opts.assertBeforeWrite?.();
-          if (opts.assertTargetMode && launched) {
-            const authMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
-            const effective: PermissionMode =
-              (d.meta.backend ?? 'claude') === 'claude'
-                ? authMode
-                : permissionModeRank(launched) > permissionModeRank(authMode)
-                  ? launched
-                  : authMode;
-            opts.assertTargetMode(effective);
-          }
-        };
-      };
+      const revalidateBeforeWrite = async (): Promise<() => void> => this.buildPreWriteCheck(d, opts);
       const tagPreWrite = (err: unknown): never => {
         if (err instanceof DriveError) {
           if (err.beforeWrite === undefined) err.beforeWrite = true;
@@ -1023,9 +1057,16 @@ export class Driver extends EventEmitter {
       } else {
         let check: () => void;
         try {
+          // Validate source invariants & desired target permission ceiling BEFORE replacing a stale
+          // runner so a target whose desired mode exceeds the caller's ceiling is never restarted.
+          opts?.assertBeforeWrite?.();
+          if (opts?.assertTargetMode) {
+            const desiredMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
+            opts.assertTargetMode(desiredMode);
+          }
           // Inside serializeSessionOp, other entries in `d.sending` are queued behind us (not active on
           // the runner), so ignore queued sends when checking whether the runner itself is idle to swap.
-          await this.replaceRunnerIfStale(d, true);
+          await this.replaceRunnerIfStale(d, true, opts?.assertBeforeWrite);
           if (await this.runnerUp(d)) {
             const desiredMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
             const launchedMode = await this.launchedPermissionMode(d);
@@ -1033,8 +1074,11 @@ export class Driver extends EventEmitter {
               throw new DriveError(409, 'Wait for the current turn to finish so the new sandbox profile can apply before sending the next turn.', { beforeWrite: true });
             }
           }
-          opts?.assertBeforeWrite?.();
-          await this.ensureRunning(d);
+          // Validate target-mode ceiling & source invariants BEFORE restarting an exited runner so a
+          // broader target segment is never booted only to be rejected at dispatch.
+          const preRestartCheck = await revalidateBeforeWrite();
+          preRestartCheck();
+          await this.ensureRunning(d, opts?.assertBeforeWrite);
           check = await revalidateBeforeWrite();
         } catch (err) {
           tagPreWrite(err);
@@ -1046,10 +1090,15 @@ export class Driver extends EventEmitter {
           if (!(err instanceof DriveError && err.status === 409 && err.beforeWrite === true)) throw err;
           try {
             await this.catchUp(d).catch(() => {});
-            if (clientId && d.state.sent.has(clientId)) return;
+            if (clientId && d.state.sent.has(clientId)) {
+              const dedupCheck = await revalidateBeforeWrite();
+              dedupCheck();
+              return;
+            }
             // The runner went away before any bytes were written: start it again once (only if still authorized).
-            opts?.assertBeforeWrite?.();
-            await this.ensureRunning(d);
+            const preRetryCheck = await revalidateBeforeWrite();
+            preRetryCheck();
+            await this.ensureRunning(d, opts?.assertBeforeWrite);
             check = await revalidateBeforeWrite();
           } catch (retryPrepErr) {
             tagPreWrite(retryPrepErr);
@@ -1400,7 +1449,30 @@ export class Driver extends EventEmitter {
    * Starts the session's runner if it isn't running. One start at a time: the check and the
    * start are one step, so two messages arriving together can't both start one.
    */
-  private ensureRunning(d: Driven): Promise<void> {
+  /**
+   * Builds a synchronous pre-write check combining `opts.assertBeforeWrite` and effective
+   * `opts.assertTargetMode`. A non-Claude runner's launch-time mode only widens effective
+   * privileges when it belongs to a broader sandbox launch class (`needsRunnerReplacement`),
+   * so valid same-class downgrades (e.g. Codex `auto` -> `default`) take effect cleanly.
+   */
+  private async buildPreWriteCheck(d: Driven, opts?: SendOptions): Promise<() => void> {
+    if (!opts?.assertTargetMode && !opts?.assertBeforeWrite) return () => {};
+    const launched = opts.assertTargetMode ? await this.launchedPermissionMode(d) : undefined;
+    return () => {
+      opts.assertBeforeWrite?.();
+      if (opts.assertTargetMode && launched) {
+        const authMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
+        const launchWidens =
+          (d.meta.backend ?? 'claude') !== 'claude' &&
+          needsRunnerReplacement(d.meta.backend, launched, authMode) &&
+          permissionModeRank(launched) > permissionModeRank(authMode);
+        const effective: PermissionMode = launchWidens ? launched : authMode;
+        opts.assertTargetMode(effective);
+      }
+    };
+  }
+
+  private ensureRunning(d: Driven, assertBeforeSpawn?: () => void): Promise<void> {
     // Being tidied or deleted right now: "try again" (the outbox does), never a start in the middle of it.
     if (d.maintaining) return Promise.reject(new DriveError(503, 'Superspace is tidying this session; try again in a moment', { beforeWrite: true }));
     d.launching ??= (async () => {
@@ -1424,7 +1496,7 @@ export class Driver extends EventEmitter {
           // A copy that never got going forks its original again: same rules as the first time.
           if (mode.kind === 'fork' && d.meta.forkOf) await this.checkFork(d.meta);
         }
-        await this.launch(d.dir, d.meta, mode);
+        await this.launch(d.dir, d.meta, mode, undefined, assertBeforeSpawn);
         d.outdated = undefined;
         d.protocolVerified = true;
         this.stopping.delete(d.meta.id);
@@ -1436,7 +1508,13 @@ export class Driver extends EventEmitter {
     return d.launching;
   }
 
-  private async launch(dir: string, meta: DrivenMeta, mode: LaunchMode, spawned?: { pid?: number }): Promise<void> {
+  private async launch(
+    dir: string,
+    meta: DrivenMeta,
+    mode: LaunchMode,
+    spawned?: { pid?: number },
+    assertBeforeSpawn?: () => void,
+  ): Promise<void> {
     // Only a start before the worktree exists makes one; later starts run inside it.
     const makeWorktree = mode.kind === 'new' && !!meta.worktree && meta.cwd === meta.origin;
     const configDir = meta.profile ? this.profile(meta.profile)?.dir : undefined;
@@ -1457,6 +1535,9 @@ export class Driver extends EventEmitter {
       backend: backend.id,
     };
     await writeFile(join(dir, 'launch.json'), JSON.stringify(launch, null, 2));
+    // Re-check caller pre-spawn invariants synchronously right before process launch so no
+    // concurrent source turn or permission downgrade can slip through the async prep window.
+    assertBeforeSpawn?.();
     // A stable node path (not the versioned one this host runs on), so Homebrew upgrades and cleanups don't strand runners.
     const node = stableNode();
     const wtPortEnv = worktreePortEnvForSession(meta);
@@ -1617,7 +1698,7 @@ export class Driver extends EventEmitter {
     const dir = join(this.sessionsDir, meta.id);
     const initState = backendOf(meta.backend).initialState();
     if (meta.reviewOf) initState.review = true;
-    const d: Driven = { meta, dir, state: initState, offset: 0, answering: new Set(), sending: new Map(), ticks: 0, configuring: 0, toolsSeen: new Set() };
+    const d: Driven = { meta, dir, state: initState, offset: 0, answering: new Set(), sending: new Map(), activeSends: 0, ticks: 0, configuring: 0, toolsSeen: new Set() };
     this.sessions.set(meta.id, d);
     // Fail-closed protocol verification BEFORE catchUp emits any replayed tool calls:
     // indeterminate or mismatched (alive OR dead!) runner.json must NOT dispatch live or expired tool calls.

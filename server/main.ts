@@ -2302,6 +2302,10 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
               throw new DriveError(400, `Unknown effort: ${String(body.effort)}`);
             })();
     const note = typeof body?.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 4000) : undefined;
+    const expectedActiveSessionId =
+      typeof body?.expectedActiveSessionId === 'string' && body.expectedActiveSessionId.trim()
+        ? body.expectedActiveSessionId.trim().slice(0, 128)
+        : undefined;
     const result = await threadSwitch.switchBackend({
       sessionId: id,
       targetBackend,
@@ -2309,6 +2313,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       model,
       effort,
       note,
+      expectedActiveSessionId,
       clientId,
       by,
     });

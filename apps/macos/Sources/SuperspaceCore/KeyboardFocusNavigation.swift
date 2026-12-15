@@ -216,6 +216,8 @@ public enum KeyboardFocusNavigator {
             return "toggle-palette"
         case .selectSession(let sid):
             return "session:\(sid)"
+        case .carryOverActiveThread(let sourceSid, let backend, let profile):
+            return "carry-over:\(sourceSid):\(backend):\(profile ?? "main")"
         case .selectArtifact(let aid):
             return "artifact:\(aid)"
         case .toggleSidebarSubtree(let rootId):
@@ -518,6 +520,10 @@ public enum KeyboardFocusNavigator {
         case .navigateLocalDir(let p): return "ns-nav-\(p)"
         case .selectLocalDirAsFolder(let p): return "ns-use-\(p)"
         case .selectNewSessionBackend(let i): return "ns-backend-\(i)"
+        case .selectNewSessionProfile(let name): return "ns-profile-\(name)"
+        case .refreshNewSessionOptions: return "ns-refresh-options"
+        case .openProfileLogin(let p): return "ns-open-login-\(p)"
+        case .copyProfileLoginCommand: return "ns-copy-login"
         case .selectNewSessionMode(let i): return "ns-mode-\(i)"
         case .focusNewSessionPrompt: return "ns-prompt"
         case .submitNewSession: return "ns-submit"

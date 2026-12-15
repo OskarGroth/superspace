@@ -11,6 +11,11 @@ public struct NewSessionSheetState {
     public var selectedFolderIndex: Int
     public var backends: [(label: String, id: String)]
     public var selectedBackendIndex: Int
+    public var profiles: [ProfileOptionModel]
+    public var selectedProfileIndex: Int
+    public var missingSelectedProfileName: String?
+    public var missingProfileNotice: String?
+    public var backendReadinessById: [String: BackendOptionModel]
     public var modes: [(label: String, id: String)]
     public var selectedModeIndex: Int
     public var promptEditor: TextEditorState
@@ -36,6 +41,7 @@ public struct NewSessionSheetState {
         }
     }
     public var folderScrollY: Float
+    public var folderListViewportH: Float
     public var folderHighlightIndex: Int
     public var browsingLocalDisk: Bool
     public var localBrowseDir: String
@@ -64,6 +70,9 @@ public struct NewSessionSheetState {
         selectedFolderIndex: Int = 0,
         backends: [(label: String, id: String)] = NewSessionSheetState.defaultBackends,
         selectedBackendIndex: Int = 0,
+        profiles: [ProfileOptionModel] = [],
+        selectedProfileIndex: Int = 0,
+        backendReadinessById: [String: BackendOptionModel] = [:],
         modes: [(label: String, id: String)] = NewSessionSheetState.defaultModes,
         selectedModeIndex: Int = 2,
         promptText: String = "",
@@ -82,6 +91,11 @@ public struct NewSessionSheetState {
         self.selectedFolderIndex = selectedFolderIndex
         self.backends = backends
         self.selectedBackendIndex = selectedBackendIndex
+        self.profiles = profiles
+        self.selectedProfileIndex = selectedProfileIndex
+        self.missingSelectedProfileName = nil
+        self.missingProfileNotice = nil
+        self.backendReadinessById = backendReadinessById
         self.modes = modes
         self.selectedModeIndex = selectedModeIndex
         self.promptEditor = TextEditorState(text: promptText)
@@ -90,6 +104,7 @@ public struct NewSessionSheetState {
         self.folderBrowserOpen = folderBrowserOpen
         self.folderSearchEditor = TextEditorState(text: TextEditorState.sanitizeSingleLine(folderSearchQuery))
         self.folderScrollY = folderScrollY
+        self.folderListViewportH = 168
         self.folderHighlightIndex = folderHighlightIndex
         self.browsingLocalDisk = browsingLocalDisk
         self.localBrowseDir = localBrowseDir
@@ -114,8 +129,39 @@ public struct NewSessionSheetState {
         return modes[idx].id
     }
 
+    public var selectedProfile: ProfileOptionModel? {
+        guard selectedBackendId == "claude", !profiles.isEmpty else { return nil }
+        let idx = max(0, min(profiles.count - 1, selectedProfileIndex))
+        return profiles[idx]
+    }
+
+    public var selectedProfileName: String? {
+        selectedProfile?.name
+    }
+
+    /// Returns an actionable readiness blocker when the currently selected backend or Claude profile is not logged in / ready.
+    public var selectedReadinessBlocker: (message: String, loginCommand: String?, profileName: String?)? {
+        if selectedBackendId == "claude", let missing = missingProfileNotice, !missing.isEmpty {
+            return (missing, nil, nil)
+        }
+        if selectedBackendId == "claude", let prof = selectedProfile, !prof.ready {
+            let reason = prof.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = (reason?.isEmpty == false) ? reason! : "\(prof.displayLabel) isn't logged in"
+            return (msg, prof.login, prof.name)
+        }
+        if let backendOpt = backendReadinessById[selectedBackendId], !backendOpt.ready {
+            let reason = backendOpt.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = backends.first(where: { $0.id == selectedBackendId })?.label ?? selectedBackendId
+            let msg = (reason?.isEmpty == false) ? reason! : "\(label) isn't ready on this host"
+            return (msg, nil, nil)
+        }
+        return nil
+    }
+
     public var canSubmit: Bool {
-        !isSubmitting && !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isSubmitting
+            && selectedReadinessBlocker == nil
+            && !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public mutating func cycleFolder(delta: Int) {
@@ -212,7 +258,7 @@ public struct NewSessionSheetState {
         let next = max(0, min(count - 1, folderHighlightIndex + delta))
         folderHighlightIndex = next
         let rowH: Float = 30
-        let listH: Float = 168
+        let listH: Float = max(30, folderListViewportH)
         let rowTop = Float(next) * rowH
         let rowBot = rowTop + rowH
         if rowTop < folderScrollY {
@@ -225,7 +271,7 @@ public struct NewSessionSheetState {
     public mutating func scrollFolderBrowser(deltaY: Float) {
         let count = browsingLocalDisk ? localSubdirs.count : filteredFolderIndices().count
         let rowH: Float = 30
-        let listH: Float = 168
+        let listH: Float = max(30, folderListViewportH)
         let maxScroll = max(0, Float(count) * rowH - listH)
         folderScrollY = max(0, min(maxScroll, folderScrollY + deltaY))
     }
@@ -295,7 +341,70 @@ public struct NewSessionSheetState {
             return
         }
         selectedBackendIndex = max(0, min(backends.count - 1, index))
+        // Keep `missingSelectedProfileName` / `missingProfileNotice` intact so clicking Claude again
+        // or switching away and back never silently clears a disappeared Claude profile warning.
         errorMessage = nil
+    }
+
+    public mutating func selectProfile(at index: Int) {
+        guard !profiles.isEmpty else {
+            selectedProfileIndex = 0
+            return
+        }
+        selectedProfileIndex = max(0, min(profiles.count - 1, index))
+        missingSelectedProfileName = nil
+        missingProfileNotice = nil
+        errorMessage = nil
+    }
+
+    /// Selects a Claude profile by stable name (immune to background refresh reordering/removal).
+    /// Returns false without clearing any missing-profile warning if that profile no longer exists.
+    @discardableResult
+    public mutating func selectProfile(named name: String) -> Bool {
+        guard let idx = profiles.firstIndex(where: { $0.name == name }) else {
+            return false
+        }
+        selectedProfileIndex = idx
+        missingSelectedProfileName = nil
+        missingProfileNotice = nil
+        errorMessage = nil
+        return true
+    }
+
+    public mutating func syncHostReadiness(backends hostBackends: [BackendOptionModel], profiles hostProfiles: [ProfileOptionModel]) {
+        var map: [String: BackendOptionModel] = [:]
+        for b in hostBackends { map[b.id] = b }
+        self.backendReadinessById = map
+        // Preserve the user's intended Claude profile name across repeated refreshes AND across temporary
+        // backend switches (e.g. Claude work -> Codex -> refresh removes work -> back to Claude).
+        var currentClaudeProfileName: String? = nil
+        if !profiles.isEmpty {
+            let idx = max(0, min(profiles.count - 1, selectedProfileIndex))
+            currentClaudeProfileName = profiles[idx].name
+        }
+        let intendedName = missingSelectedProfileName ?? currentClaudeProfileName
+        let hadTypedPrompt = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        self.profiles = hostProfiles
+        if let intendedName, let matchIdx = hostProfiles.firstIndex(where: { $0.name == intendedName }) {
+            self.selectedProfileIndex = matchIdx
+            self.missingSelectedProfileName = nil
+            self.missingProfileNotice = nil
+        } else if let intendedName, (hadTypedPrompt || missingSelectedProfileName != nil) {
+            // Never silently switch to a different account (or clear the warning on a second refresh or empty list).
+            self.selectedProfileIndex = 0
+            self.missingSelectedProfileName = intendedName
+            self.missingProfileNotice = hostProfiles.isEmpty
+                ? "Profile '\(intendedName)' is no longer available — refresh or switch backend to continue"
+                : "Profile '\(intendedName)' is no longer available — pick a profile to continue"
+        } else if let readyIdx = hostProfiles.firstIndex(where: \.ready) {
+            self.selectedProfileIndex = readyIdx
+            self.missingSelectedProfileName = nil
+            self.missingProfileNotice = nil
+        } else {
+            self.selectedProfileIndex = 0
+            self.missingSelectedProfileName = nil
+            self.missingProfileNotice = nil
+        }
     }
 
     public mutating func selectMode(at index: Int) {
@@ -319,7 +428,12 @@ public struct NewSessionSheetState {
         errorMessage = nil
     }
 
-    public mutating func reset(folders rawFolders: [String], activeCwd: String? = nil) {
+    public mutating func reset(
+        folders rawFolders: [String],
+        activeCwd: String? = nil,
+        backends hostBackends: [BackendOptionModel] = [],
+        profiles hostProfiles: [ProfileOptionModel] = []
+    ) {
         var unique: [String] = []
         unique.reserveCapacity(rawFolders.count + 1)
 
@@ -352,18 +466,22 @@ public struct NewSessionSheetState {
             self.backends = Self.defaultBackends
         }
         self.selectedBackendIndex = max(0, min(backends.count - 1, selectedBackendIndex))
+        self.missingSelectedProfileName = nil
+        self.missingProfileNotice = nil
+        self.promptEditor.reset(text: "")
+        self.syncHostReadiness(backends: hostBackends, profiles: hostProfiles)
 
         if modes.isEmpty {
             self.modes = Self.defaultModes
         }
         self.selectedModeIndex = max(0, min(modes.count - 1, selectedModeIndex))
 
-        self.promptEditor.reset(text: "")
         self.errorMessage = nil
         self.isSubmitting = false
         self.folderBrowserOpen = false
         self.folderSearchEditor.reset(text: "")
         self.folderScrollY = 0
+        self.folderListViewportH = 168
         self.folderHighlightIndex = self.selectedFolderIndex
         self.browsingLocalDisk = false
     }
@@ -1154,6 +1272,10 @@ public enum ModalSheetHitAction: Equatable, Sendable {
     case navigateLocalDir(String)
     case selectLocalDirAsFolder(String)
     case selectNewSessionBackend(Int)
+    case selectNewSessionProfile(String)
+    case refreshNewSessionOptions
+    case openProfileLogin(String)
+    case copyProfileLoginCommand(String)
     case selectNewSessionMode(Int)
     case focusNewSessionPrompt
     case submitNewSession
@@ -1204,7 +1326,7 @@ public enum ModalSheetsView {
         caretBlinkVisible: Bool = true,
         promptFocused: Bool? = nil,
         folderSearchFocused: Bool? = nil
-    ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?) {
+    ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?, folderListViewportH: Float) {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let scale = ctx.scale
@@ -1212,33 +1334,153 @@ public enum ModalSheetsView {
         var hits: [ModalSheetHitRegion] = []
         hits.reserveCapacity(24)
 
-        // 1. Sheet geometry
+        // 1. Sheet geometry — measure exact wrapped profile rows first, then size dynamically to windowH.
         let sheetW: Float = min(540, max(364, windowW - 72))
-        let hasQuickFolderChips = sheet.folders.count > 1
+        let padX: Float = 22
+        let innerW = sheetW - padX * 2
         let hasError = !(sheet.errorMessage ?? "").isEmpty
         let subtitle: String? = hostLabel.isEmpty ? nil : hostLabel
 
-        let headerH: Float = subtitle != nil ? 62 : 52
-        let bodyPadTop: Float = 14
-        let folderBarH: Float = 34
-        let browserListH: Float = sheet.folderBrowserOpen ? 196 : 0
-        let folderBlockH: Float = 20 + folderBarH + (sheet.folderBrowserOpen ? (8 + browserListH) : (hasQuickFolderChips ? 32 : 0))
-        let sectionGap: Float = 14
-        let backendBlockH: Float = 20 + 32
-        let modeBlockH: Float = 20 + 32
-        let promptWellH: Float = 74
-        let promptBlockH: Float = 20 + promptWellH + 12
-        let errorBlockH: Float = hasError ? 24 : 0
-        let footerH: Float = 54
+        // Keep profile row visible when >1 profile exists OR when a prior profile disappeared (so user can explicitly pick remaining profile).
+        let showProfileRow = (sheet.selectedBackendId == "claude"
+            && (sheet.profiles.count > 1 || (sheet.missingSelectedProfileName != nil && !sheet.profiles.isEmpty)))
+        let readinessBlocker = sheet.selectedReadinessBlocker
+
+        // Pre-measure exact multi-row chip placement using `UIPrimitives.drawQuietChip`'s exact 11.5pt metrics.
+        struct ProfileChipSlot {
+            let index: Int
+            let name: String
+            let xOffset: Float
+            let yOffset: Float
+            let maxW: Float
+            let label: String
+        }
+        func layoutProfileChips(rowStep: Float, chipH: Float) -> (slots: [ProfileChipSlot], height: Float) {
+            guard showProfileRow else { return ([], 0) }
+            if sheet.profiles.count <= 4 { return ([], 32) }
+            var slots: [ProfileChipSlot] = []
+            slots.reserveCapacity(sheet.profiles.count)
+            var px: Float = 0
+            var py: Float = 2
+            var rows = 1
+            for (idx, p) in sheet.profiles.enumerated() {
+                let chipLabel = p.ready ? p.displayLabel : "\(p.displayLabel)!"
+                let isSelected = (idx == sheet.selectedProfileIndex && sheet.missingSelectedProfileName == nil)
+                let role: FontRole = isSelected ? .semibold : .medium
+                let fitted = atlas.truncateSingleLine(text: chipLabel, role: role, sizePt: 11.5, maxWidthPt: CGFloat(116 - 20))
+                let textW = Float(atlas.measureWidth(text: fitted, role: role, sizePt: 11.5))
+                let chipW = min(116, max(24, textW + 20))
+                if px > 0 && (px + chipW) > innerW {
+                    px = 0
+                    py += rowStep
+                    rows += 1
+                }
+                let availW = min(116, max(24, innerW - px))
+                let actualW = min(availW, chipW)
+                slots.append(ProfileChipSlot(index: idx, name: p.name, xOffset: px, yOffset: py, maxW: availW, label: chipLabel))
+                px += actualW + 6
+            }
+            let totalH = Float(rows) * chipH + Float(max(0, rows - 1)) * max(2, rowStep - chipH) + 2
+            return (slots, totalH)
+        }
+
+        let spaciousProfileLayout = layoutProfileChips(rowStep: 28, chipH: 24)
+
+        // Compute spacious height first; switch to compact / tight-compact layout whenever height exceeds available window height.
+        let maxSheetH: Float = max(320, windowH - 24)
+        let spaciousHeaderH: Float = subtitle != nil ? 62 : 52
+        let spaciousFolderBlockH: Float = 20 + 34 + (sheet.folderBrowserOpen ? (8 + 196) : (sheet.folders.count > 1 ? 32 : 0))
+        let spaciousReadinessH: Float = (readinessBlocker != nil) ? ((readinessBlocker?.loginCommand != nil) ? 54 : 28) : 0
+        let spaciousSheetH: Float = spaciousHeaderH + 14
+            + spaciousFolderBlockH + 14
+            + (20 + 32) + 14
+            + (showProfileRow ? (20 + spaciousProfileLayout.height + 14) : 0)
+            + (readinessBlocker != nil ? (spaciousReadinessH + 14) : 0)
+            + (20 + 32) + 14
+            + (20 + 74 + 12)
+            + (hasError ? 20 : 0)
+            + 54
+        let compactForHeight = spaciousSheetH > maxSheetH
+
+        // Measure standard compact height to determine if tight-compact density is needed (e.g., 4+ profile rows + Browse + login + error at 540pt).
+        let compactProfileLayout = layoutProfileChips(rowStep: 26, chipH: 24)
+        let stdCompactHeaderH: Float = subtitle != nil ? 50 : 38
+        let stdCompactFixedH: Float = stdCompactHeaderH + 6
+            + (16 + 26 + (sheet.folderBrowserOpen ? 6 : 0)) + 5
+            + (16 + 28) + 5
+            + (showProfileRow ? (16 + ((sheet.profiles.count <= 4) ? 28 : compactProfileLayout.height) + 5) : 0)
+            + (readinessBlocker != nil ? (((readinessBlocker?.loginCommand != nil) ? 40 : 24) + 5) : 0)
+            + (16 + 28) + 5
+            + (16 + 5)
+            + (hasError ? 16 : 0)
+            + 40
+        let minFlexNeeded: Float = sheet.folderBrowserOpen ? (28 + 54) : 30
+        let tightCompact = compactForHeight && (stdCompactFixedH + minFlexNeeded > maxSheetH)
+
+        let hasQuickFolderChips = sheet.folders.count > 1 && !compactForHeight
+        let headerH: Float = subtitle != nil ? (compactForHeight ? 50 : 62) : (compactForHeight ? 38 : 52)
+        let bodyPadTop: Float = tightCompact ? 4 : (compactForHeight ? 6 : 14)
+        let labelH: Float = tightCompact ? 14 : (compactForHeight ? 16 : 20)
+        let folderBarH: Float = tightCompact ? 24 : (compactForHeight ? 26 : 34)
+        let sectionGap: Float = tightCompact ? 4 : (compactForHeight ? 5 : 14)
+        let segH: Float = tightCompact ? 24 : (compactForHeight ? 28 : 32)
+        let backendBlockH: Float = labelH + segH
+        let activeProfileLayout = compactForHeight ? compactProfileLayout : spaciousProfileLayout
+        let wrappedProfileSlots = activeProfileLayout.slots
+        let profileContentH: Float = showProfileRow ? ((sheet.profiles.count <= 4) ? segH : activeProfileLayout.height) : 0
+        let profileBlockH: Float = showProfileRow ? (labelH + profileContentH) : 0
+        let readinessBlockH: Float = (readinessBlocker != nil)
+            ? ((readinessBlocker?.loginCommand != nil) ? (tightCompact ? 36 : (compactForHeight ? 40 : 54)) : (compactForHeight ? 22 : 28))
+            : 0
+        let modeBlockH: Float = labelH + segH
+        let promptPadBot: Float = tightCompact ? 4 : (compactForHeight ? 5 : 12)
+        let errorBlockH: Float = hasError ? (tightCompact ? 14 : (compactForHeight ? 16 : 20)) : 0
+        let footerH: Float = tightCompact ? 36 : (compactForHeight ? 40 : 54)
+
+        let folderBoxGap: Float = tightCompact ? 4 : (compactForHeight ? 6 : 8)
+        let fixedWithoutFlexH: Float = headerH
+            + bodyPadTop
+            + (labelH + folderBarH + (sheet.folderBrowserOpen ? folderBoxGap : (hasQuickFolderChips ? 32 : 0))) + sectionGap
+            + backendBlockH + sectionGap
+            + (showProfileRow ? (profileBlockH + sectionGap) : 0)
+            + (readinessBlocker != nil ? (readinessBlockH + sectionGap) : 0)
+            + modeBlockH + sectionGap
+            + (labelH + promptPadBot)
+            + errorBlockH
+            + footerH
+
+        let flexBudget: Float = max(24, maxSheetH - fixedWithoutFlexH)
+        let browserListH: Float
+        let promptWellH: Float
+        if !compactForHeight {
+            browserListH = sheet.folderBrowserOpen ? 196 : 0
+            promptWellH = 74
+        } else if sheet.folderBrowserOpen {
+            // Split remaining budget cleanly between prompt well and scrollable folder browser.
+            let desiredPrompt: Float = min(42, max(24, flexBudget * 0.32))
+            promptWellH = min(desiredPrompt, max(24, flexBudget - 44))
+            browserListH = min(196, max(44, flexBudget - promptWellH))
+        } else {
+            browserListH = 0
+            promptWellH = min(74, max(26, flexBudget))
+        }
+
+        let folderBlockH: Float = labelH + folderBarH + (sheet.folderBrowserOpen ? (folderBoxGap + browserListH) : (hasQuickFolderChips ? 32 : 0))
+        let promptBlockH: Float = labelH + promptWellH + promptPadBot
 
         let sheetH: Float = headerH
             + bodyPadTop
             + folderBlockH + sectionGap
             + backendBlockH + sectionGap
+            + (showProfileRow ? (profileBlockH + sectionGap) : 0)
+            + (readinessBlocker != nil ? (readinessBlockH + sectionGap) : 0)
             + modeBlockH + sectionGap
             + promptBlockH
             + errorBlockH
             + footerH
+
+        // Explicitly clamp sheetY inside windowH so tight 540pt windows never push the footer off-screen.
+        let explicitSheetY: Float = max(12, min(windowH - sheetH - 12, (windowH - sheetH) * 0.44))
 
         // 2. Canonical Liquid Glass modal chrome (zero [⌘N] badge, zero bright host pill)
         let chrome = UIPrimitives.drawModalChrome(
@@ -1247,6 +1489,7 @@ public enum ModalSheetsView {
             windowH: windowH,
             sheetW: sheetW,
             sheetH: sheetH,
+            sheetY: explicitSheetY,
             title: "New Session",
             subtitle: subtitle
         )
@@ -1272,13 +1515,11 @@ public enum ModalSheetsView {
             id: "modal-ns-title",
             region: .modal,
             text: subtitle.map { "New Session · \($0)" } ?? "New Session",
-            rectPt: CGRect(x: CGFloat(sheetX + 22), y: CGFloat(sheetY + 14), width: CGFloat(sheetW - 72), height: CGFloat(headerH - 20)),
+            rectPt: CGRect(x: CGFloat(sheetX + 22), y: CGFloat(sheetY + 14), width: CGFloat(sheetW - 72), height: CGFloat(max(18, headerH - 20))),
             isHeading: true
         )
 
-        let padX: Float = 22
         let innerX = sheetX + padX
-        let innerW = sheetW - padX * 2
 
         ctx.addSolidRect(
             x: sheetX + 18, y: sheetY + headerH, w: sheetW - 36, h: 0.75,
@@ -1300,7 +1541,7 @@ public enum ModalSheetsView {
                 color: pal.skyTextMuted, opacity: 0.66, clipPx: sheetClip
             )
         }
-        cy += 20
+        cy += labelH
 
         let browseBtnW: Float = 66
         let folderBarW = innerW - browseBtnW - 6
@@ -1394,13 +1635,16 @@ public enum ModalSheetsView {
             semantics: .disclosure(expanded: sheet.folderBrowserOpen)
         ))
 
+        var renderedFolderListH: Float = 168
         if sheet.folderBrowserOpen {
             // Inline pure-Metal Directory & Workspace Browser (works over Tailscale & localhost)
-            let boxY = cy + folderBarH + 8
+            let boxY = cy + folderBarH + folderBoxGap
             let boxH = browserListH
-            let headerStripH: Float = 28
+            let headerStripH: Float = compactForHeight ? 24 : 28
+            let headerBtnY: Float = boxY + (compactForHeight ? 2 : 4)
             let listY = boxY + headerStripH
-            let listH = max(60, boxH - headerStripH)
+            let listH = max(24, boxH - headerStripH)
+            renderedFolderListH = listH
             let isRemoteHost = hostLabel.hasSuffix(".ts.net")
 
             UIPrimitives.drawTextWell(
@@ -1429,7 +1673,7 @@ public enum ModalSheetsView {
                     rux -= useW
                     let useRect = UIPrimitives.drawQuietButton(
                         ctx: ctx, label: "Use",
-                        x: rux, y: boxY + 4, w: useW, h: 20,
+                        x: rux, y: headerBtnY, w: useW, h: 20,
                         tone: .neutral, clipPx: sheetClip
                     )
                     hits.append(ModalSheetHitRegion(rectPt: useRect, action: .selectLocalDirAsFolder(sheet.localBrowseDir)))
@@ -1441,7 +1685,7 @@ public enum ModalSheetsView {
                         rux -= upW
                         let upRect = UIPrimitives.drawQuietButton(
                             ctx: ctx, label: "↑ Up",
-                            x: rux, y: boxY + 4, w: upW, h: 20,
+                            x: rux, y: headerBtnY, w: upW, h: 20,
                             tone: .neutral, clipPx: sheetClip
                         )
                         hits.append(ModalSheetHitRegion(rectPt: upRect, action: .navigateLocalDir(parentDir)))
@@ -1452,7 +1696,7 @@ public enum ModalSheetsView {
                 rux -= localW
                 let localRect = UIPrimitives.drawQuietButton(
                     ctx: ctx, label: sheet.browsingLocalDisk ? "Workspaces" : "Local ~",
-                    x: rux, y: boxY + 4, w: localW, h: 20,
+                    x: rux, y: headerBtnY, w: localW, h: 20,
                     tone: .neutral, clipPx: sheetClip
                 )
                 hits.append(ModalSheetHitRegion(rectPt: localRect, action: .toggleNewSessionLocalBrowse))
@@ -1544,7 +1788,7 @@ public enum ModalSheetsView {
             }
             ux = innerX
             _ = ux
-        } else if sheet.folders.count > 1 {
+        } else if hasQuickFolderChips {
             // Quiet borderless quick-pick folder chips row when browser is collapsed
             let chipY = cy + folderBarH + 8
             var chipX = innerX
@@ -1578,7 +1822,7 @@ public enum ModalSheetsView {
 
         // 4. Backend segmented control
         UIPrimitives.drawFieldLabel(ctx: ctx, text: "Backend", x: innerX, y: cy, clipPx: sheetClip)
-        cy += 20
+        cy += labelH
 
         let backendRects = UIPrimitives.drawSegmentedControl(
             ctx: ctx,
@@ -1588,7 +1832,7 @@ public enum ModalSheetsView {
             x: innerX,
             y: cy,
             w: innerW,
-            h: 32,
+            h: segH,
             clipPx: sheetClip
         )
         for (idx, rect) in backendRects.enumerated() {
@@ -1601,11 +1845,168 @@ public enum ModalSheetsView {
             ))
         }
 
-        cy += 32 + sectionGap
+        cy += segH + sectionGap
+
+        // 4b. Claude Profile selector (shown only when >1 Claude profile is configured — zero clutter for single-profile users)
+        if showProfileRow {
+            UIPrimitives.drawFieldLabel(ctx: ctx, text: "Profile", x: innerX, y: cy, clipPx: sheetClip)
+            cy += labelH
+            let profileLabels = sheet.profiles.map { p -> String in
+                p.ready ? p.displayLabel : "\(p.displayLabel) · login"
+            }
+            if sheet.profiles.count <= 4 {
+                let visualSelIdx = sheet.missingSelectedProfileName != nil
+                    ? -1
+                    : max(0, min(sheet.profiles.count - 1, sheet.selectedProfileIndex))
+                let profRects = UIPrimitives.drawSegmentedControl(
+                    ctx: ctx,
+                    labels: profileLabels,
+                    selectedIndex: visualSelIdx,
+                    amberIndex: nil,
+                    x: innerX,
+                    y: cy,
+                    w: innerW,
+                    h: segH,
+                    clipPx: sheetClip
+                )
+                for (idx, rect) in profRects.enumerated() where idx < sheet.profiles.count {
+                    let p = sheet.profiles[idx]
+                    hits.append(ModalSheetHitRegion(
+                        rectPt: rect,
+                        action: .selectNewSessionProfile(p.name),
+                        controlKey: "modal:ns-profile-\(p.name)",
+                        accessibilityLabel: "Profile: \(p.displayLabel)\(p.ready ? "" : " (not logged in)")",
+                        semantics: .radioOption(selected: idx == sheet.selectedProfileIndex && sheet.missingSelectedProfileName == nil, groupId: "ns-profile")
+                    ))
+                }
+            } else {
+                // Multi-row chip wrap using exact pre-measured coordinates so every profile is reachable and never overflows sheetH
+                for slot in wrappedProfileSlots where slot.index < sheet.profiles.count {
+                    let p = sheet.profiles[slot.index]
+                    let isSelected = (slot.index == sheet.selectedProfileIndex && sheet.missingSelectedProfileName == nil)
+                    let chipRect = UIPrimitives.drawQuietChip(
+                        ctx: ctx,
+                        label: slot.label,
+                        x: innerX + slot.xOffset,
+                        y: cy + slot.yOffset,
+                        maxW: slot.maxW,
+                        selected: isSelected,
+                        amberAccent: !p.ready,
+                        clipPx: sheetClip
+                    )
+                    hits.append(ModalSheetHitRegion(
+                        rectPt: chipRect,
+                        action: .selectNewSessionProfile(slot.name),
+                        controlKey: "modal:ns-profile-\(p.name)",
+                        accessibilityLabel: "Profile: \(p.displayLabel)\(p.ready ? "" : " (not logged in)")",
+                        semantics: .radioOption(selected: isSelected, groupId: "ns-profile")
+                    ))
+                }
+            }
+            cy += profileContentH + sectionGap
+        }
+
+        // 4c. Inline readiness / login strip when selected profile or backend is not ready
+        if let blocker = readinessBlocker {
+            let isRemoteHost = hostLabel.hasSuffix(".ts.net")
+            let stripH = readinessBlockH
+            ctx.addSolidRect(
+                x: innerX, y: cy, w: innerW, h: stripH,
+                radius: 9,
+                fill: SIMD4<Float>(0.98, 0.64, 0.14, 0.12),
+                border: .zero, borderWidth: 0,
+                opacity: 1.0,
+                clipPx: sheetClip
+            )
+            let checkW: Float = 78
+            let checkRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: "Check again",
+                x: innerX + innerW - checkW - 6,
+                y: cy + 4,
+                w: checkW,
+                h: 22,
+                tone: .neutral,
+                clipPx: sheetClip
+            )
+            hits.append(ModalSheetHitRegion(
+                rectPt: checkRect,
+                action: .refreshNewSessionOptions,
+                controlKey: "modal:ns-check-readiness",
+                accessibilityLabel: "Check login readiness again"
+            ))
+            var rightEdge = innerX + innerW - checkW - 12
+            if let loginCmd = blocker.loginCommand, !loginCmd.isEmpty {
+                if !isRemoteHost, let profName = blocker.profileName {
+                    let loginW: Float = 76
+                    rightEdge -= loginW
+                    let loginRect = UIPrimitives.drawQuietButton(
+                        ctx: ctx,
+                        label: "Open login",
+                        x: rightEdge,
+                        y: cy + 4,
+                        w: loginW,
+                        h: 22,
+                        tone: .amber,
+                        clipPx: sheetClip
+                    )
+                    hits.append(ModalSheetHitRegion(
+                        rectPt: loginRect,
+                        action: .openProfileLogin(profName),
+                        controlKey: "modal:ns-open-login",
+                        accessibilityLabel: "Open login in Terminal for \(profName)"
+                    ))
+                    rightEdge -= 6
+                } else {
+                    let copyW: Float = 68
+                    rightEdge -= copyW
+                    let copyRect = UIPrimitives.drawQuietButton(
+                        ctx: ctx,
+                        label: "Copy cmd",
+                        x: rightEdge,
+                        y: cy + 4,
+                        w: copyW,
+                        h: 22,
+                        tone: .amber,
+                        clipPx: sheetClip
+                    )
+                    hits.append(ModalSheetHitRegion(
+                        rectPt: copyRect,
+                        action: .copyProfileLoginCommand(loginCmd),
+                        controlKey: "modal:ns-copy-login",
+                        accessibilityLabel: "Copy login command"
+                    ))
+                    rightEdge -= 6
+                }
+            }
+            let msgMaxW = max(60, rightEdge - (innerX + 10))
+            ctx.drawLine(
+                atlas.truncateSingleLine(text: blocker.message, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(msgMaxW)),
+                x: innerX + 10, y: cy + 8,
+                role: .medium, sizePt: 11.0,
+                color: pal.warnAmber, opacity: 0.96, clipPx: sheetClip
+            )
+            ctx.addAXStaticText(
+                id: "modal-ns-readiness",
+                region: .modal,
+                text: blocker.loginCommand.map { "\(blocker.message). Run: \($0)" } ?? blocker.message,
+                rectPt: CGRect(x: CGFloat(innerX + 10), y: CGFloat(cy), width: CGFloat(max(60, innerW - 20)), height: CGFloat(stripH)),
+                isHeading: false
+            )
+            if let loginCmd = blocker.loginCommand, !loginCmd.isEmpty {
+                ctx.drawLine(
+                    atlas.truncateSingleLine(text: loginCmd, role: .mono, sizePt: 10.2, maxWidthPt: CGFloat(max(60, innerW - 20))),
+                    x: innerX + 10, y: cy + (compactForHeight ? 27 : 31),
+                    role: .mono, sizePt: 10.2,
+                    color: pal.skyTextMuted, opacity: 0.86, clipPx: sheetClip
+                )
+            }
+            cy += stripH + sectionGap
+        }
 
         // 5. Mode segmented control (Super lifts with subtle warm amber; Auto / Ask / Plan in monochrome)
         UIPrimitives.drawFieldLabel(ctx: ctx, text: "Mode", x: innerX, y: cy, clipPx: sheetClip)
-        cy += 20
+        cy += labelH
 
         let superIndex = sheet.modes.firstIndex(where: { $0.id == "super" })
         let modeRects = UIPrimitives.drawSegmentedControl(
@@ -1616,7 +2017,7 @@ public enum ModalSheetsView {
             x: innerX,
             y: cy,
             w: innerW,
-            h: 32,
+            h: segH,
             clipPx: sheetClip
         )
         for (idx, rect) in modeRects.enumerated() {
@@ -1629,11 +2030,11 @@ public enum ModalSheetsView {
             ))
         }
 
-        cy += 32 + sectionGap
+        cy += segH + sectionGap
 
         // 6. Prompt text well (real TextEditorState with cursor movement, selection, IME & scroll)
         UIPrimitives.drawFieldLabel(ctx: ctx, text: "Prompt", x: innerX, y: cy, clipPx: sheetClip)
-        cy += 20
+        cy += labelH
 
         let promptRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(promptWellH))
         let isPromptFocused = promptFocused ?? (!sheet.isSubmitting && !sheet.folderBrowserOpen)
@@ -1685,7 +2086,7 @@ public enum ModalSheetsView {
         ))
         hits.append(ModalSheetHitRegion(rectPt: promptRect, action: .focusNewSessionPrompt))
 
-        cy += promptWellH + 10
+        cy += promptWellH + promptPadBot
 
         // 7. Optional inline validation / submission error
         if let err = sheet.errorMessage, !err.isEmpty {
@@ -1750,7 +2151,7 @@ public enum ModalSheetsView {
             accessibilityLabel: ctaLabel
         ))
 
-        return (hitRegions: hits, promptFieldRectPt: promptRect)
+        return (hitRegions: hits, promptFieldRectPt: promptRect, folderListViewportH: renderedFolderListH)
     }
 
     /// Renders the centered Floating Liquid Glass "Pair Host" sheet (Host URL + 6-digit code / pair link / key)

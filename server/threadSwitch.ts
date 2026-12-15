@@ -288,6 +288,7 @@ export function buildDeltaHandoffBrief(input: DeltaHandoffBriefInput): DeltaHand
 export type ThreadSwitchDriver = Pick<Driver, 'has' | 'meta' | 'live' | 'isConfiguring' | 'start' | 'send'> & {
   configure?: Driver['configure'];
   isBusy?: Driver['isBusy'];
+  isBusySync?: Driver['isBusySync'];
   checklist?: (id: string) => ChecklistItem[] | undefined;
 };
 
@@ -510,6 +511,7 @@ export class ThreadSwitchService {
       throw new DriveError(400, `Unknown effort level: ${String(req.effort)}`);
     }
 
+    const expectedActiveSessionId = req.expectedActiveSessionId?.trim() || undefined;
     const expectedProfile = req.targetBackend === 'claude' ? (profile ?? MAIN) : MAIN;
     const sig = JSON.stringify([
       req.sessionId,
@@ -518,6 +520,7 @@ export class ThreadSwitchService {
       req.model ?? null,
       req.effort ?? null,
       req.note?.trim() ?? null,
+      expectedActiveSessionId ?? null,
     ]);
 
     const done = this.completed.get(req.clientId);
@@ -575,6 +578,13 @@ export class ThreadSwitchService {
     try {
       const segments = this.loadSegments(threadId);
       const activeSessionId = this.resolveActiveSessionId(threadId, segments, req.sessionId);
+      const expectedActiveSessionId = req.expectedActiveSessionId?.trim() || undefined;
+      if (expectedActiveSessionId && activeSessionId !== expectedActiveSessionId) {
+        throw new DriveError(
+          409,
+          `This thread is already active on another segment (${activeSessionId}). Refresh and switch from the active segment.`,
+        );
+      }
       if (!this.driver.has(activeSessionId)) {
         throw new DriveError(404, 'Active thread session not found.');
       }
@@ -740,7 +750,12 @@ export class ThreadSwitchService {
           throw new DriveError(409, 'Cannot lower target segment permission mode safely.');
         }
       } else {
-        await this.driver.configure(priorSegment.sessionId, settingsPatch, req.by);
+        await this.driver.configure(
+          priorSegment.sessionId,
+          settingsPatch,
+          req.by,
+          () => this.assertSourceStillSafe(activeSessionId, activeMode),
+        );
       }
     }
 
@@ -755,7 +770,7 @@ export class ThreadSwitchService {
     });
 
     // Re-check source quiescence right before dispatch in case a concurrent turn started during configure().
-    this.assertQuiescent(activeSessionId);
+    this.assertSourceStillSafe(activeSessionId, activeMode);
     if (typeof this.driver.isBusy === 'function' && (await this.driver.isBusy(activeSessionId))) {
       throw new DriveError(409, 'The active session became busy while switching. Try again once the turn finishes.');
     }
@@ -763,6 +778,12 @@ export class ThreadSwitchService {
     await this.driver.send(priorSegment.sessionId, prompt, req.by, req.clientId, [], {
       idleOnly: true,
       allowResume: true,
+      assertBeforeWrite: () => this.assertSourceStillSafe(activeSessionId, activeMode),
+      assertTargetMode: (effective) => {
+        if (permissionModeRank(effective) > permissionModeRank(activeMode)) {
+          throw new DriveError(409, 'Target segment permission mode exceeds the active session ceiling.');
+        }
+      },
     });
 
     const now = this.now();
@@ -917,6 +938,12 @@ export class ThreadSwitchService {
       by: req.by,
       clientId: req.clientId,
       handoffFrom: activeSessionId,
+      assertBeforeWrite: () => this.assertSourceStillSafe(activeSessionId, permissionMode),
+      assertTargetMode: (effective) => {
+        if (permissionModeRank(effective) > permissionModeRank(permissionMode)) {
+          throw new DriveError(409, 'Target segment permission mode exceeds the active session ceiling.');
+        }
+      },
     };
     const newSessionId = await this.driver.start(startOpts);
 
@@ -1059,6 +1086,29 @@ export class ThreadSwitchService {
       ...(activeSeg.profile ? { activeProfile: activeSeg.profile } : {}),
       segments,
     };
+  }
+
+  /**
+   * Synchronous pre-spawn / pre-write invariant check: ensures the source session still exists,
+   * remains completely quiescent (including queued/unconfirmed turns and checkpoints), and has
+   * not been downgraded below the target permission ceiling `targetPermissionMode`.
+   */
+  private assertSourceStillSafe(sessionId: string, targetPermissionMode: PermissionMode): void {
+    if (!this.driver.has(sessionId)) {
+      throw new DriveError(404, 'Session is no longer available.');
+    }
+    const meta = this.driver.meta(sessionId);
+    if (!meta) {
+      throw new DriveError(404, 'Active thread session metadata not found.');
+    }
+    this.assertQuiescent(sessionId);
+    if (typeof this.driver.isBusySync === 'function' && this.driver.isBusySync(sessionId)) {
+      throw new DriveError(409, 'The active session became busy while switching. Try again once the turn finishes.');
+    }
+    const currentMode = authoritativePermissionMode(this.driver.live(sessionId), meta.settings);
+    if (permissionModeRank(targetPermissionMode) > permissionModeRank(currentMode)) {
+      throw new DriveError(409, 'Source session permission mode changed during switch; retry to preserve the lower ceiling.');
+    }
   }
 
   private assertQuiescent(sessionId: string): void {

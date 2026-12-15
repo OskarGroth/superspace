@@ -1212,7 +1212,12 @@ public final class WorkspaceController {
         pushFocusRestorationPoint()
         setFocus(.newSessionSheet)
         state.bumpModalInstanceEpoch()
-        state.newSessionSheet.reset(folders: state.startOptions.folders, activeCwd: state.activeSessionCwd)
+        state.newSessionSheet.reset(
+            folders: state.startOptions.folders,
+            activeCwd: state.activeSessionCwd,
+            backends: state.startOptions.backends,
+            profiles: state.startOptions.profiles
+        )
         state.newSessionSheet.isOpen = true
         client?.fetchStartOptions()
         hostDelegate?.openNewSessionSheet()
@@ -1241,6 +1246,41 @@ public final class WorkspaceController {
         switch action {
         case .selectSession(let sid):
             selectSessionInternal(sid, dismissStandalonePostures: true)
+
+        case .carryOverActiveThread(let sourceSid, let targetBackend, let profile):
+            guard let sid = state.activeSessionId,
+                  !sid.isEmpty,
+                  sid == sourceSid,
+                  !sid.hasPrefix("offline-") else { break }
+            guard let limitMsg = state.liveLimit, !limitMsg.isEmpty else { break }
+            if let rev = state.activeSession?.reviewOf, !rev.isEmpty { break }
+            guard !state.threadSwitchInFlightSessionIds.contains(sid) else { break }
+            guard state.livePhase != "working" && state.livePhase != "starting" && state.pendingRequests.isEmpty else {
+                state.composerStatusNote = "Finish current turn or pending approvals before switching"
+                state.composerStatusExpiry = state.elapsedTime + 3.0
+                state.markDirty()
+                break
+            }
+            // Revalidate that the requested destination is still a valid, ready carry-over target for this session.
+            let normReqProf = (profile?.isEmpty == false && profile != "main") ? profile : nil
+            guard let candidate = state.bestCarryOverCandidate(for: state.activeSession),
+                  candidate.backend.lowercased() == targetBackend.lowercased(),
+                  ((candidate.profile?.isEmpty == false && candidate.profile != "main") ? candidate.profile : nil) == normReqProf else {
+                break
+            }
+            guard let reservation = client?.tryReserveThreadSwitch(sessionId: sid), reservation.reserved else { break }
+            state.threadSwitchInFlightSessionIds.insert(sid)
+            state.markDirty()
+            let apiClient = self.client
+            Task {
+                _ = await apiClient?.switchThread(
+                    sessionId: sid,
+                    targetBackend: targetBackend,
+                    profile: profile,
+                    expectedHostGen: reservation.hostGen,
+                    expectedSelectionGen: reservation.selectionGen
+                )
+            }
 
         case .selectArtifact(let aid):
             if aid != state.selectedArtifactId {
@@ -1794,6 +1834,20 @@ public final class WorkspaceController {
                 case .selectNewSessionBackend(let idx):
                     state.newSessionSheet.selectBackend(at: idx)
                     state.markDirty()
+                case .selectNewSessionProfile(let name):
+                    _ = state.newSessionSheet.selectProfile(named: name)
+                    state.markDirty()
+                case .refreshNewSessionOptions:
+                    client?.fetchStartOptions()
+                    client?.fetchQuota()
+                case .openProfileLogin(let name):
+                    let apiClient = self.client
+                    let pinnedHostGen = apiClient?.currentHostSwitchGen
+                    Task {
+                        _ = await apiClient?.openProfileLogin(name: name, expectedHostGen: pinnedHostGen)
+                    }
+                case .copyProfileLoginCommand(let cmd):
+                    hostDelegate?.copyToClipboard(cmd)
                 case .selectNewSessionMode(let idx):
                     state.newSessionSheet.selectMode(at: idx)
                     state.markDirty()
