@@ -851,6 +851,16 @@ export interface DesktopAgentControllerOptions {
   nowFn?: () => number;
 }
 
+function hasElementRefAction(actions: DesktopActionSpec[]): boolean {
+  return actions.some(
+    (a) =>
+      a.type === 'el_press' ||
+      a.type === 'el_type' ||
+      a.type === 'el_focus' ||
+      (a.type === 'assert_text' && a.ref !== undefined),
+  );
+}
+
 /**
  * Host-owned controller backing `desktop_targets`, `desktop_observe`, and `desktop_act`.
  * Enforces fail-closed human grants, permanent non-interference denylist, Permission Mode × Posture
@@ -1000,17 +1010,42 @@ export class DesktopAgentController {
     input: { grantId: string; frameId?: string; actions: unknown; isCancelled?: () => boolean },
   ): Promise<ToolAnswer> {
     const grant = this.grants.assertGrantById(input.grantId, sessionId, this.nowFn());
-    const cached = this.getCachedElements(grant.id, input.frameId);
+    const requestedFrameId =
+      typeof input.frameId === 'string' && input.frameId.trim() ? input.frameId.trim() : undefined;
+    const cachedObservation = this.getCachedObservation(grant.id);
+    const matchedObservation =
+      cachedObservation && (!requestedFrameId || cachedObservation.frameId === requestedFrameId)
+        ? cachedObservation
+        : undefined;
 
     const { effectivePosture, actions } = this.safetyGate.validateAndGateActions({
       actions: input.actions,
       permissionMode,
       grantPosture: grant.posture,
       resolveElement: (ref) => {
-        const el = cached?.get(ref);
+        const el = matchedObservation?.byN.get(ref);
         return el ? { role: el.role, name: el.name } : undefined;
       },
     });
+
+    const needsElementFrame = hasElementRefAction(actions);
+    if (requestedFrameId !== undefined) {
+      if (!cachedObservation || cachedObservation.frameId !== requestedFrameId) {
+        throw new DesktopControlError(
+          409,
+          'Stale or unknown frameId: call desktop_observe again before acting on this window.',
+          'stale_target',
+        );
+      }
+    } else if (needsElementFrame && !cachedObservation) {
+      throw new DesktopControlError(
+        409,
+        'Observe the window with desktop_observe first before acting on element references.',
+        'stale_target',
+      );
+    }
+
+    const effectiveFrameId = requestedFrameId ?? cachedObservation?.frameId;
 
     if (!this.bridge.isConnected(grant.deviceId)) {
       throw new DesktopControlError(
@@ -1062,7 +1097,7 @@ export class DesktopAgentController {
           bundleId: grant.bundleId,
           pid: grant.pid,
           windowId: grant.windowId,
-          frameId: input.frameId,
+          ...(effectiveFrameId !== undefined ? { frameId: effectiveFrameId } : {}),
           actions: [step],
         });
       } catch (err) {
@@ -1235,14 +1270,13 @@ export class DesktopAgentController {
     });
   }
 
-  private getCachedElements(grantId: string, frameId?: string): Map<number, DesktopElementRef> | undefined {
+  private getCachedObservation(grantId: string): CachedObserveElements | undefined {
     const entry = this.observedElements.get(grantId);
     if (!entry) return undefined;
     if (this.nowFn() - entry.capturedAt > ELEMENT_CACHE_TTL_MS) {
       this.observedElements.delete(grantId);
       return undefined;
     }
-    if (frameId && entry.frameId !== frameId) return undefined;
-    return entry.byN;
+    return entry;
   }
 }

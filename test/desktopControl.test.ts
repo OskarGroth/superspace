@@ -581,10 +581,115 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
     overrideFenceDevice = undefined;
   });
 
+  it('enforces fail-closed frameId grounding for element-ref actions and forwards effectiveFrameId to the bridge', async () => {
+    const grants = new DesktopGrantStore();
+    let now = 1_700_000_120_000;
+    const seenFrameIds: Array<string | undefined> = [];
+
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (deviceId) => deviceId === 'mac-studio',
+      listTargets: async () => [],
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-obs-99',
+          displayTimeMs: now,
+          deviceId: params.deviceId,
+          pid: params.pid ?? 555,
+          windowId: params.windowId,
+          axRevision: 4,
+          scaleFactor: 2,
+        },
+        elements: [{ n: 1, role: 'AXButton', name: 'Filter', x: 10, y: 10, w: 60, h: 24, enabled: true }],
+      }),
+      act: async (params) => {
+        seenFrameIds.push(params.frameId);
+        return {
+          executedCount: 1,
+          summaries: params.actions.map((a) => a.summary),
+          assertionPassed: true,
+        };
+      },
+    };
+
+    const controller = new DesktopAgentController({ grants, bridge, nowFn: () => now });
+    const g = grants.grant({
+      sessionId: 'sess-frame',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 555,
+      windowId: 70,
+      now,
+    });
+
+    // 1. Before any desktop_observe: element-ref actions fail closed with 409 / stale_target
+    for (const action of [
+      { type: 'el_press', ref: 1, summary: 'Click Filter' },
+      { type: 'el_type', ref: 1, text: 'hi', summary: 'Type query' },
+      { type: 'el_focus', ref: 1, summary: 'Focus Filter' },
+      { type: 'assert_text', ref: 1, contains: 'Filter', summary: 'Assert Filter text' },
+    ]) {
+      await expect(
+        controller.act('sess-frame', 'default', { grantId: g.id, actions: [action] }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'stale_target',
+        message: 'Observe the window with desktop_observe first before acting on element references.',
+      });
+    }
+    expect(seenFrameIds).toHaveLength(0);
+
+    // 2. Non-element-ref action (scroll) still works without prior observe when frameId is omitted
+    const scrollRes = await controller.act('sess-frame', 'default', {
+      grantId: g.id,
+      actions: [{ type: 'scroll', dx: 0, dy: -80, summary: 'Scroll list down' }],
+    });
+    expect(scrollRes.error).toBeUndefined();
+    expect(seenFrameIds).toEqual([undefined]);
+
+    // 3. After desktop_observe: omitting frameId forwards cached effectiveFrameId ('fr-obs-99') to bridge.act!
+    await controller.observe('sess-frame', { grantId: g.id });
+    const actOmitted = await controller.act('sess-frame', 'default', {
+      grantId: g.id,
+      actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter' }],
+    });
+    expect(actOmitted.error).toBeUndefined();
+    expect(seenFrameIds).toEqual([undefined, 'fr-obs-99']);
+
+    // 4. Explicit mismatched frameId fails closed with 409 / stale_target and NEVER calls bridge.act!
+    await expect(
+      controller.act('sess-frame', 'default', {
+        grantId: g.id,
+        frameId: 'fr-stale-wrong',
+        actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter' }],
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'stale_target' });
+    expect(seenFrameIds).toEqual([undefined, 'fr-obs-99']);
+
+    // 5. Expired observation cache (> 60s) fails closed on omitted frameId too!
+    now += 61_000;
+    await expect(
+      controller.act('sess-frame', 'default', {
+        grantId: g.id,
+        actions: [{ type: 'el_press', ref: 1, summary: 'Click Filter after expiry' }],
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'stale_target' });
+    expect(seenFrameIds).toEqual([undefined, 'fr-obs-99']);
+  });
+
   it('stops batch immediately on failed assert_text and fails closed when bridge reports executedCount: 0 or ok: false', async () => {
     const grants = new DesktopGrantStore();
     const now = 1_700_000_150_000;
     const dispatched: string[] = [];
+    const seenFrameIds: Array<string | undefined> = [];
     let mode: 'assert_fail' | 'executed_zero' | 'ok_false' = 'assert_fail';
 
     const bridge: DesktopBridgeDriver = {
@@ -597,12 +702,25 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
       ],
       isConnected: (deviceId) => deviceId === 'mac-studio',
       listTargets: async () => [],
-      observe: async () => {
-        throw new Error('unused');
-      },
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-ack-1',
+          displayTimeMs: now,
+          deviceId: params.deviceId,
+          pid: params.pid ?? 600,
+          windowId: params.windowId,
+          axRevision: 1,
+          scaleFactor: 2,
+        },
+        elements: [
+          { n: 1, role: 'AXTextField', name: 'Editor', x: 10, y: 10, w: 200, h: 40, enabled: true },
+          { n: 2, role: 'AXButton', name: 'Archive', x: 10, y: 60, w: 80, h: 24, enabled: true },
+        ],
+      }),
       act: async (params) => {
         const step = params.actions[0]!;
         dispatched.push(step.summary);
+        seenFrameIds.push(params.frameId);
         if (mode === 'assert_fail' && step.type === 'assert_text') {
           return {
             executedCount: 1,
@@ -642,6 +760,7 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
       windowId: 80,
       now,
     });
+    await controller.observe('sess-ack', { grantId: g.id });
 
     // (a) Failed assert_text at step 1 stops step 2 immediately and returns ok: false
     mode = 'assert_fail';
@@ -654,6 +773,7 @@ describe('DesktopAgentController per-step revocation & zero cross-device fallbac
     });
     expect(failAt1.error).toBe(true);
     expect(dispatched).toEqual(['Verify Saved badge']);
+    expect(seenFrameIds).toEqual(['fr-ack-1']);
     expect(JSON.parse(failAt1.text)).toMatchObject({
       ok: false,
       executedCount: 0,
@@ -767,6 +887,11 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
     const orphanImgPath = join(tempImgDir, 'orphan-bad-ack.png');
     writeFileSync(orphanImgPath, PNG_BUF, { mode: 0o600 });
     chmodSync(orphanImgPath, 0o600);
+    const controllerObsImgPath = join(tempImgDir, 'frame-controller.png');
+    writeFileSync(controllerObsImgPath, PNG_BUF, { mode: 0o600 });
+    chmodSync(controllerObsImgPath, 0o600);
+    let observeCallNum = 0;
+    const socketActFrameIds: Array<string | undefined> = [];
 
     const clientSock = connect(bridge.socketPath);
     sockets.push(clientSock);
@@ -801,8 +926,9 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
                 }) + '\n',
               );
             } else if (msg.method === 'observe') {
+              observeCallNum += 1;
               const fence: DesktopFrameFence = {
-                frameId: 'fr-sock-1',
+                frameId: `fr-sock-${observeCallNum}`,
                 displayTimeMs: 1_700_000_200_000,
                 deviceId: 'mac-studio-local',
                 pid: 9001,
@@ -818,7 +944,7 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
                   result: {
                     fence,
                     elements: [{ n: 1, role: 'AXButton', name: 'Reload', x: 40, y: 12, w: 24, h: 24, enabled: true }],
-                    imagePath: tempImgPath,
+                    imagePath: observeCallNum === 1 ? tempImgPath : controllerObsImgPath,
                     imageMimeType: 'image/png',
                     imageWidth: 800,
                     imageHeight: 600,
@@ -827,6 +953,7 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
               );
             } else if (msg.method === 'act') {
               const params = msg.params as DesktopBridgeActParams;
+              socketActFrameIds.push(params.frameId);
               if (params.actions[0]?.summary === 'OMIT_EXECUTED') {
                 // Intentionally sends legacy alias `executed: 1` (without `executedCount`) + an ephemeral imagePath!
                 clientSock.write(
@@ -939,6 +1066,8 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
       windowId: 42,
     });
     const controller = new DesktopAgentController({ grants, bridge });
+    await controller.observe('sess-sock', { grantId: gSock.id });
+    socketActFrameIds.length = 0;
     const midBatchErr = await controller.act('sess-sock', 'default', {
       grantId: gSock.id,
       actions: [
@@ -947,6 +1076,7 @@ describe('Real 0600 Unix domain socket DesktopBridgeServer', () => {
         { type: 'el_press', ref: 1, summary: 'Step 3: Must not run' },
       ],
     });
+    expect(socketActFrameIds).toEqual(['fr-sock-2', 'fr-sock-2']);
     expect(existsSync(orphanImgPath)).toBe(false);
     expect(midBatchErr.error).toBe(true);
     expect(midBatchErr.images).toBeUndefined();
@@ -1351,9 +1481,17 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
       ],
       isConnected: (deviceId) => deviceId === 'mac-studio',
       listTargets: async () => [],
-      observe: async () => {
-        throw new Error('unused');
-      },
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-crash-obs',
+          displayTimeMs: Date.now(),
+          deviceId: params.deviceId,
+          pid: params.pid ?? 444,
+          axRevision: 1,
+          scaleFactor: 2,
+        },
+        elements: [{ n: 1, role: 'AXButton', name: 'Filter', x: 10, y: 10, w: 60, h: 24, enabled: true }],
+      }),
       act: async (params) => {
         actDispatchCount += 1;
         if (actDispatchCount === 1) {
@@ -1383,6 +1521,7 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
     const firstHost = new Messaging(driver as unknown as Driver, { db, desktopAgent });
     await firstHost.load();
     firstHost.start();
+    await desktopAgent.observe('s-crash', { grantId: grant.id });
 
     const callId = 'inflight-act-1';
     driver.waitingCalls.set('s-crash', new Set([callId]));
@@ -1445,9 +1584,17 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
       ],
       isConnected: (deviceId) => deviceId === 'mac-studio',
       listTargets: async () => [],
-      observe: async () => {
-        throw new Error('unused');
-      },
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-cancel-obs',
+          displayTimeMs: Date.now(),
+          deviceId: params.deviceId,
+          pid: params.pid ?? 777,
+          axRevision: 1,
+          scaleFactor: 2,
+        },
+        elements: [{ n: 1, role: 'AXTextField', name: 'Search', x: 10, y: 10, w: 180, h: 24, enabled: true }],
+      }),
       act: async (params) => {
         const step = params.actions[0]!;
         dispatchedSteps.push(step.summary);
@@ -1478,6 +1625,7 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
     const messaging = new Messaging(driver as unknown as Driver, { db, desktopAgent });
     await messaging.load();
     messaging.start();
+    await desktopAgent.observe('s-cancel', { grantId: grant.id });
 
     const callId = 'cancel-act-1';
     driver.waitingCalls.set('s-cancel', new Set([callId]));
@@ -1643,9 +1791,17 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
       ],
       isConnected: (deviceId) => deviceId === 'mac-studio',
       listTargets: async () => [],
-      observe: async () => {
-        throw new Error('unused');
-      },
+      observe: async (params) => ({
+        fence: {
+          frameId: 'fr-prune-obs',
+          displayTimeMs: Date.now(),
+          deviceId: params.deviceId,
+          pid: params.pid ?? 888,
+          axRevision: 1,
+          scaleFactor: 2,
+        },
+        elements: [{ n: 1, role: 'AXButton', name: 'Filter', x: 10, y: 10, w: 60, h: 24, enabled: true }],
+      }),
       act: async (params) => {
         actDispatchCount += 1;
         return {
@@ -1669,6 +1825,7 @@ describe('Messaging integration: ephemeral SQLite frame hygiene & crash-safe non
     const firstHost = new Messaging(driver as unknown as Driver, { db, desktopAgent });
     await firstHost.load();
     firstHost.start();
+    await desktopAgent.observe('s-prune', { grantId: grant.id });
 
     const actCallId = 'prune-protected-act-1';
     driver.waitingCalls.set('s-prune', new Set([actCallId]));
