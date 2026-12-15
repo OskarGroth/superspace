@@ -634,16 +634,6 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     public func start(initialPairCode: String? = nil) {
         guard !offlineOnly else { return }
-        if !allowDemoFallback {
-            if Thread.isMainThread {
-                state?.loadingInitialSessions = true
-            } else {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, let s = self.state, s.sessions.isEmpty, s.entries.isEmpty, !s.needsPairing else { return }
-                    s.loadingInitialSessions = true
-                }
-            }
-        }
         _ = ensureActiveSession()
         startStreams(initialPairCode: initialPairCode, skipInitialVerify: false)
     }
@@ -652,11 +642,27 @@ public final class SuperspaceClient: @unchecked Sendable {
         stateLock.lock()
         let prevEvents = eventsTask
         let prevSpaces = spacesTask
+        let allowDemo = _allowDemoFallback
+        let expectedHostGen = hostSwitchGen
         eventsTask = nil
         spacesTask = nil
         stateLock.unlock()
         prevEvents?.cancel()
         prevSpaces?.cancel()
+
+        if !offlineOnly && !allowDemo {
+            let markInitialLoading = { [weak self] in
+                guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
+                if s.sessions.isEmpty && s.entries.isEmpty && !s.needsPairing {
+                    s.loadingInitialSessions = true
+                }
+            }
+            if Thread.isMainThread {
+                markInitialLoading()
+            } else {
+                DispatchQueue.main.async(execute: markInitialLoading)
+            }
+        }
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -800,7 +806,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.currentStreamId = nil
             s.earlierCursor = nil
             s.loadingEarlier = false
-            s.loadingInitialSessions = !self.offlineOnly && !allowDemo
+            s.loadingInitialSessions = false
             s.loadingSessionHistory = false
             s.entries = []
             s.flowSnapshot = nil
