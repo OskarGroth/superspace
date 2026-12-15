@@ -609,6 +609,11 @@ export class Driver extends EventEmitter {
           await this.replaceRunnerNow(d, change, assertBeforeSpawn);
           return;
         }
+        // Guarded callers (e.g. thread switches) must never drop their pre-spawn guard onto an
+        // unguarded deferred replacement; reject cleanly while the target is busy.
+        if (assertBeforeSpawn) {
+          throw new DriveError(409, 'Target segment is busy and cannot safely replace its runner right now.');
+        }
         // Mid-turn: never block Oskar with a 409. Apply immediately to the live runner (auto-approving
         // or guarding pending & upcoming tool calls) and seamlessly swap the runner once this turn idles.
         d.pendingRunnerReplace = true;
@@ -859,7 +864,15 @@ export class Driver extends EventEmitter {
     // Registered before any await, so a resend arriving meanwhile joins this attempt.
     const attempt = (async () => {
       await this.catchUp(d);
-      if (d.state.sent.has(clientId)) return;
+      if (d.state.sent.has(clientId)) {
+        // Even on an idempotent dedup hit (e.g., retry after a DB rollback), re-verify pre-write
+        // and target-mode ceilings so a downgraded source never activates a broader target segment.
+        if (opts?.assertBeforeWrite || opts?.assertTargetMode) {
+          const check = await this.buildPreWriteCheck(d, opts);
+          check();
+        }
+        return;
+      }
       await this.deliver(d, content, by, clientId, opts);
       await this.untilLogged(d, () => d.state.sent.has(clientId));
       // Not in the log after socket write means delivery is uncertain: never classify as proven pre-write!
@@ -1007,23 +1020,7 @@ export class Driver extends EventEmitter {
       }
       // A uuid Claude echoes back once it reads the message: only then is it delivered.
       const cmd = { op: 'send', by, cid: clientId, msg: { type: 'user', uuid: randomUUID(), message: { role: 'user', content } } };
-      const revalidateBeforeWrite = async (): Promise<() => void> => {
-        if (!opts?.assertTargetMode && !opts?.assertBeforeWrite) return () => {};
-        const launched = opts.assertTargetMode ? await this.launchedPermissionMode(d) : undefined;
-        return () => {
-          opts.assertBeforeWrite?.();
-          if (opts.assertTargetMode && launched) {
-            const authMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
-            const effective: PermissionMode =
-              (d.meta.backend ?? 'claude') === 'claude'
-                ? authMode
-                : permissionModeRank(launched) > permissionModeRank(authMode)
-                  ? launched
-                  : authMode;
-            opts.assertTargetMode(effective);
-          }
-        };
-      };
+      const revalidateBeforeWrite = async (): Promise<() => void> => this.buildPreWriteCheck(d, opts);
       const tagPreWrite = (err: unknown): never => {
         if (err instanceof DriveError) {
           if (err.beforeWrite === undefined) err.beforeWrite = true;
@@ -1064,7 +1061,10 @@ export class Driver extends EventEmitter {
               throw new DriveError(409, 'Wait for the current turn to finish so the new sandbox profile can apply before sending the next turn.', { beforeWrite: true });
             }
           }
-          opts?.assertBeforeWrite?.();
+          // Validate target-mode ceiling & source invariants BEFORE restarting an exited runner so a
+          // broader target segment is never booted only to be rejected at dispatch.
+          const preRestartCheck = await revalidateBeforeWrite();
+          preRestartCheck();
           await this.ensureRunning(d, opts?.assertBeforeWrite);
           check = await revalidateBeforeWrite();
         } catch (err) {
@@ -1079,7 +1079,8 @@ export class Driver extends EventEmitter {
             await this.catchUp(d).catch(() => {});
             if (clientId && d.state.sent.has(clientId)) return;
             // The runner went away before any bytes were written: start it again once (only if still authorized).
-            opts?.assertBeforeWrite?.();
+            const preRetryCheck = await revalidateBeforeWrite();
+            preRetryCheck();
             await this.ensureRunning(d, opts?.assertBeforeWrite);
             check = await revalidateBeforeWrite();
           } catch (retryPrepErr) {
@@ -1431,6 +1432,29 @@ export class Driver extends EventEmitter {
    * Starts the session's runner if it isn't running. One start at a time: the check and the
    * start are one step, so two messages arriving together can't both start one.
    */
+  /**
+   * Builds a synchronous pre-write check combining `opts.assertBeforeWrite` and effective
+   * `opts.assertTargetMode`. A non-Claude runner's launch-time mode only widens effective
+   * privileges when it belongs to a broader sandbox launch class (`needsRunnerReplacement`),
+   * so valid same-class downgrades (e.g. Codex `auto` -> `default`) take effect cleanly.
+   */
+  private async buildPreWriteCheck(d: Driven, opts?: SendOptions): Promise<() => void> {
+    if (!opts?.assertTargetMode && !opts?.assertBeforeWrite) return () => {};
+    const launched = opts.assertTargetMode ? await this.launchedPermissionMode(d) : undefined;
+    return () => {
+      opts.assertBeforeWrite?.();
+      if (opts.assertTargetMode && launched) {
+        const authMode: PermissionMode = d.meta.settings?.permissionMode ?? 'default';
+        const launchWidens =
+          (d.meta.backend ?? 'claude') !== 'claude' &&
+          needsRunnerReplacement(d.meta.backend, launched, authMode) &&
+          permissionModeRank(launched) > permissionModeRank(authMode);
+        const effective: PermissionMode = launchWidens ? launched : authMode;
+        opts.assertTargetMode(effective);
+      }
+    };
+  }
+
   private ensureRunning(d: Driven, assertBeforeSpawn?: () => void): Promise<void> {
     // Being tidied or deleted right now: "try again" (the outbox does), never a start in the middle of it.
     if (d.maintaining) return Promise.reject(new DriveError(503, 'Superspace is tidying this session; try again in a moment', { beforeWrite: true }));

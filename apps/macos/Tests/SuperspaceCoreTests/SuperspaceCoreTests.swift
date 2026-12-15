@@ -14563,6 +14563,17 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(sheet.selectProfile(named: "work"))
         XCTAssertFalse(sheet.canSubmit)
 
+        // Switching to Codex, then receiving a readiness refresh that removes 'work', then returning to Claude
+        // MUST preserve 'work' as the missing profile and keep submit blocked!
+        var roundTripSheet = NewSessionSheetState(isOpen: true, folders: ["/tmp/ss"], promptText: "Round trip prompt")
+        roundTripSheet.syncHostReadiness(backends: backends, profiles: profiles)
+        XCTAssertTrue(roundTripSheet.selectProfile(named: "work"))
+        roundTripSheet.selectBackend(at: 1) // switch to Codex while work is selected
+        roundTripSheet.syncHostReadiness(backends: backends, profiles: [ProfileOptionModel(name: "main", ready: true)])
+        roundTripSheet.selectBackend(at: 0) // return to Claude
+        XCTAssertFalse(roundTripSheet.canSubmit, "Removing selected Claude profile while viewing Codex must still block Claude submit upon return")
+        XCTAssertEqual(roundTripSheet.missingSelectedProfileName, "work")
+
         // Explicit user selection of remaining Main profile by name clears warning and enables submit
         XCTAssertTrue(sheet.selectProfile(named: "main"))
         XCTAssertNil(sheet.missingSelectedProfileName)
@@ -14624,14 +14635,14 @@ final class SuperspaceCoreTests: XCTestCase {
         let nineSubmit = try XCTUnwrap(resNine.hitRegions.first { if case .submitNewSession = $0.action { return true }; return false })
         XCTAssertLessThanOrEqual(nineSubmit.rectPt.maxY, 540.0, "540pt + 9 profiles + login + error must keep Submit inside window")
 
-        // Case 2b: 540pt, 16 profiles (4 wrapped rows), Browse OPEN, login required, error message -> Submit still <= 540!
+        // Case 2b: 540pt, 16 longer-named profiles (verified >=4 wrapped rows), Browse OPEN, login required, error message -> Submit <= 540 AND zero Browse header/list overlap!
         let sixteenProfiles = (1...16).map { idx in
-            let name = idx == 1 ? "main" : (idx == 16 ? "backup" : "acct-\(idx)")
-            return ProfileOptionModel(name: name, ready: name != "backup", reason: name == "backup" ? "not logged in" : nil, login: name == "backup" ? "claude auth login" : nil)
+            let name = idx == 1 ? "main" : (idx == 16 ? "backup-prod" : "workspace-acct-\(idx)")
+            return ProfileOptionModel(name: name, ready: name != "backup-prod", reason: name == "backup-prod" ? "not logged in" : nil, login: name == "backup-prod" ? "claude auth login" : nil)
         }
         sheet.reset(folders: sixFolders, activeCwd: sixFolders[0], backends: backends, profiles: sixteenProfiles)
         sheet.isOpen = true
-        _ = sheet.selectProfile(named: "backup")
+        _ = sheet.selectProfile(named: "backup-prod")
         sheet.folderBrowserOpen = true
         sheet.errorMessage = "Login required"
         let ctxSixteen = RenderContext(atlas: atlas, selection: sel)
@@ -14639,8 +14650,17 @@ final class SuperspaceCoreTests: XCTestCase {
             ctx: ctxSixteen, sheet: sheet, hostLabel: "localhost:4317", elapsedTime: 0,
             windowW: 960, windowH: 540, caretBlinkVisible: true, promptFocused: false, folderSearchFocused: true
         )
+        let distinctProfileRowYs = Set(resSixteen.hitRegions.compactMap { hit -> Int? in
+            if case .selectNewSessionProfile = hit.action { return Int(hit.rectPt.minY.rounded()) }
+            return nil
+        })
+        XCTAssertGreaterThanOrEqual(distinctProfileRowYs.count, 4, "Four-row overflow test must actually wrap to >=4 distinct profile rows")
         let sixteenSubmit = try XCTUnwrap(resSixteen.hitRegions.first { if case .submitNewSession = $0.action { return true }; return false })
         XCTAssertLessThanOrEqual(sixteenSubmit.rectPt.maxY, 540.0, "540pt + 4 profile rows + Browse open + login + error must keep Submit inside window")
+        if let localBtn = resSixteen.hitRegions.first(where: { if case .toggleNewSessionLocalBrowse = $0.action { return true }; return false }),
+           let firstFolderRow = resSixteen.hitRegions.first(where: { if case .selectNewSessionFolder = $0.action { return true }; return false }) {
+            XCTAssertLessThanOrEqual(localBtn.rectPt.maxY, firstFolderRow.rectPt.minY, "Tight Browse header button must never overlap first folder row")
+        }
 
         // Case 3: 640pt, 6 profiles, login required, multiple folders -> Submit <= 640
         sheet.reset(folders: sixFolders, activeCwd: sixFolders[0], backends: backends, profiles: sixProfiles)
@@ -14756,6 +14776,7 @@ final class SuperspaceCoreTests: XCTestCase {
             var segmentsStatus: Int = 200
             var segmentsBody: String = #"{"activeSessionId":"s-main"}"#
             var segmentsDelayMs: UInt32 = 0
+            var onSegmentsReceived: DispatchSemaphore? = nil
             var switchPosts: [(path: String, body: String)] = []
 
             init() throws {
@@ -14841,7 +14862,8 @@ final class SuperspaceCoreTests: XCTestCase {
 
                 let (status, respBody): (Int, String)
                 if path.contains("/segments") {
-                    let delay = lock.withLock { segmentsDelayMs }
+                    let (delay, sem) = lock.withLock { (segmentsDelayMs, onSegmentsReceived) }
+                    sem?.signal()
                     if delay > 0 { usleep(delay * 1000) }
                     (status, respBody) = lock.withLock { (segmentsStatus, segmentsBody) }
                 } else if method == "POST" && path.contains("/switch") {
@@ -14900,11 +14922,13 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(failClosed.ok)
         XCTAssertTrue(stub.switchPosts.isEmpty, "Failed /segments preflight must abort and never call POST /switch")
 
-        // 3. Inactive segment + user navigates away mid-flight: clears UI in-flight marker without hijacking selection,
+        // 3. Inactive segment + user navigates away mid-flight: synchronized on /segments receipt, clears UI in-flight marker without hijacking selection,
         //    AND selectSession must NOT drop an in-flight tryReserveThreadSwitch reservation!
+        let segSem1 = DispatchSemaphore(value: 0)
+        stub.onSegmentsReceived = segSem1
         stub.segmentsStatus = 200
         stub.segmentsBody = #"{"activeSessionId":"s-newer"}"#
-        stub.segmentsDelayMs = 60
+        stub.segmentsDelayMs = 80
         let resReserve2 = client.tryReserveThreadSwitch(sessionId: "s-main")
         XCTAssertTrue(resReserve2.reserved)
         await MainActor.run { _ = state.threadSwitchInFlightSessionIds.insert("s-main") }
@@ -14914,7 +14938,8 @@ final class SuperspaceCoreTests: XCTestCase {
                 expectedHostGen: resReserve2.hostGen, expectedSelectionGen: resReserve2.selectionGen
             )
         }
-        try await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertEqual(segSem1.wait(timeout: .now() + 2.0), .success, "Expected /segments request to reach loopback stub")
+        stub.onSegmentsReceived = nil
         client.selectSession("s-other")
         // Reservation for s-main must STILL be held while switchTask is in flight!
         XCTAssertFalse(client.tryReserveThreadSwitch(sessionId: "s-main").reserved, "selectSession must not clear active thread-switch reservation")
@@ -14970,8 +14995,10 @@ final class SuperspaceCoreTests: XCTestCase {
             XCTAssertFalse(state.threadSwitchInFlightSessionIds.contains("s-main"))
         }
 
-        // 6. Real host switch mid-flight aborts switchThread before POST /switch
-        stub.segmentsDelayMs = 60
+        // 6. Real host switch mid-flight (synchronized on /segments receipt) aborts switchThread before POST /switch
+        let segSem2 = DispatchSemaphore(value: 0)
+        stub.onSegmentsReceived = segSem2
+        stub.segmentsDelayMs = 80
         stub.segmentsBody = #"{"activeSessionId":"s-main"}"#
         let resReserve4 = client.tryReserveThreadSwitch(sessionId: "s-main")
         XCTAssertTrue(resReserve4.reserved)
@@ -14981,7 +15008,8 @@ final class SuperspaceCoreTests: XCTestCase {
                 expectedHostGen: resReserve4.hostGen, expectedSelectionGen: resReserve4.selectionGen
             )
         }
-        try await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertEqual(segSem2.wait(timeout: .now() + 2.0), .success, "Expected /segments request to reach loopback stub before host switch")
+        stub.onSegmentsReceived = nil
         // Switch host to a different loopback port while /segments is still delayed
         _ = await client.switchHostAndPair(hostURLString: "http://127.0.0.1:1", secretInput: "")
         let hostRaceRes = await hostSwitchRaceTask.value

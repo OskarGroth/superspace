@@ -1154,7 +1154,86 @@ describe('ThreadSwitchService', () => {
         }),
       (err: unknown) => err instanceof DriveError && err.status === 409,
     );
-    assert.equal(typeof receivedGuard, 'function');
+    // 3. Reused-segment target mode escalation rejected by assertTargetMode on driver.send
+    codexSess.busySync = false;
+    (driver as unknown as Record<string, unknown>).configure = async () => {};
+    driver.simulatedSendEffectiveMode = 'acceptEdits';
+    await assert.rejects(
+      () =>
+        service.switchBackend({
+          sessionId: hop1.activeSessionId,
+          targetBackend: 'claude',
+          expectedActiveSessionId: hop1.activeSessionId,
+          clientId: 'ceil-reuse-4',
+          by: 'oskar',
+        }),
+      (err: unknown) => err instanceof DriveError && err.status === 409,
+    );
     assert.equal(driver.sendCalls.length, 0);
+    driver.simulatedSendEffectiveMode = undefined;
+  });
+
+  it('real Driver enforces assertTargetMode on dedup retries, rejects guarded deferred replacement, and allows same-class Codex auto->default', async () => {
+    const { Driver } = await import('../server/driver.ts');
+    const dir = mkdtempSync(join(tmpdir(), 'superspace-drv-switch-'));
+    tempDirs.push(dir);
+    const drv = new Driver({ stateDir: dir });
+    const sessDir = join(dir, 's-codex');
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    mkdirSync(sessDir, { recursive: true });
+    // Simulate a Codex runner launched in 'acceptEdits' (auto) whose settings were downgraded to 'default' (Ask)
+    writeFileSync(
+      join(sessDir, 'launch.json'),
+      JSON.stringify({ backend: 'codex', options: { permissionMode: 'acceptEdits' } }),
+    );
+    const internalSessions = (drv as unknown as { sessions: Map<string, Record<string, unknown>> }).sessions;
+    const driven = {
+      meta: { id: 's-codex', cwd: dir, createdAt: 1000, backend: 'codex', settings: { permissionMode: 'default' } },
+      dir: sessDir,
+      state: { phase: 'idle', pending: [], unconfirmed: new Set(), pendingTurnCount: 0, sent: new Set(['cid-already-sent']) },
+      offset: 0,
+      answering: new Set(),
+      sending: new Map(),
+      activeSends: 0,
+      ticks: 0,
+      configuring: 0,
+      toolsSeen: new Set(),
+    };
+    internalSessions.set('s-codex', driven);
+
+    // 1. Same-class Codex downgrade (launched 'acceptEdits' -> settings 'default') passes assertTargetMode('default')!
+    await drv.send('s-codex', 'hello', 'oskar', 'cid-already-sent', [], {
+      assertTargetMode: (effective) => {
+        if (effective !== 'default') throw new DriveError(409, `Unexpected mode ${effective}`);
+      },
+    });
+
+    // 2. Cross-class mismatch (launched 'acceptEdits' -> settings 'plan') MUST reject even on dedup hit (`d.state.sent.has(cid)`)!
+    driven.meta.settings.permissionMode = 'plan';
+    await assert.rejects(
+      () =>
+        drv.send('s-codex', 'hello', 'oskar', 'cid-already-sent', [], {
+          assertTargetMode: (effective) => {
+            if (effective !== 'plan') throw new DriveError(409, `Escalation ${effective}`);
+          },
+        }),
+      (err: unknown) => err instanceof DriveError && err.status === 409,
+    );
+
+    // 3. Guarded configure() rejects with 409 instead of deferring replacement when target is busy
+    (drv as unknown as { runnerUp: () => Promise<boolean> }).runnerUp = async () => true;
+    driven.state.phase = 'working';
+    await assert.rejects(
+      () => drv.configure('s-codex', { permissionMode: 'plan' }, 'oskar', () => {}),
+      (err: unknown) => err instanceof DriveError && err.status === 409,
+    );
+    assert.equal((driven as Record<string, unknown>).pendingRunnerReplace, undefined);
+
+    // 4. activeSends makes isBusySync() true even for no-clientId sends
+    driven.state.phase = 'idle';
+    driven.activeSends = 1;
+    assert.equal(drv.isBusySync('s-codex'), true);
+    driven.activeSends = 0;
+    assert.equal(drv.isBusySync('s-codex'), false);
   });
 });

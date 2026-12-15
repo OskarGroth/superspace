@@ -375,8 +375,14 @@ public struct NewSessionSheetState {
         var map: [String: BackendOptionModel] = [:]
         for b in hostBackends { map[b.id] = b }
         self.backendReadinessById = map
-        // Preserve the user's intended missing profile name across repeated refreshes until explicit reselection or return.
-        let intendedName = missingSelectedProfileName ?? selectedProfile?.name
+        // Preserve the user's intended Claude profile name across repeated refreshes AND across temporary
+        // backend switches (e.g. Claude work -> Codex -> refresh removes work -> back to Claude).
+        var currentClaudeProfileName: String? = nil
+        if !profiles.isEmpty {
+            let idx = max(0, min(profiles.count - 1, selectedProfileIndex))
+            currentClaudeProfileName = profiles[idx].name
+        }
+        let intendedName = missingSelectedProfileName ?? currentClaudeProfileName
         let hadTypedPrompt = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.profiles = hostProfiles
         if let intendedName, let matchIdx = hostProfiles.firstIndex(where: { $0.name == intendedName }) {
@@ -1634,7 +1640,8 @@ public enum ModalSheetsView {
             // Inline pure-Metal Directory & Workspace Browser (works over Tailscale & localhost)
             let boxY = cy + folderBarH + folderBoxGap
             let boxH = browserListH
-            let headerStripH: Float = tightCompact ? 20 : (compactForHeight ? 24 : 28)
+            let headerStripH: Float = compactForHeight ? 24 : 28
+            let headerBtnY: Float = boxY + (compactForHeight ? 2 : 4)
             let listY = boxY + headerStripH
             let listH = max(24, boxH - headerStripH)
             renderedFolderListH = listH
@@ -1666,7 +1673,7 @@ public enum ModalSheetsView {
                     rux -= useW
                     let useRect = UIPrimitives.drawQuietButton(
                         ctx: ctx, label: "Use",
-                        x: rux, y: boxY + 4, w: useW, h: 20,
+                        x: rux, y: headerBtnY, w: useW, h: 20,
                         tone: .neutral, clipPx: sheetClip
                     )
                     hits.append(ModalSheetHitRegion(rectPt: useRect, action: .selectLocalDirAsFolder(sheet.localBrowseDir)))
@@ -1678,7 +1685,7 @@ public enum ModalSheetsView {
                         rux -= upW
                         let upRect = UIPrimitives.drawQuietButton(
                             ctx: ctx, label: "↑ Up",
-                            x: rux, y: boxY + 4, w: upW, h: 20,
+                            x: rux, y: headerBtnY, w: upW, h: 20,
                             tone: .neutral, clipPx: sheetClip
                         )
                         hits.append(ModalSheetHitRegion(rectPt: upRect, action: .navigateLocalDir(parentDir)))
@@ -1689,7 +1696,7 @@ public enum ModalSheetsView {
                 rux -= localW
                 let localRect = UIPrimitives.drawQuietButton(
                     ctx: ctx, label: sheet.browsingLocalDisk ? "Workspaces" : "Local ~",
-                    x: rux, y: boxY + 4, w: localW, h: 20,
+                    x: rux, y: headerBtnY, w: localW, h: 20,
                     tone: .neutral, clipPx: sheetClip
                 )
                 hits.append(ModalSheetHitRegion(rectPt: localRect, action: .toggleNewSessionLocalBrowse))
@@ -1848,10 +1855,13 @@ public enum ModalSheetsView {
                 p.ready ? p.displayLabel : "\(p.displayLabel) · login"
             }
             if sheet.profiles.count <= 4 {
+                let visualSelIdx = sheet.missingSelectedProfileName != nil
+                    ? -1
+                    : max(0, min(sheet.profiles.count - 1, sheet.selectedProfileIndex))
                 let profRects = UIPrimitives.drawSegmentedControl(
                     ctx: ctx,
                     labels: profileLabels,
-                    selectedIndex: max(0, min(sheet.profiles.count - 1, sheet.selectedProfileIndex)),
+                    selectedIndex: visualSelIdx,
                     amberIndex: nil,
                     x: innerX,
                     y: cy,
