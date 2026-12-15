@@ -1,14 +1,14 @@
-// Host-enforced human-only grants, permanent non-interference denylist,
+// Host-enforced desktop grants, permanent non-interference denylist,
 // exclusive PhysicalPointerLease mutex, depth-1 App-capped delegation, and
-// Permission Mode × Posture safety gate for Superspace Embodied Desktop (Phase 1–3).
+// Permission Mode × Posture safety gate for Superspace Embodied Desktop (Phase 1–4).
 //
 // Security invariants:
-// - Grants are strictly human-issued (`grantedBy: 'human'`), time-bounded, and fail-closed.
-// - Agent tools may NEVER create, extend, or bypass desktop grants.
-// - `allowDesktopMode` defaults to `false` (fail closed); `posture: 'desktop'` is rejected
-//   unless explicitly enabled by the human in host settings.
+// - Grants are time-bounded and fail-closed (`grantedBy: 'human'` via explicit approval, or
+//   `'super_session'` strictly when a root session's effective permission mode is `'super'`).
+// - `allowDesktopMode` defaults to `true`; explicit opt-out (`allowDesktopMode: false`)
+//   rejects `'desktop'` posture and immediately revokes active `'desktop'` grants & pointer leases.
 // - Permanently denied apps/services (Superspace, Claude Desktop, password managers,
-//   Keychain, System Settings, Powerbox) are rejected unconditionally.
+//   Keychain, System Settings, Powerbox) are rejected unconditionally — even in `'super'` mode.
 // - `permissionMode === 'plan'` ALWAYS caps posture at `'guide'`.
 // - `permissionMode === 'super'` NEVER bypasses `Always-Confirm` or `Hard-Deny`.
 // - `delegatable` sub-grants are strictly depth = 1, `App`/`Guide` posture ONLY (NEVER `Desktop`),
@@ -117,6 +117,7 @@ export const PERMANENT_DESKTOP_DENYLIST_BUNDLES = [
   'com.apple.Passwords',
   'com.apple.keychainaccess',
   'com.bitwarden.desktop',
+  'org.keepassxc.keepassxc',
   'com.apple.systempreferences',
   'com.apple.appkit.xpc.openAndSavePanelService',
 ] as const;
@@ -142,6 +143,7 @@ const DENYLIST_APP_NAMES = new Map<string, string>([
   ['passwords', 'Apple Passwords is permanently excluded from desktop control.'],
   ['keychain access', 'Keychain Access is permanently excluded from desktop control.'],
   ['bitwarden', 'Bitwarden is permanently excluded from desktop control.'],
+  ['keepassxc', 'KeePassXC is permanently excluded from desktop control.'],
   ['system settings', 'System Settings is permanently excluded from desktop control.'],
   ['system preferences', 'System Preferences is permanently excluded from desktop control.'],
   ['open and save panel service', 'macOS Powerbox (Open/Save panel) is permanently excluded from desktop control.'],
@@ -217,6 +219,7 @@ export interface DesktopGrantInput {
   windowId?: number;
   allowFocusEscalation?: boolean;
   delegatable?: boolean;
+  grantedBy?: 'human' | 'super_session';
   ttlMs?: number;
   now?: number;
 }
@@ -250,8 +253,9 @@ export class DesktopGrantStore {
   private onPointerLeaseReleased?: DesktopPointerLeaseReleasedHandler;
 
   constructor(opts?: DesktopGrantStoreOptions) {
-    // Fail closed by default: full Desktop posture and local MLX pointer require explicit human opt-in.
-    this.allowDesktopMode = opts?.allowDesktopMode === true;
+    // Desktop Mode is enabled by default unless the user explicitly disables it in host settings;
+    // local MLX pointer remains opt-in.
+    this.allowDesktopMode = opts?.allowDesktopMode !== false;
     this.mlxPointerEnabled = opts?.mlxPointerEnabled === true;
     if (typeof opts?.mlxPointerURL === 'string' && opts.mlxPointerURL.trim()) {
       this.mlxPointerURL = validateLoopbackPointerURL(opts.mlxPointerURL);
@@ -416,7 +420,7 @@ export class DesktopGrantStore {
         ? { allowFocusEscalation: input.allowFocusEscalation }
         : {}),
       ...(typeof input.delegatable === 'boolean' ? { delegatable: input.delegatable } : {}),
-      grantedBy: 'human',
+      grantedBy: input.grantedBy === 'super_session' ? 'super_session' : 'human',
       createdAt: now,
       expiresAt: now + ttlMs,
     };
@@ -622,6 +626,46 @@ export class DesktopGrantStore {
     }
   }
 
+  /** Returns the resolved lineage record for `sessionId`, or `null` if unavailable/inactive. */
+  getSessionLineage(sessionId: string): DesktopSessionLineage | null {
+    const cleanSession = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!cleanSession || !this.resolveSessionLineage) return null;
+    return this.resolveSessionLineage(cleanSession);
+  }
+
+  /**
+   * Computes the effective permission mode for `sessionId` across its full ancestor lineage,
+   * capping at the most restrictive mode among `sessionMode`, the session's live/persisted mode,
+   * and every ancestor's mode. Fails closed below `'super'` if lineage is missing or cyclic.
+   */
+  resolveSessionEffectivePermissionMode(
+    sessionId: string,
+    sessionMode: PermissionMode,
+  ): PermissionMode {
+    const cleanSession = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!this.resolveSessionLineage || !cleanSession) return sessionMode;
+    const own = this.resolveSessionLineage(cleanSession);
+    if (!own) return minPermissionMode(sessionMode, 'default');
+    let effective = minPermissionMode(sessionMode, own.permissionMode);
+    const visited = new Set<string>([cleanSession]);
+    let parentId = own.parentSessionId?.trim();
+    let depth = 0;
+    while (parentId && depth < 16) {
+      if (visited.has(parentId)) {
+        return minPermissionMode(effective, 'default');
+      }
+      visited.add(parentId);
+      const parentLineage = this.resolveSessionLineage(parentId);
+      if (!parentLineage) {
+        return minPermissionMode(effective, 'default');
+      }
+      effective = minPermissionMode(effective, parentLineage.permissionMode);
+      parentId = parentLineage.parentSessionId?.trim();
+      depth += 1;
+    }
+    return effective;
+  }
+
   /**
    * Computes the effective permission mode for `sessionId` operating under `grant`.
    * For depth-1 delegated grants, strictly caps permission mode at
@@ -653,8 +697,7 @@ export class DesktopGrantStore {
       return minPermissionMode(childMode, parentLineage.permissionMode);
     }
 
-    const ownLineage = this.resolveSessionLineage?.(cleanSession);
-    return ownLineage ? minPermissionMode(sessionMode, ownLineage.permissionMode) : sessionMode;
+    return this.resolveSessionEffectivePermissionMode(cleanSession, sessionMode);
   }
 
   // ---- Exclusive Per-Device PhysicalPointerLease Mutex ----------------------------------
@@ -906,7 +949,7 @@ export interface DesktopActionClassification {
 
 const SECURE_ROLE_RE = /AXSecureTextField|secure.*text/i;
 const HARD_DENY_TEXT_RE =
-  /\b(?:password|passcode|passphrase|keychain|1password|bitwarden|seed\s*phrase|recovery\s*phrase|private\s*key|one[- ]time\s*code|2fa\s*code|otp\s*code|sudo\s+password|admin\s+password|system\s+settings|system\s+preferences|grant\s+accessibility|allow\s+screen\s+recording|allow\s+input\s+monitoring|tcc\s+permission)\b/i;
+  /\b(?:password|passcode|passphrase|keychain|1password|bitwarden|keepassxc|seed\s*phrase|recovery\s*phrase|private\s*key|one[- ]time\s*code|2fa\s*code|otp\s*code|sudo\s+password|admin\s+password|system\s+settings|system\s+preferences|grant\s+accessibility|allow\s+screen\s+recording|allow\s+input\s+monitoring|tcc\s+permission)\b/i;
 
 const ALWAYS_CONFIRM_PATTERNS: Array<{ re: RegExp; category: string }> = [
   {

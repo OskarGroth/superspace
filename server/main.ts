@@ -396,7 +396,8 @@ function readDesktopSettings(): {
     }
   }
   return {
-    allowDesktopMode: allowRow?.value === 'true',
+    // Enabled by default so Desktop posture works smoothly unless explicitly turned off in Settings.
+    allowDesktopMode: allowRow?.value !== 'false',
     mlxPointerEnabled: mlxEnabledRow?.value === 'true',
     ...(mlxPointerURL ? { mlxPointerURL } : {}),
   };
@@ -467,6 +468,9 @@ const desktopAgent = new DesktopAgentController({
   grants: desktopGrants,
   bridge: desktopBridge,
   approvalCrops: desktopApprovalCrops,
+  resolveDeviceLabel: (deviceId) =>
+    clientDevices.listOnline().find((d) => d.deviceId === deviceId)?.deviceName,
+  resolvePreferredDeviceId: (sessionId) => clientDevices.deviceForSession(sessionId),
 });
 process.on('exit', () => {
   swiftuiHostPreviews.stopAll(true);
@@ -1956,18 +1960,37 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const action = parts[3];
     const maxBytes = action === 'respond' ? MAX_DESKTOP_REMOTE_RESPOND_BODY : MAX_BODY;
     const remoteBody = await readPairedDesktopRemoteJson(req, maxBytes);
-    const remoteBy = contextOf(req).by;
+    const remoteCtx = contextOf(req);
+    const remoteBy = remoteCtx.by;
     try {
       if (action === 'register') {
+        const rawDeviceId = typeof remoteBody?.deviceId === 'string' ? remoteBody.deviceId.trim() : '';
+        const bodyLabel =
+          typeof remoteBody?.label === 'string' && remoteBody.label.trim() ? remoteBody.label.trim() : undefined;
+        const bodyDeviceName =
+          typeof remoteBody?.deviceName === 'string' && remoteBody.deviceName.trim()
+            ? remoteBody.deviceName.trim()
+            : undefined;
+        const tailnetName = remoteCtx.device?.name?.trim() || undefined;
+        const registryName = rawDeviceId
+          ? clientDevices.listOnline().find((d) => d.deviceId === rawDeviceId)?.deviceName
+          : undefined;
+        const resolvedLabel = bodyLabel ?? bodyDeviceName ?? tailnetName ?? registryName;
         const reg = desktopBridge.registerRemoteClient({
           deviceId: typeof remoteBody?.deviceId === 'string' ? remoteBody.deviceId : '',
+          ...(resolvedLabel ? { label: resolvedLabel } : {}),
+          ...(bodyDeviceName ? { deviceName: bodyDeviceName } : {}),
           capabilities: remoteBody?.capabilities,
           idleTimeoutMs:
             typeof remoteBody?.idleTimeoutMs === 'number' && Number.isFinite(remoteBody.idleTimeoutMs)
               ? remoteBody.idleTimeoutMs
               : undefined,
         });
-        oplog('desktop-remote-register', { deviceId: reg.deviceId, by: remoteBy });
+        oplog('desktop-remote-register', {
+          deviceId: reg.deviceId,
+          ...(resolvedLabel ? { label: resolvedLabel } : {}),
+          by: remoteBy,
+        });
         return json(res, reg);
       }
       if (action === 'poll') {

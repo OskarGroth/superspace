@@ -891,7 +891,7 @@ describe('Phase 4: Live HTTP /api/desktop/* endpoints (settings loopback, remote
       });
       expect(okSettings.status).toBe(200);
       expect(await okSettings.json()).toEqual({
-        allowDesktopMode: false,
+        allowDesktopMode: true,
         mlxPointerEnabled: true,
         mlxPointerURL: 'http://127.0.0.1:8080/v1/point',
       });
