@@ -255,6 +255,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
     // TTS voice-back echo guard: prevents built-in speakers from triggering our own passive wake word
     private var _isTTSPlaybackActive: Bool = false
+    private var _ttsUsingSharedAEC: Bool = false
+    private var _ttsHardGateWasActive: Bool = false
     private var _ttsAcousticTailUntil: CFAbsoluteTime = 0
     private var _ttsRecentWords: Set<String> = []
     private var _hasUnconfirmedEchoCandidate: Bool = false
@@ -290,26 +292,36 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
     // MARK: - Public Controls
 
-    /// Coordinates voice-back TTS playback with passive wake-word listening:
-    /// - Restores system audio before Jarvis speaks (never ducks our own output).
-    /// - Suppresses built-in speaker self-triggering during TTS + a 450ms acoustic tail.
-    /// - Drops echo hypotheses matching recently spoken words while preserving AirPods Hi-Fi.
-    func setTTSPlaybackActive(_ active: Bool, spokenText: String?) {
+    /// Coordinates voice-back TTS playback with passive wake-word listening and Voice Mode echo gating:
+    /// - Restores system audio before Ari speaks (never ducks our own output).
+    /// - Suppresses built-in speaker self-triggering during TTS + a 650ms acoustic tail.
+    /// - Tracks whether TTS is routed through `SharedAECPlaybackNodes` (`usingSharedAEC`) so non-AEC
+    ///   playback hard-gates `SpeechAnalyzer` input and makes self-hearing echo physically impossible.
+    func setTTSPlaybackActive(_ active: Bool, spokenText: String?, usingSharedAEC: Bool? = nil) {
         if active {
             restoreSystemAudio()
         }
         let now = CFAbsoluteTimeGetCurrent()
         withLock {
             _isTTSPlaybackActive = active
-            if active {
-                _ttsAcousticTailUntil = now + 0.45
-                if let spokenText, !spokenText.isEmpty {
-                    let words = VoiceBargeInFilter.words(in: spokenText, minLength: 2)
-                    _ttsRecentWords = Set(words)
-                }
-            } else {
-                _ttsAcousticTailUntil = now + 0.45
+            if let usingSharedAEC {
+                _ttsUsingSharedAEC = usingSharedAEC
+            } else if !active {
+                _ttsUsingSharedAEC = false
             }
+            _ttsAcousticTailUntil = now + 0.65
+            if active, let spokenText, !spokenText.isEmpty {
+                let words = VoiceBargeInFilter.words(in: spokenText, minLength: 2)
+                _ttsRecentWords = Set(words)
+            }
+        }
+    }
+
+    /// Synchronously updates whether the active TTS playback graph is attached to `SharedAECPlaybackNodes`.
+    /// Called by `VoiceOutputEngine` before `node.play()` so non-AEC playback hard-gates immediately with zero race window.
+    func setTTSUsingSharedAEC(_ usingSharedAEC: Bool) {
+        withLock {
+            _ttsUsingSharedAEC = usingSharedAEC
         }
     }
 
@@ -2220,6 +2232,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     }
                 }
 
+                let isHardwareAEC = (sharedNodes != nil)
                 let tapBufferSize: AVAudioFrameCount = 1024
                 inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: tapFormat) { [weak self] buffer, _ in
                     self?.handleAudioTap(
@@ -2228,6 +2241,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         directFallbackConverter: directFallbackConverter,
                         targetFormat: targetFormat,
                         fallbackMonoFormat: fallbackMonoFormat,
+                        isHardwareAEC: isHardwareAEC,
                         continuation: continuation,
                         generation: generation
                     )
@@ -2256,8 +2270,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                         forName: .AVAudioEngineConfigurationChange,
                         object: engine,
                         queue: nil
-                    ) { [weak self] _ in
-                        self?.handleAudioEngineConfigurationChange(expectedGeneration: generation)
+                    ) { [weak self, weak engine] _ in
+                        self?.handleAudioEngineConfigurationChange(expectedGeneration: generation, engine: engine)
                     }
                     cont.resume(returning: ())
                 } catch {
@@ -2269,14 +2283,23 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     }
 
     @available(macOS 26.0, *)
-    private func handleAudioEngineConfigurationChange(expectedGeneration: UInt64) {
-        // Coalesce rapid CoreAudio route changes (e.g. AirPods connect/disconnect flaps) onto a single
-        // 0.35s debounced recycle, while breaking `VoiceProcessingIO` infinite recycle loops via `VoiceConfigChangeGuard`!
+    private func handleAudioEngineConfigurationChange(expectedGeneration: UInt64, engine: AVAudioEngine?) {
+        // Coalesce rapid CoreAudio route changes onto a 0.35s debounced check:
+        // - Ignore benign startup VPIO notifications when the engine stayed running and is actively delivering buffers.
+        // - Tolerate 1–2 benign VPIO bring-up recycles via `VoiceConfigChangeGuard`, breaking rapid loops (>= 3 in 4s).
+        let engineBox = AudioSendableBox(value: engine)
         audioQueue.async { [weak self] in
             guard let self else { return }
             self._pendingConfigRecycleWork?.cancel()
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
+                if let activeEngine = engineBox.value,
+                   self._engine === activeEngine,
+                   activeEngine.isRunning,
+                   self.withLock({ self._generation == expectedGeneration && self._audioBuffersReceivedCount > 0 }) {
+                    // Engine stayed running and delivering live buffers through a benign CoreAudio notification.
+                    return
+                }
                 enum RecycleOutcome {
                     case ignore
                     case recycle(gen: UInt64, vocab: [String], pendingText: String, enableAEC: Bool)
@@ -2360,28 +2383,35 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         directFallbackConverter: AVAudioConverter?,
         targetFormat: AVAudioFormat,
         fallbackMonoFormat: AVAudioFormat?,
+        isHardwareAEC: Bool,
         continuation: AsyncStream<AnalyzerInput>.Continuation,
         generation: UInt64
     ) {
         guard buffer.frameLength > 0 else { return }
 
-        // 1. Compute perceptual RMS amplitude across all channels (Float32 / Int16 / Int32, interleaved & non-interleaved)
-        //    and drive <80ms clean-AEC acoustic soft-ducking with false-interrupt recovery!
-        let analysis = Self.analyzeBufferRMSAndChannel(buffer: buffer)
+        // 1. Compute perceptual RMS amplitude:
+        //    - When Hardware AEC (VoiceProcessingIO) is active on 9-channel MBP mic, STRICTLY pin RMS & capture
+        //      to Channel 0 (the AEC-cleaned mic channel) so channels 1..8 (raw/reference) NEVER cause Ari to hear itself!
+        //    - Only scan multiple channels when Hardware AEC is NOT active.
+        let analysis = Self.analyzeBufferRMSAndChannel(buffer: buffer, pinToChannelZero: isHardwareAEC)
         let rawLevel = analysis.normalizedRMS
         let now = CFAbsoluteTimeGetCurrent()
         var emitLevel: Float? = nil
         var softDuckEvent: Bool? = nil
         var fireCaptureReady = false
         var active = false
-        var chosenChannel = analysis.activeChannel
+        var hardGatedForNonAECTTS = false
+        var chosenChannel = isHardwareAEC ? 0 : analysis.activeChannel
 
         lock.lock()
         if _generation == generation && !_isShuttingDown && !_isCommitting {
             active = true
             _audioBuffersReceivedCount += 1
             let chCount = max(1, Int(buffer.format.channelCount))
-            if rawLevel > 0.005 {
+            if isHardwareAEC {
+                _lastActiveChannel = 0
+                chosenChannel = 0
+            } else if rawLevel > 0.005 {
                 _lastActiveChannel = min(analysis.activeChannel, chCount - 1)
                 chosenChannel = _lastActiveChannel
             } else {
@@ -2392,41 +2422,69 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     _didFireCaptureReadyForGeneration = true
                     fireCaptureReady = true
                 }
-                let alpha: Float = rawLevel > _smoothedLevel ? 0.45 : 0.22
-                _smoothedLevel += (rawLevel - _smoothedLevel) * alpha
-                if now - _lastMeterTime >= Self.minMeterInterval {
-                    _lastMeterTime = now
-                    emitLevel = _smoothedLevel
-                }
 
-                // When Hardware AEC is stripping Ari's speakers in CoreAudio, raw mic energy above 0.14
-                // for ~65ms (3 buffers) is genuine human acoustic onset -> immediately soft-duck Ari to 18%!
-                // If no real speech confirms within 480ms of quiet (cough / desk bump / "mhm"), smoothly swell back to 100%!
-                if _continuousMode && _isHardwareAECActive && _isTTSPlaybackActive && !_bargeInFiredForUtterance {
-                    if rawLevel >= 0.14 {
-                        _aecOnsetFrames += 1
-                        _aecQuietSince = 0
-                        if !_aecSoftDuckActive && _aecOnsetFrames >= 3 {
-                            _aecSoftDuckActive = true
-                            softDuckEvent = true
-                        }
-                    } else if rawLevel < 0.08 {
+                // Hard fail-safe echo gate: whenever TTS is speaking (plus 650ms acoustic tail) AND
+                // either Hardware AEC is inactive OR TTS is playing outside `SharedAECPlaybackNodes`,
+                // DO NOT feed mic buffers to `SpeechAnalyzer` and hold meter level at 0 so self-hearing is impossible!
+                let ttsGuarded = _isTTSPlaybackActive || now < _ttsAcousticTailUntil
+                if _continuousMode && ttsGuarded && (!_isHardwareAECActive || !_ttsUsingSharedAEC) {
+                    hardGatedForNonAECTTS = true
+                    _ttsHardGateWasActive = true
+                    if _smoothedLevel > 0.001 {
+                        _smoothedLevel = 0
+                        emitLevel = 0
+                    }
+                    if _aecSoftDuckActive {
+                        _aecSoftDuckActive = false
                         _aecOnsetFrames = 0
-                        if _aecSoftDuckActive {
-                            if _aecQuietSince == 0 {
-                                _aecQuietSince = now
-                            } else if (now - _aecQuietSince) >= 0.48 {
-                                _aecSoftDuckActive = false
-                                _aecQuietSince = 0
-                                softDuckEvent = false
+                        _aecQuietSince = 0
+                        softDuckEvent = false
+                    }
+                } else {
+                    if _ttsHardGateWasActive {
+                        _ttsHardGateWasActive = false
+                        _consumedCommittedCount = _rawCommitted.count
+                        _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
+                        _hasUnconfirmedEchoCandidate = false
+                        _lastDisplayFinal = ""
+                        _lastDisplayVolatile = ""
+                    }
+                    let alpha: Float = rawLevel > _smoothedLevel ? 0.45 : 0.22
+                    _smoothedLevel += (rawLevel - _smoothedLevel) * alpha
+                    if now - _lastMeterTime >= Self.minMeterInterval {
+                        _lastMeterTime = now
+                        emitLevel = _smoothedLevel
+                    }
+
+                    // When Hardware AEC is stripping Ari's speakers in CoreAudio, Channel 0 energy above 0.14
+                    // for ~65ms (3 buffers) is genuine human acoustic onset -> immediately soft-duck Ari to 18%!
+                    // If no real speech confirms within 480ms of quiet (cough / desk bump / "mhm"), smoothly swell back to 100%!
+                    if _continuousMode && _isHardwareAECActive && _ttsUsingSharedAEC && _isTTSPlaybackActive && !_bargeInFiredForUtterance {
+                        if rawLevel >= 0.14 {
+                            _aecOnsetFrames += 1
+                            _aecQuietSince = 0
+                            if !_aecSoftDuckActive && _aecOnsetFrames >= 3 {
+                                _aecSoftDuckActive = true
+                                softDuckEvent = true
+                            }
+                        } else if rawLevel < 0.08 {
+                            _aecOnsetFrames = 0
+                            if _aecSoftDuckActive {
+                                if _aecQuietSince == 0 {
+                                    _aecQuietSince = now
+                                } else if (now - _aecQuietSince) >= 0.48 {
+                                    _aecSoftDuckActive = false
+                                    _aecQuietSince = 0
+                                    softDuckEvent = false
+                                }
                             }
                         }
+                    } else if _aecSoftDuckActive {
+                        _aecSoftDuckActive = false
+                        _aecOnsetFrames = 0
+                        _aecQuietSince = 0
+                        softDuckEvent = false
                     }
-                } else if _aecSoftDuckActive {
-                    _aecSoftDuckActive = false
-                    _aecOnsetFrames = 0
-                    _aecQuietSince = 0
-                    softDuckEvent = false
                 }
             }
         }
@@ -2442,6 +2500,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
         if let level = emitLevel {
             emitAudioLevel(level)
+        }
+        if hardGatedForNonAECTTS {
+            return
         }
 
         // 2. Convert (or copy) buffer cleanly into `targetFormat` and feed `SpeechAnalyzer`
@@ -2740,7 +2801,10 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         return copy
     }
 
-    private static func analyzeBufferRMSAndChannel(buffer: AVAudioPCMBuffer) -> VoiceAudioDSP.ChannelEnergyAnalysis {
+    private static func analyzeBufferRMSAndChannel(
+        buffer: AVAudioPCMBuffer,
+        pinToChannelZero: Bool
+    ) -> VoiceAudioDSP.ChannelEnergyAnalysis {
         let count = Int(buffer.frameLength)
         let chCount = Int(buffer.format.channelCount)
         guard count > 0, chCount > 0 else {
@@ -2753,42 +2817,60 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
             }
             if buffer.format.isInterleaved {
-                return VoiceAudioDSP.analyzeInterleavedFloat32(floatData[0], frameCount: count, channelCount: chCount)
+                return VoiceAudioDSP.analyzeInterleavedFloat32(
+                    floatData[0],
+                    frameCount: count,
+                    channelCount: chCount,
+                    pinToChannelZero: pinToChannelZero
+                )
             }
             var ptrs: [UnsafePointer<Float>] = []
-            ptrs.reserveCapacity(chCount)
-            for ch in 0..<chCount {
+            let limit = pinToChannelZero ? 1 : chCount
+            ptrs.reserveCapacity(limit)
+            for ch in 0..<limit {
                 ptrs.append(UnsafePointer(floatData[ch]))
             }
-            return VoiceAudioDSP.analyzeFloat32(channelPointers: ptrs, frameCount: count)
+            return VoiceAudioDSP.analyzeFloat32(channelPointers: ptrs, frameCount: count, pinToChannelZero: pinToChannelZero)
 
         case .pcmFormatInt16:
             guard let int16Data = buffer.int16ChannelData else {
                 return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
             }
             if buffer.format.isInterleaved {
-                return VoiceAudioDSP.analyzeInterleavedInt16(int16Data[0], frameCount: count, channelCount: chCount)
+                return VoiceAudioDSP.analyzeInterleavedInt16(
+                    int16Data[0],
+                    frameCount: count,
+                    channelCount: chCount,
+                    pinToChannelZero: pinToChannelZero
+                )
             }
             var ptrs: [UnsafePointer<Int16>] = []
-            ptrs.reserveCapacity(chCount)
-            for ch in 0..<chCount {
+            let limit = pinToChannelZero ? 1 : chCount
+            ptrs.reserveCapacity(limit)
+            for ch in 0..<limit {
                 ptrs.append(UnsafePointer(int16Data[ch]))
             }
-            return VoiceAudioDSP.analyzeInt16(channelPointers: ptrs, frameCount: count)
+            return VoiceAudioDSP.analyzeInt16(channelPointers: ptrs, frameCount: count, pinToChannelZero: pinToChannelZero)
 
         case .pcmFormatInt32:
             guard let int32Data = buffer.int32ChannelData else {
                 return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
             }
             if buffer.format.isInterleaved {
-                return VoiceAudioDSP.analyzeInterleavedInt32(int32Data[0], frameCount: count, channelCount: chCount)
+                return VoiceAudioDSP.analyzeInterleavedInt32(
+                    int32Data[0],
+                    frameCount: count,
+                    channelCount: chCount,
+                    pinToChannelZero: pinToChannelZero
+                )
             }
             var ptrs: [UnsafePointer<Int32>] = []
-            ptrs.reserveCapacity(chCount)
-            for ch in 0..<chCount {
+            let limit = pinToChannelZero ? 1 : chCount
+            ptrs.reserveCapacity(limit)
+            for ch in 0..<limit {
                 ptrs.append(UnsafePointer(int32Data[ch]))
             }
-            return VoiceAudioDSP.analyzeInt32(channelPointers: ptrs, frameCount: count)
+            return VoiceAudioDSP.analyzeInt32(channelPointers: ptrs, frameCount: count, pinToChannelZero: pinToChannelZero)
 
         default:
             return VoiceAudioDSP.ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)

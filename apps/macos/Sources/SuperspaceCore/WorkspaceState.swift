@@ -136,7 +136,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         companionExpressivity: LivingOrbExpressivity = .balanced,
         companionIdleStyle: LivingOrbIdleStyle = .eyes,
         autoCheckUpdates: Bool = true,
-        allowDesktopMode: Bool = false,
+        allowDesktopMode: Bool = true,
         mlxPointerEnabled: Bool = false,
         mlxPointerURL: String = ""
     ) {
@@ -244,7 +244,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.companionExpressivity = try container.decodeIfPresent(LivingOrbExpressivity.self, forKey: .companionExpressivity) ?? .balanced
         self.companionIdleStyle = try container.decodeIfPresent(LivingOrbIdleStyle.self, forKey: .companionIdleStyle) ?? .eyes
         self.autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
-        self.allowDesktopMode = try container.decodeIfPresent(Bool.self, forKey: .allowDesktopMode) ?? false
+        self.allowDesktopMode = try container.decodeIfPresent(Bool.self, forKey: .allowDesktopMode) ?? true
         self.mlxPointerEnabled = try container.decodeIfPresent(Bool.self, forKey: .mlxPointerEnabled) ?? false
         self.mlxPointerURL = (try container.decodeIfPresent(String.self, forKey: .mlxPointerURL) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3778,7 +3778,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var activeDesktopGrantPosture: String? = nil
     public var activeDesktopGrantSummary: String? = nil
     public var desktopInkDrawingActive: Bool = false
-    public var allowDesktopMode: Bool = false
+    public var allowDesktopMode: Bool = true
     public var mlxPointerEnabled: Bool = false
     public var mlxPointerURL: String = ""
     public var onGrantCapturedAppWindow: (() -> Void)?

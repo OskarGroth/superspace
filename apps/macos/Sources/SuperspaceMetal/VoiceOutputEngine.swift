@@ -81,6 +81,9 @@ final class VoiceOutputEngine: @unchecked Sendable {
     }
 
     var onSpeakingStateChanged: ((_ isSpeaking: Bool, _ entryId: String?, _ spokenText: String?) -> Void)?
+    /// Invoked immediately (thread-safe) whenever VoiceOutputEngine commits to or detaches from
+    /// `RealtimeVoiceEngine`'s shared Hardware AEC playback nodes (`true` = AEC reference active; `false` = standalone/bypassing AEC).
+    var onPlaybackAECModeChanged: ((Bool) -> Void)?
     var onSpokenTextResolved: ((String) -> Void)?
     var onAudioLevel: ((Float) -> Void)?
     var onStatusNote: ((String) -> Void)?
@@ -89,6 +92,12 @@ final class VoiceOutputEngine: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return isSpeakingFlag
+    }
+
+    /// True when the active (or immediately pending) TTS stream is routed through `RealtimeVoiceEngine`'s
+    /// shared Hardware AEC playback graph so CoreAudio VoiceProcessingIO cancels Ari's speaker output.
+    var isUsingSharedAECEngine: Bool {
+        lock.withLock { usingSharedAECEngine }
     }
 
     deinit {
@@ -119,11 +128,13 @@ final class VoiceOutputEngine: @unchecked Sendable {
         stop(fadeMs: 0)
 
         let rate = Self.playbackRate(for: voice)
+        let precheckShared = (sharedAECNodesProvider?()?.engine.isRunning == true)
         let gen: UInt64 = lock.withLock {
             generation &+= 1
             activeEntryId = entryId
             activePlaybackRate = rate
             playbackEngineLockedForGeneration = false
+            usingSharedAECEngine = precheckShared
             isAcousticSoftDucked = false
             isSpeakingFlag = true
             hasStartedPlaying = false
@@ -136,6 +147,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
             clearSequenceStateLocked()
             return generation
         }
+        onPlaybackAECModeChanged?(precheckShared)
 
         let stateCallback = onSpeakingStateChanged
         DispatchQueue.main.async {
@@ -202,11 +214,13 @@ final class VoiceOutputEngine: @unchecked Sendable {
         stop(fadeMs: 0)
 
         let rate = Self.playbackRate(for: voice)
+        let precheckShared = (sharedAECNodesProvider?()?.engine.isRunning == true)
         let gen: UInt64 = lock.withLock {
             generation &+= 1
             activeEntryId = entryId
             activePlaybackRate = rate
             playbackEngineLockedForGeneration = false
+            usingSharedAECEngine = precheckShared
             isAcousticSoftDucked = false
             isSpeakingFlag = true
             hasStartedPlaying = false
@@ -225,6 +239,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
             itemPlaybackNotified = false
             return generation
         }
+        onPlaybackAECModeChanged?(precheckShared)
 
         let stateCallback = onSpeakingStateChanged
         let firstText = validItems[0].text
@@ -364,6 +379,9 @@ final class VoiceOutputEngine: @unchecked Sendable {
             sharedNode.reset()
         }
         playerGraphLock.unlock()
+        if sharedNode != nil {
+            onPlaybackAECModeChanged?(false)
+        }
 
         handleToCancel?.cancel()
         if let replay = replaySeq {
@@ -947,6 +965,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
                 usingSharedAECEngine = true
                 playbackEngineLockedForGeneration = true
             }
+            onPlaybackAECModeChanged?(true)
             return shared.playerNode
         }
 
@@ -955,6 +974,7 @@ final class VoiceOutputEngine: @unchecked Sendable {
             usingSharedAECEngine = false
             playbackEngineLockedForGeneration = true
         }
+        onPlaybackAECModeChanged?(false)
 
         let needsRebuild = lock.withLock {
             engine == nil || playerNode == nil || abs(currentSampleRate - sampleRate) > 1.0

@@ -74,7 +74,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
     private let serialLock = DesktopActionSerialLock()
     private let lock = NSLock()
 
-    private var allowDesktopMode: Bool = false
+    private var allowDesktopMode: Bool = true
     private var activeDesktopGrantActive: Bool = false
     private var desktopPostureExecuting: Bool = false
     private var physicalYieldFlagged: Bool = false

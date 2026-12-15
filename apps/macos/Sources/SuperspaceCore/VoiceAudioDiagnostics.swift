@@ -25,18 +25,55 @@ public enum VoiceAudioDSP {
         return Float(min(max(normalized, 0.0), 1.0))
     }
 
-    /// Analyzes non-interleaved multi-channel Float32 pointers and returns the max RMS across channels + loudest channel index.
+    /// Selects the capture channel + RMS energy for a multi-channel input buffer.
+    ///
+    /// CRITICAL (macOS 9-channel VoiceProcessingIO):
+    /// When `isHardwareAECActive == true`, Channel 0 carries the hardware-AEC-cleaned microphone signal
+    /// while channels `1..8` carry raw/uncancelled mic-array or playback reference channels.
+    /// We MUST ALWAYS pin capture and RMS metering strictly to Channel 0 when hardware AEC is active
+    /// so Ari's own speech cancellation on Channel 0 NEVER causes channel-hopping to an uncancelled channel!
+    public static func selectCaptureChannel(
+        channelRMS: [Float],
+        isHardwareAECActive: Bool,
+        previousChannel: Int = 0
+    ) -> ChannelEnergyAnalysis {
+        guard !channelRMS.isEmpty else {
+            return ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
+        }
+        if isHardwareAECActive {
+            return ChannelEnergyAnalysis(normalizedRMS: max(0, min(1, channelRMS[0])), activeChannel: 0)
+        }
+        var bestRMS: Float = 0
+        var bestChannel = 0
+        for (idx, rms) in channelRMS.enumerated() {
+            if rms > bestRMS {
+                bestRMS = rms
+                bestChannel = idx
+            }
+        }
+        let clampedRMS = max(0, min(1, bestRMS))
+        if clampedRMS > 0.005 {
+            return ChannelEnergyAnalysis(normalizedRMS: clampedRMS, activeChannel: bestChannel)
+        }
+        let safePrev = max(0, min(previousChannel, channelRMS.count - 1))
+        return ChannelEnergyAnalysis(normalizedRMS: clampedRMS, activeChannel: safePrev)
+    }
+
+    /// Analyzes non-interleaved multi-channel Float32 pointers.
+    /// When `pinToChannelZero == true` (hardware AEC active), strictly measures ONLY Channel 0.
     public static func analyzeFloat32(
         channelPointers: [UnsafePointer<Float>],
-        frameCount: Int
+        frameCount: Int,
+        pinToChannelZero: Bool = false
     ) -> ChannelEnergyAnalysis {
         guard frameCount > 0, !channelPointers.isEmpty else {
             return ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
         }
+        let limit = pinToChannelZero ? 1 : channelPointers.count
         var bestRMS: Double = 0
         var bestChannel = 0
         let invCount = 1.0 / Double(frameCount)
-        for ch in 0..<channelPointers.count {
+        for ch in 0..<limit {
             let ptr = channelPointers[ch]
             var sumSq: Double = 0
             for i in 0..<frameCount {
@@ -50,17 +87,28 @@ public enum VoiceAudioDSP {
             }
         }
         let level = normalizedRMS(fromLinearRMS: bestRMS)
-        return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: level > 0 ? bestChannel : 0)
+        return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: (pinToChannelZero || level == 0) ? 0 : bestChannel)
     }
 
-    /// Analyzes interleaved multi-channel Float32 samples and returns the max RMS across channels + loudest channel index.
+    /// Analyzes interleaved multi-channel Float32 samples.
+    /// When `pinToChannelZero == true` (hardware AEC active), strictly measures ONLY Channel 0.
     public static func analyzeInterleavedFloat32(
         _ samples: UnsafePointer<Float>,
         frameCount: Int,
-        channelCount: Int
+        channelCount: Int,
+        pinToChannelZero: Bool = false
     ) -> ChannelEnergyAnalysis {
         guard frameCount > 0, channelCount > 0 else {
             return ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
+        }
+        if pinToChannelZero {
+            var sumSq: Double = 0
+            for frame in 0..<frameCount {
+                let s = Double(samples[frame * channelCount])
+                sumSq += s * s
+            }
+            let level = normalizedRMS(fromLinearRMS: sqrt(sumSq / Double(frameCount)))
+            return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: 0)
         }
         var sumSq = Array(repeating: 0.0, count: channelCount)
         for frame in 0..<frameCount {
@@ -73,19 +121,21 @@ public enum VoiceAudioDSP {
         return finishChannelSums(sumSq, frameCount: frameCount)
     }
 
-    /// Analyzes non-interleaved multi-channel Int16 pointers and returns max RMS across channels + loudest channel index.
+    /// Analyzes non-interleaved multi-channel Int16 pointers.
     public static func analyzeInt16(
         channelPointers: [UnsafePointer<Int16>],
-        frameCount: Int
+        frameCount: Int,
+        pinToChannelZero: Bool = false
     ) -> ChannelEnergyAnalysis {
         guard frameCount > 0, !channelPointers.isEmpty else {
             return ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
         }
+        let limit = pinToChannelZero ? 1 : channelPointers.count
         var bestRMS: Double = 0
         var bestChannel = 0
         let invScale = 1.0 / 32768.0
         let invCount = 1.0 / Double(frameCount)
-        for ch in 0..<channelPointers.count {
+        for ch in 0..<limit {
             let ptr = channelPointers[ch]
             var sumSq: Double = 0
             for i in 0..<frameCount {
@@ -99,19 +149,29 @@ public enum VoiceAudioDSP {
             }
         }
         let level = normalizedRMS(fromLinearRMS: bestRMS)
-        return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: level > 0 ? bestChannel : 0)
+        return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: (pinToChannelZero || level == 0) ? 0 : bestChannel)
     }
 
-    /// Analyzes interleaved multi-channel Int16 samples and returns max RMS across channels + loudest channel index.
+    /// Analyzes interleaved multi-channel Int16 samples.
     public static func analyzeInterleavedInt16(
         _ samples: UnsafePointer<Int16>,
         frameCount: Int,
-        channelCount: Int
+        channelCount: Int,
+        pinToChannelZero: Bool = false
     ) -> ChannelEnergyAnalysis {
         guard frameCount > 0, channelCount > 0 else {
             return ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
         }
         let invScale = 1.0 / 32768.0
+        if pinToChannelZero {
+            var sumSq: Double = 0
+            for frame in 0..<frameCount {
+                let s = Double(samples[frame * channelCount]) * invScale
+                sumSq += s * s
+            }
+            let level = normalizedRMS(fromLinearRMS: sqrt(sumSq / Double(frameCount)))
+            return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: 0)
+        }
         var sumSq = Array(repeating: 0.0, count: channelCount)
         for frame in 0..<frameCount {
             let base = frame * channelCount
@@ -123,19 +183,21 @@ public enum VoiceAudioDSP {
         return finishChannelSums(sumSq, frameCount: frameCount)
     }
 
-    /// Analyzes non-interleaved multi-channel Int32 pointers and returns max RMS across channels + loudest channel index.
+    /// Analyzes non-interleaved multi-channel Int32 pointers.
     public static func analyzeInt32(
         channelPointers: [UnsafePointer<Int32>],
-        frameCount: Int
+        frameCount: Int,
+        pinToChannelZero: Bool = false
     ) -> ChannelEnergyAnalysis {
         guard frameCount > 0, !channelPointers.isEmpty else {
             return ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
         }
+        let limit = pinToChannelZero ? 1 : channelPointers.count
         var bestRMS: Double = 0
         var bestChannel = 0
         let invScale = 1.0 / 2_147_483_648.0
         let invCount = 1.0 / Double(frameCount)
-        for ch in 0..<channelPointers.count {
+        for ch in 0..<limit {
             let ptr = channelPointers[ch]
             var sumSq: Double = 0
             for i in 0..<frameCount {
@@ -149,19 +211,29 @@ public enum VoiceAudioDSP {
             }
         }
         let level = normalizedRMS(fromLinearRMS: bestRMS)
-        return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: level > 0 ? bestChannel : 0)
+        return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: (pinToChannelZero || level == 0) ? 0 : bestChannel)
     }
 
-    /// Analyzes interleaved multi-channel Int32 samples and returns max RMS across channels + loudest channel index.
+    /// Analyzes interleaved multi-channel Int32 samples.
     public static func analyzeInterleavedInt32(
         _ samples: UnsafePointer<Int32>,
         frameCount: Int,
-        channelCount: Int
+        channelCount: Int,
+        pinToChannelZero: Bool = false
     ) -> ChannelEnergyAnalysis {
         guard frameCount > 0, channelCount > 0 else {
             return ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
         }
         let invScale = 1.0 / 2_147_483_648.0
+        if pinToChannelZero {
+            var sumSq: Double = 0
+            for frame in 0..<frameCount {
+                let s = Double(samples[frame * channelCount]) * invScale
+                sumSq += s * s
+            }
+            let level = normalizedRMS(fromLinearRMS: sqrt(sumSq / Double(frameCount)))
+            return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: 0)
+        }
         var sumSq = Array(repeating: 0.0, count: channelCount)
         for frame in 0..<frameCount {
             let base = frame * channelCount
@@ -174,14 +246,19 @@ public enum VoiceAudioDSP {
     }
 
     /// Pure-Swift array overload for unit testing non-interleaved Float32 channel buffers.
-    public static func analyzeFloat32Channels(_ channels: [[Float]]) -> ChannelEnergyAnalysis {
+    public static func analyzeFloat32Channels(
+        _ channels: [[Float]],
+        pinToChannelZero: Bool = false
+    ) -> ChannelEnergyAnalysis {
         guard let frameCount = channels.first?.count, frameCount > 0 else {
             return ChannelEnergyAnalysis(normalizedRMS: 0, activeChannel: 0)
         }
+        let limit = pinToChannelZero ? 1 : channels.count
         var bestRMS: Double = 0
         var bestChannel = 0
         let invCount = 1.0 / Double(frameCount)
-        for (ch, samples) in channels.enumerated() {
+        for ch in 0..<limit {
+            let samples = channels[ch]
             let count = min(frameCount, samples.count)
             guard count > 0 else { continue }
             var sumSq: Double = 0
@@ -196,7 +273,7 @@ public enum VoiceAudioDSP {
             }
         }
         let level = normalizedRMS(fromLinearRMS: bestRMS)
-        return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: level > 0 ? bestChannel : 0)
+        return ChannelEnergyAnalysis(normalizedRMS: level, activeChannel: (pinToChannelZero || level == 0) ? 0 : bestChannel)
     }
 
     /// Pure-Swift array overload for unit testing interleaved Float32 samples.
@@ -360,17 +437,18 @@ public enum VoiceAudioDSP {
 }
 
 /// Deterministic CoreAudio configuration-change & VoiceProcessingIO recycle guard.
-/// Breaks macOS `VoiceProcessingIO` 0.35s infinite config-change loops by disabling Hardware AEC
-/// on the 2nd recycle within 5s and hard-capping consecutive recycles (max 3 in 8s).
+/// Tolerates 1–2 benign macOS VPIO startup config notifications without prematurely disabling Hardware AEC,
+/// while breaking genuine rapid recycle loops (>= 3 within 4s) and hard-capping runaway flaps (> 4 in 8s).
 public struct VoiceConfigChangeGuard: Equatable, Sendable {
     public enum Decision: Equatable, Sendable {
         case recycle(enableHardwareAEC: Bool)
         case abort(message: String)
     }
 
-    public static let aecLoopWindowSeconds: Double = 5.0
+    public static let aecLoopWindowSeconds: Double = 4.0
+    public static let aecLoopDisableCount: Int = 3
     public static let recycleCapWindowSeconds: Double = 8.0
-    public static let maxConsecutiveRecyclesInWindow: Int = 3
+    public static let maxConsecutiveRecyclesInWindow: Int = 4
     public static let deviceFlapErrorMessage: String = "Audio device kept changing — tap mic to retry"
 
     public private(set) var recycleTimes: [Double] = []
@@ -391,14 +469,102 @@ public struct VoiceConfigChangeGuard: Equatable, Sendable {
         recycleTimes.removeAll { (now - $0) > Self.recycleCapWindowSeconds }
         recycleTimes.append(now)
 
-        let recent5sCount = recycleTimes.filter { (now - $0) <= Self.aecLoopWindowSeconds }.count
-        let shouldDisableAEC = aecDisabledForSession || (isHardwareAECActive && recent5sCount > 1)
+        let recentLoopCount = recycleTimes.filter { (now - $0) <= Self.aecLoopWindowSeconds }.count
+        let shouldDisableAEC = aecDisabledForSession || (isHardwareAECActive && recentLoopCount >= Self.aecLoopDisableCount)
 
         if recycleTimes.count > Self.maxConsecutiveRecyclesInWindow {
             return (.abort(message: Self.deviceFlapErrorMessage), shouldDisableAEC)
         }
 
         return (.recycle(enableHardwareAEC: !shouldDisableAEC), shouldDisableAEC)
+    }
+}
+
+/// Fail-closed classifier for spoken utterances arriving while a runtime approval card is pending in Voice Mode.
+///
+/// HARD SECURITY INVARIANT:
+/// - Spoken approval attempts (`"yes"`, `"allow"`, `"approve"`, `"ok"`, `"sure"`, `"go ahead"`, etc.)
+///   ALWAYS classify as `.approvalAttempt` and NEVER grant permission automatically.
+/// - Explicit declines (`"no"`, `"deny"`, `"cancel"`, `"stop"`, `"reject"`, `"never mind"`, etc.)
+///   classify as `.decline` (fail-closed safe to deny).
+/// - Conversational questions or redirects (e.g. `"why can't you change yourself to super mode"`)
+///   classify as `.followUpMessage(trimmed)` (fail-closed safe to deny with user feedback so the agent
+///   unblocks and answers immediately without ever executing the unapproved action).
+public enum VoicePendingApprovalClassifier {
+    public enum Intent: Equatable, Sendable {
+        case approvalAttempt
+        case decline
+        case followUpMessage(String)
+    }
+
+    private static let declinePhrases: Set<String> = [
+        "no", "nope", "nah", "deny", "decline", "reject", "cancel", "stop", "abort",
+        "dont", "do not", "never mind", "nevermind", "skip", "dismiss", "no thanks",
+        "no thank you", "dont do that", "do not do that", "dont do it", "do not do it",
+        "dont allow", "do not allow", "no dont", "no deny", "no cancel", "no stop",
+        "deny it", "reject it", "cancel it", "cancel that", "stop that", "skip it"
+    ]
+
+    private static let approvalPhrases: Set<String> = [
+        "yes", "yep", "yeah", "yup", "ya", "ok", "okay", "sure", "fine", "alright", "all right",
+        "allow", "approve", "approved", "confirm", "confirmed", "accept", "accepted", "grant",
+        "permit", "authorize", "go ahead", "do it", "proceed", "continue", "go for it",
+        "sounds good", "allow it", "allow once", "allow always", "approve it", "confirm it",
+        "yes please", "yes allow", "yes approve", "yes do it", "yes go ahead", "ok allow",
+        "okay allow", "sure allow", "please allow", "please approve", "go ahead and allow"
+    ]
+
+    private static let approvalKeywords: Set<String> = [
+        "allow", "allowed", "approve", "approved", "permit", "grant", "authorize", "confirm", "accept"
+    ]
+
+    private static let declineLeadTokens: Set<String> = [
+        "no", "nope", "nah", "dont", "never", "deny", "decline", "reject", "cancel", "stop"
+    ]
+
+    public static func classify(_ utterance: String) -> Intent {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .followUpMessage("") }
+
+        let cleanedForNormalize = trimmed
+            .lowercased()
+            .replacingOccurrences(of: "’", with: "")
+            .replacingOccurrences(of: "'", with: "")
+        let tokens = cleanedForNormalize
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return .followUpMessage(trimmed) }
+
+        let normalized = tokens.joined(separator: " ")
+        let isQuestion = trimmed.hasSuffix("?") || [
+            "why", "what", "how", "where", "when", "who", "which", "can", "could", "would", "should"
+        ].contains(tokens[0])
+
+        // 1. Explicit decline/cancel (always fail-closed safe!)
+        if !isQuestion && tokens.count <= 5 {
+            if declinePhrases.contains(normalized) {
+                return .decline
+            }
+            if declineLeadTokens.contains(tokens[0]) && tokens.count <= 3 {
+                return .decline
+            }
+        }
+
+        // 2. Spoken approval attempts (HARD SECURITY INVARIANT: NEVER auto-approve!)
+        if !isQuestion && tokens.count <= 5 {
+            if approvalPhrases.contains(normalized) {
+                return .approvalAttempt
+            }
+            if tokens.contains(where: { approvalKeywords.contains($0) }) && !declineLeadTokens.contains(tokens[0]) {
+                return .approvalAttempt
+            }
+            if VoicePulseCommand.isDisallowedApprovalUtterance(trimmed) && !declineLeadTokens.contains(tokens[0]) {
+                return .approvalAttempt
+            }
+        }
+
+        // 3. Real conversational question / redirect -> fail-closed deny with user's exact utterance as feedback
+        return .followUpMessage(trimmed)
     }
 }
 

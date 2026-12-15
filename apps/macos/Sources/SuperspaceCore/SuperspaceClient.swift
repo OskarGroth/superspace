@@ -2021,6 +2021,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         mode: String? = nil,
         answers: [String: String]? = nil,
         cancel: Bool = false,
+        message: String? = nil,
         expectedRevision: String? = nil,
         ended: Bool? = nil
     ) {
@@ -2102,6 +2103,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                 if let mode, !mode.isEmpty { answerObj["mode"] = mode }
             } else if behavior == "deny" {
                 if cancel { answerObj["cancel"] = true }
+                if let cleanMsg = message?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanMsg.isEmpty {
+                    answerObj["message"] = cleanMsg
+                }
             } else if behavior == "answer" {
                 answerObj["answers"] = answers ?? [:]
             }
@@ -3865,6 +3869,82 @@ public final class SuperspaceClient: @unchecked Sendable {
             return DesktopGrantInfo.fromJSON(grantDict)
         }
         return DesktopGrantInfo.fromJSON(root)
+    }
+
+    /// Host-owned Embodied Desktop settings returned by `GET /api/desktop/settings`.
+    public struct DesktopSettingsInfo: Equatable, Sendable {
+        public let allowDesktopMode: Bool
+        public let mlxPointerEnabled: Bool
+        public let mlxPointerURL: String?
+
+        public init(allowDesktopMode: Bool, mlxPointerEnabled: Bool, mlxPointerURL: String?) {
+            self.allowDesktopMode = allowDesktopMode
+            self.mlxPointerEnabled = mlxPointerEnabled
+            self.mlxPointerURL = mlxPointerURL
+        }
+    }
+
+    /// Decodes a `GET /api/desktop/settings` payload.
+    public static func parseDesktopSettingsResponse(_ data: Data) -> DesktopSettingsInfo? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let allowDesktopMode = (root["allowDesktopMode"] as? Bool) ?? true
+        let mlxPointerEnabled = (root["mlxPointerEnabled"] as? Bool) ?? false
+        let rawUrl = (root["mlxPointerURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mlxPointerURL = (rawUrl?.isEmpty == false) ? rawUrl : nil
+        return DesktopSettingsInfo(
+            allowDesktopMode: allowDesktopMode,
+            mlxPointerEnabled: mlxPointerEnabled,
+            mlxPointerURL: mlxPointerURL
+        )
+    }
+
+    /// Fetches host-owned Embodied Desktop settings (`GET /api/desktop/settings`) so reconnecting
+    /// never overwrites the host's `allowDesktopMode` preference with stale client defaults.
+    public func fetchDesktopSettings(
+        expectedHostOrigin: String? = nil,
+        completion: @escaping @Sendable (DesktopSettingsInfo?) -> Void
+    ) {
+        Task { [weak self] in
+            guard let self else {
+                completion(nil)
+                return
+            }
+            let initialSnap = self.snapshotRequestContextWithHostGen()
+            guard Self.desktopStopTargetMatchesExpectedHost(
+                currentBaseURL: initialSnap.context.baseURL,
+                expectedHostOrigin: expectedHostOrigin
+            ) else {
+                completion(nil)
+                return
+            }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            let snap = self.snapshotRequestContextWithHostGen()
+            guard snap.hostGen == initialSnap.hostGen,
+                  Self.desktopStopTargetMatchesExpectedHost(
+                    currentBaseURL: snap.context.baseURL,
+                    expectedHostOrigin: expectedHostOrigin
+                  ),
+                  let url = URL(string: "/api/desktop/settings", relativeTo: snap.context.baseURL) else {
+                completion(nil)
+                return
+            }
+            let req = Self.makeAuthenticatedGet(url: url, context: snap.context)
+            do {
+                let (data, response) = try await snap.context.session.data(for: req)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(status), let parsed = Self.parseDesktopSettingsResponse(data) else {
+                    completion(nil)
+                    return
+                }
+                completion(parsed)
+            } catch {
+                completion(nil)
+            }
+        }
     }
 
     /// Decodes a `GET /api/desktop/status` response payload (`{ "connected": bool, "grants": [...] }`).
@@ -5823,7 +5903,11 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
         }
 
-        let inputSummary = summarizeRequestInput(inputDict)
+        let inputSummary = Self.summarizeRequestInput(
+            inputDict,
+            toolName: toolName,
+            description: description
+        )
 
         let questions: [PendingQuestion] = (dict["questions"] as? [[String: Any]] ?? []).compactMap { q in
             guard let qText = q["question"] as? String else { return nil }
@@ -5863,9 +5947,61 @@ public final class SuperspaceClient: @unchecked Sendable {
         )
     }
 
-    private func summarizeRequestInput(_ input: [String: Any]?) -> String {
+    public static func summarizeRequestInput(
+        _ input: [String: Any]?,
+        toolName: String? = nil,
+        description: String? = nil
+    ) -> String {
         guard let input, !input.isEmpty else { return "" }
-        let priorityKeys = ["command", "cmd", "file_path", "path", "pattern", "url", "description", "query", "prompt"]
+
+        let normalizedTool = (toolName ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "mcp__superspace__", with: "")
+
+        let cleanDesc = description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Clean human summary for Embodied Desktop grant & action requests (never dump raw `delegatable: 0` or UUID `deviceId`!)
+        if normalizedTool == "desktop_request_grant" || normalizedTool.hasSuffix("desktop_request_grant") {
+            if let reason = (input["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !reason.isEmpty {
+                if !cleanDesc.isEmpty && cleanDesc.localizedCaseInsensitiveContains(reason) {
+                    return ""
+                }
+                return reason.count > 260 ? String(reason.prefix(259)) + "…" : reason
+            }
+            if !cleanDesc.isEmpty {
+                return ""
+            }
+            let app = (input["appName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let posture = (input["posture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let parts = [app, posture].filter { !$0.isEmpty }
+            return parts.joined(separator: " · ")
+        }
+
+        if normalizedTool == "desktop_act" || normalizedTool.hasSuffix("desktop_act") {
+            if let actions = input["actions"] as? [[String: Any]], !actions.isEmpty {
+                let summaries = actions.prefix(3).compactMap { act -> String? in
+                    if let sum = (act["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !sum.isEmpty {
+                        return sum
+                    }
+                    if let type = (act["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !type.isEmpty {
+                        return type.replacingOccurrences(of: "_", with: " ")
+                    }
+                    return nil
+                }
+                if !summaries.isEmpty {
+                    let joined = summaries.joined(separator: " → ")
+                    return joined.count > 260 ? String(joined.prefix(259)) + "…" : joined
+                }
+            }
+            if let reason = (input["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                return reason.count > 260 ? String(reason.prefix(259)) + "…" : reason
+            }
+            return ""
+        }
+
+        let priorityKeys = ["command", "cmd", "file_path", "path", "pattern", "url", "description", "reason", "query", "prompt"]
         for k in priorityKeys {
             if let s = input[k] as? String {
                 let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5874,7 +6010,10 @@ public final class SuperspaceClient: @unchecked Sendable {
                 }
             }
         }
-        let pairs = input.keys.sorted().prefix(4).compactMap { k -> String? in
+        let noisyInternalKeys: Set<String> = ["deviceId", "delegatable", "bundleId", "grantId", "frameId", "pid", "windowId"]
+        let filteredKeys = input.keys.sorted().filter { !noisyInternalKeys.contains($0) }
+        let keysToUse = filteredKeys.isEmpty ? input.keys.sorted() : filteredKeys
+        let pairs = keysToUse.prefix(4).compactMap { k -> String? in
             guard let v = input[k] else { return nil }
             if let s = v as? String {
                 let t = s.trimmingCharacters(in: .whitespacesAndNewlines)

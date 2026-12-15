@@ -2077,14 +2077,22 @@ public enum SkyOverlayView {
             if let err = state.voiceModeErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
                 return err
             }
+            if let note = state.composerStatusNote?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !note.isEmpty,
+               state.elapsedTime < state.composerStatusExpiry {
+                return note
+            }
+            if !state.pendingRequests.isEmpty || state.livePendingCount > 0 {
+                return "Waiting for approval"
+            }
             if state.isSpeakingReply {
                 return "\(state.voiceReplyPersona.displayName) is speaking…"
             }
             if state.livePhase == "working" || state.livePhase == "starting" {
-                return "Thinking… tap orb to interrupt"
+                return "Thinking…"
             }
             if state.voiceModeMuted {
-                return "Muted · tap orb to listen"
+                return "Muted · tap orb"
             }
             if state.voiceRecording && !state.voiceCaptureActive {
                 let setup = state.voiceModeSetupStatus?.trimmingCharacters(in: .whitespacesAndNewlines)

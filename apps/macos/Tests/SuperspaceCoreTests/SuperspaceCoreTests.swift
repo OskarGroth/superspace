@@ -16138,29 +16138,35 @@ final class SuperspaceCoreTests: XCTestCase {
             enGB
         )
 
-        // 5. VPIO / CoreAudio config-change recycle guard breaks 0.35s loops & caps runaway flaps
+        // 5. VPIO / CoreAudio config-change recycle guard tolerates 1–2 benign VPIO bring-ups,
+        //    disables AEC on 3rd rapid recycle within 4s, and hard-aborts runaway flaps (> 4 in 8s)
         var guardState = VoiceConfigChangeGuard()
         let r1 = guardState.evaluateRecycle(at: 10.0, isHardwareAECActive: true, aecDisabledForSession: false)
         XCTAssertEqual(r1.decision, .recycle(enableHardwareAEC: true))
         XCTAssertFalse(r1.disableAECForSession)
 
-        // 2nd config change within 5s while Hardware AEC is active MUST disable AEC!
+        // 2nd benign VPIO startup notification within 4s still keeps Hardware AEC enabled
         let r2 = guardState.evaluateRecycle(at: 10.4, isHardwareAECActive: true, aecDisabledForSession: r1.disableAECForSession)
-        XCTAssertEqual(r2.decision, .recycle(enableHardwareAEC: false))
-        XCTAssertTrue(r2.disableAECForSession)
+        XCTAssertEqual(r2.decision, .recycle(enableHardwareAEC: true))
+        XCTAssertFalse(r2.disableAECForSession)
 
-        // 3rd config change stays within cap (3 in 8s) with AEC disabled
-        let r3 = guardState.evaluateRecycle(at: 11.2, isHardwareAECActive: false, aecDisabledForSession: r2.disableAECForSession)
+        // 3rd rapid config change within 4s while Hardware AEC is active MUST disable AEC!
+        let r3 = guardState.evaluateRecycle(at: 11.0, isHardwareAECActive: true, aecDisabledForSession: r2.disableAECForSession)
         XCTAssertEqual(r3.decision, .recycle(enableHardwareAEC: false))
         XCTAssertTrue(r3.disableAECForSession)
 
-        // 4th config change within 8s aborts cleanly with honest user message (never spins infinitely!)
-        let r4 = guardState.evaluateRecycle(at: 12.0, isHardwareAECActive: false, aecDisabledForSession: r3.disableAECForSession)
-        XCTAssertEqual(r4.decision, .abort(message: VoiceConfigChangeGuard.deviceFlapErrorMessage))
+        // 4th config change stays within cap (4 in 8s) with AEC disabled
+        let r4 = guardState.evaluateRecycle(at: 11.6, isHardwareAECActive: false, aecDisabledForSession: r3.disableAECForSession)
+        XCTAssertEqual(r4.decision, .recycle(enableHardwareAEC: false))
+        XCTAssertTrue(r4.disableAECForSession)
+
+        // 5th config change within 8s aborts cleanly with honest user message (never spins infinitely!)
+        let r5 = guardState.evaluateRecycle(at: 12.2, isHardwareAECActive: false, aecDisabledForSession: r4.disableAECForSession)
+        XCTAssertEqual(r5.decision, .abort(message: VoiceConfigChangeGuard.deviceFlapErrorMessage))
 
         // After 8s quiet window, counter prunes cleanly (while honoring session AEC fallback)
-        let r5 = guardState.evaluateRecycle(at: 25.0, isHardwareAECActive: false, aecDisabledForSession: true)
-        XCTAssertEqual(r5.decision, .recycle(enableHardwareAEC: false))
+        let r6 = guardState.evaluateRecycle(at: 25.0, isHardwareAECActive: false, aecDisabledForSession: true)
+        XCTAssertEqual(r6.decision, .recycle(enableHardwareAEC: false))
 
         // 6. Dead-tap 2.0s watchdog & cumulative 2.0s (>= 0.08) AEC-silent-ASR self-healing
         XCTAssertEqual(
@@ -16369,5 +16375,129 @@ final class SuperspaceCoreTests: XCTestCase {
             compactNeedsText,
             "Needs-you whisper must fit inside 320pt Ambient Sky pill with zero ellipsis (width=\(compactNeedsW))"
         )
+    }
+
+    func testVPIO9ChannelPinPendingApprovalClassifierPillPriorityAndDesktopGrantSummary() throws {
+        // 1. 9-channel macOS VoiceProcessingIO ALWAYS pins capture & RMS strictly to Channel 0
+        //    even when channels 1..8 carry loud uncancelled speaker echo (0.95 RMS)!
+        let vpio9ChannelRMS: [Float] = [0.02, 0.95, 0.92, 0.88, 0.91, 0.94, 0.89, 0.90, 0.93]
+        let vpioPinned = VoiceAudioDSP.selectCaptureChannel(
+            channelRMS: vpio9ChannelRMS,
+            isHardwareAECActive: true,
+            previousChannel: 4
+        )
+        XCTAssertEqual(vpioPinned.activeChannel, 0, "Hardware AEC (9-ch VPIO) must ALWAYS pin to Channel 0")
+        XCTAssertEqual(vpioPinned.normalizedRMS, 0.02, accuracy: 0.0001, "Uncancelled channels 1..8 must never drive RMS under Hardware AEC")
+
+        // Also verify raw Float32 9-channel buffer analysis with pinToChannelZero == true
+        let quietCh0 = Array(repeating: Float(0), count: 256)
+        let loudEcho = (0..<256).map { Float(sin(Double($0) * 0.2) * 0.85) }
+        var nineChBuffers = [quietCh0]
+        for _ in 1..<9 { nineChBuffers.append(loudEcho) }
+        let pinnedAnalysis = VoiceAudioDSP.analyzeFloat32Channels(nineChBuffers, pinToChannelZero: true)
+        XCTAssertEqual(pinnedAnalysis.activeChannel, 0)
+        XCTAssertEqual(pinnedAnalysis.normalizedRMS, 0, "Quiet AEC-cleaned Channel 0 must stay 0 RMS even when channels 1..8 are booming")
+
+        // Without Hardware AEC (e.g. plain multi-channel USB interface), selectCaptureChannel picks the loudest channel
+        let plainSelected = VoiceAudioDSP.selectCaptureChannel(
+            channelRMS: vpio9ChannelRMS,
+            isHardwareAECActive: false,
+            previousChannel: 0
+        )
+        XCTAssertEqual(plainSelected.activeChannel, 1)
+        XCTAssertEqual(plainSelected.normalizedRMS, 0.95, accuracy: 0.0001)
+
+        // 2. VoicePendingApprovalClassifier: strictly FAIL-CLOSED
+        //    Approval attempts NEVER approve; declines deny cleanly; real questions/redirects return followUpMessage
+        for phrase in ["yes", "allow", "approve", "ok", "okay", "sure", "go ahead", "do it", "confirm", "accept", "yep", "yeah", "please allow"] {
+            XCTAssertEqual(
+                VoicePendingApprovalClassifier.classify(phrase),
+                .approvalAttempt,
+                "'\(phrase)' must classify as .approvalAttempt (never auto-approve!)"
+            )
+        }
+        for phrase in ["no", "deny", "cancel", "stop", "reject", "never mind", "don't", "nope", "no don't allow"] {
+            XCTAssertEqual(
+                VoicePendingApprovalClassifier.classify(phrase),
+                .decline,
+                "'\(phrase)' must classify as .decline (fail-closed)"
+            )
+        }
+        XCTAssertEqual(
+            VoicePendingApprovalClassifier.classify("why can't you change yourself to super mode"),
+            .followUpMessage("why can't you change yourself to super mode")
+        )
+        XCTAssertEqual(
+            VoicePendingApprovalClassifier.classify("wait, check Notes instead"),
+            .followUpMessage("wait, check Notes instead")
+        )
+
+        // 3. Ambient Floating Sky Voice Mode pill placeholder priority & zero clipping
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.voiceModeActive = true
+        state.livePhase = "working"
+        XCTAssertEqual(SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 1.0), "Thinking…")
+
+        // Pending request takes precedence over working -> concise "Waiting for approval"
+        state.livePendingCount = 1
+        XCTAssertEqual(SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 1.0), "Waiting for approval")
+
+        // Unexpired composerStatusNote surfaces directly above working / pending states!
+        state.elapsedTime = 10.0
+        state.composerStatusNote = "Tap Allow on screen to confirm"
+        state.composerStatusExpiry = 13.5
+        XCTAssertEqual(SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 1.0), "Tap Allow on screen to confirm")
+
+        // Expired note falls back to "Waiting for approval"
+        state.elapsedTime = 15.0
+        XCTAssertEqual(SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 1.0), "Waiting for approval")
+
+        // Muted shows concise "Muted · tap orb"
+        state.livePendingCount = 0
+        state.livePhase = "idle"
+        state.voiceModeMuted = true
+        XCTAssertEqual(SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 1.0), "Muted · tap orb")
+
+        // 4. Clean desktop_request_grant / desktop_act inputSummary (no raw delegatable: 0 or UUID deviceId)
+        let noisyGrantInput: [String: Any] = [
+            "appName": "Safari",
+            "bundleId": "com.apple.Safari",
+            "delegatable": 0,
+            "deviceId": "mac-620d7549-6cc5-42",
+            "posture": "guide"
+        ]
+        let grantSummaryWithDesc = SuperspaceClient.summarizeRequestInput(
+            noisyGrantInput,
+            toolName: "mcp__superspace__desktop_request_grant",
+            description: "Allow Safari Guide"
+        )
+        XCTAssertEqual(grantSummaryWithDesc, "", "desktop_request_grant should not dump raw internal keys when description is already clean")
+        XCTAssertFalse(grantSummaryWithDesc.contains("delegatable"))
+        XCTAssertFalse(grantSummaryWithDesc.contains("deviceId"))
+
+        let grantWithReason = SuperspaceClient.summarizeRequestInput(
+            noisyGrantInput.merging(["reason": "Open the staging PR tab in Safari"]) { _, new in new },
+            toolName: "desktop_request_grant",
+            description: "Allow Safari Guide"
+        )
+        XCTAssertEqual(grantWithReason, "Open the staging PR tab in Safari")
+
+        let actSummary = SuperspaceClient.summarizeRequestInput(
+            [
+                "deviceId": "mac-620d7549-6cc5-42",
+                "grantId": "grant-123",
+                "actions": [["type": "el_press", "summary": "Click Merge button"]]
+            ],
+            toolName: "mcp__superspace__desktop_act",
+            description: nil
+        )
+        XCTAssertEqual(actSummary, "Click Merge button")
+
+        // DesktopSettingsInfo JSON parsing (used to sync FROM host on connect)
+        let settingsJSON = Data(#"{"allowDesktopMode":true,"mlxPointerEnabled":true,"mlxPointerURL":"http://127.0.0.1:8123"}"#.utf8)
+        let parsedSettings = try XCTUnwrap(SuperspaceClient.parseDesktopSettingsResponse(settingsJSON))
+        XCTAssertTrue(parsedSettings.allowDesktopMode)
+        XCTAssertTrue(parsedSettings.mlxPointerEnabled)
+        XCTAssertEqual(parsedSettings.mlxPointerURL, "http://127.0.0.1:8123")
     }
 }

@@ -337,12 +337,12 @@ final class DesktopPhase3Tests: XCTestCase {
 
     // MARK: - 6. AppPreferences.allowDesktopMode Default, Backwards-Compat Decode & Settings Row
 
-    func testAppPreferencesAllowDesktopModeDefaultsFalseAndRoundTrips() throws {
-        // Fresh default MUST be false (fail-closed opt-in)
+    func testAppPreferencesAllowDesktopModeDefaultsTrueAndRoundTrips() throws {
+        // Fresh default is true (hard denylist + Touch ID destructive gates + Physical Yield/Double-Esc always remain enforced)
         let fresh = AppPreferences()
-        XCTAssertFalse(fresh.allowDesktopMode)
+        XCTAssertTrue(fresh.allowDesktopMode)
 
-        // Legacy JSON missing `allowDesktopMode` MUST decode cleanly as false
+        // Legacy JSON missing `allowDesktopMode` decodes cleanly as true
         let legacyJSON = """
         {
           "lightMode": true,
@@ -350,22 +350,22 @@ final class DesktopPhase3Tests: XCTestCase {
         }
         """
         let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: Data(legacyJSON.utf8))
-        XCTAssertFalse(decodedLegacy.allowDesktopMode)
+        XCTAssertTrue(decodedLegacy.allowDesktopMode)
         XCTAssertTrue(decodedLegacy.lightMode)
 
-        // Round-trip `allowDesktopMode: true`
-        var optedIn = AppPreferences()
-        optedIn.allowDesktopMode = true
-        let encoded = try JSONEncoder().encode(optedIn)
-        let decodedOptedIn = try JSONDecoder().decode(AppPreferences.self, from: encoded)
-        XCTAssertTrue(decodedOptedIn.allowDesktopMode)
+        // Round-trip explicit `allowDesktopMode: false` opt-out
+        var optedOut = AppPreferences()
+        optedOut.allowDesktopMode = false
+        let encoded = try JSONEncoder().encode(optedOut)
+        let decodedOptedOut = try JSONDecoder().decode(AppPreferences.self, from: encoded)
+        XCTAssertFalse(decodedOptedOut.allowDesktopMode)
 
         // WorkspaceState preference sync round-trip
         let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
-        XCTAssertFalse(state.allowDesktopMode)
-        state.applyPreferences(decodedOptedIn, immediate: true)
         XCTAssertTrue(state.allowDesktopMode)
-        XCTAssertTrue(state.currentPreferences.allowDesktopMode)
+        state.applyPreferences(decodedOptedOut, immediate: true)
+        XCTAssertFalse(state.allowDesktopMode)
+        XCTAssertFalse(state.currentPreferences.allowDesktopMode)
 
         // SettingsSurfaceView exposes "Allow Desktop Mode" under Safety & Host
         let hostRows = SettingsSurfaceView.filteredRows(category: .host, query: "")
