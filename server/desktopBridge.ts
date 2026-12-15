@@ -64,6 +64,7 @@ import {
 } from './desktopGrants.ts';
 import {
   DEFAULT_GROUNDING_TOLERANCE_PT,
+  convertImageCoordsToPointSpace,
   queryLocalMlxPointer,
   sanitizePointInstruction,
   verifyGroundingWithinTolerance,
@@ -534,10 +535,15 @@ function parseTargetInfo(raw: unknown, deviceId: string): DesktopTargetInfo | nu
   };
 }
 
-function resolveResultImage(raw: Record<string, unknown>, fence?: DesktopFrameFence): ToolAnswerImage | undefined {
+function resolveResultImage(
+  raw: Record<string, unknown>,
+  fence?: DesktopFrameFence,
+  opts?: { allowImagePath?: boolean },
+): ToolAnswerImage | undefined {
+  const allowImagePath = opts?.allowImagePath !== false;
   const width = typeof raw.imageWidth === 'number' && Number.isFinite(raw.imageWidth) && raw.imageWidth > 0 ? raw.imageWidth : undefined;
   const height = typeof raw.imageHeight === 'number' && Number.isFinite(raw.imageHeight) && raw.imageHeight > 0 ? raw.imageHeight : undefined;
-  if (typeof raw.imagePath === 'string' && raw.imagePath.length > 0) {
+  if (allowImagePath && typeof raw.imagePath === 'string' && raw.imagePath.length > 0) {
     return consumeEphemeralImageFile(raw.imagePath, raw.imageMimeType, {
       frameId: fence?.frameId,
       width,
@@ -552,7 +558,9 @@ function resolveResultImage(raw: Record<string, unknown>, fence?: DesktopFrameFe
     const mimeType: ToolAnswerImageMimeType =
       typeof raw.imageMimeType === 'string' && ALLOWED_IMAGE_MIMES.has(raw.imageMimeType as ToolAnswerImageMimeType)
         ? (raw.imageMimeType as ToolAnswerImageMimeType)
-        : 'image/png';
+        : typeof raw.mimeType === 'string' && ALLOWED_IMAGE_MIMES.has(raw.mimeType as ToolAnswerImageMimeType)
+          ? (raw.mimeType as ToolAnswerImageMimeType)
+          : 'image/png';
     const imgs = sanitizeToolAnswerImages([
       {
         mimeType,
@@ -1039,12 +1047,13 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
 
   async observe(params: DesktopBridgeObserveParams): Promise<DesktopBridgeObserveResult> {
     const client = this.requireClient(params.deviceId);
+    const allowImagePath = client.transport === 'unix';
     const raw = await this.rpc(client, 'observe', params, this.rpcTimeoutMs);
     const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
     try {
       const fence = parseFence(obj.fence, client.deviceId);
       const elements = parseElements(obj.elements);
-      const image = resolveResultImage(obj, fence);
+      const image = resolveResultImage(obj, fence, { allowImagePath });
       const omittedReason = typeof obj.omittedReason === 'string' && obj.omittedReason.trim() ? obj.omittedReason.trim() : undefined;
       const deicticContext = sanitizeDeicticContext(obj.deicticContext);
       const yieldFields = parsePhysicalYieldFields(obj);
@@ -1057,13 +1066,14 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
         ...yieldFields,
       };
     } catch (err) {
-      discardEphemeralImageFile(obj.imagePath);
+      if (allowImagePath) discardEphemeralImageFile(obj.imagePath);
       throw err;
     }
   }
 
   async act(params: DesktopBridgeActParams): Promise<DesktopBridgeActResult> {
     const client = this.requireClient(params.deviceId);
+    const allowImagePath = client.transport === 'unix';
     const raw = await this.rpc(client, 'act', params, this.actTimeoutMs);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new DesktopControlError(502, 'Desktop client returned an invalid act response.', 'invalid_act_ack');
@@ -1071,7 +1081,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     const obj = raw as Record<string, unknown>;
     const rawExecuted = obj.executedCount;
     if (typeof rawExecuted !== 'number' || !Number.isInteger(rawExecuted) || rawExecuted < 0) {
-      discardEphemeralImageFile(obj.imagePath);
+      if (allowImagePath) discardEphemeralImageFile(obj.imagePath);
       throw new DesktopControlError(
         502,
         'Desktop client act response omitted a valid non-negative integer executedCount acknowledgement.',
@@ -1081,7 +1091,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
     try {
       const fence = obj.fence !== undefined ? parseFence(obj.fence, client.deviceId) : undefined;
       const elements = obj.elements !== undefined ? parseElements(obj.elements) : undefined;
-      const image = resolveResultImage(obj, fence);
+      const image = resolveResultImage(obj, fence, { allowImagePath });
       const summaries = Array.isArray(obj.summaries)
         ? obj.summaries.filter((s): s is string => typeof s === 'string')
         : [];
@@ -1105,7 +1115,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
         ...yieldFields,
       };
     } catch (err) {
-      discardEphemeralImageFile(obj.imagePath);
+      if (allowImagePath) discardEphemeralImageFile(obj.imagePath);
       throw err;
     }
   }
@@ -1161,6 +1171,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
 
   async peek(params: DesktopBridgePeekParams): Promise<DesktopBridgePeekResult> {
     const client = this.requireClient(params.deviceId);
+    const allowImagePath = client.transport === 'unix';
     const maxBytes =
       typeof params.maxBytes === 'number' && Number.isFinite(params.maxBytes)
         ? Math.max(1024, Math.min(DEFAULT_PEEK_MAX_BYTES, Math.round(params.maxBytes)))
@@ -1193,7 +1204,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
       const rawMime = obj.mimeType ?? obj.imageMimeType ?? 'image/jpeg';
 
       let img: ToolAnswerImage | undefined;
-      if (typeof obj.imagePath === 'string' && obj.imagePath.length > 0) {
+      if (allowImagePath && typeof obj.imagePath === 'string' && obj.imagePath.length > 0) {
         img = consumeEphemeralImageFile(obj.imagePath, rawMime, { frameId, width, height });
       } else if (typeof obj.imageBase64 === 'string' && obj.imageBase64.length > 0) {
         const mimeType: ToolAnswerImageMimeType =
@@ -1223,7 +1234,7 @@ export class DesktopBridgeServer implements DesktopBridgeDriver {
         ...(height !== undefined ? { height } : {}),
       };
     } catch (err) {
-      discardEphemeralImageFile(obj.imagePath);
+      if (allowImagePath) discardEphemeralImageFile(obj.imagePath);
       throw err;
     }
   }
@@ -2930,8 +2941,10 @@ export class DesktopAgentController {
           }
 
           this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
+          // Convert MLX image pixel coordinates into window-local / AX logical point coordinates using scaleFactor.
+          const pointCoords = convertImageCoordsToPointSpace(predicted, obs.fence.scaleFactor);
           const verification = verifyGroundingWithinTolerance(
-            predicted,
+            pointCoords,
             observedElements,
             DEFAULT_GROUNDING_TOLERANCE_PT,
           );
@@ -2940,8 +2953,8 @@ export class DesktopAgentController {
             ok: true,
             grantId: grant.id,
             frameId: obs.fence.frameId,
-            x: predicted.x,
-            y: predicted.y,
+            x: pointCoords.x,
+            y: pointCoords.y,
             confidence: predicted.confidence,
             source: 'mlx_pointer',
             ...(predicted.label ? { label: predicted.label } : {}),
@@ -3027,17 +3040,22 @@ export class DesktopAgentController {
 
     this.grants.assertGrantById(grant.id, sessionId, this.nowFn());
 
-    const cachedElements =
-      observedElements ??
-      (() => {
-        const cached = this.getCachedObservation(sessionId, grant.id);
-        return cached ? [...cached.byN.values()] : [];
-      })();
+    // Strictly match cached AX elements to the exact frameId returned by native point grounding!
+    const matchedFrameElements = (() => {
+      if (observedElements && observedFrameId === nativeRes.frameId) {
+        return observedElements;
+      }
+      const cached = this.getCachedObservation(sessionId, grant.id);
+      if (cached && cached.frameId === nativeRes.frameId) {
+        return [...cached.byN.values()];
+      }
+      return [];
+    })();
     const verification =
-      cachedElements.length > 0
+      matchedFrameElements.length > 0
         ? verifyGroundingWithinTolerance(
             { x: nativeRes.x, y: nativeRes.y },
-            cachedElements,
+            matchedFrameElements,
             DEFAULT_GROUNDING_TOLERANCE_PT,
           )
         : undefined;

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
+import { connect as connectUnix } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +21,7 @@ import {
 } from '../server/desktopBridge.ts';
 import { DesktopGrantStore } from '../server/desktopGrants.ts';
 import {
+  convertImageCoordsToPointSpace,
   queryLocalMlxPointer,
   validateLoopbackPointerURL,
   verifyGroundingWithinTolerance,
@@ -207,7 +209,8 @@ describe('Phase 4: desktop_point tool registration, MLX lane + 16pt verification
         return;
       }
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ x: 145, y: 215, confidence: 0.96, label: 'Save' }));
+      // Returns 2x Retina pixel coordinates (290, 430) -> maps to (145, 215) in AX points at scaleFactor=2
+      res.end(JSON.stringify({ x: 290, y: 430, confidence: 0.96, label: 'Save' }));
     });
     await new Promise<void>((resolve) => mlxSrv.listen(0, '127.0.0.1', () => resolve()));
     const addr = mlxSrv.address();
@@ -270,7 +273,7 @@ describe('Phase 4: desktop_point tool registration, MLX lane + 16pt verification
 
       const controller = new DesktopAgentController({ grants, bridge });
 
-      // 1. MLX enabled & reachable -> uses mlx_pointer + 16pt AX verification, returns ZERO binary images!
+      // 1. MLX enabled & reachable -> converts 2x pixel coords (290,430) to (145,215)pt + 16pt AX verification, returns ZERO binary images!
       const mlxAns = await controller.point('sess-p4', {
         grantId: grant.id,
         instruction: 'Find the Save button',
@@ -337,10 +340,183 @@ describe('Phase 4: desktop_point tool registration, MLX lane + 16pt verification
       await new Promise<void>((resolve) => mlxSrv.close(() => resolve()));
     }
   });
+
+  it('converts 2x Retina MLX pixel coordinates (900, 500) to AX point space (450, 250) and matches the exact AX element', async () => {
+    expect(convertImageCoordsToPointSpace({ x: 900, y: 500 }, 2)).toEqual({ x: 450, y: 250 });
+
+    let mode: 'pixels' | 'normalized' = 'pixels';
+    const mlxSrv: HttpServer = createHttpServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (mode === 'pixels') {
+        res.end(JSON.stringify({ x: 900, y: 500, confidence: 0.95, label: 'Export' }));
+      } else {
+        // Normalized [0..1] over 1800x1000 Retina image -> (900px, 500px) -> (450pt, 250pt) at scaleFactor=2
+        res.end(JSON.stringify({ x: 0.5, y: 0.5, normalized: true, confidence: 0.93, label: 'Export' }));
+      }
+    });
+    await new Promise<void>((resolve) => mlxSrv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = mlxSrv.address();
+    const mlxPort = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const grants = new DesktopGrantStore({
+        allowDesktopMode: false,
+        mlxPointerEnabled: true,
+        mlxPointerURL: `http://127.0.0.1:${mlxPort}/v1/point`,
+      });
+      const grant = grants.grant({
+        sessionId: 'sess-retina',
+        deviceId: 'mac-retina',
+        posture: 'app',
+        appName: 'Preview',
+        bundleId: 'com.apple.Preview',
+        pid: 5100,
+        windowId: 91,
+      });
+
+      const bridge: DesktopBridgeDriver = {
+        connectedClients: () => [
+          {
+            deviceId: 'mac-retina',
+            connectedAt: Date.now(),
+            capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+          },
+        ],
+        isConnected: (d) => d === 'mac-retina',
+        listTargets: async () => [],
+        observe: async () => ({
+          fence: {
+            frameId: 'frame-retina-1',
+            displayTimeMs: Date.now(),
+            deviceId: 'mac-retina',
+            pid: 5100,
+            windowId: 91,
+            axRevision: 2,
+            scaleFactor: 2,
+          },
+          elements: [
+            { n: 1, role: 'AXButton', name: 'Cancel', x: 50, y: 50, w: 80, h: 30 },
+            { n: 7, role: 'AXButton', name: 'Export', x: 420, y: 235, w: 90, h: 32 },
+          ],
+          image: { mimeType: 'image/png', data: TINY_PNG_B64, width: 1800, height: 1000, frameId: 'frame-retina-1' },
+        }),
+        act: async () => ({ executedCount: 0, summaries: [] }),
+      };
+
+      const controller = new DesktopAgentController({ grants, bridge });
+
+      // Raw 2x Retina pixels (900, 500) -> (450, 250)pt -> matches AX element #7 ("Export")
+      const pixelAns = await controller.point('sess-retina', {
+        grantId: grant.id,
+        instruction: 'Click Export',
+      });
+      expect(JSON.parse(pixelAns.text)).toMatchObject({
+        ok: true,
+        x: 450,
+        y: 250,
+        source: 'mlx_pointer',
+        verifiedWithinPt: true,
+        matchedRef: 7,
+        distancePt: 0,
+      });
+
+      // Normalized [0..1] on 1800x1000 Retina image -> (900px, 500px) -> (450pt, 250pt) -> matches AX element #7
+      mode = 'normalized';
+      const normAns = await controller.point('sess-retina', {
+        grantId: grant.id,
+        instruction: 'Click Export',
+      });
+      expect(JSON.parse(normAns.text)).toMatchObject({
+        ok: true,
+        x: 450,
+        y: 250,
+        source: 'mlx_pointer',
+        verifiedWithinPt: true,
+        matchedRef: 7,
+        distancePt: 0,
+      });
+    } finally {
+      await new Promise<void>((resolve) => mlxSrv.close(() => resolve()));
+    }
+  });
+
+  it('strictly matches frameId when verifying native point results against cached AX elements (frame B never matches frame A cache)', async () => {
+    const grants = new DesktopGrantStore({ allowDesktopMode: false, mlxPointerEnabled: false });
+    const grant = grants.grant({
+      sessionId: 'sess-frame-match',
+      deviceId: 'mac-studio',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 6100,
+      windowId: 101,
+    });
+
+    let returnedFrameId = 'frame-B';
+    const bridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-studio',
+          connectedAt: Date.now(),
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: (d) => d === 'mac-studio',
+      listTargets: async () => [],
+      observe: async () => ({
+        fence: {
+          frameId: 'frame-A',
+          displayTimeMs: Date.now(),
+          deviceId: 'mac-studio',
+          pid: 6100,
+          windowId: 101,
+          axRevision: 1,
+          scaleFactor: 2,
+        },
+        elements: [{ n: 4, role: 'AXButton', name: 'Save', x: 100, y: 200, w: 80, h: 30 }],
+      }),
+      act: async () => ({ executedCount: 0, summaries: [] }),
+      point: async () => ({
+        ok: true,
+        frameId: returnedFrameId,
+        x: 140,
+        y: 215,
+        confidence: 0.9,
+        matchedText: 'Save',
+        source: 'vision_ocr',
+      }),
+    };
+
+    const controller = new DesktopAgentController({ grants, bridge });
+
+    // Populate cached AX table for frame-A
+    await controller.observe('sess-frame-match', { grantId: grant.id, includeScreenshot: false });
+
+    // Native point returns frame-B -> MUST NOT match frame-A's cached AX element #4!
+    returnedFrameId = 'frame-B';
+    const mismatchRes = JSON.parse(
+      (await controller.point('sess-frame-match', { grantId: grant.id, instruction: 'Save' })).text,
+    ) as Record<string, unknown>;
+    expect(mismatchRes.frameId).toBe('frame-B');
+    expect(mismatchRes.matchedRef).toBeUndefined();
+    expect(mismatchRes.verifiedWithinPt).toBeUndefined();
+
+    // Native point returns matching frame-A -> verifies cleanly against frame-A's AX element #4!
+    returnedFrameId = 'frame-A';
+    const matchRes = JSON.parse(
+      (await controller.point('sess-frame-match', { grantId: grant.id, instruction: 'Save', frameId: 'frame-A' })).text,
+    ) as Record<string, unknown>;
+    expect(matchRes).toMatchObject({
+      frameId: 'frame-A',
+      verifiedWithinPt: true,
+      matchedRef: 4,
+      distancePt: 0,
+    });
+  });
 });
 
 describe('Phase 4: Remote Tailscale device bridge, release_all delivery, lease cleanup, and ephemeral peek unlink', () => {
-  it('supports remote register/poll/respond RPC round-trips, release_all delivery, peek temp-file unlinking, and lease cleanup on disconnect', async () => {
+  it('supports remote register/poll/respond RPC round-trips using imageBase64, rejects remote imagePath without touching host files, delivers release_all, and cleans up leases on disconnect', async () => {
     const stateDir = mkTmp('ss-remote-bridge-');
     const grants = new DesktopGrantStore({ allowDesktopMode: true });
     const disconnected: string[] = [];
@@ -414,12 +590,7 @@ describe('Phase 4: Remote Tailscale device bridge, release_all delivery, lease c
         source: 'vision_ocr',
       });
 
-      // 2. Round-trip `peek` RPC with ephemeral 0600 file handoff -> file MUST be unlinked immediately!
-      const ephemeralFile = join(stateDir, 'ephemeral-peek.jpg');
-      writeFileSync(ephemeralFile, TINY_JPEG_BYTES, { mode: 0o600 });
-      chmodSync(ephemeralFile, 0o600);
-      expect(existsSync(ephemeralFile)).toBe(true);
-
+      // 2a. Round-trip `peek` RPC over remote Tailscale MUST use bounded `imageBase64`
       const poll2 = bridge.pollRemoteClient({
         deviceId: 'mbp-tailnet',
         remoteToken: reg.remoteToken,
@@ -439,9 +610,9 @@ describe('Phase 4: Remote Tailscale device bridge, release_all delivery, lease c
         ok: true,
         result: {
           ok: true,
-          frameId: 'peek-f1',
+          frameId: 'peek-remote-f1',
           mimeType: 'image/jpeg',
-          imagePath: ephemeralFile,
+          imageBase64: TINY_JPEG_B64,
           bytes: TINY_JPEG_BYTES.byteLength,
           width: 640,
           height: 360,
@@ -449,9 +620,71 @@ describe('Phase 4: Remote Tailscale device bridge, release_all delivery, lease c
       });
       const peekRes = await peekPromise;
       expect(peekRes.ok).toBe(true);
+      expect(peekRes.frameId).toBe('peek-remote-f1');
       expect(peekRes.mimeType).toBe('image/jpeg');
       expect(peekRes.data.equals(TINY_JPEG_BYTES)).toBe(true);
-      expect(existsSync(ephemeralFile)).toBe(false);
+
+      // 2b. Remote client attempting to pass host-local `imagePath` MUST be ignored/rejected without reading or unlinking host file!
+      const hostSensitiveFile = join(stateDir, 'host-local-secret.jpg');
+      writeFileSync(hostSensitiveFile, TINY_JPEG_BYTES, { mode: 0o600 });
+      chmodSync(hostSensitiveFile, 0o600);
+
+      const poll2b = bridge.pollRemoteClient({
+        deviceId: 'mbp-tailnet',
+        remoteToken: reg.remoteToken,
+        timeoutMs: 2_000,
+      });
+      const badPeekPromise = bridge.peek({
+        grantId: 'dgrant-1',
+        deviceId: 'mbp-tailnet',
+        posture: 'app',
+      });
+      const polled2b = await poll2b;
+      bridge.respondRemoteClient({
+        deviceId: 'mbp-tailnet',
+        remoteToken: reg.remoteToken,
+        reqId: polled2b.messages[0]!.reqId!,
+        ok: true,
+        result: {
+          ok: true,
+          frameId: 'peek-bad-path',
+          mimeType: 'image/jpeg',
+          imagePath: hostSensitiveFile,
+          bytes: TINY_JPEG_BYTES.byteLength,
+        },
+      });
+      await expect(badPeekPromise).rejects.toMatchObject({ status: 502, code: 'invalid_peek_response' });
+      // Host file was NEVER read or unlinked!
+      expect(existsSync(hostSensitiveFile)).toBe(true);
+
+      // Remote observe with imagePath also ignores imagePath and leaves host file untouched!
+      const pollObs = bridge.pollRemoteClient({
+        deviceId: 'mbp-tailnet',
+        remoteToken: reg.remoteToken,
+        timeoutMs: 2_000,
+      });
+      const obsPromise = bridge.observe({
+        grantId: 'dgrant-1',
+        deviceId: 'mbp-tailnet',
+        posture: 'app',
+        appName: 'Safari',
+        pid: 999,
+      });
+      const polledObs = await pollObs;
+      bridge.respondRemoteClient({
+        deviceId: 'mbp-tailnet',
+        remoteToken: reg.remoteToken,
+        reqId: polledObs.messages[0]!.reqId!,
+        ok: true,
+        result: {
+          fence: { frameId: 'obs-remote-1', displayTimeMs: Date.now(), deviceId: 'mbp-tailnet', pid: 999, axRevision: 1, scaleFactor: 2 },
+          elements: [],
+          imagePath: hostSensitiveFile,
+        },
+      });
+      const obsRes = await obsPromise;
+      expect(obsRes.image).toBeUndefined();
+      expect(existsSync(hostSensitiveFile)).toBe(true);
 
       // 3. Pointer lease + release_all event delivery + automatic lease cleanup on disconnect
       const dGrant = grants.grant({
@@ -479,6 +712,82 @@ describe('Phase 4: Remote Tailscale device bridge, release_all delivery, lease c
       expect(disconnected).toContain('mbp-tailnet');
       expect(grants.getPointerLease('mbp-tailnet')).toBeUndefined();
     } finally {
+      await bridge.close();
+    }
+  });
+
+  it('keeps local Unix-socket 0600 ephemeral imagePath handoff on peek and unlinks immediately after read', async () => {
+    const stateDir = mkTmp('ss-unix-peek-');
+    const bridge = new DesktopBridgeServer({ stateDir });
+    await bridge.start();
+    const token = readFileSync(bridge.tokenPath, 'utf8').trim();
+    const ephemeralFile = join(stateDir, 'ephemeral-local-peek.jpg');
+    writeFileSync(ephemeralFile, TINY_JPEG_BYTES, { mode: 0o600 });
+    chmodSync(ephemeralFile, 0o600);
+
+    const sock = connectUnix(bridge.socketPath);
+    sock.setEncoding('utf8');
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let buf = '';
+        sock.on('error', reject);
+        sock.on('data', (chunk: string) => {
+          buf += chunk;
+          let nl = buf.indexOf('\n');
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            nl = buf.indexOf('\n');
+            if (!line) continue;
+            const msg = JSON.parse(line) as Record<string, unknown>;
+            if (msg.op === 'hello_ack') {
+              resolve();
+            } else if (msg.op === 'req' && msg.method === 'peek') {
+              sock.write(
+                JSON.stringify({
+                  op: 'res',
+                  reqId: msg.reqId,
+                  ok: true,
+                  result: {
+                    ok: true,
+                    frameId: 'unix-peek-1',
+                    mimeType: 'image/jpeg',
+                    imagePath: ephemeralFile,
+                    bytes: TINY_JPEG_BYTES.byteLength,
+                    width: 640,
+                    height: 360,
+                  },
+                }) + '\n',
+              );
+            }
+          }
+        });
+        sock.on('connect', () => {
+          sock.write(
+            JSON.stringify({
+              op: 'hello',
+              token,
+              deviceId: 'local-mac',
+              capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+            }) + '\n',
+          );
+        });
+      });
+
+      expect(existsSync(ephemeralFile)).toBe(true);
+      const peekRes = await bridge.peek({
+        grantId: 'dgrant-local',
+        deviceId: 'local-mac',
+        posture: 'app',
+      });
+      expect(peekRes.ok).toBe(true);
+      expect(peekRes.frameId).toBe('unix-peek-1');
+      expect(peekRes.data.equals(TINY_JPEG_BYTES)).toBe(true);
+      // Same-Mac 0600 file MUST be unlinked immediately after reading!
+      expect(existsSync(ephemeralFile)).toBe(false);
+    } finally {
+      sock.destroy();
       await bridge.close();
     }
   });

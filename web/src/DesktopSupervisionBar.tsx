@@ -112,7 +112,12 @@ export function DesktopSupervisionBar(props: {
     setPeekFrameId(undefined);
   };
 
+  let disposed = false;
+  let peekReqGen = 0;
+
   onSettled(() => () => {
+    disposed = true;
+    peekReqGen += 1;
     clearPeekImage();
   });
 
@@ -125,16 +130,22 @@ export function DesktopSupervisionBar(props: {
     }),
     ({ sid }) => {
       if (!sid) {
+        peekReqGen += 1;
         setGrants([]);
+        setPeekOpen(false);
+        setPeekBusy(false);
+        clearPeekImage();
         return;
       }
       const ac = new AbortController();
       void fetchDesktopStatus(sid, ac.signal)
         .then((status) => {
-          if (ac.signal.aborted) return;
+          if (disposed || ac.signal.aborted) return;
           setGrants(status?.grants ?? []);
           if (!status?.grants?.length) {
+            peekReqGen += 1;
             setPeekOpen(false);
+            setPeekBusy(false);
             clearPeekImage();
           }
         })
@@ -151,9 +162,12 @@ export function DesktopSupervisionBar(props: {
       const timer = setInterval(() => {
         void fetchDesktopStatus(sid)
           .then((status) => {
+            if (disposed) return;
             setGrants(status?.grants ?? []);
             if (!status?.grants?.length) {
+              peekReqGen += 1;
               setPeekOpen(false);
+              setPeekBusy(false);
               clearPeekImage();
             }
           })
@@ -164,11 +178,13 @@ export function DesktopSupervisionBar(props: {
   );
 
   const loadPeekSnapshot = async (grantId: string) => {
-    if (peekBusy()) return;
+    if (peekBusy() || disposed) return;
+    const gen = ++peekReqGen;
     setPeekBusy(true);
     setError(undefined);
     try {
       const { blob, frameId } = await fetchDesktopPeekBlob(grantId);
+      if (disposed || gen !== peekReqGen) return;
       const nextUrl = URL.createObjectURL(blob);
       setPeekUrl((prev) => {
         if (prev) URL.revokeObjectURL(prev);
@@ -176,9 +192,12 @@ export function DesktopSupervisionBar(props: {
       });
       setPeekFrameId(frameId);
     } catch (err) {
+      if (disposed || gen !== peekReqGen) return;
       setError((err as Error).message || 'Could not capture desktop peek snapshot.');
     } finally {
-      setPeekBusy(false);
+      if (!disposed && gen === peekReqGen) {
+        setPeekBusy(false);
+      }
     }
   };
 
@@ -186,7 +205,9 @@ export function DesktopSupervisionBar(props: {
     const grant = primaryGrant();
     if (!grant) return;
     if (peekOpen()) {
+      peekReqGen += 1;
       setPeekOpen(false);
+      setPeekBusy(false);
       clearPeekImage();
       setError(undefined);
       return;
@@ -197,17 +218,23 @@ export function DesktopSupervisionBar(props: {
 
   const emergencyStop = async () => {
     if (stopBusy()) return;
+    peekReqGen += 1;
     setStopBusy(true);
+    setPeekOpen(false);
+    setPeekBusy(false);
+    clearPeekImage();
     setError(undefined);
     try {
       await triggerDesktopEmergencyStop();
+      if (disposed) return;
       setGrants([]);
-      setPeekOpen(false);
-      clearPeekImage();
     } catch (err) {
+      if (disposed) return;
       setError((err as Error).message || 'Emergency stop failed.');
     } finally {
-      setStopBusy(false);
+      if (!disposed) {
+        setStopBusy(false);
+      }
     }
   };
 

@@ -165,6 +165,24 @@ export interface GroundingVerificationResult {
 }
 
 /**
+ * Converts MLX predicted image pixel coordinates `(xPx, yPx)` into window-local / AX logical
+ * point coordinates `(xPt, yPt)` using `scaleFactor` (e.g. `2` on Retina displays).
+ */
+export function convertImageCoordsToPointSpace(
+  coords: { x: number; y: number },
+  scaleFactor = 1,
+): { x: number; y: number } {
+  const scale =
+    typeof scaleFactor === 'number' && Number.isFinite(scaleFactor) && scaleFactor > 0
+      ? scaleFactor
+      : 1;
+  return {
+    x: Math.round((coords.x / scale) * 100) / 100,
+    y: Math.round((coords.y / scale) * 100) / 100,
+  };
+}
+
+/**
  * Verifies whether a predicted `(x, y)` coordinate falls inside or within `tolerancePt` (default 16pt)
  * of a live AX element bounding box from `DesktopElementTable`.
  */
