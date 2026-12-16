@@ -5861,12 +5861,15 @@ public final class WorkspaceController {
             return .openedWorkDetail(workId: targetWorkId, ordinal: ordinal)
 
         case .openProofOrDiff(let preferDiff):
-            // Finding #11: If Voice Pulse just announced an explicit Pulse target and the user is NOT
-            // focused on a Work Detail or Work surface, defer overlapping "show proof" / "show the diff"
-            // to Voice Pulse so Ari opens the exact announced Pulse target instead of hijacking it.
+            // Finding #11 (Pass-2 hardened): Defer ONLY when Voice Pulse actually recognizes this exact
+            // utterance (`VoicePulseCommand.parse(utterance) != nil`) AND the user is NOT focused on a
+            // Work Detail or Work surface. Phrases Voice Pulse does not recognize (e.g. "open the diff")
+            // stay handled here (returning `.unavailable` if no Work item is selected) so they NEVER fall
+            // through to agent prompt dispatch or pending approval denial!
             if state.lastAnnouncedPulseItem != nil,
                state.activeWorkDetailId == nil,
-               state.flowDisplayMode != .work {
+               state.flowDisplayMode != .work,
+               VoicePulseCommand.parse(utterance) != nil {
                 return nil
             }
             guard let snap = state.effectiveFlowSnapshot else {

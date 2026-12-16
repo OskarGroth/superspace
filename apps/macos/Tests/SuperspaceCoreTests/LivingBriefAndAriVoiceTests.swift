@@ -730,8 +730,14 @@ final class LivingBriefAndAriVoiceTests: XCTestCase {
         XCTAssertEqual(state.lastSpokenWorkBriefOrdinals, [1: "w-1", 2: "w-2"])
 
         // #11: Because Voice Pulse just announced `focusItem` and user is NOT on Work Detail or Work surface,
-        // "show proof" MUST defer (return nil) so Voice Pulse opens `focusItem.proof` without hijacking!
+        // overlapping "show proof" (recognized by VoicePulseCommand) MUST defer (return nil) so Voice Pulse
+        // opens `focusItem.proof` without hijacking — whereas "open the diff" (NOT recognized by VoicePulseCommand)
+        // MUST NOT return nil (must consume cleanly as `.unavailable`, never falling through to approval denial/prompt!).
         XCTAssertNil(controller.handleAriWorkVoiceNavigation("show proof"))
+        XCTAssertEqual(
+            controller.handleAriWorkVoiceNavigation("open the diff"),
+            .unavailable(message: "Select a work item first to open its diff or proof.")
+        )
 
         // #9: Background refresh reorders brief items ([w-3, w-1, w-2]), yet "open the second one"
         // MUST still resolve the pinned spoken #2 (`w-2`) rather than silently shifting to `w-1`!
