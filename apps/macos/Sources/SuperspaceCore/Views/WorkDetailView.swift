@@ -208,11 +208,11 @@ public enum WorkDetailView {
             ))
         }
 
-        // 0. Calm top bar: `← Work` / `← Back` button | status glyph + label · canonical project name
+        // 0. Calm top bar: `← Tasks` / `← Back` button | status glyph + label · canonical project name
         let navH: Float = compact ? 44 : 28
         let navY = drawY(cursorY)
         let hasBackStack = !state.workDetailBackStack.isEmpty
-        let backLabel = hasBackStack ? "← Back" : "← Work"
+        let backLabel = hasBackStack ? "← Back" : "← Tasks"
         let backFontPt: CGFloat = compact ? 13.0 : 12.0
         let backVisualH: Float = compact ? 34 : 28
         let backVisualY = navY + (navH - backVisualH) * 0.5
@@ -232,7 +232,7 @@ public enum WorkDetailView {
         appendHit(
             backRect,
             action: .workSurfaceAction(.closeWorkDetail),
-            label: hasBackStack ? "Back to previous work item" : "Back to Work list"
+            label: hasBackStack ? "Back to previous task" : "Back to Tasks"
         )
 
         // Right-aligned status badge + canonical project name (monochrome; amber strictly for needs_you, coral for stuck)
@@ -1082,7 +1082,7 @@ public enum WorkDetailView {
                 tone: .neutral,
                 enabled: !isBusy
             ))
-        } else if !isTerminal && !hasActiveGoal && !hasBlockingDeps && (item.status.lowercased() == "pending" || item.goalId == nil) {
+        } else if !isTerminal && !item.isMilestone && !hasActiveGoal && !hasBlockingDeps && (item.status.lowercased() == "pending" || item.goalId == nil) {
             if hasExistingDelegate {
                 actions.append(DetailAction(
                     label: "Start Goal",

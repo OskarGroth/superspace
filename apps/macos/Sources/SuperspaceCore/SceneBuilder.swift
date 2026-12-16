@@ -1380,7 +1380,7 @@ public enum SceneBuilder {
         if state.companionSlots.contains(.fileViewer) { return ("File Viewer", .scrollArea) }
         if state.companionSlots.contains(.terminal) { return ("Terminal", .group) }
         if state.companionSlots.contains(.surface) { return ("Artifact", .scrollArea) }
-        if state.companionSlots.contains(.flow) { return ("Flow", .scrollArea) }
+        if state.companionSlots.contains(.flow) { return ("Tasks", .scrollArea) }
         if state.companionSlots.contains(.web) { return ("Web Preview", .group) }
         if state.companionSlots.contains(.appWindow) { return ("Live macOS App", .scrollArea) }
         if state.companionSlots.contains(.orchestration) { return ("Constellation", .scrollArea) }
@@ -1713,7 +1713,7 @@ public enum SceneBuilder {
             ))
         }
 
-        // 3. Center: Calm borderless posture switcher (`Flow | Chat | Diffs | Orbit`)
+        // 3. Center: Calm borderless posture switcher (`Tasks | Chat | Diffs | Orbit`)
         let leftLimit = drawerBtnX + drawerBtnW + 4
         let rightLimit = voiceBtnX - 6
         let availCenterW = max(140, rightLimit - leftLimit)
@@ -1741,8 +1741,8 @@ public enum SceneBuilder {
             x: segX, y: segY, w: segW, h: segH,
             clipPx: .zero
         )
-        // Semantic warm-amber speck on `Flow` segment when Flow has items needing attention
-        if state.flowNeedsYouCount > 0 && segRects.count == 4 {
+        // Semantic warm-amber speck on `Tasks` segment ONLY when Tasks has items needing attention AND is NOT already the active tab
+        if state.flowNeedsYouCount > 0 && selectedIdx != 0 && segRects.count == 4 {
             let flowRect = segRects[0]
             ctx.addSolidRect(
                 x: Float(flowRect.maxX) - 9.0,

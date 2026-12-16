@@ -399,7 +399,7 @@ public final class CommandPaletteController {
             let rev = workItem?.revision ?? 0
             let hasProof = workItem.flatMap { WorkspaceController.primaryProofRef(for: $0) } != nil
             let canStartGoalInWorktree: Bool = {
-                guard let w = workItem, w.archivedAt == nil, !isTerminal else { return false }
+                guard let w = workItem, w.archivedAt == nil, !isTerminal, !w.isMilestone else { return false }
                 let hasUnmetDeps = !(w.blockingDependencies ?? []).isEmpty
                 if hasUnmetDeps { return false }
                 let gs = w.goalStatus?.lowercased() ?? ""
@@ -916,11 +916,11 @@ public final class CommandPaletteController {
             ),
             (
                 "cmd:flow-work",
-                "Flow · Work",
-                "Jump straight to the Work ledger",
+                "Tasks · Milestones",
+                "Jump straight to Tasks & Milestones",
                 nil,
                 .openFlowWork,
-                "flow work ledger tasks items inbox overview queue",
+                "tasks milestones now flow work ledger items inbox overview queue",
                 86
             ),
             (
@@ -1141,7 +1141,7 @@ public final class CommandPaletteController {
 
     private func keywordsForSlot(_ slot: CompanionSlotKind) -> String {
         switch slot {
-        case .flow: return "flow focus overview decisions triage queue inbox snooze streams"
+        case .flow: return "tasks now milestones flow focus overview decisions triage queue inbox snooze streams"
         case .diffs: return "git diff changes review hunks patch"
         case .terminal: return "pty shell zsh bash console cli"
         case .surface: return "native surface artifact tier1 blocks"

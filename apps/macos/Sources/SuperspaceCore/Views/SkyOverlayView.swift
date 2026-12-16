@@ -2383,7 +2383,7 @@ public enum SkyOverlayView {
         }()
 
         let rows: [(label: String, trailing: RowTrailing, action: HitAction, axLabel: String)] = [
-            ("Flow", flowTrailing, .toggleSlot(.flow), "Open Flow"),
+            ("Tasks", flowTrailing, .toggleSlot(.flow), "Open Tasks"),
             ("Voice", .quietText(state.voiceReplyPersona.displayName), .enterVoiceMode, "Start Voice Mode"),
             ("Follow", .toggleBadge(on: state.followProofEnabled), .toggleFollowProof, state.followProofEnabled ? "Follow On" : "Follow Off"),
             ("Companion settings", .none, .openCompanionSettings, "Open Companion Settings")

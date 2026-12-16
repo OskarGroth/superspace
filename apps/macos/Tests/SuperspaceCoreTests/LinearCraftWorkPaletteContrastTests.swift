@@ -416,10 +416,10 @@ final class LinearCraftWorkPaletteContrastTests: XCTestCase {
         let palette = controller.commandPalette
         palette.open(state: state)
 
-        // 1. Root workspace command "Flow · Work" jumps straight to Flow: Work from anywhere
+        // 1. Root workspace command "Tasks · Milestones" jumps straight to Tasks: Milestones from anywhere (still searchable via "Flow Work" too)
         palette.updateQuery("Flow Work", state: state)
         let flowWorkCmd = palette.results.first(where: { $0.action == .openFlowWork })
-        XCTAssertEqual(flowWorkCmd?.title, "Flow · Work")
+        XCTAssertEqual(flowWorkCmd?.title, "Tasks · Milestones")
         controller.executePaletteCommand(.openFlowWork)
         XCTAssertTrue(state.companionSlots.contains(.flow))
         XCTAssertEqual(state.flowDisplayMode, .work)
