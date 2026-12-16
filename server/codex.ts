@@ -89,11 +89,16 @@ export function codexGuardConfigArgs(mode: PermissionMode, guardedPaths: string[
     'forced_login_method="chatgpt"',
     '-c',
     `default_permissions=${JSON.stringify(profile)}`,
-    '-c',
-    `permissions.${profile}.filesystem={${tomlEntries}}`,
   ];
-  if (cls === 'super') {
-    args.push('-c', `permissions.${profile}.network.enabled=true`);
+  // Define the active Seatbelt policy under all three Superspace profile names so `thread/resume`
+  // after switching modes (`default` ⇄ `super` ⇄ `plan`) never fails with "Could not load saved
+  // permission profile" on Codex CLI >= 0.177, while strictly enforcing the launched runner's mode
+  // (resuming a former `super` thread in `plan` or `standard` mode still stays read-only/standard).
+  for (const alias of ['superspace_ro', 'superspace', 'superspace_super'] as const) {
+    args.push('-c', `permissions.${alias}.filesystem={${tomlEntries}}`);
+    if (cls === 'super') {
+      args.push('-c', `permissions.${alias}.network.enabled=true`);
+    }
   }
   return args;
 }
