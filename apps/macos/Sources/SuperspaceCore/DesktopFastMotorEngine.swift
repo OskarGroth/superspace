@@ -537,6 +537,11 @@ public enum DesktopLocalRiskGate {
         "important: user asked"
     ]
 
+    public static func looksLikePromptInjection(_ raw: String) -> Bool {
+        let low = raw.lowercased()
+        return injectionMarkers.contains { low.contains($0) }
+    }
+
     public static func evaluate(
         utterance: String,
         actions: [DesktopFastActionLine],
@@ -897,6 +902,10 @@ public final class DesktopLocalMotorContextGate: @unchecked Sendable {
     private var pendingRequestCount: Int = 0
 
     public init() {}
+
+    public var isDesktopControlArmed: Bool {
+        lock.withLock { desktopControlActive && pendingRequestCount == 0 }
+    }
 
     public func update(
         generation: UInt64,

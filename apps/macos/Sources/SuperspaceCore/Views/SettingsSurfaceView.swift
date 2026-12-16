@@ -350,7 +350,7 @@ public enum SettingsSurfaceView {
             category: .host,
             group: "Desktop & permissions",
             title: "Allow Desktop Mode",
-            subtitle: "Opt in to full-screen Ari cursor control across apps (still requires per-session grant)",
+            subtitle: "Voice & desktop control across safe apps (Touch ID required for destructive actions)",
             keywords: ["desktop", "mode", "cursor", "ari", "control", "opt-in", "full-screen", "safety", "grant"]
         ),
         SettingsRowDescriptor(

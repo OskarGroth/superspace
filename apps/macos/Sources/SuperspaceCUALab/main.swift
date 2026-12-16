@@ -189,6 +189,90 @@ enum LiveAXWalker {
         return (collected, elapsed, visited)
     }
 
+    static func captureMenuBar(pid: Int32, maxItems: Int = 90) -> (items: [DesktopMenuItemInfo], ms: Double) {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.20)
+        guard let bar = copyEl(appEl, kAXMenuBarAttribute),
+              let topMenus = copyArray(bar, kAXChildrenAttribute) else {
+            return ([], (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+        }
+        var out: [DesktopMenuItemInfo] = []
+        out.reserveCapacity(maxItems)
+        for top in topMenus {
+            let topTitle = (copyStr(top, kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if topTitle.isEmpty || topTitle == "Apple" || topTitle == "\u{f8ff}" { continue }
+            guard let subMenus = copyArray(top, kAXChildrenAttribute), let menu = subMenus.first,
+                  let entries = copyArray(menu, kAXChildrenAttribute) else { continue }
+            for entry in entries {
+                if out.count >= maxItems { break }
+                let title = (copyStr(entry, kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if title.isEmpty { continue }
+                let enabled = copyBool(entry, kAXEnabledAttribute) ?? true
+                guard enabled else { continue }
+                let rawCmdChar = (copyStr(entry, "AXMenuItemCmdChar") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let printableChar = rawCmdChar.unicodeScalars.first.flatMap { ($0.value >= 33 && $0.value <= 126) ? String($0).lowercased() : nil }
+                var shortcut: String? = nil
+                if let ch = printableChar {
+                    var modRef: CFTypeRef?
+                    let mods = (AXUIElementCopyAttributeValue(entry, "AXMenuItemCmdModifiers" as CFString, &modRef) == .success)
+                        ? ((modRef as? NSNumber)?.intValue ?? 0) : 0
+                    var parts: [String] = []
+                    if (mods & 8) == 0 { parts.append("cmd") }
+                    if (mods & 4) != 0 { parts.append("ctrl") }
+                    if (mods & 2) != 0 { parts.append("opt") }
+                    if (mods & 1) != 0 { parts.append("shift") }
+                    parts.append(ch)
+                    shortcut = parts.joined(separator: "+")
+                }
+                out.append(DesktopMenuItemInfo(path: [topTitle, title], title: title, shortcut: shortcut, enabled: enabled))
+            }
+            if out.count >= maxItems { break }
+        }
+        return (out, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+    }
+
+    static func scanInstalledSafeApps() -> [DesktopInstalledAppInfo] {
+        let runningByBundle = Dictionary(
+            NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
+                .map { ($0.bundleIdentifier!.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var out: [DesktopInstalledAppInfo] = []
+        var seen = Set<String>()
+        let fm = FileManager.default
+        let dirs = [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            NSHomeDirectory() + "/Applications"
+        ]
+        for dir in dirs {
+            guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for fname in names where fname.hasSuffix(".app") {
+                let full = (dir as NSString).appendingPathComponent(fname)
+                guard let bundle = Bundle(path: full),
+                      let bid = bundle.bundleIdentifier, !bid.isEmpty else { continue }
+                let displayName = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                    ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                    ?? String(fname.dropLast(4))
+                if DesktopTargetDenylist.isDenied(bundleId: bid, appName: displayName) { continue }
+                guard seen.insert(bid.lowercased()).inserted else { continue }
+                out.append(DesktopInstalledAppInfo(
+                    name: displayName,
+                    bundleId: bid,
+                    path: full,
+                    running: runningByBundle[bid.lowercased()] != nil
+                ))
+            }
+        }
+        return out.sorted { lhs, rhs in
+            if lhs.running != rhs.running { return lhs.running && !rhs.running }
+            return lhs.name < rhs.name
+        }
+    }
+
     private static func copyEl(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let r = ref else { return nil }
@@ -652,6 +736,49 @@ struct CUALabMain {
             }
             let totalMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
             print(String(format: "LOOP COMPLETE in %.0f ms | history=%@", totalMs, history.joined(separator: " -> ")))
+
+        case "capture-context":
+            guard args.count >= 2 else {
+                fputs("Usage: capture-context <AppNameOrPID>\n", stderr); exit(1)
+            }
+            guard let target = LiveAXWalker.resolveTarget(named: args[1]) else {
+                fputs("App not running or denied: \(args[1])\n", stderr); exit(1)
+            }
+            let (raw, axMs, visited) = LiveAXWalker.capture(pid: target.pid)
+            let (menus, menuMs) = LiveAXWalker.captureMenuBar(pid: target.pid)
+            let apps = LiveAXWalker.scanInstalledSafeApps()
+            let bundleId = target.app?.bundleIdentifier
+            let candidates = DesktopFastCandidateCatalog.buildCandidates(
+                appName: target.name,
+                bundleId: bundleId,
+                elements: raw,
+                menus: menus,
+                installedApps: apps
+            )
+            let payload: [String: Any] = [
+                "appName": target.name,
+                "bundleId": bundleId ?? "",
+                "axMs": round(axMs * 10) / 10,
+                "menuMs": round(menuMs * 10) / 10,
+                "visitedNodes": visited,
+                "candidateCount": candidates.count,
+                "candidates": candidates.map { c in
+                    [
+                        "id": c.id,
+                        "kind": c.kind.rawValue,
+                        "title": c.title,
+                        "detail": c.detail,
+                        "role": c.role ?? "",
+                        "tier": c.tier.rawValue,
+                        "slots": c.slots,
+                        "rendered": c.render()
+                    ] as [String: Any]
+                }
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+               let str = String(data: data, encoding: .utf8) {
+                print(str)
+            }
 
         default:
             fputs("Unknown command: \(cmd)\n", stderr)
