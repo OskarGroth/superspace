@@ -1,7 +1,7 @@
 // Zero-content Web Push sender (RFC 8291 aes128gcm + RFC 8292 VAPID ES256) using Node built-in crypto.
 //
 // Security & privacy invariants (AGENTS.md):
-// - Zero session content EVER leaves Oskar's machine: payloads contain ONLY `{ n: count }` or `{ test: true }`.
+// - Zero session content EVER leaves Oskar's machine: payloads contain ONLY `{ n: count }`, `{ goal: 'attention' | 'finished' }`, or `{ test: true }`.
 // - VAPID private key and subscriptions are stored strictly inside `stateDir` with `0600` permissions.
 // - Subscription endpoints are validated strictly against official browser Push Service HTTPS origins
 //   to prevent SSRF.
@@ -19,6 +19,8 @@ import {
 } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { GoalRecord, GoalStatus } from '../shared/types.ts';
+import type { Db } from './db.ts';
 
 export interface StoredPushSubscription {
   endpoint: string;
@@ -35,11 +37,28 @@ export interface VapidKeys {
   privateKeyPem: string;
 }
 
+export type GoalPushKind = 'attention' | 'finished';
+
+/** Static zero-content push copy rendered locally by the Service Worker (never sent dynamically). */
+export const GOAL_PUSH_COPY: Record<GoalPushKind, string> = {
+  attention: 'A goal needs your attention',
+  finished: 'A goal finished',
+};
+
 export interface ZeroContentPushPayload {
-  /** Number of agents currently needing Oskar (>= 1), omitted for test pings. */
+  /** Number of agents currently needing Oskar (>= 1), omitted for test and goal pings. */
   n?: number;
   /** True only for explicit "Send test" verification pings from Settings. */
   test?: true;
+  /** Strictly closed zero-content Goal transition category (NEVER session/goal prose). */
+  goal?: GoalPushKind;
+}
+
+/** Maps a Goal transition status to a strictly zero-content push payload (or undefined if silent). */
+export function goalPushPayloadForStatus(status: GoalStatus): ZeroContentPushPayload | undefined {
+  if (status === 'needs_human' || status === 'exhausted') return { goal: 'attention' };
+  if (status === 'met') return { goal: 'finished' };
+  return undefined;
 }
 
 const MAX_SUBSCRIPTIONS = 20;
@@ -225,6 +244,8 @@ export class PushManager {
   private subs: StoredPushSubscription[];
   private lastPingAt = 0;
   private pendingCount: number | undefined;
+  private pendingGoal: GoalPushKind | undefined;
+  private pendingGoalCallbacks: Array<(delivered: number) => void> = [];
   private trailingTimer: NodeJS.Timeout | undefined;
   private readonly cooldownMs: number;
   private readonly fetchImpl: typeof fetch;
@@ -317,10 +338,61 @@ export class PushManager {
       this.trailingTimer = undefined;
     }
     this.pendingCount = undefined;
+    this.pendingGoal = undefined;
+    for (const cb of this.pendingGoalCallbacks.splice(0)) {
+      try {
+        cb(0);
+      } catch {
+        // Ignore callback error on dispose.
+      }
+    }
   }
 
-  /** Sends a strictly zero-content ping (`{ n }` or `{ test: true }`) to subscribed devices (pruning 404/410s). */
-  async sendPing(payload: ZeroContentPushPayload, opts: { force?: boolean; targetEndpoint?: string } = {}): Promise<{ sent: number; failed: number; pruned: number; queued?: boolean }> {
+  private scheduleTrailingFlush(delayMs: number): void {
+    if (this.trailingTimer) return;
+    this.trailingTimer = setTimeout(() => {
+      this.trailingTimer = undefined;
+      if (this.subs.length === 0) {
+        this.pendingCount = undefined;
+        this.pendingGoal = undefined;
+        for (const cb of this.pendingGoalCallbacks.splice(0)) cb(0);
+        return;
+      }
+      // Runtime blockers ALWAYS take precedence over Goal pings; if both arrived during cooldown,
+      // deliver the runtime blocker first and keep the Goal ping queued for the next cooldown window!
+      if (this.pendingCount !== undefined) {
+        const count = this.pendingCount;
+        this.pendingCount = undefined;
+        void this.sendPing({ n: count }, { force: false })
+          .catch(() => {})
+          .finally(() => {
+            if (this.pendingGoal !== undefined && this.subs.length > 0) {
+              this.scheduleTrailingFlush(Math.max(1, this.cooldownMs));
+            }
+          });
+        return;
+      }
+      if (this.pendingGoal !== undefined) {
+        const goalKind = this.pendingGoal;
+        const callbacks = this.pendingGoalCallbacks.splice(0);
+        this.pendingGoal = undefined;
+        void this.sendPing({ goal: goalKind }, { force: false })
+          .then((res) => {
+            for (const cb of callbacks) cb(res.sent);
+          })
+          .catch(() => {
+            for (const cb of callbacks) cb(0);
+          });
+      }
+    }, Math.max(1, delayMs));
+    this.trailingTimer.unref();
+  }
+
+  /** Sends a strictly zero-content ping (`{ n }`, `{ goal }`, or `{ test: true }`) to subscribed devices (pruning 404/410s). */
+  async sendPing(
+    payload: ZeroContentPushPayload,
+    opts: { force?: boolean; targetEndpoint?: string; onDelivered?: (sent: number) => void } = {},
+  ): Promise<{ sent: number; failed: number; pruned: number; queued?: boolean }> {
     const targets = opts.targetEndpoint
       ? this.subs.filter((s) => s.endpoint === opts.targetEndpoint)
       : this.subs;
@@ -329,35 +401,32 @@ export class PushManager {
     const now = Date.now();
     const waitMs = this.cooldownMs - (now - this.lastPingAt);
     if (!opts.force && waitMs > 0) {
-      // Trailing-edge coalescing: never drop a new blocker alert during cooldown — send it once cooldown expires.
-      const count = Math.max(1, Math.floor(payload.n ?? 1));
-      this.pendingCount = count;
-      if (!this.trailingTimer) {
-        this.trailingTimer = setTimeout(() => {
-          this.trailingTimer = undefined;
-          const queued = this.pendingCount;
-          this.pendingCount = undefined;
-          if (queued !== undefined && this.subs.length > 0) {
-            void this.sendPing({ n: queued }, { force: false }).catch(() => {});
-          }
-        }, waitMs);
-        this.trailingTimer.unref();
+      // Trailing-edge coalescing: runtime blockers ALWAYS keep priority; Goal pings never overwrite `pendingCount`.
+      if (payload.goal === 'attention' || payload.goal === 'finished') {
+        if (this.pendingGoal !== 'attention') this.pendingGoal = payload.goal;
+        if (opts.onDelivered) this.pendingGoalCallbacks.push(opts.onDelivered);
+      } else {
+        const count = Math.max(1, Math.floor(payload.n ?? 1));
+        this.pendingCount = count;
       }
+      this.scheduleTrailingFlush(waitMs);
       return { sent: 0, failed: 0, pruned: 0, queued: true };
     }
     if (!opts.force) {
       this.lastPingAt = now;
-      if (this.trailingTimer) {
-        clearTimeout(this.trailingTimer);
-        this.trailingTimer = undefined;
+      if (payload.goal) {
+        this.pendingGoal = undefined;
+      } else if (!payload.test) {
         this.pendingCount = undefined;
       }
     }
 
-    // Enforce zero-content invariant at wire serialization: ONLY `{ n }` or `{ test: true }`.
+    // Enforce zero-content invariant at wire serialization: ONLY `{ test: true }`, `{ goal }`, or `{ n }`.
     const wireObj: ZeroContentPushPayload = payload.test
       ? { test: true }
-      : { n: Math.max(1, Math.floor(payload.n ?? 1)) };
+      : payload.goal === 'attention' || payload.goal === 'finished'
+        ? { goal: payload.goal }
+        : { n: Math.max(1, Math.floor(payload.n ?? 1)) };
     const plainBuf = Buffer.from(JSON.stringify(wireObj), 'utf8');
 
     let sent = 0;
@@ -383,7 +452,7 @@ export class PushManager {
                 'Content-Length': String(body.length),
                 TTL: '300',
                 Urgency: 'high',
-                Topic: payload.test ? 'superspace-test' : 'superspace-needs-you',
+                Topic: payload.test ? 'superspace-test' : payload.goal ? 'superspace-goal' : 'superspace-needs-you',
               },
               body: new Uint8Array(body),
               signal: ac.signal,
@@ -410,5 +479,83 @@ export class PushManager {
       this.saveSubs();
     }
     return { sent, failed, pruned: expired.size };
+  }
+}
+
+/**
+ * Durable `(goal.id, goal.revision)` deduplicated zero-content Goal transition notifier.
+ * Only commits the dedupe row AFTER transport confirms `sent > 0`, so transient failures can retry
+ * while delivered notifications never spam across host restarts.
+ */
+export class GoalPushNotifier {
+  private readonly push: PushManager;
+  private readonly db: Db;
+  private readonly now: () => number;
+  private readonly inFlight = new Set<string>();
+
+  constructor(push: PushManager, db: Db, now: () => number = () => Date.now()) {
+    this.push = push;
+    this.db = db;
+    this.now = now;
+    this.db.sql.exec(`
+      CREATE TABLE IF NOT EXISTS goal_push_sent (
+        goal_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        sent_at INTEGER NOT NULL,
+        PRIMARY KEY (goal_id, revision)
+      );
+    `);
+  }
+
+  private recordSent(goalId: string, revision: number): void {
+    try {
+      this.db.sql
+        .prepare('INSERT OR IGNORE INTO goal_push_sent (goal_id, revision, sent_at) VALUES (?, ?, ?)')
+        .run(goalId, revision, this.now());
+    } catch {
+      // Ignore if DB was closed during shutdown.
+    }
+  }
+
+  async notify(
+    goal: Pick<GoalRecord, 'id' | 'revision' | 'status'>,
+  ): Promise<{ sent: boolean; deduped?: boolean; queued?: boolean; payload?: ZeroContentPushPayload }> {
+    const payload = goalPushPayloadForStatus(goal.status);
+    if (!payload) return { sent: false };
+    const existing = this.db.sql
+      .prepare('SELECT 1 FROM goal_push_sent WHERE goal_id = ? AND revision = ?')
+      .get(goal.id, goal.revision);
+    if (existing) {
+      return { sent: false, deduped: true, payload };
+    }
+    const key = `${goal.id}:${goal.revision}`;
+    if (this.inFlight.has(key)) {
+      return { sent: false, deduped: true, payload };
+    }
+    if (this.push.subscriptionCount() === 0) {
+      return { sent: false, payload };
+    }
+
+    this.inFlight.add(key);
+    try {
+      const res = await this.push.sendPing(payload, {
+        onDelivered: (delivered) => {
+          this.inFlight.delete(key);
+          if (delivered > 0) this.recordSent(goal.id, goal.revision);
+        },
+      });
+      if (res.queued) {
+        return { sent: false, queued: true, payload };
+      }
+      this.inFlight.delete(key);
+      if (res.sent > 0) {
+        this.recordSent(goal.id, goal.revision);
+        return { sent: true, payload };
+      }
+      return { sent: false, payload };
+    } catch {
+      this.inFlight.delete(key);
+      return { sent: false, payload };
+    }
   }
 }

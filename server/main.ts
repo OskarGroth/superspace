@@ -12,8 +12,8 @@ import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type WidgetScope } from '../shared/types.ts';
-import { GoalEngine } from './goals.ts';
+import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope } from '../shared/types.ts';
+import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
 import { Driver, DriveError, type DrivenMeta } from './driver.ts';
@@ -42,7 +42,7 @@ import { DEFAULT_SPACE_ID, Spaces } from './spaces.ts';
 import { attachmentsOf } from './attachments.ts';
 import { findFiles } from './files.ts';
 import { discoverLocalCommands, mergeCommands } from './commands.ts';
-import { PushManager } from './push.ts';
+import { GoalPushNotifier, PushManager } from './push.ts';
 import { PairingManager } from './pairing.ts';
 import { getTranscribeStatus, MAX_AUDIO_BYTES, TranscribeError, transcribeAudio } from './transcribe.ts';
 import { TtsBridge, TtsError } from './tts.ts';
@@ -1582,6 +1582,13 @@ function backendParamOf(body: any): BackendId | undefined {
   throw new DriveError(400, `Unknown backend: ${String(body.backend)}`);
 }
 
+function verifyBackendParamOf(raw: unknown): GoalVerifyChoice | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === 'auto') return 'auto';
+  if (typeof raw === 'string' && BACKENDS.includes(raw as BackendId)) return raw as BackendId;
+  throw new DriveError(400, `Unknown verification backend: ${String(raw)}`);
+}
+
 /** The client's id for a request, which makes asking again safe; anything else is refused. */
 function clientIdOf(body: any): string | undefined {
   if (body?.clientId === undefined) return undefined;
@@ -1710,7 +1717,37 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
   };
 }, db);
 
-/** Host-owned Autonomous Goal Contract engine (bounded turns, no-progress guard, opt-in blind audit). */
+const goalPush = new GoalPushNotifier(push, db);
+
+async function workingTreeDiffDigest(sessionId: string): Promise<string | undefined> {
+  const cwd = driver.meta(sessionId)?.cwd;
+  if (!cwd) return undefined;
+  const changes = await changesIn(cwd).catch(() => undefined);
+  // Fail closed whenever git inspection fails, reports an unstable/unreadable snapshot,
+  // or is not a verifiable git working tree — never return a bogus hash over empty input!
+  if (!changes || !changes.git || !changes.stateToken || changes.note) {
+    return undefined;
+  }
+  const hasher = createHash('sha256');
+  // Include the content-sensitive working-tree stateToken so edits to >500-line, binary, or
+  // tiered files are never misclassified as unchanged when hunks are omitted for presentation.
+  hasher.update(`state:${changes.stateToken}\n`);
+  if (changes.files) {
+    const sorted = [...changes.files].sort((a, b) => a.path.localeCompare(b.path));
+    for (const f of sorted) {
+      hasher.update(`${f.path}:${f.status}:${f.added}:${f.removed}\n`);
+      if (f.hunks?.length) {
+        for (const h of f.hunks) {
+          hasher.update(`@${h.oldStart},${h.oldLines}+${h.newStart},${h.newLines}\n`);
+          for (const line of h.lines) hasher.update(`${line}\n`);
+        }
+      }
+    }
+  }
+  return hasher.digest('hex').slice(0, 24);
+}
+
+/** Host-owned Autonomous Goal Contract engine (bounded turns, no-progress guard, host check gate, opt-in blind audit). */
 const goals = new GoalEngine({
   db,
   sendToSession: (sessionId, prompt, cid, assertBeforeWrite, opts) =>
@@ -1758,37 +1795,50 @@ const goals = new GoalEngine({
     }
   },
   progressFingerprint: async (sessionId, checklist) => {
-    const cwd = driver.meta(sessionId)?.cwd;
-    const changes = cwd ? await changesIn(cwd).catch(() => undefined) : undefined;
+    const diffDigest = await workingTreeDiffDigest(sessionId);
     const hasher = createHash('sha256');
-    // Include the content-sensitive working-tree stateToken so edits to >500-line, binary, or
-    // tiered files are never misclassified as stagnant when hunks are omitted for presentation.
-    if (changes?.stateToken) {
-      hasher.update(`state:${changes.stateToken}\n`);
-    }
-    if (changes?.files) {
-      const sorted = [...changes.files].sort((a, b) => a.path.localeCompare(b.path));
-      for (const f of sorted) {
-        hasher.update(`${f.path}:${f.status}:${f.added}:${f.removed}\n`);
-        if (f.hunks?.length) {
-          for (const h of f.hunks) {
-            hasher.update(`@${h.oldStart},${h.oldLines}+${h.newStart},${h.newLines}\n`);
-            for (const line of h.lines) hasher.update(`${line}\n`);
-          }
-        }
-      }
-    }
-    hasher.update('\n--\n');
+    hasher.update(`diff:${diffDigest ?? 'unavailable'}\n--\n`);
     if (checklist?.length) {
       for (const c of checklist) hasher.update(`${c.state}:${c.text}\n`);
     }
     return hasher.digest('hex').slice(0, 24);
   },
+  diffDigest: (sessionId) => workingTreeDiffDigest(sessionId),
   quotaStatus: (backend, profile) => {
     const snap = quotaTracker.snapshot();
     const normProfile = normalizeProfile(backend, profile);
     const match = snap.providers.find((p) => p.backend === backend && (p.profile ?? undefined) === normProfile);
     return match?.status ?? 'unknown';
+  },
+  availableBackends: async (opts) => {
+    const [profiles, codexAuth, agyAuth] = await Promise.all([
+      profileAuth.options().catch(() => []),
+      codexAuthStatus().catch(() => ({ ok: false })),
+      agyAuthStatus().catch(() => ({ ok: false })),
+    ]);
+    const out: BackendId[] = [];
+    // Verify readiness specifically for the Claude profile that will be launched (defaulting to MAIN),
+    // never letting an authenticated secondary profile trigger a logged-out Main profile launch!
+    const targetClaudeProfile = opts?.claudeProfile || MAIN;
+    if (profiles.some((p) => p.name === targetClaudeProfile && p.ready)) out.push('claude');
+    if (codexAuth.ok) out.push('codex');
+    if (agyAuth.ok) out.push('antigravity');
+    return out;
+  },
+  runCheckCommand: async (goal, opts) => {
+    const cwd = driver.meta(goal.sessionId)?.cwd;
+    if (!cwd || !existsSync(cwd)) {
+      throw new Error('Session working directory is unavailable for verification check.');
+    }
+    return runHostGoalCheckCommand({
+      command: goal.checkCommand!,
+      cwd,
+      computeDiffDigest: () => workingTreeDiffDigest(goal.sessionId),
+      guardedPaths: GUARDED,
+      guardedFiles: GUARDED_FILES,
+      signal: opts?.signal,
+      assertBeforeSpawn: opts?.assertBeforeSpawn,
+    });
   },
   launchBlindAudit: async ({ goal, round, targetBackend, targetProfile, assertBeforeLaunch }) => {
     const desktopEvidence = desktopAgent.getReviewEvidence(goal.sessionId);
@@ -1805,6 +1855,7 @@ const goals = new GoalEngine({
         verification: goal.verification,
         constraints: goal.constraints,
         round,
+        ...(goal.lastCheck ? { lastCheck: goal.lastCheck } : {}),
       },
       ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
     });
@@ -1812,6 +1863,9 @@ const goals = new GoalEngine({
     return { auditorSessionId: result.id, backend: targetBackend };
   },
   onChange: (sessionId) => scheduleGoalBroadcast(sessionId),
+  onGoalTransition: (goal) => {
+    void goalPush.notify(goal).catch(() => {});
+  },
 });
 
 /** In-thread multi-model switching with delta_since_target_last_seen ping-pong handoffs. */
@@ -2924,13 +2978,17 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
   }
   if (action === 'goal') {
     const spaceId = typeof body?.spaceId === 'string' && /^[\w-]{1,64}$/.test(body.spaceId) ? body.spaceId : DEFAULT_SPACE_ID;
+    if (body?.checkCommand !== undefined && body?.checkCommand !== null && typeof body.checkCommand !== 'string') {
+      throw new DriveError(400, 'Verification command must be a string.');
+    }
     const reqPayload: CreateGoalRequest = {
       objective: typeof body?.objective === 'string' ? body.objective : '',
       verification: typeof body?.verification === 'string' ? body.verification : undefined,
       constraints: typeof body?.constraints === 'string' ? body.constraints : undefined,
+      checkCommand: typeof body?.checkCommand === 'string' ? body.checkCommand : undefined,
       maxTurns: typeof body?.maxTurns === 'number' ? body.maxTurns : undefined,
       maxWallMs: typeof body?.maxWallMs === 'number' ? body.maxWallMs : undefined,
-      verifyBackend: body?.verifyBackend ? backendParamOf({ backend: body.verifyBackend }) : undefined,
+      verifyBackend: body?.verifyBackend !== undefined ? verifyBackendParamOf(body.verifyBackend) : undefined,
       verifyProfile: body?.verifyProfile === undefined ? undefined : profileOf({ profile: body.verifyProfile }),
       clientId: clientIdOf(body),
     };
@@ -3338,6 +3396,48 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       }
       oplog('swiftui-sim-grant-revoke', { id: grantId });
       return json(res, { ok: true });
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  if (req.method === 'PATCH' && parts[1] === 'goals' && parts.length === 3) {
+    if (!ready) {
+      res.setHeader('Retry-After', '1');
+      return json(res, { error: 'Superspace is starting; try again in a moment' }, 503);
+    }
+    try {
+      const goalId = parts[2];
+      if (!SESSION_ID.test(goalId)) throw new DriveError(404, 'Goal not found');
+      const body = await readJson(req);
+      const patch: UpdateGoalRequest = {};
+      if (body?.verifyBackend !== undefined) {
+        patch.verifyBackend = body.verifyBackend === null ? null : verifyBackendParamOf(body.verifyBackend);
+      }
+      if (body?.verifyProfile !== undefined) {
+        patch.verifyProfile = body.verifyProfile === null ? null : (profileOf({ profile: body.verifyProfile }) ?? null);
+      }
+      if (body?.checkCommand !== undefined) {
+        if (body.checkCommand !== null && typeof body.checkCommand !== 'string') {
+          throw new DriveError(400, 'Verification command must be a string or null.');
+        }
+        patch.checkCommand = body.checkCommand;
+      }
+      if (body?.addTurns !== undefined) {
+        if (typeof body.addTurns !== 'number' || !Number.isInteger(body.addTurns)) {
+          throw new DriveError(400, 'addTurns must be an integer.');
+        }
+        patch.addTurns = body.addTurns;
+      }
+      const rawExpected = body?.expectedRevision ?? body?.revision;
+      if (rawExpected !== undefined) {
+        if (typeof rawExpected !== 'number' || !Number.isInteger(rawExpected)) {
+          throw new DriveError(400, 'expectedRevision must be an integer.');
+        }
+        patch.expectedRevision = rawExpected;
+      }
+      const goal = await goals.updateGoal(goalId, patch, contextOf(req).by);
+      return json(res, { goal });
     } catch (err) {
       if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
       throw err;

@@ -16678,4 +16678,88 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(state.mlxPointerEnabled)
         XCTAssertEqual(state.desktopSettingsMutationGen, 2)
     }
+
+    func testFlowSnapshotDecodesGoalItemsAndUnknownKindsSafely() throws {
+        let json = """
+        {
+          "generatedAt": 1700000000000,
+          "focus": {
+            "id": "goal:g1",
+            "kind": "goal",
+            "sessionId": "s1",
+            "sessionTitle": "Auth Fix",
+            "projectName": "Superspace",
+            "backend": "claude",
+            "revision": "7",
+            "title": "Verified: Fix auth refresh",
+            "summary": "Check passed: npm test (1.4s) · Approved by antigravity",
+            "createdAt": 1700000000000,
+            "goalId": "g1",
+            "goalRevision": 7,
+            "goalStatus": "met",
+            "goalVerified": true,
+            "goalCheckPassed": true,
+            "goalCheckCommand": "npm test",
+            "goalCheckOutput": "12 passed",
+            "goalAuditVerdict": "approved",
+            "goalAuditBackend": "antigravity",
+            "goalProgress": "Turn 4/10 · verified",
+            "goalCanResume": false
+          },
+          "decisions": [
+            {
+              "id": "goal:g1",
+              "kind": "goal",
+              "sessionId": "s1",
+              "sessionTitle": "Auth Fix",
+              "projectName": "Superspace",
+              "revision": "7",
+              "title": "Verified: Fix auth refresh",
+              "summary": "Check passed",
+              "createdAt": 1700000000000,
+              "goalId": "g1",
+              "goalStatus": "met",
+              "goalVerified": true
+            },
+            {
+              "id": "future:f1",
+              "kind": "future_custom_kind",
+              "sessionId": "s2",
+              "sessionTitle": "Future",
+              "projectName": "Superspace",
+              "revision": "1",
+              "title": "Future item",
+              "summary": "Forward compat",
+              "createdAt": 1700000000001
+            }
+          ],
+          "snoozed": [],
+          "streams": [],
+          "outcomes": [],
+          "workingCount": 0,
+          "needsYouCount": 0,
+          "openDecisionCount": 0,
+          "goalsWaitingCount": 1
+        }
+        """
+        let data = try XCTUnwrap(json.data(using: .utf8))
+        let snap = try JSONDecoder().decode(FlowSnapshotModel.self, from: data)
+        XCTAssertEqual(snap.goalsWaitingCount, 1)
+        XCTAssertEqual(snap.focus?.kind, .goal)
+        XCTAssertEqual(snap.focus?.goalId, "g1")
+        XCTAssertEqual(snap.focus?.goalRevision, 7)
+        XCTAssertEqual(snap.focus?.goalStatus, "met")
+        XCTAssertEqual(snap.focus?.goalVerified, true)
+        XCTAssertEqual(snap.focus?.goalCheckPassed, true)
+        XCTAssertEqual(snap.focus?.goalCheckCommand, "npm test")
+        XCTAssertEqual(snap.focus?.goalAuditVerdict, "approved")
+        XCTAssertEqual(snap.focus?.goalAuditBackend, "antigravity")
+        XCTAssertEqual(snap.focus?.goalProgress, "Turn 4/10 · verified")
+        XCTAssertEqual(snap.decisions.count, 2)
+        XCTAssertEqual(snap.decisions[1].kind, .unknown("future_custom_kind"))
+
+        let pulse = snap.composeVoicePulseBrief()
+        XCTAssertFalse(pulse.contains("All clear"))
+        XCTAssertTrue(pulse.contains("One goal is waiting for your review."))
+    }
 }

@@ -77,8 +77,8 @@ export function acpLaunchClass(mode: PermissionMode): AcpLaunchClass {
 
 /**
  * Maps Superspace permission modes to Antigravity ACP mode IDs (never yolo/bypass flags).
- * `super` uses ACP `'default'` without `--sandbox` so tool calls route through our runner's
- * guarded classifier (`classifyAcpPermission`) instead of engaging Antigravity's inner auto-sandbox.
+ * `super` uses ACP `'default'` with `--sandbox` always enabled so tool calls route through our runner's
+ * guarded classifier (`classifyAcpPermission`) while strictly upholding AGENTS.md's `--sandbox` invariant.
  */
 export function acpMode(mode: PermissionMode): AcpModeId {
   switch (mode) {

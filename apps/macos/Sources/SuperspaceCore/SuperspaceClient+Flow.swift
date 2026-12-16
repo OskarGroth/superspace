@@ -89,13 +89,52 @@ public struct DecisionPayloadModel: Equatable, Sendable, Codable {
 
 // MARK: - Adaptive Surface Flow Models (Matches shared/types.ts FlowSnapshot)
 
-public enum FlowItemKind: String, Equatable, Sendable, Codable {
+public enum FlowItemKind: Equatable, Sendable, Codable {
     case approval
     case plan
     case question
+    case goal
     case decision
     case hold
     case outcome
+    case unknown(String)
+
+    public var rawValue: String {
+        switch self {
+        case .approval: return "approval"
+        case .plan: return "plan"
+        case .question: return "question"
+        case .goal: return "goal"
+        case .decision: return "decision"
+        case .hold: return "hold"
+        case .outcome: return "outcome"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "approval": self = .approval
+        case "plan": self = .plan
+        case "question": self = .question
+        case "goal": self = .goal
+        case "decision": self = .decision
+        case "hold": self = .hold
+        case "outcome": self = .outcome
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(String.self)
+        self = FlowItemKind(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(self.rawValue)
+    }
 }
 
 public enum FlowProofKind: String, Equatable, Sendable, Codable {
@@ -146,6 +185,17 @@ public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
     public let defaultToNo: Bool?
     public let requestId: String?
     public let artifactId: String?
+    public let goalId: String?
+    public let goalRevision: Int?
+    public let goalStatus: String?
+    public let goalVerified: Bool?
+    public let goalCheckPassed: Bool?
+    public let goalCheckCommand: String?
+    public let goalCheckOutput: String?
+    public let goalAuditVerdict: String?
+    public let goalAuditBackend: String?
+    public let goalProgress: String?
+    public let goalCanResume: Bool?
     public let proof: FlowProofRefModel?
     public let snoozedUntil: Double?
 
@@ -163,6 +213,17 @@ public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
         defaultToNo: Bool? = nil,
         requestId: String? = nil,
         artifactId: String? = nil,
+        goalId: String? = nil,
+        goalRevision: Int? = nil,
+        goalStatus: String? = nil,
+        goalVerified: Bool? = nil,
+        goalCheckPassed: Bool? = nil,
+        goalCheckCommand: String? = nil,
+        goalCheckOutput: String? = nil,
+        goalAuditVerdict: String? = nil,
+        goalAuditBackend: String? = nil,
+        goalProgress: String? = nil,
+        goalCanResume: Bool? = nil,
         proof: FlowProofRefModel? = nil,
         snoozedUntil: Double? = nil
     ) {
@@ -179,13 +240,27 @@ public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
         self.defaultToNo = defaultToNo
         self.requestId = requestId
         self.artifactId = artifactId
+        self.goalId = goalId
+        self.goalRevision = goalRevision
+        self.goalStatus = goalStatus
+        self.goalVerified = goalVerified
+        self.goalCheckPassed = goalCheckPassed
+        self.goalCheckCommand = goalCheckCommand
+        self.goalCheckOutput = goalCheckOutput
+        self.goalAuditVerdict = goalAuditVerdict
+        self.goalAuditBackend = goalAuditBackend
+        self.goalProgress = goalProgress
+        self.goalCanResume = goalCanResume
         self.proof = proof
         self.snoozedUntil = snoozedUntil
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, sessionId, sessionTitle, projectName, backend, revision
-        case title, summary, createdAt, defaultToNo, requestId, artifactId, proof, snoozedUntil
+        case title, summary, createdAt, defaultToNo, requestId, artifactId
+        case goalId, goalRevision, goalStatus, goalVerified, goalCheckPassed
+        case goalCheckCommand, goalCheckOutput, goalAuditVerdict, goalAuditBackend
+        case goalProgress, goalCanResume, proof, snoozedUntil
     }
 
     public init(from decoder: Decoder) throws {
@@ -209,6 +284,17 @@ public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
         self.defaultToNo = try c.decodeIfPresent(Bool.self, forKey: .defaultToNo)
         self.requestId = try c.decodeIfPresent(String.self, forKey: .requestId)
         self.artifactId = try c.decodeIfPresent(String.self, forKey: .artifactId)
+        self.goalId = try c.decodeIfPresent(String.self, forKey: .goalId)
+        self.goalRevision = try c.decodeIfPresent(Int.self, forKey: .goalRevision)
+        self.goalStatus = try c.decodeIfPresent(String.self, forKey: .goalStatus)
+        self.goalVerified = try c.decodeIfPresent(Bool.self, forKey: .goalVerified)
+        self.goalCheckPassed = try c.decodeIfPresent(Bool.self, forKey: .goalCheckPassed)
+        self.goalCheckCommand = try c.decodeIfPresent(String.self, forKey: .goalCheckCommand)
+        self.goalCheckOutput = try c.decodeIfPresent(String.self, forKey: .goalCheckOutput)
+        self.goalAuditVerdict = try c.decodeIfPresent(String.self, forKey: .goalAuditVerdict)
+        self.goalAuditBackend = try c.decodeIfPresent(String.self, forKey: .goalAuditBackend)
+        self.goalProgress = try c.decodeIfPresent(String.self, forKey: .goalProgress)
+        self.goalCanResume = try c.decodeIfPresent(Bool.self, forKey: .goalCanResume)
         self.proof = try c.decodeIfPresent(FlowProofRefModel.self, forKey: .proof)
         self.snoozedUntil = try c.decodeIfPresent(Double.self, forKey: .snoozedUntil)
     }
@@ -383,6 +469,7 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
     public let workingCount: Int
     public let needsYouCount: Int
     public let openDecisionCount: Int
+    public let goalsWaitingCount: Int
     public let digest: FlowDigestModel?
 
     public init(
@@ -395,6 +482,7 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
         workingCount: Int = 0,
         needsYouCount: Int = 0,
         openDecisionCount: Int = 0,
+        goalsWaitingCount: Int = 0,
         digest: FlowDigestModel? = nil
     ) {
         self.generatedAt = generatedAt
@@ -406,25 +494,28 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
         self.workingCount = workingCount
         self.needsYouCount = needsYouCount
         self.openDecisionCount = openDecisionCount
+        self.goalsWaitingCount = goalsWaitingCount
         self.digest = digest
     }
 
     private enum CodingKeys: String, CodingKey {
         case generatedAt, focus, decisions, snoozed, streams, outcomes
-        case workingCount, needsYouCount, openDecisionCount, digest
+        case workingCount, needsYouCount, openDecisionCount, goalsWaitingCount, digest
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.generatedAt = try c.decodeIfPresent(Double.self, forKey: .generatedAt) ?? 0
         self.focus = try c.decodeIfPresent(FlowItemModel.self, forKey: .focus)
-        self.decisions = try c.decodeIfPresent([FlowItemModel].self, forKey: .decisions) ?? []
+        let decodedDecisions = try c.decodeIfPresent([FlowItemModel].self, forKey: .decisions) ?? []
+        self.decisions = decodedDecisions
         self.snoozed = try c.decodeIfPresent([FlowItemModel].self, forKey: .snoozed) ?? []
         self.streams = try c.decodeIfPresent([FlowStreamModel].self, forKey: .streams) ?? []
         self.outcomes = try c.decodeIfPresent([FlowItemModel].self, forKey: .outcomes) ?? []
         self.workingCount = try c.decodeIfPresent(Int.self, forKey: .workingCount) ?? 0
         self.needsYouCount = try c.decodeIfPresent(Int.self, forKey: .needsYouCount) ?? 0
         self.openDecisionCount = try c.decodeIfPresent(Int.self, forKey: .openDecisionCount) ?? 0
+        self.goalsWaitingCount = try c.decodeIfPresent(Int.self, forKey: .goalsWaitingCount) ?? decodedDecisions.filter { $0.kind == .goal }.count
         self.digest = try c.decodeIfPresent(FlowDigestModel.self, forKey: .digest)
     }
 }
@@ -477,23 +568,40 @@ public extension FlowSnapshotModel {
         }
 
         let approvals = max(0, needsYouCount)
+        let goalsWaiting = max(0, goalsWaitingCount > 0 ? goalsWaitingCount : decisions.filter { $0.kind == .goal }.count)
         let openDecisions = max(0, openDecisionCount)
         let working = max(0, workingCount)
         let topItem = focus ?? decisions.first
 
         var parts: [String] = []
 
-        if approvals > 0 || openDecisions > 0 {
-            if approvals > 0 && openDecisions > 0 {
-                let appNoun = approvals == 1 ? "approval" : "approvals"
-                let decNoun = openDecisions == 1 ? "decision" : "decisions"
-                parts.append("\(spokenNumber(approvals, capitalized: true)) \(appNoun) and \(spokenNumber(openDecisions)) \(decNoun) are waiting.")
-            } else if approvals > 0 {
-                let appPhrase = approvals == 1 ? "approval is" : "approvals are"
-                parts.append("\(spokenNumber(approvals, capitalized: true)) \(appPhrase) waiting for your review.")
+        if approvals > 0 || goalsWaiting > 0 || openDecisions > 0 {
+            var nounParts: [String] = []
+            if approvals > 0 {
+                nounParts.append("\(spokenNumber(approvals, capitalized: nounParts.isEmpty)) \(approvals == 1 ? "approval" : "approvals")")
+            }
+            if goalsWaiting > 0 {
+                nounParts.append("\(spokenNumber(goalsWaiting, capitalized: nounParts.isEmpty)) \(goalsWaiting == 1 ? "goal" : "goals")")
+            }
+            if openDecisions > 0 {
+                nounParts.append("\(spokenNumber(openDecisions, capitalized: nounParts.isEmpty)) \(openDecisions == 1 ? "decision" : "decisions")")
+            }
+
+            if nounParts.count == 1 {
+                if approvals > 0 {
+                    let appPhrase = approvals == 1 ? "approval is" : "approvals are"
+                    parts.append("\(spokenNumber(approvals, capitalized: true)) \(appPhrase) waiting for your review.")
+                } else if goalsWaiting > 0 {
+                    let goalPhrase = goalsWaiting == 1 ? "goal is" : "goals are"
+                    parts.append("\(spokenNumber(goalsWaiting, capitalized: true)) \(goalPhrase) waiting for your review.")
+                } else {
+                    let decPhrase = openDecisions == 1 ? "decision is" : "decisions are"
+                    parts.append("\(spokenNumber(openDecisions, capitalized: true)) \(decPhrase) waiting for your call.")
+                }
+            } else if nounParts.count == 2 {
+                parts.append("\(nounParts[0]) and \(nounParts[1]) are waiting.")
             } else {
-                let decPhrase = openDecisions == 1 ? "decision is" : "decisions are"
-                parts.append("\(spokenNumber(openDecisions, capitalized: true)) \(decPhrase) waiting for your call.")
+                parts.append("\(nounParts[0]), \(nounParts[1]), and \(nounParts[2]) are waiting.")
             }
 
             if working > 0 {

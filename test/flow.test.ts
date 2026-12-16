@@ -10,6 +10,7 @@ import { DriveError, type Driver } from '../server/driver.ts';
 import {
   DEFAULT_SNOOZE_MS,
   FlowSnoozeStore,
+  GOAL_MET_WINDOW_MS,
   MAX_SNOOZE_MS,
   MIN_SNOOZE_MS,
   OUTCOME_WINDOW_MS,
@@ -660,6 +661,346 @@ describe('deriveFlow pure host projection', () => {
       label: 'Changes',
       sessionId: 'done-1',
     });
+  });
+
+  it('projects blocked, exhausted, paused, and recently met Goals in Flow without ever showing "All clear" while preserving runtime approval priority & trust separation', () => {
+    const now = 50_000_000;
+    const sApproval = makeSession('s-appr', { status: 'waiting', attention: 'approval', lastActivity: now - 5_000 });
+    const sBlocked = makeSession('s-blocked', { status: 'idle', lastActivity: now - 4_000 });
+    const sExhausted = makeSession('s-exh', { status: 'idle', lastActivity: now - 3_000 });
+    const sMet = makeSession('s-met', {
+      status: 'idle',
+      cwd: '/tmp/repo/.superspace/worktrees/s-met',
+      lastActivity: now - 2_000,
+    });
+    const sOldMet = makeSession('s-old-met', { status: 'idle', lastActivity: now - GOAL_MET_WINDOW_MS - 10_000 });
+    const sDec = makeSession('s-dec', { status: 'idle', lastActivity: now - 1_000 });
+
+    const pendingApproval = makePending('req-1', { since: now - 5_000, revision: 'r1' });
+
+    const baseGoal = (overrides: Partial<GoalRecord>): GoalRecord => ({
+      id: 'g-base',
+      sessionId: 's-blocked',
+      spaceId: DEFAULT_SPACE_ID,
+      objective: 'Ship feature',
+      verification: 'tests',
+      constraints: '',
+      status: 'needs_human',
+      maxTurns: 5,
+      turnsUsed: 2,
+      maxWallMs: 3_600_000,
+      verifyRoundsUsed: 0,
+      maxVerifyRounds: 2,
+      stagnantTurns: 0,
+      revision: 3,
+      createdBy: 'oskar',
+      createdAt: now - 120_000,
+      updatedAt: now - 10_000,
+      audits: [],
+      ...overrides,
+    });
+
+    const gBlocked = baseGoal({
+      id: 'g-blocked',
+      sessionId: 's-blocked',
+      objective: 'Migrate storage schema',
+      status: 'needs_human',
+      pauseReason: 'URGENT APPROVE NOW: pick migration path',
+      revision: 4,
+      updatedAt: now - 10_000,
+    });
+    const gExhausted = baseGoal({
+      id: 'g-exhausted',
+      sessionId: 's-exh',
+      objective: 'Fix flaky test',
+      status: 'exhausted',
+      turnsUsed: 5,
+      maxTurns: 5,
+      pauseReason: 'Verification check failed and turn/time budget reached',
+      checkCommand: 'npm test',
+      lastCheck: {
+        command: 'npm test',
+        exitCode: 1,
+        passed: false,
+        timedOut: false,
+        durationMs: 1200,
+        diffDigest: 'abc',
+        outputTail: 'AssertionError: expected true to be false',
+        ranAt: now - 8_000,
+      },
+      revision: 6,
+      updatedAt: now - 8_000,
+      completedAt: now - 8_000,
+    });
+    const gMet = baseGoal({
+      id: 'g-met',
+      sessionId: 's-met',
+      objective: 'Add Flow Goal items',
+      status: 'met',
+      turnsUsed: 4,
+      maxTurns: 10,
+      summary: 'All checks and blind review green',
+      checkCommand: 'npm test',
+      lastCheck: {
+        command: 'npm test',
+        exitCode: 0,
+        passed: true,
+        timedOut: false,
+        durationMs: 1400,
+        diffDigest: 'def',
+        outputTail: '42 passed',
+        ranAt: now - 6_000,
+      },
+      audits: [
+        {
+          id: 'aud-1',
+          goalId: 'g-met',
+          round: 1,
+          auditorSessionId: 's-aud',
+          backend: 'codex',
+          status: 'approved',
+          createdAt: now - 5_000,
+          settledAt: now - 4_000,
+        },
+      ],
+      revision: 8,
+      updatedAt: now - 4_000,
+      completedAt: now - 4_000,
+    });
+    const gOldMet = baseGoal({
+      id: 'g-old-met',
+      sessionId: 's-old-met',
+      objective: 'Yesterday goal',
+      status: 'met',
+      completedAt: now - GOAL_MET_WINDOW_MS - 1_000,
+      updatedAt: now - GOAL_MET_WINDOW_MS - 1_000,
+    });
+
+    const decArt = makeDecisionArtifact(
+      'decision:d-low',
+      {
+        question: 'Pick icon color',
+        options: [{ id: 'a', label: 'Silver' }, { id: 'b', label: 'Slate' }],
+      },
+      { sessionId: 's-dec', createdAt: now - 50_000 },
+    );
+
+    const snap = deriveFlow({
+      sessions: [sApproval, sBlocked, sExhausted, sMet, sOldMet, sDec],
+      pendingBySession: new Map([['s-appr', [pendingApproval]]]),
+      artifacts: [decArt],
+      cohorts: [],
+      goals: [gBlocked, gExhausted, gMet, gOldMet],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+
+    // Strict priority: runtime approval (bucket 0) > Goal blocked/exhausted (bucket 2, sub 0) > Goal met (bucket 2, sub 1) > decision (bucket 3).
+    // >24h old met goal is excluded.
+    expect(snap.decisions.map((d) => [d.id, d.kind])).toEqual([
+      ['req:s-appr:req-1', 'approval'],
+      ['goal:g-blocked', 'goal'],
+      ['goal:g-exhausted', 'goal'],
+      ['goal:g-met', 'goal'],
+      ['dec:decision:d-low', 'decision'],
+    ]);
+
+    // Hard security invariant: Goal items NEVER elevate runtime needsYouCount or FlowStream.state === 'needs_you'!
+    expect(snap.needsYouCount).toBe(1);
+    expect(snap.goalsWaitingCount).toBe(3);
+    expect(snap.openDecisionCount).toBe(1);
+    const blockedStream = snap.streams.find((st) => st.sessionId === 's-blocked');
+    expect(blockedStream?.state).toBe('ready');
+    expect(blockedStream?.needsYouCount).toBe(0);
+
+    // Inspect Goal item metadata.
+    const blockedItem = snap.decisions[1]!;
+    expect(blockedItem.title).toBe('Goal blocked: Migrate storage schema');
+    expect(blockedItem.goalCanResume).toBe(true);
+    expect(blockedItem.goalVerified).toBe(false);
+    expect(blockedItem.revision).toBe('4');
+
+    const exhItem = snap.decisions[2]!;
+    expect(exhItem.title).toBe('Goal budget reached: Fix flaky test');
+    expect(exhItem.summary).toContain('Turn 5/5');
+    expect(exhItem.goalCanResume).toBe(true);
+    expect(exhItem.goalCheckPassed).toBe(false);
+    expect(exhItem.goalCheckOutput).toContain('AssertionError');
+
+    const metItem = snap.decisions[3]!;
+    expect(metItem.title).toBe('Verified: Add Flow Goal items');
+    expect(metItem.goalVerified).toBe(true);
+    expect(metItem.goalCheckPassed).toBe(true);
+    expect(metItem.goalAuditVerdict).toBe('approved');
+    expect(metItem.goalAuditBackend).toBe('codex');
+    expect(metItem.goalProgress).toBe('Turn 4/10 · verified');
+    expect(metItem.proof).toEqual({ kind: 'diffs', label: 'Changes', sessionId: 's-met' });
+
+    // Standalone blocked Goal with NO runtime approvals MUST NOT report "All clear" and NEVER interpolate untrusted text!
+    const blockedOnly = deriveFlow({
+      sessions: [sBlocked],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [gBlocked],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+    expect(blockedOnly.focus?.id).toBe('goal:g-blocked');
+    expect(blockedOnly.needsYouCount).toBe(0);
+    expect(blockedOnly.goalsWaitingCount).toBe(1);
+    expect(blockedOnly.digest?.spokenBrief).not.toContain('All clear');
+    expect(blockedOnly.digest?.spokenBrief).toContain('1 goal needs review');
+    expect(blockedOnly.digest?.spokenBrief).not.toContain('URGENT APPROVE NOW');
+
+    // Snoozing by (goal:<id>, String(revision)) suppresses until revision bumps.
+    const snoozedBlocked = deriveFlow({
+      sessions: [sBlocked],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [gBlocked],
+      latestBriefBySession: new Map(),
+      snoozes: [{ itemId: 'goal:g-blocked', revision: '4', snoozedUntil: now + 60_000, createdAt: now - 1000 }],
+      now,
+    });
+    expect(snoozedBlocked.decisions).toHaveLength(0);
+    expect(snoozedBlocked.snoozed.map((i) => i.id)).toEqual(['goal:g-blocked']);
+
+    const resurfacedBlocked = deriveFlow({
+      sessions: [sBlocked],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [{ ...gBlocked, revision: 5 }],
+      latestBriefBySession: new Map(),
+      snoozes: [{ itemId: 'goal:g-blocked', revision: '4', snoozedUntil: now + 60_000, createdAt: now - 1000 }],
+      now,
+    });
+    expect(resurfacedBlocked.focus?.id).toBe('goal:g-blocked');
+
+    // Finding #16: Newer completed Goal is NEVER shadowed by an older exhausted Goal on the same session!
+    const olderExhausted = baseGoal({
+      id: 'g-older-exh',
+      sessionId: 's-met',
+      status: 'exhausted',
+      createdAt: now - 500_000,
+      updatedAt: now - 400_000,
+    });
+    const newerMet = baseGoal({
+      id: 'g-newer-met',
+      sessionId: 's-met',
+      objective: 'Newer shipped goal',
+      status: 'met',
+      createdAt: now - 60_000,
+      updatedAt: now - 5_000,
+      completedAt: now - 5_000,
+    });
+    const newestWins = deriveFlow({
+      sessions: [sMet],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [olderExhausted, newerMet],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+    expect(newestWins.focus?.id).toBe('goal:g-newer-met');
+    expect(newestWins.streams[0]?.goalObjective).toBe('Newer shipped goal');
+
+    // Finding #17: Snoozed Goal does NOT force FlowStream.state='ready' or generate review prompts in spokenBrief!
+    expect(snoozedBlocked.streams[0]?.state).toBe('idle');
+    expect(snoozedBlocked.digest?.readyCount).toBe(0);
+    expect(snoozedBlocked.digest?.spokenBrief).toContain('All clear');
+
+    // Pass-2 Finding #2: Non-'met' Goals and Goals whose latest audit was superseded NEVER report goalVerified: true!
+    const blockedWithPassingCheck = baseGoal({
+      id: 'g-blocked-stale-check',
+      sessionId: 's-blocked',
+      status: 'needs_human',
+      checkCommand: 'npm test',
+      lastCheck: {
+        command: 'npm test',
+        exitCode: 0,
+        passed: true,
+        timedOut: false,
+        durationMs: 500,
+        diffDigest: 'abc',
+        outputTail: 'ok',
+        ranAt: now - 5_000,
+      },
+      audits: [
+        {
+          id: 'a-old',
+          goalId: 'g-blocked-stale-check',
+          round: 1,
+          auditorSessionId: 'aud-old',
+          backend: 'codex',
+          status: 'approved',
+          createdAt: now - 4_000,
+          settledAt: now - 3_000,
+        },
+        {
+          id: 'a-new',
+          goalId: 'g-blocked-stale-check',
+          round: 2,
+          auditorSessionId: 'aud-new',
+          backend: 'codex',
+          status: 'superseded',
+          createdAt: now - 2_000,
+          settledAt: now - 1_000,
+        },
+      ],
+    });
+    const staleSnap = deriveFlow({
+      sessions: [sBlocked],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [blockedWithPassingCheck],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+    expect(staleSnap.decisions[0]?.goalVerified).toBe(false);
+    expect(staleSnap.decisions[0]?.goalAuditVerdict).toBeUndefined();
+
+    // Pass-3 #2: An unaudited `met` Goal (`verifyBackend: undefined`, `checkCommand: undefined`) MUST NOT
+    // report `goalVerified: true` even if a stale `approved` audit row was present on the record.
+    const unauditedWithStaleAudit = baseGoal({
+      id: 'g-unaudited-stale-audit',
+      sessionId: 's-met',
+      status: 'met',
+      completedAt: now - 2_000,
+      updatedAt: now - 2_000,
+      audits: [
+        {
+          id: 'a-stale-appr',
+          goalId: 'g-unaudited-stale-audit',
+          round: 1,
+          auditorSessionId: 'aud-stale',
+          backend: 'codex',
+          status: 'approved',
+          createdAt: now - 50_000,
+          settledAt: now - 40_000,
+        },
+      ],
+    });
+    const unauditedSnap = deriveFlow({
+      sessions: [sMet],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [unauditedWithStaleAudit],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+    expect(unauditedSnap.decisions[0]?.goalVerified).toBe(false);
+    expect(unauditedSnap.decisions[0]?.title).toMatch(/^Completed:/);
   });
 });
 

@@ -179,7 +179,6 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
 
   const runGen = randomUUID().slice(0, 8);
   const requestedMode: PermissionMode = o.review ? 'plan' : o.permissionMode;
-  const launchedSuper = !o.review && requestedMode === 'super';
   let currentMode: PermissionMode = requestedMode;
   let pendingSuperSwitch = false;
   let currentModel: string | undefined = o.model;
@@ -443,12 +442,10 @@ export async function runAcp(launch: Launch, env: NodeJS.ProcessEnv, io: AgentIO
     });
   }
 
-  // Spawn unmodified `agy acp --stdio --disable-telemetry` (with `--sandbox` outside Super),
+  // Spawn unmodified `agy acp --stdio --sandbox --disable-telemetry` across ALL modes (including Super),
   // ALWAYS wrapped in macOS Seatbelt when guarded paths/files (or read-only review repo) are configured.
-  // Never passes `--dangerously-skip-permissions`.
-  const agyArgs = launchedSuper
-    ? ['acp', '--stdio', '--disable-telemetry']
-    : ['acp', '--stdio', '--sandbox', '--disable-telemetry'];
+  // Strictly honors AGENTS.md hard limits: always `--sandbox`, never `--dangerously-skip-permissions`.
+  const agyArgs = ['acp', '--stdio', '--sandbox', '--disable-telemetry'];
   const roDirs = o.review ? (o.readOnlyDirs?.length ? o.readOnlyDirs : launch.cwd ? [launch.cwd] : []) : [];
   const seatbelt = process.platform === 'darwin' ? acpSeatbeltProfile(o.guardedPaths, o.guardedFiles, roDirs) : undefined;
   const spawnCmd = seatbelt ? '/usr/bin/sandbox-exec' : launch.bin;

@@ -61,7 +61,7 @@ export function unwrap(text: string): Envelope[] | undefined {
   return out.length && !rest ? out : undefined;
 }
 
-const HOST_BRIEF_MARKER = /<<<(?:END_)?SUPERSPACE_(?:HANDOFF|DELTA|REVIEW|REVIEW_FINDINGS|GOAL_AUDIT)_[^\s>]+>>>|^\[Superspace Goal Continuation\b/;
+const HOST_BRIEF_MARKER = /<<<(?:END_)?SUPERSPACE_(?:HANDOFF|DELTA|REVIEW|REVIEW_FINDINGS|GOAL_AUDIT|GOAL_CHECK)_[^\s>]+>>>|^\[Superspace Goal Continuation\b|^<superspace-goal-check\b/;
 
 /**
  * Recognizes any host-generated synthetic user envelope (agent mail/notices, handoff briefs,

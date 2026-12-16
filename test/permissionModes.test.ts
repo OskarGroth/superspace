@@ -13,7 +13,10 @@ import { claudeLaunchClass, claudePermissionMode, fromClaudePermissionMode } fro
 import { sdkOptions } from '../server/claudeAgent.ts';
 import { claudeBuildAnswer } from '../server/backends.ts';
 import { codexApprovalPolicy, codexGuardConfigArgs, codexLaunchClass } from '../server/codex.ts';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { acpLaunchClass, acpMode, acpSeatbeltProfile, classifyAcpPermission } from '../server/acp.ts';
+import { runAcp } from '../server/acpAgent.ts';
 import { acpInitialState, acpReduce } from '../server/acpState.ts';
 import { initialState, reduce, safeSuggestions } from '../server/streamState.ts';
 import { needsRunnerReplacement } from '../server/driver.ts';
@@ -344,4 +347,69 @@ describe('Permission modes (Super default & security invariants)', () => {
       }
     },
   );
+
+  it('always passes --sandbox to agy acp even in Super mode and never passes --dangerously-skip-permissions', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-acp-super-sb-'));
+    try {
+      const spawned: Array<{ bin: string; args: string[] }> = [];
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const fakeChild = Object.assign(new EventEmitter(), {
+        stdin,
+        stdout,
+        stderr,
+        pid: 999999,
+        kill: () => {
+          setImmediate(() => {
+            stdout.end();
+            stderr.end();
+            fakeChild.emit('exit', 0, null);
+            fakeChild.emit('close', 0, null);
+          });
+          return true;
+        },
+      });
+      stdin.on('finish', () => {
+        setImmediate(() => {
+          stdout.end();
+          stderr.end();
+          fakeChild.emit('exit', 0, null);
+          fakeChild.emit('close', 0, null);
+        });
+      });
+
+      const run = await runAcp(
+        {
+          backend: 'antigravity',
+          bin: '/usr/local/bin/agy',
+          cwd: dir,
+          options: {
+            permissionMode: 'super',
+            guardedPaths: [],
+            guardedFiles: [],
+          },
+        },
+        {},
+        {
+          dir,
+          log: () => {},
+          spawn: (bin, args) => {
+            spawned.push({ bin, args });
+            return fakeChild as any;
+          },
+        },
+      );
+      run.end();
+      await run.drained;
+
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]!.args).toContain('--sandbox');
+      expect(spawned[0]!.args).toContain('--stdio');
+      expect(spawned[0]!.args).toContain('--disable-telemetry');
+      expect(spawned[0]!.args).not.toContain('--dangerously-skip-permissions');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
