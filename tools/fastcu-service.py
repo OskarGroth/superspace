@@ -24,6 +24,7 @@ import http.server
 import json
 import math
 import os
+import re
 import secrets
 import socketserver
 import sys
@@ -254,6 +255,32 @@ class EarlybirdRuntime:
         }
 
 
+_ORDINAL_MAP = {
+    "1st": "first",
+    "2nd": "second",
+    "3rd": "third",
+    "4th": "fourth",
+    "5th": "fifth",
+}
+
+
+def normalize_spoken_command(raw: str) -> str:
+    """Normalizes Apple SpeechAnalyzer punctuation & ordinals ('2nd' -> 'second') for BiencWhen & Valen-2B."""
+    s = str(raw or "").strip()
+    s = s.rstrip(".?!,;:")
+    if not s:
+        return ""
+    tokens = []
+    for tok in s.split():
+        low = tok.lower()
+        stripped = low.rstrip(".,;:!?")
+        if stripped in _ORDINAL_MAP:
+            tokens.append(_ORDINAL_MAP[stripped])
+        else:
+            tokens.append(tok)
+    return " ".join(tokens).strip()
+
+
 class BiencRuntime:
     def __init__(self, model_dir: Path, device_str: str = "mps", cache_size: int = 32):
         self.model_dir = model_dir
@@ -309,6 +336,10 @@ class BiencRuntime:
             while len(self.screens) > self.cache_size:
                 self.screens.popitem(last=False)
         return (time.perf_counter() - t0) * 1000.0
+
+    def has_screen(self, screen_id: str) -> bool:
+        with self.lock:
+            return screen_id in self.screens
 
     def bias_names_for(self, screen_id: str) -> list[str]:
         with self.lock:
@@ -366,7 +397,7 @@ def query_valen_server(
     words: str,
     end_here: bool,
     shortlist: list[dict[str, Any]],
-    timeout_s: float = 4.0,
+    timeout_s: float = 3.2,
 ) -> tuple[dict[str, float], float]:
     status = "finished (must decide now)" if end_here else "speaking (may still continue)"
     state = f'App: {app_name}\nSpoken so far: "{words}"\nUtterance status: {status}'
@@ -420,10 +451,10 @@ class FastCUState:
         t_start = time.perf_counter()
         screen_id = str(req.get("screenId") or "")
         app_name = str(req.get("appName") or "")
-        words = str(req.get("words") or "").strip()
+        words = normalize_spoken_command(str(req.get("words") or ""))
         end_here = bool(req.get("endHere", False))
         profile = str(req.get("profile") or "balanced")
-        top_k = int(req.get("topK") or 16)
+        top_k = max(1, min(32, int(req.get("topK") or 16)))
 
         if not words:
             return {
@@ -437,7 +468,7 @@ class FastCUState:
 
         screen_encode_ms = 0.0
         inline_cands = req.get("candidates")
-        if screen_id not in self.bienc.screens and isinstance(inline_cands, list):
+        if (not self.bienc.has_screen(screen_id)) and isinstance(inline_cands, list):
             screen_encode_ms = self.bienc.put_screen(screen_id, app_name, inline_cands)
 
         stage2 = self.bienc.score_prefix(screen_id, words, top_k=top_k)
@@ -515,13 +546,27 @@ class FastCUState:
                 action = "@not_yet"
                 conf = p_wait
         else:
+            p_wait_raw = probs.get("@not_yet", 0.0)
             rem = [(k, v) for k, v in probs.items() if k != "@not_yet"]
             rem_sum = sum(v for _, v in rem)
             if rem_sum > 1e-9:
                 rem = [(k, v / rem_sum) for k, v in rem]
             rem.sort(key=lambda kv: kv[1], reverse=True)
             best_id, best_p = rem[0]
-            if (not best_id.startswith("@")) and best_p < end_floor:
+            raw_best_p = probs.get(best_id, 0.0)
+            # Handle equivalent-intent split-mass (e.g. menu:Safari > Settings + sys:app_settings splitting 0.50/0.46)
+            second_id, second_p = rem[1] if len(rem) > 1 else ("@none", 0.0)
+            split_action_ok = (
+                (not best_id.startswith("@"))
+                and (not second_id.startswith("@"))
+                and best_p >= 0.42
+                and (best_p + second_p) >= 0.80
+            )
+            # Never inflate a tiny raw guess when Valen put >85% mass on @not_yet!
+            if (not best_id.startswith("@")) and (
+                (best_p < end_floor and not split_action_ok)
+                or (p_wait_raw > 0.85 and raw_best_p < 0.12)
+            ):
                 action = "@hand_off"
                 conf = best_p
             else:
@@ -566,7 +611,7 @@ class FastCUState:
             return {"ok": True, "reset": True, "action": "@not_yet"}
 
         inline_cands = req.get("candidates")
-        if screen_id and screen_id not in self.bienc.screens and isinstance(inline_cands, list):
+        if screen_id and (not self.bienc.has_screen(screen_id)) and isinstance(inline_cands, list):
             self.bienc.put_screen(screen_id, app_name, inline_cands)
 
         pcm_b64 = req.get("pcm16Base64") or ""
@@ -659,8 +704,9 @@ def make_handler(state: FastCUState):
             self.wfile.write(raw)
 
         def _check_auth(self) -> bool:
+            # Fail closed: never allow unauthenticated POST requests!
             if not state.token:
-                return True
+                return False
             hdr = self.headers.get("Authorization", "")
             return secrets.compare_digest(hdr, f"Bearer {state.token}")
 

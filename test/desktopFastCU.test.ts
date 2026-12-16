@@ -41,6 +41,11 @@ describe('3-Stage FastCU host relay & Codex cua_repl suppression', () => {
       let raw = '';
       req.on('data', (c) => { raw += String(c); });
       req.on('end', () => {
+        if (req.url === '/health') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ status: 'ok', valen: true, biencoder: true }));
+          return;
+        }
         seenAuth = String(req.headers.authorization || '');
         if (seenAuth !== `Bearer ${mockToken}`) {
           res.writeHead(401, { 'content-type': 'application/json' });
@@ -122,6 +127,9 @@ describe('3-Stage FastCU host relay & Codex cua_repl suppression', () => {
       };
 
       // 1. Unauthenticated request rejected (401)
+      const unauthHealth = await fetch(`${origin}/api/desktop/fast-cu/health`);
+      expect(unauthHealth.status).toBe(401);
+
       const unauth = await fetch(`${origin}/api/desktop/fast-cu/step`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -130,6 +138,9 @@ describe('3-Stage FastCU host relay & Codex cua_repl suppression', () => {
       expect(unauth.status).toBe(401);
 
       // 2. Missing discovery file -> 503 fastcu_service_not_running
+      const missingHealth = await fetch(`${origin}/api/desktop/fast-cu/health`, { headers });
+      expect(missingHealth.status).toBe(503);
+
       const missing = await fetch(`${origin}/api/desktop/fast-cu/step`, {
         method: 'POST',
         headers,
@@ -158,9 +169,15 @@ describe('3-Stage FastCU host relay & Codex cua_repl suppression', () => {
       });
       expect(badHost.status).toBe(503);
 
-      // 5. Valid 0600 loopback discovery -> /screen and /step succeed with Bearer auth!
+      // 5. Valid 0600 loopback discovery -> /health, /screen and /step succeed with Bearer auth!
       writeFileSync(discPath, JSON.stringify({ url: `http://127.0.0.1:${mockPort}`, token: mockToken }));
       chmodSync(discPath, 0o600);
+
+      const healthRes = await fetch(`${origin}/api/desktop/fast-cu/health`, { headers });
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as { ok: boolean; fastcuReady: boolean };
+      expect(healthJson.ok).toBe(true);
+      expect(healthJson.fastcuReady).toBe(true);
 
       const scrRes = await fetch(`${origin}/api/desktop/fast-cu/screen`, {
         method: 'POST',

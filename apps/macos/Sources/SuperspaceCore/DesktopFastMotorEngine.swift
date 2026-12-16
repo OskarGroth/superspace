@@ -900,6 +900,7 @@ public final class DesktopLocalMotorContextGate: @unchecked Sendable {
     private var voiceModeActionGen: UInt64 = 0
     private var desktopControlActive: Bool = false
     private var desktopPilotActive: Bool = false
+    private var pilotSessionGeneration: UInt64 = 0
     private var pendingRequestCount: Int = 0
 
     public init() {}
@@ -916,6 +917,12 @@ public final class DesktopLocalMotorContextGate: @unchecked Sendable {
         lock.withLock { desktopPilotActive }
     }
 
+    /// Generation-scoped Pilot check so stale chained tasks from a prior Pilot session can never
+    /// execute after exiting and re-entering Pilot Mode.
+    public func isDesktopPilotArmed(generation expectedPilotGen: UInt64) -> Bool {
+        lock.withLock { desktopPilotActive && pilotSessionGeneration == expectedPilotGen }
+    }
+
     public func update(
         generation: UInt64,
         activeSessionId: String?,
@@ -923,6 +930,7 @@ public final class DesktopLocalMotorContextGate: @unchecked Sendable {
         voiceModeActionGen: UInt64,
         desktopControlActive: Bool,
         desktopPilotActive: Bool = false,
+        pilotSessionGeneration: UInt64 = 0,
         pendingRequestCount: Int
     ) {
         lock.withLock {
@@ -932,6 +940,7 @@ public final class DesktopLocalMotorContextGate: @unchecked Sendable {
             self.voiceModeActionGen = voiceModeActionGen
             self.desktopControlActive = desktopControlActive
             self.desktopPilotActive = desktopPilotActive
+            self.pilotSessionGeneration = pilotSessionGeneration
             self.pendingRequestCount = pendingRequestCount
         }
     }

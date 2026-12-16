@@ -10,11 +10,12 @@ import SuperspaceCore
 /// fast local motor trigger `"Preferences"`, `"New Window"`, `"Hide Sidebar"`, etc. via
 /// direct `AXPress` without touching the user's mouse cursor.
 enum DesktopMenuBarInspector {
-    /// Walk the active app's top-level menus (depth 2) in ~8–20 ms.
-    static func captureMenuBar(pid: pid_t, maxItems: Int = 80) -> [DesktopMenuItemInfo] {
-        guard AXIsProcessTrusted() else { return [] }
+    /// Walk the active app's top-level menus (depth 2) with a fair per-menu budget so later menus
+    /// like `Window` (`Minimize`, `Zoom`, `Show Next Tab`) and `Help` are NEVER starved by `File`/`Edit`/`View`!
+    static func captureMenuBar(pid: pid_t, maxItems: Int = 140, maxPerMenu: Int = 22) -> [DesktopMenuItemInfo] {
+        guard AXIsProcessTrusted(), pid > 0 else { return [] }
         let appEl = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.18)
+        AXUIElementSetMessagingTimeout(appEl, 0.20)
 
         guard let bar = copyElement(appEl, kAXMenuBarAttribute),
               let topMenus = copyElementArray(bar, kAXChildrenAttribute) else {
@@ -25,6 +26,7 @@ enum DesktopMenuBarInspector {
         out.reserveCapacity(maxItems)
 
         for top in topMenus {
+            if out.count >= maxItems { break }
             let topTitle = (copyString(top, kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if topTitle.isEmpty || topTitle == "Apple" || topTitle == "\u{f8ff}" { continue }
             guard let subMenus = copyElementArray(top, kAXChildrenAttribute),
@@ -32,18 +34,34 @@ enum DesktopMenuBarInspector {
                   let entries = copyElementArray(menu, kAXChildrenAttribute) else {
                 continue
             }
+            var menuAdded = 0
             for entry in entries {
-                if out.count >= maxItems { break }
+                if out.count >= maxItems || menuAdded >= maxPerMenu { break }
                 let title = (copyString(entry, kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if title.isEmpty { continue }
                 let enabled = copyBool(entry, kAXEnabledAttribute) ?? true
                 guard enabled else { continue }
                 let shortcut = formatMenuShortcut(entry)
                 out.append(DesktopMenuItemInfo(path: [topTitle, title], title: title, shortcut: shortcut, enabled: enabled))
+                menuAdded += 1
             }
-            if out.count >= maxItems { break }
         }
         return out
+    }
+
+    /// Directly minimizes the target app's focused/main window via `kAXMinimizedAttribute = true`
+    /// (deterministic, instant, and immune to web pages or custom apps overriding `⌘M`).
+    @discardableResult
+    static func minimizeFrontWindow(pid: pid_t) -> Bool {
+        guard AXIsProcessTrusted(), pid > 0 else { return false }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.20)
+        guard let win = copyElement(appEl, kAXFocusedWindowAttribute)
+            ?? copyElement(appEl, kAXMainWindowAttribute)
+            ?? copyElementArray(appEl, kAXWindowsAttribute)?.first else {
+            return false
+        }
+        return AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success
     }
 
     /// Execute a menu item directly via `AXPress` using its captured `[TopMenu, ItemTitle]` path.
@@ -156,6 +174,10 @@ enum DesktopMenuBarInspector {
             head += 1
             visited += 1
             let role = copyString(el, kAXRoleAttribute) ?? ""
+            // Never burn our BFS budget descending into webpage DOM or scroll areas when searching for the tab bar!
+            if role == "AXWebArea" || role == "AXScrollArea" {
+                continue
+            }
             let subrole = copyString(el, kAXSubroleAttribute) ?? ""
             if role == "AXRadioButton" && subrole == "AXTabButton" {
                 subroleTabs.append(el)
@@ -178,12 +200,18 @@ enum DesktopMenuBarInspector {
         var tabButtons = !subroleTabs.isEmpty ? subroleTabs : groupTabs
         guard !tabButtons.isEmpty else { return false }
 
-        // Sort left-to-right by X position so tab:first / tab:last always match visual tab order
+        // Sort tabs in visual order (horizontal left-to-right OR vertical top-to-bottom for sidebar tab bars like Arc/Safari sidebar)
+        let pts = tabButtons.map { copyPosition($0) ?? .zero }
+        let xSpan = (pts.map(\.x).max() ?? 0) - (pts.map(\.x).min() ?? 0)
+        let ySpan = (pts.map(\.y).max() ?? 0) - (pts.map(\.y).min() ?? 0)
+        let isVertical = ySpan > xSpan
         tabButtons.sort { a, b in
-            (copyPositionX(a) ?? 0) < (copyPositionX(b) ?? 0)
+            let pa = copyPosition(a) ?? .zero
+            let pb = copyPosition(b) ?? .zero
+            return isVertical ? (pa.y < pb.y) : (pa.x < pb.x)
         }
 
-        // Determine currently selected tab index (value == 1 / true) for next/previous
+        // Determine currently selected tab index across both Safari (kAXValueAttribute) and Chrome/Firefox (kAXSelectedAttribute)
         var activeIdx = 0
         for (idx, tab) in tabButtons.enumerated() {
             var valRef: CFTypeRef?
@@ -192,15 +220,27 @@ enum DesktopMenuBarInspector {
                 activeIdx = idx
                 break
             }
+            if copyBool(tab, kAXSelectedAttribute) == true {
+                activeIdx = idx
+                break
+            }
         }
 
         let targetIdx: Int
         switch tabId {
         case "tab:first": targetIdx = 0
-        case "tab:second": targetIdx = min(1, tabButtons.count - 1)
-        case "tab:third": targetIdx = min(2, tabButtons.count - 1)
-        case "tab:fourth": targetIdx = min(3, tabButtons.count - 1)
-        case "tab:fifth": targetIdx = min(4, tabButtons.count - 1)
+        case "tab:second":
+            guard tabButtons.count >= 2 else { return false }
+            targetIdx = 1
+        case "tab:third":
+            guard tabButtons.count >= 3 else { return false }
+            targetIdx = 2
+        case "tab:fourth":
+            guard tabButtons.count >= 4 else { return false }
+            targetIdx = 3
+        case "tab:fifth":
+            guard tabButtons.count >= 5 else { return false }
+            targetIdx = 4
         case "tab:last": targetIdx = tabButtons.count - 1
         case "tab:next": targetIdx = (activeIdx + 1) % tabButtons.count
         case "tab:previous": targetIdx = (activeIdx - 1 + tabButtons.count) % tabButtons.count
@@ -214,13 +254,13 @@ enum DesktopMenuBarInspector {
         return false
     }
 
-    private static func copyPositionX(_ el: AXUIElement) -> Double? {
+    private static func copyPosition(_ el: AXUIElement) -> CGPoint? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &ref) == .success,
               let val = ref, CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
         var pt = CGPoint.zero
         guard AXValueGetValue(val as! AXValue, .cgPoint, &pt) else { return nil }
-        return Double(pt.x)
+        return pt
     }
 
     private static func formatMenuShortcut(_ entry: AXUIElement) -> String? {
@@ -268,32 +308,62 @@ enum DesktopMenuBarInspector {
 }
 
 /// Cached scanner for safe installed + running macOS applications (strictly respecting `DesktopTargetDenylist`).
-@MainActor
-final class DesktopInstalledAppScanner {
+/// Disk scanning runs off the main thread so Pilot Mode never stalls the 120Hz UI render loop.
+final class DesktopInstalledAppScanner: @unchecked Sendable {
     static let shared = DesktopInstalledAppScanner()
 
+    private let lock = NSLock()
+    private let scanQueue = DispatchQueue(label: "dev.superspace.pilot.app-scanner", qos: .utility)
     private var cachedInstalled: [(name: String, bundleId: String, path: String)] = []
     private var lastDiskScan: CFAbsoluteTime = 0
-    private let diskTTL: CFAbsoluteTime = 45.0
+    private var scanInFlight: Bool = false
+    private let diskTTL: CFAbsoluteTime = 60.0
+
+    func prewarmInBackground() {
+        let shouldScan: Bool = lock.withLock {
+            let now = CFAbsoluteTimeGetCurrent()
+            if scanInFlight || (!cachedInstalled.isEmpty && (now - lastDiskScan) <= diskTTL) {
+                return false
+            }
+            scanInFlight = true
+            return true
+        }
+        guard shouldScan else { return }
+        scanQueue.async { [weak self] in
+            let scanned = Self.scanDiskApps()
+            self?.lock.withLock {
+                self?.cachedInstalled = scanned
+                self?.lastDiskScan = CFAbsoluteTimeGetCurrent()
+                self?.scanInFlight = false
+            }
+        }
+    }
 
     func snapshot() -> [DesktopInstalledAppInfo] {
         let now = CFAbsoluteTimeGetCurrent()
-        if cachedInstalled.isEmpty || (now - lastDiskScan) > diskTTL {
-            cachedInstalled = scanDiskApps()
-            lastDiskScan = now
+        var installed: [(name: String, bundleId: String, path: String)] = lock.withLock { cachedInstalled }
+        if installed.isEmpty {
+            // First-ever synchronous call (e.g. cold startup off MainActor) populates immediately
+            installed = Self.scanDiskApps()
+            lock.withLock {
+                cachedInstalled = installed
+                lastDiskScan = now
+                scanInFlight = false
+            }
+        } else if lock.withLock({ (now - lastDiskScan) > diskTTL }) {
+            prewarmInBackground()
         }
 
+        let runningApps = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
         let runningByBundle = Dictionary(
-            NSWorkspace.shared.runningApplications
-                .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
-                .map { ($0.bundleIdentifier!.lowercased(), $0) },
+            runningApps.map { ($0.bundleIdentifier!.lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }
         )
 
         var out: [DesktopInstalledAppInfo] = []
         var seen = Set<String>()
 
-        // Always include currently running safe apps first
         for (bidLow, app) in runningByBundle {
             let name = app.localizedName ?? ""
             guard !name.isEmpty,
@@ -307,7 +377,7 @@ final class DesktopInstalledAppScanner {
             ))
         }
 
-        for entry in cachedInstalled {
+        for entry in installed {
             let bidLow = entry.bundleId.lowercased()
             guard seen.insert(bidLow).inserted else { continue }
             out.append(DesktopInstalledAppInfo(
@@ -324,12 +394,13 @@ final class DesktopInstalledAppScanner {
         }
     }
 
-    private func scanDiskApps() -> [(name: String, bundleId: String, path: String)] {
+    private static func scanDiskApps() -> [(name: String, bundleId: String, path: String)] {
         let fm = FileManager.default
         let dirs = [
             "/Applications",
             "/System/Applications",
             "/System/Applications/Utilities",
+            "/System/Cryptexes/App/System/Applications",
             NSHomeDirectory() + "/Applications"
         ]
         var out: [(String, String, String)] = []

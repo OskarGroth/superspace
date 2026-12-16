@@ -431,6 +431,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
     /// `releaseAll()` cleanup on abort.
     func runSerializedLocalMotor<T>(
         deadlineUptime: TimeInterval = ProcessInfo.processInfo.systemUptime + 4.0,
+        requireAllowDesktopMode: Bool = true,
         isStillCurrent: @escaping @Sendable () -> Bool = { true },
         _ body: (_ context: DesktopLocalMotorExecutionContext) async throws -> T
     ) async throws -> T {
@@ -454,7 +455,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
         }
 
         let (startGen, tag): (UInt64, Int64) = try lock.withLock {
-            if !allowDesktopMode {
+            if requireAllowDesktopMode && !allowDesktopMode {
                 throw DesktopAXError(status: 403, code: "desktop_mode_disabled", message: "Desktop Mode is disabled locally.")
             }
             if stopMachine.isSuspendedForAllGrants {
@@ -477,7 +478,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 let interrupted = physicalYieldFlagged
                     || cancelGeneration != startGen
                     || stopMachine.isSuspendedForAllGrants
-                    || !allowDesktopMode
+                    || (requireAllowDesktopMode && !allowDesktopMode)
                 return interrupted || Task.isCancelled || !isStillCurrent()
             }
             if needsCleanup {
@@ -495,7 +496,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 if DesktopAXInspector.isSecureEventInputActive() { return false }
                 if self.interruptGuard?.physicalYieldStatus().yielded == true { return false }
                 return self.lock.withLock {
-                    self.allowDesktopMode
+                    (!requireAllowDesktopMode || self.allowDesktopMode)
                         && !self.physicalYieldFlagged
                         && self.cancelGeneration == startGen
                         && !self.stopMachine.isSuspendedForAllGrants
@@ -507,10 +508,12 @@ final class DesktopActionExecutor: @unchecked Sendable {
 
     /// Re-verifies right before each local fast-motor input dispatch that the live frontmost app
     /// STILL matches `expectedPid` (when targeting a specific app), is neither Superspace nor on
-    /// `DesktopTargetDenylist`, has no active physical-yield cooldown or Secure Event Input, and
-    /// (for keyboard steps) does not have a secure password field focused.
+    /// `DesktopTargetDenylist`, has no active physical-yield cooldown, emergency stop, or Secure Event Input,
+    /// and (for keyboard steps) does not have a secure password field focused.
     func assertLocalMotorTargetSafe(expectedPid: Int32, forKeyboard: Bool) async throws {
-        clearStalePhysicalYieldFlag()
+        if lock.withLock({ stopMachine.isSuspendedForAllGrants }) {
+            throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Desktop control is suspended by emergency stop.")
+        }
         try assertNotPhysicallyYielded()
         try DesktopAXInspector.assertNotSecureInput()
         let frontInfo: (pid: Int32, bundleId: String?, appName: String?)? = await MainActor.run {
@@ -533,6 +536,36 @@ final class DesktopActionExecutor: @unchecked Sendable {
         if forKeyboard {
             try inspector.assertFocusedElementNotSecure(pid: info.pid)
         }
+    }
+
+    /// Verifies that the topmost visible non-Superspace window covering `pointPt` (Quartz global coords)
+    /// belongs to `expectedPid` and is NOT a denied security overlay (1Password, Keychain, System Settings).
+    func assertPointHitsExpectedApp(pointPt: CGPoint, expectedPid: Int32) -> Bool {
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for w in list {
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard alpha > 0.01,
+                  let ownerPid = w[kCGWindowOwnerPID as String] as? Int32,
+                  ownerPid > 0, ownerPid != ownPid,
+                  let bounds = w[kCGWindowBounds as String] as? [String: Any],
+                  let x = bounds["X"] as? Double,
+                  let y = bounds["Y"] as? Double,
+                  let bw = bounds["Width"] as? Double,
+                  let bh = bounds["Height"] as? Double,
+                  bw > 2, bh > 2 else { continue }
+            let rect = CGRect(x: x, y: y, width: bw, height: bh)
+            guard rect.contains(pointPt) else { continue }
+            let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            let bid = NSRunningApplication(processIdentifier: ownerPid)?.bundleIdentifier
+            if DesktopTargetDenylist.isDenied(bundleId: bid, appName: ownerName) {
+                return false
+            }
+            return ownerPid == expectedPid
+        }
+        return false
     }
 
     /// Shared typing dispatch for the opt-in local fast motor: reuses `DesktopTypingPlanner`,

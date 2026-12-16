@@ -5,21 +5,64 @@ import CoreGraphics
 import Foundation
 import SuperspaceCore
 
-/// Result of routing a voice utterance (or mid-speech streaming prefix) through Superspace's
-/// 3-Stage OpenDive-style FastCU pipeline:
-///   Stage 1: Streaming STT + Rule 0 (`DesktopAppFastPath`, 0 ms)
-///   Stage 2: Trained `BiencWhen` (`all-MiniLM-L6-v2` 22.7M semantic gate, ~5 ms)
-///   Stage 3: Post-trained `Valen-Decision-1.5-2B` Metal `/v1/decisions` (~35–55 ms, 0 output tokens)
+/// Typed transport error distinguishing host drift (404), auth failure (401), offline sidecar (503),
+/// and network/timeout errors so Pilot UI NEVER disguises broken plumbing as `"No control"`.
+enum FastCUTransportError: Error, Sendable, Equatable {
+    case unconfigured
+    case hostRouteNotFound
+    case unauthorized
+    case serviceOffline(String)
+    case upstreamError(Int)
+    case timeout
+    case networkError(String)
+
+    var userSummary: String {
+        switch self {
+        case .unconfigured:
+            return "Host not paired for Pilot"
+        case .hostRouteNotFound:
+            return "Host needs update for Pilot (404)"
+        case .unauthorized:
+            return "Host pairing rejected (401)"
+        case .serviceOffline:
+            return "FastCU service offline on host"
+        case .upstreamError(let code):
+            return "FastCU host error (\(code))"
+        case .timeout:
+            return "FastCU timed out"
+        case .networkError:
+            return "Mac Studio unreachable"
+        }
+    }
+
+    var logTag: String {
+        switch self {
+        case .unconfigured: return "unconfigured"
+        case .hostRouteNotFound: return "http_404_host_missing_fastcu"
+        case .unauthorized: return "http_401_unauthorized"
+        case .serviceOffline(let d): return "http_503_\(d)"
+        case .upstreamError(let c): return "http_\(c)"
+        case .timeout: return "timeout"
+        case .networkError(let d): return "network_\(d)"
+        }
+    }
+}
+
+/// Result of routing a voice utterance through Superspace's 3-Stage FastCU pipeline.
 enum DesktopFastCUOutcome: Sendable {
     /// Action executed immediately (mid-speech or end-of-speech).
     case executed(summary: String, elapsedMs: Double, stage: String)
-    /// Already executed cleanly during mid-speech streaming — skip frontier turn completely.
+    /// Already executed cleanly during mid-speech streaming — zero extra work needed.
     case alreadyExecutedMidSpeech(summary: String)
-    /// High-consequence / destructive / outbound (`tier == .final`) — MUST pause for Touch ID / Ari approval!
+    /// High-consequence / destructive / outbound (`tier == .final`) — MUST pause for explicit confirmation!
     case requiresApproval(reason: String)
-    /// Filler, room chatter, cancel, or trailing pleasantry — silently ignore (0 frontier turns!).
+    /// Filler, room chatter, cancel, or trailing pleasantry — silently ignore.
     case abstainedNone
-    /// Complex question, coding, missing control, or service unavailable — escalate to Ari (remaining words).
+    /// Host / sidecar transport error — surface actionable status in pill (NEVER say "No control"!).
+    case transportError(FastCUTransportError)
+    /// Matched a real control, but macOS execution was blocked or failed (e.g. emergency stop, secure input, target unsafe).
+    case executionFailed(reason: String)
+    /// Complex question, coding, or genuinely no matching on-screen control.
     case handoffToFrontier(remainder: String, reason: String)
 }
 
@@ -35,12 +78,15 @@ private final class FastCUNoRedirectDelegate: NSObject, URLSessionTaskDelegate, 
     }
 }
 
-/// Cached live desktop context (AX elements + real `AXMenuBar` + safe installed apps + tabs/system/routes).
+/// Cached live desktop context (AX elements + fair-budget `AXMenuBar` + safe installed apps + tabs/system/routes).
 struct DesktopFastCUScreenSnapshot: Sendable {
     let screenId: String
+    let grantId: String
+    let frameId: String?
     let pid: Int32
     let appName: String
     let bundleId: String?
+    let windowFramePt: CGRect?
     let needsActivation: Bool
     let elementsByRef: [Int: DesktopElementInfo]
     let candidates: [DesktopFastCandidate]
@@ -52,10 +98,12 @@ struct DesktopFastCUScreenSnapshot: Sendable {
 
 /// 3-Stage Streaming FastCU client for Superspace macOS (works over localhost OR paired Tailscale host).
 ///
-/// Enforces every `AGENTS.md` Hard Limit unconditionally:
-/// - Fail-closed on `IsSecureEventInputEnabled()`, `DesktopTargetDenylist`, and `DesktopSelfImmunity`.
-/// - `tier == .final` actions NEVER auto-execute (always return `.requiresApproval` for Touch ID / Ari).
-/// - All synthetic events carry `executor.activeSyntheticEventTag` so physical cursor yield & Double-Esc work.
+/// Architectural guarantees:
+/// - Single-flight per-utterance serialization (`activeStreamingTask` awaited before commit — zero 120 ms spin-wait race!).
+/// - Typed `FastCUTransportError` + `/health` preflight (never disguises 404/401/503 as `"No control"`).
+/// - All execution routed through `executor.runSerializedLocalMotor(...)` so `serialLock`, Double-Esc emergency stop,
+///   physical cursor/keyboard yield monitoring, `IsSecureEventInputEnabled()`, `DesktopTargetDenylist`,
+///   `DesktopSelfImmunity`, and topmost-window point verification are unconditionally enforced.
 final class DesktopFastCUClient: @unchecked Sendable {
     private let session: URLSession
     private let redirectDelegate: FastCUNoRedirectDelegate
@@ -64,14 +112,21 @@ final class DesktopFastCUClient: @unchecked Sendable {
     private var cachedScreen: DesktopFastCUScreenSnapshot?
     private var serviceUnavailableUntilUptime: TimeInterval = 0
 
-    // Streaming utterance cursor (1-in-flight + 1-waiting non-blocking queue, matching OpenDive WhenbigPolicy!)
-    private var activeUtterancePrefixWords: [String] = []
-    private var consumedWordCount: Int = 0
-    private var midSpeechSummaries: [String] = []
-    private var stepInFlight: Bool = false
-    private var pendingTranscript: String?
+    private struct UtteranceStreamState {
+        var prefixWords: [String] = []
+        var consumedWordCount: Int = 0
+        var midSpeechSummaries: [String] = []
+        var activeTask: Task<Void, Never>? = nil
+        var pendingText: String? = nil
+    }
 
-    /// Fired on MainActor whenever a command executes mid-speech (before Apple SpeechAnalyzer silence wait!).
+    // Per-utterance streaming state keyed by `utteranceId` so Utterance N+1 starting early while
+    // Utterance N is queued in FIFO commit order can NEVER clobber N's consumed cursor or task!
+    private var utteranceStreams: [UInt64: UtteranceStreamState] = [:]
+    private var latestStreamUtteranceId: UInt64 = 0
+    private var lastCommittedExec: (normalized: String, uptime: TimeInterval)?
+
+    /// Fired on MainActor whenever a command executes mid-speech.
     var onMidSpeechExecuted: (@MainActor @Sendable (String, Double) -> Void)?
 
     enum FastCUBackend: Sendable {
@@ -104,8 +159,9 @@ final class DesktopFastCUClient: @unchecked Sendable {
     init() {
         let del = FastCUNoRedirectDelegate()
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 3.0
-        cfg.timeoutIntervalForResource = 3.5
+        // Strictly > server's 4.0s upstream timeout (> Valen's 3.2s timeout) so no timeout inversion!
+        cfg.timeoutIntervalForRequest = 5.0
+        cfg.timeoutIntervalForResource = 5.5
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieAcceptPolicy = .never
         self.redirectDelegate = del
@@ -127,24 +183,38 @@ final class DesktopFastCUClient: @unchecked Sendable {
         return (validURL, rawToken)
     }
 
-    func resolvedBackend(hostBaseURL: URL?, hostPairingKey: String?) -> FastCUBackend? {
+    func resolvedBackend(hostBaseURL: URL?, hostPairingKey: String?, ignoreCooldown: Bool = false) -> Result<FastCUBackend, FastCUTransportError> {
         if let local = Self.configuredLoopbackEndpoint() {
-            return .localLoopback(baseURL: local.baseURL, token: local.token)
+            return .success(.localLoopback(baseURL: local.baseURL, token: local.token))
         }
         guard let base = hostBaseURL,
               DesktopRemoteOriginValidator.isAllowed(base),
               let key = hostPairingKey?.trimmingCharacters(in: .whitespacesAndNewlines),
               !key.isEmpty else {
-            return nil
+            return .failure(.unconfigured)
         }
-        let nowUptime = ProcessInfo.processInfo.systemUptime
-        let coolingDown = lock.withLock { nowUptime < serviceUnavailableUntilUptime }
-        guard !coolingDown else { return nil }
-        return .pairedHostRelay(baseURL: base, pairingKey: key)
+        if !ignoreCooldown {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let coolingDown = lock.withLock { nowUptime < serviceUnavailableUntilUptime }
+            if coolingDown {
+                return .failure(.serviceOffline("cooldown"))
+            }
+        }
+        return .success(.pairedHostRelay(baseURL: base, pairingKey: key))
     }
 
     func isAvailable(hostBaseURL: URL?, hostPairingKey: String?) -> Bool {
-        resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) != nil
+        if case .success = resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) {
+            return true
+        }
+        return false
+    }
+
+    func clearCooldownAndCache() {
+        lock.withLock {
+            serviceUnavailableUntilUptime = 0
+            cachedScreen = nil
+        }
     }
 
     func invalidateScreenCache() {
@@ -152,19 +222,83 @@ final class DesktopFastCUClient: @unchecked Sendable {
     }
 
     func resetUtteranceCursor() {
-        lock.withLock {
-            activeUtterancePrefixWords = []
-            consumedWordCount = 0
-            midSpeechSummaries = []
-            pendingTranscript = nil
+        let tasksToCancel: [Task<Void, Never>] = lock.withLock {
+            let tasks = utteranceStreams.values.compactMap(\.activeTask)
+            utteranceStreams.removeAll(keepingCapacity: false)
+            latestStreamUtteranceId = 0
+            return tasks
+        }
+        for t in tasksToCancel {
+            t.cancel()
         }
     }
 
-    // MARK: - Stage 1: Streaming Mid-Speech Entry (`onLiveTranscript`, ~80–120 ms cadence)
+    // MARK: - Startup Health Preflight
 
-    /// Called on every live partial word from `RealtimeVoiceEngine.onLiveTranscript`.
-    /// Runs Rule 0 (`0 ms` instant app open) + async Stage 2 (`~5 ms`) -> Stage 3 (`~40 ms`) mid-speech firing!
+    func preflightHealth(hostBaseURL: URL?, hostPairingKey: String?) async -> Result<Void, FastCUTransportError> {
+        clearCooldownAndCache()
+        let backend: FastCUBackend
+        switch resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey, ignoreCooldown: true) {
+        case .success(let b): backend = b
+        case .failure(let err):
+            Self.logPilot("preflight_fail err=\(err.logTag)")
+            return .failure(err)
+        }
+
+        let req: URLRequest
+        switch backend {
+        case .localLoopback(let base, _):
+            guard DesktopLoopbackURLValidator.isValid(base) else { return .failure(.unconfigured) }
+            var r = URLRequest(url: base.appendingPathComponent("health"))
+            r.httpMethod = "GET"
+            r.timeoutInterval = 2.5
+            req = r
+        case .pairedHostRelay(let base, let key):
+            guard DesktopRemoteOriginValidator.isAllowed(base) else { return .failure(.unconfigured) }
+            var r = URLRequest(url: base.appendingPathComponent("api/desktop/fast-cu/health"))
+            r.httpMethod = "GET"
+            r.setValue(key, forHTTPHeaderField: "x-superspace-key")
+            r.timeoutInterval = 3.0
+            req = r
+        }
+
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(.networkError("non_http"))
+            }
+            switch http.statusCode {
+            case 200..<300:
+                Self.logPilot("preflight_ok")
+                return .success(())
+            case 401, 403:
+                Self.logPilot("preflight_fail err=http_\(http.statusCode)")
+                return .failure(.unauthorized)
+            case 404:
+                Self.logPilot("preflight_fail err=http_404_host_missing_fastcu")
+                return .failure(.hostRouteNotFound)
+            case 503:
+                let detail = Self.extractErrorTag(from: data) ?? "503"
+                Self.logPilot("preflight_fail err=http_503_\(detail)")
+                return .failure(.serviceOffline(detail))
+            default:
+                Self.logPilot("preflight_fail err=http_\(http.statusCode)")
+                return .failure(.upstreamError(http.statusCode))
+            }
+        } catch let urlErr as URLError {
+            let err: FastCUTransportError = (urlErr.code == .timedOut) ? .timeout : .networkError("\(urlErr.code.rawValue)")
+            Self.logPilot("preflight_fail err=\(err.logTag)")
+            return .failure(err)
+        } catch {
+            Self.logPilot("preflight_fail err=unknown_\(error.localizedDescription)")
+            return .failure(.networkError(error.localizedDescription))
+        }
+    }
+
+    // MARK: - Stage 1: Streaming Mid-Speech Entry (Utterance-Scoped Single-Flight)
+
     func handleStreamingTranscript(
+        utteranceId: UInt64 = 0,
         _ rawText: String,
         inspector: DesktopAXInspector,
         executor: DesktopActionExecutor,
@@ -181,65 +315,80 @@ final class DesktopFastCUClient: @unchecked Sendable {
             return
         }
 
-        // Compute remaining unconsumed words; if Apple STT revised the beginning of the sentence
-        // completely (new utterance started without reset), reset consumedWordCount cleanly.
-        let remainingWords: [String] = lock.withLock {
-            if words.count < consumedWordCount {
-                consumedWordCount = 0
-                midSpeechSummaries = []
-            } else if consumedWordCount > 0 && activeUtterancePrefixWords.count >= consumedWordCount {
-                let oldPrefix = activeUtterancePrefixWords.prefix(consumedWordCount).map {
+        let (effUttId, remainingWords): (UInt64, [String]) = lock.withLock {
+            let key: UInt64 = utteranceId > 0 ? utteranceId : latestStreamUtteranceId
+            if utteranceId > 0 {
+                latestStreamUtteranceId = max(latestStreamUtteranceId, utteranceId)
+            }
+            var st = utteranceStreams[key] ?? UtteranceStreamState()
+            if words.count < st.consumedWordCount {
+                st.consumedWordCount = 0
+                st.midSpeechSummaries = []
+            } else if st.consumedWordCount > 0 && st.prefixWords.count >= st.consumedWordCount {
+                let oldPrefix = st.prefixWords.prefix(st.consumedWordCount).map {
                     $0.lowercased().trimmingCharacters(in: .punctuationCharacters)
                 }
-                let newPrefix = words.prefix(consumedWordCount).map {
+                let newPrefix = words.prefix(st.consumedWordCount).map {
                     $0.lowercased().trimmingCharacters(in: .punctuationCharacters)
                 }
                 if oldPrefix != newPrefix {
-                    // STT started a brand new utterance
-                    consumedWordCount = 0
-                    midSpeechSummaries = []
+                    st.consumedWordCount = 0
+                    st.midSpeechSummaries = []
                 }
             }
-            activeUtterancePrefixWords = words
-            return Array(words.dropFirst(consumedWordCount))
+            st.prefixWords = words
+            utteranceStreams[key] = st
+            // Keep map bounded if an older utterance never got committed
+            if utteranceStreams.count > 8 {
+                let sortedKeys = utteranceStreams.keys.sorted()
+                for staleKey in sortedKeys.prefix(utteranceStreams.count - 8) where staleKey != key {
+                    utteranceStreams[staleKey]?.activeTask?.cancel()
+                    utteranceStreams.removeValue(forKey: staleKey)
+                }
+            }
+            return (key, Array(words.dropFirst(st.consumedWordCount)))
         }
 
         guard !remainingWords.isEmpty else { return }
         let remainingText = remainingWords.joined(separator: " ")
 
-        // Never run mid-speech execution on clear conversational questions ("how do I...", "why did...")
         if DesktopTranscriptGuard.shouldBypassDirectlyToFrontier(remainingText) {
             return
         }
-
-        // Queue with 1-in-flight + 1-waiting discipline (exact OpenDive WhenbigPolicy!)
-        let shouldLaunch: Bool = lock.withLock {
-            if stepInFlight {
-                pendingTranscript = rawText
-                return false
-            }
-            stepInFlight = true
-            pendingTranscript = nil
-            return true
+        if DesktopAppFastPath.deniedTargetReason(in: remainingText) != nil {
+            return
         }
-        guard shouldLaunch else { return }
 
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            await self.processStreamingLoop(
-                initialText: rawText,
-                inspector: inspector,
-                executor: executor,
-                deviceId: deviceId,
-                selfImmunity: selfImmunity,
-                hostBaseURL: hostBaseURL,
-                hostPairingKey: hostPairingKey,
-                isStillArmed: isStillArmed
-            )
+        // Create and store `activeTask` ATOMICALLY inside a single lock so `processStreamingLoop`
+        // cannot exit and nil `activeTask` before assignment (eliminates TOCTOU wedge!).
+        lock.withLock {
+            var st = utteranceStreams[effUttId] ?? UtteranceStreamState()
+            if st.activeTask != nil {
+                st.pendingText = rawText
+                utteranceStreams[effUttId] = st
+                return
+            }
+            st.pendingText = nil
+            st.activeTask = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                await self.processStreamingLoop(
+                    utteranceId: effUttId,
+                    initialText: rawText,
+                    inspector: inspector,
+                    executor: executor,
+                    deviceId: deviceId,
+                    selfImmunity: selfImmunity,
+                    hostBaseURL: hostBaseURL,
+                    hostPairingKey: hostPairingKey,
+                    isStillArmed: isStillArmed
+                )
+            }
+            utteranceStreams[effUttId] = st
         }
     }
 
     private func processStreamingLoop(
+        utteranceId: UInt64,
         initialText: String,
         inspector: DesktopAXInspector,
         executor: DesktopActionExecutor,
@@ -250,10 +399,13 @@ final class DesktopFastCUClient: @unchecked Sendable {
         isStillArmed: @escaping @Sendable () -> Bool
     ) async {
         var currentText: String? = initialText
-        while let raw = currentText {
-            if isStillArmed(), !DesktopAXInspector.isSecureEventInputActive() {
+        while let text = currentText {
+            guard !Task.isCancelled else { break }
+            let streamExists = lock.withLock { utteranceStreams[utteranceId] != nil }
+            if streamExists, isStillArmed(), !DesktopAXInspector.isSecureEventInputActive() {
                 await evaluateOneStreamingStep(
-                    rawText: raw,
+                    utteranceId: utteranceId,
+                    rawText: text,
                     inspector: inspector,
                     executor: executor,
                     deviceId: deviceId,
@@ -264,17 +416,28 @@ final class DesktopFastCUClient: @unchecked Sendable {
                 )
             }
             currentText = lock.withLock {
-                if let next = pendingTranscript {
-                    pendingTranscript = nil
+                guard var st = utteranceStreams[utteranceId] else { return nil }
+                if let next = st.pendingText {
+                    st.pendingText = nil
+                    utteranceStreams[utteranceId] = st
                     return next
                 }
-                stepInFlight = false
+                st.pendingText = nil
+                st.activeTask = nil
+                utteranceStreams[utteranceId] = st
                 return nil
+            }
+        }
+        lock.withLock {
+            if var st = utteranceStreams[utteranceId] {
+                st.activeTask = nil
+                utteranceStreams[utteranceId] = st
             }
         }
     }
 
     private func evaluateOneStreamingStep(
+        utteranceId: UInt64,
         rawText: String,
         inspector: DesktopAXInspector,
         executor: DesktopActionExecutor,
@@ -286,42 +449,42 @@ final class DesktopFastCUClient: @unchecked Sendable {
     ) async {
         let t0 = CFAbsoluteTimeGetCurrent()
         let allWords = tokenizeWords(rawText)
-        let (consumed, remainingWords): (Int, [String]) = lock.withLock {
-            let c = min(consumedWordCount, allWords.count)
-            return (c, Array(allWords.dropFirst(c)))
+        let (stillCurrent, consumed, remainingWords): (Bool, Int, [String]) = lock.withLock {
+            guard let st = utteranceStreams[utteranceId] else { return (false, 0, []) }
+            let c = min(st.consumedWordCount, allWords.count)
+            return (true, c, Array(allWords.dropFirst(c)))
         }
-        guard !remainingWords.isEmpty else { return }
+        guard stillCurrent, !remainingWords.isEmpty else { return }
         let remainingText = remainingWords.joined(separator: " ")
 
         // Rule 0 (0 ms): Instant app switch on "[and] open <safe app>" BEFORE any network call!
-        let installedApps = await MainActor.run { DesktopInstalledAppScanner.shared.snapshot() }
+        let installedApps = DesktopInstalledAppScanner.shared.snapshot()
         if let appHit = DesktopAppFastPath.matchInstalled(words: remainingText, apps: installedApps) {
-            let ok = await self.launchSafeApp(appHit.app)
-            if ok {
+            let launched = await executeSafeAppLaunch(appHit.app, executor: executor, isStillArmed: isStillArmed)
+            if case .executed(let summary) = launched {
                 let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-                let summary = "Opened \(appHit.app.name)"
-                lock.withLock {
-                    consumedWordCount = consumed + appHit.consumedWords
-                    midSpeechSummaries.append(summary)
+                Self.logPilot("mid_rule0 words=\(remainingText) -> OK(\(summary)) \(Int(elapsed))ms")
+                let accepted: Bool = lock.withLock {
+                    guard var st = utteranceStreams[utteranceId] else { return false }
+                    st.consumedWordCount = consumed + appHit.consumedWords
+                    st.midSpeechSummaries.append(summary)
+                    utteranceStreams[utteranceId] = st
                     cachedScreen = nil
+                    return true
                 }
-                if let cb = onMidSpeechExecuted {
+                if accepted, let cb = onMidSpeechExecuted {
                     await cb(summary, elapsed)
                 }
-                // Let the newly activated app settle briefly so any trailing words ("and go to the last tab")
-                // capture the new app's fresh AX + menu context!
                 try? await Task.sleep(nanoseconds: 140_000_000)
                 return
             }
         }
 
-        guard let backend = resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) else {
+        guard case .success(let backend) = resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) else {
             return
         }
 
-        // Need at least 2 words for Stage 2/3 mid-speech firing (avoids misfiring on single ambiguous word like "open")
         guard remainingWords.count >= 2 else {
-            // Still pre-warm the screen on word 1 so Stage 2 cache is hot by word 2!
             _ = await ensureFreshScreen(
                 backend: backend,
                 inspector: inspector,
@@ -341,7 +504,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
         }
 
         guard isStillArmed(),
-              let resp = await queryStep(
+              case .success(let resp) = await queryStepWithCacheRecovery(
                 backend: backend,
                 screen: screen,
                 words: remainingText,
@@ -357,29 +520,32 @@ final class DesktopFastCUClient: @unchecked Sendable {
             return
         }
 
-        // Hold free-text routes until end-of-speech!
         guard !cand.takesFreeText else { return }
-        // HARD LIMIT: NEVER auto-execute `.final` tier (Delete / Send / Pay / Quit / Empty Bin) mid-speech!
         guard cand.tier != .final else { return }
-
         guard isStillArmed(), !DesktopAXInspector.isSecureEventInputActive() else { return }
+
         let execResult = await executeCandidate(
             cand,
             utterance: remainingText,
             screen: screen,
+            inspector: inspector,
             executor: executor,
-            selfImmunity: selfImmunity
+            selfImmunity: selfImmunity,
+            isStillArmed: isStillArmed
         )
         switch execResult {
         case .executed(let summary):
             let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
             Self.logPilot("mid_exec app=\(screen.appName) words=\(remainingText) action=\(actionId) p=\(String(format: "%.2f", resp.confidence)) -> OK(\(summary)) \(Int(elapsed))ms")
-            lock.withLock {
-                consumedWordCount = allWords.count
-                midSpeechSummaries.append(summary)
+            let accepted: Bool = lock.withLock {
+                guard var st = utteranceStreams[utteranceId] else { return false }
+                st.consumedWordCount = allWords.count
+                st.midSpeechSummaries.append(summary)
+                utteranceStreams[utteranceId] = st
                 cachedScreen = nil
+                return true
             }
-            if let cb = onMidSpeechExecuted {
+            if accepted, let cb = onMidSpeechExecuted {
                 await cb(summary, elapsed)
             }
         case .requiresApproval(let reason):
@@ -389,9 +555,10 @@ final class DesktopFastCUClient: @unchecked Sendable {
         }
     }
 
-    // MARK: - End-of-Speech Commit (`onCommitTranscript`, `endHere = true`)
+    // MARK: - End-of-Speech Commit (Strict Single-Flight Await, Typed Errors)
 
     func handleCommittedUtterance(
+        utteranceId: UInt64 = 0,
         _ rawText: String,
         inspector: DesktopAXInspector,
         executor: DesktopActionExecutor,
@@ -404,64 +571,109 @@ final class DesktopFastCUClient: @unchecked Sendable {
         let t0 = CFAbsoluteTimeGetCurrent()
         let allWords = tokenizeWords(rawText)
 
-        // Wait briefly if a mid-speech step is actively finishing (max 120 ms) so we never double-execute!
-        for _ in 0..<8 {
-            let busy = lock.withLock { stepInFlight }
-            if !busy { break }
-            try? await Task.sleep(nanoseconds: 15_000_000)
+        // Cancel queued streaming partial and cleanly AWAIT ONLY this utterance's in-flight streaming
+        // task — leaving any newer Utterance N+1 stream completely untouched!
+        let (streamKey, inFlightTask): (UInt64, Task<Void, Never>?) = lock.withLock {
+            let key: UInt64 = utteranceId > 0 ? utteranceId : latestStreamUtteranceId
+            if var st = utteranceStreams[key] {
+                st.pendingText = nil
+                utteranceStreams[key] = st
+                return (key, st.activeTask)
+            }
+            return (key, nil)
+        }
+        if let inFlightTask {
+            _ = await inFlightTask.value
         }
 
         let (priorSummaries, remainingWords): ([String], [String]) = lock.withLock {
-            let c = min(consumedWordCount, allWords.count)
+            let st = utteranceStreams.removeValue(forKey: streamKey)
+            // Also prune any older abandoned entries (< streamKey) without touching > streamKey!
+            if streamKey > 0 {
+                for k in Array(utteranceStreams.keys) where k < streamKey {
+                    utteranceStreams[k]?.activeTask?.cancel()
+                    utteranceStreams.removeValue(forKey: k)
+                }
+            }
+            let c = min(st?.consumedWordCount ?? 0, allWords.count)
             let rem = Array(allWords.dropFirst(c))
-            let summaries = midSpeechSummaries
-            // Reset cursor for next utterance!
-            activeUtterancePrefixWords = []
-            consumedWordCount = 0
-            midSpeechSummaries = []
-            pendingTranscript = nil
-            return (summaries, rem)
+            return (st?.midSpeechSummaries ?? [], rem)
         }
 
-        let remainingText = remainingWords.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        var remainingWordsWork = remainingWords
+        var combinedSummaries = priorSummaries
+        let initialRemaining = remainingWordsWork.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // If everything was ALREADY executed mid-speech, we're done with ZERO frontier latency!
-        if remainingText.isEmpty {
-            if !priorSummaries.isEmpty {
-                return .alreadyExecutedMidSpeech(summary: priorSummaries.joined(separator: " → "))
+        if initialRemaining.isEmpty {
+            if !combinedSummaries.isEmpty {
+                return .alreadyExecutedMidSpeech(summary: combinedSummaries.joined(separator: " → "))
             }
             return .abstainedNone
         }
 
-        // If only a trailing pleasantry remained after a mid-speech fire ("please", "thanks", "now") -> done!
+        // Defense-in-depth dedup for identical committed utterance arriving within 1.0s
+        let normCommit = initialRemaining.lowercased().trimmingCharacters(in: .punctuationCharacters)
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let isRecentDup: Bool = lock.withLock {
+            if let prev = lastCommittedExec, prev.normalized == normCommit, (nowUptime - prev.uptime) < 1.0 {
+                return true
+            }
+            return false
+        }
+        if isRecentDup {
+            Self.logPilot("commit_dedup words=\(initialRemaining)")
+            return .abstainedNone
+        }
+
         let trailingOnly: Set<String> = ["please", "thanks", "thank", "you", "now", "okay", "ok", "alright", "and", "then"]
-        if !priorSummaries.isEmpty && remainingWords.allSatisfy({ trailingOnly.contains($0.lowercased().trimmingCharacters(in: .punctuationCharacters)) }) {
-            return .alreadyExecutedMidSpeech(summary: priorSummaries.joined(separator: " → "))
+        if !combinedSummaries.isEmpty && remainingWordsWork.allSatisfy({ trailingOnly.contains($0.lowercased().trimmingCharacters(in: .punctuationCharacters)) }) {
+            return .alreadyExecutedMidSpeech(summary: combinedSummaries.joined(separator: " → "))
         }
 
         guard isContextStillCurrent(), !Task.isCancelled else { return .abstainedNone }
         guard !DesktopAXInspector.isSecureEventInputActive() else {
             invalidateScreenCache()
-            return .handoffToFrontier(remainder: remainingText, reason: "secure_input_active")
+            return .executionFailed(reason: "Secure input active (password field)")
         }
-        if DesktopTranscriptGuard.shouldBypassDirectlyToFrontier(remainingText) {
-            return .handoffToFrontier(remainder: remainingText, reason: "conversational_bypass")
+        if DesktopTranscriptGuard.shouldBypassDirectlyToFrontier(initialRemaining) {
+            return .handoffToFrontier(remainder: initialRemaining, reason: "conversational_bypass")
+        }
+        if let deniedReason = DesktopAppFastPath.deniedTargetReason(in: initialRemaining) {
+            Self.logPilot("commit_denylist_refused words=\(initialRemaining) reason=\(deniedReason)")
+            return .executionFailed(reason: deniedReason)
         }
 
-        // Rule 0 (0 ms) check at commit too
-        let installedApps = await MainActor.run { DesktopInstalledAppScanner.shared.snapshot() }
-        if let appHit = DesktopAppFastPath.matchInstalled(words: remainingText, apps: installedApps),
-           appHit.consumedWords >= remainingWords.count {
-            let ok = await self.launchSafeApp(appHit.app)
-            if ok {
+        // Rule 0 (0 ms) at commit — supports BOTH standalone ("Open Safari") AND compound ("Open Safari and close tab")!
+        let installedApps = DesktopInstalledAppScanner.shared.snapshot()
+        if let appHit = DesktopAppFastPath.matchInstalled(words: initialRemaining, apps: installedApps) {
+            let launched = await executeSafeAppLaunch(appHit.app, executor: executor, isStillArmed: isContextStillCurrent)
+            if case .executed(let summary) = launched {
                 invalidateScreenCache()
-                let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-                return .executed(summary: "Opened \(appHit.app.name)", elapsedMs: elapsed, stage: "rule0_app")
+                combinedSummaries.append(summary)
+                remainingWordsWork = Array(remainingWordsWork.dropFirst(min(appHit.consumedWords, remainingWordsWork.count)))
+                let tailText = remainingWordsWork.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if tailText.isEmpty || remainingWordsWork.allSatisfy({ trailingOnly.contains($0.lowercased().trimmingCharacters(in: .punctuationCharacters)) }) {
+                    let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    lock.withLock { lastCommittedExec = (normCommit, ProcessInfo.processInfo.systemUptime) }
+                    Self.logPilot("commit_rule0 words=\(initialRemaining) -> OK(\(combinedSummaries.joined(separator: " → "))) \(Int(elapsed))ms")
+                    return .executed(summary: combinedSummaries.joined(separator: " → "), elapsedMs: elapsed, stage: "rule0_app")
+                }
+                // Let newly foregrounded app settle before executing the trailing command ("and close tab")
+                try? await Task.sleep(nanoseconds: 180_000_000)
             }
         }
 
-        guard let backend = resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) else {
-            return .handoffToFrontier(remainder: remainingText, reason: "fastcu_unconfigured")
+        let remainingText = remainingWordsWork.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainingText.isEmpty else {
+            return .abstainedNone
+        }
+
+        let backend: FastCUBackend
+        switch resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) {
+        case .success(let b): backend = b
+        case .failure(let err):
+            Self.logPilot("commit_transport_err words=\(remainingText) err=\(err.logTag)")
+            return .transportError(err)
         }
 
         guard let screen = await ensureFreshScreen(
@@ -470,54 +682,65 @@ final class DesktopFastCUClient: @unchecked Sendable {
             deviceId: deviceId,
             installedApps: installedApps
         ) else {
-            return .handoffToFrontier(remainder: remainingText, reason: "no_safe_target_app")
+            Self.logPilot("commit_no_target words=\(remainingText)")
+            return .executionFailed(reason: "No permitted target app")
         }
 
-        guard let resp = await queryStep(
+        let stepResult = await queryStepWithCacheRecovery(
             backend: backend,
             screen: screen,
             words: remainingText,
             endHere: true,
             profile: "balanced"
-        ) else {
-            return .handoffToFrontier(remainder: remainingText, reason: "fastcu_unreachable")
+        )
+        let resp: StepResponse
+        switch stepResult {
+        case .success(let r): resp = r
+        case .failure(let err):
+            Self.logPilot("commit_transport_err app=\(screen.appName) words=\(remainingText) err=\(err.logTag)")
+            return .transportError(err)
         }
 
         let actionId = resp.action
         if actionId == DesktopFastSpecials.none {
-            if !priorSummaries.isEmpty {
-                return .alreadyExecutedMidSpeech(summary: priorSummaries.joined(separator: " → "))
+            if !combinedSummaries.isEmpty {
+                return .alreadyExecutedMidSpeech(summary: combinedSummaries.joined(separator: " → "))
             }
             return .abstainedNone
         }
         if actionId == DesktopFastSpecials.handOff || actionId == DesktopFastSpecials.notYet {
+            Self.logPilot("commit_valen_handoff app=\(screen.appName) words=\(remainingText) action=\(actionId) p=\(String(format: "%.2f", resp.confidence))")
             return .handoffToFrontier(remainder: remainingText, reason: "valen_handoff")
         }
         guard let cand = screen.candidatesById[actionId] else {
             return .handoffToFrontier(remainder: remainingText, reason: "unknown_candidate")
         }
 
-        // HARD LIMIT (`AGENTS.md`): `.final` tier destructive/outbound actions ALWAYS require Touch ID / explicit confirmation!
+        // HARD LIMIT (`AGENTS.md`): `.final` tier destructive/outbound actions ALWAYS pause for explicit confirmation!
         if cand.tier == .final {
-            return .requiresApproval(reason: "High-consequence action \"\(cand.title)\" requires explicit confirmation.")
+            Self.logPilot("commit_final_confirm app=\(screen.appName) words=\(remainingText) cand=\(cand.title)")
+            return .requiresApproval(reason: "\"\(cand.title)\" requires explicit confirmation.")
         }
 
         guard isContextStillCurrent(), !DesktopAXInspector.isSecureEventInputActive() else {
-            return .abstainedNone
+            return .executionFailed(reason: "Secure input active")
         }
 
         let execResult = await executeCandidate(
             cand,
             utterance: remainingText,
             screen: screen,
+            inspector: inspector,
             executor: executor,
-            selfImmunity: selfImmunity
+            selfImmunity: selfImmunity,
+            isStillArmed: isContextStillCurrent
         )
         let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         switch execResult {
         case .executed(let summary):
             invalidateScreenCache()
-            let fullSummary = priorSummaries.isEmpty ? summary : (priorSummaries + [summary]).joined(separator: " → ")
+            lock.withLock { lastCommittedExec = (normCommit, ProcessInfo.processInfo.systemUptime) }
+            let fullSummary = combinedSummaries.isEmpty ? summary : (combinedSummaries + [summary]).joined(separator: " → ")
             Self.logPilot("commit_exec app=\(screen.appName) words=\(remainingText) action=\(actionId) p=\(String(format: "%.2f", resp.confidence)) -> OK(\(fullSummary)) \(Int(elapsed))ms")
             return .executed(summary: fullSummary, elapsedMs: elapsed, stage: resp.stage)
         case .requiresApproval(let reason):
@@ -525,7 +748,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
             return .requiresApproval(reason: reason)
         case .failed(let reason):
             Self.logPilot("commit_exec_fail app=\(screen.appName) words=\(remainingText) action=\(actionId) reason=\(reason)")
-            return .handoffToFrontier(remainder: remainingText, reason: reason)
+            return .executionFailed(reason: reason)
         }
     }
 
@@ -553,9 +776,12 @@ final class DesktopFastCUClient: @unchecked Sendable {
         }
 
         let winId = DesktopAXInspector.resolveAuthoritativeWindowID(pid: target.pid)
+        let grantId = "fastcu-\(target.pid)"
         let elements: [DesktopElementInfo]
+        let frameId: String?
+        let windowFramePt: CGRect?
         if let observed = try? await inspector.observeAsync(
-            grantId: "fastcu-\(target.pid)",
+            grantId: grantId,
             pid: target.pid,
             windowId: winId,
             deviceId: deviceId,
@@ -565,17 +791,23 @@ final class DesktopFastCUClient: @unchecked Sendable {
             maxElements: 220
         ) {
             elements = observed.elements
+            frameId = observed.fence.frameId
+            windowFramePt = observed.windowFramePt
         } else {
             elements = []
+            frameId = nil
+            windowFramePt = nil
         }
 
-        let menus = DesktopMenuBarInspector.captureMenuBar(pid: target.pid, maxItems: 80)
+        let menus = DesktopMenuBarInspector.captureMenuBar(pid: target.pid, maxItems: 140, maxPerMenu: 22)
         let candidates = DesktopFastCandidateCatalog.buildCandidates(
             appName: target.appName,
             bundleId: target.bundleId,
             elements: elements,
             menus: menus,
-            installedApps: installedApps
+            installedApps: installedApps,
+            maxElements: 180,
+            maxMenus: 140
         )
 
         var hasher = Hasher()
@@ -590,9 +822,12 @@ final class DesktopFastCUClient: @unchecked Sendable {
 
         var snap = DesktopFastCUScreenSnapshot(
             screenId: screenId,
+            grantId: grantId,
+            frameId: frameId,
             pid: target.pid,
             appName: target.appName,
             bundleId: target.bundleId,
+            windowFramePt: windowFramePt,
             needsActivation: target.needsActivation,
             elementsByRef: Dictionary(uniqueKeysWithValues: elements.map { ($0.n, $0) }),
             candidates: candidates,
@@ -602,9 +837,8 @@ final class DesktopFastCUClient: @unchecked Sendable {
             registeredOnServer: false
         )
 
-        // Proactively register the screen on Mac Studio so Stage 2 BiencWhen caches all candidate vectors!
-        let registered = await registerScreenOnServer(backend: backend, screen: snap)
-        snap.registeredOnServer = registered
+        let regRes = await registerScreenOnServer(backend: backend, screen: snap)
+        snap.registeredOnServer = (try? regRes.get()) ?? false
         lock.withLock { cachedScreen = snap }
         return snap
     }
@@ -626,7 +860,9 @@ final class DesktopFastCUClient: @unchecked Sendable {
         }
         for w in list {
             let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
             guard layer == 0,
+                  alpha > 0.01,
                   let ownerPid = w[kCGWindowOwnerPID as String] as? Int32,
                   ownerPid > 0, ownerPid != ownPid,
                   let bounds = w[kCGWindowBounds as String] as? [String: Any],
@@ -645,12 +881,13 @@ final class DesktopFastCUClient: @unchecked Sendable {
         return nil
     }
 
-    // MARK: - HTTP Client (Loopback / Tailscale Paired Relay)
+    // MARK: - Typed HTTP Client (Loopback / Tailscale Paired Relay)
 
-    private struct StepResponse {
+    struct StepResponse: Sendable {
         let action: String
         let stage: String
         let confidence: Double
+        let error: String?
     }
 
     private func encodeCandidatesJSON(_ cands: [DesktopFastCandidate]) -> [[String: Any]] {
@@ -679,7 +916,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.httpBody = payload
-            req.timeoutInterval = 3.0
+            req.timeoutInterval = 5.0
             return req
 
         case .pairedHostRelay(let base, let pairingKey):
@@ -690,29 +927,79 @@ final class DesktopFastCUClient: @unchecked Sendable {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(pairingKey, forHTTPHeaderField: "x-superspace-key")
             req.httpBody = payload
-            req.timeoutInterval = 3.5
+            req.timeoutInterval = 5.0
             return req
         }
     }
 
-    private func registerScreenOnServer(backend: FastCUBackend, screen: DesktopFastCUScreenSnapshot) async -> Bool {
+    private static func extractErrorTag(from data: Data) -> String? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let err = json["error"] as? String, !err.isEmpty else {
+            return nil
+        }
+        return err
+    }
+
+    private func registerScreenOnServer(backend: FastCUBackend, screen: DesktopFastCUScreenSnapshot) async -> Result<Bool, FastCUTransportError> {
         let body: [String: Any] = [
             "screenId": screen.screenId,
             "appName": screen.appName,
             "candidates": encodeCandidatesJSON(screen.candidates)
         ]
-        guard let req = makeRequest(backend: backend, path: "screen", body: body) else { return false }
-        do {
-            let (_, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse else { return false }
-            if http.statusCode == 503 {
-                lock.withLock { serviceUnavailableUntilUptime = ProcessInfo.processInfo.systemUptime + 20.0 }
-                return false
-            }
-            return (200..<300).contains(http.statusCode)
-        } catch {
-            return false
+        guard let req = makeRequest(backend: backend, path: "screen", body: body) else {
+            return .failure(.unconfigured)
         }
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else { return .failure(.networkError("non_http")) }
+            switch http.statusCode {
+            case 200..<300:
+                return .success(true)
+            case 401, 403:
+                return .failure(.unauthorized)
+            case 404:
+                return .failure(.hostRouteNotFound)
+            case 503:
+                lock.withLock { serviceUnavailableUntilUptime = ProcessInfo.processInfo.systemUptime + 12.0 }
+                return .failure(.serviceOffline(Self.extractErrorTag(from: data) ?? "503"))
+            default:
+                return .failure(.upstreamError(http.statusCode))
+            }
+        } catch let urlErr as URLError {
+            return .failure(urlErr.code == .timedOut ? .timeout : .networkError("\(urlErr.code.rawValue)"))
+        } catch {
+            return .failure(.networkError(error.localizedDescription))
+        }
+    }
+
+    private func queryStepWithCacheRecovery(
+        backend: FastCUBackend,
+        screen: DesktopFastCUScreenSnapshot,
+        words: String,
+        endHere: Bool,
+        profile: String
+    ) async -> Result<StepResponse, FastCUTransportError> {
+        let first = await queryStep(
+            backend: backend,
+            screen: screen,
+            words: words,
+            endHere: endHere,
+            profile: profile,
+            includeCandidatesInline: !screen.registeredOnServer
+        )
+        if case .success(let r) = first, r.error == "screen_not_cached" {
+            // Sidecar restarted or LRU-evicted screenId: transparently retry with inline candidates once!
+            Self.logPilot("cache_miss_retry screenId=\(screen.screenId)")
+            return await queryStep(
+                backend: backend,
+                screen: screen,
+                words: words,
+                endHere: endHere,
+                profile: profile,
+                includeCandidatesInline: true
+            )
+        }
+        return first
     }
 
     private func queryStep(
@@ -720,8 +1007,9 @@ final class DesktopFastCUClient: @unchecked Sendable {
         screen: DesktopFastCUScreenSnapshot,
         words: String,
         endHere: Bool,
-        profile: String
-    ) async -> StepResponse? {
+        profile: String,
+        includeCandidatesInline: Bool
+    ) async -> Result<StepResponse, FastCUTransportError> {
         var body: [String: Any] = [
             "screenId": screen.screenId,
             "appName": screen.appName,
@@ -729,100 +1017,45 @@ final class DesktopFastCUClient: @unchecked Sendable {
             "endHere": endHere,
             "profile": profile
         ]
-        if !screen.registeredOnServer {
+        if includeCandidatesInline {
             body["candidates"] = encodeCandidatesJSON(screen.candidates)
         }
-        guard let req = makeRequest(backend: backend, path: "step", body: body) else { return nil }
+        guard let req = makeRequest(backend: backend, path: "step", body: body) else {
+            return .failure(.unconfigured)
+        }
         do {
             let (data, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse else { return nil }
-            if http.statusCode == 503 {
-                lock.withLock { serviceUnavailableUntilUptime = ProcessInfo.processInfo.systemUptime + 20.0 }
-                return nil
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(.networkError("non_http"))
             }
-            guard (200..<300).contains(http.statusCode),
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let action = json["action"] as? String else {
-                return nil
+            switch http.statusCode {
+            case 200..<300:
+                guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let action = json["action"] as? String else {
+                    return .failure(.upstreamError(502))
+                }
+                let stage = (json["stage"] as? String) ?? "valen_2b"
+                let conf = (json["confidence"] as? Double) ?? 0.0
+                let errStr = json["error"] as? String
+                return .success(StepResponse(action: action, stage: stage, confidence: conf, error: errStr))
+            case 401, 403:
+                return .failure(.unauthorized)
+            case 404:
+                return .failure(.hostRouteNotFound)
+            case 503:
+                lock.withLock { serviceUnavailableUntilUptime = ProcessInfo.processInfo.systemUptime + 12.0 }
+                return .failure(.serviceOffline(Self.extractErrorTag(from: data) ?? "503"))
+            default:
+                return .failure(.upstreamError(http.statusCode))
             }
-            let stage = (json["stage"] as? String) ?? "valen_2b"
-            let conf = (json["confidence"] as? Double) ?? 0.0
-            return StepResponse(action: action, stage: stage, confidence: conf)
+        } catch let urlErr as URLError {
+            return .failure(urlErr.code == .timedOut ? .timeout : .networkError("\(urlErr.code.rawValue)"))
         } catch {
-            return nil
+            return .failure(.networkError(error.localizedDescription))
         }
     }
 
-    // MARK: - Native Execution (`AXPress`-first, MenuBar, Tabs, System, Apps, Routes)
-
-    struct AudioChunkResponse: Sendable {
-        let text: String
-        let pendingText: String
-        let guess: String
-        let action: String
-        let stage: String
-        let firedMid: Bool
-        let confidence: Double
-        let earlybirdMs: Double
-        let biencMs: Double
-        let valenMs: Double
-        let totalMs: Double
-    }
-
-    func sendAudioChunk(
-        backend: FastCUBackend,
-        sessionId: String,
-        screen: DesktopFastCUScreenSnapshot?,
-        pcm16Data: Data,
-        endOfUtterance: Bool,
-        reset: Bool = false,
-        profile: String = "balanced"
-    ) async -> AudioChunkResponse? {
-        var body: [String: Any] = [
-            "sessionId": sessionId,
-            "endOfUtterance": endOfUtterance,
-            "reset": reset,
-            "profile": profile
-        ]
-        if let screen {
-            body["screenId"] = screen.screenId
-            body["appName"] = screen.appName
-            if !screen.registeredOnServer {
-                body["candidates"] = encodeCandidatesJSON(screen.candidates)
-            }
-        }
-        if !pcm16Data.isEmpty {
-            body["pcm16Base64"] = pcm16Data.base64EncodedString()
-        }
-        guard let req = makeRequest(backend: backend, path: "audio", body: body) else { return nil }
-        do {
-            let (data, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse else { return nil }
-            if http.statusCode == 503 {
-                lock.withLock { serviceUnavailableUntilUptime = ProcessInfo.processInfo.systemUptime + 15.0 }
-                return nil
-            }
-            guard (200..<300).contains(http.statusCode),
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                return nil
-            }
-            return AudioChunkResponse(
-                text: (json["text"] as? String) ?? "",
-                pendingText: (json["pendingText"] as? String) ?? "",
-                guess: (json["guess"] as? String) ?? "",
-                action: (json["action"] as? String) ?? "@not_yet",
-                stage: (json["stage"] as? String) ?? "earlybird_only",
-                firedMid: (json["firedMid"] as? Bool) ?? false,
-                confidence: (json["confidence"] as? Double) ?? 0.0,
-                earlybirdMs: (json["earlybirdMs"] as? Double) ?? 0.0,
-                biencMs: (json["biencMs"] as? Double) ?? 0.0,
-                valenMs: (json["valenMs"] as? Double) ?? 0.0,
-                totalMs: (json["totalMs"] as? Double) ?? 0.0
-            )
-        } catch {
-            return nil
-        }
-    }
+    // MARK: - Serialized, Safety-Enforced Native Execution
 
     enum ExecResult: Sendable {
         case executed(String)
@@ -830,18 +1063,69 @@ final class DesktopFastCUClient: @unchecked Sendable {
         case failed(String)
     }
 
+    private func executeSafeAppLaunch(
+        _ app: DesktopInstalledAppInfo,
+        executor: DesktopActionExecutor,
+        isStillArmed: @escaping @Sendable () -> Bool
+    ) async -> ExecResult {
+        executor.clearStalePhysicalYieldFlag()
+        do {
+            return try await executor.runSerializedLocalMotor(
+                requireAllowDesktopMode: false,
+                isStillCurrent: isStillArmed
+            ) { _ in
+                let ok = await self.launchSafeApp(app)
+                return ok ? .executed("Opened \(app.name)") : .failed("app_launch_failed")
+            }
+        } catch {
+            return .failed("blocked:\(error.localizedDescription)")
+        }
+    }
+
     func executeCandidate(
         _ cand: DesktopFastCandidate,
         utterance: String,
         screen: DesktopFastCUScreenSnapshot,
+        inspector: DesktopAXInspector,
         executor: DesktopActionExecutor,
-        selfImmunity: DesktopSelfImmunitySnapshot
+        selfImmunity: DesktopSelfImmunitySnapshot,
+        isStillArmed: @escaping @Sendable () -> Bool = { true }
     ) async -> ExecResult {
         if cand.tier == .final {
             return .requiresApproval("Action \"\(cand.title)\" requires explicit confirmation.")
         }
-        let syntheticTag = executor.activeSyntheticEventTag
-        executor.interruptGuard?.syncSyntheticEventTag(syntheticTag)
+        executor.clearStalePhysicalYieldFlag()
+        do {
+            return try await executor.runSerializedLocalMotor(
+                requireAllowDesktopMode: false,
+                isStillCurrent: isStillArmed
+            ) { ctx in
+                executor.interruptGuard?.syncSyntheticEventTag(ctx.syntheticTag)
+                return await self.executeCandidateSerialized(
+                    cand,
+                    utterance: utterance,
+                    screen: screen,
+                    inspector: inspector,
+                    executor: executor,
+                    selfImmunity: selfImmunity,
+                    ctx: ctx
+                )
+            }
+        } catch {
+            return .failed("blocked:\(error.localizedDescription)")
+        }
+    }
+
+    private func executeCandidateSerialized(
+        _ cand: DesktopFastCandidate,
+        utterance: String,
+        screen: DesktopFastCUScreenSnapshot,
+        inspector: DesktopAXInspector,
+        executor: DesktopActionExecutor,
+        selfImmunity: DesktopSelfImmunitySnapshot,
+        ctx: DesktopLocalMotorExecutionContext
+    ) async -> ExecResult {
+        let syntheticTag = ctx.syntheticTag
 
         switch cand.kind {
         case .app:
@@ -857,14 +1141,14 @@ final class DesktopFastCUClient: @unchecked Sendable {
             if screen.needsActivation {
                 await activateApp(pid: screen.pid)
             }
-            guard (try? await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)) != nil else {
-                return .failed("target_unsafe")
+            do {
+                try await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)
+            } catch {
+                return .failed("target_unsafe:\(error.localizedDescription)")
             }
-            // Direct AXPress on menu item — zero mouse hijack!
             if DesktopMenuBarInspector.pressMenuItem(pid: screen.pid, path: path) {
                 return .executed(path.last ?? cand.title)
             }
-            // Fallback to its shortcut if AXPress didn't trigger
             if let sc = cand.shortcut, postTaggedShortcut(sc, tag: syntheticTag) {
                 return .executed(path.last ?? cand.title)
             }
@@ -874,18 +1158,31 @@ final class DesktopFastCUClient: @unchecked Sendable {
             if screen.needsActivation {
                 await activateApp(pid: screen.pid)
             }
-            guard (try? await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: false)) != nil else {
-                return .failed("target_unsafe")
+            do {
+                try await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: false)
+            } catch {
+                return .failed("target_unsafe:\(error.localizedDescription)")
             }
-            // 1. AXPress-first (exact OpenDive hands.py pattern: zero cursor hijack!)
+            // 1. O(1) direct AXPress on exact cached AXUIElement handle (works even >220 nodes deep in Web DOM!)
+            if let ref = cand.elementRef, let frameId = screen.frameId,
+               inspector.pressCachedElement(grantId: screen.grantId, frameId: frameId, ref: ref) {
+                return .executed("Clicked \(cand.title)")
+            }
+            // 2. Fallback direct AXPress by title/role
             if DesktopMenuBarInspector.pressElementDirectly(pid: screen.pid, title: cand.title, role: cand.role) {
                 return .executed("Clicked \(cand.title)")
             }
-            // 2. Fallback to tagged coordinate click on verified bounding box
+            // 3. Coordinate click fallback — re-read live AX rect and verify BOTH SelfImmunity AND topmost window PID!
             guard let ref = cand.elementRef, let el = screen.elementsByRef[ref] else {
                 return .failed("element_not_found")
             }
-            let clickPt = CGPoint(x: el.x + el.w * 0.5, y: el.y + el.h * 0.5)
+            let liveRect: CGRect
+            if let frameId = screen.frameId, let r = inspector.liveRectForCachedElement(grantId: screen.grantId, frameId: frameId, ref: ref) {
+                liveRect = r
+            } else {
+                liveRect = CGRect(x: el.x, y: el.y, width: el.w, height: el.h)
+            }
+            let clickPt = CGPoint(x: liveRect.midX, y: liveRect.midY)
             guard !DesktopSelfImmunity.isPointBlockedBySuperspace(
                 pointPt: clickPt,
                 ownPid: selfImmunity.ownPid,
@@ -895,6 +1192,9 @@ final class DesktopFastCUClient: @unchecked Sendable {
                 visibleStandardWindowFramePt: selfImmunity.visibleStandardWindowFramePt
             ) else {
                 return .failed("blocked_by_superspace_surface")
+            }
+            guard executor.assertPointHitsExpectedApp(pointPt: clickPt, expectedPid: screen.pid) else {
+                return .failed("point_occluded_by_other_window")
             }
             executor.interruptGuard?.recordSyntheticPointerLocation(clickPt)
             let ok = await postTaggedClick(at: clickPt, tag: syntheticTag)
@@ -909,9 +1209,14 @@ final class DesktopFastCUClient: @unchecked Sendable {
             } catch {
                 return .failed("target_unsafe:\(error.localizedDescription)")
             }
-            // Prefer direct AXTabButton/AXTabGroup tab selection (works in Safari even when ⌘1..⌘9 open Favorites!)
+            let indexedTabIds: Set<String> = ["tab:first", "tab:second", "tab:third", "tab:fourth", "tab:fifth", "tab:last"]
             if DesktopMenuBarInspector.selectBrowserTab(pid: screen.pid, tabId: cand.id) {
                 return .executed(cand.title)
+            }
+            // NEVER fall back to cmd+1..cmd+9 in Safari (opens Favorites bookmarks instead of tabs!)
+            let isSafari = (screen.bundleId?.lowercased().contains("safari") == true) || screen.appName.lowercased() == "safari"
+            if isSafari && indexedTabIds.contains(cand.id) {
+                return .failed("safari_tab_not_found")
             }
             guard let sc = cand.shortcut else { return .failed("missing_tab_shortcut") }
             return postTaggedShortcut(sc, tag: syntheticTag)
@@ -919,10 +1224,10 @@ final class DesktopFastCUClient: @unchecked Sendable {
                 : .failed("shortcut_failed")
 
         case .system:
-            return await executeSystemAction(cand, screen: screen, executor: executor, selfImmunity: selfImmunity, tag: syntheticTag)
+            return await executeSystemAction(cand, screen: screen, executor: executor, tag: syntheticTag)
 
         case .route:
-            return await executeRoute(cand, utterance: utterance, screen: screen, executor: executor, tag: syntheticTag)
+            return await executeRoute(cand, utterance: utterance, screen: screen, executor: executor, ctx: ctx)
         }
     }
 
@@ -930,15 +1235,26 @@ final class DesktopFastCUClient: @unchecked Sendable {
         _ cand: DesktopFastCandidate,
         screen: DesktopFastCUScreenSnapshot,
         executor: DesktopActionExecutor,
-        selfImmunity: DesktopSelfImmunitySnapshot,
         tag: Int64
     ) async -> ExecResult {
         switch cand.id {
         case "sys:cursor_center":
-            let center: CGPoint = await MainActor.run {
-                let frame = (NSScreen.main ?? NSScreen.screens.first)?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-                return CGPoint(x: frame.midX, y: frame.midY)
-            }
+            // Compute center in Quartz global coordinates (top-left origin) on the target window's display!
+            let displayBounds: CGRect = {
+                if let win = screen.windowFramePt, win.width > 10, win.height > 10 {
+                    var count: UInt32 = 0
+                    var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+                    if CGGetActiveDisplayList(16, &displays, &count) == .success {
+                        let winCenter = CGPoint(x: win.midX, y: win.midY)
+                        for i in 0..<Int(count) {
+                            let b = CGDisplayBounds(displays[i])
+                            if b.contains(winCenter) { return b }
+                        }
+                    }
+                }
+                return CGDisplayBounds(CGMainDisplayID())
+            }()
+            let center = CGPoint(x: displayBounds.midX, y: displayBounds.midY)
             guard let source = CGEventSource(stateID: .privateState),
                   let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: center, mouseButton: .left) else {
                 return .failed("cursor_move_failed")
@@ -951,8 +1267,25 @@ final class DesktopFastCUClient: @unchecked Sendable {
 
         case "sys:scroll_down", "sys:scroll_up":
             if screen.needsActivation { await activateApp(pid: screen.pid) }
-            guard (try? await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: false)) != nil else {
-                return .failed("target_unsafe")
+            do {
+                try await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: false)
+            } catch {
+                return .failed("target_unsafe:\(error.localizedDescription)")
+            }
+            // Anchor scroll over the target window if the physical cursor is currently outside it (e.g. over the Pilot pill!)
+            if let win = screen.windowFramePt, win.width > 40, win.height > 40 {
+                let currentCursor = CGEvent(source: nil)?.location ?? .zero
+                if !win.insetBy(dx: 16, dy: 44).contains(currentCursor) {
+                    let anchor = CGPoint(x: win.midX, y: win.midY)
+                    if executor.assertPointHitsExpectedApp(pointPt: anchor, expectedPid: screen.pid),
+                       let src = CGEventSource(stateID: .privateState),
+                       let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: anchor, mouseButton: .left) {
+                        src.userData = tag
+                        mv.setIntegerValueField(.eventSourceUserData, value: tag)
+                        executor.interruptGuard?.recordSyntheticPointerLocation(anchor)
+                        mv.post(tap: .cghidEventTap)
+                    }
+                }
             }
             let dy: Int32 = (cand.id == "sys:scroll_down") ? -420 : 420
             guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0) else {
@@ -963,48 +1296,66 @@ final class DesktopFastCUClient: @unchecked Sendable {
             return .executed(cand.id == "sys:scroll_down" ? "Scrolled down" : "Scrolled up")
 
         case "sys:volume_up":
-            await MainActor.run { self.postMediaKey(NX_KEYTYPE_SOUND_UP) }
+            await MainActor.run { self.postMediaKey(NX_KEYTYPE_SOUND_UP, tag: tag) }
             return .executed("Volume up")
         case "sys:volume_down":
-            await MainActor.run { self.postMediaKey(NX_KEYTYPE_SOUND_DOWN) }
+            await MainActor.run { self.postMediaKey(NX_KEYTYPE_SOUND_DOWN, tag: tag) }
             return .executed("Volume down")
         case "sys:mute":
-            await MainActor.run { self.postMediaKey(NX_KEYTYPE_MUTE) }
+            await MainActor.run { self.postMediaKey(NX_KEYTYPE_MUTE, tag: tag) }
             return .executed("Toggled mute")
         case "sys:brightness_up":
-            await MainActor.run { self.postMediaKey(NX_KEYTYPE_BRIGHTNESS_UP) }
+            await MainActor.run { self.postMediaKey(NX_KEYTYPE_BRIGHTNESS_UP, tag: tag) }
             return .executed("Brightness up")
         case "sys:brightness_down":
-            await MainActor.run { self.postMediaKey(NX_KEYTYPE_BRIGHTNESS_DOWN) }
+            await MainActor.run { self.postMediaKey(NX_KEYTYPE_BRIGHTNESS_DOWN, tag: tag) }
             return .executed("Brightness down")
         case "sys:play_pause":
-            await MainActor.run { self.postMediaKey(NX_KEYTYPE_PLAY) }
+            await MainActor.run { self.postMediaKey(NX_KEYTYPE_PLAY, tag: tag) }
             return .executed("Play / Pause")
         case "sys:next_track":
-            await MainActor.run { self.postMediaKey(NX_KEYTYPE_NEXT) }
+            await MainActor.run { self.postMediaKey(NX_KEYTYPE_NEXT, tag: tag) }
             return .executed("Next track")
         case "sys:previous_track":
-            await MainActor.run { self.postMediaKey(NX_KEYTYPE_PREVIOUS) }
+            await MainActor.run { self.postMediaKey(NX_KEYTYPE_PREVIOUS, tag: tag) }
             return .executed("Previous track")
 
         case "sys:dark_mode":
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", "tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode"]
-            try? proc.run()
-            return .executed("Toggled dark mode")
+            let ok = await runOsascriptChecked("tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode")
+            return ok ? .executed("Toggled dark mode") : .failed("dark_mode_denied")
 
         case "sys:mission_control":
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             proc.arguments = ["-a", "Mission Control"]
-            try? proc.run()
-            return .executed("Mission Control")
+            do {
+                try proc.run()
+                return .executed("Mission Control")
+            } catch {
+                return .failed("mission_control_failed")
+            }
 
         case "sys:spotlight":
             return postTaggedKey(keyCode: CGKeyCode(kVK_Space), flags: .maskCommand, tag: tag)
                 ? .executed("Spotlight")
                 : .failed("spotlight_failed")
+
+        case "sys:minimize":
+            if screen.needsActivation { await activateApp(pid: screen.pid) }
+            do {
+                try await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: false)
+            } catch {
+                return .failed("target_unsafe:\(error.localizedDescription)")
+            }
+            if DesktopMenuBarInspector.minimizeFrontWindow(pid: screen.pid) {
+                return .executed("Minimized window")
+            }
+            if DesktopMenuBarInspector.pressMenuItem(pid: screen.pid, path: ["Window", "Minimize"]) {
+                return .executed("Minimized window")
+            }
+            return postTaggedShortcut("cmd+m", tag: tag)
+                ? .executed("Minimized window")
+                : .failed("minimize_failed")
 
         case "sys:switch_app":
             return postTaggedKey(keyCode: CGKeyCode(kVK_Tab), flags: .maskCommand, tag: tag)
@@ -1014,8 +1365,10 @@ final class DesktopFastCUClient: @unchecked Sendable {
         default:
             if let sc = cand.shortcut {
                 if screen.needsActivation { await activateApp(pid: screen.pid) }
-                guard (try? await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)) != nil else {
-                    return .failed("target_unsafe")
+                do {
+                    try await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)
+                } catch {
+                    return .failed("target_unsafe:\(error.localizedDescription)")
                 }
                 return postTaggedShortcut(sc, tag: tag) ? .executed(cand.title) : .failed("sys_shortcut_failed")
             }
@@ -1028,20 +1381,29 @@ final class DesktopFastCUClient: @unchecked Sendable {
         utterance: String,
         screen: DesktopFastCUScreenSnapshot,
         executor: DesktopActionExecutor,
-        tag: Int64
+        ctx: DesktopLocalMotorExecutionContext
     ) async -> ExecResult {
+        let tag = ctx.syntheticTag
         switch cand.id {
         case "route:page.search":
             guard let query = DesktopRouteSlotExtractor.extractQuery(forRoute: cand.id, utterance: utterance) else {
                 return .failed("empty_search_query")
             }
             if screen.needsActivation { await activateApp(pid: screen.pid) }
-            guard (try? await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)) != nil else {
-                return .failed("target_unsafe")
+            do {
+                try await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)
+            } catch {
+                return .failed("target_unsafe:\(error.localizedDescription)")
             }
             guard postTaggedShortcut("cmd+f", tag: tag) else { return .failed("cmd_f_failed") }
             try? await Task.sleep(nanoseconds: 70_000_000)
-            guard postTaggedText(query, tag: tag) else { return .failed("type_failed") }
+            let typed = await executor.postTaggedTypingSequenceForLocalMotor(
+                query,
+                expectedPid: screen.pid,
+                magicTag: tag,
+                isStillPermitted: ctx.isStillPermitted
+            )
+            guard case .completed = typed else { return .failed("type_failed") }
             _ = postTaggedKey(keyCode: CGKeyCode(kVK_Return), flags: [], tag: tag)
             return .executed("Searched \"\(query)\"")
 
@@ -1056,7 +1418,9 @@ final class DesktopFastCUClient: @unchecked Sendable {
 
         case "route:web.open":
             guard let urlStr = DesktopRouteSlotExtractor.extractQuery(forRoute: cand.id, utterance: utterance),
-                  let url = URL(string: urlStr) else {
+                  let url = URL(string: urlStr),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "https" || scheme == "http") else {
                 return .failed("invalid_url")
             }
             let opened = await MainActor.run { NSWorkspace.shared.open(url) }
@@ -1067,12 +1431,21 @@ final class DesktopFastCUClient: @unchecked Sendable {
                 return .failed("empty_dictation")
             }
             if screen.needsActivation { await activateApp(pid: screen.pid) }
-            guard (try? await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)) != nil else {
-                return .failed("target_unsafe")
+            do {
+                try await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)
+            } catch {
+                return .failed("target_unsafe:\(error.localizedDescription)")
             }
-            return postTaggedText(text, tag: tag)
-                ? .executed("Typed \"\(text.prefix(32))\"")
-                : .failed("type_failed")
+            let typed = await executor.postTaggedTypingSequenceForLocalMotor(
+                text,
+                expectedPid: screen.pid,
+                magicTag: tag,
+                isStillPermitted: ctx.isStillPermitted
+            )
+            if case .completed = typed {
+                return .executed("Typed \"\(text.prefix(32))\"")
+            }
+            return .failed("type_failed")
 
         default:
             return .failed("unknown_route")
@@ -1080,6 +1453,24 @@ final class DesktopFastCUClient: @unchecked Sendable {
     }
 
     // MARK: - Low-Level Safe Input & Media Key Helpers
+
+    private func runOsascriptChecked(_ script: String) async -> Bool {
+        await withCheckedContinuation { cont in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", script]
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            proc.terminationHandler = { p in
+                cont.resume(returning: p.terminationStatus == 0)
+            }
+            do {
+                try proc.run()
+            } catch {
+                cont.resume(returning: false)
+            }
+        }
+    }
 
     private func activateApp(pid: Int32) async {
         let bundleURL: URL? = await MainActor.run {
@@ -1093,7 +1484,6 @@ final class DesktopFastCUClient: @unchecked Sendable {
             cfg.hidesOthers = false
             _ = try? await NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)
         }
-        // Poll briefly until macOS finishes foreground activation (avoids false self_immunity_blocked!)
         for _ in 0..<14 {
             let currentFront: Int32 = await MainActor.run {
                 DesktopAXInspector.resolveFrontmostApplication()?.pid ?? 0
@@ -1107,10 +1497,6 @@ final class DesktopFastCUClient: @unchecked Sendable {
         guard !DesktopTargetDenylist.isDenied(bundleId: info.bundleId, appName: info.name) else {
             return false
         }
-        // On macOS 14/15/27, `NSRunningApplication.activate()` from a non-active floating pill is
-        // silently ignored by cooperative activation. `NSWorkspace.shared.openApplication(at:)`
-        // reliably foregrounds BOTH running and closed apps (including Cryptex Safari.app!) and
-        // reopens a window if all windows were closed.
         let resolvedURL: URL? = await MainActor.run {
             NSWorkspace.shared.urlForApplication(withBundleIdentifier: info.bundleId)
                 ?? NSWorkspace.shared.runningApplications.first(where: {
@@ -1125,12 +1511,11 @@ final class DesktopFastCUClient: @unchecked Sendable {
             cfg.hidesOthers = false
             if (try? await NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)) != nil {
                 let wantBid = info.bundleId.lowercased()
-                // Poll briefly (up to 300ms) for macOS window server to finish foregrounding
                 for _ in 0..<15 {
                     let frontBid: String? = await MainActor.run {
                         DesktopAXInspector.resolveFrontmostApplication()?.bundleId?.lowercased()
                     }
-                    if frontBid == wantBid { break }
+                    if frontBid == wantBid { return true }
                     try? await Task.sleep(nanoseconds: 20_000_000)
                 }
                 return true
@@ -1147,7 +1532,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
     }
 
     @MainActor
-    private func postMediaKey(_ keyType: Int32) {
+    private func postMediaKey(_ keyType: Int32, tag: Int64) {
         for down in [true, false] {
             let flags = NSEvent.ModifierFlags(rawValue: down ? 0xa00 : 0xb00)
             let data1 = Int((keyType << 16) | (down ? 0xa00 : 0xb00))
@@ -1162,6 +1547,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
                 data1: data1,
                 data2: -1
             )?.cgEvent {
+                ev.setIntegerValueField(.eventSourceUserData, value: tag)
                 ev.post(tap: .cghidEventTap)
             }
         }
@@ -1185,10 +1571,12 @@ final class DesktopFastCUClient: @unchecked Sendable {
     }
 
     private func postTaggedKey(keyCode: CGKeyCode, flags: CGEventFlags, tag: Int64) -> Bool {
-        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
+        guard let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             return false
         }
+        source.userData = tag
         down.flags = flags
         up.flags = flags
         down.setIntegerValueField(.eventSourceUserData, value: tag)
@@ -1198,29 +1586,16 @@ final class DesktopFastCUClient: @unchecked Sendable {
         return true
     }
 
-    private func postTaggedText(_ text: String, tag: Int64) -> Bool {
-        let utf16 = Array(text.utf16)
-        guard !utf16.isEmpty else { return false }
-        var idx = 0
-        while idx < utf16.count {
-            let chunk = Array(utf16[idx..<min(idx + 18, utf16.count)])
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
-                return false
-            }
-            down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-            up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-            down.setIntegerValueField(.eventSourceUserData, value: tag)
-            up.setIntegerValueField(.eventSourceUserData, value: tag)
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-            idx += chunk.count
-        }
-        return true
-    }
-
     private func postTaggedShortcut(_ raw: String, tag: Int64) -> Bool {
-        let parts = raw.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+        // Safely handle literal trailing "+" (e.g. "cmd++") without collapsing it via split(separator: "+")!
+        let normalized = raw.lowercased().trimmingCharacters(in: .whitespaces)
+        let parts: [String]
+        if normalized.hasSuffix("++") {
+            let prefix = String(normalized.dropLast(2))
+            parts = prefix.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) } + ["+"]
+        } else {
+            parts = normalized.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
         guard let keyPart = parts.last else { return false }
         var flags: CGEventFlags = []
         for mod in parts.dropLast() {
@@ -1240,11 +1615,16 @@ final class DesktopFastCUClient: @unchecked Sendable {
             "q": kVK_ANSI_Q, "r": kVK_ANSI_R, "s": kVK_ANSI_S, "t": kVK_ANSI_T,
             "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
             "y": kVK_ANSI_Y, "z": kVK_ANSI_Z,
-            "plus": kVK_ANSI_Equal, "=": kVK_ANSI_Equal, "minus": kVK_ANSI_Minus, "-": kVK_ANSI_Minus,
-            "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket, ",": kVK_ANSI_Comma, ".": kVK_ANSI_Period,
+            "plus": kVK_ANSI_Equal, "+": kVK_ANSI_Equal, "=": kVK_ANSI_Equal,
+            "minus": kVK_ANSI_Minus, "-": kVK_ANSI_Minus,
+            "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket,
+            ",": kVK_ANSI_Comma, ".": kVK_ANSI_Period,
+            "/": kVK_ANSI_Slash, "\\": kVK_ANSI_Backslash,
+            ";": kVK_ANSI_Semicolon, "'": kVK_ANSI_Quote, "`": kVK_ANSI_Grave,
             "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3, "4": kVK_ANSI_4, "5": kVK_ANSI_5,
             "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9, "0": kVK_ANSI_0,
             "tab": kVK_Tab, "escape": kVK_Escape, "esc": kVK_Escape, "space": kVK_Space,
+            "return": kVK_Return, "enter": kVK_Return, "delete": kVK_Delete, "backspace": kVK_Delete,
             "left": kVK_LeftArrow, "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow
         ]
         guard let code = keyMap[keyPart] else { return false }

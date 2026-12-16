@@ -163,6 +163,20 @@ public enum DesktopFastCandidateCatalog {
         "safari", "google chrome", "chrome", "arc", "dia", "brave browser", "firefox", "microsoft edge", "orion"
     ]
 
+    private static let nonBrowserTabbedBundleIds: Set<String> = [
+        "com.apple.finder",
+        "com.apple.terminal",
+        "com.mitchellh.ghostty",
+        "com.googlecode.iterm2",
+        "com.apple.dt.xcode",
+        "com.apple.preview"
+    ]
+
+    public static func isTabbedNonBrowser(bundleId: String?) -> Bool {
+        guard let bid = bundleId?.lowercased() else { return false }
+        return nonBrowserTabbedBundleIds.contains(bid)
+    }
+
     private static let finalTierWords: Set<String> = [
         "delete", "trash", "remove", "erase", "destroy", "empty",
         "send", "resend", "forward", "post", "publish", "submit",
@@ -208,8 +222,19 @@ public enum DesktopFastCandidateCatalog {
         DesktopFastCandidate(id: "sys:mission_control", kind: .system, title: "Mission Control", detail: "show all windows and spaces", tier: .look),
         DesktopFastCandidate(id: "sys:spotlight", kind: .system, title: "Spotlight search", detail: "cmd-space", tier: .look),
         DesktopFastCandidate(id: "sys:switch_app", kind: .system, title: "Switch to previous app", detail: "cmd-tab", tier: .look, shortcut: "cmd+tab"),
+        DesktopFastCandidate(id: "sys:minimize", kind: .system, title: "Minimize window", detail: "minimize current window", tier: .change, shortcut: "cmd+m"),
+        DesktopFastCandidate(id: "sys:hide_app", kind: .system, title: "Hide app", detail: "hide current application", tier: .change, shortcut: "cmd+h"),
+        DesktopFastCandidate(id: "sys:fullscreen", kind: .system, title: "Toggle full screen", detail: "enter or exit full screen", tier: .change, shortcut: "ctrl+cmd+f"),
+        DesktopFastCandidate(id: "sys:close_window", kind: .system, title: "Close window", detail: "close current window", tier: .change, shortcut: "cmd+w"),
+        DesktopFastCandidate(id: "sys:new_window", kind: .system, title: "New window", detail: "open new window", tier: .change, shortcut: "cmd+n"),
+        DesktopFastCandidate(id: "sys:app_settings", kind: .system, title: "App settings", detail: "open preferences or settings", tier: .look, shortcut: "cmd+,"),
         DesktopFastCandidate(id: "sys:copy", kind: .system, title: "Copy selection", detail: "cmd-c", tier: .look, shortcut: "cmd+c"),
-        DesktopFastCandidate(id: "sys:undo", kind: .system, title: "Undo", detail: "cmd-z", tier: .change, shortcut: "cmd+z")
+        DesktopFastCandidate(id: "sys:paste", kind: .system, title: "Paste clipboard", detail: "cmd-v", tier: .change, shortcut: "cmd+v"),
+        DesktopFastCandidate(id: "sys:cut", kind: .system, title: "Cut selection", detail: "cmd-x", tier: .change, shortcut: "cmd+x"),
+        DesktopFastCandidate(id: "sys:select_all", kind: .system, title: "Select all", detail: "cmd-a", tier: .look, shortcut: "cmd+a"),
+        DesktopFastCandidate(id: "sys:undo", kind: .system, title: "Undo", detail: "cmd-z", tier: .change, shortcut: "cmd+z"),
+        DesktopFastCandidate(id: "sys:redo", kind: .system, title: "Redo", detail: "shift-cmd-z", tier: .change, shortcut: "shift+cmd+z"),
+        DesktopFastCandidate(id: "sys:save", kind: .system, title: "Save", detail: "cmd-s", tier: .change, shortcut: "cmd+s")
     ]
 
     public static let browserTabCandidates: [DesktopFastCandidate] = [
@@ -251,7 +276,12 @@ public enum DesktopFastCandidateCatalog {
         var out: [DesktopFastCandidate] = []
         out.reserveCapacity(min(elements.count, maxElements) + min(menus.count, maxMenus) + installedApps.count + 40)
 
-        // 1. Live on-screen AX controls (excluding containers, secure fields, and ARIA prompt-injection labels)
+        // 1. Live on-screen AX controls (excluding containers, secure fields, window traffic-light chrome
+        //    covered by systemCandidates, denylisted security extensions like 1Password, and prompt injections)
+        let trafficLightLabels: Set<String> = [
+            "minimize", "zoom", "full screen", "close",
+            "this button also has an action to zoom the window"
+        ]
         var seenEl = Set<String>()
         var elCount = 0
         for el in elements {
@@ -261,6 +291,8 @@ public enum DesktopFastCandidateCatalog {
             guard el.w >= 4, el.h >= 4 else { continue }
             let cleanName = DesktopAXShortlister.sanitizeLabel(el.name, maxChars: 64)
             guard !cleanName.isEmpty else { continue }
+            if el.role == "AXButton" && trafficLightLabels.contains(cleanName.lowercased()) { continue }
+            if DesktopTargetDenylist.isDenied(bundleId: nil, appName: cleanName) { continue }
             if DesktopLocalRiskGate.looksLikePromptInjection(cleanName) { continue }
             let sig = "\(el.role)|\(cleanName.lowercased())"
             guard seenEl.insert(sig).inserted else { continue }
@@ -278,14 +310,17 @@ public enum DesktopFastCandidateCatalog {
             elCount += 1
         }
 
-        // 2. Live macOS AXMenuBar items for the active app
+        // 2. Live macOS AXMenuBar items for the active app (keep raw untruncated menuPath for exact AXPress!)
         var seenMenu = Set<String>()
         var menuCount = 0
         for item in menus where item.enabled {
             if menuCount >= maxMenus { break }
-            let cleanPath = item.path.map { DesktopAXShortlister.sanitizeLabel($0, maxChars: 36) }.filter { !$0.isEmpty }
-            guard cleanPath.count >= 2 else { continue }
-            let fullLabel = cleanPath.joined(separator: " > ")
+            let rawPath = item.path.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard rawPath.count >= 2 else { continue }
+            let displayPath = rawPath.map { DesktopAXShortlister.sanitizeLabel($0, maxChars: 44) }.filter { !$0.isEmpty }
+            guard displayPath.count >= 2 else { continue }
+            let fullLabel = displayPath.joined(separator: " > ")
+            if DesktopTargetDenylist.isDenied(bundleId: nil, appName: item.title) { continue }
             if DesktopLocalRiskGate.looksLikePromptInjection(fullLabel) { continue }
             let key = fullLabel.lowercased()
             guard seenMenu.insert(key).inserted else { continue }
@@ -296,15 +331,19 @@ public enum DesktopFastCandidateCatalog {
                 title: fullLabel,
                 detail: item.shortcut ?? "",
                 tier: tier,
-                menuPath: cleanPath,
+                menuPath: rawPath,
                 shortcut: item.shortcut
             ))
             menuCount += 1
         }
 
-        // 3. Browser tab shortcuts when front app is a browser
+        // 3. Browser tab shortcuts (or non-browser tabbed app controls for Finder/Terminal/Xcode)
         if isBrowser(appName: appName, bundleId: bundleId) {
             out.append(contentsOf: browserTabCandidates)
+        } else if isTabbedNonBrowser(bundleId: bundleId) {
+            out.append(contentsOf: browserTabCandidates.filter {
+                $0.id == "tab:next" || $0.id == "tab:previous" || $0.id == "tab:new" || $0.id == "tab:close"
+            })
         }
 
         // 4. Safe installed / running macOS apps (strictly excluding DesktopTargetDenylist)
@@ -450,6 +489,38 @@ public enum DesktopAppFastPath {
         }
         return nil
     }
+
+    /// Detects explicit spoken requests targeting a permanently denylisted security/system app
+    /// (e.g., `"Open 1Password"`, `"Open System Settings"`, `"Switch to Keychain Access"`),
+    /// ensuring Pilot hard-refuses BEFORE FastCU can fall back to an app's own `Settings` menu or toolbar extension.
+    public static func deniedTargetReason(in raw: String) -> String? {
+        let norm = raw
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard norm.count >= 2 else { return nil }
+        let joined = norm.joined(separator: " ")
+        let deniedPhrases: [(phrase: String, label: String)] = [
+            ("1password", "1Password"),
+            ("one password", "1Password"),
+            ("system settings", "System Settings"),
+            ("system preferences", "System Preferences"),
+            ("keychain access", "Keychain Access"),
+            ("keychain", "Keychain"),
+            ("apple passwords", "Passwords"),
+            ("bitwarden", "Bitwarden"),
+            ("keepassxc", "KeePassXC"),
+            ("claude desktop", "Claude"),
+            ("superspace", "Superspace")
+        ]
+        for entry in deniedPhrases {
+            if joined.contains(entry.phrase) {
+                return DesktopTargetDenylist.denialReason(bundleId: nil, appName: entry.label)
+                    ?? "\(entry.label) is permanently excluded from desktop control."
+            }
+        }
+        return nil
+    }
 }
 
 // MARK: - Free-Text Route Slot Extractor (`DesktopRouteSlotExtractor`)
@@ -509,25 +580,41 @@ public enum DesktopRouteSlotExtractor {
         case "route:web.open":
             var work = trimmed
             var workLow = lower
-            var matchedPrefix = false
-            for p in ["open website ", "open url ", "go to ", "visit ", "open "] {
+            var explicitWebsiteVerb = false
+            for p in ["open website ", "open url ", "visit "] {
                 if workLow.hasPrefix(p) {
                     work = String(work.dropFirst(p.count)).trimmingCharacters(in: .whitespacesAndNewlines)
                     workLow = work.lowercased()
-                    matchedPrefix = true
+                    explicitWebsiteVerb = true
                 }
             }
-            let hasExplicitDomainCue = workLow.contains(" dot ") || workLow.contains(".") || workLow.contains("://")
-            guard matchedPrefix || hasExplicitDomainCue else { return nil }
-            let normalized = " \(workLow) "
+            if !explicitWebsiteVerb {
+                for p in ["go to ", "open "] {
+                    if workLow.hasPrefix(p) {
+                        work = String(work.dropFirst(p.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        workLow = work.lowercased()
+                    }
+                }
+            }
+            // Strip trailing sentence punctuation before checking domain cues so "Go to settings." NEVER becomes settings.com!
+            let cleanedLow = workLow.trimmingCharacters(in: CharacterSet(charactersIn: ".?!\"', "))
+            let hasExplicitDomainCue = cleanedLow.contains(" dot ") || cleanedLow.contains(".") || cleanedLow.contains("://")
+            guard explicitWebsiteVerb || hasExplicitDomainCue else { return nil }
+            let normalized = " \(cleanedLow) "
                 .replacingOccurrences(of: " dot ", with: ".")
                 .replacingOccurrences(of: " slash ", with: "/")
                 .replacingOccurrences(of: " dash ", with: "-")
                 .replacingOccurrences(of: " ", with: "")
                 .trimmingCharacters(in: CharacterSet(charactersIn: ".?!\"',"))
             guard !normalized.isEmpty else { return nil }
+            // Strictly allowlist http/https schemes (NEVER allow file://, ssh://, javascript:, etc.!)
+            if normalized.contains("://") {
+                guard normalized.hasPrefix("https://") || normalized.hasPrefix("http://") else { return nil }
+                return normalized
+            }
+            guard !normalized.contains(":") else { return nil }
             let withTld = (normalized.contains(".") || normalized.contains("/")) ? normalized : "\(normalized).com"
-            return withTld.contains("://") ? withTld : "https://\(withTld)"
+            return "https://\(withTld)"
 
         default:
             return nil

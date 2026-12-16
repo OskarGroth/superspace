@@ -425,29 +425,107 @@ public enum VoiceTurnEndpointer {
     }
 }
 
-/// Crisp, noise-resilient silence endpointing strictly for Dedicated Desktop Pilot Mode (`fastEndpointing == true`).
+/// Linguistic + acoustic silence endpointing strictly for Dedicated Desktop Pilot Mode.
 ///
-/// Unlike Ari Voice Mode, Pilot Mode plays zero TTS and issues short 2–6 word Mac commands.
-/// Relying on `SpeechDetector` or a strict `smoothedLevel < 0.10` floor causes commands to hang
-/// indefinitely on MacBook Pro mics with fan/ambient noise floor >= 0.10. Instead:
-/// - Fast path: commit after `0.40s` when `SpeechDetector` reports silence.
-/// - Guaranteed fallback: commit unconditionally after `0.65s` with zero new transcribed words from
-///   Apple `SpeechTranscriber`, regardless of `SpeechDetector` or background mic RMS.
+/// Prevents mid-word / mid-command chopping (`"Open"` / `"Safari"`, `"Minim"` / `"ize"`,
+/// `"Switch the 1st"` / `"tab"`) while still committing complete commands crisply even on
+/// MacBook Pro mics where `SpeechDetector` can stay noisy in room/fan ambience.
 public enum VoicePilotEndpointingPolicy {
-    public static let quietSilenceCommitSeconds: TimeInterval = 0.40
-    public static let textQuiescenceCommitSeconds: TimeInterval = 0.65
+    public static let completeSilenceSeconds: TimeInterval = 0.65
+    public static let completeTextQuiescenceSeconds: TimeInterval = 0.55
+    public static let noisyFallbackSeconds: TimeInterval = 0.95
+    public static let incompleteFragmentSilenceSeconds: TimeInterval = 1.25
 
+    private static let danglingCommandWords: Set<String> = [
+        "open", "launch", "switch", "go", "click", "tap", "press", "close", "scroll",
+        "volume", "brightness", "move", "cursor", "type", "write", "enter", "dictate",
+        "search", "find", "filter", "google", "visit", "show", "hide", "select",
+        "the", "a", "an", "to", "for", "in", "on", "at", "of", "and", "or", "with",
+        "1st", "2nd", "3rd", "4th", "5th", "first", "second", "third", "fourth", "fifth",
+        "last", "next", "previous", "new", "please", "can", "you", "could", "just", "my"
+    ]
+
+    /// True when the spoken phrase ends on an unfinished verb, preposition, ordinal, or very short fragment
+    /// where committing early would chop the command in half (e.g. `"Open"`, `"Switch the 1st"`, `"Minim"`).
+    public static func isIncompleteFragment(_ rawTranscript: String) -> Bool {
+        let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let words = trimmed
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        guard let last = words.last else { return true }
+        if danglingCommandWords.contains(last) {
+            return true
+        }
+        // Single short token (e.g. "Minim", "Op", "Clo") without sentence-final punctuation — give ASR time to finish decoding!
+        if words.count == 1 && last.count <= 5 && !trimmed.hasSuffix(".") && !trimmed.hasSuffix("!") && !trimmed.hasSuffix("?") {
+            let validShortSingleCommands: Set<String> = ["mute", "undo", "redo", "copy", "paste", "save", "stop", "back", "quit", "hide"]
+            if !validShortSingleCommands.contains(last) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Evaluates whether the current Pilot utterance should be finalized and committed.
+    /// Never commits while active vocal energy (`rmsActive == true`) is present!
+    public static func shouldCommit(
+        transcript: String,
+        speechDetected: Bool,
+        rmsActive: Bool,
+        quietSinceVoice: TimeInterval,
+        quietSinceText: TimeInterval
+    ) -> Bool {
+        let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        // Never chop while the user is actively speaking into the mic!
+        if rmsActive {
+            return false
+        }
+        if isIncompleteFragment(trimmed) {
+            return quietSinceVoice >= incompleteFragmentSilenceSeconds
+                && quietSinceText >= (incompleteFragmentSilenceSeconds - 0.10)
+        }
+        if !speechDetected && quietSinceVoice >= completeSilenceSeconds && quietSinceText >= completeTextQuiescenceSeconds {
+            return true
+        }
+        // Fallback when SpeechDetector stays sticky in room/fan noise but both mic RMS and text are quiet
+        return quietSinceVoice >= noisyFallbackSeconds && quietSinceText >= noisyFallbackSeconds
+    }
+
+    /// Backwards-compatible overload for callers without explicit transcript/rmsActive.
     public static func shouldSoftCommit(
         speechDetected: Bool,
         quietSinceActivity: TimeInterval,
         quietSinceText: TimeInterval,
         smoothedLevel: Float
     ) -> Bool {
-        _ = smoothedLevel
-        if !speechDetected && quietSinceActivity >= quietSilenceCommitSeconds {
+        shouldCommit(
+            transcript: "complete command",
+            speechDetected: speechDetected,
+            rmsActive: smoothedLevel >= 0.35,
+            quietSinceVoice: quietSinceActivity,
+            quietSinceText: quietSinceText
+        )
+    }
+
+    /// Clean, punctuation-safe exit matcher for Dedicated Desktop Pilot Mode.
+    /// Prevents `"Stop music"` or `"Stop loading"` from killing Pilot on word 1!
+    public static func shouldExitPilot(transcript: String, isFinalCommit: Bool) -> Bool {
+        let norm = transcript
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !norm.isEmpty else { return false }
+        if norm == "exit pilot" || norm == "stop pilot" || norm == "leave pilot" || norm == "quit pilot" || norm == "close pilot" {
             return true
         }
-        return quietSinceText >= textQuiescenceCommitSeconds
+        if isFinalCommit && (norm == "stop" || norm == "abort" || norm == "cancel desktop" || norm == "stop desktop") {
+            return true
+        }
+        return false
     }
 }
 

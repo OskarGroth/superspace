@@ -223,6 +223,32 @@ final class DesktopAXInspector: @unchecked Sendable {
         return (resolvedBundle, resolvedName)
     }
 
+    /// Directly presses a previously observed cached `AXUIElement` in `O(1)` without re-walking the tree
+    /// or moving the user's mouse cursor. Fails closed if the cached entry is missing, disabled, or secure.
+    func pressCachedElement(grantId: String, frameId: String, ref: Int) -> Bool {
+        guard Self.isAccessibilityTrusted(), !Self.isSecureEventInputActive() else { return false }
+        guard let key = DesktopElementCacheKey(grantId: grantId, frameId: frameId) else { return false }
+        guard let entry: CachedElementEntry = lock.withLock({ framesByKey[key]?.byNumber[ref] }) else {
+            return false
+        }
+        let el = entry.element
+        let role = Self.copyStringAttribute(el, kAXRoleAttribute) ?? ""
+        let subrole = Self.copyStringAttribute(el, kAXSubroleAttribute)
+        if DesktopTargetDenylist.isSecureRole(role, subrole: subrole) { return false }
+        if let enabled = Self.copyBoolAttribute(el, kAXEnabledAttribute), !enabled { return false }
+        return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+    }
+
+    /// Reads the live current Quartz bounding rect of a cached `AXUIElement` right before coordinate fallback.
+    func liveRectForCachedElement(grantId: String, frameId: String, ref: Int) -> CGRect? {
+        guard Self.isAccessibilityTrusted() else { return nil }
+        guard let key = DesktopElementCacheKey(grantId: grantId, frameId: frameId) else { return nil }
+        guard let entry: CachedElementEntry = lock.withLock({ framesByKey[key]?.byNumber[ref] }) else {
+            return nil
+        }
+        return Self.copyFrame(entry.element)
+    }
+
     /// Clears all cached AX element frames (e.g., on bridge disconnect or host switch).
     func invalidateAllCachedFrames() {
         lock.withLock {
@@ -250,7 +276,13 @@ final class DesktopAXInspector: @unchecked Sendable {
         let nameLow = name.lowercased()
         for w in list {
             let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            let bounds = w[kCGWindowBounds as String] as? [String: Any]
+            let bw = (bounds?["Width"] as? Double) ?? 0
+            let bh = (bounds?["Height"] as? Double) ?? 0
             guard layer == 0,
+                  alpha > 0.01,
+                  bw >= 100, bh >= 80,
                   let ownerPid = w[kCGWindowOwnerPID as String] as? Int32,
                   ownerPid > 0 else { continue }
             if let bidLow,
@@ -1096,6 +1128,16 @@ final class DesktopAXInspector: @unchecked Sendable {
         }
         if let help = (batched != nil ? batched?.help : copyStringAttribute(element, kAXHelpAttribute)), !help.isEmpty {
             return sanitizeLabel(help)
+        }
+        // Standard macOS window chrome buttons often leave title/desc empty and expose only AXSubrole.
+        if let sub = (batched != nil ? batched?.subrole : copyStringAttribute(element, kAXSubroleAttribute)), !sub.isEmpty {
+            switch sub {
+            case "AXCloseButton": return "Close"
+            case "AXMinimizeButton": return "Minimize"
+            case "AXFullScreenButton": return "Full Screen"
+            case "AXZoomButton": return "Zoom"
+            default: break
+            }
         }
         if let titleUI = copyElementAttribute(element, kAXTitleUIElementAttribute) {
             let titleRole = copyStringAttribute(titleUI, kAXRoleAttribute)

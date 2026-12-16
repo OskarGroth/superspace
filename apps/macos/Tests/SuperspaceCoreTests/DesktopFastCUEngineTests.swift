@@ -40,11 +40,14 @@ final class DesktopFastCUEngineTests: XCTestCase {
         XCTAssertFalse(cands.contains(where: { $0.id == "el:4" }))
         XCTAssertTrue(cands.contains(where: { $0.id == "menu:Finder > Empty Bin" && $0.tier == .final }))
 
-        // Hard Limit: denied apps NEVER enter the candidate universe!
+        // Hard Limit: denied apps AND denied browser toolbar extensions NEVER enter the candidate universe!
         XCTAssertTrue(cands.contains(where: { $0.id == "app:Safari" }))
         XCTAssertFalse(cands.contains(where: { $0.title == "1Password" }))
         XCTAssertFalse(cands.contains(where: { $0.title == "System Settings" }))
         XCTAssertFalse(cands.contains(where: { $0.title == "Claude" }))
+        XCTAssertNotNil(DesktopAppFastPath.deniedTargetReason(in: "Open 1Password"))
+        XCTAssertNotNil(DesktopAppFastPath.deniedTargetReason(in: "Open System Settings"))
+        XCTAssertNil(DesktopAppFastPath.deniedTargetReason(in: "Go to settings"))
     }
 
     func testRule0AppFastPathPrefixConsumptionAndAliases() {
@@ -86,10 +89,13 @@ final class DesktopFastCUEngineTests: XCTestCase {
             DesktopRouteSlotExtractor.extractQuery(forRoute: "route:type", utterance: "type sounds good to me"),
             "sounds good to me"
         )
-        // Refuse garbled / verb-less utterances so misheard speech never executes phantom routes!
+        // Refuse garbled / verb-less utterances AND non-domain "go to settings" or dangerous schemes!
         XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:type", utterance: "Caserta Center."))
         XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:page.search", utterance: "Switch to crime."))
         XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:web.open", utterance: "random chatter"))
+        XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:web.open", utterance: "Go to settings."))
+        XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:web.open", utterance: "open file:///etc/passwd"))
+        XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:web.open", utterance: "open ssh://evil.host"))
     }
 
     func testDesktopPilotArmedGateNotBlockedByUnrelatedPendingRequests() {
@@ -155,18 +161,35 @@ final class DesktopFastCUEngineTests: XCTestCase {
         XCTAssertEqual(finalHit.action, .act(candidateId: "el:9", requiresConfirm: true, midSpeech: false))
     }
 
-    func testVoicePilotEndpointingCommitsEvenWithStickySpeechDetectorAndHighNoiseFloor() {
-        // Active speech, fresh text -> wait
-        XCTAssertFalse(VoicePilotEndpointingPolicy.shouldSoftCommit(
-            speechDetected: true, quietSinceActivity: 0.2, quietSinceText: 0.2, smoothedLevel: 0.25
+    func testVoicePilotEndpointingPreventsWordChoppingAndExitsSafely() {
+        // Never commit while vocal RMS is active!
+        XCTAssertFalse(VoicePilotEndpointingPolicy.shouldCommit(
+            transcript: "Open Safari", speechDetected: true, rmsActive: true, quietSinceVoice: 2.0, quietSinceText: 2.0
         ))
-        // Clean silence -> fast 0.40s commit
-        XCTAssertTrue(VoicePilotEndpointingPolicy.shouldSoftCommit(
-            speechDetected: false, quietSinceActivity: 0.42, quietSinceText: 0.42, smoothedLevel: 0.02
+        // Incomplete command fragments ("Open", "Switch the 1st", "Minim") MUST NOT chop at 0.70s!
+        XCTAssertTrue(VoicePilotEndpointingPolicy.isIncompleteFragment("Open"))
+        XCTAssertTrue(VoicePilotEndpointingPolicy.isIncompleteFragment("Switch the 1st"))
+        XCTAssertTrue(VoicePilotEndpointingPolicy.isIncompleteFragment("Minim"))
+        XCTAssertFalse(VoicePilotEndpointingPolicy.shouldCommit(
+            transcript: "Switch the 1st", speechDetected: false, rmsActive: false, quietSinceVoice: 0.75, quietSinceText: 0.75
         ))
-        // Exact MBP bug regression: SpeechDetector stuck true + mic noise floor 0.22 + 0.65s no new words -> MUST commit!
-        XCTAssertTrue(VoicePilotEndpointingPolicy.shouldSoftCommit(
-            speechDetected: true, quietSinceActivity: 0.0, quietSinceText: 0.66, smoothedLevel: 0.22
+        XCTAssertFalse(VoicePilotEndpointingPolicy.shouldCommit(
+            transcript: "Minim", speechDetected: false, rmsActive: false, quietSinceVoice: 0.80, quietSinceText: 0.80
         ))
+        // Complete command ("Open Safari", "Minimize", "Close tab") commits cleanly at 0.65s silence!
+        XCTAssertFalse(VoicePilotEndpointingPolicy.isIncompleteFragment("Open Safari"))
+        XCTAssertFalse(VoicePilotEndpointingPolicy.isIncompleteFragment("Minimize"))
+        XCTAssertTrue(VoicePilotEndpointingPolicy.shouldCommit(
+            transcript: "Open Safari", speechDetected: false, rmsActive: false, quietSinceVoice: 0.66, quietSinceText: 0.56
+        ))
+        // Sticky SpeechDetector in MBP room noise (speechDetected: true, rmsActive: false) commits at 0.95s!
+        XCTAssertTrue(VoicePilotEndpointingPolicy.shouldCommit(
+            transcript: "Go to 2nd tab", speechDetected: true, rmsActive: false, quietSinceVoice: 0.96, quietSinceText: 0.96
+        ))
+        // Exit matcher: punctuation-safe & never kills Pilot mid-speech on "Stop music"!
+        XCTAssertTrue(VoicePilotEndpointingPolicy.shouldExitPilot(transcript: "Exit pilot.", isFinalCommit: false))
+        XCTAssertFalse(VoicePilotEndpointingPolicy.shouldExitPilot(transcript: "Stop", isFinalCommit: false))
+        XCTAssertFalse(VoicePilotEndpointingPolicy.shouldExitPilot(transcript: "Stop music", isFinalCommit: true))
+        XCTAssertTrue(VoicePilotEndpointingPolicy.shouldExitPilot(transcript: "Stop.", isFinalCommit: true))
     }
 }

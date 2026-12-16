@@ -99,7 +99,6 @@ async function main() {
     '--port', String(PORT),
     '--bienc-dir', BIENC_DIR,
     '--valen-url', `http://127.0.0.1:${VALEN_PORT}`,
-    '--token', token,
   ];
   if (fs.existsSync(EARLYBIRD_DIR)) {
     pyArgs.push('--earlybird-dir', EARLYBIRD_DIR);
@@ -109,7 +108,10 @@ async function main() {
   }
 
   console.log(`[fastcu-daemon] Launching FastCU 3-Stage Service on 127.0.0.1:${PORT}...`);
-  const pyProc = spawn(PYTHON_BIN, pyArgs, { stdio: ['ignore', 'inherit', 'inherit'] });
+  const pyProc = spawn(PYTHON_BIN, pyArgs, {
+    stdio: ['ignore', 'inherit', 'inherit'],
+    env: { ...process.env, SUPERSPACE_FASTCU_TOKEN: token },
+  });
 
   const pyReady = await waitHealthy(`http://127.0.0.1:${PORT}/health`, 30_000);
   if (!pyReady) {

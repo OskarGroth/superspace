@@ -1267,6 +1267,9 @@ signal(SIGPIPE, SIG_IGN)
 if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--apply-staged-update" {
     exit(NativeAppUpdater.runStagedSwapHelper(arguments: Array(CommandLine.arguments.dropFirst(2))))
 }
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--verify-pilot-e2e" {
+    exit(PilotE2EVerifier.runCLI(arguments: Array(CommandLine.arguments.dropFirst(2))))
+}
 let launchStart = CFAbsoluteTimeGetCurrent()
 let config = LaunchConfig.parse(CommandLine.arguments)
 let app = NSApplication.shared
