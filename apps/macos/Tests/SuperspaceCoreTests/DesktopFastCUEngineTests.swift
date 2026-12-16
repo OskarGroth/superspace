@@ -154,4 +154,19 @@ final class DesktopFastCUEngineTests: XCTestCase {
         )
         XCTAssertEqual(finalHit.action, .act(candidateId: "el:9", requiresConfirm: true, midSpeech: false))
     }
+
+    func testVoicePilotEndpointingCommitsEvenWithStickySpeechDetectorAndHighNoiseFloor() {
+        // Active speech, fresh text -> wait
+        XCTAssertFalse(VoicePilotEndpointingPolicy.shouldSoftCommit(
+            speechDetected: true, quietSinceActivity: 0.2, quietSinceText: 0.2, smoothedLevel: 0.25
+        ))
+        // Clean silence -> fast 0.40s commit
+        XCTAssertTrue(VoicePilotEndpointingPolicy.shouldSoftCommit(
+            speechDetected: false, quietSinceActivity: 0.42, quietSinceText: 0.42, smoothedLevel: 0.02
+        ))
+        // Exact MBP bug regression: SpeechDetector stuck true + mic noise floor 0.22 + 0.65s no new words -> MUST commit!
+        XCTAssertTrue(VoicePilotEndpointingPolicy.shouldSoftCommit(
+            speechDetected: true, quietSinceActivity: 0.0, quietSinceText: 0.66, smoothedLevel: 0.22
+        ))
+    }
 }

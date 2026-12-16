@@ -188,6 +188,17 @@ final class DesktopActionExecutor: @unchecked Sendable {
         releaseAll()
     }
 
+    /// Clears any stale latched physical-yield flag from an earlier turn once the cooldown has elapsed
+    /// so Dedicated Desktop Pilot Mode never stays permanently wedged after earlier mouse movement.
+    func clearStalePhysicalYieldFlag() {
+        let status = interruptGuard?.physicalYieldStatus() ?? (yielded: false, cooldownMs: 0)
+        if !status.yielded {
+            lock.withLock {
+                physicalYieldFlagged = false
+            }
+        }
+    }
+
     private static func generateSyntheticEventTag() -> Int64 {
         let rand = UInt64.random(in: 1...UInt64(Int64.max))
         let tagged = (rand & 0x0000_FFFF_FFFF_FFFF) | 0x5353_0000_0000_0000
@@ -499,6 +510,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
     /// `DesktopTargetDenylist`, has no active physical-yield cooldown or Secure Event Input, and
     /// (for keyboard steps) does not have a secure password field focused.
     func assertLocalMotorTargetSafe(expectedPid: Int32, forKeyboard: Bool) async throws {
+        clearStalePhysicalYieldFlag()
         try assertNotPhysicallyYielded()
         try DesktopAXInspector.assertNotSecureInput()
         let frontInfo: (pid: Int32, bundleId: String?, appName: String?)? = await MainActor.run {

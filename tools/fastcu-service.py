@@ -529,12 +529,12 @@ class FastCUState:
                 conf = best_p
 
         total_ms = (time.perf_counter() - t_start) * 1000.0
-        if end_here or (not action.startswith("@")):
-            print(
-                f"[pilot-step] end={end_here} app={app_name!r} words={words!r} -> {action} "
-                f"(stage=valen_2b, p={conf:.2f}, bienc={stage2['bienc_ms']:.1f}ms, valen={valen_ms:.1f}ms)",
-                flush=True,
-            )
+        top1_s = f"{top3[0]['id']}:{top3[0]['p']:.2f}" if top3 else "-"
+        print(
+            f"[pilot-step] end={end_here} app={app_name!r} words={words!r} -> {action} "
+            f"(p={conf:.2f}, top1={top1_s}, bienc={stage2['bienc_ms']:.1f}ms, valen={valen_ms:.1f}ms)",
+            flush=True,
+        )
         return {
             "action": action,
             "candidate": cand_by_id.get(action),

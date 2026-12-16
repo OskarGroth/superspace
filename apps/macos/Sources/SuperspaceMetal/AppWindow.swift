@@ -2047,7 +2047,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.desktopPilotActive = true
         state.desktopPilotLiveText = ""
         state.desktopPilotLiveGuess = ""
+        bridge.executor.clearStalePhysicalYieldFlag()
         syncLocalMotorContextGate()
+        DesktopFastCUClient.logPilot("enter_pilot")
 
         let started = startRealtimeVoiceStreaming(autoCommitOnSilence: true, continuousMode: true, fastEndpointing: true)
         if started {
@@ -7552,6 +7554,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Dedicated Desktop Pilot Mode: handle committed utterance purely via FastCU (zero Ari chat spam, zero TTS!)
         if state.desktopPilotActive {
+            DesktopFastCUClient.logPilot("commit_received words=\(trimmed)")
             state.desktopPilotLiveText = ""
             state.desktopPilotLiveGuess = ""
             let low = trimmed.lowercased()

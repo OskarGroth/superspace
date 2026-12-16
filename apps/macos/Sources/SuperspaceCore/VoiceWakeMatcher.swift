@@ -425,6 +425,32 @@ public enum VoiceTurnEndpointer {
     }
 }
 
+/// Crisp, noise-resilient silence endpointing strictly for Dedicated Desktop Pilot Mode (`fastEndpointing == true`).
+///
+/// Unlike Ari Voice Mode, Pilot Mode plays zero TTS and issues short 2–6 word Mac commands.
+/// Relying on `SpeechDetector` or a strict `smoothedLevel < 0.10` floor causes commands to hang
+/// indefinitely on MacBook Pro mics with fan/ambient noise floor >= 0.10. Instead:
+/// - Fast path: commit after `0.40s` when `SpeechDetector` reports silence.
+/// - Guaranteed fallback: commit unconditionally after `0.65s` with zero new transcribed words from
+///   Apple `SpeechTranscriber`, regardless of `SpeechDetector` or background mic RMS.
+public enum VoicePilotEndpointingPolicy {
+    public static let quietSilenceCommitSeconds: TimeInterval = 0.40
+    public static let textQuiescenceCommitSeconds: TimeInterval = 0.65
+
+    public static func shouldSoftCommit(
+        speechDetected: Bool,
+        quietSinceActivity: TimeInterval,
+        quietSinceText: TimeInterval,
+        smoothedLevel: Float
+    ) -> Bool {
+        _ = smoothedLevel
+        if !speechDetected && quietSinceActivity >= quietSilenceCommitSeconds {
+            return true
+        }
+        return quietSinceText >= textQuiescenceCommitSeconds
+    }
+}
+
 /// Incremental sentence extractor for real-time LLM -> TTS streaming in Voice Mode.
 /// Extracts each complete speakable sentence the millisecond it finishes streaming in `livePartialText`
 /// (skipping fenced code blocks and protecting abbreviations/decimals/filenames like `v2.0` or `main.ts`),

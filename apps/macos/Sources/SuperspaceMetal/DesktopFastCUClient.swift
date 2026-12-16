@@ -79,6 +79,28 @@ final class DesktopFastCUClient: @unchecked Sendable {
         case pairedHostRelay(baseURL: URL, pairingKey: String)
     }
 
+    private static let pilotLogLock = NSLock()
+    static func logPilot(_ message: String) {
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(ts)] \(message)\n"
+        pilotLogLock.withLock {
+            let dir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Logs/Superspace", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let url = dir.appendingPathComponent("pilot.log")
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
+            if let fh = try? FileHandle(forWritingTo: url) {
+                defer { try? fh.close() }
+                _ = try? fh.seekToEnd()
+                if let data = line.data(using: .utf8) {
+                    try? fh.write(contentsOf: data)
+                }
+            }
+        }
+    }
+
     init() {
         let del = FastCUNoRedirectDelegate()
         let cfg = URLSessionConfiguration.ephemeral
@@ -348,16 +370,22 @@ final class DesktopFastCUClient: @unchecked Sendable {
             executor: executor,
             selfImmunity: selfImmunity
         )
-        guard case .executed(let summary) = execResult else { return }
-
-        let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        lock.withLock {
-            consumedWordCount = allWords.count
-            midSpeechSummaries.append(summary)
-            cachedScreen = nil
-        }
-        if let cb = onMidSpeechExecuted {
-            await cb(summary, elapsed)
+        switch execResult {
+        case .executed(let summary):
+            let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            Self.logPilot("mid_exec app=\(screen.appName) words=\(remainingText) action=\(actionId) p=\(String(format: "%.2f", resp.confidence)) -> OK(\(summary)) \(Int(elapsed))ms")
+            lock.withLock {
+                consumedWordCount = allWords.count
+                midSpeechSummaries.append(summary)
+                cachedScreen = nil
+            }
+            if let cb = onMidSpeechExecuted {
+                await cb(summary, elapsed)
+            }
+        case .requiresApproval(let reason):
+            Self.logPilot("mid_approval app=\(screen.appName) words=\(remainingText) action=\(actionId) reason=\(reason)")
+        case .failed(let reason):
+            Self.logPilot("mid_exec_fail app=\(screen.appName) words=\(remainingText) action=\(actionId) reason=\(reason)")
         }
     }
 
@@ -490,10 +518,13 @@ final class DesktopFastCUClient: @unchecked Sendable {
         case .executed(let summary):
             invalidateScreenCache()
             let fullSummary = priorSummaries.isEmpty ? summary : (priorSummaries + [summary]).joined(separator: " → ")
+            Self.logPilot("commit_exec app=\(screen.appName) words=\(remainingText) action=\(actionId) p=\(String(format: "%.2f", resp.confidence)) -> OK(\(fullSummary)) \(Int(elapsed))ms")
             return .executed(summary: fullSummary, elapsedMs: elapsed, stage: resp.stage)
         case .requiresApproval(let reason):
+            Self.logPilot("commit_approval app=\(screen.appName) words=\(remainingText) action=\(actionId) reason=\(reason)")
             return .requiresApproval(reason: reason)
         case .failed(let reason):
+            Self.logPilot("commit_exec_fail app=\(screen.appName) words=\(remainingText) action=\(actionId) reason=\(reason)")
             return .handoffToFrontier(remainder: remainingText, reason: reason)
         }
     }
@@ -873,10 +904,12 @@ final class DesktopFastCUClient: @unchecked Sendable {
             if screen.needsActivation {
                 await activateApp(pid: screen.pid)
             }
-            guard (try? await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)) != nil else {
-                return .failed("target_unsafe")
+            do {
+                try await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)
+            } catch {
+                return .failed("target_unsafe:\(error.localizedDescription)")
             }
-            // Prefer direct AXTabGroup tab selection (works in Safari even when ⌘1..⌘9 open Favorites!)
+            // Prefer direct AXTabButton/AXTabGroup tab selection (works in Safari even when ⌘1..⌘9 open Favorites!)
             if DesktopMenuBarInspector.selectBrowserTab(pid: screen.pid, tabId: cand.id) {
                 return .executed(cand.title)
             }

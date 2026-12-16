@@ -469,7 +469,9 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             // Warm promotion from active standby session (<20ms latency!)
             // Skip warm promotion when entering continuous Voice Mode on built-in speakers without Hardware AEC,
             // so Voice Mode gets a fresh full-duplex `VoiceProcessingIO` engine!
-            let needsFreshAECEngine = continuousMode && Self.canUseHardwareVoiceProcessingAEC() && !_isHardwareAECActive
+            // Dedicated Pilot Mode (`fastEndpointing == true`) plays zero TTS and wants clean non-AEC mic audio.
+            let wantHardwareAEC = continuousMode && !fastEndpointing
+            let needsFreshAECEngine = wantHardwareAEC && Self.canUseHardwareVoiceProcessingAEC() && !_isHardwareAECActive
             if _mode == .standbyWake, let existing = _analyzerSessionBox, !_isCommitting, !needsFreshAECEngine {
                 _mode = .streaming
                 _autoCommitOnSilence = autoCommitOnSilence
@@ -563,7 +565,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 targetMode: .streaming,
                 vocabulary: vocabulary,
                 preferBuiltInMicForBluetooth: continuousMode,
-                enableHardwareAEC: continuousMode
+                enableHardwareAEC: continuousMode && !fastEndpointing
             )
             return true
         }
@@ -1981,17 +1983,25 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                             return .softCommitContinuous
                         }
                         let combinedPrompt = Self.joinTranscript(projected.finalText, projected.volatileText)
-                        let adaptiveSilence = _fastEndpointing
-                            ? 0.45
-                            : VoiceTurnEndpointer.recommendedSilenceTimeout(for: combinedPrompt)
-                        let quietFallbackPad: CFAbsoluteTime = _fastEndpointing ? 0.40 : 0.90
                         let quietSinceActivity = now - _lastVoiceActivityTime
                         let quietSinceText = (_lastTranscriptChangeTime > 0) ? (now - _lastTranscriptChangeTime) : quietSinceActivity
-                        // Fast commit once SpeechDetector reports silence, OR hard fallback if SpeechDetector stays noisy
-                        // in background fan/room noise while no new words arrive and mic RMS is quiet!
-                        if (!_speechDetected && quietSinceActivity >= adaptiveSilence)
-                            || (quietSinceText >= (adaptiveSilence + quietFallbackPad) && _smoothedLevel < 0.10) {
-                            return .softCommitContinuous
+                        if _fastEndpointing {
+                            if VoicePilotEndpointingPolicy.shouldSoftCommit(
+                                speechDetected: _speechDetected,
+                                quietSinceActivity: quietSinceActivity,
+                                quietSinceText: quietSinceText,
+                                smoothedLevel: _smoothedLevel
+                            ) {
+                                return .softCommitContinuous
+                            }
+                        } else {
+                            let adaptiveSilence = VoiceTurnEndpointer.recommendedSilenceTimeout(for: combinedPrompt)
+                            // Fast commit once SpeechDetector reports silence, OR hard fallback if SpeechDetector stays noisy
+                            // in background fan/room noise while no new words arrive and mic RMS is quiet!
+                            if (!_speechDetected && quietSinceActivity >= adaptiveSilence)
+                                || (quietSinceText >= (adaptiveSilence + 0.90) && _smoothedLevel < 0.10) {
+                                return .softCommitContinuous
+                            }
                         }
                     } else if _isHardwareAECActive,
                               !_receivedAnyTranscriptInSession,
@@ -2080,7 +2090,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             cancelStreaming()
         case .recycleContinuous(let gen, let vocab, let continuous):
             if #available(macOS 26.0, *) {
-                let allowAEC = withLock { !_aecDisabledFallbackForSession }
+                let (allowAEC, isFastPilot) = withLock { (!_aecDisabledFallbackForSession, _fastEndpointing) }
                 emitCaptureLost()
                 emitStatusChange("Connecting…")
                 launchSession(
@@ -2088,7 +2098,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     targetMode: .streaming,
                     vocabulary: vocab,
                     preferBuiltInMicForBluetooth: continuous,
-                    enableHardwareAEC: continuous && allowAEC
+                    enableHardwareAEC: continuous && allowAEC && !isFastPilot
                 )
             }
         case .failNoInput(let gen, let message):
