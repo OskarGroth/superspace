@@ -137,13 +137,49 @@ public enum FlowItemKind: Equatable, Sendable, Codable {
     }
 }
 
-public enum FlowProofKind: String, Equatable, Sendable, Codable {
+public enum FlowProofKind: Equatable, Sendable, Codable {
     case diffs
     case artifact
     case swiftui
     case simulator
     case preview
     case constellation
+    case unknown(String)
+
+    public var rawValue: String {
+        switch self {
+        case .diffs: return "diffs"
+        case .artifact: return "artifact"
+        case .swiftui: return "swiftui"
+        case .simulator: return "simulator"
+        case .preview: return "preview"
+        case .constellation: return "constellation"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "diffs": self = .diffs
+        case "artifact": self = .artifact
+        case "swiftui": self = .swiftui
+        case "simulator": self = .simulator
+        case "preview": self = .preview
+        case "constellation": self = .constellation
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(String.self)
+        self = FlowProofKind(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(self.rawValue)
+    }
 }
 
 public struct FlowProofRefModel: Equatable, Sendable, Codable {

@@ -4526,6 +4526,13 @@ public final class WorkspaceController {
             if !proof.sessionId.isEmpty {
                 client?.fetchOrchestration(sessionId: proof.sessionId)
             }
+        case .unknown:
+            if let aid = proof.artifactId, !aid.isEmpty {
+                state.selectedArtifactId = aid
+                openProofSlotBesideFlow(.surface)
+            } else if !proof.sessionId.isEmpty, proof.sessionId != activeSessionId {
+                selectSessionInternal(proof.sessionId, dismissStandalonePostures: false)
+            }
         }
         state.markDirty()
     }

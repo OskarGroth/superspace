@@ -88,6 +88,106 @@ function readRegularFileSync(path: string, maxBytes = MAX_GIT_META_BYTES): strin
   }
 }
 
+interface GitRepoMetaSync {
+  rootDir: string;
+  gitDir: string;
+  commonDir: string;
+  isLinkedWorktree: boolean;
+}
+
+/**
+ * Pure filesystem Git metadata inspection (O_NOFOLLOW + owner checks, zero `git` subprocesses).
+ * Accurately detects BOTH managed (`.superspace/worktrees`, `.claude/worktrees`) AND arbitrary
+ * external `git worktree add` linked worktrees.
+ */
+function inspectGitRepoMetaSync(cwd: string): GitRepoMetaSync | undefined {
+  const raw = cwd.trim();
+  if (!raw) return undefined;
+  let dir = safeRealpathSync(trimTrailingSlash(resolve(raw)));
+  for (;;) {
+    const dotGit = resolve(dir, '.git');
+    let dotGitStat: ReturnType<typeof lstatSync> | undefined;
+    try {
+      dotGitStat = lstatSync(dotGit);
+    } catch {
+      dotGitStat = undefined;
+    }
+    if (dotGitStat) {
+      let gitDir: string | undefined;
+      let isGitFile = false;
+      if (dotGitStat.isDirectory()) {
+        gitDir = dotGit;
+      } else if (dotGitStat.isFile()) {
+        isGitFile = true;
+        const content = readRegularFileSync(dotGit);
+        const match = content ? /^gitdir:\s*(.+)$/m.exec(content) : null;
+        if (match?.[1]) {
+          gitDir = resolve(dir, match[1].trim());
+        }
+      }
+      if (gitDir) {
+        const ownGitDir = statOwnedSync(gitDir);
+        if (ownGitDir?.isDirectory() && existsSyncNoFollow(resolve(gitDir, 'HEAD'))) {
+          const realGitDir = safeRealpathSync(gitDir);
+          if (isGitFile) {
+            const commonPath = resolve(realGitDir, 'commondir');
+            const commonRel = existsSyncNoFollow(commonPath) ? readRegularFileSync(commonPath) : undefined;
+            const commonDir = commonRel ? safeRealpathSync(resolve(realGitDir, commonRel)) : realGitDir;
+            const isLinkedWorktree = Boolean(commonRel && commonDir !== realGitDir);
+            return { rootDir: safeRealpathSync(dir), gitDir: realGitDir, commonDir, isLinkedWorktree };
+          }
+          return { rootDir: safeRealpathSync(dir), gitDir: realGitDir, commonDir: realGitDir, isLinkedWorktree: false };
+        }
+        return undefined;
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+/** True when `cwd` resides inside a linked Git worktree (including external `git worktree add` checkouts). */
+export function isLinkedGitWorktreeSync(cwd: string): boolean {
+  return inspectGitRepoMetaSync(cwd)?.isLinkedWorktree === true;
+}
+
+const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
+
+/**
+ * Reads the current HEAD commit OID for `cwd` directly from Git metadata (`HEAD`, loose ref, or `packed-refs`)
+ * using `O_NOFOLLOW` + owner checks without spawning `git`.
+ */
+export function readGitHeadOidSync(cwd: string): string | undefined {
+  const meta = inspectGitRepoMetaSync(cwd);
+  if (!meta) return undefined;
+  const head = readRegularFileSync(resolve(meta.gitDir, 'HEAD'));
+  if (!head) return undefined;
+  if (HEX_OID_RE.test(head)) return head.toLowerCase();
+  const refMatch = /^ref:\s*([^\s]+)$/.exec(head);
+  if (!refMatch?.[1]) return undefined;
+  const refName = refMatch[1].trim();
+  if (!refName || refName.startsWith('/') || refName.includes('..') || refName.includes('\\')) return undefined;
+
+  for (const base of [meta.gitDir, meta.commonDir]) {
+    const loose = readRegularFileSync(resolve(base, refName));
+    if (loose && HEX_OID_RE.test(loose)) return loose.toLowerCase();
+  }
+  const packed = readRegularFileSync(resolve(meta.commonDir, 'packed-refs'), 2 * 1024 * 1024);
+  if (packed) {
+    for (const lineRaw of packed.split(/\r?\n/)) {
+      const line = lineRaw.trim();
+      if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+      const spaceIdx = line.indexOf(' ');
+      if (spaceIdx <= 0) continue;
+      const oid = line.slice(0, spaceIdx);
+      const name = line.slice(spaceIdx + 1).trim();
+      if (name === refName && HEX_OID_RE.test(oid)) return oid.toLowerCase();
+    }
+  }
+  return undefined;
+}
+
 function statOwnedSync(path: string): ReturnType<typeof lstatSync> | undefined {
   try {
     const st = lstatSync(path);
@@ -852,13 +952,53 @@ export class WorkLedger {
   }
 
   /**
-   * True when `workId` has a builder/linked worktree that has NOT yet been marked landed (`role = 'outcome'`).
+   * True when `workId` has ANY builder/linked worktree that has NOT yet been landed at its current
+   * commit HEAD OID (`role = 'outcome'` with matching `version = currentHeadOid`).
+   * Rejects stale historical landing receipts when new commits exist in a reopened worktree!
    */
   hasUnlandedWorktree(workId: string): boolean {
     const links = this.listLinks(workId).filter((l) => l.kind === 'worktree');
     if (links.length === 0) return false;
-    const landedTargets = new Set(links.filter((l) => l.role === 'outcome').map((l) => safeRealpathSync(l.target)));
-    return links.some((l) => l.role !== 'outcome' && !landedTargets.has(safeRealpathSync(l.target)));
+    const landedOidByTarget = new Map<string, string | undefined>();
+    for (const l of links) {
+      if (l.role === 'outcome') {
+        landedOidByTarget.set(safeRealpathSync(l.target), optionalTrimmed(l.version)?.toLowerCase());
+      }
+    }
+    const builderLinks = links.filter((l) => l.role !== 'outcome');
+    if (builderLinks.length === 0) return false;
+    for (const l of builderLinks) {
+      const canonTarget = safeRealpathSync(l.target);
+      if (!landedOidByTarget.has(canonTarget)) return true;
+      const landedOid = landedOidByTarget.get(canonTarget);
+      if (!landedOid) return true;
+      const currentHead = readGitHeadOidSync(canonTarget);
+      if (currentHead && currentHead.toLowerCase() !== landedOid) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Checks whether a specific worktree path for `workId` has a landing receipt matching its current HEAD OID.
+   */
+  isWorktreeLandedAtCurrentHead(workId: string, worktreePath: string): boolean {
+    const canonTarget = safeRealpathSync(worktreePath);
+    const links = this.listLinks(workId).filter((l) => l.kind === 'worktree' && l.role === 'outcome');
+    const match = links.find((l) => safeRealpathSync(l.target) === canonTarget);
+    if (!match?.version) return false;
+    const currentHead = readGitHeadOidSync(canonTarget);
+    if (!currentHead) return true;
+    return currentHead.toLowerCase() === match.version.trim().toLowerCase();
+  }
+
+  /** Runs an arbitrary idempotent operation backed by `work_operations` (used by human HTTP PATCH snooze/promote). */
+  runWorkOperation<T>(opts: {
+    actor?: string;
+    operationId?: string;
+    payload: unknown;
+    run: () => { workId: string; data: T };
+  }): WorkMutationResult<T> {
+    return this.withIdempotency(opts);
   }
 
   listWorkItems(filter: WorkItemFilter = {}): WorkItem[] {
@@ -1405,9 +1545,8 @@ export class WorkLedger {
       }
       if (
         existing.delegateThread &&
-        callerThread &&
-        existing.delegateThread !== callerThread &&
-        (existing.status === 'active' || existing.status === 'review')
+        (!callerThread || existing.delegateThread !== callerThread) &&
+        (existing.status === 'active' || existing.status === 'review' || existing.status === 'blocked')
       ) {
         throw new DriveError(
           409,
@@ -1459,7 +1598,7 @@ export class WorkLedger {
       }
 
       let nextStatus = existing.status;
-      if (existing.status === 'pending') {
+      if (existing.status === 'pending' || existing.status === 'blocked') {
         const ready = existing.dependsOn.every((depId) => {
           const dep = this.getWorkItem(depId);
           return dep?.status === 'done';
@@ -1475,12 +1614,13 @@ export class WorkLedger {
       this.db.sql
         .prepare(
           `UPDATE work_items
-           SET delegate_thread = ?, status = ?, project_key = ?, cohort_id = ?,
+           SET delegate_thread = ?, status = ?, blocked_note = CASE WHEN ? = 'active' THEN NULL ELSE blocked_note END,
+               project_key = ?, cohort_id = ?,
                launch_attempt_id = NULL, reserved_at = NULL,
                revision = revision + 1, updated_at = ?
            WHERE id = ?`,
         )
-        .run(delegateThread, nextStatus, nextProjectKey ?? null, nextCohort ?? null, ts, cleanWorkId);
+        .run(delegateThread, nextStatus, nextStatus, nextProjectKey ?? null, nextCohort ?? null, ts, cleanWorkId);
 
       this.db.sql
         .prepare(
@@ -1650,11 +1790,13 @@ export class WorkLedger {
   }
 
   /**
-   * Host landing receipt (`finishFastForward`): records durable landing proof link + outcome note
-   * and cleanly transitions all linked non-canceled work items to `'done'` (`shipped_by = 'human_land'`).
+   * Host landing receipt (`finishFastForward`): records durable landing proof link (`role = 'outcome'`,
+   * `version = landedOid`) + outcome note on all linked non-canceled work items.
+   * ONLY transitions a work item to `'done'` (`shipped_by = 'human_land'`) once EVERY linked builder
+   * worktree on that item has been landed at its current HEAD OID (`!hasUnlandedWorktree(wid)`).
    */
   recordLandingReceipt(input: {
-    sessionId: string;
+    sessionId?: string;
     worktreePath: string;
     sourceBranch: string;
     baseBranch: string;
@@ -1671,9 +1813,10 @@ export class WorkLedger {
     );
 
     return this.tx(() => {
+      // Include terminal items too so subsequent worktree landings still update their durable receipt.
       const candidateIds = new Set<string>([
-        ...this.findWorkIdsForSession(input.sessionId, { includeTerminal: false }),
-        ...this.findWorkIdsForWorktree(wtReal, { includeTerminal: false }),
+        ...(input.sessionId ? this.findWorkIdsForSession(input.sessionId, { includeTerminal: true }) : []),
+        ...this.findWorkIdsForWorktree(input.worktreePath, { includeTerminal: true }),
       ]);
       if (candidateIds.size === 0) return [];
 
@@ -1689,7 +1832,8 @@ export class WorkLedger {
              VALUES (?, 'worktree', ?, 'outcome', ?, ?, ?)
              ON CONFLICT(work_id, kind, target, role) DO UPDATE SET
                version = excluded.version,
-               created_by = excluded.created_by`,
+               created_by = excluded.created_by,
+               created_at = excluded.created_at`,
           )
           .run(wid, wtReal, input.landedOid, actor, ts);
 
@@ -1697,16 +1841,31 @@ export class WorkLedger {
           ? capText(`${item.outcomeNote} · ${note}`, MAX_WORK_NOTE_CHARS)
           : note;
 
-        this.db.sql
-          .prepare(
-            `UPDATE work_items
-             SET status = 'done', outcome_note = ?, blocked_note = NULL,
-                 shipped_at = COALESCE(shipped_at, ?), shipped_by = 'human_land',
-                 launch_attempt_id = NULL, reserved_at = NULL,
-                 revision = revision + 1, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(mergedNote, ts, ts, wid);
+        const stillUnlanded = this.hasUnlandedWorktree(wid);
+        if (!stillUnlanded) {
+          this.db.sql
+            .prepare(
+              `UPDATE work_items
+               SET status = 'done', outcome_note = ?, blocked_note = NULL,
+                   shipped_at = COALESCE(shipped_at, ?), shipped_by = 'human_land',
+                   launch_attempt_id = NULL, reserved_at = NULL,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(mergedNote, ts, ts, wid);
+        } else {
+          // Sibling worktrees remain unlanded: record landing receipt + note and keep at 'review' (never 'done'!).
+          const nextStatus: WorkStatus = item.status === 'done' || item.status === 'active' ? 'review' : item.status;
+          this.db.sql
+            .prepare(
+              `UPDATE work_items
+               SET status = ?, outcome_note = ?, blocked_note = NULL,
+                   shipped_at = NULL, shipped_by = NULL,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(nextStatus, mergedNote, ts, wid);
+        }
 
         updated.push(this.getWorkItem(wid, { includeLinks: true })!);
       }
@@ -1744,6 +1903,7 @@ export class WorkLedger {
     operationId: string;
     actor: string;
     creatorSession: string;
+    assertAuthorized?: (parent: WorkItem) => void;
   }): WorkMutationResult<WorkItem> {
     const parentId = optionalTrimmed(input.parentId);
     if (!parentId) throw new DriveError(400, 'parentId is required for create_child.');
@@ -1780,8 +1940,9 @@ export class WorkLedger {
         expectedRevision,
       },
       run: () => {
-        const parent = this.getWorkItem(parentId);
+        const parent = this.getWorkItem(parentId, { includeLinks: true });
         if (!parent) throw new DriveError(404, `Parent work item not found: ${parentId}`);
+        input.assertAuthorized?.(parent);
         if (parent.archivedAt != null) throw new DriveError(409, `Parent work item ${parentId} is archived.`);
         if (parent.status === 'done' || parent.status === 'canceled') {
           throw new DriveError(409, `Cannot add sub-items to ${parent.status} work item ${parentId}.`);
@@ -1842,6 +2003,7 @@ export class WorkLedger {
     actor: string;
     callerThread: string;
     allowedExistingDelegates?: Set<string>;
+    assertAuthorized?: (existing: WorkItem) => void;
   }): WorkMutationResult<WorkItem> {
     const id = optionalTrimmed(input.id);
     if (!id) throw new DriveError(400, 'Work item id is required.');
@@ -1855,8 +2017,9 @@ export class WorkLedger {
       operationId,
       payload: { op: 'agentClaim', id, expectedRevision, callerThread },
       run: () => {
-        const existing = this.getWorkItem(id);
+        const existing = this.getWorkItem(id, { includeLinks: true });
         if (!existing) throw new DriveError(404, `Work item not found: ${id}`);
+        input.assertAuthorized?.(existing);
         if (existing.archivedAt != null) throw new DriveError(409, `Work item ${id} is archived.`);
         if (existing.status === 'done' || existing.status === 'canceled' || existing.status === 'review') {
           throw new DriveError(409, `Work item ${id} cannot be claimed in status ${existing.status}.`);
@@ -1911,6 +2074,7 @@ export class WorkLedger {
     expectedRevision: number;
     operationId: string;
     actor: string;
+    assertAuthorized?: (existing: WorkItem) => void;
   }): WorkMutationResult<WorkItem> {
     const id = optionalTrimmed(input.id);
     if (!id) throw new DriveError(400, 'Work item id is required.');
@@ -1930,8 +2094,9 @@ export class WorkLedger {
       operationId,
       payload: { op: 'agentReport', id, status: input.status ?? null, note: note ?? null, expectedRevision },
       run: () => {
-        const existing = this.getWorkItem(id);
+        const existing = this.getWorkItem(id, { includeLinks: true });
         if (!existing) throw new DriveError(404, `Work item not found: ${id}`);
+        input.assertAuthorized?.(existing);
         if (existing.archivedAt != null) throw new DriveError(409, `Work item ${id} is archived.`);
         if (existing.status === 'done' || existing.status === 'canceled') {
           throw new DriveError(409, `Work item ${id} is already ${existing.status}.`);
@@ -1980,6 +2145,7 @@ export class WorkLedger {
     expectedRevision: number;
     operationId: string;
     actor: string;
+    assertAuthorized?: (existing: WorkItem) => void;
   }): WorkMutationResult<{ workItem: WorkItem; link: WorkLink }> {
     const id = optionalTrimmed(input.id);
     if (!id) throw new DriveError(400, 'Work item id is required.');
@@ -2002,8 +2168,9 @@ export class WorkLedger {
       operationId,
       payload: { op: 'agentAttach', id, kind: input.kind, target: rawTarget, role, version, expectedRevision },
       run: () => {
-        const existing = this.getWorkItem(id);
+        const existing = this.getWorkItem(id, { includeLinks: true });
         if (!existing) throw new DriveError(404, `Work item not found: ${id}`);
+        input.assertAuthorized?.(existing);
         if (existing.archivedAt != null) throw new DriveError(409, `Work item ${id} is archived.`);
         if (existing.status === 'done' || existing.status === 'canceled') {
           throw new DriveError(409, `Work item ${id} is already ${existing.status}.`);
@@ -2061,6 +2228,7 @@ export class WorkLedger {
     expectedRevision: number;
     operationId: string;
     actor: string;
+    assertAuthorized?: (existing: WorkItem) => void;
   }): WorkMutationResult<WorkItem> {
     const id = optionalTrimmed(input.id);
     if (!id) throw new DriveError(400, 'Work item id is required.');
@@ -2100,6 +2268,7 @@ export class WorkLedger {
       run: () => {
         const existing = this.getWorkItem(id, { includeLinks: true });
         if (!existing) throw new DriveError(404, `Work item not found: ${id}`);
+        input.assertAuthorized?.(existing);
         if (existing.archivedAt != null) throw new DriveError(409, `Work item ${id} is archived.`);
         if (existing.status === 'done' || existing.status === 'canceled') {
           throw new DriveError(409, `Work item ${id} is already ${existing.status}.`);
@@ -2168,6 +2337,7 @@ export class WorkLedger {
     expectedRevision: number;
     operationId: string;
     actor: string;
+    assertAuthorized?: (existing: WorkItem) => void;
   }): WorkMutationResult<WorkItem> {
     const id = optionalTrimmed(input.id);
     if (!id) throw new DriveError(400, 'Work item id is required.');
@@ -2181,8 +2351,9 @@ export class WorkLedger {
       operationId,
       payload: { op: 'agentRelease', id, note: note ?? null, expectedRevision },
       run: () => {
-        const existing = this.getWorkItem(id);
+        const existing = this.getWorkItem(id, { includeLinks: true });
         if (!existing) throw new DriveError(404, `Work item not found: ${id}`);
+        input.assertAuthorized?.(existing);
         if (existing.archivedAt != null) throw new DriveError(409, `Work item ${id} is archived.`);
         if (existing.status === 'done' || existing.status === 'canceled') {
           throw new DriveError(409, `Work item ${id} is already ${existing.status}.`);
@@ -2301,7 +2472,12 @@ export class WorkLedger {
         createdBy,
       },
       run: () => {
-        const target = input.kind === 'thread' ? this.resolveThreadId(rawTarget) : rawTarget;
+        const target =
+          input.kind === 'thread'
+            ? this.resolveThreadId(rawTarget)
+            : input.kind === 'worktree'
+              ? safeRealpathSync(rawTarget)
+              : rawTarget;
         const exists = this.db.sql.prepare('SELECT id FROM work_items WHERE id = ?').get(workId) as
           | { id: string }
           | undefined;

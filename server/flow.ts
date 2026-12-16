@@ -6,9 +6,9 @@
 // Runtime needs-you items come strictly from host-owned `pendingBySession` and host holds/errors.
 
 import { createHash } from 'node:crypto';
-import { statfsSync } from 'node:fs';
+import { realpathSync, statfsSync } from 'node:fs';
 import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os';
-import { basename } from 'node:path';
+import { basename, resolve } from 'node:path';
 import type {
   Artifact,
   BackendId,
@@ -39,6 +39,7 @@ import type { TurnBrief } from './briefs.ts';
 import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
 import { isGoalVerified, latestSettledGoalAudit } from './goals.ts';
+import { isLinkedGitWorktreeSync, readGitHeadOidSync } from './work.ts';
 
 export const OUTCOME_WINDOW_MS = 12 * 60 * 60 * 1000;
 export const GOAL_MET_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -67,6 +68,8 @@ export interface DeriveFlowInputs {
   workItems?: WorkItem[];
   /** When true, includes archived work items in `workItems` (used by `GET /api/work?includeArchived=1`). */
   includeArchivedWork?: boolean;
+  /** When false, omits terminal (`done`/`canceled`) work items while still surfacing any open children at top level. Defaults to true. */
+  includeDoneWork?: boolean;
   /** Optional stall threshold (ms) for host-derived `stale` flag on active work items (default 5m). */
   stallThresholdMs?: number;
   /** Optional live runtime state map (used for ephemeral active tool/focus whispers while working). */
@@ -316,6 +319,10 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   for (const w of rawWorkItems) {
     workById.set(w.id, w);
   }
+  const goalById = new Map<string, GoalRecord>();
+  for (const g of goals) {
+    goalById.set(g.id, g);
+  }
   const workIdByGoalId = new Map<string, string>();
   const workIdBySessionId = new Map<string, string>();
   const linkedSessionIdsAnyWork = new Set<string>();
@@ -343,7 +350,10 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     if (w.delegateThread) setPreferredSessionWork(w.delegateThread, w);
     for (const link of w.links ?? []) {
       if (link.kind === 'goal' && link.target && !workIdByGoalId.has(link.target)) {
-        workIdByGoalId.set(link.target, w.id);
+        const g = goalById.get(link.target);
+        if (!g?.workId || g.workId === w.id) {
+          workIdByGoalId.set(link.target, w.id);
+        }
       } else if (link.kind === 'thread' && link.target) {
         setPreferredSessionWork(link.target, w);
       }
@@ -362,6 +372,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     if (opts.goalId) {
       const byGoal = workIdByGoalId.get(opts.goalId);
       if (byGoal) return byGoal;
+      // If the Goal explicitly belongs to a workId (e.g. archived/filtered out), never rebind it to another work item via session fallback.
+      const g = goalById.get(opts.goalId);
+      if (g?.workId) return undefined;
     }
     if (opts.sessionId) {
       return workIdBySessionId.get(opts.sessionId);
@@ -407,7 +420,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     for (const sid of sessionIds) {
       const sess = sessionById.get(sid);
       if (!sess) continue;
-      if (dirtySessionIds?.has(sid) || WORKTREE_PATH_RE.test(sess.cwd)) {
+      if (dirtySessionIds?.has(sid) || WORKTREE_PATH_RE.test(sess.cwd) || isLinkedGitWorktreeSync(sess.cwd)) {
         return {
           kind: 'diffs',
           label: 'Changes',
@@ -662,8 +675,14 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   const snoozed: FlowItem[] = [];
   for (const item of actionable) {
     const s = snoozeById.get(item.id);
-    if (s && s.snoozedUntil > now && s.revision === item.revision) {
-      snoozed.push({ ...item, snoozedUntil: s.snoozedUntil });
+    const itemSnoozed = Boolean(s && s.snoozedUntil > now && s.revision === item.revision);
+    // Unify linked Goal + Work snoozes: snoozing a work item also suppresses its linked Goal card & goalsWaitingCount.
+    const linkedWork = item.kind === 'goal' && item.workId ? workById.get(item.workId) : undefined;
+    const ws = linkedWork ? snoozeById.get(`work:${linkedWork.id}`) : undefined;
+    const workSnoozed = Boolean(ws && linkedWork && ws.snoozedUntil > now && ws.revision === String(linkedWork.revision));
+    if (itemSnoozed || workSnoozed) {
+      const snoozedUntil = Math.max(itemSnoozed ? s!.snoozedUntil : 0, workSnoozed ? ws!.snoozedUntil : 0);
+      snoozed.push({ ...item, snoozedUntil });
     } else {
       decisions.push(item);
     }
@@ -745,6 +764,23 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       }
     }
     cohortChildrenByParent.set(cohort.parentSession, set);
+  }
+
+  const directChildrenBySession = new Map<string, Set<string>>();
+  const addDirectChild = (parentId: string, childId: string) => {
+    if (!parentId || !childId || parentId === childId) return;
+    let set = directChildrenBySession.get(parentId);
+    if (!set) {
+      set = new Set<string>();
+      directChildrenBySession.set(parentId, set);
+    }
+    set.add(childId);
+  };
+  for (const [childId, parentId] of parentOf) {
+    addDirectChild(parentId, childId);
+  }
+  for (const [parentId, children] of cohortChildrenByParent) {
+    for (const cid of children) addDirectChild(parentId, cid);
   }
 
   const resolveRoot = (sessionId: string): string => {
@@ -882,7 +918,6 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   // 5. Single-Owner Work Ledger Projection (`workItems`, `unlinkedActiveSessions`, `runningWorkCount`).
   // Strictly derives runtime needs_you / working / stale / verified / snoozed from host runtime truth —
   // NEVER persists them on `work_items`, and NEVER lets untrusted work item text elevate attention!
-  const goalById = new Map<string, GoalRecord>();
   const goalByWorkId = new Map<string, GoalRecord>();
   const setNewestGoalForWork = (wid: string, g: GoalRecord) => {
     const prev = goalByWorkId.get(wid);
@@ -896,7 +931,6 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     }
   };
   for (const g of goals) {
-    goalById.set(g.id, g);
     if (g.workId && workById.has(g.workId)) {
       setNewestGoalForWork(g.workId, g);
     }
@@ -905,15 +939,52 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     for (const link of w.links ?? []) {
       if (link.kind === 'goal') {
         const g = goalById.get(link.target);
-        if (g) setNewestGoalForWork(w.id, g);
+        if (g && (!g.workId || g.workId === w.id)) setNewestGoalForWork(w.id, g);
       }
     }
+  }
+
+  // Track which work items explicitly claim each session so downward traversal never spills into
+  // an unrelated sibling or separately-tracked work item's session.
+  const explicitWorkOwnersBySession = new Map<string, Set<string>>();
+  const markSessionOwner = (sid: string | undefined, wid: string) => {
+    if (!sid) return;
+    let set = explicitWorkOwnersBySession.get(sid);
+    if (!set) {
+      set = new Set<string>();
+      explicitWorkOwnersBySession.set(sid, set);
+    }
+    set.add(wid);
+  };
+  for (const w of rawWorkItems) {
+    if (w.archivedAt != null) continue;
+    markSessionOwner(w.delegateThread, w.id);
+    const g = goalByWorkId.get(w.id);
+    if (g?.sessionId) markSessionOwner(g.sessionId, w.id);
+    for (const link of w.links ?? []) {
+      if (link.kind === 'thread' && link.target) markSessionOwner(link.target, w.id);
+    }
+  }
+
+  const includeArchivedWork = inputs.includeArchivedWork === true;
+  const includeDoneWork = inputs.includeDoneWork !== false;
+  const isWorkVisible = (w: WorkItem): boolean => {
+    if (!includeArchivedWork && w.archivedAt != null) return false;
+    if (!includeDoneWork && (w.status === 'done' || w.status === 'canceled')) return false;
+    return true;
+  };
+  const visibleWorkIds = new Set<string>();
+  for (const w of rawWorkItems) {
+    if (isWorkVisible(w)) visibleWorkIds.add(w.id);
   }
 
   const childrenByParent = new Map<string, WorkItem[]>();
   const topLevelWork: WorkItem[] = [];
   for (const w of rawWorkItems) {
-    if (w.parentId && workById.has(w.parentId)) {
+    if (!visibleWorkIds.has(w.id)) continue;
+    // If parent is visible, nest under parent; if parent is hidden (e.g. done/canceled/archived),
+    // surface still-open children at top-level with `parentId` preserved so unfinished work is never hidden.
+    if (w.parentId && visibleWorkIds.has(w.parentId)) {
       const list = childrenByParent.get(w.parentId) ?? [];
       list.push(w);
       childrenByParent.set(w.parentId, list);
@@ -922,11 +993,27 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     }
   }
 
+  const canonWorktreePath = (p: string): string => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+
   const projectWorkItem = (w: WorkItem, depth: number): FlowWorkItem => {
     const links = w.links ?? [];
-    const linkedGoal =
-      goalByWorkId.get(w.id) ??
-      (w.delegateThread ? goalBySession.get(w.delegateThread) : undefined);
+    let linkedGoal = goalByWorkId.get(w.id);
+    if (!linkedGoal && w.delegateThread) {
+      const candidate = goalBySession.get(w.delegateThread);
+      if (
+        candidate &&
+        (!candidate.workId || candidate.workId === w.id) &&
+        (!workIdByGoalId.has(candidate.id) || workIdByGoalId.get(candidate.id) === w.id)
+      ) {
+        linkedGoal = candidate;
+      }
+    }
 
     const directSessionIds = new Set<string>();
     if (w.delegateThread) directSessionIds.add(w.delegateThread);
@@ -935,12 +1022,27 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       if (link.kind === 'thread' && link.target) directSessionIds.add(link.target);
     }
 
-    // Expand to active child workers rooted under linked sessions so runtime signals stay accurate.
+    // Scope runtime signals strictly to sessions explicitly linked to THIS work item plus their
+    // own direct descendants — NEVER climbing up to a shared root and pulling in sibling workers!
     const runtimeSessionIds = new Set<string>(directSessionIds);
-    for (const sid of directSessionIds) {
-      const rootId = resolveRoot(sid);
-      for (const worker of workersByRoot.get(rootId) ?? []) {
-        runtimeSessionIds.add(worker.id);
+    const bfsQueue = [...directSessionIds];
+    while (bfsQueue.length > 0) {
+      const cur = bfsQueue.shift()!;
+      for (const childSid of directChildrenBySession.get(cur) ?? []) {
+        if (runtimeSessionIds.has(childSid)) continue;
+        const owners = explicitWorkOwnersBySession.get(childSid);
+        if (owners && owners.size > 0) {
+          let belongsToOtherWork = true;
+          for (const ownerId of owners) {
+            if (ownerId === w.id || workById.get(ownerId)?.parentId === w.id) {
+              belongsToOtherWork = false;
+              break;
+            }
+          }
+          if (belongsToOtherWork) continue;
+        }
+        runtimeSessionIds.add(childSid);
+        bfsQueue.push(childSid);
       }
     }
 
@@ -1025,9 +1127,23 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       proofs.push(p);
     };
 
-    const landedWorktreeTargets = new Set(
-      links.filter((l) => l.kind === 'worktree' && l.role === 'outcome').map((l) => l.target),
-    );
+    const landedOidByTarget = new Map<string, string | undefined>();
+    for (const l of links) {
+      if (l.kind === 'worktree' && l.role === 'outcome' && l.target) {
+        const canon = canonWorktreePath(l.target);
+        if (!landedOidByTarget.has(canon) || l.version) {
+          landedOidByTarget.set(canon, l.version);
+        }
+      }
+    }
+    const isTargetUnlanded = (target: string): boolean => {
+      const canon = canonWorktreePath(target);
+      if (!landedOidByTarget.has(canon)) return true;
+      const currentHead = readGitHeadOidSync(canon);
+      if (!currentHead) return false;
+      const landedOid = landedOidByTarget.get(canon);
+      return !landedOid || landedOid !== currentHead;
+    };
     let worktreePath: string | undefined;
     let hasUnlandedWorktree = false;
 
@@ -1044,7 +1160,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         );
       } else if (link.kind === 'worktree') {
         if (!worktreePath) worktreePath = link.target;
-        if (link.role !== 'outcome' && !landedWorktreeTargets.has(link.target)) {
+        if (link.role !== 'outcome' && isTargetUnlanded(link.target)) {
           hasUnlandedWorktree = true;
         }
         pushProof(
@@ -1109,9 +1225,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const sessionIdList = [...runtimeSessionIds];
     for (const sid of sessionIdList) {
       const sess = sessionById.get(sid);
-      if (sess && WORKTREE_PATH_RE.test(sess.cwd)) {
+      if (sess && (WORKTREE_PATH_RE.test(sess.cwd) || isLinkedGitWorktreeSync(sess.cwd))) {
         if (!worktreePath) worktreePath = sess.cwd;
-        if (landedWorktreeTargets.size === 0) hasUnlandedWorktree = true;
+        if (isTargetUnlanded(sess.cwd)) hasUnlandedWorktree = true;
       }
       if (dirtySessionIds?.has(sid)) {
         pushProof(
@@ -1232,9 +1348,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     };
   };
 
-  const projectedWorkItems = topLevelWork
-    .filter((w) => inputs.includeArchivedWork === true || w.archivedAt == null)
-    .map((w) => projectWorkItem(w, 0));
+  const projectedWorkItems = topLevelWork.map((w) => projectWorkItem(w, 0));
 
   projectedWorkItems.sort((a, b) => {
     const ra = workDerivedStateRank(a.derivedState);
@@ -1244,7 +1358,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     return a.id.localeCompare(b.id);
   });
 
-  const runningWorkCount = projectedWorkItems.filter((w) => w.working).length;
+  const runningWorkCount = projectedWorkItems.filter(
+    (w) => w.working || w.subItems.some((sub) => sub.working),
+  ).length;
 
   const unlinkedActiveSessions: FlowUnlinkedSession[] = [];
   for (const root of rootSessions) {

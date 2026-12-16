@@ -2257,16 +2257,6 @@ export class Messaging extends EventEmitter {
           (typeof args.id === 'string' && args.id.trim()) ||
           '';
         if (!parentId) return { text: 'Provide parentId for create_child.', error: true };
-        const parent = this.missions.work.getWorkItem(parentId, { includeLinks: true });
-        if (!parent || !this.isWorkVisibleToCaller(caller, parent, callerSpaceId, callerProjectKey, lineage)) {
-          return { text: `Parent work item not found in your scope: ${parentId}`, error: true };
-        }
-        if (!this.canCallerMutateWork(caller, parent)) {
-          return {
-            text: `Not authorized to add sub-items to ${parentId}: only the item’s delegate thread or its parent thread can mutate it.`,
-            error: true,
-          };
-        }
         const result = this.missions.work.agentCreateChild({
           parentId,
           title: typeof args.title === 'string' ? args.title : '',
@@ -2277,6 +2267,17 @@ export class Messaging extends EventEmitter {
           operationId: args.operationId as string,
           actor: callerThread,
           creatorSession: caller,
+          assertAuthorized: (parent) => {
+            if (!this.isWorkVisibleToCaller(caller, parent, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Parent work item not found in your scope: ${parentId}`);
+            }
+            if (!this.canCallerMutateWork(caller, parent)) {
+              throw new DriveError(
+                403,
+                `Not authorized to add sub-items to ${parentId}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
         });
         if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
         return {
@@ -2287,10 +2288,6 @@ export class Messaging extends EventEmitter {
       if (action === 'claim') {
         const id = typeof args.id === 'string' ? args.id.trim() : '';
         if (!id) return { text: 'Provide work item id for claim.', error: true };
-        const existing = this.missions.work.getWorkItem(id, { includeLinks: true });
-        if (!existing || !this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
-          return { text: `Work item not found in your scope: ${id}`, error: true };
-        }
         const allowedExistingDelegates = this.callerAncestorThreads(caller);
         const result = this.missions.work.agentClaim({
           id,
@@ -2299,6 +2296,11 @@ export class Messaging extends EventEmitter {
           actor: callerThread,
           callerThread,
           allowedExistingDelegates,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+          },
         });
         if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
         return {
@@ -2309,16 +2311,6 @@ export class Messaging extends EventEmitter {
       if (action === 'report') {
         const id = typeof args.id === 'string' ? args.id.trim() : '';
         if (!id) return { text: 'Provide work item id for report.', error: true };
-        const existing = this.missions.work.getWorkItem(id, { includeLinks: true });
-        if (!existing || !this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
-          return { text: `Work item not found in your scope: ${id}`, error: true };
-        }
-        if (!this.canCallerMutateWork(caller, existing)) {
-          return {
-            text: `Not authorized to report on ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
-            error: true,
-          };
-        }
         if (args.status !== undefined && args.status !== 'active' && args.status !== 'blocked') {
           return {
             text: 'work.report only accepts status "active" or "blocked". Use work(action: "submit") to move work to "review" — agents cannot mark work "done".',
@@ -2332,6 +2324,17 @@ export class Messaging extends EventEmitter {
           expectedRevision: args.expectedRevision as number,
           operationId: args.operationId as string,
           actor: callerThread,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+            if (!this.canCallerMutateWork(caller, existing)) {
+              throw new DriveError(
+                403,
+                `Not authorized to report on ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
         });
         if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
         return {
@@ -2342,16 +2345,6 @@ export class Messaging extends EventEmitter {
       if (action === 'attach') {
         const id = typeof args.id === 'string' ? args.id.trim() : '';
         if (!id) return { text: 'Provide work item id for attach.', error: true };
-        const existing = this.missions.work.getWorkItem(id, { includeLinks: true });
-        if (!existing || !this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
-          return { text: `Work item not found in your scope: ${id}`, error: true };
-        }
-        if (!this.canCallerMutateWork(caller, existing)) {
-          return {
-            text: `Not authorized to attach links to ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
-            error: true,
-          };
-        }
         const link = args.link && typeof args.link === 'object' && !Array.isArray(args.link)
           ? (args.link as Record<string, unknown>)
           : undefined;
@@ -2377,6 +2370,17 @@ export class Messaging extends EventEmitter {
           expectedRevision: args.expectedRevision as number,
           operationId: args.operationId as string,
           actor: callerThread,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+            if (!this.canCallerMutateWork(caller, existing)) {
+              throw new DriveError(
+                403,
+                `Not authorized to attach links to ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
         });
         if (!result.replayed) this.onMissionChange?.(result.data.workItem.spaceId);
         return {
@@ -2387,16 +2391,6 @@ export class Messaging extends EventEmitter {
       if (action === 'submit') {
         const id = typeof args.id === 'string' ? args.id.trim() : '';
         if (!id) return { text: 'Provide work item id for submit.', error: true };
-        const existing = this.missions.work.getWorkItem(id, { includeLinks: true });
-        if (!existing || !this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
-          return { text: `Work item not found in your scope: ${id}`, error: true };
-        }
-        if (!this.canCallerMutateWork(caller, existing)) {
-          return {
-            text: `Not authorized to submit ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
-            error: true,
-          };
-        }
         let inlineLink: { kind: WorkLinkKind; target: string; role?: WorkLinkRole; version?: string | null } | undefined;
         if (args.link !== undefined) {
           if (!args.link || typeof args.link !== 'object' || Array.isArray(args.link)) {
@@ -2429,6 +2423,17 @@ export class Messaging extends EventEmitter {
           expectedRevision: args.expectedRevision as number,
           operationId: args.operationId as string,
           actor: callerThread,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+            if (!this.canCallerMutateWork(caller, existing)) {
+              throw new DriveError(
+                403,
+                `Not authorized to submit ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
         });
         if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
         return {
@@ -2448,22 +2453,25 @@ export class Messaging extends EventEmitter {
       if (action === 'release') {
         const id = typeof args.id === 'string' ? args.id.trim() : '';
         if (!id) return { text: 'Provide work item id for release.', error: true };
-        const existing = this.missions.work.getWorkItem(id, { includeLinks: true });
-        if (!existing || !this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
-          return { text: `Work item not found in your scope: ${id}`, error: true };
-        }
-        if (!this.canCallerMutateWork(caller, existing)) {
-          return {
-            text: `Not authorized to release ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
-            error: true,
-          };
-        }
+        // Check stored (actor, operationId) receipt inside withIdempotency BEFORE ownership check so
+        // an identical retry after a successful release replays cleanly instead of failing authorization.
         const result = this.missions.work.agentRelease({
           id,
           note: typeof args.note === 'string' ? args.note : undefined,
           expectedRevision: args.expectedRevision as number,
           operationId: args.operationId as string,
           actor: callerThread,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+            if (!this.canCallerMutateWork(caller, existing)) {
+              throw new DriveError(
+                403,
+                `Not authorized to release ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
         });
         if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
         return {
@@ -3585,7 +3593,13 @@ export class Messaging extends EventEmitter {
 
     // Started already (this call replayed, including legacy pre-namespaced clientId): verify exact caller ownership!
     if (earlier) {
+      const releaseReplayReservation = () => {
+        if (linkedWorkId && this.missions) {
+          this.missions.work.releaseLaunchReservation(linkedWorkId, key);
+        }
+      };
       if (this.hasPendingStop(earlier.id) || this.wasStoppedByParent(earlier.id)) {
+        releaseReplayReservation();
         // If a stop is still PENDING (not yet confirmed) and the child is in an active cohort without a delivered brief,
         // persist a deferred release_child op so if the pending stop later rolls back pre-write, the cohort is never stranded!
         if (this.hasPendingStop(earlier.id) && cohortId && this.missions) {
@@ -3619,6 +3633,7 @@ export class Messaging extends EventEmitter {
           .prepare('SELECT parent_session FROM mission_cohorts WHERE cohort_id = ? AND child_session = ?')
           .get(cohortId, earlier.id) as { parent_session: string } | undefined;
         if (alreadyMember && alreadyMember.parent_session !== caller) {
+          releaseReplayReservation();
           return this.refuse(caller, 'start_session', 'cohort-owner', `Cohort ${cohortId} belongs to another parent session.`);
         }
         if (!alreadyMember) {
@@ -3627,6 +3642,7 @@ export class Messaging extends EventEmitter {
             try {
               this.missions.sealCohort(cohortId, caller, validReplaySize);
             } catch (err) {
+              releaseReplayReservation();
               const why = err instanceof Error ? err.message : String(err);
               return this.refuse(caller, 'start_session', errorCode(err), `Superspace couldn’t seal cohort “${cohortId}”: ${why}`);
             }
@@ -3635,6 +3651,7 @@ export class Messaging extends EventEmitter {
         try {
           this.missions.registerCohortMember(cohortId, caller, earlier.id, key);
         } catch (err) {
+          releaseReplayReservation();
           const why = err instanceof Error ? err.message : String(err);
           return this.refuse(caller, 'start_session', errorCode(err), `Superspace couldn’t confirm cohort membership for “${this.title(earlier.id)}”: ${why}`);
         }
@@ -3643,8 +3660,9 @@ export class Messaging extends EventEmitter {
       const preBriefWatermark = this.driver.lastTurn(earlier.id).at;
       const delivKey = this.driver.delivery(earlier.id, key);
       const delivLeg = this.driver.delivery(earlier.id, legacyId);
-      // Explicit handling when the initial brief was lost before reaching the child: never report success or bind task!
+      // Explicit handling when the initial brief was lost before reaching the child: release reservation cleanly!
       if (delivKey === 'lost' || delivLeg === 'lost') {
+        releaseReplayReservation();
         releaseRegisteredChildOnFailure(earlier.id, 'Initial brief was lost before delivery');
         return this.refuse(
           caller,
@@ -3676,10 +3694,12 @@ export class Messaging extends EventEmitter {
       if (replayBrief.trim() && delivKey === 'unknown' && delivLeg === 'unknown') {
         deliveredPreBriefWatermark = preBriefWatermark;
         if (!this.driver.toolCallWaiting(caller, legacyId)) {
+          releaseReplayReservation();
           releaseRegisteredChildOnFailure(earlier.id, 'Cancelled before initial brief delivery');
           return { text: 'Stopped.', error: true };
         }
         if (cohortId && this.missions && this.missions.isInActiveCohort(earlier.id)?.cohortId !== cohortId) {
+          releaseReplayReservation();
           return this.refuse(
             caller,
             'start_session',
@@ -3695,6 +3715,7 @@ export class Messaging extends EventEmitter {
           ? Math.min(permissionModeRank(callerMode), permissionModeRank(requestedReplayMode))
           : permissionModeRank(callerMode);
         if (permissionModeRank(childMode) > maxReplayRank) {
+          releaseReplayReservation();
           releaseRegisteredChildOnFailure(
             earlier.id,
             `Child mode (${childMode}) exceeds allowed ceiling (${requestedReplayMode ?? callerMode})`,
@@ -3768,8 +3789,13 @@ export class Messaging extends EventEmitter {
           const why = err instanceof Error ? err.message : String(err);
           const uncertainPostWrite = err instanceof DriveError && err.beforeWrite === false;
           if (uncertainPostWrite) {
-            // Post-write socket reset/timeout: enqueue durable CID-pinned agent_mail retry (deduplicated by `cid = key`)
-            // so if the worker accepted the brief, reconcileDelivered resolves it; if not, pump() retries and wakes it!
+            // Post-write socket reset/timeout: worker may already be running this brief — commit ownership
+            // instead of releasing the reservation, and enqueue durable CID-pinned retry!
+            try {
+              bindLinkedTask(earlier.id);
+            } catch {
+              // Non-fatal.
+            }
             try {
               this.tx(() => {
                 this.db.sql
@@ -3784,6 +3810,7 @@ export class Messaging extends EventEmitter {
               // Non-fatal.
             }
           } else if (this.hasPendingStop(earlier.id)) {
+            releaseReplayReservation();
             // Persist deferred release op: runPendingCohortOp defers while stop is pending, and drains automatically if stop rolls back!
             if (cohortId && this.missions) {
               const summary = `Launch failed: ${oneLine(why, 160)}`;
@@ -3795,6 +3822,7 @@ export class Messaging extends EventEmitter {
               }
             }
           } else {
+            releaseReplayReservation();
             releaseRegisteredChildOnFailure(earlier.id, why);
           }
           return this.refuse(caller, 'start_session', errorCode(err), `Superspace couldn’t deliver the initial brief to “${this.title(earlier.id)}”: ${why}`);
@@ -4021,13 +4049,26 @@ export class Messaging extends EventEmitter {
         },
       });
     } catch (err) {
-      if (workReserved && !workCommitted && linkedWorkId && this.missions) {
-        this.missions.work.releaseLaunchReservation(linkedWorkId, key);
-        workReserved = false;
-      }
       if (registeredChildId) this.pendingInitialBriefs.delete(registeredChildId);
       const why = err instanceof Error ? err.message : String(err);
       const uncertainPostWrite = err instanceof DriveError && err.beforeWrite === false;
+      const childMayBeRunning = Boolean(
+        registeredChildId &&
+          (uncertainPostWrite ||
+            (this.driver.has(registeredChildId) && this.driver.live(registeredChildId)?.phase === 'working')),
+      );
+      if (childMayBeRunning && registeredChildId) {
+        // Child session was materialized and may already be running: commit the reservation to it
+        // instead of releasing (releasing would allow a second worker to double-claim the work item!).
+        try {
+          bindLinkedTask(registeredChildId);
+        } catch (bindErr) {
+          oplog('agent-task-bind-failed', { session: registeredChildId, taskId: linkedWorkId, error: errorCode(bindErr) });
+        }
+      } else if (workReserved && !workCommitted && linkedWorkId && this.missions) {
+        this.missions.work.releaseLaunchReservation(linkedWorkId, key);
+        workReserved = false;
+      }
       if (cohortMemberRegistered && registeredChildId) {
         if (uncertainPostWrite) {
           // Uncertain post-write reset/timeout: enqueue durable CID-pinned brief retry (deduplicated by `cid = key`)

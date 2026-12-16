@@ -14,7 +14,8 @@
 
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,10 +41,26 @@ import {
   DEFAULT_WORK_AUTO_ARCHIVE_MS,
   MAX_WORK_CHILDREN_PER_PARENT,
   WorkLedger,
+  isLinkedGitWorktreeSync,
+  readGitHeadOidSync,
 } from '../server/work.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const FAKE_CLAUDE = join(ROOT, 'test', 'fixtures', 'fake-claude.mjs');
+const FAKE_CLAUDE = join(ROOT, 'tools', 'fake-claude.ts');
+chmodSync(FAKE_CLAUDE, 0o755);
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
 
 const cleanupDirs: string[] = [];
 const cleanupProcs: ChildProcess[] = [];
@@ -75,6 +92,8 @@ class FakeDriver extends EventEmitter {
   readonly answers: Array<{ sessionId: string; callId: string; answer: ToolAnswer }> = [];
   readonly startedCalls: Array<{ id: string; opts: any }> = [];
   startImpl?: (opts: any) => Promise<string>;
+  sendImpl?: (sessionId: string, text: string, opts?: any) => Promise<void>;
+  deliveryImpl?: (sessionId: string, marker: string) => 'unknown' | 'read' | 'unread' | 'lost';
   private waitingCalls = new Set<string>();
   private nextId = 1;
 
@@ -111,7 +130,8 @@ class FakeDriver extends EventEmitter {
     }
     return undefined;
   }
-  delivery(): 'unknown' | 'read' | 'unread' | 'lost' {
+  delivery(sessionId: string, marker: string): 'unknown' | 'read' | 'unread' | 'lost' {
+    if (this.deliveryImpl) return this.deliveryImpl(sessionId, marker);
     return 'read';
   }
   lastTurn(): { at?: number; reply?: string } {
@@ -120,7 +140,9 @@ class FakeDriver extends EventEmitter {
   toolCallWaiting(sessionId: string, callId: string): boolean {
     return this.waitingCalls.has(`${sessionId}:${callId}`);
   }
-  async send(): Promise<void> {}
+  async send(sessionId: string, text: string, opts?: any): Promise<void> {
+    if (this.sendImpl) return this.sendImpl(sessionId, text, opts);
+  }
   async interrupt(): Promise<void> {}
   async toolResult(sessionId: string, callId: string, answer: ToolAnswer): Promise<void> {
     this.waitingCalls.delete(`${sessionId}:${callId}`);
@@ -1032,7 +1054,7 @@ describe('Wave 1B: Human Work HTTP API E2E (/api/work, PATCH, archive, /api/flow
     mkdirSync(stateDir, { recursive: true });
     mkdirSync(projectDir, { recursive: true });
 
-    const port = 4960 + Math.floor(Math.random() * 160);
+    const port = await getFreePort();
     const host = spawn(process.execPath, [join(ROOT, 'server', 'main.ts')], {
       env: {
         ...process.env,
@@ -1134,4 +1156,780 @@ describe('Wave 1B: Human Work HTTP API E2E (/api/work, PATCH, archive, /api/flow
     };
     expect(withArchived.workItems.find((w) => w.id === c1Body.workItem.id)?.archivedAt).toBeDefined();
   }, 30_000);
+});
+
+// ---- 7. Audit Regression Suite (All 18 P1 & P2 Findings) -------------------------------
+
+function initGitRepoWithCommit(repoDir: string, fileName = 'README.md', content = 'hello\n'): string {
+  mkdirSync(repoDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repoDir, stdio: 'ignore' });
+  writeFileSync(join(repoDir, fileName), content);
+  execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+}
+
+describe('Wave 1B Audit Fixes: P1 & P2 Regressions', () => {
+  it('#1 + #2 + #8 + #9: blocks relaunch on delegated blocked item, keeps uncertain post-write commit, releases lost-brief replay reservation, and replays release before ownership check', async () => {
+    const dir = makeTempDir();
+    const repo = join(dir, 'repo');
+    initGitRepoWithCommit(repo);
+    const db = Db.in(dir);
+    const driver = new FakeDriver();
+    const missions = new MissionEngine(db);
+    const messaging = new Messaging(driver as unknown as Driver, { db, missions });
+
+    try {
+      driver.addSession({ id: 'orch-1', cwd: repo, title: 'Orch' });
+      driver.addSession({ id: 'worker-a', cwd: repo, parent: 'orch-1', title: 'Worker A' });
+      messaging.load();
+      messaging.start();
+
+      // #1: Delegated blocked work item CANNOT be double-reserved by another launcher;
+      // unassigned blocked item CAN be reserved and transitions cleanly to 'active' clearing blockedNote.
+      const blockedDelegated = missions.work.createWorkItem({
+        title: 'Blocked delegated work',
+        status: 'blocked',
+        delegateThread: 'worker-a',
+        blockedNote: 'waiting on dependency',
+        cwd: repo,
+      }).data;
+      expect(() => missions.work.reserveForLaunch(blockedDelegated.id, 'attempt-dup')).toThrow(/already claimed/i);
+
+      const blockedUnassigned = missions.work.createWorkItem({
+        title: 'Blocked unassigned work',
+        status: 'blocked',
+        blockedNote: 'previous run stalled',
+        cwd: repo,
+      }).data;
+      missions.work.reserveForLaunch(blockedUnassigned.id, 'attempt-relaunch');
+      const relaunched = missions.work.commitLaunchReservation(blockedUnassigned.id, 'attempt-relaunch', 'worker-a')!;
+      expect(relaunched.status).toBe('active');
+      expect(relaunched.blockedNote).toBeUndefined();
+      expect(relaunched.delegateThread).toBe('worker-a');
+
+      // #9: `work(release)` checks work_operations receipt BEFORE ownership check so retry replays cleanly!
+      const rel1 = await driver.invokeTool('worker-a', 'work', {
+        action: 'release',
+        id: blockedDelegated.id,
+        expectedRevision: blockedDelegated.revision,
+        operationId: 'op-release-retry-1',
+      });
+      expect(rel1.error).toBeUndefined();
+      expect(missions.work.getWorkItem(blockedDelegated.id)?.delegateThread).toBeUndefined();
+
+      // Retry exact same release after worker-a is no longer owner -> MUST replay cleanly instead of 403!
+      const rel2 = await driver.invokeTool('worker-a', 'work', {
+        action: 'release',
+        id: blockedDelegated.id,
+        expectedRevision: blockedDelegated.revision,
+        operationId: 'op-release-retry-1',
+      });
+      expect(rel2.error).toBeUndefined();
+      expect(rel2.text).toMatch(/replayed/i);
+
+      // #2: Uncertain post-write failure after driver.start() creates/registers a live child session
+      // MUST commit the materialized sessionId instead of releasing the reservation!
+      const uncertainWork = missions.work.createWorkItem({
+        title: 'Uncertain post-write task',
+        status: 'pending',
+        cwd: repo,
+      }).data;
+      driver.startImpl = async (opts) => {
+        const id = 'child-uncertain-1';
+        driver.addSession(
+          { id, cwd: opts.cwd, parent: opts.parent, clientId: opts.clientId, title: 'Uncertain worker' },
+          'working',
+        );
+        opts.onRegistered?.(id);
+        throw new DriveError(504, 'Runner response timed out after write', { beforeWrite: false });
+      };
+      const uncertainAns = await driver.invokeTool(
+        'orch-1',
+        'start_session',
+        { brief: 'Run carefully', workId: uncertainWork.id },
+        'call-uncertain-1',
+      );
+      expect(uncertainAns.error).toBe(true);
+      const afterUncertain = missions.work.getWorkItem(uncertainWork.id)!;
+      expect(afterUncertain.delegateThread).toBe('child-uncertain-1');
+      expect(afterUncertain.status).toBe('active');
+      expect(afterUncertain.launchAttemptId).toBeUndefined();
+
+      // #8: Startup replay that returns early due to lost initial brief MUST release the work item reservation!
+      const replayWork = missions.work.createWorkItem({
+        title: 'Replay lost-brief work',
+        status: 'pending',
+        cwd: repo,
+      }).data;
+      const attemptId = 'orch-1:call-lost-brief';
+      missions.work.reserveForLaunch(replayWork.id, attemptId);
+      driver.addSession(
+        { id: 'child-lost-1', cwd: repo, parent: 'orch-1', clientId: attemptId, title: 'Lost brief worker' },
+        'idle',
+      );
+      driver.deliveryImpl = () => 'lost';
+      driver.startImpl = undefined;
+      const lostAns = await driver.invokeTool(
+        'orch-1',
+        'start_session',
+        { brief: 'Original brief', workId: replayWork.id },
+        'call-lost-brief',
+      );
+      expect(lostAns.error).toBe(true);
+      const afterLost = missions.work.getWorkItem(replayWork.id)!;
+      expect(afterLost.launchAttemptId).toBeUndefined();
+      expect(afterLost.delegateThread).toBeUndefined();
+      expect(afterLost.status).toBe('pending');
+    } finally {
+      messaging.close();
+      db.close();
+    }
+  });
+
+  it('#5 + #6 + #7 + #15: multi-worktree landing, external git worktree detection, commit-OID receipt binding, and failed initial Goal dispatch sync', async () => {
+    const dir = makeTempDir();
+    const repo = join(dir, 'main-repo');
+    initGitRepoWithCommit(repo);
+
+    // #6: Create TWO external linked git worktrees OUTSIDE `.claude/worktrees` and `.superspace/worktrees`!
+    const extWt1 = join(dir, 'ext-wt-1');
+    const extWt2 = join(dir, 'ext-wt-2');
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/ext-1', extWt1], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/ext-2', extWt2], { cwd: repo, stdio: 'ignore' });
+
+    expect(isLinkedGitWorktreeSync(repo)).toBe(false);
+    expect(isLinkedGitWorktreeSync(extWt1)).toBe(true);
+    expect(isLinkedGitWorktreeSync(extWt2)).toBe(true);
+
+    // Make a commit in each external worktree
+    writeFileSync(join(extWt1, 'a.txt'), 'v1\n');
+    execFileSync('git', ['add', '.'], { cwd: extWt1, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'ext-1 commit 1'], { cwd: extWt1, stdio: 'ignore' });
+    const wt1Oid1 = readGitHeadOidSync(extWt1)!;
+    expect(wt1Oid1).toMatch(/^[0-9a-f]{40}$/);
+
+    writeFileSync(join(extWt2, 'b.txt'), 'v1\n');
+    execFileSync('git', ['add', '.'], { cwd: extWt2, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'ext-2 commit 1'], { cwd: extWt2, stdio: 'ignore' });
+    const wt2Oid1 = readGitHeadOidSync(extWt2)!;
+    expect(wt2Oid1).toMatch(/^[0-9a-f]{40}$/);
+
+    let clock = 1_760_000_000_000;
+    const db = Db.in(dir);
+    try {
+      const ledger = new WorkLedger(db, { now: () => clock });
+      let failNextSend = false;
+      const metas: Record<string, { backend: BackendId; cwd: string; worktree?: boolean }> = {
+        'sess-ext-1': { backend: 'claude', cwd: extWt1, worktree: false }, // Notice worktree=false! Must still be detected via .git commondir!
+        'sess-fail-dispatch': { backend: 'claude', cwd: repo, worktree: false },
+      };
+
+      const engine = new GoalEngine({
+        db,
+        now: () => clock,
+        sendToSession: async () => {
+          if (failNextSend) {
+            failNextSend = false;
+            throw new Error('Simulated Turn-1 transport failure');
+          }
+        },
+        sessionMeta: (sid) => metas[sid],
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => 'fp-ext',
+        diffDigest: async () => 'dig-ext',
+        sessionChecklist: () => [],
+        quotaStatus: () => 'ok',
+        runCheckCommand: async (goal) => ({
+          command: goal.checkCommand!,
+          exitCode: 0,
+          passed: true,
+          timedOut: false,
+          durationMs: 50,
+          diffDigest: 'dig-ext',
+          outputTail: 'ok',
+          ranAt: clock,
+        }),
+        launchBlindAudit: async () => ({ auditorSessionId: 'aud-unused', backend: 'codex' }),
+      });
+
+      // #6: External linked git worktree auto-links worktree and stops Verified Goal at 'review'!
+      const goal1 = await engine.createGoal(
+        'sess-ext-1',
+        DEFAULT_SPACE_ID,
+        { objective: 'External worktree task', checkCommand: 'true', maxTurns: 4 },
+        'oskar',
+      );
+      const work1Id = goal1.workId!;
+      expect(ledger.getWorkItem(work1Id, { includeLinks: true })?.links?.some((l) => l.kind === 'worktree')).toBe(true);
+
+      // Attach a SECOND builder worktree (`extWt2`) to the same work item for #5 multi-worktree test!
+      ledger.addLink({ workId: work1Id, kind: 'worktree', target: extWt2, role: 'builder', createdBy: 'oskar' });
+
+      engine.handleGoalTool('sess-ext-1', { action: 'complete', evidence: 'Built external worktree' });
+      clock += 1000;
+      await engine.onSessionIdle('sess-ext-1');
+      expect(isGoalVerified(engine.getGoal(goal1.id)!)).toBe(true);
+      expect(ledger.getWorkItem(work1Id)?.status).toBe('review');
+      expect(ledger.hasUnlandedWorktree(work1Id)).toBe(true);
+
+      // #5: Landing ONLY extWt1 records receipt for extWt1 but keeps work item at 'review' while extWt2 is unlanded!
+      clock += 1000;
+      const afterFirstLand = ledger.recordLandingReceipt({
+        sessionId: 'sess-ext-1',
+        worktreePath: extWt1,
+        sourceBranch: 'feat/ext-1',
+        baseBranch: 'main',
+        landedOid: wt1Oid1,
+        commitsLanded: 1,
+        actor: 'oskar',
+      });
+      expect(afterFirstLand.length).toBe(1);
+      expect(afterFirstLand[0]!.status).toBe('review');
+      expect(ledger.hasUnlandedWorktree(work1Id)).toBe(true);
+      expect(ledger.isWorktreeLandedAtCurrentHead(work1Id, extWt1)).toBe(true);
+      expect(ledger.isWorktreeLandedAtCurrentHead(work1Id, extWt2)).toBe(false);
+
+      // Landing extWt2 now completes ALL builder worktrees -> transitions to 'done'!
+      clock += 1000;
+      const afterSecondLand = ledger.recordLandingReceipt({
+        worktreePath: extWt2,
+        sourceBranch: 'feat/ext-2',
+        baseBranch: 'main',
+        landedOid: wt2Oid1,
+        commitsLanded: 1,
+        actor: 'oskar',
+      });
+      expect(afterSecondLand.length).toBe(1);
+      expect(afterSecondLand[0]!.status).toBe('done');
+      expect(afterSecondLand[0]!.shippedBy).toBe('human_land');
+      expect(ledger.hasUnlandedWorktree(work1Id)).toBe(false);
+
+      // #7: Reopen work item & add a NEW commit in extWt1 -> historical OID1 receipt MUST NOT count as landed!
+      ledger.updateWorkItem(work1Id, { status: 'active', actor: 'oskar' });
+      writeFileSync(join(extWt1, 'a.txt'), 'v2\n');
+      execFileSync('git', ['add', '.'], { cwd: extWt1, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'ext-1 follow-up commit'], { cwd: extWt1, stdio: 'ignore' });
+      const wt1Oid2 = readGitHeadOidSync(extWt1)!;
+      expect(wt1Oid2).not.toBe(wt1Oid1);
+      expect(ledger.isWorktreeLandedAtCurrentHead(work1Id, extWt1)).toBe(false);
+      expect(ledger.hasUnlandedWorktree(work1Id)).toBe(true);
+
+      // A new Verified Goal on extWt1 stops at 'review' (does NOT trust stale OID1 receipt)!
+      const goal2 = await engine.createGoal(
+        'sess-ext-1',
+        DEFAULT_SPACE_ID,
+        { objective: 'Follow-up commit', checkCommand: 'true', maxTurns: 4, workId: work1Id },
+        'oskar',
+      );
+      engine.handleGoalTool('sess-ext-1', { action: 'complete', evidence: 'Done v2' });
+      clock += 1000;
+      await engine.onSessionIdle('sess-ext-1');
+      expect(isGoalVerified(engine.getGoal(goal2.id)!)).toBe(true);
+      expect(ledger.getWorkItem(work1Id)?.status).toBe('review');
+
+      // Landing at OID2 transitions back to 'done'!
+      clock += 1000;
+      const relanded = ledger.recordLandingReceipt({
+        worktreePath: extWt1,
+        sourceBranch: 'feat/ext-1',
+        baseBranch: 'main',
+        landedOid: wt1Oid2,
+        commitsLanded: 1,
+        actor: 'oskar',
+      });
+      expect(relanded[0]!.status).toBe('done');
+      expect(ledger.hasUnlandedWorktree(work1Id)).toBe(false);
+
+      // #15: Failed initial Goal dispatch pauses the Goal AND immediately syncs linked work item to 'blocked'!
+      failNextSend = true;
+      await expect(
+        engine.createGoal(
+          'sess-fail-dispatch',
+          DEFAULT_SPACE_ID,
+          { objective: 'Will fail turn 1', checkCommand: 'true', maxTurns: 4 },
+          'oskar',
+        ),
+      ).rejects.toThrow(/simulated turn-1 transport failure/i);
+      const failedGoal = engine.listGoals().find((g) => g.sessionId === 'sess-fail-dispatch')!;
+      expect(failedGoal).toBeDefined();
+      expect(failedGoal.status).toBe('paused');
+      const blockedWork = ledger.getWorkItem(failedGoal.workId!)!;
+      expect(blockedWork.status).toBe('blocked');
+      expect(blockedWork.blockedNote).toMatch(/could not start goal turn/i);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('#12 + #13 + #14 + #17: unifies linked Goal+Work snooze, isolates sibling workers, prevents Goal theft via delegate fallback, and surfaces open children of done parents', () => {
+    const now = 1_760_000_000_000;
+    const dir = makeTempDir();
+    const db = Db.in(dir);
+
+    try {
+      const ledger = new WorkLedger(db, { now: () => now - 60_000 });
+      const snoozes = new FlowSnoozeStore(db, () => now);
+
+      // #12: Work item linked to a waiting Goal; snoozing ONLY `work:<id>` suppresses the Goal card & goalsWaitingCount!
+      const snoozedGoalWork = ledger.createWorkItem({
+        title: 'Snoozed Goal Work',
+        status: 'review',
+        delegateThread: 'sess-snooze-goal',
+      }).data;
+      ledger.addLink({ workId: snoozedGoalWork.id, kind: 'goal', target: 'goal-snoozed', role: 'linked' });
+      snoozes.snooze({ itemId: `work:${snoozedGoalWork.id}`, revision: String(snoozedGoalWork.revision), durationMs: 600_000 });
+
+      // #13: Two sibling workers (`worker-1` working + dirty + artifact, `worker-2` idle + clean) sharing `root-shared`.
+      const sibWork1 = ledger.createWorkItem({
+        title: 'Sibling A (active)',
+        status: 'active',
+        delegateThread: 'worker-1',
+      }).data;
+      const sibWork2 = ledger.createWorkItem({
+        title: 'Sibling B (idle)',
+        status: 'active',
+        delegateThread: 'worker-2',
+      }).data;
+
+      // #14: `goalWorkOwner` owns `goal-owned` on `shared-delegate`; `otherWork` shares `shared-delegate`
+      // but MUST NOT inherit `goal-owned` via delegate fallback!
+      const goalWorkOwner = ledger.createWorkItem({
+        title: 'True Goal Owner',
+        status: 'active',
+        delegateThread: 'shared-delegate',
+      }).data;
+      const otherWork = ledger.createWorkItem({
+        title: 'Unrelated item sharing delegate',
+        status: 'active',
+        delegateThread: 'shared-delegate',
+      }).data;
+
+      // #17: Completed parent (`status: 'done'`) with an open child (`status: 'active'`).
+      const doneParent = ledger.createWorkItem({
+        title: 'Completed parent epic',
+        status: 'done',
+      }).data;
+      const openChild = ledger.createWorkItem({
+        title: 'Still open follow-up child',
+        parentId: doneParent.id,
+        status: 'active',
+      }).data;
+
+      const sessions: SessionSummary[] = [
+        {
+          id: 'sess-snooze-goal',
+          backend: 'claude',
+          project: { key: '/repo', name: 'repo', path: '/repo' },
+          cwd: '/repo',
+          title: 'Snoozed Goal Session',
+          lastActivity: now - 10_000,
+          size: 10,
+          status: 'idle',
+        },
+        {
+          id: 'root-shared',
+          backend: 'claude',
+          project: { key: '/repo', name: 'repo', path: '/repo' },
+          cwd: '/repo',
+          title: 'Shared Root',
+          lastActivity: now - 10_000,
+          size: 10,
+          status: 'idle',
+        },
+        {
+          id: 'worker-1',
+          parent: 'root-shared',
+          backend: 'codex',
+          project: { key: '/repo', name: 'repo', path: '/repo' },
+          cwd: '/repo',
+          title: 'Worker 1',
+          lastActivity: now - 1_000,
+          size: 10,
+          status: 'working',
+        },
+        {
+          id: 'worker-2',
+          parent: 'root-shared',
+          backend: 'codex',
+          project: { key: '/repo', name: 'repo', path: '/repo' },
+          cwd: '/repo',
+          title: 'Worker 2',
+          lastActivity: now - 30_000,
+          size: 10,
+          status: 'idle',
+        },
+        {
+          id: 'shared-delegate',
+          backend: 'claude',
+          project: { key: '/repo', name: 'repo', path: '/repo' },
+          cwd: '/repo',
+          title: 'Shared Delegate',
+          lastActivity: now - 5_000,
+          size: 10,
+          status: 'idle',
+        },
+      ];
+
+      const goalsList: GoalRecord[] = [
+        {
+          id: 'goal-snoozed',
+          sessionId: 'sess-snooze-goal',
+          spaceId: DEFAULT_SPACE_ID,
+          workId: snoozedGoalWork.id,
+          objective: 'Snoozed objective',
+          verification: '',
+          constraints: '',
+          status: 'needs_human',
+          maxTurns: 4,
+          turnsUsed: 1,
+          maxWallMs: 3_600_000,
+          verifyRoundsUsed: 0,
+          maxVerifyRounds: 2,
+          stagnantTurns: 0,
+          revision: 2,
+          createdBy: 'oskar',
+          createdAt: now - 60_000,
+          updatedAt: now - 10_000,
+          audits: [],
+        },
+        {
+          id: 'goal-owned',
+          sessionId: 'shared-delegate',
+          spaceId: DEFAULT_SPACE_ID,
+          workId: goalWorkOwner.id,
+          objective: 'Owned objective',
+          verification: '',
+          constraints: '',
+          status: 'active',
+          maxTurns: 4,
+          turnsUsed: 1,
+          maxWallMs: 3_600_000,
+          verifyRoundsUsed: 0,
+          maxVerifyRounds: 2,
+          stagnantTurns: 0,
+          revision: 1,
+          createdBy: 'oskar',
+          createdAt: now - 60_000,
+          updatedAt: now - 10_000,
+          audits: [],
+        },
+      ];
+
+      const artifacts: Artifact[] = [
+        {
+          id: 'art-worker-1',
+          kind: 'document',
+          title: 'Worker 1 Report',
+          sessionId: 'worker-1',
+          content: 'summary',
+          revision: 1,
+          createdAt: now - 5_000,
+          updatedAt: now - 5_000,
+        },
+      ];
+
+      const snap = deriveFlow({
+        sessions,
+        pendingBySession: new Map(),
+        artifacts,
+        cohorts: [],
+        goals: goalsList,
+        workItems: ledger.listWorkItems({ includeLinks: true }),
+        includeDoneWork: false,
+        latestBriefBySession: new Map(),
+        snoozes: snoozes.listAll(),
+        dirtySessionIds: new Set(['worker-1']),
+        now,
+      });
+
+      // #12: Goal card suppressed into `snoozed`, `goalsWaitingCount === 0`!
+      expect(snap.decisions.some((d) => d.id === 'goal:goal-snoozed')).toBe(false);
+      expect(snap.snoozed.some((s) => s.id === 'goal:goal-snoozed')).toBe(true);
+      expect(snap.goalsWaitingCount).toBe(0);
+
+      // #13: Sibling isolation — worker-1 does NOT contaminate worker-2!
+      const pSib1 = snap.workItems!.find((w) => w.id === sibWork1.id)!;
+      const pSib2 = snap.workItems!.find((w) => w.id === sibWork2.id)!;
+      expect(pSib1.working).toBe(true);
+      expect(pSib1.proofs.some((p) => p.kind === 'uncommittedChanges')).toBe(true);
+      expect(pSib1.proofs.some((p) => p.artifactId === 'art-worker-1')).toBe(true);
+      expect(pSib2.working).toBe(false);
+      expect(pSib2.proofs).toEqual([]);
+      expect(snap.runningWorkCount).toBe(1);
+
+      // #14: `otherWork` MUST NOT steal `goal-owned` from `goalWorkOwner` via delegate fallback!
+      const pOwner = snap.workItems!.find((w) => w.id === goalWorkOwner.id)!;
+      const pOther = snap.workItems!.find((w) => w.id === otherWork.id)!;
+      expect(pOwner.goalId).toBe('goal-owned');
+      expect(pOther.goalId).toBeUndefined();
+
+      // #17: With `includeDoneWork: false`, `doneParent` is hidden AND `openChild` surfaces at top level with `parentId` preserved!
+      expect(snap.workItems!.some((w) => w.id === doneParent.id)).toBe(false);
+      const pOpenChild = snap.workItems!.find((w) => w.id === openChild.id);
+      expect(pOpenChild).toBeDefined();
+      expect(pOpenChild!.parentId).toBe(doneParent.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('#3 + #4 + #10 + #11 + #16 + #17 HTTP E2E: idempotent startGoal replay, fail-fast Goal validation, promote-session raw-hash replay, snooze-only revision/idempotency, live dirtySessionIds, and open children under done parents', async () => {
+    const dir = makeTempDir('superspace-work-audit-http-');
+    const claudeDir = join(dir, 'claude');
+    const stateDir = join(dir, 'state');
+    const repoDir = join(dir, 'repo');
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    initGitRepoWithCommit(repoDir);
+    const realRepoDir = realpathSync(repoDir);
+    writeFileSync(
+      join(claudeDir, '.claude.json'),
+      JSON.stringify({ projects: { [realRepoDir]: { hasTrustDialogAccepted: true } } }),
+    );
+
+    const port = await getFreePort();
+    const host = spawn(process.execPath, [join(ROOT, 'server', 'main.ts')], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        SUPERSPACE_CLAUDE_DIR: claudeDir,
+        SUPERSPACE_STATE_DIR: stateDir,
+        SUPERSPACE_CLAUDE_BIN: FAKE_CLAUDE,
+        SUPERSPACE_SERVE_SOCKET: 'off',
+      },
+      stdio: 'ignore',
+    });
+    cleanupProcs.push(host);
+
+    const origin = `http://127.0.0.1:${port}`;
+    let healthy = false;
+    for (let i = 0; i < 150 && !healthy; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      const res = await fetch(`${origin}/api/health`).catch(() => undefined);
+      if (res?.ok) healthy = true;
+    }
+    expect(healthy).toBe(true);
+
+    const key = readFileSync(join(stateDir, 'secret'), 'utf8').trim();
+    const headers = {
+      'content-type': 'application/json',
+      origin,
+      'x-superspace-key': key,
+    };
+
+    const countSessions = async () => {
+      const r = await fetch(`${origin}/api/sessions`);
+      const list = (await r.json()) as Array<{ id: string }>;
+      return list.length;
+    };
+
+    // Seed a real session in `realRepoDir` so we can test promote-session + dirtySessionIds!
+    const seedSessRes = await fetch(`${origin}/api/sessions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ cwd: realRepoDir, prompt: 'Seed session' }),
+    });
+    expect(seedSessRes.status).toBe(200);
+    const seedSess = (await seedSessRes.json()) as { id: string };
+
+    // #4: Invalid Goal params on POST /api/work + startGoal MUST fail with 400 BEFORE creating work item or session!
+    const beforeBadCount = await countSessions();
+    const badStartGoal = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Should never be created',
+        cwd: realRepoDir,
+        createWorktree: true,
+        startGoal: { objective: 'Self audit invalid', backend: 'claude', verifyBackend: 'claude' },
+      }),
+    });
+    expect(badStartGoal.status).toBe(400);
+    expect(await countSessions()).toBe(beforeBadCount);
+    const afterBadWorkList = (await (await fetch(`${origin}/api/work`)).json()) as { workItems: Array<{ title: string }> };
+    expect(afterBadWorkList.workItems.some((w) => w.title === 'Should never be created')).toBe(false);
+
+    // #3: 1-step POST /api/work + startGoal + createWorktree is strictly idempotent on operationId replay!
+    const sg1 = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Idempotent Goal Work',
+        cwd: repoDir,
+        createWorktree: true,
+        startGoal: { objective: 'Build feature once', checkCommand: 'true', maxTurns: 4 },
+        operationId: 'op-1step-goal-1',
+      }),
+    });
+    expect(sg1.status).toBe(200);
+    const sg1Body = (await sg1.json()) as {
+      workItem: { id: string };
+      goal: { id: string };
+      sessionId: string;
+      replayed: boolean;
+    };
+    expect(sg1Body.replayed).toBe(false);
+    expect(sg1Body.goal.id).toBeDefined();
+    expect(sg1Body.sessionId).toBeDefined();
+    const afterFirstGoalSessions = await countSessions();
+
+    const sgReplay = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Idempotent Goal Work',
+        cwd: repoDir,
+        createWorktree: true,
+        startGoal: { objective: 'Build feature once', checkCommand: 'true', maxTurns: 4 },
+        operationId: 'op-1step-goal-1',
+      }),
+    });
+    expect(sgReplay.status).toBe(200);
+    const sgReplayBody = (await sgReplay.json()) as {
+      workItem: { id: string };
+      goal: { id: string };
+      sessionId: string;
+      replayed: boolean;
+    };
+    expect(sgReplayBody.replayed).toBe(true);
+    expect(sgReplayBody.workItem.id).toBe(sg1Body.workItem.id);
+    expect(sgReplayBody.goal.id).toBe(sg1Body.goal.id);
+    expect(sgReplayBody.sessionId).toBe(sg1Body.sessionId);
+    expect(await countSessions()).toBe(afterFirstGoalSessions);
+
+    // #4 on POST /api/work/:id/goal: invalid verifyBackend (same as builder 'claude') MUST reject with 400 BEFORE spawning!
+    const plainWorkRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title: 'Plain pending work', cwd: repoDir }),
+    });
+    const plainWork = ((await plainWorkRes.json()) as { workItem: { id: string; revision: number } }).workItem;
+    const badGoalOnWork = await fetch(`${origin}/api/work/${encodeURIComponent(plainWork.id)}/goal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        createWorktree: true,
+        backend: 'claude',
+        verifyBackend: 'claude',
+        objective: 'Invalid self-audit',
+      }),
+    });
+    expect(badGoalOnWork.status).toBe(400);
+    expect(await countSessions()).toBe(afterFirstGoalSessions);
+
+    // #10: promote-session hashes raw caller input so identical retry after status/projectKey mutation replays cleanly (200, replayed=true)!
+    const prom1 = await fetch(`${origin}/api/work/${encodeURIComponent(plainWork.id)}/promote-session`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sessionId: seedSess.id,
+        expectedRevision: plainWork.revision,
+        operationId: 'op-promote-raw-1',
+      }),
+    });
+    expect(prom1.status).toBe(200);
+    const prom1Body = (await prom1.json()) as { workItem: { id: string; revision: number; status: string }; replayed: boolean };
+    expect(prom1Body.replayed).toBe(false);
+    expect(prom1Body.workItem.status).toBe('active');
+
+    const prom2 = await fetch(`${origin}/api/work/${encodeURIComponent(plainWork.id)}/promote-session`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sessionId: seedSess.id,
+        expectedRevision: plainWork.revision,
+        operationId: 'op-promote-raw-1',
+      }),
+    });
+    expect(prom2.status).toBe(200);
+    const prom2Body = (await prom2.json()) as { workItem: { id: string }; replayed: boolean };
+    expect(prom2Body.replayed).toBe(true);
+    expect(prom2Body.workItem.id).toBe(plainWork.id);
+
+    // #11: Snooze-only PATCH /api/work/:id enforces expectedRevision (409 on stale) AND operationId idempotency!
+    const staleSnooze = await fetch(`${origin}/api/work/${encodeURIComponent(plainWork.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ snooze: { durationMs: 600_000 }, expectedRevision: 999 }),
+    });
+    expect(staleSnooze.status).toBe(409);
+
+    const snooze1 = await fetch(`${origin}/api/work/${encodeURIComponent(plainWork.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        snooze: { durationMs: 600_000 },
+        expectedRevision: prom1Body.workItem.revision,
+        operationId: 'op-snooze-only-1',
+      }),
+    });
+    expect(snooze1.status).toBe(200);
+    expect(((await snooze1.json()) as { replayed: boolean }).replayed).toBe(false);
+
+    const snoozeReplay = await fetch(`${origin}/api/work/${encodeURIComponent(plainWork.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        snooze: { durationMs: 600_000 },
+        expectedRevision: prom1Body.workItem.revision,
+        operationId: 'op-snooze-only-1',
+      }),
+    });
+    expect(snoozeReplay.status).toBe(200);
+    expect(((await snoozeReplay.json()) as { replayed: boolean }).replayed).toBe(true);
+
+    const snoozeConflict = await fetch(`${origin}/api/work/${encodeURIComponent(plainWork.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        snooze: { durationMs: 300_000 },
+        expectedRevision: prom1Body.workItem.revision,
+        operationId: 'op-snooze-only-1',
+      }),
+    });
+    expect(snoozeConflict.status).toBe(409);
+
+    // #16: Dirty git checkout surfaces live `uncommittedChanges` typed proof in BOTH `/api/flow` and `/api/work`!
+    writeFileSync(join(repoDir, 'dirty-file.txt'), 'uncommitted change\n');
+    const flowDirty = (await (await fetch(`${origin}/api/flow`)).json()) as {
+      workItems: Array<{ id: string; proofs: Array<{ kind: string }> }>;
+    };
+    const dirtyWorkInFlow = flowDirty.workItems.find((w) => w.id === plainWork.id);
+    expect(dirtyWorkInFlow?.proofs.some((p) => p.kind === 'uncommittedChanges')).toBe(true);
+
+    const workDirty = (await (await fetch(`${origin}/api/work`)).json()) as {
+      workItems: Array<{ id: string; proofs: Array<{ kind: string }> }>;
+    };
+    const dirtyWorkInApi = workDirty.workItems.find((w) => w.id === plainWork.id);
+    expect(dirtyWorkInApi?.proofs.some((p) => p.kind === 'uncommittedChanges')).toBe(true);
+
+    // #17 via HTTP GET /api/work: marking parent 'done' STILL surfaces its open child at top level!
+    const childRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title: 'Open child under completed parent', parentId: plainWork.id }),
+    });
+    expect(childRes.status).toBe(200);
+    const childWork = ((await childRes.json()) as { workItem: { id: string } }).workItem;
+
+    const completeParentRes = await fetch(`${origin}/api/work/${encodeURIComponent(plainWork.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'done', expectedRevision: prom1Body.workItem.revision }),
+    });
+    expect(completeParentRes.status).toBe(200);
+
+    const openWorkList = (await (await fetch(`${origin}/api/work`)).json()) as {
+      workItems: Array<{ id: string; parentId?: string }>;
+    };
+    expect(openWorkList.workItems.some((w) => w.id === plainWork.id)).toBe(false);
+    const surfacedChild = openWorkList.workItems.find((w) => w.id === childWork.id);
+    expect(surfacedChild).toBeDefined();
+    expect(surfacedChild!.parentId).toBe(plainWork.id);
+  }, 45_000);
 });
