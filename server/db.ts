@@ -688,6 +688,17 @@ const DATA_MIGRATIONS: DataMigration[] = [
       CREATE INDEX work_links_kind_target ON work_links (kind, target);
     `);
   },
+  // 25: Durable pre-launch reservation columns (`launch_attempt_id`, `reserved_at`) on `work_items`.
+  (sql: DatabaseSync) => {
+    const cols = sql.prepare('PRAGMA table_info(work_items)').all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (existing.size === 0) return;
+    if (!existing.has('launch_attempt_id')) sql.exec('ALTER TABLE work_items ADD COLUMN launch_attempt_id TEXT');
+    if (!existing.has('reserved_at')) sql.exec('ALTER TABLE work_items ADD COLUMN reserved_at INTEGER');
+    sql.exec(
+      'CREATE INDEX IF NOT EXISTS work_items_launch_attempt ON work_items (launch_attempt_id) WHERE launch_attempt_id IS NOT NULL',
+    );
+  },
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

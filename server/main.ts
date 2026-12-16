@@ -12,7 +12,7 @@ import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope } from '../shared/types.ts';
+import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkStatus } from '../shared/types.ts';
 import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
@@ -21,7 +21,7 @@ import { authoritativePermissionMode, HandoffCoordinator } from './handoff.ts';
 import { Messaging } from './messaging.ts';
 import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
-import { backfillWorkProjectKeys } from './work.ts';
+import { backfillWorkProjectKeys, DEFAULT_WORK_AUTO_ARCHIVE_MS, resolveProjectKey } from './work.ts';
 import { OrchestrationStore, buildOrchestrationSnapshot, resolveRootSessionId } from './orchestration.ts';
 import { listSimulators, performSimulatorAction, readSwiftUIPreviewSource, scanSwiftUIPreviews, shutdownSimulator } from './swiftui.ts';
 import { SwiftUIHostPreviewManager, type SwiftUIHostInputEvent } from './swiftuiHost.ts';
@@ -2416,6 +2416,18 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (worktree && !inGitRepo(cwd)) throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
     const voiceTitle = body.voiceMode === true && rawPrompt.trim() ? rawPrompt.trim().replace(/\s+/g, ' ').slice(0, 120) : undefined;
     const id = await driver.start({ cwd, backend, prompt, attachments, title: voiceTitle, by, settings: settingsOf(body), worktree, profile: backend && backend !== 'claude' ? undefined : profileOf(body), clientId: clientIdOf(body) });
+    if (worktree) {
+      const startedMeta = driver.meta(id);
+      const wtTitle = voiceTitle || rawPrompt.trim().replace(/\s+/g, ' ').slice(0, 120) || 'Worktree session';
+      const autoWork = missions.work.ensureAutoWorkForThread({
+        rootSessionId: id,
+        title: wtTitle,
+        cwd: startedMeta?.cwd ?? cwd,
+        worktreePath: startedMeta?.cwd ?? cwd,
+        actor: by,
+      });
+      scheduleMissionBroadcast(autoWork.spaceId);
+    }
     const reqDeviceId = Array.isArray(req.headers['x-superspace-device-id'])
       ? req.headers['x-superspace-device-id'][0]
       : req.headers['x-superspace-device-id'];
@@ -2610,6 +2622,243 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       widgets.deleteWidget(widgetId);
       scheduleWidgetBroadcast(existing.spaceId);
       return json(res, { ok: true });
+    }
+    return notFound(res);
+  }
+  if (parts[1] === 'work') {
+    const SAFE_WORK_ID = /^[\w:.-]{1,80}$/;
+    const launchGoalForWorkItem = async (workId: string, goalBody: any) => {
+      const existing = missions.work.getWorkItem(workId, { includeLinks: true });
+      if (!existing) throw new DriveError(404, `Work item not found: ${workId}`);
+      if (existing.archivedAt != null) throw new DriveError(409, 'Archived work items cannot launch Goals.');
+      if (existing.status === 'canceled') throw new DriveError(409, 'Canceled work items cannot launch Goals.');
+      if (goalBody?.checkCommand !== undefined && goalBody?.checkCommand !== null && typeof goalBody.checkCommand !== 'string') {
+        throw new DriveError(400, 'Verification command must be a string.');
+      }
+
+      const createWt = goalBody?.createWorktree === true;
+      const requestedSessionId = typeof goalBody?.sessionId === 'string' && goalBody.sessionId.trim() ? goalBody.sessionId.trim() : undefined;
+      let sessionId: string | undefined;
+
+      if (!createWt && requestedSessionId) {
+        if (!SESSION_ID.test(requestedSessionId) || !driver.has(requestedSessionId)) {
+          throw new DriveError(404, 'Session not found');
+        }
+        sessionId = requestedSessionId;
+      } else if (!createWt && existing.delegateThread) {
+        const activeSeg = threadSwitch.getState(existing.delegateThread)?.activeSessionId ?? existing.delegateThread;
+        if (driver.has(activeSeg)) sessionId = activeSeg;
+      }
+
+      if (!sessionId) {
+        const linkedCwd = existing.delegateThread ? driver.meta(existing.delegateThread)?.cwd : undefined;
+        const candidateCwd =
+          (typeof goalBody?.cwd === 'string' && goalBody.cwd.trim()) ||
+          existing.projectKey ||
+          linkedCwd ||
+          '';
+        if (!candidateCwd || !existsSync(candidateCwd)) {
+          throw new DriveError(400, 'Provide a valid project folder (cwd) to start a Goal for this work item.');
+        }
+        const folders = await knownFolders();
+        const realCandidate = realpathSync(candidateCwd);
+        const allowedFolder =
+          folders.some((f) => {
+            try {
+              return realpathSync(f) === realCandidate;
+            } catch {
+              return f === candidateCwd;
+            }
+          }) || (existing.projectKey !== undefined && resolveProjectKey(realCandidate) === existing.projectKey);
+        if (!allowedFolder) {
+          throw new DriveError(400, 'Pick a folder you already use with Superspace');
+        }
+        if (createWt && !inGitRepo(realCandidate)) {
+          throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
+        }
+        const backend = backendParamOf(goalBody ?? {});
+        const profile = backend && backend !== 'claude' ? undefined : profileOf(goalBody ?? {});
+        const attemptId = clientIdOf(goalBody ?? {}) ?? `work-goal-${randomUUID().slice(0, 12)}`;
+        missions.work.reserveForLaunch(workId, attemptId, { checkDependencies: false });
+        let committed = false;
+        try {
+          sessionId = await driver.start({
+            cwd: realCandidate,
+            backend,
+            title: existing.title.slice(0, 120),
+            by,
+            settings: settingsOf(goalBody ?? {}),
+            worktree: createWt,
+            profile,
+            clientId: attemptId,
+          });
+          const startedMeta = driver.meta(sessionId);
+          missions.work.commitLaunchReservation(workId, attemptId, sessionId, {
+            worktreePath: startedMeta?.worktree ? startedMeta.cwd : undefined,
+            actor: by,
+          });
+          committed = true;
+        } finally {
+          if (!committed) {
+            missions.work.releaseLaunchReservation(workId, attemptId);
+          }
+        }
+      }
+
+      const goalReq: CreateGoalRequest = {
+        objective: typeof goalBody?.objective === 'string' && goalBody.objective.trim() ? goalBody.objective : existing.title,
+        verification: typeof goalBody?.verification === 'string' ? goalBody.verification : existing.description,
+        constraints: typeof goalBody?.constraints === 'string' ? goalBody.constraints : undefined,
+        checkCommand: typeof goalBody?.checkCommand === 'string' ? goalBody.checkCommand : undefined,
+        maxTurns: typeof goalBody?.maxTurns === 'number' ? goalBody.maxTurns : undefined,
+        maxWallMs: typeof goalBody?.maxWallMs === 'number' ? goalBody.maxWallMs : undefined,
+        verifyBackend: goalBody?.verifyBackend !== undefined ? verifyBackendParamOf(goalBody.verifyBackend) : undefined,
+        verifyProfile: goalBody?.verifyProfile === undefined ? undefined : profileOf({ profile: goalBody.verifyProfile }),
+        workId: existing.id,
+        clientId: clientIdOf(goalBody ?? {}),
+      };
+      const goal = await goals.createGoal(sessionId, existing.spaceId, goalReq, by);
+      const updatedWork = missions.work.getWorkItem(existing.id, { includeLinks: true })!;
+      scheduleMissionBroadcast(updatedWork.spaceId);
+      scheduleList(0);
+      return { workItem: updatedWork, goal, sessionId };
+    };
+
+    // POST /api/work — 1-line Quick Capture (+ optional 1-Step Goal-in-Worktree via `startGoal`)
+    if (parts.length === 2) {
+      const spaceId = typeof body?.spaceId === 'string' && /^[\w-]{1,64}$/.test(body.spaceId) ? body.spaceId : DEFAULT_SPACE_ID;
+      const cwd = typeof body?.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined;
+      if (cwd && !existsSync(cwd)) {
+        throw new DriveError(400, `Folder not found: ${cwd}`);
+      }
+      const { data: created, replayed } = missions.work.createWorkItem({
+        spaceId,
+        projectKey: typeof body?.projectKey === 'string' ? body.projectKey : undefined,
+        cwd,
+        parentId: typeof body?.parentId === 'string' ? body.parentId : undefined,
+        title: typeof body?.title === 'string' ? body.title : '',
+        description: typeof body?.description === 'string' ? body.description : undefined,
+        creatorSession: by,
+        actor: by,
+        operationId: typeof body?.operationId === 'string' ? body.operationId : undefined,
+      });
+      if (!replayed) scheduleMissionBroadcast(created.spaceId);
+      if (body?.startGoal) {
+        const sg = typeof body.startGoal === 'object' && body.startGoal !== null ? body.startGoal : {};
+        const launched = await launchGoalForWorkItem(created.id, {
+          ...sg,
+          ...(body.createWorktree === true && sg.createWorktree === undefined ? { createWorktree: true } : {}),
+          ...(cwd && sg.cwd === undefined ? { cwd } : {}),
+        });
+        return json(res, { ...launched, replayed });
+      }
+      return json(res, { workItem: created, replayed });
+    }
+
+    if (parts[2]) {
+      let targetId = '';
+      try {
+        targetId = decodeURIComponent(parts[2]);
+      } catch {
+        return notFound(res);
+      }
+      if (!SAFE_WORK_ID.test(targetId)) return notFound(res);
+
+      // POST /api/work/:id/goal — launch Goal on a work item (optionally in a fresh isolated CoW worktree)
+      if (parts.length === 4 && parts[3] === 'goal') {
+        const launched = await launchGoalForWorkItem(targetId, body ?? {});
+        return json(res, launched);
+      }
+
+      // POST /api/work/:id/archive — archive work item cleanly without deleting history
+      if (parts.length === 4 && parts[3] === 'archive') {
+        const expectedRevision = typeof body?.expectedRevision === 'number' ? body.expectedRevision : undefined;
+        const operationId = typeof body?.operationId === 'string' ? body.operationId : undefined;
+        const { data: archived, replayed } = missions.work.archiveWorkItem(targetId, {
+          expectedRevision,
+          actor: by,
+          operationId,
+        });
+        if (!replayed) scheduleMissionBroadcast(archived.spaceId);
+        return json(res, { workItem: archived, replayed });
+      }
+
+      // POST /api/work/:id/promote-session — 1-click Promote to Work for an unlinked active session
+      // Supports either `:id` = unlinked `sessionId`, or `:id` = existing `workId` with `{ sessionId }`.
+      if (parts.length === 4 && parts[3] === 'promote-session') {
+        const existingWork = missions.work.getWorkItem(targetId, { includeLinks: true });
+        if (existingWork) {
+          const sid = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+          if (!sid || !SESSION_ID.test(sid) || !driver.has(sid)) {
+            throw new DriveError(404, 'Session not found');
+          }
+          const meta = driver.meta(sid)!;
+          const threadId = missions.work.resolveThreadId(sid);
+          const { data: updated, replayed } = missions.work.updateWorkItem(existingWork.id, {
+            delegateThread: threadId,
+            ...(existingWork.projectKey ? {} : { cwd: meta.cwd }),
+            ...(existingWork.status === 'pending' ? { status: 'active' } : {}),
+            expectedRevision: typeof body?.expectedRevision === 'number' ? body.expectedRevision : undefined,
+            actor: by,
+            operationId: typeof body?.operationId === 'string' ? body.operationId : undefined,
+          });
+          if (meta.worktree && meta.cwd) {
+            missions.work.addLink({
+              workId: updated.id,
+              kind: 'worktree',
+              target: meta.cwd,
+              role: 'builder',
+              createdBy: by,
+              actor: by,
+            });
+          }
+          const refreshed = missions.work.getWorkItem(updated.id, { includeLinks: true })!;
+          if (!replayed) scheduleMissionBroadcast(refreshed.spaceId);
+          return json(res, { workItem: refreshed, replayed });
+        }
+
+        // Treat `:id` as an unlinked `sessionId` to promote into a new Work Ledger item.
+        if (!SESSION_ID.test(targetId) || !driver.has(targetId)) {
+          throw new DriveError(404, 'Session or work item not found');
+        }
+        const meta = driver.meta(targetId)!;
+        const alreadyLinked = missions.work.findWorkIdsForSession(targetId, { includeTerminal: false });
+        if (alreadyLinked.length > 0) {
+          const existing = missions.work.getWorkItem(alreadyLinked[0]!, { includeLinks: true })!;
+          return json(res, { workItem: existing, replayed: true });
+        }
+        const rawTitle =
+          (typeof body?.title === 'string' && body.title.trim()) ||
+          meta.title ||
+          meta.firstPrompt ||
+          'Promoted session';
+        const live = liveOf(targetId);
+        const initialStatus: WorkStatus = live?.phase === 'working' || live?.phase === 'starting' ? 'active' : 'active';
+        const { data: created, replayed } = missions.work.createWorkItem({
+          spaceId: typeof body?.spaceId === 'string' && /^[\w-]{1,64}$/.test(body.spaceId) ? body.spaceId : DEFAULT_SPACE_ID,
+          cwd: meta.cwd,
+          title: rawTitle.replace(/\s+/g, ' ').trim().slice(0, 160),
+          description: typeof body?.description === 'string' ? body.description : undefined,
+          status: initialStatus,
+          creatorSession: by,
+          delegateThread: missions.work.resolveThreadId(targetId),
+          actor: by,
+          operationId: typeof body?.operationId === 'string' ? body.operationId : undefined,
+        });
+        if (meta.worktree && meta.cwd) {
+          missions.work.addLink({
+            workId: created.id,
+            kind: 'worktree',
+            target: meta.cwd,
+            role: 'builder',
+            createdBy: by,
+            actor: by,
+          });
+        }
+        const refreshed = missions.work.getWorkItem(created.id, { includeLinks: true })!;
+        if (!replayed) scheduleMissionBroadcast(refreshed.spaceId);
+        return json(res, { workItem: refreshed, replayed });
+      }
     }
     return notFound(res);
   }
@@ -2991,9 +3240,11 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       maxWallMs: typeof body?.maxWallMs === 'number' ? body.maxWallMs : undefined,
       verifyBackend: body?.verifyBackend !== undefined ? verifyBackendParamOf(body.verifyBackend) : undefined,
       verifyProfile: body?.verifyProfile === undefined ? undefined : profileOf({ profile: body.verifyProfile }),
+      workId: typeof body?.workId === 'string' && body.workId.trim() ? body.workId.trim() : undefined,
       clientId: clientIdOf(body),
     };
     const goal = await goals.createGoal(id, spaceId, reqPayload, by);
+    scheduleMissionBroadcast(spaceId);
     return json(res, { goal });
   }
   if (action === 'council') {
@@ -3303,12 +3554,23 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         (mainRoot, sourceRoot) => findBusyFinishCheckout(id, mainRoot, sourceRoot),
       ),
     );
+    const landedWork = missions.work.recordLandingReceipt({
+      sessionId: id,
+      worktreePath: sourceRoot,
+      sourceBranch: result.sourceBranch,
+      baseBranch: result.baseBranch,
+      landedOid: result.landedOid,
+      commitsLanded: result.commitsLanded,
+      actor: by,
+    });
+    if (landedWork.length > 0) scheduleMissionBroadcast();
     oplog('worktree-finished', {
       session: id,
       sourceBranch: result.sourceBranch,
       baseBranch: result.baseBranch,
       oid: result.landedOid,
       commits: result.commitsLanded,
+      landedWorkIds: landedWork.map((w) => w.id).join(','),
       by,
     });
     return json(res, result);
@@ -3397,6 +3659,102 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       }
       oplog('swiftui-sim-grant-revoke', { id: grantId });
       return json(res, { ok: true });
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
+  if (req.method === 'PATCH' && parts[1] === 'work' && parts.length === 3) {
+    if (!ready) {
+      res.setHeader('Retry-After', '1');
+      return json(res, { error: 'Superspace is starting; try again in a moment' }, 503);
+    }
+    try {
+      const SAFE_WORK_ID = /^[\w:.-]{1,80}$/;
+      let workId = '';
+      try {
+        workId = decodeURIComponent(parts[2] ?? '');
+      } catch {
+        return json(res, { error: 'Invalid work item id' }, 400);
+      }
+      if (!SAFE_WORK_ID.test(workId)) throw new DriveError(404, 'Work item not found');
+      const body = await readJson(req);
+      const by = contextOf(req).by;
+      const expectedRevision = typeof body?.expectedRevision === 'number' ? body.expectedRevision : undefined;
+      const operationId = typeof body?.operationId === 'string' ? body.operationId : undefined;
+
+      let workItem = missions.work.getWorkItem(workId, { includeLinks: true });
+      if (!workItem) throw new DriveError(404, `Work item not found: ${workId}`);
+      let replayed = false;
+
+      if (body?.archive === true) {
+        const resArch = missions.work.archiveWorkItem(workId, { expectedRevision, actor: by, operationId });
+        workItem = resArch.data;
+        replayed = resArch.replayed;
+      } else if (body?.archive === false) {
+        const resUnarch = missions.work.unarchiveWorkItem(workId, { expectedRevision, actor: by, operationId });
+        workItem = resUnarch.data;
+        replayed = resUnarch.replayed;
+      } else {
+        const hasFieldPatch =
+          body?.title !== undefined ||
+          body?.description !== undefined ||
+          body?.status !== undefined ||
+          body?.projectKey !== undefined ||
+          body?.cwd !== undefined ||
+          body?.parentId !== undefined ||
+          body?.outcomeNote !== undefined ||
+          body?.blockedNote !== undefined ||
+          body?.delegateThread !== undefined ||
+          body?.dependsOn !== undefined;
+
+        if (hasFieldPatch) {
+          const status =
+            body.status === undefined
+              ? undefined
+              : typeof body.status === 'string' && WORK_STATUSES.includes(body.status as WorkStatus)
+                ? (body.status as WorkStatus)
+                : (() => {
+                    throw new DriveError(400, `Unknown work status: ${String(body.status)}`);
+                  })();
+          const resUpd = missions.work.updateWorkItem(workId, {
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            ...(body.description === null || typeof body.description === 'string' ? { description: body.description } : {}),
+            ...(status ? { status } : {}),
+            ...(status === 'done' ? { shippedBy: 'human' } : {}),
+            ...(body.projectKey === null || typeof body.projectKey === 'string' ? { projectKey: body.projectKey } : {}),
+            ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
+            ...(body.parentId === null || typeof body.parentId === 'string' ? { parentId: body.parentId } : {}),
+            ...(body.outcomeNote === null || typeof body.outcomeNote === 'string' ? { outcomeNote: body.outcomeNote } : {}),
+            ...(body.blockedNote === null || typeof body.blockedNote === 'string' ? { blockedNote: body.blockedNote } : {}),
+            ...(body.delegateThread === null || typeof body.delegateThread === 'string' ? { delegateThread: body.delegateThread } : {}),
+            ...(Array.isArray(body.dependsOn) ? { dependsOn: body.dependsOn.filter((d: unknown): d is string => typeof d === 'string') } : {}),
+            expectedRevision,
+            force: body.force === true,
+            actor: by,
+            operationId,
+          });
+          workItem = resUpd.data;
+          replayed = resUpd.replayed;
+        }
+      }
+
+      if (body?.snooze !== undefined) {
+        const snoozeId = `work:${workItem.id}`;
+        if (body.snooze === null || body.snooze === false) {
+          flowSnoozes.unsnooze(snoozeId);
+        } else {
+          const durationMs =
+            typeof body.snooze === 'object' && body.snooze !== null && typeof body.snooze.durationMs === 'number'
+              ? body.snooze.durationMs
+              : undefined;
+          flowSnoozes.snooze({ itemId: snoozeId, revision: String(workItem.revision), durationMs });
+        }
+        scheduleNextSnoozeWake();
+      }
+
+      scheduleMissionBroadcast(workItem.spaceId);
+      return json(res, { workItem, replayed });
     } catch (err) {
       if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
       throw err;
@@ -3774,6 +4132,57 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       subscribed: endpoint ? push.hasEndpoint(endpoint) : false,
     });
   }
+  if (parts[1] === 'work' && parts.length === 2) {
+    await refreshList();
+    missions.work.archiveStaleTerminalItems(DEFAULT_WORK_AUTO_ARCHIVE_MS);
+    const includeDone = url.searchParams.get('includeDone') === '1' || url.searchParams.get('includeDone') === 'true';
+    const includeArchived =
+      url.searchParams.get('includeArchived') === '1' || url.searchParams.get('includeArchived') === 'true';
+    const spaceId = url.searchParams.get('space') ?? undefined;
+    if (spaceId && !/^[\w-]{1,64}$/.test(spaceId)) return notFound(res);
+    const projectKey = url.searchParams.get('projectKey') ?? undefined;
+
+    const sessions = JSON.parse(listJson) as SessionSummary[];
+    const pendingBySession = new Map<string, PendingRequest[]>();
+    const liveBySession = new Map<string, LiveState>();
+    for (const s of sessions) {
+      const live = liveOf(s.id);
+      if (live) {
+        liveBySession.set(s.id, live);
+        if (live.pending.length > 0) pendingBySession.set(s.id, live.pending);
+      }
+    }
+    const rawItems = missions.work.listWorkItems({
+      spaceId,
+      projectKey,
+      includeArchived,
+      includeLinks: true,
+    });
+    const flowSnap = deriveFlow({
+      sessions,
+      pendingBySession,
+      liveBySession,
+      artifacts: spaces.listAllArtifacts(),
+      cohorts: missions.listCohorts(),
+      goals: goals.listGoals(),
+      workItems: rawItems,
+      includeArchivedWork: includeArchived,
+      latestBriefBySession: briefs.latestBySession(),
+      snoozes: flowSnoozes.listAll(),
+      now: Date.now(),
+    });
+    const projected = (flowSnap.workItems ?? []).filter((w) => {
+      if (includeDone) return true;
+      return w.status !== 'done' && w.status !== 'canceled';
+    });
+    return json(res, {
+      generatedAt: flowSnap.generatedAt,
+      workItems: projected,
+      items: projected,
+      unlinkedActiveSessions: flowSnap.unlinkedActiveSessions ?? [],
+      runningWorkCount: flowSnap.runningWorkCount ?? 0,
+    });
+  }
   if (parts[1] === 'flow' && parts.length === 2) {
     await refreshList();
     const sessions = JSON.parse(listJson) as SessionSummary[];
@@ -3793,6 +4202,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       artifacts: spaces.listAllArtifacts(),
       cohorts: missions.listCohorts(),
       goals: goals.listGoals(),
+      workItems: missions.work.listWorkItems({ includeLinks: true }),
       latestBriefBySession: briefs.latestBySession(),
       snoozes: flowSnoozes.listAll(),
       now: Date.now(),
@@ -4466,6 +4876,12 @@ attached = new Promise((r) => setTimeout(r, initDelay))
       messaging.start();
       hostStartupReady = true;
       for (const sid of driver.ids()) liveChanged(sid);
+      missions.work.archiveStaleTerminalItems(DEFAULT_WORK_AUTO_ARCHIVE_MS);
+      const workArchiveTimer = setInterval(() => {
+        const archived = missions.work.archiveStaleTerminalItems(DEFAULT_WORK_AUTO_ARCHIVE_MS);
+        if (archived.length > 0) scheduleMissionBroadcast();
+      }, 15 * 60_000);
+      workArchiveTimer.unref();
       void backfillWorkProjectKeys(db, (sid) => driver.meta(sid)?.cwd).catch(() => {});
     }
   });

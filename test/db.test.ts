@@ -136,8 +136,8 @@ describe('database', () => {
     writeFileSync(join(state, 'superspace.db.pre-v10.saved.bak'), 'user-saved');
 
     const raw = new DatabaseSync(join(state, 'superspace.db'));
-    const currentVer = Number((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
-    const fromVer = currentVer - 2;
+    // Wind back right before migration 23 (which creates work_items / work_links / work_operations).
+    const fromVer = 22;
     raw.exec(`PRAGMA user_version = ${fromVer}`);
     raw.exec('DROP TABLE work_links; DROP TABLE work_operations; DROP TABLE work_items;');
     raw.close();
