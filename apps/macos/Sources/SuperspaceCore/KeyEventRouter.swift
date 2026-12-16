@@ -258,6 +258,24 @@ public enum KeyEventRouter {
             if let globalRes = routeGlobalCommandShortcut(event: event, controller: controller, activeScope: activeScope) {
                 return globalRes
             }
+            if lower == "z"
+                && !flags.contains(.shift)
+                && !flags.contains(.option)
+                && !flags.contains(.control)
+                && activeScope == .main
+                && !state.composerFocused
+                && env.activeFocusedSecondaryField == nil
+                && !state.terminalFocused
+                && !state.webSlotFocused
+                && !state.swiftuiSlotFocused
+                && !state.workQuickCaptureFocused
+                && !state.settingsSearchFocused
+                && state.companionSlots.contains(.flow)
+                && state.flowDisplayMode == .work
+                && state.activeWorkUndoToastIfVisible != nil {
+                controller.handle(action: .workSurfaceAction(.undoWorkMutation))
+                return .handled(resetCaret: false)
+            }
             if let edit = standardEditAction(lower: lower, flags: flags) {
                 return .performEditAction(edit)
             }

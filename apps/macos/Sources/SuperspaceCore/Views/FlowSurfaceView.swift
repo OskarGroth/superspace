@@ -700,6 +700,113 @@ public enum FlowSurfaceView {
                 clipPx: bodyClip
             )
         }
+
+        // Whisper-quiet floating Undo toast at the bottom of the Work canvas (0ms optimistic mutations)
+        if state.flowDisplayMode == .work,
+           let toast = state.activeWorkUndoToast {
+            let toastSpringT = Float(clamp01(state.workUndoToastSpring.position))
+            let toastAlpha = alpha * max(0.0, min(1.0, toastSpringT > 0.01 ? toastSpringT : 1.0))
+            if toastAlpha > 0.02 {
+                let pillH: Float = isCompactPhone ? 40 : 34
+                let labelFontPt: CGFloat = isCompactPhone ? 12.8 : 12.2
+                let undoLabel = "Undo"
+                let labelW = Float(atlas.measureWidth(text: toast.label, role: .medium, sizePt: labelFontPt))
+                let undoBtnW: Float = max(isCompactPhone ? 58 : 50, Float(atlas.measureWidth(text: undoLabel, role: .semibold, sizePt: labelFontPt)) + 16)
+                let dismissW: Float = isCompactPhone ? 30 : 24
+                let rawPillW = 14 + labelW + 10 + undoBtnW + 4 + dismissW + 6
+                let pillW = min(max(140, fw - 24), rawPillW)
+                let pillX = fx + (fw - pillW) * 0.5
+                let slideLift = (1.0 - toastSpringT) * 10.0
+                let bottomInset: Float = isCompactPhone ? max(18, state.safeArea.bottom + 12) : 18
+                let pillY = bodyTopY + bodyH - pillH - bottomInset + slideLift
+                let toastClip = SIMD4<Float>(fx * scale, bodyTopY * scale, fw * scale, bodyH * scale)
+
+                ctx.addShadowRect(
+                    x: pillX, y: pillY + 4, w: pillW, h: pillH,
+                    radius: pillH * 0.5, spread: 16,
+                    opacity: mixFloat(0.28, 0.12, pal.light) * toastAlpha
+                )
+                let pillFill = mixColor(
+                    SIMD4<Float>(0.11, 0.11, 0.12, 0.94),
+                    SIMD4<Float>(0.99, 0.99, 0.995, 0.95),
+                    pal.light
+                )
+                ctx.addSolidRect(
+                    x: pillX, y: pillY, w: pillW, h: pillH,
+                    radius: pillH * 0.5,
+                    fill: pillFill,
+                    border: pal.hairlineColor,
+                    borderWidth: 0.65,
+                    opacity: toastAlpha,
+                    clipPx: toastClip
+                )
+
+                let maxTextW = max(40, pillW - 14 - 10 - undoBtnW - 4 - dismissW - 6)
+                let fitToastLabel = atlas.truncateSingleLine(
+                    text: toast.label,
+                    role: .medium,
+                    sizePt: labelFontPt,
+                    maxWidthPt: CGFloat(maxTextW)
+                )
+                ctx.drawLine(
+                    fitToastLabel,
+                    x: pillX + 14,
+                    y: pillY + (pillH - Float(labelFontPt) * 1.2) * 0.5,
+                    role: .medium,
+                    sizePt: labelFontPt,
+                    color: pal.textSecondary,
+                    opacity: toastAlpha * 0.96,
+                    clipPx: toastClip
+                )
+
+                let undoX = pillX + pillW - 6 - dismissW - 4 - undoBtnW
+                let undoBtnH: Float = pillH - 8
+                let undoY = pillY + 4
+                let undoRect = CGRect(x: CGFloat(undoX), y: CGFloat(undoY), width: CGFloat(undoBtnW), height: CGFloat(undoBtnH))
+                let undoHovered = !isCompactPhone && (state.hoverPointPt.map { undoRect.contains($0) } ?? false)
+                _ = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: undoLabel,
+                    x: undoX, y: undoY, w: undoBtnW, h: undoBtnH,
+                    tone: .neutral,
+                    hovered: undoHovered,
+                    opacity: toastAlpha,
+                    fontSizePt: labelFontPt,
+                    clipPx: toastClip
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: undoRect,
+                        action: .workSurfaceAction(.undoWorkMutation),
+                        accessibilityLabel: "Undo \(toast.label)",
+                        region: .slot
+                    ))
+                }
+
+                let dismissX = pillX + pillW - 6 - dismissW
+                let dismissRect = CGRect(x: CGFloat(dismissX), y: CGFloat(pillY), width: CGFloat(dismissW), height: CGFloat(pillH))
+                let dismissHovered = !isCompactPhone && (state.hoverPointPt.map { dismissRect.contains($0) } ?? false)
+                let xW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 13.0))
+                ctx.drawLine(
+                    "×",
+                    x: dismissX + (dismissW - xW) * 0.5,
+                    y: pillY + (pillH - 15.6) * 0.5,
+                    role: .medium,
+                    sizePt: 13.0,
+                    color: dismissHovered ? pal.textPrimary : pal.textMuted,
+                    opacity: toastAlpha * (dismissHovered ? 0.96 : 0.78),
+                    clipPx: toastClip
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: dismissRect,
+                        action: .workSurfaceAction(.dismissWorkUndoToast),
+                        accessibilityLabel: "Dismiss notification",
+                        region: .slot
+                    ))
+                }
+            }
+        }
         return Double(scrollVP.maxOffset)
     }
 

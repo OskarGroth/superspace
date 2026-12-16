@@ -187,6 +187,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
             wsState.voiceReplyMode = savedPrefs.voiceReplyMode
             wsState.voiceReplyPersona = savedPrefs.voiceReplyPersona
             wsState.setLightMode(savedPrefs.lightMode, immediate: true)
+            wsState.setPaletteContrast(savedPrefs.paletteContrast, immediate: true)
             wsState.setCompanionEyeColor(savedPrefs.companionEyeColor)
             // Companion Orb glass finish now adapts automatically to theme & live backdrop atmosphere
             wsState.companionExpressivity = savedPrefs.companionExpressivity

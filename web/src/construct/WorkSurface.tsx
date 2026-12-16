@@ -26,9 +26,11 @@ import { ago, plainTitle } from '../format.ts';
 import { DEFAULT_FLOW_SNOOZE_MS } from '../state/flow.ts';
 import { resolveConfiguredPermissionMode } from '../state/permissionPrefs.ts';
 import {
+  applyOptimisticWorkOverrides,
   closeWorkItemDetail,
   createWorkItem,
   dismissWorkNotice,
+  dismissWorkUndoToast,
   fetchWorkItems,
   findWorkItemById,
   flattenVisibleWorkIds,
@@ -44,6 +46,7 @@ import {
   toggleWorkShowDone,
   toggleWorkUnlinkedExpanded,
   trailingWorkSignal,
+  undoLastWorkMutation,
   updateWorkItem,
   workErrorFor,
   workStaleNoticeFor,
@@ -194,11 +197,33 @@ export function WorkSurface(props: WorkSurfaceProps) {
     return projectFolders()[0]?.path;
   });
 
-  const sourceWorkItems = createMemo<FlowWorkItem[]>(() => {
+  const rawWorkItems = createMemo<FlowWorkItem[]>(() => {
     const st = ui();
     if (st.showDone && st.workItems) return st.workItems;
     return props.snapshot?.workItems ?? st.workItems ?? [];
   });
+
+  const sourceWorkItems = createMemo<FlowWorkItem[]>(() =>
+    applyOptimisticWorkOverrides(rawWorkItems(), ui().optimisticOverrides),
+  );
+
+  // Auto-dismiss floating Undo toast after ~5s (timer cleanly disposed on toast change or unmount).
+  createEffect(
+    () => {
+      const toast = ui().undoToast;
+      return toast ? `${toast.id}:${toast.expiresAt}` : '';
+    },
+    (key) => {
+      if (!key) return;
+      const toast = workStore.get().undoToast;
+      if (!toast) return;
+      const delay = Math.max(0, toast.expiresAt - Date.now());
+      const timer = setTimeout(() => {
+        dismissWorkUndoToast(toast.id);
+      }, delay);
+      return () => clearTimeout(timer);
+    },
+  );
 
   const unlinkedSessions = createMemo<FlowUnlinkedSession[]>(() => {
     return props.snapshot?.unlinkedActiveSessions ?? ui().unlinkedActiveSessions ?? [];
@@ -222,13 +247,20 @@ export function WorkSurface(props: WorkSurfaceProps) {
     return findWorkItemById(sourceWorkItems(), openId);
   });
 
-  // List-view errors/notices are strictly scoped to list-level (`null`) or the currently selected visible item.
+  // List-view errors/notices are strictly scoped to list-level (`null`), selected visible item,
+  // or a rollback error for a recently dismissed detail item.
   const listError = createMemo<string | null>(() => {
     const st = ui();
     const listLevel = workErrorFor(st, null);
     if (listLevel) return listLevel;
     const sel = st.selectedWorkId;
-    if (sel && visibleWorkIds().includes(sel)) return workErrorFor(st, sel);
+    if (sel && visibleWorkIds().includes(sel)) {
+      const selErr = workErrorFor(st, sel);
+      if (selErr) return selErr;
+    }
+    if (st.error?.workId && visibleWorkIds().includes(st.error.workId)) {
+      return st.error.message;
+    }
     return null;
   });
 
@@ -304,9 +336,19 @@ export function WorkSurface(props: WorkSurfaceProps) {
   // H snooze (repeat-guarded), Esc unwind.
   onSettled(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       const inEditable = Boolean(target?.closest('input, textarea, select, [contenteditable]'));
+
+      // ⌘Z / Ctrl+Z triggers 1-click Undo for the active Work toast when not editing text.
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+        if (!inEditable && props.connected && workStore.get().undoToast) {
+          e.preventDefault();
+          void undoLastWorkMutation().catch(() => {});
+        }
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === 'Escape') {
         if (inEditable && target === captureInputEl) {
@@ -376,11 +418,15 @@ export function WorkSurface(props: WorkSurfaceProps) {
         if (!props.connected || curItem.status === 'done' || curItem.status === 'canceled') return;
         e.preventDefault();
         const isCurrentlySnoozed = curItem.snoozedUntil !== undefined && curItem.snoozedUntil > props.now;
-        void updateWorkItem(curItem.id, {
-          snooze: isCurrentlySnoozed ? false : { durationMs: DEFAULT_FLOW_SNOOZE_MS },
-          expectedRevision: curItem.revision,
-          operationId: makeWorkOperationId('work-snooze-key'),
-        }).catch(() => {});
+        void updateWorkItem(
+          curItem.id,
+          {
+            snooze: isCurrentlySnoozed ? false : { durationMs: DEFAULT_FLOW_SNOOZE_MS },
+            expectedRevision: curItem.revision,
+            operationId: makeWorkOperationId('work-snooze-key'),
+          },
+          { item: curItem },
+        ).catch(() => {});
       }
     };
 
@@ -755,6 +801,31 @@ export function WorkSurface(props: WorkSurfaceProps) {
             </Show>
           </section>
         </Show>
+      </Show>
+
+      {/* Whisper-quiet floating Undo toast for 0ms optimistic Work mutations */}
+      <Show when={ui().undoToast}>
+        {(toast) => (
+          <div class="work-undo-toast" role="status" aria-live="polite">
+            <span class="work-undo-toast-label">{toast().label}</span>
+            <button
+              type="button"
+              class="work-undo-toast-btn"
+              disabled={!props.connected}
+              onClick={() => void undoLastWorkMutation().catch(() => {})}
+            >
+              Undo
+            </button>
+            <button
+              type="button"
+              class="work-undo-toast-dismiss"
+              aria-label="Dismiss notification"
+              onClick={() => dismissWorkUndoToast(toast().id)}
+            >
+              ×
+            </button>
+          </div>
+        )}
       </Show>
     </div>
   );

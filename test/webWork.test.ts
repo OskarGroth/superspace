@@ -17,15 +17,18 @@ import {
   resolveConfiguredPermissionMode,
 } from '../web/src/state/permissionPrefs.ts';
 import {
+  applyOptimisticWorkOverrides,
   archiveWorkItem,
   collapseRunningWork,
   createWorkItem,
+  dismissWorkUndoToast,
   fetchWorkItems,
   findWorkItemById,
   flattenVisibleWorkIds,
   getWorkDetailActions,
   groupWorkItems,
   initialWorkState,
+  invalidateWorkHostContext,
   launchGoalOnWorkItem,
   openWorkItemDetail,
   promoteSessionToWork,
@@ -35,6 +38,7 @@ import {
   setWorkShowDone,
   stepWorkItemId,
   trailingWorkSignal,
+  undoLastWorkMutation,
   updateWorkItem,
   workErrorFor,
   workStaleNoticeFor,
@@ -1266,5 +1270,204 @@ describe('Legacy mission layout migration & MissionBoard / GoalStrip subtraction
     expect(constructTsx).toContain('migrateLegacyMissionSlots');
     expect(constructTsx).not.toContain('MissionBoard');
     expect(constructTsx).not.toContain('loadMissions');
+  });
+});
+
+describe('0ms optimistic Work mutations, rollback on 409/error, and 1-click Undo', () => {
+  it('applyOptimisticWorkOverrides overlays status/snooze/archive without ever mutating server revisions', () => {
+    const sub = makeWork({ id: 'w-sub', parentId: 'w-parent', status: 'active', derivedState: 'active', revision: 2 });
+    const parent = makeWork({
+      id: 'w-parent',
+      status: 'active',
+      derivedState: 'working',
+      working: true,
+      revision: 5,
+      subItems: [sub],
+    });
+    const archivedTarget = makeWork({ id: 'w-arch', status: 'pending', derivedState: 'pending', revision: 3 });
+
+    const futureSnooze = Date.now() + 900_000;
+    const overlaid = applyOptimisticWorkOverrides([parent, archivedTarget], {
+      'w-parent': { status: 'done', derivedState: 'done', baseRevision: 5, seq: 1 },
+      'w-sub': { snoozedUntil: futureSnooze, baseRevision: 2, seq: 2 },
+      'w-arch': { archived: true, baseRevision: 3, seq: 3 },
+    });
+
+    expect(overlaid).toHaveLength(1);
+    expect(overlaid[0]!.id).toBe('w-parent');
+    expect(overlaid[0]!.status).toBe('done');
+    expect(overlaid[0]!.derivedState).toBe('done');
+    expect(overlaid[0]!.working).toBe(false);
+    // Server revision MUST stay untouched by optimistic overlays!
+    expect(overlaid[0]!.revision).toBe(5);
+    expect(overlaid[0]!.subItems[0]!.snoozedUntil).toBe(futureSnooze);
+    expect(overlaid[0]!.subItems[0]!.revision).toBe(2);
+  });
+
+  it('applies 0ms optimistic Mark Done + Undo toast immediately, settles cleanly, and supports 1-click Undo', async () => {
+    installPairingKey();
+    const item = makeWork({ id: 'w-opt-1', status: 'active', derivedState: 'active', revision: 3 });
+
+    let resolvePatch!: (res: Response) => void;
+    const sentPatches: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'PATCH') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          sentPatches.push({ url, body });
+          if (sentPatches.length === 1) {
+            return new Promise<Response>((resolve) => {
+              resolvePatch = resolve;
+            });
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-opt-1', status: 'active', revision: 5 }) }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFlowSnap([makeWork({ id: 'w-opt-1', status: 'done', derivedState: 'done', revision: 4 })])), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }),
+    );
+
+    const forwardPromise = updateWorkItem(
+      'w-opt-1',
+      { status: 'done', expectedRevision: 3, operationId: 'op-done-1' },
+      { item },
+    );
+
+    // 0ms BEFORE fetch resolves: optimistic override + Undo toast are already active!
+    expect(workStore.get().optimisticOverrides['w-opt-1']?.status).toBe('done');
+    expect(workStore.get().undoToast?.label).toBe('Marked done');
+    expect(workStore.get().undoToast?.forwardInFlight).toBe(true);
+
+    const immediateProjection = applyOptimisticWorkOverrides([item], workStore.get().optimisticOverrides);
+    expect(immediateProjection[0]?.status).toBe('done');
+    expect(immediateProjection[0]?.revision).toBe(3);
+
+    resolvePatch(
+      new Response(JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-opt-1', status: 'done', revision: 4 }) }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await forwardPromise;
+
+    // After settle: optimistic override cleared, toast settled with server revision 4
+    expect(workStore.get().optimisticOverrides['w-opt-1']).toBeUndefined();
+    expect(workStore.get().undoToast?.forwardInFlight).toBe(false);
+    expect(workStore.get().undoToast?.settledRevision).toBe(4);
+
+    // 1-click Undo sends PATCH with previous status and settled revision 4
+    await undoLastWorkMutation();
+    expect(workStore.get().undoToast).toBeNull();
+    expect(sentPatches).toHaveLength(2);
+    expect(sentPatches[1]?.body.status).toBe('active');
+    expect(sentPatches[1]?.body.expectedRevision).toBe(4);
+  });
+
+  it('rolls back optimistic override and dismisses Undo toast on HTTP 409 and network error', async () => {
+    installPairingKey();
+    const item = makeWork({ id: 'w-409', status: 'active', derivedState: 'active', revision: 2 });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'PATCH') {
+          return new Response(JSON.stringify({ error: 'Work item revision conflict (stale expectedRevision)' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/flow') {
+          return new Response(JSON.stringify(makeFlowSnap([makeWork({ id: 'w-409', status: 'active', revision: 5 })])), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }),
+    );
+
+    await expect(
+      updateWorkItem('w-409', { status: 'done', expectedRevision: 2, operationId: 'op-409' }, { item }),
+    ).rejects.toThrow();
+
+    expect(workStore.get().optimisticOverrides['w-409']).toBeUndefined();
+    expect(workStore.get().undoToast).toBeNull();
+    expect(workStaleNoticeFor(workStore.get(), 'w-409')).toContain('Updated in the background');
+
+    // Network error on Archive also rolls back optimistic hidden state cleanly
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }),
+    );
+    openWorkItemDetail('w-409');
+    await expect(archiveWorkItem('w-409', 5, 'op-arch-net', { item })).rejects.toThrow();
+    expect(workStore.get().optimisticOverrides['w-409']).toBeUndefined();
+    expect(workStore.get().undoToast).toBeNull();
+    expect(workErrorFor(workStore.get(), 'w-409')).toContain('Failed to fetch');
+  });
+
+  it('supports 0ms Archive + Undo (unarchive via archive: false) and clears overrides on host switch', async () => {
+    installPairingKey();
+    const item = makeWork({ id: 'w-arch-undo', status: 'active', derivedState: 'active', revision: 6 });
+    const calls: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' || method === 'PATCH') {
+          calls.push({ method, url, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+        }
+        if (url === '/api/flow') {
+          return new Response(JSON.stringify(makeFlowSnap([])), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-arch-undo', revision: method === 'POST' ? 7 : 8 }) }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    );
+
+    openWorkItemDetail('w-arch-undo');
+    const archivePromise = archiveWorkItem('w-arch-undo', 6, 'op-arch-1', { item });
+    // Immediately closed detail & hidden at 0ms
+    expect(workStore.get().openWorkId).toBeNull();
+    expect(workStore.get().optimisticOverrides['w-arch-undo']?.archived).toBe(true);
+    expect(workStore.get().undoToast?.label).toBe('Archived');
+
+    await archivePromise;
+    await undoLastWorkMutation();
+
+    expect(calls[0]?.method).toBe('POST');
+    expect(calls[0]?.url).toContain('/api/work/w-arch-undo/archive');
+    expect(calls[1]?.method).toBe('PATCH');
+    expect(calls[1]?.body.archive).toBe(false);
+    expect(calls[1]?.body.expectedRevision).toBe(7);
+
+    // Dismiss & host switch hygiene
+    dismissWorkUndoToast();
+    invalidateWorkHostContext();
+    expect(workStore.get().optimisticOverrides).toEqual({});
+    expect(workStore.get().undoToast).toBeNull();
   });
 });

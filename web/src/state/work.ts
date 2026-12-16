@@ -108,6 +108,43 @@ export interface WorkScopedMessage {
   message: string;
 }
 
+export interface OptimisticWorkOverride {
+  status?: FlowWorkItem['status'];
+  derivedState?: FlowWorkItem['derivedState'];
+  /** Epoch ms when optimistically snoozed, `0` when optimistically unsnoozed, `undefined` when unchanged. */
+  snoozedUntil?: number;
+  archived?: boolean;
+  baseRevision: number;
+  seq: number;
+}
+
+export type WorkUndoKind =
+  | {
+      type: 'status';
+      previousStatus: FlowWorkItem['status'];
+      previousDerivedState: FlowWorkItem['derivedState'];
+    }
+  | {
+      type: 'snooze';
+      previousSnoozedUntil: number | undefined;
+    }
+  | {
+      type: 'archive';
+    };
+
+export interface WorkUndoToast {
+  id: number;
+  workId: string;
+  label: string;
+  kind: WorkUndoKind;
+  baseRevision: number;
+  settledRevision?: number;
+  forwardInFlight: boolean;
+  expiresAt: number;
+}
+
+export const WORK_UNDO_TOAST_DURATION_MS = 5000;
+
 export interface WorkState {
   groupBy: WorkGroupBy;
   showDone: boolean;
@@ -125,6 +162,10 @@ export interface WorkState {
   runningWorkCount: number | null;
   loading: boolean;
   busyByWorkId: Record<string, boolean>;
+  /** 0ms optimistic display overrides keyed by `workId` (never mutates server `revision`s). */
+  optimisticOverrides: Record<string, OptimisticWorkOverride>;
+  /** Quiet floating Undo toast for reversible Work mutations (~5s auto-dismiss). */
+  undoToast: WorkUndoToast | null;
   error: WorkScopedMessage | null;
   staleNotice: WorkScopedMessage | null;
 }
@@ -142,6 +183,8 @@ export function initialWorkState(): WorkState {
     runningWorkCount: null,
     loading: false,
     busyByWorkId: {},
+    optimisticOverrides: {},
+    undoToast: null,
     error: null,
     staleNotice: null,
   };
@@ -164,6 +207,65 @@ export function workErrorFor(state: WorkState, workId: string | null): string | 
 export function workStaleNoticeFor(state: WorkState, workId: string | null): string | null {
   if (!state.staleNotice) return null;
   return state.staleNotice.workId === workId ? state.staleNotice.message : null;
+}
+
+/**
+ * Layers 0ms optimistic display overrides onto a `FlowWorkItem[]` tree without ever mutating
+ * server-owned `revision`s. Optimistically archived items are hidden immediately; status and
+ * snooze overlays apply recursively across top-level items and nested 1-level `subItems`.
+ */
+export function applyOptimisticWorkOverrides(
+  items: readonly FlowWorkItem[],
+  overrides: Readonly<Record<string, OptimisticWorkOverride>>,
+): FlowWorkItem[] {
+  const keys = Object.keys(overrides);
+  if (keys.length === 0) return items as FlowWorkItem[];
+
+  const mapItem = (item: FlowWorkItem): FlowWorkItem | null => {
+    const ov = overrides[item.id];
+    if (ov?.archived) return null;
+
+    let subChanged = false;
+    const mappedSubs: FlowWorkItem[] = [];
+    for (const sub of item.subItems) {
+      const nextSub = mapItem(sub);
+      if (nextSub === null) {
+        subChanged = true;
+        continue;
+      }
+      if (nextSub !== sub) subChanged = true;
+      mappedSubs.push(nextSub);
+    }
+
+    if (!ov && !subChanged) return item;
+
+    const nextStatus = ov?.status ?? item.status;
+    const nextDerived = ov?.derivedState ?? item.derivedState;
+    const nextWorking =
+      nextStatus === 'done' || nextStatus === 'canceled' ? false : item.working;
+    const nextSnoozedUntil =
+      ov?.snoozedUntil !== undefined
+        ? ov.snoozedUntil > 0
+          ? ov.snoozedUntil
+          : undefined
+        : item.snoozedUntil;
+
+    return {
+      ...item,
+      status: nextStatus,
+      derivedState: nextDerived,
+      working: nextWorking,
+      snoozedUntil: nextSnoozedUntil,
+      subItems: subChanged ? mappedSubs : item.subItems,
+    };
+  };
+
+  const out: FlowWorkItem[] = [];
+  for (const item of items) {
+    const mapped = mapItem(item);
+    if (mapped) out.push(mapped);
+  }
+  return out;
 }
 
 // ---- Pure Grouping, Filtering, Selection & Action Helpers ------------------------------
@@ -786,10 +888,14 @@ export const workStore = new Store<WorkState>(initialWorkState());
 
 let workHostGeneration = 0;
 let fetchWorkSeq = 0;
+let optimisticOverrideSeq = 0;
+let workUndoToastSeq = 0;
+const pendingWorkUndosByToastId = new Map<number, WorkUndoToast>();
 
 export function invalidateWorkHostContext(): void {
   workHostGeneration += 1;
   fetchWorkSeq += 1;
+  pendingWorkUndosByToastId.clear();
   workStore.set(initialWorkState());
 }
 
@@ -893,6 +999,65 @@ function setWorkBusy(workId: string, busy: boolean): void {
     else delete next[workId];
     return { ...cur, busyByWorkId: next };
   });
+}
+
+function setOptimisticOverride(
+  workId: string,
+  baseRevision: number,
+  mutate: (ov: OptimisticWorkOverride) => OptimisticWorkOverride,
+): number {
+  const seq = ++optimisticOverrideSeq;
+  workStore.update((cur) => {
+    const prev = cur.optimisticOverrides[workId] ?? { baseRevision, seq };
+    const nextOv = mutate({ ...prev, baseRevision, seq });
+    return {
+      ...cur,
+      optimisticOverrides: { ...cur.optimisticOverrides, [workId]: nextOv },
+    };
+  });
+  return seq;
+}
+
+function clearOptimisticOverride(workId: string, seq?: number): void {
+  workStore.update((cur) => {
+    const existing = cur.optimisticOverrides[workId];
+    if (!existing) return cur;
+    if (seq !== undefined && existing.seq !== seq) return cur;
+    const next = { ...cur.optimisticOverrides };
+    delete next[workId];
+    return { ...cur, optimisticOverrides: next };
+  });
+}
+
+function showWorkUndoToast(toast: Omit<WorkUndoToast, 'id' | 'expiresAt'>): number {
+  const id = ++workUndoToastSeq;
+  workStore.update((cur) => ({
+    ...cur,
+    undoToast: {
+      ...toast,
+      id,
+      expiresAt: Date.now() + WORK_UNDO_TOAST_DURATION_MS,
+    },
+  }));
+  return id;
+}
+
+export function dismissWorkUndoToast(toastId?: number): void {
+  workStore.update((cur) => {
+    if (!cur.undoToast) return cur;
+    if (toastId !== undefined && cur.undoToast.id !== toastId) return cur;
+    return { ...cur, undoToast: null };
+  });
+}
+
+function rollbackOptimisticMutation(workId: string, seq: number | null, toastId: number | null): void {
+  if (seq !== null) {
+    clearOptimisticOverride(workId, seq);
+  }
+  if (toastId !== null) {
+    pendingWorkUndosByToastId.delete(toastId);
+    dismissWorkUndoToast(toastId);
+  }
 }
 
 async function refreshWorkAndFlow(gen: number): Promise<void> {
@@ -1009,20 +1174,189 @@ export async function createWorkItem(req: CreateWorkItemRequest): Promise<Create
   }
 }
 
-/** Updates a Work Ledger item (`PATCH /api/work/:id`) with `expectedRevision` & stable `operationId`; auto-refreshes on 409. */
+export interface WorkMutationOptimisticOptions {
+  /** Pre-mutation item snapshot used to build an exact 1-click Undo payload. */
+  item?: FlowWorkItem;
+  /** Optional custom toast label (defaults to `"Marked done"`, `"Reopened"`, `"Snoozed"`, `"Unsnoozed"`, `"Archived"`). */
+  label?: string;
+  /** Suppresses the Undo toast (used internally when executing an Undo reverse mutation). */
+  skipUndoToast?: boolean;
+}
+
+function defaultStatusToastLabel(status: FlowWorkItem['status']): string {
+  if (status === 'done') return 'Marked done';
+  if (status === 'canceled') return 'Canceled';
+  return 'Reopened';
+}
+
+function defaultSnoozeDurationMs(snooze: UpdateWorkItemPatch['snooze']): number {
+  if (snooze && typeof snooze === 'object' && typeof snooze.durationMs === 'number' && snooze.durationMs > 0) {
+    return snooze.durationMs;
+  }
+  return 15 * 60 * 1000;
+}
+
+async function dispatchReverseUndoPatch(
+  toast: WorkUndoToast,
+  expectedRevision: number,
+  gen: number,
+): Promise<void> {
+  if (gen !== workHostGeneration) return;
+  const { workId, kind } = toast;
+  const opId = makeWorkOperationId('work-undo');
+  if (kind.type === 'status') {
+    await updateWorkItem(
+      workId,
+      { status: kind.previousStatus, expectedRevision, operationId: opId },
+      { skipUndoToast: true },
+    );
+    return;
+  }
+  if (kind.type === 'snooze') {
+    const now = Date.now();
+    const remainingMs =
+      kind.previousSnoozedUntil !== undefined && kind.previousSnoozedUntil > now
+        ? Math.max(60_000, Math.round(kind.previousSnoozedUntil - now))
+        : null;
+    await updateWorkItem(
+      workId,
+      {
+        snooze: remainingMs !== null ? { durationMs: remainingMs } : false,
+        expectedRevision,
+        operationId: opId,
+      },
+      { skipUndoToast: true },
+    );
+    return;
+  }
+  await updateWorkItem(
+    workId,
+    { archive: false, expectedRevision, operationId: opId },
+    { skipUndoToast: true },
+  );
+}
+
+/** Reverses the most recent optimistic Work mutation (0ms visual revert + server PATCH). */
+export async function undoLastWorkMutation(): Promise<void> {
+  const toast = workStore.get().undoToast;
+  if (!toast) return;
+  const gen = workHostGeneration;
+  dismissWorkUndoToast(toast.id);
+  clearMessagesForWork(toast.workId);
+
+  // Immediately revert the optimistic overlay at 0ms.
+  if (toast.kind.type === 'status') {
+    setOptimisticOverride(toast.workId, toast.settledRevision ?? toast.baseRevision, (ov) => ({
+      ...ov,
+      status: toast.kind.type === 'status' ? toast.kind.previousStatus : ov.status,
+      derivedState: toast.kind.type === 'status' ? toast.kind.previousDerivedState : ov.derivedState,
+    }));
+  } else if (toast.kind.type === 'snooze') {
+    const prevSnooze = toast.kind.previousSnoozedUntil ?? 0;
+    setOptimisticOverride(toast.workId, toast.settledRevision ?? toast.baseRevision, (ov) => ({
+      ...ov,
+      snoozedUntil: prevSnooze,
+    }));
+  } else {
+    clearOptimisticOverride(toast.workId);
+  }
+
+  if (toast.forwardInFlight) {
+    // Queue server reverse mutation to run as soon as the forward call settles with the real revision.
+    pendingWorkUndosByToastId.set(toast.id, toast);
+    return;
+  }
+
+  const expectedRevision = toast.settledRevision ?? toast.baseRevision + 1;
+  await dispatchReverseUndoPatch(toast, expectedRevision, gen);
+}
+
+/** Updates a Work Ledger item (`PATCH /api/work/:id`) with 0ms optimistic overlay, `expectedRevision`, & Undo toast; auto-rolls back on 409/error. */
 export async function updateWorkItem(
   workId: string,
   patch: UpdateWorkItemPatch,
+  opts?: WorkMutationOptimisticOptions,
 ): Promise<WorkItemMutationResponse> {
   const gen = workHostGeneration;
   const operationId = patch.operationId ?? makeWorkOperationId('work-patch');
+  const baseRevision = patch.expectedRevision ?? opts?.item?.revision ?? 0;
+
+  let overrideSeq: number | null = null;
+  let toastId: number | null = null;
+
+  if (patch.status !== undefined) {
+    const nextStatus = patch.status;
+    overrideSeq = setOptimisticOverride(workId, baseRevision, (ov) => ({
+      ...ov,
+      status: nextStatus,
+      derivedState: nextStatus,
+    }));
+    if (!opts?.skipUndoToast) {
+      const prevStatus = opts?.item?.status ?? (nextStatus === 'done' ? 'active' : 'done');
+      const prevDerived = opts?.item?.derivedState ?? prevStatus;
+      toastId = showWorkUndoToast({
+        workId,
+        label: opts?.label ?? defaultStatusToastLabel(nextStatus),
+        kind: { type: 'status', previousStatus: prevStatus, previousDerivedState: prevDerived },
+        baseRevision,
+        forwardInFlight: true,
+      });
+    }
+  } else if (patch.snooze !== undefined) {
+    const isUnsnooze = patch.snooze === false || patch.snooze === null;
+    const snoozeUntil = isUnsnooze ? 0 : Date.now() + defaultSnoozeDurationMs(patch.snooze);
+    overrideSeq = setOptimisticOverride(workId, baseRevision, (ov) => ({
+      ...ov,
+      snoozedUntil: snoozeUntil,
+    }));
+    if (!opts?.skipUndoToast) {
+      toastId = showWorkUndoToast({
+        workId,
+        label: opts?.label ?? (isUnsnooze ? 'Unsnoozed' : 'Snoozed'),
+        kind: { type: 'snooze', previousSnoozedUntil: opts?.item?.snoozedUntil },
+        baseRevision,
+        forwardInFlight: true,
+      });
+    }
+  } else if (patch.archive !== undefined) {
+    overrideSeq = setOptimisticOverride(workId, baseRevision, (ov) => ({
+      ...ov,
+      archived: patch.archive === true,
+    }));
+  }
+
   setWorkBusy(workId, true);
   clearMessagesForWork(workId);
   try {
     const res = await patchWorkItem(workId, { ...patch, operationId });
     await refreshWorkAndFlow(gen);
+    if (gen === workHostGeneration) {
+      const settledRev = res.workItem?.revision ?? (patch.status !== undefined ? baseRevision + 1 : baseRevision);
+      const queuedUndo = toastId !== null ? pendingWorkUndosByToastId.get(toastId) : undefined;
+      if (queuedUndo && toastId !== null) {
+        pendingWorkUndosByToastId.delete(toastId);
+        setWorkBusy(workId, false);
+        void dispatchReverseUndoPatch(queuedUndo, settledRev, gen).catch(() => {});
+        return res;
+      }
+      if (overrideSeq !== null) {
+        clearOptimisticOverride(workId, overrideSeq);
+      }
+      if (toastId !== null) {
+        workStore.update((cur) => {
+          if (!cur.undoToast || cur.undoToast.id !== toastId) return cur;
+          return {
+            ...cur,
+            undoToast: { ...cur.undoToast, settledRevision: settledRev, forwardInFlight: false },
+          };
+        });
+      }
+    }
     return res;
   } catch (err) {
+    if (gen === workHostGeneration) {
+      rollbackOptimisticMutation(workId, overrideSeq, toastId);
+    }
     return handleWorkMutationError(err, gen, workId);
   } finally {
     if (gen === workHostGeneration) setWorkBusy(workId, false);
@@ -1082,14 +1416,32 @@ export async function launchGoalOnWorkItem(
   }
 }
 
-/** Archives a Work Ledger item (`POST /api/work/:id/archive`) with `expectedRevision` & stable `operationId`; auto-refreshes on 409. */
+/** Archives a Work Ledger item (`POST /api/work/:id/archive`) with 0ms optimistic hide, Undo toast, `expectedRevision`, & stable `operationId`; rolls back on 409/error. */
 export async function archiveWorkItem(
   workId: string,
   expectedRevision?: number,
   operationId?: string,
+  opts?: WorkMutationOptimisticOptions,
 ): Promise<WorkItemMutationResponse> {
   const gen = workHostGeneration;
   const opId = operationId ?? makeWorkOperationId('work-archive');
+  const baseRevision = expectedRevision ?? opts?.item?.revision ?? 0;
+
+  const overrideSeq = setOptimisticOverride(workId, baseRevision, (ov) => ({
+    ...ov,
+    archived: true,
+  }));
+  const toastId = opts?.skipUndoToast
+    ? null
+    : showWorkUndoToast({
+        workId,
+        label: opts?.label ?? 'Archived',
+        kind: { type: 'archive' },
+        baseRevision,
+        forwardInFlight: true,
+      });
+
+  workStore.update((cur) => (cur.openWorkId === workId ? { ...cur, openWorkId: null } : cur));
   setWorkBusy(workId, true);
   clearMessagesForWork(workId);
   try {
@@ -1097,12 +1449,32 @@ export async function archiveWorkItem(
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       operationId: opId,
     });
-    if (gen === workHostGeneration) {
-      workStore.update((cur) => (cur.openWorkId === workId ? { ...cur, openWorkId: null } : cur));
-    }
     await refreshWorkAndFlow(gen);
+    if (gen === workHostGeneration) {
+      const settledRev = res.workItem?.revision ?? baseRevision + 1;
+      const queuedUndo = toastId !== null ? pendingWorkUndosByToastId.get(toastId) : undefined;
+      if (queuedUndo && toastId !== null) {
+        pendingWorkUndosByToastId.delete(toastId);
+        setWorkBusy(workId, false);
+        void dispatchReverseUndoPatch(queuedUndo, settledRev, gen).catch(() => {});
+        return res;
+      }
+      clearOptimisticOverride(workId, overrideSeq);
+      if (toastId !== null) {
+        workStore.update((cur) => {
+          if (!cur.undoToast || cur.undoToast.id !== toastId) return cur;
+          return {
+            ...cur,
+            undoToast: { ...cur.undoToast, settledRevision: settledRev, forwardInFlight: false },
+          };
+        });
+      }
+    }
     return res;
   } catch (err) {
+    if (gen === workHostGeneration) {
+      rollbackOptimisticMutation(workId, overrideSeq, toastId);
+    }
     return handleWorkMutationError(err, gen, workId);
   } finally {
     if (gen === workHostGeneration) setWorkBusy(workId, false);
