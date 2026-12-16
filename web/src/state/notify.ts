@@ -1,15 +1,16 @@
-// Zero-content browser notifications for Superspace sessions that need Oskar.
+// Zero-content browser notifications for Superspace sessions and Goals that need Oskar.
 //
 // PRIVACY INVARIANT (AGENTS.md):
 // Notifications NEVER include session titles, prompts, repo names, paths, commands, errors,
-// or waitingFor strings — only fixed generic wording so OS lock screens and paired devices
-// receive zero session content. Clicking opens the triage queue directly.
+// waitingFor strings, goal objectives, check outputs, or pause reasons — only fixed generic
+// wording so OS lock screens and paired devices receive zero session or goal content.
 
-import type { SessionSummary } from '../../../shared/types.ts';
+import type { GoalRecord, GoalStatus, SessionSummary } from '../../../shared/types.ts';
 import { desktopBridge } from '../desktop.ts';
 import { isGloballyActionable } from './sessionTree.ts';
 
 const NOTIFICATION_TAG = 'superspace-needs-you';
+const GOAL_NOTIFICATION_TAG = 'superspace-goal';
 
 const supported = () => typeof Notification !== 'undefined';
 
@@ -33,7 +34,28 @@ export function buildZeroContentNotification(
   };
 }
 
-/** Stable host-derived identity for an actionable session state (distinguishes consecutive prompts). */
+/** Builds a strictly zero-content OS notification payload for a Goal status transition. */
+export function buildZeroContentGoalNotification(
+  status: GoalStatus,
+): { title: string; body: string; tag: string } | undefined {
+  if (status === 'needs_human' || status === 'exhausted') {
+    return {
+      title: 'Superspace',
+      body: 'Goal needs your attention',
+      tag: GOAL_NOTIFICATION_TAG,
+    };
+  }
+  if (status === 'met') {
+    return {
+      title: 'Superspace',
+      body: 'Goal finished',
+      tag: GOAL_NOTIFICATION_TAG,
+    };
+  }
+  return undefined;
+}
+
+/** Stable in-memory deduplication fingerprint for an actionable session state (never exposed in notifications). */
 function attentionFingerprint(s: SessionSummary): string {
   const kind = s.attention ?? 'none';
   if ((s.pendingCount ?? 0) > 0 || s.pendingVersion) {
@@ -41,11 +63,12 @@ function attentionFingerprint(s: SessionSummary): string {
   }
   if (kind === 'error' || s.error) return `error::${s.waitingFor ?? 'error'}`;
   if (kind === 'hold' || s.agentNote) return 'hold';
+  if (s.status === 'waiting') return `waiting::${kind}::${s.waitingFor ?? ''}`;
   return kind;
 }
 
 export interface NotifyOptions {
-  /** Returns true when the triage queue itself is already visible in front of Oskar. */
+  /** Returns true when the triage queue or Flow view itself is already visible in front of Oskar. */
   isTriageOpen?: () => boolean;
 }
 
@@ -101,6 +124,61 @@ export function watcher(openTriageQueue: () => void, options: NotifyOptions = {}
       n.onclick = () => {
         window.focus();
         openTriageQueue();
+        n.close();
+      };
+    } catch {
+      // Some browsers (Chrome on Android) only notify through a service worker.
+    }
+  };
+}
+
+/**
+ * Watches Goal updates per session and fires a strictly zero-content browser notification
+ * when a Goal transitions into `needs_human`, `exhausted`, or `met` while not focused in front.
+ * Deduplicates by `(goal.id, goal.revision)` and never exposes objective, check output, or session title.
+ */
+export function goalWatcher(openFlowSurface: () => void, options: NotifyOptions = {}) {
+  const seen = new Map<string, string>();
+  let first = true;
+
+  return (bySession: Record<string, GoalRecord | null>, current: string | undefined) => {
+    const focused = typeof document !== 'undefined' && document.visibilityState === 'visible' && document.hasFocus();
+    const triageInFront = Boolean(focused && options.isTriageOpen?.());
+    let pendingPayload: { title: string; body: string; tag: string } | undefined;
+
+    for (const goal of Object.values(bySession)) {
+      if (!goal) continue;
+      const token = `${goal.id}:${goal.revision}:${goal.status}`;
+      const prev = seen.get(goal.id);
+      seen.set(goal.id, token);
+      if (first || prev === token) continue;
+
+      const payload = buildZeroContentGoalNotification(goal.status);
+      if (!payload) continue;
+      const sessionInFront = focused && goal.sessionId === current;
+      if (sessionInFront || triageInFront) continue;
+
+      // Attention transitions take precedence over finished notices when coalescing.
+      if (!pendingPayload || payload.body === 'Goal needs your attention') {
+        pendingPayload = payload;
+      }
+    }
+
+    if (first) {
+      first = false;
+      return;
+    }
+    if (!pendingPayload) return;
+    if (!supported() || Notification.permission !== 'granted') return;
+
+    try {
+      const n = new Notification(pendingPayload.title, {
+        body: pendingPayload.body,
+        tag: pendingPayload.tag,
+      });
+      n.onclick = () => {
+        window.focus();
+        openFlowSurface();
         n.close();
       };
     } catch {

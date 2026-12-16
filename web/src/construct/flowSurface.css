@@ -427,6 +427,14 @@
   flex-shrink: 0;
 }
 
+.flow-emerald-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--add-fg);
+  flex-shrink: 0;
+}
+
 .flow-working-dot {
   width: 7px;
   height: 7px;
@@ -451,6 +459,16 @@
 
 .flow-pill.is-muted {
   color: var(--muted);
+}
+
+.flow-pill.is-verified {
+  background: var(--add-bg);
+  color: var(--add-fg);
+}
+
+.flow-pill.is-warn {
+  background: color-mix(in srgb, var(--warn) 15%, transparent);
+  color: color-mix(in srgb, var(--warn) 88%, var(--text));
 }
 
 .flow-meta-sep {
@@ -687,6 +705,125 @@
   font-size: 13px;
   line-height: 1.45;
   color: var(--muted);
+}
+
+/* ---- Host-Owned Goal Verdict Card ---- */
+
+.flow-goal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.flow-goal-evidence {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 12px;
+  background: rgb(255 255 255 / 0.045);
+}
+
+.flow-goal-evidence-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 10px;
+  min-width: 0;
+}
+
+.flow-goal-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.08);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 520;
+  white-space: nowrap;
+}
+
+.flow-goal-badge.is-passed {
+  background: var(--add-bg);
+  color: var(--add-fg);
+}
+
+.flow-goal-badge.is-failed {
+  background: var(--del-bg);
+  color: var(--del-fg);
+}
+
+.flow-goal-badge.is-warn {
+  background: color-mix(in srgb, var(--warn) 15%, transparent);
+  color: color-mix(in srgb, var(--warn) 88%, var(--text));
+}
+
+.flow-goal-cmd {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.flow-goal-audit-by {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.flow-goal-output {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.flow-goal-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.flow-goal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 15px;
+  border: 0;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.065);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.flow-goal-btn:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.11);
+}
+
+.flow-goal-btn.is-danger:hover:not(:disabled) {
+  background: var(--del-bg);
+  color: var(--del-fg);
+}
+
+.flow-goal-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 /* ---- Runtime Approval Handoff Inside Flow ---- */
@@ -1103,6 +1240,8 @@
 :root[data-theme='light'] .flow-dec-option,
 :root[data-theme='light'] .flow-dec-note,
 :root[data-theme='light'] .flow-dec-withdrawn,
+:root[data-theme='light'] .flow-goal-evidence,
+:root[data-theme='light'] .flow-goal-btn,
 :root[data-theme='light'] .flow-quiet-btn,
 :root[data-theme='light'] .flow-footer-btn,
 :root[data-theme='light'] .flow-lane-list,
@@ -1124,8 +1263,26 @@
 }
 
 :root[data-theme='light'] .flow-pill,
+:root[data-theme='light'] .flow-goal-badge,
 :root[data-theme='light'] .flow-dec-rec {
   background: rgb(0 0 0 / 0.065);
+}
+
+:root[data-theme='light'] .flow-pill.is-verified,
+:root[data-theme='light'] .flow-goal-badge.is-passed {
+  background: var(--add-bg);
+  color: var(--add-fg);
+}
+
+:root[data-theme='light'] .flow-goal-badge.is-failed {
+  background: var(--del-bg);
+  color: var(--del-fg);
+}
+
+:root[data-theme='light'] .flow-pill.is-warn,
+:root[data-theme='light'] .flow-goal-badge.is-warn {
+  background: color-mix(in srgb, var(--warn) 15%, transparent);
+  color: #8a4b00;
 }
 
 :root[data-theme='light'] .flow-brief-row:hover:not(:disabled),
@@ -1134,9 +1291,15 @@
 }
 
 :root[data-theme='light'] .flow-dec-option:hover:not(:disabled),
+:root[data-theme='light'] .flow-goal-btn:hover:not(:disabled),
 :root[data-theme='light'] .flow-quiet-btn:hover:not(:disabled),
 :root[data-theme='light'] .flow-footer-btn:hover:not(:disabled) {
   background: rgb(0 0 0 / 0.075);
+}
+
+:root[data-theme='light'] .flow-goal-btn.is-danger:hover:not(:disabled) {
+  background: var(--del-bg);
+  color: var(--del-fg);
 }
 
 :root[data-theme='light'] .flow-dec-option.is-selected {
@@ -1171,6 +1334,8 @@
   :root:not([data-theme='dark']) .flow-dec-option,
   :root:not([data-theme='dark']) .flow-dec-note,
   :root:not([data-theme='dark']) .flow-dec-withdrawn,
+  :root:not([data-theme='dark']) .flow-goal-evidence,
+  :root:not([data-theme='dark']) .flow-goal-btn,
   :root:not([data-theme='dark']) .flow-quiet-btn,
   :root:not([data-theme='dark']) .flow-footer-btn,
   :root:not([data-theme='dark']) .flow-lane-list,
@@ -1192,8 +1357,26 @@
   }
 
   :root:not([data-theme='dark']) .flow-pill,
+  :root:not([data-theme='dark']) .flow-goal-badge,
   :root:not([data-theme='dark']) .flow-dec-rec {
     background: rgb(0 0 0 / 0.065);
+  }
+
+  :root:not([data-theme='dark']) .flow-pill.is-verified,
+  :root:not([data-theme='dark']) .flow-goal-badge.is-passed {
+    background: var(--add-bg);
+    color: var(--add-fg);
+  }
+
+  :root:not([data-theme='dark']) .flow-goal-badge.is-failed {
+    background: var(--del-bg);
+    color: var(--del-fg);
+  }
+
+  :root:not([data-theme='dark']) .flow-pill.is-warn,
+  :root:not([data-theme='dark']) .flow-goal-badge.is-warn {
+    background: color-mix(in srgb, var(--warn) 15%, transparent);
+    color: #8a4b00;
   }
 
   :root:not([data-theme='dark']) .flow-brief-row:hover:not(:disabled),
@@ -1202,9 +1385,15 @@
   }
 
   :root:not([data-theme='dark']) .flow-dec-option:hover:not(:disabled),
+  :root:not([data-theme='dark']) .flow-goal-btn:hover:not(:disabled),
   :root:not([data-theme='dark']) .flow-quiet-btn:hover:not(:disabled),
   :root:not([data-theme='dark']) .flow-footer-btn:hover:not(:disabled) {
     background: rgb(0 0 0 / 0.075);
+  }
+
+  :root:not([data-theme='dark']) .flow-goal-btn.is-danger:hover:not(:disabled) {
+    background: var(--del-bg);
+    color: var(--del-fg);
   }
 
   :root:not([data-theme='dark']) .flow-dec-option.is-selected {
@@ -1254,6 +1443,7 @@
   .flow-dec-option,
   .flow-dec-radio,
   .flow-primary-btn,
+  .flow-goal-btn,
   .flow-quiet-btn,
   .flow-footer-btn,
   .flow-stream-row,

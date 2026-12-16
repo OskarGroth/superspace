@@ -22,6 +22,15 @@ export async function post<T = { ok: true }>(path: string, body: unknown = {}): 
   return data as T;
 }
 
+/** PATCHes JSON to the host with pairing-key auth; throws ApiError with HTTP status on failure. */
+export async function patch<T = { ok: true }>(path: string, body: unknown = {}): Promise<T> {
+  const res = await fetch(path, { method: 'PATCH', headers: postHeaders(), body: JSON.stringify(body) });
+  if (res.status === 401) unpaired.set(true);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(data?.error ?? `Request failed (${res.status})`, res.status);
+  return data as T;
+}
+
 /** DELETEs a resource on the host with pairing-key auth; throws ApiError on failure. */
 export async function del<T = { ok: true }>(path: string): Promise<T> {
   const res = await fetch(path, { method: 'DELETE', headers: postHeaders() });

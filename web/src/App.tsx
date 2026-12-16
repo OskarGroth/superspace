@@ -4,7 +4,9 @@ import { plainTitle } from './format.ts';
 import { fromStore } from './adapter.ts';
 import { followSessions, sessions as sessionsState } from './state/sessions.ts';
 import { CONSTRUCT, IMPORT, TRIAGE, route, select } from './state/route.ts';
-import { watcher } from './state/notify.ts';
+import { goalWatcher, watcher } from './state/notify.ts';
+import { flowStore, openFlow } from './state/flow.ts';
+import { goalsStore } from './state/goals.ts';
 import { openTriage, triageStore } from './state/triage.ts';
 import { isGloballyActionable } from './state/sessionTree.ts';
 import { startOutboxes } from './state/outbox.ts';
@@ -70,13 +72,22 @@ export function App() {
 
   // Actionable sessions needing Oskar (global, matching rail & triage queue).
   const needsYou = createMemo(() => (sessions() ?? []).filter((s) => isGloballyActionable(s)));
+  const goalsFeed = fromStore(goalsStore);
   const notify = watcher(
     () => openTriage(sessionsState.get().sessions ?? []),
-    { isTriageOpen: () => triageStore.get().open },
+    { isTriageOpen: () => triageStore.get().open || flowStore.get().open },
+  );
+  const notifyGoal = goalWatcher(
+    () => openFlow('focus'),
+    { isTriageOpen: () => triageStore.get().open || flowStore.get().open },
   );
   createEffect(
     () => sessions(),
     (list) => list && notify(list, selectedSessionId() ?? ''),
+  );
+  createEffect(
+    () => goalsFeed().bySession,
+    (bySession) => notifyGoal(bySession, selectedSessionId() ?? ''),
   );
   const current = createMemo(() => sessions()?.find((s) => s.id === selectedSessionId()));
   createEffect(

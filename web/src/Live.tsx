@@ -2,7 +2,8 @@
 // the reply streaming in, permission and question cards, and the composer.
 
 import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch, untrack } from 'solid-js';
-import type { BackendId, BackendOption, CommandOption, LiveState, ModelOption, PendingRequest, ProfileOption, SessionSummary, ThreadSwitchResult, ThreadSwitchState } from '../../shared/types.ts';
+import type { BackendId, BackendOption, CommandOption, GoalVerifyChoice, LiveState, ModelOption, PendingRequest, ProfileOption, SessionSummary, ThreadSwitchResult, ThreadSwitchState } from '../../shared/types.ts';
+import { GoalCreateForm } from './GoalStrip.tsx';
 import { Markdown } from './Markdown.tsx';
 import { ApiError, post, requestIds, sessionPath } from './api.ts';
 import { formatElapsed } from './rows.ts';
@@ -1027,17 +1028,12 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
   const [goalOpen, setGoalOpen] = createSignal(false);
   const [goalObjective, setGoalObjective] = createSignal('');
   const [goalVerification, setGoalVerification] = createSignal('');
+  const [goalCheckCommand, setGoalCheckCommand] = createSignal('');
   const [goalMaxTurns, setGoalMaxTurns] = createSignal(10);
-  const [goalVerifyEnabled, setGoalVerifyEnabled] = createSignal(false);
-  const [goalVerifyBackend, setGoalVerifyBackend] = createSignal<BackendId | ''>('');
+  const [goalVerifyChoice, setGoalVerifyChoice] = createSignal<'' | GoalVerifyChoice>('');
   const [availableBackends, setAvailableBackends] = createSignal<BackendOption[]>([]);
   const [hostActionBusy, setHostActionBusy] = createSignal(false);
   const [hostActionError, setHostActionError] = createSignal<string>();
-
-  const otherReadyBackends = createMemo(() => {
-    const mine = props.session.backend ?? 'claude';
-    return availableBackends().filter((b) => b.id !== mine && b.ready);
-  });
 
   const openGoalSheet = (prefill?: string) => {
     setHostActionError(undefined);
@@ -1046,13 +1042,7 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
     setGoalOpen(true);
     queueMicrotask(() => goalInput?.focus());
     void startOptions(false).then((o) => {
-      const list = o.backends ?? [];
-      setAvailableBackends(list);
-      if (!goalVerifyBackend()) {
-        const mine = props.session.backend ?? 'claude';
-        const firstOther = list.find((b) => b.id !== mine && b.ready);
-        if (firstOther) setGoalVerifyBackend(firstOther.id);
-      }
+      setAvailableBackends(o.backends ?? []);
     }, () => {});
   };
 
@@ -1062,17 +1052,19 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
     setHostActionBusy(true);
     setHostActionError(undefined);
     try {
-      const verifyBackend = goalVerifyEnabled() && goalVerifyBackend() ? (goalVerifyBackend() as BackendId) : undefined;
+      const verifyBackend = goalVerifyChoice() || undefined;
       await startSessionGoal(props.session.id, {
         objective,
         verification: goalVerification().trim() || undefined,
+        checkCommand: goalCheckCommand().trim() || undefined,
         maxTurns: goalMaxTurns(),
         verifyBackend,
       });
       setGoalOpen(false);
       setGoalObjective('');
       setGoalVerification('');
-      setGoalVerifyEnabled(false);
+      setGoalCheckCommand('');
+      setGoalVerifyChoice('');
       if (field && field.value.trim()) {
         clearFieldAndDraft();
       }
@@ -1273,86 +1265,26 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
         </div>
       </Show>
       <Show when={goalOpen() && !props.session.reviewOf}>
-        <div class="goal-sheet" role="region" aria-label="Start Goal">
-          <div class="goal-sheet-head">
-            <span class="goal-sheet-title">New Goal</span>
-            <button type="button" class="link" onClick={() => setGoalOpen(false)}>
-              Cancel
-            </button>
-          </div>
-          <textarea
-            ref={(el) => (goalInput = el)}
-            id="goal-objective"
-            name="goalObjective"
-            class="goal-sheet-input"
-            rows={2}
-            placeholder="Desired end state (what should be built or verified?)"
-            value={goalObjective()}
-            onInput={(e) => setGoalObjective(e.currentTarget.value)}
-          />
-          <input
-            id="goal-verification"
-            name="goalVerification"
-            class="goal-sheet-field"
-            type="text"
-            placeholder="Verification evidence (optional — e.g. typecheck, lint, tests pass)"
-            value={goalVerification()}
-            onInput={(e) => setGoalVerification(e.currentTarget.value)}
-          />
-          <div class="goal-sheet-row">
-            <label class="goal-sheet-budget">
-              <span class="muted">Budget</span>
-              <select
-                id="goal-max-turns"
-                name="goalMaxTurns"
-                class="setting"
-                value={String(goalMaxTurns())}
-                onChange={(e) => setGoalMaxTurns(Number(e.currentTarget.value))}
-              >
-                <option value="5">5 turns</option>
-                <option value="10">10 turns</option>
-                <option value="20">20 turns</option>
-              </select>
-            </label>
-            <label class="goal-sheet-check" title="Default off to protect subscription quota. When on, checks quota headroom before launching up to 2 blind audit rounds.">
-              <input
-                id="goal-verify-enabled"
-                name="goalVerifyEnabled"
-                type="checkbox"
-                checked={goalVerifyEnabled()}
-                disabled={otherReadyBackends().length === 0}
-                onChange={(e) => setGoalVerifyEnabled(e.currentTarget.checked)}
-              />
-              <span>Verify with blind auditor</span>
-            </label>
-            <Show when={goalVerifyEnabled() && otherReadyBackends().length > 0}>
-              <select
-                id="goal-verify-backend"
-                name="goalVerifyBackend"
-                class="setting"
-                aria-label="Blind auditor backend"
-                value={goalVerifyBackend()}
-                onChange={(e) => setGoalVerifyBackend(e.currentTarget.value as BackendId)}
-              >
-                <For each={otherReadyBackends()}>
-                  {(b) => {
-                    const q = () => quotaFor(hostQuota().snapshot, b.id, undefined, now());
-                    const pct = () => (q()?.remainingPercent !== undefined ? ` (${Math.round(q()!.remainingPercent!)}% left)` : '');
-                    return <option value={b.id}>{b.label}{pct()}</option>;
-                  }}
-                </For>
-              </select>
-            </Show>
-            <button
-              type="button"
-              class="btn primary small goal-sheet-start"
-              disabled={!goalObjective().trim() || hostActionBusy()}
-              onClick={() => void submitGoal()}
-            >
-              {hostActionBusy() ? 'Starting…' : 'Start Goal'}
-            </button>
-          </div>
-        </div>
+        <GoalCreateForm
+          builderBackend={props.session.backend ?? 'claude'}
+          objective={goalObjective()}
+          verification={goalVerification()}
+          checkCommand={goalCheckCommand()}
+          maxTurns={goalMaxTurns()}
+          verifyChoice={goalVerifyChoice()}
+          availableBackends={availableBackends()}
+          quotaSnapshot={hostQuota().snapshot}
+          now={now()}
+          busy={hostActionBusy()}
+          objectiveRef={(el) => (goalInput = el)}
+          onObjective={setGoalObjective}
+          onVerification={setGoalVerification}
+          onCheckCommand={setGoalCheckCommand}
+          onMaxTurns={setGoalMaxTurns}
+          onVerifyChoice={setGoalVerifyChoice}
+          onSubmit={() => void submitGoal()}
+          onCancel={() => setGoalOpen(false)}
+        />
       </Show>
       <Show when={hostActionError()}>
         <div class="composer-host-err">{hostActionError()}</div>

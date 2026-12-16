@@ -25,6 +25,7 @@ import { sessionPath } from '../api.ts';
 import { ago, backendLabel, plainTitle } from '../format.ts';
 import { PendingCard, type AnswerOutcome } from '../Live.tsx';
 import {
+  classifyGoalFlowItem,
   clearDecisionDraft,
   composeWebVoicePulse,
   decisionDraftKey,
@@ -54,6 +55,7 @@ import {
   toggleShowSnoozed,
   unsnoozeFlow,
 } from '../state/flow.ts';
+import { resumeGoalById, stopGoalById, updateGoal } from '../state/goals.ts';
 import { parseDecisionPayload, type ReviewSubmitBody, type ReviewSubmitResult } from './DecisionPane.tsx';
 import { ChevronLeftIcon, ChevronRightIcon, XIcon } from './icons.tsx';
 import { reviewArtifact as submitArtifactReview } from './store.ts';
@@ -144,6 +146,9 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const [decError, setDecError] = createSignal<string | undefined>(undefined);
   const [decRetry, setDecRetry] = createSignal<PendingDecisionRetry | undefined>(undefined);
 
+  const [goalBusy, setGoalBusy] = createSignal(false);
+  const [goalError, setGoalError] = createSignal<string | undefined>(undefined);
+
   const [pulseSpeaking, setPulseSpeaking] = createSignal(false);
   const [pulseCaption, setPulseCaption] = createSignal<string | undefined>(undefined);
   const [briefOpen, setBriefOpen] = createSignal(false);
@@ -216,7 +221,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
     },
   );
 
-  // Clear local decision submission error when focused item or revision changes.
+  // Clear local decision/goal submission errors when focused item or revision changes.
   createEffect(
     () => {
       const cur = selectedItem();
@@ -224,6 +229,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
     },
     () => {
       setDecError(undefined);
+      setGoalError(undefined);
       setSwipeX(0);
       setSwiping(false);
     },
@@ -498,6 +504,20 @@ export function FlowSurface(props: FlowSurfaceProps) {
       expectedRevision: art.revision,
       clientId: makeDecisionClientId(),
     });
+  };
+
+  const runGoalCardAction = async (item: FlowItem, fn: () => Promise<unknown>) => {
+    if (!props.connected || goalBusy() || !item.goalId) return;
+    setGoalBusy(true);
+    setGoalError(undefined);
+    try {
+      await fn();
+      await refreshFlow(props.artifacts);
+    } catch (err) {
+      setGoalError((err as Error).message || 'Could not update Goal');
+    } finally {
+      setGoalBusy(false);
+    }
   };
 
   // 1-Tap Ari Voice Pulse (strictly read-only summary, never triggers approvals).
@@ -1167,12 +1187,23 @@ export function FlowSurface(props: FlowSurfaceProps) {
                     {(item) => {
                       const isRuntime = createMemo(() => isRuntimeNeedsYouItem(item()));
                       const isDecision = createMemo(() => item().kind === 'decision');
+                      const isGoal = createMemo(() => item().kind === 'goal');
+                      const goalPres = createMemo(() => (isGoal() ? classifyGoalFlowItem(item()) : undefined));
                       const isPendingKind = createMemo(
                         () =>
                           item().kind === 'approval' ||
                           item().kind === 'plan' ||
                           item().kind === 'question',
                       );
+                      const hasGoalEvidence = createMemo(() => {
+                        const cur = item();
+                        return Boolean(
+                          cur.goalCheckCommand ||
+                            cur.goalCheckPassed !== undefined ||
+                            cur.goalCheckOutput ||
+                            cur.goalAuditVerdict,
+                        );
+                      });
                       return (
                         <>
                           <Show when={decisions().length > 1}>
@@ -1222,14 +1253,46 @@ export function FlowSurface(props: FlowSurfaceProps) {
                             >
                               <div class="flow-card-meta">
                                 <Show
-                                  when={isRuntime()}
-                                  fallback={<span class="flow-monochrome-dot" aria-hidden="true" />}
+                                  when={isGoal()}
+                                  fallback={
+                                    <Show
+                                      when={isRuntime()}
+                                      fallback={<span class="flow-monochrome-dot" aria-hidden="true" />}
+                                    >
+                                      <span class="flow-runtime-dot" aria-hidden="true" />
+                                    </Show>
+                                  }
                                 >
-                                  <span class="flow-runtime-dot" aria-hidden="true" />
+                                  <span
+                                    class={[
+                                      goalPres()?.indicatorTone === 'emerald'
+                                        ? 'flow-emerald-dot'
+                                        : goalPres()?.indicatorTone === 'amber'
+                                          ? 'flow-runtime-dot'
+                                          : 'flow-monochrome-dot',
+                                    ]}
+                                    aria-hidden="true"
+                                  />
                                 </Show>
-                                <span class="flow-pill">
-                                  {isDecision() ? 'Decision' : runtimeKindLabel(item().kind)}
+                                <span
+                                  class={[
+                                    'flow-pill',
+                                    {
+                                      'is-verified': goalPres()?.variant === 'verified',
+                                      'is-warn':
+                                        goalPres()?.variant === 'blocked' || goalPres()?.variant === 'exhausted',
+                                    },
+                                  ]}
+                                >
+                                  {isGoal()
+                                    ? goalPres()?.badgeLabel ?? 'Goal'
+                                    : isDecision()
+                                      ? 'Decision'
+                                      : runtimeKindLabel(item().kind)}
                                 </span>
+                                <Show when={isGoal() && item().goalProgress}>
+                                  {(prog) => <span class="flow-pill is-muted">{prog()}</span>}
+                                </Show>
                                 <Show when={item().projectName}>
                                   <span>{item().projectName}</span>
                                 </Show>
@@ -1246,247 +1309,432 @@ export function FlowSurface(props: FlowSurfaceProps) {
                               </div>
 
                               <Show
-                                when={isDecision()}
+                                when={isGoal()}
                                 fallback={
-                                  /* Host-owned runtime approval / plan / question / hold */
-                                  <>
-                                    <h2 class="flow-card-title">{item().title || plainTitle(item().sessionTitle)}</h2>
-                                    <div class="flow-card-session">{plainTitle(item().sessionTitle)}</div>
+                                  <Show
+                                    when={isDecision()}
+                                    fallback={
+                                      /* Host-owned runtime approval / plan / question / hold */
+                                      <>
+                                        <h2 class="flow-card-title">{item().title || plainTitle(item().sessionTitle)}</h2>
+                                        <div class="flow-card-session">{plainTitle(item().sessionTitle)}</div>
+                                        <Show
+                                          when={isPendingKind()}
+                                          fallback={
+                                            <>
+                                              <p class="flow-card-summary">{item().summary}</p>
+                                              <div class="flow-dec-actions">
+                                                <button
+                                                  type="button"
+                                                  class="flow-primary-btn"
+                                                  onClick={() => props.onOpenThread(item().sessionId)}
+                                                >
+                                                  Open thread
+                                                </button>
+                                              </div>
+                                            </>
+                                          }
+                                        >
+                                          <Show
+                                            when={keyedPendingItem().length > 0}
+                                            fallback={
+                                              <>
+                                                <Show when={item().summary}>
+                                                  <p class="flow-card-summary">{item().summary}</p>
+                                                </Show>
+                                                <div class="flow-banner" role="status">
+                                                  <span>
+                                                    {loadingLive() || !props.connected
+                                                      ? 'Loading fresh request details…'
+                                                      : fetchedLive()?.error || 'Open thread to inspect and respond.'}
+                                                  </span>
+                                                  <button
+                                                    type="button"
+                                                    class="flow-quiet-btn"
+                                                    onClick={() => props.onOpenThread(item().sessionId)}
+                                                  >
+                                                    Open thread
+                                                  </button>
+                                                </div>
+                                              </>
+                                            }
+                                          >
+                                            <div class="flow-runtime-body">
+                                              <For each={keyedPendingItem()} keyed={(entry) => entry.key}>
+                                                {(entry) => (
+                                                  <PendingCard
+                                                    sessionId={entry().item.sessionId}
+                                                    request={entry().request}
+                                                    mode="triage"
+                                                    cwd={entry().cwd}
+                                                    armed={armed() && props.connected}
+                                                    titleRef={(el) => (titleEl = el)}
+                                                    onOutcome={(outcome, label) => {
+                                                      setAnchoredOutcome({
+                                                        itemId: entry().item.id,
+                                                        sessionId: entry().item.sessionId,
+                                                        sessionTitle: plainTitle(entry().item.sessionTitle),
+                                                        outcome,
+                                                        label,
+                                                      });
+                                                      void refreshFlow(props.artifacts);
+                                                    }}
+                                                  />
+                                                )}
+                                              </For>
+                                            </div>
+                                          </Show>
+                                        </Show>
+                                      </>
+                                    }
+                                  >
+                                    {/* Agent-authored structured Decision (strictly monochrome, revision-keyed) */}
                                     <Show
-                                      when={isPendingKind()}
+                                      when={focusedDecisionKey()}
+                                      keyed
                                       fallback={
                                         <>
-                                          <p class="flow-card-summary">{item().summary}</p>
-                                          <div class="flow-dec-actions">
-                                            <button
-                                              type="button"
-                                              class="flow-primary-btn"
-                                              onClick={() => props.onOpenThread(item().sessionId)}
-                                            >
-                                              Open thread
-                                            </button>
-                                          </div>
-                                        </>
-                                      }
-                                    >
-                                      <Show
-                                        when={keyedPendingItem().length > 0}
-                                        fallback={
-                                          <>
-                                            <Show when={item().summary}>
-                                              <p class="flow-card-summary">{item().summary}</p>
-                                            </Show>
+                                          <h2 class="flow-card-title">{item().title}</h2>
+                                          <Show when={focusedDecisionRevisionMismatch()}>
                                             <div class="flow-banner" role="status">
-                                              <span>
-                                                {loadingLive() || !props.connected
-                                                  ? 'Loading fresh request details…'
-                                                  : fetchedLive()?.error || 'Open thread to inspect and respond.'}
-                                              </span>
+                                              <span>Syncing latest decision revision…</span>
                                               <button
                                                 type="button"
                                                 class="flow-quiet-btn"
+                                                onClick={() => void refreshFlow(props.artifacts)}
+                                              >
+                                                Refresh
+                                              </button>
+                                            </div>
+                                          </Show>
+                                          <Show when={item().summary}>
+                                            <p class="flow-card-summary">{item().summary}</p>
+                                          </Show>
+                                          <Show when={item().sessionId}>
+                                            <div class="flow-dec-actions">
+                                              <button
+                                                type="button"
+                                                class="flow-primary-btn"
                                                 onClick={() => props.onOpenThread(item().sessionId)}
                                               >
                                                 Open thread
                                               </button>
                                             </div>
-                                          </>
-                                        }
-                                      >
-                                        <div class="flow-runtime-body">
-                                          <For each={keyedPendingItem()} keyed={(entry) => entry.key}>
-                                            {(entry) => (
-                                              <PendingCard
-                                                sessionId={entry().item.sessionId}
-                                                request={entry().request}
-                                                mode="triage"
-                                                cwd={entry().cwd}
-                                                armed={armed() && props.connected}
-                                                titleRef={(el) => (titleEl = el)}
-                                                onOutcome={(outcome, label) => {
-                                                  setAnchoredOutcome({
-                                                    itemId: entry().item.id,
-                                                    sessionId: entry().item.sessionId,
-                                                    sessionTitle: plainTitle(entry().item.sessionTitle),
-                                                    outcome,
-                                                    label,
-                                                  });
-                                                  void refreshFlow(props.artifacts);
-                                                }}
-                                              />
-                                            )}
-                                          </For>
-                                        </div>
-                                      </Show>
-                                    </Show>
-                                  </>
-                                }
-                              >
-                                {/* Agent-authored structured Decision (strictly monochrome, revision-keyed) */}
-                                <Show
-                                  when={focusedDecisionKey()}
-                                  keyed
-                                  fallback={
-                                    <>
-                                      <h2 class="flow-card-title">{item().title}</h2>
-                                      <Show when={focusedDecisionRevisionMismatch()}>
-                                        <div class="flow-banner" role="status">
-                                          <span>Syncing latest decision revision…</span>
-                                          <button
-                                            type="button"
-                                            class="flow-quiet-btn"
-                                            onClick={() => void refreshFlow(props.artifacts)}
-                                          >
-                                            Refresh
-                                          </button>
-                                        </div>
-                                      </Show>
-                                      <Show when={item().summary}>
-                                        <p class="flow-card-summary">{item().summary}</p>
-                                      </Show>
-                                      <Show when={item().sessionId}>
-                                        <div class="flow-dec-actions">
-                                          <button
-                                            type="button"
-                                            class="flow-primary-btn"
-                                            onClick={() => props.onOpenThread(item().sessionId)}
-                                          >
-                                            Open thread
-                                          </button>
-                                        </div>
-                                      </Show>
-                                    </>
-                                  }
-                                >
-                                  {(_revKey) => (
-                                    <Show when={focusedDecisionPayload()}>
-                                      {(payload) => (
-                                        <>
-                                          <h2 class="flow-card-title">{payload().question}</h2>
-                                          <Show when={payload().reason}>
-                                            {(reason) => <p class="flow-card-summary">{reason()}</p>}
                                           </Show>
+                                        </>
+                                      }
+                                    >
+                                      {(_revKey) => (
+                                        <Show when={focusedDecisionPayload()}>
+                                          {(payload) => (
+                                            <>
+                                              <h2 class="flow-card-title">{payload().question}</h2>
+                                              <Show when={payload().reason}>
+                                                {(reason) => <p class="flow-card-summary">{reason()}</p>}
+                                              </Show>
 
-                                          <Show when={payload().artifactId}>
-                                            {(compId) => (
-                                              <div class="flow-dec-actions">
-                                                <button
-                                                  type="button"
-                                                  class="flow-quiet-btn"
-                                                  onClick={() => props.onOpenArtifact(compId())}
-                                                >
-                                                  Peek comparison
-                                                </button>
-                                              </div>
-                                            )}
-                                          </Show>
-
-                                          <Show
-                                            when={!focusedDecisionWithdrawn()}
-                                            fallback={
-                                              <div class="flow-dec-withdrawn" role="status">
-                                                <span class="flow-dec-withdrawn-title">Resolved by worker</span>
-                                                <Show when={payload().withdrawnReason}>
-                                                  {(reason) => (
-                                                    <p class="flow-dec-withdrawn-reason">{reason()}</p>
-                                                  )}
-                                                </Show>
-                                              </div>
-                                            }
-                                          >
-                                            <div
-                                              class="flow-dec-options"
-                                              role="radiogroup"
-                                              aria-label={payload().question}
-                                            >
-                                              <For each={payload().options}>
-                                                {(opt) => {
-                                                  const isSelected = createMemo(
-                                                    () => focusedDecisionSelectedOption() === opt.id,
-                                                  );
-                                                  return (
+                                              <Show when={payload().artifactId}>
+                                                {(compId) => (
+                                                  <div class="flow-dec-actions">
                                                     <button
                                                       type="button"
-                                                      role="radio"
-                                                      aria-checked={isSelected() ? 'true' : 'false'}
-                                                      class={['flow-dec-option', { 'is-selected': isSelected() }]}
-                                                      disabled={decBusy()}
-                                                      onClick={() => {
-                                                        const art = focusedDecisionArtifact();
-                                                        if (art) setDecisionDraft(art.id, art.revision, opt.id);
-                                                      }}
+                                                      class="flow-quiet-btn"
+                                                      onClick={() => props.onOpenArtifact(compId())}
                                                     >
-                                                      <span class="flow-dec-radio" aria-hidden="true">
-                                                        <Show when={isSelected()}>
-                                                          <span class="flow-dec-radio-dot" />
-                                                        </Show>
-                                                      </span>
-                                                      <span class="flow-dec-opt-body">
-                                                        <span class="flow-dec-opt-top">
-                                                          <span class="flow-dec-opt-label">{opt.label}</span>
-                                                          <Show when={opt.recommended}>
-                                                            <span class="flow-dec-rec">Recommended</span>
-                                                          </Show>
-                                                        </span>
-                                                        <Show when={opt.description}>
-                                                          {(desc) => (
-                                                            <span class="flow-dec-opt-desc">{desc()}</span>
-                                                          )}
-                                                        </Show>
-                                                      </span>
+                                                      Peek comparison
                                                     </button>
-                                                  );
-                                                }}
-                                              </For>
-                                            </div>
+                                                  </div>
+                                                )}
+                                              </Show>
 
-                                            <input
-                                              type="text"
-                                              class="flow-dec-note"
-                                              placeholder="Optional note for the agent…"
-                                              value={focusedDecisionNote()}
-                                              disabled={decBusy()}
-                                              onInput={(e) => {
-                                                const art = focusedDecisionArtifact();
-                                                if (art) setDecisionNote(art.id, art.revision, e.currentTarget.value);
-                                              }}
-                                              onKeyDown={(e) => {
-                                                if (e.key === 'Enter' && !e.isComposing && props.connected) {
-                                                  e.preventDefault();
-                                                  void handleConfirmDecision();
+                                              <Show
+                                                when={!focusedDecisionWithdrawn()}
+                                                fallback={
+                                                  <div class="flow-dec-withdrawn" role="status">
+                                                    <span class="flow-dec-withdrawn-title">Resolved by worker</span>
+                                                    <Show when={payload().withdrawnReason}>
+                                                      {(reason) => (
+                                                        <p class="flow-dec-withdrawn-reason">{reason()}</p>
+                                                      )}
+                                                    </Show>
+                                                  </div>
                                                 }
-                                              }}
-                                            />
+                                              >
+                                                <div
+                                                  class="flow-dec-options"
+                                                  role="radiogroup"
+                                                  aria-label={payload().question}
+                                                >
+                                                  <For each={payload().options}>
+                                                    {(opt) => {
+                                                      const isSelected = createMemo(
+                                                        () => focusedDecisionSelectedOption() === opt.id,
+                                                      );
+                                                      return (
+                                                        <button
+                                                          type="button"
+                                                          role="radio"
+                                                          aria-checked={isSelected() ? 'true' : 'false'}
+                                                          class={['flow-dec-option', { 'is-selected': isSelected() }]}
+                                                          disabled={decBusy()}
+                                                          onClick={() => {
+                                                            const art = focusedDecisionArtifact();
+                                                            if (art) setDecisionDraft(art.id, art.revision, opt.id);
+                                                          }}
+                                                        >
+                                                          <span class="flow-dec-radio" aria-hidden="true">
+                                                            <Show when={isSelected()}>
+                                                              <span class="flow-dec-radio-dot" />
+                                                            </Show>
+                                                          </span>
+                                                          <span class="flow-dec-opt-body">
+                                                            <span class="flow-dec-opt-top">
+                                                              <span class="flow-dec-opt-label">{opt.label}</span>
+                                                              <Show when={opt.recommended}>
+                                                                <span class="flow-dec-rec">Recommended</span>
+                                                              </Show>
+                                                            </span>
+                                                            <Show when={opt.description}>
+                                                              {(desc) => (
+                                                                <span class="flow-dec-opt-desc">{desc()}</span>
+                                                              )}
+                                                            </Show>
+                                                          </span>
+                                                        </button>
+                                                      );
+                                                    }}
+                                                  </For>
+                                                </div>
 
-                                            <div class="flow-dec-actions">
+                                                <input
+                                                  type="text"
+                                                  class="flow-dec-note"
+                                                  placeholder="Optional note for the agent…"
+                                                  value={focusedDecisionNote()}
+                                                  disabled={decBusy()}
+                                                  onInput={(e) => {
+                                                    const art = focusedDecisionArtifact();
+                                                    if (art) setDecisionNote(art.id, art.revision, e.currentTarget.value);
+                                                  }}
+                                                  onKeyDown={(e) => {
+                                                    if (e.key === 'Enter' && !e.isComposing && props.connected) {
+                                                      e.preventDefault();
+                                                      void handleConfirmDecision();
+                                                    }
+                                                  }}
+                                                />
+
+                                                <div class="flow-dec-actions">
+                                                  <button
+                                                    type="button"
+                                                    class="flow-primary-btn"
+                                                    disabled={
+                                                      decBusy() ||
+                                                      !focusedDecisionSelectedOption() ||
+                                                      !props.connected ||
+                                                      focusedDecisionRevisionMismatch()
+                                                    }
+                                                    onClick={() => void handleConfirmDecision()}
+                                                  >
+                                                    {decBusy() ? 'Saving…' : 'Confirm choice'}
+                                                  </button>
+                                                </div>
+
+                                                <Show when={decError()}>
+                                                  {(msg) => (
+                                                    <div class="flow-banner is-error" role="alert">
+                                                      <span>{msg()}</span>
+                                                    </div>
+                                                  )}
+                                                </Show>
+                                              </Show>
+                                            </>
+                                          )}
+                                        </Show>
+                                      )}
+                                    </Show>
+                                  </Show>
+                                }
+                              >
+                                {/* Host-owned Goal Verdict Card (strictly separated from runtime approval buttons) */}
+                                <div class="flow-goal-body">
+                                  <h2 class="flow-card-title">{item().title || plainTitle(item().sessionTitle)}</h2>
+                                  <div class="flow-card-session">{plainTitle(item().sessionTitle)}</div>
+
+                                  <Show when={item().summary}>
+                                    <p class="flow-card-summary">{item().summary}</p>
+                                  </Show>
+
+                                  <Show when={hasGoalEvidence()}>
+                                    <div class="flow-goal-evidence">
+                                      <Show
+                                        when={
+                                          item().goalCheckCommand ||
+                                          item().goalCheckPassed !== undefined ||
+                                          item().goalCheckOutput
+                                        }
+                                      >
+                                        <div class="flow-goal-evidence-row">
+                                          <span
+                                            class={[
+                                              'flow-goal-badge',
+                                              {
+                                                'is-passed': item().goalCheckPassed === true,
+                                                'is-failed': item().goalCheckPassed === false,
+                                              },
+                                            ]}
+                                          >
+                                            {item().goalCheckPassed === true
+                                              ? 'Check passed'
+                                              : item().goalCheckPassed === false
+                                                ? 'Check failed'
+                                                : 'Check'}
+                                          </span>
+                                          <Show when={item().goalCheckCommand}>
+                                            {(cmd) => <code class="flow-goal-cmd">{cmd()}</code>}
+                                          </Show>
+                                        </div>
+                                        <Show when={item().goalCheckOutput}>
+                                          {(out) => <pre class="flow-goal-output">{out()}</pre>}
+                                        </Show>
+                                      </Show>
+
+                                      <Show when={item().goalAuditVerdict}>
+                                        {(verdict) => (
+                                          <div class="flow-goal-evidence-row">
+                                            <span
+                                              class={[
+                                                'flow-goal-badge',
+                                                {
+                                                  'is-passed': verdict() === 'approved',
+                                                  'is-warn': verdict() === 'changes_required',
+                                                },
+                                              ]}
+                                            >
+                                              {verdict() === 'approved' ? 'Approved' : 'Changes requested'}
+                                            </span>
+                                            <Show when={item().goalAuditBackend}>
+                                              {(audBackend) => (
+                                                <span class="flow-goal-audit-by">
+                                                  Blind review · {backendLabel(audBackend())}
+                                                </span>
+                                              )}
+                                            </Show>
+                                          </div>
+                                        )}
+                                      </Show>
+                                    </div>
+                                  </Show>
+
+                                  <div class="flow-goal-actions">
+                                    <For each={goalPres()?.actions ?? []}>
+                                      {(act) => (
+                                        <Show
+                                          when={act === 'open_diff'}
+                                          fallback={
+                                            <Show
+                                              when={act === 'resume'}
+                                              fallback={
+                                                <Show
+                                                  when={act === 'continue_5'}
+                                                  fallback={
+                                                    <Show
+                                                      when={act === 'stop'}
+                                                      fallback={
+                                                        <button
+                                                          type="button"
+                                                          class="flow-goal-btn"
+                                                          disabled={!item().sessionId}
+                                                          onClick={() => props.onOpenThread(item().sessionId)}
+                                                        >
+                                                          Open Thread
+                                                        </button>
+                                                      }
+                                                    >
+                                                      <button
+                                                        type="button"
+                                                        class="flow-goal-btn is-danger"
+                                                        disabled={goalBusy() || !props.connected || !item().goalId}
+                                                        onClick={() => {
+                                                          const cur = item();
+                                                          void runGoalCardAction(cur, () =>
+                                                            stopGoalById(cur.goalId!, cur.goalRevision),
+                                                          );
+                                                        }}
+                                                      >
+                                                        Stop
+                                                      </button>
+                                                    </Show>
+                                                  }
+                                                >
+                                                  <button
+                                                    type="button"
+                                                    class={[
+                                                      goalPres()?.variant === 'exhausted'
+                                                        ? 'flow-primary-btn'
+                                                        : 'flow-goal-btn',
+                                                    ]}
+                                                    disabled={goalBusy() || !props.connected || !item().goalId}
+                                                    onClick={() => {
+                                                      const cur = item();
+                                                      void runGoalCardAction(cur, () =>
+                                                        updateGoal(cur.goalId!, {
+                                                          addTurns: 5,
+                                                          ...(cur.goalRevision !== undefined
+                                                            ? { expectedRevision: cur.goalRevision }
+                                                            : {}),
+                                                        }),
+                                                      );
+                                                    }}
+                                                  >
+                                                    {goalBusy() ? 'Updating…' : 'Continue +5'}
+                                                  </button>
+                                                </Show>
+                                              }
+                                            >
                                               <button
                                                 type="button"
                                                 class="flow-primary-btn"
-                                                disabled={
-                                                  decBusy() ||
-                                                  !focusedDecisionSelectedOption() ||
-                                                  !props.connected ||
-                                                  focusedDecisionRevisionMismatch()
-                                                }
-                                                onClick={() => void handleConfirmDecision()}
+                                                disabled={goalBusy() || !props.connected || !item().goalId}
+                                                onClick={() => {
+                                                  const cur = item();
+                                                  void runGoalCardAction(cur, () =>
+                                                    resumeGoalById(cur.goalId!, cur.goalRevision),
+                                                  );
+                                                }}
                                               >
-                                                {decBusy() ? 'Saving…' : 'Confirm choice'}
+                                                {goalBusy() ? 'Resuming…' : 'Resume'}
                                               </button>
-                                            </div>
-
-                                            <Show when={decError()}>
-                                              {(msg) => (
-                                                <div class="flow-banner is-error" role="alert">
-                                                  <span>{msg()}</span>
-                                                </div>
-                                              )}
                                             </Show>
-                                          </Show>
-                                        </>
+                                          }
+                                        >
+                                          <button
+                                            type="button"
+                                            class="flow-primary-btn"
+                                            disabled={!item().sessionId}
+                                            onClick={() =>
+                                              props.onPeekProof({
+                                                kind: 'diffs',
+                                                label: 'Changes',
+                                                sessionId: item().sessionId,
+                                              })
+                                            }
+                                          >
+                                            Open Diff
+                                          </button>
+                                        </Show>
                                       )}
-                                    </Show>
-                                  )}
-                                </Show>
+                                    </For>
+                                  </div>
+
+                                  <Show when={goalError()}>
+                                    {(msg) => (
+                                      <div class="flow-banner is-error" role="alert">
+                                        <span>{msg()}</span>
+                                      </div>
+                                    )}
+                                  </Show>
+                                </div>
                               </Show>
                             </article>
                           </div>
@@ -1544,7 +1792,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
         {(item) => (
           <footer class="flow-footer">
             <div class="flow-footer-inner">
-              <Show when={item().proof}>
+              <Show when={item().proof && !(item().kind === 'goal' && item().proof?.kind === 'diffs') ? item().proof : undefined}>
                 {(proof) => (
                   <button
                     type="button"
@@ -1562,7 +1810,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
               >
                 Snooze 15m
               </button>
-              <Show when={item().sessionId}>
+              <Show when={item().sessionId && item().kind !== 'goal'}>
                 <button
                   type="button"
                   class="flow-footer-btn"
