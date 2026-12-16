@@ -1498,7 +1498,64 @@ public enum SkyOverlayView {
             let microBg = mixColor(SIMD4<Float>(1, 1, 1, 0.10), SIMD4<Float>(0.07, 0.07, 0.08, 0.065), light)
 
             if pillContentReveal > 0.04 {
-                if state.voiceModeActive && ambientBlend > 0.5 {
+                if state.desktopPilotActive {
+                    // Dedicated Skydive-style Desktop Pilot controls: Close (`×`), `Space`, and active live pulse dot (`●`)
+                    let closeW: Float = 22
+                    let closeRect = CGRect(x: CGFloat(rightEdge - closeW), y: CGFloat(cy + ch - 33), width: CGFloat(closeW), height: 22)
+                    ctx.addSolidRect(
+                        x: Float(closeRect.minX), y: Float(closeRect.minY), w: closeW, h: 22,
+                        radius: 11, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
+                    )
+                    ctx.drawLine("×", x: Float(closeRect.minX) + 6.5, y: Float(closeRect.minY) + 3.5, role: .medium, sizePt: 12.5, color: pal.skyTextMuted, opacity: 0.92 * pillContentReveal)
+                    if pillContentReveal > 0.5 {
+                        ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .exitDesktopPilotMode, accessibilityLabel: "Exit Desktop Pilot", region: .composer))
+                    }
+                    rightEdge -= (closeW + 6)
+
+                    if ambientBlend > 0.5 {
+                        let spaceLbl = "Space"
+                        let sW = Float(atlas.measureWidth(text: spaceLbl, role: .medium, sizePt: 10.5)) + 16
+                        let sRect = CGRect(x: CGFloat(rightEdge - sW), y: CGFloat(cy + ch - 33), width: CGFloat(sW), height: 22)
+                        ctx.addSolidRect(
+                            x: Float(sRect.minX), y: Float(sRect.minY), w: sW, h: 22,
+                            radius: 11, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
+                        )
+                        ctx.drawLine(spaceLbl, x: Float(sRect.minX) + 8, y: Float(sRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.92 * pillContentReveal)
+                        if pillContentReveal > 0.5 {
+                            ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon, region: .composer))
+                        }
+                        rightEdge -= (sW + 6)
+                    }
+
+                    let pilotLbl = "● Pilot"
+                    let pW = Float(atlas.measureWidth(text: pilotLbl, role: .medium, sizePt: 10.5)) + 16
+                    let pRect = CGRect(x: CGFloat(rightEdge - pW), y: CGFloat(cy + ch - 33), width: CGFloat(pW), height: 22)
+                    let activeFill = mixColor(
+                        SIMD4<Float>(0.24, 0.82, 0.56, 0.22),
+                        SIMD4<Float>(0.10, 0.62, 0.38, 0.14),
+                        light
+                    )
+                    let activeInk = mixColor(
+                        SIMD4<Float>(0.56, 0.96, 0.76, 1.0),
+                        SIMD4<Float>(0.08, 0.52, 0.32, 1.0),
+                        light
+                    )
+                    ctx.addSolidRect(
+                        x: Float(pRect.minX), y: Float(pRect.minY), w: pW, h: 22,
+                        radius: 11, fill: activeFill, border: .zero, borderWidth: 0, opacity: 0.96 * pillContentReveal
+                    )
+                    ctx.drawLine(pilotLbl, x: Float(pRect.minX) + 8, y: Float(pRect.minY) + 4, role: .medium, sizePt: 10.5, color: activeInk, opacity: 0.98 * pillContentReveal)
+                    if pillContentReveal > 0.5 {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: pRect,
+                            action: .toggleDesktopPilotMode,
+                            accessibilityLabel: "Desktop Pilot active",
+                            region: .composer,
+                            semantics: .switchToggle(isOn: true)
+                        ))
+                    }
+                    rightEdge -= (pW + 6)
+                } else if state.voiceModeActive && ambientBlend > 0.5 {
                     // Collapsed Ambient Voice Mode controls: Close (`×`), `Space` (expand full Voice Mode), Mute/Mic toggle
                     let closeW: Float = 22
                     let closeRect = CGRect(x: CGFloat(rightEdge - closeW), y: CGFloat(cy + ch - 33), width: CGFloat(closeW), height: 22)
@@ -1524,6 +1581,25 @@ public enum SkyOverlayView {
                         ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon, region: .composer))
                     }
                     rightEdge -= (sW + 6)
+
+                    let pilotLbl = "Pilot"
+                    let pW = Float(atlas.measureWidth(text: pilotLbl, role: .medium, sizePt: 10.5)) + 16
+                    let pRect = CGRect(x: CGFloat(rightEdge - pW), y: CGFloat(cy + ch - 33), width: CGFloat(pW), height: 22)
+                    ctx.addSolidRect(
+                        x: Float(pRect.minX), y: Float(pRect.minY), w: pW, h: 22,
+                        radius: 11, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
+                    )
+                    ctx.drawLine(pilotLbl, x: Float(pRect.minX) + 8, y: Float(pRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.90 * pillContentReveal)
+                    if pillContentReveal > 0.5 {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: pRect,
+                            action: .toggleDesktopPilotMode,
+                            accessibilityLabel: "Switch to Desktop Pilot",
+                            region: .composer,
+                            semantics: .switchToggle(isOn: false)
+                        ))
+                    }
+                    rightEdge -= (pW + 6)
 
                     if state.voiceModeNeedsMicPermission {
                         let settingsLbl = "Settings"
@@ -1618,6 +1694,25 @@ public enum SkyOverlayView {
                             ctx.hitRegions.append(HitRegion(rectPt: sRect, action: .toggleSpaceSummon, region: .composer))
                         }
                         rightEdge -= (sW + 6)
+
+                        let pilotLbl = "Pilot"
+                        let pW = Float(atlas.measureWidth(text: pilotLbl, role: .medium, sizePt: 10.5)) + 16
+                        let pRect = CGRect(x: CGFloat(rightEdge - pW), y: CGFloat(cy + ch - 33), width: CGFloat(pW), height: 22)
+                        ctx.addSolidRect(
+                            x: Float(pRect.minX), y: Float(pRect.minY), w: pW, h: 22,
+                            radius: 11, fill: microBg, border: .zero, borderWidth: 0, opacity: 0.92 * pillContentReveal
+                        )
+                        ctx.drawLine(pilotLbl, x: Float(pRect.minX) + 8, y: Float(pRect.minY) + 4, role: .medium, sizePt: 10.5, color: pal.skyTextPrimary, opacity: 0.90 * pillContentReveal)
+                        if pillContentReveal > 0.5 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: pRect,
+                                action: .toggleDesktopPilotMode,
+                                accessibilityLabel: "Start Desktop Pilot",
+                                region: .composer,
+                                semantics: .switchToggle(isOn: false)
+                            ))
+                        }
+                        rightEdge -= (pW + 6)
                     } else if expClamped > 0.5 {
                         let cardsLbl = state.skyCardsVisible ? (state.skyDeckFanned ? "Stack" : "Deck") : "Cards"
                         let cW = Float(atlas.measureWidth(text: cardsLbl, role: .medium, sizePt: 10.5)) + 16
@@ -2106,6 +2201,18 @@ public enum SkyOverlayView {
         ambientBlend: Float,
         ambientWhisper: (text: String, isNeedsYou: Bool)? = nil
     ) -> String {
+        if state.desktopPilotActive {
+            if let note = state.composerStatusNote?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !note.isEmpty,
+               state.elapsedTime < state.composerStatusExpiry {
+                return note
+            }
+            let live = state.desktopPilotLiveText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !live.isEmpty {
+                return live
+            }
+            return "Pilot · listening"
+        }
         if state.voiceModeActive && ambientBlend > 0.5 {
             if let err = state.voiceModeErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
                 return err

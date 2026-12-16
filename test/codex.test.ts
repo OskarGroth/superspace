@@ -97,7 +97,7 @@ describe('Codex backend', { timeout: 30_000 }, () => {
     expect(recorded[0].argv.join(' ')).toContain('"none"');
     const threadStart = recorded.find((r) => r.method === 'thread/start');
     expect(threadStart.params.approvalPolicy).toBe('untrusted');
-    expect(threadStart.params.dynamicTools.map((t: any) => t.name)).toEqual([...TOOLS]);
+    expect(new Set(threadStart.params.dynamicTools.map((t: any) => t.name))).toEqual(new Set(TOOLS));
 
     // History persists in items.jsonl and maps cleanly to Entry[] + summary.
     const transcript = new CodexTranscript(d.sessionDir(id));

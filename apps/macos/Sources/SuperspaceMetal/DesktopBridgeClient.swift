@@ -49,7 +49,7 @@ final class DesktopBridgeClient: @unchecked Sendable {
         }
     }
 
-    private let deviceId: String
+    let deviceId: String
     private let explicitStateDir: String?
     private let hostURLProvider: @Sendable () -> URL
     let inspector: DesktopAXInspector
@@ -1021,7 +1021,11 @@ final class DesktopBridgeClient: @unchecked Sendable {
 
         var omittedReasons: [String] = []
         if let screenshotError { omittedReasons.append(screenshotError.code) }
-        if let axError { omittedReasons.append(axError.code) }
+        if let axError {
+            omittedReasons.append(axError.code)
+        } else if includeElements && axFrame == nil {
+            omittedReasons.append("ax_unavailable")
+        }
         if !omittedReasons.isEmpty {
             payload["omittedReason"] = omittedReasons.joined(separator: ",")
         }

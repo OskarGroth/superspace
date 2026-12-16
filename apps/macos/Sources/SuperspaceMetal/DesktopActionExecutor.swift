@@ -18,6 +18,14 @@ struct DesktopSelfImmunitySnapshot: Sendable {
     let visibleStandardWindowFramePt: CGRect?
 }
 
+/// Execution context yielded inside `DesktopActionExecutor.runSerializedLocalMotor(...)` so local
+/// fast-motor actions run on the exact same serialized queue, synthetic tag, physical-yield guard,
+/// and emergency-stop lifecycle as host `desktop_act` RPCs.
+struct DesktopLocalMotorExecutionContext: Sendable {
+    let syntheticTag: Int64
+    let isStillPermitted: @Sendable () -> Bool
+}
+
 /// Async FIFO serial mutex guaranteeing desktop actions never interleave across concurrent RPCs.
 private actor DesktopActionSerialLock {
     private var isLocked: Bool = false
@@ -178,6 +186,17 @@ final class DesktopActionExecutor: @unchecked Sendable {
         }
         ariCursor.hide(animated: false)
         releaseAll()
+    }
+
+    /// Clears any stale latched physical-yield flag from an earlier turn once the cooldown has elapsed
+    /// so Dedicated Desktop Pilot Mode never stays permanently wedged after earlier mouse movement.
+    func clearStalePhysicalYieldFlag() {
+        let status = interruptGuard?.physicalYieldStatus() ?? (yielded: false, cooldownMs: 0)
+        if !status.yielded {
+            lock.withLock {
+                physicalYieldFlagged = false
+            }
+        }
     }
 
     private static func generateSyntheticEventTag() -> Int64 {
@@ -404,6 +423,204 @@ final class DesktopActionExecutor: @unchecked Sendable {
             deadlineUptime: deadlineUptime,
             connectionValid: connectionValid
         )
+    }
+
+    /// Executes an opt-in local fast-motor action batch on the EXACT same FIFO `serialLock` as host
+    /// `desktop_act` RPCs, sharing emergency-stop checks, `allowDesktopMode`, physical-yield
+    /// monitoring, cancellation generation checks, utterance freshness checks, and guaranteed
+    /// `releaseAll()` cleanup on abort.
+    func runSerializedLocalMotor<T>(
+        deadlineUptime: TimeInterval = ProcessInfo.processInfo.systemUptime + 4.0,
+        requireAllowDesktopMode: Bool = true,
+        isStillCurrent: @escaping @Sendable () -> Bool = { true },
+        _ body: (_ context: DesktopLocalMotorExecutionContext) async throws -> T
+    ) async throws -> T {
+        if Task.isCancelled || !isStillCurrent() {
+            throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Local motor action cancelled.")
+        }
+        if ProcessInfo.processInfo.systemUptime > deadlineUptime {
+            throw DesktopAXError(status: 408, code: "rpc_deadline_expired", message: "Local motor deadline expired.")
+        }
+
+        await serialLock.acquire()
+        defer {
+            Task { await serialLock.release() }
+        }
+
+        if Task.isCancelled || !isStillCurrent() {
+            throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Local motor action cancelled while queued.")
+        }
+        if ProcessInfo.processInfo.systemUptime > deadlineUptime {
+            throw DesktopAXError(status: 408, code: "rpc_deadline_expired", message: "Local motor deadline expired while queued.")
+        }
+
+        let (startGen, tag): (UInt64, Int64) = try lock.withLock {
+            if requireAllowDesktopMode && !allowDesktopMode {
+                throw DesktopAXError(status: 403, code: "desktop_mode_disabled", message: "Desktop Mode is disabled locally.")
+            }
+            if stopMachine.isSuspendedForAllGrants {
+                throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Desktop control is suspended by emergency stop.")
+            }
+            return (cancelGeneration, syntheticEventMagicTag)
+        }
+
+        // Honor active physical-yield cooldown instead of clearing it while the user is still driving!
+        try assertNotPhysicallyYielded()
+        try DesktopAXInspector.assertNotSecureInput()
+
+        lock.withLock {
+            desktopPostureExecuting = true
+        }
+
+        defer {
+            let needsCleanup: Bool = lock.withLock {
+                desktopPostureExecuting = false
+                let interrupted = physicalYieldFlagged
+                    || cancelGeneration != startGen
+                    || stopMachine.isSuspendedForAllGrants
+                    || (requireAllowDesktopMode && !allowDesktopMode)
+                return interrupted || Task.isCancelled || !isStillCurrent()
+            }
+            if needsCleanup {
+                releaseAll()
+            }
+        }
+
+        let context = DesktopLocalMotorExecutionContext(
+            syntheticTag: tag,
+            isStillPermitted: { [weak self] in
+                guard let self else { return false }
+                if Task.isCancelled { return false }
+                if !isStillCurrent() { return false }
+                if ProcessInfo.processInfo.systemUptime > deadlineUptime { return false }
+                if DesktopAXInspector.isSecureEventInputActive() { return false }
+                if self.interruptGuard?.physicalYieldStatus().yielded == true { return false }
+                return self.lock.withLock {
+                    (!requireAllowDesktopMode || self.allowDesktopMode)
+                        && !self.physicalYieldFlagged
+                        && self.cancelGeneration == startGen
+                        && !self.stopMachine.isSuspendedForAllGrants
+                }
+            }
+        )
+        return try await body(context)
+    }
+
+    /// Re-verifies right before each local fast-motor input dispatch that the live frontmost app
+    /// STILL matches `expectedPid` (when targeting a specific app), is neither Superspace nor on
+    /// `DesktopTargetDenylist`, has no active physical-yield cooldown, emergency stop, or Secure Event Input,
+    /// and (for keyboard steps) does not have a secure password field focused.
+    func assertLocalMotorTargetSafe(expectedPid: Int32, forKeyboard: Bool) async throws {
+        if lock.withLock({ stopMachine.isSuspendedForAllGrants }) {
+            throw DesktopAXError(status: 409, code: "emergency_stopped", message: "Desktop control is suspended by emergency stop.")
+        }
+        try assertNotPhysicallyYielded()
+        try DesktopAXInspector.assertNotSecureInput()
+        let frontInfo: (pid: Int32, bundleId: String?, appName: String?)? = await MainActor.run {
+            guard let front = DesktopAXInspector.resolveFrontmostApplication() else { return nil }
+            return (front.pid, front.bundleId, front.appName)
+        }
+        guard let info = frontInfo, info.pid > 0 else {
+            throw DesktopAXError(status: 409, code: "no_frontmost_app", message: "No active target application.")
+        }
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        if info.pid == ownPid {
+            throw DesktopAXError(status: 409, code: "self_immunity_blocked", message: "Refused local motor input into Superspace itself.")
+        }
+        if expectedPid > 0 && info.pid != expectedPid {
+            throw DesktopAXError(status: 409, code: "target_changed", message: "Frontmost application changed before local motor dispatch.")
+        }
+        if let reason = DesktopTargetDenylist.denialReason(bundleId: info.bundleId, appName: info.appName) {
+            throw DesktopAXError(status: 403, code: "target_denied", message: reason)
+        }
+        if forKeyboard {
+            try inspector.assertFocusedElementNotSecure(pid: info.pid)
+        }
+    }
+
+    /// Verifies that the topmost visible non-Superspace window covering `pointPt` (Quartz global coords)
+    /// belongs to `expectedPid` and is NOT a denied security overlay (1Password, Keychain, System Settings).
+    func assertPointHitsExpectedApp(pointPt: CGPoint, expectedPid: Int32) -> Bool {
+        let ownPid = ProcessInfo.processInfo.processIdentifier
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for w in list {
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard alpha > 0.01,
+                  let ownerPid = w[kCGWindowOwnerPID as String] as? Int32,
+                  ownerPid > 0, ownerPid != ownPid,
+                  let bounds = w[kCGWindowBounds as String] as? [String: Any],
+                  let x = bounds["X"] as? Double,
+                  let y = bounds["Y"] as? Double,
+                  let bw = bounds["Width"] as? Double,
+                  let bh = bounds["Height"] as? Double,
+                  bw > 2, bh > 2 else { continue }
+            let rect = CGRect(x: x, y: y, width: bw, height: bh)
+            guard rect.contains(pointPt) else { continue }
+            let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            let bid = NSRunningApplication(processIdentifier: ownerPid)?.bundleIdentifier
+            if DesktopTargetDenylist.isDenied(bundleId: bid, appName: ownerName) {
+                return false
+            }
+            return ownerPid == expectedPid
+        }
+        return false
+    }
+
+    /// Shared typing dispatch for the opt-in local fast motor: reuses `DesktopTypingPlanner`,
+    /// `postTaggedTypingStep` (attaching Unicode text strictly to `keyDown`), live target +
+    /// secure-field re-verification, and the exact 15ms double-space period-substitution pause
+    /// while explicitly reporting `.partial` once any step has already been posted.
+    func postTaggedTypingSequenceForLocalMotor(
+        _ text: String,
+        expectedPid: Int32,
+        magicTag: Int64,
+        isStillPermitted: () -> Bool
+    ) async -> DesktopFastStepResult {
+        guard let typingSteps = try? DesktopTypingPlanner.planSteps(text), !typingSteps.isEmpty else {
+            return .failed
+        }
+        guard let eventSource = CGEventSource(stateID: .privateState) else {
+            return .failed
+        }
+        eventSource.userData = magicTag
+
+        var dispatchedCount = 0
+        var prevEndedWithSpace = false
+        for step in typingSteps {
+            guard isStillPermitted() else {
+                return dispatchedCount > 0 ? .partial("Partially typed text") : .failed
+            }
+            do {
+                try await assertLocalMotorTargetSafe(expectedPid: expectedPid, forKeyboard: true)
+            } catch {
+                return dispatchedCount > 0 ? .partial("Partially typed text") : .failed
+            }
+            if case .unicodeChunk(let chunk) = step, prevEndedWithSpace && chunk.hasPrefix(" ") {
+                try? await Task.sleep(nanoseconds: 15_000_000)
+                guard isStillPermitted() else {
+                    return dispatchedCount > 0 ? .partial("Partially typed text") : .failed
+                }
+                do {
+                    try await assertLocalMotorTargetSafe(expectedPid: expectedPid, forKeyboard: true)
+                } catch {
+                    return dispatchedCount > 0 ? .partial("Partially typed text") : .failed
+                }
+            }
+            do {
+                try await postTaggedTypingStep(step, source: eventSource, magicTag: magicTag)
+                dispatchedCount += 1
+            } catch {
+                return dispatchedCount > 0 ? .partial("Partially typed text") : .failed
+            }
+            if case .unicodeChunk(let chunk) = step {
+                prevEndedWithSpace = chunk.hasSuffix(" ")
+            } else {
+                prevEndedWithSpace = false
+            }
+        }
+        return .completed("Typed text")
     }
 
     private func executeSerialized(
@@ -950,9 +1167,6 @@ final class DesktopActionExecutor: @unchecked Sendable {
         }
         let postBudgetSec = min(3.0, remainingRpcSec)
 
-        // Resolve ONE authoritative window ID for PID-only grants before launching parallel capture + AX.
-        let effectivePostWindowId: UInt32? = windowId ?? (pid > 0 && !isDisplayWideScope ? DesktopAXInspector.resolveAuthoritativeWindowID(pid: pid) : nil)
-
         struct PostObserveBundle: @unchecked Sendable {
             let capturedImage: DesktopCapturedImageFile?
             let capFatal: DesktopAXError?
@@ -962,46 +1176,154 @@ final class DesktopActionExecutor: @unchecked Sendable {
             let axCompletedMs: Double
         }
 
-        let postBundle: PostObserveBundle? = await withTaskGroup(of: PostObserveBundle?.self) { group in
-            group.addTask { [self] in
-                async let postCaptureOutcome: (image: DesktopCapturedImageFile?, fatal: DesktopAXError?, completedMs: Double) = {
-                    do {
-                        let img: DesktopCapturedImageFile?
-                        if isDisplayWideScope {
-                            img = try await observer.captureDesktopDisplayImage(
-                                cropRectPt: nil,
-                                minFrameUptime: actionCompletedUptime
-                            )
-                        } else if pid > 0 {
-                            img = try await observer.captureImage(
-                                pid: pid,
-                                windowId: effectivePostWindowId,
-                                bundleId: bundleId,
-                                appName: appName,
-                                cropRectPt: nil,
-                                minFrameUptime: actionCompletedUptime
-                            )
-                        } else {
-                            img = nil
-                        }
-                        return (img, nil, img?.capturedAtMs ?? Date().timeIntervalSince1970 * 1000.0)
-                    } catch let err as DesktopAXError {
-                        let doneMs = Date().timeIntervalSince1970 * 1000.0
-                        if err.code == "secure_input_active" || err.code == "target_denied" {
-                            return (nil, err, doneMs)
-                        }
-                        return (nil, nil, doneMs)
-                    } catch {
-                        return (nil, nil, Date().timeIntervalSince1970 * 1000.0)
-                    }
-                }()
+        // Stardive-style `ElementListSettling`: for mutating UI actions, pause briefly (140 ms) so
+        // fast animations begin, take the post-action capture + AX look, then perform a cheap
+        // image-free AX equality check; if the tree is still mutating, poll up to 3× (150 ms apart,
+        // strictly bounded by `postBudgetSec`) until two consecutive AX lists match.
+        let isNonMutatingTailAction = ["wait", "wait_for_change", "assert_text", "callout", "scripting"]
+            .contains(primaryActionType)
+        let settleInitialDelayNs: UInt64 = isNonMutatingTailAction ? 0 : 140_000_000
+        let settlePollIntervalNs: UInt64 = 150_000_000
+        let maxSettlePolls = 3
 
-                async let postAXOutcome: (unpublished: DesktopAXUnpublishedObservation?, fatal: DesktopAXError?, completedMs: Double) = {
-                    guard pid > 0 else {
-                        return (nil, nil, postObserveStartMs)
+        let imageTracker = DesktopPostObserveImageTracker { path in
+            DesktopObserver.unlinkTempImageIfPresent(path)
+        }
+        let race = DesktopBoundedRace<PostObserveBundle> { winner in
+            if let claimed = winner {
+                imageTracker.claimPath(claimed.capturedImage?.imagePath)
+            } else {
+                imageTracker.closeAndUnlinkUnclaimed()
+            }
+        }
+        let postBundle: PostObserveBundle? = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                race.attach(cont)
+                let timerTask = Task.detached(priority: .userInitiated) {
+                    try? await Task.sleep(nanoseconds: UInt64(postBudgetSec * 1_000_000_000.0))
+                    race.resolve(with: nil)
+                }
+                let workerTask = Task.detached(priority: .userInitiated) { [self] in
+                    // Resolve authoritative window ID inside the bounded race so the entire post-observe
+                    // operation respects `postBudgetSec` strictly.
+                    let effectivePostWindowId: UInt32? = windowId ?? (pid > 0 && !isDisplayWideScope ? DesktopAXInspector.resolveAuthoritativeWindowID(pid: pid) : nil)
+                    if Task.isCancelled {
+                        race.resolve(with: nil)
+                        return
                     }
-                    do {
-                        let ax = try await inspector.observeUnpublishedAsync(
+
+                    func captureOnePostBundle(minUptime: TimeInterval) async -> PostObserveBundle? {
+                        let capTask = Task<(image: DesktopCapturedImageFile?, fatal: DesktopAXError?, completedMs: Double), Never> {
+                            do {
+                                let img: DesktopCapturedImageFile?
+                                if isDisplayWideScope {
+                                    img = try await observer.captureDesktopDisplayImage(
+                                        cropRectPt: nil,
+                                        minFrameUptime: minUptime
+                                    )
+                                } else if pid > 0 {
+                                    img = try await observer.captureImage(
+                                        pid: pid,
+                                        windowId: effectivePostWindowId,
+                                        bundleId: bundleId,
+                                        appName: appName,
+                                        cropRectPt: nil,
+                                        minFrameUptime: minUptime
+                                    )
+                                } else {
+                                    img = nil
+                                }
+                                // Register screenshot ownership IMMEDIATELY upon capture completion (never waiting for AX!).
+                                if let path = img?.imagePath {
+                                    imageTracker.trackNewPath(path)
+                                }
+                                return (img, nil, img?.capturedAtMs ?? Date().timeIntervalSince1970 * 1000.0)
+                            } catch let err as DesktopAXError {
+                                let doneMs = Date().timeIntervalSince1970 * 1000.0
+                                if err.code == "secure_input_active" || err.code == "target_denied" {
+                                    return (nil, err, doneMs)
+                                }
+                                return (nil, nil, doneMs)
+                            } catch {
+                                return (nil, nil, Date().timeIntervalSince1970 * 1000.0)
+                            }
+                        }
+
+                        let axTask = Task<(unpublished: DesktopAXUnpublishedObservation?, fatal: DesktopAXError?, completedMs: Double), Never> {
+                            guard pid > 0 else {
+                                return (nil, nil, postObserveStartMs)
+                            }
+                            do {
+                                let ax = try await inspector.observeUnpublishedAsync(
+                                    grantId: grantId,
+                                    pid: pid,
+                                    windowId: effectivePostWindowId,
+                                    deviceId: deviceId,
+                                    bundleId: bundleId,
+                                    appName: appName,
+                                    scaleFactor: 2.0
+                                )
+                                return (ax, nil, Date().timeIntervalSince1970 * 1000.0)
+                            } catch let err as DesktopAXError {
+                                let doneMs = Date().timeIntervalSince1970 * 1000.0
+                                if err.code == "secure_input_active" || err.code == "target_denied" {
+                                    return (nil, err, doneMs)
+                                }
+                                return (nil, nil, doneMs)
+                            } catch {
+                                return (nil, nil, Date().timeIntervalSince1970 * 1000.0)
+                            }
+                        }
+
+                        let (cRes, aRes) = await withTaskCancellationHandler {
+                            let c = await capTask.value
+                            let a = await axTask.value
+                            return (c, a)
+                        } onCancel: {
+                            capTask.cancel()
+                            axTask.cancel()
+                        }
+                        if Task.isCancelled {
+                            imageTracker.closeAndUnlinkUnclaimed()
+                            return nil
+                        }
+                        return PostObserveBundle(
+                            capturedImage: cRes.image,
+                            capFatal: cRes.fatal,
+                            capCompletedMs: cRes.completedMs,
+                            axUnpublished: aRes.unpublished,
+                            axFatal: aRes.fatal,
+                            axCompletedMs: aRes.completedMs
+                        )
+                    }
+
+                    if settleInitialDelayNs > 0 && postBudgetSec >= 0.45 {
+                        try? await Task.sleep(nanoseconds: settleInitialDelayNs)
+                        if Task.isCancelled {
+                            race.resolve(with: nil)
+                            return
+                        }
+                    }
+
+                    guard var latestBundle = await captureOnePostBundle(minUptime: actionCompletedUptime) else {
+                        race.resolve(with: nil)
+                        return
+                    }
+
+                    // Fast-path AX-equality settling (only when mutating + pid-scoped + non-fatal + budget allows).
+                    if !isNonMutatingTailAction,
+                       pid > 0,
+                       latestBundle.capFatal == nil,
+                       latestBundle.axFatal == nil,
+                       let initialAX = latestBundle.axUnpublished,
+                       postBudgetSec >= 0.60 {
+                        let settleDeadlineUptime = ProcessInfo.processInfo.systemUptime + min(1.05, postBudgetSec - 0.30)
+                        var previousSig = DesktopElementSettling.signature(of: initialAX.elements)
+
+                        // Cheap image-free stability check: if unchanged right away, we're settled with zero extra screenshot!
+                        if ProcessInfo.processInfo.systemUptime < settleDeadlineUptime,
+                           !Task.isCancelled,
+                           let checkAX = try? await inspector.observeUnpublishedAsync(
                             grantId: grantId,
                             pid: pid,
                             windowId: effectivePostWindowId,
@@ -1009,40 +1331,45 @@ final class DesktopActionExecutor: @unchecked Sendable {
                             bundleId: bundleId,
                             appName: appName,
                             scaleFactor: 2.0
-                        )
-                        return (ax, nil, Date().timeIntervalSince1970 * 1000.0)
-                    } catch let err as DesktopAXError {
-                        let doneMs = Date().timeIntervalSince1970 * 1000.0
-                        if err.code == "secure_input_active" || err.code == "target_denied" {
-                            return (nil, err, doneMs)
+                           ) {
+                            var currentSig = DesktopElementSettling.signature(of: checkAX.elements)
+                            if currentSig != previousSig {
+                                previousSig = currentSig
+                                for _ in 0..<maxSettlePolls {
+                                    if Task.isCancelled || ProcessInfo.processInfo.systemUptime >= settleDeadlineUptime {
+                                        break
+                                    }
+                                    try? await Task.sleep(nanoseconds: settlePollIntervalNs)
+                                    if Task.isCancelled { break }
+                                    let pollMinUptime = ProcessInfo.processInfo.systemUptime - 0.02
+                                    guard let nextBundle = await captureOnePostBundle(minUptime: pollMinUptime) else {
+                                        break
+                                    }
+                                    latestBundle = nextBundle
+                                    if latestBundle.capFatal != nil || latestBundle.axFatal != nil {
+                                        break
+                                    }
+                                    guard let nextAX = latestBundle.axUnpublished else { break }
+                                    currentSig = DesktopElementSettling.signature(of: nextAX.elements)
+                                    if currentSig == previousSig {
+                                        break
+                                    }
+                                    previousSig = currentSig
+                                }
+                            }
                         }
-                        return (nil, nil, doneMs)
-                    } catch {
-                        return (nil, nil, Date().timeIntervalSince1970 * 1000.0)
                     }
-                }()
 
-                let (cRes, aRes) = await (postCaptureOutcome, postAXOutcome)
-                if Task.isCancelled {
-                    DesktopObserver.unlinkTempImageIfPresent(cRes.image?.imagePath)
-                    return nil
+                    if Task.isCancelled {
+                        race.resolve(with: nil)
+                        return
+                    }
+                    race.resolve(with: latestBundle)
                 }
-                return PostObserveBundle(
-                    capturedImage: cRes.image,
-                    capFatal: cRes.fatal,
-                    capCompletedMs: cRes.completedMs,
-                    axUnpublished: aRes.unpublished,
-                    axFatal: aRes.fatal,
-                    axCompletedMs: aRes.completedMs
-                )
+                race.setTasks(worker: workerTask, timer: timerTask)
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(postBudgetSec * 1_000_000_000.0))
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+        } onCancel: {
+            race.resolve(with: nil)
         }
 
         guard let postBundle else {
@@ -1111,7 +1438,7 @@ final class DesktopActionExecutor: @unchecked Sendable {
                 displayTimeMs: postBundle.capCompletedMs,
                 deviceId: deviceId,
                 pid: pid,
-                windowId: img.windowId ?? effectivePostWindowId,
+                windowId: img.windowId ?? windowId,
                 axRevision: 0,
                 scaleFactor: img.scaleFactor
             )
@@ -2295,8 +2622,8 @@ final class DesktopActionExecutor: @unchecked Sendable {
     private func assertFrontmostAppSafeForKeyboard() async throws -> Int32 {
         try DesktopAXInspector.assertNotSecureInput()
         let frontInfo: (pid: Int32, bundleId: String?, appName: String?)? = await MainActor.run {
-            guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-            return (front.processIdentifier, front.bundleIdentifier, front.localizedName)
+            guard let front = DesktopAXInspector.resolveFrontmostApplication() else { return nil }
+            return (front.pid, front.bundleId, front.appName)
         }
         guard let info = frontInfo, info.pid > 0 else {
             throw DesktopAXError(status: 409, code: "no_frontmost_app", message: "No active target application for keyboard input.")

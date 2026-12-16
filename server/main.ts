@@ -2127,6 +2127,96 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       throw err;
     }
   }
+  // 3-Stage FastCU relay (BiencWhen 22.7M gate + post-trained Valen-2B /v1/decisions & /v1/systemone).
+  // Strictly localhost/Tailscale paired-client auth -> loopback-only sidecar (`fastcu-service.json`, 0600).
+  if (
+    parts[1] === 'desktop'
+    && parts[2] === 'fast-cu'
+    && parts.length === 4
+    && (parts[3] === 'screen' || parts[3] === 'step' || parts[3] === 'audio' || parts[3] === 'vision')
+  ) {
+    const endpoint = parts[3];
+    const bodyLimit = endpoint === 'vision' ? 1_500_000 : endpoint === 'screen' ? 512 * 1024 : 256 * 1024;
+    const fastBody = await readPairedDesktopRemoteJson(req, bodyLimit);
+    if (!fastBody || typeof fastBody !== 'object') {
+      return json(res, { ok: false, error: 'Invalid fast-cu payload.' }, 400);
+    }
+
+    const resolveLoopbackFastCU = async (): Promise<{ baseUrl: string; token: string } | null> => {
+      const validateLoopbackBase = (rawUrl: unknown, rawToken: unknown): { baseUrl: string; token: string } | null => {
+        if (typeof rawUrl !== 'string' || typeof rawToken !== 'string') return null;
+        const token = rawToken.trim();
+        if (!token) return null;
+        try {
+          const u = new URL(rawUrl.trim());
+          if (u.protocol !== 'http:') return null;
+          if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost' && u.hostname !== '[::1]') return null;
+          return { baseUrl: `${u.protocol}//${u.host}`, token };
+        } catch {
+          return null;
+        }
+      };
+
+      const fromEnv = validateLoopbackBase(process.env.SUPERSPACE_FASTCU_URL, process.env.SUPERSPACE_FASTCU_TOKEN);
+      if (fromEnv) return fromEnv;
+
+      const discoveryFile = join(STATE_DIR, 'fastcu-service.json');
+      try {
+        const st = statSync(discoveryFile);
+        if (!st.isFile() || (st.mode & 0o077) !== 0) return null;
+        const parsed = JSON.parse(await readFile(discoveryFile, 'utf8'));
+        return validateLoopbackBase(parsed?.url, parsed?.token);
+      } catch {
+        return null;
+      }
+    };
+
+    const fastCfg = await resolveLoopbackFastCU();
+    if (!fastCfg) {
+      return json(res, { ok: false, error: 'fastcu_service_not_running' }, 503);
+    }
+
+    const t0 = Date.now();
+    try {
+      const upstream = await fetch(`${fastCfg.baseUrl}/v1/${endpoint}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${fastCfg.token}`,
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(endpoint === 'vision' ? 5000 : 4000),
+        body: JSON.stringify(fastBody),
+      });
+      if (!upstream.ok) {
+        return json(res, { ok: false, error: `fastcu_upstream_http_${upstream.status}` }, 502);
+      }
+      const data = (await upstream.json()) as Record<string, unknown>;
+      const elapsedMs = Date.now() - t0;
+      if (
+        endpoint === 'step'
+        || endpoint === 'vision'
+        || (endpoint === 'audio' && typeof data.action === 'string' && !data.action.startsWith('@'))
+      ) {
+        oplog('desktop-fast-cu', {
+          endpoint,
+          action: endpoint === 'vision'
+            ? (data.found ? 'vision_bbox' : 'vision_miss')
+            : (typeof data.action === 'string' ? data.action.slice(0, 48) : 'unknown'),
+          stage: endpoint === 'vision' ? 'valen_vision' : (typeof data.stage === 'string' ? data.stage : 'unknown'),
+          firedMid: Boolean(data.firedMid),
+          earlybirdMs: typeof data.earlybirdMs === 'number' ? data.earlybirdMs : 0,
+          biencMs: typeof data.biencMs === 'number' ? data.biencMs : 0,
+          valenMs: typeof data.valenMs === 'number' ? data.valenMs : 0,
+          elapsedMs,
+          by: contextOf(req).by,
+        });
+      }
+      return json(res, { ok: true, ...data, proxyElapsedMs: elapsedMs });
+    } catch {
+      return json(res, { ok: false, error: 'fastcu_service_unreachable' }, 503);
+    }
+  }
   // Dedicated device-bound Tailscale/localhost remote desktop execution channel (NEVER clientDevices.ts broadcast!).
   if (parts[1] === 'desktop' && parts[2] === 'remote' && parts.length === 4) {
     const action = parts[3];
@@ -4979,6 +5069,52 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       return json(res, { deviceId, lease: desktopGrants.getPointerLease(deviceId) ?? null });
     }
     return json(res, { leases: desktopGrants.listPointerLeases() });
+  }
+  if (parts[1] === 'desktop' && parts[2] === 'fast-cu' && parts[3] === 'health' && parts.length === 4) {
+    if (!matches(SECRET, req.headers['x-superspace-key'])) {
+      return json(res, { error: 'This browser isn’t paired with Superspace yet' }, 401);
+    }
+    const validateLoopbackBase = (rawUrl: unknown, rawToken: unknown): { baseUrl: string; token: string } | null => {
+      if (typeof rawUrl !== 'string' || typeof rawToken !== 'string') return null;
+      const token = rawToken.trim();
+      if (!token) return null;
+      try {
+        const u = new URL(rawUrl.trim());
+        if (u.protocol !== 'http:') return null;
+        if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost' && u.hostname !== '[::1]') return null;
+        return { baseUrl: `${u.protocol}//${u.host}`, token };
+      } catch {
+        return null;
+      }
+    };
+    let fastCfg = validateLoopbackBase(process.env.SUPERSPACE_FASTCU_URL, process.env.SUPERSPACE_FASTCU_TOKEN);
+    if (!fastCfg) {
+      const discoveryFile = join(STATE_DIR, 'fastcu-service.json');
+      try {
+        const st = statSync(discoveryFile);
+        if (st.isFile() && (st.mode & 0o077) === 0) {
+          const parsed = JSON.parse(await readFile(discoveryFile, 'utf8'));
+          fastCfg = validateLoopbackBase(parsed?.url, parsed?.token);
+        }
+      } catch {}
+    }
+    if (!fastCfg) {
+      return json(res, { ok: false, error: 'fastcu_service_not_running' }, 503);
+    }
+    try {
+      const upstream = await fetch(`${fastCfg.baseUrl}/health`, {
+        method: 'GET',
+        redirect: 'error',
+        signal: AbortSignal.timeout(2000),
+      });
+      if (!upstream.ok) {
+        return json(res, { ok: false, error: `fastcu_upstream_http_${upstream.status}` }, 503);
+      }
+      const data = (await upstream.json()) as Record<string, unknown>;
+      return json(res, { ok: true, fastcuReady: data.status === 'ok', ...data });
+    } catch {
+      return json(res, { ok: false, error: 'fastcu_service_unreachable' }, 503);
+    }
   }
   if (parts[1] === 'desktop' && parts[2] === 'status' && parts.length === 3) {
     if (!matches(SECRET, req.headers['x-superspace-key'])) {

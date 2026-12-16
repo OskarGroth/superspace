@@ -1029,7 +1029,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.turnCheckpoints = []
             s.pendingRequests = []
             s.questionDraftAnswers = [:]
-            s.activePermissionMode = "default"
+            s.activePermissionMode = s.defaultPermissionMode
             s.sessionChanges = nil
             s.sessionChangesLoadedSource = nil
             s.selectedDiffFilePath = nil
@@ -1507,7 +1507,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.turnCheckpoints = []
         s.pendingRequests = []
         s.questionDraftAnswers = [:]
-        s.activePermissionMode = "default"
+        s.activePermissionMode = s.defaultPermissionMode
         if sessionId.hasPrefix("offline-") {
             s.restoreOfflineFallbackEntries(for: sessionId)
         } else {
@@ -2210,10 +2210,18 @@ public final class SuperspaceClient: @unchecked Sendable {
                 return ProfileOptionModel(name: name, ready: ready, reason: reason, login: login)
             }
 
+            let defaultPermMode = (obj["defaultPermissionMode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let model = StartOptionsModel(folders: folders, backends: backends, profiles: profiles)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
                 s.startOptions = model
+                if let dm = defaultPermMode, !dm.isEmpty {
+                    s.defaultPermissionMode = dm
+                    if !s.newSessionSheet.isOpen,
+                       let idx = s.newSessionSheet.modes.firstIndex(where: { $0.id == dm }) {
+                        s.newSessionSheet.selectedModeIndex = idx
+                    }
+                }
                 if s.newSessionSheet.isOpen {
                     for f in folders where !s.newSessionSheet.folders.contains(f) {
                         s.newSessionSheet.folders.append(f)
@@ -2620,6 +2628,39 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
             cleanupOnMain(note: "Switch failed: host unreachable")
             return (false, "Host unreachable")
+        }
+    }
+
+    /// Updates the host's default permission mode for all new sessions (`POST /api/settings/default-mode`).
+    public func setDefaultPermissionMode(mode: String) {
+        guard !offlineOnly else { return }
+        let expectedHostGen = currentHostSwitchGen
+        Task { [weak self] in
+            guard let self else { return }
+            if self.verifiedSecret == nil {
+                await self.verifyPairingSecret()
+            }
+            guard let url = URL(string: "/api/settings/default-mode", relativeTo: self.baseURL) else { return }
+            let req = self.makeAuthenticatedPost(url: url, body: ["permissionMode": mode])
+            do {
+                let (data, resp) = try await self.session.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(status) {
+                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    let persisted = (obj?["defaultPermissionMode"] as? String) ?? mode
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
+                        s.defaultPermissionMode = persisted
+                        if !s.newSessionSheet.isOpen,
+                           let idx = s.newSessionSheet.modes.firstIndex(where: { $0.id == persisted }) {
+                            s.newSessionSheet.selectedModeIndex = idx
+                        }
+                        s.markDirty()
+                    }
+                }
+            } catch {
+                // Best-effort host default sync
+            }
         }
     }
 

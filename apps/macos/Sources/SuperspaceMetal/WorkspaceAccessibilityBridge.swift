@@ -1078,6 +1078,10 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "enter-voice-mode", title: explicit ?? "Start Voice Mode", approvalSnapshot: nil)
         case .exitVoiceMode:
             return ButtonDescriptor(key: "exit-voice-mode", title: explicit ?? "Exit Voice Mode", approvalSnapshot: nil)
+        case .toggleDesktopPilotMode:
+            return ButtonDescriptor(key: "toggle-desktop-pilot", title: explicit ?? (state.desktopPilotActive ? "Exit Desktop Pilot" : "Start Desktop Pilot"), approvalSnapshot: nil)
+        case .exitDesktopPilotMode:
+            return ButtonDescriptor(key: "exit-desktop-pilot", title: explicit ?? "Exit Desktop Pilot", approvalSnapshot: nil)
         case .voiceModeToggleMute:
             return ButtonDescriptor(key: "voice-mode-mute", title: explicit ?? (state.voiceModeMuted ? "Unmute Microphone" : "Mute Microphone"), approvalSnapshot: nil)
         case .voiceModeOrbTap:
@@ -1436,6 +1440,7 @@ final class WorkspaceAccessibilityBridge {
         case .openSettingsCategory(let cat): return "Settings · \(cat.label)"
         case .toggleVoice: return "Toggle Voice"
         case .toggleVoiceMode: return "Voice Mode"
+        case .toggleDesktopPilotMode: return "Desktop Pilot"
         case .retryOutbox: return "Retry Outbox"
         case .loadChatStressTest: return "Load Chat Stress Test"
         case .toggleOSPlane: return "Toggle OS Space Mode"

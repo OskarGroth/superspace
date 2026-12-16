@@ -119,10 +119,17 @@ describe('Permission modes (Super default & security invariants)', () => {
     expect(superArgs.some((a) => a.includes('"/state"="none"'))).toBe(true);
     expect(superArgs.some((a) => a.includes('"/plist"="read"'))).toBe(true);
     expect(superArgs).toContain('permissions.superspace_super.network.enabled=true');
+    // All 3 Superspace profile aliases are defined with the active mode's Seatbelt bounds so
+    // resuming a thread after mode switches never fails with "undefined profile".
+    expect(superArgs.some((a) => a.startsWith('permissions.superspace.filesystem='))).toBe(true);
+    expect(superArgs.some((a) => a.startsWith('permissions.superspace_ro.filesystem='))).toBe(true);
 
     const planArgs = codexGuardConfigArgs('plan', ['/state'], ['/plist']);
     expect(planArgs).toContain('default_permissions="superspace_ro"');
     expect(planArgs.some((a) => a.includes('network.enabled=true'))).toBe(false);
+    // In plan mode, even the `superspace_super` alias stays strictly read-only (`:root="read"`).
+    expect(planArgs.some((a) => a.startsWith('permissions.superspace_super.filesystem=') && a.includes('":root"="read"'))).toBe(true);
+    expect(planArgs.some((a) => a.includes('":root"="write"'))).toBe(false);
   });
 
   it('classifies ACP permissions strictly: only unambiguous allow_once executable calls auto-approve, never questions or allow_always', () => {

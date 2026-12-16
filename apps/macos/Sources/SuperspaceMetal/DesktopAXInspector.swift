@@ -223,12 +223,79 @@ final class DesktopAXInspector: @unchecked Sendable {
         return (resolvedBundle, resolvedName)
     }
 
+    /// Directly presses a previously observed cached `AXUIElement` in `O(1)` without re-walking the tree
+    /// or moving the user's mouse cursor. Fails closed if the cached entry is missing, disabled, or secure.
+    func pressCachedElement(grantId: String, frameId: String, ref: Int) -> Bool {
+        guard Self.isAccessibilityTrusted(), !Self.isSecureEventInputActive() else { return false }
+        guard let key = DesktopElementCacheKey(grantId: grantId, frameId: frameId) else { return false }
+        guard let entry: CachedElementEntry = lock.withLock({ framesByKey[key]?.byNumber[ref] }) else {
+            return false
+        }
+        let el = entry.element
+        let role = Self.copyStringAttribute(el, kAXRoleAttribute) ?? ""
+        let subrole = Self.copyStringAttribute(el, kAXSubroleAttribute)
+        if DesktopTargetDenylist.isSecureRole(role, subrole: subrole) { return false }
+        if let enabled = Self.copyBoolAttribute(el, kAXEnabledAttribute), !enabled { return false }
+        return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+    }
+
+    /// Reads the live current Quartz bounding rect of a cached `AXUIElement` right before coordinate fallback.
+    func liveRectForCachedElement(grantId: String, frameId: String, ref: Int) -> CGRect? {
+        guard Self.isAccessibilityTrusted() else { return nil }
+        guard let key = DesktopElementCacheKey(grantId: grantId, frameId: frameId) else { return nil }
+        guard let entry: CachedElementEntry = lock.withLock({ framesByKey[key]?.byNumber[ref] }) else {
+            return nil
+        }
+        return Self.copyFrame(entry.element)
+    }
+
     /// Clears all cached AX element frames (e.g., on bridge disconnect or host switch).
     func invalidateAllCachedFrames() {
         lock.withLock {
             frameRingOrder.removeAll()
             framesByKey.removeAll()
         }
+    }
+
+    /// Resolves the true frontmost application's PID, bundle ID, and localized name.
+    /// On macOS 27+, Cryptex apps like Safari can report `processIdentifier == -1` on
+    /// `NSWorkspace.shared.frontmostApplication` even while actively frontmost; when that
+    /// happens, we resolve the real live PID from `CGWindowListCopyWindowInfo`.
+    @MainActor
+    static func resolveFrontmostApplication() -> (pid: Int32, bundleId: String?, appName: String)? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let name = front.localizedName ?? "Desktop"
+        let bid = front.bundleIdentifier
+        if front.processIdentifier > 0 {
+            return (pid: front.processIdentifier, bundleId: bid, appName: name)
+        }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let bidLow = bid?.lowercased()
+        let nameLow = name.lowercased()
+        for w in list {
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            let bounds = w[kCGWindowBounds as String] as? [String: Any]
+            let bw = (bounds?["Width"] as? Double) ?? 0
+            let bh = (bounds?["Height"] as? Double) ?? 0
+            guard layer == 0,
+                  alpha > 0.01,
+                  bw >= 100, bh >= 80,
+                  let ownerPid = w[kCGWindowOwnerPID as String] as? Int32,
+                  ownerPid > 0 else { continue }
+            if let bidLow,
+               let running = NSRunningApplication(processIdentifier: ownerPid),
+               running.bundleIdentifier?.lowercased() == bidLow {
+                return (pid: ownerPid, bundleId: running.bundleIdentifier ?? bid, appName: running.localizedName ?? name)
+            }
+            let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            if !ownerName.isEmpty && ownerName.lowercased() == nameLow {
+                return (pid: ownerPid, bundleId: bid, appName: ownerName)
+            }
+        }
+        return nil
     }
 
     /// Fast, lightweight lookup resolving a single authoritative window ID for a PID-only grant
@@ -450,12 +517,15 @@ final class DesktopAXInspector: @unchecked Sendable {
 
         var collected: [(AXUIElement, DesktopElementSnapshot)] = []
         collected.reserveCapacity(160)
+        var actionableCollected = 0
+        var nonActionableCollected = 0
+        let maxNonActionableCandidates = 80
         var visitedCount = 0
 
         var queue: [(element: AXUIElement, depth: Int)] = [(rootEl, 0)]
         var head = 0
 
-        while head < queue.count && visitedCount < maxVisitedNodes && collected.count < maxCollectedCandidates {
+        while head < queue.count && visitedCount < maxVisitedNodes && actionableCollected < maxCollectedCandidates {
             let current = queue[head]
             head += 1
             visitedCount += 1
@@ -502,8 +572,20 @@ final class DesktopAXInspector: @unchecked Sendable {
                 ) {
                     let isActionable = DesktopElementOrdering.isActionableRole(role)
                     let hasLabel = !snap.name.isEmpty
-                    if isActionable || (Self.staticTextRoles.contains(role) && hasLabel) || (role == "AXImage" && hasLabel) {
+                    let isClickableGroup: Bool = {
+                        guard role == "AXGroup", hasLabel, snap.rect.width >= 20, snap.rect.height >= 20 else { return false }
+                        if let wf = windowFramePt, wf.width > 100, wf.height > 100,
+                           snap.rect.width >= wf.width * 0.85 && snap.rect.height >= wf.height * 0.85 {
+                            return false
+                        }
+                        return Self.supportsPressAction(current.element)
+                    }()
+                    if isActionable || isClickableGroup {
                         collected.append((current.element, snap))
+                        actionableCollected += 1
+                    } else if nonActionableCollected < maxNonActionableCandidates && ((Self.staticTextRoles.contains(role) && hasLabel) || (role == "AXImage" && hasLabel)) {
+                        collected.append((current.element, snap))
+                        nonActionableCollected += 1
                     }
                 }
             }
@@ -1055,6 +1137,16 @@ final class DesktopAXInspector: @unchecked Sendable {
         if let help = (batched != nil ? batched?.help : copyStringAttribute(element, kAXHelpAttribute)), !help.isEmpty {
             return sanitizeLabel(help)
         }
+        // Standard macOS window chrome buttons often leave title/desc empty and expose only AXSubrole.
+        if let sub = (batched != nil ? batched?.subrole : copyStringAttribute(element, kAXSubroleAttribute)), !sub.isEmpty {
+            switch sub {
+            case "AXCloseButton": return "Close"
+            case "AXMinimizeButton": return "Minimize"
+            case "AXFullScreenButton": return "Full Screen"
+            case "AXZoomButton": return "Zoom"
+            default: break
+            }
+        }
         if let titleUI = copyElementAttribute(element, kAXTitleUIElementAttribute) {
             let titleRole = copyStringAttribute(titleUI, kAXRoleAttribute)
             let titleSubrole = copyStringAttribute(titleUI, kAXSubroleAttribute)
@@ -1071,7 +1163,51 @@ final class DesktopAXInspector: @unchecked Sendable {
                 return sanitizeLabel(val)
             }
         }
+        // Web DOM fallback: `<a href><span>Billing</span></a>` or `<button><div>Export</div></button>`
+        // frequently expose empty `AXTitle`/`AXDescription` on the link/button while placing the
+        // human-readable label on a direct non-secure `AXStaticText` child.
+        if DesktopElementOrdering.isActionableRole(role),
+           !editableValueExcludedRoles.contains(role),
+           let kids = (batched?.visibleChildren ?? batched?.children ?? copyChildren(element)),
+           !kids.isEmpty {
+            var parts: [String] = []
+            for child in kids.prefix(4) {
+                let cRole = copyStringAttribute(child, kAXRoleAttribute) ?? ""
+                let cSub = copyStringAttribute(child, kAXSubroleAttribute)
+                if DesktopTargetDenylist.isSecureRole(cRole, subrole: cSub) { continue }
+                if staticTextRoles.contains(cRole) {
+                    if let t = copyStringAttribute(child, kAXValueAttribute) ?? copyStringAttribute(child, kAXTitleAttribute),
+                       !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        parts.append(t.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                } else if cRole == "AXGroup" || cRole == "AXGenericContainer",
+                          let grand = copyChildren(child)?.prefix(2) {
+                    for g in grand {
+                        let gRole = copyStringAttribute(g, kAXRoleAttribute) ?? ""
+                        if staticTextRoles.contains(gRole),
+                           let t = copyStringAttribute(g, kAXValueAttribute) ?? copyStringAttribute(g, kAXTitleAttribute),
+                           !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            parts.append(t.trimmingCharacters(in: .whitespacesAndNewlines))
+                            break
+                        }
+                    }
+                }
+                if parts.count >= 2 { break }
+            }
+            if !parts.isEmpty {
+                return sanitizeLabel(parts.joined(separator: " "))
+            }
+        }
         return ""
+    }
+
+    private static func supportsPressAction(_ element: AXUIElement) -> Bool {
+        var namesRef: CFArray?
+        guard AXUIElementCopyActionNames(element, &namesRef) == .success,
+              let names = namesRef as? [String] else {
+            return false
+        }
+        return names.contains(kAXPressAction) || names.contains("AXConfirm")
     }
 
     private static func sanitizeLabel(_ raw: String) -> String {

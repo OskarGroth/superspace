@@ -74,7 +74,7 @@ public struct NewSessionSheetState {
         selectedProfileIndex: Int = 0,
         backendReadinessById: [String: BackendOptionModel] = [:],
         modes: [(label: String, id: String)] = NewSessionSheetState.defaultModes,
-        selectedModeIndex: Int = 2,
+        selectedModeIndex: Int = 0,
         promptText: String = "",
         errorMessage: String? = nil,
         isSubmitting: Bool = false,
@@ -124,7 +124,7 @@ public struct NewSessionSheetState {
     }
 
     public var selectedModeId: String {
-        guard !modes.isEmpty else { return "default" }
+        guard !modes.isEmpty else { return "super" }
         let idx = max(0, min(modes.count - 1, selectedModeIndex))
         return modes[idx].id
     }

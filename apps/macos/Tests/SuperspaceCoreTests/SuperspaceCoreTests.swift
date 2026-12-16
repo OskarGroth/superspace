@@ -755,8 +755,9 @@ final class SuperspaceCoreTests: XCTestCase {
         let spy = MockWorkspaceHostDelegate()
         let controller = WorkspaceController(state: state, hostDelegate: spy)
 
-        // 1. Safe permission mode cycling strictly cycles default -> acceptEdits -> auto -> plan -> default (NEVER "super")
-        XCTAssertEqual(state.activePermissionMode, "default")
+        // 1. Default session mode starts at "super", while safe keyboard cycling strictly cycles default -> acceptEdits -> auto -> plan -> default (NEVER back into "super")
+        XCTAssertEqual(state.activePermissionMode, "super")
+        state.activePermissionMode = "default"
         let expectedCycle = ["acceptEdits", "auto", "plan", "default", "acceptEdits"]
         for expected in expectedCycle {
             controller.handle(action: .cyclePermissionMode)
@@ -6531,11 +6532,10 @@ final class SuperspaceCoreTests: XCTestCase {
     }
 
     func testSettingsSurfaceViewWideAndNarrowDarkAndLightSearchCategoriesAndZeroOverlap() throws {
-        // 1. Descriptor & cross-category search invariants (honest Active session mode, Advanced isolation, zero ALL-CAPS)
+        // 1. Descriptor & cross-category search invariants (Session mode updates active + default, Advanced isolation, zero ALL-CAPS)
         let activeModeDesc = try XCTUnwrap(SettingsSurfaceView.allDescriptors.first(where: { $0.id == .activeSessionMode }))
-        XCTAssertEqual(activeModeDesc.title, "Active session mode")
-        XCTAssertEqual(activeModeDesc.subtitle, "Applies to the current session only")
-        XCTAssertFalse(activeModeDesc.title.lowercased().contains("default"))
+        XCTAssertEqual(activeModeDesc.title, "Session mode")
+        XCTAssertEqual(activeModeDesc.subtitle, "Applies to this session and all new sessions")
 
         // Diagnostics & debug controls strictly isolated in Advanced
         for cat in SettingsCategory.allCases where cat != .advanced {
@@ -6550,7 +6550,7 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .general, query: "ari").contains(where: { $0.id == .companionEyeColor }))
         XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .general, query: "audition").contains(where: { $0.id == .voicePersona }))
         XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .appearance, query: "120hz").contains(where: { $0.id == .advancedHud }))
-        XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .voice, query: "current session").contains(where: { $0.id == .activeSessionMode }))
+        XCTAssertTrue(SettingsSurfaceView.filteredRows(category: .voice, query: "new sessions").contains(where: { $0.id == .activeSessionMode }))
 
         // Anti-slop Ban #1: no ALL-CAPS titles or category labels
         for cat in SettingsCategory.allCases {

@@ -439,7 +439,7 @@ describe('desktop_request_grant end-to-end (Messaging + Driver + DesktopAgentCon
     const req = await waitFor<PendingRequest>(() => driver.live('s-main')?.pending[0]);
     expect(req.kind).toBe('permission');
     expect(req.toolName).toBe('desktop_request_grant');
-    expect(req.requiresBiometric).toBe(true);
+    expect(req.requiresBiometric).toBe(false);
     expect(req.defaultToNo).toBe(false);
     expect(req.suppressAlwaysAllowRule).toBe(true);
     expect(req.title).toBe('Allow Ari in Safari?');
@@ -447,7 +447,7 @@ describe('desktop_request_grant end-to-end (Messaging + Driver + DesktopAgentCon
     expect(req.decisionReason).toBe('mac-studio · Safari · 10 min');
     expect(req.decisionReason).not.toMatch(/Device:|window #|pid |delegatable/i);
     expect(req.input).toEqual({
-      target: 'Safari — Localhost Preview — Dashboard',
+      target: 'Safari',
       device: 'mac-studio',
       duration: '10 min',
       reason: 'Inspect broken CSS in the preview tab',
@@ -474,9 +474,9 @@ describe('desktop_request_grant end-to-end (Messaging + Driver + DesktopAgentCon
       posture: 'app',
       appName: 'Safari',
       pid: 4201,
-      windowId: 8801,
       grantedBy: 'human',
     });
+    expect(parsed.grant.windowId).toBeUndefined();
     expect(grants.list('s-main')).toHaveLength(1);
 
     // Agent can immediately call desktop_observe with the freshly minted grantId!
@@ -626,7 +626,7 @@ describe('desktop_request_grant end-to-end (Messaging + Driver + DesktopAgentCon
     });
     const req = await waitFor<PendingRequest>(() => driver.live('s-main')?.pending[0]);
     expect(req.defaultToNo).toBe(true);
-    expect(req.requiresBiometric).toBe(true);
+    expect(req.requiresBiometric).toBe(false);
     expect(req.suppressAlwaysAllowRule).toBe(true);
     expect(req.title).toBe('Allow Ari to control mac-studio?');
     expect(req.description).toBe('Arrange two windows side by side');

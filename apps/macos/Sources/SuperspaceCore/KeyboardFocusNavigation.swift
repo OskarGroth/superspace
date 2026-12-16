@@ -243,6 +243,10 @@ public enum KeyboardFocusNavigator {
             return "enter-voice-mode"
         case .exitVoiceMode:
             return "exit-voice-mode"
+        case .toggleDesktopPilotMode:
+            return "toggle-desktop-pilot"
+        case .exitDesktopPilotMode:
+            return "exit-desktop-pilot"
         case .voiceModeToggleMute:
             return "voice-mode-mute"
         case .voiceModeOrbTap:

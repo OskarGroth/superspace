@@ -36,12 +36,15 @@ import {
 } from '../server/agentTools.ts';
 import { Db } from '../server/db.ts';
 import {
+  buildDesktopNowSummary,
   computeAxDiffSummary,
+  isDesktopAxObservationAvailable,
   consumeEphemeralImageFile,
   DesktopAgentController,
   DesktopBridgeServer,
   desktopExecSocketPath,
   DesktopStoryboardStore,
+  formatCompactElementLines,
   MAX_SCRIPTING_OUTPUT_BYTES,
   MAX_STORYBOARD_ENTRIES_PER_SESSION,
   sanitizeDeicticContext,
@@ -3924,5 +3927,167 @@ describe('Embodied Desktop Phase 3: Desktop Posture, PhysicalPointerLease, Depth
       { deviceId: 'mac-idle', sessionId: 's-idle-1', grantId: g1.id, reason: 'lease_expired' },
     ]);
     expect(grants.getPointerLease('mac-idle')).toBeUndefined();
+  });
+
+  it('builds concise now summaries and sanitized compact 1-line AX records for low-token observations', () => {
+    const elements: DesktopElementRef[] = [
+      { n: 1, role: 'AXButton', name: 'Back', x: 20, y: 40, w: 32, h: 24, enabled: true, focused: false },
+      { n: 2, role: 'AXSearchField', name: 'Search\n"Notes"', x: 800, y: 40, w: 200, h: 28, enabled: true, focused: true },
+    ];
+    const now = buildDesktopNowSummary('Notes', elements, '+1 added, -0 removed (+Saved Banner)');
+    expect(now).toContain('Notes (2 controls, focused: #2 Search');
+    expect(now).toContain('+1 added, -0 removed (+Saved Banner)');
+    expect(buildDesktopNowSummary('Notes', undefined, undefined, { axUnavailable: true })).toBe('Notes (AX unavailable)');
+    expect(isDesktopAxObservationAvailable({ includeElements: true, fence: { frameId: 'f1', displayTimeMs: 1, deviceId: 'mac', pid: 1, axRevision: 0, scaleFactor: 2 }, elements: [] })).toBe(false);
+    expect(isDesktopAxObservationAvailable({ includeElements: true, fence: { frameId: 'f1', displayTimeMs: 1, deviceId: 'mac', pid: 1, axRevision: 2, scaleFactor: 2 }, elements: [] })).toBe(true);
+
+    const compact = formatCompactElementLines(elements);
+    expect(compact).toEqual([
+      '1 Button "Back" at 36,52',
+      '2 SearchField "Search \'Notes\'" at 900,54 [focused]',
+    ]);
+  });
+
+  it('observe and act return compact JSON with now/axDiffSummary and never corrupt diff cache when AX is unavailable', async () => {
+    const now = 2_000_000;
+    const grants = new DesktopGrantStore({ allowDesktopMode: false });
+    let observeCall = 0;
+    let actCall = 0;
+
+    const fakeBridge: DesktopBridgeDriver = {
+      connectedClients: () => [
+        {
+          deviceId: 'mac-cua',
+          connectedAt: now,
+          capabilities: { screenRecording: true, accessibility: true, inputMonitoring: true },
+        },
+      ],
+      isConnected: () => true,
+      listTargets: async () => [
+        { deviceId: 'mac-cua', appName: 'Notes', bundleId: 'com.apple.Notes', pid: 500, windowId: 77, windowTitle: 'Q4' },
+      ],
+      observe: async (params: DesktopBridgeObserveParams): Promise<DesktopBridgeObserveResult> => {
+        observeCall += 1;
+        if (observeCall === 1) {
+          return {
+            fence: { frameId: 'fr-1', displayTimeMs: now, deviceId: params.deviceId, pid: 500, windowId: 77, axRevision: 1, scaleFactor: 2 },
+            elements: [
+              { n: 1, role: 'AXButton', name: 'New Note', x: 20, y: 40, w: 80, h: 28, enabled: true },
+              { n: 2, role: 'AXSearchField', name: 'Search', x: 200, y: 40, w: 180, h: 28, enabled: true, focused: true },
+            ],
+          };
+        }
+        if (observeCall === 2) {
+          // Simulate unavailable AX (axRevision: 0, empty elements, omittedReason: 'ax_unavailable')
+          return {
+            fence: { frameId: 'fr-2', displayTimeMs: now + 100, deviceId: params.deviceId, pid: 500, windowId: 77, axRevision: 0, scaleFactor: 2 },
+            elements: [],
+            omittedReason: 'ax_unavailable',
+          };
+        }
+        // Call 3: AX succeeds again with 1 added banner -> diff must compare against Call 1, NOT Call 2!
+        return {
+          fence: { frameId: 'fr-3', displayTimeMs: now + 200, deviceId: params.deviceId, pid: 500, windowId: 77, axRevision: 2, scaleFactor: 2 },
+          elements: [
+            { n: 1, role: 'AXButton', name: 'New Note', x: 20, y: 40, w: 80, h: 28, enabled: true },
+            { n: 2, role: 'AXSearchField', name: 'Search', x: 200, y: 40, w: 180, h: 28, enabled: true, focused: true },
+            { n: 3, role: 'AXStaticText', name: 'Saved Banner', x: 200, y: 90, w: 120, h: 20, enabled: true },
+          ],
+        };
+      },
+      act: async (params: DesktopBridgeActParams): Promise<DesktopBridgeActResult> => {
+        actCall += 1;
+        if (actCall === 1) {
+          // Exact native screenshot-only fallback shape from DesktopActionExecutor:
+          // fence.axRevision === 0 and NO `elements` property on the wire!
+          return {
+            executedCount: params.actions.length,
+            summaries: params.actions.map((a) => a.summary),
+            fence: {
+              frameId: 'fr-act-1',
+              displayTimeMs: now + 300,
+              deviceId: params.deviceId,
+              pid: 500,
+              windowId: 77,
+              axRevision: 0,
+              scaleFactor: 2,
+            },
+          };
+        }
+        // Call 2: genuine empty AX observation (`axRevision >= 1, elements: []`)
+        return {
+          executedCount: params.actions.length,
+          summaries: params.actions.map((a) => a.summary),
+          fence: {
+            frameId: 'fr-act-2',
+            displayTimeMs: now + 400,
+            deviceId: params.deviceId,
+            pid: 500,
+            windowId: 77,
+            axRevision: 4,
+            scaleFactor: 2,
+          },
+          elements: [],
+        };
+      },
+    };
+
+    const controller = new DesktopAgentController({ grants, bridge: fakeBridge, nowFn: () => now });
+    const g = grants.grant({
+      sessionId: 'sess-cua',
+      deviceId: 'mac-cua',
+      posture: 'app',
+      appName: 'Notes',
+      bundleId: 'com.apple.Notes',
+      pid: 500,
+      windowId: 77,
+      now,
+    });
+
+    const obs1 = await controller.observe('sess-cua', { grantId: g.id });
+    expect(obs1.text).not.toContain('\n'); // compact JSON
+    const p1 = JSON.parse(obs1.text);
+    expect(p1.now).toBe('Notes (2 controls, focused: #2 Search)');
+    expect(p1.elements).toHaveLength(2);
+
+    const obs2 = await controller.observe('sess-cua', { grantId: g.id });
+    expect(obs2.text).not.toContain('\n');
+    const p2 = JSON.parse(obs2.text);
+    expect(p2.now).toBe('Notes (AX unavailable)');
+    expect(p2.axDiffSummary).toBeUndefined();
+    const obs2Story = controller.storyboard.list('sess-cua').at(-1);
+    expect(obs2Story?.summary).toBe('Observed Notes (AX unavailable)');
+    expect(obs2Story?.elementCount).toBeUndefined();
+
+    const obs3 = await controller.observe('sess-cua', { grantId: g.id });
+    const p3 = JSON.parse(obs3.text);
+    expect(p3.now).toContain('Notes (3 controls, focused: #2 Search)');
+    expect(p3.axDiffSummary).toContain('+1 added, -0 removed');
+    expect(p3.axDiffSummary).toContain('Saved Banner');
+
+    // act() with native screenshot-only fallback (`axRevision: 0`, omitted `elements`) must report AX unavailable
+    // AND advance the current frame cache to `fr-act-1` (while preserving obs3's AX diff baseline!).
+    const act1 = await controller.act('sess-cua', 'default', {
+      grantId: g.id,
+      frameId: 'fr-3',
+      actions: [{ type: 'el_focus', ref: 2, summary: 'Focus search' }],
+    });
+    expect(act1.text).not.toContain('\n');
+    const pa1 = JSON.parse(act1.text);
+    expect(pa1.now).toBe('Notes (AX unavailable)');
+    expect(pa1.axDiffSummary).toBeUndefined();
+    const act1Story = controller.storyboard.list('sess-cua').at(-1);
+    expect(act1Story?.elementCount).toBeUndefined();
+
+    // Old frame `fr-3` is now retired; fresh fallback frame `fr-act-1` is accepted cleanly,
+    // and genuine empty AX (`axRevision: 4, elements: []`) reports 0 controls + diff against obs3!
+    const act2 = await controller.act('sess-cua', 'default', {
+      grantId: g.id,
+      frameId: 'fr-act-1',
+      actions: [{ type: 'wait', ms: 10, summary: 'Brief pause' }],
+    });
+    const pa2 = JSON.parse(act2.text);
+    expect(pa2.now).toContain('Notes (0 controls)');
+    expect(pa2.axDiffSummary).toContain('-3 removed');
   });
 });

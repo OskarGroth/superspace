@@ -1695,6 +1695,8 @@ public enum HitAction: Equatable {
     case toggleVoice
     case enterVoiceMode
     case exitVoiceMode
+    case toggleDesktopPilotMode
+    case exitDesktopPilotMode
     case voiceModeToggleMute
     case voiceModeOrbTap
     case tapCompanionOrb
@@ -2843,6 +2845,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public var speakingAudioLevel: Float = 0.0
     // Dedicated ChatGPT-style conversational Voice Mode state
     public var voiceModeActive: Bool = false
+    // Dedicated Skydive / OpenDive Desktop Pilot Mode (Earlybird-29M -> BiencWhen -> Valen-2B, zero Ari chat spam)
+    public var desktopPilotActive: Bool = false
+    public var desktopPilotLiveText: String = ""
+    public var desktopPilotLiveGuess: String = ""
     public var voiceModeMuted: Bool = false
     public var voiceModeShowCaptions: Bool = true
     public var voiceModePeekVisible: Bool = false
@@ -2947,7 +2953,8 @@ public final class WorkspaceState: @unchecked Sendable {
     // Live Pending Requests, Permission Mode, Diffs, Terminal, Options & Previews
     public var pendingRequests: [PendingRequestModel] = []
     public var questionDraftAnswers: [String: [String: String]] = [:] // requestId -> [question: selectedLabel]
-    public var activePermissionMode: String = "default"
+    public var defaultPermissionMode: String = "super"
+    public var activePermissionMode: String = "super"
     /// Tracks which diff endpoint currently backs `sessionChanges` so lazy file hunk loads,
     /// refreshes, and late-arriving HTTP responses never mix working-tree (`/changes`) with branch (`/branch`) diffs.
     public enum SessionDiffSource: String, Equatable, Sendable {
@@ -4679,6 +4686,9 @@ public final class WorkspaceState: @unchecked Sendable {
         if livePendingCount > 0 || !pendingRequests.isEmpty {
             return (.needsYou, 0)
         }
+        if desktopPilotActive {
+            return (.listening, voiceAudioLevel)
+        }
         if voiceModeActive {
             if hasLiveVoiceTranscript {
                 return (.listening, voiceAudioLevel)
@@ -4786,6 +4796,9 @@ public final class WorkspaceState: @unchecked Sendable {
             return (displayed == .progressArc) ? beatProg : 0
         }
         if displayed == .listening {
+            if desktopPilotActive {
+                return voiceAudioLevel
+            }
             if hasLiveVoiceTranscript || (voiceRecording && !voiceModeActive) {
                 return voiceAudioLevel
             }
@@ -5708,6 +5721,7 @@ public final class WorkspaceState: @unchecked Sendable {
             || !composerEditor.isEmpty
             || !pendingAttachments.isEmpty
             || !pendingRequests.isEmpty
+            || desktopPilotActive
             || (voiceModeActive ? (hasLiveVoiceTranscript || isSpeakingReply || voiceModeErrorMessage != nil) : voiceRecording)
     }
 
