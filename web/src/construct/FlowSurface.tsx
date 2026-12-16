@@ -65,13 +65,17 @@ import {
   closeWorkItemDetail,
   createWorkItem,
   cycleWorkSelectedRepo,
+  dismissWorkUndoToast,
   findWorkItemById,
   formatWorkLivePresence,
   openWorkDetailInFlow,
   openWorkItemDetail,
+  resolveLiveWorkItemsForView,
   setWorkCaptureOpen,
+  setWorkSelectedRepo,
   toggleWorkCaptureOpen,
   toggleWorkRunningExpanded,
+  undoLastWorkMutation,
   workStore,
   type NowEntry,
 } from '../state/work.ts';
@@ -252,6 +256,16 @@ export function FlowSurface(props: FlowSurfaceProps) {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inEditable = Boolean(target?.closest('input, textarea, select, [contenteditable]'));
+
+      // Shared ⌘Z / Ctrl+Z Undo for optimistic Work mutations across BOTH `Now` (including WorkDetail) and `Milestones`.
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+        if (!inEditable && props.connected && workStore.get().undoToast) {
+          e.preventDefault();
+          void undoLastWorkMutation().catch(() => {});
+        }
+        return;
+      }
+
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === 'Escape') {
@@ -351,19 +365,29 @@ export function FlowSurface(props: FlowSurfaceProps) {
     return 'Activity while you were away';
   });
 
-  // Shared work items (with 0ms optimistic overlays applied) for both `Now` and `Milestones` header repo cycle.
-  const rawWorkItems = createMemo<FlowWorkItem[]>(() => {
-    const st = workUi();
-    if ((st.completedExpanded || st.showDone) && st.workItems) return st.workItems;
-    return snapshot()?.workItems ?? st.workItems ?? [];
-  });
+  // Shared work items (with 0ms optimistic overlays applied):
+  // - `Now` ALWAYS reads fresh live `snapshot().workItems` (never stale cached `includeDone` snapshots).
+  // - `Milestones` overlays live `snapshot().workItems` ahead of cached done items only while `Completed` is expanded.
+  const nowRawWorkItems = createMemo<FlowWorkItem[]>(() =>
+    resolveLiveWorkItemsForView(snapshot()?.workItems, workUi().workItems, { includeDone: false }),
+  );
+
+  const nowSourceWorkItems = createMemo<FlowWorkItem[]>(() =>
+    applyOptimisticWorkOverrides(nowRawWorkItems(), workUi().optimisticOverrides),
+  );
+
+  const milestonesRawWorkItems = createMemo<FlowWorkItem[]>(() =>
+    resolveLiveWorkItemsForView(snapshot()?.workItems, workUi().workItems, {
+      includeDone: workUi().completedExpanded,
+    }),
+  );
 
   const sourceWorkItems = createMemo<FlowWorkItem[]>(() =>
-    applyOptimisticWorkOverrides(rawWorkItems(), workUi().optimisticOverrides),
+    applyOptimisticWorkOverrides(milestonesRawWorkItems(), workUi().optimisticOverrides),
   );
 
   const nowProjection = createMemo(() =>
-    buildNowProjection(snapshot(), sourceWorkItems(), props.now),
+    buildNowProjection(snapshot(), nowSourceWorkItems(), props.now),
   );
 
   const milestonesProjection = createMemo(() =>
@@ -371,6 +395,32 @@ export function FlowSurface(props: FlowSurfaceProps) {
       selectedRepo: workUi().selectedRepo,
       now: props.now,
     }),
+  );
+
+  // Auto-clear any stale `selectedRepo` whenever active repos drop to <= 1 (and `All repos ▾` hides).
+  createEffect(
+    () => milestonesProjection().distinctRepos.length <= 1 && workUi().selectedRepo !== null,
+    (shouldClear) => {
+      if (shouldClear) setWorkSelectedRepo(null);
+    },
+  );
+
+  // Auto-dismiss floating Undo toast after ~5s across BOTH `Now` and `Milestones` (cleanly disposed on change/unmount).
+  createEffect(
+    () => {
+      const toast = workUi().undoToast;
+      return toast ? `${toast.id}:${toast.expiresAt}` : '';
+    },
+    (key) => {
+      if (!key) return;
+      const toast = workStore.get().undoToast;
+      if (!toast) return;
+      const delay = Math.max(0, toast.expiresAt - Date.now());
+      const timer = setTimeout(() => {
+        dismissWorkUndoToast(toast.id);
+      }, delay);
+      return () => clearTimeout(timer);
+    },
   );
 
   const activeRepoFilterLabel = createMemo(() => {
@@ -384,7 +434,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
     if (displayMode() !== 'focus') return undefined;
     const openId = workUi().openWorkId;
     if (!openId) return undefined;
-    return findWorkItemById(sourceWorkItems(), openId);
+    return findWorkItemById(nowSourceWorkItems(), openId);
   });
 
   // Known project folders derived from sessions for Quick Capture repo selector.
@@ -2200,7 +2250,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
                 {(detailItem) => (
                   <WorkDetail
                     item={detailItem()}
-                    allWorkItems={sourceWorkItems()}
+                    allWorkItems={nowSourceWorkItems()}
                     sessions={props.sessions}
                     now={props.now}
                     connected={props.connected}
@@ -2216,6 +2266,31 @@ export function FlowSurface(props: FlowSurfaceProps) {
           </Show>
         </div>
       </div>
+
+      {/* Shared whisper-quiet floating Undo toast for 0ms optimistic Work mutations across `Now` & `Milestones` */}
+      <Show when={workUi().undoToast}>
+        {(toast) => (
+          <div class="work-undo-toast" role="status" aria-live="polite">
+            <span class="work-undo-toast-label">{toast().label}</span>
+            <button
+              type="button"
+              class="work-undo-toast-btn"
+              disabled={!props.connected}
+              onClick={() => void undoLastWorkMutation().catch(() => {})}
+            >
+              Undo
+            </button>
+            <button
+              type="button"
+              class="work-undo-toast-dismiss"
+              aria-label="Dismiss notification"
+              onClick={() => dismissWorkUndoToast(toast().id)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+      </Show>
     </section>
   );
 }

@@ -41,6 +41,7 @@ import {
   launchGoalOnWorkItem,
   openWorkItemDetail,
   promoteSessionToWork,
+  resolveLiveWorkItemsForView,
   resolvePrimaryWorkProofRef,
   resolveSelectedWorkId,
   resolveUnlandedWorktreeTargets,
@@ -2414,5 +2415,193 @@ describe('ADHD-Calm Tasks Redesign (`Now` · `Milestones`) & 1-Dot Color Budget'
     expect(summonTsx).toContain('Tasks · Milestones');
     expect(summonTsx).not.toContain('Flow · Work');
     expect(detailTsx).toContain('<span>Tasks</span>');
+  });
+
+  it('audit regressions: P1 #1/#4/#5 and P2 #8/#9/#10/#11/#12/#14 across Now, Milestones, WorkDetail, Undo, and Light Opal contrast', () => {
+    const now = 90_000_000;
+
+    // P1 #1: Runtime decisions (`approval`, `question`, `plan`) linked to `done` or snoozed tasks MUST NEVER be dropped from `Now`!
+    const doneTask = makeWork({
+      id: 'w-done-linked',
+      title: 'Finished task',
+      status: 'done',
+      derivedState: 'done',
+      milestoneTitle: 'v0.1 Launch',
+    });
+    const snoozedTask = makeWork({
+      id: 'w-snoozed-linked',
+      title: 'Snoozed task',
+      status: 'active',
+      derivedState: 'working',
+      snoozedUntil: now + 600_000,
+    });
+    const runtimeSnap: FlowSnapshot = {
+      generatedAt: now,
+      decisions: [
+        {
+          id: 'appr-on-done',
+          kind: 'approval',
+          sessionId: 's-1',
+          sessionTitle: 'Worker 1',
+          projectName: 'superspace',
+          title: 'Approve rm command',
+          summary: 'Needs approval',
+          revision: '1',
+          createdAt: now - 5_000,
+          workId: 'w-done-linked',
+        },
+        {
+          id: 'quest-on-snoozed',
+          kind: 'question',
+          sessionId: 's-2',
+          sessionTitle: 'Worker 2',
+          projectName: 'superspace',
+          title: 'Clarify API shape',
+          summary: 'Needs answer',
+          revision: '1',
+          createdAt: now - 4_000,
+          workId: 'w-snoozed-linked',
+        },
+        {
+          id: 'plan-on-done',
+          kind: 'plan',
+          sessionId: 's-3',
+          sessionTitle: 'Worker 3',
+          projectName: 'superspace',
+          title: 'Review migration plan',
+          summary: 'Needs plan review',
+          revision: '1',
+          createdAt: now - 3_000,
+          workId: 'w-done-linked',
+        },
+      ],
+      snoozed: [],
+      outcomes: [],
+      needsYouCount: 3,
+      openDecisionCount: 3,
+      workingCount: 0,
+      streams: [],
+      workItems: [doneTask, snoozedTask],
+    };
+    const nowFromLinked = buildNowProjection(runtimeSnap, [doneTask, snoozedTask], now);
+    expect(nowFromLinked.entries.map((e) => e.id)).toEqual(['appr-on-done', 'quest-on-snoozed', 'plan-on-done']);
+    expect(nowFromLinked.entries[0]?.contextLabel).toBe('v0.1 Launch');
+
+    // P1 #4: Expanding then collapsing `Completed` resets `showDone: false`, and `Now` NEVER prefers stale cached items over fresh `flowSnapshot`!
+    invalidateWorkHostContext();
+    const staleCachedActive = makeWork({ id: 'w-live', title: 'Stale title', status: 'active', working: true });
+    const cachedDone = makeWork({ id: 'w-old-done', title: 'Archived-era done', status: 'done', derivedState: 'done' });
+    workStore.update((cur) => ({ ...cur, workItems: [staleCachedActive, cachedDone] }));
+    setWorkCompletedExpanded(true);
+    expect(workStore.get().completedExpanded).toBe(true);
+    expect(workStore.get().showDone).toBe(true);
+    setWorkCompletedExpanded(false);
+    expect(workStore.get().completedExpanded).toBe(false);
+    expect(workStore.get().showDone).toBe(false);
+
+    const freshLiveActive = makeWork({ id: 'w-live', title: 'Fresh snapshot title', status: 'review', derivedState: 'review' });
+    const nowItems = resolveLiveWorkItemsForView([freshLiveActive], workStore.get().workItems, { includeDone: false });
+    expect(nowItems.map((i) => `${i.id}:${i.title}`)).toEqual(['w-live:Fresh snapshot title']);
+    // Even while `Completed` IS expanded, live active items win over stale cached active items while retaining cached done items!
+    const expandedItems = resolveLiveWorkItemsForView([freshLiveActive], workStore.get().workItems, { includeDone: true });
+    expect(expandedItems.map((i) => `${i.id}:${i.title}`)).toEqual([
+      'w-live:Fresh snapshot title',
+      'w-old-done:Archived-era done',
+    ]);
+    invalidateWorkHostContext();
+
+    // P1 #5: `WorkDetail` hides/disables Goal launch controls on `kind === 'milestone'`
+    const msDetail = makeWork({ id: 'ms-no-goal', kind: 'milestone', title: 'Q1 Launch', status: 'active' });
+    const msActions = getWorkDetailActions(msDetail, now);
+    expect(msActions.canRunAsGoal).toBe(false);
+    expect(msActions.canRunAsGoalInWorktree).toBe(false);
+    expect(msActions.canStartGoalOnThread).toBe(false);
+    expect(msActions.goalLaunchMode).toBeNull();
+    expect(msActions.canLandToBranch).toBe(false);
+
+    // P2 #8: Actively `working` task with `hasUnlandedWorktree: true` MUST NOT claim "Ready to land" in Now or Milestones!
+    const workingWithWorktree = makeWork({
+      id: 'w-working-wt',
+      title: 'Still implementing feature',
+      status: 'active',
+      derivedState: 'working',
+      working: true,
+      hasUnlandedWorktree: true,
+    });
+    expect(calmWorkRowMicroVerb(workingWithWorktree, now)).toBe('Running');
+    const nowWorkingProj = buildNowProjection(null, [workingWithWorktree], now);
+    expect(nowWorkingProj.entries).toHaveLength(0);
+    expect(nowWorkingProj.runningTasks.map((t) => t.id)).toEqual(['w-working-wt']);
+
+    // P2 #9: Canceling a milestone promotes its unfinished children into `Other tasks` so open work never vanishes!
+    const canceledMs = makeWork({
+      id: 'ms-canceled',
+      kind: 'milestone',
+      title: 'Canceled Milestone',
+      status: 'canceled',
+      subItems: [
+        makeWork({ id: 't-promoted-1', parentId: 'ms-canceled', title: 'Still active child', status: 'active' }),
+        makeWork({ id: 't-promoted-2', parentId: 'ms-canceled', title: 'Pending child', status: 'pending' }),
+        makeWork({ id: 't-done-child', parentId: 'ms-canceled', title: 'Done child', status: 'done', derivedState: 'done' }),
+      ],
+    });
+    const canceledProj = buildMilestonesProjection([canceledMs], { now });
+    expect(canceledProj.activeMilestones).toHaveLength(0);
+    expect(canceledProj.quietMilestones).toHaveLength(0);
+    expect(canceledProj.otherTasks.map((t) => t.id)).toEqual(['t-promoted-1', 't-promoted-2']);
+    expect(canceledProj.completedTasks.map((t) => t.id)).toEqual(['t-done-child']);
+
+    // P2 #10: Selecting a repo matching a 2-repo milestone's own `projectKey` MUST NOT leak children from other repos!
+    const twoRepoMs = makeWork({
+      id: 'ms-two-repo',
+      kind: 'milestone',
+      title: 'Two-repo launch',
+      projectKey: '/repos/alpha',
+      projectName: 'alpha',
+      status: 'active',
+      milestoneTotalCount: 2,
+      milestoneDoneCount: 0,
+      subItems: [
+        makeWork({ id: 't-alpha', parentId: 'ms-two-repo', projectKey: '/repos/alpha', projectName: 'alpha', status: 'active' }),
+        makeWork({ id: 't-beta', parentId: 'ms-two-repo', projectKey: '/repos/beta', projectName: 'beta', status: 'active' }),
+      ],
+    });
+    const alphaFiltered = buildMilestonesProjection([twoRepoMs], { selectedRepo: '/repos/alpha', now });
+    expect(alphaFiltered.distinctRepos.map((r) => r.key)).toEqual(['/repos/alpha', '/repos/beta']);
+    expect(alphaFiltered.activeMilestones).toHaveLength(1);
+    expect(alphaFiltered.activeMilestones[0]?.openTasks.map((t) => t.id)).toEqual(['t-alpha']);
+    expect(alphaFiltered.activeMilestones[0]?.totalCount).toBe(1);
+
+    // P2 #11: When active repos drop to <= 1, a stale `selectedRepo` MUST be ignored so nothing is trapped!
+    const singleRepoActive = makeWork({
+      id: 't-only-alpha',
+      projectKey: '/repos/alpha',
+      projectName: 'alpha',
+      status: 'active',
+    });
+    const untargetedLoose = makeWork({
+      id: 't-no-repo',
+      projectName: 'Workspace',
+      status: 'pending',
+    });
+    const staleFilterProj = buildMilestonesProjection([singleRepoActive, untargetedLoose], {
+      selectedRepo: '/repos/alpha',
+      now,
+    });
+    expect(staleFilterProj.distinctRepos).toHaveLength(1);
+    expect(staleFilterProj.otherTasks.map((t) => t.id)).toEqual(['t-only-alpha', 't-no-repo']);
+
+    // P2 #12: Undo toast + ⌘Z shortcut live in FlowSurface (shared across Now & Milestones) with zero duplicate in WorkSurface
+    const flowTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/FlowSurface.tsx', import.meta.url)), 'utf8');
+    const workTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkSurface.tsx', import.meta.url)), 'utf8');
+    expect(flowTsx).toContain('work-undo-toast');
+    expect(flowTsx).toContain('undoLastWorkMutation');
+    expect(workTsx).not.toContain('work-undo-toast');
+    expect(workTsx).not.toContain('undoLastWorkMutation');
+
+    // P2 #14: Light Opal selected-row micro-verbs darken to `--text-2` (`#424245` -> 7.8:1 WCAG AA on `#e3e3e4`) in both light rules
+    const flowCss = readFileSync(fileURLToPath(new URL('../web/src/construct/flowSurface.css', import.meta.url)), 'utf8');
+    expect(flowCss).toContain(":root[data-theme='light'] .work-row.is-selected .work-row-signal");
+    expect(flowCss).toContain(":root:not([data-theme='dark']) .work-row.is-selected .work-row-signal");
   });
 });

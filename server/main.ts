@@ -2864,6 +2864,12 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const launchGoalForWorkItem = async (workId: string, goalBody: any) => {
       const existing = missions.work.getWorkItem(workId, { includeLinks: true });
       if (!existing) throw new DriveError(404, `Work item not found: ${workId}`);
+      if (existing.kind === 'milestone') {
+        throw new DriveError(
+          400,
+          'Milestones are grouping containers and cannot launch a Goal — start a Goal on a child task instead.',
+        );
+      }
       if (existing.archivedAt != null) throw new DriveError(409, 'Archived work items cannot launch Goals.');
       if (existing.status === 'canceled') throw new DriveError(409, 'Canceled work items cannot launch Goals.');
 
@@ -3089,7 +3095,10 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
             ? {}
             : undefined;
       if (sg !== undefined && workKind === 'milestone') {
-        throw new DriveError(400, 'Milestones cannot launch a Goal directly — run a Goal on a concrete task instead.');
+        throw new DriveError(
+          400,
+          'Milestones are grouping containers and cannot launch a Goal — start a Goal on a child task instead.',
+        );
       }
       if (sg !== undefined) {
         const wantsWt = sg.createWorktree === true || (body.createWorktree === true && sg.createWorktree === undefined);

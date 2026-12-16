@@ -1288,6 +1288,16 @@ describe('Wave 1B: Human Work HTTP API E2E (/api/work, PATCH, archive, /api/flow
     });
     expect(msGoalRes.status).toBe(400);
 
+    // P1 #5: Existing milestones MUST also reject POST /api/work/:id/goal with 400!
+    const existingMsGoalRes = await fetch(`${origin}/api/work/${encodeURIComponent(msCreated.workItem.id)}/goal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ objective: 'Launch goal on existing milestone' }),
+    });
+    expect(existingMsGoalRes.status).toBe(400);
+    const existingMsGoalErr = (await existingMsGoalRes.json()) as { error?: string };
+    expect(existingMsGoalErr.error).toMatch(/Milestones are grouping containers and cannot launch a Goal/i);
+
     const msChildRes = await fetch(`${origin}/api/work`, {
       method: 'POST',
       headers,

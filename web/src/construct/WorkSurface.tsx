@@ -31,7 +31,6 @@ import {
   calmWorkRowMicroVerb,
   closeWorkItemDetail,
   dismissWorkNotice,
-  dismissWorkUndoToast,
   fetchWorkItems,
   findWorkItemById,
   formatBackendDisplayName,
@@ -39,6 +38,7 @@ import {
   makeWorkOperationId,
   openWorkItemDetail,
   promoteSessionToWork,
+  resolveLiveWorkItemsForView,
   resolvePrimaryWorkProofRef,
   selectWorkItem,
   setWorkCaptureOpen,
@@ -47,7 +47,6 @@ import {
   toggleWorkCompletedExpanded,
   toggleWorkCompletedMilestoneExpanded,
   toggleWorkUnlinkedExpanded,
-  undoLastWorkMutation,
   updateWorkItem,
   workErrorFor,
   workStaleNoticeFor,
@@ -413,9 +412,9 @@ export function WorkSurface(props: WorkSurfaceProps) {
   const rowEls = new Map<string, HTMLButtonElement>();
 
   // Primitive string key prevents store `loading`/`workItems` updates from ever re-triggering fetches!
-  // Fetches `/api/work?includeDone=1` on demand ONLY when the `Completed · N ▸` disclosure is expanded.
+  // Fetches `/api/work?includeDone=1` on demand ONLY while the `Completed · N ▸` disclosure is expanded.
   const showDoneFetchKey = createMemo(() =>
-    (ui().completedExpanded || ui().showDone) && props.connected ? `1:${props.snapshot?.generatedAt ?? 0}` : '',
+    ui().completedExpanded && props.connected ? `1:${props.snapshot?.generatedAt ?? 0}` : '',
   );
   createEffect(
     () => showDoneFetchKey(),
@@ -425,32 +424,14 @@ export function WorkSurface(props: WorkSurfaceProps) {
     },
   );
 
-  const rawWorkItems = createMemo<FlowWorkItem[]>(() => {
-    const st = ui();
-    if ((st.completedExpanded || st.showDone) && st.workItems) return st.workItems;
-    return props.snapshot?.workItems ?? st.workItems ?? [];
-  });
+  const rawWorkItems = createMemo<FlowWorkItem[]>(() =>
+    resolveLiveWorkItemsForView(props.snapshot?.workItems, ui().workItems, {
+      includeDone: ui().completedExpanded,
+    }),
+  );
 
   const sourceWorkItems = createMemo<FlowWorkItem[]>(() =>
     applyOptimisticWorkOverrides(rawWorkItems(), ui().optimisticOverrides),
-  );
-
-  // Auto-dismiss floating Undo toast after ~5s (timer cleanly disposed on toast change or unmount).
-  createEffect(
-    () => {
-      const toast = ui().undoToast;
-      return toast ? `${toast.id}:${toast.expiresAt}` : '';
-    },
-    (key) => {
-      if (!key) return;
-      const toast = workStore.get().undoToast;
-      if (!toast) return;
-      const delay = Math.max(0, toast.expiresAt - Date.now());
-      const timer = setTimeout(() => {
-        dismissWorkUndoToast(toast.id);
-      }, delay);
-      return () => clearTimeout(timer);
-    },
   );
 
   const unlinkedSessions = createMemo<FlowUnlinkedSession[]>(() => {
@@ -549,19 +530,11 @@ export function WorkSurface(props: WorkSurfaceProps) {
 
   // Full keyboard grammar for Milestones:
   // J/K over stable visible workIds (with DOM focus sync), Space Peek Proof, Enter open WorkDetail,
-  // H snooze (repeat-guarded), C reveal Quick Capture, Esc unwind, ⌘Z Undo.
+  // H snooze (repeat-guarded), C reveal Quick Capture, Esc unwind (⌘Z Undo is owned by parent FlowSurface).
   onSettled(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inEditable = Boolean(target?.closest('input, textarea, select, [contenteditable]'));
-
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
-        if (!inEditable && props.connected && workStore.get().undoToast) {
-          e.preventDefault();
-          void undoLastWorkMutation().catch(() => {});
-        }
-        return;
-      }
 
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
@@ -932,31 +905,6 @@ export function WorkSurface(props: WorkSurfaceProps) {
             </Show>
           </section>
         </Show>
-      </Show>
-
-      {/* Whisper-quiet floating Undo toast for 0ms optimistic Work mutations */}
-      <Show when={ui().undoToast}>
-        {(toast) => (
-          <div class="work-undo-toast" role="status" aria-live="polite">
-            <span class="work-undo-toast-label">{toast().label}</span>
-            <button
-              type="button"
-              class="work-undo-toast-btn"
-              disabled={!props.connected}
-              onClick={() => void undoLastWorkMutation().catch(() => {})}
-            >
-              Undo
-            </button>
-            <button
-              type="button"
-              class="work-undo-toast-dismiss"
-              aria-label="Dismiss notification"
-              onClick={() => dismissWorkUndoToast(toast().id)}
-            >
-              ×
-            </button>
-          </div>
-        )}
       </Show>
     </div>
   );

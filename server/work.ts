@@ -1463,10 +1463,11 @@ export class WorkLedger {
       actor,
       operationId: input.operationId,
       // Hash normalized raw caller input (never dynamically resolved thread/project) so retries replay cleanly.
+      // Omit default `kind: 'task'` so pre-v27 idempotency receipts replay with 100% hash compatibility.
       payload: {
         op: 'createWorkItem',
         spaceId,
-        kind,
+        ...(kind !== 'task' ? { kind } : {}),
         projectKey: rawProjectKey ?? null,
         cwd: rawCwd ?? null,
         parentId: parentId ?? null,
@@ -1924,6 +1925,12 @@ export class WorkLedger {
     return this.tx(() => {
       const existingWork = this.getWorkItem(cleanWorkId);
       if (!existingWork) throw new DriveError(404, `Work item not found: ${cleanWorkId}`);
+      if (existingWork.kind === 'milestone') {
+        throw new DriveError(
+          400,
+          'Milestones are grouping containers and cannot launch a Goal — start a Goal on a child task instead.',
+        );
+      }
       if (existingWork.archivedAt != null) throw new DriveError(409, `Work item ${cleanWorkId} is archived.`);
       if (existingWork.status === 'canceled') throw new DriveError(409, `Work item ${cleanWorkId} is canceled.`);
       if (
@@ -2073,6 +2080,12 @@ export class WorkLedger {
       const existing = this.getWorkItem(cleanWorkId);
       if (!existing) {
         throw new DriveError(404, `Work item not found: ${cleanWorkId}`);
+      }
+      if (existing.kind === 'milestone') {
+        throw new DriveError(
+          400,
+          'Milestones are grouping containers and cannot launch a Goal — start a Goal on a child task instead.',
+        );
       }
       if (existing.archivedAt != null) {
         throw new DriveError(409, `Work item ${cleanWorkId} is archived and cannot be launched.`);
@@ -2498,10 +2511,11 @@ export class WorkLedger {
     return this.withIdempotency({
       actor,
       operationId,
+      // Omit default `kind: 'task'` so pre-v27 `agentCreateChild` receipts replay with 100% hash compatibility.
       payload: {
         op: 'agentCreateChild',
         parentId,
-        kind,
+        ...(kind !== 'task' ? { kind } : {}),
         title,
         description: description ?? null,
         dependsOn,

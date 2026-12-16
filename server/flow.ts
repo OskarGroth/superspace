@@ -115,7 +115,14 @@ function cleanText(raw: string | undefined | null, max = 280): string {
   const collapsed = out.replace(/\s+/g, ' ').trim();
   if (!collapsed) return '';
   if (collapsed.length <= max) return collapsed;
-  return `${collapsed.slice(0, max - 1).trimEnd()}…`;
+  let cut = Math.max(0, max - 1);
+  if (cut > 0) {
+    const lastCode = collapsed.charCodeAt(cut - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return `${collapsed.slice(0, cut).trimEnd()}…`;
 }
 
 function normalizeProjectName(raw: string | undefined | null): string {
@@ -1142,6 +1149,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
 
   const collidingProjectNames = disambiguatedProjectLabelsByKey(rawWorkItems);
   const hasOwnNeedsYouByWorkId = new Map<string, boolean>();
+  const unmetDepsByWorkId = new Map<string, Array<{ id: string; title: string; archived: boolean }>>();
 
   const projectWorkItem = (w: WorkItem, depth: number): FlowWorkItem => {
     const links = w.links ?? [];
@@ -1563,8 +1571,10 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     const cleanBlocked = w.blockedNote ? cleanText(w.blockedNote, 280) || undefined : undefined;
 
     // Resolve unmet same-space `dependsOn` items matching `server/work.ts` (`dep.status !== 'done'`,
-    // including canceled or archived non-done blockers; max 3, sanitized single-line titles <= 80 chars).
+    // including canceled or archived non-done blockers; max 3 for UI display summary, while tracking
+    // ALL unmet non-archived dependency IDs/records for exact `isDownstreamBlockedOnly` classification).
     const blockingDependencies: FlowWorkBlockingDependency[] = [];
+    const allUnmetDeps: Array<{ id: string; title: string; archived: boolean }> = [];
     if (!isTerminalWork && Array.isArray(w.dependsOn) && w.dependsOn.length > 0) {
       const seenDeps = new Set<string>();
       for (const depId of w.dependsOn) {
@@ -1573,28 +1583,36 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         const dep = workById.get(depId) ?? inputs.resolveWorkItemById?.(depId);
         if (!dep) {
           if (inputs.resolveWorkItemById) {
-            blockingDependencies.push({
-              id: depId,
-              title: sanitizeBriefLabel(depId, 80) || 'Missing dependency',
-              status: 'pending',
-              archived: true,
-            });
-            if (blockingDependencies.length >= 3) break;
+            allUnmetDeps.push({ id: depId, title: depId, archived: true });
+            if (blockingDependencies.length < 3) {
+              blockingDependencies.push({
+                id: depId,
+                title: sanitizeBriefLabel(depId, 80) || 'Missing dependency',
+                status: 'pending',
+                archived: true,
+              });
+            }
           }
           continue;
         }
         if (dep.status === 'done') continue;
         const isForeignSpace = dep.spaceId !== w.spaceId;
-        blockingDependencies.push({
-          id: dep.id,
-          title: isForeignSpace
-            ? 'Dependency in another space'
-            : sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
-          status: dep.status,
-          ...(dep.archivedAt != null || isForeignSpace ? { archived: true } : {}),
-        });
-        if (blockingDependencies.length >= 3) break;
+        const depArchived = dep.archivedAt != null || isForeignSpace;
+        allUnmetDeps.push({ id: dep.id, title: dep.title, archived: depArchived });
+        if (blockingDependencies.length < 3) {
+          blockingDependencies.push({
+            id: dep.id,
+            title: isForeignSpace
+              ? 'Dependency in another space'
+              : sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
+            status: dep.status,
+            ...(depArchived ? { archived: true } : {}),
+          });
+        }
       }
+    }
+    if (allUnmetDeps.length > 0) {
+      unmetDepsByWorkId.set(w.id, allUnmetDeps);
     }
 
     // Strictly distinguish Stuck (agent hit a wall) from Needs you (human approval/plan/question/needs_human).
@@ -1700,7 +1718,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
   const projectedWorkItems = topLevelWork.map((w) => projectWorkItem(w, 0));
 
   // Second pass: mark `isDownstreamBlockedOnly` when a task is `stuck === true` solely because of
-  // `blockingDependencies` AND at least one unfinished dependency is already actively working or
+  // unmet `dependsOn` items AND at least one unfinished dependency is already actively working or
   // actionable in `Now` (and the task has NO independent failure).
   const projectedById = new Map<string, FlowWorkItem>();
   const indexProjected = (list: readonly FlowWorkItem[]) => {
@@ -1711,11 +1729,48 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
   };
   indexProjected(projectedWorkItems);
 
-  const isDependencyBlockedNote = (note: string | undefined): boolean => {
-    if (!note || !note.trim()) return true;
-    return /^(?:Waiting on unfinished dependencies|Landed commits, but waiting on unfinished dependencies)/i.test(
-      note.trim(),
-    );
+  const isDependencyBlockedNote = (item: FlowWorkItem): boolean => {
+    const raw = item.blockedNote?.trim();
+    if (!raw) return true;
+    const normalized = raw.toLowerCase();
+    if (
+      normalized === 'waiting on unfinished dependencies' ||
+      normalized === 'waiting on unfinished dependencies.' ||
+      normalized === 'blocked by dependency' ||
+      normalized === 'blocked by dependency.'
+    ) {
+      return true;
+    }
+    const unmet = unmetDepsByWorkId.get(item.id);
+    if (!unmet || unmet.length === 0) return false;
+    const buildCandidates = (list: ReadonlyArray<{ id: string; title: string }>): string[] => {
+      const titles = list.map((u) => u.title).join(', ');
+      const ids = list.map((u) => u.id).join(', ');
+      const titledWithIds = list
+        .map((u) => (u.title && u.title !== u.id ? `${u.title} (${u.id})` : u.id))
+        .join(', ');
+      return [
+        `Waiting on unfinished dependencies: ${titles}`,
+        `Waiting on unfinished dependencies: ${titles}.`,
+        `Waiting on unfinished dependencies: ${titledWithIds}`,
+        `Waiting on unfinished dependencies: ${titledWithIds}.`,
+        `Waiting on unfinished dependencies: ${ids}`,
+        `Waiting on unfinished dependencies: ${ids}.`,
+        `Landed commits, but waiting on unfinished dependencies: ${titles}`,
+        `Landed commits, but waiting on unfinished dependencies: ${titles}.`,
+        `Landed commits, but waiting on unfinished dependencies: ${titledWithIds}`,
+        `Landed commits, but waiting on unfinished dependencies: ${titledWithIds}.`,
+      ];
+    };
+    const candidates = buildCandidates(unmet);
+    if (item.dependsOn.length > unmet.length) {
+      const allDepRecords = item.dependsOn.map((depId) => {
+        const dep = workById.get(depId) ?? inputs.resolveWorkItemById?.(depId);
+        return { id: depId, title: dep?.title ?? depId };
+      });
+      candidates.push(...buildCandidates(allDepRecords));
+    }
+    return candidates.some((candidate) => cleanText(candidate, 280).toLowerCase() === normalized);
   };
 
   const hasIndependentFailureOrNeedsYou = (item: FlowWorkItem): boolean => {
@@ -1730,7 +1785,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     ) {
       return true;
     }
-    if ((item.status === 'blocked' || item.derivedState === 'blocked') && !isDependencyBlockedNote(item.blockedNote)) {
+    if ((item.status === 'blocked' || item.derivedState === 'blocked') && !isDependencyBlockedNote(item)) {
       return true;
     }
     return false;
@@ -1741,6 +1796,12 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     visited.add(depId);
     const dep = projectedById.get(depId);
     if (!dep || dep.archivedAt != null || dep.status === 'done' || dep.status === 'canceled') return false;
+    // Raw `kind: 'milestone'` containers are NEVER surfaced directly in `Now` or `workBriefItems`,
+    // so a milestone only absorbs downstream visibility if at least one concrete child task is active
+    // or actionable in `Now` (never merely because the milestone container itself is blocked!).
+    if (dep.kind === 'milestone') {
+      return dep.subItems.some((sub) => isDepActiveOrActionableInNow(sub.id, visited));
+    }
     if (dep.snoozedUntil !== undefined && dep.snoozedUntil > now) return false;
     if (dep.working || dep.derivedState === 'working') return true;
     if (dep.needsYouCount > 0 || dep.derivedState === 'needs_you' || dep.goalStatus === 'needs_human') return true;
@@ -1754,8 +1815,9 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     }
     if (dep.stuck === true) {
       if (hasIndependentFailureOrNeedsYou(dep)) return true;
-      if (dep.blockingDependencies && dep.blockingDependencies.length > 0) {
-        return dep.blockingDependencies.some((bd) => !bd.archived && isDepActiveOrActionableInNow(bd.id, visited));
+      const unmetDepIds = unmetDepsByWorkId.get(dep.id)?.filter((u) => !u.archived).map((u) => u.id) ?? [];
+      if (unmetDepIds.length > 0) {
+        return unmetDepIds.some((id) => isDepActiveOrActionableInNow(id, visited));
       }
       return true;
     }
@@ -1765,13 +1827,13 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
   const markDownstreamBlockedOnly = (list: FlowWorkItem[]) => {
     for (const item of list) {
       if (item.subItems.length > 0) markDownstreamBlockedOnly(item.subItems);
+      const unmetDeps = unmetDepsByWorkId.get(item.id) ?? [];
       if (
         item.stuck === true &&
-        item.blockingDependencies &&
-        item.blockingDependencies.length > 0 &&
+        unmetDeps.length > 0 &&
         !hasIndependentFailureOrNeedsYou(item)
       ) {
-        const hasActiveOrActionableDep = item.blockingDependencies.some(
+        const hasActiveOrActionableDep = unmetDeps.some(
           (bd) => !bd.archived && isDepActiveOrActionableInNow(bd.id, new Set([item.id])),
         );
         if (hasActiveOrActionableDep) {

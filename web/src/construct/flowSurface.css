@@ -2871,6 +2871,14 @@
   background: rgb(0 0 0 / 0.075);
 }
 
+/* Light Opal WCAG AA (>= 4.5:1) contrast for 12px secondary/micro-verb labels on selected rows (#424245 on #e3e3e4 = 7.8:1) */
+:root[data-theme='light'] .work-row.is-selected .work-row-signal,
+:root[data-theme='light'] .work-row.is-selected .work-row-project,
+:root[data-theme='light'] .work-row.is-selected .work-row-presence,
+:root[data-theme='light'] .work-row.is-selected .work-row-rollup {
+  color: var(--text-2);
+}
+
 :root[data-theme='light'] .work-band-toggle:hover {
   background: rgb(0 0 0 / 0.065);
 }
@@ -3039,6 +3047,14 @@
 
   :root:not([data-theme='dark']) .work-row.is-selected {
     background: rgb(0 0 0 / 0.075);
+  }
+
+  /* Light Opal WCAG AA (>= 4.5:1) contrast for 12px secondary/micro-verb labels on selected rows (#424245 on #e3e3e4 = 7.8:1) */
+  :root:not([data-theme='dark']) .work-row.is-selected .work-row-signal,
+  :root:not([data-theme='dark']) .work-row.is-selected .work-row-project,
+  :root:not([data-theme='dark']) .work-row.is-selected .work-row-presence,
+  :root:not([data-theme='dark']) .work-row.is-selected .work-row-rollup {
+    color: var(--text-2);
   }
 
   :root:not([data-theme='dark']) .work-band-toggle:hover {

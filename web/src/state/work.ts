@@ -1077,12 +1077,12 @@ export function calmWorkRowMicroVerb(item: FlowWorkItem, now = Date.now()): stri
     return item.stuckReason || 'Stuck';
   }
   if (item.goalStatus === 'verifying') return 'Checking';
+  if (item.derivedState === 'working' || item.working) return 'Running';
   if (item.hasUnlandedWorktree) return 'Ready to land';
   if (item.derivedState === 'review' || item.status === 'review') {
     return item.verified ? 'Ready to land' : 'Review';
   }
-  if (item.verified === true && !item.working) return 'Ready to land';
-  if (item.derivedState === 'working' || item.working) return 'Running';
+  if (item.verified === true) return 'Ready to land';
   if (item.status === 'done') return 'Done';
   if (item.status === 'canceled') return 'Canceled';
   return null;
@@ -1158,17 +1158,17 @@ export function buildNowProjection(
   for (const fi of decisions) {
     if (fi.snoozedUntil !== undefined && fi.snoozedUntil > now) continue;
     const linkedTask = fi.workId ? taskById.get(fi.workId) : undefined;
-    if (linkedTask && (isTerminalWorkStatus(linkedTask) || isWorkSnoozed(linkedTask, now))) continue;
-    // If a Goal item is linked to a tracked task that is itself ready/stuck, prefer the unified task row for met/review goals
-    // while keeping runtime approvals/plans/questions/holds/decisions directly actionable here.
+    // Runtime decisions requiring human input (`approval`, `plan`, `question`, `hold`, `decision`) MUST
+    // ALWAYS surface in `Now` — never drop them because a linked work item is `done`, `canceled`, or snoozed!
     const isRuntimeOrDecision =
       fi.kind === 'approval' ||
       fi.kind === 'plan' ||
       fi.kind === 'question' ||
       fi.kind === 'hold' ||
       fi.kind === 'decision';
-    if (!isRuntimeOrDecision && fi.kind === 'goal' && linkedTask) {
-      continue;
+    if (!isRuntimeOrDecision) {
+      if (linkedTask && (isTerminalWorkStatus(linkedTask) || isWorkSnoozed(linkedTask, now))) continue;
+      if (fi.kind === 'goal' && linkedTask) continue;
     }
     const isMetGoal = fi.kind === 'goal' && fi.goalStatus === 'met';
     const tier: NowPriorityTier = isMetGoal ? 'ready' : 'needs_you';
@@ -1239,11 +1239,13 @@ export function buildNowProjection(
   for (const task of flatTasks) {
     if (isTerminalWorkStatus(task) || isWorkSnoozed(task, now)) continue;
     if (representedWorkIds.has(task.id)) continue;
+    // Actively working tasks are NEVER ready to land (landing is disabled while running); they belong in `runningTasks`.
+    if (task.working || task.derivedState === 'working') continue;
     const isReady =
       task.derivedState === 'review' ||
       task.status === 'review' ||
       task.hasUnlandedWorktree === true ||
-      (task.verified === true && !task.working);
+      task.verified === true;
     if (isReady) {
       representedWorkIds.add(task.id);
       entries.push({
@@ -1329,11 +1331,16 @@ export function buildMilestonesProjection(
     }
   };
   for (const item of items) {
-    if (item.archivedAt != null || item.status === 'canceled') continue;
-    if (!isTerminalWorkStatus(item)) registerActiveRepo(item);
-    for (const sub of item.subItems) {
-      if (sub.archivedAt == null && sub.status !== 'canceled' && !isTerminalWorkStatus(sub)) {
-        registerActiveRepo(sub);
+    if (item.archivedAt == null && item.status !== 'canceled' && !isTerminalWorkStatus(item)) {
+      registerActiveRepo(item);
+    }
+    // Walk children even if a parent milestone was canceled or archived so promoted unfinished children
+    // still contribute their repos accurately.
+    if (item.kind === 'milestone' || (item.archivedAt == null && item.status !== 'canceled')) {
+      for (const sub of item.subItems) {
+        if (sub.archivedAt == null && sub.status !== 'canceled' && !isTerminalWorkStatus(sub)) {
+          registerActiveRepo(sub);
+        }
       }
     }
   }
@@ -1341,8 +1348,12 @@ export function buildMilestonesProjection(
     .map(([key, label]) => ({ key, label }))
     .sort((a, b) => a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
 
+  // Ignore any stale `selectedRepo` when <= 1 distinct active repo remains (the `All repos ▾` control hides
+  // at <= 1 repo, so keeping a filter active would trap or hide work with no UI to clear it).
   const activeFilter =
-    opts.selectedRepo && distinctRepos.some((r) => r.key === opts.selectedRepo)
+    distinctRepos.length > 1 &&
+    opts.selectedRepo &&
+    distinctRepos.some((r) => r.key === opts.selectedRepo)
       ? opts.selectedRepo
       : null;
 
@@ -1358,16 +1369,32 @@ export function buildMilestonesProjection(
   const completedTasks: FlowWorkItem[] = [];
 
   for (const item of items) {
-    if (item.archivedAt != null) continue;
-
     if (item.kind === 'milestone') {
-      if (item.status === 'canceled') continue;
+      // Canceled or archived milestones disappear as containers, but any non-archived, non-canceled
+      // children are promoted cleanly into `Other tasks` / `Completed` so open work never vanishes!
+      if (item.archivedAt != null || item.status === 'canceled') {
+        for (const sub of item.subItems) {
+          if (sub.archivedAt != null || sub.status === 'canceled') continue;
+          if (!itemMatchesRepo(sub)) continue;
+          if (isTerminalWorkStatus(sub)) {
+            completedTasks.push(sub);
+          } else {
+            otherTasks.push(sub);
+          }
+        }
+        continue;
+      }
       const validSubs = item.subItems.filter((s) => s.archivedAt == null && s.status !== 'canceled');
-      const filteredSubs = activeFilter
-        ? itemMatchesRepo(item)
-          ? validSubs
-          : validSubs.filter(itemMatchesRepo)
-        : validSubs;
+      const childMatchesRepo = (sub: FlowWorkItem): boolean => {
+        if (!activeFilter) return true;
+        const subHasOwnRepo = Boolean(
+          sub.projectKey?.trim() ||
+            (sub.projectName?.trim() && sub.projectName !== 'Workspace' && sub.projectName !== 'Multi-repo'),
+        );
+        if (!subHasOwnRepo) return itemMatchesRepo(item);
+        return itemMatchesRepo(sub);
+      };
+      const filteredSubs = activeFilter ? validSubs.filter(childMatchesRepo) : validSubs;
       if (activeFilter && !itemMatchesRepo(item) && filteredSubs.length === 0) {
         continue;
       }
@@ -1432,6 +1459,7 @@ export function buildMilestonesProjection(
     }
 
     // Loose non-milestone task
+    if (item.archivedAt != null) continue;
     if (!itemMatchesRepo(item)) {
       // Check if any open child matches filter
       if (activeFilter) {
@@ -1800,6 +1828,60 @@ export function resolveUnlandedWorktreeTargets(
   return combined;
 }
 
+/**
+ * Resolves live work items for `Now` or `Milestones` without ever letting stale cached
+ * `/api/work?includeDone=1` active items override fresh live `flowSnapshot.workItems`.
+ * - When `includeDone` is `false` (always for `Now`, and whenever `Completed` is collapsed):
+ *   returns live `snapshotWorkItems` directly (falling back to `cachedWorkItems` only before first snapshot).
+ * - When `includeDone` is `true` (`Completed` expanded in `Milestones`):
+ *   uses live `snapshotWorkItems` as authoritative for all active items and overlays cached done-only
+ *   top-level items and done-only milestone/parent sub-items on top.
+ */
+export function resolveLiveWorkItemsForView(
+  snapshotWorkItems: readonly FlowWorkItem[] | undefined,
+  cachedWorkItems: readonly FlowWorkItem[] | null | undefined,
+  opts: { includeDone: boolean },
+): FlowWorkItem[] {
+  if (!opts.includeDone) {
+    if (snapshotWorkItems) return [...snapshotWorkItems];
+    return cachedWorkItems ? [...cachedWorkItems] : [];
+  }
+  if (!snapshotWorkItems) {
+    return cachedWorkItems ? [...cachedWorkItems] : [];
+  }
+  if (!cachedWorkItems || cachedWorkItems.length === 0) {
+    return [...snapshotWorkItems];
+  }
+
+  const cachedById = new Map<string, FlowWorkItem>();
+  for (const c of cachedWorkItems) cachedById.set(c.id, c);
+
+  const liveIds = new Set<string>();
+  const merged: FlowWorkItem[] = snapshotWorkItems.map((liveItem) => {
+    liveIds.add(liveItem.id);
+    const cachedMatch = cachedById.get(liveItem.id);
+    if (!cachedMatch || cachedMatch.subItems.length === 0) return liveItem;
+    const liveSubIds = new Set(liveItem.subItems.map((s) => s.id));
+    const extraDoneSubs = cachedMatch.subItems.filter(
+      (s) => !liveSubIds.has(s.id) && isTerminalWorkStatus(s) && s.archivedAt == null,
+    );
+    if (extraDoneSubs.length === 0) return liveItem;
+    return {
+      ...liveItem,
+      subItems: [...liveItem.subItems, ...extraDoneSubs],
+    };
+  });
+
+  for (const c of cachedWorkItems) {
+    if (liveIds.has(c.id)) continue;
+    if (c.archivedAt != null) continue;
+    if (isTerminalWorkStatus(c) || (c.kind === 'milestone' && c.milestoneCompleted === true)) {
+      merged.push(c);
+    }
+  }
+  return merged;
+}
+
 /** Computes explicit action availability for `WorkDetail` (mutations live strictly in WorkDetail, never on list rows). */
 export function getWorkDetailActions(
   item: FlowWorkItem,
@@ -1809,6 +1891,7 @@ export function getWorkDetailActions(
 ): WorkDetailActions {
   const archived = item.archivedAt != null;
   const terminal = isTerminalWorkStatus(item);
+  const isMilestone = item.kind === 'milestone';
   const isSnoozed = item.snoozedUntil !== undefined && item.snoozedUntil > now;
   const hasOpenGoal = Boolean(
     item.goalId && item.goalStatus !== 'met' && item.goalStatus !== 'stopped',
@@ -1816,7 +1899,7 @@ export function getWorkDetailActions(
 
   // Server `reserveForLaunch` rejects fresh worktree launches with 409 when the item already has
   // an active delegate thread (e.g. promoted sessions), and the ledger rejects ANY Goal launch or
-  // resume while unfinished `blockingDependencies` remain.
+  // resume while unfinished `blockingDependencies` remain or when `kind === 'milestone'`.
   const hasUnmetDeps = (item.blockingDependencies?.length ?? 0) > 0;
   const hasActiveDelegate = Boolean(
     item.delegateThread &&
@@ -1824,10 +1907,10 @@ export function getWorkDetailActions(
   );
   const existingThreadId = item.sessionId ?? item.delegateThread;
   const canStartGoalOnThread = Boolean(
-    !archived && !terminal && !hasOpenGoal && !hasUnmetDeps && hasActiveDelegate && existingThreadId,
+    !isMilestone && !archived && !terminal && !hasOpenGoal && !hasUnmetDeps && hasActiveDelegate && existingThreadId,
   );
   const canRunAsGoalInWorktree = Boolean(
-    !archived && !terminal && !hasOpenGoal && !hasUnmetDeps && !hasActiveDelegate,
+    !isMilestone && !archived && !terminal && !hasOpenGoal && !hasUnmetDeps && !hasActiveDelegate,
   );
   const goalLaunchMode: WorkGoalLaunchMode = canRunAsGoalInWorktree
     ? 'worktree'
@@ -1842,7 +1925,7 @@ export function getWorkDetailActions(
       : Boolean(item.hasUnlandedWorktree && item.sessionId && !item.working);
 
   return {
-    canLandToBranch: Boolean(!archived && item.status !== 'canceled' && hasReadyLandTarget),
+    canLandToBranch: Boolean(!isMilestone && !archived && item.status !== 'canceled' && hasReadyLandTarget),
     canRunAsGoal: canRunAsGoalInWorktree || canStartGoalOnThread,
     canRunAsGoalInWorktree,
     canStartGoalOnThread,
@@ -1853,13 +1936,15 @@ export function getWorkDetailActions(
     canUnsnooze: Boolean(!archived && isSnoozed),
     canArchive: !archived,
     canResumeGoal: Boolean(
-      !archived &&
+      !isMilestone &&
+        !archived &&
         !hasUnmetDeps &&
         item.goalId &&
         (item.goalStatus === 'paused' || item.goalStatus === 'needs_human'),
     ),
     canContinueGoal5: Boolean(
-      !archived &&
+      !isMilestone &&
+        !archived &&
         !hasUnmetDeps &&
         item.goalId &&
         (item.goalStatus === 'exhausted' || item.goalStatus === 'paused' || item.goalStatus === 'needs_human'),
@@ -1922,12 +2007,12 @@ export function toggleWorkShowDone(): void {
 
 export function setWorkCompletedExpanded(completedExpanded: boolean): void {
   workStore.update((cur) =>
-    cur.completedExpanded === completedExpanded && cur.showDone === (completedExpanded ? true : cur.showDone)
+    cur.completedExpanded === completedExpanded && cur.showDone === completedExpanded
       ? cur
       : {
           ...cur,
           completedExpanded,
-          ...(completedExpanded ? { showDone: true } : {}),
+          showDone: completedExpanded,
         },
   );
 }

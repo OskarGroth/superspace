@@ -2577,4 +2577,167 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
     expect(briefIds).toContain('t-blocked-idle');
     expect(snap.digest?.stuckWorkCount).toBe(2); // ONLY t-indep-fail and t-blocked-idle!
   });
+
+  it('audit regressions: blocked milestone does not suppress dependent, strict blockedNote matching, >3 unmet deps, and surrogate-safe milestoneTitle truncation', () => {
+    const now = 65_000_000;
+    const mk = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
+      id,
+      spaceId: DEFAULT_SPACE_ID,
+      kind: 'task',
+      title: `Item ${id}`,
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 20_000,
+      updatedAt: now - 5_000,
+      ...over,
+    });
+
+    // P1 #2: Blocked milestone (excluded from Now/workBriefItems) MUST NOT absorb downstream task visibility!
+    const blockedMilestone = mk('ms-blocked', {
+      kind: 'milestone',
+      title: 'Blocked Milestone',
+      status: 'blocked',
+      blockedNote: 'Waiting on vendor',
+    });
+    const depOnBlockedMs = mk('t-dep-blocked-ms', {
+      title: 'Depends on blocked milestone',
+      status: 'pending',
+      dependsOn: ['ms-blocked'],
+    });
+
+    // P1 #2 companion: A milestone WITH an actively working concrete child DOES absorb its downstream dependent!
+    const activeChildMs = mk('ms-working-child', {
+      kind: 'milestone',
+      title: `${'a'.repeat(78)}🚀 launch suffix`, // Also tests P2 #13 surrogate-safe truncation at 80 chars!
+      status: 'active',
+    });
+    const workingChild = mk('t-ms-worker', {
+      parentId: 'ms-working-child',
+      title: 'Concrete working child',
+      status: 'active',
+      delegateThread: 's-ms-worker',
+    });
+    const depOnWorkingMs = mk('t-dep-working-ms', {
+      title: 'Depends on milestone with active child',
+      status: 'pending',
+      dependsOn: ['ms-working-child'],
+    });
+
+    // P1 #3: Freeform blockedNote starting with "Waiting on unfinished dependencies..." MUST NOT be suppressed!
+    const tFreeformBlocked = mk('t-freeform-blocked', {
+      title: 'Needs legal sign-off too',
+      status: 'blocked',
+      blockedNote: 'Waiting on unfinished dependencies and legal sign-off',
+      dependsOn: ['t-ms-worker'],
+    });
+    // Exact host-generated blockedNote IS suppressed when its dep is working
+    const tHostDepNote = mk('t-host-dep-note', {
+      title: 'Auto-blocked on working dep',
+      status: 'blocked',
+      blockedNote: 'Waiting on unfinished dependencies: Concrete working child',
+      dependsOn: ['t-ms-worker'],
+    });
+
+    // P2 #7: Task with 4 unmet deps where the first 3 are idle/pending and the 4th is actively working
+    const dep1 = mk('t-dep-1', { title: 'Dep 1', status: 'pending' });
+    const dep2 = mk('t-dep-2', { title: 'Dep 2', status: 'pending' });
+    const dep3 = mk('t-dep-3', { title: 'Dep 3', status: 'pending' });
+    const dep4Working = mk('t-dep-4', {
+      title: 'Dep 4 Working',
+      status: 'active',
+      delegateThread: 's-dep-4',
+    });
+    const tFourDeps = mk('t-four-deps', {
+      title: 'Task with 4 dependencies',
+      status: 'pending',
+      dependsOn: ['t-dep-1', 't-dep-2', 't-dep-3', 't-dep-4'],
+    });
+
+    const sessions: SessionSummary[] = [
+      {
+        id: 's-ms-worker',
+        backend: 'codex',
+        project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+        cwd: '/repo/a',
+        title: 'Concrete working child',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+      {
+        id: 's-dep-4',
+        backend: 'claude',
+        project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+        cwd: '/repo/a',
+        title: 'Dep 4 Working',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+    ];
+
+    const snap = deriveFlow({
+      sessions,
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [
+        blockedMilestone,
+        depOnBlockedMs,
+        activeChildMs,
+        workingChild,
+        depOnWorkingMs,
+        tFreeformBlocked,
+        tHostDepNote,
+        dep1,
+        dep2,
+        dep3,
+        dep4Working,
+        tFourDeps,
+      ],
+    });
+
+    // P1 #2: Blocked milestone does NOT suppress `t-dep-blocked-ms` — both Now and workBriefItems keep it visible!
+    const pDepOnBlockedMs = snap.workItems?.find((w) => w.id === 't-dep-blocked-ms');
+    expect(pDepOnBlockedMs?.stuck).toBe(true);
+    expect(pDepOnBlockedMs?.isDownstreamBlockedOnly).toBeUndefined();
+    const briefIds = snap.digest?.workBriefItems?.map((i) => i.workId) ?? [];
+    expect(briefIds).not.toContain('ms-blocked');
+    expect(briefIds).toContain('t-dep-blocked-ms');
+
+    // Milestone with active working child DOES suppress its dependent
+    const pDepOnWorkingMs = snap.workItems?.find((w) => w.id === 't-dep-working-ms');
+    expect(pDepOnWorkingMs?.isDownstreamBlockedOnly).toBe(true);
+    expect(briefIds).not.toContain('t-dep-working-ms');
+
+    // P1 #3: Freeform blockedNote with independent blocker is NOT suppressed; exact host-generated note IS suppressed
+    const pFreeform = snap.workItems?.find((w) => w.id === 't-freeform-blocked');
+    const pHostDepNote = snap.workItems?.find((w) => w.id === 't-host-dep-note');
+    expect(pFreeform?.stuck).toBe(true);
+    expect(pFreeform?.isDownstreamBlockedOnly).toBeUndefined();
+    expect(briefIds).toContain('t-freeform-blocked');
+    expect(pHostDepNote?.isDownstreamBlockedOnly).toBe(true);
+    expect(briefIds).not.toContain('t-host-dep-note');
+
+    // P2 #7: 4th unmet dependency (beyond 3-item UI slice) still marks `t-four-deps` downstream-blocked-only!
+    const pFourDeps = snap.workItems?.find((w) => w.id === 't-four-deps');
+    expect(pFourDeps?.blockingDependencies).toHaveLength(3); // UI summary stays capped at 3
+    expect(pFourDeps?.isDownstreamBlockedOnly).toBe(true); // classification inspects ALL 4!
+    expect(briefIds).not.toContain('t-four-deps');
+
+    // P2 #13: Surrogate-safe truncation on `milestoneTitle` (78 ASCII + 🚀 + suffix -> no lone high surrogate!)
+    const pWorkingMs = snap.workItems?.find((w) => w.id === 'ms-working-child');
+    const pWorkingChild = pWorkingMs?.subItems.find((s) => s.id === 't-ms-worker');
+    const mTitle = pWorkingChild?.milestoneTitle ?? '';
+    expect(mTitle.length).toBeLessThanOrEqual(80);
+    expect(mTitle).toBe(`${'a'.repeat(78)}…`);
+    // Verify zero lone UTF-16 surrogates remain
+    const strippedValidPairs = mTitle.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '');
+    expect(/[\uD800-\uDFFF]/.test(strippedValidPairs)).toBe(false);
+  });
 });
