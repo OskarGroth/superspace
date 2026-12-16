@@ -37,6 +37,7 @@ import type {
   SessionSummary,
   SystemStatusSnapshot,
   WorkItem,
+  WorkKind,
 } from '../shared/types.ts';
 import type { TurnBrief } from './briefs.ts';
 import type { Db } from './db.ts';
@@ -1055,6 +1056,16 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     if (isWorkVisible(w)) visibleWorkIds.add(w.id);
   }
 
+  const allActiveChildrenByParent = new Map<string, WorkItem[]>();
+  for (const w of rawWorkItems) {
+    if (w.archivedAt != null || w.status === 'canceled') continue;
+    if (w.parentId) {
+      const list = allActiveChildrenByParent.get(w.parentId) ?? [];
+      list.push(w);
+      allActiveChildrenByParent.set(w.parentId, list);
+    }
+  }
+
   const childrenByParent = new Map<string, WorkItem[]>();
   const topLevelWork: WorkItem[] = [];
   for (const w of rawWorkItems) {
@@ -1494,14 +1505,53 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       ? resolveProofForSessionIds(sessionIdList, primarySession.id)
       : undefined;
 
+    const kind: WorkKind = w.kind === 'milestone' ? 'milestone' : 'task';
+    const validChildren = allActiveChildrenByParent.get(w.id) ?? [];
+    const hasMilestoneProgress = kind === 'milestone' || validChildren.length > 0;
+    const milestoneTotalCount = hasMilestoneProgress ? validChildren.length : undefined;
+    const milestoneDoneCount = hasMilestoneProgress
+      ? validChildren.filter((c) => c.status === 'done').length
+      : undefined;
+    const milestoneCompleted = hasMilestoneProgress
+      ? validChildren.length >= 1 && milestoneDoneCount === validChildren.length
+      : undefined;
+
+    let milestoneId: string | undefined;
+    let milestoneTitle: string | undefined;
+    if (w.parentId) {
+      const parentItem = workById.get(w.parentId) ?? inputs.resolveWorkItemById?.(w.parentId);
+      if (parentItem && parentItem.kind === 'milestone') {
+        milestoneId = parentItem.id;
+        milestoneTitle = sanitizeBriefLabel(parentItem.title, 80) || 'Milestone';
+      }
+    }
+
     const disambiguatedProject = w.projectKey ? collidingProjectNames.get(w.projectKey.trim()) : undefined;
-    const projectName = disambiguatedProject
-      ? disambiguatedProject
-      : primarySession
-        ? normalizeProjectName(primarySession.project.name)
-        : w.projectKey
-          ? normalizeProjectName(basename(w.projectKey))
-          : 'Workspace';
+    let projectName: string;
+    if (disambiguatedProject) {
+      projectName = disambiguatedProject;
+    } else if (primarySession) {
+      projectName = normalizeProjectName(primarySession.project.name);
+    } else if (w.projectKey) {
+      projectName = normalizeProjectName(basename(w.projectKey));
+    } else if (kind === 'milestone' && validChildren.length > 0) {
+      const childProjects = new Set<string>();
+      for (const c of validChildren) {
+        const ck = c.projectKey?.trim();
+        if (ck) {
+          childProjects.add(collidingProjectNames.get(ck) ?? normalizeProjectName(basename(ck)));
+        }
+      }
+      if (childProjects.size === 1) {
+        projectName = Array.from(childProjects)[0]!;
+      } else if (childProjects.size > 1) {
+        projectName = 'Multi-repo';
+      } else {
+        projectName = 'Workspace';
+      }
+    } else {
+      projectName = 'Workspace';
+    }
 
     const subItems =
       depth === 0
@@ -1587,9 +1637,12 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     return {
       id: w.id,
       spaceId: w.spaceId,
+      kind,
       ...(w.projectKey ? { projectKey: w.projectKey } : {}),
       projectName,
       ...(w.parentId ? { parentId: w.parentId } : {}),
+      ...(milestoneId ? { milestoneId } : {}),
+      ...(milestoneTitle ? { milestoneTitle } : {}),
       title: cleanText(w.title, 160) || 'Untitled work',
       ...(cleanDesc ? { description: cleanDesc } : {}),
       status: w.status,
@@ -1605,6 +1658,9 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       ...(activeWorkerCount !== undefined ? { activeWorkerCount } : {}),
       ...(stuck ? { stuck: true } : {}),
       ...(stuckReason ? { stuckReason } : {}),
+      ...(milestoneTotalCount !== undefined ? { milestoneTotalCount } : {}),
+      ...(milestoneDoneCount !== undefined ? { milestoneDoneCount } : {}),
+      ...(milestoneCompleted !== undefined ? { milestoneCompleted } : {}),
       ...(blockingDependencies.length > 0 ? { blockingDependencies } : {}),
       ...(primarySession ? { sessionId: primarySession.id } : w.delegateThread ? { sessionId: w.delegateThread } : {}),
       ...(w.delegateThread ? { delegateThread: w.delegateThread } : {}),
@@ -1642,6 +1698,89 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
   };
 
   const projectedWorkItems = topLevelWork.map((w) => projectWorkItem(w, 0));
+
+  // Second pass: mark `isDownstreamBlockedOnly` when a task is `stuck === true` solely because of
+  // `blockingDependencies` AND at least one unfinished dependency is already actively working or
+  // actionable in `Now` (and the task has NO independent failure).
+  const projectedById = new Map<string, FlowWorkItem>();
+  const indexProjected = (list: readonly FlowWorkItem[]) => {
+    for (const item of list) {
+      projectedById.set(item.id, item);
+      if (item.subItems.length > 0) indexProjected(item.subItems);
+    }
+  };
+  indexProjected(projectedWorkItems);
+
+  const isDependencyBlockedNote = (note: string | undefined): boolean => {
+    if (!note || !note.trim()) return true;
+    return /^(?:Waiting on unfinished dependencies|Landed commits, but waiting on unfinished dependencies)/i.test(
+      note.trim(),
+    );
+  };
+
+  const hasIndependentFailureOrNeedsYou = (item: FlowWorkItem): boolean => {
+    if (item.needsYouCount > 0 || item.derivedState === 'needs_you' || item.goalStatus === 'needs_human') {
+      return true;
+    }
+    if (
+      item.goalCheckPassed === false ||
+      item.goalAuditVerdict === 'changes_required' ||
+      item.goalStatus === 'exhausted' ||
+      item.stale === true
+    ) {
+      return true;
+    }
+    if ((item.status === 'blocked' || item.derivedState === 'blocked') && !isDependencyBlockedNote(item.blockedNote)) {
+      return true;
+    }
+    return false;
+  };
+
+  const isDepActiveOrActionableInNow = (depId: string, visited: Set<string>): boolean => {
+    if (visited.has(depId)) return false;
+    visited.add(depId);
+    const dep = projectedById.get(depId);
+    if (!dep || dep.archivedAt != null || dep.status === 'done' || dep.status === 'canceled') return false;
+    if (dep.snoozedUntil !== undefined && dep.snoozedUntil > now) return false;
+    if (dep.working || dep.derivedState === 'working') return true;
+    if (dep.needsYouCount > 0 || dep.derivedState === 'needs_you' || dep.goalStatus === 'needs_human') return true;
+    if (
+      dep.derivedState === 'review' ||
+      dep.status === 'review' ||
+      dep.hasUnlandedWorktree === true ||
+      (dep.verified === true && !dep.working)
+    ) {
+      return true;
+    }
+    if (dep.stuck === true) {
+      if (hasIndependentFailureOrNeedsYou(dep)) return true;
+      if (dep.blockingDependencies && dep.blockingDependencies.length > 0) {
+        return dep.blockingDependencies.some((bd) => !bd.archived && isDepActiveOrActionableInNow(bd.id, visited));
+      }
+      return true;
+    }
+    return false;
+  };
+
+  const markDownstreamBlockedOnly = (list: FlowWorkItem[]) => {
+    for (const item of list) {
+      if (item.subItems.length > 0) markDownstreamBlockedOnly(item.subItems);
+      if (
+        item.stuck === true &&
+        item.blockingDependencies &&
+        item.blockingDependencies.length > 0 &&
+        !hasIndependentFailureOrNeedsYou(item)
+      ) {
+        const hasActiveOrActionableDep = item.blockingDependencies.some(
+          (bd) => !bd.archived && isDepActiveOrActionableInNow(bd.id, new Set([item.id])),
+        );
+        if (hasActiveOrActionableDep) {
+          item.isDownstreamBlockedOnly = true;
+        }
+      }
+    }
+  };
+  markDownstreamBlockedOnly(projectedWorkItems);
 
   projectedWorkItems.sort((a, b) => {
     const ra = workDerivedStateRank(a.derivedState);
@@ -1721,7 +1860,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     return sub.derivedState === 'needs_you' || sub.needsYouCount > 0 || sub.goalStatus === 'needs_human';
   };
 
-  const collectNestedWorkSignals = (subs: readonly FlowWorkItem[]): void => {
+  const collectNestedWorkSignals = (subs: readonly FlowWorkItem[], parentIsMilestone = false): void => {
     for (const sub of subs) {
       if (sub.archivedAt != null || sub.status === 'canceled' || sub.status === 'done') continue;
       const subSnoozed = sub.snoozedUntil !== undefined && sub.snoozedUntil > now;
@@ -1732,6 +1871,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
           sub.goalStatus === 'needs_human';
         const subStuckOrBlocked =
           !subNeedsYou &&
+          sub.isDownstreamBlockedOnly !== true &&
           (sub.stuck === true ||
             sub.derivedState === 'blocked' ||
             sub.status === 'blocked' ||
@@ -1777,13 +1917,28 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
             hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
             work: sub,
           });
+        } else if (parentIsMilestone && sub.working) {
+          countedDigestIds.add(sub.id);
+          digestRunningWorkCount += 1;
+          workBriefCandidates.push({
+            tier: 4,
+            hasUnlanded: Boolean(sub.hasUnlandedWorktree),
+            hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
+            work: sub,
+          });
         }
       }
-      if (sub.subItems.length > 0) collectNestedWorkSignals(sub.subItems);
+      if (sub.subItems.length > 0) collectNestedWorkSignals(sub.subItems, sub.kind === 'milestone');
     }
   };
 
   for (const w of projectedWorkItems) {
+    // Never surface `kind: 'milestone'` containers directly inside `Now` or `workBriefItems` —
+    // surface only their concrete actionable child tasks (which carry `milestoneTitle` as quiet context).
+    if (w.kind === 'milestone') {
+      if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems, true);
+      continue;
+    }
     if (w.archivedAt != null || w.status === 'canceled') {
       if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems);
       continue;
@@ -1808,6 +1963,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     const isNeedsYou = rawNeedsYou && !inheritedChildNeedsYouOnly;
     const isStuckOrBlocked =
       w.status !== 'done' &&
+      w.isDownstreamBlockedOnly !== true &&
       (w.stuck === true ||
         w.derivedState === 'blocked' ||
         w.status === 'blocked' ||

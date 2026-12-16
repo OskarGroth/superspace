@@ -2396,4 +2396,185 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
     expect(pBeta?.projectName).toBe('org-beta/team/svc/pkg/app');
     expect(pAlpha?.projectName).not.toBe(pBeta?.projectName);
   });
+
+  it('derives milestone completion, milestoneTitle context, isDownstreamBlockedOnly suppression, and excludes milestone containers from workBriefItems', () => {
+    const now = 60_000_000;
+    const mk = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
+      id,
+      spaceId: DEFAULT_SPACE_ID,
+      kind: 'task',
+      title: `Item ${id}`,
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 20_000,
+      updatedAt: now - 5_000,
+      ...over,
+    });
+
+    // 1. Multi-repo active milestone with 1 working root task, 1 downstream-only dependent, 1 independent-failure dependent, and 1 done task
+    const msActive = mk('ms-active', { kind: 'milestone', title: 'v0.1 **Launch** <script>x</script>', status: 'active' });
+    const tDone = mk('t-done', { parentId: 'ms-active', projectKey: '/Users/oskar/backend', title: 'DB schema', status: 'done' });
+    const tWorking = mk('t-working', {
+      parentId: 'ms-active',
+      projectKey: '/Users/oskar/backend',
+      title: 'Build API',
+      status: 'active',
+      delegateThread: 's-working',
+    });
+    const tDownstream = mk('t-downstream', {
+      parentId: 'ms-active',
+      projectKey: '/Users/oskar/ios',
+      title: 'Wire iOS client',
+      status: 'pending',
+      dependsOn: ['t-working'],
+    });
+    const tTransitive = mk('t-transitive', {
+      parentId: 'ms-active',
+      projectKey: '/Users/oskar/ios',
+      title: 'Run E2E suite',
+      status: 'pending',
+      dependsOn: ['t-downstream'],
+    });
+    const tIndependentFail = mk('t-indep-fail', {
+      parentId: 'ms-active',
+      projectKey: '/Users/oskar/backend',
+      title: 'Verify billing',
+      status: 'active',
+      delegateThread: 's-fail',
+      dependsOn: ['t-working'],
+    });
+
+    // 2. Completed milestone (all non-archived, non-canceled children done -> milestoneCompleted = true even when includeDoneWork: false!)
+    const msDone = mk('ms-done', { kind: 'milestone', title: 'Alpha Polish', status: 'active' });
+    const tDoneA = mk('t-done-a', { parentId: 'ms-done', title: 'Task A', status: 'done' });
+    const tDoneB = mk('t-done-b', { parentId: 'ms-done', title: 'Task B', status: 'done' });
+    const tCanceledC = mk('t-cancel-c', { parentId: 'ms-done', title: 'Task C', status: 'canceled' });
+
+    // 3. Task blocked on an IDLE pending dep (NOT working/actionable in Now -> NOT downstreamBlockedOnly)
+    const tIdleDep = mk('t-idle-dep', { title: 'Unstarted prerequisite', status: 'pending' });
+    const tBlockedOnIdle = mk('t-blocked-idle', {
+      title: 'Blocked on unstarted dep',
+      status: 'pending',
+      dependsOn: ['t-idle-dep'],
+    });
+
+    const sessions: SessionSummary[] = [
+      {
+        id: 's-working',
+        backend: 'codex',
+        project: { key: '/Users/oskar/backend', name: 'backend', path: '/Users/oskar/backend' },
+        cwd: '/Users/oskar/backend',
+        title: 'Build API',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+      {
+        id: 's-fail',
+        backend: 'claude',
+        project: { key: '/Users/oskar/backend', name: 'backend', path: '/Users/oskar/backend' },
+        cwd: '/Users/oskar/backend',
+        title: 'Verify billing',
+        lastActivity: now - 2_000,
+        size: 10,
+        status: 'idle',
+      },
+    ];
+    const goals: GoalRecord[] = [
+      {
+        id: 'g-fail',
+        sessionId: 's-fail',
+        spaceId: DEFAULT_SPACE_ID,
+        workId: 't-indep-fail',
+        objective: 'Verify billing',
+        verification: '',
+        constraints: '',
+        status: 'active',
+        maxTurns: 5,
+        turnsUsed: 2,
+        maxWallMs: 300_000,
+        verifyRoundsUsed: 0,
+        maxVerifyRounds: 2,
+        stagnantTurns: 0,
+        revision: 1,
+        createdBy: 'oskar',
+        createdAt: now - 10_000,
+        updatedAt: now - 2_000,
+        audits: [],
+        lastCheck: {
+          command: 'npm test',
+          exitCode: 1,
+          passed: false,
+          timedOut: false,
+          durationMs: 120,
+          diffDigest: 'abc',
+          outputTail: 'FAIL',
+          ranAt: now - 2_000,
+        },
+      },
+    ];
+
+    const snap = deriveFlow({
+      sessions,
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals,
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      includeDoneWork: false,
+      workItems: [
+        msActive, tDone, tWorking, tDownstream, tTransitive, tIndependentFail,
+        msDone, tDoneA, tDoneB, tCanceledC,
+        tIdleDep, tBlockedOnIdle,
+      ],
+    });
+
+    const pMsActive = snap.workItems?.find((w) => w.id === 'ms-active');
+    expect(pMsActive?.kind).toBe('milestone');
+    expect(pMsActive?.projectName).toBe('Multi-repo');
+    expect(pMsActive?.milestoneTotalCount).toBe(5);
+    expect(pMsActive?.milestoneDoneCount).toBe(1);
+    expect(pMsActive?.milestoneCompleted).toBe(false);
+
+    // Completed milestone derived even when `includeDoneWork: false` hides done subItems!
+    const pMsDone = snap.workItems?.find((w) => w.id === 'ms-done');
+    expect(pMsDone?.kind).toBe('milestone');
+    expect(pMsDone?.milestoneTotalCount).toBe(2); // excludes canceled child!
+    expect(pMsDone?.milestoneDoneCount).toBe(2);
+    expect(pMsDone?.milestoneCompleted).toBe(true);
+
+    // Child tasks carry sanitized single-line `milestoneId` and `milestoneTitle`
+    const pDownstream = pMsActive?.subItems.find((s) => s.id === 't-downstream');
+    const pTransitive = pMsActive?.subItems.find((s) => s.id === 't-transitive');
+    const pIndepFail = pMsActive?.subItems.find((s) => s.id === 't-indep-fail');
+    expect(pDownstream?.milestoneId).toBe('ms-active');
+    expect(pDownstream?.milestoneTitle).toBe('v0.1 Launch x');
+    expect(pDownstream?.stuck).toBe(true);
+    expect(pDownstream?.isDownstreamBlockedOnly).toBe(true);
+    expect(pTransitive?.stuck).toBe(true);
+    expect(pTransitive?.isDownstreamBlockedOnly).toBe(true);
+
+    // Independent failure (`Check failed`) is NEVER suppressed as downstream-blocked-only
+    expect(pIndepFail?.stuck).toBe(true);
+    expect(pIndepFail?.stuckReason).toBe('Check failed');
+    expect(pIndepFail?.isDownstreamBlockedOnly).toBeUndefined();
+
+    // Task blocked on an idle unstarted dep is NOT downstream-blocked-only
+    const pBlockedIdle = snap.workItems?.find((w) => w.id === 't-blocked-idle');
+    expect(pBlockedIdle?.stuck).toBe(true);
+    expect(pBlockedIdle?.isDownstreamBlockedOnly).toBeUndefined();
+
+    // Milestone containers NEVER surface in `workBriefItems`, and downstream-only tasks do NOT inflate `stuckWorkCount`!
+    const briefIds = snap.digest?.workBriefItems?.map((i) => i.workId) ?? [];
+    expect(briefIds).not.toContain('ms-active');
+    expect(briefIds).not.toContain('ms-done');
+    expect(briefIds).not.toContain('t-downstream');
+    expect(briefIds).not.toContain('t-transitive');
+    expect(briefIds).toContain('t-indep-fail');
+    expect(briefIds).toContain('t-blocked-idle');
+    expect(snap.digest?.stuckWorkCount).toBe(2); // ONLY t-indep-fail and t-blocked-idle!
+  });
 });

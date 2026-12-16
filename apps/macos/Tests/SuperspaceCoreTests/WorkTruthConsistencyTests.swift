@@ -145,5 +145,83 @@ final class WorkTruthConsistencyTests: XCTestCase {
         """
         let decoded = try JSONDecoder().decode(FlowWorkItemModel.self, from: Data(rawJSON.utf8))
         XCTAssertEqual(decoded.snoozeVersion, 5)
+        XCTAssertEqual(decoded.kind, "task")
+        XCTAssertFalse(decoded.isMilestone)
+    }
+
+    func testMilestoneDecodingAndCreateWorkPayloadKindSupport() throws {
+        let createMsPayload = SuperspaceClient.buildCreateWorkPayload(
+            title: "v0.1 Launch",
+            kind: "milestone",
+            operationId: "op-swift-ms-1"
+        )
+        XCTAssertEqual(createMsPayload["kind"] as? String, "milestone")
+
+        let createTaskPayload = SuperspaceClient.buildCreateWorkPayload(
+            title: "Loose task",
+            operationId: "op-swift-task-1"
+        )
+        XCTAssertNil(createTaskPayload["kind"])
+
+        let milestoneJSON = """
+        {
+          "id": "work:ms-1",
+          "spaceId": "main",
+          "kind": "milestone",
+          "projectName": "Multi-repo",
+          "title": "v0.1 Launch",
+          "status": "active",
+          "derivedState": "active",
+          "needsYouCount": 0,
+          "working": false,
+          "milestoneTotalCount": 2,
+          "milestoneDoneCount": 1,
+          "milestoneCompleted": false,
+          "proofs": [],
+          "dependsOn": [],
+          "revision": 1,
+          "createdAt": 1760000000000,
+          "updatedAt": 1760000000000,
+          "subItems": [
+            {
+              "id": "work:child-1",
+              "spaceId": "main",
+              "kind": "task",
+              "projectName": "ios",
+              "parentId": "work:ms-1",
+              "milestoneId": "work:ms-1",
+              "milestoneTitle": "v0.1 Launch",
+              "title": "Wire iOS client",
+              "status": "pending",
+              "derivedState": "pending",
+              "needsYouCount": 0,
+              "working": false,
+              "stuck": true,
+              "stuckReason": "Blocked by dependency",
+              "isDownstreamBlockedOnly": true,
+              "proofs": [],
+              "dependsOn": ["work:root-1"],
+              "revision": 1,
+              "createdAt": 1760000000000,
+              "updatedAt": 1760000000000,
+              "subItems": [],
+              "links": []
+            }
+          ],
+          "links": []
+        }
+        """
+        let ms = try JSONDecoder().decode(FlowWorkItemModel.self, from: Data(milestoneJSON.utf8))
+        XCTAssertEqual(ms.kind, "milestone")
+        XCTAssertTrue(ms.isMilestone)
+        XCTAssertEqual(ms.milestoneTotalCount, 2)
+        XCTAssertEqual(ms.milestoneDoneCount, 1)
+        XCTAssertEqual(ms.milestoneCompleted, false)
+        XCTAssertEqual(ms.subItems.count, 1)
+        let child = ms.subItems[0]
+        XCTAssertFalse(child.isMilestone)
+        XCTAssertEqual(child.milestoneId, "work:ms-1")
+        XCTAssertEqual(child.milestoneTitle, "v0.1 Launch")
+        XCTAssertEqual(child.isDownstreamBlockedOnly, true)
     }
 }

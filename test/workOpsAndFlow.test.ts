@@ -1251,6 +1251,62 @@ describe('Wave 1B: Human Work HTTP API E2E (/api/work, PATCH, archive, /api/flow
       body: JSON.stringify({ status: 'done', expectedRevision: archDependent.workItem.revision }),
     });
     expect(blockedDoneAttempt.status).toBe(409);
+
+    // Milestone HTTP API: create multi-repo milestone, reject milestone-in-milestone, reject startGoal on milestone, and convert via PATCH
+    const msCreateRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title: 'v0.1 Launch', kind: 'milestone', operationId: 'op-http-ms-1' }),
+    });
+    expect(msCreateRes.status).toBe(200);
+    const msCreated = (await msCreateRes.json()) as { workItem: { id: string; kind?: string; revision: number } };
+    expect(msCreated.workItem.kind).toBe('milestone');
+
+    const nestedMsRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Nested Milestone',
+        kind: 'milestone',
+        parentId: msCreated.workItem.id,
+        operationId: 'op-http-ms-nested',
+      }),
+    });
+    expect([400, 409]).toContain(nestedMsRes.status);
+    const nestedErr = (await nestedMsRes.json()) as { error?: string };
+    expect(nestedErr.error).toMatch(/Milestones cannot be nested inside another milestone/i);
+
+    const msGoalRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Milestone with goal',
+        kind: 'milestone',
+        startGoal: { objective: 'Nope' },
+        operationId: 'op-http-ms-goal',
+      }),
+    });
+    expect(msGoalRes.status).toBe(400);
+
+    const msChildRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Milestone child task',
+        parentId: msCreated.workItem.id,
+        operationId: 'op-http-ms-child',
+      }),
+    });
+    expect(msChildRes.status).toBe(200);
+    const msChild = (await msChildRes.json()) as { workItem: { id: string; revision: number } };
+
+    // Converting nested child into a milestone is rejected cleanly via PATCH
+    const badPatchKindRes = await fetch(`${origin}/api/work/${encodeURIComponent(msChild.workItem.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ kind: 'milestone', expectedRevision: msChild.workItem.revision }),
+    });
+    expect([400, 409]).toContain(badPatchKindRes.status);
   }, 30_000);
 });
 
@@ -3016,5 +3072,14 @@ describe('PR 1 Work Truth & Consistency Regressions', () => {
     } finally {
       db.close();
     }
+  });
+
+  it('exposes kind ("task" | "milestone") and anti-spam guidance on the work MCP tool spec', () => {
+    const workSpec = TOOL_SPECS.find((t) => t.name === 'work');
+    expect(workSpec).toBeDefined();
+    expect(workSpec?.description).toMatch(/never wrap a single standalone task in a 1-task milestone/i);
+    const props = (workSpec?.inputSchema as { properties?: Record<string, { enum?: string[]; description?: string }> })?.properties;
+    expect(props?.kind?.enum).toEqual(['task', 'milestone']);
+    expect(props?.kind?.description).toMatch(/multi-task outcomes \(2\+ tasks\)/i);
   });
 });

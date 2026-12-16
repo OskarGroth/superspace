@@ -563,9 +563,12 @@ public struct FlowWorkBlockingDependencyModel: Identifiable, Equatable, Sendable
 public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
     public let id: String
     public let spaceId: String
+    public let kind: String
     public let projectKey: String?
     public let projectName: String
     public let parentId: String?
+    public let milestoneId: String?
+    public let milestoneTitle: String?
     public let title: String
     public let description: String?
     public let status: String
@@ -581,7 +584,13 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
     public let activeWorkerCount: Int?
     public let stuck: Bool?
     public let stuckReason: String?
+    public let isDownstreamBlockedOnly: Bool?
+    public let milestoneTotalCount: Int?
+    public let milestoneDoneCount: Int?
+    public let milestoneCompleted: Bool?
     public let blockingDependencies: [FlowWorkBlockingDependencyModel]?
+
+    public var isMilestone: Bool { kind == "milestone" }
     public let sessionId: String?
     public let delegateThread: String?
     public let backend: String?
@@ -614,9 +623,12 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
     public init(
         id: String,
         spaceId: String = "main",
+        kind: String = "task",
         projectKey: String? = nil,
         projectName: String = "Workspace",
         parentId: String? = nil,
+        milestoneId: String? = nil,
+        milestoneTitle: String? = nil,
         title: String,
         description: String? = nil,
         status: String = "pending",
@@ -632,6 +644,10 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
         activeWorkerCount: Int? = nil,
         stuck: Bool? = nil,
         stuckReason: String? = nil,
+        isDownstreamBlockedOnly: Bool? = nil,
+        milestoneTotalCount: Int? = nil,
+        milestoneDoneCount: Int? = nil,
+        milestoneCompleted: Bool? = nil,
         blockingDependencies: [FlowWorkBlockingDependencyModel]? = nil,
         sessionId: String? = nil,
         delegateThread: String? = nil,
@@ -664,9 +680,12 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
     ) {
         self.id = id
         self.spaceId = spaceId
+        self.kind = kind
         self.projectKey = projectKey
         self.projectName = projectName
         self.parentId = parentId
+        self.milestoneId = milestoneId
+        self.milestoneTitle = milestoneTitle
         self.title = title
         self.description = description
         self.status = status
@@ -682,6 +701,10 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
         self.activeWorkerCount = activeWorkerCount
         self.stuck = stuck
         self.stuckReason = stuckReason
+        self.isDownstreamBlockedOnly = isDownstreamBlockedOnly
+        self.milestoneTotalCount = milestoneTotalCount
+        self.milestoneDoneCount = milestoneDoneCount
+        self.milestoneCompleted = milestoneCompleted
         self.blockingDependencies = blockingDependencies
         self.sessionId = sessionId
         self.delegateThread = delegateThread
@@ -714,9 +737,10 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, spaceId, projectKey, projectName, parentId, title, description
+        case id, spaceId, kind, projectKey, projectName, parentId, milestoneId, milestoneTitle, title, description
         case status, derivedState, verified, stale, snoozedUntil, snoozeVersion, needsYouCount, working
-        case ephemeralStep, activeBackends, activeWorkerCount, stuck, stuckReason, blockingDependencies
+        case ephemeralStep, activeBackends, activeWorkerCount, stuck, stuckReason
+        case isDownstreamBlockedOnly, milestoneTotalCount, milestoneDoneCount, milestoneCompleted, blockingDependencies
         case sessionId, delegateThread, backend
         case goalId, goalRevision, goalStatus, goalCheckPassed, goalCheckCommand
         case goalCheckOutput, goalAuditVerdict, goalAuditBackend, goalProgress, goalCanResume
@@ -729,9 +753,12 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decode(String.self, forKey: .id)
         self.spaceId = try c.decodeIfPresent(String.self, forKey: .spaceId) ?? "main"
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "task"
         self.projectKey = try c.decodeIfPresent(String.self, forKey: .projectKey)
         self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? "Workspace"
         self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+        self.milestoneId = try c.decodeIfPresent(String.self, forKey: .milestoneId)
+        self.milestoneTitle = try c.decodeIfPresent(String.self, forKey: .milestoneTitle)
         self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         self.description = try c.decodeIfPresent(String.self, forKey: .description)
         let decodedStatus = try c.decodeIfPresent(String.self, forKey: .status) ?? "pending"
@@ -748,6 +775,10 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
         self.activeWorkerCount = try c.decodeIfPresent(Int.self, forKey: .activeWorkerCount)
         self.stuck = try c.decodeIfPresent(Bool.self, forKey: .stuck)
         self.stuckReason = try c.decodeIfPresent(String.self, forKey: .stuckReason)
+        self.isDownstreamBlockedOnly = try c.decodeIfPresent(Bool.self, forKey: .isDownstreamBlockedOnly)
+        self.milestoneTotalCount = try c.decodeIfPresent(Int.self, forKey: .milestoneTotalCount)
+        self.milestoneDoneCount = try c.decodeIfPresent(Int.self, forKey: .milestoneDoneCount)
+        self.milestoneCompleted = try c.decodeIfPresent(Bool.self, forKey: .milestoneCompleted)
         self.blockingDependencies = try c.decodeIfPresent([FlowWorkBlockingDependencyModel].self, forKey: .blockingDependencies)
         self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
         self.delegateThread = try c.decodeIfPresent(String.self, forKey: .delegateThread)

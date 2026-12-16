@@ -39,6 +39,7 @@ import {
   VISUAL_ASPECT_RATIOS,
   WIDGET_SCOPES,
   WORK_AGENT_ACTIONS,
+  WORK_KINDS,
   WORK_LINK_KINDS,
   WORK_LINK_ROLES,
   type Artifact,
@@ -57,6 +58,7 @@ import {
   type VisualLintWarning,
   type WidgetScope,
   type WorkItem,
+  type WorkKind,
   type WorkLinkKind,
   type WorkLinkRole,
   type WorkspaceMutationPatch,
@@ -2193,7 +2195,8 @@ export class Messaging extends EventEmitter {
       : item.outcomeNote
         ? ` — ${item.outcomeNote}`
         : '';
-    return `- [${item.status}] ${item.id} (rev ${item.revision}): ${item.title}${parent}${owner}${deps}${note}`;
+    const kindTag = item.kind === 'milestone' ? ' [milestone]' : '';
+    return `- [${item.status}]${kindTag} ${item.id} (rev ${item.revision}): ${item.title}${parent}${owner}${deps}${note}`;
   }
 
   /**
@@ -2257,8 +2260,17 @@ export class Messaging extends EventEmitter {
           (typeof args.id === 'string' && args.id.trim()) ||
           '';
         if (!parentId) return { text: 'Provide parentId for create_child.', error: true };
+        const childKind: WorkKind | undefined =
+          args.kind === undefined
+            ? undefined
+            : typeof args.kind === 'string' && WORK_KINDS.includes(args.kind as WorkKind)
+              ? (args.kind as WorkKind)
+              : (() => {
+                  throw new DriveError(400, `Invalid work kind: ${String(args.kind)} (expected "task" or "milestone").`);
+                })();
         const result = this.missions.work.agentCreateChild({
           parentId,
+          ...(childKind ? { kind: childKind } : {}),
           title: typeof args.title === 'string' ? args.title : '',
           description: typeof args.description === 'string' ? args.description : undefined,
           dependsOn: Array.isArray(args.dependsOn) ? args.dependsOn.filter((d): d is string => typeof d === 'string') : undefined,

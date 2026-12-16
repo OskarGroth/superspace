@@ -8,6 +8,7 @@ import type {
   GoalRecord,
   PermissionMode,
   WorkItem,
+  WorkKind,
   WorkStatus,
 } from '../../shared/types.ts';
 import { key, unpaired } from './state/key.ts';
@@ -108,6 +109,7 @@ export interface LaunchWorkGoalRequest extends Partial<CreateGoalRequest> {
 export interface CreateWorkItemRequest {
   title: string;
   description?: string;
+  kind?: WorkKind;
   spaceId?: string;
   projectKey?: string;
   cwd?: string;
@@ -127,6 +129,7 @@ export interface CreateWorkItemResponse {
 export interface UpdateWorkItemPatch {
   title?: string;
   description?: string | null;
+  kind?: WorkKind;
   status?: WorkStatus;
   projectKey?: string | null;
   cwd?: string;

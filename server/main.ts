@@ -12,7 +12,7 @@ import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkItem, type WorkStatus } from '../shared/types.ts';
+import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_KINDS, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkItem, type WorkKind, type WorkStatus } from '../shared/types.ts';
 import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
@@ -3074,12 +3074,23 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         throw new DriveError(400, `Folder not found: ${cwd}`);
       }
       const operationId = typeof body?.operationId === 'string' ? body.operationId : undefined;
+      const workKind: WorkKind | undefined =
+        body?.kind === undefined
+          ? undefined
+          : typeof body.kind === 'string' && WORK_KINDS.includes(body.kind as WorkKind)
+            ? (body.kind as WorkKind)
+            : (() => {
+                throw new DriveError(400, `Invalid work kind: ${String(body.kind)} (expected "task" or "milestone").`);
+              })();
       const sg =
         body?.startGoal && typeof body.startGoal === 'object' && body.startGoal !== null
           ? body.startGoal
           : body?.startGoal
             ? {}
             : undefined;
+      if (sg !== undefined && workKind === 'milestone') {
+        throw new DriveError(400, 'Milestones cannot launch a Goal directly — run a Goal on a concrete task instead.');
+      }
       if (sg !== undefined) {
         const wantsWt = sg.createWorktree === true || (body.createWorktree === true && sg.createWorktree === undefined);
         const mergedGoalBody = {
@@ -3294,6 +3305,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
 
       const { data: created, replayed } = missions.work.createWorkItem({
         spaceId,
+        ...(workKind ? { kind: workKind } : {}),
         projectKey: typeof body?.projectKey === 'string' ? body.projectKey : undefined,
         cwd,
         parentId: typeof body?.parentId === 'string' ? body.parentId : undefined,
@@ -4346,6 +4358,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       const hasFieldPatch =
         body?.title !== undefined ||
         body?.description !== undefined ||
+        body?.kind !== undefined ||
         body?.status !== undefined ||
         body?.projectKey !== undefined ||
         body?.cwd !== undefined ||
@@ -4384,6 +4397,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
               : (() => {
                   throw new DriveError(400, `Unknown work status: ${String(body.status)}`);
                 })();
+        const patchKind: WorkKind | undefined =
+          body.kind === undefined
+            ? undefined
+            : typeof body.kind === 'string' && WORK_KINDS.includes(body.kind as WorkKind)
+              ? (body.kind as WorkKind)
+              : (() => {
+                  throw new DriveError(400, `Invalid work kind: ${String(body.kind)} (expected "task" or "milestone").`);
+                })();
         missions.work.runInTransaction(() => {
           if (body?.snooze !== undefined && expectedSnoozeVersion !== undefined) {
             flowSnoozes.assertExpectedVersion(`work:${workId}`, expectedSnoozeVersion);
@@ -4391,6 +4412,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
           const resUpd = missions.work.updateWorkItem(workId, {
             ...(typeof body.title === 'string' ? { title: body.title } : {}),
             ...(body.description === null || typeof body.description === 'string' ? { description: body.description } : {}),
+            ...(patchKind ? { kind: patchKind } : {}),
             ...(status ? { status } : {}),
             ...(status === 'done' ? { shippedBy: 'human' } : {}),
             ...(body.projectKey === null || typeof body.projectKey === 'string' ? { projectKey: body.projectKey } : {}),

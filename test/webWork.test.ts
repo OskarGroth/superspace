@@ -19,9 +19,14 @@ import {
 import {
   applyOptimisticWorkOverrides,
   archiveWorkItem,
+  buildMilestonesProjection,
+  buildNowProjection,
+  calmWorkRowGlyphTone,
+  calmWorkRowMicroVerb,
   collapseRunningWork,
   computeWorkSubItemProgress,
   createWorkItem,
+  cycleWorkSelectedRepo,
   dismissWorkUndoToast,
   fetchWorkItems,
   findWorkItemById,
@@ -39,6 +44,8 @@ import {
   resolvePrimaryWorkProofRef,
   resolveSelectedWorkId,
   resolveUnlandedWorktreeTargets,
+  setWorkCaptureOpen,
+  setWorkCompletedExpanded,
   setWorkShowDone,
   stepWorkItemId,
   toggleWorkCompletedMilestoneExpanded,
@@ -59,6 +66,7 @@ import {
 function makeWork(overrides: Partial<FlowWorkItem> & { id: string }): FlowWorkItem {
   return {
     spaceId: overrides.spaceId ?? 'main',
+    kind: overrides.kind ?? 'task',
     projectName: overrides.projectName ?? 'Superspace',
     title: overrides.title ?? `Work ${overrides.id}`,
     status: overrides.status ?? 'pending',
@@ -870,9 +878,15 @@ describe('Blind Codex Astra audit regressions (#1–#17)', () => {
     expect(flowCss).toMatch(/\.work-capture-check,[\s\S]{0,80}\.work-capture-folder,[\s\S]{0,120}min-height:\s*44px/);
     expect(flowCss).toMatch(/\.work-row-project\s*\{[^}]*max-width:\s*110px[^}]*text-overflow:\s*ellipsis/s);
 
-    // #17: Light Opal dark-amber contrast override on waiting signal
-    expect(flowCss).toContain(":root[data-theme='light'] .work-row-signal.is-amber");
-    expect(flowCss).toContain(":root:not([data-theme='dark']) .work-row-signal.is-amber");
+    // #17: 1-dot calm color budget — right-side `.work-row-signal` stays neutral muted (NO colored right-side text!)
+    expect(flowCss).not.toContain('.work-row-signal.is-amber');
+    expect(flowCss).not.toContain('.work-row-signal.is-coral');
+    expect(flowCss).not.toContain('.work-row-signal.is-verified');
+    expect(flowCss).toContain('.work-glyph.is-tone-amber');
+    expect(flowCss).toContain('.work-glyph.is-tone-coral');
+    expect(flowCss).toContain('.work-glyph.is-tone-emerald_ring');
+    expect(flowCss).toContain(":root[data-theme='light'] .work-altitude-needs");
+    expect(flowCss).toContain(":root:not([data-theme='dark']) .work-altitude-needs");
     expect(flowCss).toContain('#9a4b00');
   });
 });
@@ -1133,11 +1147,11 @@ describe('Pass-2 Blind Codex Astra P1 edge cases (#1–#5)', () => {
   });
 
   it('Pass-3 #2: Quick Capture idempotency key excludes permissionMode so retries reuse the exact same operationId', () => {
-    const workSurfaceTsx = readFileSync(
-      fileURLToPath(new URL('../web/src/construct/WorkSurface.tsx', import.meta.url)),
+    const flowSurfaceTsx = readFileSync(
+      fileURLToPath(new URL('../web/src/construct/FlowSurface.tsx', import.meta.url)),
       'utf8',
     );
-    const keyBlock = workSurfaceTsx.match(/const payloadKey\s*=\s*\{[\s\S]*?\};/);
+    const keyBlock = flowSurfaceTsx.match(/const payloadKey\s*=\s*\{[\s\S]*?\};/);
     expect(keyBlock).not.toBeNull();
     expect(keyBlock![0]).not.toContain('permissionMode');
     expect(keyBlock![0]).toContain('title');
@@ -1232,25 +1246,38 @@ describe('Legacy mission layout migration & MissionBoard / GoalStrip subtraction
     const goalStripTsx = readFileSync(fileURLToPath(new URL('../web/src/GoalStrip.tsx', import.meta.url)), 'utf8');
     const constructTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/Construct.tsx', import.meta.url)), 'utf8');
 
-    // FlowSurface: Focus | Work (zero Overview, zero Stack | Feed, zero Display Options popover)
+    // FlowSurface: Calm ADHD-first Tasks (`Now` · `Milestones`) — zero boxed pill track, zero persistent Brief header button
     expect(flowTsx).toContain("setFlowDisplayMode('work')");
     expect(flowTsx).toContain('<WorkSurface');
+    expect(flowTsx).toMatch(/>\s*Now\s*</);
+    expect(flowTsx).toMatch(/>\s*Milestones\s*</);
+    expect(flowTsx).toContain('aria-label="Tasks"');
+    expect(flowTsx).toContain('Nothing needs you right now');
+    expect(flowTsx).toContain('running quietly');
+    expect(flowTsx).toContain('While you were away');
+    expect(flowTsx).toContain('New task…');
+    expect(flowTsx).toContain('New milestone…');
+    expect(flowTsx).toContain('Run as Goal');
+    expect(flowTsx).toContain('Worktree');
     expect(flowTsx).not.toContain('Overview');
     expect(flowTsx).not.toContain('Display Options');
     expect(flowTsx).not.toMatch(/Stack\s*\|\s*Feed/);
+    expect(flowTsx).not.toContain('flow-brief-btn');
+    expect(flowTsx).not.toContain('class="flow-segmented"');
 
-    // WorkSurface: calm rows with zero trailing mutating buttons, zero <kbd>, full keyboard grammar
-    expect(workSurfaceTsx).toContain('Status');
-    expect(workSurfaceTsx).toContain('Project');
-    expect(workSurfaceTsx).toContain('Show done');
-    expect(workSurfaceTsx).toContain('Add work…');
-    expect(workSurfaceTsx).toContain('Run as Goal in worktree');
-    expect(workSurfaceTsx).toContain('Running in background');
+    // WorkSurface: Strategic Milestones view — zero [Status | Project] bar, zero Show done switch, zero trailing mutating buttons, zero <kbd>
+    expect(workSurfaceTsx).toContain('Other tasks');
+    expect(workSurfaceTsx).toContain('Completed ·');
     expect(workSurfaceTsx).toContain('Other active sessions');
-    expect(workSurfaceTsx).toContain('Promote to Work');
-    expect(workSurfaceTsx).not.toContain('<kbd');
-    expect(workSurfaceTsx).not.toContain('Archive');
-    expect(workSurfaceTsx).not.toContain('Mark Done');
+    expect(workSurfaceTsx).toContain('Promote to Task');
+    const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    const cleanWorkSurfaceTsx = stripComments(workSurfaceTsx);
+    expect(cleanWorkSurfaceTsx).not.toContain('work-group-seg');
+    expect(cleanWorkSurfaceTsx).not.toContain('work-done-toggle');
+    expect(cleanWorkSurfaceTsx).not.toContain('Show done');
+    expect(cleanWorkSurfaceTsx).not.toContain('<kbd');
+    expect(cleanWorkSurfaceTsx).not.toContain('Archive');
+    expect(cleanWorkSurfaceTsx).not.toContain('Mark Done');
 
     // WorkDetail: proof-first sections, explicit mutating actions with expectedRevision, never renders revision visibly
     expect(workDetailTsx).toContain('Proof');
@@ -2160,5 +2187,232 @@ describe('PR #52: Work Altitude, Live Presence, Stuck Clarity & Completed Milest
       'org-a/team/svc/pkg/app',
       'org-b/team/svc/pkg/app',
     ]);
+  });
+});
+
+describe('ADHD-Calm Tasks Redesign (`Now` · `Milestones`) & 1-Dot Color Budget', () => {
+  it('buildNowProjection excludes milestone containers & isDownstreamBlockedOnly tasks, stays flat <= 7, and splits into 2 monochrome sections > 7', () => {
+    const now = 90_000_000;
+    const ms = makeWork({
+      id: 'ms-launch',
+      kind: 'milestone',
+      title: 'v0.1 Launch',
+      status: 'active',
+      derivedState: 'active',
+      milestoneTotalCount: 4,
+      milestoneDoneCount: 0,
+      milestoneCompleted: false,
+      subItems: [
+        makeWork({
+          id: 't-needs',
+          parentId: 'ms-launch',
+          milestoneId: 'ms-launch',
+          milestoneTitle: 'v0.1 Launch',
+          title: 'Approve migration',
+          status: 'active',
+          derivedState: 'needs_you',
+          needsYouCount: 1,
+        }),
+        makeWork({
+          id: 't-root-stuck',
+          parentId: 'ms-launch',
+          milestoneId: 'ms-launch',
+          milestoneTitle: 'v0.1 Launch',
+          title: 'Fix failing tests',
+          status: 'active',
+          derivedState: 'active',
+          stuck: true,
+          stuckReason: 'Check failed',
+        }),
+        makeWork({
+          id: 't-downstream',
+          parentId: 'ms-launch',
+          milestoneId: 'ms-launch',
+          milestoneTitle: 'v0.1 Launch',
+          title: 'Wait on API deploy',
+          status: 'pending',
+          derivedState: 'pending',
+          stuck: true,
+          stuckReason: 'Blocked by dependency',
+          isDownstreamBlockedOnly: true,
+        }),
+        makeWork({
+          id: 't-running',
+          parentId: 'ms-launch',
+          milestoneId: 'ms-launch',
+          milestoneTitle: 'v0.1 Launch',
+          title: 'Build SwiftUI sheet',
+          status: 'active',
+          derivedState: 'working',
+          working: true,
+        }),
+      ],
+    });
+    const readyTask = makeWork({
+      id: 't-ready',
+      title: 'Land auth PR',
+      status: 'review',
+      derivedState: 'review',
+      verified: true,
+      hasUnlandedWorktree: true,
+    });
+
+    const proj = buildNowProjection(makeFlowSnap([ms, readyTask]), [ms, readyTask], now);
+    expect(proj.splitIntoSections).toBe(false);
+    expect(proj.entries.map((e) => e.id)).toEqual(['work:t-needs', 'work:t-root-stuck', 'work:t-ready']);
+    // Milestone container & downstream-blocked-only task never pollute Now!
+    expect(proj.entries.find((e) => e.id.includes('ms-launch'))).toBeUndefined();
+    expect(proj.entries.find((e) => e.id.includes('t-downstream'))).toBeUndefined();
+    // Child task carries subtle milestone context
+    expect(proj.entries[0]?.contextLabel).toBe('v0.1 Launch');
+    expect(proj.entries[0]?.glyphTone).toBe('amber');
+    expect(proj.entries[1]?.glyphTone).toBe('coral');
+    expect(proj.entries[1]?.verb).toBe('Check failed');
+    expect(proj.entries[2]?.glyphTone).toBe('emerald_ring');
+    expect(proj.entries[2]?.verb).toBe('Ready to land');
+    // Quiet running footer captures background concrete task
+    expect(proj.runningCount).toBe(1);
+    expect(proj.runningTasks.map((t) => t.id)).toEqual(['t-running']);
+
+    // > 7 items splits cleanly into 2 monochrome sections (`Action needed` / `Ready to land`)
+    const manyTasks = Array.from({ length: 8 }, (_, idx) =>
+      makeWork({
+        id: `t-many-${idx}`,
+        title: `Task ${idx}`,
+        status: idx < 5 ? 'blocked' : 'review',
+        derivedState: idx < 5 ? 'blocked' : 'review',
+        stuck: idx < 5 ? true : undefined,
+        stuckReason: idx < 5 ? 'Check failed' : undefined,
+      }),
+    );
+    const bigProj = buildNowProjection(makeFlowSnap(manyTasks), manyTasks, now);
+    expect(bigProj.entries).toHaveLength(8);
+    expect(bigProj.splitIntoSections).toBe(true);
+    expect(bigProj.actionNeeded).toHaveLength(5);
+    expect(bigProj.readyToLand).toHaveLength(3);
+  });
+
+  it('buildMilestonesProjection separates active milestones, auto-collapses completed & untouched upcoming milestones, keeps Other tasks & Completed disclosure, and exposes All repos filter only when > 1 repo', () => {
+    const now = 91_000_000;
+    const msActive = makeWork({
+      id: 'ms-active',
+      kind: 'milestone',
+      title: 'v0.1 Launch',
+      projectName: 'Multi-repo',
+      status: 'active',
+      milestoneTotalCount: 2,
+      milestoneDoneCount: 1,
+      milestoneCompleted: false,
+      subItems: [
+        makeWork({
+          id: 't-a1',
+          parentId: 'ms-active',
+          projectKey: '/Users/oskar/backend',
+          projectName: 'backend',
+          title: 'Ship API',
+          status: 'active',
+          derivedState: 'working',
+          working: true,
+          activeBackends: ['codex'],
+        }),
+        makeWork({
+          id: 't-a2',
+          parentId: 'ms-active',
+          projectKey: '/Users/oskar/ios',
+          projectName: 'ios',
+          title: 'Ship iOS sheet',
+          status: 'done',
+          derivedState: 'done',
+        }),
+      ],
+    });
+    const msCompleted = makeWork({
+      id: 'ms-done',
+      kind: 'milestone',
+      title: 'Alpha Prep',
+      status: 'active',
+      milestoneTotalCount: 2,
+      milestoneDoneCount: 2,
+      milestoneCompleted: true,
+      subItems: [],
+    });
+    const msUpcoming = makeWork({
+      id: 'ms-upcoming',
+      kind: 'milestone',
+      title: 'v0.2 Polish',
+      status: 'pending',
+      milestoneTotalCount: 2,
+      milestoneDoneCount: 0,
+      milestoneCompleted: false,
+      subItems: [
+        makeWork({ id: 't-u1', parentId: 'ms-upcoming', projectKey: '/Users/oskar/ios', projectName: 'ios', status: 'pending' }),
+        makeWork({ id: 't-u2', parentId: 'ms-upcoming', projectKey: '/Users/oskar/ios', projectName: 'ios', status: 'pending' }),
+      ],
+    });
+    const looseOpen = makeWork({
+      id: 't-loose-open',
+      projectKey: '/Users/oskar/backend',
+      projectName: 'backend',
+      title: 'Fix README typo',
+      status: 'pending',
+    });
+    const looseDone = makeWork({
+      id: 't-loose-done',
+      projectKey: '/Users/oskar/backend',
+      projectName: 'backend',
+      title: 'Clean old fixture',
+      status: 'done',
+      derivedState: 'done',
+    });
+
+    const all = [msActive, msCompleted, msUpcoming, looseOpen, looseDone];
+    const proj = buildMilestonesProjection(all, { now });
+    expect(proj.distinctRepos.map((r) => r.label)).toEqual(['backend', 'ios']);
+    expect(proj.activeMilestones.map((m) => m.milestone.id)).toEqual(['ms-active']);
+    expect(proj.activeMilestones[0]?.doneCount).toBe(1);
+    expect(proj.activeMilestones[0]?.totalCount).toBe(2);
+    expect(proj.activeMilestones[0]?.activeBackends).toEqual(['codex']);
+    expect(proj.quietMilestones.map((m) => m.milestone.id)).toEqual(['ms-upcoming', 'ms-done']);
+    expect(proj.quietMilestones[0]?.untouchedUpcoming).toBe(true);
+    expect(proj.quietMilestones[1]?.completed).toBe(true);
+    expect(proj.otherTasks.map((t) => t.id)).toEqual(['t-loose-open']);
+    expect(proj.completedTasks.map((t) => t.id)).toEqual(['t-loose-done']);
+
+    // Repo cycling & filtering matches multi-repo milestone by constituent child repo
+    invalidateWorkHostContext();
+    cycleWorkSelectedRepo(proj.distinctRepos);
+    expect(workStore.get().selectedRepo).toBe('/Users/oskar/backend');
+    const backendProj = buildMilestonesProjection(all, { selectedRepo: workStore.get().selectedRepo, now });
+    expect(backendProj.activeMilestones.map((m) => m.milestone.id)).toEqual(['ms-active']);
+    expect(backendProj.activeMilestones[0]?.openTasks.map((t) => t.id)).toEqual(['t-a1']);
+    expect(backendProj.quietMilestones.map((m) => m.milestone.id)).toEqual([]); // ms-upcoming only has ios tasks
+
+    // Store helpers for capture drawer & completed disclosure
+    setWorkCaptureOpen(true);
+    expect(workStore.get().captureOpen).toBe(true);
+    setWorkCompletedExpanded(true);
+    expect(workStore.get().completedExpanded).toBe(true);
+    expect(workStore.get().showDone).toBe(true);
+
+    // 1-dot calm micro-verbs and glyph tones
+    expect(calmWorkRowMicroVerb(makeWork({ id: 'v1', needsYouCount: 1, derivedState: 'needs_you' }), now)).toBe('Approve');
+    expect(calmWorkRowGlyphTone(makeWork({ id: 'v1', needsYouCount: 1, derivedState: 'needs_you' }), now)).toBe('amber');
+    expect(calmWorkRowGlyphTone(makeWork({ id: 'v2', stuck: true, isDownstreamBlockedOnly: true }), now)).toBe('monochrome');
+    expect(calmWorkRowGlyphTone(makeWork({ id: 'v3', verified: true, status: 'review', derivedState: 'review' }), now)).toBe('emerald_ring');
+    invalidateWorkHostContext();
+  });
+
+  it('retires user-facing "Flow" labels in favor of "Tasks" across OrbitalStage, SummonBar, and WorkDetail', () => {
+    const orbitalTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/OrbitalStage.tsx', import.meta.url)), 'utf8');
+    const summonTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/SummonBar.tsx', import.meta.url)), 'utf8');
+    const detailTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkDetail.tsx', import.meta.url)), 'utf8');
+
+    expect(orbitalTsx).toContain('Open Tasks');
+    expect(orbitalTsx).toContain('>Tasks<');
+    expect(orbitalTsx).not.toContain('Open Adaptive Flow');
+    expect(orbitalTsx).not.toContain('>Flow<');
+    expect(summonTsx).toContain('Tasks · Milestones');
+    expect(summonTsx).not.toContain('Flow · Work');
+    expect(detailTsx).toContain('<span>Tasks</span>');
   });
 });

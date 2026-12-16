@@ -1049,6 +1049,9 @@ export interface MissionSnapshot {
 export const WORK_STATUSES = ['pending', 'active', 'blocked', 'review', 'done', 'canceled'] as const;
 export type WorkStatus = (typeof WORK_STATUSES)[number];
 
+export const WORK_KINDS = ['task', 'milestone'] as const;
+export type WorkKind = (typeof WORK_KINDS)[number];
+
 export const WORK_LINK_KINDS = ['thread', 'worktree', 'goal', 'artifact', 'pr'] as const;
 export type WorkLinkKind = (typeof WORK_LINK_KINDS)[number];
 
@@ -1081,6 +1084,8 @@ export interface WorkLink {
 export interface WorkItem {
   id: string;
   spaceId: string;
+  /** Structural kind: `'task'` (default) or top-level `'milestone'` container (max 2 levels: Milestone → Task). */
+  kind?: WorkKind;
   projectKey?: string;
   parentId?: string;
   title: string;
@@ -1637,9 +1642,15 @@ export interface FlowWorkBlockingDependency {
 export interface FlowWorkItem {
   id: string;
   spaceId: string;
+  /** Structural kind: `'task'` (default) or top-level `'milestone'` container. */
+  kind: WorkKind;
   projectKey?: string;
   projectName: string;
   parentId?: string;
+  /** Parent milestone id when this task belongs to a `kind: 'milestone'` parent. */
+  milestoneId?: string;
+  /** Sanitized single-line parent milestone title for subtle context in `Now`. */
+  milestoneTitle?: string;
   title: string;
   description?: string;
   /** Persisted canonical status on `work_items`. */
@@ -1668,6 +1679,17 @@ export interface FlowWorkItem {
   stuck?: boolean;
   /** Crisp bounded host-derived reason (<= 72 chars, sanitized) when `stuck === true`. */
   stuckReason?: string;
+  /**
+   * True when a task is `stuck === true` solely because of `blockingDependencies` AND at least one
+   * unfinished dependency is already actively working or actionable in `Now` (zero independent failure).
+   */
+  isDownstreamBlockedOnly?: boolean;
+  /** Derived count of non-archived, non-canceled child tasks for milestones and parent items. */
+  milestoneTotalCount?: number;
+  /** Derived count of completed (`status === 'done'`) child tasks for milestones and parent items. */
+  milestoneDoneCount?: number;
+  /** Derived completion flag (`milestoneTotalCount >= 1 && milestoneDoneCount === milestoneTotalCount`). */
+  milestoneCompleted?: boolean;
   /** Resolved unfinished same-space `dependsOn` items (max 3, sanitized single-line titles <= 80 chars). */
   blockingDependencies?: FlowWorkBlockingDependency[];
   sessionId?: string;

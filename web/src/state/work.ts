@@ -14,7 +14,9 @@
 
 import type {
   BackendId,
+  FlowItem,
   FlowProofRef,
+  FlowSnapshot,
   FlowUnlinkedSession,
   FlowWorkItem,
   FlowWorkProof,
@@ -88,6 +90,67 @@ export interface GroupedWorkResult {
 export interface WorkTrailingSignal {
   label: string;
   tone: 'amber' | 'coral' | 'verified' | 'muted';
+}
+
+export type NowEntryKind = 'flow_item' | 'work_item';
+export type NowPriorityTier = 'needs_you' | 'stuck' | 'ready';
+export type CalmGlyphTone = 'amber' | 'coral' | 'emerald_ring' | 'monochrome';
+
+export interface NowEntry {
+  id: string;
+  entryKind: NowEntryKind;
+  tier: NowPriorityTier;
+  title: string;
+  /** Quiet muted milestone context (when child task belongs to a milestone) or repo name. */
+  contextLabel?: string;
+  /** Neutral muted right-side micro-verb (1-dot color budget: never loud orange/red/green). */
+  verb: string;
+  /** Strictly 6px left glyph tone (only element carrying semantic color). */
+  glyphTone: CalmGlyphTone;
+  flowItem?: FlowItem;
+  workItem?: FlowWorkItem;
+  createdAt: number;
+}
+
+export interface NowProjection {
+  /** Flat priority-ordered list: Needs you → Root Stuck → Ready to land. */
+  entries: NowEntry[];
+  /** True ONLY when `entries.length > 7` (splits into 2 monochrome headers: Action needed / Ready to land). */
+  splitIntoSections: boolean;
+  actionNeeded: NowEntry[];
+  readyToLand: NowEntry[];
+  /** Quietly running concrete tasks for collapsed monochrome footer (`N running quietly ▸`). */
+  runningTasks: FlowWorkItem[];
+  runningCount: number;
+}
+
+export interface MilestoneRepoOption {
+  key: string;
+  label: string;
+}
+
+export interface MilestoneGroupView {
+  milestone: FlowWorkItem;
+  doneCount: number;
+  totalCount: number;
+  completed: boolean;
+  untouchedUpcoming: boolean;
+  /** True when auto-collapsed by default (completed OR untouched upcoming-only). */
+  autoCollapsed: boolean;
+  activeBackends: BackendId[];
+  openTasks: FlowWorkItem[];
+  allTasks: FlowWorkItem[];
+}
+
+export interface MilestonesProjection {
+  /** Distinct active repos across non-archived, non-canceled items (`All repos ▾` shown ONLY when `length > 1`). */
+  distinctRepos: MilestoneRepoOption[];
+  activeMilestones: MilestoneGroupView[];
+  quietMilestones: MilestoneGroupView[];
+  otherTasks: FlowWorkItem[];
+  completedTasks: FlowWorkItem[];
+  completedCount: number;
+  subItemProgressById: Record<string, WorkSubItemProgress>;
 }
 
 export interface UnlandedWorktreeTarget {
@@ -169,19 +232,27 @@ export const WORK_UNDO_TOAST_DURATION_MS = 5000;
 export interface WorkState {
   groupBy: WorkGroupBy;
   showDone: boolean;
+  /** Quiet bottom disclosure inside Milestones (`Completed · N ▸`), fetches `/api/work?includeDone=1` on demand. */
+  completedExpanded: boolean;
+  /** Selected repo filter in Milestones (`null` = All repos); shown only when > 1 distinct repo has active items. */
+  selectedRepo: string | null;
+  /** Inline Quick Capture drawer visibility (hidden by default; opened via `+` or pressing `C`). */
+  captureOpen: boolean;
   /** Collapsed by default so background agents stay calm and out of the way. */
   runningExpanded: boolean;
   /** Collapsed by default for unlinked casual sessions footer. */
   unlinkedExpanded: boolean;
   /** Per-project collapse state in Project altitude grouping (reset on host switch). */
   collapsedProjects: Record<string, boolean>;
-  /** Per-parent expanded state for auto-collapsed completed milestone sub-items (reset on host switch). */
+  /** Per-milestone collapse state for active milestones (reset on host switch). */
+  collapsedMilestones: Record<string, boolean>;
+  /** Per-parent expanded state for auto-collapsed completed/upcoming milestones (reset on host switch). */
   expandedCompletedMilestones: Record<string, boolean>;
   /** Stable `FlowWorkItem.id` focused by J/K keyboard cursor (never list index). */
   selectedWorkId: string | null;
   /** Stable `FlowWorkItem.id` currently open in `WorkDetail`, or `null` for list view. */
   openWorkId: string | null;
-  /** Latest explicit `GET /api/work` response (used when `showDone` is toggled or explicitly fetched). */
+  /** Latest explicit `GET /api/work` response (used when `showDone` / `completedExpanded` is toggled or explicitly fetched). */
   workItems: FlowWorkItem[] | null;
   unlinkedActiveSessions: FlowUnlinkedSession[] | null;
   runningWorkCount: number | null;
@@ -199,9 +270,13 @@ export function initialWorkState(): WorkState {
   return {
     groupBy: 'status',
     showDone: false,
+    completedExpanded: false,
+    selectedRepo: null,
+    captureOpen: false,
     runningExpanded: false,
     unlinkedExpanded: false,
     collapsedProjects: {},
+    collapsedMilestones: {},
     expandedCompletedMilestones: {},
     selectedWorkId: null,
     openWorkId: null,
@@ -365,6 +440,22 @@ export function applyOptimisticWorkOverrides(
         }
       }
 
+      // Reconcile derived milestone counts when children change optimistically so auto-collapse reacts at 0ms.
+      let nextMilestoneTotal = item.milestoneTotalCount;
+      let nextMilestoneDone = item.milestoneDoneCount;
+      let nextMilestoneCompleted = item.milestoneCompleted;
+      if (subChanged && (item.kind === 'milestone' || item.milestoneTotalCount !== undefined)) {
+        const validSubs = mappedSubs.filter((s) => s.archivedAt == null && s.status !== 'canceled');
+        if (validSubs.length > 0 || item.kind === 'milestone') {
+          const prevVisibleValid = item.subItems.filter((s) => s.archivedAt == null && s.status !== 'canceled');
+          const hiddenDoneDelta = Math.max(0, (item.milestoneTotalCount ?? prevVisibleValid.length) - prevVisibleValid.length);
+          const visibleDone = validSubs.filter((s) => s.status === 'done').length;
+          nextMilestoneTotal = validSubs.length + hiddenDoneDelta;
+          nextMilestoneDone = visibleDone + hiddenDoneDelta;
+          nextMilestoneCompleted = nextMilestoneTotal >= 1 && nextMilestoneDone === nextMilestoneTotal;
+        }
+      }
+
       out.push({
         ...item,
         status: nextStatus,
@@ -382,6 +473,9 @@ export function applyOptimisticWorkOverrides(
             : {}),
         stuck: nextStuck,
         stuckReason: nextStuckReason,
+        ...(nextMilestoneTotal !== undefined ? { milestoneTotalCount: nextMilestoneTotal } : {}),
+        ...(nextMilestoneDone !== undefined ? { milestoneDoneCount: nextMilestoneDone } : {}),
+        ...(nextMilestoneCompleted !== undefined ? { milestoneCompleted: nextMilestoneCompleted } : {}),
         snoozedUntil: nextSnoozedUntil,
         subItems: subChanged ? mappedSubs : item.subItems,
       });
@@ -975,6 +1069,415 @@ export function findWorkItemById(
   return undefined;
 }
 
+/** Returns a crisp neutral right-side micro-verb for a task row (1-dot color budget: text stays muted). */
+export function calmWorkRowMicroVerb(item: FlowWorkItem, now = Date.now()): string | null {
+  if (isNeedsYouWorkItem(item)) return 'Approve';
+  if (item.snoozedUntil !== undefined && item.snoozedUntil > now) return 'Snoozed';
+  if (isStuckWorkItem(item, now)) {
+    return item.stuckReason || 'Stuck';
+  }
+  if (item.goalStatus === 'verifying') return 'Checking';
+  if (item.hasUnlandedWorktree) return 'Ready to land';
+  if (item.derivedState === 'review' || item.status === 'review') {
+    return item.verified ? 'Ready to land' : 'Review';
+  }
+  if (item.verified === true && !item.working) return 'Ready to land';
+  if (item.derivedState === 'working' || item.working) return 'Running';
+  if (item.status === 'done') return 'Done';
+  if (item.status === 'canceled') return 'Canceled';
+  return null;
+}
+
+/** Resolves the single 6px left glyph tone for a task row (ONLY element carrying semantic color). */
+export function calmWorkRowGlyphTone(item: FlowWorkItem, now = Date.now()): CalmGlyphTone {
+  if (isNeedsYouWorkItem(item)) return 'amber';
+  if (item.snoozedUntil !== undefined && item.snoozedUntil > now) return 'monochrome';
+  if (isStuckWorkItem(item, now) && item.isDownstreamBlockedOnly !== true) return 'coral';
+  if (item.verified === true && !isTerminalWorkStatus(item)) return 'emerald_ring';
+  if (item.status === 'done') return 'emerald_ring';
+  return 'monochrome';
+}
+
+function nowVerbForFlowItem(item: FlowItem): string {
+  switch (item.kind) {
+    case 'approval':
+      return 'Approve';
+    case 'plan':
+      return 'Review plan';
+    case 'question':
+      return 'Answer';
+    case 'decision':
+      return 'Decide';
+    case 'hold':
+      return 'Needs input';
+    case 'goal':
+      if (item.goalStatus === 'met') return item.goalVerified ? 'Ready to land' : 'Review';
+      if (item.goalStatus === 'exhausted') return 'Turn budget';
+      if (item.goalStatus === 'paused') return 'Paused';
+      return 'Needs input';
+    case 'outcome':
+      return 'Review';
+  }
+}
+
+/**
+ * Projects superspace `Now` (tactical, human-actionable only):
+ * - Runtime decisions/approvals/plans/questions/holds + root `Stuck` tasks (excluding `isDownstreamBlockedOnly`)
+ *   + `Ready to review`/`Ready to land` tasks.
+ * - NEVER surfaces `kind === 'milestone'` containers directly — only concrete child tasks carrying muted `milestoneTitle`.
+ * - Zero section headers when `<= 7` items; splits into ONLY 2 monochrome headers (`Action needed` / `Ready to land`) when `> 7`.
+ * - Quietly running concrete tasks collect cleanly into `runningTasks` for the collapsed monochrome footer (`N running quietly ▸`).
+ */
+export function buildNowProjection(
+  snapshot: FlowSnapshot | null,
+  workItems: readonly FlowWorkItem[],
+  now = Date.now(),
+): NowProjection {
+  const flatTasks: FlowWorkItem[] = [];
+  const collectTasks = (list: readonly FlowWorkItem[]) => {
+    for (const item of list) {
+      if (item.archivedAt != null) continue;
+      if (item.kind !== 'milestone') {
+        flatTasks.push(item);
+      }
+      if (item.subItems.length > 0) {
+        collectTasks(item.subItems);
+      }
+    }
+  };
+  collectTasks(workItems);
+
+  const taskById = new Map<string, FlowWorkItem>();
+  for (const t of flatTasks) taskById.set(t.id, t);
+
+  const entries: NowEntry[] = [];
+  const representedWorkIds = new Set<string>();
+  const decisions = snapshot?.decisions ?? [];
+
+  // 1. Runtime approvals / plans / questions / holds / decisions / goals from `snapshot.decisions`
+  for (const fi of decisions) {
+    if (fi.snoozedUntil !== undefined && fi.snoozedUntil > now) continue;
+    const linkedTask = fi.workId ? taskById.get(fi.workId) : undefined;
+    if (linkedTask && (isTerminalWorkStatus(linkedTask) || isWorkSnoozed(linkedTask, now))) continue;
+    // If a Goal item is linked to a tracked task that is itself ready/stuck, prefer the unified task row for met/review goals
+    // while keeping runtime approvals/plans/questions/holds/decisions directly actionable here.
+    const isRuntimeOrDecision =
+      fi.kind === 'approval' ||
+      fi.kind === 'plan' ||
+      fi.kind === 'question' ||
+      fi.kind === 'hold' ||
+      fi.kind === 'decision';
+    if (!isRuntimeOrDecision && fi.kind === 'goal' && linkedTask) {
+      continue;
+    }
+    const isMetGoal = fi.kind === 'goal' && fi.goalStatus === 'met';
+    const tier: NowPriorityTier = isMetGoal ? 'ready' : 'needs_you';
+    const glyphTone: CalmGlyphTone = isMetGoal
+      ? fi.goalVerified
+        ? 'emerald_ring'
+        : 'monochrome'
+      : fi.kind === 'decision'
+        ? 'monochrome'
+        : 'amber';
+    if (fi.workId) representedWorkIds.add(fi.workId);
+    entries.push({
+      id: fi.id,
+      entryKind: 'flow_item',
+      tier,
+      title: fi.title || fi.sessionTitle,
+      contextLabel: linkedTask?.milestoneTitle || fi.projectName || undefined,
+      verb: nowVerbForFlowItem(fi),
+      glyphTone,
+      flowItem: fi,
+      ...(linkedTask ? { workItem: linkedTask } : {}),
+      createdAt: fi.createdAt,
+    });
+  }
+
+  // 2. Concrete tasks needing human input (not already represented by a FlowItem above)
+  for (const task of flatTasks) {
+    if (isTerminalWorkStatus(task) || isWorkSnoozed(task, now)) continue;
+    if (representedWorkIds.has(task.id)) continue;
+    if (isNeedsYouWorkItem(task)) {
+      representedWorkIds.add(task.id);
+      entries.push({
+        id: `work:${task.id}`,
+        entryKind: 'work_item',
+        tier: 'needs_you',
+        title: task.title,
+        contextLabel: task.milestoneTitle || (task.projectName && task.projectName !== 'Workspace' ? task.projectName : undefined),
+        verb: 'Approve',
+        glyphTone: 'amber',
+        workItem: task,
+        createdAt: task.updatedAt,
+      });
+    }
+  }
+
+  // 3. Root Stuck concrete tasks (strictly excluding `isDownstreamBlockedOnly === true`!)
+  for (const task of flatTasks) {
+    if (isTerminalWorkStatus(task) || isWorkSnoozed(task, now)) continue;
+    if (representedWorkIds.has(task.id)) continue;
+    if (task.isDownstreamBlockedOnly === true) continue;
+    if (isStuckWorkItem(task, now)) {
+      representedWorkIds.add(task.id);
+      entries.push({
+        id: `work:${task.id}`,
+        entryKind: 'work_item',
+        tier: 'stuck',
+        title: task.title,
+        contextLabel: task.milestoneTitle || (task.projectName && task.projectName !== 'Workspace' ? task.projectName : undefined),
+        verb: task.stuckReason || 'Stuck',
+        glyphTone: 'coral',
+        workItem: task,
+        createdAt: task.updatedAt,
+      });
+    }
+  }
+
+  // 4. Ready to review / Ready to land concrete tasks
+  for (const task of flatTasks) {
+    if (isTerminalWorkStatus(task) || isWorkSnoozed(task, now)) continue;
+    if (representedWorkIds.has(task.id)) continue;
+    const isReady =
+      task.derivedState === 'review' ||
+      task.status === 'review' ||
+      task.hasUnlandedWorktree === true ||
+      (task.verified === true && !task.working);
+    if (isReady) {
+      representedWorkIds.add(task.id);
+      entries.push({
+        id: `work:${task.id}`,
+        entryKind: 'work_item',
+        tier: 'ready',
+        title: task.title,
+        contextLabel: task.milestoneTitle || (task.projectName && task.projectName !== 'Workspace' ? task.projectName : undefined),
+        verb: task.hasUnlandedWorktree || task.verified ? 'Ready to land' : 'Review',
+        glyphTone: task.verified ? 'emerald_ring' : 'monochrome',
+        workItem: task,
+        createdAt: task.updatedAt,
+      });
+    }
+  }
+
+  const tierRank = (tier: NowPriorityTier): number => (tier === 'needs_you' ? 0 : tier === 'stuck' ? 1 : 2);
+  entries.sort((a, b) => {
+    const ta = tierRank(a.tier);
+    const tb = tierRank(b.tier);
+    if (ta !== tb) return ta - tb;
+    if (a.tier === 'needs_you') {
+      return a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
+    }
+    return b.createdAt !== a.createdAt ? b.createdAt - a.createdAt : a.id.localeCompare(b.id);
+  });
+
+  // Quietly running concrete tasks for collapsed monochrome footer (`N running quietly ▸`)
+  const runningTasks = flatTasks.filter(
+    (task) =>
+      !isTerminalWorkStatus(task) &&
+      !representedWorkIds.has(task.id) &&
+      (task.working || task.derivedState === 'working'),
+  );
+
+  const actionNeeded = entries.filter((e) => e.tier === 'needs_you' || e.tier === 'stuck');
+  const readyToLand = entries.filter((e) => e.tier === 'ready');
+
+  return {
+    entries,
+    splitIntoSections: entries.length > 7,
+    actionNeeded,
+    readyToLand,
+    runningTasks,
+    runningCount: runningTasks.length,
+  };
+}
+
+/**
+ * Projects Superspace `Milestones` (strategic big picture):
+ * - Active milestones at top level with `done/total` progress, active backends, and open tasks nested beneath.
+ * - Completed (`milestoneCompleted`) and untouched upcoming-only milestones auto-collapsed to 1 quiet whisper line.
+ * - Loose non-milestone open tasks in `Other tasks`.
+ * - Completed loose tasks in `completedTasks` for the quiet bottom disclosure `Completed · N ▸`.
+ * - Distinct active repos computed for `All repos ▾` (rendered ONLY when > 1 distinct repo has active items).
+ */
+export function buildMilestonesProjection(
+  items: readonly FlowWorkItem[],
+  opts: { selectedRepo?: string | null; now?: number } = {},
+): MilestonesProjection {
+  const now = opts.now ?? Date.now();
+  const labelsByGroupKey = buildDisambiguatedProjectLabels(items);
+  const subItemProgressById: Record<string, WorkSubItemProgress> = {};
+  for (const item of items) {
+    if (item.archivedAt != null) continue;
+    const prog = computeWorkSubItemProgress(item);
+    if (prog) subItemProgressById[item.id] = prog;
+  }
+
+  // Distinct active repos across all non-archived, non-canceled items + children.
+  const activeRepoMap = new Map<string, string>();
+  const registerActiveRepo = (w: FlowWorkItem) => {
+    if (w.archivedAt != null || w.status === 'canceled') return;
+    // Skip synthetic multi-repo / untargeted milestones when counting distinct concrete repos.
+    if (w.kind === 'milestone' && !w.projectKey?.trim()) return;
+    if (!w.projectKey?.trim() && (!w.projectName?.trim() || w.projectName === 'Workspace' || w.projectName === 'Multi-repo')) {
+      return;
+    }
+    const key = canonicalProjectGroupKey(w.projectKey, w.projectName);
+    const label = labelsByGroupKey.get(key) ?? w.projectName.trim() ?? 'Workspace';
+    if (!activeRepoMap.has(key)) {
+      activeRepoMap.set(key, label);
+    }
+  };
+  for (const item of items) {
+    if (item.archivedAt != null || item.status === 'canceled') continue;
+    if (!isTerminalWorkStatus(item)) registerActiveRepo(item);
+    for (const sub of item.subItems) {
+      if (sub.archivedAt == null && sub.status !== 'canceled' && !isTerminalWorkStatus(sub)) {
+        registerActiveRepo(sub);
+      }
+    }
+  }
+  const distinctRepos: MilestoneRepoOption[] = Array.from(activeRepoMap.entries())
+    .map(([key, label]) => ({ key, label }))
+    .sort((a, b) => a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
+
+  const activeFilter =
+    opts.selectedRepo && distinctRepos.some((r) => r.key === opts.selectedRepo)
+      ? opts.selectedRepo
+      : null;
+
+  const itemMatchesRepo = (w: FlowWorkItem): boolean => {
+    if (!activeFilter) return true;
+    const key = canonicalProjectGroupKey(w.projectKey, w.projectName);
+    return key === activeFilter;
+  };
+
+  const activeMilestones: MilestoneGroupView[] = [];
+  const quietMilestones: MilestoneGroupView[] = [];
+  const otherTasks: FlowWorkItem[] = [];
+  const completedTasks: FlowWorkItem[] = [];
+
+  for (const item of items) {
+    if (item.archivedAt != null) continue;
+
+    if (item.kind === 'milestone') {
+      if (item.status === 'canceled') continue;
+      const validSubs = item.subItems.filter((s) => s.archivedAt == null && s.status !== 'canceled');
+      const filteredSubs = activeFilter
+        ? itemMatchesRepo(item)
+          ? validSubs
+          : validSubs.filter(itemMatchesRepo)
+        : validSubs;
+      if (activeFilter && !itemMatchesRepo(item) && filteredSubs.length === 0) {
+        continue;
+      }
+
+      const openTasks = filteredSubs.filter((s) => !isTerminalWorkStatus(s));
+      const totalCount =
+        !activeFilter && item.milestoneTotalCount !== undefined
+          ? item.milestoneTotalCount
+          : filteredSubs.length;
+      const doneCount =
+        !activeFilter && item.milestoneDoneCount !== undefined
+          ? item.milestoneDoneCount
+          : filteredSubs.filter((s) => s.status === 'done').length;
+      const completed =
+        !activeFilter && item.milestoneCompleted !== undefined
+          ? item.milestoneCompleted
+          : totalCount >= 1 && doneCount === totalCount;
+
+      const hasStartedOrHotTask = openTasks.some(
+        (t) =>
+          t.status === 'active' ||
+          t.status === 'review' ||
+          t.status === 'blocked' ||
+          t.working ||
+          isNeedsYouWorkItem(t) ||
+          isStuckWorkItem(t, now) ||
+          t.hasUnlandedWorktree === true,
+      );
+      const untouchedUpcoming = !completed && doneCount === 0 && !hasStartedOrHotTask;
+      const autoCollapsed = completed || untouchedUpcoming;
+
+      const backendSet = new Set<BackendId>();
+      const activeBackends: BackendId[] = [];
+      for (const t of openTasks) {
+        if (!t.working) continue;
+        const list = t.activeBackends && t.activeBackends.length > 0 ? t.activeBackends : t.backend ? [t.backend] : [];
+        for (const b of list) {
+          if (!backendSet.has(b)) {
+            backendSet.add(b);
+            activeBackends.push(b);
+          }
+        }
+      }
+
+      const view: MilestoneGroupView = {
+        milestone: item,
+        doneCount,
+        totalCount,
+        completed,
+        untouchedUpcoming,
+        autoCollapsed,
+        activeBackends,
+        openTasks,
+        allTasks: filteredSubs,
+      };
+      if (autoCollapsed) {
+        quietMilestones.push(view);
+      } else {
+        activeMilestones.push(view);
+      }
+      continue;
+    }
+
+    // Loose non-milestone task
+    if (!itemMatchesRepo(item)) {
+      // Check if any open child matches filter
+      if (activeFilter) {
+        for (const sub of item.subItems) {
+          if (sub.archivedAt != null) continue;
+          if (!itemMatchesRepo(sub)) continue;
+          if (isTerminalWorkStatus(sub)) completedTasks.push(sub);
+          else otherTasks.push(sub);
+        }
+      }
+      continue;
+    }
+
+    if (isTerminalWorkStatus(item)) {
+      completedTasks.push(item);
+      // Promote any still-open sub-items under a terminal loose parent so open work is never hidden.
+      for (const sub of item.subItems) {
+        if (sub.archivedAt == null && !isTerminalWorkStatus(sub) && itemMatchesRepo(sub)) {
+          otherTasks.push(sub);
+        }
+      }
+    } else {
+      const visibleSubs = item.subItems.filter(
+        (sub) => sub.archivedAt == null && !isTerminalWorkStatus(sub),
+      );
+      otherTasks.push(visibleSubs.length === item.subItems.length ? item : { ...item, subItems: visibleSubs });
+    }
+  }
+
+  // Sort quiet milestones: untouched upcoming before completed (calm reading order).
+  quietMilestones.sort((a, b) => {
+    if (a.completed !== b.completed) return a.completed ? 1 : -1;
+    return b.milestone.updatedAt - a.milestone.updatedAt || a.milestone.id.localeCompare(b.milestone.id);
+  });
+
+  return {
+    distinctRepos,
+    activeMilestones,
+    quietMilestones,
+    otherTasks,
+    completedTasks,
+    completedCount: completedTasks.length,
+    subItemProgressById,
+  };
+}
+
 /**
  * Returns at most ONE quiet trailing signal for a Work row.
  * Warm amber is reserved strictly for human `needs_you`; muted coral strictly for agent `stuck`.
@@ -1415,6 +1918,62 @@ export function setWorkShowDone(showDone: boolean): void {
 
 export function toggleWorkShowDone(): void {
   setWorkShowDone(!workStore.get().showDone);
+}
+
+export function setWorkCompletedExpanded(completedExpanded: boolean): void {
+  workStore.update((cur) =>
+    cur.completedExpanded === completedExpanded && cur.showDone === (completedExpanded ? true : cur.showDone)
+      ? cur
+      : {
+          ...cur,
+          completedExpanded,
+          ...(completedExpanded ? { showDone: true } : {}),
+        },
+  );
+}
+
+export function toggleWorkCompletedExpanded(): void {
+  setWorkCompletedExpanded(!workStore.get().completedExpanded);
+}
+
+export function setWorkSelectedRepo(repoKey: string | null): void {
+  workStore.update((cur) => (cur.selectedRepo === repoKey ? cur : { ...cur, selectedRepo: repoKey }));
+}
+
+export function cycleWorkSelectedRepo(repos: readonly MilestoneRepoOption[]): void {
+  if (repos.length <= 1) {
+    setWorkSelectedRepo(null);
+    return;
+  }
+  const cur = workStore.get().selectedRepo;
+  if (!cur) {
+    setWorkSelectedRepo(repos[0]!.key);
+    return;
+  }
+  const idx = repos.findIndex((r) => r.key === cur);
+  if (idx < 0 || idx === repos.length - 1) {
+    setWorkSelectedRepo(null);
+  } else {
+    setWorkSelectedRepo(repos[idx + 1]!.key);
+  }
+}
+
+export function setWorkCaptureOpen(captureOpen: boolean): void {
+  workStore.update((cur) => (cur.captureOpen === captureOpen ? cur : { ...cur, captureOpen }));
+}
+
+export function toggleWorkCaptureOpen(): void {
+  setWorkCaptureOpen(!workStore.get().captureOpen);
+}
+
+export function toggleActiveMilestoneCollapsed(workId: string): void {
+  if (!workId) return;
+  workStore.update((cur) => {
+    const next = { ...cur.collapsedMilestones };
+    if (next[workId]) delete next[workId];
+    else next[workId] = true;
+    return { ...cur, collapsedMilestones: next };
+  });
 }
 
 export function setWorkRunningExpanded(runningExpanded: boolean): void {

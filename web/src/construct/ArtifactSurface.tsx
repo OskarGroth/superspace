@@ -305,7 +305,7 @@ export function ArtifactSurface(props: ArtifactSurfaceProps) {
             <div class="surface-tile-placeholder muted">Sandboxed live widget</div>
           </Show>
           <Show when={props.artifact.kind === 'mission'}>
-            <div class="surface-tile-placeholder muted">Work ledger (moved to Flow)</div>
+            <div class="surface-tile-placeholder muted">Tasks (moved to Tasks)</div>
           </Show>
           <Show when={props.artifact.kind === 'swiftui'}>
             <div class="surface-tile-placeholder muted">SwiftUI preview (run on Mac app)</div>
@@ -443,9 +443,9 @@ export function ArtifactSurface(props: ArtifactSurfaceProps) {
           </Match>
           <Match when={props.artifact.kind === 'mission'}>
             <div class="surface-empty">
-              <p class="muted">Mission Board has moved to Flow › Work.</p>
+              <p class="muted">Mission Board has moved to Tasks › Milestones.</p>
               <button type="button" class="btn primary small" onClick={() => openFlow('work')}>
-                Open Work
+                Open Tasks
               </button>
             </div>
           </Match>

@@ -763,4 +763,83 @@ describe('Wave 1A: P1/P2 audit invariants (concurrency, deps, proof revisions, l
       db.close();
     }
   });
+
+  it('enforces all 4 Milestone invariants: default task kind, max 2 levels (no milestone-in-milestone), multi-repo milestones, and clean kind conversion', async () => {
+    const dir = makeTempDir('superspace-milestones-');
+    const db = Db.in(dir);
+    try {
+      const ledger = new WorkLedger(db);
+
+      // Default kind is 'task'
+      const looseTask = ledger.createWorkItem({ title: 'Fix typo' }).data;
+      expect(looseTask.kind).toBe('task');
+
+      // Multi-repo milestone: projectKey is optional and NOT force-backfilled
+      const milestone = ledger.createWorkItem({
+        title: 'v0.1 Launch',
+        kind: 'milestone',
+        creatorSession: 's-creator',
+      }).data;
+      expect(milestone.kind).toBe('milestone');
+      expect(milestone.projectKey).toBeUndefined();
+
+      const backfilled = await backfillWorkProjectKeys(db, () => '/Users/oskar/superspace');
+      expect(backfilled).toBe(0);
+      expect(ledger.getWorkItem(milestone.id)?.projectKey).toBeUndefined();
+
+      // Tasks can live under a milestone across multiple repos
+      const childA = ledger.createWorkItem({
+        title: 'Ship API',
+        parentId: milestone.id,
+        projectKey: '/Users/oskar/backend',
+      }).data;
+      const childB = ledger.createWorkItem({
+        title: 'Ship iOS UI',
+        parentId: milestone.id,
+        projectKey: '/Users/oskar/ios',
+      }).data;
+      expect(childA.kind).toBe('task');
+      expect(childA.parentId).toBe(milestone.id);
+      expect(childB.parentId).toBe(milestone.id);
+
+      // Invariant 1: Reject creating a milestone inside another milestone
+      expect(() =>
+        ledger.createWorkItem({ title: 'Nested milestone', kind: 'milestone', parentId: milestone.id }),
+      ).toThrow(/Milestones cannot be nested inside another milestone/i);
+
+      // Reject moving an existing milestone inside another milestone
+      const milestone2 = ledger.createWorkItem({ title: 'v0.2 Polish', kind: 'milestone' }).data;
+      expect(() =>
+        ledger.updateWorkItem(milestone2.id, { parentId: milestone.id, expectedRevision: milestone2.revision }),
+      ).toThrow(/Milestones cannot be nested inside another milestone/i);
+
+      // Reject converting a nested child task into a milestone
+      expect(() =>
+        ledger.updateWorkItem(childA.id, { kind: 'milestone', expectedRevision: childA.revision }),
+      ).toThrow(/Milestones cannot be nested inside another milestone/i);
+
+      // Reject agentCreateChild with kind: 'milestone' inside a milestone
+      const latestMs = ledger.getWorkItem(milestone.id)!;
+      expect(() =>
+        ledger.agentCreateChild({
+          parentId: milestone.id,
+          kind: 'milestone',
+          title: 'Sub milestone',
+          expectedRevision: latestMs.revision,
+          operationId: 'op-bad-ms',
+          actor: 'agent-1',
+          creatorSession: 'agent-1',
+        }),
+      ).toThrow(/Milestones cannot be nested inside another milestone/i);
+
+      // Converting a top-level task cleanly to a milestone succeeds
+      const promoted = ledger.updateWorkItem(looseTask.id, {
+        kind: 'milestone',
+        expectedRevision: looseTask.revision,
+      }).data;
+      expect(promoted.kind).toBe('milestone');
+    } finally {
+      db.close();
+    }
+  });
 });

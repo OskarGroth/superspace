@@ -15,11 +15,13 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { basename, dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  WORK_KINDS,
   WORK_LINK_KINDS,
   WORK_LINK_ROLES,
   WORK_STATUSES,
   type GoalStatus,
   type WorkItem,
+  type WorkKind,
   type WorkLink,
   type WorkLinkKind,
   type WorkLinkRole,
@@ -432,7 +434,9 @@ export async function backfillWorkProjectKeys(
   const batchSize = Math.max(1, Math.min(200, Math.floor(opts?.batchSize ?? 25)));
   const nowFn = opts?.now ?? (() => Date.now());
   const initialIds = (
-    db.sql.prepare('SELECT id FROM work_items WHERE project_key IS NULL').all() as Array<{ id: string }>
+    db.sql
+      .prepare("SELECT id FROM work_items WHERE project_key IS NULL AND COALESCE(kind, 'task') != 'milestone'")
+      .all() as Array<{ id: string }>
   ).map((r) => r.id);
   if (initialIds.length === 0) return 0;
 
@@ -540,6 +544,7 @@ export interface WorkLedgerOptions {
 
 export interface WorkItemFilter {
   spaceId?: string;
+  kind?: WorkKind;
   projectKey?: string;
   status?: WorkStatus | WorkStatus[];
   parentId?: string | null;
@@ -550,6 +555,7 @@ export interface WorkItemFilter {
 
 export interface CreateWorkItemInput {
   spaceId?: string;
+  kind?: WorkKind;
   projectKey?: string;
   /** Optional working directory used to derive canonical `projectKey` if `projectKey` is omitted. */
   cwd?: string;
@@ -572,6 +578,7 @@ export interface CreateWorkItemInput {
 export interface UpdateWorkItemPatch {
   title?: string;
   description?: string | null;
+  kind?: WorkKind;
   projectKey?: string | null;
   /** Optional working directory used to derive canonical `projectKey` if `projectKey` is omitted. */
   cwd?: string;
@@ -610,6 +617,7 @@ export interface WorkMutationResult<T> {
 interface WorkItemRow {
   id: string;
   space_id: string;
+  kind?: string | null;
   project_key: string | null;
   parent_id: string | null;
   title: string;
@@ -739,11 +747,21 @@ function rowToLink(row: WorkLinkRow): WorkLink {
   };
 }
 
+function normalizeWorkKind(raw: unknown): WorkKind {
+  if (raw === undefined) return 'task';
+  if (typeof raw === 'string' && WORK_KINDS.includes(raw as WorkKind)) {
+    return raw as WorkKind;
+  }
+  throw new DriveError(400, `Invalid work kind: ${String(raw)} (expected "task" or "milestone").`);
+}
+
 function rowToWorkItem(row: WorkItemRow, links?: WorkLink[]): WorkItem {
   const status = WORK_STATUSES.includes(row.status as WorkStatus) ? (row.status as WorkStatus) : 'pending';
+  const kind: WorkKind = row.kind === 'milestone' ? 'milestone' : 'task';
   return {
     id: row.id,
     spaceId: row.space_id,
+    kind,
     ...(row.project_key ? { projectKey: row.project_key } : {}),
     ...(row.parent_id ? { parentId: row.parent_id } : {}),
     title: row.title,
@@ -1339,6 +1357,11 @@ export class WorkLedger {
       clauses.push('space_id = ?');
       params.push(cleanSpace);
     }
+    if (filter.kind !== undefined) {
+      const cleanKind = normalizeWorkKind(filter.kind);
+      clauses.push("COALESCE(kind, 'task') = ?");
+      params.push(cleanKind);
+    }
     const cleanProject = optionalTrimmed(filter.projectKey);
     if (cleanProject) {
       clauses.push('project_key = ?');
@@ -1422,6 +1445,7 @@ export class WorkLedger {
     if (!WORK_STATUSES.includes(status)) {
       throw new DriveError(400, `Invalid work status: ${String(input.status)}`);
     }
+    const kind = normalizeWorkKind(input.kind);
 
     const spaceId = optionalTrimmed(input.spaceId) ?? DEFAULT_SPACE_ID;
     const rawProjectKey = optionalTrimmed(input.projectKey);
@@ -1442,6 +1466,7 @@ export class WorkLedger {
       payload: {
         op: 'createWorkItem',
         spaceId,
+        kind,
         projectKey: rawProjectKey ?? null,
         cwd: rawCwd ?? null,
         parentId: parentId ?? null,
@@ -1462,7 +1487,7 @@ export class WorkLedger {
         const id = `work:${randomUUID().slice(0, 10)}`;
         const ts = this.now();
         if (parentId) {
-          this.assertValidParent(id, parentId);
+          this.assertValidParent(id, parentId, kind);
         }
         if (dependsOn.length > 0) {
           this.assertDependenciesValid(id, dependsOn, spaceId);
@@ -1475,15 +1500,16 @@ export class WorkLedger {
         this.db.sql
           .prepare(
             `INSERT INTO work_items (
-               id, space_id, project_key, parent_id, title, description, status,
+               id, space_id, kind, project_key, parent_id, title, description, status,
                creator_session, delegate_thread, cohort_id, depends_on_json,
                outcome_note, blocked_note, revision, shipped_at, shipped_by, archived_at,
                created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, ?, ?)`,
           )
           .run(
             id,
             spaceId,
+            kind,
             projectKey ?? null,
             parentId ?? null,
             title,
@@ -1546,6 +1572,7 @@ export class WorkLedger {
         id,
         title: patch.title,
         description: patch.description,
+        ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
         projectKey: rawProjectKey,
         cwd: rawCwd,
         parentId: patch.parentId,
@@ -1604,19 +1631,20 @@ export class WorkLedger {
               : undefined;
         const nextProjectKey = resolvedProjectKey !== undefined ? resolvedProjectKey ?? undefined : existing.projectKey;
 
+        const nextKind: WorkKind =
+          patch.kind !== undefined ? normalizeWorkKind(patch.kind) : (existing.kind ?? 'task');
+
         let nextParentId = existing.parentId;
         if (patch.parentId !== undefined) {
           if (patch.parentId === null) {
             nextParentId = undefined;
           } else {
             const cleanParent = optionalTrimmed(patch.parentId);
-            if (cleanParent) {
-              this.assertValidParent(id, cleanParent);
-              nextParentId = cleanParent;
-            } else {
-              nextParentId = undefined;
-            }
+            nextParentId = cleanParent || undefined;
           }
+        }
+        if ((patch.parentId !== undefined || patch.kind !== undefined) && nextParentId) {
+          this.assertValidParent(id, nextParentId, nextKind);
         }
 
         let nextStatus = existing.status;
@@ -1691,7 +1719,7 @@ export class WorkLedger {
         const res = this.db.sql
           .prepare(
             `UPDATE work_items
-             SET title = ?, description = ?, project_key = ?, parent_id = ?, status = ?,
+             SET title = ?, description = ?, kind = ?, project_key = ?, parent_id = ?, status = ?,
                  delegate_thread = ?, cohort_id = ?, depends_on_json = ?, outcome_note = ?,
                  blocked_note = ?, shipped_at = ?, shipped_by = ?,
                  revision = revision + 1, updated_at = ?
@@ -1700,6 +1728,7 @@ export class WorkLedger {
           .run(
             nextTitle,
             nextDescription ?? null,
+            nextKind,
             nextProjectKey ?? null,
             nextParentId ?? null,
             nextStatus,
@@ -2433,6 +2462,7 @@ export class WorkLedger {
     parentId: string;
     title: string;
     description?: string;
+    kind?: WorkKind;
     dependsOn?: string[];
     cwd?: string;
     expectedRevision: number;
@@ -2452,6 +2482,7 @@ export class WorkLedger {
     if (title.length > MAX_WORK_TITLE_CHARS) {
       throw new DriveError(400, `Work item title must be ${MAX_WORK_TITLE_CHARS} characters or fewer.`);
     }
+    const kind = normalizeWorkKind(input.kind);
     let description: string | undefined;
     if (input.description !== undefined) {
       if (typeof input.description !== 'string') throw new DriveError(400, 'Work item description must be a string.');
@@ -2470,6 +2501,7 @@ export class WorkLedger {
       payload: {
         op: 'agentCreateChild',
         parentId,
+        kind,
         title,
         description: description ?? null,
         dependsOn,
@@ -2490,7 +2522,7 @@ export class WorkLedger {
           );
         }
         const id = `work:${randomUUID().slice(0, 10)}`;
-        this.assertValidParent(id, parentId);
+        this.assertValidParent(id, parentId, kind);
         if (dependsOn.length > 0) {
           this.assertDependenciesValid(id, dependsOn, parent.spaceId);
         }
@@ -2507,15 +2539,16 @@ export class WorkLedger {
         this.db.sql
           .prepare(
             `INSERT INTO work_items (
-               id, space_id, project_key, parent_id, title, description, status,
+               id, space_id, kind, project_key, parent_id, title, description, status,
                creator_session, delegate_thread, cohort_id, depends_on_json,
                outcome_note, blocked_note, revision, shipped_at, shipped_by, archived_at,
                created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL, ?, ?, NULL, NULL, 1, NULL, NULL, NULL, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, ?, ?, NULL, NULL, 1, NULL, NULL, NULL, ?, ?)`,
           )
           .run(
             id,
             parent.spaceId,
+            kind,
             projectKey ?? null,
             parentId,
             title,
@@ -3093,15 +3126,21 @@ export class WorkLedger {
     }
   }
 
-  private assertValidParent(itemId: string, parentId: string): void {
+  private assertValidParent(itemId: string, parentId: string, itemKind: WorkKind = 'task'): void {
     if (parentId === itemId) {
       throw new DriveError(400, `Work item cannot be its own parent (${itemId}).`);
     }
     const parent = this.db.sql
-      .prepare('SELECT id, parent_id FROM work_items WHERE id = ?')
-      .get(parentId) as { id: string; parent_id: string | null } | undefined;
+      .prepare("SELECT id, parent_id, COALESCE(kind, 'task') AS kind FROM work_items WHERE id = ?")
+      .get(parentId) as { id: string; parent_id: string | null; kind: string } | undefined;
     if (!parent) {
       throw new DriveError(400, `Parent work item not found: ${parentId}`);
+    }
+    if (itemKind === 'milestone') {
+      if (parent.kind === 'milestone') {
+        throw new DriveError(409, 'Milestones cannot be nested inside another milestone.');
+      }
+      throw new DriveError(400, 'Milestones must be top-level and cannot be nested under another work item.');
     }
     if (parent.parent_id !== null) {
       throw new DriveError(400, 'Work items support at most 1 level of sub-items.');

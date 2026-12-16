@@ -539,7 +539,7 @@ export function WorkDetail(props: WorkDetailProps) {
 
   return (
     <div class="work-detail" aria-label={`Work item: ${props.item.title}`}>
-      {/* Header: <- Work back link, title, status badge, project name */}
+      {/* Header: <- Tasks back link, title, status badge, project/milestone context */}
       <div class="work-detail-nav">
         <button
           type="button"
@@ -547,7 +547,7 @@ export function WorkDetail(props: WorkDetailProps) {
           onClick={() => props.onBack()}
         >
           <ChevronLeftIcon size={15} />
-          <span>Work</span>
+          <span>Tasks</span>
         </button>
       </div>
 
@@ -627,6 +627,14 @@ export function WorkDetail(props: WorkDetailProps) {
             <span class="flow-pill is-verified">Verified</span>
           </Show>
           <span class="work-detail-project">{props.item.projectName}</span>
+          <Show when={props.item.milestoneTitle}>
+            {(mTitle) => (
+              <>
+                <span class="flow-meta-sep" aria-hidden="true">·</span>
+                <span class="work-detail-project">{mTitle()}</span>
+              </>
+            )}
+          </Show>
           <Show when={isSnoozed()}>
             <span class="flow-meta-sep" aria-hidden="true">·</span>
             <span class="work-detail-project">{formatSnoozeHint(props.item.snoozedUntil, props.now)}</span>

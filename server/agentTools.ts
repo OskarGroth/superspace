@@ -34,6 +34,7 @@ import {
   VISUAL_ASPECT_RATIOS,
   WIDGET_SCOPES,
   WORK_AGENT_ACTIONS,
+  WORK_KINDS,
   WORK_LINK_ROLES,
   WORKSPACE_ENVIRONMENTS,
   WORKSPACE_MODES,
@@ -1202,7 +1203,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'work',
     description:
-      'Scoped interface to Superspace’s canonical Work Ledger for your current project/lineage. Allowed ops: list, get, create_child (max 1 level), claim, report (active|blocked), attach (proof/artifact/pr/worktree), submit (ALWAYS caps at "review" — never "done"), and release. Every mutating op requires expectedRevision (409 on conflict) and operationId (idempotency). Agents cannot delete work items, bypass dependencies, list other spaces, or mark work done.',
+      'Scoped interface to Superspace’s canonical Work Ledger for your current project/lineage. Allowed ops: list, get, create_child (max 2 levels: Milestone → Task), claim, report (active|blocked), attach (proof/artifact/pr/worktree), submit (ALWAYS caps at "review" — never "done"), and release. Create a milestone only for multi-task outcomes (2+ tasks) or explicit user milestones — never wrap a single standalone task in a 1-task milestone, and never nest a milestone inside another milestone. Every mutating op requires expectedRevision (409 on conflict) and operationId (idempotency). Agents cannot delete work items, bypass dependencies, list other spaces, or mark work done.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1213,6 +1214,12 @@ export const TOOL_SPECS: ToolSpec[] = [
         },
         id: { type: 'string', description: 'Work item id (required for get, claim, report, attach, submit, release)' },
         parentId: { type: 'string', description: 'Parent work item id (required for create_child; max 1 level deep)' },
+        kind: {
+          type: 'string',
+          enum: [...WORK_KINDS],
+          description:
+            'Optional work item kind ("task" | "milestone", default "task"). Create a milestone only for multi-task outcomes (2+ tasks) or explicit user milestones — never wrap a single standalone task in a 1-task milestone. Milestones cannot be nested inside another milestone or task.',
+        },
         expectedRevision: {
           type: 'integer',
           minimum: 1,
@@ -1547,6 +1554,12 @@ export function superspaceTools(
             .describe('Scoped Work Ledger op: list, get, create_child, claim, report, attach, submit, or release'),
           id: z.string().optional().describe('Target work item id (required for get, claim, report, attach, submit, release)'),
           parentId: z.string().optional().describe('Parent work item id (required for create_child; max 1 level deep)'),
+          kind: z
+            .enum(WORK_KINDS)
+            .optional()
+            .describe(
+              'Optional work item kind ("task" | "milestone", default "task"). Create a milestone only for multi-task outcomes (2+ tasks) or explicit user milestones — never wrap a single standalone task in a 1-task milestone. Milestones cannot be nested inside another milestone or task.',
+            ),
           expectedRevision: z
             .number()
             .int()
