@@ -774,6 +774,17 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// When `true` (e.g. `--verify-ax` or offline unit harnesses), strictly forbids ALL network requests and persisted outbox loads.
     public var offlineOnly: Bool = false
+    /// When `false` (default on iOS), pairing/installation secrets are NEVER written to plaintext `hosts.json` on disk;
+    /// callers supply Keychain-backed `secretStoreLoad` / `secretStoreSave` hooks instead.
+    #if os(iOS)
+    public var persistSecretsToDisk: Bool = false
+    #else
+    public var persistSecretsToDisk: Bool = true
+    #endif
+    /// Optional platform secure-storage lookup (e.g. iOS Keychain) keyed by canonical host origin.
+    public var secretStoreLoad: ((_ origin: String) -> String?)?
+    /// Optional platform secure-storage writer (e.g. iOS Keychain) keyed by canonical host origin.
+    public var secretStoreSave: ((_ origin: String, _ key: String) -> Void)?
     /// Counter of network requests attempted while running (asserted `== 0` in `--verify-ax`).
     private var _scheduledNetworkRequestCount: Int = 0
     public var scheduledNetworkRequestCount: Int {
@@ -4688,6 +4699,10 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private func loadStoredKey(forOrigin origin: String) -> String? {
         guard !offlineOnly else { return nil }
+        if let secureKey = secretStoreLoad?(origin), !secureKey.isEmpty {
+            return secureKey
+        }
+        guard persistSecretsToDisk else { return nil }
         let url = Self.hostsStoreURL(stateDir: self.stateDir)
         if Self.isSafeReadableFile(url),
            let data = try? Data(contentsOf: url),
@@ -4708,6 +4723,8 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     private func saveStoredKey(_ key: String, forOrigin origin: String) {
         guard !offlineOnly else { return }
+        secretStoreSave?(origin, key)
+        guard persistSecretsToDisk else { return }
         let isIsolated = Self.normalizedStateDirURL(self.stateDir) != nil
         let url = Self.hostsStoreURL(stateDir: self.stateDir)
         let dir = url.deletingLastPathComponent()
@@ -4754,6 +4771,15 @@ public final class SuperspaceClient: @unchecked Sendable {
         } else {
             Darwin.unlink(tmpPath)
         }
+    }
+
+    /// Exposes secure secret persistence for unit verification without making raw storage helpers public.
+    public func persistSecretForTesting(_ key: String, forOrigin origin: String) {
+        saveStoredKey(key, forOrigin: origin)
+    }
+
+    public func readStoredSecretForTesting(forOrigin origin: String) -> String? {
+        loadStoredKey(forOrigin: origin)
     }
 
     /// Atomically persists Superspace's chosen host URL (`0600`), isolated under `stateDir` when provided.

@@ -1573,8 +1573,8 @@ public final class WorkspaceController {
                     ended: ended
                 )
             }
-            if liveReq?.requiresBiometric == true {
-                // Fail closed if no biometric confirmation delegate is wired — NEVER silently bypass Touch ID!
+            if liveReq?.requiresBiometric == true || liveReq?.defaultToNo == true {
+                // Fail closed if no biometric confirmation delegate is wired — NEVER silently bypass Touch ID / Face ID!
                 guard let delegate = hostDelegate else {
                     state.composerStatusNote = "Biometric confirmation unavailable — approval blocked"
                     state.composerStatusExpiry = state.elapsedTime + 3.0

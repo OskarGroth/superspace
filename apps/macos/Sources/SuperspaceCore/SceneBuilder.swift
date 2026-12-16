@@ -50,8 +50,10 @@ public enum SceneBuilder {
         let safeLeftPt: Float = max(0, state.safeArea.left)
         let safeRightPt: Float = max(0, state.safeArea.right)
         let isCompactPhone = (W < 680)
-        let keyboardPt: Float = isCompactPhone ? max(0, state.keyboardHeightPt) : 0
-        let bottomLiftPt: Float = isCompactPhone ? max(safeBottomPt, keyboardPt) : safeBottomPt
+        state.isCompactPhoneLayout = isCompactPhone
+        // Honor live software keyboard lift across ALL viewport widths (iPhone portrait, landscape, and iPad)
+        let keyboardPt: Float = max(0, state.keyboardHeightPt)
+        let bottomLiftPt: Float = max(safeBottomPt, keyboardPt)
         let compactHeaderTopPt: Float = max(12, safeTopPt)
         let compactHeaderH: Float = isCompactPhone ? 44.0 : 0.0
         let compactStageTopPt: Float = compactHeaderTopPt + compactHeaderH
@@ -101,7 +103,7 @@ public enum SceneBuilder {
         let chatTargetW = max(290, min(remainingW - effectiveSlotReserve, remainingW * ratio))
         let composerH = Float(max(44, min(124, state.composerHeightPt)))
         let isSettingsSolePosture = (slots == [.settings] && expClamped < 0.05 && ambientBlend < 0.25 && state.slotPresence(.settings) > 0.35)
-        let standaloneBottomClearance = isSettingsSolePosture ? (18 + safeBottomPt) : (composerH + 34 + safeBottomPt)
+        let standaloneBottomClearance = isSettingsSolePosture ? (18 + bottomLiftPt) : (composerH + 34 + bottomLiftPt)
 
         var companionBoxes: [LayoutBox] = []
         companionBoxes.reserveCapacity(displayCount)
@@ -366,7 +368,8 @@ public enum SceneBuilder {
                     isFullscreenSlot: isFS,
                     expClamped: expClamped,
                     safeTopInset: safeTopPt,
-                    alpha: slotAlpha
+                    alpha: slotAlpha,
+                    isCompactPhone: isCompactPhone
                 )
             case .diffs:
                 diffsSlotRectPt = rectPt
@@ -593,7 +596,7 @@ public enum SceneBuilder {
             windowW: W,
             windowH: H,
             topInset: isCompactPhone ? compactStageTopPt : (workspaceTopOffset + nonNotchMenuPush),
-            bottomInset: isCompactPhone ? bottomLiftPt : 0,
+            bottomInset: (isCompactPhone || keyboardPt > 0) ? bottomLiftPt : 0,
             composerH: composerH,
             expClamped: isCompactPhone ? 0 : expClamped,
             splitChatAlpha: splitChatAlpha,
@@ -660,14 +663,14 @@ public enum SceneBuilder {
         // 3. Morphing Composer Anchor Rect (Split <-> Full-Canvas Posture <-> Fullscreen Sky <-> Ambient Floating Sky over macOS)
         let splitCompRect = CGRect(
             x: chatRect.minX + 16,
-            y: CGFloat(H - composerH - 18 - safeBottomPt),
+            y: CGFloat(H - composerH - 18 - bottomLiftPt),
             width: chatRect.width - 32,
             height: CGFloat(composerH)
         )
         let standaloneCapsuleW: CGFloat = min(560, max(300, CGFloat(remainingW) - 64))
         let standaloneCompRect = CGRect(
             x: CGFloat(sidebarW) + (CGFloat(remainingW) - standaloneCapsuleW) * 0.5,
-            y: CGFloat(H - composerH - 18 - safeBottomPt),
+            y: CGFloat(H - composerH - 18 - bottomLiftPt),
             width: standaloneCapsuleW,
             height: CGFloat(composerH)
         )
@@ -677,7 +680,7 @@ public enum SceneBuilder {
         let skyCapsuleW: CGFloat = min(520, CGFloat(W) - 48)
         let skyCompRect = CGRect(
             x: (CGFloat(W) - skyCapsuleW) * 0.5,
-            y: CGFloat(H - composerH - 24 - safeBottomPt),
+            y: CGFloat(H - composerH - 24 - bottomLiftPt),
             width: skyCapsuleW,
             height: CGFloat(composerH)
         )
@@ -1082,6 +1085,8 @@ public enum SceneBuilder {
                 if let kb = state.keyboardFocusTarget { return kb == .secondaryTextField(.newSessionPrompt) }
                 return true
             }()
+            let modalSafeTop: Float = isCompactPhone ? compactHeaderTopPt : (keyboardPt > 0 ? safeTopPt : 0)
+            let modalBottomInset: Float = (isCompactPhone || keyboardPt > 0) ? bottomLiftPt : 0
             let result = ModalSheetsView.renderNewSessionSheet(
                 ctx: ctx,
                 sheet: state.newSessionSheet,
@@ -1092,8 +1097,8 @@ public enum SceneBuilder {
                 caretBlinkVisible: state.caretBlinkVisible,
                 promptFocused: promptFocused,
                 folderSearchFocused: folderSearchFocused,
-                safeTopInset: isCompactPhone ? compactHeaderTopPt : 0,
-                bottomKeyboardInset: isCompactPhone ? bottomLiftPt : 0
+                safeTopInset: modalSafeTop,
+                bottomKeyboardInset: modalBottomInset
             )
             state.newSessionSheet.folderListViewportH = result.folderListViewportH
             for hit in result.hitRegions {
@@ -1115,6 +1120,8 @@ public enum SceneBuilder {
                 }
                 return true
             }()
+            let modalSafeTop: Float = isCompactPhone ? compactHeaderTopPt : (keyboardPt > 0 ? safeTopPt : 0)
+            let modalBottomInset: Float = (isCompactPhone || keyboardPt > 0) ? bottomLiftPt : 0
             let result = ModalSheetsView.renderPairHostSheet(
                 ctx: ctx,
                 sheet: state.pairHostSheet,
@@ -1124,8 +1131,8 @@ public enum SceneBuilder {
                 windowH: H,
                 caretBlinkVisible: state.caretBlinkVisible,
                 textFieldFocused: pairFieldFocused,
-                safeTopInset: isCompactPhone ? compactHeaderTopPt : 0,
-                bottomKeyboardInset: isCompactPhone ? bottomLiftPt : 0,
+                safeTopInset: modalSafeTop,
+                bottomKeyboardInset: modalBottomInset,
                 showScanQRButton: state.supportsQRScanner
             )
             for hit in result.hitRegions {
@@ -1139,6 +1146,15 @@ public enum SceneBuilder {
                     semantics: hit.semantics
                 ))
             }
+            if let qrRect = result.scanQRButtonRectPt {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: qrRect,
+                    action: .openQRScanner,
+                    accessibilityLabel: "Scan QR Code",
+                    controlKey: "modal:pair-qr",
+                    region: .modal
+                ))
+            }
             modalPromptRectPt = result.promptFieldRectPt
         } else if state.goalLauncherSheet.isOpen {
             let objFocused: Bool = {
@@ -1149,6 +1165,8 @@ public enum SceneBuilder {
                 if let kb = state.keyboardFocusTarget { return kb == .secondaryTextField(.goalCheckCommand) }
                 return state.goalLauncherSheet.focusedField == .checkCommand
             }()
+            let modalSafeTop: Float = isCompactPhone ? compactHeaderTopPt : (keyboardPt > 0 ? safeTopPt : 0)
+            let modalBottomInset: Float = (isCompactPhone || keyboardPt > 0) ? bottomLiftPt : 0
             let result = ModalSheetsView.renderGoalLauncherSheet(
                 ctx: ctx,
                 sheet: state.goalLauncherSheet,
@@ -1158,8 +1176,8 @@ public enum SceneBuilder {
                 caretBlinkVisible: state.caretBlinkVisible,
                 objectiveFocused: objFocused,
                 checkCommandFocused: checkFocused,
-                safeTopInset: isCompactPhone ? compactHeaderTopPt : 0,
-                bottomKeyboardInset: isCompactPhone ? bottomLiftPt : 0
+                safeTopInset: modalSafeTop,
+                bottomKeyboardInset: modalBottomInset
             )
             for hit in result.hitRegions {
                 ctx.hitRegions.append(HitRegion(

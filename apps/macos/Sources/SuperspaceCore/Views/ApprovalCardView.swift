@@ -79,7 +79,8 @@ public enum ApprovalCardView {
             maxLines: 2
         )
 
-        let hasBadges = (req.mcpBadge != nil || req.networkBadge != nil || req.requiresBiometric)
+        let needsBioBadge = req.requiresBiometric || req.defaultToNo
+        let hasBadges = (req.mcpBadge != nil || req.networkBadge != nil || needsBioBadge)
         let blockedPath = req.blockedPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         let showBlockedPath = (blockedPath?.isEmpty == false)
         let effectiveCwd = req.inputCwd ?? state.activeSessionCwd
@@ -230,7 +231,7 @@ public enum ApprovalCardView {
                 )
                 bx += bw + 6
             }
-            if req.requiresBiometric {
+            if needsBioBadge {
                 #if os(iOS)
                 let bioLabel = "Face ID"
                 #else
@@ -451,7 +452,8 @@ public enum ApprovalCardView {
             maxLines: 2
         )
 
-        let hasBadges = (req.mcpBadge != nil || req.networkBadge != nil || req.requiresBiometric)
+        let needsBioBadge = req.requiresBiometric || req.defaultToNo
+        let hasBadges = (req.mcpBadge != nil || req.networkBadge != nil || needsBioBadge)
         let blockedPath = req.blockedPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         let showBlockedPath = (blockedPath?.isEmpty == false)
         let effectiveCwd = req.inputCwd ?? state.activeSessionCwd

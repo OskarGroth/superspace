@@ -394,7 +394,8 @@ public final class MetalRenderer {
         scale: Float,
         useNativeOverlayComposer: Bool = false,
         appWindowProvider: AppWindowTextureProvider? = nil,
-        selectionDragUpdatePt: CGPoint? = nil
+        selectionDragUpdatePt: CGPoint? = nil,
+        publishScene: Bool = true
     ) -> RenderScene {
         // Proactively reset glyph atlas BEFORE frame geometry if nearly full (>80%)
         atlas.resetIfNearlyFull()
@@ -447,10 +448,17 @@ public final class MetalRenderer {
             )
         }
 
+        if publishScene {
+            commitPresentedScene(scene)
+        }
+        return scene
+    }
+
+    /// Publishes `scene` as the active hit-testing snapshot strictly after GPU presentation succeeds.
+    public func commitPresentedScene(_ scene: RenderScene) {
         self.lastScene = scene
         self.lastCommandPaletteRectPt = scene.commandPaletteRectPt
         self.lastSettingsSheetRectPt = scene.settingsSheetRectPt
-        return scene
     }
 
     // MARK: - Phase 2: Strictly Read-Only GPU Command Encoding

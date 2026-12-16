@@ -22,7 +22,8 @@ public enum FlowSurfaceView {
         isFullscreenSlot: Bool,
         expClamped: Float,
         safeTopInset: Float = 0,
-        alpha: Float
+        alpha: Float,
+        isCompactPhone: Bool = false
     ) -> Double {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -45,9 +46,9 @@ public enum FlowSurfaceView {
             ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
-        let isCompactPhone = fw < 500
+        let isNarrowSlot = fw < 500
         let maxStageW: Float = (state.flowDisplayMode == .overview) ? 840 : 700
-        let contentW = min(max(200, fw - (isCompactPhone ? 28 : 44)), maxStageW)
+        let contentW = min(max(200, fw - (isNarrowSlot ? 28 : 44)), maxStageW)
         let leftX = fx + (fw - contentW) * 0.5
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : (isCompactPhone ? 6 : 12)
         let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))

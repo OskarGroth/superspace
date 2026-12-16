@@ -2382,7 +2382,7 @@ public enum ModalSheetsView {
         safeTopInset: Float = 0,
         bottomKeyboardInset: Float = 0,
         showScanQRButton: Bool = false
-    ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?) {
+    ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?, scanQRButtonRectPt: CGRect?) {
         let pal = ctx.pal
         let atlas = ctx.atlas
 
@@ -2823,6 +2823,7 @@ public enum ModalSheetsView {
         let ctaX = innerX + innerW - ctaW
         let cancelX = ctaX - cancelW - 8
 
+        var scanQRHitRect: CGRect? = nil
         if showScanQRButton {
             let qrW: Float = 76
             if innerX + qrW + 8 <= cancelX {
@@ -2833,13 +2834,7 @@ public enum ModalSheetsView {
                     tone: .neutral,
                     clipPx: sheetClip
                 )
-                ctx.hitRegions.append(HitRegion(
-                    rectPt: qrRect.insetBy(dx: -2, dy: -6),
-                    action: .openQRScanner,
-                    accessibilityLabel: "Scan QR Code",
-                    controlKey: "modal:pair-qr",
-                    region: .modal
-                ))
+                scanQRHitRect = qrRect.insetBy(dx: -2, dy: -6)
             }
         }
 
@@ -2875,7 +2870,7 @@ public enum ModalSheetsView {
         ))
 
         let activeRect = sheet.focusedField == .hostURL ? hostWellRect : codeSectionRect
-        return (hitRegions: hits, promptFieldRectPt: activeRect)
+        return (hitRegions: hits, promptFieldRectPt: activeRect, scanQRButtonRectPt: scanQRHitRect)
     }
 
     /// Renders the centered Floating Liquid Glass "Start Goal" launcher sheet (`⌘G`)

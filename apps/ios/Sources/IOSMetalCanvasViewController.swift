@@ -129,6 +129,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case settings
         case surface
         case fileViewer
+        case newSessionFolderList
     }
     private var activeScrollTarget: ScrollTarget = .none
     private var momentumTarget: ScrollTarget = .none
@@ -205,6 +206,14 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
         super.init(nibName: nil, bundle: nil)
         self.controller.hostDelegate = self
+        // Strictly persist secrets exclusively in iOS Keychain (never plaintext hosts.json on disk!)
+        self.client.persistSecretsToDisk = false
+        self.client.secretStoreLoad = { [weak self] origin in
+            self?.keychainStore.loadToken(forOrigin: origin)
+        }
+        self.client.secretStoreSave = { [weak self] origin, token in
+            self?.keychainStore.saveToken(token, forOrigin: origin)
+        }
         wireCallbacks(initialToken: launchOptions.demoToken ?? savedCreds?.token)
     }
 
@@ -281,6 +290,12 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         displayLink?.isPaused = true
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
+        // Stop Voice Mode & release audio hardware cleanly when entering background
+        if state.voiceModeActive {
+            controller.handle(action: .exitVoiceMode)
+        } else {
+            voiceEngine.stopVoiceMode()
+        }
     }
 
     func resumeMetalLoop() {
@@ -586,13 +601,21 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             windowW: geom.windowW,
             windowH: geom.windowH,
             scale: geom.scale,
-            useNativeOverlayComposer: false
+            useNativeOverlayComposer: false,
+            publishScene: false
         )
         state.applyScrollMetrics(from: scene)
         syncCaretBlinkTimer()
 
-        guard let drawable = canvasView.metalLayer.nextDrawable() else { return }
-        _ = renderer.encode(scene: scene, state: state, drawable: drawable)
+        guard let drawable = canvasView.metalLayer.nextDrawable() else {
+            // Keep CADisplayLink active so we retry cleanly on the next vsync without publishing stale geometry
+            return
+        }
+        let encoded = renderer.encode(scene: scene, state: state, drawable: drawable)
+        guard encoded else {
+            return
+        }
+        renderer.commitPresentedScene(scene)
 
         let hasMomentum = (momentumTarget != .none && abs(momentumVelocityY) > 12.0)
         let wantsContinuous = !state.allSpringsSettled
@@ -659,27 +682,35 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         let pt = gesture.location(in: canvasView)
         guard let scene = renderer.lastScene else { return }
 
-        // 1. Check secondary Metal text fields first (Modals, Command Palette, Settings Search)
-        if let field = scene.secondaryTextFields.last(where: { $0.frameRectPt.insetBy(dx: -6, dy: -6).contains(pt) }) {
-            controller.focusSecondaryTextField(field.id, fromKeyboard: false)
-            textInputBridge.focus(target: .secondary(field.id))
-            impactLight.impactOccurred()
-            requestRender()
-            return
-        }
-
-        // 2. Check top-most HitRegion in reverse painter order
+        // 1. Always evaluate top-most HitRegion in reverse painter order FIRST so overlay buttons
+        // (`Scan QR`, `Cancel`, `×`, Settings search clear button) win over underlying text field rects!
         if let hit = scene.hitRegions.last(where: { $0.rectPt.contains(pt) && $0.isEnabled }) {
-            if hit.action != .focusComposer && textInputBridge.activeTarget == .composer {
-                // Keep keyboard only when sending or tapping composer itself
-                if hit.action != .sendPrompt {
-                    textInputBridge.blur()
-                }
+            // If the top-most hit is just a passive background area AND the tap landed inside a secondary text field, focus that field
+            if hit.action == .artifactArea,
+               let field = scene.secondaryTextFields.last(where: { $0.frameRectPt.insetBy(dx: -4, dy: -4).contains(pt) }) {
+                controller.focusSecondaryTextField(field.id, fromKeyboard: false)
+                textInputBridge.focus(target: .secondary(field.id))
+                impactLight.impactOccurred()
+                requestRender()
+                return
+            }
+
+            if textInputBridge.activeTarget != .none && !actionKeepsCurrentKeyboard(hit.action) {
+                textInputBridge.blur()
             }
             impactLight.impactOccurred()
             controller.handle(action: hit.action)
             syncTextInputAfterAction(hit.action)
             state.markDirty()
+            requestRender()
+            return
+        }
+
+        // 2. Fallback: direct tap on a secondary Metal text field with no overlying hit region
+        if let field = scene.secondaryTextFields.last(where: { $0.frameRectPt.insetBy(dx: -4, dy: -4).contains(pt) }) {
+            controller.focusSecondaryTextField(field.id, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(field.id))
+            impactLight.impactOccurred()
             requestRender()
             return
         }
@@ -694,7 +725,30 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         }
     }
 
+    private func actionKeepsCurrentKeyboard(_ action: HitAction) -> Bool {
+        switch action {
+        case .focusComposer, .sendPrompt, .promptPairing, .promptNewSession, .toggleCommandPalette,
+             .openDocumentReviewFeedback, .focusDocumentReviewNote:
+            return true
+        case .executePaletteItem(.openGoalLauncher):
+            return true
+        case .settingsSurfaceAction(.focusSettingsSearch):
+            return true
+        case .modalSheetAction(let m):
+            switch m {
+            case .focusNewSessionPrompt, .focusNewSessionFolderSearch, .focusPairHostURL, .focusPairCode,
+                 .focusGoalObjective, .focusGoalCheckCommand:
+                return true
+            default:
+                return false
+            }
+        default:
+            return false
+        }
+    }
+
     @objc private func handleLeftEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        guard canvasView.bounds.width < 680 else { return }
         guard !state.voiceModeActive,
               !state.newSessionSheet.isOpen,
               !state.pairHostSheet.isOpen,
@@ -777,15 +831,21 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
     private func resolveScrollTarget(at pt: CGPoint) -> ScrollTarget {
         guard let scene = renderer.lastScene else { return .none }
-        if state.compactDrawerSpring.position > 0.35 {
+        let isCompactPhone = canvasView.bounds.width < 680
+        if isCompactPhone && state.compactDrawerSpring.position > 0.35 {
             return scene.compactDrawerRectPt.contains(pt) ? .drawer : .none
         }
+        if state.newSessionSheet.isOpen {
+            return state.newSessionSheet.folderBrowserOpen ? .newSessionFolderList : .none
+        }
         if state.voiceModeActive
-            || state.newSessionSheet.isOpen
             || state.pairHostSheet.isOpen
             || state.goalLauncherSheet.isOpen
             || renderer.commandPalette.isOpen {
             return .none
+        }
+        if !isCompactPhone && pt.x >= 0 && pt.x < CGFloat(scene.sidebarWidthPt) {
+            return .drawer
         }
         if let r = scene.flowSlotRectPt, r.contains(pt) { return .flow }
         if let r = scene.diffsSlotRectPt, r.contains(pt) { return .diffs }
@@ -813,6 +873,14 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             state.threadScrollY = next
             state.scrollSpring.snap(to: next)
             state.chatScrollActivityTime = state.elapsedTime
+            if state.threadMaxScrollY > 0 &&
+                next >= state.threadMaxScrollY - 120 &&
+                state.earlierCursor != nil &&
+                !state.loadingEarlier {
+                client.loadEarlierEntries()
+            }
+        case .newSessionFolderList:
+            state.newSessionSheet.scrollFolderBrowser(deltaY: Float(deltaY))
         case .flow:
             let next = max(0, min(state.flowMaxScrollY, state.flowScrollY + deltaY))
             state.flowScrollY = next
@@ -965,13 +1033,13 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     func resetTerminalSession() {}
 
     func openPairingSheet() {
-        controller.openPairHostSheet()
+        // Called BY `WorkspaceController.openPairHostSheet()` — only handle UIKit keyboard focus (never recurse!)
         textInputBridge.focus(target: .secondary(.pairHostCode))
         requestRender()
     }
 
     func openNewSessionSheet() {
-        controller.openNewSessionSheet()
+        // Called BY `WorkspaceController.openNewSessionSheet()` — only handle UIKit keyboard focus (never recurse!)
         textInputBridge.focus(target: .secondary(.newSessionPrompt))
         requestRender()
     }

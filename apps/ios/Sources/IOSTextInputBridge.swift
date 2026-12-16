@@ -61,10 +61,10 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
     }
 
     func blur() {
-        activeTarget = .none
         if hiddenTextView.isFirstResponder {
             hiddenTextView.resignFirstResponder()
         }
+        activeTarget = .none
     }
 
     func syncFromCoreToTextView() {
@@ -150,7 +150,8 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
         guard !isSyncingFromCore, activeTarget != .none else { return true }
-        if text == "\n" {
+        // Never treat Return as submit while an IME composition (e.g. CJK / kana / accent dead-key) is active!
+        if text == "\n" && textView.markedTextRange == nil {
             switch activeTarget {
             case .none:
                 break
@@ -167,6 +168,8 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
 
     func textViewDidChange(_ textView: UITextView) {
         guard !isSyncingFromCore, activeTarget != .none else { return }
+        // Do not overwrite committed TextEditorState while IME marked composition is still in progress
+        guard textView.markedTextRange == nil else { return }
         let updated = textView.text ?? ""
         let sel = textView.selectedRange
         writeCoreTextAndSelection(updated, selection: sel, for: activeTarget)
@@ -175,6 +178,7 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
 
     func textViewDidChangeSelection(_ textView: UITextView) {
         guard !isSyncingFromCore, activeTarget != .none else { return }
+        guard textView.markedTextRange == nil else { return }
         let sel = textView.selectedRange
         writeCoreSelectionOnly(sel, for: activeTarget)
         onDidChange?()

@@ -3503,6 +3503,8 @@ public final class WorkspaceState: @unchecked Sendable {
     }
     /// Live software keyboard height in points on iOS (`0` on macOS or when keyboard is hidden).
     public var keyboardHeightPt: Float = 0
+    /// Updated by `SceneBuilder` whenever viewport width `< 680pt` (compact phone posture).
+    public var isCompactPhoneLayout: Bool = false
     /// Compact phone slide-over Threads & Projects drawer state (`W < 680pt`).
     public var compactDrawerOpen: Bool = false
     /// 120Hz Apple spring driving the Liquid Glass slide-over Threads drawer (`0.0` closed -> `1.0` open).

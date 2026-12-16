@@ -54,6 +54,20 @@ final class IOSKeychainStore {
         deleteItem(account: Account.bearerToken)
     }
 
+    func loadToken(forOrigin origin: String) -> String? {
+        let trimmed = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return readString(account: "origin_token:\(trimmed)")
+    }
+
+    @discardableResult
+    func saveToken(_ token: String, forOrigin origin: String) -> Bool {
+        let trimmedOrigin = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedOrigin.isEmpty, !trimmedToken.isEmpty else { return false }
+        return writeString(trimmedToken, account: "origin_token:\(trimmedOrigin)")
+    }
+
     // MARK: - Keychain Primitives
 
     private func baseQuery(account: String) -> [String: Any] {
