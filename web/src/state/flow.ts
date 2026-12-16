@@ -1768,3 +1768,79 @@ export async function speakCatchUpBrief(
   if (!safeText) return 'unavailable';
   return speakWebVoicePulse(safeText);
 }
+
+export interface FocusEmptyStateSummary {
+  title: string;
+  subtitle: string;
+  /** Quiet clickable link label into `Work` when Work has pending reviews/blockers (e.g. `"2 ready to review · 1 stuck in Work"`). */
+  workLinkLabel: string | null;
+}
+
+/**
+ * Computes honest, calm `Focus` empty-state copy without ever claiming `"All clear"` when `Work`
+ * still holds pending reviews, blockers, or stuck items.
+ */
+export function describeFocusEmptyState(
+  snapshot: FlowSnapshot | null,
+  workingCount: number,
+  now = Date.now(),
+): FocusEmptyStateSummary {
+  let reviewCount = snapshot?.digest?.reviewWorkCount ?? 0;
+  let needsYouWorkCount = snapshot?.digest?.needsYouWorkCount ?? 0;
+  let stuckWorkCount = snapshot?.digest?.stuckWorkCount ?? 0;
+
+  if (snapshot && snapshot.digest === undefined && Array.isArray(snapshot.workItems)) {
+    const walk = (items: readonly NonNullable<FlowSnapshot['workItems']>[number][]) => {
+      for (const w of items) {
+        if (w.archivedAt == null && w.status !== 'canceled' && w.status !== 'done') {
+          const snoozed = w.snoozedUntil !== undefined && w.snoozedUntil > now;
+          if (!snoozed) {
+            if (w.derivedState === 'needs_you' || w.needsYouCount > 0 || w.goalStatus === 'needs_human') {
+              needsYouWorkCount += 1;
+            } else if (
+              w.stuck === true ||
+              w.derivedState === 'blocked' ||
+              w.status === 'blocked' ||
+              w.goalStatus === 'exhausted' ||
+              w.goalStatus === 'paused'
+            ) {
+              stuckWorkCount += 1;
+            } else if (!w.working && (w.derivedState === 'review' || w.status === 'review')) {
+              reviewCount += 1;
+            }
+          }
+        }
+        if (w.subItems.length > 0) walk(w.subItems);
+      }
+    };
+    walk(snapshot.workItems);
+  }
+
+  const workParts: string[] = [];
+  if (reviewCount > 0) workParts.push(`${reviewCount} ready to review`);
+  if (needsYouWorkCount > 0) workParts.push(`${needsYouWorkCount} needs you`);
+  if (stuckWorkCount > 0) workParts.push(`${stuckWorkCount} stuck`);
+
+  if (workParts.length > 0) {
+    return {
+      title: 'No decisions waiting',
+      subtitle:
+        workingCount > 0
+          ? `${workingCount} ${workingCount === 1 ? 'agent' : 'agents'} working quietly.`
+          : 'No approvals or decisions need input right now.',
+      workLinkLabel: `${workParts.join(' · ')} in Work`,
+    };
+  }
+
+  return {
+    title:
+      workingCount > 0
+        ? `All clear — ${workingCount} ${workingCount === 1 ? 'agent' : 'agents'} working quietly`
+        : 'All clear',
+    subtitle:
+      workingCount > 0
+        ? 'Nothing needs your input right now.'
+        : 'Nothing waiting for your review right now.',
+    workLinkLabel: null,
+  };
+}

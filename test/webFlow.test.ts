@@ -22,6 +22,7 @@ import {
   composeTrustedCatchUpBrief,
   composeWebVoicePulse,
   decisionDraftKey,
+  describeFocusEmptyState,
   detectWithdrawnDecisionBanner,
   filterOutcomesByProject,
   filterStreamsByProject,
@@ -1735,5 +1736,43 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
     expect(auditBrief).toContain('one item needs your input');
     expect(auditBrief).toContain('one workstream is ready to review');
     expect(auditBrief).toContain('one is running in the background');
+  });
+
+  it('PR 1 P2 #6: Focus empty state reports "No decisions waiting" with a quiet Work link when Work has pending reviews or blockers', () => {
+    const now = 1_760_000_000_000;
+    const snapWithWork = makeSnapshot({
+      decisions: [],
+      workingCount: 0,
+      digest: {
+        readyCount: 0,
+        distinctProjects: ['superspace'],
+        highlights: [],
+        spokenBrief: 'Two items are ready to review and one is stuck.',
+        reviewWorkCount: 2,
+        stuckWorkCount: 1,
+        needsYouWorkCount: 0,
+      },
+    });
+    const busyFocus = describeFocusEmptyState(snapWithWork, 0, now);
+    expect(busyFocus.title).toBe('No decisions waiting');
+    expect(busyFocus.title).not.toMatch(/All clear/i);
+    expect(busyFocus.workLinkLabel).toBe('2 ready to review · 1 stuck in Work');
+
+    const trulyClear = makeSnapshot({
+      decisions: [],
+      workingCount: 0,
+      digest: {
+        readyCount: 0,
+        distinctProjects: [],
+        highlights: [],
+        spokenBrief: 'All clear. Nothing needs your attention right now.',
+        reviewWorkCount: 0,
+        stuckWorkCount: 0,
+        needsYouWorkCount: 0,
+      },
+    });
+    const clearFocus = describeFocusEmptyState(trulyClear, 0, now);
+    expect(clearFocus.title).toBe('All clear');
+    expect(clearFocus.workLinkLabel).toBeNull();
   });
 });

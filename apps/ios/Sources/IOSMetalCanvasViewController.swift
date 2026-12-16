@@ -1093,8 +1093,11 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             controller.submitGoalLauncherSheet()
             textInputBridge.blur()
         case .commandPaletteQuery, .commandPaletteSubAction:
-            if let first = renderer.commandPalette.results.first {
-                controller.executePaletteCommand(first.action)
+            if let selected = renderer.commandPalette.selectedItem() {
+                controller.executePaletteCommand(selected.action)
+                textInputBridge.blur()
+            } else {
+                controller.dismissActiveOverlay()
                 textInputBridge.blur()
             }
         case .settingsSearch, .findInThread, .appWindowFilter, .documentReviewNote:

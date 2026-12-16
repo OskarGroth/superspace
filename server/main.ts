@@ -12,7 +12,7 @@ import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkStatus } from '../shared/types.ts';
+import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkItem, type WorkStatus } from '../shared/types.ts';
 import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
@@ -2307,6 +2307,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       itemId: body?.itemId,
       revision: body?.revision,
       durationMs: body?.durationMs,
+      expectedSnoozeVersion: body?.expectedSnoozeVersion,
     });
     scheduleNextSnoozeWake();
     scheduleFlowBroadcast();
@@ -2776,6 +2777,31 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       if (existing.archivedAt != null) throw new DriveError(409, 'Archived work items cannot launch Goals.');
       if (existing.status === 'canceled') throw new DriveError(409, 'Canceled work items cannot launch Goals.');
 
+      // P2 #11: Check `clientId` idempotent replay BEFORE enforcing new-launch dependency checks so an
+      // identical replay of a previously succeeded Goal launch never turns into 409 if a dep later reopened!
+      const rawClientId = clientIdOf(goalBody ?? {});
+      if (rawClientId) {
+        const prevGoal = goals.findGoalByClientId(rawClientId);
+        if (prevGoal && prevGoal.workId === existing.id) {
+          const prevMeta = driver.meta(prevGoal.sessionId);
+          const replayReq = buildAndValidateGoalReq(
+            goalBody,
+            existing.title,
+            existing.description,
+            existing.id,
+            {
+              backend: prevMeta?.backend ?? backendParamOf(goalBody ?? {}) ?? 'claude',
+              reviewOf: prevMeta?.reviewOf,
+            },
+          );
+          const replayedGoal = await goals.createGoal(prevGoal.sessionId, existing.spaceId, replayReq, by);
+          const refreshedWork = missions.work.getWorkItem(existing.id, { includeLinks: true }) ?? existing;
+          return { workItem: refreshedWork, goal: replayedGoal, sessionId: replayedGoal.sessionId };
+        }
+      }
+
+      missions.work.assertDependenciesMetForGoal(existing, 'start');
+
       const createWt = goalBody?.createWorktree === true;
       const requestedSessionId = typeof goalBody?.sessionId === 'string' && goalBody.sessionId.trim() ? goalBody.sessionId.trim() : undefined;
       let sessionId: string | undefined;
@@ -2859,7 +2885,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         // Always mint a fresh launch attemptId for driver.start() so a caller's Goal `clientId` can
         // NEVER resolve to a pre-existing session and put it at risk during rollback.
         const attemptId = `work-goal-${randomUUID().slice(0, 12)}`;
-        missions.work.reserveForLaunch(workId, attemptId, { checkDependencies: false });
+        missions.work.reserveForLaunch(workId, attemptId);
         let committed = false;
         const preExistingSessions = new Set(driver.ids());
         try {
@@ -2872,6 +2898,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
             worktree: createWt,
             profile,
             clientId: attemptId,
+            assertBeforeWrite: () => missions.work.assertDependenciesMetForGoal(workId, 'start'),
           });
           const isFreshSession = !preExistingSessions.has(sessionId);
           freshlySpawnedSessionId = isFreshSession ? sessionId : undefined;
@@ -2893,12 +2920,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         }
       }
 
-      const priorGoalIds = new Set(
-        goals
-          .listGoals()
-          .filter((g) => g.workId === existing.id)
-          .map((g) => g.id),
-      );
+      const priorGoalIds = new Set(goals.listGoalsForWork(existing.id).map((g) => g.id));
       let goal;
       try {
         goal = await goals.createGoal(sessionId, existing.spaceId, goalReq, by, {
@@ -2907,27 +2929,43 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       } catch (err) {
         // If `createGoal` already persisted a Goal (e.g. paused it & synced work to 'blocked' on
         // Turn-1 dispatch failure), NEVER destroy the session/worktree or overwrite GoalEngine's state!
-        const persistedGoal = goals.listGoals().find(
-          (g) =>
-            (g.workId === existing.id && !priorGoalIds.has(g.id)) ||
-            (freshlySpawnedSessionId !== undefined && g.sessionId === freshlySpawnedSessionId),
-        );
+        const persistedGoal =
+          goals.listGoalsForWork(existing.id).find((g) => !priorGoalIds.has(g.id)) ??
+          (freshlySpawnedSessionId !== undefined ? goals.getLatestGoalForSession(freshlySpawnedSessionId) : undefined);
         if (!persistedGoal && freshlySpawnedSessionId) {
           const confirmedStopped = await driver.stop(freshlySpawnedSessionId, by).catch(() => false);
+          let worktreeCleaned = !freshlySpawnedWorktreePath;
           // Only remove the freshly created worktree when stop explicitly confirmed exit!
           if (confirmedStopped && freshlySpawnedWorktreePath) {
-            await removeWorktree(freshlySpawnedWorktreePath, { activeWorktreePaths: new Set(), force: true }).catch(() => {});
-          }
-          try {
-            missions.work.updateWorkItem(existing.id, {
-              delegateThread: previousDelegate ?? null,
-              status: previousStatus,
-              blockedNote: previousBlockedNote ?? null,
+            worktreeCleaned = await removeWorktree(freshlySpawnedWorktreePath, {
+              activeWorktreePaths: new Set(),
               force: true,
-              actor: by,
-            });
-          } catch {
-            // Best-effort rollback on pre-persistence createGoal error.
+            })
+              .then(() => true)
+              .catch(() => false);
+          }
+          // Only clear builder links & restore previous delegateThread when BOTH session stop AND
+          // worktree cleanup succeeded. If either survived, keep links & delegate intact so retry
+          // reconciles cleanly onto the surviving resource instead of orphaning it!
+          if (confirmedStopped && worktreeCleaned) {
+            try {
+              missions.work.removeLink(existing.id, 'thread', freshlySpawnedSessionId, { role: 'builder', actor: by });
+              if (freshlySpawnedWorktreePath) {
+                missions.work.removeLink(existing.id, 'worktree', freshlySpawnedWorktreePath, {
+                  role: 'builder',
+                  actor: by,
+                });
+              }
+              missions.work.updateWorkItem(existing.id, {
+                delegateThread: previousDelegate ?? null,
+                status: previousStatus,
+                blockedNote: previousBlockedNote ?? null,
+                force: true,
+                actor: by,
+              });
+            } catch {
+              // Best-effort rollback on pre-persistence createGoal error.
+            }
           }
         }
         throw err;
@@ -2959,6 +2997,8 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           ...(wantsWt ? { createWorktree: true } : {}),
           ...(cwd && sg.cwd === undefined ? { cwd } : {}),
         };
+        const goalSettings = settingsOf(mergedGoalBody);
+        const goalProfile = profileOf(mergedGoalBody);
         const fullOpPayload = {
           op: 'createWorkWithGoal',
           spaceId,
@@ -2978,72 +3018,188 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
             verifyBackend: mergedGoalBody.verifyBackend ?? null,
             verifyProfile: mergedGoalBody.verifyProfile ?? null,
             backend: mergedGoalBody.backend ?? null,
+            permissionMode: goalSettings.permissionMode ?? null,
+            model: goalSettings.model ?? null,
+            effort: goalSettings.effort ?? null,
+            profile: goalProfile ?? null,
             cwd: typeof mergedGoalBody.cwd === 'string' ? mergedGoalBody.cwd.trim() : null,
             createWorktree: mergedGoalBody.createWorktree === true,
             sessionId: typeof mergedGoalBody.sessionId === 'string' ? mergedGoalBody.sessionId.trim() : null,
             clientId: typeof mergedGoalBody.clientId === 'string' ? mergedGoalBody.clientId.trim() : null,
           },
         };
-        // Check idempotency across the ENTIRE work + startGoal payload BEFORE creating anything;
-        // do NOT record a receipt until `launchGoalForWorkItem` completes!
-        const opCheck = missions.work.checkIdempotentOperation<{
+        const isRecoverableInitialPause = (g: { status: string; turnsUsed: number; pauseReason?: string }): boolean =>
+          g.status === 'paused' &&
+          g.turnsUsed === 0 &&
+          typeof g.pauseReason === 'string' &&
+          /^(?:Could not (?:start|dispatch next) Goal turn:|.+ usage limit reached\.)/i.test(g.pauseReason);
+        type QuickCaptureGoalReceipt = {
           workId: string;
           goalId?: string;
           sessionId?: string;
-        }>(by, operationId, fullOpPayload);
-        if (opCheck.replayed) {
-          const refreshed = missions.work.getWorkItem(opCheck.data.workId, { includeLinks: true });
-          const existingGoal =
-            (opCheck.data.goalId ? goals.getGoal(opCheck.data.goalId) : undefined) ??
-            goals.listGoals().find((g) => g.workId === opCheck.data.workId);
-          return json(res, {
-            workItem: refreshed,
-            ...(existingGoal
-              ? { goal: existingGoal, sessionId: existingGoal.sessionId }
-              : opCheck.data.sessionId
-                ? { sessionId: opCheck.data.sessionId }
-                : {}),
-            replayed: true,
-          });
-        }
-
-        const goalBackend = backendParamOf(mergedGoalBody) ?? 'claude';
-        const fallbackTitle = typeof body?.title === 'string' ? body.title : '';
-        const fallbackDesc = typeof body?.description === 'string' ? body.description : undefined;
-        buildAndValidateGoalReq(mergedGoalBody, fallbackTitle, fallbackDesc, undefined, { backend: goalBackend });
-        const goalCwd =
-          (typeof mergedGoalBody.cwd === 'string' && mergedGoalBody.cwd.trim()) ||
-          cwd ||
-          (typeof body?.projectKey === 'string' ? body.projectKey : '');
-        if (wantsWt && goalCwd && existsSync(goalCwd) && !inGitRepo(realpathSync(goalCwd))) {
-          throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
-        }
-
-        const { data: created } = missions.work.createWorkItem({
-          spaceId,
-          projectKey: typeof body?.projectKey === 'string' ? body.projectKey : undefined,
-          cwd,
-          parentId: typeof body?.parentId === 'string' ? body.parentId : undefined,
-          title: typeof body?.title === 'string' ? body.title : '',
-          description: typeof body?.description === 'string' ? body.description : undefined,
-          creatorSession: by,
+        };
+        // Atomically reserve `(by, operationId)` + create the work shell in ONE transaction before any
+        // `await` so overlapping identical requests coalesce onto a single work item + Goal launch, and
+        // partial launch failures (e.g. persisted paused Goal or surviving worktree session) reconcile
+        // against the exact same `workId`.
+        const opRes = await missions.work.runAsyncWorkOperation<QuickCaptureGoalReceipt>({
           actor: by,
+          operationId,
+          payload: fullOpPayload,
+          createShell: () => {
+            const goalBackend = backendParamOf(mergedGoalBody) ?? 'claude';
+            const fallbackTitle = typeof body?.title === 'string' ? body.title : '';
+            const fallbackDesc = typeof body?.description === 'string' ? body.description : undefined;
+            buildAndValidateGoalReq(mergedGoalBody, fallbackTitle, fallbackDesc, undefined, { backend: goalBackend });
+            const goalCwd =
+              (typeof mergedGoalBody.cwd === 'string' && mergedGoalBody.cwd.trim()) ||
+              cwd ||
+              (typeof body?.projectKey === 'string' ? body.projectKey : '');
+            if (wantsWt && goalCwd && existsSync(goalCwd) && !inGitRepo(realpathSync(goalCwd))) {
+              throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
+            }
+            const { data: created } = missions.work.createWorkItem({
+              spaceId,
+              projectKey: typeof body?.projectKey === 'string' ? body.projectKey : undefined,
+              cwd,
+              parentId: typeof body?.parentId === 'string' ? body.parentId : undefined,
+              title: typeof body?.title === 'string' ? body.title : '',
+              description: typeof body?.description === 'string' ? body.description : undefined,
+              creatorSession: by,
+              actor: by,
+            });
+            return { workId: created.id };
+          },
+          execute: async (workId, ctx) => {
+            if (ctx.isRetryReconcile) {
+              const existingGoal =
+                (ctx.previousResult?.goalId ? goals.getGoal(ctx.previousResult.goalId) : undefined) ??
+                goals.getLatestGoalForWork(workId);
+              if (existingGoal) {
+                // P1 #2 + #3 + Pass-2 #2/#3/#4:
+                // - ONLY auto-resume a Goal that failed its initial Turn-1 dispatch (turnsUsed === 0 & recoverable pause).
+                // - Refuse auto-resume if linked work item is now terminal/archived.
+                // - Pass `existingGoal.revision` so a concurrent manual Pause is never overwritten.
+                // - If resumed Goal is still paused with 0 turns dispatched (including quota pause), keep receipt 'failed'!
+                if (isRecoverableInitialPause(existingGoal)) {
+                  const curWork = missions.work.getWorkItem(workId);
+                  if (
+                    !curWork ||
+                    curWork.archivedAt != null ||
+                    curWork.status === 'canceled' ||
+                    curWork.status === 'done'
+                  ) {
+                    throw new DriveError(
+                      409,
+                      `Cannot resume Goal because work item ${workId} is ${curWork?.archivedAt != null ? 'archived' : (curWork?.status ?? 'missing')}.`,
+                    );
+                  }
+                  const resumed = await goals.resumeGoal(existingGoal.id, by, existingGoal.revision);
+                  if (resumed.status === 'paused' && resumed.turnsUsed === 0) {
+                    throw new DriveError(502, resumed.pauseReason || 'Could not start Goal turn.');
+                  }
+                  return {
+                    workId,
+                    data: {
+                      workId,
+                      goalId: resumed.id,
+                      sessionId: resumed.sessionId,
+                    },
+                  };
+                }
+                return {
+                  workId,
+                  data: {
+                    workId,
+                    goalId: existingGoal.id,
+                    sessionId: existingGoal.sessionId,
+                  },
+                };
+              }
+              // P1 #1: If a worktree/session already attached to `workId` before a crash/failure (prior to
+              // Goal persistence), attach the Goal directly to that surviving session rather than spawning a second!
+              const curWork = missions.work.getWorkItem(workId, { includeLinks: true });
+              const survivingThread = curWork?.delegateThread ?? ctx.previousResult?.sessionId;
+              if (survivingThread) {
+                const activeSeg = threadSwitch.getState(survivingThread)?.activeSessionId ?? survivingThread;
+                if (driver.has(activeSeg)) {
+                  const launchedOnSurviving = await launchGoalForWorkItem(workId, {
+                    ...mergedGoalBody,
+                    createWorktree: false,
+                    sessionId: activeSeg,
+                  });
+                  return {
+                    workId: launchedOnSurviving.workItem.id,
+                    data: {
+                      workId: launchedOnSurviving.workItem.id,
+                      goalId: launchedOnSurviving.goal.id,
+                      sessionId: launchedOnSurviving.sessionId,
+                    },
+                  };
+                }
+              }
+            }
+            const launched = await launchGoalForWorkItem(workId, mergedGoalBody);
+            return {
+              workId: launched.workItem.id,
+              data: {
+                workId: launched.workItem.id,
+                goalId: launched.goal.id,
+                sessionId: launched.sessionId,
+              },
+            };
+          },
+          onFailure: (workId) => {
+            const persistedGoal = goals.getLatestGoalForWork(workId);
+            if (persistedGoal) {
+              return {
+                keepReceipt: true,
+                data: {
+                  workId,
+                  goalId: persistedGoal.id,
+                  sessionId: persistedGoal.sessionId,
+                },
+              };
+            }
+            // P1 #1: Never delete the work item or receipt if a worktree/delegate session survived!
+            const curWork = missions.work.getWorkItem(workId, { includeLinks: true });
+            const hasCommittedSession = Boolean(
+              curWork &&
+                (curWork.delegateThread ||
+                  curWork.links?.some((l) => l.kind === 'thread' || l.kind === 'worktree')),
+            );
+            if (hasCommittedSession && curWork) {
+              const linkedSession =
+                curWork.delegateThread ?? curWork.links?.find((l) => l.kind === 'thread')?.target;
+              return {
+                keepReceipt: true,
+                data: {
+                  workId,
+                  ...(linkedSession ? { sessionId: linkedSession } : {}),
+                },
+              };
+            }
+            missions.work.rollbackUncommittedWorkShell(workId);
+            return { keepReceipt: false };
+          },
         });
-
-        try {
-          const launched = await launchGoalForWorkItem(created.id, mergedGoalBody);
-          missions.work.recordIdempotentOperation(by, operationId, opCheck.requestHash, launched.workItem.id, {
-            workId: launched.workItem.id,
-            goalId: launched.goal.id,
-            sessionId: launched.sessionId,
-          });
-          return json(res, { ...launched, replayed: false });
-        } catch (err) {
-          // If Goal creation failed before persisting any Goal, roll back the empty work shell
-          // (and never write a work_operations receipt) so retrying actually retries cleanly!
-          missions.work.rollbackUncommittedWorkShell(created.id);
-          throw err;
+        const refreshed = missions.work.getWorkItem(opRes.data.workId, { includeLinks: true });
+        if (!opRes.replayed && refreshed) {
+          scheduleMissionBroadcast(refreshed.spaceId);
+          scheduleList(0);
         }
+        const existingGoal =
+          (opRes.data.goalId ? goals.getGoal(opRes.data.goalId) : undefined) ??
+          goals.getLatestGoalForWork(opRes.data.workId);
+        return json(res, {
+          workItem: refreshed,
+          ...(existingGoal
+            ? { goal: existingGoal, sessionId: existingGoal.sessionId }
+            : opRes.data.sessionId
+              ? { sessionId: opRes.data.sessionId }
+              : {}),
+          replayed: opRes.replayed,
+        });
       }
 
       const { data: created, replayed } = missions.work.createWorkItem({
@@ -3965,19 +4121,45 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       } catch {
         return json(res, { error: 'Invalid itemId' }, 400);
       }
-      flowSnoozes.unsnooze(itemId);
+      const rawExpVer = url.searchParams.get('expectedSnoozeVersion');
+      let expectedSnoozeVersion: number | undefined;
+      if (rawExpVer !== null && rawExpVer.trim() !== '') {
+        const parsed = Number(rawExpVer);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          throw new DriveError(400, 'expectedSnoozeVersion must be a non-negative integer.');
+        }
+        expectedSnoozeVersion = parsed;
+      }
+      const prevPrimarySnooze = flowSnoozes.getEntry(itemId);
+      const { snoozeVersion } = flowSnoozes.unsnoozeWithVersion(itemId, { expectedSnoozeVersion });
       if (itemId.startsWith('goal:')) {
         const g = goals.getGoal(itemId.slice(5));
-        if (g?.workId) flowSnoozes.unsnooze(`work:${g.workId}`);
+        if (g?.workId) {
+          const linkedKey = `work:${g.workId}`;
+          const linkedEntry = flowSnoozes.getEntry(linkedKey);
+          if (
+            linkedEntry &&
+            (expectedSnoozeVersion === undefined || linkedEntry.createdAt <= (prevPrimarySnooze?.createdAt ?? 0))
+          ) {
+            flowSnoozes.unsnooze(linkedKey);
+          }
+        }
       } else if (itemId.startsWith('work:')) {
         const wid = itemId.slice(5);
-        for (const g of goals.listGoals()) {
-          if (g.workId === wid) flowSnoozes.unsnooze(`goal:${g.id}`);
+        for (const g of goals.listGoalsForWork(wid)) {
+          const linkedKey = `goal:${g.id}`;
+          const linkedEntry = flowSnoozes.getEntry(linkedKey);
+          if (
+            linkedEntry &&
+            (expectedSnoozeVersion === undefined || linkedEntry.createdAt <= (prevPrimarySnooze?.createdAt ?? 0))
+          ) {
+            flowSnoozes.unsnooze(linkedKey);
+          }
         }
       }
       scheduleNextSnoozeWake();
       scheduleFlowBroadcast();
-      return json(res, { ok: true });
+      return json(res, { ok: true, snoozeVersion });
     } catch (err) {
       if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
       throw err;
@@ -4019,28 +4201,56 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       const body = await readJson(req);
       const by = contextOf(req).by;
       const expectedRevision = typeof body?.expectedRevision === 'number' ? body.expectedRevision : undefined;
+      const expectedSnoozeVersion =
+        body?.expectedSnoozeVersion === undefined || body?.expectedSnoozeVersion === null
+          ? undefined
+          : typeof body.expectedSnoozeVersion === 'number' &&
+              Number.isInteger(body.expectedSnoozeVersion) &&
+              body.expectedSnoozeVersion >= 0
+            ? body.expectedSnoozeVersion
+            : (() => {
+                throw new DriveError(400, 'expectedSnoozeVersion must be a non-negative integer.');
+              })();
       const operationId = typeof body?.operationId === 'string' ? body.operationId : undefined;
 
       let workItem = missions.work.getWorkItem(workId, { includeLinks: true });
       if (!workItem) throw new DriveError(404, `Work item not found: ${workId}`);
       let replayed = false;
+      let snoozeVersion: number | undefined;
 
-      const applyWorkSnooze = (target: typeof workItem) => {
-        if (body?.snooze === undefined || !target) return;
+      const applyWorkSnooze = (target: typeof workItem): number | undefined => {
+        if (body?.snooze === undefined || !target) return undefined;
         const snoozeId = `work:${target.id}`;
+        let nextVer: number | undefined;
         if (body.snooze === null || body.snooze === false) {
-          flowSnoozes.unsnooze(snoozeId);
-          for (const g of goals.listGoals()) {
-            if (g.workId === target.id) flowSnoozes.unsnooze(`goal:${g.id}`);
+          const prevWorkSnooze = flowSnoozes.getEntry(snoozeId);
+          const resUnsnooze = flowSnoozes.unsnoozeWithVersion(snoozeId, { expectedSnoozeVersion });
+          nextVer = resUnsnooze.snoozeVersion;
+          for (const g of goals.listGoalsForWork(target.id)) {
+            const goalSnoozeId = `goal:${g.id}`;
+            const goalEntry = flowSnoozes.getEntry(goalSnoozeId);
+            if (
+              goalEntry &&
+              (expectedSnoozeVersion === undefined || goalEntry.createdAt <= (prevWorkSnooze?.createdAt ?? 0))
+            ) {
+              flowSnoozes.unsnooze(goalSnoozeId);
+            }
           }
         } else {
           const durationMs =
             typeof body.snooze === 'object' && body.snooze !== null && typeof body.snooze.durationMs === 'number'
               ? body.snooze.durationMs
               : undefined;
-          flowSnoozes.snooze({ itemId: snoozeId, revision: String(target.revision), durationMs });
+          const entry = flowSnoozes.snooze({
+            itemId: snoozeId,
+            revision: String(target.revision),
+            durationMs,
+            expectedSnoozeVersion,
+          });
+          nextVer = entry.snoozeVersion;
         }
         scheduleNextSnoozeWake();
+        return nextVer;
       };
 
       const hasFieldPatch =
@@ -4056,15 +4266,25 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         body?.dependsOn !== undefined;
 
       if (body?.archive === true) {
-        const resArch = missions.work.archiveWorkItem(workId, { expectedRevision, actor: by, operationId });
-        workItem = resArch.data;
-        replayed = resArch.replayed;
-        if (!replayed) applyWorkSnooze(workItem);
+        missions.work.runInTransaction(() => {
+          if (body?.snooze !== undefined && expectedSnoozeVersion !== undefined) {
+            flowSnoozes.assertExpectedVersion(`work:${workId}`, expectedSnoozeVersion);
+          }
+          const resArch = missions.work.archiveWorkItem(workId, { expectedRevision, actor: by, operationId });
+          workItem = resArch.data;
+          replayed = resArch.replayed;
+          if (!replayed) snoozeVersion = applyWorkSnooze(workItem);
+        });
       } else if (body?.archive === false) {
-        const resUnarch = missions.work.unarchiveWorkItem(workId, { expectedRevision, actor: by, operationId });
-        workItem = resUnarch.data;
-        replayed = resUnarch.replayed;
-        if (!replayed) applyWorkSnooze(workItem);
+        missions.work.runInTransaction(() => {
+          if (body?.snooze !== undefined && expectedSnoozeVersion !== undefined) {
+            flowSnoozes.assertExpectedVersion(`work:${workId}`, expectedSnoozeVersion);
+          }
+          const resUnarch = missions.work.unarchiveWorkItem(workId, { expectedRevision, actor: by, operationId });
+          workItem = resUnarch.data;
+          replayed = resUnarch.replayed;
+          if (!replayed) snoozeVersion = applyWorkSnooze(workItem);
+        });
       } else if (hasFieldPatch) {
         const status =
           body.status === undefined
@@ -4074,28 +4294,33 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
               : (() => {
                   throw new DriveError(400, `Unknown work status: ${String(body.status)}`);
                 })();
-        const resUpd = missions.work.updateWorkItem(workId, {
-          ...(typeof body.title === 'string' ? { title: body.title } : {}),
-          ...(body.description === null || typeof body.description === 'string' ? { description: body.description } : {}),
-          ...(status ? { status } : {}),
-          ...(status === 'done' ? { shippedBy: 'human' } : {}),
-          ...(body.projectKey === null || typeof body.projectKey === 'string' ? { projectKey: body.projectKey } : {}),
-          ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
-          ...(body.parentId === null || typeof body.parentId === 'string' ? { parentId: body.parentId } : {}),
-          ...(body.outcomeNote === null || typeof body.outcomeNote === 'string' ? { outcomeNote: body.outcomeNote } : {}),
-          ...(body.blockedNote === null || typeof body.blockedNote === 'string' ? { blockedNote: body.blockedNote } : {}),
-          ...(body.delegateThread === null || typeof body.delegateThread === 'string' ? { delegateThread: body.delegateThread } : {}),
-          ...(Array.isArray(body.dependsOn) ? { dependsOn: body.dependsOn.filter((d: unknown): d is string => typeof d === 'string') } : {}),
-          expectedRevision,
-          force: body.force === true,
-          actor: by,
-          operationId,
+        missions.work.runInTransaction(() => {
+          if (body?.snooze !== undefined && expectedSnoozeVersion !== undefined) {
+            flowSnoozes.assertExpectedVersion(`work:${workId}`, expectedSnoozeVersion);
+          }
+          const resUpd = missions.work.updateWorkItem(workId, {
+            ...(typeof body.title === 'string' ? { title: body.title } : {}),
+            ...(body.description === null || typeof body.description === 'string' ? { description: body.description } : {}),
+            ...(status ? { status } : {}),
+            ...(status === 'done' ? { shippedBy: 'human' } : {}),
+            ...(body.projectKey === null || typeof body.projectKey === 'string' ? { projectKey: body.projectKey } : {}),
+            ...(typeof body.cwd === 'string' ? { cwd: body.cwd } : {}),
+            ...(body.parentId === null || typeof body.parentId === 'string' ? { parentId: body.parentId } : {}),
+            ...(body.outcomeNote === null || typeof body.outcomeNote === 'string' ? { outcomeNote: body.outcomeNote } : {}),
+            ...(body.blockedNote === null || typeof body.blockedNote === 'string' ? { blockedNote: body.blockedNote } : {}),
+            ...(body.delegateThread === null || typeof body.delegateThread === 'string' ? { delegateThread: body.delegateThread } : {}),
+            ...(Array.isArray(body.dependsOn) ? { dependsOn: body.dependsOn.filter((d: unknown): d is string => typeof d === 'string') } : {}),
+            expectedRevision,
+            force: body.force === true,
+            actor: by,
+            operationId,
+          });
+          workItem = resUpd.data;
+          replayed = resUpd.replayed;
+          if (!replayed) snoozeVersion = applyWorkSnooze(workItem);
         });
-        workItem = resUpd.data;
-        replayed = resUpd.replayed;
-        if (!replayed) applyWorkSnooze(workItem);
       } else if (body?.snooze !== undefined) {
-        const resSnooze = missions.work.runWorkOperation({
+        const resSnooze = missions.work.runWorkOperation<{ workItem: WorkItem; snoozeVersion?: number }>({
           actor: by,
           operationId,
           payload: {
@@ -4103,6 +4328,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
             id: workId,
             snooze: body.snooze,
             expectedRevision: expectedRevision ?? null,
+            ...(expectedSnoozeVersion !== undefined ? { expectedSnoozeVersion } : {}),
           },
           run: () => {
             const cur = missions.work.getWorkItem(workId, { includeLinks: true });
@@ -4113,11 +4339,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
                 `Work item revision conflict for ${workId}: expected ${expectedRevision}, current is ${cur.revision}.`,
               );
             }
-            applyWorkSnooze(cur);
-            return { workId: cur.id, data: cur };
+            const nextVer = applyWorkSnooze(cur);
+            return { workId: cur.id, data: { workItem: cur, ...(nextVer !== undefined ? { snoozeVersion: nextVer } : {}) } };
           },
         });
-        workItem = resSnooze.data;
+        // Backward-compat if an older work_operations row stored the WorkItem directly.
+        const payload = resSnooze.data as { workItem?: WorkItem; snoozeVersion?: number } & Partial<WorkItem>;
+        workItem = payload.workItem ?? (payload as WorkItem);
+        snoozeVersion = payload.snoozeVersion;
         replayed = resSnooze.replayed;
       } else if (expectedRevision !== undefined && workItem.revision !== expectedRevision) {
         throw new DriveError(
@@ -4130,7 +4359,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         scheduleMissionBroadcast(workItem.spaceId);
         scheduleFlowBroadcast();
       }
-      return json(res, { workItem, replayed });
+      return json(res, {
+        workItem,
+        replayed,
+        ...(snoozeVersion !== undefined ? { snoozeVersion } : {}),
+      });
     } catch (err) {
       if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
       throw err;

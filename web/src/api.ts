@@ -136,6 +136,7 @@ export interface UpdateWorkItemPatch {
   delegateThread?: string | null;
   dependsOn?: string[];
   snooze?: { durationMs?: number } | boolean | null;
+  expectedSnoozeVersion?: number;
   archive?: boolean;
   force?: boolean;
   expectedRevision?: number;
@@ -145,6 +146,7 @@ export interface UpdateWorkItemPatch {
 export interface WorkItemMutationResponse {
   workItem: WorkItem;
   replayed?: boolean;
+  snoozeVersion?: number;
 }
 
 export interface LaunchWorkGoalResponse {

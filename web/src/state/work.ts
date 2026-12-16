@@ -48,6 +48,7 @@ export type WorkGroupBy = 'status' | 'project';
 export type WorkStatusBucketKey = 'needs_you' | 'stuck' | 'review' | 'active' | 'pending' | 'done';
 
 export interface WorkProjectAltitude {
+  projectKey?: string;
   projectName: string;
   doneCount: number;
   totalCount: number;
@@ -158,6 +159,7 @@ export interface WorkUndoToast {
   kind: WorkUndoKind;
   baseRevision: number;
   settledRevision?: number;
+  settledSnoozeVersion?: number;
   forwardInFlight: boolean;
   expiresAt: number;
 }
@@ -509,13 +511,20 @@ function filterWorkTree(items: readonly FlowWorkItem[], showDone: boolean): Flow
   return out;
 }
 
-/** True when a work item is quietly running in the background (working, zero runtime needs-you, not stuck, non-terminal, and no visible child needs attention). */
+function isWorkSnoozed(item: Pick<FlowWorkItem, 'snoozedUntil'>, now: number): boolean {
+  return item.snoozedUntil !== undefined && item.snoozedUntil > now;
+}
+
+/** True when a work item is quietly running in the background (working, zero runtime needs-you, not stuck, non-terminal, and no visible unsnoozed child needs attention). */
 export function isBackgroundRunningWork(item: FlowWorkItem, now = Date.now()): boolean {
   if (isTerminalWorkStatus(item) || item.archivedAt != null) return false;
-  if (isNeedsYouWorkItem(item) || isStuckWorkItem(item, now)) return false;
+  if ((!isWorkSnoozed(item, now) && isNeedsYouWorkItem(item)) || isStuckWorkItem(item, now)) return false;
   if (
     item.subItems.some(
-      (sub) => sub.archivedAt == null && (isNeedsYouWorkItem(sub) || isStuckWorkItem(sub, now)),
+      (sub) =>
+        sub.archivedAt == null &&
+        !isWorkSnoozed(sub, now) &&
+        (isNeedsYouWorkItem(sub) || isStuckWorkItem(sub, now)),
     )
   ) {
     return false;
@@ -559,8 +568,13 @@ const STATUS_GROUP_META: ReadonlyArray<{
 
 function bucketForWorkItem(item: FlowWorkItem, now: number): WorkStatusBucketKey {
   if (isTerminalWorkStatus(item)) return 'done';
-  if (isNeedsYouWorkItem(item)) return 'needs_you';
-  if (isStuckWorkItem(item, now)) return 'stuck';
+  const activeSubs = item.subItems.filter(
+    (sub) => sub.archivedAt == null && !isTerminalWorkStatus(sub) && !isWorkSnoozed(sub, now),
+  );
+  if ((!isWorkSnoozed(item, now) && isNeedsYouWorkItem(item)) || activeSubs.some((sub) => isNeedsYouWorkItem(sub))) {
+    return 'needs_you';
+  }
+  if (isStuckWorkItem(item, now) || activeSubs.some((sub) => isStuckWorkItem(sub, now))) return 'stuck';
   if (
     item.derivedState === 'review' ||
     item.status === 'review' ||
@@ -575,10 +589,105 @@ function bucketForWorkItem(item: FlowWorkItem, now: number): WorkStatusBucketKey
   return 'pending';
 }
 
-function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): Map<string, WorkProjectAltitude> {
+function canonicalProjectGroupKey(
+  projectKey: string | undefined,
+  projectName: string | undefined,
+): string {
+  const cleanKey = projectKey?.trim();
+  if (cleanKey) return cleanKey;
+  return projectName?.trim() || 'Workspace';
+}
+
+function disambiguateProjectPath(projectKey: string, depth: number): string {
+  const parts = projectKey.replace(/\/+$/, '').split('/').filter(Boolean);
+  if (parts.length === 0) return projectKey;
+  return parts.slice(-Math.min(depth, parts.length)).join('/');
+}
+
+function buildDisambiguatedProjectLabels(items: readonly FlowWorkItem[]): Map<string, string> {
+  const entries = new Map<string, { projectKey?: string; rawName: string }>();
+  const register = (w: FlowWorkItem, fallbackKey?: string, fallbackName?: string) => {
+    const pk = w.projectKey?.trim() || fallbackKey?.trim() || undefined;
+    const rawName = w.projectName?.trim() || fallbackName?.trim() || 'Workspace';
+    const key = canonicalProjectGroupKey(pk, rawName);
+    if (!entries.has(key)) {
+      entries.set(key, { projectKey: pk, rawName });
+    }
+  };
+  for (const item of items) {
+    register(item);
+    for (const sub of item.subItems) {
+      register(sub, item.projectKey, item.projectName);
+    }
+  }
+
+  const byLowerName = new Map<string, string[]>();
+  for (const [key, info] of entries.entries()) {
+    const lower = info.rawName.toLowerCase();
+    const list = byLowerName.get(lower) ?? [];
+    list.push(key);
+    byLowerName.set(lower, list);
+  }
+
+  const labels = new Map<string, string>();
+  for (const groupKeys of byLowerName.values()) {
+    if (groupKeys.length < 2) {
+      const k = groupKeys[0]!;
+      labels.set(k, entries.get(k)!.rawName);
+      continue;
+    }
+    const maxDepth = Math.max(
+      2,
+      ...groupKeys.map((k) => {
+        const pk = entries.get(k)?.projectKey;
+        return pk ? pk.replace(/\/+$/, '').split('/').filter(Boolean).length : 2;
+      }),
+    );
+    let depth = 2;
+    let resolvedUnique = false;
+    while (depth <= maxDepth) {
+      const seen = new Set<string>();
+      let unique = true;
+      for (const k of groupKeys) {
+        const info = entries.get(k)!;
+        const candidate = info.projectKey ? disambiguateProjectPath(info.projectKey, depth) : info.rawName;
+        const lower = candidate.toLowerCase();
+        if (seen.has(lower)) {
+          unique = false;
+          break;
+        }
+        seen.add(lower);
+      }
+      if (unique) {
+        resolvedUnique = true;
+        break;
+      }
+      depth += 1;
+    }
+    for (const k of groupKeys) {
+      const info = entries.get(k)!;
+      labels.set(
+        k,
+        info.projectKey
+          ? resolvedUnique
+            ? disambiguateProjectPath(info.projectKey, depth)
+            : info.projectKey
+          : info.rawName,
+      );
+    }
+  }
+  return labels;
+}
+
+function buildProjectAltitudeMap(
+  items: readonly FlowWorkItem[],
+  now: number,
+  labelsByGroupKey: ReadonlyMap<string, string>,
+): Map<string, WorkProjectAltitude> {
   const map = new Map<
     string,
     {
+      projectKey?: string;
       projectName: string;
       doneCount: number;
       totalCount: number;
@@ -591,12 +700,15 @@ function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): M
     }
   >();
 
-  const ensure = (rawName: string | undefined) => {
-    const name = rawName?.trim() || 'Workspace';
-    let entry = map.get(name);
+  const ensure = (rawKey: string | undefined, rawName: string | undefined) => {
+    const cleanKey = rawKey?.trim() || undefined;
+    const groupKey = canonicalProjectGroupKey(cleanKey, rawName);
+    const displayName = labelsByGroupKey.get(groupKey) ?? rawName?.trim() ?? 'Workspace';
+    let entry = map.get(groupKey);
     if (!entry) {
       entry = {
-        projectName: name,
+        ...(cleanKey ? { projectKey: cleanKey } : {}),
+        projectName: displayName,
         doneCount: 0,
         totalCount: 0,
         backends: [],
@@ -606,7 +718,7 @@ function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): M
         countedLeafIds: new Set<string>(),
         countedExceptionIds: new Set<string>(),
       };
-      map.set(name, entry);
+      map.set(groupKey, entry);
     }
     return entry;
   };
@@ -624,7 +736,7 @@ function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): M
     }
     if (!entry.countedExceptionIds.has(w.id)) {
       entry.countedExceptionIds.add(w.id);
-      if (isNeedsYouWorkItem(w)) {
+      if (!isWorkSnoozed(w, now) && isNeedsYouWorkItem(w)) {
         entry.needsYouCount += 1;
       } else if (isStuckWorkItem(w, now)) {
         entry.stuckCount += 1;
@@ -638,7 +750,7 @@ function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): M
       // Canceled or archived parents hide themselves while promoting still-open children into
       // top-level project visibility — include those promoted children in project rollups!
       for (const sub of validSubs) {
-        const subEntry = ensure(sub.projectName || item.projectName);
+        const subEntry = ensure(sub.projectKey || item.projectKey, sub.projectName || item.projectName);
         recordPresenceAndExceptions(subEntry, sub);
         if (!subEntry.countedLeafIds.has(sub.id)) {
           subEntry.countedLeafIds.add(sub.id);
@@ -648,17 +760,16 @@ function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): M
       }
       continue;
     }
-    const entry = ensure(item.projectName);
+    const entry = ensure(item.projectKey, item.projectName);
     recordPresenceAndExceptions(entry, item);
 
     if (validSubs.length > 0) {
       for (const sub of validSubs) {
-        const subEntry = ensure(sub.projectName || item.projectName);
-        recordPresenceAndExceptions(subEntry, sub);
-        if (!subEntry.countedLeafIds.has(sub.id)) {
-          subEntry.countedLeafIds.add(sub.id);
-          subEntry.totalCount += 1;
-          if (sub.status === 'done') subEntry.doneCount += 1;
+        recordPresenceAndExceptions(entry, sub);
+        if (!entry.countedLeafIds.has(sub.id)) {
+          entry.countedLeafIds.add(sub.id);
+          entry.totalCount += 1;
+          if (sub.status === 'done') entry.doneCount += 1;
         }
       }
     } else if (!entry.countedLeafIds.has(item.id)) {
@@ -669,9 +780,10 @@ function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): M
   }
 
   const out = new Map<string, WorkProjectAltitude>();
-  for (const [name, entry] of map.entries()) {
-    out.set(name, {
-      projectName: name,
+  for (const [groupKey, entry] of map.entries()) {
+    out.set(groupKey, {
+      ...(entry.projectKey ? { projectKey: entry.projectKey } : {}),
+      projectName: entry.projectName,
       doneCount: entry.doneCount,
       totalCount: entry.totalCount,
       activeBackends: entry.backends,
@@ -684,8 +796,10 @@ function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): M
 
 /**
  * Groups `FlowWorkItem[]` by `status` or `project`, optionally collapsing quietly running items
- * into `runningItems` and hiding terminal (`done`/`canceled`) items unless `showDone` is true
+ * into `runningItems` (in `Status` view) and hiding terminal (`done`/`canceled`) items unless `showDone` is true
  * (while promoting any still-open sub-items of completed parents to top-level visibility).
+ * In `Project` view, each project keeps all of its active & running items inside its own project group,
+ * grouped strictly by canonical `projectKey` with disambiguated display labels when basenames collide.
  */
 export function groupWorkItems(
   items: readonly FlowWorkItem[],
@@ -700,25 +814,30 @@ export function groupWorkItems(
   }
 
   const filtered = filterWorkTree(items, opts.showDone);
-  const { main, running, runningCount } =
-    opts.collapseRunning === false
-      ? { main: filtered, running: [] as FlowWorkItem[], runningCount: 0 }
-      : collapseRunningWork(filtered, now);
 
   if (opts.groupBy === 'project') {
-    const altitudeByProject = buildProjectAltitudeMap(items, now);
+    const labelsByGroupKey = buildDisambiguatedProjectLabels(items);
+    const altitudeByProject = buildProjectAltitudeMap(items, now, labelsByGroupKey);
     const byProject = new Map<string, FlowWorkItem[]>();
-    for (const item of main) {
-      const name = item.projectName?.trim() || 'Workspace';
-      const list = byProject.get(name) ?? [];
+    for (const item of filtered) {
+      const groupKey = canonicalProjectGroupKey(item.projectKey, item.projectName);
+      const list = byProject.get(groupKey) ?? [];
       list.push(item);
-      byProject.set(name, list);
+      byProject.set(groupKey, list);
     }
-    const sortedNames = Array.from(byProject.keys()).sort((a, b) => a.localeCompare(b));
-    const groups: WorkGroup[] = sortedNames.map((name) => {
-      const list = byProject.get(name)!;
-      const altitude = altitudeByProject.get(name) ?? {
-        projectName: name,
+    const sortedKeys = Array.from(byProject.keys()).sort((a, b) => {
+      const la = labelsByGroupKey.get(a) ?? a;
+      const lb = labelsByGroupKey.get(b) ?? b;
+      const cmp = la.localeCompare(lb);
+      return cmp !== 0 ? cmp : a.localeCompare(b);
+    });
+    const groups: WorkGroup[] = sortedKeys.map((groupKey) => {
+      const list = byProject.get(groupKey)!;
+      const firstKey = list.find((w) => w.projectKey?.trim())?.projectKey?.trim();
+      const label = labelsByGroupKey.get(groupKey) ?? list[0]?.projectName?.trim() ?? 'Workspace';
+      const altitude = altitudeByProject.get(groupKey) ?? {
+        ...(firstKey ? { projectKey: firstKey } : {}),
+        projectName: label,
         doneCount: 0,
         totalCount: list.length,
         activeBackends: [],
@@ -728,15 +847,20 @@ export function groupWorkItems(
       const tone: WorkGroup['tone'] =
         altitude.needsYouCount > 0 ? 'amber' : altitude.stuckCount > 0 ? 'coral' : 'neutral';
       return {
-        key: `project:${name}`,
-        label: name,
+        key: `project:${groupKey}`,
+        label: altitude.projectName,
         tone,
         items: list,
         projectAltitude: altitude,
       };
     });
-    return { groups, runningItems: running, runningCount, subItemProgressById };
+    return { groups, runningItems: [], runningCount: 0, subItemProgressById };
   }
+
+  const { main, running, runningCount } =
+    opts.collapseRunning === false
+      ? { main: filtered, running: [] as FlowWorkItem[], runningCount: 0 }
+      : collapseRunningWork(filtered, now);
 
   const buckets = new Map<WorkStatusBucketKey, FlowWorkItem[]>();
   for (const item of main) {
@@ -788,8 +912,11 @@ export function flattenVisibleWorkIds(
     }
   };
   for (const group of groups) {
-    if (group.projectAltitude && collapsedProjects?.[group.projectAltitude.projectName]) {
-      continue;
+    if (group.projectAltitude) {
+      const collapseKey = group.projectAltitude.projectKey ?? group.projectAltitude.projectName;
+      if (collapsedProjects?.[collapseKey] || collapsedProjects?.[group.projectAltitude.projectName]) {
+        continue;
+      }
     }
     for (const item of group.items) {
       pushWithSubs(item);
@@ -1185,17 +1312,19 @@ export function getWorkDetailActions(
   );
 
   // Server `reserveForLaunch` rejects fresh worktree launches with 409 when the item already has
-  // an active delegate thread (e.g. promoted sessions). Offer `Start Goal` on that existing thread instead!
+  // an active delegate thread (e.g. promoted sessions), and the ledger rejects ANY Goal launch or
+  // resume while unfinished `blockingDependencies` remain.
+  const hasUnmetDeps = (item.blockingDependencies?.length ?? 0) > 0;
   const hasActiveDelegate = Boolean(
     item.delegateThread &&
       (item.status === 'active' || item.status === 'review' || item.status === 'blocked'),
   );
   const existingThreadId = item.sessionId ?? item.delegateThread;
   const canStartGoalOnThread = Boolean(
-    !archived && !terminal && !hasOpenGoal && hasActiveDelegate && existingThreadId,
+    !archived && !terminal && !hasOpenGoal && !hasUnmetDeps && hasActiveDelegate && existingThreadId,
   );
   const canRunAsGoalInWorktree = Boolean(
-    !archived && !terminal && !hasOpenGoal && !hasActiveDelegate,
+    !archived && !terminal && !hasOpenGoal && !hasUnmetDeps && !hasActiveDelegate,
   );
   const goalLaunchMode: WorkGoalLaunchMode = canRunAsGoalInWorktree
     ? 'worktree'
@@ -1222,11 +1351,13 @@ export function getWorkDetailActions(
     canArchive: !archived,
     canResumeGoal: Boolean(
       !archived &&
+        !hasUnmetDeps &&
         item.goalId &&
         (item.goalStatus === 'paused' || item.goalStatus === 'needs_human'),
     ),
     canContinueGoal5: Boolean(
       !archived &&
+        !hasUnmetDeps &&
         item.goalId &&
         (item.goalStatus === 'exhausted' || item.goalStatus === 'paused' || item.goalStatus === 'needs_human'),
     ),
@@ -1610,6 +1741,7 @@ async function dispatchReverseUndoPatch(
   toast: WorkUndoToast,
   expectedRevision: number,
   gen: number,
+  expectedSnoozeVersion?: number,
 ): Promise<void> {
   if (gen !== workHostGeneration) return;
   const { workId, kind } = toast;
@@ -1633,6 +1765,7 @@ async function dispatchReverseUndoPatch(
       {
         snooze: remainingMs !== null ? { durationMs: remainingMs } : false,
         expectedRevision,
+        ...(expectedSnoozeVersion !== undefined ? { expectedSnoozeVersion } : {}),
         operationId: opId,
       },
       { skipUndoToast: true },
@@ -1699,7 +1832,7 @@ export async function undoLastWorkMutation(): Promise<void> {
   }
 
   const expectedRevision = toast.settledRevision ?? toast.baseRevision + 1;
-  await dispatchReverseUndoPatch(toast, expectedRevision, gen);
+  await dispatchReverseUndoPatch(toast, expectedRevision, gen, toast.settledSnoozeVersion);
 }
 
 /** Updates a Work Ledger item (`PATCH /api/work/:id`) with 0ms optimistic overlay, `expectedRevision`, & Undo toast; auto-rolls back on 409/error. */
@@ -1770,12 +1903,13 @@ export async function updateWorkItem(
     await refreshWorkAndFlow(gen);
     if (gen === workHostGeneration) {
       const settledRev = res.workItem?.revision ?? (patch.status !== undefined ? baseRevision + 1 : baseRevision);
+      const settledSnoozeVer = res.snoozeVersion;
       const queuedUndo = toastId !== null ? pendingWorkUndosByToastId.get(toastId) : undefined;
       if (queuedUndo && toastId !== null) {
         pendingWorkUndosByToastId.delete(toastId);
         // Start reverse PATCH synchronously BEFORE `finally` runs so the reverse call acquires its own
         // busy token and `releaseWorkBusy(workId, busyToken)` never clears busy while Undo is in flight!
-        void dispatchReverseUndoPatch(queuedUndo, settledRev, gen).catch(() => {});
+        void dispatchReverseUndoPatch(queuedUndo, settledRev, gen, settledSnoozeVer).catch(() => {});
         return res;
       }
       if (overrideSeq !== null) {
@@ -1786,7 +1920,12 @@ export async function updateWorkItem(
           if (!cur.undoToast || cur.undoToast.id !== toastId) return cur;
           return {
             ...cur,
-            undoToast: { ...cur.undoToast, settledRevision: settledRev, forwardInFlight: false },
+            undoToast: {
+              ...cur.undoToast,
+              settledRevision: settledRev,
+              ...(settledSnoozeVer !== undefined ? { settledSnoozeVersion: settledSnoozeVer } : {}),
+              forwardInFlight: false,
+            },
           };
         });
       }

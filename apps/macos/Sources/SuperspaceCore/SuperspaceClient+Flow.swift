@@ -573,6 +573,7 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
     public let verified: Bool?
     public let stale: Bool?
     public let snoozedUntil: Double?
+    public let snoozeVersion: Int?
     public let needsYouCount: Int
     public let working: Bool
     public let ephemeralStep: String?
@@ -623,6 +624,7 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
         verified: Bool? = nil,
         stale: Bool? = nil,
         snoozedUntil: Double? = nil,
+        snoozeVersion: Int? = nil,
         needsYouCount: Int = 0,
         working: Bool = false,
         ephemeralStep: String? = nil,
@@ -672,6 +674,7 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
         self.verified = verified
         self.stale = stale
         self.snoozedUntil = snoozedUntil
+        self.snoozeVersion = snoozeVersion
         self.needsYouCount = needsYouCount
         self.working = working
         self.ephemeralStep = ephemeralStep
@@ -712,7 +715,7 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
 
     private enum CodingKeys: String, CodingKey {
         case id, spaceId, projectKey, projectName, parentId, title, description
-        case status, derivedState, verified, stale, snoozedUntil, needsYouCount, working
+        case status, derivedState, verified, stale, snoozedUntil, snoozeVersion, needsYouCount, working
         case ephemeralStep, activeBackends, activeWorkerCount, stuck, stuckReason, blockingDependencies
         case sessionId, delegateThread, backend
         case goalId, goalRevision, goalStatus, goalCheckPassed, goalCheckCommand
@@ -737,6 +740,7 @@ public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
         self.verified = try c.decodeIfPresent(Bool.self, forKey: .verified)
         self.stale = try c.decodeIfPresent(Bool.self, forKey: .stale)
         self.snoozedUntil = try c.decodeIfPresent(Double.self, forKey: .snoozedUntil)
+        self.snoozeVersion = try c.decodeIfPresent(Int.self, forKey: .snoozeVersion)
         self.needsYouCount = try c.decodeIfPresent(Int.self, forKey: .needsYouCount) ?? 0
         self.working = try c.decodeIfPresent(Bool.self, forKey: .working) ?? false
         self.ephemeralStep = try c.decodeIfPresent(String.self, forKey: .ephemeralStep)
