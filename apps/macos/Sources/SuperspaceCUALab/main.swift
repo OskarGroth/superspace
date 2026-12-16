@@ -38,6 +38,9 @@ enum LiveAXWalker {
         let pid = app.processIdentifier
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.25)
+        // Enable Chromium/Electron live web DOM accessibility tree (matching DesktopAXInspector.swift)
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 
         var roots: [AXUIElement] = []
         if let focused = copyEl(appEl, kAXFocusedWindowAttribute) {
@@ -119,7 +122,7 @@ enum LiveAXWalker {
                 }
             }
 
-            if depth < 10 {
+            if depth < 28 {
                 // Skip descending into huge data tables/outlines once we have enough rows, keeping toolbar/tabs super fast!
                 if (role == "AXTable" || role == "AXOutline") && depth >= 4 {
                     continue
