@@ -2604,4 +2604,205 @@ describe('ADHD-Calm Tasks Redesign (`Now` · `Milestones`) & 1-Dot Color Budget'
     expect(flowCss).toContain(":root[data-theme='light'] .work-row.is-selected .work-row-signal");
     expect(flowCss).toContain(":root:not([data-theme='dark']) .work-row.is-selected .work-row-signal");
   });
+
+  it('Pass-2 P2 #4/#5/#6/#7/#8 regressions: cache resurrection & dedup, ordinary parent repo filter, downstream review suppression, inherited parent approval dedup, and unlinked running footer parity', () => {
+    const now = 95_000_000;
+
+    // Pass-2 P2 #4: `resolveLiveWorkItemsForView` never resurrects an archived completed milestone or stale non-terminal children, and never duplicates IDs!
+    const archivedCompletedMsInCache = makeWork({
+      id: 'ms-archived-now',
+      kind: 'milestone',
+      title: 'Archived completed milestone',
+      status: 'active',
+      milestoneTotalCount: 1,
+      milestoneDoneCount: 1,
+      milestoneCompleted: true,
+      subItems: [
+        makeWork({ id: 't-stale-child', parentId: 'ms-archived-now', title: 'Stale cached child', status: 'done', derivedState: 'done' }),
+      ],
+    });
+    const cachedDoneParentWithStaleActiveChild = makeWork({
+      id: 't-done-parent',
+      title: 'Done parent',
+      status: 'done',
+      derivedState: 'done',
+      subItems: [
+        makeWork({ id: 't-still-open', parentId: 't-done-parent', title: 'Stale active child', status: 'active' }),
+        makeWork({ id: 't-promoted-live', parentId: 't-done-parent', title: 'Promoted to live', status: 'done', derivedState: 'done' }),
+      ],
+    });
+    const livePromotedItem = makeWork({
+      id: 't-promoted-live',
+      title: 'Promoted to live (fresh)',
+      status: 'active',
+    });
+    const mergedWithDone = resolveLiveWorkItemsForView(
+      [livePromotedItem],
+      [archivedCompletedMsInCache, cachedDoneParentWithStaleActiveChild],
+      { includeDone: true },
+    );
+    expect(mergedWithDone.map((i) => i.id)).toEqual(['t-promoted-live', 't-done-parent']);
+    const mergedDoneParent = mergedWithDone.find((i) => i.id === 't-done-parent')!;
+    expect(mergedDoneParent.subItems).toEqual([]); // neither stale active child nor duplicate `t-promoted-live`!
+
+    // Pass-2 P2 #5: Repo filter filters sub-children beneath ordinary task parents in `Other tasks`!
+    const ordinaryParent = makeWork({
+      id: 't-ord-parent',
+      projectKey: '/repos/alpha',
+      projectName: 'alpha',
+      title: 'Ordinary Alpha parent',
+      status: 'active',
+      subItems: [
+        makeWork({ id: 't-ord-sub-alpha', parentId: 't-ord-parent', projectKey: '/repos/alpha', projectName: 'alpha', status: 'active' }),
+        makeWork({ id: 't-ord-sub-beta', parentId: 't-ord-parent', projectKey: '/repos/beta', projectName: 'beta', status: 'active' }),
+      ],
+    });
+    const ordFiltered = buildMilestonesProjection([ordinaryParent], { selectedRepo: '/repos/alpha', now });
+    expect(ordFiltered.otherTasks).toHaveLength(1);
+    expect(ordFiltered.otherTasks[0]?.subItems.map((s) => s.id)).toEqual(['t-ord-sub-alpha']);
+
+    // Pass-2 P2 #6: Downstream-blocked-only review/unlanded task MUST stay suppressed from `Now`!
+    const downstreamReview = makeWork({
+      id: 't-downstream-review',
+      title: 'Review task whose dep reopened',
+      status: 'review',
+      derivedState: 'blocked',
+      stuck: true,
+      hasUnlandedWorktree: true,
+      isDownstreamBlockedOnly: true,
+    });
+    const nowDownstreamReview = buildNowProjection(null, [downstreamReview], now);
+    expect(nowDownstreamReview.entries).toHaveLength(0);
+
+    // Pass-2 P2 #7: One child approval MUST NOT produce a duplicate `Approve` row for its parent via inherited attention!
+    const childWithApproval = makeWork({
+      id: 't-child-appr',
+      parentId: 't-parent-inherited',
+      title: 'Child needing approval',
+      status: 'active',
+      derivedState: 'needs_you',
+      needsYouCount: 1,
+    });
+    const parentInherited = makeWork({
+      id: 't-parent-inherited',
+      title: 'Parent inheriting child attention',
+      status: 'active',
+      derivedState: 'needs_you',
+      needsYouCount: 1,
+      subItems: [childWithApproval],
+    });
+    const parentWithOwnGoalNeed = makeWork({
+      id: 't-parent-own-need',
+      title: 'Parent with own goal need',
+      status: 'active',
+      derivedState: 'needs_you',
+      needsYouCount: 1,
+      goalId: 'g-parent',
+      goalStatus: 'needs_human',
+      updatedAt: now - 1_000,
+      subItems: [
+        makeWork({
+          id: 't-child-appr-2',
+          parentId: 't-parent-own-need',
+          title: 'Child 2 needing approval',
+          status: 'active',
+          derivedState: 'needs_you',
+          needsYouCount: 1,
+        }),
+      ],
+    });
+    const apprSnap: FlowSnapshot = {
+      generatedAt: now,
+      decisions: [
+        {
+          id: 'fi-child-appr',
+          kind: 'approval',
+          sessionId: 's-child-1',
+          sessionTitle: 'Child worker',
+          projectName: 'superspace',
+          title: 'Run deploy script',
+          summary: 'Needs approval',
+          revision: '1',
+          createdAt: now - 2_000,
+          workId: 't-child-appr',
+        },
+        {
+          id: 'fi-child-appr-2',
+          kind: 'approval',
+          sessionId: 's-child-2',
+          sessionTitle: 'Child worker 2',
+          projectName: 'superspace',
+          title: 'Run migration',
+          summary: 'Needs approval',
+          revision: '1',
+          createdAt: now - 1_500,
+          workId: 't-child-appr-2',
+        },
+      ],
+      snoozed: [],
+      outcomes: [],
+      needsYouCount: 2,
+      openDecisionCount: 2,
+      workingCount: 0,
+      streams: [],
+      workItems: [parentInherited, parentWithOwnGoalNeed],
+    };
+    const nowDedup = buildNowProjection(apprSnap, [parentInherited, parentWithOwnGoalNeed], now);
+    expect(nowDedup.entries.map((e) => e.id)).toEqual([
+      'fi-child-appr',
+      'fi-child-appr-2',
+      'work:t-parent-own-need',
+    ]);
+    expect(nowDedup.entries.map((e) => e.id)).not.toContain('work:t-parent-inherited');
+
+    // Pass-2 P2 #8: Unlinked working sessions appear inside `runningUnlinkedSessions` so `runningCount` ALWAYS equals expanded row count!
+    const unlinkedRunningSnap: FlowSnapshot = {
+      generatedAt: now,
+      decisions: [],
+      snoozed: [],
+      outcomes: [],
+      needsYouCount: 0,
+      openDecisionCount: 0,
+      workingCount: 2,
+      streams: [],
+      workItems: [],
+      unlinkedActiveSessions: [
+        {
+          sessionId: 's-unlinked-1',
+          title: 'Exploring logs',
+          projectName: 'superspace',
+          backend: 'claude',
+          status: 'working',
+          lastActivity: now - 1_000,
+          summary: 'Scanning error traces',
+        },
+        {
+          sessionId: 's-unlinked-2',
+          title: 'Running benchmarks',
+          projectName: 'backend',
+          backend: 'codex',
+          status: 'working',
+          lastActivity: now - 500,
+        },
+        {
+          sessionId: 's-unlinked-idle',
+          title: 'Idle scratchpad',
+          projectName: 'superspace',
+          status: 'idle',
+          lastActivity: now - 5_000,
+        },
+      ],
+    };
+    const nowUnlinked = buildNowProjection(unlinkedRunningSnap, [], now);
+    expect(nowUnlinked.runningTasks).toHaveLength(0);
+    expect(nowUnlinked.runningUnlinkedSessions.map((s) => s.sessionId)).toEqual(['s-unlinked-1', 's-unlinked-2']);
+    expect(nowUnlinked.runningCount).toBe(
+      nowUnlinked.runningTasks.length + nowUnlinked.runningUnlinkedSessions.length,
+    );
+    expect(nowUnlinked.runningCount).toBe(2);
+
+    const flowTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/FlowSurface.tsx', import.meta.url)), 'utf8');
+    expect(flowTsx).toContain('nowProjection().runningUnlinkedSessions');
+    expect(flowTsx).toContain('const runningQuietCount = createMemo(() => nowProjection().runningCount);');
+  });
 });

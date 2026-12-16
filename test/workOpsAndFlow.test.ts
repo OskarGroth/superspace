@@ -3079,6 +3079,29 @@ describe('PR 1 Work Truth & Consistency Regressions', () => {
       expect(projLegacy?.blockingDependencies).toEqual([
         { id: foreignBlocker.id, title: 'Dependency in another space', status: 'pending', archived: true },
       ]);
+
+      // Pass-2 P1 #2: Reject converting a Goal-linked task into a milestone AND block resuming a Goal on a milestone!
+      const goalLinkedTask = ledger.createWorkItem({ title: 'Goal-linked task' }).data;
+      const linkedGoal = await engine.createGoal(
+        'sess-p2-ms-goal',
+        DEFAULT_SPACE_ID,
+        { objective: 'Run goal on task', workId: goalLinkedTask.id },
+        'oskar',
+      );
+      const pausedLinkedGoal = engine.pauseGoal(linkedGoal.id, 'oskar', linkedGoal.revision, 'Pausing before conversion test');
+      const refreshedGoalTask = ledger.getWorkItem(goalLinkedTask.id)!;
+      expect(() =>
+        ledger.updateWorkItem(goalLinkedTask.id, {
+          kind: 'milestone',
+          expectedRevision: refreshedGoalTask.revision,
+        }),
+      ).toThrow(/Cannot convert a Goal-linked task into a milestone/i);
+
+      // Defense-in-depth: even if SQLite was mutated directly to `kind = 'milestone'`, GoalEngine refuses resume & dispatches 0 turns!
+      db.sql.prepare("UPDATE work_items SET kind = 'milestone' WHERE id = ?").run(goalLinkedTask.id);
+      await expect(
+        engine.resumeGoal(pausedLinkedGoal.id, 'oskar', pausedLinkedGoal.revision),
+      ).rejects.toThrow(/Milestones are grouping containers and cannot launch or run a Goal/i);
     } finally {
       db.close();
     }

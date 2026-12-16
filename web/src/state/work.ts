@@ -121,6 +121,8 @@ export interface NowProjection {
   readyToLand: NowEntry[];
   /** Quietly running concrete tasks for collapsed monochrome footer (`N running quietly ▸`). */
   runningTasks: FlowWorkItem[];
+  /** Unlinked active working sessions shown alongside `runningTasks` so `runningCount` ALWAYS equals expanded row count. */
+  runningUnlinkedSessions: FlowUnlinkedSession[];
   runningCount: number;
 }
 
@@ -1152,6 +1154,7 @@ export function buildNowProjection(
 
   const entries: NowEntry[] = [];
   const representedWorkIds = new Set<string>();
+  const representedNeedsYouCountByWorkId = new Map<string, number>();
   const decisions = snapshot?.decisions ?? [];
 
   // 1. Runtime approvals / plans / questions / holds / decisions / goals from `snapshot.decisions`
@@ -1179,7 +1182,15 @@ export function buildNowProjection(
       : fi.kind === 'decision'
         ? 'monochrome'
         : 'amber';
-    if (fi.workId) representedWorkIds.add(fi.workId);
+    if (fi.workId) {
+      representedWorkIds.add(fi.workId);
+      if (tier === 'needs_you') {
+        representedNeedsYouCountByWorkId.set(
+          fi.workId,
+          (representedNeedsYouCountByWorkId.get(fi.workId) ?? 0) + 1,
+        );
+      }
+    }
     entries.push({
       id: fi.id,
       entryKind: 'flow_item',
@@ -1199,6 +1210,28 @@ export function buildNowProjection(
     if (isTerminalWorkStatus(task) || isWorkSnoozed(task, now)) continue;
     if (representedWorkIds.has(task.id)) continue;
     if (isNeedsYouWorkItem(task)) {
+      // Avoid emitting a duplicate `Approve` row for a parent whose `needs_you` state is solely
+      // inherited from a child task's active approval/decision already surfaced in `Now`.
+      if (task.subItems.length > 0 && task.goalStatus !== 'needs_human') {
+        let childNeedsYouCount = 0;
+        let hasChildNeedingHuman = false;
+        for (const sub of task.subItems) {
+          if (sub.archivedAt != null || sub.status === 'canceled') continue;
+          const fromDecisions = representedNeedsYouCountByWorkId.get(sub.id) ?? 0;
+          const fromChildState =
+            !isTerminalWorkStatus(sub) && !isWorkSnoozed(sub, now) && isNeedsYouWorkItem(sub)
+              ? Math.max(1, sub.needsYouCount)
+              : 0;
+          const effectiveChild = Math.max(fromDecisions, fromChildState);
+          if (effectiveChild > 0) {
+            hasChildNeedingHuman = true;
+            childNeedsYouCount += effectiveChild;
+          }
+        }
+        if (hasChildNeedingHuman && task.needsYouCount <= childNeedsYouCount) {
+          continue;
+        }
+      }
       representedWorkIds.add(task.id);
       entries.push({
         id: `work:${task.id}`,
@@ -1239,6 +1272,8 @@ export function buildNowProjection(
   for (const task of flatTasks) {
     if (isTerminalWorkStatus(task) || isWorkSnoozed(task, now)) continue;
     if (representedWorkIds.has(task.id)) continue;
+    // Downstream-blocked-only tasks (e.g., review tasks whose dependencies reopened) stay suppressed from `Now`.
+    if (task.isDownstreamBlockedOnly === true) continue;
     // Actively working tasks are NEVER ready to land (landing is disabled while running); they belong in `runningTasks`.
     if (task.working || task.derivedState === 'working') continue;
     const isReady =
@@ -1273,12 +1308,26 @@ export function buildNowProjection(
     return b.createdAt !== a.createdAt ? b.createdAt - a.createdAt : a.id.localeCompare(b.id);
   });
 
-  // Quietly running concrete tasks for collapsed monochrome footer (`N running quietly ▸`)
+  // Quietly running concrete tasks + unlinked working sessions for collapsed monochrome footer (`N running quietly ▸`)
   const runningTasks = flatTasks.filter(
     (task) =>
       !isTerminalWorkStatus(task) &&
       !representedWorkIds.has(task.id) &&
       (task.working || task.derivedState === 'working'),
+  );
+
+  const coveredSessionIds = new Set<string>();
+  for (const t of runningTasks) {
+    if (t.sessionId) coveredSessionIds.add(t.sessionId);
+    if (t.delegateThread) coveredSessionIds.add(t.delegateThread);
+  }
+  for (const e of entries) {
+    if (e.flowItem?.sessionId) coveredSessionIds.add(e.flowItem.sessionId);
+    if (e.workItem?.sessionId) coveredSessionIds.add(e.workItem.sessionId);
+    if (e.workItem?.delegateThread) coveredSessionIds.add(e.workItem.delegateThread);
+  }
+  const runningUnlinkedSessions = (snapshot?.unlinkedActiveSessions ?? []).filter(
+    (s) => s.status === 'working' && !coveredSessionIds.has(s.sessionId),
   );
 
   const actionNeeded = entries.filter((e) => e.tier === 'needs_you' || e.tier === 'stuck');
@@ -1290,7 +1339,8 @@ export function buildNowProjection(
     actionNeeded,
     readyToLand,
     runningTasks,
-    runningCount: runningTasks.length,
+    runningUnlinkedSessions,
+    runningCount: runningTasks.length + runningUnlinkedSessions.length,
   };
 }
 
@@ -1482,8 +1532,17 @@ export function buildMilestonesProjection(
         }
       }
     } else {
+      const childMatchesParentRepo = (sub: FlowWorkItem): boolean => {
+        if (!activeFilter) return true;
+        const subHasOwnRepo = Boolean(
+          sub.projectKey?.trim() ||
+            (sub.projectName?.trim() && sub.projectName !== 'Workspace' && sub.projectName !== 'Multi-repo'),
+        );
+        if (!subHasOwnRepo) return itemMatchesRepo(item);
+        return itemMatchesRepo(sub);
+      };
       const visibleSubs = item.subItems.filter(
-        (sub) => sub.archivedAt == null && !isTerminalWorkStatus(sub),
+        (sub) => sub.archivedAt == null && !isTerminalWorkStatus(sub) && childMatchesParentRepo(sub),
       );
       otherTasks.push(visibleSubs.length === item.subItems.length ? item : { ...item, subItems: visibleSubs });
     }
@@ -1856,15 +1915,26 @@ export function resolveLiveWorkItemsForView(
   const cachedById = new Map<string, FlowWorkItem>();
   for (const c of cachedWorkItems) cachedById.set(c.id, c);
 
-  const liveIds = new Set<string>();
+  // Track EVERY ID (both top-level AND nested subItems) already present in live `snapshotWorkItems`
+  // so cached items/sub-items can NEVER produce duplicate IDs or resurrect stale non-terminal items.
+  const seenIds = new Set<string>();
+  const registerLiveIds = (list: readonly FlowWorkItem[]) => {
+    for (const item of list) {
+      seenIds.add(item.id);
+      if (item.subItems.length > 0) registerLiveIds(item.subItems);
+    }
+  };
+  registerLiveIds(snapshotWorkItems);
+
   const merged: FlowWorkItem[] = snapshotWorkItems.map((liveItem) => {
-    liveIds.add(liveItem.id);
     const cachedMatch = cachedById.get(liveItem.id);
     if (!cachedMatch || cachedMatch.subItems.length === 0) return liveItem;
-    const liveSubIds = new Set(liveItem.subItems.map((s) => s.id));
-    const extraDoneSubs = cachedMatch.subItems.filter(
-      (s) => !liveSubIds.has(s.id) && isTerminalWorkStatus(s) && s.archivedAt == null,
-    );
+    const extraDoneSubs: FlowWorkItem[] = [];
+    for (const s of cachedMatch.subItems) {
+      if (seenIds.has(s.id) || s.archivedAt != null || !isTerminalWorkStatus(s)) continue;
+      seenIds.add(s.id);
+      extraDoneSubs.push(s);
+    }
     if (extraDoneSubs.length === 0) return liveItem;
     return {
       ...liveItem,
@@ -1872,12 +1942,20 @@ export function resolveLiveWorkItemsForView(
     };
   });
 
+  // Only draw truly terminal (`done` / `canceled`) non-archived items not already in `snapshotWorkItems`,
+  // stripping any stale non-terminal or duplicate cached children (never resurrect archived milestones!).
   for (const c of cachedWorkItems) {
-    if (liveIds.has(c.id)) continue;
+    if (seenIds.has(c.id)) continue;
     if (c.archivedAt != null) continue;
-    if (isTerminalWorkStatus(c) || (c.kind === 'milestone' && c.milestoneCompleted === true)) {
-      merged.push(c);
+    if (!isTerminalWorkStatus(c)) continue;
+    seenIds.add(c.id);
+    const safeSubItems: FlowWorkItem[] = [];
+    for (const sub of c.subItems) {
+      if (seenIds.has(sub.id) || sub.archivedAt != null || !isTerminalWorkStatus(sub)) continue;
+      seenIds.add(sub.id);
+      safeSubItems.push(sub);
     }
+    merged.push(safeSubItems.length === c.subItems.length ? c : { ...c, subItems: safeSubItems });
   }
   return merged;
 }

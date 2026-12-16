@@ -328,7 +328,6 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const displayMode = createMemo(() => ui().displayMode);
   const decisions = createMemo(() => snapshot()?.decisions ?? []);
   const snoozed = createMemo(() => snapshot()?.snoozed ?? []);
-  const workingCount = createMemo(() => snapshot()?.workingCount ?? 0);
   const digest = createMemo(() => snapshot()?.digest);
   const digestHighlights = createMemo<FlowDigestHighlight[]>(() => (digest()?.highlights ?? []).slice(0, 3));
   const workBriefItems = createMemo<FlowWorkBriefItem[]>(() => getCatchUpWorkBriefItems(snapshot()));
@@ -996,10 +995,8 @@ export function FlowSurface(props: FlowSurfaceProps) {
     </div>
   );
 
-  const runningQuietCount = createMemo(() => {
-    const n = nowProjection().runningCount;
-    return n > 0 ? n : workingCount();
-  });
+  // Exact count of rendered rows inside the expanded `N running quietly` list (linked running tasks + unlinked working sessions).
+  const runningQuietCount = createMemo(() => nowProjection().runningCount);
 
   return (
     <section class="flow-surface" aria-label="Tasks">
@@ -1563,6 +1560,41 @@ export function FlowSurface(props: FlowSurfaceProps) {
                                               </span>
                                               <Show when={task().milestoneTitle}>
                                                 {(m) => <span class="work-row-project">{m()}</span>}
+                                              </Show>
+                                            </span>
+                                            <Show when={presence()}>
+                                              {(p) => <span class="work-row-presence">{p()}</span>}
+                                            </Show>
+                                          </span>
+                                          <span class="work-row-signal">Running</span>
+                                        </button>
+                                      </div>
+                                    );
+                                  }}
+                                </For>
+                                <For each={nowProjection().runningUnlinkedSessions} keyed={(s) => s.sessionId}>
+                                  {(session) => {
+                                    const presence = createMemo(() => {
+                                      const parts: string[] = [];
+                                      if (session().backend) parts.push(backendLabel(session().backend!));
+                                      if (session().summary) parts.push(session().summary!);
+                                      return parts.join(' · ');
+                                    });
+                                    return (
+                                      <div class="work-row-wrap">
+                                        <button
+                                          type="button"
+                                          class="work-row"
+                                          onClick={() => props.onOpenThread(session().sessionId)}
+                                        >
+                                          <span class="work-glyph is-tone-monochrome is-working" aria-hidden="true" />
+                                          <span class="work-row-body">
+                                            <span class="work-row-main">
+                                              <span class="work-row-title" title={plainTitle(session().title)}>
+                                                {plainTitle(session().title)}
+                                              </span>
+                                              <Show when={session().projectName && session().projectName !== 'Workspace'}>
+                                                <span class="work-row-project">{session().projectName}</span>
                                               </Show>
                                             </span>
                                             <Show when={presence()}>

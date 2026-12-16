@@ -1488,7 +1488,7 @@ export class WorkLedger {
         const id = `work:${randomUUID().slice(0, 10)}`;
         const ts = this.now();
         if (parentId) {
-          this.assertValidParent(id, parentId, kind);
+          this.assertValidParent(id, parentId, kind, spaceId);
         }
         if (dependsOn.length > 0) {
           this.assertDependenciesValid(id, dependsOn, spaceId);
@@ -1635,6 +1635,19 @@ export class WorkLedger {
         const nextKind: WorkKind =
           patch.kind !== undefined ? normalizeWorkKind(patch.kind) : (existing.kind ?? 'task');
 
+        // Reject converting a Goal-linked task into a milestone (milestones are grouping containers and cannot own Goals).
+        if (patch.kind !== undefined && nextKind === 'milestone' && (existing.kind ?? 'task') !== 'milestone') {
+          const linkedGoal = this.db.sql
+            .prepare('SELECT id FROM goals WHERE work_id = ? LIMIT 1')
+            .get(id) as { id?: string } | undefined;
+          if (linkedGoal?.id) {
+            throw new DriveError(
+              400,
+              'Cannot convert a Goal-linked task into a milestone — milestones are grouping containers and cannot own Goals.',
+            );
+          }
+        }
+
         let nextParentId = existing.parentId;
         if (patch.parentId !== undefined) {
           if (patch.parentId === null) {
@@ -1645,7 +1658,7 @@ export class WorkLedger {
           }
         }
         if ((patch.parentId !== undefined || patch.kind !== undefined) && nextParentId) {
-          this.assertValidParent(id, nextParentId, nextKind);
+          this.assertValidParent(id, nextParentId, nextKind, existing.spaceId);
         }
 
         let nextStatus = existing.status;
@@ -1894,11 +1907,18 @@ export class WorkLedger {
    * Rejects with HTTP 409 whenever any `dependsOn` work item is not `'done'`.
    */
   assertDependenciesMetForGoal(
-    workOrId: string | Pick<WorkItem, 'id' | 'title' | 'dependsOn' | 'spaceId'>,
+    workOrId: string | Pick<WorkItem, 'id' | 'title' | 'dependsOn' | 'spaceId' | 'kind'>,
     action: 'start' | 'resume' | 'complete' = 'start',
   ): void {
     const item = typeof workOrId === 'string' ? this.getWorkItem(workOrId) : workOrId;
-    if (!item || item.dependsOn.length === 0) return;
+    if (!item) return;
+    if (item.kind === 'milestone') {
+      throw new DriveError(
+        400,
+        'Milestones are grouping containers and cannot launch or run a Goal — start a Goal on a child task instead.',
+      );
+    }
+    if (item.dependsOn.length === 0) return;
     const unmet = this.getUnmetDependencies(item);
     if (unmet.length === 0) return;
     const labels = unmet.map((u) => (u.title && u.title !== u.id ? `${u.title} (${u.id})` : u.id));
@@ -2536,7 +2556,7 @@ export class WorkLedger {
           );
         }
         const id = `work:${randomUUID().slice(0, 10)}`;
-        this.assertValidParent(id, parentId, kind);
+        this.assertValidParent(id, parentId, kind, parent.spaceId);
         if (dependsOn.length > 0) {
           this.assertDependenciesValid(id, dependsOn, parent.spaceId);
         }
@@ -3140,15 +3160,18 @@ export class WorkLedger {
     }
   }
 
-  private assertValidParent(itemId: string, parentId: string, itemKind: WorkKind = 'task'): void {
+  private assertValidParent(itemId: string, parentId: string, itemKind: WorkKind = 'task', itemSpaceId?: string): void {
     if (parentId === itemId) {
       throw new DriveError(400, `Work item cannot be its own parent (${itemId}).`);
     }
     const parent = this.db.sql
-      .prepare("SELECT id, parent_id, COALESCE(kind, 'task') AS kind FROM work_items WHERE id = ?")
-      .get(parentId) as { id: string; parent_id: string | null; kind: string } | undefined;
+      .prepare("SELECT id, space_id, parent_id, COALESCE(kind, 'task') AS kind FROM work_items WHERE id = ?")
+      .get(parentId) as { id: string; space_id: string; parent_id: string | null; kind: string } | undefined;
     if (!parent) {
       throw new DriveError(400, `Parent work item not found: ${parentId}`);
+    }
+    if (itemSpaceId && parent.space_id !== itemSpaceId) {
+      throw new DriveError(400, 'Parent work item must belong to the same space.');
     }
     if (itemKind === 'milestone') {
       if (parent.kind === 'milestone') {

@@ -2740,4 +2740,86 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
     const strippedValidPairs = mTitle.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '');
     expect(/[\uD800-\uDFFF]/.test(strippedValidPairs)).toBe(false);
   });
+
+  it('Pass-2 P1 #1 & #3: compares RAW untruncated blockedNote past 280 chars and never leaks cross-space milestoneTitle', () => {
+    const now = 66_000_000;
+    const mk = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
+      id,
+      spaceId: DEFAULT_SPACE_ID,
+      kind: 'task',
+      title: `Item ${id}`,
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 20_000,
+      updatedAt: now - 5_000,
+      ...over,
+    });
+
+    // Pass-2 P1 #1: Dependency title > 260 chars + independent blocker past char 280!
+    const longDepTitle = 'A'.repeat(260);
+    const workingDep = mk('t-long-dep', {
+      title: longDepTitle,
+      status: 'active',
+      delegateThread: 's-long-dep',
+    });
+    const longNoteTask = mk('t-long-note', {
+      title: 'Long blockedNote with independent blocker past char 280',
+      status: 'blocked',
+      blockedNote: `Waiting on unfinished dependencies: ${longDepTitle} and legal sign-off`,
+      dependsOn: ['t-long-dep'],
+    });
+    expect(longNoteTask.blockedNote!.length).toBeGreaterThan(280);
+
+    // Pass-2 P1 #3: Legacy child in `space-b` pointing to a secret milestone in `space-a`
+    const secretSpaceAMilestone = mk('ms-secret-a', {
+      spaceId: 'space-a',
+      kind: 'milestone',
+      title: 'TOP SECRET SPACE A ROADMAP',
+      status: 'active',
+    });
+    const spaceBChild = mk('t-space-b', {
+      spaceId: 'space-b',
+      parentId: 'ms-secret-a',
+      title: 'Space B task',
+      status: 'active',
+    });
+
+    const snap = deriveFlow({
+      sessions: [
+        {
+          id: 's-long-dep',
+          backend: 'codex',
+          project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+          cwd: '/repo/a',
+          title: 'Working dep',
+          lastActivity: now - 1_000,
+          size: 10,
+          status: 'working',
+        },
+      ],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [workingDep, longNoteTask, spaceBChild],
+      resolveWorkItemById: (id) => (id === 'ms-secret-a' ? secretSpaceAMilestone : undefined),
+    });
+
+    // Pass-2 P1 #1: Independent blocker past char 280 MUST keep task visible in Now & Brief!
+    const pLongNote = snap.workItems?.find((w) => w.id === 't-long-note');
+    expect(pLongNote?.stuck).toBe(true);
+    expect(pLongNote?.isDownstreamBlockedOnly).toBeUndefined();
+    const briefIds = snap.digest?.workBriefItems?.map((i) => i.workId) ?? [];
+    expect(briefIds).toContain('t-long-note');
+
+    // Pass-2 P1 #3: Cross-space milestone title MUST NEVER leak into `space-b` projection!
+    const pSpaceB = snap.workItems?.find((w) => w.id === 't-space-b');
+    expect(pSpaceB?.milestoneId).toBeUndefined();
+    expect(pSpaceB?.milestoneTitle).toBeUndefined();
+    expect(JSON.stringify(snap)).not.toContain('TOP SECRET SPACE A ROADMAP');
+  });
 });

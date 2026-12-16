@@ -1067,6 +1067,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   for (const w of rawWorkItems) {
     if (w.archivedAt != null || w.status === 'canceled') continue;
     if (w.parentId) {
+      const parent = workById.get(w.parentId);
+      if (parent && parent.spaceId !== w.spaceId) continue;
       const list = allActiveChildrenByParent.get(w.parentId) ?? [];
       list.push(w);
       allActiveChildrenByParent.set(w.parentId, list);
@@ -1077,9 +1079,10 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   const topLevelWork: WorkItem[] = [];
   for (const w of rawWorkItems) {
     if (!visibleWorkIds.has(w.id)) continue;
-    // If parent is visible, nest under parent; if parent is hidden (e.g. done/canceled/archived),
-    // surface still-open children at top-level with `parentId` preserved so unfinished work is never hidden.
-    if (w.parentId && visibleWorkIds.has(w.parentId)) {
+    // If same-space parent is visible, nest under parent; if parent is hidden (or in another space),
+    // surface still-open children at top-level so unfinished work is never hidden and spaces never leak.
+    const parentInSameSpace = w.parentId ? workById.get(w.parentId)?.spaceId === w.spaceId : false;
+    if (w.parentId && visibleWorkIds.has(w.parentId) && parentInSameSpace) {
       const list = childrenByParent.get(w.parentId) ?? [];
       list.push(w);
       childrenByParent.set(w.parentId, list);
@@ -1528,7 +1531,8 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     let milestoneTitle: string | undefined;
     if (w.parentId) {
       const parentItem = workById.get(w.parentId) ?? inputs.resolveWorkItemById?.(w.parentId);
-      if (parentItem && parentItem.kind === 'milestone') {
+      // Strict same-space boundary: NEVER expose a milestone title across spaces (even for legacy rows).
+      if (parentItem && parentItem.kind === 'milestone' && parentItem.spaceId === w.spaceId) {
         milestoneId = parentItem.id;
         milestoneTitle = sanitizeBriefLabel(parentItem.title, 80) || 'Milestone';
       }
@@ -1729,10 +1733,18 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
   };
   indexProjected(projectedWorkItems);
 
+  // Normalize whitespace & strip control chars WITHOUT truncating, so `isDependencyBlockedNote`
+  // compares against the FULL raw untruncated `blockedNote` (never fooled by blockers past char 280!).
+  const normalizeFullBlockedNote = (raw: string | undefined | null): string => {
+    if (!raw) return '';
+    return cleanText(raw, Number.MAX_SAFE_INTEGER).toLowerCase();
+  };
+
   const isDependencyBlockedNote = (item: FlowWorkItem): boolean => {
-    const raw = item.blockedNote?.trim();
-    if (!raw) return true;
-    const normalized = raw.toLowerCase();
+    // Compare against the RAW untruncated `WorkItem.blockedNote` (before 280-char UI truncation).
+    const rawNote = workById.get(item.id)?.blockedNote ?? item.blockedNote;
+    const normalized = normalizeFullBlockedNote(rawNote);
+    if (!normalized) return true;
     if (
       normalized === 'waiting on unfinished dependencies' ||
       normalized === 'waiting on unfinished dependencies.' ||
@@ -1770,7 +1782,15 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       });
       candidates.push(...buildCandidates(allDepRecords));
     }
-    return candidates.some((candidate) => cleanText(candidate, 280).toLowerCase() === normalized);
+    return candidates.some((candidate) => {
+      const full = normalizeFullBlockedNote(candidate);
+      if (full === normalized) return true;
+      // Host storage (`MAX_WORK_NOTE_CHARS = 1000` in `server/work.ts`) caps stored notes at 1000 chars.
+      if (candidate.length > 1000 && normalizeFullBlockedNote(candidate.slice(0, 1000)) === normalized) {
+        return true;
+      }
+      return false;
+    });
   };
 
   const hasIndependentFailureOrNeedsYou = (item: FlowWorkItem): boolean => {

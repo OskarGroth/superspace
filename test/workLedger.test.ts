@@ -847,6 +847,30 @@ describe('Wave 1A: P1/P2 audit invariants (concurrency, deps, proof revisions, l
       expect(() =>
         ledger.attachGoalToWorkItem({ workId: milestone.id, threadId: 's-creator' }),
       ).toThrow(/Milestones are grouping containers and cannot launch a Goal/i);
+
+      // Pass-2 P1 #3: Reject cross-space parenting on both create and reparent!
+      const spaceAMilestone = ledger.createWorkItem({
+        spaceId: 'space-a',
+        title: 'Space A Milestone',
+        kind: 'milestone',
+      }).data;
+      expect(() =>
+        ledger.createWorkItem({
+          spaceId: 'space-b',
+          title: 'Cross-space child',
+          parentId: spaceAMilestone.id,
+        }),
+      ).toThrow(/same space/i);
+      const spaceBTask = ledger.createWorkItem({
+        spaceId: 'space-b',
+        title: 'Space B loose task',
+      }).data;
+      expect(() =>
+        ledger.updateWorkItem(spaceBTask.id, {
+          parentId: spaceAMilestone.id,
+          expectedRevision: spaceBTask.revision,
+        }),
+      ).toThrow(/same space/i);
     } finally {
       db.close();
     }
