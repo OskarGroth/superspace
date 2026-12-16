@@ -542,6 +542,7 @@ export class Db {
     this.sql = new DatabaseSync(file, { timeout: 2000 });
     this.sql.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.migrateData();
+    this.ensureGoalColumns();
     this.ensureIndex();
   }
 
@@ -582,6 +583,31 @@ export class Db {
         throw new MigrationError(`Superspace's database could not be updated (step ${v + 1}): ${(err as Error).message}`);
       }
     }
+  }
+
+  /** Idempotently ensures additive Goal verification columns and push-dedupe table exist without breaking existing DBs. */
+  private ensureGoalColumns(): void {
+    const cols = this.sql.prepare('PRAGMA table_info(goals)').all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (existing.size > 0) {
+      if (!existing.has('check_command')) {
+        this.sql.exec('ALTER TABLE goals ADD COLUMN check_command TEXT');
+      }
+      if (!existing.has('last_check_json')) {
+        this.sql.exec('ALTER TABLE goals ADD COLUMN last_check_json TEXT');
+      }
+      if (!existing.has('resolved_verify_backend')) {
+        this.sql.exec('ALTER TABLE goals ADD COLUMN resolved_verify_backend TEXT');
+      }
+    }
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS goal_push_sent (
+        goal_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        sent_at INTEGER NOT NULL,
+        PRIMARY KEY (goal_id, revision)
+      );
+    `);
   }
 
   private ensureIndex(): void {

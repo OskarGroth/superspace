@@ -109,6 +109,7 @@ function makeDecisionClientId(): string {
 function runtimeKindLabel(kind: FlowItem['kind']): string {
   if (kind === 'plan') return 'Plan';
   if (kind === 'question') return 'Question';
+  if (kind === 'goal') return 'Goal';
   if (kind === 'hold') return 'Needs attention';
   return 'Approval';
 }

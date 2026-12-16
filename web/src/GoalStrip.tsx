@@ -17,14 +17,18 @@ function statusBadgeText(goal: GoalRecord): string {
   switch (goal.status) {
     case 'active':
       return 'Active';
-    case 'verifying':
-      return goal.verifyBackend ? `Auditing · ${backendLabel(goal.verifyBackend)}` : 'Auditing';
+    case 'verifying': {
+      const resolved = goal.resolvedVerifyBackend ?? (goal.verifyBackend && goal.verifyBackend !== 'auto' ? goal.verifyBackend : undefined);
+      if (goal.checkCommand && !goal.lastCheck) return 'Checking';
+      if (resolved) return `Auditing · ${backendLabel(resolved)}`;
+      return goal.verifyBackend === 'auto' ? 'Auditing · Auto' : 'Auditing';
+    }
     case 'paused':
       return 'Paused';
     case 'needs_human':
       return 'Needs you';
     case 'met':
-      return goal.audits.some((a) => a.status === 'approved') ? 'Goal met · verified' : 'Goal met';
+      return goal.lastCheck?.passed || goal.audits.some((a) => a.status === 'approved') ? 'Goal met · verified' : 'Goal met';
     case 'exhausted':
       return 'Budget reached';
     case 'stopped':

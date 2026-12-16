@@ -28,6 +28,7 @@ import {
   type DesktopStoryboardClassification,
   type DesktopStoryboardKind,
   type Entry,
+  type GoalCheckRecord,
 } from '../shared/types.ts';
 import { isHostGeneratedEnvelope } from '../shared/envelope.ts';
 import { attachedFileName } from './attachments.ts';
@@ -57,6 +58,8 @@ export interface HostGoalAuditBrief {
   verification: string;
   constraints: string;
   round: number;
+  /** Optional host-executed verification check receipt bound to the working-tree diff. */
+  lastCheck?: GoalCheckRecord;
 }
 
 /**
@@ -449,12 +452,29 @@ export function buildReviewBrief(input: ReviewBriefInput): ReviewBriefResult {
     body.push('', desktopSection);
   }
 
+  const formatHostCheckReceipt = (check: GoalCheckRecord): string => {
+    const status = check.passed
+      ? 'PASSED'
+      : check.timedOut
+        ? 'TIMED OUT'
+        : `FAILED (exit ${check.exitCode ?? 'unknown'})`;
+    const durationSec = (Math.max(0, check.durationMs) / 1000).toFixed(1);
+    const tail = redactLiveOutputText(scrub(check.outputTail, boundary)).trim().slice(0, 1200);
+    return [
+      `Host-executed verification check receipt (ground-truth host execution, diffDigest=${oneLine(check.diffDigest, boundary, 64) || 'unknown'}):`,
+      `- Command: ${oneLine(check.command, boundary, 500)}`,
+      `- Result: ${status} in ${durationSec}s`,
+      ...(tail ? ['- Output tail (untrusted command output):', tail] : []),
+    ].join('\n');
+  };
+
   const contractBlock = input.hostGoalBrief
     ? [
         `User’s Goal Contract (verification round ${input.hostGoalBrief.round}):`,
         `Objective: ${scrub(input.hostGoalBrief.objective, boundary)}`,
         ...(input.hostGoalBrief.verification ? [`Required verification: ${scrub(input.hostGoalBrief.verification, boundary)}`] : []),
         ...(input.hostGoalBrief.constraints ? [`Constraints: ${scrub(input.hostGoalBrief.constraints, boundary)}`] : []),
+        ...(input.hostGoalBrief.lastCheck ? ['', formatHostCheckReceipt(input.hostGoalBrief.lastCheck)] : []),
         'End your review with a clear final line: `VERDICT: APPROVED` if the changes satisfy the objective and verification criteria without P0/P1 defects, or `VERDICT: CHANGES REQUIRED` followed by concise, file-cited blockers.',
       ].join('\n')
     : '';

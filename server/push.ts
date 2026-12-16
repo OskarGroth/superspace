@@ -1,7 +1,7 @@
 // Zero-content Web Push sender (RFC 8291 aes128gcm + RFC 8292 VAPID ES256) using Node built-in crypto.
 //
 // Security & privacy invariants (AGENTS.md):
-// - Zero session content EVER leaves Oskar's machine: payloads contain ONLY `{ n: count }` or `{ test: true }`.
+// - Zero session content EVER leaves Oskar's machine: payloads contain ONLY `{ n: count }`, `{ goal: 'attention' | 'finished' }`, or `{ test: true }`.
 // - VAPID private key and subscriptions are stored strictly inside `stateDir` with `0600` permissions.
 // - Subscription endpoints are validated strictly against official browser Push Service HTTPS origins
 //   to prevent SSRF.
@@ -19,6 +19,8 @@ import {
 } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { GoalRecord, GoalStatus } from '../shared/types.ts';
+import type { Db } from './db.ts';
 
 export interface StoredPushSubscription {
   endpoint: string;
@@ -35,11 +37,28 @@ export interface VapidKeys {
   privateKeyPem: string;
 }
 
+export type GoalPushKind = 'attention' | 'finished';
+
+/** Static zero-content push copy rendered locally by the Service Worker (never sent dynamically). */
+export const GOAL_PUSH_COPY: Record<GoalPushKind, string> = {
+  attention: 'A goal needs your attention',
+  finished: 'A goal finished',
+};
+
 export interface ZeroContentPushPayload {
-  /** Number of agents currently needing Oskar (>= 1), omitted for test pings. */
+  /** Number of agents currently needing Oskar (>= 1), omitted for test and goal pings. */
   n?: number;
   /** True only for explicit "Send test" verification pings from Settings. */
   test?: true;
+  /** Strictly closed zero-content Goal transition category (NEVER session/goal prose). */
+  goal?: GoalPushKind;
+}
+
+/** Maps a Goal transition status to a strictly zero-content push payload (or undefined if silent). */
+export function goalPushPayloadForStatus(status: GoalStatus): ZeroContentPushPayload | undefined {
+  if (status === 'needs_human' || status === 'exhausted') return { goal: 'attention' };
+  if (status === 'met') return { goal: 'finished' };
+  return undefined;
 }
 
 const MAX_SUBSCRIPTIONS = 20;
@@ -225,6 +244,7 @@ export class PushManager {
   private subs: StoredPushSubscription[];
   private lastPingAt = 0;
   private pendingCount: number | undefined;
+  private pendingGoal: GoalPushKind | undefined;
   private trailingTimer: NodeJS.Timeout | undefined;
   private readonly cooldownMs: number;
   private readonly fetchImpl: typeof fetch;
@@ -317,9 +337,10 @@ export class PushManager {
       this.trailingTimer = undefined;
     }
     this.pendingCount = undefined;
+    this.pendingGoal = undefined;
   }
 
-  /** Sends a strictly zero-content ping (`{ n }` or `{ test: true }`) to subscribed devices (pruning 404/410s). */
+  /** Sends a strictly zero-content ping (`{ n }`, `{ goal }`, or `{ test: true }`) to subscribed devices (pruning 404/410s). */
   async sendPing(payload: ZeroContentPushPayload, opts: { force?: boolean; targetEndpoint?: string } = {}): Promise<{ sent: number; failed: number; pruned: number; queued?: boolean }> {
     const targets = opts.targetEndpoint
       ? this.subs.filter((s) => s.endpoint === opts.targetEndpoint)
@@ -329,16 +350,28 @@ export class PushManager {
     const now = Date.now();
     const waitMs = this.cooldownMs - (now - this.lastPingAt);
     if (!opts.force && waitMs > 0) {
-      // Trailing-edge coalescing: never drop a new blocker alert during cooldown — send it once cooldown expires.
-      const count = Math.max(1, Math.floor(payload.n ?? 1));
-      this.pendingCount = count;
+      // Trailing-edge coalescing: never drop a new blocker/goal alert during cooldown — send it once cooldown expires.
+      if (payload.goal === 'attention' || payload.goal === 'finished') {
+        // Attention beats finished if both happen within a single cooldown window.
+        if (this.pendingGoal !== 'attention') this.pendingGoal = payload.goal;
+      } else {
+        const count = Math.max(1, Math.floor(payload.n ?? 1));
+        this.pendingCount = count;
+      }
       if (!this.trailingTimer) {
         this.trailingTimer = setTimeout(() => {
           this.trailingTimer = undefined;
-          const queued = this.pendingCount;
+          const queuedGoal = this.pendingGoal;
+          const queuedCount = this.pendingCount;
+          this.pendingGoal = undefined;
           this.pendingCount = undefined;
-          if (queued !== undefined && this.subs.length > 0) {
-            void this.sendPing({ n: queued }, { force: false }).catch(() => {});
+          if (this.subs.length > 0) {
+            const nextPayload: ZeroContentPushPayload | undefined = queuedGoal
+              ? { goal: queuedGoal }
+              : queuedCount !== undefined
+                ? { n: queuedCount }
+                : undefined;
+            if (nextPayload) void this.sendPing(nextPayload, { force: false }).catch(() => {});
           }
         }, waitMs);
         this.trailingTimer.unref();
@@ -351,13 +384,16 @@ export class PushManager {
         clearTimeout(this.trailingTimer);
         this.trailingTimer = undefined;
         this.pendingCount = undefined;
+        this.pendingGoal = undefined;
       }
     }
 
-    // Enforce zero-content invariant at wire serialization: ONLY `{ n }` or `{ test: true }`.
+    // Enforce zero-content invariant at wire serialization: ONLY `{ test: true }`, `{ goal }`, or `{ n }`.
     const wireObj: ZeroContentPushPayload = payload.test
       ? { test: true }
-      : { n: Math.max(1, Math.floor(payload.n ?? 1)) };
+      : payload.goal === 'attention' || payload.goal === 'finished'
+        ? { goal: payload.goal }
+        : { n: Math.max(1, Math.floor(payload.n ?? 1)) };
     const plainBuf = Buffer.from(JSON.stringify(wireObj), 'utf8');
 
     let sent = 0;
@@ -383,7 +419,7 @@ export class PushManager {
                 'Content-Length': String(body.length),
                 TTL: '300',
                 Urgency: 'high',
-                Topic: payload.test ? 'superspace-test' : 'superspace-needs-you',
+                Topic: payload.test ? 'superspace-test' : payload.goal ? 'superspace-goal' : 'superspace-needs-you',
               },
               body: new Uint8Array(body),
               signal: ac.signal,
@@ -410,5 +446,47 @@ export class PushManager {
       this.saveSubs();
     }
     return { sent, failed, pruned: expired.size };
+  }
+}
+
+/**
+ * Durable `(goal.id, goal.revision)` deduplicated zero-content Goal transition notifier.
+ * Persists sent revisions in SQLite so host restarts never spam duplicate notifications.
+ */
+export class GoalPushNotifier {
+  private readonly push: PushManager;
+  private readonly db: Db;
+  private readonly now: () => number;
+
+  constructor(push: PushManager, db: Db, now: () => number = () => Date.now()) {
+    this.push = push;
+    this.db = db;
+    this.now = now;
+    this.db.sql.exec(`
+      CREATE TABLE IF NOT EXISTS goal_push_sent (
+        goal_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        sent_at INTEGER NOT NULL,
+        PRIMARY KEY (goal_id, revision)
+      );
+    `);
+  }
+
+  async notify(
+    goal: Pick<GoalRecord, 'id' | 'revision' | 'status'>,
+  ): Promise<{ sent: boolean; deduped?: boolean; payload?: ZeroContentPushPayload }> {
+    const payload = goalPushPayloadForStatus(goal.status);
+    if (!payload) return { sent: false };
+    const inserted = this.db.sql
+      .prepare('INSERT OR IGNORE INTO goal_push_sent (goal_id, revision, sent_at) VALUES (?, ?, ?)')
+      .run(goal.id, goal.revision, this.now());
+    if (Number(inserted.changes) === 0) {
+      return { sent: false, deduped: true, payload };
+    }
+    if (this.push.subscriptionCount() === 0) {
+      return { sent: false, payload };
+    }
+    await this.push.sendPing(payload);
+    return { sent: true, payload };
   }
 }

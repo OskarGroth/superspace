@@ -22,6 +22,12 @@ self.addEventListener('push', (event) => {
   if (data && data.test === true) {
     body = 'Push notifications are connected';
     tag = 'superspace-test';
+  } else if (data && data.goal === 'attention') {
+    body = 'A goal needs your attention';
+    tag = 'superspace-goal';
+  } else if (data && data.goal === 'finished') {
+    body = 'A goal finished';
+    tag = 'superspace-goal';
   } else if (data && typeof data.n === 'number' && Number.isFinite(data.n) && data.n > 1) {
     body = `${Math.floor(data.n)} agents need your input`;
   }

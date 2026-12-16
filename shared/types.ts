@@ -1274,6 +1274,21 @@ export interface WorkspaceStateResponse {
 export const GOAL_STATUSES = ['active', 'verifying', 'paused', 'needs_human', 'met', 'exhausted', 'stopped'] as const;
 export type GoalStatus = (typeof GOAL_STATUSES)[number];
 
+/** Opt-in blind cross-model verification choice (`undefined` = Off, `'auto'` = fluid cross-family with healthy quota). */
+export type GoalVerifyChoice = BackendId | 'auto';
+
+/** Host-executed shell verification check receipt bound to a specific working-tree diff digest. */
+export interface GoalCheckRecord {
+  command: string;
+  exitCode: number | null;
+  passed: boolean;
+  timedOut: boolean;
+  durationMs: number;
+  diffDigest: string;
+  outputTail: string;
+  ranAt: number;
+}
+
 export interface GoalAuditRecord {
   id: string;
   goalId: string;
@@ -1293,16 +1308,22 @@ export interface GoalRecord {
   objective: string;
   verification: string;
   constraints: string;
+  /** Optional human-authored shell verification command (max 500 chars; never settable by agent tools). */
+  checkCommand?: string;
   status: GoalStatus;
   maxTurns: number;
   turnsUsed: number;
   maxWallMs: number;
-  /** Optional cross-model auditor backend explicitly opted into by Oskar (undefined = Off by default). */
-  verifyBackend?: BackendId;
+  /** Optional cross-model auditor choice explicitly opted into by Oskar (undefined = Off, 'auto' = fluid cross-family). */
+  verifyBackend?: GoalVerifyChoice;
+  /** Concrete backend resolved for the latest/active audit when `verifyBackend === 'auto'`. */
+  resolvedVerifyBackend?: BackendId;
   verifyProfile?: string;
   verifyRoundsUsed: number;
   maxVerifyRounds: number;
   activeAuditSessionId?: string;
+  /** Latest host-run verification check receipt. */
+  lastCheck?: GoalCheckRecord;
   stagnantTurns: number;
   revision: number;
   summary?: string;
@@ -1318,12 +1339,23 @@ export interface CreateGoalRequest {
   objective: string;
   verification?: string;
   constraints?: string;
+  /** Optional human-authored shell verification command (max 500 chars; never settable by agent tools). */
+  checkCommand?: string;
   maxTurns?: number;
   maxWallMs?: number;
-  /** Opt-in blind cross-model verification backend (default unset / Off). */
-  verifyBackend?: BackendId;
+  /** Opt-in blind cross-model verification choice (default unset / Off, `'auto'`, or explicit BackendId). */
+  verifyBackend?: GoalVerifyChoice;
   verifyProfile?: string;
   clientId?: string;
+}
+
+/** Human-only live Goal patch (`PATCH /api/goals/:id`). */
+export interface UpdateGoalRequest {
+  verifyBackend?: GoalVerifyChoice | null;
+  verifyProfile?: string | null;
+  checkCommand?: string | null;
+  addTurns?: number;
+  expectedRevision?: number;
 }
 
 export interface CouncilMemberResult {
@@ -1402,7 +1434,7 @@ export interface OrchestrationSnapshot {
 
 // ---- Adaptive Surface Flow Projection (Host-Derived, Disposable) -----------------------
 
-export type FlowItemKind = 'approval' | 'plan' | 'question' | 'decision' | 'hold' | 'outcome';
+export type FlowItemKind = 'approval' | 'plan' | 'question' | 'goal' | 'decision' | 'hold' | 'outcome';
 
 export type FlowProofKind = 'diffs' | 'artifact' | 'swiftui' | 'simulator' | 'preview' | 'constellation';
 
@@ -1436,6 +1468,22 @@ export interface FlowItem {
   requestId?: string;
   /** Set for structured `decision` artifacts. */
   artifactId?: string;
+  /** Goal metadata (set when `kind === 'goal'`). */
+  goalId?: string;
+  goalRevision?: number;
+  goalStatus?: GoalStatus;
+  /** True ONLY when host `lastCheck?.passed === true` AND/OR blind auditor verdict is `'approved'`. */
+  goalVerified?: boolean;
+  goalCheckPassed?: boolean;
+  goalCheckCommand?: string;
+  /** Concise plain-text summary/tail of the latest host check output (max 280 chars). */
+  goalCheckOutput?: string;
+  goalAuditVerdict?: 'approved' | 'changes_required';
+  goalAuditBackend?: BackendId;
+  /** Concise Goal progress label (e.g. `"Turn 4/10 · verified"`). */
+  goalProgress?: string;
+  /** True when the Goal is paused, blocked, or exhausted and can be resumed or given more turns. */
+  goalCanResume?: boolean;
   /** Optional linked live proof (diff, comparison artifact, SwiftUI preview, Simulator). */
   proof?: FlowProofRef;
   /** Non-nil when snoozed by Oskar until `snoozedUntil` (ms epoch). */
@@ -1510,6 +1558,8 @@ export interface FlowSnapshot {
   workingCount: number;
   needsYouCount: number;
   openDecisionCount: number;
+  /** Unsnoozed Goal review items awaiting Oskar (blocked, exhausted, paused, or recently met). */
+  goalsWaitingCount?: number;
   /** Host-computed calm "Since You Were Away" catch-up digest (zero LLM calls, strictly sanitized). */
   digest?: FlowDigest;
 }

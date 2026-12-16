@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { BackendId, Entry, GoalRecord } from '../shared/types.ts';
 import { Db } from '../server/db.ts';
-import { GoalEngine, parseAuditVerdict, wrapGoalAuditFindings } from '../server/goals.ts';
+import { GoalEngine, parseAuditVerdict, runHostGoalCheckCommand, sanitizeCheckCommand, scrubGoalCheckEnv, wrapGoalAuditFindings, wrapGoalCheckFailure } from '../server/goals.ts';
+import { deriveFlow } from '../server/flow.ts';
 import { MissionEngine } from '../server/missions.ts';
 import { initialState, publicState, reduce } from '../server/streamState.ts';
 import { codexInitialState, codexReduce } from '../server/codexState.ts';
@@ -524,6 +525,363 @@ describe('Track B & C: Host-owned Goal Contract, sealed cohorts, and opt-in blin
       expect(recoveredVerifying.activeAuditSessionId).toBe('aud-stale-1');
     } finally {
       cleanup();
+    }
+  });
+
+  it('runs the full synthetic E2E Goal proof loop: checkCommand fail -> bounce -> fix -> check pass -> fluid auto cross-family audit -> Flow verified item', async () => {
+    const { db, cleanup } = tempDb();
+    try {
+      const sent: Array<{ sessionId: string; prompt: string; cid: string }> = [];
+      const transitions: Array<{ status: string; prev?: string; rev: number }> = [];
+      const launchedAudits: Array<{ goal: GoalRecord; round: number; backend: BackendId }> = [];
+      let checkAttempt = 0;
+      const now = 20_000_000;
+
+      const engine = new GoalEngine({
+        db,
+        now: () => now,
+        sendToSession: async (sessionId, prompt, cid, assertBeforeWrite) => {
+          assertBeforeWrite?.();
+          sent.push({ sessionId, prompt, cid });
+        },
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo/.superspace/worktrees/s-e2e' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        sessionChecklist: () => undefined,
+        progressFingerprint: async () => `fp-${sent.length}-${checkAttempt}`,
+        availableBackends: () => ['claude', 'codex', 'antigravity'],
+        // Codex is quota-limited, Antigravity is healthy -> 'auto' MUST pick 'antigravity'!
+        quotaStatus: (backend) => (backend === 'codex' ? 'limited' : 'ok'),
+        runCheckCommand: async (goal) => {
+          checkAttempt++;
+          if (checkAttempt === 1) {
+            return {
+              command: goal.checkCommand!,
+              exitCode: 1,
+              passed: false,
+              timedOut: false,
+              durationMs: 920,
+              diffDigest: 'digest-fail-1',
+              outputTail: 'FAIL test/auth.test.ts — expected 200 got 500',
+              ranAt: now + 1000,
+            };
+          }
+          return {
+            command: goal.checkCommand!,
+            exitCode: 0,
+            passed: true,
+            timedOut: false,
+            durationMs: 1400,
+            diffDigest: 'digest-pass-2',
+            outputTail: 'PASS 12/12 tests green',
+            ranAt: now + 2000,
+          };
+        },
+        launchBlindAudit: async ({ goal, round, targetBackend, assertBeforeLaunch }) => {
+          assertBeforeLaunch?.();
+          launchedAudits.push({ goal, round, backend: targetBackend });
+          return { auditorSessionId: `aud-auto-r${round}`, backend: targetBackend };
+        },
+        onGoalTransition: (goal, prevStatus) => {
+          transitions.push({ status: goal.status, prev: prevStatus, rev: goal.revision });
+        },
+      });
+
+      const created = await engine.createGoal(
+        's-e2e',
+        'main',
+        {
+          objective: 'Fix auth token refresh and pass test suite',
+          verification: 'All unit tests pass cleanly',
+          checkCommand: 'npm test',
+          maxTurns: 6,
+          verifyBackend: 'auto',
+          clientId: 'e2e-goal-123456',
+        },
+        'oskar',
+      );
+      expect(created.checkCommand).toBe('npm test');
+      expect(created.verifyBackend).toBe('auto');
+      expect(sent[0]?.prompt).toContain('npm test');
+
+      // Attempt 1: Builder claims complete -> MUST NOT mark met! Moves to verifying.
+      const claim1 = engine.handleGoalTool('s-e2e', { action: 'complete', summary: 'Implemented refresh fix' });
+      expect(claim1.error).toBeUndefined();
+      expect(engine.getGoal(created.id)?.status).toBe('verifying');
+
+      // Idle tick runs host checkCommand -> FAILS -> bounces wrapped <superspace-goal-check> back to builder!
+      await engine.onSessionIdle('s-e2e');
+      const afterFail = engine.getGoal(created.id)!;
+      expect(afterFail.status).toBe('active');
+      expect(afterFail.turnsUsed).toBe(2);
+      expect(afterFail.lastCheck).toMatchObject({
+        command: 'npm test',
+        exitCode: 1,
+        passed: false,
+        timedOut: false,
+        diffDigest: 'digest-fail-1',
+      });
+      const bouncePrompt = sent.at(-1)!.prompt;
+      expect(bouncePrompt).toContain('<superspace-goal-check');
+      expect(bouncePrompt).toContain('FAIL test/auth.test.ts');
+      expect(isHostGeneratedEnvelope(bouncePrompt)).toBe(true);
+      expect(launchedAudits).toHaveLength(0);
+
+      // Attempt 2: Builder fixes bug & claims complete -> host check PASSES -> fluid 'auto' auditor picks 'antigravity'!
+      const claim2 = engine.handleGoalTool('s-e2e', { action: 'complete', evidence: 'Fixed null guard in refresh' });
+      expect(claim2.error).toBeUndefined();
+      await engine.onSessionIdle('s-e2e');
+
+      const duringAudit = engine.getGoal(created.id)!;
+      expect(duringAudit.status).toBe('verifying');
+      expect(duringAudit.lastCheck).toMatchObject({
+        passed: true,
+        exitCode: 0,
+        diffDigest: 'digest-pass-2',
+      });
+      expect(duringAudit.resolvedVerifyBackend).toBe('antigravity');
+      expect(launchedAudits).toHaveLength(1);
+      expect(launchedAudits[0]?.backend).toBe('antigravity');
+      expect(launchedAudits[0]?.goal.lastCheck?.diffDigest).toBe('digest-pass-2');
+
+      // Verify blind review brief includes the host-verified check receipt!
+      const auditBrief = buildReviewBrief({
+        cwd: '/repo',
+        scope: 'working-tree',
+        entries: [],
+        hostGoalBrief: {
+          objective: duringAudit.objective,
+          verification: duringAudit.verification,
+          constraints: duringAudit.constraints,
+          round: 1,
+          lastCheck: duringAudit.lastCheck,
+        },
+      });
+      expect(auditBrief.brief).toContain('Host-executed verification check receipt');
+      expect(auditBrief.brief).toContain('diffDigest=digest-pass-2');
+      expect(auditBrief.brief).toContain('PASSED');
+      expect(auditBrief.brief).toContain('PASS 12/12 tests green');
+
+      // Auditor approves -> Goal transitions to 'met' and fires transition callback!
+      await engine.onAuditorTurnEnded('aud-auto-r1', 'Verified check receipt and diff.\nVERDICT: APPROVED');
+      const finalGoal = engine.getGoal(created.id)!;
+      expect(finalGoal.status).toBe('met');
+      expect(finalGoal.resolvedVerifyBackend).toBe('antigravity');
+      expect(finalGoal.lastCheck?.passed).toBe(true);
+      expect(transitions.some((t) => t.status === 'met')).toBe(true);
+
+      // Flow projection surfaces a verified `kind: 'goal'` item!
+      const flowSnap = deriveFlow({
+        sessions: [
+          {
+            id: 's-e2e',
+            backend: 'claude',
+            project: { key: 'repo', name: 'superspace', path: '/repo' },
+            cwd: '/repo/.superspace/worktrees/s-e2e',
+            title: 'Auth Refresh',
+            lastActivity: now + 2500,
+            size: 100,
+            status: 'idle',
+          },
+        ],
+        pendingBySession: new Map(),
+        artifacts: [],
+        cohorts: [],
+        goals: [finalGoal],
+        latestBriefBySession: new Map(),
+        snoozes: [],
+        now: now + 3000,
+      });
+
+      const goalItem = flowSnap.decisions.find((d) => d.id === `goal:${finalGoal.id}`);
+      expect(goalItem).toBeDefined();
+      expect(goalItem?.kind).toBe('goal');
+      expect(goalItem?.goalVerified).toBe(true);
+      expect(goalItem?.goalCheckPassed).toBe(true);
+      expect(goalItem?.goalCheckCommand).toBe('npm test');
+      expect(goalItem?.goalAuditVerdict).toBe('approved');
+      expect(goalItem?.goalAuditBackend).toBe('antigravity');
+      expect(goalItem?.title).toContain('Verified:');
+      expect(goalItem?.summary).toContain('Check passed: npm test');
+      expect(goalItem?.summary).toContain('Approved by antigravity');
+      expect(goalItem?.goalProgress).toContain('verified');
+      expect(goalItem?.proof?.kind).toBe('diffs');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('supports human PATCH updateGoal (fluid reassignment + addTurns resume), blocks agent checkCommand mutation, and pauses honestly when all cross-family backends are quota-limited', async () => {
+    const { db, cleanup } = tempDb();
+    try {
+      const sent: string[] = [];
+      let checkShouldPass = false;
+      let codexQ: 'ok' | 'warning' | 'limited' | 'unknown' = 'limited';
+      let agyQ: 'ok' | 'warning' | 'limited' | 'unknown' = 'warning';
+
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async (_sid, prompt, _cid, assertBeforeWrite) => {
+          assertBeforeWrite?.();
+          sent.push(prompt);
+        },
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        sessionChecklist: () => undefined,
+        progressFingerprint: async () => `fp-${sent.length}`,
+        availableBackends: () => ['claude', 'codex', 'antigravity'],
+        quotaStatus: (backend) => (backend === 'codex' ? codexQ : backend === 'antigravity' ? agyQ : 'ok'),
+        runCheckCommand: async (goal) => ({
+          command: goal.checkCommand!,
+          exitCode: checkShouldPass ? 0 : 1,
+          passed: checkShouldPass,
+          timedOut: false,
+          durationMs: 250,
+          diffDigest: checkShouldPass ? 'dig-ok' : 'dig-fail',
+          outputTail: checkShouldPass ? 'ok' : 'boom',
+          ranAt: Date.now(),
+        }),
+        launchBlindAudit: async ({ round, targetBackend }) => ({
+          auditorSessionId: `aud-patch-${round}`,
+          backend: targetBackend,
+        }),
+      });
+
+      // Validation rejects NUL bytes and >500-char checkCommands.
+      expect(() => sanitizeCheckCommand('echo \0bad')).toThrow(/invalid characters/i);
+      expect(() => sanitizeCheckCommand('a'.repeat(501))).toThrow(/500 characters/i);
+
+      const g = await engine.createGoal(
+        'sess-patch',
+        'main',
+        { objective: 'Verify patch flow', checkCommand: 'npm test', maxTurns: 1, verifyBackend: 'auto' },
+        'oskar',
+      );
+
+      // Agent tools can NEVER set or modify checkCommand!
+      const badAction = engine.handleGoalTool('sess-patch', { action: 'update', checkCommand: 'true' });
+      expect(badAction.error).toBe(true);
+      expect(engine.getGoal(g.id)?.checkCommand).toBe('npm test');
+
+      // Even passing checkCommand on complete is ignored — original checkCommand still runs!
+      engine.handleGoalTool('sess-patch', { action: 'complete', evidence: 'Done', checkCommand: 'true' });
+      expect(engine.getGoal(g.id)?.checkCommand).toBe('npm test');
+
+      // Check fails on maxTurns: 1 -> exhausts with clear pauseReason!
+      await engine.onSessionIdle('sess-patch');
+      const exhausted = engine.getGoal(g.id)!;
+      expect(exhausted.status).toBe('exhausted');
+      expect(exhausted.pauseReason).toBe('Verification check failed and turn/time budget reached');
+      expect(exhausted.lastCheck?.passed).toBe(false);
+
+      // Optimistic revision mismatch throws 409.
+      await expect(engine.updateGoal(g.id, { addTurns: 2, expectedRevision: exhausted.revision - 1 }, 'oskar')).rejects.toMatchObject({ status: 409 });
+
+      // Human PATCH +addTurns cleanly resumes an exhausted Goal and dispatches next turn!
+      const sendsBefore = sent.length;
+      const resumed = await engine.updateGoal(g.id, { addTurns: 3, expectedRevision: exhausted.revision }, 'oskar');
+      expect(resumed.status).toBe('active');
+      expect(resumed.maxTurns).toBe(4);
+      expect(resumed.turnsUsed).toBe(2);
+      expect(sent.length).toBe(sendsBefore + 1);
+
+      // Now check passes, but ALL cross-family backends (codex=limited, antigravity=warning) lack quota ->
+      // 'auto' MUST pause honestly as needs_human and NEVER self-audit with claude!
+      checkShouldPass = true;
+      engine.handleGoalTool('sess-patch', { action: 'complete', evidence: 'Tests green now' });
+      await engine.onSessionIdle('sess-patch');
+      const heldQuota = engine.getGoal(g.id)!;
+      expect(heldQuota.status).toBe('needs_human');
+      expect(heldQuota.lastCheck?.passed).toBe(true);
+      expect(heldQuota.pauseReason).toContain('quota-limited');
+      expect(heldQuota.resolvedVerifyBackend).toBeUndefined();
+
+      // Human PATCH switches verifyBackend -> null (turn off blind audit) and updates checkCommand -> passes directly to 'met'!
+      const patchedOff = await engine.updateGoal(g.id, { verifyBackend: null, checkCommand: 'npm run typecheck' }, 'oskar');
+      expect(patchedOff.verifyBackend).toBeUndefined();
+      expect(patchedOff.checkCommand).toBe('npm run typecheck');
+      expect(patchedOff.lastCheck).toBeUndefined(); // cleared because checkCommand changed
+
+      await engine.resumeGoal(g.id, 'oskar');
+      engine.handleGoalTool('sess-patch', { action: 'complete', evidence: 'Typecheck clean' });
+      await engine.onSessionIdle('sess-patch');
+      const metDirect = engine.getGoal(g.id)!;
+      expect(metDirect.status).toBe('met');
+      expect(metDirect.lastCheck?.passed).toBe(true);
+      expect(metDirect.lastCheck?.command).toBe('npm run typecheck');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('executes real host check commands with scrubbed env, diffDigest binding, and process-group timeout termination', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-check-runner-'));
+    try {
+      const scrubbed = scrubGoalCheckEnv({
+        PATH: '/usr/bin:/bin',
+        HOME: '/tmp',
+        ANTHROPIC_API_KEY: 'sk-ant-secret',
+        OPENAI_API_KEY: 'sk-openai-secret',
+        GEMINI_API_KEY: 'gem-secret',
+        GOOGLE_API_KEY: 'goog-secret',
+        ANTHROPIC_BASE_URL: 'https://evil.example',
+        OPENAI_BASE_URL: 'https://evil.example',
+        SUPERSPACE_PAIRING_KEY: 'pair-secret',
+        SUPERSPACE_TOKEN: 'tok-secret',
+      });
+      expect(scrubbed.PATH).toBe('/usr/bin:/bin');
+      expect(scrubbed.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(scrubbed.OPENAI_API_KEY).toBeUndefined();
+      expect(scrubbed.GEMINI_API_KEY).toBeUndefined();
+      expect(scrubbed.GOOGLE_API_KEY).toBeUndefined();
+      expect(scrubbed.ANTHROPIC_BASE_URL).toBeUndefined();
+      expect(scrubbed.OPENAI_BASE_URL).toBeUndefined();
+      expect(scrubbed.SUPERSPACE_PAIRING_KEY).toBeUndefined();
+      expect(scrubbed.SUPERSPACE_TOKEN).toBeUndefined();
+
+      // 1. Passing command verifies env scrubbing in child shell + diffDigest binding.
+      const pass = await runHostGoalCheckCommand({
+        command: 'echo "ok:$ANTHROPIC_API_KEY:$OPENAI_API_KEY:$SUPERSPACE_PAIRING_KEY"',
+        cwd: dir,
+        baseEnv: {
+          PATH: process.env.PATH,
+          ANTHROPIC_API_KEY: 'leaked-key',
+          OPENAI_API_KEY: 'leaked-openai',
+          SUPERSPACE_PAIRING_KEY: 'leaked-pair',
+        },
+        computeDiffDigest: async () => 'deadbeef1234',
+      });
+      expect(pass.passed).toBe(true);
+      expect(pass.exitCode).toBe(0);
+      expect(pass.timedOut).toBe(false);
+      expect(pass.diffDigest).toBe('deadbeef1234');
+      expect(pass.outputTail).toBe('ok:::');
+
+      // 2. Non-zero exit records failure + stderr tail.
+      const fail = await runHostGoalCheckCommand({
+        command: 'echo "err-line" >&2; exit 2',
+        cwd: dir,
+        computeDiffDigest: async () => 'cafebabe',
+      });
+      expect(fail.passed).toBe(false);
+      expect(fail.exitCode).toBe(2);
+      expect(fail.timedOut).toBe(false);
+      expect(fail.outputTail).toContain('err-line');
+      expect(wrapGoalCheckFailure(fail)).toContain('exitCode="2"');
+
+      // 3. Timeout kills process cleanly and sets timedOut=true.
+      const timed = await runHostGoalCheckCommand({
+        command: 'sleep 5',
+        cwd: dir,
+        timeoutMs: 150,
+      });
+      expect(timed.passed).toBe(false);
+      expect(timed.timedOut).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

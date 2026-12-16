@@ -10,6 +10,7 @@ import { statfsSync } from 'node:fs';
 import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os';
 import type {
   Artifact,
+  BackendId,
   DecisionOption,
   DecisionPayload,
   FlowDigest,
@@ -21,6 +22,7 @@ import type {
   FlowSnoozeEntry,
   FlowStream,
   FlowStreamState,
+  GoalAuditRecord,
   GoalRecord,
   LiveState,
   MissionCohort,
@@ -33,6 +35,7 @@ import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
 
 export const OUTCOME_WINDOW_MS = 12 * 60 * 60 * 1000;
+export const GOAL_MET_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const MIN_SNOOZE_MS = 60_000;
 export const MAX_SNOOZE_MS = 86_400_000;
 export const DEFAULT_SNOOZE_MS = 900_000;
@@ -176,7 +179,13 @@ function isRuntimeNeedsYouKind(kind: FlowItemKind): boolean {
 function actionableBucket(kind: FlowItemKind): number {
   if (kind === 'approval' || kind === 'plan' || kind === 'question') return 0;
   if (kind === 'hold') return 1;
-  return 2;
+  if (kind === 'goal') return 2;
+  return 3;
+}
+
+function goalFlowSubRank(item: FlowItem): number {
+  if (item.kind !== 'goal') return 0;
+  return item.goalStatus === 'met' ? 1 : 0;
 }
 
 function isHostHoldSession(s: SessionSummary): boolean {
@@ -213,11 +222,27 @@ function pendingItemSummary(req: PendingRequest, session: SessionSummary): strin
 
 function goalPriority(g: GoalRecord): number {
   if (g.status === 'active' || g.status === 'verifying') return 0;
-  if (g.status === 'needs_human' || g.status === 'paused') return 1;
+  if (g.status === 'needs_human' || g.status === 'exhausted' || g.status === 'paused') return 1;
   return 2;
 }
 
+function latestSettledGoalAudit(g: GoalRecord): GoalAuditRecord | undefined {
+  for (let i = g.audits.length - 1; i >= 0; i--) {
+    const a = g.audits[i]!;
+    if (a.status === 'approved' || a.status === 'changes_required') return a;
+  }
+  return undefined;
+}
+
+function isGoalVerified(g: GoalRecord): boolean {
+  const latestAudit = latestSettledGoalAudit(g);
+  return Boolean(g.lastCheck?.passed || latestAudit?.status === 'approved');
+}
+
 function formatGoalProgress(g: GoalRecord): string {
+  if (g.status === 'met' && isGoalVerified(g)) {
+    return `Turn ${g.turnsUsed}/${g.maxTurns} · verified`;
+  }
   const statusLabel = g.status.replace(/_/g, ' ');
   return `Turn ${g.turnsUsed}/${g.maxTurns} · ${statusLabel}`;
 }
@@ -362,6 +387,115 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     }
   }
 
+  const goalBySession = new Map<string, GoalRecord>();
+  for (const g of goals) {
+    const prev = goalBySession.get(g.sessionId);
+    if (!prev) {
+      goalBySession.set(g.sessionId, g);
+      continue;
+    }
+    const pg = goalPriority(g);
+    const pp = goalPriority(prev);
+    if (pg < pp || (pg === pp && g.updatedAt > prev.updatedAt)) {
+      goalBySession.set(g.sessionId, g);
+    }
+  }
+
+  // 1B. Distinct Goal review items (blocked / exhausted / paused / recently met within 24h).
+  // Strictly separate from runtime `needs_you` attention (never elevates AttentionKind or needsYouCount).
+  for (const s of activeSessions) {
+    const g = goalBySession.get(s.id);
+    if (!g) continue;
+    if (g.status !== 'needs_human' && g.status !== 'exhausted' && g.status !== 'paused' && g.status !== 'met') {
+      continue;
+    }
+    const metAt = g.completedAt ?? g.updatedAt;
+    if (g.status === 'met' && now - metAt > GOAL_MET_WINDOW_MS) continue;
+
+    const shortObjective = cleanText(g.objective, 96) || 'Goal';
+    const latestAudit = latestSettledGoalAudit(g);
+    const verified = isGoalVerified(g);
+    const auditBackend: BackendId | undefined =
+      latestAudit?.backend ??
+      g.resolvedVerifyBackend ??
+      (g.verifyBackend && g.verifyBackend !== 'auto' ? g.verifyBackend : undefined);
+    const checkCommand = cleanText(g.lastCheck?.command ?? g.checkCommand, 160) || undefined;
+    const checkOutput = g.lastCheck?.outputTail ? cleanText(g.lastCheck.outputTail, 280) : undefined;
+
+    let title: string;
+    let summary: string;
+    let createdAt: number;
+    let canResume = false;
+
+    if (g.status === 'needs_human') {
+      title = `Goal blocked: ${shortObjective}`;
+      summary = cleanText(g.pauseReason || g.summary || g.objective, 280);
+      createdAt = g.updatedAt;
+      canResume = true;
+    } else if (g.status === 'exhausted') {
+      title = `Goal budget reached: ${shortObjective}`;
+      summary = cleanText(`Turn ${g.turnsUsed}/${g.maxTurns} · ${g.pauseReason || g.summary || g.objective}`, 280);
+      createdAt = g.completedAt ?? g.updatedAt;
+      canResume = true;
+    } else if (g.status === 'paused') {
+      title = `Goal paused: ${shortObjective}`;
+      summary = cleanText(g.pauseReason || g.objective, 280);
+      createdAt = g.updatedAt;
+      canResume = true;
+    } else {
+      title = `${verified ? 'Verified' : 'Completed'}: ${shortObjective}`;
+      const parts: string[] = [];
+      if (g.lastCheck) {
+        const sec = (Math.max(0, g.lastCheck.durationMs) / 1000).toFixed(1);
+        parts.push(`Check ${g.lastCheck.passed ? 'passed' : 'failed'}: ${g.lastCheck.command} (${sec}s)`);
+      }
+      if (latestAudit) {
+        parts.push(
+          latestAudit.status === 'approved'
+            ? `Approved by ${latestAudit.backend}`
+            : `Changes requested by ${latestAudit.backend}`,
+        );
+      }
+      if (g.summary) parts.push(g.summary);
+      summary = cleanText(parts.join(' · ') || g.objective, 280);
+      createdAt = metAt;
+    }
+
+    let proof = resolveProofForSessionIds([s.id], s.id);
+    if (!proof && g.status === 'met') {
+      proof = {
+        kind: 'constellation',
+        label: 'Goal proof',
+        sessionId: s.id,
+      };
+    }
+
+    actionable.push({
+      id: `goal:${g.id}`,
+      kind: 'goal',
+      sessionId: s.id,
+      sessionTitle: s.title,
+      projectName: normalizeProjectName(s.project.name),
+      ...(s.backend ? { backend: s.backend } : {}),
+      revision: String(g.revision),
+      title: cleanText(title, 140) || 'Goal update',
+      summary,
+      createdAt,
+      goalId: g.id,
+      goalRevision: g.revision,
+      goalStatus: g.status,
+      goalVerified: verified,
+      ...(g.lastCheck ? { goalCheckPassed: g.lastCheck.passed } : {}),
+      ...(checkCommand ? { goalCheckCommand: checkCommand } : {}),
+      ...(checkOutput ? { goalCheckOutput: checkOutput } : {}),
+      ...(latestAudit ? { goalAuditVerdict: latestAudit.status as 'approved' | 'changes_required' } : {}),
+      ...(auditBackend ? { goalAuditBackend: auditBackend } : {}),
+      goalProgress: formatGoalProgress(g),
+      ...(canResume ? { goalCanResume: true } : {}),
+      ...(proof ? { proof } : {}),
+    });
+  }
+
   // 2. Open structured `decision` artifacts (untrusted agent presentation; NEVER elevates AttentionKind).
   for (const art of artifacts) {
     if (art.kind !== 'decision') continue;
@@ -404,11 +538,16 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     });
   }
 
-  // Order: runtime approvals/plans/questions oldest-first, then holds, then open decisions.
+  // Order: runtime approvals/plans/questions oldest-first, then holds, then Goal review items (blocked/exhausted/paused before met), then open decisions.
   actionable.sort((a, b) => {
     const ba = actionableBucket(a.kind);
     const bb = actionableBucket(b.kind);
     if (ba !== bb) return ba - bb;
+    if (a.kind === 'goal' && b.kind === 'goal') {
+      const sa = goalFlowSubRank(a);
+      const sb = goalFlowSubRank(b);
+      if (sa !== sb) return sa - sb;
+    }
     if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
     return a.id.localeCompare(b.id);
   });
@@ -439,8 +578,10 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   }
   let needsYouCount = 0;
   let openDecisionCount = 0;
+  let goalsWaitingCount = 0;
   for (const item of decisions) {
     if (isRuntimeNeedsYouKind(item.kind)) needsYouCount += 1;
+    else if (item.kind === 'goal') goalsWaitingCount += 1;
     else if (item.kind === 'decision') openDecisionCount += 1;
   }
 
@@ -525,20 +666,6 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     }
   }
 
-  const goalBySession = new Map<string, GoalRecord>();
-  for (const g of goals) {
-    const prev = goalBySession.get(g.sessionId);
-    if (!prev) {
-      goalBySession.set(g.sessionId, g);
-      continue;
-    }
-    const pg = goalPriority(g);
-    const pp = goalPriority(prev);
-    if (pg < pp || (pg === pp && g.updatedAt > prev.updatedAt)) {
-      goalBySession.set(g.sessionId, g);
-    }
-  }
-
   const deriveEphemeralStep = (root: SessionSummary, workers: SessionSummary[]): string | undefined => {
     const rootLive = liveBySession?.get(root.id);
     if (rootLive?.focus) return cleanText(rootLive.focus, 120);
@@ -593,7 +720,14 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       state = 'needs_you';
     } else if (root.status === 'working' || activeWorkers > 0) {
       state = 'working';
-    } else if (streamOpenDecisions > 0 || recentOutcomeSessions.has(root.id) || goal?.status === 'met') {
+    } else if (
+      streamOpenDecisions > 0 ||
+      recentOutcomeSessions.has(root.id) ||
+      goal?.status === 'met' ||
+      goal?.status === 'needs_human' ||
+      goal?.status === 'exhausted' ||
+      goal?.status === 'paused'
+    ) {
       state = 'ready';
     } else {
       state = 'idle';
@@ -676,7 +810,19 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       summary: item.summary || item.sessionTitle,
     });
   }
-  // 2. Open structured decisions
+  // 2. Goal review items (blocked/exhausted/paused/verified; NEVER runtime needs_you)
+  for (const item of decisions) {
+    if (item.kind !== 'goal') continue;
+    pushHighlight({
+      id: item.id,
+      kind: item.goalStatus === 'met' ? 'ready' : 'decision',
+      sessionId: item.sessionId,
+      projectName: item.projectName,
+      title: item.title,
+      summary: item.summary || item.sessionTitle,
+    });
+  }
+  // 3. Open structured decisions
   for (const item of decisions) {
     if (item.kind !== 'decision') continue;
     pushHighlight({
@@ -715,6 +861,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
 
   const spokenBrief = buildSpokenDigestBrief({
     needsYouCount,
+    goalsWaitingCount,
     openDecisionCount,
     readyCount,
     workingCount,
@@ -737,6 +884,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     workingCount,
     needsYouCount,
     openDecisionCount,
+    goalsWaitingCount,
     digest,
   };
 }
@@ -748,12 +896,13 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
  */
 function buildSpokenDigestBrief(opts: {
   needsYouCount: number;
+  goalsWaitingCount: number;
   openDecisionCount: number;
   readyCount: number;
   workingCount: number;
 }): string {
-  const { needsYouCount, openDecisionCount, readyCount, workingCount } = opts;
-  if (needsYouCount === 0 && openDecisionCount === 0 && readyCount === 0) {
+  const { needsYouCount, goalsWaitingCount, openDecisionCount, readyCount, workingCount } = opts;
+  if (needsYouCount === 0 && goalsWaitingCount === 0 && openDecisionCount === 0 && readyCount === 0) {
     if (workingCount > 0) {
       return `All clear. ${workingCount} ${workingCount === 1 ? 'agent is' : 'agents are'} working quietly.`;
     }
@@ -762,6 +911,9 @@ function buildSpokenDigestBrief(opts: {
   const clauses: string[] = [];
   if (needsYouCount > 0) {
     clauses.push(`${needsYouCount} ${needsYouCount === 1 ? 'item needs' : 'items need'} your input`);
+  }
+  if (goalsWaitingCount > 0) {
+    clauses.push(`${goalsWaitingCount} ${goalsWaitingCount === 1 ? 'goal needs' : 'goals need'} review`);
   }
   if (openDecisionCount > 0) {
     clauses.push(`${openDecisionCount} open ${openDecisionCount === 1 ? 'decision' : 'decisions'}`);

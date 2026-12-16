@@ -9,10 +9,14 @@ import {
   buildVapidAuthHeader,
   encryptWebPushPayload,
   generateVapidKeys,
+  GOAL_PUSH_COPY,
+  GoalPushNotifier,
+  goalPushPayloadForStatus,
   isAllowedPushEndpoint,
   PushManager,
   validatePushSubscription,
 } from '../server/push.ts';
+import { Db } from '../server/db.ts';
 import {
   audioExtensionForMime,
   cleanTranscript,
@@ -209,6 +213,87 @@ describe('zero-content Web Push (RFC 8291 aes128gcm + RFC 8292 VAPID + SSRF guar
       await new Promise((r) => setTimeout(r, 130));
       expect(calls).toHaveLength(2);
       mgr.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('sends strictly zero-content Goal push payloads (zero objective/summary/checkCommand leakage) and dedupes (goal.id, revision) across restarts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-goal-push-'));
+    try {
+      const db = Db.in(dir);
+      const sentBodies: Buffer[] = [];
+      const sentHeaders: Array<Record<string, string>> = [];
+      const fakeFetch: typeof fetch = async (_input, init) => {
+        sentBodies.push(Buffer.from(init?.body as Uint8Array));
+        sentHeaders.push((init?.headers as Record<string, string>) ?? {});
+        return new Response(null, { status: 201 });
+      };
+
+      const mgr = new PushManager(join(dir, 'push'), { cooldownMs: 0, fetchImpl: fakeFetch });
+      const ua = createECDH('prime256v1');
+      ua.generateKeys();
+      const authSecret = randomBytes(16);
+      mgr.subscribe({
+        endpoint: 'https://web.push.apple.com/QGOALTEST',
+        keys: {
+          p256dh: b64urlEncode(ua.getPublicKey()),
+          auth: b64urlEncode(authSecret),
+        },
+      });
+
+      const notifier1 = new GoalPushNotifier(mgr, db);
+
+      // Non-alert statuses never emit push notifications.
+      expect((await notifier1.notify({ id: 'g-1', revision: 1, status: 'active' })).sent).toBe(false);
+      expect((await notifier1.notify({ id: 'g-1', revision: 2, status: 'verifying' })).sent).toBe(false);
+      expect(sentBodies).toHaveLength(0);
+
+      // needs_human emits strictly `{ goal: 'attention' }` with zero secret leakage even if extra fields exist on the object!
+      const secretGoal = {
+        id: 'g-1',
+        revision: 3,
+        status: 'needs_human' as const,
+        objective: 'SECRET_OBJECTIVE_DO_NOT_LEAK',
+        summary: 'SECRET_SUMMARY_DO_NOT_LEAK',
+        sessionTitle: 'SECRET_SESSION_TITLE',
+        checkCommand: 'SECRET_CHECK_CMD',
+      };
+      const r1 = await notifier1.notify(secretGoal);
+      expect(r1.sent).toBe(true);
+      expect(sentBodies).toHaveLength(1);
+      expect(sentHeaders[0]?.Topic).toBe('superspace-goal');
+      const plain1 = decryptWebPushPayload(sentBodies[0]!, ua, authSecret).toString('utf8');
+      expect(JSON.parse(plain1)).toEqual({ goal: 'attention' });
+      expect(plain1).not.toContain('SECRET_');
+
+      // Restart simulation: brand-new GoalPushNotifier on the same SQLite DB MUST dedupe (g-1, rev 3)!
+      const notifier2 = new GoalPushNotifier(mgr, db);
+      const dup = await notifier2.notify(secretGoal);
+      expect(dup.sent).toBe(false);
+      expect(dup.deduped).toBe(true);
+      expect(sentBodies).toHaveLength(1);
+
+      // New revision transitioning to 'met' emits strictly `{ goal: 'finished' }`.
+      const r2 = await notifier2.notify({ ...secretGoal, revision: 4, status: 'met' });
+      expect(r2.sent).toBe(true);
+      expect(sentBodies).toHaveLength(2);
+      const plain2 = decryptWebPushPayload(sentBodies[1]!, ua, authSecret).toString('utf8');
+      expect(JSON.parse(plain2)).toEqual({ goal: 'finished' });
+      expect(plain2).not.toContain('SECRET_');
+
+      // Exhausted emits `{ goal: 'attention' }`.
+      expect(goalPushPayloadForStatus('exhausted')).toEqual({ goal: 'attention' });
+      expect(GOAL_PUSH_COPY.attention).toBe('A goal needs your attention');
+      expect(GOAL_PUSH_COPY.finished).toBe('A goal finished');
+
+      // Service Worker maps closed goal kinds to exact zero-content copy.
+      const swSrc = readFileSync(join(process.cwd(), 'web/public/sw.js'), 'utf8');
+      expect(swSrc).toContain('A goal needs your attention');
+      expect(swSrc).toContain('A goal finished');
+
+      mgr.dispose();
+      db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
