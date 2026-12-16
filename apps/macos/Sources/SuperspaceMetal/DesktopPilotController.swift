@@ -6,11 +6,12 @@ import SuperspaceCore
 /// Dedicated Skydive / OpenDive Desktop Pilot controller.
 ///
 /// Runs cleanly separated from Ari's conversational Voice Mode:
-/// - Captures live 16 kHz mono Int16 PCM in 80 ms (`1,280`-sample, `2,560`-byte) chunks via `AVAudioEngine`.
-/// - Keeps a 240 ms pre-roll ring buffer and adaptive local RMS VAD so silence costs 0 bytes and
-///   opening consonants are never clipped.
-/// - Streams chunks over keep-alive HTTP/2 to Mac Studio's `/api/desktop/fast-cu/audio`
-///   (`Earlybird-29M` ~9 ms -> `BiencWhen` ~3 ms -> `Valen-2B` ~48 ms in ONE round-trip!).
+/// - Captures live 16 kHz mono Int16 PCM via `AVAudioEngine` with a 240 ms pre-roll ring buffer
+///   and adaptive local RMS VAD (0 bytes sent during silence; 480 ms trailing silence commits).
+/// - Uses a **lossless PCM coalescing buffer** (sending 160 ms batches or coalescing any audio
+///   recorded while a Tailscale RTT is in flight) so ZERO audio frames are ever dropped!
+/// - Streams to Mac Studio's `/api/desktop/fast-cu/audio` (`Earlybird-29M` + `NameBias` ->
+///   `BiencWhen` -> `Valen-2B` in ONE hop) + instant Rule 0 (`DesktopAppFastPath`) app switching.
 /// - Executes actions silently with `⚡ <Action> · <ms> ms` + haptic feedback — zero Ari chat spam,
 ///   zero TTS chatter, and zero Ari-vs-CUA ambiguity.
 /// - Enforces every `AGENTS.md` Hard Limit (`DesktopTargetDenylist`, `.final`-tier confirmation gate,
@@ -23,20 +24,23 @@ final class DesktopPilotController: @unchecked Sendable {
     private var isRunning = false
     private var sessionId: String = UUID().uuidString
 
-    // Audio resampling & 80 ms (1,280-sample) chunk accumulator
+    // Audio resampling & 80 ms (1,280-sample) VAD analysis frames
     private var pcmAccumulator = [Int16]()
     private let chunkSamples = 1280 // 80 ms @ 16 kHz
     private var preRollRing: [Data] = []
     private let maxPreRollChunks = 3 // 240 ms pre-roll
     private var speechActive = false
     private var silentChunksAfterSpeech = 0
-    private let eosSilentChunks = 5 // 400 ms trailing silence -> commit!
-    private let maxUtteranceChunks = 110 // ~8.8s safety cap per utterance
+    private let eosSilentChunks = 6 // 480 ms trailing silence -> commit!
+    private let maxUtteranceChunks = 110 // ~8.8s safety cap
     private var utteranceChunkCount = 0
-    private var noiseFloorRMS: Float = 0.008
+    private var speechChunksSinceFlush = 0
+    private var noiseFloorRMS: Float = 0.005
 
-    // Sequential async chunk queue (keeps exact PCM order without blocking audio thread!)
-    private var chunkContinuation: AsyncStream<(Data, Bool)>.Continuation?
+    // Lossless PCM coalescing queue: audio thread appends PCM bytes; consumer drains ALL bytes at once!
+    private var queuedUtterances: [(pcm: Data, endOfUtterance: Bool)] = []
+    private var livePCMBuffer = Data()
+    private var signalContinuation: AsyncStream<Void>.Continuation?
     private var consumerTask: Task<Void, Never>?
 
     // Live UI callbacks (invoked on MainActor)
@@ -56,7 +60,6 @@ final class DesktopPilotController: @unchecked Sendable {
         stateLock.withLock { isRunning }
     }
 
-    /// Starts dedicated Desktop Pilot mode on the live microphone.
     func start(
         inspector: DesktopAXInspector,
         executor: DesktopActionExecutor,
@@ -92,7 +95,7 @@ final class DesktopPilotController: @unchecked Sendable {
             return false
         }
 
-        let (stream, continuation) = AsyncStream<(Data, Bool)>.makeStream(bufferingPolicy: .bufferingNewest(24))
+        let (wakeStream, wakeContinuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(2))
 
         stateLock.withLock {
             self.sessionId = newSession
@@ -100,11 +103,14 @@ final class DesktopPilotController: @unchecked Sendable {
             self.isRunning = true
             self.pcmAccumulator.removeAll(keepingCapacity: true)
             self.preRollRing.removeAll(keepingCapacity: true)
+            self.queuedUtterances.removeAll(keepingCapacity: true)
+            self.livePCMBuffer.removeAll(keepingCapacity: true)
             self.speechActive = false
             self.silentChunksAfterSpeech = 0
             self.utteranceChunkCount = 0
-            self.noiseFloorRMS = 0.008
-            self.chunkContinuation = continuation
+            self.speechChunksSinceFlush = 0
+            self.noiseFloorRMS = 0.005
+            self.signalContinuation = wakeContinuation
         }
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
@@ -116,16 +122,15 @@ final class DesktopPilotController: @unchecked Sendable {
             try audioEngine.start()
         } catch {
             inputNode.removeTap(onBus: 0)
-            continuation.finish()
+            wakeContinuation.finish()
             stateLock.withLock {
                 self.engine = nil
                 self.isRunning = false
-                self.chunkContinuation = nil
+                self.signalContinuation = nil
             }
             return false
         }
 
-        // Pre-warm the current screen immediately so the very first command has 0 ms screen encode delay!
         consumerTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             if let backend = self.fastCU.resolvedBackend(
@@ -141,19 +146,21 @@ final class DesktopPilotController: @unchecked Sendable {
                 )
             }
 
-            for await (pcmData, endOfUtterance) in stream {
-                guard !Task.isCancelled, self.active else { break }
-                await self.handleStreamedChunk(
-                    pcmData: pcmData,
-                    endOfUtterance: endOfUtterance,
-                    sessionId: newSession,
-                    inspector: inspector,
-                    executor: executor,
-                    deviceId: deviceId,
-                    selfImmunityProvider: selfImmunityProvider,
-                    hostBaseURLProvider: hostBaseURLProvider,
-                    hostPairingKeyProvider: hostPairingKeyProvider
-                )
+            for await _ in wakeStream {
+                while !Task.isCancelled && self.active {
+                    guard let next = self.dequeueNextCoalescedBatch() else { break }
+                    await self.handleStreamedBatch(
+                        pcmData: next.pcm,
+                        endOfUtterance: next.endOfUtterance,
+                        sessionId: newSession,
+                        inspector: inspector,
+                        executor: executor,
+                        deviceId: deviceId,
+                        selfImmunityProvider: selfImmunityProvider,
+                        hostBaseURLProvider: hostBaseURLProvider,
+                        hostPairingKeyProvider: hostPairingKeyProvider
+                    )
+                }
             }
         }
 
@@ -161,18 +168,20 @@ final class DesktopPilotController: @unchecked Sendable {
     }
 
     func stop() {
-        let (eng, cont, task): (AVAudioEngine?, AsyncStream<(Data, Bool)>.Continuation?, Task<Void, Never>?) = stateLock.withLock {
+        let (eng, cont, task): (AVAudioEngine?, AsyncStream<Void>.Continuation?, Task<Void, Never>?) = stateLock.withLock {
             let e = engine
-            let c = chunkContinuation
+            let c = signalContinuation
             let t = consumerTask
             engine = nil
-            chunkContinuation = nil
+            signalContinuation = nil
             consumerTask = nil
             isRunning = false
             speechActive = false
             silentChunksAfterSpeech = 0
             pcmAccumulator.removeAll(keepingCapacity: false)
             preRollRing.removeAll(keepingCapacity: false)
+            queuedUtterances.removeAll(keepingCapacity: false)
+            livePCMBuffer.removeAll(keepingCapacity: false)
             return (e, c, t)
         }
         eng?.inputNode.removeTap(onBus: 0)
@@ -184,7 +193,22 @@ final class DesktopPilotController: @unchecked Sendable {
         }
     }
 
-    // MARK: - Audio Tap & Local Adaptive RMS VAD (Real-Time Safe)
+    private func dequeueNextCoalescedBatch() -> (pcm: Data, endOfUtterance: Bool)? {
+        stateLock.withLock {
+            // Always finish any completed utterance batch first (in strict FIFO order!)
+            if !queuedUtterances.isEmpty {
+                return queuedUtterances.removeFirst()
+            }
+            if !livePCMBuffer.isEmpty {
+                let data = livePCMBuffer
+                livePCMBuffer = Data()
+                return (data, false)
+            }
+            return nil
+        }
+    }
+
+    // MARK: - Audio Tap & Adaptive Local RMS VAD (Real-Time Safe, Zero Dropped Audio!)
 
     private func processAudioBuffer(
         _ buffer: AVAudioPCMBuffer,
@@ -211,7 +235,7 @@ final class DesktopPilotController: @unchecked Sendable {
         let count = Int(outBuf.frameLength)
         let incoming = Array(UnsafeBufferPointer(start: int16Ptr, count: count))
 
-        var chunksToEmit: [(Data, Bool)] = []
+        var shouldWake = false
         var levelToPublish: Float = 0
 
         stateLock.withLock {
@@ -227,18 +251,18 @@ final class DesktopPilotController: @unchecked Sendable {
                     sumSq += f * f
                 }
                 let rms = Float(sqrt(sumSq / Double(chunkSamples)))
-                levelToPublish = min(1.0, rms * 8.5)
+                levelToPublish = min(1.0, rms * 10.0)
 
                 let data = slice.withUnsafeBufferPointer { buf in
                     Data(bytes: buf.baseAddress!, count: buf.count * MemoryLayout<Int16>.size)
                 }
 
-                // Adaptive noise floor (tracks quiet room ambient gently when not speaking)
-                let startThreshold = max(0.014, noiseFloorRMS * 2.6)
-                let keepThreshold = max(0.010, noiseFloorRMS * 1.9)
+                // Tuned for MacBook Pro & Mac Studio mics (quiet voice starts cleanly, ambient fan doesn't latch)
+                let startThreshold = max(0.008, noiseFloorRMS * 2.2)
+                let keepThreshold = max(0.006, noiseFloorRMS * 1.5)
 
                 if !speechActive {
-                    noiseFloorRMS = noiseFloorRMS * 0.96 + min(rms, 0.03) * 0.04
+                    noiseFloorRMS = noiseFloorRMS * 0.96 + min(rms, 0.025) * 0.04
                     preRollRing.append(data)
                     if preRollRing.count > maxPreRollChunks {
                         preRollRing.removeFirst()
@@ -247,25 +271,38 @@ final class DesktopPilotController: @unchecked Sendable {
                         speechActive = true
                         silentChunksAfterSpeech = 0
                         utteranceChunkCount = preRollRing.count
-                        // Flush 240 ms pre-roll as one merged opening chunk so first syllable is intact!
-                        var opening = Data()
-                        for r in preRollRing { opening.append(r) }
+                        speechChunksSinceFlush = 0
+                        for r in preRollRing { livePCMBuffer.append(r) }
                         preRollRing.removeAll(keepingCapacity: true)
-                        chunksToEmit.append((opening, false))
+                        shouldWake = true
                     }
                 } else {
                     utteranceChunkCount += 1
+                    livePCMBuffer.append(data)
+                    speechChunksSinceFlush += 1
+
                     if rms >= keepThreshold {
                         silentChunksAfterSpeech = 0
-                        chunksToEmit.append((data, false))
+                        // Wake every 160 ms (2 chunks) during active speech so Tailscale never backs up!
+                        if speechChunksSinceFlush >= 2 {
+                            speechChunksSinceFlush = 0
+                            shouldWake = true
+                        }
                     } else {
                         silentChunksAfterSpeech += 1
                         let forceEnd = (silentChunksAfterSpeech >= eosSilentChunks) || (utteranceChunkCount >= maxUtteranceChunks)
-                        chunksToEmit.append((data, forceEnd))
                         if forceEnd {
+                            let finalPCM = livePCMBuffer
+                            livePCMBuffer = Data()
+                            queuedUtterances.append((finalPCM, true))
                             speechActive = false
                             silentChunksAfterSpeech = 0
                             utteranceChunkCount = 0
+                            speechChunksSinceFlush = 0
+                            shouldWake = true
+                        } else if speechChunksSinceFlush >= 2 {
+                            speechChunksSinceFlush = 0
+                            shouldWake = true
                         }
                     }
                 }
@@ -276,17 +313,15 @@ final class DesktopPilotController: @unchecked Sendable {
             let lvl = levelToPublish
             Task { @MainActor in cb(lvl) }
         }
-        if !chunksToEmit.isEmpty {
-            let cont = stateLock.withLock { chunkContinuation }
-            for item in chunksToEmit {
-                cont?.yield(item)
-            }
+        if shouldWake {
+            let cont = stateLock.withLock { signalContinuation }
+            cont?.yield(())
         }
     }
 
     // MARK: - Sequential 3-Stage Earlybird -> BiencWhen -> Valen-2B Execution Loop
 
-    private func handleStreamedChunk(
+    private func handleStreamedBatch(
         pcmData: Data,
         endOfUtterance: Bool,
         sessionId: String,
@@ -328,6 +363,9 @@ final class DesktopPilotController: @unchecked Sendable {
             endOfUtterance: endOfUtterance,
             profile: "eager"
         ) else {
+            if endOfUtterance, let cb = onStatusNote {
+                await cb("FastCU host unreachable")
+            }
             return
         }
 
@@ -344,6 +382,45 @@ final class DesktopPilotController: @unchecked Sendable {
                 await cb("voice_stop")
             }
             return
+        }
+
+        // Rule 0 (0 ms): Instant app open on "open Finder" / "open Safari" / "switch to Chrome"
+        if !resp.pendingText.isEmpty,
+           let appHit = DesktopAppFastPath.matchInstalled(words: resp.pendingText, apps: apps),
+           let screen {
+            let appCand = DesktopFastCandidate(
+                id: "app:\(appHit.app.name)",
+                kind: .app,
+                title: appHit.app.name,
+                detail: appHit.app.running ? "running" : "launch app",
+                tier: .look,
+                bundleId: appHit.app.bundleId
+            )
+            let execResult = await fastCU.executeCandidate(
+                appCand,
+                utterance: resp.pendingText,
+                screen: screen,
+                executor: executor,
+                selfImmunity: selfImmunityProvider()
+            )
+            if case .executed(let summary) = execResult {
+                fastCU.invalidateScreenCache()
+                if !endOfUtterance {
+                    _ = await fastCU.sendAudioChunk(
+                        backend: backend,
+                        sessionId: sessionId,
+                        screen: nil,
+                        pcm16Data: Data(),
+                        endOfUtterance: false,
+                        reset: true
+                    )
+                }
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                if let cb = onActionExecuted {
+                    await cb(summary, elapsedMs, !endOfUtterance)
+                }
+                return
+            }
         }
 
         // Explicit Ari escalation ONLY when the user explicitly says "ask ari ..." / "hey ari ..."
@@ -368,7 +445,7 @@ final class DesktopPilotController: @unchecked Sendable {
               let cand = screen.candidatesById[actionId] else {
             if endOfUtterance && actionId == DesktopFastSpecials.handOff && !resp.pendingText.isEmpty {
                 if let cb = onStatusNote {
-                    await cb("No matching control · say \"ask Ari …\"")
+                    await cb("Heard \"\(resp.pendingText.prefix(28))\" · no control")
                 }
             }
             return
@@ -402,9 +479,9 @@ final class DesktopPilotController: @unchecked Sendable {
             if let cb = onNeedsApproval {
                 await cb(reason, resp.text)
             }
-        case .failed:
-            if endOfUtterance, let cb = onStatusNote {
-                await cb("Couldn't run \(cand.title)")
+        case .failed(let reason):
+            if let cb = onStatusNote {
+                await cb("Couldn't run \(cand.title) (\(reason))")
             }
         }
     }

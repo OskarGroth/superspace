@@ -1989,13 +1989,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.voiceRecording = false
         state.voiceCaptureActive = false
 
-        // Skydive posture: float cleanly over the desktop in the Ambient Pill so target apps are immediately visible!
+        // Skydive posture: float cleanly over the desktop in the Ambient Pill and yield app focus
+        // back to the window behind the pill so Safari/Chrome/Finder is immediately frontmost!
         if state.presentationMode != .osPlane {
             controller.handle(action: .setPresentationMode(.osPlane))
         }
         if state.isSummonedTarget {
             controller.handle(action: .toggleSpaceSummon)
         }
+        NSApp.deactivate()
 
         desktopPilot.onAudioLevel = { [weak self] level in
             guard let self, self.state.desktopPilotActive else { return }

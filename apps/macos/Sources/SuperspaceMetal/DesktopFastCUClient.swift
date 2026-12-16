@@ -1038,9 +1038,16 @@ final class DesktopFastCUClient: @unchecked Sendable {
 
     private func activateApp(pid: Int32) async {
         await MainActor.run {
-            _ = NSRunningApplication(processIdentifier: pid)?.activate()
+            _ = NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
         }
-        try? await Task.sleep(nanoseconds: 55_000_000)
+        // Poll briefly until macOS finishes foreground activation (avoids false self_immunity_blocked!)
+        for _ in 0..<12 {
+            let currentFront: Int32 = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            }
+            if currentFront == pid { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
     }
 
     @MainActor

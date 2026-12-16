@@ -487,13 +487,24 @@ class FastCUState:
             p_wait = max(probs.get("@not_yet", 0.0), eps)
             p_ho = max(probs.get("@hand_off", 0.0), eps)
             p_none = max(probs.get("@none", 0.0), eps)
-            cand_probs = [(k, v) for k, v in probs.items() if not k.startswith("@")]
+            cand_probs = sorted([(k, v) for k, v in probs.items() if not k.startswith("@")], key=lambda kv: kv[1], reverse=True)
             if cand_probs:
-                best_id, best_p = max(cand_probs, key=lambda kv: kv[1])
+                best_id, best_p = cand_probs[0]
+                second_p = cand_probs[1][1] if len(cand_probs) > 1 else 0.0
                 act_margin = math.log(max(best_p, eps)) - math.log(p_wait)
                 best_cand = cand_by_id.get(best_id)
                 takes_free_text = bool(best_cand and best_cand.get("slots"))
-                if (best_p >= p_ho) and (best_p >= p_none) and (not takes_free_text) and (act_margin > tau_margin):
+                # Require genuine confidence (>= 18% absolute, >= 4x runner-up, and log-odds margin > -1.8)
+                # so noisy 0.3% mid-speech candidates NEVER misfire!
+                min_margin = max(tau_margin, -1.8)
+                if (
+                    (best_p >= 0.18)
+                    and (best_p >= 4.0 * second_p)
+                    and (best_p >= p_ho)
+                    and (best_p >= p_none)
+                    and (not takes_free_text)
+                    and (act_margin > min_margin)
+                ):
                     action = best_id
                     conf = best_p
                 else:
@@ -594,6 +605,14 @@ class FastCUState:
         if fired_mid:
             # Advance consumed cursor so subsequent spoken words ("and go to the last tab") carry cleanly!
             self.earlybird.advance_consumed(session_id, eb["totalWords"])
+
+        if end_here or fired_mid:
+            print(
+                f"[pilot] sid={session_id} end={end_here} app={app_name!r} text={eb['text']!r} "
+                f"pending={pending!r} -> {action} (stage={step_res.get('stage')}, p={step_res.get('confidence', 0):.2f}, "
+                f"eb={eb['earlybirdMs']}ms, bienc={step_res.get('biencMs', 0)}ms, valen={step_res.get('valenMs', 0)}ms)",
+                flush=True,
+            )
 
         return {
             "ok": True,
