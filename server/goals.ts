@@ -1001,7 +1001,13 @@ export class GoalEngine {
         resolvedVerifyBackend = null;
         activeAuditId = null;
         this.deps.db.sql
-          .prepare("UPDATE goal_audits SET status = 'superseded', verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded by Goal contract update.'), settled_at = ? WHERE goal_id = ? AND status = 'running'")
+          .prepare(
+            `UPDATE goal_audits
+             SET status = 'superseded',
+                 verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded by Goal contract update.'),
+                 settled_at = COALESCE(settled_at, ?)
+             WHERE goal_id = ? AND status IN ('running', 'approved', 'changes_required')`,
+          )
           .run(ts, goalId);
       }
 
@@ -1047,13 +1053,19 @@ export class GoalEngine {
         nextAllowExitedResume = 1;
         nextStagnant = 0;
         nextSummary = null;
-        // Clear stale failed check receipt so re-verification is required on next completion,
-        // while preserving `pending_dispatch_prompt` so corrective check failure evidence is delivered!
-        const parsedPrev = this.parseLastCheck(lastCheckJson);
-        if (parsedPrev && !parsedPrev.passed) {
-          lastCheckJson = null;
-          checkInFlightAt = null;
-        }
+        // Clear any prior check receipt and supersede prior audit verdicts because new builder turns
+        // are about to run (while preserving `pending_dispatch_prompt` for corrective check failure evidence!).
+        lastCheckJson = null;
+        checkInFlightAt = null;
+        this.deps.db.sql
+          .prepare(
+            `UPDATE goal_audits
+             SET status = 'superseded',
+                 verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded by Goal turn extension.'),
+                 settled_at = COALESCE(settled_at, ?)
+             WHERE goal_id = ? AND status IN ('running', 'approved', 'changes_required')`,
+          )
+          .run(ts, goalId);
         resumedFromExhausted = true;
       } else if (nextStatus === 'verifying' && !verifyBackend) {
         // Disabling blind audit while in 'verifying' must never strand the Goal.
@@ -1311,11 +1323,19 @@ export class GoalEngine {
       }
 
       let nextLastCheckJson = lastCheckFailed ? null : (row.last_check_json ?? null);
-      const nextSummary = lastCheckFailed ? null : row.summary;
+      let nextSummary = lastCheckFailed ? null : row.summary;
 
-      // If blind audit was disabled while paused/held AFTER a passing host check (or after completion
+      // If blind audit was disabled while paused AFTER a passing host check (or after completion
       // with neither check nor auditor), settle directly instead of stranding in 'verifying'!
-      if (!resumeAsVerifying && !keepPendingCid && !lastCheckFailed && !row.verify_backend && row.summary) {
+      // Never auto-settle a `needs_human` Goal directly to 'met' on resume — it must return to builder/verification flow.
+      if (
+        prevStatus !== 'needs_human' &&
+        !resumeAsVerifying &&
+        !keepPendingCid &&
+        !lastCheckFailed &&
+        !row.verify_backend &&
+        row.summary
+      ) {
         const deadlineExceeded = ts - Number(row.created_at) >= Number(row.max_wall_ms);
         if (row.check_command && parsedLastCheck?.passed === true && parsedLastCheck.command === row.check_command) {
           const digestOk =
@@ -1396,9 +1416,17 @@ export class GoalEngine {
         if (Number(row.turns_used) >= Number(row.max_turns) && !keepPendingCid) {
           throw new DriveError(409, 'Goal reached its turn budget. Start a fresh Goal to continue.');
         }
-        // Invalidate any older running audit rows before returning to active builder turns.
+        // Invalidate any prior check receipt, completion summary, and audit verdicts before resuming active builder turns.
+        nextLastCheckJson = null;
+        nextSummary = null;
         this.deps.db.sql
-          .prepare("UPDATE goal_audits SET status = 'superseded', verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded by Goal resume.'), settled_at = ? WHERE goal_id = ? AND status = 'running'")
+          .prepare(
+            `UPDATE goal_audits
+             SET status = 'superseded',
+                 verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded by Goal resume.'),
+                 settled_at = COALESCE(settled_at, ?)
+             WHERE goal_id = ? AND status IN ('running', 'approved', 'changes_required')`,
+          )
           .run(ts, goalId);
       }
 
@@ -1588,8 +1616,19 @@ export class GoalEngine {
       const updated = this.tx(() => {
         this.deps.db.sql
           .prepare(
+            `UPDATE goal_audits
+             SET status = 'superseded',
+                 verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded because builder reported blocked.'),
+                 settled_at = COALESCE(settled_at, ?)
+             WHERE goal_id = ? AND status IN ('running', 'approved', 'changes_required')`,
+          )
+          .run(ts, goal.id);
+        this.deps.db.sql
+          .prepare(
             `UPDATE goals
-             SET status = 'needs_human', pause_reason = ?, pending_dispatch_cid = NULL, revision = revision + 1, updated_at = ?
+             SET status = 'needs_human', pause_reason = ?, summary = NULL,
+                 last_check_json = NULL, check_in_flight_at = NULL, active_audit_session_id = NULL,
+                 pending_dispatch_cid = NULL, revision = revision + 1, updated_at = ?
              WHERE id = ? AND status = 'active'`,
           )
           .run(question, ts, goal.id);
@@ -1632,8 +1671,18 @@ export class GoalEngine {
         const updated = this.tx(() => {
           this.deps.db.sql
             .prepare(
+              `UPDATE goal_audits
+               SET status = 'superseded',
+                   verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded by unaudited Goal completion.'),
+                   settled_at = COALESCE(settled_at, ?)
+               WHERE goal_id = ? AND status IN ('running', 'approved', 'changes_required')`,
+            )
+            .run(ts, goal.id);
+          this.deps.db.sql
+            .prepare(
               `UPDATE goals
                SET status = 'met', summary = ?, pause_reason = NULL, pending_dispatch_cid = NULL,
+                   last_check_json = NULL, check_in_flight_at = NULL, active_audit_session_id = NULL,
                    revision = revision + 1, updated_at = ?, completed_at = ?
                WHERE id = ? AND status = 'active'`,
             )
@@ -2704,10 +2753,21 @@ export class GoalEngine {
 
         const nextTurn = Number(row.turns_used) + 1;
         const cid = `goal-${fresh.id.slice(0, 8)}-${nextTurn}-${randomUUID().slice(0, 6)}`;
+        // Continuing active builder work supersedes any prior check receipt, summary, or audit verdicts.
+        this.deps.db.sql
+          .prepare(
+            `UPDATE goal_audits
+             SET status = 'superseded',
+                 verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded by subsequent builder turn.'),
+                 settled_at = COALESCE(settled_at, ?)
+             WHERE goal_id = ? AND status IN ('running', 'approved', 'changes_required')`,
+          )
+          .run(now, fresh.id);
         this.deps.db.sql
           .prepare(
             `UPDATE goals
              SET turns_used = ?, stagnant_turns = ?, last_progress_digest = ?, pending_dispatch_cid = ?,
+                 summary = NULL, last_check_json = NULL, check_in_flight_at = NULL,
                  revision = revision + 1, updated_at = ?
              WHERE id = ?`,
           )
@@ -2899,11 +2959,11 @@ export class GoalEngine {
           .prepare(
             `UPDATE goal_audits
              SET status = 'superseded',
-                 verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded before auditor verdict settled.'),
+                 verdict_excerpt = COALESCE(verdict_excerpt, ?),
                  settled_at = COALESCE(settled_at, ?)
              WHERE id = ? AND status = 'running'`,
           )
-          .run(ts, auditRow.id);
+          .run(excerpt, ts, auditRow.id);
         if (goalRow.active_audit_session_id === auditorSessionId) {
           this.deps.db.sql
             .prepare('UPDATE goals SET active_audit_session_id = NULL, revision = revision + 1, updated_at = ? WHERE id = ?')
@@ -2953,6 +3013,25 @@ export class GoalEngine {
         }
       }
 
+      if (verdict === 'approved' && ts - Number(goalRow.created_at) >= Number(goalRow.max_wall_ms)) {
+        // Deadline already expired: settle this audit as 'superseded' (preserving excerpt for inspection)
+        // rather than 'approved', so it can NEVER certify a later unaudited completion after addTurns!
+        const expRes = this.deps.db.sql
+          .prepare("UPDATE goal_audits SET status = 'superseded', verdict_excerpt = ?, settled_at = ? WHERE id = ? AND status = 'running'")
+          .run(excerpt, ts, auditRow.id);
+        if (Number(expRes.changes) !== 1) return undefined;
+        this.deps.db.sql
+          .prepare(
+            `UPDATE goals
+             SET status = 'exhausted', active_audit_session_id = NULL,
+                 pause_reason = 'Goal reached its time budget during blind audit.',
+                 revision = revision + 1, updated_at = ?, completed_at = ?
+             WHERE id = ?`,
+          )
+          .run(ts, ts, goalRow.id);
+        return { kind: 'exhausted' as const, goal: this.getGoal(goalRow.id)! };
+      }
+
       // Atomically claim the still-running audit row inside this transaction; if another transition
       // already superseded/settled it, bail out without touching `goals`!
       const auditRes = this.deps.db.sql
@@ -2961,18 +3040,6 @@ export class GoalEngine {
       if (Number(auditRes.changes) !== 1) return undefined;
 
       if (verdict === 'approved') {
-        if (ts - Number(goalRow.created_at) >= Number(goalRow.max_wall_ms)) {
-          this.deps.db.sql
-            .prepare(
-              `UPDATE goals
-               SET status = 'exhausted', active_audit_session_id = NULL,
-                   pause_reason = 'Goal reached its time budget during blind audit.',
-                   revision = revision + 1, updated_at = ?, completed_at = ?
-               WHERE id = ?`,
-            )
-            .run(ts, ts, goalRow.id);
-          return { kind: 'exhausted' as const, goal: this.getGoal(goalRow.id)! };
-        }
         this.deps.db.sql
           .prepare(
             `UPDATE goals

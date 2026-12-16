@@ -230,17 +230,18 @@ function latestSettledGoalAudit(g: GoalRecord): GoalAuditRecord | undefined {
 
 function isGoalVerified(g: GoalRecord): boolean {
   if (g.status !== 'met') return false;
-  const checkMatches = Boolean(g.lastCheck && (!g.checkCommand || g.lastCheck.command === g.checkCommand));
-  const checkPassed = Boolean(checkMatches && g.lastCheck?.passed === true);
+  const checkPassed = Boolean(
+    g.checkCommand && g.lastCheck?.passed === true && g.lastCheck.command === g.checkCommand,
+  );
   if (g.checkCommand && !checkPassed) return false;
 
   const latestAudit = latestSettledGoalAudit(g);
   const auditApproved = Boolean(
-    latestAudit?.status === 'approved' &&
-      (!g.verifyBackend ||
-        (g.verifyBackend === 'auto'
-          ? !g.resolvedVerifyBackend || latestAudit.backend === g.resolvedVerifyBackend
-          : latestAudit.backend === g.verifyBackend)),
+    g.verifyBackend &&
+      latestAudit?.status === 'approved' &&
+      (g.verifyBackend === 'auto'
+        ? !g.resolvedVerifyBackend || latestAudit.backend === g.resolvedVerifyBackend
+        : latestAudit.backend === g.verifyBackend),
   );
   if (g.verifyBackend && !auditApproved) return false;
 

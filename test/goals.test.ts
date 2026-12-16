@@ -1318,6 +1318,85 @@ describe('Track B & C: Host-owned Goal Contract, sealed cohorts, and opt-in blin
       await wallEngine.onSessionIdle('s-p2');
       expect(spawnedAfterExpiry).toBe(false);
       expect(wallEngine.getGoal(gWallSpawn.id)?.status).toBe('exhausted');
+
+      // Pass-3 #1: Earlier passing check -> auditor requests changes -> builder reports `blocked` (`needs_human`)
+      // -> human disables verifyBackend -> resumeGoal MUST resume to `active`, NEVER flip silently to `met`!
+      checkPassed = true;
+      liveDigest = 'p3-blk-1';
+      const gBlk = await engine.createGoal(
+        's-p3-blk',
+        'main',
+        { objective: 'Blocked must not auto-met', checkCommand: 'npm test', verifyBackend: 'codex', maxTurns: 5 },
+        'oskar',
+      );
+      engine.handleGoalTool('s-p3-blk', { action: 'complete', evidence: 'first attempt' });
+      await engine.onSessionIdle('s-p3-blk');
+      const blkAudId = engine.getGoal(gBlk.id)!.activeAuditSessionId!;
+      expect(engine.getGoal(gBlk.id)?.lastCheck?.passed).toBe(true);
+      await engine.onAuditorTurnEnded(blkAudId, 'VERDICT: CHANGES REQUIRED\nFix edge case.');
+      expect(engine.getGoal(gBlk.id)?.status).toBe('active');
+      // Builder now reports blocked instead of completing!
+      engine.handleGoalTool('s-p3-blk', { action: 'blocked', question: 'Which API version should I target?' });
+      const blockedGoal = engine.getGoal(gBlk.id)!;
+      expect(blockedGoal.status).toBe('needs_human');
+      expect(blockedGoal.lastCheck).toBeUndefined();
+      expect(blockedGoal.summary).toBeUndefined();
+      await engine.updateGoal(gBlk.id, { verifyBackend: null }, 'oskar');
+      const resumedBlk = await engine.resumeGoal(gBlk.id, 'oskar');
+      expect(resumedBlk.status).toBe('active');
+      await engine.stopGoal(gBlk.id, 'oskar');
+
+      // Pass-3 #2: Auditor approves AFTER deadline exhaustion -> human calls addTurns + disables verifyBackend
+      // -> builder completes unaudited (`met`) -> audit must be `superseded` and Flow MUST NOT mark Goal `Verified`!
+      const gLateAppr = await engine.createGoal(
+        's-p3-late',
+        'main',
+        { objective: 'Post-exhaustion approval never certifies unaudited met', verifyBackend: 'codex', maxTurns: 2, maxWallMs: 5 * 60_000 },
+        'oskar',
+      );
+      engine.handleGoalTool('s-p3-late', { action: 'complete', evidence: 'pre-deadline' });
+      await engine.onSessionIdle('s-p3-late');
+      const lateAudId = engine.getGoal(gLateAppr.id)!.activeAuditSessionId!;
+      // Advance clock past maxWallMs before auditor replies VERDICT: APPROVED!
+      clock += 6 * 60_000;
+      await engine.onAuditorTurnEnded(lateAudId, 'VERDICT: APPROVED');
+      const exhAfterLate = engine.getGoal(gLateAppr.id)!;
+      expect(exhAfterLate.status).toBe('exhausted');
+      expect(exhAfterLate.audits[0]?.status).toBe('superseded');
+      expect(exhAfterLate.audits[0]?.verdictExcerpt).toContain('VERDICT: APPROVED');
+      // Human extends turns AND disables verifyBackend, then builder finishes unaudited!
+      await engine.updateGoal(gLateAppr.id, { addTurns: 2, verifyBackend: null }, 'oskar');
+      expect(engine.getGoal(gLateAppr.id)?.status).toBe('active');
+      engine.handleGoalTool('s-p3-late', { action: 'complete', evidence: 'unaudited follow-up' });
+      const unauditedMet = engine.getGoal(gLateAppr.id)!;
+      expect(unauditedMet.status).toBe('met');
+      expect(unauditedMet.audits.every((a) => a.status === 'superseded')).toBe(true);
+      const lateFlow = deriveFlow({
+        sessions: [
+          {
+            id: 's-p3-late',
+            backend: 'claude',
+            project: { key: 'repo', name: 'superspace', path: '/repo' },
+            cwd: '/repo',
+            title: 'Late approval test',
+            lastActivity: clock,
+            size: 100,
+            status: 'idle',
+          },
+        ],
+        pendingBySession: new Map(),
+        artifacts: [],
+        cohorts: [],
+        goals: [unauditedMet],
+        latestBriefBySession: new Map(),
+        snoozes: [],
+        now: clock,
+      });
+      const lateGoalItem = lateFlow.decisions.find((d) => d.id === `goal:${gLateAppr.id}`);
+      expect(lateGoalItem).toBeDefined();
+      expect(lateGoalItem?.goalVerified).toBe(false);
+      expect(lateGoalItem?.title).toMatch(/^Completed:/);
+      expect(lateGoalItem?.goalAuditVerdict).toBeUndefined();
     } finally {
       cleanup();
     }

@@ -967,6 +967,40 @@ describe('deriveFlow pure host projection', () => {
     });
     expect(staleSnap.decisions[0]?.goalVerified).toBe(false);
     expect(staleSnap.decisions[0]?.goalAuditVerdict).toBeUndefined();
+
+    // Pass-3 #2: An unaudited `met` Goal (`verifyBackend: undefined`, `checkCommand: undefined`) MUST NOT
+    // report `goalVerified: true` even if a stale `approved` audit row was present on the record.
+    const unauditedWithStaleAudit = baseGoal({
+      id: 'g-unaudited-stale-audit',
+      sessionId: 's-met',
+      status: 'met',
+      completedAt: now - 2_000,
+      updatedAt: now - 2_000,
+      audits: [
+        {
+          id: 'a-stale-appr',
+          goalId: 'g-unaudited-stale-audit',
+          round: 1,
+          auditorSessionId: 'aud-stale',
+          backend: 'codex',
+          status: 'approved',
+          createdAt: now - 50_000,
+          settledAt: now - 40_000,
+        },
+      ],
+    });
+    const unauditedSnap = deriveFlow({
+      sessions: [sMet],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [unauditedWithStaleAudit],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+    expect(unauditedSnap.decisions[0]?.goalVerified).toBe(false);
+    expect(unauditedSnap.decisions[0]?.title).toMatch(/^Completed:/);
   });
 });
 
