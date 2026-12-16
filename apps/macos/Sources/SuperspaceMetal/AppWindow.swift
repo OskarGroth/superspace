@@ -7316,15 +7316,21 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Strict capture-origin isolation: a realtime or legacy composer dictation that started
-        // outside Voice Mode MUST NEVER cross into Voice Mode / desktop routing if Voice Mode was
-        // entered mid-commit, and vice versa!
-        if originatedInVoiceMode != state.voiceModeActive {
+        // outside continuous Voice/Pilot Mode MUST NEVER cross into Voice/Pilot routing, and vice versa!
+        let expectsContinuousMode = state.voiceModeActive || state.desktopPilotActive
+        if originatedInVoiceMode != expectsContinuousMode {
             state.markDirty()
             requestRender()
             return
         }
 
         if trimmed.isEmpty {
+            if state.desktopPilotActive {
+                state.desktopPilotLiveText = ""
+                state.markDirty()
+                requestRender()
+                return
+            }
             if state.voiceModeActive {
                 if !state.voiceModeMuted {
                     scheduleVoiceModeAutoResume(delay: 0.25)
@@ -7337,6 +7343,85 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.composerStatusExpiry = state.elapsedTime + 2.5
             state.markDirty()
             requestRender()
+            return
+        }
+
+        // Dedicated Desktop Pilot Mode: handle ALL committed utterances purely via FastCU
+        // (zero Ari Voice Mode interference, zero chat spam, zero TTS!)
+        if state.desktopPilotActive {
+            DesktopFastCUClient.logPilot("commit_received words=\(trimmed)")
+            state.desktopPilotLiveText = ""
+            state.desktopPilotLiveGuess = ""
+            let low = trimmed.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            if low == "exit pilot" || low == "stop pilot" || low == "leave pilot"
+                || DesktopLocalReflexMatcher.match(trimmed) == .emergencyStop {
+                exitDesktopPilotMode()
+                return
+            }
+            for wake in ["ask ari ", "hey ari ", "tell ari "] {
+                if low.hasPrefix(wake) {
+                    let prompt = String(trimmed.dropFirst(wake.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !prompt.isEmpty {
+                        state.composerEditor.setText(prompt, selectEnd: true, recordUndo: true)
+                        _ = submitComposer(fromVoice: true)
+                        state.composerStatusNote = "Sent to Ari"
+                        state.composerStatusExpiry = state.elapsedTime + 2.0
+                        state.markDirty()
+                        requestRender()
+                    }
+                    return
+                }
+            }
+            guard let bridge = desktopBridgeClient else { return }
+            let hostBaseURL = client.baseURL
+            let hostPairingKey = client.currentVerifiedSecret()
+            let imm = currentDesktopSelfImmunitySnapshot()
+            let inspector = bridge.inspector
+            let executor = bridge.executor
+            let deviceId = bridge.deviceId
+            let fastCU = desktopFastCU
+            let pilotGate = desktopLocalMotorContextGate
+            syncLocalMotorContextGate()
+            Task { [weak self] in
+                let outcome = await fastCU.handleCommittedUtterance(
+                    trimmed,
+                    inspector: inspector,
+                    executor: executor,
+                    deviceId: deviceId,
+                    selfImmunity: imm,
+                    hostBaseURL: hostBaseURL,
+                    hostPairingKey: hostPairingKey,
+                    isContextStillCurrent: { pilotGate.isDesktopPilotArmed }
+                )
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.state.desktopPilotActive else { return }
+                    switch outcome {
+                    case .executed(let summary, let elapsedMs, _):
+                        let ms = Int(elapsedMs.rounded())
+                        self.state.composerStatusNote = "⚡ \(summary) · \(ms) ms"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
+                        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                    case .alreadyExecutedMidSpeech(let summary):
+                        self.state.composerStatusNote = "⚡ \(summary)"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 1.8
+                    case .abstainedNone:
+                        break
+                    case .requiresApproval(let reason):
+                        self.state.composerStatusNote = "Confirm required: \(reason)"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                        self.state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
+                        _ = self.submitComposer(fromVoice: true)
+                    case .handoffToFrontier(let remainder, let reason):
+                        DesktopFastCUClient.logPilot("commit_handoff words=\(trimmed) reason=\(reason)")
+                        let label = remainder.isEmpty ? trimmed : remainder
+                        self.state.composerStatusNote = "No control · \"\(label.prefix(26))\""
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
+                    }
+                    self.state.syncAmbientPillSpring()
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
             return
         }
 
@@ -7549,83 +7634,6 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             state.markDirty()
             requestRender()
-            return
-        }
-
-        // Dedicated Desktop Pilot Mode: handle committed utterance purely via FastCU (zero Ari chat spam, zero TTS!)
-        if state.desktopPilotActive {
-            DesktopFastCUClient.logPilot("commit_received words=\(trimmed)")
-            state.desktopPilotLiveText = ""
-            state.desktopPilotLiveGuess = ""
-            let low = trimmed.lowercased()
-            if low == "exit pilot" || low == "stop pilot" || low == "leave pilot"
-                || DesktopLocalReflexMatcher.match(trimmed) == .emergencyStop {
-                exitDesktopPilotMode()
-                return
-            }
-            for wake in ["ask ari ", "hey ari ", "tell ari "] {
-                if low.hasPrefix(wake) {
-                    let prompt = String(trimmed.dropFirst(wake.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !prompt.isEmpty {
-                        state.composerEditor.setText(prompt, selectEnd: true, recordUndo: true)
-                        _ = submitComposer(fromVoice: true)
-                        state.composerStatusNote = "Sent to Ari"
-                        state.composerStatusExpiry = state.elapsedTime + 2.0
-                        state.markDirty()
-                        requestRender()
-                    }
-                    return
-                }
-            }
-            guard let bridge = desktopBridgeClient else { return }
-            let hostBaseURL = client.baseURL
-            let hostPairingKey = client.currentVerifiedSecret()
-            let imm = currentDesktopSelfImmunitySnapshot()
-            let inspector = bridge.inspector
-            let executor = bridge.executor
-            let deviceId = bridge.deviceId
-            let fastCU = desktopFastCU
-            let pilotGate = desktopLocalMotorContextGate
-            syncLocalMotorContextGate()
-            Task { [weak self] in
-                let outcome = await fastCU.handleCommittedUtterance(
-                    trimmed,
-                    inspector: inspector,
-                    executor: executor,
-                    deviceId: deviceId,
-                    selfImmunity: imm,
-                    hostBaseURL: hostBaseURL,
-                    hostPairingKey: hostPairingKey,
-                    isContextStillCurrent: { pilotGate.isDesktopPilotArmed }
-                )
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.state.desktopPilotActive else { return }
-                    switch outcome {
-                    case .executed(let summary, let elapsedMs, _):
-                        let ms = Int(elapsedMs.rounded())
-                        self.state.composerStatusNote = "⚡ \(summary) · \(ms) ms"
-                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
-                        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                    case .alreadyExecutedMidSpeech(let summary):
-                        self.state.composerStatusNote = "⚡ \(summary)"
-                        self.state.composerStatusExpiry = self.state.elapsedTime + 1.8
-                    case .abstainedNone:
-                        break
-                    case .requiresApproval(let reason):
-                        self.state.composerStatusNote = "Confirm required: \(reason)"
-                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
-                        self.state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
-                        _ = self.submitComposer(fromVoice: true)
-                    case .handoffToFrontier(let remainder, _):
-                        let label = remainder.isEmpty ? trimmed : remainder
-                        self.state.composerStatusNote = "No control · \"\(label.prefix(26))\""
-                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
-                    }
-                    self.state.syncAmbientPillSpring()
-                    self.state.markDirty()
-                    self.requestRender()
-                }
-            }
             return
         }
 
