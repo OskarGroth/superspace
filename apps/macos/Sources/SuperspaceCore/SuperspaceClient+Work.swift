@@ -353,6 +353,7 @@ public extension SuperspaceClient {
         objective: String? = nil,
         checkCommand: String? = nil,
         maxTurns: Int? = nil,
+        backend: String? = nil,
         verifyBackend: GoalVerifyBackendChoice = .off,
         createWorktree: Bool = false,
         operationId: String? = nil
@@ -375,6 +376,9 @@ public extension SuperspaceClient {
         }
         if let maxTurns, maxTurns > 0 {
             body["maxTurns"] = maxTurns
+        }
+        if let rawBackend = backend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawBackend.isEmpty {
+            body["backend"] = rawBackend
         }
         if let wire = verifyBackend.wireValue {
             body["verifyBackend"] = wire
@@ -632,6 +636,7 @@ public extension SuperspaceClient {
         objective: String? = nil,
         checkCommand: String? = nil,
         maxTurns: Int? = 10,
+        backend: String? = nil,
         verifyBackend: GoalVerifyBackendChoice = .off,
         createWorktree: Bool = true,
         operationId: String? = nil,
@@ -653,6 +658,7 @@ public extension SuperspaceClient {
             objective: objective,
             checkCommand: checkCommand,
             maxTurns: maxTurns,
+            backend: backend,
             verifyBackend: verifyBackend,
             createWorktree: createWorktree,
             operationId: operationId
@@ -766,22 +772,22 @@ public extension SuperspaceClient {
         expectedSourceOid: String,
         confirmTarget: String,
         expectedHostGen: UInt64? = nil
-    ) async -> (ok: Bool, result: FinishResultModel?, message: String) {
+    ) async -> (ok: Bool, statusCode: Int, result: FinishResultModel?, message: String) {
         guard !sessionId.isEmpty,
               !expectedBaseBranch.isEmpty,
               !expectedBaseOid.isEmpty,
               !expectedSourceOid.isEmpty,
               !confirmTarget.isEmpty else {
-            return (false, nil, "Missing landing confirmation parameters.")
+            return (false, 400, nil, "Missing landing confirmation parameters.")
         }
         let snap = snapshotRequestContextWithHostGen()
         let hostGen = snap.hostGen
         if let expectedHostGen, expectedHostGen != hostGen {
-            return (false, nil, "Host changed before landing branch.")
+            return (false, 0, nil, "Host changed before landing branch.")
         }
         guard let encodedSid = Self.encodePathSegment(sessionId),
               let url = URL(string: "/api/sessions/\(encodedSid)/finish", relativeTo: snap.context.baseURL) else {
-            return (false, nil, "Invalid session identifier.")
+            return (false, 400, nil, "Invalid session identifier.")
         }
         let body: [String: Any] = [
             "expectedBaseBranch": expectedBaseBranch,
@@ -797,13 +803,17 @@ public extension SuperspaceClient {
                 let decoded = try? JSONDecoder().decode(FinishResultModel.self, from: data)
                 await refreshAfterWorkMutation(hostGen: hostGen, refreshSessionsList: false)
                 let branchLabel = decoded?.baseBranch ?? expectedBaseBranch
-                return (true, decoded, "Landed onto \(branchLabel)")
+                return (true, code, decoded, "Landed onto \(branchLabel)")
             }
             let errObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let errMsg = Self.extractWorkError(data: data, decodedError: errObj?["error"] as? String, fallback: "Couldn’t land branch (HTTP \(code))")
-            return (false, nil, errMsg)
+            let errMsg = Self.extractWorkError(
+                data: data,
+                decodedError: errObj?["error"] as? String,
+                fallback: code == 409 ? "Branch state changed — preview refreshed" : "Couldn’t land branch (HTTP \(code))"
+            )
+            return (false, code, nil, errMsg)
         } catch {
-            return (false, nil, "Couldn’t reach host to land branch.")
+            return (false, 0, nil, "Couldn’t reach host to land branch.")
         }
     }
 

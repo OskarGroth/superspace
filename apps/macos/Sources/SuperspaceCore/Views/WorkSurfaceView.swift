@@ -112,6 +112,10 @@ public enum WorkSurfaceView {
         let pal = ctx.pal
         let atlas = ctx.atlas
         var cursorY = startCursorY
+        let viewportMinY = bodyTopY - 8
+        let viewportMaxY = bodyTopY + bodyH + 8
+        state.workRowFramesById.removeAll(keepingCapacity: true)
+        state.workViewportHeightPt = bodyH
 
         func drawY(_ cy: Float) -> Float { bodyTopY + cy - scrollOffset }
 
@@ -263,8 +267,11 @@ public enum WorkSurfaceView {
                     items: group.items,
                     showProjectTag: showProjectTag,
                     x: x,
+                    contentCursorY: cursorY,
                     y: drawY(cursorY),
                     width: width,
+                    viewportMinY: viewportMinY,
+                    viewportMaxY: viewportMaxY,
                     alpha: alpha,
                     clipPx: clipPx,
                     hitClipRect: hitClipRect,
@@ -278,47 +285,49 @@ public enum WorkSurfaceView {
                 let runningCount = max(layout.runningItems.count, snapshot.runningWorkCount)
                 let bandH: Float = 36
                 let bandY = drawY(cursorY)
-                let bandRect = CGRect(x: CGFloat(x), y: CGFloat(bandY), width: CGFloat(width), height: CGFloat(bandH))
-                let hovered = state.hoverPointPt.map { bandRect.contains($0) } ?? false
-                let bandFill = mixColor(
-                    SIMD4<Float>(1, 1, 1, hovered ? 0.060 : 0.034),
-                    SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.056 : 0.032),
-                    pal.light
-                )
-                ctx.addSolidRect(
-                    x: x, y: bandY, w: width, h: bandH,
-                    radius: 10, fill: bandFill,
-                    border: .zero, borderWidth: 0,
-                    opacity: alpha, clipPx: clipPx
-                )
-                let chevron = state.collapseRunningWork ? "▸" : "▾"
-                ctx.drawLine(
-                    chevron,
-                    x: x + 12, y: bandY + 9.5,
-                    role: .medium, sizePt: 13.0,
-                    color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx
-                )
-                let bandTitle = "Running in background (\(runningCount))"
-                ctx.drawLine(
-                    bandTitle,
-                    x: x + 28, y: bandY + 10.0,
-                    role: .medium, sizePt: 12.2,
-                    color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx
-                )
-                let toggleHint = state.collapseRunningWork ? "Show" : "Hide"
-                let hintW = Float(atlas.measureWidth(text: toggleHint, role: .medium, sizePt: 11.2))
-                ctx.drawLine(
-                    toggleHint,
-                    x: x + width - 14 - hintW, y: bandY + 10.8,
-                    role: .medium, sizePt: 11.2,
-                    color: pal.textMuted, opacity: alpha * 0.78, clipPx: clipPx
-                )
-                appendHit(
-                    bandRect,
-                    action: .workSurfaceAction(.toggleCollapseRunning),
-                    label: bandTitle,
-                    semantics: .switchToggle(isOn: !state.collapseRunningWork)
-                )
+                if bandY + bandH >= viewportMinY && bandY <= viewportMaxY {
+                    let bandRect = CGRect(x: CGFloat(x), y: CGFloat(bandY), width: CGFloat(width), height: CGFloat(bandH))
+                    let hovered = state.hoverPointPt.map { bandRect.contains($0) } ?? false
+                    let bandFill = mixColor(
+                        SIMD4<Float>(1, 1, 1, hovered ? 0.060 : 0.034),
+                        SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.056 : 0.032),
+                        pal.light
+                    )
+                    ctx.addSolidRect(
+                        x: x, y: bandY, w: width, h: bandH,
+                        radius: 10, fill: bandFill,
+                        border: .zero, borderWidth: 0,
+                        opacity: alpha, clipPx: clipPx
+                    )
+                    let chevron = state.collapseRunningWork ? "▸" : "▾"
+                    ctx.drawLine(
+                        chevron,
+                        x: x + 12, y: bandY + 9.5,
+                        role: .medium, sizePt: 13.0,
+                        color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx
+                    )
+                    let bandTitle = "Running in background (\(runningCount))"
+                    ctx.drawLine(
+                        bandTitle,
+                        x: x + 28, y: bandY + 10.0,
+                        role: .medium, sizePt: 12.2,
+                        color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx
+                    )
+                    let toggleHint = state.collapseRunningWork ? "Show" : "Hide"
+                    let hintW = Float(atlas.measureWidth(text: toggleHint, role: .medium, sizePt: 11.2))
+                    ctx.drawLine(
+                        toggleHint,
+                        x: x + width - 14 - hintW, y: bandY + 10.8,
+                        role: .medium, sizePt: 11.2,
+                        color: pal.textMuted, opacity: alpha * 0.78, clipPx: clipPx
+                    )
+                    appendHit(
+                        bandRect,
+                        action: .workSurfaceAction(.toggleCollapseRunning),
+                        label: bandTitle,
+                        semantics: .switchToggle(isOn: !state.collapseRunningWork)
+                    )
+                }
                 cursorY += bandH + 6
 
                 if !state.collapseRunningWork {
@@ -329,8 +338,11 @@ public enum WorkSurfaceView {
                             item: item,
                             showProjectTag: showProjectTag,
                             x: x,
+                            contentCursorY: cursorY,
                             y: drawY(cursorY),
                             width: width,
+                            viewportMinY: viewportMinY,
+                            viewportMaxY: viewportMaxY,
                             alpha: alpha,
                             clipPx: clipPx,
                             hitClipRect: hitClipRect,
@@ -351,8 +363,11 @@ public enum WorkSurfaceView {
                     items: layout.doneItems,
                     showProjectTag: showProjectTag,
                     x: x,
+                    contentCursorY: cursorY,
                     y: drawY(cursorY),
                     width: width,
+                    viewportMinY: viewportMinY,
+                    viewportMaxY: viewportMaxY,
                     alpha: alpha * 0.88,
                     clipPx: clipPx,
                     hitClipRect: hitClipRect,
@@ -371,6 +386,8 @@ public enum WorkSurfaceView {
                 x: x,
                 y: drawY(cursorY),
                 width: width,
+                viewportMinY: viewportMinY,
+                viewportMaxY: viewportMaxY,
                 alpha: alpha,
                 clipPx: clipPx,
                 hitClipRect: hitClipRect,
@@ -474,7 +491,7 @@ public enum WorkSurfaceView {
         )
 
         let clippedWell = wellRect.intersection(hitClipRect)
-        if !clippedWell.isNull && clippedWell.height >= 12 {
+        if !state.workQuickCaptureSubmitting && !clippedWell.isNull && clippedWell.height >= 12 {
             ctx.secondaryTextFields.append(RenderedSecondaryTextField(
                 id: .workQuickCapture,
                 kind: .standard,
@@ -492,11 +509,26 @@ public enum WorkSurfaceView {
             ))
         }
 
-        // Register focus hit region before the Add CTA so the CTA takes hit precedence
-        appendHit(wellRect, action: .workSurfaceAction(.focusQuickCapture), label: "Add work")
+        // Register focus hit region before the Add CTA (disabled while submitting so iOS/macOS cannot edit mid-flight)
+        if !state.workQuickCaptureSubmitting {
+            appendHit(wellRect, action: .workSurfaceAction(.focusQuickCapture), label: "Add work")
+        }
 
+        let utf16Count = trimmed.utf16.count
+        let exceedsUTF16Limit = utf16Count > WorkspaceState.maxQuickCaptureUTF16Length
+        let inlineError: String? = {
+            if exceedsUTF16Limit {
+                return "Title must be \(WorkspaceState.maxQuickCaptureUTF16Length) characters or fewer (\(utf16Count)/\(WorkspaceState.maxQuickCaptureUTF16Length))."
+            }
+            if let err = state.workQuickCaptureError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                return err
+            }
+            return nil
+        }()
+
+        var totalH = wellH
         if showOptions {
-            let canSubmit = !trimmed.isEmpty && !state.workQuickCaptureSubmitting
+            let canSubmit = !trimmed.isEmpty && !exceedsUTF16Limit && !state.workQuickCaptureSubmitting
             let addLabel = state.workQuickCaptureSubmitting ? "…" : "Add"
             let addRect = UIPrimitives.drawPrimaryButton(
                 ctx: ctx,
@@ -528,7 +560,8 @@ public enum WorkSurfaceView {
                 goalChip,
                 action: .workSurfaceAction(.toggleQuickCaptureStartGoal),
                 label: "Run as Goal",
-                semantics: .switchToggle(isOn: state.workQuickCaptureStartGoal)
+                semantics: .switchToggle(isOn: state.workQuickCaptureStartGoal),
+                isEnabled: !state.workQuickCaptureSubmitting
             )
             px += Float(goalChip.width) + 6
 
@@ -546,12 +579,21 @@ public enum WorkSurfaceView {
                 wtChip,
                 action: .workSurfaceAction(.toggleQuickCaptureWorktree),
                 label: "Isolated Worktree",
-                semantics: .switchToggle(isOn: state.workQuickCaptureCreateWorktree)
+                semantics: .switchToggle(isOn: state.workQuickCaptureCreateWorktree),
+                isEnabled: !state.workQuickCaptureSubmitting
             )
-            return wellH + 8 + 24
+            totalH = wellH + 8 + 24
         }
 
-        return wellH
+        if let errText = inlineError {
+            let errY = y + totalH + 6
+            let fitErr = ctx.atlas.truncateSingleLine(text: errText, role: .medium, sizePt: 11.2, maxWidthPt: CGFloat(max(60, width - 8)))
+            let errInk = mixColor(SIMD4<Float>(0.98, 0.54, 0.56, 0.96), pal.badRose, pal.light)
+            ctx.drawLine(fitErr, x: x + 4, y: errY, role: .medium, sizePt: 11.2, color: errInk, opacity: alpha * 0.96, clipPx: clipPx)
+            totalH += 22
+        }
+
+        return totalH
     }
 
     // MARK: - Group Section & Quiet Status Rows
@@ -564,8 +606,11 @@ public enum WorkSurfaceView {
         items: [FlowWorkItemModel],
         showProjectTag: Bool,
         x: Float,
+        contentCursorY: Float,
         y: Float,
         width: Float,
+        viewportMinY: Float,
+        viewportMaxY: Float,
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
@@ -574,51 +619,57 @@ public enum WorkSurfaceView {
         let pal = ctx.pal
         let atlas = ctx.atlas
         var cy = y
+        var localContentY = contentCursorY
 
-        // Calm sentence-case group heading + quiet count (zero ALL-CAPS, zero loud pill)
-        UIPrimitives.drawFieldLabel(
-            ctx: ctx,
-            text: title,
-            x: x + 4,
-            y: cy,
-            opacity: alpha * 0.92,
-            clipPx: clipPx
-        )
-        let titleW = Float(atlas.measureWidth(text: title, role: .medium, sizePt: 11.5))
-        ctx.drawLine(
-            "\(count)",
-            x: x + 4 + titleW + 7,
-            y: cy + 0.3,
-            role: .regular,
-            sizePt: 11.2,
-            color: pal.textMuted,
-            opacity: alpha * 0.68,
-            clipPx: clipPx
-        )
-        cy += 20
-
-        // Whisper hairline separating group heading from open-canvas rows
-        ctx.addSolidRect(
-            x: x + 4, y: cy, w: max(0, width - 8), h: 0.5,
-            radius: 0, fill: pal.hairlineColor,
-            opacity: alpha * 0.85, clipPx: clipPx
-        )
-        cy += 5
+        // Viewport-cull group header & hairline when offscreen
+        if cy + 25 >= viewportMinY && cy <= viewportMaxY {
+            UIPrimitives.drawFieldLabel(
+                ctx: ctx,
+                text: title,
+                x: x + 4,
+                y: cy,
+                opacity: alpha * 0.92,
+                clipPx: clipPx
+            )
+            let titleW = Float(atlas.measureWidth(text: title, role: .medium, sizePt: 11.5))
+            ctx.drawLine(
+                "\(count)",
+                x: x + 4 + titleW + 7,
+                y: cy + 0.3,
+                role: .regular,
+                sizePt: 11.2,
+                color: pal.textMuted,
+                opacity: alpha * 0.68,
+                clipPx: clipPx
+            )
+            ctx.addSolidRect(
+                x: x + 4, y: cy + 20, w: max(0, width - 8), h: 0.5,
+                radius: 0, fill: pal.hairlineColor,
+                opacity: alpha * 0.85, clipPx: clipPx
+            )
+        }
+        cy += 25
+        localContentY += 25
 
         for item in items {
-            cy += renderWorkItemAndSubItems(
+            let itemH = renderWorkItemAndSubItems(
                 ctx: ctx,
                 state: state,
                 item: item,
                 showProjectTag: showProjectTag,
                 x: x,
+                contentCursorY: localContentY,
                 y: cy,
                 width: width,
+                viewportMinY: viewportMinY,
+                viewportMaxY: viewportMaxY,
                 alpha: alpha,
                 clipPx: clipPx,
                 hitClipRect: hitClipRect,
                 canHit: canHit
             )
+            cy += itemH
+            localContentY += itemH
         }
 
         return cy - y
@@ -630,50 +681,64 @@ public enum WorkSurfaceView {
         item: FlowWorkItemModel,
         showProjectTag: Bool,
         x: Float,
+        contentCursorY: Float,
         y: Float,
         width: Float,
+        viewportMinY: Float,
+        viewportMaxY: Float,
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
         canHit: Bool
     ) -> Float {
         var cy = y
-        cy += renderSingleWorkRow(
+        var localContentY = contentCursorY
+        let parentH = renderSingleWorkRow(
             ctx: ctx,
             state: state,
             item: item,
             isSubItem: false,
             showProjectTag: showProjectTag,
             x: x,
+            contentCursorY: localContentY,
             y: cy,
             width: width,
+            viewportMinY: viewportMinY,
+            viewportMaxY: viewportMaxY,
             alpha: alpha,
             clipPx: clipPx,
             hitClipRect: hitClipRect,
             canHit: canHit
         )
+        cy += parentH
+        localContentY += parentH
 
         if !item.subItems.isEmpty {
             let guideStartY = cy + 2
             let subIndent: Float = 24
             for sub in item.subItems {
-                cy += renderSingleWorkRow(
+                let subH = renderSingleWorkRow(
                     ctx: ctx,
                     state: state,
                     item: sub,
                     isSubItem: true,
                     showProjectTag: false,
                     x: x + subIndent,
+                    contentCursorY: localContentY,
                     y: cy,
                     width: max(80, width - subIndent),
+                    viewportMinY: viewportMinY,
+                    viewportMaxY: viewportMaxY,
                     alpha: alpha * 0.94,
                     clipPx: clipPx,
                     hitClipRect: hitClipRect,
                     canHit: canHit
                 )
+                cy += subH
+                localContentY += subH
             }
             let guideH = max(0, cy - guideStartY - 6)
-            if guideH > 4 {
+            if guideH > 4 && guideStartY + guideH >= viewportMinY && guideStartY <= viewportMaxY {
                 ctx.addSolidRect(
                     x: x + 15.5,
                     y: guideStartY,
@@ -697,16 +762,26 @@ public enum WorkSurfaceView {
         isSubItem: Bool,
         showProjectTag: Bool,
         x: Float,
+        contentCursorY: Float,
         y: Float,
         width: Float,
+        viewportMinY: Float,
+        viewportMaxY: Float,
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
         canHit: Bool
     ) -> Float {
+        let rowH: Float = isSubItem ? 34 : 42
+        // Record exact content-space Y span BEFORE viewport culling so J/K auto-reveal scrolls cleanly to offscreen rows
+        state.workRowFramesById[item.id] = (minY: contentCursorY, maxY: contentCursorY + rowH)
+        // Strict viewport culling BEFORE any text shaping, truncation, or glyph emission!
+        if y + rowH < viewportMinY || y > viewportMaxY {
+            return rowH
+        }
+
         let pal = ctx.pal
         let atlas = ctx.atlas
-        let rowH: Float = isSubItem ? 34 : 42
         let rowRect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(rowH))
         let isSelected = (state.selectedWorkId == item.id)
         let isHovered = state.hoverPointPt.map { rowRect.contains($0) } ?? false
@@ -853,6 +928,8 @@ public enum WorkSurfaceView {
         x: Float,
         y: Float,
         width: Float,
+        viewportMinY: Float,
+        viewportMaxY: Float,
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
@@ -877,52 +954,60 @@ public enum WorkSurfaceView {
         }
 
         let bandH: Float = 36
-        let bandRect = CGRect(x: CGFloat(x), y: CGFloat(cy), width: CGFloat(width), height: CGFloat(bandH))
-        let hovered = state.hoverPointPt.map { bandRect.contains($0) } ?? false
-        let bandFill = mixColor(
-            SIMD4<Float>(1, 1, 1, hovered ? 0.056 : 0.030),
-            SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.052 : 0.028),
-            pal.light
-        )
-        ctx.addSolidRect(
-            x: x, y: cy, w: width, h: bandH,
-            radius: 10, fill: bandFill,
-            border: .zero, borderWidth: 0,
-            opacity: alpha, clipPx: clipPx
-        )
-        let chevron = state.workUnlinkedSessionsExpanded ? "▾" : "▸"
-        ctx.drawLine(
-            chevron,
-            x: x + 12, y: cy + 9.5,
-            role: .medium, sizePt: 13.0,
-            color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx
-        )
-        let title = "Other active sessions (\(sessions.count))"
-        ctx.drawLine(
-            title,
-            x: x + 28, y: cy + 10.0,
-            role: .medium, sizePt: 12.2,
-            color: pal.textSecondary, opacity: alpha * 0.90, clipPx: clipPx
-        )
-        let unlinkedHint = state.workUnlinkedSessionsExpanded ? "Hide" : "Show"
-        let unlinkedHintW = Float(atlas.measureWidth(text: unlinkedHint, role: .medium, sizePt: 11.2))
-        ctx.drawLine(
-            unlinkedHint,
-            x: x + width - 14 - unlinkedHintW, y: cy + 10.8,
-            role: .medium, sizePt: 11.2,
-            color: pal.textMuted, opacity: alpha * 0.82, clipPx: clipPx
-        )
-        appendHit(
-            bandRect,
-            action: .workSurfaceAction(.toggleUnlinkedSessions),
-            label: title,
-            semantics: .switchToggle(isOn: state.workUnlinkedSessionsExpanded)
-        )
+        if cy + bandH >= viewportMinY && cy <= viewportMaxY {
+            let bandRect = CGRect(x: CGFloat(x), y: CGFloat(cy), width: CGFloat(width), height: CGFloat(bandH))
+            let hovered = state.hoverPointPt.map { bandRect.contains($0) } ?? false
+            let bandFill = mixColor(
+                SIMD4<Float>(1, 1, 1, hovered ? 0.056 : 0.030),
+                SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.052 : 0.028),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: x, y: cy, w: width, h: bandH,
+                radius: 10, fill: bandFill,
+                border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clipPx
+            )
+            let chevron = state.workUnlinkedSessionsExpanded ? "▾" : "▸"
+            ctx.drawLine(
+                chevron,
+                x: x + 12, y: cy + 9.5,
+                role: .medium, sizePt: 13.0,
+                color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx
+            )
+            let title = "Other active sessions (\(sessions.count))"
+            ctx.drawLine(
+                title,
+                x: x + 28, y: cy + 10.0,
+                role: .medium, sizePt: 12.2,
+                color: pal.textSecondary, opacity: alpha * 0.90, clipPx: clipPx
+            )
+            let unlinkedHint = state.workUnlinkedSessionsExpanded ? "Hide" : "Show"
+            let unlinkedHintW = Float(atlas.measureWidth(text: unlinkedHint, role: .medium, sizePt: 11.2))
+            ctx.drawLine(
+                unlinkedHint,
+                x: x + width - 14 - unlinkedHintW, y: cy + 10.8,
+                role: .medium, sizePt: 11.2,
+                color: pal.textMuted, opacity: alpha * 0.82, clipPx: clipPx
+            )
+            appendHit(
+                bandRect,
+                action: .workSurfaceAction(.toggleUnlinkedSessions),
+                label: title,
+                semantics: .switchToggle(isOn: state.workUnlinkedSessionsExpanded)
+            )
+        }
         cy += bandH + 6
 
         if state.workUnlinkedSessionsExpanded {
             let rowH: Float = 46
             for sess in sessions {
+                let errMsg = state.workErrorsById[sess.sessionId]
+                let effRowH: Float = (errMsg != nil) ? 62 : rowH
+                if cy + effRowH < viewportMinY || cy > viewportMaxY {
+                    cy += effRowH
+                    continue
+                }
                 let busy = state.workActionInFlightIds.contains(sess.sessionId)
                 let promoteLabel = busy ? "Promoting…" : "Promote to Work"
                 let promoteW = max(106, Float(atlas.measureWidth(text: promoteLabel, role: .medium, sizePt: 11.5)) + 18)
@@ -952,6 +1037,11 @@ public enum WorkSurfaceView {
                     role: .regular, sizePt: 11.0,
                     color: pal.textMuted, opacity: alpha * 0.80, clipPx: clipPx
                 )
+                if let errMsg {
+                    let errInk = mixColor(SIMD4<Float>(0.98, 0.54, 0.56, 0.96), pal.badRose, pal.light)
+                    let fitErr = atlas.truncateSingleLine(text: errMsg, role: .medium, sizePt: 10.8, maxWidthPt: CGFloat(max(60, width - 28)))
+                    ctx.drawLine(fitErr, x: textX, y: cy + 43, role: .medium, sizePt: 10.8, color: errInk, opacity: alpha * 0.95, clipPx: clipPx)
+                }
 
                 let pRect = UIPrimitives.drawQuietButton(
                     ctx: ctx,
@@ -987,7 +1077,7 @@ public enum WorkSurfaceView {
                 )
                 appendHit(oRect, action: .selectSession(sess.sessionId), label: "Open \(sess.title)")
 
-                cy += rowH
+                cy += effRowH
             }
         }
 

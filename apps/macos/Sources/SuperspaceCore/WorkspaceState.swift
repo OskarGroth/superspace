@@ -1857,6 +1857,26 @@ public enum WorkSurfaceHitAction: Equatable, Sendable {
     case cancelLandWorktree
     case toggleDetailExecutionHistory
     case promoteUnlinkedSession(sessionId: String, title: String)
+    case openWorkBranchDiffs(sessionId: String)
+    case dismissWorkError(workId: String)
+
+    /// True for state-mutating actions that must ignore rapid double-clicks (`clickCount > 1`)
+    /// so a fast completion never immediately reverses the user's intent.
+    public var isMutatingAction: Bool {
+        switch self {
+        case .submitQuickCapture,
+             .markWorkDone,
+             .reopenWorkItem,
+             .snoozeWorkItem,
+             .unsnoozeWorkItem,
+             .archiveWorkItem,
+             .confirmLandWorktree,
+             .promoteUnlinkedSession:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 /// Primary single-surface postures shown in the compact phone header switcher (`W < 680pt`).
@@ -3075,9 +3095,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public var councilLaunchingSessionIds: Set<String> = []
 
     // Canonical Work Surface & Proof-First Work Detail state (stable `workId` cursor, never session IDs!)
+    public static let maxQuickCaptureUTF16Length: Int = 160
     public var workGroupingMode: WorkGroupingMode = .status
     public var workShowDone: Bool = false
-    /// Cached `/api/work?includeDone=1` items when `workShowDone` is toggled on.
+    /// Cached `/api/work?includeDone=1` items used strictly to supplement done items when `workShowDone` is toggled on (never freezes live Flow items!).
     public var workItemsWithDone: [FlowWorkItemModel]? = nil
     /// Invisible Entropy Control: actively running background work collapses into a calm band by default.
     public var collapseRunningWork: Bool = true
@@ -3089,6 +3110,12 @@ public final class WorkspaceState: @unchecked Sendable {
     public var activeWorkDetailId: String? = nil
     /// Saved list scroll offset restored cleanly when returning from `WorkDetailView` (`Esc` or `← Work`).
     public var workDetailSavedScrollY: Double = 0
+    /// Saved Work list selection & scroll offset captured when entering Space Proof Peek and restored on `Esc`.
+    public var flowPeekSavedWorkId: String? = nil
+    public var flowPeekSavedScrollY: Double? = nil
+    /// Rendered Work row content-space Y spans (`workId -> (minY, maxY)`) and visible viewport height for J/K auto-reveal scrolling.
+    public var workRowFramesById: [String: (minY: Float, maxY: Float)] = [:]
+    public var workViewportHeightPt: Float = 0
     /// Execution History section inside `WorkDetailView` (collapsed by default).
     public var workDetailExecutionExpanded: Bool = false
     /// Guarded fast-forward worktree landing state inside `WorkDetailView`.
@@ -3097,22 +3124,76 @@ public final class WorkspaceState: @unchecked Sendable {
     public var workDetailFinishConfirmOpen: Bool = false
     public var workDetailFinishLoading: Bool = false
     public var workDetailLandingInFlight: Bool = false
+    /// Monotonic generation counter invalidating stale `GET /finish/preview` callbacks across cancel/reopen/close/host switch.
+    public var workLandPreviewRequestGen: UInt64 = 0
     /// In-flight mutation guard keyed by `workId` or unlinked `sessionId`.
     public var workActionInFlightIds: Set<String> = []
+    /// Post-settle double-click reversal guard (`workId -> elapsedTime deadline`).
+    public var workActionCooldownUntilById: [String: Double] = [:]
+    /// Per-item scoped error messages (`workId` or unlinked `sessionId` -> error message) so errors never leak across items.
+    public var workErrorsById: [String: String] = [:]
     /// 1-line Quick Capture inline editor (`+ Add work…`) inside `WorkSurfaceView`.
     public var workQuickCaptureEditor = TextEditorState()
     public var workQuickCaptureFocused: Bool = false
     public var workQuickCaptureStartGoal: Bool = false
     public var workQuickCaptureCreateWorktree: Bool = false
     public var workQuickCaptureSubmitting: Bool = false
+    /// Stable per-draft idempotency key (`operationId`) reused on network retry until draft succeeds or changes.
+    public var pendingQuickCaptureOperationId: String? = nil
+    public var pendingQuickCaptureSignature: String? = nil
+    /// Inline Quick Capture validation/submission error (scoped strictly to the capture bar).
+    public var workQuickCaptureError: String? = nil
     public var workQuickCaptureText: String {
         get { workQuickCaptureEditor.text }
         set {
             let clean = TextEditorState.sanitizeSingleLine(newValue, stripNewlines: true)
             if clean != workQuickCaptureEditor.text {
                 workQuickCaptureEditor.setText(clean, selectEnd: true, recordUndo: false)
+                invalidateQuickCaptureOperation()
             }
         }
+    }
+
+    public var workQuickCaptureExceedsUTF16Limit: Bool {
+        workQuickCaptureText.trimmingCharacters(in: .whitespacesAndNewlines).utf16.count > Self.maxQuickCaptureUTF16Length
+    }
+
+    public func invalidateQuickCaptureOperation() {
+        pendingQuickCaptureOperationId = nil
+        pendingQuickCaptureSignature = nil
+        workQuickCaptureError = nil
+    }
+
+    /// Resets all Work Ledger UI, draft, mutation, and preview state cleanly on host switch (zero cross-host leakage).
+    public func resetWorkStateForHostSwitch() {
+        workItemsWithDone = nil
+        workShowDone = false
+        collapseRunningWork = true
+        workUnlinkedSessionsExpanded = false
+        selectedWorkId = nil
+        activeWorkDetailId = nil
+        workDetailSavedScrollY = 0
+        flowPeekSavedWorkId = nil
+        flowPeekSavedScrollY = nil
+        workRowFramesById.removeAll()
+        workDetailExecutionExpanded = false
+        workLandPreviewRequestGen &+= 1
+        workDetailFinishPreviewWorkId = nil
+        workDetailFinishPreview = nil
+        workDetailFinishConfirmOpen = false
+        workDetailFinishLoading = false
+        workDetailLandingInFlight = false
+        workActionInFlightIds.removeAll()
+        workActionCooldownUntilById.removeAll()
+        workErrorsById.removeAll()
+        workQuickCaptureEditor.reset(text: "")
+        workQuickCaptureFocused = false
+        workQuickCaptureStartGoal = false
+        workQuickCaptureCreateWorktree = false
+        workQuickCaptureSubmitting = false
+        pendingQuickCaptureOperationId = nil
+        pendingQuickCaptureSignature = nil
+        workQuickCaptureError = nil
     }
 
     // Native Two-Step Digest-Bound Forward Review Confirmation Bar state
@@ -6569,12 +6650,26 @@ public final class WorkspaceState: @unchecked Sendable {
         return 6
     }
 
-    /// Canonical list of top-level Work Ledger items for rendering & navigation, merging done items when `workShowDone` is ON.
+    /// Canonical list of top-level Work Ledger items for rendering & navigation.
+    /// Live `snapshot.workItems` ALWAYS wins for active/updated items so Show Done never freezes live data;
+    /// cached `/api/work?includeDone=1` items only supplement additional terminal items not present in `snapshot.workItems`.
     public func effectiveWorkItems(in snapshot: FlowSnapshotModel) -> [FlowWorkItemModel] {
-        if workShowDone, let withDone = workItemsWithDone, !withDone.isEmpty {
-            return withDone
+        guard workShowDone, let withDone = workItemsWithDone, !withDone.isEmpty else {
+            return snapshot.workItems
         }
-        return snapshot.workItems
+        var liveIds = Set<String>()
+        for item in snapshot.workItems {
+            liveIds.insert(item.id)
+            for sub in item.subItems {
+                liveIds.insert(sub.id)
+            }
+        }
+        var merged = snapshot.workItems
+        for cached in withDone {
+            guard Self.isTerminalWorkItem(cached), !liveIds.contains(cached.id) else { continue }
+            merged.append(cached)
+        }
+        return merged
     }
 
     /// Finds a work item by stable `workId` across both top-level items and nested 1-level `subItems`.
@@ -6586,32 +6681,37 @@ public final class WorkspaceState: @unchecked Sendable {
                 return sub
             }
         }
-        // Also search snapshot.workItems in case workItemsWithDone lagged behind a fresh snapshot
-        for item in snapshot.workItems {
-            if item.id == id { return item }
-            if let sub = item.subItems.first(where: { $0.id == id }) {
-                return sub
-            }
-        }
         return nil
     }
 
     /// Computes canonical display groups (`Status | Project`), collapsed running band, and optional Done group.
+    /// Matches `server/flow.ts:974-998`: when `workShowDone == false` and a terminal parent has unfinished children,
+    /// those unfinished children are promoted to top-level rows so open work is never hidden.
     public func buildWorkProjectionLayout(in snapshot: FlowSnapshotModel) -> WorkProjectionLayout {
         let allItems = effectiveWorkItems(in: snapshot)
         var runningItems: [FlowWorkItemModel] = []
         var doneItems: [FlowWorkItemModel] = []
         var foregroundItems: [FlowWorkItemModel] = []
 
+        func classifyActiveItem(_ item: FlowWorkItemModel) {
+            if Self.isBackgroundRunningWorkItem(item) {
+                runningItems.append(item)
+            } else {
+                foregroundItems.append(item)
+            }
+        }
+
         for item in allItems {
             if Self.isTerminalWorkItem(item) {
                 if workShowDone {
                     doneItems.append(item)
+                } else {
+                    for child in item.subItems where !Self.isTerminalWorkItem(child) {
+                        classifyActiveItem(child)
+                    }
                 }
-            } else if Self.isBackgroundRunningWorkItem(item) {
-                runningItems.append(item)
             } else {
-                foregroundItems.append(item)
+                classifyActiveItem(item)
             }
         }
 

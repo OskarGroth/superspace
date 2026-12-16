@@ -256,13 +256,22 @@ public enum WorkDetailView {
                     UIPrimitives.drawSettingsRowDivider(ctx: ctx, x: x, y: ry, w: width, insetX: 14, opacity: alpha, clipPx: clipPx)
                 }
                 let kindTag = proofKindLabel(p.rawKind)
-                let peekBtnLabel = p.proofRef != nil ? "Peek" : nil
-                let peekW: Float = peekBtnLabel != nil ? 62 : 0
-                let openSessionBtn = (p.rawKind == "uncommittedChanges" || p.rawKind == "commits") && (p.sessionId?.isEmpty == false)
-                let openDiffW: Float = openSessionBtn ? 78 : 0
-                let totalBtnW = peekW + (openSessionBtn && peekW > 0 ? 6 : 0) + openDiffW
+                let isPRProof = (p.rawKind == "pullRequest")
+                let prURL = isPRProof ? p.proofRef?.url : nil
+                let isCommitProof = (p.rawKind == "commits")
+                let isWorkingDiffProof = (p.rawKind == "uncommittedChanges")
+
+                let primaryBtnLabel: String? = isPRProof
+                    ? (prURL != nil ? "Open PR" : nil)
+                    : (p.proofRef != nil ? "Peek" : nil)
+                let primaryBtnW: Float = primaryBtnLabel.map {
+                    max(62, Float(atlas.measureWidth(text: $0, role: .medium, sizePt: 11.6)) + 20)
+                } ?? 0
+                let openDiffBtn = (isWorkingDiffProof || isCommitProof) && (p.sessionId?.isEmpty == false)
+                let openDiffW: Float = openDiffBtn ? 78 : 0
+                let totalBtnW = primaryBtnW + (openDiffBtn && primaryBtnW > 0 ? 6 : 0) + openDiffW
                 let textX = x + 14
-                let textMaxW = CGFloat(max(60, width - 28 - totalBtnW - 10))
+                let textMaxW = CGFloat(max(44, width - 28 - totalBtnW - 10))
 
                 let fitLabel = atlas.truncateSingleLine(
                     text: p.label.isEmpty ? kindTag : p.label,
@@ -284,19 +293,30 @@ public enum WorkDetailView {
                 )
 
                 var bx = x + width - 12 - totalBtnW
-                if let ref = p.proofRef, let label = peekBtnLabel {
-                    let pRect = CGRect(x: CGFloat(bx), y: CGFloat(ry + 10), width: CGFloat(peekW), height: 26)
+                if isPRProof, let urlStr = prURL, let label = primaryBtnLabel {
+                    let pRect = CGRect(x: CGFloat(bx), y: CGFloat(ry + 10), width: CGFloat(primaryBtnW), height: 26)
                     let hovered = state.hoverPointPt.map { pRect.contains($0) } ?? false
                     _ = UIPrimitives.drawQuietButton(
                         ctx: ctx, label: label,
-                        x: bx, y: ry + 10, w: peekW, h: 26,
+                        x: bx, y: ry + 10, w: primaryBtnW, h: 26,
+                        tone: .neutral, hovered: hovered,
+                        opacity: alpha, fontSizePt: 11.6, clipPx: clipPx
+                    )
+                    appendHit(pRect, action: .openURL(urlStr), label: "Open pull request \(p.label)")
+                    bx += primaryBtnW + 6
+                } else if !isPRProof, let ref = p.proofRef, let label = primaryBtnLabel {
+                    let pRect = CGRect(x: CGFloat(bx), y: CGFloat(ry + 10), width: CGFloat(primaryBtnW), height: 26)
+                    let hovered = state.hoverPointPt.map { pRect.contains($0) } ?? false
+                    _ = UIPrimitives.drawQuietButton(
+                        ctx: ctx, label: label,
+                        x: bx, y: ry + 10, w: primaryBtnW, h: 26,
                         tone: .neutral, hovered: hovered,
                         opacity: alpha, fontSizePt: 11.6, clipPx: clipPx
                     )
                     appendHit(pRect, action: .workSurfaceAction(.peekWorkProof(workId: item.id, proof: ref)), label: "Peek \(p.label)")
-                    bx += peekW + 6
+                    bx += primaryBtnW + 6
                 }
-                if openSessionBtn, let sid = p.sessionId {
+                if openDiffBtn, let sid = p.sessionId {
                     let dRect = CGRect(x: CGFloat(bx), y: CGFloat(ry + 10), width: CGFloat(openDiffW), height: 26)
                     let hovered = state.hoverPointPt.map { dRect.contains($0) } ?? false
                     _ = UIPrimitives.drawQuietButton(
@@ -305,7 +325,10 @@ public enum WorkDetailView {
                         tone: .subtle, hovered: hovered,
                         opacity: alpha, fontSizePt: 11.6, clipPx: clipPx
                     )
-                    appendHit(dRect, action: .openFlowGoalDiffs(sessionId: sid), label: "Open Diffs for \(item.title)")
+                    let diffAction: HitAction = isCommitProof
+                        ? .workSurfaceAction(.openWorkBranchDiffs(sessionId: sid))
+                        : .openFlowGoalDiffs(sessionId: sid)
+                    appendHit(dRect, action: diffAction, label: "Open Diffs for \(item.title)")
                 }
             }
             cursorY += groupH + 14
@@ -341,7 +364,31 @@ public enum WorkDetailView {
             hitClipRect: hitClipRect,
             canHit: canHit
         )
-        cursorY += 12
+        cursorY += 10
+
+        // 1C-err. Per-item scoped error banner (never leaks to other work items!)
+        if let errMsg = state.workErrorsById[item.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !errMsg.isEmpty {
+            let errInnerW = max(60, width - 52)
+            let errLines = atlas.wrapLines(text: errMsg, role: .medium, sizePt: 11.6, maxWidthPt: CGFloat(errInnerW), maxLines: 3)
+            let errH: Float = max(32, 16 + Float(errLines.count) * 16.0)
+            let ey = drawY(cursorY)
+            let errFill = mixColor(
+                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14),
+                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.10),
+                pal.light
+            )
+            let errInk = mixColor(SIMD4<Float>(0.98, 0.56, 0.58, 0.98), pal.badRose, pal.light)
+            ctx.addSolidRect(x: x, y: ey, w: width, h: errH, radius: 10, fill: errFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
+            var lty = ey + 8
+            for ln in errLines {
+                ctx.drawLine(ln, x: x + 12, y: lty, role: .medium, sizePt: 11.6, color: errInk, opacity: alpha * 0.96, clipPx: clipPx)
+                lty += 16.0
+            }
+            let closeBtnRect = CGRect(x: CGFloat(x + width - 30), y: CGFloat(ey + (errH - 22) * 0.5), width: 22, height: 22)
+            ctx.drawLine("×", x: x + width - 23, y: ey + (errH - 16) * 0.5, role: .medium, sizePt: 13.5, color: errInk, opacity: alpha * 0.85, clipPx: clipPx)
+            appendHit(closeBtnRect, action: .workSurfaceAction(.dismissWorkError(workId: item.id)), label: "Dismiss error")
+            cursorY += errH + 10
+        }
 
         // 1D. Guarded Land-to-Branch confirmation strip (when requested for an unlanded worktree)
         if state.workDetailFinishConfirmOpen && state.workDetailFinishPreviewWorkId == item.id,
@@ -454,11 +501,11 @@ public enum WorkDetailView {
         if !hasDiffKind, item.hasUnlandedWorktree == true, let sid = item.sessionId, !sid.isEmpty {
             let wtName = item.worktreePath.map { ($0 as NSString).lastPathComponent } ?? "worktree"
             out.insert(DisplayProof(
-                rawKind: "uncommittedChanges",
+                rawKind: "commits",
                 label: "Worktree branch changes",
                 detail: wtName,
                 sessionId: sid,
-                proofRef: FlowProofRefModel(kind: .diffs, label: "Worktree diff", sessionId: sid)
+                proofRef: FlowProofRefModel(kind: .branchDiffs, label: "Branch diff", sessionId: sid)
             ), at: 0)
         }
         if out.isEmpty, let direct = item.proof {
@@ -775,7 +822,13 @@ public enum WorkDetailView {
         }
 
         let lines = atlas.wrapLines(text: summary, role: .regular, sizePt: 12.0, maxWidthPt: CGFloat(innerW), maxLines: 3)
-        let cardH: Float = 24 + Float(max(1, lines.count)) * 17.0 + 38
+        let confirmLabel = state.workDetailLandingInFlight ? "Landing…" : "Confirm Land"
+        let confirmW = canConfirm ? min(innerW, max(106, Float(atlas.measureWidth(text: confirmLabel, role: .semibold, sizePt: 12.0)) + 24)) : 0
+        let cancelLabel = canConfirm ? "Cancel" : "Dismiss"
+        let cancelW: Float = min(innerW, 72)
+        let btnsWrap = canConfirm && (confirmW + 8 + cancelW > innerW)
+        let btnsH: Float = btnsWrap ? (28 + 6 + 28) : 28
+        let cardH: Float = 24 + Float(max(1, lines.count)) * 17.0 + 10 + btnsH
         UIPrimitives.drawSettingsGroup(ctx: ctx, x: x, y: y, w: width, h: cardH, radius: 12, opacity: alpha, clipPx: clipPx)
 
         var cy = y + 12
@@ -786,22 +839,24 @@ public enum WorkDetailView {
         cy += 10
 
         var bx = x + padX
+        var by = cy
         if canConfirm {
-            let confirmLabel = state.workDetailLandingInFlight ? "Landing…" : "Confirm Land"
-            let cw = max(106, Float(atlas.measureWidth(text: confirmLabel, role: .semibold, sizePt: 12.0)) + 24)
             let cRect = UIPrimitives.drawPrimaryButton(
                 ctx: ctx, label: confirmLabel,
-                x: bx, y: cy, w: cw, h: 28,
+                x: bx, y: by, w: confirmW, h: 28,
                 enabled: !state.workDetailLandingInFlight, opacity: alpha, clipPx: clipPx
             )
             appendHit(cRect, action: .workSurfaceAction(.confirmLandWorktree(workId: workId, sessionId: sessionId)), label: "Confirm Land to Branch", isEnabled: !state.workDetailLandingInFlight)
-            bx += cw + 8
+            if btnsWrap {
+                bx = x + padX
+                by += 28 + 6
+            } else {
+                bx += confirmW + 8
+            }
         }
-        let cancelLabel = canConfirm ? "Cancel" : "Dismiss"
-        let cancelW: Float = 72
         let cancelRect = UIPrimitives.drawQuietButton(
             ctx: ctx, label: cancelLabel,
-            x: bx, y: cy, w: cancelW, h: 28,
+            x: bx, y: by, w: cancelW, h: 28,
             tone: .neutral, opacity: alpha, fontSizePt: 11.8, clipPx: clipPx
         )
         appendHit(cancelRect, action: .workSurfaceAction(.cancelLandWorktree), label: cancelLabel)
@@ -845,10 +900,55 @@ public enum WorkDetailView {
         let gs = item.goalStatus?.lowercased() ?? ""
         let canResumeGoal = !goalId.isEmpty && item.goalRevision != nil && (gs == "needs_human" || gs == "paused")
         let canExtendGoal = !goalId.isEmpty && item.goalRevision != nil && (item.goalCanResume == true || gs == "exhausted" || gs == "needs_human" || gs == "paused")
-        let hasSession = (item.sessionId?.isEmpty == false)
-        let hasAnyBtn = hasSession || canResumeGoal || canExtendGoal
 
-        let cardH: Float = 24 + Float(max(1, lines.count)) * 18.0 + (hasAnyBtn ? 38 : 0)
+        struct BlockerAction {
+            let label: String
+            let action: HitAction
+            let tone: ButtonTone
+            let axLabel: String
+            let width: Float
+        }
+        var blockerActions: [BlockerAction] = []
+        if let sid = item.sessionId, !sid.isEmpty {
+            let lbl = "Open Thread"
+            let bw = min(innerW, max(92, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.8)) + 20))
+            blockerActions.append(BlockerAction(label: lbl, action: .selectSession(sid), tone: .amber, axLabel: "Open Thread", width: bw))
+        }
+        if canResumeGoal, let rev = item.goalRevision {
+            let lbl = "Resume Goal"
+            let bw = min(innerW, max(96, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.8)) + 20))
+            blockerActions.append(BlockerAction(label: lbl, action: .resumeFlowGoal(goalId: goalId, expectedRevision: rev), tone: .neutral, axLabel: "Resume Goal", width: bw))
+        }
+        if canExtendGoal, let rev = item.goalRevision {
+            let lbl = "Continue +5"
+            let bw = min(innerW, max(90, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.8)) + 20))
+            blockerActions.append(BlockerAction(
+                label: lbl,
+                action: .continueFlowGoal(goalId: goalId, addTurns: 5, expectedRevision: rev, shouldChainResume: gs == "needs_human" || gs == "paused"),
+                tone: .neutral,
+                axLabel: "Continue Goal +5 turns",
+                width: bw
+            ))
+        }
+
+        // Pre-measure wrapped rows so narrow slots (down to 200pt) NEVER clip blocker actions!
+        let btnH: Float = 28
+        let btnGap: Float = 8
+        let rowGap: Float = 6
+        var simX: Float = 0
+        var btnRows: Int = blockerActions.isEmpty ? 0 : 1
+        for ba in blockerActions {
+            if simX > 0 && simX + ba.width > innerW {
+                simX = 0
+                btnRows += 1
+            }
+            simX += ba.width + btnGap
+        }
+        let actionsTotalH: Float = btnRows > 0
+            ? (10 + Float(btnRows) * btnH + Float(max(0, btnRows - 1)) * rowGap)
+            : 0
+
+        let cardH: Float = 24 + Float(max(1, lines.count)) * 18.0 + actionsTotalH
         UIPrimitives.drawSettingsGroup(ctx: ctx, x: x, y: cy, w: width, h: cardH, radius: 12, opacity: alpha, clipPx: clipPx)
 
         // Semantic amber beacon dot strictly for active blocker/waiting state
@@ -863,44 +963,21 @@ public enum WorkDetailView {
             ty += 18.0
         }
 
-        if hasAnyBtn {
+        if !blockerActions.isEmpty {
             var bx = x + padX
-            let by = ty + 10
-            if let sid = item.sessionId, !sid.isEmpty {
-                let lbl = "Open Thread"
-                let bw = max(92, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.8)) + 20)
+            var by = ty + 10
+            for ba in blockerActions {
+                if bx > x + padX && bx + ba.width > x + padX + innerW {
+                    bx = x + padX
+                    by += btnH + rowGap
+                }
                 let rect = UIPrimitives.drawQuietButton(
-                    ctx: ctx, label: lbl,
-                    x: bx, y: by, w: bw, h: 28,
-                    tone: .amber, opacity: alpha, fontSizePt: 11.8, clipPx: clipPx
+                    ctx: ctx, label: ba.label,
+                    x: bx, y: by, w: ba.width, h: btnH,
+                    tone: ba.tone, opacity: alpha, fontSizePt: 11.8, clipPx: clipPx
                 )
-                appendHit(rect, action: .selectSession(sid), label: "Open Thread")
-                bx += bw + 8
-            }
-            if canResumeGoal, let rev = item.goalRevision {
-                let lbl = "Resume Goal"
-                let bw = max(96, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.8)) + 20)
-                let rect = UIPrimitives.drawQuietButton(
-                    ctx: ctx, label: lbl,
-                    x: bx, y: by, w: bw, h: 28,
-                    tone: .neutral, opacity: alpha, fontSizePt: 11.8, clipPx: clipPx
-                )
-                appendHit(rect, action: .resumeFlowGoal(goalId: goalId, expectedRevision: rev), label: "Resume Goal")
-                bx += bw + 8
-            }
-            if canExtendGoal, let rev = item.goalRevision {
-                let lbl = "Continue +5"
-                let bw = max(90, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.8)) + 20)
-                let rect = UIPrimitives.drawQuietButton(
-                    ctx: ctx, label: lbl,
-                    x: bx, y: by, w: bw, h: 28,
-                    tone: .neutral, opacity: alpha, fontSizePt: 11.8, clipPx: clipPx
-                )
-                appendHit(
-                    rect,
-                    action: .continueFlowGoal(goalId: goalId, addTurns: 5, expectedRevision: rev, shouldChainResume: gs == "needs_human" || gs == "paused"),
-                    label: "Continue Goal +5 turns"
-                )
+                appendHit(rect, action: ba.action, label: ba.axLabel)
+                bx += ba.width + btnGap
             }
         }
 
@@ -1060,14 +1137,19 @@ public enum WorkDetailView {
             }
 
             let rowH: Float = 26
+            let innerExecW = max(60, width - 28)
+            let threadW: Float = min(innerExecW, 96)
+            let constW: Float = min(innerExecW, 104)
+            let execBtnsWrap = (threadW + 8 + constW > innerExecW)
             let hasFooterBtns = (item.sessionId?.isEmpty == false)
-            let boxH: Float = 16 + Float(rows.count) * rowH + (hasFooterBtns ? 38 : 0)
+            let footerBtnsH: Float = hasFooterBtns ? (execBtnsWrap ? (12 + 26 + 6 + 26) : 38) : 0
+            let boxH: Float = 16 + Float(rows.count) * rowH + footerBtnsH
             UIPrimitives.drawSettingsGroup(ctx: ctx, x: x, y: cy, w: width, h: boxH, radius: 12, opacity: alpha, clipPx: clipPx)
 
             var iy = cy + 10
-            let keyColW: Float = 80
+            let keyColW: Float = min(80, innerExecW * 0.38)
             let valX = x + 14 + keyColW
-            let valMaxW = CGFloat(max(60, width - 28 - keyColW))
+            let valMaxW = CGFloat(max(44, width - 28 - keyColW))
             for r in rows {
                 ctx.drawLine(r.key, x: x + 14, y: iy + 3, role: .medium, sizePt: 11.4, color: pal.textMuted, opacity: alpha * 0.85, clipPx: clipPx)
                 let fitVal = atlas.truncateSingleLine(text: r.value, role: r.mono ? .mono : .regular, sizePt: 11.2, maxWidthPt: valMaxW)
@@ -1077,17 +1159,19 @@ public enum WorkDetailView {
 
             if let sid = item.sessionId, !sid.isEmpty {
                 var bx = x + 14
-                let by = iy + 6
-                let threadW: Float = 96
+                var by = iy + 6
                 let tRect = UIPrimitives.drawQuietButton(
                     ctx: ctx, label: "Open Thread",
                     x: bx, y: by, w: threadW, h: 26,
                     tone: .neutral, opacity: alpha, fontSizePt: 11.6, clipPx: clipPx
                 )
                 appendHit(tRect, action: .selectSession(sid), label: "Open linked thread")
-                bx += threadW + 8
-
-                let constW: Float = 104
+                if execBtnsWrap {
+                    bx = x + 14
+                    by += 26 + 6
+                } else {
+                    bx += threadW + 8
+                }
                 let cRect = UIPrimitives.drawQuietButton(
                     ctx: ctx, label: "Constellation",
                     x: bx, y: by, w: constW, h: 26,

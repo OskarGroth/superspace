@@ -449,14 +449,18 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         XCTAssertTrue(controller.handleFlowKeyCommand(.nextItem))
         XCTAssertEqual(state.selectedWorkId, "work-ready-1")
 
-        // Space triggers Live 120Hz Proof Peek beside Work without clobbering selection or scroll
+        // Space triggers Live 120Hz Proof Peek beside Work; mutating selection & scroll during Peek still restores both on Esc!
         state.flowScrollY = 142
+        state.flowMaxScrollY = 600
         XCTAssertTrue(controller.handleFlowKeyCommand(.peekProof))
         XCTAssertEqual(state.companionSlots, [.flow, .diffs])
         XCTAssertEqual(state.flowPeekedSlotKind, .diffs)
         XCTAssertEqual(state.selectedWorkId, "work-ready-1")
+        // Mutate both selection and scroll while Peek is open (P2 #13)
+        state.selectedWorkId = "work-pending-4"
+        state.flowScrollY = 380
 
-        // First Esc dismisses Peek cleanly restoring exact selection & scroll!
+        // First Esc dismisses Peek cleanly restoring EXACT pre-Peek selection & scroll!
         XCTAssertTrue(controller.handleFlowKeyCommand(.escape))
         XCTAssertEqual(state.companionSlots, [.flow])
         XCTAssertNil(state.flowPeekedSlotKind)
@@ -567,9 +571,211 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         XCTAssertTrue(state.goalLauncherSheet.isOpen)
         XCTAssertEqual(state.goalLauncherSheet.targetWorkId, pendingItem.id)
         XCTAssertTrue(state.goalLauncherSheet.targetWorkCreateWorktree)
+        XCTAssertEqual(state.goalLauncherSheet.targetSessionBackend, "claude", "Fresh worktree builder backend must default to claude consistently with host")
         XCTAssertEqual(state.goalLauncherSheet.objectiveText, pendingItem.title)
         XCTAssertNil(state.goalLauncherSheet.validationBlocker, "Work-bound Goal Launcher must allow launching without a pre-existing session")
         XCTAssertTrue(state.goalLauncherSheet.canSubmit)
+    }
+
+    // MARK: - 5. Audit Regression Coverage (All P1s & Key P2s)
+
+    func testQuickCaptureStableOperationIdRetryUTF16LimitAndSubmittingLock() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+
+        // P1 #1: Identical draft retries reuse the exact same operationId
+        let op1 = controller.resolveQuickCaptureOperationId(title: "Ship fix", startGoal: true, createWorktree: true, cwd: "/repo")
+        let op2 = controller.resolveQuickCaptureOperationId(title: "Ship fix", startGoal: true, createWorktree: true, cwd: "/repo")
+        XCTAssertEqual(op1, op2, "Retrying the same Quick Capture draft must reuse the same operationId")
+
+        // Editing draft or toggling mode mints a new operationId
+        let op3 = controller.resolveQuickCaptureOperationId(title: "Ship fix v2", startGoal: true, createWorktree: true, cwd: "/repo")
+        XCTAssertNotEqual(op1, op3)
+        let op4 = controller.resolveQuickCaptureOperationId(title: "Ship fix v2", startGoal: false, createWorktree: false, cwd: "/repo")
+        XCTAssertNotEqual(op3, op4)
+
+        // P2 #16: UTF-16 code unit limit (81 astral emoji = 162 UTF-16 units > 160 limit)
+        let overUTF16 = String(repeating: "🚀", count: 81)
+        XCTAssertEqual(overUTF16.count, 81)
+        XCTAssertEqual(overUTF16.utf16.count, 162)
+        state.workQuickCaptureText = overUTF16
+        XCTAssertTrue(state.workQuickCaptureExceedsUTF16Limit)
+        controller.handle(action: .workSurfaceAction(.submitQuickCapture))
+        XCTAssertNotNil(state.workQuickCaptureError, "Over-160 UTF-16 title must fail validation with inline error")
+
+        // P1 #8: Submitting state blocks refocusing Quick Capture
+        state.workQuickCaptureText = "Valid task"
+        state.workQuickCaptureSubmitting = true
+        state.workQuickCaptureFocused = false
+        controller.focusSecondaryTextField(.workQuickCapture, fromKeyboard: false)
+        XCTAssertFalse(state.workQuickCaptureFocused, "Quick Capture must not accept focus while submitting")
+    }
+
+    func testShowDoneLiveMergeHostSwitchResetAndUnfinishedChildPromotion() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+
+        // P1 #3: Show Done supplements done items without ever freezing live Flow items
+        let staleCachedActive = FlowWorkItemModel(id: "w-live", title: "Old title", status: "pending", derivedState: "pending", revision: 1)
+        let cachedDone = FlowWorkItemModel(id: "w-done-old", title: "Completed task", status: "done", derivedState: "done", revision: 4)
+        let freshLiveActive = FlowWorkItemModel(id: "w-live", title: "Fresh live title", status: "blocked", derivedState: "needs_you", needsYouCount: 1, revision: 3)
+        let brandNewItem = FlowWorkItemModel(id: "w-new", title: "Brand new item", status: "active", derivedState: "review", revision: 1)
+
+        state.workShowDone = true
+        state.workItemsWithDone = [staleCachedActive, cachedDone]
+        let liveSnap = FlowSnapshotModel(generatedAt: 200, workItems: [freshLiveActive, brandNewItem])
+        let merged = state.effectiveWorkItems(in: liveSnap)
+        XCTAssertEqual(merged.first(where: { $0.id == "w-live" })?.title, "Fresh live title")
+        XCTAssertEqual(merged.first(where: { $0.id == "w-live" })?.revision, 3)
+        XCTAssertTrue(merged.contains(where: { $0.id == "w-new" }), "New live Flow items must appear immediately when Show Done is ON")
+        XCTAssertTrue(merged.contains(where: { $0.id == "w-done-old" }), "Cached done items must still appear when Show Done is ON")
+
+        // P1 #5: Unfinished children under a completed parent are promoted when Show Done is OFF
+        let openChild = FlowWorkItemModel(id: "w-child-open", parentId: "w-parent-done", title: "Still open child", status: "active", derivedState: "review", revision: 2)
+        let doneChild = FlowWorkItemModel(id: "w-child-done", parentId: "w-parent-done", title: "Done child", status: "done", derivedState: "done", revision: 2)
+        let doneParent = FlowWorkItemModel(id: "w-parent-done", title: "Done parent", status: "done", derivedState: "done", revision: 5, subItems: [openChild, doneChild])
+        state.workShowDone = false
+        let childSnap = FlowSnapshotModel(generatedAt: 300, workItems: [doneParent])
+        let layout = state.buildWorkProjectionLayout(in: childSnap)
+        XCTAssertTrue(layout.doneItems.isEmpty)
+        XCTAssertTrue(layout.groups.flatMap(\.items).contains(where: { $0.id == "w-child-open" }), "Unfinished child of terminal parent must be promoted to top-level")
+        XCTAssertFalse(layout.groups.flatMap(\.items).contains(where: { $0.id == "w-child-done" }))
+
+        // P1 #4: Host switch wipes ALL Work state cleanly
+        state.workShowDone = true
+        state.selectedWorkId = "w-live"
+        state.activeWorkDetailId = "w-live"
+        state.workQuickCaptureText = "Draft for host A"
+        state.workQuickCaptureSubmitting = true
+        state.pendingQuickCaptureOperationId = "op-host-a"
+        state.workActionInFlightIds.insert("w-live")
+        state.workErrorsById["w-live"] = "Error on host A"
+        let prevLandGen = state.workLandPreviewRequestGen
+        state.resetWorkStateForHostSwitch()
+        XCTAssertNil(state.workItemsWithDone)
+        XCTAssertFalse(state.workShowDone)
+        XCTAssertNil(state.selectedWorkId)
+        XCTAssertNil(state.activeWorkDetailId)
+        XCTAssertEqual(state.workQuickCaptureText, "")
+        XCTAssertFalse(state.workQuickCaptureSubmitting)
+        XCTAssertNil(state.pendingQuickCaptureOperationId)
+        XCTAssertTrue(state.workActionInFlightIds.isEmpty)
+        XCTAssertTrue(state.workErrorsById.isEmpty)
+        XCTAssertGreaterThan(state.workLandPreviewRequestGen, prevLandGen)
+    }
+
+    func testCommitAndPullRequestProofRoutingComposerBlurFocusRestorationAndNarrowDetailWrap() throws {
+        // P1 #6: Commit proofs map to .branchDiffs; PR proofs validate http(s) URLs and never fall through to .diffs
+        let commitProof = FlowWorkProofModel(kind: "commits", label: "3 commits ahead", sessionId: "sess-wt-1")
+        let mappedCommit = WorkspaceController.proofRef(from: commitProof, fallbackSessionId: nil)
+        XCTAssertEqual(mappedCommit?.kind, .branchDiffs)
+
+        let prProof = FlowWorkProofModel(kind: "pullRequest", label: "PR #46", sessionId: "sess-wt-1", target: "https://github.com/OskarGroth/superspace/pull/46")
+        let mappedPR = WorkspaceController.proofRef(from: prProof, fallbackSessionId: nil)
+        XCTAssertEqual(mappedPR?.kind, .pullRequest)
+        XCTAssertEqual(mappedPR?.url, "https://github.com/OskarGroth/superspace/pull/46")
+
+        let badPR = FlowWorkProofModel(kind: "pullRequest", label: "Bad PR", sessionId: "sess-wt-1", target: "javascript:alert(1)")
+        XCTAssertNil(WorkspaceController.proofRef(from: badPR, fallbackSessionId: "sess-wt-1"), "Unsafe PR URLs must be rejected and never fall back to working-tree diffs")
+
+        let unknownProof = FlowWorkProofModel(kind: "customUnknown", label: "Other", sessionId: "sess-wt-1")
+        XCTAssertNil(WorkspaceController.proofRef(from: unknownProof, fallbackSessionId: "sess-wt-1"))
+
+        // P1 #7: Opening Work Detail releases Composer focus so Return/Esc belong to Work Detail, not Composer draft
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        let snap = makeRichWorkSnapshot()
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+        state.applyFlowSnapshot(snap)
+        state.composerEditor.setText("Unsent draft", selectEnd: true, recordUndo: false)
+        controller.setFocus(.composer)
+        XCTAssertTrue(state.composerFocused)
+
+        controller.openWorkDetail(workId: "work-ready-1")
+        XCTAssertFalse(state.composerFocused, "Opening Work Detail must blur Composer so Esc/Return cannot affect Composer draft")
+        XCTAssertEqual(state.composerEditor.text, "Unsent draft")
+        let escRes = KeyEventRouter.route(event: KeyEvent(keyCode: KeyEventRouter.keyEscape), controller: controller, scene: nil)
+        XCTAssertEqual(escRes, .handled(resetCaret: false))
+        XCTAssertNil(state.activeWorkDetailId, "Esc must unwind Work Detail instead of clearing Composer draft")
+        XCTAssertEqual(state.composerEditor.text, "Unsent draft")
+
+        // P2 #12: Command Palette focus restoration preserves workQuickCaptureFocused
+        controller.focusSecondaryTextField(.workQuickCapture, fromKeyboard: false)
+        XCTAssertTrue(state.workQuickCaptureFocused)
+        controller.handle(action: .toggleCommandPalette)
+        XCTAssertTrue(controller.commandPalette.isOpen)
+        XCTAssertFalse(state.workQuickCaptureFocused)
+        controller.dismissActiveOverlay()
+        XCTAssertTrue(state.workQuickCaptureFocused, "Dismissing Command Palette must restore Quick Capture focus")
+        state.workQuickCaptureFocused = false
+
+        // P1 #2: Mutating Work actions are flagged for double-click suppression
+        XCTAssertTrue(WorkSurfaceHitAction.markWorkDone(workId: "w1", expectedRevision: 1).isMutatingAction)
+        XCTAssertTrue(WorkSurfaceHitAction.reopenWorkItem(workId: "w1", expectedRevision: 1).isMutatingAction)
+        XCTAssertTrue(WorkSurfaceHitAction.confirmLandWorktree(workId: "w1", sessionId: "s1").isMutatingAction)
+        XCTAssertFalse(WorkSurfaceHitAction.openWorkDetail("w1").isMutatingAction)
+
+        // P2 #15: Builder backend is explicitly serialized in launchGoalOnWorkPayload
+        let goalBody = SuperspaceClient.buildLaunchGoalOnWorkPayload(objective: "Ship", backend: "codex", verifyBackend: .claude, createWorktree: true, operationId: "op-b1")
+        XCTAssertEqual(goalBody["backend"] as? String, "codex")
+        XCTAssertEqual(goalBody["verifyBackend"] as? String, "claude")
+
+        // GPU render checks: P2 #17 (narrow Detail wrap), P2 #18 (large list culling), P2 #14 (J/K auto-scroll), P2 #19 (Brief suppressed in Detail)
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+
+        // P2 #17 + #19: Narrow 240pt WorkDetailView with blocked item & flowCatchUpExpanded == true
+        let snapWithDigest = FlowSnapshotModel(
+            generatedAt: 1_760_000_120_000,
+            workItems: snap.workItems,
+            digest: FlowDigestModel(readyCount: 1, distinctProjects: ["superspace"], highlights: [
+                FlowDigestHighlightModel(id: "h1", kind: "ready", sessionId: "s1", projectName: "superspace", title: "Digest", summary: "Summary")
+            ], spokenBrief: "Brief")
+        )
+        state.applyFlowSnapshot(snapWithDigest)
+        state.flowCatchUpExpanded = true
+        controller.openWorkDetail(workId: "work-blocked-2")
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(ctx: ctx, state: state, rectPt: CGRect(x: 0, y: 0, width: 240, height: 760), isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        XCTAssertFalse(ctx.hitRegions.contains(where: { $0.action == .speakFlowCatchUp }), "Expanded Brief card must NOT render inside WorkDetailView")
+        let continueHit = ctx.hitRegions.first(where: {
+            if case .continueFlowGoal = $0.action { return true }
+            return false
+        })
+        XCTAssertNotNil(continueHit, "Continue +5 must remain visible and hittable in 240pt narrow WorkDetailView")
+        if let rect = continueHit?.rectPt {
+            XCTAssertLessThanOrEqual(rect.maxX, 240.0, "Wrapped blocker action must not overflow narrow 240pt container")
+        }
+        controller.closeWorkDetail()
+
+        // P2 #18 + #14: Large 120-item Work list culls offscreen glyphs while recording all 120 row frames for J/K auto-reveal
+        let manyItems: [FlowWorkItemModel] = (0..<120).map { idx in
+            FlowWorkItemModel(id: "w-bulk-\(idx)", projectName: "superspace", title: "Work item number \(idx) with enough text to shape glyphs", status: "pending", derivedState: "pending", revision: 1)
+        }
+        let bulkSnap = FlowSnapshotModel(generatedAt: 1_760_000_500_000, workItems: manyItems)
+        state.applyFlowSnapshot(bulkSnap)
+        state.flowCatchUpExpanded = false
+        state.flowScrollY = 0
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        let maxScroll = FlowSurfaceView.render(ctx: ctx, state: state, rectPt: CGRect(x: 0, y: 0, width: 800, height: 500), isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        state.flowMaxScrollY = maxScroll
+        XCTAssertEqual(state.workRowFramesById.count, 120, "All 120 row Y spans must be recorded for auto-reveal scrolling")
+        let emittedAXRows = ctx.axStaticTexts.filter { $0.id.hasPrefix("work:row:") }.count
+        XCTAssertLessThan(emittedAXRows, 25, "Viewport culling must skip offscreen Work rows before glyph & AX emission")
+
+        // Jumping to offscreen bottom row via J/K auto-scrolls the Flow viewport to reveal it
+        state.selectedWorkId = "w-bulk-0"
+        XCTAssertTrue(controller.handleFlowKeyCommand(.prevItem)) // wraps to w-bulk-119 at bottom!
+        XCTAssertEqual(state.selectedWorkId, "w-bulk-119")
+        XCTAssertGreaterThan(state.flowScrollY, 1000, "J/K selecting an offscreen bottom row must auto-scroll viewport to reveal it")
     }
 
     // MARK: - 5. Headless Retina (2x, 2880x1800) Metal GPU Screenshot Verification (Dark Obsidian & Light Opal)

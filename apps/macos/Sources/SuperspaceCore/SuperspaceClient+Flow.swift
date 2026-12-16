@@ -139,6 +139,8 @@ public enum FlowItemKind: Equatable, Sendable, Codable {
 
 public enum FlowProofKind: Equatable, Sendable, Codable {
     case diffs
+    case branchDiffs
+    case pullRequest
     case artifact
     case swiftui
     case simulator
@@ -149,6 +151,8 @@ public enum FlowProofKind: Equatable, Sendable, Codable {
     public var rawValue: String {
         switch self {
         case .diffs: return "diffs"
+        case .branchDiffs: return "branchDiffs"
+        case .pullRequest: return "pullRequest"
         case .artifact: return "artifact"
         case .swiftui: return "swiftui"
         case .simulator: return "simulator"
@@ -161,6 +165,8 @@ public enum FlowProofKind: Equatable, Sendable, Codable {
     public init(rawValue: String) {
         switch rawValue {
         case "diffs": self = .diffs
+        case "branchDiffs": self = .branchDiffs
+        case "pullRequest": self = .pullRequest
         case "artifact": self = .artifact
         case "swiftui": self = .swiftui
         case "simulator": self = .simulator
@@ -189,6 +195,7 @@ public struct FlowProofRefModel: Equatable, Sendable, Codable {
     public let artifactId: String?
     public let artifactKind: String?
     public let port: Int?
+    public let url: String?
 
     public init(
         kind: FlowProofKind,
@@ -196,7 +203,8 @@ public struct FlowProofRefModel: Equatable, Sendable, Codable {
         sessionId: String,
         artifactId: String? = nil,
         artifactKind: String? = nil,
-        port: Int? = nil
+        port: Int? = nil,
+        url: String? = nil
     ) {
         self.kind = kind
         self.label = label
@@ -204,6 +212,7 @@ public struct FlowProofRefModel: Equatable, Sendable, Codable {
         self.artifactId = artifactId
         self.artifactKind = artifactKind
         self.port = port
+        self.url = url
     }
 }
 
@@ -1288,6 +1297,11 @@ public extension SuperspaceClient {
                 }
                 guard stillValid, self.originString == ctx.origin else { return }
                 s.applyFlowSnapshot(snap)
+                if s.workShowDone {
+                    Task { [weak self] in
+                        _ = await self?.fetchWorkItems(includeDone: true)
+                    }
+                }
             }
             return snap
         } catch {

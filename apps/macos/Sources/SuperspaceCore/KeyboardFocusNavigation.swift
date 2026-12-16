@@ -571,6 +571,8 @@ public enum KeyboardFocusNavigator {
         case .cancelLandWorktree: return "land-cancel"
         case .toggleDetailExecutionHistory: return "detail-exec-history"
         case .promoteUnlinkedSession(let sid, _): return "promote:\(sid)"
+        case .openWorkBranchDiffs(let sid): return "branch-diffs:\(sid)"
+        case .dismissWorkError(let wid): return "dismiss-err:\(wid)"
         }
     }
 

@@ -310,8 +310,9 @@ public enum FlowSurfaceView {
             cursorY += briefH + 10
         }
 
-        // Optional expanded Calm Catch-Up Brief card (renders cleanly in Focus, Decision Zero, and Overview)
-        if state.flowCatchUpExpanded,
+        // Optional expanded Calm Catch-Up Brief card (hidden while WorkDetailView is open so no undismissable card persists)
+        if state.activeWorkDetailId == nil,
+           state.flowCatchUpExpanded,
            let digest = snapshot.digest,
            !digest.highlights.isEmpty {
             let briefCardH = renderCatchUpBriefCard(

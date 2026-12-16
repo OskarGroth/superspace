@@ -1493,10 +1493,14 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
     }
 
     public mutating func resetForWorkItem(_ item: FlowWorkItemModel, createWorktree: Bool = true) {
+        let resolvedBuilderBackend: String = {
+            let trimmed = item.backend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            return trimmed.isEmpty ? "claude" : trimmed
+        }()
         self.targetSessionId = item.sessionId
         self.targetSessionTitle = item.title
         self.targetSessionProject = item.projectName
-        self.targetSessionBackend = item.backend
+        self.targetSessionBackend = resolvedBuilderBackend
         self.targetSessionIsReadOnlyReview = false
         self.targetWorkId = item.id
         self.targetWorkTitle = item.title

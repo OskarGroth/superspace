@@ -972,6 +972,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.entries = []
             s.flowSnapshot = nil
             s.selectedFlowItemId = nil
+            s.resetWorkStateForHostSwitch()
             s.blindAuditLaunchingSessionIds.removeAll()
             s.councilLaunchingSessionIds.removeAll()
             s.resetReviewForwardPanelState()
@@ -2920,6 +2921,15 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Fetches cumulative branch diff (`mergeBase..HEAD`) for a worktree session (`GET /api/sessions/:id/branch`),
+    /// so committed worktree changes display cleanly even when the working tree is clean.
+    public func fetchBranchDiff(sessionId: String) {
+        guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        Task { [weak self] in
+            await self?.performFetchBranchDiff(sessionId: sessionId)
+        }
+    }
+
     // MARK: - Workspace File Search & Read-Only File Preview (`GET /api/sessions/:id/files` & `/file?meta=1`)
 
     /// Decodes either a bare JSON string array (`["src/a.swift"]`, as returned by `server/main.ts`)
@@ -3367,6 +3377,52 @@ public final class SuperspaceClient: @unchecked Sendable {
             }
         } catch {
             // Host offline or session folder has no git repo
+        }
+    }
+
+    private func performFetchBranchDiff(sessionId: String) async {
+        let captured = snapshotRequestContextWithHostGen()
+        let ctx = captured.context
+        let myHostGen = captured.hostGen
+        guard let encodedSid = Self.encodePathSegment(sessionId),
+              var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else { return }
+        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/branch"
+        guard let url = comps.url else { return }
+
+        let req = Self.makeAuthenticatedGet(url: url, context: ctx)
+        do {
+            let (data, resp) = try await ctx.session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let rawParsed = parseSessionChanges(obj)
+            let branchLabel: String? = {
+                let src = (obj["branch"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let base = (obj["baseBranch"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let src, !src.isEmpty, let base, !base.isEmpty {
+                    return "\(src) vs \(base)"
+                }
+                return src ?? rawParsed.branch
+            }()
+            let parsed = SessionChangesModel(
+                git: rawParsed.git,
+                branch: branchLabel,
+                files: rawParsed.files,
+                note: rawParsed.note
+            )
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentHostSwitchGen == myHostGen,
+                      let s = self.state, s.activeSessionId == sessionId else { return }
+                s.sessionChanges = parsed
+                s.selectedDiffFilePath = parsed.files.first?.path
+                s.activeDiffHunkIndex = 0
+                s.pendingDiffSelectLastHunkPath = nil
+                s.diffScrollSpring.snap(to: 0)
+                s.diffScrollY = 0
+                s.markDirty()
+                self.onSessionChangesUpdated?(sessionId, parsed)
+            }
+        } catch {
+            // Host offline or not a git worktree
         }
     }
 
