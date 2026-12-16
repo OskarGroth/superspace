@@ -229,6 +229,184 @@ public struct DesktopScreenSpace: Equatable, Sendable {
             y: appKitCenter.y - panelSize.height * 0.5
         )
     }
+
+    // MARK: Global AppKit ↔ Screen-Local Flipped & Cross-Display Ambient Drag
+
+    /// Result of resolving a global AppKit pointer location during a live cross-display Ambient Orb drag.
+    public struct AmbientCrossDisplayDragTarget: Equatable, Sendable {
+        /// Selected destination screen for the current global pointer location.
+        public let screen: DesktopScreenDescriptor
+        /// `true` when `screen.id` differs from the caller's `currentScreenID`.
+        public let didCrossDisplay: Bool
+        /// Pointer position in `screen`'s flipped top-left local coordinates (`(0, 0)` top-left, `+Y` downward).
+        public let localFlippedPoint: CGPoint
+
+        public init(screen: DesktopScreenDescriptor, didCrossDisplay: Bool, localFlippedPoint: CGPoint) {
+            self.screen = screen
+            self.didCrossDisplay = didCrossDisplay
+            self.localFlippedPoint = localFlippedPoint
+        }
+    }
+
+    /// Converts a global AppKit bottom-left point (`NSEvent.mouseLocation`) directly into a
+    /// flipped top-left local coordinate relative to `windowFrameAppKit` (`NSWindow.frame` / `NSScreen.frame`).
+    ///
+    /// Immune to pre-move `event.locationInWindow` jumps when moving the overlay window across monitors.
+    public static func appKitPointToFlippedLocal(_ appKitPt: CGPoint, in windowFrameAppKit: CGRect) -> CGPoint {
+        guard appKitPt.x.isFinite, appKitPt.y.isFinite,
+              windowFrameAppKit.origin.x.isFinite, windowFrameAppKit.origin.y.isFinite,
+              windowFrameAppKit.size.width.isFinite, windowFrameAppKit.size.height.isFinite else {
+            return .zero
+        }
+        return CGPoint(
+            x: appKitPt.x - windowFrameAppKit.minX,
+            y: windowFrameAppKit.maxY - appKitPt.y
+        )
+    }
+
+    /// Converts a global AppKit bottom-left point into `screen`'s flipped top-left local coordinates.
+    public func appKitPointToScreenLocalFlipped(_ appKitPt: CGPoint, on screen: DesktopScreenDescriptor) -> CGPoint {
+        Self.appKitPointToFlippedLocal(appKitPt, in: screen.appKitFrame)
+    }
+
+    /// Converts a screen's flipped top-left local point (`(0, 0)` top-left, `+Y` downward)
+    /// back into global AppKit bottom-left screen coordinates.
+    public func screenLocalFlippedToAppKit(_ localFlippedPt: CGPoint, on screen: DesktopScreenDescriptor) -> CGPoint {
+        guard localFlippedPt.x.isFinite, localFlippedPt.y.isFinite else { return .zero }
+        return CGPoint(
+            x: localFlippedPt.x + screen.appKitFrame.minX,
+            y: screen.appKitFrame.maxY - localFlippedPt.y
+        )
+    }
+
+    /// Finds the screen containing `globalAppKitPt` (`NSEvent.mouseLocation`), cleanly crossing
+    /// right/left/top/bottom bezels and falling back to the nearest screen when sliding along an
+    /// outer edge or into an L-shaped offset gap between differently sized monitors.
+    public func screenContaining(
+        globalAppKitPt: CGPoint,
+        preferredScreenID: String? = nil
+    ) -> DesktopScreenDescriptor? {
+        let preferred = preferredScreenID.flatMap { id in screens.first(where: { $0.id == id }) }
+        guard globalAppKitPt.x.isFinite, globalAppKitPt.y.isFinite, !screens.isEmpty else {
+            return preferred ?? primaryScreen
+        }
+
+        // 1. Strict half-open containment `[minX, maxX) x [minY, maxY)` — unambiguously assigns shared seams
+        //    to the screen whose lower edge owns the boundary.
+        for s in screens {
+            let f = s.appKitFrame
+            if globalAppKitPt.x >= f.minX && globalAppKitPt.x < f.maxX &&
+               globalAppKitPt.y >= f.minY && globalAppKitPt.y < f.maxY {
+                return s
+            }
+        }
+
+        // 2. Inclusive edge containment `[minX, maxX] x [minY, maxY]` — handles outermost right/top edges.
+        //    If multiple screens share an outer corner, prefer `preferredScreenID` to prevent seam jitter.
+        let inclusiveMatches = screens.filter { s in
+            let f = s.appKitFrame
+            return globalAppKitPt.x >= f.minX && globalAppKitPt.x <= f.maxX &&
+                   globalAppKitPt.y >= f.minY && globalAppKitPt.y <= f.maxY
+        }
+        if !inclusiveMatches.isEmpty {
+            if let prefID = preferredScreenID,
+               let prefMatch = inclusiveMatches.first(where: { $0.id == prefID }) {
+                return prefMatch
+            }
+            return inclusiveMatches[0]
+        }
+
+        // 3. Nearest screen fallback (outer-edge overshoot or L-shaped offset gap between displays).
+        var best = screens[0]
+        var bestDist = Double.infinity
+        for s in screens {
+            let f = s.appKitFrame
+            let dx: CGFloat = globalAppKitPt.x < f.minX ? (f.minX - globalAppKitPt.x) : (globalAppKitPt.x > f.maxX ? globalAppKitPt.x - f.maxX : 0)
+            let dy: CGFloat = globalAppKitPt.y < f.minY ? (f.minY - globalAppKitPt.y) : (globalAppKitPt.y > f.maxY ? globalAppKitPt.y - f.maxY : 0)
+            let d = hypot(Double(dx), Double(dy))
+            if d + 1e-6 < bestDist {
+                bestDist = d
+                best = s
+            } else if abs(d - bestDist) <= 1e-6, let prefID = preferredScreenID, s.id == prefID {
+                best = s
+            }
+        }
+        return best
+    }
+
+    /// Resolves the target display and flipped local pointer point for an active Ambient Orb / Sky Capsule drag.
+    public func resolveAmbientDragTarget(
+        globalAppKitPt: CGPoint,
+        currentScreenID: String?
+    ) -> AmbientCrossDisplayDragTarget? {
+        guard let target = screenContaining(globalAppKitPt: globalAppKitPt, preferredScreenID: currentScreenID) else {
+            return nil
+        }
+        let localPt = appKitPointToScreenLocalFlipped(globalAppKitPt, on: target)
+        let crossed = (currentScreenID != nil && !currentScreenID!.isEmpty) ? (target.id != currentScreenID) : false
+        return AmbientCrossDisplayDragTarget(
+            screen: target,
+            didCrossDisplay: crossed,
+            localFlippedPoint: localPt
+        )
+    }
+
+    /// Computes the clamped normalized `[0...1]` ambient anchor center from a flipped-local pointer
+    /// position, viewport size, capsule dimensions, grab offset, and safe-area insets.
+    public static func clampedAmbientDragAnchor(
+        localFlippedPt: CGPoint,
+        viewportSize: CGSize,
+        capsuleSize: CGSize,
+        centerOffset: CGPoint = .zero,
+        safeAreaTop: CGFloat = 0,
+        safeAreaBottom: CGFloat = 0,
+        edgePad: CGFloat = 16
+    ) -> AmbientAnchorPoint {
+        let W = max(1.0, viewportSize.width.isFinite ? viewportSize.width : 1.0)
+        let H = max(1.0, viewportSize.height.isFinite ? viewportSize.height : 1.0)
+        let capW = max(0.0, capsuleSize.width.isFinite ? capsuleSize.width : 44.0)
+        let capH = max(0.0, capsuleSize.height.isFinite ? capsuleSize.height : 44.0)
+        let safeTop = max(0.0, safeAreaTop.isFinite ? safeAreaTop : 0.0)
+        let safeBottom = max(0.0, safeAreaBottom.isFinite ? safeAreaBottom : 0.0)
+        let pad = max(0.0, edgePad.isFinite ? edgePad : 16.0)
+        let ox = centerOffset.x.isFinite ? centerOffset.x : 0.0
+        let oy = centerOffset.y.isFinite ? centerOffset.y : 0.0
+        let px = localFlippedPt.x.isFinite ? localFlippedPt.x : W * 0.5
+        let py = localFlippedPt.y.isFinite ? localFlippedPt.y : H * 0.5
+
+        let minCenterX = pad + capW * 0.5
+        let maxCenterX = max(minCenterX, W - pad - capW * 0.5)
+        let minCenterY = max(pad, safeTop + 12.0) + capH * 0.5
+        let maxCenterY = max(minCenterY, H - max(pad, safeBottom + 12.0) - capH * 0.5)
+        let desiredCenterX = max(minCenterX, min(maxCenterX, px - ox))
+        let desiredCenterY = max(minCenterY, min(maxCenterY, py - oy))
+        return AmbientAnchorPoint(x: Double(desiredCenterX / W), y: Double(desiredCenterY / H))
+    }
+
+    /// Selects the preferred display for the OS Plane / Ambient Sky overlay:
+    /// 1. The user's explicitly chosen display (`lastAmbientDisplayKey`) if still connected.
+    /// 2. The screen containing `pointerAppKitPt` (if provided).
+    /// 3. The current screen (`currentScreenID`) or primary screen.
+    public func preferredAmbientScreen(
+        lastAmbientDisplayKey: String?,
+        pointerAppKitPt: CGPoint?,
+        currentScreenID: String?
+    ) -> DesktopScreenDescriptor? {
+        if let rawKey = lastAmbientDisplayKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawKey.isEmpty,
+           let chosen = screens.first(where: { $0.id == rawKey }) {
+            return chosen
+        }
+        if let pt = pointerAppKitPt,
+           let underPointer = screenContaining(globalAppKitPt: pt, preferredScreenID: currentScreenID) {
+            return underPointer
+        }
+        if let cur = currentScreenID,
+           let current = screens.first(where: { $0.id == cur }) {
+            return current
+        }
+        return primaryScreen
+    }
 }
 
 // MARK: 2. 120Hz Sculpted Ari Cursor Physics (`DesktopAriCursorPhysics`)

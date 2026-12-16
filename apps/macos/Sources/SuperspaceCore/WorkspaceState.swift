@@ -105,6 +105,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var ambientAnchorNormX: Double?
     public var ambientAnchorNormY: Double?
     public var ambientOrbPositionsByDisplay: [String: AmbientAnchorPoint]?
+    public var lastAmbientDisplayKey: String?
     public var companionEyeColor: LivingOrbEyeColor
     public var companionVesselFinish: LivingOrbVesselFinish
     public var companionExpressivity: LivingOrbExpressivity
@@ -131,6 +132,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         ambientAnchorNormX: Double? = nil,
         ambientAnchorNormY: Double? = nil,
         ambientOrbPositionsByDisplay: [String: AmbientAnchorPoint]? = nil,
+        lastAmbientDisplayKey: String? = nil,
         companionEyeColor: LivingOrbEyeColor = .glacier,
         companionVesselFinish: LivingOrbVesselFinish = .obsidian,
         companionExpressivity: LivingOrbExpressivity = .balanced,
@@ -165,6 +167,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         } else {
             self.ambientOrbPositionsByDisplay = nil
         }
+        let trimmedLastDisplay = lastAmbientDisplayKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.lastAmbientDisplayKey = (trimmedLastDisplay?.isEmpty == false) ? trimmedLastDisplay : nil
         self.companionEyeColor = companionEyeColor
         self.companionVesselFinish = companionVesselFinish
         self.companionExpressivity = companionExpressivity
@@ -192,6 +196,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case ambientAnchorNormX
         case ambientAnchorNormY
         case ambientOrbPositionsByDisplay
+        case lastAmbientDisplayKey
         case companionEyeColor
         case companionVesselFinish
         case companionExpressivity
@@ -239,6 +244,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         } else {
             self.ambientOrbPositionsByDisplay = nil
         }
+        let decodedLastDisplay = try container.decodeIfPresent(String.self, forKey: .lastAmbientDisplayKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.lastAmbientDisplayKey = (decodedLastDisplay?.isEmpty == false) ? decodedLastDisplay : nil
         self.companionEyeColor = try container.decodeIfPresent(LivingOrbEyeColor.self, forKey: .companionEyeColor) ?? .glacier
         self.companionVesselFinish = try container.decodeIfPresent(LivingOrbVesselFinish.self, forKey: .companionVesselFinish) ?? .obsidian
         self.companionExpressivity = try container.decodeIfPresent(LivingOrbExpressivity.self, forKey: .companionExpressivity) ?? .balanced
@@ -268,6 +276,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         try container.encodeIfPresent(ambientAnchorNormX, forKey: .ambientAnchorNormX)
         try container.encodeIfPresent(ambientAnchorNormY, forKey: .ambientAnchorNormY)
         try container.encodeIfPresent(ambientOrbPositionsByDisplay, forKey: .ambientOrbPositionsByDisplay)
+        try container.encodeIfPresent(lastAmbientDisplayKey, forKey: .lastAmbientDisplayKey)
         try container.encode(companionEyeColor, forKey: .companionEyeColor)
         try container.encode(companionVesselFinish, forKey: .companionVesselFinish)
         try container.encode(companionExpressivity, forKey: .companionExpressivity)
@@ -3555,8 +3564,19 @@ public final class WorkspaceState: @unchecked Sendable {
     public var activeDisplayKey: String = ""
     /// Per-display normalized anchor map (`displayKey -> AmbientAnchorPoint`), persisted in `AppPreferences`.
     public var ambientOrbPositionsByDisplay: [String: AmbientAnchorPoint] = [:]
+    /// Display key most recently chosen by the user for the Ambient Floating Orb / Sky Capsule.
+    public var lastAmbientDisplayKey: String? = nil
 
-    /// Commits a normalized `[0...1]` orb anchor for the active display (if known) and live state.
+    /// Updates the live `[0...1]` orb anchor while dragging WITHOUT writing to `ambientOrbPositionsByDisplay`,
+    /// so dragging across Display A onto Display B never clobbers Display A's saved position.
+    public func setLiveAmbientAnchor(normX: Double, normY: Double) {
+        let pt = AmbientAnchorPoint(x: normX, y: normY)
+        ambientAnchorNormX = pt.x
+        ambientAnchorNormY = pt.y
+    }
+
+    /// Commits a normalized `[0...1]` orb anchor for the active display (if known), records it as the
+    /// user's chosen ambient display (`lastAmbientDisplayKey`), and updates live state.
     public func commitAmbientAnchor(normX: Double, normY: Double) {
         let pt = AmbientAnchorPoint(x: normX, y: normY)
         ambientAnchorNormX = pt.x
@@ -3564,6 +3584,7 @@ public final class WorkspaceState: @unchecked Sendable {
         let key = activeDisplayKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty {
             ambientOrbPositionsByDisplay[key] = pt
+            lastAmbientDisplayKey = key
         }
     }
 
@@ -3578,12 +3599,16 @@ public final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
-    /// Updates `activeDisplayKey` and restores that display's saved ambient orb anchor (if any).
-    public func setActiveDisplayKey(_ rawKey: String) {
+    /// Updates `activeDisplayKey` and (unless `restoreSavedAnchor == false` or an active ambient drag is
+    /// in progress) restores that display's saved ambient orb anchor.
+    public func setActiveDisplayKey(_ rawKey: String, restoreSavedAnchor: Bool = true) {
         let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != activeDisplayKey else { return }
         let previousKey = activeDisplayKey
         activeDisplayKey = trimmed
+        guard restoreSavedAnchor && !isDraggingAmbientCapsule else {
+            return
+        }
         if let saved = ambientOrbPositionsByDisplay[trimmed] {
             ambientAnchorNormX = saved.x
             ambientAnchorNormY = saved.y
@@ -4868,6 +4893,7 @@ public final class WorkspaceState: @unchecked Sendable {
         ambientAnchorNormX = prefs.ambientAnchorNormX
         ambientAnchorNormY = prefs.ambientAnchorNormY
         ambientOrbPositionsByDisplay = prefs.ambientOrbPositionsByDisplay ?? [:]
+        lastAmbientDisplayKey = prefs.lastAmbientDisplayKey
         fiveFingerSpaceGesture = prefs.fiveFingerSpaceGesture
         autoCheckUpdates = prefs.autoCheckUpdates
         allowDesktopMode = prefs.allowDesktopMode
@@ -4912,6 +4938,7 @@ public final class WorkspaceState: @unchecked Sendable {
             ambientAnchorNormX: ambientAnchorNormX,
             ambientAnchorNormY: ambientAnchorNormY,
             ambientOrbPositionsByDisplay: ambientOrbPositionsByDisplay.isEmpty ? nil : ambientOrbPositionsByDisplay,
+            lastAmbientDisplayKey: lastAmbientDisplayKey,
             companionEyeColor: companionEyeColor,
             companionVesselFinish: companionVesselFinish,
             companionExpressivity: companionExpressivity,

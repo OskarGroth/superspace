@@ -200,6 +200,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var ambientDragDeferredAction: HitAction? = nil
     private var ambientDragFocusComposerOnTap: Bool = false
     private var ambientSnapGeneration: UInt64 = 0
+    private var isMovingOverlayAcrossDisplays: Bool = false
 
     var hasBlockingModalOpen: Bool {
         renderer.commandPalette.isOpen
@@ -3710,13 +3711,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         ) { [weak self] _ in
             guard let self, let currentWindow = self.window else { return }
             if let displayKey = SpaceSurfaceController.displayKey(for: currentWindow.screen ?? NSScreen.main) {
-                self.state.setActiveDisplayKey(displayKey)
+                self.state.setActiveDisplayKey(displayKey, restoreSavedAnchor: !self.state.isDraggingAmbientCapsule)
             }
-            self.startDisplayLink()
+            if !self.isMovingOverlayAcrossDisplays {
+                self.startDisplayLink()
+                self.refreshDesktopSelfImmunityCacheOnMain()
+            }
             self.preSizeOSRForTargetLayout(immediate: true)
             self.syncAppWindowTargetSize()
             self.invalidateIMECoordinatesIfComposing()
-            self.refreshDesktopSelfImmunityCacheOnMain()
             self.state.markDirty()
         }
 
@@ -3794,8 +3797,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @discardableResult
-    private func syncMetalLayerGeometry() -> (sizePt: CGSize, scale: CGFloat, pxW: Int, pxH: Int) {
-        let scale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
+    private func syncMetalLayerGeometry(preferredScale: CGFloat? = nil) -> (sizePt: CGSize, scale: CGFloat, pxW: Int, pxH: Int) {
+        let validPreferredScale = preferredScale.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let scale = backingScaleOverride ?? validPreferredScale ?? window?.backingScaleFactor ?? metalLayer.contentsScale
         let sizePt = bounds.size
         let pxW = max(4, Int((sizePt.width * scale).rounded()))
         let pxH = max(4, Int((sizePt.height * scale).rounded()))
@@ -3869,12 +3873,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// old-scale IOSurface at the new `contentsScale` (eliminating the 1-frame 2x/0.5x flash
     /// when dragging across mixed-DPI displays).
     @discardableResult
-    private func presentScaleChangeAtomically(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+    private func presentScaleChangeAtomically(
+        now: CFTimeInterval = CACurrentMediaTime(),
+        preferredScale: CGFloat? = nil
+    ) -> Bool {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         metalLayer.presentsWithTransaction = true
-        syncMetalLayerGeometry()
-        let presented = renderSingleFrame(now: now, synchronousTransaction: true)
+        syncMetalLayerGeometry(preferredScale: preferredScale)
+        let presented = renderSingleFrame(now: now, synchronousTransaction: true, preferredScale: preferredScale)
         CATransaction.commit()
         syncPresentRestoreGen &+= 1
         let restoreGen = syncPresentRestoreGen
@@ -3891,7 +3898,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         guard window != nil else { return }
-        if !inHarnessMode && bounds.width >= 1 && bounds.height >= 1 {
+        if !inHarnessMode && !isMovingOverlayAcrossDisplays && bounds.width >= 1 && bounds.height >= 1 {
             let presented = presentScaleChangeAtomically()
             if presented {
                 needsSynchronousResizeDraw = false
@@ -3913,13 +3920,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         super.setFrameSize(newSize)
         let targetScale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
         let scaleChanged = abs(metalLayer.contentsScale - targetScale) > 0.0001
-        if scaleChanged && !inHarnessMode && window != nil && newSize.width >= 1 && newSize.height >= 1 {
+        if scaleChanged && !inHarnessMode && !isMovingOverlayAcrossDisplays && window != nil && newSize.width >= 1 && newSize.height >= 1 {
             _ = presentScaleChangeAtomically()
         } else {
             syncMetalLayerGeometry()
         }
         let sizeChanged = abs(newSize.width - oldSize.width) > 0.01 || abs(newSize.height - oldSize.height) > 0.01
-        if sizeChanged && !scaleChanged && !inHarnessMode && window != nil && newSize.width >= 1 && newSize.height >= 1 {
+        if sizeChanged && !scaleChanged && !inHarnessMode && !isMovingOverlayAcrossDisplays && window != nil && newSize.width >= 1 && newSize.height >= 1 {
             needsSynchronousResizeDraw = true
             needsDisplay = true
         }
@@ -3929,7 +3936,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let resizingLive = isWindowLiveResizing || inLiveResize
         preSizeOSRForTargetLayout(immediate: !resizingLive)
         syncAppWindowTargetSize()
-        refreshDesktopSelfImmunityCacheOnMain()
+        if !isMovingOverlayAcrossDisplays {
+            refreshDesktopSelfImmunityCacheOnMain()
+        }
         state.markDirty()
     }
 
@@ -3937,7 +3946,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         super.layout()
         let targetScale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
         let scaleChanged = abs(metalLayer.contentsScale - targetScale) > 0.0001
-        if scaleChanged && !inHarnessMode && window != nil && bounds.width >= 1 && bounds.height >= 1 {
+        if scaleChanged && !inHarnessMode && !isMovingOverlayAcrossDisplays && window != nil && bounds.width >= 1 && bounds.height >= 1 {
             _ = presentScaleChangeAtomically()
         } else {
             syncMetalLayerGeometry()
@@ -4482,7 +4491,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @discardableResult
-    private func renderSingleFrame(now: CFTimeInterval, synchronousTransaction: Bool) -> Bool {
+    private func renderSingleFrame(
+        now: CFTimeInterval,
+        synchronousTransaction: Bool,
+        preferredScale: CGFloat? = nil
+    ) -> Bool {
         let rawDt = lastFrameTimestamp > 0 ? max(0.0, now - lastFrameTimestamp) : (1.0 / 120.0)
         if now > lastFrameTimestamp {
             lastFrameTimestamp = now
@@ -4519,7 +4532,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.osrStatusNote = osrBridge.statusNote
         spaceSurfaceController.syncSafeAreaIfNeeded(state: state, inHarnessMode: inHarnessMode)
 
-        let geom = syncMetalLayerGeometry()
+        let geom = syncMetalLayerGeometry(preferredScale: preferredScale)
         let sizePt = geom.sizePt
         let scale = geom.scale
 
@@ -4996,19 +5009,78 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 NSCursor.closedHand.set()
             }
             if ambientDragMoved {
-                let W = max(1.0, bounds.width)
-                let H = max(1.0, bounds.height)
+                var targetScreenForMove: NSScreen? = nil
+                var activeFrameAppKit: CGRect? = window?.frame
+                var activeSafeArea = state.safeArea
+                var localPt = pt
+
+                if let win = self.window, !inHarnessMode, state.presentationMode == .osPlane {
+                    let globalPt = NSEvent.mouseLocation
+                    let resolvedScreens = SpaceSurfaceController.resolveScreenDescriptors(from: NSScreen.screens)
+                    if !resolvedScreens.isEmpty {
+                        let screenSpace = DesktopScreenSpace(screens: resolvedScreens.map(\.descriptor))
+                        let currentDisplayKey = SpaceSurfaceController.displayKey(for: win.screen) ?? state.activeDisplayKey
+                        if let dragTarget = screenSpace.resolveAmbientDragTarget(
+                            globalAppKitPt: globalPt,
+                            currentScreenID: currentDisplayKey.isEmpty ? nil : currentDisplayKey
+                        ),
+                           let matched = resolvedScreens.first(where: { $0.descriptor.id == dragTarget.screen.id }) {
+                            let targetScreen = matched.screen
+                            activeFrameAppKit = targetScreen.frame
+                            localPt = dragTarget.localFlippedPoint
+                            if dragTarget.didCrossDisplay || !win.frame.equalTo(targetScreen.frame) {
+                                targetScreenForMove = targetScreen
+                                activeSafeArea = SpaceSurfaceController.computeSafeArea(
+                                    for: targetScreen,
+                                    windowFrame: targetScreen.frame
+                                )
+                            }
+                        } else {
+                            localPt = DesktopScreenSpace.appKitPointToFlippedLocal(globalPt, in: win.frame)
+                        }
+                    } else {
+                        localPt = DesktopScreenSpace.appKitPointToFlippedLocal(globalPt, in: win.frame)
+                    }
+                }
+
+                let viewportSize = activeFrameAppKit?.size ?? bounds.size
                 let dragCapSize: CGSize = (state.ambientOrbMode != .alwaysBar)
                     ? CGSize(width: 44, height: 44)
-                    : (renderer.lastScene?.capsuleRectPt.size ?? CGSize(width: 320, height: 44))
-                let edgePad: CGFloat = 16
-                let minCenterX = edgePad + dragCapSize.width * 0.5
-                let maxCenterX = max(minCenterX, W - edgePad - dragCapSize.width * 0.5)
-                let minCenterY = max(edgePad, CGFloat(state.safeArea.top) + 12) + dragCapSize.height * 0.5
-                let maxCenterY = max(minCenterY, H - max(edgePad, CGFloat(state.safeArea.bottom) + 12) - dragCapSize.height * 0.5)
-                let desiredCenterX = max(minCenterX, min(maxCenterX, pt.x - ambientDragCenterOffset.x))
-                let desiredCenterY = max(minCenterY, min(maxCenterY, pt.y - ambientDragCenterOffset.y))
-                state.commitAmbientAnchor(normX: Double(desiredCenterX / W), normY: Double(desiredCenterY / H))
+                    : CGSize(
+                        width: min(320, max(44, viewportSize.width - 48)),
+                        height: renderer.lastScene?.capsuleRectPt.height ?? 44
+                    )
+                let anchor = DesktopScreenSpace.clampedAmbientDragAnchor(
+                    localFlippedPt: localPt,
+                    viewportSize: viewportSize,
+                    capsuleSize: dragCapSize,
+                    centerOffset: ambientDragCenterOffset,
+                    safeAreaTop: CGFloat(activeSafeArea.top),
+                    safeAreaBottom: CGFloat(activeSafeArea.bottom)
+                )
+                // Update live anchor WITHOUT mutating `ambientOrbPositionsByDisplay` mid-drag
+                // so crossing Display A -> Display B never clobbers Display A's saved position.
+                state.setLiveAmbientAnchor(normX: anchor.x, normY: anchor.y)
+
+                if let targetScreen = targetScreenForMove, let win = self.window {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    isMovingOverlayAcrossDisplays = true
+                    let moved = spaceSurfaceController.moveOverlayToScreen(targetScreen, window: win, state: state)
+                    isMovingOverlayAcrossDisplays = false
+                    if moved {
+                        let presented = presentScaleChangeAtomically(preferredScale: targetScreen.backingScaleFactor)
+                        if !presented {
+                            syncMetalLayerGeometry(preferredScale: targetScreen.backingScaleFactor)
+                        }
+                    }
+                    CATransaction.commit()
+                    if moved {
+                        startDisplayLink()
+                        refreshDesktopSelfImmunityCacheOnMain()
+                    }
+                }
+
                 state.markDirty()
                 requestRender()
             }
@@ -5469,6 +5541,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.isRepositioningAmbientOrb = false
             NSCursor.arrow.set()
             if didMove {
+                if let win = self.window,
+                   let finalDisplayKey = SpaceSurfaceController.displayKey(for: win.screen ?? NSScreen.main) {
+                    state.setActiveDisplayKey(finalDisplayKey, restoreSavedAnchor: false)
+                }
+                if let nx = state.ambientAnchorNormX, let ny = state.ambientAnchorNormY {
+                    state.commitAmbientAnchor(normX: nx, normY: ny)
+                } else if !state.activeDisplayKey.isEmpty {
+                    state.lastAmbientDisplayKey = state.activeDisplayKey
+                }
                 spaceSurfaceController.cancelPendingAmbientHoverIntent(suppressUntilExit: true)
                 state.syncAmbientPillSpring()
                 state.currentPreferences.save(to: controller.preferencesURL)

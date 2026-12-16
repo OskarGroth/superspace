@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Darwin
+import QuartzCore
 import SuperspaceCore
 
 // MARK: - Dynamic SkyLight `SLSSpace` Bridge (SIP-Safe Own-Process Windows + Public AppKit Fallback)
@@ -354,6 +355,116 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
         return "screen-\(displayID)"
     }
 
+    /// Maps live `NSScreen` instances to pure-Swift `DesktopScreenDescriptor` records keyed by stable display UUID.
+    static func resolveScreenDescriptors(
+        from screens: [NSScreen]
+    ) -> [(screen: NSScreen, descriptor: DesktopScreenDescriptor)] {
+        screens.enumerated().map { idx, screen in
+            let key = displayKey(for: screen) ?? "screen-index-\(idx)"
+            let desc = DesktopScreenDescriptor(
+                id: key,
+                appKitFrame: screen.frame,
+                appKitVisibleFrame: screen.visibleFrame,
+                backingScaleFactor: screen.backingScaleFactor,
+                isPrimary: abs(screen.frame.origin.x) < 0.5 && abs(screen.frame.origin.y) < 0.5
+            )
+            return (screen, desc)
+        }
+    }
+
+    /// Computes hardware notch / safe-area overlap for a window positioned at `windowFrame` on `screen`.
+    static func computeSafeArea(for screen: NSScreen, windowFrame: NSRect) -> SafeAreaInsets {
+        let insets = screen.safeAreaInsets
+        return SafeAreaInsets.computeOverlap(
+            windowFrameScreen: windowFrame,
+            screenFrame: screen.frame,
+            screenSafeTop: insets.top,
+            screenSafeLeft: insets.left,
+            screenSafeBottom: insets.bottom,
+            screenSafeRight: insets.right,
+            auxiliaryTopLeftScreen: screen.auxiliaryTopLeftArea,
+            auxiliaryTopRightScreen: screen.auxiliaryTopRightArea
+        )
+    }
+
+    /// Resolves which screen the OS Plane / Ambient Sky overlay should occupy, honoring the user's
+    /// explicitly chosen ambient display (`state.lastAmbientDisplayKey`) whenever that display is connected.
+    func preferredOverlayScreen(for state: WorkspaceState?, fallbackWindow win: NSWindow) -> NSScreen? {
+        let resolved = Self.resolveScreenDescriptors(from: NSScreen.screens)
+        guard !resolved.isEmpty else {
+            return screenUnderPointer() ?? win.screen ?? NSScreen.main
+        }
+        let space = DesktopScreenSpace(screens: resolved.map(\.descriptor))
+        let currentKey = Self.displayKey(for: win.screen)
+        if let chosen = space.preferredAmbientScreen(
+            lastAmbientDisplayKey: state?.lastAmbientDisplayKey,
+            pointerAppKitPt: NSEvent.mouseLocation,
+            currentScreenID: currentKey
+        ),
+           let match = resolved.first(where: { $0.descriptor.id == chosen.id }) {
+            return match.screen
+        }
+        return screenUnderPointer() ?? win.screen ?? NSScreen.main
+    }
+
+    /// Seamlessly moves the transparent OS Plane / Ambient Sky overlay window onto `targetScreen`
+    /// during a live cross-display drag without interrupting `mouseDragged` event delivery,
+    /// without flickering `SLSSpace` membership, and without snapping back to an old stored anchor.
+    ///
+    /// Returns `true` when the overlay window frame or active display changed.
+    @discardableResult
+    func moveOverlayToScreen(_ targetScreen: NSScreen, window win: NSWindow, state: WorkspaceState) -> Bool {
+        guard !isWindowMutationBlocked(win) else { return false }
+        let targetKey = Self.displayKey(for: targetScreen)
+        let currentKey = Self.displayKey(for: win.screen)
+        let needsFrameMove = !win.frame.equalTo(targetScreen.frame)
+        let needsKeyChange = (targetKey != nil && targetKey != currentKey)
+            || (targetKey != nil && targetKey != state.activeDisplayKey)
+        guard needsFrameMove || needsKeyChange else { return false }
+
+        // Keep mouse events active across the cross-display frame move so AppKit never cancels the drag.
+        if win.ignoresMouseEvents {
+            win.ignoresMouseEvents = false
+        }
+
+        // Update active display key (WITHOUT restoring old saved anchor) and notch safe-area BEFORE
+        // moving the NSWindow frame so any synchronous layout/backing-scale callback renders cleanly
+        // at the live drag coordinates on the destination display.
+        if let targetKey {
+            state.setActiveDisplayKey(targetKey, restoreSavedAnchor: false)
+        }
+        let computedSafeArea = Self.computeSafeArea(for: targetScreen, windowFrame: targetScreen.frame)
+        if state.safeArea != computedSafeArea {
+            state.safeArea = computedSafeArea
+            state.markDirty()
+        }
+
+        if needsFrameMove {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            win.setFrame(targetScreen.frame, display: false)
+            CATransaction.commit()
+        }
+
+        // Preserve OS Plane SLSSpace membership & floating level without stealing foreground app focus.
+        let summonPos = state.spaceSummonSpring.position
+        let summonTarget = state.spaceSummonSpring.target
+        let desiredLevel: Int32 = (summonTarget >= 0.5 || summonPos > 0.02) ? summonedLevel : ambientLevel
+        if !skyLight.isAttached && skyLight.isAvailable && win.windowNumber > 0 {
+            _ = skyLight.attach(windowNumber: win.windowNumber, absoluteLevel: desiredLevel)
+        }
+        if skyLight.isAttached {
+            skyLight.setLevel(desiredLevel)
+        } else {
+            let nsLevel = NSWindow.Level(rawValue: Int(desiredLevel))
+            if win.level != nsLevel {
+                win.level = nsLevel
+            }
+        }
+
+        return true
+    }
+
     private let summonedLevel: Int32 = Int32(CGWindowLevelForKey(.mainMenuWindow)) + 1
     private let ambientLevel: Int32 = Int32(CGWindowLevelForKey(.floatingWindow))
 
@@ -586,6 +697,9 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
     /// Called right before summoning (`0 -> 1`) so we remember the user's previous app and focus Superspace cleanly.
     func willSummonOSPlane() {
         guard let win = window else { return }
+        if latestState?.isDraggingAmbientCapsule == true {
+            return
+        }
         // Never mutate frame on a window currently in/transitioning native Full Screen or miniaturized.
         if win.isMiniaturized && !isDeminiaturizing {
             isDeminiaturizing = true
@@ -598,8 +712,8 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
            front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousFrontApp = front
         }
-        // Snap onto whichever screen currently holds the pointer and refresh notch safe area
-        if let activeScreen = screenUnderPointer() ?? win.screen ?? NSScreen.main {
+        // Honor the user's chosen ambient display (if still connected) instead of snapping back to another screen.
+        if let activeScreen = preferredOverlayScreen(for: latestState, fallbackWindow: win) {
             if !win.frame.equalTo(activeScreen.frame) {
                 win.setFrame(activeScreen.frame, display: true)
             }
@@ -650,7 +764,7 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
                front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
                 previousFrontApp = front
             }
-            let targetScreen = screenUnderPointer() ?? win.screen ?? NSScreen.main
+            let targetScreen = preferredOverlayScreen(for: latestState, fallbackWindow: win)
             if !win.styleMask.contains(.fullScreen) && win.styleMask != [.borderless] {
                 win.styleMask = [.borderless]
             }
@@ -849,19 +963,9 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
     private func syncSafeArea(for win: NSWindow, screenOverride: NSScreen? = nil, state: WorkspaceState) {
         guard let screen = screenOverride ?? win.screen ?? NSScreen.main else { return }
         if let key = Self.displayKey(for: screen) {
-            state.setActiveDisplayKey(key)
+            state.setActiveDisplayKey(key, restoreSavedAnchor: !state.isDraggingAmbientCapsule)
         }
-        let insets = screen.safeAreaInsets
-        let computed = SafeAreaInsets.computeOverlap(
-            windowFrameScreen: win.frame,
-            screenFrame: screen.frame,
-            screenSafeTop: insets.top,
-            screenSafeLeft: insets.left,
-            screenSafeBottom: insets.bottom,
-            screenSafeRight: insets.right,
-            auxiliaryTopLeftScreen: screen.auxiliaryTopLeftArea,
-            auxiliaryTopRightScreen: screen.auxiliaryTopRightArea
-        )
+        let computed = Self.computeSafeArea(for: screen, windowFrame: win.frame)
         if state.safeArea != computed {
             state.safeArea = computed
             state.markDirty()
