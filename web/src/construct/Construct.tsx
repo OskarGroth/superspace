@@ -192,15 +192,14 @@ export function Construct(props: ConstructProps) {
         setWorkspaceState(nextData);
       }
 
+      // Migrate legacy `mission` slots strictly in local UI projection (read-safe, non-destructive:
+      // never fires an async background workspace write that could overwrite a concurrent layout or
+      // create a fake human Undo entry).
       if (migrated.hadMissionSlot) {
         const migKey = `${spaceId}:${data.spec.revision}`;
         if (lastMigratedMissionKey !== migKey) {
           lastMigratedMissionKey = migKey;
           openFlow(migrated.openFlowMode ?? 'work');
-          void post('/api/workspace/mutate', {
-            spaceId,
-            patch: { slots: migrated.spec.slots, mode: migrated.spec.mode },
-          }).catch(() => {});
         }
       }
     } catch {
@@ -518,6 +517,11 @@ export function Construct(props: ConstructProps) {
         else if (settingsOpen()) setSettingsOpen(false);
         else if (summonMode() !== 'closed') setSummonMode('closed');
         else if (flowState().open) {
+          // Never discard in-progress input drafts (e.g. Quick Capture) on Escape: blur the input first.
+          if (inInput) {
+            if (e.target instanceof HTMLElement) e.target.blur();
+            return;
+          }
           if (flowState().displayMode === 'work' && workStore.get().openWorkId !== null) {
             closeWorkItemDetail();
           } else {

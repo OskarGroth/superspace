@@ -6,6 +6,7 @@ import type {
   FlowUnlinkedSession,
   FlowWorkItem,
   GoalRecord,
+  PermissionMode,
   WorkItem,
   WorkStatus,
 } from '../../shared/types.ts';
@@ -101,6 +102,7 @@ export interface LaunchWorkGoalRequest extends Partial<CreateGoalRequest> {
   createWorktree?: boolean;
   sessionId?: string;
   profile?: string;
+  permissionMode?: PermissionMode;
 }
 
 export interface CreateWorkItemRequest {

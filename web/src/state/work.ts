@@ -4,7 +4,12 @@
 // Invariants:
 // - Selection & keyboard stepping track stable `FlowWorkItem.id` (NEVER list index).
 // - Every mutating API call attaches a stable `operationId` (or `clientId` for Goal launches) and `expectedRevision`.
-// - HTTP 409 stale-revision responses automatically refresh `/api/flow` and `/api/work` so UI never drifts from host truth.
+// - Every Goal launch forwards the user's configured `permissionMode` (never escalating above user defaults).
+// - Errors and stale notices are strictly scoped by `workId` so delayed failures never bleed across items.
+// - Monotonic `fetchWorkSeq` discards out-of-order `GET /api/work` responses so stale snapshots never overwrite newer state.
+// - HTTP 409 conflicts auto-refresh `/api/flow` and `/api/work`; revision conflicts show a calm refresh notice
+//   while domain 409s surface the real host error message.
+// - Open sub-items under completed/hidden parents are promoted to top-level visibility (matching host `server/flow.ts`).
 // - Running background work items collapse cleanly by default (`collapseRunningWork`).
 
 import type {
@@ -13,6 +18,7 @@ import type {
   FlowWorkDerivedState,
   FlowWorkItem,
   FlowWorkProof,
+  SessionSummary,
 } from '../../../shared/types.ts';
 import {
   ApiError,
@@ -34,6 +40,7 @@ import {
 } from '../api.ts';
 import { openFlow, refreshFlow } from './flow.ts';
 import { pairingGeneration, unpaired } from './key.ts';
+import { defaultPermissionModeStore } from './permissionPrefs.ts';
 import { Store } from './store.ts';
 
 export type WorkGroupBy = 'status' | 'project';
@@ -64,9 +71,24 @@ export interface WorkTrailingSignal {
   tone: 'amber' | 'verified' | 'muted';
 }
 
+export interface UnlandedWorktreeTarget {
+  sessionId: string;
+  worktreePath: string;
+  label: string;
+  working: boolean;
+}
+
+export type WorkGoalLaunchMode = 'worktree' | 'existing_thread' | null;
+
 export interface WorkDetailActions {
   canLandToBranch: boolean;
+  /** True when either a worktree Goal launch or an existing-thread Goal launch is available. */
   canRunAsGoal: boolean;
+  /** True ONLY when the work item is unclaimed (no active delegate) and eligible for a fresh worktree Goal. */
+  canRunAsGoalInWorktree: boolean;
+  /** True when the work item already has a delegate/session and can start a Goal directly on that thread. */
+  canStartGoalOnThread: boolean;
+  goalLaunchMode: WorkGoalLaunchMode;
   canMarkDone: boolean;
   canReopen: boolean;
   canSnooze: boolean;
@@ -76,6 +98,12 @@ export interface WorkDetailActions {
   canContinueGoal5: boolean;
   canOpenThread: boolean;
   showBlockersSection: boolean;
+}
+
+export interface WorkScopedMessage {
+  /** Target work item id, or `null` for list-level errors/notices. */
+  workId: string | null;
+  message: string;
 }
 
 export interface WorkState {
@@ -95,8 +123,8 @@ export interface WorkState {
   runningWorkCount: number | null;
   loading: boolean;
   busyByWorkId: Record<string, boolean>;
-  error: string | null;
-  staleNotice: string | null;
+  error: WorkScopedMessage | null;
+  staleNotice: WorkScopedMessage | null;
 }
 
 export function initialWorkState(): WorkState {
@@ -124,21 +152,43 @@ export function makeWorkOperationId(prefix = 'work-op'): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** Returns the scoped error message for `workId` (or list-level `null`), preventing cross-item bleed. */
+export function workErrorFor(state: WorkState, workId: string | null): string | null {
+  if (!state.error) return null;
+  return state.error.workId === workId ? state.error.message : null;
+}
+
+/** Returns the scoped stale-revision notice for `workId` (or list-level `null`), preventing cross-item bleed. */
+export function workStaleNoticeFor(state: WorkState, workId: string | null): string | null {
+  if (!state.staleNotice) return null;
+  return state.staleNotice.workId === workId ? state.staleNotice.message : null;
+}
+
 // ---- Pure Grouping, Filtering, Selection & Action Helpers ------------------------------
 
 function isTerminalWorkStatus(item: FlowWorkItem): boolean {
   return item.status === 'done' || item.status === 'canceled';
 }
 
+/**
+ * Filters a Work Ledger tree for visibility (`showDone` hides `done`/`canceled` and always hides archived).
+ * When a parent is hidden (e.g. completed or archived) but still has visible open sub-items,
+ * promotes those open sub-items to top-level visibility (preserving `parentId`, matching `server/flow.ts`).
+ */
 function filterWorkTree(items: readonly FlowWorkItem[], showDone: boolean): FlowWorkItem[] {
   const out: FlowWorkItem[] = [];
   for (const item of items) {
-    if (item.archivedAt != null) continue;
-    if (!showDone && isTerminalWorkStatus(item)) continue;
-    const subItems = item.subItems.filter(
+    const visibleSubs = item.subItems.filter(
       (sub) => sub.archivedAt == null && (showDone || !isTerminalWorkStatus(sub)),
     );
-    out.push(subItems.length === item.subItems.length ? item : { ...item, subItems });
+    const parentHidden = item.archivedAt != null || (!showDone && isTerminalWorkStatus(item));
+    if (parentHidden) {
+      for (const sub of visibleSubs) {
+        out.push(sub);
+      }
+      continue;
+    }
+    out.push(visibleSubs.length === item.subItems.length ? item : { ...item, subItems: visibleSubs });
   }
   return out;
 }
@@ -205,7 +255,8 @@ function bucketForDerivedState(state: FlowWorkDerivedState): WorkStatusBucketKey
 
 /**
  * Groups `FlowWorkItem[]` by `status` or `project`, optionally collapsing quietly running items
- * into `runningItems` and hiding terminal (`done`/`canceled`) items unless `showDone` is true.
+ * into `runningItems` and hiding terminal (`done`/`canceled`) items unless `showDone` is true
+ * (while promoting any still-open sub-items of completed parents to top-level visibility).
  */
 export function groupWorkItems(
   items: readonly FlowWorkItem[],
@@ -423,8 +474,148 @@ export function resolvePrimaryWorkProofRef(item: FlowWorkItem): FlowProofRef | u
   return undefined;
 }
 
+function normalizePath(raw: string): string {
+  return raw.replace(/\/+$/, '');
+}
+
+function pathMatchesWorktree(cwd: string, wtPath: string): boolean {
+  const normCwd = normalizePath(cwd);
+  const normWt = normalizePath(wtPath);
+  if (!normCwd || !normWt) return false;
+  return normCwd === normWt || normCwd.startsWith(`${normWt}/`);
+}
+
+function worktreeShortLabel(wtPath: string, fallbackTitle?: string): string {
+  const clean = normalizePath(wtPath);
+  const tail = clean.split('/').pop();
+  if (fallbackTitle && tail) return `${fallbackTitle} (${tail})`;
+  return fallbackTitle || tail || wtPath;
+}
+
+const WORKTREE_PATH_MARKER = '/.superspace/worktrees/';
+
+/**
+ * Resolves the actual session(s) owning unlanded builder worktree(s) for `Land to Branch`,
+ * rather than blindly assuming `item.sessionId` is the unlanded worktree checkout.
+ */
+export function resolveUnlandedWorktreeTargets(
+  item: FlowWorkItem,
+  sessions?: ReadonlyMap<string, SessionSummary>,
+): UnlandedWorktreeTarget[] {
+  if (!item.hasUnlandedWorktree) return [];
+
+  const landedRoots = new Set<string>();
+  const builderWorktrees: string[] = [];
+  const linkedSessionIds = new Set<string>();
+
+  if (item.sessionId) linkedSessionIds.add(item.sessionId);
+  if (item.delegateThread) linkedSessionIds.add(item.delegateThread);
+  for (const link of item.links) {
+    if (link.kind === 'thread' && link.target) linkedSessionIds.add(link.target);
+    if (link.kind === 'worktree' && link.target) {
+      const norm = normalizePath(link.target);
+      if (link.role === 'outcome' && link.version) {
+        landedRoots.add(norm);
+      } else if (link.role !== 'outcome' && !builderWorktrees.includes(norm)) {
+        builderWorktrees.push(norm);
+      }
+    }
+  }
+  if (item.worktreePath) {
+    const norm = normalizePath(item.worktreePath);
+    if (!builderWorktrees.includes(norm)) builderWorktrees.push(norm);
+  }
+
+  // Include direct child worker sessions under linked threads when `sessions` is available.
+  if (sessions) {
+    let added = true;
+    while (added) {
+      added = false;
+      for (const s of sessions.values()) {
+        if (s.archived) continue;
+        if (s.parent && linkedSessionIds.has(s.parent) && !linkedSessionIds.has(s.id)) {
+          linkedSessionIds.add(s.id);
+          added = true;
+        }
+      }
+    }
+  }
+
+  const candidateSessions: SessionSummary[] = [];
+  if (sessions) {
+    for (const sid of linkedSessionIds) {
+      const s = sessions.get(sid);
+      if (s && !s.archived) candidateSessions.push(s);
+    }
+  }
+
+  const targets: UnlandedWorktreeTarget[] = [];
+  const seenSessions = new Set<string>();
+  const pushTarget = (t: UnlandedWorktreeTarget) => {
+    if (!t.sessionId || seenSessions.has(t.sessionId)) return;
+    seenSessions.add(t.sessionId);
+    targets.push(t);
+  };
+
+  // 1. Match each non-landed builder worktree link to its actual session by `cwd`.
+  const unlandedBuilderRoots = builderWorktrees.filter((wt) => !landedRoots.has(wt));
+  for (const wt of unlandedBuilderRoots) {
+    const match = candidateSessions.find((s) => pathMatchesWorktree(s.cwd, wt));
+    if (match) {
+      pushTarget({
+        sessionId: match.id,
+        worktreePath: wt,
+        label: worktreeShortLabel(wt, match.title),
+        working: match.status === 'working',
+      });
+    }
+  }
+
+  // 2. Also detect any linked session running in an unlanded `.superspace/worktrees/` checkout
+  //    not already matched above (e.g. multi-worktree builder sessions).
+  for (const s of candidateSessions) {
+    if (seenSessions.has(s.id)) continue;
+    const normCwd = normalizePath(s.cwd);
+    if (!normCwd.includes(WORKTREE_PATH_MARKER)) continue;
+    const isLanded = Array.from(landedRoots).some((lr) => pathMatchesWorktree(normCwd, lr));
+    if (isLanded) continue;
+    pushTarget({
+      sessionId: s.id,
+      worktreePath: normCwd,
+      label: worktreeShortLabel(normCwd, s.title),
+      working: s.status === 'working',
+    });
+  }
+
+  // 3. Fallback when `sessions` wasn't supplied or worktree session metadata isn't hydrated yet.
+  if (targets.length === 0 && item.sessionId) {
+    const primary = sessions?.get(item.sessionId);
+    const primaryIsExplicitlyNonWorktree = Boolean(
+      primary &&
+        unlandedBuilderRoots.length > 0 &&
+        !unlandedBuilderRoots.some((wt) => pathMatchesWorktree(primary.cwd, wt)) &&
+        !normalizePath(primary.cwd).includes(WORKTREE_PATH_MARKER),
+    );
+    if (!primaryIsExplicitlyNonWorktree) {
+      const wtPath = unlandedBuilderRoots[0] ?? item.worktreePath ?? primary?.cwd ?? '';
+      pushTarget({
+        sessionId: item.sessionId,
+        worktreePath: wtPath,
+        label: worktreeShortLabel(wtPath, primary?.title),
+        working: primary ? primary.status === 'working' : item.working,
+      });
+    }
+  }
+
+  return targets;
+}
+
 /** Computes explicit action availability for `WorkDetail` (mutations live strictly in WorkDetail, never on list rows). */
-export function getWorkDetailActions(item: FlowWorkItem, now = Date.now()): WorkDetailActions {
+export function getWorkDetailActions(
+  item: FlowWorkItem,
+  now = Date.now(),
+  sessions?: ReadonlyMap<string, SessionSummary>,
+): WorkDetailActions {
   const archived = item.archivedAt != null;
   const terminal = isTerminalWorkStatus(item);
   const isSnoozed = item.snoozedUntil !== undefined && item.snoozedUntil > now;
@@ -432,15 +623,37 @@ export function getWorkDetailActions(item: FlowWorkItem, now = Date.now()): Work
     item.goalId && item.goalStatus !== 'met' && item.goalStatus !== 'stopped',
   );
 
+  // Server `reserveForLaunch` rejects fresh worktree launches with 409 when the item already has
+  // an active delegate thread (e.g. promoted sessions). Offer `Start Goal` on that existing thread instead!
+  const hasActiveDelegate = Boolean(
+    item.delegateThread &&
+      (item.status === 'active' || item.status === 'review' || item.status === 'blocked'),
+  );
+  const existingThreadId = item.sessionId ?? item.delegateThread;
+  const canStartGoalOnThread = Boolean(
+    !archived && !terminal && !hasOpenGoal && hasActiveDelegate && existingThreadId,
+  );
+  const canRunAsGoalInWorktree = Boolean(
+    !archived && !terminal && !hasOpenGoal && !hasActiveDelegate,
+  );
+  const goalLaunchMode: WorkGoalLaunchMode = canRunAsGoalInWorktree
+    ? 'worktree'
+    : canStartGoalOnThread
+      ? 'existing_thread'
+      : null;
+
+  const landTargets = resolveUnlandedWorktreeTargets(item, sessions);
+  const hasReadyLandTarget =
+    sessions !== undefined
+      ? landTargets.some((t) => !t.working)
+      : Boolean(item.hasUnlandedWorktree && item.sessionId && !item.working);
+
   return {
-    canLandToBranch: Boolean(
-      !archived &&
-        item.status !== 'canceled' &&
-        item.hasUnlandedWorktree &&
-        item.sessionId &&
-        !item.working,
-    ),
-    canRunAsGoal: Boolean(!archived && !terminal && !hasOpenGoal),
+    canLandToBranch: Boolean(!archived && item.status !== 'canceled' && hasReadyLandTarget),
+    canRunAsGoal: canRunAsGoalInWorktree || canStartGoalOnThread,
+    canRunAsGoalInWorktree,
+    canStartGoalOnThread,
+    goalLaunchMode,
     canMarkDone: Boolean(!archived && !terminal),
     canReopen: Boolean(!archived && terminal),
     canSnooze: Boolean(!archived && !terminal && !isSnoozed),
@@ -473,9 +686,11 @@ export function getWorkDetailActions(item: FlowWorkItem, now = Date.now()): Work
 export const workStore = new Store<WorkState>(initialWorkState());
 
 let workHostGeneration = 0;
+let fetchWorkSeq = 0;
 
 export function invalidateWorkHostContext(): void {
   workHostGeneration += 1;
+  fetchWorkSeq += 1;
   workStore.set(initialWorkState());
 }
 
@@ -495,9 +710,6 @@ export function setWorkGroupBy(groupBy: WorkGroupBy): void {
 
 export function setWorkShowDone(showDone: boolean): void {
   workStore.update((cur) => (cur.showDone === showDone ? cur : { ...cur, showDone }));
-  if (showDone) {
-    void fetchWorkItems({ includeDone: true }).catch(() => {});
-  }
 }
 
 export function toggleWorkShowDone(): void {
@@ -529,13 +741,22 @@ export function openWorkItemDetail(workId: string): void {
     ...cur,
     selectedWorkId: workId,
     openWorkId: workId,
-    error: null,
-    staleNotice: null,
+    error: cur.error && cur.error.workId !== workId ? cur.error : null,
+    staleNotice: cur.staleNotice && cur.staleNotice.workId !== workId ? cur.staleNotice : null,
   }));
 }
 
 export function closeWorkItemDetail(): void {
-  workStore.update((cur) => (cur.openWorkId === null ? cur : { ...cur, openWorkId: null, error: null, staleNotice: null }));
+  workStore.update((cur) =>
+    cur.openWorkId === null
+      ? cur
+      : {
+          ...cur,
+          openWorkId: null,
+          error: cur.error?.workId === cur.openWorkId ? null : cur.error,
+          staleNotice: cur.staleNotice?.workId === cur.openWorkId ? null : cur.staleNotice,
+        },
+  );
 }
 
 /** Opens Adaptive Flow directly on `WorkDetail` for a given `workId` (e.g., from `GoalStrip`). */
@@ -544,8 +765,26 @@ export function openWorkDetailInFlow(workId: string): void {
   openFlow('work');
 }
 
-export function dismissWorkNotice(): void {
-  workStore.update((cur) => (cur.error || cur.staleNotice ? { ...cur, error: null, staleNotice: null } : cur));
+export function dismissWorkNotice(workId?: string | null): void {
+  workStore.update((cur) => {
+    const clearErr = workId === undefined || cur.error?.workId === workId;
+    const clearStale = workId === undefined || cur.staleNotice?.workId === workId;
+    if ((!cur.error || !clearErr) && (!cur.staleNotice || !clearStale)) return cur;
+    return {
+      ...cur,
+      error: clearErr ? null : cur.error,
+      staleNotice: clearStale ? null : cur.staleNotice,
+    };
+  });
+}
+
+function clearMessagesForWork(workId: string | null): void {
+  workStore.update((cur) => {
+    const nextError = cur.error?.workId === workId ? null : cur.error;
+    const nextStale = cur.staleNotice?.workId === workId ? null : cur.staleNotice;
+    if (nextError === cur.error && nextStale === cur.staleNotice) return cur;
+    return { ...cur, error: nextError, staleNotice: nextStale };
+  });
 }
 
 function setWorkBusy(workId: string, busy: boolean): void {
@@ -566,62 +805,102 @@ async function refreshWorkAndFlow(gen: number): Promise<void> {
   await Promise.all(tasks);
 }
 
-async function handleWorkMutationError(err: unknown, gen: number): Promise<never> {
+function isRevisionConflictMessage(message: string): boolean {
+  return /\b(?:revision|stale)\b/i.test(message);
+}
+
+async function handleWorkMutationError(err: unknown, gen: number, workId: string | null): Promise<never> {
   const isConflict = err instanceof ApiError && err.status === 409;
-  const message = err instanceof Error ? err.message : 'Work update failed';
+  const message = err instanceof Error && err.message.trim() ? err.message.trim() : 'Work update failed';
   if (isConflict && gen === workHostGeneration) {
-    workStore.update((cur) => ({
-      ...cur,
-      staleNotice: 'Updated in the background — refreshed to the latest state.',
-      error: null,
-    }));
+    const isRevConflict = isRevisionConflictMessage(message);
     await refreshWorkAndFlow(gen);
+    if (gen === workHostGeneration) {
+      if (isRevConflict) {
+        workStore.update((cur) => ({
+          ...cur,
+          staleNotice: {
+            workId,
+            message: 'Updated in the background — refreshed to the latest state.',
+          },
+          error: cur.error?.workId === workId ? null : cur.error,
+        }));
+      } else {
+        // Surface real domain 409 error text (e.g. already has open Goal, delegate conflict, archived)
+        // instead of masking it behind a generic stale-revision notice.
+        workStore.update((cur) => ({
+          ...cur,
+          error: { workId, message },
+          staleNotice: cur.staleNotice?.workId === workId ? null : cur.staleNotice,
+        }));
+      }
+    }
   } else if (gen === workHostGeneration) {
-    workStore.update((cur) => ({ ...cur, error: message }));
+    workStore.update((cur) => ({ ...cur, error: { workId, message } }));
   }
   throw err;
 }
 
-/** Fetches projected Work Ledger items (`GET /api/work`) and hydrates `workStore`. */
+/** Fetches projected Work Ledger items (`GET /api/work`) with monotonic sequence guarding against out-of-order responses. */
 export async function fetchWorkItems(opts: FetchWorkItemsOptions = {}): Promise<WorkListResponse> {
   const gen = workHostGeneration;
-  workStore.update((cur) => ({ ...cur, loading: true, error: null }));
+  const seq = ++fetchWorkSeq;
+  workStore.update((cur) => ({
+    ...cur,
+    loading: true,
+    error: cur.error?.workId === null ? null : cur.error,
+  }));
   try {
     const data = await fetchWorkItemsApi(opts);
-    if (gen === workHostGeneration) {
+    if (gen === workHostGeneration && seq === fetchWorkSeq) {
       workStore.update((cur) => ({
         ...cur,
         workItems: data.workItems ?? data.items ?? [],
         unlinkedActiveSessions: data.unlinkedActiveSessions ?? [],
         runningWorkCount: data.runningWorkCount ?? 0,
         loading: false,
-        error: null,
+        error: cur.error?.workId === null ? null : cur.error,
       }));
     }
     return data;
   } catch (err) {
-    if (gen === workHostGeneration) {
+    if (gen === workHostGeneration && seq === fetchWorkSeq) {
       const message = err instanceof Error ? err.message : 'Could not load work items';
-      workStore.update((cur) => ({ ...cur, loading: false, error: message }));
+      workStore.update((cur) => ({ ...cur, loading: false, error: { workId: null, message } }));
     }
     throw err;
   }
 }
 
-/** Creates a Work Ledger item (`POST /api/work`) with a stable `operationId`, then syncs Flow & Work. */
+/** Creates a Work Ledger item (`POST /api/work`) with a stable `operationId` and configured `permissionMode` on Goal launches. */
 export async function createWorkItem(req: CreateWorkItemRequest): Promise<CreateWorkItemResponse> {
   const gen = workHostGeneration;
   const operationId = req.operationId ?? makeWorkOperationId('work-create');
-  workStore.update((cur) => ({ ...cur, error: null, staleNotice: null }));
+  const configuredMode = defaultPermissionModeStore.get();
+  const normalizedStartGoal =
+    req.startGoal === true
+      ? { permissionMode: configuredMode }
+      : req.startGoal && typeof req.startGoal === 'object'
+        ? {
+            ...req.startGoal,
+            permissionMode: req.startGoal.permissionMode ?? configuredMode,
+          }
+        : undefined;
+
+  clearMessagesForWork(null);
   try {
-    const res = await postWorkItem({ ...req, operationId });
+    const res = await postWorkItem({
+      ...req,
+      ...(normalizedStartGoal !== undefined ? { startGoal: normalizedStartGoal } : {}),
+      operationId,
+    });
     if (gen === workHostGeneration && res.workItem?.id) {
       workStore.update((cur) => ({ ...cur, selectedWorkId: res.workItem.id }));
     }
     await refreshWorkAndFlow(gen);
     return res;
   } catch (err) {
-    return handleWorkMutationError(err, gen);
+    return handleWorkMutationError(err, gen, null);
   }
 }
 
@@ -633,13 +912,13 @@ export async function updateWorkItem(
   const gen = workHostGeneration;
   const operationId = patch.operationId ?? makeWorkOperationId('work-patch');
   setWorkBusy(workId, true);
-  workStore.update((cur) => ({ ...cur, error: null, staleNotice: null }));
+  clearMessagesForWork(workId);
   try {
     const res = await patchWorkItem(workId, { ...patch, operationId });
     await refreshWorkAndFlow(gen);
     return res;
   } catch (err) {
-    return handleWorkMutationError(err, gen);
+    return handleWorkMutationError(err, gen, workId);
   } finally {
     if (gen === workHostGeneration) setWorkBusy(workId, false);
   }
@@ -654,7 +933,7 @@ export async function promoteSessionToWork(
   const gen = workHostGeneration;
   const operationId = opts.operationId ?? makeWorkOperationId('work-promote');
   setWorkBusy(sessionId, true);
-  workStore.update((cur) => ({ ...cur, error: null, staleNotice: null }));
+  clearMessagesForWork(null);
   try {
     const res = await postPromoteSessionToWork(sessionId, {
       ...opts,
@@ -667,27 +946,28 @@ export async function promoteSessionToWork(
     await refreshWorkAndFlow(gen);
     return res;
   } catch (err) {
-    return handleWorkMutationError(err, gen);
+    return handleWorkMutationError(err, gen, null);
   } finally {
     if (gen === workHostGeneration) setWorkBusy(sessionId, false);
   }
 }
 
-/** Launches a Goal on a Work Ledger item (`POST /api/work/:id/goal`), optionally in an isolated worktree. */
+/** Launches a Goal on a Work Ledger item (`POST /api/work/:id/goal`), forwarding configured `permissionMode`. */
 export async function launchGoalOnWorkItem(
   workId: string,
   req: LaunchWorkGoalRequest = {},
 ): Promise<LaunchWorkGoalResponse> {
   const gen = workHostGeneration;
   const clientId = req.clientId ?? makeWorkOperationId('work-goal');
+  const permissionMode = req.permissionMode ?? defaultPermissionModeStore.get();
   setWorkBusy(workId, true);
-  workStore.update((cur) => ({ ...cur, error: null, staleNotice: null }));
+  clearMessagesForWork(workId);
   try {
-    const res = await postWorkItemGoal(workId, { ...req, clientId });
+    const res = await postWorkItemGoal(workId, { ...req, permissionMode, clientId });
     await refreshWorkAndFlow(gen);
     return res;
   } catch (err) {
-    return handleWorkMutationError(err, gen);
+    return handleWorkMutationError(err, gen, workId);
   } finally {
     if (gen === workHostGeneration) setWorkBusy(workId, false);
   }
@@ -702,7 +982,7 @@ export async function archiveWorkItem(
   const gen = workHostGeneration;
   const opId = operationId ?? makeWorkOperationId('work-archive');
   setWorkBusy(workId, true);
-  workStore.update((cur) => ({ ...cur, error: null, staleNotice: null }));
+  clearMessagesForWork(workId);
   try {
     const res = await postArchiveWorkItem(workId, {
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
@@ -714,7 +994,7 @@ export async function archiveWorkItem(
     await refreshWorkAndFlow(gen);
     return res;
   } catch (err) {
-    return handleWorkMutationError(err, gen);
+    return handleWorkMutationError(err, gen, workId);
   } finally {
     if (gen === workHostGeneration) setWorkBusy(workId, false);
   }

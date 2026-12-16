@@ -1459,6 +1459,7 @@
 }
 
 .work-row-title {
+  flex: 1 1 auto;
   font-size: 14px;
   font-weight: 500;
   line-height: 1.35;
@@ -1470,10 +1471,13 @@
 }
 
 .work-row-project {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
-  flex-shrink: 0;
+  flex-shrink: 1;
 }
 
 .work-row-signal {
@@ -1790,6 +1794,14 @@
   gap: 10px;
 }
 
+.work-land-target {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .work-blocker-line {
   margin: 0;
   font-size: 13.5px;
@@ -1898,6 +1910,8 @@
   .work-done-toggle,
   .work-back-btn,
   .work-capture-submit,
+  .work-capture-check,
+  .work-capture-folder,
   .work-row,
   .work-band-toggle {
     min-height: 44px;
@@ -2034,6 +2048,10 @@
   color: #ffffff;
 }
 
+:root[data-theme='light'] .work-row-signal.is-amber {
+  color: #9a4b00;
+}
+
 :root[data-theme='light'] .flow-seg-btn.is-active,
 :root[data-theme='light'] .flow-brief-btn.is-active,
 :root[data-theme='light'] .flow-pulse-btn.is-speaking,
@@ -2167,6 +2185,10 @@
   :root:not([data-theme='dark']) .work-capture-submit {
     background: #1d1d1f;
     color: #ffffff;
+  }
+
+  :root:not([data-theme='dark']) .work-row-signal.is-amber {
+    color: #9a4b00;
   }
 
   :root:not([data-theme='dark']) .flow-seg-btn.is-active,

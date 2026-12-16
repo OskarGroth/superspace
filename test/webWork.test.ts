@@ -4,10 +4,12 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { createEffect, createMemo, createRoot, createSignal, flush } from '@solidjs/signals';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { FlowSnapshot, FlowWorkItem, WorkItem, WorkspaceSpec } from '../shared/types.ts';
+import type { FlowSnapshot, FlowWorkItem, SessionSummary, WorkItem, WorkspaceSpec } from '../shared/types.ts';
 import { closeFlow, flowStore, initialFlowState } from '../web/src/state/flow.ts';
 import { pair } from '../web/src/state/key.ts';
+import { defaultPermissionModeStore } from '../web/src/state/permissionPrefs.ts';
 import {
   archiveWorkItem,
   collapseRunningWork,
@@ -23,10 +25,13 @@ import {
   promoteSessionToWork,
   resolvePrimaryWorkProofRef,
   resolveSelectedWorkId,
+  resolveUnlandedWorktreeTargets,
   setWorkShowDone,
   stepWorkItemId,
   trailingWorkSignal,
   updateWorkItem,
+  workErrorFor,
+  workStaleNoticeFor,
   workStore,
 } from '../web/src/state/work.ts';
 import {
@@ -103,6 +108,7 @@ afterEach(() => {
   closeFlow();
   flowStore.set(initialFlowState());
   workStore.set(initialWorkState());
+  defaultPermissionModeStore.set('super');
 });
 
 describe('Work grouping & collapsed running background band', () => {
@@ -261,6 +267,9 @@ describe('WorkDetail proof resolution & action availability', () => {
     expect(getWorkDetailActions(readyWt, now)).toEqual({
       canLandToBranch: true,
       canRunAsGoal: true,
+      canRunAsGoalInWorktree: true,
+      canStartGoalOnThread: false,
+      goalLaunchMode: 'worktree',
       canMarkDone: true,
       canReopen: false,
       canSnooze: true,
@@ -442,6 +451,7 @@ describe('Work API payloads (expectedRevision + operationId) & 409 stale-revisio
     expect(goalCall.body).toEqual({
       objective: 'Verify tests',
       createWorktree: true,
+      permissionMode: 'super',
       clientId: 'cid-goal-1',
     });
 
@@ -501,9 +511,351 @@ describe('Work API payloads (expectedRevision + operationId) & 409 stale-revisio
 
     expect(urls).toContain('GET /api/flow');
     expect(urls).toContain('GET /api/work?includeDone=1');
-    expect(workStore.get().staleNotice).toMatch(/refreshed/i);
+    expect(workStaleNoticeFor(workStore.get(), 'w-stale')).toMatch(/refreshed/i);
+    expect(workStaleNoticeFor(workStore.get(), 'w-other')).toBeNull();
     expect(workStore.get().workItems?.[0]?.revision).toBe(2);
     expect(flowStore.get().snapshot?.workItems?.[0]?.revision).toBe(2);
+  });
+});
+
+describe('Blind Codex Astra audit regressions (#1–#17)', () => {
+  it('#1: Show done primitive fetch key triggers exactly once and NEVER loops when fetchWorkItems mutates workStore', async () => {
+    let fetchCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        fetchCount += 1;
+        return new Response(
+          JSON.stringify({
+            generatedAt: 9000,
+            workItems: [makeWork({ id: 'w-done', status: 'done', derivedState: 'done' })],
+            items: [makeWork({ id: 'w-done', status: 'done', derivedState: 'done' })],
+            unlinkedActiveSessions: [],
+            runningWorkCount: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    );
+
+    let dispose!: () => void;
+    let unsub!: () => void;
+    createRoot((d) => {
+      dispose = d;
+      const [box, setBox] = createSignal({ value: workStore.get() });
+      unsub = workStore.subscribe(() => setBox({ value: workStore.get() }));
+      const ui = () => box().value;
+      const showDoneFetchKey = createMemo(() => (ui().showDone ? '1:9000' : ''));
+      createEffect(
+        () => showDoneFetchKey(),
+        (key) => {
+          if (!key) return;
+          void fetchWorkItems({ includeDone: true });
+        },
+      );
+    });
+
+    flush();
+    expect(fetchCount).toBe(0);
+
+    setWorkShowDone(true);
+    flush();
+    // Allow fetch promise + store updates (`loading: true` -> `workItems` + `loading: false`) to settle.
+    await new Promise((r) => setTimeout(r, 20));
+    flush();
+    await new Promise((r) => setTimeout(r, 20));
+    flush();
+
+    expect(fetchCount).toBe(1);
+    expect(workStore.get().workItems?.[0]?.id).toBe('w-done');
+    unsub();
+    dispose();
+  });
+
+  it('#2 & #9: scopes errors per workId and surfaces real domain 409 error text instead of masking behind generic refresh notice', async () => {
+    installPairingKey();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && url === '/api/work/w-a/goal') {
+          return new Response(
+            JSON.stringify({ error: 'This work item already has an open Goal. Stop it before starting a new one.' }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify(makeFlowSnap()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    await expect(launchGoalOnWorkItem('w-a', { createWorktree: true })).rejects.toThrow(/already has an open Goal/i);
+
+    // Real 409 message surfaces strictly on item A, never on item B, and never masked as staleNotice!
+    expect(workErrorFor(workStore.get(), 'w-a')).toContain('already has an open Goal');
+    expect(workErrorFor(workStore.get(), 'w-b')).toBeNull();
+    expect(workStaleNoticeFor(workStore.get(), 'w-a')).toBeNull();
+  });
+
+  it('#3: promotes open children of completed or archived parents to top-level visibility when showDone=false', () => {
+    const completedParent = makeWork({
+      id: 'w-parent-done',
+      status: 'done',
+      derivedState: 'done',
+      subItems: [
+        makeWork({ id: 'w-child-open', parentId: 'w-parent-done', status: 'active', derivedState: 'active' }),
+        makeWork({ id: 'w-child-done', parentId: 'w-parent-done', status: 'done', derivedState: 'done' }),
+      ],
+    });
+    const archivedParent = makeWork({
+      id: 'w-parent-arch',
+      status: 'active',
+      derivedState: 'active',
+      archivedAt: 1234,
+      subItems: [
+        makeWork({ id: 'w-child-blocked', parentId: 'w-parent-arch', status: 'blocked', derivedState: 'blocked' }),
+      ],
+    });
+
+    const grouped = groupWorkItems([completedParent, archivedParent], {
+      groupBy: 'status',
+      showDone: false,
+    });
+
+    const allVisibleIds = grouped.groups.flatMap((g) => g.items.map((w) => w.id));
+    expect(allVisibleIds).toEqual(['w-child-blocked', 'w-child-open']);
+    expect(allVisibleIds).not.toContain('w-parent-done');
+    expect(allVisibleIds).not.toContain('w-child-done');
+    expect(allVisibleIds).not.toContain('w-parent-arch');
+  });
+
+  it('#4: forwards configured default permissionMode (e.g. plan) on Quick Capture & WorkDetail Goal launches', async () => {
+    installPairingKey();
+    defaultPermissionModeStore.set('plan');
+
+    const sentBodies: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST') {
+          sentBodies.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        }
+        if (url === '/api/flow') {
+          return new Response(JSON.stringify(makeFlowSnap()), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/work') {
+          return new Response(JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-plan' }) }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            workItem: makeRawWorkItem({ id: 'w-plan' }),
+            goal: { id: 'g-plan', sessionId: 's-plan' },
+            sessionId: 's-plan',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    );
+
+    await createWorkItem({
+      title: 'Safe plan launch',
+      createWorktree: true,
+      startGoal: { objective: 'Safe plan launch', createWorktree: true },
+      operationId: 'op-plan-1',
+    });
+    expect(sentBodies[0]).toEqual({
+      url: '/api/work',
+      body: {
+        title: 'Safe plan launch',
+        createWorktree: true,
+        startGoal: {
+          objective: 'Safe plan launch',
+          createWorktree: true,
+          permissionMode: 'plan',
+        },
+        operationId: 'op-plan-1',
+      },
+    });
+
+    await launchGoalOnWorkItem('w-plan', { createWorktree: true, clientId: 'cid-plan-1' });
+    expect(sentBodies[1]).toEqual({
+      url: '/api/work/w-plan/goal',
+      body: {
+        createWorktree: true,
+        permissionMode: 'plan',
+        clientId: 'cid-plan-1',
+      },
+    });
+  });
+
+  it('#9 & #11: offers Start Goal (not worktree) on delegated items and targets actual unlanded worktree session(s)', () => {
+    const promotedWork = makeWork({
+      id: 'w-promoted',
+      status: 'active',
+      derivedState: 'active',
+      sessionId: 'sess-promoted',
+      delegateThread: 'sess-promoted',
+    });
+    const promotedActs = getWorkDetailActions(promotedWork);
+    expect(promotedActs.canRunAsGoal).toBe(true);
+    expect(promotedActs.canRunAsGoalInWorktree).toBe(false);
+    expect(promotedActs.canStartGoalOnThread).toBe(true);
+    expect(promotedActs.goalLaunchMode).toBe('existing_thread');
+
+    // Primary session is in main checkout, while a worker session owns the unlanded builder worktree.
+    const multiWtWork = makeWork({
+      id: 'w-multi-wt',
+      status: 'review',
+      derivedState: 'review',
+      hasUnlandedWorktree: true,
+      sessionId: 'sess-root-main',
+      delegateThread: 'sess-root-main',
+      worktreePath: '/repo/.superspace/worktrees/wt-b',
+      links: [
+        { workId: 'w-multi-wt', kind: 'thread', target: 'sess-root-main', role: 'builder', createdBy: 'oskar', createdAt: 1 },
+        { workId: 'w-multi-wt', kind: 'worktree', target: '/repo/.superspace/worktrees/wt-a', role: 'outcome', version: 'abc123', createdBy: 'oskar', createdAt: 1 },
+        { workId: 'w-multi-wt', kind: 'worktree', target: '/repo/.superspace/worktrees/wt-b', role: 'builder', createdBy: 'oskar', createdAt: 2 },
+        { workId: 'w-multi-wt', kind: 'worktree', target: '/repo/.superspace/worktrees/wt-c', role: 'builder', createdBy: 'oskar', createdAt: 3 },
+      ],
+    });
+
+    const mkSess = (id: string, cwd: string, parent?: string, status: SessionSummary['status'] = 'idle'): SessionSummary => ({
+      id,
+      project: { key: '/repo', name: 'Repo', path: '/repo' },
+      cwd,
+      title: `Session ${id}`,
+      lastActivity: 1000,
+      size: 10,
+      status,
+      ...(parent ? { parent } : {}),
+    });
+
+    const sessions = new Map<string, SessionSummary>([
+      ['sess-root-main', mkSess('sess-root-main', '/repo')],
+      ['sess-wt-a', mkSess('sess-wt-a', '/repo/.superspace/worktrees/wt-a', 'sess-root-main')],
+      ['sess-wt-b', mkSess('sess-wt-b', '/repo/.superspace/worktrees/wt-b', 'sess-root-main')],
+      ['sess-wt-c', mkSess('sess-wt-c', '/repo/.superspace/worktrees/wt-c', 'sess-root-main')],
+    ]);
+
+    const targets = resolveUnlandedWorktreeTargets(multiWtWork, sessions);
+    // Excludes landed wt-a and main checkout sess-root-main; returns the actual unlanded builder sessions!
+    expect(targets.map((t) => t.sessionId)).toEqual(['sess-wt-b', 'sess-wt-c']);
+    expect(getWorkDetailActions(multiWtWork, 5000, sessions).canLandToBranch).toBe(true);
+  });
+
+  it('#14: monotonic fetchWorkSeq discards out-of-order older GET /api/work responses', async () => {
+    let resolveReq1!: (res: Response) => void;
+    let resolveReq2!: (res: Response) => void;
+    let reqIdx = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => {
+        reqIdx += 1;
+        if (reqIdx === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveReq1 = resolve;
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveReq2 = resolve;
+        });
+      }),
+    );
+
+    const p1 = fetchWorkItems({ includeDone: true });
+    const p2 = fetchWorkItems({ includeDone: true });
+
+    // Newer request #2 resolves FIRST with revision 3
+    resolveReq2(
+      new Response(
+        JSON.stringify({
+          generatedAt: 3000,
+          workItems: [makeWork({ id: 'w-seq', revision: 3, title: 'Rev 3' })],
+          items: [makeWork({ id: 'w-seq', revision: 3, title: 'Rev 3' })],
+          unlinkedActiveSessions: [],
+          runningWorkCount: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await p2;
+    expect(workStore.get().workItems?.[0]?.revision).toBe(3);
+
+    // Older request #1 resolves LATE with stale revision 2 -> MUST BE DISCARDED!
+    resolveReq1(
+      new Response(
+        JSON.stringify({
+          generatedAt: 2000,
+          workItems: [makeWork({ id: 'w-seq', revision: 2, title: 'Stale Rev 2' })],
+          items: [makeWork({ id: 'w-seq', revision: 2, title: 'Stale Rev 2' })],
+          unlinkedActiveSessions: [],
+          runningWorkCount: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    await p1;
+    expect(workStore.get().workItems?.[0]?.revision).toBe(3);
+    expect(workStore.get().workItems?.[0]?.title).toBe('Rev 3');
+  });
+
+  it('#5, #6, #7, #8, #10, #12, #13, #15, #16, #17: static guardrails across Construct, WorkSurface, WorkDetail, SummonBar, and CSS', () => {
+    const constructTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/Construct.tsx', import.meta.url)), 'utf8');
+    const workSurfaceTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkSurface.tsx', import.meta.url)), 'utf8');
+    const workDetailTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkDetail.tsx', import.meta.url)), 'utf8');
+    const summonBarTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/SummonBar.tsx', import.meta.url)), 'utf8');
+    const flowCss = readFileSync(fileURLToPath(new URL('../web/src/construct/flowSurface.css', import.meta.url)), 'utf8');
+
+    // #6: Read-safe local migration (no unsolicited background /api/workspace/mutate inside loadWorkspace)
+    expect(constructTsx).not.toMatch(/migrated\.hadMissionSlot[\s\S]{0,300}\/api\/workspace\/mutate/);
+    // #7: Construct Escape preserves Quick Capture input drafts when inInput is true
+    expect(constructTsx).toMatch(/if\s*\(inInput\)[\s\S]{0,120}\.blur\(\)/);
+
+    // #1: WorkSurface uses primitive memo key for Show done fetch
+    expect(workSurfaceTsx).toContain('showDoneFetchKey');
+    // #8: WorkSurface syncs focus on J/K, ignores e.repeat on H, verifies ids.includes(curId)
+    expect(workSurfaceTsx).toContain('el?.focus({ preventScroll: true })');
+    expect(workSurfaceTsx).toContain('if (e.repeat) return;');
+    expect(workSurfaceTsx).toContain('!ids.includes(curId)');
+
+    // #5: WorkDetail 650ms double-click latch on Continue +5
+    expect(workDetailTsx).toContain('goalExtendCooldown');
+    expect(workDetailTsx).toContain('goalActionInFlight');
+    expect(workDetailTsx).toContain('650');
+    // #9: WorkDetail offers Start Goal for delegated work items
+    expect(workDetailTsx).toContain("'Start Goal'");
+    // #10: WorkDetail clears stale preview & refetches on 409
+    expect(workDetailTsx).toContain('err instanceof ApiError && err.status === 409');
+    expect(workDetailTsx).toContain('setLandPreview(undefined)');
+    // #12: WorkDetail omits truncated description/verification on Goal launch
+    expect(workDetailTsx).not.toContain('verification: it.description');
+    // #13: WorkDetail guards onBack() after archive on active item id
+    expect(workDetailTsx).toMatch(/props\.item\.id === targetWorkId[\s\S]{0,60}props\.onBack\(\)/);
+
+    // #15: SummonBar filters legacy mission artifacts and offers Flow · Work
+    expect(summonBarTsx).toContain("art.kind === 'mission'");
+    expect(summonBarTsx).toContain("openFlow('work')");
+
+    // #16: Mobile 44px touch targets for checkbox & folder select + project tag truncation
+    expect(flowCss).toMatch(/\.work-capture-check,[\s\S]{0,80}\.work-capture-folder,[\s\S]{0,120}min-height:\s*44px/);
+    expect(flowCss).toMatch(/\.work-row-project\s*\{[^}]*max-width:\s*110px[^}]*text-overflow:\s*ellipsis/s);
+
+    // #17: Light Opal dark-amber contrast override on waiting signal
+    expect(flowCss).toContain(":root[data-theme='light'] .work-row-signal.is-amber");
+    expect(flowCss).toContain(":root:not([data-theme='dark']) .work-row-signal.is-amber");
+    expect(flowCss).toContain('#9a4b00');
   });
 });
 

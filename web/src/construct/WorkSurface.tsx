@@ -9,7 +9,8 @@
 //   muted project tag (only when grouped by Status), and at most ONE quiet trailing signal.
 // - Quietly running items collapse into "Running in background (N)" by default.
 // - Unlinked active sessions collapse into "Other active sessions (N)" with 1-click Promote to Work + Open.
-// - Full keyboard grammar: J/K over stable workIds, Space Peek Proof, Enter open WorkDetail, H snooze, Esc unwind.
+// - Full keyboard grammar: J/K over stable visible workIds with focus sync, Space Peek Proof,
+//   Enter open WorkDetail, H snooze (repeat-guarded), Esc unwind (preserves Quick Capture draft).
 
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import type {
@@ -23,6 +24,7 @@ import { fromStore } from '../adapter.ts';
 import { requestIds } from '../api.ts';
 import { ago, plainTitle } from '../format.ts';
 import { DEFAULT_FLOW_SNOOZE_MS } from '../state/flow.ts';
+import { defaultPermissionModeStore } from '../state/permissionPrefs.ts';
 import {
   closeWorkItemDetail,
   createWorkItem,
@@ -43,6 +45,8 @@ import {
   toggleWorkUnlinkedExpanded,
   trailingWorkSignal,
   updateWorkItem,
+  workErrorFor,
+  workStaleNoticeFor,
   workStore,
 } from '../state/work.ts';
 import { ChevronRightIcon, PlusIcon } from './icons.tsx';
@@ -110,7 +114,9 @@ function WorkRow(props: WorkRowProps) {
           {props.item.title}
         </span>
         <Show when={props.showProjectTag && Boolean(props.item.projectName)}>
-          <span class="work-row-project">{props.item.projectName}</span>
+          <span class="work-row-project" title={props.item.projectName}>
+            {props.item.projectName}
+          </span>
         </Show>
       </span>
       <Show when={signal()}>
@@ -145,15 +151,14 @@ export function WorkSurface(props: WorkSurfaceProps) {
   let captureIdFor = requestIds();
   const rowEls = new Map<string, HTMLButtonElement>();
 
-  // Keep `GET /api/work?includeDone=1` fresh while `Show done` is enabled.
+  // Primitive string key prevents store `loading`/`workItems` updates from ever re-triggering fetches!
+  const showDoneFetchKey = createMemo(() =>
+    ui().showDone && props.connected ? `1:${props.snapshot?.generatedAt ?? 0}` : '',
+  );
   createEffect(
-    () => ({
-      showDone: ui().showDone,
-      generatedAt: props.snapshot?.generatedAt ?? 0,
-      connected: props.connected,
-    }),
-    ({ showDone, connected }) => {
-      if (!showDone || !connected) return;
+    () => showDoneFetchKey(),
+    (key) => {
+      if (!key) return;
       void fetchWorkItems({ includeDone: true }).catch(() => {});
     },
   );
@@ -209,6 +214,25 @@ export function WorkSurface(props: WorkSurfaceProps) {
     return findWorkItemById(sourceWorkItems(), openId);
   });
 
+  // List-view errors/notices are strictly scoped to list-level (`null`) or the currently selected visible item.
+  const listError = createMemo<string | null>(() => {
+    const st = ui();
+    const listLevel = workErrorFor(st, null);
+    if (listLevel) return listLevel;
+    const sel = st.selectedWorkId;
+    if (sel && visibleWorkIds().includes(sel)) return workErrorFor(st, sel);
+    return null;
+  });
+
+  const listStaleNotice = createMemo<string | null>(() => {
+    const st = ui();
+    const listLevel = workStaleNoticeFor(st, null);
+    if (listLevel) return listLevel;
+    const sel = st.selectedWorkId;
+    if (sel && visibleWorkIds().includes(sel)) return workStaleNoticeFor(st, sel);
+    return null;
+  });
+
   const handleQuickCaptureSubmit = async (e: SubmitEvent) => {
     e.preventDefault();
     const title = captureTitle().trim();
@@ -217,11 +241,13 @@ export function WorkSurface(props: WorkSurfaceProps) {
     setCaptureError(null);
     const wantsGoal = runAsGoalInWorktree();
     const cwd = effectiveCaptureCwd();
+    const permissionMode = defaultPermissionModeStore.get();
     const payloadKey = {
       spaceId: props.spaceId,
       title,
       wantsGoal,
       cwd: cwd ?? null,
+      permissionMode: wantsGoal ? permissionMode : null,
     };
     const operationId = captureIdFor(payloadKey);
     try {
@@ -235,6 +261,7 @@ export function WorkSurface(props: WorkSurfaceProps) {
               startGoal: {
                 objective: title,
                 createWorktree: true,
+                permissionMode,
                 ...(cwd ? { cwd } : {}),
               },
             }
@@ -259,12 +286,13 @@ export function WorkSurface(props: WorkSurfaceProps) {
         operationId: makeWorkOperationId('work-promote'),
       });
     } catch {
-      // Handled via workStore error / staleNotice.
+      // Handled via scoped workStore error / staleNotice.
     }
   };
 
   // Full keyboard grammar for Flow › Work:
-  // J/K over stable workIds, Space Peek Proof, Enter open WorkDetail, H snooze, Esc unwind.
+  // J/K over stable visible workIds (with DOM focus sync), Space Peek Proof, Enter open WorkDetail,
+  // H snooze (repeat-guarded), Esc unwind.
   onSettled(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -300,19 +328,26 @@ export function WorkSurface(props: WorkSurfaceProps) {
         const nextId = stepWorkItemId(ids, workStore.get().selectedWorkId, delta);
         if (nextId) {
           selectWorkItem(nextId);
-          rowEls.get(nextId)?.scrollIntoView({ block: 'nearest' });
+          const el = rowEls.get(nextId);
+          el?.scrollIntoView({ block: 'nearest' });
+          el?.focus({ preventScroll: true });
         }
         return;
       }
 
       const curId = workStore.get().selectedWorkId;
-      if (!curId) return;
+      // Guard against dispatching Space/Enter/H onto a hidden, filtered, or collapsed work item.
+      if (!curId || !ids.includes(curId)) return;
       const curItem = findWorkItemById(sourceWorkItems(), curId);
       if (!curItem) return;
 
       if (e.key === 'Enter') {
-        // Avoid double-triggering if focus is already on a button.
-        if (target?.tagName === 'BUTTON') return;
+        if (target?.tagName === 'BUTTON') {
+          const focusedWorkId = target.getAttribute('data-work-id');
+          // If focus is already on the selected row button, let native click open it once;
+          // if focus is on another control (e.g. Show done toggle), let that control handle Enter.
+          if (focusedWorkId === curId || !focusedWorkId) return;
+        }
         e.preventDefault();
         openWorkItemDetail(curItem.id);
         return;
@@ -328,6 +363,7 @@ export function WorkSurface(props: WorkSurfaceProps) {
       }
 
       if (key === 'h') {
+        if (e.repeat) return;
         if (!props.connected || curItem.status === 'done' || curItem.status === 'canceled') return;
         e.preventDefault();
         const isCurrentlySnoozed = curItem.snoozedUntil !== undefined && curItem.snoozedUntil > props.now;
@@ -449,6 +485,13 @@ export function WorkSurface(props: WorkSurfaceProps) {
                 setCaptureTitle(e.currentTarget.value);
                 if (captureError()) setCaptureError(null);
               }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.currentTarget.blur();
+                }
+              }}
             />
             <Show when={captureTitle().trim().length > 0}>
               <button
@@ -503,7 +546,7 @@ export function WorkSurface(props: WorkSurfaceProps) {
           )}
         </Show>
 
-        <Show when={ui().staleNotice}>
+        <Show when={listStaleNotice()}>
           {(notice) => (
             <div class="flow-banner" role="status">
               <span>{notice()}</span>
@@ -514,7 +557,7 @@ export function WorkSurface(props: WorkSurfaceProps) {
           )}
         </Show>
 
-        <Show when={ui().error}>
+        <Show when={listError()}>
           {(err) => (
             <div class="flow-banner is-error" role="alert">
               <span>{err()}</span>

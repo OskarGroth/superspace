@@ -4,10 +4,14 @@
 // Invariants:
 // - Never destructures props; never writes reactive state in memos, effect compute fns, or body.
 // - Never renders `revision` visibly — always enforces `expectedRevision` + stable `operationId` silently.
-// - All mutating actions (`Land to Branch`, `Run as Goal in Worktree`, `Mark Done`/`Reopen`,
+// - All mutating actions (`Land to Branch`, `Run as Goal in Worktree` / `Start Goal`, `Mark Done`/`Reopen`,
 //   `Snooze`, `Archive`) live strictly here, never on Work list rows.
-// - Landing a worktree branch always fetches `/api/sessions/:id/finish/preview` and requires
-//   an explicit confirmation naming source branch, target branch, and checkout path.
+// - Every async completion guards against active `props.item.id` changes so item A never affects item B.
+// - Goal launches forward configured `permissionMode` and omit truncated display description so the host
+//   uses the full persisted work item description.
+// - `Continue +5` enforces synchronous in-flight guard + 650ms post-settle double-click latch.
+// - Landing targets actual unlanded builder worktree session(s), clears stale previews on HTTP 409,
+//   and auto-refetches a fresh preview before allowing confirmation.
 
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import type {
@@ -19,22 +23,26 @@ import type {
   SessionSummary,
 } from '../../../shared/types.ts';
 import { fromStore } from '../adapter.ts';
-import { post, sessionPath } from '../api.ts';
+import { ApiError, post, sessionPath } from '../api.ts';
 import { ago, backendLabel, plainTitle } from '../format.ts';
 import { DEFAULT_FLOW_SNOOZE_MS, refreshFlow } from '../state/flow.ts';
 import { resumeGoalById, updateGoal } from '../state/goals.ts';
+import { defaultPermissionModeStore } from '../state/permissionPrefs.ts';
 import {
   archiveWorkItem,
   dismissWorkNotice,
   getWorkDetailActions,
   launchGoalOnWorkItem,
   makeWorkOperationId,
+  resolveUnlandedWorktreeTargets,
   trailingWorkSignal,
   updateWorkItem,
+  workErrorFor,
   workProofToFlowProofRef,
+  workStaleNoticeFor,
   workStore,
 } from '../state/work.ts';
-import { ChevronLeftIcon, GitDiffIcon, GlobeIcon, LayersIcon, FileTextIcon } from './icons.tsx';
+import { ChevronLeftIcon, FileTextIcon, GitDiffIcon, GlobeIcon, LayersIcon } from './icons.tsx';
 
 export interface WorkDetailProps {
   item: FlowWorkItem;
@@ -106,6 +114,7 @@ export function WorkDetail(props: WorkDetailProps) {
   const ui = fromStore(workStore);
 
   const [landPanelOpen, setLandPanelOpen] = createSignal(false);
+  const [landTargetSessionId, setLandTargetSessionId] = createSignal<string>('');
   const [landLoading, setLandLoading] = createSignal(false);
   const [landBusy, setLandBusy] = createSignal(false);
   const [landPreview, setLandPreview] = createSignal<FinishPreview | undefined>(undefined);
@@ -113,8 +122,11 @@ export function WorkDetail(props: WorkDetailProps) {
   const [landSuccess, setLandSuccess] = createSignal<string | undefined>(undefined);
 
   const [goalActionBusy, setGoalActionBusy] = createSignal(false);
+  const [goalExtendCooldown, setGoalExtendCooldown] = createSignal(false);
   const [goalActionError, setGoalActionError] = createSignal<string | undefined>(undefined);
 
+  let goalActionInFlight = false;
+  let goalExtendLatchTimer: ReturnType<typeof setTimeout> | undefined;
   let landFetchSeq = 0;
   let landAc: AbortController | undefined;
   let disposed = false;
@@ -122,6 +134,10 @@ export function WorkDetail(props: WorkDetailProps) {
   onSettled(() => () => {
     disposed = true;
     landAc?.abort();
+    if (goalExtendLatchTimer !== undefined) {
+      clearTimeout(goalExtendLatchTimer);
+      goalExtendLatchTimer = undefined;
+    }
   });
 
   // Reset transient landing/action state when switching work items.
@@ -130,20 +146,41 @@ export function WorkDetail(props: WorkDetailProps) {
     () => {
       landFetchSeq += 1;
       landAc?.abort();
+      goalActionInFlight = false;
+      if (goalExtendLatchTimer !== undefined) {
+        clearTimeout(goalExtendLatchTimer);
+        goalExtendLatchTimer = undefined;
+      }
       setLandPanelOpen(false);
+      setLandTargetSessionId('');
       setLandLoading(false);
       setLandBusy(false);
       setLandPreview(undefined);
       setLandError(undefined);
       setLandSuccess(undefined);
       setGoalActionBusy(false);
+      setGoalExtendCooldown(false);
       setGoalActionError(undefined);
     },
   );
 
-  const actions = createMemo(() => getWorkDetailActions(props.item, props.now));
+  const unlandedTargets = createMemo(() => resolveUnlandedWorktreeTargets(props.item, props.sessions));
+  const readyLandTargets = createMemo(() => unlandedTargets().filter((t) => !t.working));
+  const effectiveLandSessionId = createMemo<string | undefined>(() => {
+    const ready = readyLandTargets();
+    if (ready.length === 0) return undefined;
+    const picked = landTargetSessionId();
+    if (picked && ready.some((t) => t.sessionId === picked)) return picked;
+    return ready[0]?.sessionId;
+  });
+
+  const actions = createMemo(() => getWorkDetailActions(props.item, props.now, props.sessions));
   const isBusy = createMemo(() => Boolean(ui().busyByWorkId[props.item.id]) || landBusy() || goalActionBusy());
   const isSnoozed = createMemo(() => props.item.snoozedUntil !== undefined && props.item.snoozedUntil > props.now);
+
+  // Strictly scoped error & stale notice for THIS work item only (never bleeds from item A to item B).
+  const scopedError = createMemo(() => workErrorFor(ui(), props.item.id));
+  const scopedStaleNotice = createMemo(() => workStaleNoticeFor(ui(), props.item.id));
 
   const hasGoalEvidence = createMemo(() => {
     const it = props.item;
@@ -177,47 +214,66 @@ export function WorkDetail(props: WorkDetailProps) {
     return list;
   });
 
-  const openLandConfirmation = async () => {
-    const sid = props.item.sessionId;
+  const fetchLandPreviewForSession = async (targetWorkId: string, sid: string, keepError?: string) => {
     if (!sid || !props.connected) return;
-    if (landPanelOpen()) {
-      setLandPanelOpen(false);
-      setLandError(undefined);
-      return;
-    }
     const seq = ++landFetchSeq;
     landAc?.abort();
     const ac = new AbortController();
     landAc = ac;
-    setLandPanelOpen(true);
     setLandLoading(true);
-    setLandError(undefined);
-    setLandSuccess(undefined);
     setLandPreview(undefined);
+    if (keepError === undefined) setLandError(undefined);
     try {
       const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/finish/preview`, {
         cache: 'no-store',
         signal: ac.signal,
       });
-      if (disposed || seq !== landFetchSeq) return;
+      if (disposed || seq !== landFetchSeq || props.item.id !== targetWorkId) return;
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         setLandError(body?.error ?? `Could not check branch status (${res.status})`);
         return;
       }
       const preview = (await res.json()) as FinishPreview;
-      if (disposed || seq !== landFetchSeq) return;
+      if (disposed || seq !== landFetchSeq || props.item.id !== targetWorkId) return;
       setLandPreview(preview);
     } catch (err) {
-      if (disposed || seq !== landFetchSeq || (err as Error)?.name === 'AbortError') return;
+      if (disposed || seq !== landFetchSeq || props.item.id !== targetWorkId || (err as Error)?.name === 'AbortError') {
+        return;
+      }
       setLandError(err instanceof Error ? err.message : 'Could not inspect worktree branch.');
     } finally {
-      if (!disposed && seq === landFetchSeq) setLandLoading(false);
+      if (!disposed && seq === landFetchSeq && props.item.id === targetWorkId) {
+        setLandLoading(false);
+      }
     }
   };
 
+  const openLandConfirmation = async () => {
+    const targetWorkId = props.item.id;
+    const sid = effectiveLandSessionId();
+    if (!sid || !props.connected) return;
+    if (landPanelOpen()) {
+      setLandPanelOpen(false);
+      setLandError(undefined);
+      return;
+    }
+    setLandTargetSessionId(sid);
+    setLandPanelOpen(true);
+    setLandSuccess(undefined);
+    await fetchLandPreviewForSession(targetWorkId, sid);
+  };
+
+  const handleSelectLandTarget = (nextSid: string) => {
+    const targetWorkId = props.item.id;
+    setLandTargetSessionId(nextSid);
+    setLandError(undefined);
+    void fetchLandPreviewForSession(targetWorkId, nextSid);
+  };
+
   const confirmLandBranch = async () => {
-    const sid = props.item.sessionId;
+    const targetWorkId = props.item.id;
+    const sid = effectiveLandSessionId();
     const pv = landPreview();
     if (
       !sid ||
@@ -241,32 +297,56 @@ export function WorkDetail(props: WorkDetailProps) {
         expectedSourceOid: pv.sourceOid,
         confirmTarget: pv.mainRoot,
       });
-      if (disposed) return;
+      if (disposed || props.item.id !== targetWorkId) return;
       const countLabel = `${result.commitsLanded} ${result.commitsLanded === 1 ? 'commit' : 'commits'}`;
       setLandSuccess(`Landed ${countLabel} onto ${result.baseBranch} (${result.landedOid.slice(0, 7)}).`);
       setLandPanelOpen(false);
+      setLandPreview(undefined);
       await refreshFlow();
     } catch (err) {
-      if (disposed) return;
-      setLandError(err instanceof Error ? err.message : 'Could not land branch.');
+      if (disposed || props.item.id !== targetWorkId) return;
+      const errMsg = err instanceof Error ? err.message : 'Could not land branch.';
+      const isConflict = err instanceof ApiError && err.status === 409;
+      if (isConflict) {
+        // Clear stale OID preview immediately and auto-refetch fresh branch state before allowing confirm again.
+        setLandPreview(undefined);
+        setLandError(`${errMsg} — refreshed branch state below.`);
+        void fetchLandPreviewForSession(targetWorkId, sid, `${errMsg} — refreshed branch state below.`);
+      } else {
+        setLandError(errMsg);
+      }
     } finally {
-      if (!disposed) setLandBusy(false);
+      if (!disposed && props.item.id === targetWorkId) setLandBusy(false);
     }
   };
 
-  const handleRunAsGoalInWorktree = async () => {
+  const handleLaunchGoal = async () => {
     if (isBusy() || !props.connected) return;
     const it = props.item;
+    const mode = actions().goalLaunchMode;
+    if (!mode) return;
+    const permissionMode = defaultPermissionModeStore.get();
     try {
-      await launchGoalOnWorkItem(it.id, {
-        objective: it.title,
-        ...(it.description ? { verification: it.description } : {}),
-        createWorktree: true,
-        ...(it.projectKey ? { cwd: it.projectKey } : {}),
-        clientId: makeWorkOperationId('work-goal'),
-      });
+      // Omit `objective` and `verification` so the host uses the full persisted `work_items.title`
+      // and `work_items.description` (never overwriting them with truncated 400-char display copies!).
+      if (mode === 'existing_thread') {
+        const existingSid = it.sessionId ?? it.delegateThread;
+        await launchGoalOnWorkItem(it.id, {
+          createWorktree: false,
+          ...(existingSid ? { sessionId: existingSid } : {}),
+          permissionMode,
+          clientId: makeWorkOperationId('work-goal'),
+        });
+      } else {
+        await launchGoalOnWorkItem(it.id, {
+          createWorktree: true,
+          ...(it.projectKey ? { cwd: it.projectKey } : {}),
+          permissionMode,
+          clientId: makeWorkOperationId('work-goal'),
+        });
+      }
     } catch {
-      // Handled via workStore error / 409 staleNotice.
+      // Handled via scoped workStore error / staleNotice.
     }
   };
 
@@ -281,7 +361,7 @@ export function WorkDetail(props: WorkDetailProps) {
         operationId: makeWorkOperationId('work-status'),
       });
     } catch {
-      // Handled via workStore error / 409 staleNotice.
+      // Handled via scoped workStore error / staleNotice.
     }
   };
 
@@ -295,52 +375,82 @@ export function WorkDetail(props: WorkDetailProps) {
         operationId: makeWorkOperationId('work-snooze'),
       });
     } catch {
-      // Handled via workStore error / 409 staleNotice.
+      // Handled via scoped workStore error / staleNotice.
     }
   };
 
   const handleArchive = async () => {
     if (isBusy() || !props.connected) return;
-    const it = props.item;
+    const targetWorkId = props.item.id;
+    const rev = props.item.revision;
     try {
-      await archiveWorkItem(it.id, it.revision, makeWorkOperationId('work-archive'));
-      props.onBack();
+      await archiveWorkItem(targetWorkId, rev, makeWorkOperationId('work-archive'));
+      if (!disposed && props.item.id === targetWorkId) {
+        props.onBack();
+      }
     } catch {
-      // Handled via workStore error / 409 staleNotice.
+      // Handled via scoped workStore error / staleNotice.
+    }
+  };
+
+  const runGoalDetailAction = async (
+    fn: () => Promise<unknown>,
+    fallbackErr: string,
+    opts?: { extendLatch?: boolean },
+  ) => {
+    const targetWorkId = props.item.id;
+    if (!props.connected || goalActionInFlight || goalActionBusy()) return;
+    if (opts?.extendLatch && goalExtendCooldown()) return;
+    goalActionInFlight = true;
+    setGoalActionBusy(true);
+    setGoalActionError(undefined);
+    let succeeded = false;
+    try {
+      await fn();
+      succeeded = true;
+      await refreshFlow();
+    } catch (err) {
+      if (!disposed && props.item.id === targetWorkId) {
+        setGoalActionError(err instanceof Error ? err.message : fallbackErr);
+      }
+    } finally {
+      goalActionInFlight = false;
+      if (!disposed && props.item.id === targetWorkId) {
+        setGoalActionBusy(false);
+        if (opts?.extendLatch && succeeded) {
+          setGoalExtendCooldown(true);
+          if (goalExtendLatchTimer !== undefined) clearTimeout(goalExtendLatchTimer);
+          goalExtendLatchTimer = setTimeout(() => {
+            goalExtendLatchTimer = undefined;
+            if (!disposed && props.item.id === targetWorkId) {
+              setGoalExtendCooldown(false);
+            }
+          }, 650);
+        }
+      }
     }
   };
 
   const handleResumeGoal = async () => {
     const gid = props.item.goalId;
-    if (!gid || goalActionBusy() || !props.connected) return;
-    setGoalActionBusy(true);
-    setGoalActionError(undefined);
-    try {
-      await resumeGoalById(gid, props.item.goalRevision);
-      await refreshFlow();
-    } catch (err) {
-      setGoalActionError(err instanceof Error ? err.message : 'Could not resume Goal');
-    } finally {
-      setGoalActionBusy(false);
-    }
+    if (!gid) return;
+    const rev = props.item.goalRevision;
+    await runGoalDetailAction(() => resumeGoalById(gid, rev), 'Could not resume Goal');
   };
 
   const handleContinueGoal5 = async () => {
     const gid = props.item.goalId;
-    if (!gid || goalActionBusy() || !props.connected) return;
-    setGoalActionBusy(true);
-    setGoalActionError(undefined);
-    try {
-      await updateGoal(gid, {
-        addTurns: 5,
-        ...(props.item.goalRevision !== undefined ? { expectedRevision: props.item.goalRevision } : {}),
-      });
-      await refreshFlow();
-    } catch (err) {
-      setGoalActionError(err instanceof Error ? err.message : 'Could not extend Goal turns');
-    } finally {
-      setGoalActionBusy(false);
-    }
+    if (!gid) return;
+    const rev = props.item.goalRevision;
+    await runGoalDetailAction(
+      () =>
+        updateGoal(gid, {
+          addTurns: 5,
+          ...(rev !== undefined ? { expectedRevision: rev } : {}),
+        }),
+      'Could not extend Goal turns',
+      { extendLatch: true },
+    );
   };
 
   const handleInspectProof = (proof: FlowWorkProof) => {
@@ -366,22 +476,30 @@ export function WorkDetail(props: WorkDetailProps) {
         </button>
       </div>
 
-      <Show when={ui().staleNotice}>
+      <Show when={scopedStaleNotice()}>
         {(notice) => (
           <div class="flow-banner" role="status">
             <span>{notice()}</span>
-            <button type="button" class="flow-quiet-btn" onClick={() => dismissWorkNotice()}>
+            <button
+              type="button"
+              class="flow-quiet-btn"
+              onClick={() => dismissWorkNotice(props.item.id)}
+            >
               Dismiss
             </button>
           </div>
         )}
       </Show>
 
-      <Show when={ui().error}>
+      <Show when={scopedError()}>
         {(errMsg) => (
           <div class="flow-banner is-error" role="alert">
             <span>{errMsg()}</span>
-            <button type="button" class="flow-quiet-btn" onClick={() => dismissWorkNotice()}>
+            <button
+              type="button"
+              class="flow-quiet-btn"
+              onClick={() => dismissWorkNotice(props.item.id)}
+            >
               Dismiss
             </button>
           </div>
@@ -607,9 +725,13 @@ export function WorkDetail(props: WorkDetailProps) {
               type="button"
               class={[actions().canLandToBranch ? 'flow-quiet-btn' : 'flow-primary-btn']}
               disabled={isBusy() || !props.connected}
-              onClick={() => void handleRunAsGoalInWorktree()}
+              onClick={() => void handleLaunchGoal()}
             >
-              {ui().busyByWorkId[props.item.id] ? 'Working…' : 'Run as Goal in Worktree'}
+              {ui().busyByWorkId[props.item.id]
+                ? 'Working…'
+                : actions().canRunAsGoalInWorktree
+                  ? 'Run as Goal in Worktree'
+                  : 'Start Goal'}
             </button>
           </Show>
 
@@ -661,6 +783,23 @@ export function WorkDetail(props: WorkDetailProps) {
         {/* Inline Explicit Landing Confirmation Bar (never auto-lands without confirmation) */}
         <Show when={landPanelOpen()}>
           <div class="work-land-panel" role="region" aria-label="Confirm landing worktree branch">
+            <Show when={readyLandTargets().length > 1}>
+              <label class="work-land-target">
+                <span class="work-history-label">Worktree</span>
+                <select
+                  class="work-capture-folder"
+                  aria-label="Worktree branch to land"
+                  value={effectiveLandSessionId() ?? ''}
+                  disabled={landBusy() || landLoading()}
+                  onChange={(e) => handleSelectLandTarget(e.currentTarget.value)}
+                >
+                  <For each={readyLandTargets()}>
+                    {(t) => <option value={t.sessionId}>{t.label}</option>}
+                  </For>
+                </select>
+              </label>
+            </Show>
+
             <Show when={landLoading()}>
               <p class="work-empty-hint">Checking fast-forward status…</p>
             </Show>
@@ -679,7 +818,7 @@ export function WorkDetail(props: WorkDetailProps) {
                         {pv().reason || pv().busyCheckout || 'This worktree cannot fast-forward cleanly right now.'}
                       </p>
                       <div class="work-detail-actions">
-                        <Show when={props.item.sessionId}>
+                        <Show when={effectiveLandSessionId()}>
                           {(sid) => (
                             <button
                               type="button"
@@ -713,7 +852,7 @@ export function WorkDetail(props: WorkDetailProps) {
                       <button
                         type="button"
                         class="flow-primary-btn"
-                        disabled={landBusy() || !props.connected}
+                        disabled={landBusy() || landLoading() || !props.connected}
                         onClick={() => void confirmLandBranch()}
                       >
                         {landBusy() ? 'Landing…' : 'Confirm land'}
@@ -802,7 +941,7 @@ export function WorkDetail(props: WorkDetailProps) {
                 <button
                   type="button"
                   class="flow-quiet-btn"
-                  disabled={goalActionBusy() || !props.connected}
+                  disabled={goalActionBusy() || goalExtendCooldown() || !props.connected}
                   onClick={() => void handleContinueGoal5()}
                 >
                   {goalActionBusy() ? 'Updating…' : 'Continue +5'}
@@ -831,10 +970,7 @@ export function WorkDetail(props: WorkDetailProps) {
                     onClick={() => props.onSelectWork(sub().id)}
                   >
                     <span
-                      class={[
-                        'work-glyph',
-                        `is-${sub().derivedState}`,
-                      ]}
+                      class={['work-glyph', `is-${sub().derivedState}`]}
                       aria-hidden="true"
                     />
                     <span class="work-row-title">{sub().title}</span>
