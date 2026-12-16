@@ -8820,8 +8820,8 @@ final class SuperspaceCoreTests: XCTestCase {
                     return false
                 }
                 XCTAssertEqual(
-                    followHits.count, 1,
-                    "Only Flow header (never duplicated in top ribbon) exposes quiet borderless Follow toggle (\(lightMode ? "Light" : "Dark"))"
+                    followHits.count, 0,
+                    "ADHD-Calm Tasks header keeps controls ultra-minimal without a Follow pill (\(lightMode ? "Light" : "Dark"))"
                 )
             }
         }
@@ -10349,7 +10349,8 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertTrue(spokenText?.contains("ready to review") == true)
         XCTAssertFalse(spokenText?.contains("Choose cache invalidation") == true, "Untrusted decision titles must never enter spoken output")
 
-        // Narrow slot (< 320pt) keeps Catch-Up Brief toggle accessible via body fallback chip
+        // Narrow slot (< 320pt) in `Now` keeps ephemeral Catch-Up Brief whisper accessible
+        state.flowDisplayMode = .now
         state.applyFlowSnapshot(decoded)
         let narrowDev = MTLCreateSystemDefaultDevice()
         if let narrowDev {
@@ -10358,10 +10359,10 @@ final class SuperspaceCoreTests: XCTestCase {
             let narrowCtx = RenderContext(atlas: narrowAtlas, selection: narrowSel)
             narrowCtx.beginFrame(scale: 2.0, light: 0.0)
             FlowSurfaceView.render(ctx: narrowCtx, state: state, rectPt: CGRect(x: 0, y: 0, width: 300, height: 500), isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
-            XCTAssertTrue(narrowCtx.hitRegions.contains(where: { if case .toggleFlowCatchUp = $0.action { return true }; return false }), "Brief toggle must stay accessible in narrow slots")
+            XCTAssertTrue(narrowCtx.hitRegions.contains(where: { if case .toggleFlowCatchUp = $0.action { return true }; return false }), "Ephemeral Brief whisper must stay accessible in narrow slots")
         }
 
-        // 4. Render checks: multi-project chips + expanded Brief + Blind audit + clipped hit regions
+        // 4. Render checks: expanded Brief in `Now` + legacy Blind audit in `Overview` + clipped hit regions
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal GPU available")
         }
@@ -10369,19 +10370,24 @@ final class SuperspaceCoreTests: XCTestCase {
         let selection = NativeTextSelectionController()
         let ctx = RenderContext(atlas: atlas, selection: selection)
         let slotRect = CGRect(x: 40, y: 20, width: 640, height: 420)
-        let bodyViewportRect = CGRect(x: slotRect.minX, y: slotRect.minY + 12 + 36 + 8, width: slotRect.width, height: max(60, slotRect.height - (12 + 36 + 8)))
+        let bodyViewportRect = CGRect(x: slotRect.minX, y: slotRect.minY + 14 + 38 + 10, width: slotRect.width, height: max(60, slotRect.height - (14 + 38 + 10)))
 
-        // 4a. Multi-project Overview renders filter chips, Catch-Up Brief card, Speak brief, and Blind audit
+        // 4a. Expanded Brief card in `Now` renders `Speak brief` + close `×` cleanly inside bodyViewportRect
+        state.flowDisplayMode = .now
         state.applyFlowSnapshot(decoded)
         state.flowCatchUpExpanded = true
         ctx.reset()
         ctx.beginFrame(scale: 2.0, light: 0.0)
         FlowSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
-
         XCTAssertTrue(ctx.hitRegions.contains(where: { if case .toggleFlowCatchUp = $0.action { return true }; return false }))
         XCTAssertTrue(ctx.hitRegions.contains(where: { if case .speakFlowCatchUp = $0.action { return true }; return false }))
-        XCTAssertTrue(ctx.hitRegions.contains(where: { if case .selectFlowProjectFilter(nil) = $0.action { return true }; return false }))
-        XCTAssertTrue(ctx.hitRegions.contains(where: { if case .selectFlowProjectFilter("ios-app") = $0.action { return true }; return false }))
+
+        // 4b. Legacy Overview fallback renders Blind audit and keeps body hit regions clipped inside bodyViewportRect
+        state.flowDisplayMode = .overview
+        state.flowCatchUpExpanded = false
+        ctx.reset()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
         XCTAssertTrue(ctx.hitRegions.contains(where: {
             if case .launchFlowBlindAudit(let sid, let backend) = $0.action { return sid == "s-ready" && backend == "claude" }
             return false
@@ -10389,7 +10395,8 @@ final class SuperspaceCoreTests: XCTestCase {
         // Every body hit region must stay clipped inside bodyViewportRect
         for hit in ctx.hitRegions {
             switch hit.action {
-            case .closeFlowSlot, .setFlowDisplayMode, .toggleFollowProof, .toggleFlowCatchUp:
+            case .closeFlowSlot, .setFlowDisplayMode, .toggleFollowProof, .toggleFlowCatchUp,
+                 .workSurfaceAction(.toggleQuickCaptureOpen), .workSurfaceAction(.cycleMilestonesRepoFilter):
                 continue // header controls live above bodyViewportRect
             default:
                 XCTAssertTrue(bodyViewportRect.insetBy(dx: -0.5, dy: -0.5).contains(hit.rectPt), "Body hit \(hit.action) escaped viewport clip")

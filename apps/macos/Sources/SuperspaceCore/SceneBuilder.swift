@@ -1380,7 +1380,7 @@ public enum SceneBuilder {
         if state.companionSlots.contains(.fileViewer) { return ("File Viewer", .scrollArea) }
         if state.companionSlots.contains(.terminal) { return ("Terminal", .group) }
         if state.companionSlots.contains(.surface) { return ("Artifact", .scrollArea) }
-        if state.companionSlots.contains(.flow) { return ("Flow", .scrollArea) }
+        if state.companionSlots.contains(.flow) { return ("Tasks", .scrollArea) }
         if state.companionSlots.contains(.web) { return ("Web Preview", .group) }
         if state.companionSlots.contains(.appWindow) { return ("Live macOS App", .scrollArea) }
         if state.companionSlots.contains(.orchestration) { return ("Constellation", .scrollArea) }
@@ -1713,7 +1713,7 @@ public enum SceneBuilder {
             ))
         }
 
-        // 3. Center: Calm borderless posture switcher (`Flow | Chat | Diffs | Orbit`)
+        // 3. Center: Calm borderless posture switcher (`Tasks | Chat | Diffs | Orbit`)
         let leftLimit = drawerBtnX + drawerBtnW + 4
         let rightLimit = voiceBtnX - 6
         let availCenterW = max(140, rightLimit - leftLimit)

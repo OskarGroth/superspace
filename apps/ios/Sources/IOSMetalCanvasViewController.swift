@@ -474,14 +474,18 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         guard !didApplyInitialSurface, let surface = launchOptions.initialSurface else { return }
         didApplyInitialSurface = true
         switch surface {
-        case "flow":
+        case "flow", "tasks", "now":
             state.setPrimarySlot(.flow)
+            state.flowDisplayMode = .now
+            state.activeWorkDetailId = nil
+            state.activeNowTriageFlowItemId = nil
             state.snapSpaceSlotTransitions()
             Task { _ = await client.fetchFlowSnapshot() }
-        case "work":
+        case "work", "milestones":
             state.setPrimarySlot(.flow)
-            state.flowDisplayMode = .work
+            state.flowDisplayMode = .milestones
             state.activeWorkDetailId = nil
+            state.activeNowTriageFlowItemId = nil
             state.snapSpaceSlotTransitions()
             controller.refreshFlowAndWorkSnapshot()
         case "work-detail", "workdetail":
@@ -817,11 +821,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             return true
         case .settingsSurfaceAction(.focusSettingsSearch):
             return true
-        case .workSurfaceAction(.focusQuickCapture),
-             .workSurfaceAction(.toggleQuickCaptureStartGoal),
-             .workSurfaceAction(.toggleQuickCaptureWorktree),
-             .workSurfaceAction(.submitQuickCapture):
-            return true
+        case .workSurfaceAction(let wAct):
+            return wAct.isQuickCaptureAction
         case .modalSheetAction(let m):
             switch m {
             case .focusNewSessionPrompt, .focusNewSessionFolderSearch, .focusPairHostURL, .focusPairCode,
@@ -854,8 +855,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             && state.flowPeekedSlotKind != nil
         let canUnwindWorkDetail = !state.compactDrawerOpen
             && state.companionSlots.contains(.flow)
-            && state.flowDisplayMode == .work
-            && state.activeWorkDetailId != nil
+            && (state.activeWorkDetailId != nil || state.activeNowTriageFlowItemId != nil)
 
         if edgeBackSwipeActive || (gesture.state == .began && (canUnwindPeek || canUnwindWorkDetail)) {
             switch gesture.state {
@@ -1058,6 +1058,14 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             textInputBridge.focus(target: .secondary(.settingsSearch))
         case .openDocumentReviewFeedback, .focusDocumentReviewNote:
             textInputBridge.focus(target: .secondary(.documentReviewNote))
+        case .workSurfaceAction(.toggleQuickCaptureOpen):
+            if state.workQuickCaptureOpen && !state.workQuickCaptureSubmitting {
+                textInputBridge.focus(target: .secondary(.workQuickCapture))
+            } else {
+                textInputBridge.blur()
+            }
+        case .workSurfaceAction(.closeQuickCapture):
+            textInputBridge.blur()
         case .workSurfaceAction(.focusQuickCapture):
             if !state.workQuickCaptureSubmitting {
                 textInputBridge.focus(target: .secondary(.workQuickCapture))

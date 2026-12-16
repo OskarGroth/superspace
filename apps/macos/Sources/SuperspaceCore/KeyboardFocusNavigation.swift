@@ -562,10 +562,20 @@ public enum KeyboardFocusNavigator {
         case .toggleShowDone: return "show-done"
         case .toggleCollapseRunning: return "collapse-running"
         case .toggleUnlinkedSessions: return "unlinked-sessions"
+        case .toggleQuickCaptureOpen: return "capture-toggle"
+        case .closeQuickCapture: return "capture-close"
+        case .setQuickCaptureKind(let k): return "capture-kind:\(k.rawValue)"
         case .focusQuickCapture: return "quick-capture"
         case .toggleQuickCaptureStartGoal: return "capture-goal"
         case .toggleQuickCaptureWorktree: return "capture-worktree"
         case .submitQuickCapture: return "capture-submit"
+        case .cycleMilestonesRepoFilter: return "milestones-repo-filter"
+        case .toggleActiveMilestoneCollapsed(let mid): return "milestone-collapse:\(mid)"
+        case .toggleQuietMilestoneExpanded(let mid): return "milestone-quiet:\(mid)"
+        case .toggleNowRunningExpanded: return "now-running"
+        case .openNowTriageFlowItem(let fid): return "now-triage:\(fid)"
+        case .closeNowTriageFlowItem: return "now-triage-close"
+        case .dismissBriefWhisper(let sig): return "brief-dismiss:\(sig)"
         case .selectWorkItem(let wid): return "row:\(wid)"
         case .openWorkDetail(let wid): return "detail:\(wid)"
         case .closeWorkDetail: return "back"
@@ -1113,7 +1123,7 @@ public enum KeyboardFocusNavigator {
         if state.focusTarget == .documentReviewNote && state.documentReviewFeedbackOpenForKey != nil {
             return .secondaryTextField(.documentReviewNote)
         }
-        if state.workQuickCaptureFocused && state.companionSlots.contains(.flow) && state.flowDisplayMode == .work && state.activeWorkDetailId == nil {
+        if state.workQuickCaptureOpen && state.workQuickCaptureFocused && state.companionSlots.contains(.flow) && state.activeWorkDetailId == nil && state.activeNowTriageFlowItemId == nil {
             return .secondaryTextField(.workQuickCapture)
         }
         if state.appWindowFilterFocused && state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil {

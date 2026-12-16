@@ -510,7 +510,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
 
     public var label: String {
         switch self {
-        case .flow: return "Flow"
+        case .flow: return "Tasks"
         case .diffs: return "Changes"
         case .terminal: return "Terminal"
         case .surface: return "Surface"
@@ -526,7 +526,7 @@ public enum CompanionSlotKind: String, CaseIterable, Equatable, Sendable {
 
     public var shortLabel: String {
         switch self {
-        case .flow: return "Flow"
+        case .flow: return "Tasks"
         case .diffs: return "Changes"
         case .terminal: return "Terminal"
         case .surface: return "Surface"
@@ -783,13 +783,29 @@ public enum FlowDisplayMode: String, CaseIterable, Equatable, Sendable {
     case focus
     case overview
 
-    /// Canonical alias for the Work Ledger list/detail projection (`Focus | Work`).
+    /// Canonical alias for the ADHD-calm tactical `Now` view.
+    public static let now: FlowDisplayMode = .focus
+    /// Canonical alias for the strategic `Milestones` / Work Ledger projection.
+    public static let milestones: FlowDisplayMode = .overview
+    /// Legacy alias kept for source compatibility with Work Ledger callers.
     public static let work: FlowDisplayMode = .overview
 
     public var label: String {
         switch self {
-        case .focus: return "Focus"
-        case .overview: return "Work"
+        case .focus: return "Now"
+        case .overview: return "Milestones"
+        }
+    }
+}
+
+public enum WorkQuickCaptureKind: String, CaseIterable, Equatable, Sendable {
+    case task
+    case milestone
+
+    public var label: String {
+        switch self {
+        case .task: return "Task"
+        case .milestone: return "Milestone"
         }
     }
 }
@@ -1849,10 +1865,20 @@ public enum WorkSurfaceHitAction: Equatable, Sendable {
     case toggleShowDone
     case toggleCollapseRunning
     case toggleUnlinkedSessions
+    case toggleQuickCaptureOpen
+    case closeQuickCapture
+    case setQuickCaptureKind(WorkQuickCaptureKind)
     case focusQuickCapture
     case toggleQuickCaptureStartGoal
     case toggleQuickCaptureWorktree
     case submitQuickCapture
+    case cycleMilestonesRepoFilter
+    case toggleActiveMilestoneCollapsed(milestoneId: String)
+    case toggleQuietMilestoneExpanded(milestoneId: String)
+    case toggleNowRunningExpanded
+    case openNowTriageFlowItem(String)
+    case closeNowTriageFlowItem
+    case dismissBriefWhisper(String)
     case selectWorkItem(String)
     case openWorkDetail(String)
     case closeWorkDetail
@@ -1897,7 +1923,9 @@ public enum WorkSurfaceHitAction: Equatable, Sendable {
     /// True for Quick Capture actions that should preserve keyboard focus while editing the capture bar.
     public var isQuickCaptureAction: Bool {
         switch self {
-        case .focusQuickCapture,
+        case .toggleQuickCaptureOpen,
+             .setQuickCaptureKind,
+             .focusQuickCapture,
              .toggleQuickCaptureStartGoal,
              .toggleQuickCaptureWorktree,
              .submitQuickCapture:
@@ -1932,7 +1960,7 @@ public enum CompactPhonePosture: String, CaseIterable, Equatable, Sendable {
 
     public var label: String {
         switch self {
-        case .flow: return "Flow"
+        case .flow: return "Tasks"
         case .chat: return "Chat"
         case .diffs: return "Diffs"
         case .orbit: return "Orbit"
@@ -3203,6 +3231,12 @@ public final class WorkspaceState: @unchecked Sendable {
     }
     public var flowShowSnoozed: Bool = false
     public var flowCatchUpExpanded: Bool = false
+    /// Digest signature dismissed by the user for the ephemeral 1-line away-recap Brief whisper atop `Now`.
+    public var dismissedBriefSignature: String? = nil
+    /// Explicit inline triage drill-in inside `Now` for a `FlowItemModel` (approval/plan/question/decision/goal).
+    public var activeNowTriageFlowItemId: String? = nil
+    /// Single collapsed monochrome footer at the bottom of `Now` (`N running quietly ▸`).
+    public var nowRunningExpanded: Bool = false
     public var flowSelectedProjectFilter: String? = nil
     public var blindAuditLaunchingSessionIds: Set<String> = []
     public var councilLaunchingSessionIds: Set<String> = []
@@ -3211,7 +3245,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public static let maxQuickCaptureUTF16Length: Int = 160
     public var workGroupingMode: WorkGroupingMode = .status
     public var workShowDone: Bool = false
-    /// Cached `/api/work?includeDone=1` items used strictly to supplement done items when `workShowDone` is toggled on (never freezes live Flow items!).
+    /// Selected repo filter in `Milestones` (`nil` = All repos; rendered ONLY when > 1 distinct repo has active items).
+    public var workSelectedRepoFilter: String? = nil
+    /// Cached `/api/work?includeDone=1` items used strictly to supplement done items when `workShowDone` / `Completed · N ▸` is expanded (never freezes live Flow items!).
     public var workItemsWithDone: [FlowWorkItemModel]? = nil
     /// Invisible Entropy Control: actively running background work collapses into a calm band by default.
     public var collapseRunningWork: Bool = true
@@ -3221,7 +3257,9 @@ public final class WorkspaceState: @unchecked Sendable {
     public var collapsedWorkProjectNames: Set<String> = []
     /// Per-project running sub-band expansion overrides in Project grouping (`projectKey -> expanded`, reset on host switch).
     public var projectRunningExpandedOverrides: [String: Bool] = [:]
-    /// Per-parent expanded state for auto-collapsed completed milestone sub-items (reset on host switch).
+    /// Per-milestone collapse state for active milestones in `Milestones` (expanded by default; reset on host switch).
+    public var collapsedActiveMilestoneIds: Set<String> = []
+    /// Per-parent expanded state for auto-collapsed completed/upcoming milestones (reset on host switch).
     public var expandedCompletedMilestoneIds: Set<String> = []
     /// Selected stable `workId` in `WorkSurfaceView` (navigated by J/K/↑/↓, peeked by Space, opened by Return).
     public var selectedWorkId: String? = nil
@@ -3300,6 +3338,7 @@ public final class WorkspaceState: @unchecked Sendable {
         public let kind: Kind
         public let baseRevision: Int
         public var settledRevision: Int?
+        public var settledSnoozeVersion: Int?
         public var forwardInFlight: Bool
         public var expiresAt: Double
 
@@ -3311,6 +3350,7 @@ public final class WorkspaceState: @unchecked Sendable {
             kind: Kind,
             baseRevision: Int,
             settledRevision: Int? = nil,
+            settledSnoozeVersion: Int? = nil,
             forwardInFlight: Bool = false,
             expiresAt: Double
         ) {
@@ -3321,6 +3361,7 @@ public final class WorkspaceState: @unchecked Sendable {
             self.kind = kind
             self.baseRevision = baseRevision
             self.settledRevision = settledRevision
+            self.settledSnoozeVersion = settledSnoozeVersion
             self.forwardInFlight = forwardInFlight
             self.expiresAt = expiresAt
         }
@@ -3338,7 +3379,9 @@ public final class WorkspaceState: @unchecked Sendable {
         guard let toast = activeWorkUndoToast else { return nil }
         return elapsedTime < toast.expiresAt ? toast : nil
     }
-    /// 1-line Quick Capture inline editor (`+ Add work…`) inside `WorkSurfaceView`.
+    /// On-demand Quick Capture inline editor (hidden by default; opened via `+` or pressing `C`).
+    public var workQuickCaptureOpen: Bool = false
+    public var workQuickCaptureKind: WorkQuickCaptureKind = .task
     public var workQuickCaptureEditor = TextEditorState()
     public var workQuickCaptureFocused: Bool = false
     public var workQuickCaptureStartGoal: Bool = false
@@ -3376,10 +3419,15 @@ public final class WorkspaceState: @unchecked Sendable {
     public func resetWorkStateForHostSwitch() {
         workItemsWithDone = nil
         workShowDone = false
+        workSelectedRepoFilter = nil
+        dismissedBriefSignature = nil
+        activeNowTriageFlowItemId = nil
+        nowRunningExpanded = false
         collapseRunningWork = true
         workUnlinkedSessionsExpanded = false
         collapsedWorkProjectNames.removeAll()
         projectRunningExpandedOverrides.removeAll()
+        collapsedActiveMilestoneIds.removeAll()
         expandedCompletedMilestoneIds.removeAll()
         selectedWorkId = nil
         activeWorkDetailId = nil
@@ -3404,6 +3452,8 @@ public final class WorkspaceState: @unchecked Sendable {
         activeWorkUndoToast = nil
         pendingWorkUndosByToastId.removeAll()
         workUndoToastSpring.snap(to: 0.0)
+        workQuickCaptureOpen = false
+        workQuickCaptureKind = .task
         workQuickCaptureEditor.reset(text: "")
         workQuickCaptureFocused = false
         workQuickCaptureStartGoal = false
@@ -7125,6 +7175,7 @@ public final class WorkspaceState: @unchecked Sendable {
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
         if effectiveIsNeedsYou(item) { return 0 }
+        if item.isDownstreamBlockedOnly == true { return 4 }
         if effectiveIsStuck(item, referenceNowMs: referenceNowMs) { return 1 }
         if (ds == "working" || item.working) && isBackgroundRunningWorkItem(item, referenceNowMs: referenceNowMs) { return 5 }
         if ds == "review" || (item.hasUnlandedWorktree == true && !item.working && ds != "working") || (item.verified == true && !isTerminalWorkItem(item) && !item.working && ds != "working") { return 2 }
@@ -7450,12 +7501,35 @@ public final class WorkspaceState: @unchecked Sendable {
                 }
             }
 
+            // Reconcile derived milestone counts when children change optimistically so auto-collapse reacts at 0ms.
+            var nextMilestoneTotal = item.milestoneTotalCount
+            var nextMilestoneDone = item.milestoneDoneCount
+            var nextMilestoneCompleted = item.milestoneCompleted
+            if subsChanged && (item.kind == "milestone" || item.milestoneTotalCount != nil) {
+                let validSubs = mappedSubs.filter { $0.archivedAt == nil && $0.status.lowercased() != "canceled" }
+                if !validSubs.isEmpty || item.kind == "milestone" {
+                    let prevValid = item.subItems.filter { $0.archivedAt == nil && $0.status.lowercased() != "canceled" }
+                    let hiddenBaseTotal = max(0, (item.milestoneTotalCount ?? prevValid.count) - prevValid.count)
+                    let prevVisibleDone = prevValid.filter { $0.status.lowercased() == "done" }.count
+                    let hiddenBaseDone = max(0, (item.milestoneDoneCount ?? prevVisibleDone) - prevVisibleDone)
+                    let curVisibleDone = validSubs.filter { $0.status.lowercased() == "done" }.count
+                    let total = hiddenBaseTotal + validSubs.count
+                    let done = min(total, hiddenBaseDone + curVisibleDone)
+                    nextMilestoneTotal = total
+                    nextMilestoneDone = done
+                    nextMilestoneCompleted = (total >= 1 && done == total)
+                }
+            }
+
             out.append(FlowWorkItemModel(
                 id: item.id,
                 spaceId: item.spaceId,
+                kind: item.kind,
                 projectKey: item.projectKey,
                 projectName: item.projectName,
                 parentId: item.parentId,
+                milestoneId: item.milestoneId,
+                milestoneTitle: item.milestoneTitle,
                 title: item.title,
                 description: item.description,
                 status: nextStatus,
@@ -7463,6 +7537,7 @@ public final class WorkspaceState: @unchecked Sendable {
                 verified: item.verified,
                 stale: item.stale,
                 snoozedUntil: nextSnoozedUntil,
+                snoozeVersion: item.snoozeVersion,
                 needsYouCount: item.needsYouCount,
                 working: nextWorking,
                 ephemeralStep: becameTerminal ? nil : item.ephemeralStep,
@@ -7470,6 +7545,10 @@ public final class WorkspaceState: @unchecked Sendable {
                 activeWorkerCount: becameTerminal ? nil : item.activeWorkerCount,
                 stuck: nextStuck,
                 stuckReason: nextStuckReason,
+                isDownstreamBlockedOnly: clearStuck ? false : item.isDownstreamBlockedOnly,
+                milestoneTotalCount: nextMilestoneTotal,
+                milestoneDoneCount: nextMilestoneDone,
+                milestoneCompleted: nextMilestoneCompleted,
                 blockingDependencies: becameTerminal ? nil : nextDeps,
                 sessionId: item.sessionId,
                 delegateThread: item.delegateThread,
@@ -7844,20 +7923,629 @@ public final class WorkspaceState: @unchecked Sendable {
         return ids
     }
 
-    /// Ordered stable IDs currently navigable via `J`/`K` in the active Flow mode.
+    // MARK: - ADHD-Calm Tasks Projections (`Now` · `Milestones`)
+
+    public enum CalmGlyphTone: Equatable, Sendable {
+        case amber
+        case coral
+        case emeraldRing
+        case monochrome
+    }
+
+    public enum NowPriorityTier: Int, Comparable, Equatable, Sendable {
+        case needsYou = 0
+        case stuck = 1
+        case ready = 2
+
+        public static func < (lhs: NowPriorityTier, rhs: NowPriorityTier) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    public struct NowEntry: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let tier: NowPriorityTier
+        public let title: String
+        public let contextLabel: String?
+        public let verb: String
+        public let glyphTone: CalmGlyphTone
+        public let flowItem: FlowItemModel?
+        public let workItem: FlowWorkItemModel?
+        public let createdAt: Double
+
+        public init(
+            id: String,
+            tier: NowPriorityTier,
+            title: String,
+            contextLabel: String?,
+            verb: String,
+            glyphTone: CalmGlyphTone,
+            flowItem: FlowItemModel? = nil,
+            workItem: FlowWorkItemModel? = nil,
+            createdAt: Double = 0
+        ) {
+            self.id = id
+            self.tier = tier
+            self.title = title
+            self.contextLabel = contextLabel
+            self.verb = verb
+            self.glyphTone = glyphTone
+            self.flowItem = flowItem
+            self.workItem = workItem
+            self.createdAt = createdAt
+        }
+    }
+
+    public struct NowProjection: Equatable, Sendable {
+        public let entries: [NowEntry]
+        public let splitIntoSections: Bool
+        public let actionNeeded: [NowEntry]
+        public let readyToLand: [NowEntry]
+        public let runningTasks: [FlowWorkItemModel]
+        public let runningCount: Int
+
+        public init(
+            entries: [NowEntry],
+            splitIntoSections: Bool,
+            actionNeeded: [NowEntry],
+            readyToLand: [NowEntry],
+            runningTasks: [FlowWorkItemModel],
+            runningCount: Int
+        ) {
+            self.entries = entries
+            self.splitIntoSections = splitIntoSections
+            self.actionNeeded = actionNeeded
+            self.readyToLand = readyToLand
+            self.runningTasks = runningTasks
+            self.runningCount = runningCount
+        }
+    }
+
+    public struct MilestoneRepoOption: Equatable, Sendable {
+        public let key: String
+        public let label: String
+
+        public init(key: String, label: String) {
+            self.key = key
+            self.label = label
+        }
+    }
+
+    public struct MilestoneGroupView: Equatable, Sendable {
+        public let milestone: FlowWorkItemModel
+        public let doneCount: Int
+        public let totalCount: Int
+        public let completed: Bool
+        public let untouchedUpcoming: Bool
+        public let autoCollapsed: Bool
+        public let activeBackends: [String]
+        public let openTasks: [FlowWorkItemModel]
+        public let allTasks: [FlowWorkItemModel]
+
+        public init(
+            milestone: FlowWorkItemModel,
+            doneCount: Int,
+            totalCount: Int,
+            completed: Bool,
+            untouchedUpcoming: Bool,
+            autoCollapsed: Bool,
+            activeBackends: [String],
+            openTasks: [FlowWorkItemModel],
+            allTasks: [FlowWorkItemModel]
+        ) {
+            self.milestone = milestone
+            self.doneCount = doneCount
+            self.totalCount = totalCount
+            self.completed = completed
+            self.untouchedUpcoming = untouchedUpcoming
+            self.autoCollapsed = autoCollapsed
+            self.activeBackends = activeBackends
+            self.openTasks = openTasks
+            self.allTasks = allTasks
+        }
+    }
+
+    public struct MilestonesProjection: Equatable, Sendable {
+        public let distinctRepos: [MilestoneRepoOption]
+        public let activeMilestones: [MilestoneGroupView]
+        public let quietMilestones: [MilestoneGroupView]
+        public let otherTasks: [FlowWorkItemModel]
+        public let completedTasks: [FlowWorkItemModel]
+        public let completedCount: Int
+
+        public init(
+            distinctRepos: [MilestoneRepoOption],
+            activeMilestones: [MilestoneGroupView],
+            quietMilestones: [MilestoneGroupView],
+            otherTasks: [FlowWorkItemModel],
+            completedTasks: [FlowWorkItemModel],
+            completedCount: Int
+        ) {
+            self.distinctRepos = distinctRepos
+            self.activeMilestones = activeMilestones
+            self.quietMilestones = quietMilestones
+            self.otherTasks = otherTasks
+            self.completedTasks = completedTasks
+            self.completedCount = completedCount
+        }
+    }
+
+    /// Strict 1-Dot Color Budget: returns concise 1-2 word neutral right-side micro-verb (ALWAYS drawn in muted neutral ink!).
+    public static func calmWorkRowMicroVerb(for item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> String? {
+        let nowMs = referenceNowMs ?? (Date().timeIntervalSince1970 * 1000.0)
+        if isNeedsYouWorkItem(item) { return "Approve" }
+        if let until = item.snoozedUntil, until > nowMs { return "Snoozed" }
+        if isStuckWorkItem(item, referenceNowMs: nowMs) {
+            if item.isDownstreamBlockedOnly == true {
+                return "Queued"
+            }
+            if let reason = item.stuckReason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                return reason
+            }
+            if item.goalCheckPassed == false { return "Check failed" }
+            return "Stuck"
+        }
+        if item.goalStatus?.lowercased() == "verifying" { return "Checking" }
+        let ds = item.derivedState.lowercased()
+        let st = item.status.lowercased()
+        if item.hasUnlandedWorktree == true && !item.working && ds != "working" { return "Ready to land" }
+        if ds == "review" || st == "review" {
+            return item.verified == true ? "Ready to land" : "Review"
+        }
+        if item.verified == true && !item.working && !isTerminalWorkItem(item) { return "Ready to land" }
+        if ds == "working" || item.working { return "Running" }
+        if st == "done" || ds == "done" { return "Done" }
+        if st == "canceled" || ds == "canceled" { return "Canceled" }
+        if st == "pending" || ds == "pending" { return "Queued" }
+        return nil
+    }
+
+    /// Strict 1-Dot Color Budget: ONLY the 6pt left glyph carries semantic color.
+    public static func calmWorkRowGlyphTone(for item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> CalmGlyphTone {
+        let nowMs = referenceNowMs ?? (Date().timeIntervalSince1970 * 1000.0)
+        if isNeedsYouWorkItem(item) { return .amber }
+        if let until = item.snoozedUntil, until > nowMs { return .monochrome }
+        if isStuckWorkItem(item, referenceNowMs: nowMs) && item.isDownstreamBlockedOnly != true { return .coral }
+        if item.verified == true && !isTerminalWorkItem(item) && !item.working { return .emeraldRing }
+        if item.status.lowercased() == "done" { return .emeraldRing }
+        return .monochrome
+    }
+
+    public static func nowVerb(for flowItem: FlowItemModel) -> String {
+        switch flowItem.kind {
+        case .approval: return "Approve"
+        case .plan: return "Review plan"
+        case .question: return "Answer"
+        case .decision: return "Decide"
+        case .hold: return "Needs input"
+        case .goal:
+            let gs = flowItem.goalStatus?.lowercased() ?? ""
+            if gs == "met" { return flowItem.goalVerified == true ? "Ready to land" : "Review" }
+            if gs == "exhausted" { return "Turn budget" }
+            if gs == "paused" { return "Paused" }
+            return "Needs input"
+        case .outcome, .unknown:
+            return "Review"
+        }
+    }
+
+    /// Projects ADHD-Calm `Now` (tactical, human-actionable only):
+    /// - Priority order: runtime approvals/plans/questions/decisions (`needsYou`) -> root `Stuck` tasks -> `Ready to review`/`Ready to land`.
+    /// - NEVER includes raw `kind == "milestone"` containers.
+    /// - NEVER includes `isDownstreamBlockedOnly == true` tasks (they stay calmly queued in `Milestones`).
+    /// - ZERO section headers when `<= 7` items; splits into 2 monochrome headers (`Action needed` / `Ready to land`) only when `> 7`.
+    /// - Quietly running concrete tasks collect cleanly into `runningTasks` for the collapsed monochrome footer (`N running quietly ▸`).
+    public func buildNowProjection(in snapshot: FlowSnapshotModel) -> NowProjection {
+        let nowMs = snapshot.generatedAt > 0 ? snapshot.generatedAt : (Date().timeIntervalSince1970 * 1000.0)
+        let allItems = effectiveWorkItems(in: snapshot)
+        var flatTasks: [FlowWorkItemModel] = []
+        func collectTasks(_ list: [FlowWorkItemModel]) {
+            for item in list {
+                if item.archivedAt != nil { continue }
+                if !item.isMilestone {
+                    flatTasks.append(item)
+                }
+                if !item.subItems.isEmpty {
+                    collectTasks(item.subItems)
+                }
+            }
+        }
+        collectTasks(allItems)
+
+        var taskById: [String: FlowWorkItemModel] = [:]
+        for t in flatTasks { taskById[t.id] = t }
+
+        func taskContextLabel(_ task: FlowWorkItemModel) -> String? {
+            if let mt = task.milestoneTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !mt.isEmpty {
+                return mt
+            }
+            let pn = task.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !pn.isEmpty && pn != "Workspace" && pn != "Multi-repo" {
+                return pn
+            }
+            return nil
+        }
+
+        func isSnoozed(_ item: FlowWorkItemModel) -> Bool {
+            if let until = item.snoozedUntil, until > nowMs { return true }
+            return false
+        }
+
+        var entries: [NowEntry] = []
+        var representedWorkIds = Set<String>()
+
+        // 1. Runtime approvals / plans / questions / holds / decisions / goals from `snapshot.decisions`
+        for fi in snapshot.decisions {
+            if let until = fi.snoozedUntil, until > nowMs { continue }
+            let linkedTask = fi.workId.flatMap { taskById[$0] }
+            if let lt = linkedTask, Self.isTerminalWorkItem(lt) || isSnoozed(lt) { continue }
+            let isRuntimeOrDecision: Bool = {
+                switch fi.kind {
+                case .approval, .plan, .question, .hold, .decision: return true
+                default: return false
+                }
+            }()
+            if !isRuntimeOrDecision && fi.kind == .goal && linkedTask != nil {
+                continue
+            }
+            let isMetGoal = (fi.kind == .goal && fi.goalStatus?.lowercased() == "met")
+            let tier: NowPriorityTier = isMetGoal ? .ready : .needsYou
+            let glyphTone: CalmGlyphTone = isMetGoal
+                ? (fi.goalVerified == true ? .emeraldRing : .monochrome)
+                : (fi.kind == .decision ? .monochrome : .amber)
+            if let wid = fi.workId, !wid.isEmpty {
+                representedWorkIds.insert(wid)
+            }
+            let ctxLabel: String? = {
+                if let mt = linkedTask?.milestoneTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !mt.isEmpty {
+                    return mt
+                }
+                let pn = fi.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (!pn.isEmpty && pn != "Workspace") ? pn : nil
+            }()
+            entries.append(NowEntry(
+                id: fi.id,
+                tier: tier,
+                title: fi.title.isEmpty ? fi.sessionTitle : fi.title,
+                contextLabel: ctxLabel,
+                verb: Self.nowVerb(for: fi),
+                glyphTone: glyphTone,
+                flowItem: fi,
+                workItem: linkedTask,
+                createdAt: fi.createdAt
+            ))
+        }
+
+        // 2. Concrete tasks needing human input (not already represented above)
+        for task in flatTasks {
+            if Self.isTerminalWorkItem(task) || isSnoozed(task) || representedWorkIds.contains(task.id) { continue }
+            if Self.isNeedsYouWorkItem(task) {
+                representedWorkIds.insert(task.id)
+                entries.append(NowEntry(
+                    id: "work:\(task.id)",
+                    tier: .needsYou,
+                    title: task.title.isEmpty ? "Untitled task" : task.title,
+                    contextLabel: taskContextLabel(task),
+                    verb: "Approve",
+                    glyphTone: .amber,
+                    workItem: task,
+                    createdAt: task.updatedAt
+                ))
+            }
+        }
+
+        // 3. Root Stuck concrete tasks (strictly excluding `isDownstreamBlockedOnly == true` and milestones!)
+        for task in flatTasks {
+            if Self.isTerminalWorkItem(task) || isSnoozed(task) || representedWorkIds.contains(task.id) { continue }
+            if task.isDownstreamBlockedOnly == true { continue }
+            if Self.isStuckWorkItem(task, referenceNowMs: nowMs) {
+                representedWorkIds.insert(task.id)
+                let verb: String = {
+                    if let reason = task.stuckReason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                        return reason
+                    }
+                    if task.goalCheckPassed == false { return "Check failed" }
+                    return "Stuck"
+                }()
+                entries.append(NowEntry(
+                    id: "work:\(task.id)",
+                    tier: .stuck,
+                    title: task.title.isEmpty ? "Untitled task" : task.title,
+                    contextLabel: taskContextLabel(task),
+                    verb: verb,
+                    glyphTone: .coral,
+                    workItem: task,
+                    createdAt: task.updatedAt
+                ))
+            }
+        }
+
+        // 4. Ready to review / Ready to land concrete tasks (excluding milestones)
+        for task in flatTasks {
+            if Self.isTerminalWorkItem(task) || isSnoozed(task) || representedWorkIds.contains(task.id) { continue }
+            let ds = task.derivedState.lowercased()
+            let st = task.status.lowercased()
+            let isReady = (ds == "review" || st == "review" || (task.hasUnlandedWorktree == true && !task.working && ds != "working") || (task.verified == true && !task.working && ds != "working"))
+            if isReady {
+                representedWorkIds.insert(task.id)
+                let verb = (task.hasUnlandedWorktree == true || task.verified == true) ? "Ready to land" : "Review"
+                entries.append(NowEntry(
+                    id: "work:\(task.id)",
+                    tier: .ready,
+                    title: task.title.isEmpty ? "Untitled task" : task.title,
+                    contextLabel: taskContextLabel(task),
+                    verb: verb,
+                    glyphTone: task.verified == true ? .emeraldRing : .monochrome,
+                    workItem: task,
+                    createdAt: task.updatedAt
+                ))
+            }
+        }
+
+        var decisionOrder: [String: Int] = [:]
+        for (idx, fi) in snapshot.decisions.enumerated() {
+            decisionOrder[fi.id] = idx
+        }
+        entries.sort { a, b in
+            if a.tier != b.tier { return a.tier < b.tier }
+            if a.tier == .needsYou {
+                let da = decisionOrder[a.id]
+                let db = decisionOrder[b.id]
+                if let da, let db, da != db { return da < db }
+                if (da != nil) != (db != nil) { return da != nil }
+                return a.createdAt != b.createdAt ? a.createdAt < b.createdAt : a.id < b.id
+            }
+            return a.createdAt != b.createdAt ? a.createdAt > b.createdAt : a.id < b.id
+        }
+
+        let runningTasks = flatTasks.filter { task in
+            !Self.isTerminalWorkItem(task)
+                && !representedWorkIds.contains(task.id)
+                && (task.working || task.derivedState.lowercased() == "working")
+        }.sorted { Self.compareWorkItems($0, $1, referenceNowMs: nowMs) }
+
+        let actionNeeded = entries.filter { $0.tier == .needsYou || $0.tier == .stuck }
+        let readyToLand = entries.filter { $0.tier == .ready }
+
+        return NowProjection(
+            entries: entries,
+            splitIntoSections: entries.count > 7,
+            actionNeeded: actionNeeded,
+            readyToLand: readyToLand,
+            runningTasks: runningTasks,
+            runningCount: runningTasks.count
+        )
+    }
+
+    /// Projects ADHD-Calm `Milestones` (strategic big picture):
+    /// - Active milestones at top level with progress (`done/total`) + active backends + open child tasks nested beneath.
+    /// - Completed (`milestoneCompleted`) & untouched upcoming-only milestones auto-collapsed to 1 quiet whisper line.
+    /// - Loose non-milestone open tasks in `Other tasks`.
+    /// - Completed loose tasks in `completedTasks` for the quiet bottom disclosure `Completed · N ▸`.
+    /// - Distinct active repos computed for borderless `All repos ▾` filter (shown ONLY when `> 1` repo).
+    public func buildMilestonesProjection(in snapshot: FlowSnapshotModel) -> MilestonesProjection {
+        let nowMs = snapshot.generatedAt > 0 ? snapshot.generatedAt : (Date().timeIntervalSince1970 * 1000.0)
+        let items = effectiveWorkItems(in: snapshot)
+
+        // Collect canonical `(key, baseName)` pairs for disambiguated repo labels
+        var keyBasePairs: [(key: String, baseName: String)] = []
+        for item in items where item.archivedAt == nil && item.status.lowercased() != "canceled" {
+            if !(item.isMilestone && (item.projectKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) {
+                keyBasePairs.append((key: Self.canonicalWorkProjectKey(for: item), baseName: Self.workProjectBaseName(for: item)))
+            }
+            for sub in item.subItems where sub.archivedAt == nil && sub.status.lowercased() != "canceled" {
+                keyBasePairs.append((key: Self.canonicalWorkProjectKey(for: sub, fallback: item), baseName: Self.workProjectBaseName(for: sub, fallback: item)))
+            }
+        }
+        let labelsByKey = Self.disambiguatedProjectLabels(keysAndBaseNames: keyBasePairs)
+
+        var activeRepoMap: [String: String] = [:]
+        func registerActiveRepo(_ w: FlowWorkItemModel, fallback: FlowWorkItemModel? = nil) {
+            guard w.archivedAt == nil && w.status.lowercased() != "canceled" && !Self.isTerminalWorkItem(w) else { return }
+            let rawPK = w.projectKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawPN = w.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if w.isMilestone && rawPK.isEmpty { return }
+            if rawPK.isEmpty && (rawPN.isEmpty || rawPN == "Workspace" || rawPN == "Multi-repo") { return }
+            let key = Self.canonicalWorkProjectKey(for: w, fallback: fallback)
+            if activeRepoMap[key] == nil {
+                activeRepoMap[key] = labelsByKey[key] ?? (rawPN.isEmpty ? key : rawPN)
+            }
+        }
+        for item in items {
+            if item.archivedAt != nil || item.status.lowercased() == "canceled" { continue }
+            registerActiveRepo(item)
+            for sub in item.subItems {
+                registerActiveRepo(sub, fallback: item)
+            }
+        }
+        let distinctRepos = activeRepoMap.map { MilestoneRepoOption(key: $0.key, label: $0.value) }.sorted {
+            let cmp = $0.label.localizedStandardCompare($1.label)
+            if cmp != .orderedSame { return cmp == .orderedAscending }
+            return $0.key < $1.key
+        }
+
+        let activeFilter: String? = {
+            guard distinctRepos.count > 1, let sel = workSelectedRepoFilter, distinctRepos.contains(where: { $0.key == sel }) else {
+                return nil
+            }
+            return sel
+        }()
+
+        func itemMatchesRepo(_ w: FlowWorkItemModel, fallback: FlowWorkItemModel? = nil) -> Bool {
+            guard let filter = activeFilter else { return true }
+            return Self.canonicalWorkProjectKey(for: w, fallback: fallback) == filter
+        }
+
+        var activeMilestones: [MilestoneGroupView] = []
+        var quietMilestones: [MilestoneGroupView] = []
+        var otherTasks: [FlowWorkItemModel] = []
+        var completedTasks: [FlowWorkItemModel] = []
+
+        for item in items {
+            if item.archivedAt != nil { continue }
+
+            if item.isMilestone {
+                if item.status.lowercased() == "canceled" { continue }
+                let validSubs = item.subItems.filter { $0.archivedAt == nil && $0.status.lowercased() != "canceled" }
+                let filteredSubs: [FlowWorkItemModel] = {
+                    guard activeFilter != nil else { return validSubs }
+                    if itemMatchesRepo(item) { return validSubs }
+                    return validSubs.filter { itemMatchesRepo($0, fallback: item) }
+                }()
+                if activeFilter != nil && !itemMatchesRepo(item) && filteredSubs.isEmpty {
+                    continue
+                }
+
+                let openTasks = filteredSubs
+                    .filter { !Self.isTerminalWorkItem($0) }
+                    .sorted { Self.compareWorkItems($0, $1, referenceNowMs: nowMs) }
+                let totalCount = (activeFilter == nil ? item.milestoneTotalCount : nil) ?? filteredSubs.count
+                let doneCount = (activeFilter == nil ? item.milestoneDoneCount : nil) ?? filteredSubs.filter { $0.status.lowercased() == "done" }.count
+                let completed = (activeFilter == nil ? item.milestoneCompleted : nil) ?? (totalCount >= 1 && doneCount == totalCount)
+
+                let hasStartedOrHotTask = openTasks.contains { t in
+                    let st = t.status.lowercased()
+                    return st == "active" || st == "review" || st == "blocked"
+                        || t.working
+                        || Self.isNeedsYouWorkItem(t)
+                        || Self.isStuckWorkItem(t, referenceNowMs: nowMs)
+                        || t.hasUnlandedWorktree == true
+                }
+                let untouchedUpcoming = !completed && doneCount == 0 && !hasStartedOrHotTask
+                let autoCollapsed = completed || untouchedUpcoming
+
+                var backendSet = Set<String>()
+                var activeBackends: [String] = []
+                for t in openTasks where t.working {
+                    let bList: [String] = {
+                        if let active = t.activeBackends, !active.isEmpty { return active }
+                        if let b = t.backend?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty { return [b] }
+                        return []
+                    }()
+                    for b in bList where backendSet.insert(b).inserted {
+                        activeBackends.append(b)
+                    }
+                }
+
+                let view = MilestoneGroupView(
+                    milestone: item,
+                    doneCount: doneCount,
+                    totalCount: totalCount,
+                    completed: completed,
+                    untouchedUpcoming: untouchedUpcoming,
+                    autoCollapsed: autoCollapsed,
+                    activeBackends: activeBackends,
+                    openTasks: openTasks,
+                    allTasks: filteredSubs
+                )
+                if autoCollapsed {
+                    quietMilestones.append(view)
+                } else {
+                    activeMilestones.append(view)
+                }
+                continue
+            }
+
+            // Loose non-milestone task
+            if !itemMatchesRepo(item) {
+                if activeFilter != nil {
+                    for sub in item.subItems where sub.archivedAt == nil && itemMatchesRepo(sub, fallback: item) {
+                        if Self.isTerminalWorkItem(sub) {
+                            completedTasks.append(sub)
+                        } else {
+                            otherTasks.append(sub)
+                        }
+                    }
+                }
+                continue
+            }
+
+            if Self.isTerminalWorkItem(item) {
+                completedTasks.append(item)
+                for sub in item.subItems where sub.archivedAt == nil && !Self.isTerminalWorkItem(sub) && itemMatchesRepo(sub, fallback: item) {
+                    otherTasks.append(sub)
+                }
+            } else {
+                otherTasks.append(item)
+            }
+        }
+
+        quietMilestones.sort { a, b in
+            if a.completed != b.completed { return !a.completed }
+            if a.milestone.updatedAt != b.milestone.updatedAt { return a.milestone.updatedAt > b.milestone.updatedAt }
+            return a.milestone.id < b.milestone.id
+        }
+        otherTasks.sort { Self.compareWorkItems($0, $1, referenceNowMs: nowMs) }
+        completedTasks.sort { Self.compareWorkItems($0, $1, referenceNowMs: nowMs) }
+
+        return MilestonesProjection(
+            distinctRepos: distinctRepos,
+            activeMilestones: activeMilestones,
+            quietMilestones: quietMilestones,
+            otherTasks: otherTasks,
+            completedTasks: completedTasks,
+            completedCount: completedTasks.count
+        )
+    }
+
+    /// Ordered stable IDs currently navigable via `J`/`K` in `Now`.
+    public func navigableNowIds(in snapshot: FlowSnapshotModel) -> [String] {
+        let proj = buildNowProjection(in: snapshot)
+        var ids = proj.entries.map(\.id)
+        if nowRunningExpanded {
+            for t in proj.runningTasks {
+                ids.append("work:\(t.id)")
+            }
+        }
+        return ids
+    }
+
+    /// Ordered stable `workId`s currently visible & navigable via `J`/`K` in `Milestones`.
+    public func navigableMilestonesWorkIds(in snapshot: FlowSnapshotModel) -> [String] {
+        let proj = buildMilestonesProjection(in: snapshot)
+        var ids: [String] = []
+        for m in proj.activeMilestones {
+            ids.append(m.milestone.id)
+            if !collapsedActiveMilestoneIds.contains(m.milestone.id) {
+                for t in m.openTasks { ids.append(t.id) }
+            }
+        }
+        for m in proj.quietMilestones {
+            ids.append(m.milestone.id)
+            if expandedCompletedMilestoneIds.contains(m.milestone.id) {
+                for t in m.allTasks { ids.append(t.id) }
+            }
+        }
+        for t in proj.otherTasks {
+            ids.append(t.id)
+            if let rollup = Self.subItemRollup(for: t), rollup.allDone, !expandedCompletedMilestoneIds.contains(t.id) {
+                continue
+            }
+            for sub in t.subItems where sub.archivedAt == nil && !Self.isTerminalWorkItem(sub) {
+                ids.append(sub.id)
+            }
+        }
+        if workShowDone {
+            for t in proj.completedTasks {
+                ids.append(t.id)
+            }
+        }
+        return ids
+    }
+
+    /// Ordered stable IDs currently navigable via `J`/`K` in the active Flow/Tasks mode.
     public func navigableFlowIds(in snapshot: FlowSnapshotModel) -> [String] {
         switch flowDisplayMode {
         case .focus:
-            if !snapshot.decisions.isEmpty {
-                return snapshot.decisions.map(\.id)
-            }
+            let nowIds = navigableNowIds(in: snapshot)
+            if !nowIds.isEmpty { return nowIds }
             if flowShowSnoozed {
                 return snapshot.snoozed.map(\.id)
             }
             return []
         case .overview:
             if shouldRenderWorkSurface(in: snapshot) {
-                return navigableWorkIds(in: snapshot)
+                return navigableMilestonesWorkIds(in: snapshot)
             }
             let activeProject = resolvedFlowProjectFilter(in: snapshot)
             let visibleStreams = activeProject.map { proj in
@@ -7921,6 +8609,20 @@ public final class WorkspaceState: @unchecked Sendable {
             }
         }
 
+        // Auto-reset Milestones repo filter back to "All repos" when <= 1 active repo exists or the selected repo disappeared.
+        if let selRepo = workSelectedRepoFilter {
+            let distinct = buildMilestonesProjection(in: next).distinctRepos
+            if distinct.count <= 1 || !distinct.contains(where: { $0.key == selRepo }) {
+                workSelectedRepoFilter = nil
+            }
+        }
+
+        // Unwind inline Now triage card if the triaged FlowItem disappeared from decisions.
+        if let triageId = activeNowTriageFlowItemId,
+           !next.decisions.contains(where: { $0.id == triageId }) {
+            activeNowTriageFlowItemId = nil
+        }
+
         // Prune stale explicit Quick Capture repo path if it no longer exists in this host's known repos.
         if let explicit = workQuickCaptureRepoPath.map(Self.normalizedCanonicalPath), !explicit.isEmpty {
             let validPaths = Set(quickCaptureRepoOptions(in: next).map(\.path))
@@ -7930,7 +8632,7 @@ public final class WorkspaceState: @unchecked Sendable {
         }
 
         // Preserve stable `workId` selection and active `WorkDetailView` cleanly across refreshes.
-        let nextWorkIds = navigableWorkIds(in: next)
+        let nextWorkIds = navigableMilestonesWorkIds(in: next)
         let nextWorkIdSet = Set(nextWorkIds)
         if let selW = selectedWorkId, nextWorkIdSet.contains(selW) {
             // Keep exact stable workId pinned across reorders/removals.

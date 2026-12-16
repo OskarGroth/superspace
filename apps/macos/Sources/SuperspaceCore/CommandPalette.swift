@@ -916,11 +916,11 @@ public final class CommandPaletteController {
             ),
             (
                 "cmd:flow-work",
-                "Flow · Work",
-                "Jump straight to the Work ledger",
+                "Tasks · Milestones",
+                "Jump straight to Tasks & Milestones",
                 nil,
                 .openFlowWork,
-                "flow work ledger tasks items inbox overview queue",
+                "tasks milestones now flow work ledger items inbox overview queue",
                 86
             ),
             (
@@ -1141,7 +1141,7 @@ public final class CommandPaletteController {
 
     private func keywordsForSlot(_ slot: CompanionSlotKind) -> String {
         switch slot {
-        case .flow: return "flow focus overview decisions triage queue inbox snooze streams"
+        case .flow: return "tasks now milestones flow focus overview decisions triage queue inbox snooze streams"
         case .diffs: return "git diff changes review hunks patch"
         case .terminal: return "pty shell zsh bash console cli"
         case .surface: return "native surface artifact tier1 blocks"

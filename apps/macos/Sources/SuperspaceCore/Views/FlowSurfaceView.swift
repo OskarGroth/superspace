@@ -2,20 +2,57 @@ import Foundation
 import CoreGraphics
 import simd
 
-/// Pure-Metal, AppKit-free Calm Dynamically Adaptive Flow Surface (`Flow` companion slot).
+/// Pure-Metal, AppKit-free ADHD-Calm **Tasks** Surface (`Now` · `Milestones`).
 ///
-/// Enforces Superspace's Quiet Obsidian Sci-Fi & Nordic Daylight standard:
-/// - 100% borderless open-canvas layout with content-hugging `ContentBlurLayer` (`mode == 5`)
-/// - Zero ALL-CAPS tracked labels, zero shortcut keycap badges, neutral monochrome controls
-/// - Warm amber reserved strictly for semantic `Needs you` indicators
-/// - Focus Mode: ADHD single-focus triage tracked strictly by stable item ID (`selectedFlowItemId`),
-///   reusing `ApprovalCardView.renderInline` and `NativeSurfaceView.renderDecisionCard`, settling
-///   serenely to Decision Zero (`"All clear — N agents working quietly"`).
-/// - Overview Mode: Linear-grade monochrome workstream lanes (`Needs you`, `Working`, `Ready to review`)
-///   inside `UIPrimitives.drawSettingsGroup` with inset `0.5pt` hairlines and quiet `Peek` / `Open` actions.
+/// Enforces Superspace's Design Philosophy & Strict 1-Dot Semantic Color Budget:
+/// - ONE single calm borderless typographic header line: `Now` / `Milestones` (1.5pt underline on active tab,
+///   zero pill boxes, zero stacked toolbars, zero persistent `Brief` button, zero white `Show done` switch)
+/// - Right side: `+` (plus borderless `All repos ▾` ONLY on `Milestones` when `> 1` distinct active repo,
+///   and desktop `×`) — 3 controls total on iPhone `Now` (>190pt pure calm void!)
+/// - On-demand Quick Capture drawer hidden by default; unfolded via `+` or `C`, tucked away on submit or `Esc`
+/// - `Now`: ephemeral dismissible 1-line away-recap `Brief` whisper + flat priority-ordered human-actionable list
+///   (zero headers when `<= 7` items; excludes raw milestones & `isDownstreamBlockedOnly` tasks) + collapsed
+///   `N running quietly ▸` monochrome footer
+/// - `Milestones`: active milestones at top level with nested tasks, auto-collapsed quiet milestones, `Other tasks`,
+///   and quiet bottom `Completed · N ▸` on-demand disclosure.
 public enum FlowSurfaceView {
+    /// Computes canonical Brief whisper summary + digest signature for the ephemeral 1-line away-recap atop `Now`.
+    public static func briefWhisperSummary(in snapshot: FlowSnapshotModel) -> (signature: String, summary: String)? {
+        guard let digest = snapshot.digest else { return nil }
+        let briefItems = digest.workBriefItems
+        let highlights = Array(digest.highlights.prefix(3))
+        guard !briefItems.isEmpty || !highlights.isEmpty else { return nil }
+
+        let sig: String
+        if !briefItems.isEmpty {
+            sig = briefItems.map { "\($0.workId):\($0.derivedState)" }.joined(separator: "|")
+        } else {
+            sig = highlights.map { "\($0.id):\($0.kind)" }.joined(separator: "|")
+        }
+
+        var parts: [String] = []
+        let readyCount = digest.reviewWorkCount ?? briefItems.filter { $0.derivedState == "review" || $0.status == "review" }.count
+        let blockedCount = digest.blockedWorkCount ?? briefItems.filter { $0.derivedState == "blocked" || $0.status == "blocked" }.count
+        if readyCount > 0 {
+            parts.append("\(readyCount) ready to land")
+        }
+        if blockedCount > 0 {
+            parts.append(blockedCount == 1 ? "1 blocked" : "\(blockedCount) blocked")
+        }
+        if parts.isEmpty {
+            if let top = briefItems.first {
+                let extra = briefItems.count - 1
+                parts.append(extra > 0 ? "\(top.label) (+\(extra) more)" : top.label)
+            } else if let hl = highlights.first {
+                parts.append(hl.title.isEmpty ? "Activity while you were away" : hl.title)
+            }
+        }
+        let joined = parts.joined(separator: " · ")
+        return (signature: sig, summary: "\(joined) · Read brief ›")
+    }
+
     /// Computes calm, truthful Focus empty-state copy (`"No decisions waiting"`) plus an optional
-    /// quiet clickable Work link when Work has ready-to-review or stuck items waiting.
+    /// quiet clickable Work link when Work has ready-to-review or stuck items waiting (kept for legacy unit tests).
     public static func focusEmptyStateCopy(
         in snapshot: FlowSnapshotModel,
         state: WorkspaceState
@@ -88,49 +125,124 @@ public enum FlowSurfaceView {
         }
 
         let isNarrowSlot = fw < 500
-        let maxStageW: Float = (state.flowDisplayMode == .overview) ? 840 : 700
-        let contentW = min(max(200, fw - (isNarrowSlot ? 28 : 44)), maxStageW)
+        let maxStageW: Float = (state.flowDisplayMode == .overview) ? 760 : 700
+        let contentW = min(max(200, fw - (isNarrowSlot ? 28 : 48)), maxStageW)
         let leftX = fx + (fw - contentW) * 0.5
-        let isCompactWorkDetail = isCompactPhone && state.flowDisplayMode == .work && state.activeWorkDetailId != nil
+        let isInDetail = (state.activeWorkDetailId != nil || state.activeNowTriageFlowItemId != nil)
+        let isCompactDetail = isCompactPhone && isInDetail
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4)
             ? (16 + safeTopInset)
-            : (isCompactPhone ? 2 : 12)
+            : (isCompactPhone ? 2 : 14)
         let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
         ctx.addCloudRegion(x: leftX - 10, y: fy + topOffset - 4, w: contentW + 20, h: max(84, fh - topOffset - 12), radius: 28, opacity: cloudOpacity)
 
-        // Fixed calm header:
-        // - On compact phone, the top posture bar already highlights `Flow`, so collapse the redundant
-        //   `"Flow"` page-title row: place `[Focus | Work]` + quiet `Brief` compactly on ONE sleek row
-        //   (and collapse completely when drilled into `WorkDetailView` which owns its own top bar!).
-        let isTouchFirst = isCompactPhone || !state.supportsLocalDesktopPreviews
-        let headerH: Float = isCompactWorkDetail ? 0 : (isCompactPhone ? 40 : (isTouchFirst ? 44 : 36))
+        let headerH: Float = isCompactDetail ? 0 : (isCompactPhone ? 44 : 38)
         let headerY = fy + topOffset
         let canHit = (alpha > 0.5)
 
-        let showBriefControl = (state.activeWorkDetailId == nil)
-        let digestHighlights = showBriefControl ? (state.effectiveFlowSnapshot?.digest?.highlights ?? []) : []
-        let digestWorkBriefItems = showBriefControl ? (state.effectiveFlowSnapshot?.digest?.workBriefItems ?? []) : []
-        let hasBriefContent = !digestWorkBriefItems.isEmpty || !digestHighlights.isEmpty
-        var briefRenderedInHeader = false
+        // ONE Single Calm Borderless Typographic Header Row:
+        // Left: `Now`   `Milestones` (1.5pt bottom hairline underline on active tab, ZERO grey box!)
+        // Right: [All repos ▾ ONLY on Milestones when >1 repo]  [+]  [× desktop only]
+        if !isCompactDetail {
+            let tabFontPt: CGFloat = isCompactPhone ? 15.5 : 15.0
+            let isNowActive = (state.flowDisplayMode == .focus)
+            let nowLabel = "Now"
+            let mileLabel = "Milestones"
+            let nowRole: FontRole = isNowActive ? .semibold : .medium
+            let mileRole: FontRole = isNowActive ? .medium : .semibold
+            let nowW = Float(atlas.measureWidth(text: nowLabel, role: nowRole, sizePt: tabFontPt))
+            let mileW = Float(atlas.measureWidth(text: mileLabel, role: mileRole, sizePt: tabFontPt))
+            let tabGap: Float = isCompactPhone ? 22 : 20
+            let nowX = leftX + 2
+            let mileX = nowX + nowW + tabGap
+            let tabTextY = headerY + (headerH - Float(tabFontPt) * 1.2) * 0.5 - 1.0
+            let underlineY = tabTextY + Float(tabFontPt) * 1.2 + 3.5
 
-        if !isCompactWorkDetail {
-            if !isCompactPhone {
-                ctx.drawLine(
-                    "Flow",
-                    x: leftX, y: headerY + (headerH - 20.4) * 0.5,
-                    role: .semibold, sizePt: 17,
-                    color: pal.textPrimary, opacity: alpha, clipPx: clip
-                )
+            let nowHitRect = CGRect(
+                x: CGFloat(nowX - 6),
+                y: CGFloat(headerY),
+                width: CGFloat(max(44, nowW + 12)),
+                height: CGFloat(max(44, headerH))
+            )
+            let mileHitRect = CGRect(
+                x: CGFloat(mileX - 6),
+                y: CGFloat(headerY),
+                width: CGFloat(max(44, mileW + 12)),
+                height: CGFloat(max(44, headerH))
+            )
+            let nowHovered = !isCompactPhone && !isNowActive && (state.hoverPointPt.map { nowHitRect.contains($0) } ?? false)
+            let mileHovered = !isCompactPhone && isNowActive && (state.hoverPointPt.map { mileHitRect.contains($0) } ?? false)
+
+            ctx.drawLine(
+                nowLabel,
+                x: nowX, y: tabTextY,
+                role: nowRole, sizePt: tabFontPt,
+                color: (isNowActive || nowHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                opacity: isNowActive ? alpha : (nowHovered ? alpha * 0.88 : alpha * 0.86),
+                clipPx: clip
+            )
+            ctx.drawLine(
+                mileLabel,
+                x: mileX, y: tabTextY,
+                role: mileRole, sizePt: tabFontPt,
+                color: (!isNowActive || mileHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                opacity: !isNowActive ? alpha : (mileHovered ? alpha * 0.88 : alpha * 0.86),
+                clipPx: clip
+            )
+
+            // Crisp 1.5pt bottom hairline underline strictly on the active tab (zero grey pill box!)
+            let activeTabX = isNowActive ? nowX : mileX
+            let activeTabW = isNowActive ? nowW : mileW
+            ctx.addSolidRect(
+                x: activeTabX,
+                y: underlineY,
+                w: activeTabW,
+                h: 1.5,
+                radius: 0.75,
+                fill: pal.textPrimary,
+                border: .zero,
+                borderWidth: 0,
+                opacity: alpha * 0.90,
+                clipPx: clip
+            )
+
+            ctx.addAXStaticText(
+                id: "tasks:heading",
+                region: .slot,
+                text: "Tasks",
+                rectPt: CGRect(x: CGFloat(nowX), y: CGFloat(headerY), width: CGFloat(nowW + tabGap + mileW), height: CGFloat(headerH)),
+                isHeading: true
+            )
+
+            if canHit {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: nowHitRect,
+                    action: .setFlowDisplayMode(.now),
+                    accessibilityLabel: "Tasks Now",
+                    region: .slot,
+                    semantics: .tab(selected: isNowActive, groupId: "tasks-mode")
+                ))
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: mileHitRect,
+                    action: .setFlowDisplayMode(.milestones),
+                    accessibilityLabel: "Tasks Milestones",
+                    region: .slot,
+                    semantics: .tab(selected: !isNowActive, groupId: "tasks-mode")
+                ))
             }
 
-            // Borderless circular `×` close button (`24×24`, omitted on compact phone where top bar owns posture switching)
-            let closeSize: Float = 24
-            let closeX = leftX + contentW - closeSize
+            // Right side controls (right-to-left): [× desktop only]  [+]  [All repos ▾ ONLY on Milestones when >1 repo]
+            var rightCursorX = leftX + contentW
+
             if !isCompactPhone {
-                let closeY = headerY + 5
+                let closeSize: Float = 24
+                let closeX = rightCursorX - closeSize
+                let closeY = headerY + (headerH - closeSize) * 0.5
+                let closeRect = CGRect(x: CGFloat(closeX), y: CGFloat(closeY), width: CGFloat(closeSize), height: CGFloat(closeSize))
+                let closeHovered = state.hoverPointPt.map { closeRect.contains($0) } ?? false
                 let closeFill = mixColor(
-                    SIMD4<Float>(1, 1, 1, 0.075),
-                    SIMD4<Float>(0.07, 0.07, 0.08, 0.060),
+                    SIMD4<Float>(1, 1, 1, closeHovered ? 0.11 : 0.055),
+                    SIMD4<Float>(0.07, 0.07, 0.08, closeHovered ? 0.095 : 0.048),
                     pal.light
                 )
                 ctx.addSolidRect(
@@ -138,176 +250,146 @@ public enum FlowSurfaceView {
                     radius: 12, fill: closeFill, border: .zero, borderWidth: 0,
                     opacity: alpha, clipPx: clip
                 )
-                let closeGlyph = "×"
-                let closeGlyphW = Float(atlas.measureWidth(text: closeGlyph, role: .medium, sizePt: 14))
+                let closeGlyphW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 14))
                 ctx.drawLine(
-                    closeGlyph,
+                    "×",
                     x: closeX + (closeSize - closeGlyphW) * 0.5,
                     y: closeY + (closeSize - 16.8) * 0.5,
                     role: .medium, sizePt: 14,
-                    color: pal.textMuted, opacity: alpha * 0.90, clipPx: clip
+                    color: closeHovered ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                    opacity: alpha, clipPx: clip
                 )
                 if canHit {
                     ctx.hitRegions.append(HitRegion(
-                        rectPt: CGRect(x: CGFloat(closeX), y: CGFloat(closeY), width: CGFloat(closeSize), height: CGFloat(closeSize)),
+                        rectPt: closeRect,
                         action: .closeFlowSlot,
-                        accessibilityLabel: "Close Flow",
+                        accessibilityLabel: "Close Tasks",
                         region: .slot
                     ))
                 }
-            }
-            ctx.addAXStaticText(
-                id: "flow:heading",
-                region: .slot,
-                text: "Flow",
-                rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(headerY), width: 120, height: 24),
-                isHeading: true
-            )
-
-            // Borderless Apple segmented switch `Focus | Work`
-            let segW: Float = isCompactPhone
-                ? min(148, max(124, contentW * 0.46))
-                : min(isTouchFirst ? 156 : 144, max(124, contentW - 96))
-            let segX = isCompactPhone
-                ? leftX
-                : max(leftX + 52, closeX - segW - 10)
-            let segH: Float = isCompactPhone ? 30 : (isTouchFirst ? 32 : 28)
-            let segY = headerY + (headerH - segH) * 0.5
-            let segIndex = (state.flowDisplayMode == .focus) ? 0 : 1
-            let segRects = UIPrimitives.drawSegmentedControl(
-                ctx: ctx,
-                labels: ["Focus", "Work"],
-                selectedIndex: segIndex,
-                amberIndex: nil,
-                x: segX, y: segY, w: segW, h: segH,
-                clipPx: clip
-            )
-            if canHit && segRects.count == 2 {
-                let focusHit = isTouchFirst
-                    ? CGRect(x: segRects[0].minX, y: CGFloat(headerY), width: segRects[0].width, height: CGFloat(max(44, headerH)))
-                    : segRects[0]
-                let workHit = isTouchFirst
-                    ? CGRect(x: segRects[1].minX, y: CGFloat(headerY), width: segRects[1].width, height: CGFloat(max(44, headerH)))
-                    : segRects[1]
-                ctx.hitRegions.append(HitRegion(rectPt: focusHit, action: .setFlowDisplayMode(.focus), accessibilityLabel: "Flow Focus mode", region: .slot, semantics: .tab(selected: segIndex == 0, groupId: "flow-mode")))
-                ctx.hitRegions.append(HitRegion(rectPt: workHit, action: .setFlowDisplayMode(.work), accessibilityLabel: "Flow Work mode", region: .slot, semantics: .tab(selected: segIndex == 1, groupId: "flow-mode")))
+                rightCursorX = closeX - 8
             }
 
-            // Quiet right-aligned controls on compact phone (or left of `Focus | Work` on desktop)
-            var compactRightCursorX = leftX + contentW
-
-            // Quiet borderless monochrome `Follow` toggle pill — shown ONLY in `Focus` mode so `Work` stays ultra-calm!
-            var followRenderedInHeader = false
-            var followX: Float = segX
-            if state.flowDisplayMode == .focus {
-                let followOn = state.followProofEnabled
-                let followLabel = "Follow"
-                let followRole: FontRole = followOn ? .medium : .regular
-                let followTextW = Float(atlas.measureWidth(text: followLabel, role: followRole, sizePt: 11.5))
-                let followDotSpace: Float = followOn ? 10.0 : 0.0
-                let followW: Float = followTextW + followDotSpace + 20.0
-                let followH: Float = isCompactPhone ? 30 : 26
-                followX = isCompactPhone ? (compactRightCursorX - followW) : (segX - followW - 8)
-                let followY = headerY + (headerH - followH) * 0.5
-                let minAllowedX = isCompactPhone ? (segX + segW + 8) : (leftX + 48)
-                if followX >= minAllowedX {
-                    followRenderedInHeader = true
-                    if isCompactPhone {
-                        compactRightCursorX = followX - 8
-                    }
-                    let followRect = CGRect(x: CGFloat(followX), y: CGFloat(followY), width: CGFloat(followW), height: CGFloat(followH))
-                    let followHitRect = isCompactPhone
-                        ? CGRect(x: CGFloat(followX), y: CGFloat(headerY), width: CGFloat(max(44, followW)), height: CGFloat(max(44, headerH)))
-                        : followRect
-                    let isHoveringFollow = state.hoverPointPt.map { followRect.contains($0) } ?? false
-                    let followFill: SIMD4<Float> = followOn
-                        ? mixColor(SIMD4<Float>(1, 1, 1, isHoveringFollow ? 0.19 : 0.15), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringFollow ? 0.15 : 0.115), pal.light)
-                        : mixColor(SIMD4<Float>(1, 1, 1, isHoveringFollow ? 0.095 : 0.055), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringFollow ? 0.080 : 0.045), pal.light)
+            // Quiet borderless `+` button (toggles on-demand Quick Capture drawer cleanly)
+            if !isInDetail {
+                let plusBtnW: Float = isCompactPhone ? 44 : 28
+                let plusBtnH: Float = isCompactPhone ? 44 : 28
+                let plusX = rightCursorX - plusBtnW
+                let plusY = headerY + (headerH - plusBtnH) * 0.5
+                let plusRect = CGRect(x: CGFloat(plusX), y: CGFloat(plusY), width: CGFloat(plusBtnW), height: CGFloat(plusBtnH))
+                let plusHovered = !isCompactPhone && (state.hoverPointPt.map { plusRect.contains($0) } ?? false)
+                if state.workQuickCaptureOpen || plusHovered {
+                    let bgSz: Float = isCompactPhone ? 32 : 28
+                    let bgX = plusX + (plusBtnW - bgSz) * 0.5
+                    let bgY = plusY + (plusBtnH - bgSz) * 0.5
+                    let plusFill = mixColor(
+                        SIMD4<Float>(1, 1, 1, state.workQuickCaptureOpen ? 0.095 : 0.055),
+                        SIMD4<Float>(0.07, 0.07, 0.08, state.workQuickCaptureOpen ? 0.082 : 0.048),
+                        pal.light
+                    )
                     ctx.addSolidRect(
-                        x: followX, y: followY, w: followW, h: followH,
-                        radius: followH * 0.5, fill: followFill,
+                        x: bgX, y: bgY, w: bgSz, h: bgSz,
+                        radius: bgSz * 0.5, fill: plusFill,
                         border: .zero, borderWidth: 0,
                         opacity: alpha, clipPx: clip
                     )
-                    var tx = followX + 10
-                    if followOn {
-                        ctx.addSolidRect(
-                            x: tx, y: followY + (followH - 5.0) * 0.5, w: 5.0, h: 5.0,
-                            radius: 2.5, fill: pal.textPrimary,
-                            opacity: alpha * 0.90, clipPx: clip
-                        )
-                        tx += followDotSpace
-                    }
-                    ctx.drawLine(
-                        followLabel,
-                        x: tx, y: followY + (followH - 13.8) * 0.5,
-                        role: followRole, sizePt: 11.5,
-                        color: followOn ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
-                        opacity: alpha,
-                        clipPx: clip
-                    )
-                    if canHit {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: followHitRect,
-                            action: .toggleFollowProof,
-                            accessibilityLabel: followOn ? "Follow Living Proof On" : "Follow Living Proof",
-                            region: .slot,
-                            semantics: .switchToggle(isOn: followOn)
-                        ))
-                    }
                 }
+                // Crisp optical 12×12pt vector `+` drawn with two 1.5pt bars (zero font baseline drift!)
+                let plusCX = plusX + plusBtnW * 0.5
+                let plusCY = plusY + plusBtnH * 0.5
+                let barLen: Float = isCompactPhone ? 13.0 : 11.5
+                let barThick: Float = 1.5
+                let plusColor = (state.workQuickCaptureOpen || plusHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal)
+                ctx.addSolidRect(
+                    x: plusCX - barLen * 0.5, y: plusCY - barThick * 0.5,
+                    w: barLen, h: barThick, radius: barThick * 0.5,
+                    fill: plusColor, border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clip
+                )
+                ctx.addSolidRect(
+                    x: plusCX - barThick * 0.5, y: plusCY - barLen * 0.5,
+                    w: barThick, h: barLen, radius: barThick * 0.5,
+                    fill: plusColor, border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clip
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: plusRect,
+                        action: .workSurfaceAction(.toggleQuickCaptureOpen),
+                        accessibilityLabel: state.workQuickCaptureOpen ? "Close quick capture" : "New task or milestone",
+                        region: .slot,
+                        semantics: .switchToggle(isOn: state.workQuickCaptureOpen)
+                    ))
+                }
+                rightCursorX = plusX - (isCompactPhone ? 4 : 10)
             }
 
-            // Quiet borderless `Brief` Catch-Up toggle pill (rendered ONLY when host digest has Work brief items or highlights and not inside WorkDetailView)
-            if hasBriefContent {
-                let briefOpen = state.flowCatchUpExpanded
-                let briefLabel = "Brief"
-                let briefRole: FontRole = briefOpen ? .medium : .regular
-                let briefTextW = Float(atlas.measureWidth(text: briefLabel, role: briefRole, sizePt: 11.5))
-                let briefW: Float = briefTextW + 20.0
-                let briefH: Float = isCompactPhone ? 30 : 26
-                let briefAnchorX = isCompactPhone ? compactRightCursorX : (followRenderedInHeader ? followX : segX)
-                let briefX = isCompactPhone ? (briefAnchorX - briefW) : (briefAnchorX - briefW - 8)
-                let briefY = headerY + (headerH - briefH) * 0.5
-                let minAllowedX = isCompactPhone ? (segX + segW + 8) : (leftX + 46)
-                if briefX >= minAllowedX {
-                    briefRenderedInHeader = true
-                    let briefRect = CGRect(x: CGFloat(briefX), y: CGFloat(briefY), width: CGFloat(briefW), height: CGFloat(briefH))
-                    let briefHitRect = isCompactPhone
-                        ? CGRect(x: CGFloat(briefX), y: CGFloat(headerY), width: CGFloat(max(44, briefW)), height: CGFloat(max(44, headerH)))
-                        : briefRect
-                    let isHoveringBrief = state.hoverPointPt.map { briefRect.contains($0) } ?? false
-                    let briefFill: SIMD4<Float> = briefOpen
-                        ? mixColor(SIMD4<Float>(1, 1, 1, isHoveringBrief ? 0.19 : 0.15), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringBrief ? 0.15 : 0.115), pal.light)
-                        : mixColor(SIMD4<Float>(1, 1, 1, isHoveringBrief ? 0.095 : 0.055), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringBrief ? 0.080 : 0.045), pal.light)
-                    ctx.addSolidRect(
-                        x: briefX, y: briefY, w: briefW, h: briefH,
-                        radius: briefH * 0.5, fill: briefFill,
-                        border: .zero, borderWidth: 0,
-                        opacity: alpha, clipPx: clip
-                    )
-                    ctx.drawLine(
-                        briefLabel,
-                        x: briefX + 10, y: briefY + (briefH - 13.8) * 0.5,
-                        role: briefRole, sizePt: 11.5,
-                        color: briefOpen ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
-                        opacity: alpha,
-                        clipPx: clip
-                    )
-                    if canHit {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: briefHitRect,
-                            action: .toggleFlowCatchUp,
-                            accessibilityLabel: briefOpen ? "Hide Catch-Up Brief" : "Show Catch-Up Brief",
-                            region: .slot,
-                            semantics: .switchToggle(isOn: briefOpen)
-                        ))
+            // Quiet borderless `All repos ▾` text filter — ONLY on `Milestones` when `> 1` distinct repo has active items!
+            if !isNowActive && !isInDetail, let snap = state.effectiveFlowSnapshot {
+                let distinctRepos = state.buildMilestonesProjection(in: snap).distinctRepos
+                if distinctRepos.count > 1 {
+                    let activeRepoLabel: String = {
+                        if let sel = state.workSelectedRepoFilter,
+                           let match = distinctRepos.first(where: { $0.key == sel }) {
+                            return match.label
+                        }
+                        return "All repos"
+                    }()
+                    let filterText = "\(activeRepoLabel) ▾"
+                    let filterFontPt: CGFloat = isCompactPhone ? 12.6 : 12.0
+                    let tabsEndX = mileX + mileW + 14
+                    let maxFilterW = max(0, rightCursorX - tabsEndX)
+                    if maxFilterW >= 54 {
+                        let fitFilter = atlas.truncateSingleLine(
+                            text: filterText,
+                            role: .medium,
+                            sizePt: filterFontPt,
+                            maxWidthPt: CGFloat(maxFilterW)
+                        )
+                        let filterW = Float(atlas.measureWidth(text: fitFilter, role: .medium, sizePt: filterFontPt))
+                        let filterX = rightCursorX - filterW - 6
+                        let filterH: Float = isCompactPhone ? 44 : 28
+                        let filterY = headerY + (headerH - filterH) * 0.5
+                        let filterRect = CGRect(
+                            x: CGFloat(filterX - 4),
+                            y: CGFloat(filterY),
+                            width: CGFloat(max(44, filterW + 12)),
+                            height: CGFloat(filterH)
+                        )
+                        let filterHovered = !isCompactPhone && (state.hoverPointPt.map { filterRect.contains($0) } ?? false)
+                        if filterHovered {
+                            ctx.addSolidRect(
+                                x: Float(filterRect.minX), y: Float(filterRect.minY),
+                                w: Float(filterRect.width), h: Float(filterRect.height),
+                                radius: 7, fill: WorkSurfaceView.calmRowWashFill(pal: pal, selected: false),
+                                border: .zero, borderWidth: 0, opacity: alpha, clipPx: clip
+                            )
+                        }
+                        let isFiltered = (state.workSelectedRepoFilter != nil)
+                        ctx.drawLine(
+                            fitFilter,
+                            x: filterX + 2,
+                            y: headerY + (headerH - Float(filterFontPt) * 1.2) * 0.5 - 0.5,
+                            role: .medium,
+                            sizePt: filterFontPt,
+                            color: (isFiltered || filterHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                            opacity: alpha,
+                            clipPx: clip
+                        )
+                        if canHit {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: filterRect,
+                                action: .workSurfaceAction(.cycleMilestonesRepoFilter),
+                                accessibilityLabel: "Filter repository: \(activeRepoLabel)",
+                                region: .slot
+                            ))
+                        }
                     }
                 }
             }
         }
 
-        let headerGap: Float = isCompactWorkDetail ? 0 : (isCompactPhone ? 4 : 8)
+        let headerGap: Float = isCompactDetail ? 0 : (isCompactPhone ? 6 : 10)
         let bodyTopY = headerY + headerH + headerGap
         let bodyH = max(60, fh - (topOffset + headerH + headerGap))
         let bodyClip = SIMD4<Float>(fx * scale, bodyTopY * scale, fw * scale, bodyH * scale)
@@ -328,286 +410,79 @@ public enum FlowSurfaceView {
             ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot, semantics: resolvedSemantics))
         }
 
-        guard let snapshot = state.effectiveFlowSnapshot else {
-            // Serene empty state while connecting or before any Flow snapshot has arrived
-            let emptyY = bodyTopY + max(24, (bodyH - 54) * 0.38)
-            let msg = "All clear"
-            let msgW = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 15))
-            ctx.drawLine(
-                msg,
-                x: leftX + max(0, (contentW - msgW) * 0.5),
-                y: emptyY,
-                role: .medium, sizePt: 15,
-                color: pal.textSecondary, opacity: alpha * 0.92, clipPx: bodyClip
-            )
-            let sub = state.connected ? "Everything is quiet across your workspace." : "Connect to your host to see live agent flow."
-            let fitSub = atlas.truncateSingleLine(text: sub, role: .regular, sizePt: 12, maxWidthPt: CGFloat(contentW))
-            let subW = Float(atlas.measureWidth(text: fitSub, role: .regular, sizePt: 12))
-            ctx.drawLine(
-                fitSub,
-                x: leftX + max(0, (contentW - subW) * 0.5),
-                y: emptyY + 24,
-                role: .regular, sizePt: 12,
-                color: pal.textMuted, opacity: alpha * 0.84, clipPx: bodyClip
-            )
-            return 0
-        }
-
         var scrollVP = ScrollViewport(contentHeight: 0, viewportHeight: bodyH, scrollOffset: Float(state.flowScrollY))
         var cursorY: Float = isCompactPhone ? 2 : 6
-
         func drawY(_ cy: Float) -> Float { bodyTopY + cy - scrollVP.scrollOffset }
 
-        // Narrow-slot fallback: keep `Brief` accessible even when header width is tight
-        if hasBriefContent && !briefRenderedInHeader {
-            let briefOpen = state.flowCatchUpExpanded
-            let briefLabel = briefOpen ? "Hide brief" : "Catch-up brief"
-            let briefW = min(contentW, Float(atlas.measureWidth(text: briefLabel, role: .medium, sizePt: 11.5)) + 20.0)
-            let briefH: Float = 26
-            let by = drawY(cursorY)
-            let briefRect = CGRect(x: CGFloat(leftX), y: CGFloat(by), width: CGFloat(briefW), height: CGFloat(briefH))
-            let briefFill: SIMD4<Float> = briefOpen
-                ? mixColor(SIMD4<Float>(1, 1, 1, 0.15), SIMD4<Float>(0.07, 0.07, 0.08, 0.115), pal.light)
-                : mixColor(SIMD4<Float>(1, 1, 1, 0.06), SIMD4<Float>(0.07, 0.07, 0.08, 0.05), pal.light)
-            ctx.addSolidRect(
-                x: leftX, y: by, w: briefW, h: briefH,
-                radius: briefH * 0.5, fill: briefFill,
-                border: .zero, borderWidth: 0,
-                opacity: alpha, clipPx: bodyClip
-            )
-            ctx.drawLine(
-                briefLabel,
-                x: leftX + 10, y: by + 6.0,
-                role: .medium, sizePt: 11.5,
-                color: briefOpen ? pal.textPrimary : pal.textMuted,
-                opacity: alpha * (briefOpen ? 0.96 : 0.86),
-                clipPx: bodyClip
-            )
-            appendBodyHit(briefRect, action: .toggleFlowCatchUp, label: briefOpen ? "Hide Catch-Up Brief" : "Show Catch-Up Brief")
-            cursorY += briefH + 10
-        }
-
-        // Optional expanded Calm Catch-Up Brief card (hidden while WorkDetailView is open so no undismissable card persists)
-        if state.activeWorkDetailId == nil,
-           state.flowCatchUpExpanded,
-           let digest = snapshot.digest,
-           (!digest.workBriefItems.isEmpty || !digest.highlights.isEmpty) {
-            let briefCardH = renderCatchUpBriefCard(
+        // On-demand Quick Capture drawer directly below the calm header (hidden by default; revealed via `+` or `C`!)
+        if state.workQuickCaptureOpen && !isInDetail {
+            let qcStartY = cursorY
+            let qcH = WorkSurfaceView.renderQuickCaptureDrawer(
                 ctx: ctx,
                 state: state,
-                digest: digest,
+                snapshot: state.effectiveFlowSnapshot,
                 x: leftX,
                 y: drawY(cursorY),
                 width: contentW,
                 alpha: alpha,
                 clipPx: bodyClip,
                 hitClipRect: bodyViewportRect,
-                canHit: canHit
+                canHit: canHit,
+                isCompactPhone: isCompactPhone
             )
-            cursorY += briefCardH + 14
+            state.workQuickCaptureFrameY = (minY: qcStartY, maxY: qcStartY + qcH)
+            cursorY += qcH + 14
+        } else {
+            state.workQuickCaptureFrameY = nil
         }
 
-        switch state.flowDisplayMode {
-        case .focus:
-            // 1. Dissolving "Resolved by worker" whisper banner when an active focus item was withdrawn
-            if let banner = state.withdrawnBannerItem {
-                let bannerPresence = Float(clamp01(state.flowBannerSpring.position))
-                if bannerPresence > 0.02 {
-                    let bAlpha = alpha * bannerPresence
-                    let bannerH: Float = 30
-                    let y = drawY(cursorY)
-                    let bannerFill = mixColor(
-                        SIMD4<Float>(1, 1, 1, 0.062),
-                        SIMD4<Float>(0.07, 0.07, 0.08, 0.056),
-                        pal.light
-                    )
-                    ctx.addSolidRect(
-                        x: leftX, y: y, w: contentW, h: bannerH,
-                        radius: 10, fill: bannerFill,
-                        border: .zero, borderWidth: 0,
-                        opacity: bAlpha, clipPx: bodyClip
-                    )
-                    let text = banner.title.isEmpty
-                        ? "Resolved by worker"
-                        : "Resolved by worker · \(banner.title)"
-                    let fitted = atlas.truncateSingleLine(text: text, role: .medium, sizePt: 11.8, maxWidthPt: CGFloat(max(40, contentW - 24)))
-                    ctx.drawLine(
-                        fitted, x: leftX + 12, y: y + 8,
-                        role: .medium, sizePt: 11.8,
-                        color: pal.textSecondary, opacity: bAlpha * 0.94, clipPx: bodyClip
-                    )
-                    cursorY += bannerH + 12
-                }
-            }
+        guard let snapshot = state.effectiveFlowSnapshot else {
+            // Serene empty state while connecting or before any snapshot has arrived
+            let emptyY = drawY(max(cursorY + 32, (bodyH - 54) * 0.36))
+            let msg = "All clear"
+            let msgW = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 15.5))
+            ctx.drawLine(
+                msg,
+                x: leftX + max(0, (contentW - msgW) * 0.5),
+                y: emptyY,
+                role: .medium, sizePt: 15.5,
+                color: pal.textPrimary, opacity: alpha * 0.92, clipPx: bodyClip
+            )
+            let sub = state.connected ? "Nothing needs you right now" : "Connect to your host to see live tasks."
+            let fitSub = atlas.truncateSingleLine(text: sub, role: .regular, sizePt: 12.4, maxWidthPt: CGFloat(contentW))
+            let subW = Float(atlas.measureWidth(text: fitSub, role: .regular, sizePt: 12.4))
+            ctx.drawLine(
+                fitSub,
+                x: leftX + max(0, (contentW - subW) * 0.5),
+                y: emptyY + 26,
+                role: .regular, sizePt: 12.4,
+                color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: bodyClip
+            )
+            return 0
+        }
 
-            if let item = state.resolvedFocusedFlowItem(in: snapshot) {
-                cursorY += renderFocusedItem(
-                    ctx: ctx,
-                    state: state,
-                    snapshot: snapshot,
-                    item: item,
-                    x: leftX,
-                    y: drawY(cursorY),
-                    width: contentW,
-                    alpha: alpha,
-                    clipPx: bodyClip,
-                    hitClipRect: bodyViewportRect,
-                    canHit: canHit
-                )
-            } else {
-                // Decision Zero — calm, generous negative space, honest `"No decisions waiting"` + quiet link to Work when reviews/stuck await
-                let emptyTop = max(36, (bodyH - 130) * 0.32)
-                if cursorY < emptyTop {
-                    cursorY = emptyTop
-                }
-                let emptyCopy = Self.focusEmptyStateCopy(in: snapshot, state: state)
-                let fittedStatus = atlas.truncateSingleLine(
-                    text: emptyCopy.headline,
-                    role: .medium,
-                    sizePt: 14.5,
-                    maxWidthPt: CGFloat(contentW)
-                )
-                let statusW = Float(atlas.measureWidth(text: fittedStatus, role: .medium, sizePt: 14.5))
-                ctx.drawLine(
-                    fittedStatus,
-                    x: leftX + max(0, (contentW - statusW) * 0.5),
-                    y: drawY(cursorY),
-                    role: .medium, sizePt: 14.5,
-                    color: pal.textSecondary, opacity: alpha * 0.94, clipPx: bodyClip
-                )
-                ctx.addAXStaticText(
-                    id: "flow:focus-empty",
-                    region: .slot,
-                    text: emptyCopy.headline,
-                    rectPt: CGRect(x: CGFloat(leftX), y: CGFloat(drawY(cursorY)), width: CGFloat(contentW), height: 22)
-                )
-                cursorY += 26
-
-                if let workLink = emptyCopy.workLink {
-                    let linkFontPt: CGFloat = isCompactPhone ? 13.0 : 12.4
-                    let fitLink = atlas.truncateSingleLine(
-                        text: workLink,
-                        role: .medium,
-                        sizePt: linkFontPt,
-                        maxWidthPt: CGFloat(contentW - 16)
-                    )
-                    let linkW = Float(atlas.measureWidth(text: fitLink, role: .medium, sizePt: linkFontPt))
-                    let linkH: Float = isCompactPhone ? 44 : 28
-                    let linkX = leftX + max(0, (contentW - linkW - 16) * 0.5)
-                    let linkY = drawY(cursorY)
-                    let linkRect = CGRect(x: CGFloat(linkX), y: CGFloat(linkY), width: CGFloat(linkW + 16), height: CGFloat(linkH))
-                    let linkHovered = !isCompactPhone && (state.hoverPointPt.map { linkRect.contains($0) } ?? false)
-                    if linkHovered {
-                        let hFill = mixColor(SIMD4<Float>(1, 1, 1, 0.060), SIMD4<Float>(0.07, 0.07, 0.08, 0.052), pal.light)
-                        ctx.addSolidRect(x: linkX, y: linkY + 1, w: linkW + 16, h: max(4, linkH - 2), radius: 8, fill: hFill, opacity: alpha, clipPx: bodyClip)
-                    }
-                    ctx.drawLine(
-                        fitLink,
-                        x: linkX + 8,
-                        y: linkY + (linkH - Float(linkFontPt) * 1.2) * 0.5,
-                        role: .medium, sizePt: linkFontPt,
-                        color: linkHovered ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
-                        opacity: alpha, clipPx: bodyClip
-                    )
-                    appendBodyHit(linkRect, action: .setFlowDisplayMode(.work), label: workLink)
-                    cursorY += linkH + 10
-                } else {
-                    cursorY += 6
-                }
-
-                // Optional quiet action buttons ("Show N snoozed" / "View work" when no inline workLink was shown)
-                var actionButtons: [(label: String, action: HitAction)] = []
-                if !snapshot.snoozed.isEmpty {
-                    let lbl = state.flowShowSnoozed
-                        ? "Hide snoozed"
-                        : "Show \(snapshot.snoozed.count) snoozed"
-                    actionButtons.append((lbl, .toggleFlowShowSnoozed))
-                }
-                if emptyCopy.workLink == nil && (!snapshot.workItems.isEmpty || !snapshot.streams.isEmpty) {
-                    actionButtons.append(("View work", .setFlowDisplayMode(.work)))
-                }
-                if !actionButtons.isEmpty {
-                    let widths = actionButtons.map { Float(atlas.measureWidth(text: $0.label, role: .medium, sizePt: 12.0)) + 24 }
-                    let totalBtnW = widths.reduce(0, +) + Float(max(0, actionButtons.count - 1)) * 8
-                    var bx = leftX + max(0, (contentW - totalBtnW) * 0.5)
-                    let by = drawY(cursorY)
-                    for (idx, btn) in actionButtons.enumerated() {
-                        let bw = min(contentW, widths[idx])
-                        let rect = UIPrimitives.drawQuietButton(
-                            ctx: ctx,
-                            label: btn.label,
-                            x: bx, y: by, w: bw, h: isCompactPhone ? 36 : 28,
-                            tone: .neutral, clipPx: bodyClip
-                        )
-                        let hitRect = isCompactPhone
-                            ? CGRect(x: rect.minX, y: rect.minY - 4, width: rect.width, height: 44)
-                            : rect
-                        appendBodyHit(hitRect, action: btn.action, label: btn.label)
-                        bx += bw + 8
-                    }
-                    cursorY += isCompactPhone ? 48 : 42
-                }
-
-                // Optional quiet snoozed list when toggled open
-                if state.flowShowSnoozed && !snapshot.snoozed.isEmpty {
-                    UIPrimitives.drawFieldLabel(
-                        ctx: ctx, text: "Snoozed",
-                        x: leftX, y: drawY(cursorY),
-                        opacity: alpha * 0.9, clipPx: bodyClip
-                    )
-                    cursorY += 20
-                    let rowH: Float = 50
-                    let groupH = Float(snapshot.snoozed.count) * rowH
-                    let gy = drawY(cursorY)
-                    UIPrimitives.drawSettingsGroup(
-                        ctx: ctx, x: leftX, y: gy, w: contentW, h: groupH,
-                        radius: 12, opacity: alpha, clipPx: bodyClip
-                    )
-                    for (idx, sItem) in snapshot.snoozed.enumerated() {
-                        let ry = gy + Float(idx) * rowH
-                        if idx > 0 {
-                            UIPrimitives.drawSettingsRowDivider(ctx: ctx, x: leftX, y: ry, w: contentW, insetX: 14, opacity: alpha, clipPx: bodyClip)
-                        }
-                        let btnW: Float = 78
-                        let textMaxW = CGFloat(max(60, contentW - btnW - 34))
-                        let tStr = atlas.truncateSingleLine(text: sItem.title.isEmpty ? sItem.sessionTitle : sItem.title, role: .medium, sizePt: 12.6, maxWidthPt: textMaxW)
-                        let subStr = atlas.truncateSingleLine(text: "\(sItem.projectName) · \(sItem.sessionTitle)", role: .regular, sizePt: 11.2, maxWidthPt: textMaxW)
-                        ctx.drawLine(tStr, x: leftX + 14, y: ry + 9, role: .medium, sizePt: 12.6, color: pal.textPrimary, opacity: alpha * 0.92, clipPx: bodyClip)
-                        ctx.drawLine(subStr, x: leftX + 14, y: ry + 27, role: .regular, sizePt: 11.2, color: pal.textMuted, opacity: alpha * 0.85, clipPx: bodyClip)
-                        let uRect = UIPrimitives.drawQuietButton(
-                            ctx: ctx, label: "Unsnooze",
-                            x: leftX + contentW - btnW - 10, y: ry + 11, w: btnW, h: 28,
-                            tone: .neutral, clipPx: bodyClip
-                        )
-                        appendBodyHit(uRect, action: .unsnoozeFlowItem(sItem.id), label: "Unsnooze \(sItem.title)")
-                    }
-                    cursorY += groupH + 16
-                }
-            }
-
-        case .overview:
-            // Wave 2A/2B: Proof-First WorkDetailView & Linear-clarity WorkSurfaceView
-            if let detailId = state.activeWorkDetailId,
-               let detailItem = state.findWorkItem(id: detailId, in: snapshot) {
-                cursorY = WorkDetailView.render(
-                    ctx: ctx,
-                    state: state,
-                    item: detailItem,
-                    x: leftX,
-                    bodyTopY: bodyTopY,
-                    width: contentW,
-                    scrollOffset: scrollVP.scrollOffset,
-                    startCursorY: cursorY,
-                    alpha: alpha,
-                    clipPx: bodyClip,
-                    hitClipRect: bodyViewportRect,
-                    canHit: canHit,
-                    isCompactPhone: isCompactPhone
-                )
-                break
-            }
-            if state.shouldRenderWorkSurface(in: snapshot) {
-                cursorY = WorkSurfaceView.render(
+        // Full-canvas Proof-First WorkDetailView (works identically whether opened from `Now` or `Milestones`!)
+        if let detailId = state.activeWorkDetailId,
+           let detailItem = state.findWorkItem(id: detailId, in: snapshot) {
+            cursorY = WorkDetailView.render(
+                ctx: ctx,
+                state: state,
+                item: detailItem,
+                x: leftX,
+                bodyTopY: bodyTopY,
+                width: contentW,
+                scrollOffset: scrollVP.scrollOffset,
+                startCursorY: cursorY,
+                alpha: alpha,
+                clipPx: bodyClip,
+                hitClipRect: bodyViewportRect,
+                canHit: canHit,
+                isCompactPhone: isCompactPhone
+            )
+        } else {
+            switch state.flowDisplayMode {
+            case .focus:
+                cursorY = renderNowSurface(
                     ctx: ctx,
                     state: state,
                     snapshot: snapshot,
@@ -623,168 +498,74 @@ public enum FlowSurfaceView {
                     canHit: canHit,
                     isCompactPhone: isCompactPhone
                 )
-                break
-            }
 
-            let distinctProjects = snapshot.digest?.distinctProjects ?? []
-            let activeProject = state.resolvedFlowProjectFilter(in: snapshot)
-
-            // Quiet borderless horizontal project filter chips — ONLY when > 1 distinct project exists
-            if distinctProjects.count > 1 {
-                let chipH: Float = 24
-                let chipGap: Float = 6
-                var cx = leftX
-                var chipRowY = cursorY
-                let filterItems: [(label: String, value: String?)] =
-                    [("All", nil)] + distinctProjects.map { ($0, $0) }
-                for item in filterItems {
-                    let isSelected = (item.value == activeProject)
-                    let role: FontRole = isSelected ? .semibold : .medium
-                    let estW = min(contentW, max(24, Float(atlas.measureWidth(text: item.label, role: role, sizePt: 11.5)) + 20))
-                    if cx > leftX && (cx + estW) > (leftX + contentW) {
-                        cx = leftX
-                        chipRowY += chipH + 6
-                    }
-                    let chipRect = UIPrimitives.drawQuietChip(
+            case .overview:
+                if state.shouldRenderWorkSurface(in: snapshot) {
+                    cursorY = WorkSurfaceView.render(
                         ctx: ctx,
-                        label: item.label,
-                        x: cx,
-                        y: drawY(chipRowY),
-                        maxW: max(36, (leftX + contentW) - cx),
-                        selected: isSelected,
-                        amberAccent: false,
-                        clipPx: bodyClip
+                        state: state,
+                        snapshot: snapshot,
+                        x: leftX,
+                        bodyTopY: bodyTopY,
+                        bodyH: bodyH,
+                        width: contentW,
+                        scrollOffset: scrollVP.scrollOffset,
+                        startCursorY: cursorY,
+                        alpha: alpha,
+                        clipPx: bodyClip,
+                        hitClipRect: bodyViewportRect,
+                        canHit: canHit,
+                        isCompactPhone: isCompactPhone
                     )
-                    appendBodyHit(
-                        chipRect,
-                        action: .selectFlowProjectFilter(item.value),
-                        label: item.value == nil ? "Filter: All projects" : "Filter: \(item.label)",
-                        semantics: .radioOption(selected: isSelected, groupId: "flow-project")
-                    )
-                    cx += Float(chipRect.width) + chipGap
+                    break
                 }
-                cursorY = chipRowY + chipH + 14
-            }
 
-            let visibleGoalItems: [FlowItemModel] = {
-                let allGoals = snapshot.decisions.filter { $0.kind == .goal }
-                guard let proj = activeProject else { return allGoals }
-                return allGoals.filter { $0.projectName == proj }
-            }()
-            let visibleStreams: [FlowStreamModel] = {
-                guard let proj = activeProject else { return snapshot.streams }
-                return snapshot.streams.filter { $0.projectName == proj }
-            }()
-            let visibleOutcomes: [FlowItemModel] = {
-                guard let proj = activeProject else { return snapshot.outcomes }
-                return snapshot.outcomes.filter { $0.projectName == proj }
-            }()
+                // Legacy stream fallback when a snapshot contains only legacy streams/goals and zero workItems
+                let visibleGoalItems = snapshot.decisions.filter { $0.kind == .goal }
+                let visibleStreams = snapshot.streams
+                let visibleOutcomes = snapshot.outcomes
 
-            let needsYou = visibleStreams.filter { $0.state == .needsYou }
-            let working = visibleStreams.filter { $0.state == .working }
-            let ready = visibleStreams.filter { $0.state == .ready }
-            let idle = visibleStreams.filter { $0.state == .idle }
+                let needsYou = visibleStreams.filter { $0.state == .needsYou }
+                let working = visibleStreams.filter { $0.state == .working }
+                let ready = visibleStreams.filter { $0.state == .ready }
+                let idle = visibleStreams.filter { $0.state == .idle }
 
-            var lanes: [(title: String, state: FlowStreamState, items: [FlowStreamModel])] = []
-            if !needsYou.isEmpty { lanes.append(("Needs you", .needsYou, needsYou)) }
-            if !working.isEmpty { lanes.append(("Working", .working, working)) }
-            if !ready.isEmpty { lanes.append(("Ready to review", .ready, ready)) }
-            if lanes.isEmpty && visibleGoalItems.isEmpty && !idle.isEmpty { lanes.append(("Recent", .idle, idle)) }
+                var lanes: [(title: String, state: FlowStreamState, items: [FlowStreamModel])] = []
+                if !needsYou.isEmpty { lanes.append(("Needs you", .needsYou, needsYou)) }
+                if !working.isEmpty { lanes.append(("Working", .working, working)) }
+                if !ready.isEmpty { lanes.append(("Ready to review", .ready, ready)) }
+                if lanes.isEmpty && visibleGoalItems.isEmpty && !idle.isEmpty { lanes.append(("Recent", .idle, idle)) }
 
-            if lanes.isEmpty && visibleGoalItems.isEmpty && visibleOutcomes.isEmpty {
-                let emptyY = drawY(max(cursorY + 24, (bodyH - 48) * 0.34))
-                let msg = activeProject.map { "All clear in \($0)" } ?? "All clear"
-                let mw = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 14.5))
-                ctx.drawLine(msg, x: leftX + max(0, (contentW - mw) * 0.5), y: emptyY, role: .medium, sizePt: 14.5, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: bodyClip)
-                cursorY += 120
-            } else {
-                var renderedGoalsSection = false
-                func renderGoalsSectionIfNeeded() {
-                    guard !renderedGoalsSection, !visibleGoalItems.isEmpty else { return }
-                    renderedGoalsSection = true
-                    UIPrimitives.drawFieldLabel(
-                        ctx: ctx,
-                        text: visibleGoalItems.count == 1 ? "Goal" : "Goals",
-                        x: leftX, y: drawY(cursorY),
-                        opacity: alpha * 0.92, clipPx: bodyClip
-                    )
-                    cursorY += 22
+                if lanes.isEmpty && visibleGoalItems.isEmpty && visibleOutcomes.isEmpty {
+                    let emptyY = drawY(max(cursorY + 24, (bodyH - 48) * 0.34))
+                    let msg = "All clear"
+                    let mw = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 15.0))
+                    ctx.drawLine(msg, x: leftX + max(0, (contentW - mw) * 0.5), y: emptyY, role: .medium, sizePt: 15.0, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: bodyClip)
+                    cursorY += 120
+                } else {
                     for (idx, gItem) in visibleGoalItems.enumerated() {
                         let cardH = renderGoalCard(
-                            ctx: ctx,
-                            state: state,
-                            item: gItem,
-                            x: leftX,
-                            y: drawY(cursorY),
-                            width: contentW,
-                            showProjectInHeader: true,
-                            showSnoozeAction: false,
-                            alpha: alpha,
-                            clipPx: bodyClip,
-                            hitClipRect: bodyViewportRect,
-                            canHit: canHit
+                            ctx: ctx, state: state, item: gItem,
+                            x: leftX, y: drawY(cursorY), width: contentW,
+                            showProjectInHeader: true, showSnoozeAction: false,
+                            alpha: alpha, clipPx: bodyClip, hitClipRect: bodyViewportRect, canHit: canHit
                         )
                         cursorY += cardH + (idx + 1 < visibleGoalItems.count ? 12 : 18)
                     }
-                }
-
-                for lane in lanes {
-                    if lane.state != .needsYou {
-                        renderGoalsSectionIfNeeded()
-                    }
-                    let laneH = renderOverviewLane(
-                        ctx: ctx,
-                        state: state,
-                        title: lane.title,
-                        laneState: lane.state,
-                        streams: lane.items,
-                        x: leftX,
-                        y: drawY(cursorY),
-                        width: contentW,
-                        alpha: alpha,
-                        clipPx: bodyClip,
-                        hitClipRect: bodyViewportRect,
-                        canHit: canHit
-                    )
-                    cursorY += laneH + 16
-                }
-                renderGoalsSectionIfNeeded()
-                if lanes.isEmpty && visibleGoalItems.isEmpty && !visibleOutcomes.isEmpty {
-                    let outcomeStreams = visibleOutcomes.map { out in
-                        FlowStreamModel(
-                            sessionId: out.sessionId,
-                            title: out.title.isEmpty ? out.sessionTitle : out.title,
-                            projectName: out.projectName,
-                            backend: out.backend,
-                            state: .ready,
-                            summary: out.summary,
-                            proof: out.proof,
-                            lastActivity: out.createdAt,
-                            canBlindAudit: false
+                    for lane in lanes {
+                        let laneH = renderOverviewLane(
+                            ctx: ctx, state: state, title: lane.title, laneState: lane.state, streams: lane.items,
+                            x: leftX, y: drawY(cursorY), width: contentW,
+                            alpha: alpha, clipPx: bodyClip, hitClipRect: bodyViewportRect, canHit: canHit
                         )
+                        cursorY += laneH + 16
                     }
-                    let laneH = renderOverviewLane(
-                        ctx: ctx,
-                        state: state,
-                        title: "Ready to review",
-                        laneState: .ready,
-                        streams: outcomeStreams,
-                        x: leftX,
-                        y: drawY(cursorY),
-                        width: contentW,
-                        alpha: alpha,
-                        clipPx: bodyClip,
-                        hitClipRect: bodyViewportRect,
-                        canHit: canHit
-                    )
-                    cursorY += laneH + 16
                 }
             }
         }
 
         let workOwnedBottomClearance = isCompactPhone
-            && state.flowDisplayMode == .work
-            && (state.activeWorkDetailId != nil || state.shouldRenderWorkSurface(in: snapshot))
+            && (state.activeWorkDetailId != nil || state.flowDisplayMode == .focus || (state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snapshot)))
         let bottomScrollPad: Float = isCompactPhone
             ? (workOwnedBottomClearance ? 16 : max(108, state.safeArea.bottom + 76))
             : 48
@@ -804,9 +585,8 @@ public enum FlowSurfaceView {
             )
         }
 
-        // Whisper-quiet floating Undo toast at the bottom of the Work canvas (0ms optimistic mutations)
-        if state.flowDisplayMode == .work,
-           let toast = state.activeWorkUndoToast {
+        // Whisper-quiet floating Undo toast at the bottom of the Tasks canvas (0ms optimistic mutations)
+        if let toast = state.activeWorkUndoToast {
             let toastSpringT = Float(clamp01(state.workUndoToastSpring.position))
             let toastAlpha = alpha * toastSpringT
             if toastAlpha > 0.005 {
@@ -911,6 +691,464 @@ public enum FlowSurfaceView {
             }
         }
         return Double(scrollVP.maxOffset)
+    }
+
+    // MARK: - Tactical `Now` Surface Renderer (Human-Actionable Only)
+
+    private static func renderNowSurface(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        snapshot: FlowSnapshotModel,
+        x: Float,
+        bodyTopY: Float,
+        bodyH: Float,
+        width: Float,
+        scrollOffset: Float,
+        startCursorY: Float,
+        alpha: Float,
+        clipPx: SIMD4<Float>,
+        hitClipRect: CGRect,
+        canHit: Bool,
+        isCompactPhone: Bool
+    ) -> Float {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        var cursorY = startCursorY
+        let viewportMinY = bodyTopY - 8
+        let viewportMaxY = bodyTopY + bodyH + 8
+        state.workRowFramesById.removeAll(keepingCapacity: true)
+        state.workViewportHeightPt = bodyH
+
+        func drawY(_ cy: Float) -> Float { bodyTopY + cy - scrollOffset }
+
+        func appendHit(_ rect: CGRect, action: HitAction, label: String, semantics: ControlSemantics = .button) {
+            guard canHit else { return }
+            let clipped = rect.intersection(hitClipRect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot, semantics: semantics))
+        }
+
+        // 0. Inline triage drill-in when user clicked a FlowItem (approval/plan/question/decision/goal) from `Now`
+        if let triageId = state.activeNowTriageFlowItemId,
+           let triageItem = snapshot.decisions.first(where: { $0.id == triageId }) {
+            let navH: Float = isCompactPhone ? 44 : 28
+            let navY = drawY(cursorY)
+            let backLabel = "← Now"
+            let backFontPt: CGFloat = isCompactPhone ? 13.0 : 12.0
+            let backVisualH: Float = isCompactPhone ? 34 : 28
+            let backVisualY = navY + (navH - backVisualH) * 0.5
+            let backW = max(isCompactPhone ? 84 : 68, Float(atlas.measureWidth(text: backLabel, role: .medium, sizePt: backFontPt)) + 22)
+            let backRect = CGRect(x: CGFloat(x), y: CGFloat(navY), width: CGFloat(backW), height: CGFloat(navH))
+            let hovered = !isCompactPhone && (state.hoverPointPt.map { backRect.contains($0) } ?? false)
+            _ = UIPrimitives.drawQuietButton(
+                ctx: ctx, label: backLabel,
+                x: x, y: backVisualY, w: backW, h: backVisualH,
+                tone: .neutral, hovered: hovered, opacity: alpha, fontSizePt: backFontPt, clipPx: clipPx
+            )
+            appendHit(backRect, action: .workSurfaceAction(.closeNowTriageFlowItem), label: "Back to Now")
+            cursorY += navH + 12
+
+            cursorY += renderFocusedItem(
+                ctx: ctx,
+                state: state,
+                snapshot: snapshot,
+                item: triageItem,
+                x: x,
+                y: drawY(cursorY),
+                width: width,
+                alpha: alpha,
+                clipPx: clipPx,
+                hitClipRect: hitClipRect,
+                canHit: canHit
+            )
+            if isCompactPhone { cursorY += 108 }
+            return cursorY
+        }
+
+        // 1. Dissolving "Resolved by worker" whisper banner when an active focus item was withdrawn
+        if let banner = state.withdrawnBannerItem {
+            let bannerPresence = Float(clamp01(state.flowBannerSpring.position))
+            if bannerPresence > 0.02 {
+                let bAlpha = alpha * bannerPresence
+                let bannerH: Float = 30
+                let y = drawY(cursorY)
+                let bannerFill = mixColor(
+                    SIMD4<Float>(1, 1, 1, 0.045),
+                    SIMD4<Float>(0.07, 0.07, 0.08, 0.042),
+                    pal.light
+                )
+                ctx.addSolidRect(
+                    x: x, y: y, w: width, h: bannerH,
+                    radius: 8, fill: bannerFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: bAlpha, clipPx: clipPx
+                )
+                let text = banner.title.isEmpty ? "Resolved by worker" : "Resolved by worker · \(banner.title)"
+                let fitted = atlas.truncateSingleLine(text: text, role: .medium, sizePt: 11.8, maxWidthPt: CGFloat(max(40, width - 24)))
+                ctx.drawLine(fitted, x: x + 12, y: y + 8, role: .medium, sizePt: 11.8, color: pal.textSecondary, opacity: bAlpha * 0.94, clipPx: clipPx)
+                cursorY += bannerH + 10
+            }
+        }
+
+        // 2. Ephemeral, dismissible 1-line away-recap `Brief` whisper at the very top of `Now`
+        //    (rendered ONLY when host digest has away-recap highlights/items and hasn't been dismissed for this digest!)
+        if let brief = briefWhisperSummary(in: snapshot),
+           state.dismissedBriefSignature != brief.signature {
+            if state.flowCatchUpExpanded, let digest = snapshot.digest {
+                let cardH = renderCatchUpBriefCard(
+                    ctx: ctx,
+                    state: state,
+                    digest: digest,
+                    x: x,
+                    y: drawY(cursorY),
+                    width: width,
+                    alpha: alpha,
+                    clipPx: clipPx,
+                    hitClipRect: hitClipRect,
+                    canHit: canHit
+                )
+                cursorY += cardH + 14
+            } else {
+                let whisperH: Float = isCompactPhone ? 44 : 30
+                let wy = drawY(cursorY)
+                if wy + whisperH >= viewportMinY && wy <= viewportMaxY {
+                    let dismissW: Float = isCompactPhone ? 44 : 26
+                    let textRect = CGRect(x: CGFloat(x), y: CGFloat(wy), width: CGFloat(max(40, width - dismissW)), height: CGFloat(whisperH))
+                    let dismissRect = CGRect(x: CGFloat(x + width - dismissW), y: CGFloat(wy), width: CGFloat(dismissW), height: CGFloat(whisperH))
+                    let textHovered = !isCompactPhone && (state.hoverPointPt.map { textRect.contains($0) } ?? false)
+                    let dismissHovered = !isCompactPhone && (state.hoverPointPt.map { dismissRect.contains($0) } ?? false)
+                    if textHovered {
+                        ctx.addSolidRect(
+                            x: x, y: wy + 1, w: max(40, width - dismissW), h: max(4, whisperH - 2),
+                            radius: 7, fill: WorkSurfaceView.calmRowWashFill(pal: pal, selected: false),
+                            border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx
+                        )
+                    }
+                    let fontPt: CGFloat = isCompactPhone ? 12.2 : 11.8
+                    let fitWhisper = atlas.truncateSingleLine(
+                        text: brief.summary,
+                        role: .regular,
+                        sizePt: fontPt,
+                        maxWidthPt: CGFloat(max(60, width - dismissW - 10))
+                    )
+                    ctx.drawLine(
+                        fitWhisper,
+                        x: x + 4,
+                        y: wy + (whisperH - Float(fontPt) * 1.2) * 0.5,
+                        role: .regular,
+                        sizePt: fontPt,
+                        color: textHovered ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                        opacity: alpha,
+                        clipPx: clipPx
+                    )
+                    let xGlyphW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 13.0))
+                    ctx.drawLine(
+                        "×",
+                        x: Float(dismissRect.minX) + (dismissW - xGlyphW) * 0.5,
+                        y: wy + (whisperH - 15.6) * 0.5,
+                        role: .medium,
+                        sizePt: 13.0,
+                        color: dismissHovered ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                        opacity: alpha * (dismissHovered ? 0.96 : 0.72),
+                        clipPx: clipPx
+                    )
+                    ctx.addSolidRect(
+                        x: x + 4, y: wy + whisperH - 0.5, w: max(0, width - 8), h: 0.5,
+                        radius: 0, fill: pal.hairlineColor, opacity: alpha * 0.45, clipPx: clipPx
+                    )
+                    appendHit(textRect, action: .toggleFlowCatchUp, label: brief.summary)
+                    appendHit(dismissRect, action: .workSurfaceAction(.dismissBriefWhisper(brief.signature)), label: "Dismiss catch-up brief")
+                }
+                cursorY += whisperH + 8
+            }
+        }
+
+        // 3. Priority-ordered flat human-actionable list (ZERO headers when <= 7 items!)
+        let nowProj = state.buildNowProjection(in: snapshot)
+
+        func renderNowEntry(_ entry: WorkspaceState.NowEntry) {
+            // Inline `ApprovalCardView` strictly for live active-session runtime approvals/plans/questions (fail-closed!)
+            if let fi = entry.flowItem,
+               (fi.kind == .approval || fi.kind == .plan || fi.kind == .question),
+               state.activeSessionId == fi.sessionId,
+               let rid = fi.requestId, !rid.isEmpty,
+               !fi.revision.isEmpty,
+               let liveReq = state.pendingRequests.first(where: { req in
+                   guard req.requestId == rid,
+                         let reqRev = req.revision, !reqRev.isEmpty,
+                         reqRev == fi.revision else { return false }
+                   switch fi.kind {
+                   case .plan: return req.kind == "plan"
+                   case .question: return req.kind == "question"
+                   case .approval: return req.kind == "tool" || req.kind == "permission" || req.kind == "approval"
+                   default: return false
+                   }
+               }) {
+                let inlineH = ApprovalCardView.renderInline(
+                    ctx: ctx,
+                    req: liveReq,
+                    state: state,
+                    x: x, y: drawY(cursorY), width: width,
+                    alpha: alpha, clipPx: clipPx, hitClipRect: hitClipRect, interactive: canHit
+                )
+                cursorY += inlineH + 12
+                return
+            }
+
+            let rowAction: HitAction = {
+                if let w = entry.workItem {
+                    return .workSurfaceAction(.openWorkDetail(w.id))
+                }
+                if let fi = entry.flowItem {
+                    return .workSurfaceAction(.openNowTriageFlowItem(fi.id))
+                }
+                return .selectFlowItem(entry.id)
+            }()
+            let isSelected = (state.selectedFlowItemId == entry.id) || (entry.workItem != nil && state.selectedWorkId == entry.workItem?.id)
+            let peekProof: FlowProofRefModel? = entry.flowItem?.proof ?? entry.workItem.flatMap(WorkspaceController.primaryProofRef)
+            let blockingDeps: [FlowWorkBlockingDependencyModel] = entry.workItem.map {
+                WorkspaceState.isTerminalWorkItem($0) ? [] : ($0.blockingDependencies ?? [])
+            } ?? []
+            let rowH = WorkSurfaceView.renderCalmRow(
+                ctx: ctx,
+                state: state,
+                rowId: entry.workItem?.id ?? entry.id,
+                title: entry.title,
+                subtitleContext: entry.contextLabel,
+                presenceText: nil,
+                microVerb: entry.verb,
+                glyphTone: entry.glyphTone,
+                isWorking: false,
+                isDone: false,
+                isSubItem: false,
+                isSelected: isSelected,
+                blockingDeps: blockingDeps,
+                action: rowAction,
+                accessibilityLabel: "\(entry.title) — \(entry.verb)",
+                peekProof: peekProof,
+                isCompactPhone: isCompactPhone,
+                x: x,
+                contentCursorY: cursorY,
+                y: drawY(cursorY),
+                width: width,
+                viewportMinY: viewportMinY,
+                viewportMaxY: viewportMaxY,
+                alpha: alpha,
+                clipPx: clipPx,
+                hitClipRect: hitClipRect,
+                canHit: canHit
+            )
+            cursorY += rowH
+        }
+
+        func renderMonochromeSectionHeader(_ title: String, count: Int) {
+            let headerH: Float = isCompactPhone ? 30 : 26
+            let hy = drawY(cursorY)
+            if hy + headerH >= viewportMinY && hy <= viewportMaxY {
+                let fontPt: CGFloat = isCompactPhone ? 12.4 : 11.8
+                ctx.drawLine(
+                    title,
+                    x: x + 4,
+                    y: hy + (headerH - Float(fontPt) * 1.2) * 0.5 - 1,
+                    role: .medium,
+                    sizePt: fontPt,
+                    color: WorkSurfaceView.quietReadableInk(pal: pal),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                let tw = Float(atlas.measureWidth(text: title, role: .medium, sizePt: fontPt))
+                ctx.drawLine(
+                    "\(count)",
+                    x: x + 4 + tw + 8,
+                    y: hy + (headerH - Float(fontPt) * 1.2) * 0.5 - 1,
+                    role: .regular,
+                    sizePt: 11.4,
+                    color: WorkSurfaceView.quietReadableInk(pal: pal),
+                    opacity: alpha * 0.85,
+                    clipPx: clipPx
+                )
+                ctx.addSolidRect(
+                    x: x + 4, y: hy + headerH - 1.5, w: max(0, width - 8), h: 0.5,
+                    radius: 0, fill: pal.hairlineColor, opacity: alpha * 0.65, clipPx: clipPx
+                )
+            }
+            cursorY += headerH + 4
+        }
+
+        if nowProj.entries.isEmpty {
+            // Serene centered `All clear` / "Nothing needs you right now"
+            let emptyTop = max(cursorY + 44, (bodyH - 140) * 0.34)
+            cursorY = emptyTop
+            let headline = "All clear"
+            let hw = Float(atlas.measureWidth(text: headline, role: .medium, sizePt: 16.0))
+            ctx.drawLine(
+                headline,
+                x: x + max(0, (width - hw) * 0.5),
+                y: drawY(cursorY),
+                role: .medium, sizePt: 16.0,
+                color: pal.textPrimary, opacity: alpha * 0.94, clipPx: clipPx
+            )
+            ctx.addAXStaticText(
+                id: "tasks:now-empty",
+                region: .slot,
+                text: headline,
+                rectPt: CGRect(x: CGFloat(x), y: CGFloat(drawY(cursorY)), width: CGFloat(width), height: 24)
+            )
+            cursorY += 26
+            let sub = "Nothing needs you right now"
+            let fitSub = atlas.truncateSingleLine(text: sub, role: .regular, sizePt: 12.6, maxWidthPt: CGFloat(width))
+            let sw = Float(atlas.measureWidth(text: fitSub, role: .regular, sizePt: 12.6))
+            ctx.drawLine(
+                fitSub,
+                x: x + max(0, (width - sw) * 0.5),
+                y: drawY(cursorY),
+                role: .regular, sizePt: 12.6,
+                color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
+            )
+            cursorY += 40
+        } else if nowProj.splitIntoSections {
+            // Only split into 2 monochrome section headers if `Now` overflows `> 7` items!
+            if !nowProj.actionNeeded.isEmpty {
+                renderMonochromeSectionHeader("Action needed", count: nowProj.actionNeeded.count)
+                for entry in nowProj.actionNeeded {
+                    renderNowEntry(entry)
+                }
+                cursorY += 16
+            }
+            if !nowProj.readyToLand.isEmpty {
+                renderMonochromeSectionHeader("Ready to land", count: nowProj.readyToLand.count)
+                for entry in nowProj.readyToLand {
+                    renderNowEntry(entry)
+                }
+                cursorY += 14
+            }
+        } else {
+            // Flat priority-ordered list with ZERO section headers!
+            for entry in nowProj.entries {
+                renderNowEntry(entry)
+            }
+            cursorY += 16
+        }
+
+        // 4. Single collapsed monochrome footer at bottom of `Now`: `N running quietly ▸`
+        let runningCount = nowProj.runningCount > 0 ? nowProj.runningCount : snapshot.workingCount
+        if runningCount > 0 {
+            let footerH: Float = isCompactPhone ? 44 : 32
+            let fy = drawY(cursorY)
+            if fy + footerH >= viewportMinY && fy <= viewportMaxY {
+                let rowRect = CGRect(x: CGFloat(x), y: CGFloat(fy), width: CGFloat(width), height: CGFloat(footerH))
+                let hovered = !isCompactPhone && (state.hoverPointPt.map { rowRect.contains($0) } ?? false)
+                if hovered {
+                    ctx.addSolidRect(
+                        x: x, y: fy + 1, w: width, h: max(4, footerH - 2),
+                        radius: 8, fill: WorkSurfaceView.calmRowWashFill(pal: pal, selected: false),
+                        border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx
+                    )
+                }
+                let chev = state.nowRunningExpanded ? "▾" : "▸"
+                let label = "\(runningCount) running quietly \(chev)"
+                let fontPt: CGFloat = isCompactPhone ? 12.8 : 12.0
+                ctx.drawLine(
+                    label,
+                    x: x + 6,
+                    y: fy + (footerH - Float(fontPt) * 1.2) * 0.5,
+                    role: .medium,
+                    sizePt: fontPt,
+                    color: hovered ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                if !nowProj.runningTasks.isEmpty {
+                    appendHit(
+                        rowRect,
+                        action: .workSurfaceAction(.toggleNowRunningExpanded),
+                        label: "\(runningCount) running quietly",
+                        semantics: .switchToggle(isOn: state.nowRunningExpanded)
+                    )
+                }
+            }
+            cursorY += footerH + 4
+
+            if state.nowRunningExpanded && !nowProj.runningTasks.isEmpty {
+                for rTask in nowProj.runningTasks {
+                    let presence = WorkspaceState.formatWorkLivePresence(rTask)
+                    let ctxLbl = rTask.milestoneTitle ?? (rTask.projectName != "Workspace" ? rTask.projectName : nil)
+                    let rowH = WorkSurfaceView.renderCalmRow(
+                        ctx: ctx,
+                        state: state,
+                        rowId: rTask.id,
+                        title: rTask.title,
+                        subtitleContext: ctxLbl,
+                        presenceText: presence,
+                        microVerb: "Running",
+                        glyphTone: .monochrome,
+                        isWorking: true,
+                        isDone: false,
+                        isSubItem: false,
+                        isSelected: state.selectedWorkId == rTask.id,
+                        blockingDeps: [],
+                        action: .workSurfaceAction(.openWorkDetail(rTask.id)),
+                        accessibilityLabel: rTask.title,
+                        peekProof: WorkspaceController.primaryProofRef(for: rTask),
+                        isCompactPhone: isCompactPhone,
+                        x: x,
+                        contentCursorY: cursorY,
+                        y: drawY(cursorY),
+                        width: width,
+                        viewportMinY: viewportMinY,
+                        viewportMaxY: viewportMaxY,
+                        alpha: alpha,
+                        clipPx: clipPx,
+                        hitClipRect: hitClipRect,
+                        canHit: canHit
+                    )
+                    cursorY += rowH
+                }
+                cursorY += 10
+            }
+        }
+
+        // 5. Optional quiet snoozed disclosure if snoozed flow items exist
+        if !snapshot.snoozed.isEmpty {
+            let sH: Float = isCompactPhone ? 44 : 30
+            let sy = drawY(cursorY)
+            if sy + sH >= viewportMinY && sy <= viewportMaxY {
+                let rowRect = CGRect(x: CGFloat(x), y: CGFloat(sy), width: CGFloat(width), height: CGFloat(sH))
+                let chev = state.flowShowSnoozed ? "▾" : "▸"
+                let lbl = "\(chev) \(snapshot.snoozed.count) snoozed"
+                ctx.drawLine(
+                    lbl, x: x + 6, y: sy + (sH - 14.4) * 0.5,
+                    role: .medium, sizePt: 12.0,
+                    color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
+                )
+                appendHit(rowRect, action: .toggleFlowShowSnoozed, label: lbl, semantics: .switchToggle(isOn: state.flowShowSnoozed))
+            }
+            cursorY += sH + 4
+            if state.flowShowSnoozed {
+                for sItem in snapshot.snoozed {
+                    let rowH: Float = 44
+                    let ry = drawY(cursorY)
+                    if ry + rowH >= viewportMinY && ry <= viewportMaxY {
+                        let btnW: Float = 78
+                        let textMaxW = CGFloat(max(60, width - btnW - 24))
+                        let tStr = atlas.truncateSingleLine(text: sItem.title.isEmpty ? sItem.sessionTitle : sItem.title, role: .medium, sizePt: 12.6, maxWidthPt: textMaxW)
+                        ctx.drawLine(tStr, x: x + 12, y: ry + 13, role: .medium, sizePt: 12.6, color: pal.textPrimary, opacity: alpha * 0.90, clipPx: clipPx)
+                        let uRect = UIPrimitives.drawQuietButton(
+                            ctx: ctx, label: "Unsnooze",
+                            x: x + width - btnW - 6, y: ry + 8, w: btnW, h: 28,
+                            tone: .neutral, clipPx: clipPx
+                        )
+                        appendHit(uRect, action: .unsnoozeFlowItem(sItem.id), label: "Unsnooze \(sItem.title)")
+                    }
+                    cursorY += rowH
+                }
+            }
+        }
+
+        if isCompactPhone {
+            cursorY += 112
+        }
+        return cursorY
     }
 
     // MARK: - Focus Mode Item Renderer
@@ -1967,10 +2205,24 @@ public enum FlowSurfaceView {
             radius: 12, opacity: alpha, clipPx: clipPx
         )
 
-        // Header row: "Catch-up brief" + quiet borderless "Speak brief" button
+        // Header row: "Catch-up brief" + quiet borderless "Speak brief" button + quiet `×` close
+        let closeBtnSz: Float = 24
+        let closeBtnX = x + width - 10 - closeBtnSz
+        let closeBtnY = y + (headerH - closeBtnSz) * 0.5
+        let closeBtnRect = CGRect(x: CGFloat(closeBtnX), y: CGFloat(closeBtnY), width: CGFloat(closeBtnSz), height: CGFloat(closeBtnSz))
+        let closeW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 13.5))
+        ctx.drawLine(
+            "×",
+            x: closeBtnX + (closeBtnSz - closeW) * 0.5,
+            y: closeBtnY + (closeBtnSz - 16.2) * 0.5,
+            role: .medium, sizePt: 13.5,
+            color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
+        )
+        appendHit(closeBtnRect, action: .toggleFlowCatchUp, label: "Close Catch-Up Brief")
+
         let speakLabel = "Speak brief"
-        let speakW = min(max(82, Float(atlas.measureWidth(text: speakLabel, role: .medium, sizePt: 11.8)) + 20), max(82, width * 0.42))
-        let speakX = x + width - 10 - speakW
+        let speakW = min(max(82, Float(atlas.measureWidth(text: speakLabel, role: .medium, sizePt: 11.8)) + 20), max(82, width * 0.38))
+        let speakX = closeBtnX - 6 - speakW
         let speakY = y + (headerH - 24) * 0.5
         let speakRect = UIPrimitives.drawQuietButton(
             ctx: ctx,

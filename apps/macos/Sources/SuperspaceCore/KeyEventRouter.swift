@@ -737,10 +737,10 @@ public enum KeyEventRouter {
             return .interpretTextInput(.secondary(.appWindowFilter))
         }
 
-        // 10B. Active Work Surface 1-line Quick Capture editor
+        // 10B. Active Tasks Quick Capture editor (available on both `Now` and `Milestones` when unfolded via `+` or `C`)
         if state.companionSlots.contains(.flow)
-            && state.flowDisplayMode == .work
             && state.activeWorkDetailId == nil
+            && state.activeNowTriageFlowItemId == nil
             && state.workQuickCaptureFocused {
             let composing = state.workQuickCaptureEditor.hasMarkedText
             if !composing {
@@ -748,14 +748,12 @@ public enum KeyEventRouter {
                     if state.workQuickCaptureSubmitting {
                         // Never clear the draft or invalidate its retry operationId while submission is in flight.
                         state.workQuickCaptureFocused = false
+                        state.workQuickCaptureOpen = false
                         state.clearKeyboardFocus()
-                    } else if !state.workQuickCaptureText.isEmpty {
-                        state.workQuickCaptureText = ""
+                        state.markDirty()
                     } else {
-                        state.workQuickCaptureFocused = false
-                        state.clearKeyboardFocus()
+                        controller.handle(action: .workSurfaceAction(.closeQuickCapture))
                     }
-                    state.markDirty()
                     return .handled(resetCaret: false)
                 }
                 if event.keyCode == keyReturn || event.keyCode == keyKeypadEnter {
@@ -809,7 +807,7 @@ public enum KeyEventRouter {
             return .forwardToSwiftUI
         }
 
-        // 15. Adaptive Flow Surface keyboard velocity
+        // 15. Adaptive Tasks Surface keyboard velocity (`J`/`K`, `Space`, `H`, `C`, `Return`, `Esc`)
         if state.companionSlots.contains(.flow) && state.focusTarget == .none && event.noMeaningfulMods {
             let flowCmd: FlowKeyCommand? = {
                 if event.keyCode == keyEscape { return .escape }
@@ -817,6 +815,7 @@ public enum KeyEventRouter {
                 if event.keyCode == keyUp || lower == "k" { return .prevItem }
                 if event.keyCode == keySpace { return .peekProof }
                 if lower == "h" { return .snooze }
+                if lower == "c" { return .openQuickCapture }
                 if event.keyCode == keyReturn || event.keyCode == keyKeypadEnter { return .openThread }
                 return nil
             }()
