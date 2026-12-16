@@ -51,6 +51,13 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
     let glanceCache = DesktopGlanceCache()
     private let glanceInFlightLock = NSLock()
     private var glanceInFlight = false
+    private let hostBackoffLock = NSLock()
+    private var hostMotorUnavailableUntilUptime: TimeInterval = 0
+
+    enum MotorBackend: Sendable {
+        case localLoopback(url: URL, token: String)
+        case pairedHostRelay(url: URL, pairingKey: String)
+    }
 
     init() {
         let del = LocalMotorNoRedirectDelegate()
@@ -79,14 +86,45 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
         return (validURL, rawToken)
     }
 
+    /// Resolves either a local loopback motor (`SUPERSPACE_LOCAL_CUA_URL` + `TOKEN`) or the
+    /// connected paired Superspace host's private `/api/desktop/fast-motor` endpoint (localhost or
+    /// Tailscale Serve only — enabling an MBP to use the Mac Studio's M5 Max Metal GPU seamlessly!).
+    func resolvedBackend(hostBaseURL: URL?, hostPairingKey: String?) -> MotorBackend? {
+        if let local = Self.configuredEndpoint() {
+            return .localLoopback(url: local.url, token: local.token)
+        }
+        guard let base = hostBaseURL,
+              DesktopRemoteOriginValidator.isAllowed(base),
+              let key = hostPairingKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !key.isEmpty else {
+            return nil
+        }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let coolingDown: Bool = hostBackoffLock.withLock {
+            nowUptime < hostMotorUnavailableUntilUptime
+        }
+        guard !coolingDown else { return nil }
+        let relayURL = base.appendingPathComponent("api/desktop/fast-motor")
+        return .pairedHostRelay(url: relayURL, pairingKey: key)
+    }
+
     var isEnabled: Bool {
         Self.configuredEndpoint() != nil
     }
 
+    func isAvailable(hostBaseURL: URL?, hostPairingKey: String?) -> Bool {
+        resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) != nil
+    }
+
     /// Idle speculative `Glance`: pre-captures the frontmost safe app's live AX tree on the first
     /// `volatile` partial speech word so observation latency drops to ~0 ms at utterance commit.
-    func triggerSpeculativeGlanceIfIdle(inspector: DesktopAXInspector, deviceId: String) {
-        guard isEnabled else { return }
+    func triggerSpeculativeGlanceIfIdle(
+        inspector: DesktopAXInspector,
+        deviceId: String,
+        hostBaseURL: URL? = nil,
+        hostPairingKey: String? = nil
+    ) {
+        guard isAvailable(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) else { return }
         guard !DesktopAXInspector.isSecureEventInputActive() else {
             glanceCache.invalidate()
             return
@@ -157,13 +195,15 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
         executor: DesktopActionExecutor,
         deviceId: String,
         selfImmunity: DesktopSelfImmunitySnapshot,
+        hostBaseURL: URL? = nil,
+        hostPairingKey: String? = nil,
         isContextStillCurrent: @escaping @Sendable () -> Bool = { true }
     ) async -> DesktopLocalMotorRouteOutcome {
         let startMs = Date().timeIntervalSince1970 * 1000.0
         guard isContextStillCurrent(), !Task.isCancelled else {
             return .abstainedNone
         }
-        guard let config = Self.configuredEndpoint() else {
+        guard let backend = resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) else {
             return .handoffToFrontier(reason: "local_motor_unconfigured")
         }
         guard !DesktopAXInspector.isSecureEventInputActive() else {
@@ -263,9 +303,8 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
             let shortlisted = DesktopAXShortlister.shortlist(utterance: utterance, elements: rawElements, limit: 24)
             let elementsByRef = Dictionary(uniqueKeysWithValues: shortlisted.map { ($0.n, $0) })
 
-            guard let rawModelText = await queryLoopbackChatMotor(
-                url: config.url,
-                token: config.token,
+            guard let rawModelText = await queryMotorBackend(
+                backend: backend,
                 appName: snapshot?.appName ?? appName,
                 utterance: utterance,
                 shortlisted: shortlisted,
@@ -514,17 +553,15 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
         }
     }
 
-    // MARK: - Authenticated Loopback Inference Call
+    // MARK: - Authenticated Local Loopback / Paired Host Relay Inference Call
 
-    private func queryLoopbackChatMotor(
-        url: URL,
-        token: String,
+    private func queryMotorBackend(
+        backend: MotorBackend,
         appName: String,
         utterance: String,
         shortlisted: [DesktopElementInfo],
         completedHistory: [String] = []
     ) async -> String? {
-        guard DesktopLoopbackURLValidator.isValid(url) else { return nil }
         let userContent = DesktopFastMotorPrompt.userPrompt(
             appName: appName,
             utterance: utterance,
@@ -534,41 +571,78 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
         let systemPrompt = completedHistory.isEmpty
             ? DesktopFastMotorPrompt.systemPrompt
             : DesktopFastMotorPrompt.multiTurnSystemPrompt
-        let body: [String: Any] = [
-            "model": "local-cua",
-            "temperature": 0.0,
-            "max_tokens": 48,
-            "stream": false,
-            "chat_template_kwargs": ["enable_thinking": false],
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": userContent]
+
+        switch backend {
+        case .localLoopback(let url, let token):
+            guard DesktopLoopbackURLValidator.isValid(url) else { return nil }
+            let body: [String: Any] = [
+                "model": "local-cua",
+                "temperature": 0.0,
+                "max_tokens": 48,
+                "stream": false,
+                "chat_template_kwargs": ["enable_thinking": false],
+                "messages": [
+                    ["role": "system", "content": systemPrompt],
+                    ["role": "user", "content": userContent]
+                ]
             ]
-        ]
-        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.httpBody = payload
-        req.timeoutInterval = 2.5
-
-        do {
-            let (data, response) = try await session.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.httpBody = payload
+            req.timeoutInterval = 2.5
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    return nil
+                }
+                guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let choices = json["choices"] as? [[String: Any]],
+                      let first = choices.first,
+                      let msg = first["message"] as? [String: Any],
+                      let content = msg["content"] as? String else {
+                    return nil
+                }
+                return content
+            } catch {
                 return nil
             }
-            guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let first = choices.first,
-                  let msg = first["message"] as? [String: Any],
-                  let content = msg["content"] as? String else {
+
+        case .pairedHostRelay(let url, let pairingKey):
+            guard DesktopRemoteOriginValidator.isAllowed(url) else { return nil }
+            let body: [String: Any] = [
+                "systemPrompt": systemPrompt,
+                "userPrompt": userContent,
+                "maxTokens": 48
+            ]
+            guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(pairingKey, forHTTPHeaderField: "x-superspace-key")
+            req.httpBody = payload
+            req.timeoutInterval = 3.0
+            do {
+                let (data, response) = try await session.data(for: req)
+                guard let http = response as? HTTPURLResponse else { return nil }
+                if http.statusCode == 503 {
+                    // Host motor is not currently running — cool down 30s so Voice Mode has zero overhead!
+                    hostBackoffLock.withLock {
+                        hostMotorUnavailableUntilUptime = ProcessInfo.processInfo.systemUptime + 30.0
+                    }
+                    return nil
+                }
+                guard (200..<300).contains(http.statusCode) else { return nil }
+                guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let content = json["content"] as? String else {
+                    return nil
+                }
+                return content
+            } catch {
                 return nil
             }
-            return content
-        } catch {
-            return nil
         }
     }
 

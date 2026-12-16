@@ -1257,12 +1257,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 } else if self.state.voiceModeActive,
                           self.state.desktopControlActive,
                           !combined.isEmpty,
-                          self.desktopLocalMotor.isEnabled,
+                          self.desktopLocalMotor.isAvailable(
+                            hostBaseURL: self.client.baseURL,
+                            hostPairingKey: self.client.currentVerifiedSecret()
+                          ),
                           let bridge = self.desktopBridgeClient {
                     // Stardive-style idle speculative `Glance`: pre-warm frontmost AX tree on first partial word (Voice Mode only).
                     self.desktopLocalMotor.triggerSpeculativeGlanceIfIdle(
                         inspector: bridge.inspector,
-                        deviceId: bridge.deviceId
+                        deviceId: bridge.deviceId,
+                        hostBaseURL: self.client.baseURL,
+                        hostPairingKey: self.client.currentVerifiedSecret()
                     )
                 }
             }
@@ -7200,8 +7205,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             // fast motor handles this utterance without ever reaching the frontier!
             retireQueuedVoiceModeFrontierSend()
 
+            let hostBaseURL = client.baseURL
+            let hostPairingKey = client.currentVerifiedSecret()
             if state.desktopControlActive,
-               desktopLocalMotor.isEnabled,
+               desktopLocalMotor.isAvailable(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey),
                let bridge = desktopBridgeClient {
                 cancelLocalMotorTask()
                 let utteranceCtx = DesktopLocalMotorUtteranceContext(
@@ -7227,6 +7234,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         executor: executor,
                         deviceId: deviceId,
                         selfImmunity: imm,
+                        hostBaseURL: hostBaseURL,
+                        hostPairingKey: hostPairingKey,
                         isContextStillCurrent: {
                             contextGate.isCurrent(utteranceCtx)
                         }

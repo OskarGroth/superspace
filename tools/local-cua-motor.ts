@@ -11,7 +11,7 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -80,13 +80,26 @@ if (!serverBin || !existsSync(serverBin)) {
 
 const token = randomBytes(24).toString('hex');
 const endpointUrl = `http://127.0.0.1:${args.port}/v1/chat/completions`;
+const stateDir = process.env.SUPERSPACE_STATE_DIR?.trim() || join(homedir(), '.superspace');
+const discoveryPath = join(stateDir, 'local-cua-motor.json');
+try {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    discoveryPath,
+    JSON.stringify({ url: endpointUrl, token, port: args.port, pid: process.pid }) + '\n',
+    { mode: 0o600 },
+  );
+} catch {
+  // Non-fatal: env-var mode still works even if stateDir is unwritable
+}
 
 console.log('Starting strictly loopback-only Metal local CUA motor:');
 console.log(`  Binary : ${serverBin}`);
 console.log(`  Model  : ${model}`);
 console.log(`  Listen : 127.0.0.1:${args.port}`);
+console.log(`  Host   : auto-discovered via ${discoveryPath} (paired Tailscale/localhost clients ready)`);
 console.log('');
-console.log('Export these env vars before launching SuperspaceMetal:');
+console.log('Or export directly for local loopback:');
 console.log(`  export SUPERSPACE_LOCAL_CUA_URL="${endpointUrl}"`);
 console.log(`  export SUPERSPACE_LOCAL_CUA_TOKEN="${token}"`);
 console.log('');
@@ -109,11 +122,20 @@ const child = spawn(
   { stdio: 'inherit' },
 );
 
+const cleanupDiscovery = () => {
+  try {
+    rmSync(discoveryPath, { force: true });
+  } catch {
+    // Ignore cleanup errors
+  }
+};
 const shutdown = () => {
+  cleanupDiscovery();
   if (!child.killed) child.kill('SIGTERM');
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 child.on('exit', (code) => {
+  cleanupDiscovery();
   process.exit(code ?? 0);
 });
