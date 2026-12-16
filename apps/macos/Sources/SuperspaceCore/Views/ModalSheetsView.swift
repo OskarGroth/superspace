@@ -1260,6 +1260,207 @@ public struct PairHostSheetState: Equatable, Sendable {
     }
 }
 
+/// State for the pure-Metal Floating Liquid Glass "Start Goal" launcher sheet (`⌘G`).
+public struct GoalLauncherSheetState: Equatable, Sendable {
+    public enum FocusedField: Equatable, Sendable {
+        case objective
+        case checkCommand
+    }
+
+    public static let defaultTurnBudgets: [Int] = [5, 10, 20]
+    public static let defaultVerifyChoices: [GoalVerifyBackendChoice] = GoalVerifyBackendChoice.orderedChoices
+    public static let maxCheckCommandUTF16Length: Int = 500
+
+    public var isOpen: Bool
+    public var targetSessionId: String?
+    public var targetSessionTitle: String
+    public var targetSessionProject: String
+    public var targetSessionBackend: String?
+    public var targetSessionIsReadOnlyReview: Bool
+    public var objectiveEditor: TextEditorState
+    public var objectiveText: String {
+        get { objectiveEditor.text }
+        set {
+            if newValue != objectiveEditor.text {
+                objectiveEditor.setText(newValue, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
+    public var checkCommandEditor: TextEditorState
+    public var checkCommandText: String {
+        get { checkCommandEditor.text }
+        set {
+            let clean = TextEditorState.sanitizeSingleLine(newValue, stripNewlines: true)
+            if clean != checkCommandEditor.text {
+                checkCommandEditor.setText(clean, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
+    public var focusedField: FocusedField
+    public var turnBudgets: [Int]
+    public var selectedTurnBudgetIndex: Int
+    public var verifyChoices: [GoalVerifyBackendChoice]
+    public var selectedVerifyIndex: Int
+    public var errorMessage: String?
+    public var isSubmitting: Bool
+
+    public init(
+        isOpen: Bool = false,
+        targetSessionId: String? = nil,
+        targetSessionTitle: String = "",
+        targetSessionProject: String = "",
+        targetSessionBackend: String? = nil,
+        targetSessionIsReadOnlyReview: Bool = false,
+        objectiveText: String = "",
+        checkCommandText: String = "",
+        focusedField: FocusedField = .objective,
+        turnBudgets: [Int] = GoalLauncherSheetState.defaultTurnBudgets,
+        selectedTurnBudgetIndex: Int = 1,
+        verifyChoices: [GoalVerifyBackendChoice] = GoalLauncherSheetState.defaultVerifyChoices,
+        selectedVerifyIndex: Int = 0,
+        errorMessage: String? = nil,
+        isSubmitting: Bool = false
+    ) {
+        self.isOpen = isOpen
+        self.targetSessionId = targetSessionId
+        self.targetSessionTitle = targetSessionTitle
+        self.targetSessionProject = targetSessionProject
+        self.targetSessionBackend = targetSessionBackend
+        self.targetSessionIsReadOnlyReview = targetSessionIsReadOnlyReview
+        self.objectiveEditor = TextEditorState(text: objectiveText)
+        self.checkCommandEditor = TextEditorState(text: TextEditorState.sanitizeSingleLine(checkCommandText, stripNewlines: true))
+        self.focusedField = focusedField
+        self.turnBudgets = turnBudgets.isEmpty ? Self.defaultTurnBudgets : turnBudgets
+        self.selectedTurnBudgetIndex = max(0, min((turnBudgets.isEmpty ? Self.defaultTurnBudgets.count : turnBudgets.count) - 1, selectedTurnBudgetIndex))
+        self.verifyChoices = verifyChoices.isEmpty ? Self.defaultVerifyChoices : verifyChoices
+        self.selectedVerifyIndex = max(0, min((verifyChoices.isEmpty ? Self.defaultVerifyChoices.count : verifyChoices.count) - 1, selectedVerifyIndex))
+        self.errorMessage = errorMessage
+        self.isSubmitting = isSubmitting
+    }
+
+    public static func == (lhs: GoalLauncherSheetState, rhs: GoalLauncherSheetState) -> Bool {
+        lhs.isOpen == rhs.isOpen
+            && lhs.targetSessionId == rhs.targetSessionId
+            && lhs.targetSessionTitle == rhs.targetSessionTitle
+            && lhs.targetSessionProject == rhs.targetSessionProject
+            && lhs.targetSessionBackend == rhs.targetSessionBackend
+            && lhs.targetSessionIsReadOnlyReview == rhs.targetSessionIsReadOnlyReview
+            && lhs.objectiveText == rhs.objectiveText
+            && lhs.checkCommandText == rhs.checkCommandText
+            && lhs.focusedField == rhs.focusedField
+            && lhs.turnBudgets == rhs.turnBudgets
+            && lhs.selectedTurnBudgetIndex == rhs.selectedTurnBudgetIndex
+            && lhs.verifyChoices == rhs.verifyChoices
+            && lhs.selectedVerifyIndex == rhs.selectedVerifyIndex
+            && lhs.errorMessage == rhs.errorMessage
+            && lhs.isSubmitting == rhs.isSubmitting
+    }
+
+    public var selectedMaxTurns: Int {
+        guard !turnBudgets.isEmpty else { return 10 }
+        let idx = max(0, min(turnBudgets.count - 1, selectedTurnBudgetIndex))
+        return turnBudgets[idx]
+    }
+
+    public var selectedVerifyBackend: GoalVerifyBackendChoice {
+        guard !verifyChoices.isEmpty else { return .off }
+        let idx = max(0, min(verifyChoices.count - 1, selectedVerifyIndex))
+        return verifyChoices[idx]
+    }
+
+    public var trimmedCheckCommand: String? {
+        let trimmed = checkCommandText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public var targetSubtitle: String {
+        guard let sid = targetSessionId, !sid.isEmpty else {
+            return "No active thread"
+        }
+        let proj = targetSessionProject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = targetSessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !proj.isEmpty && !title.isEmpty {
+            return "\(proj) · \(title)"
+        }
+        return title.isEmpty ? (proj.isEmpty ? "Active thread" : proj) : title
+    }
+
+    public var checkCommandExceedsLimit: Bool {
+        guard let cmd = trimmedCheckCommand else { return false }
+        return cmd.utf16.count > Self.maxCheckCommandUTF16Length
+    }
+
+    public var validationBlocker: String? {
+        guard let sid = targetSessionId, !sid.isEmpty else {
+            return "Open or start a thread first to launch a Goal."
+        }
+        if targetSessionIsReadOnlyReview {
+            return "Review threads are read-only — switch to a builder thread."
+        }
+        if let cmd = trimmedCheckCommand, cmd.utf16.count > Self.maxCheckCommandUTF16Length {
+            return "Verification command must be \(Self.maxCheckCommandUTF16Length) characters or fewer (\(cmd.utf16.count)/\(Self.maxCheckCommandUTF16Length))."
+        }
+        if let builder = targetSessionBackend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !builder.isEmpty,
+           let chosen = selectedVerifyBackend.wireValue,
+           chosen != "auto",
+           chosen == builder {
+            let builderLabel = GoalVerifyBackendChoice(wireValue: builder).displayLabel
+            return "Pick a different family than \(builderLabel), or choose Auto."
+        }
+        return nil
+    }
+
+    public var canSubmit: Bool {
+        !isSubmitting
+            && validationBlocker == nil
+            && !objectiveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public mutating func selectTurnBudget(at index: Int) {
+        guard !turnBudgets.isEmpty else {
+            selectedTurnBudgetIndex = 0
+            return
+        }
+        selectedTurnBudgetIndex = max(0, min(turnBudgets.count - 1, index))
+        errorMessage = nil
+    }
+
+    public mutating func selectVerifyBackend(at index: Int) {
+        guard !verifyChoices.isEmpty else {
+            selectedVerifyIndex = 0
+            return
+        }
+        selectedVerifyIndex = max(0, min(verifyChoices.count - 1, index))
+        errorMessage = nil
+    }
+
+    public mutating func clearDraft() {
+        self.objectiveEditor.reset(text: "")
+        self.checkCommandEditor.reset(text: "")
+        self.focusedField = .objective
+        self.errorMessage = nil
+        self.isSubmitting = false
+    }
+
+    public mutating func reset(activeSession: SessionItem?) {
+        self.targetSessionId = activeSession?.id
+        self.targetSessionTitle = activeSession?.title ?? ""
+        self.targetSessionProject = activeSession?.projectName ?? ""
+        self.targetSessionBackend = activeSession?.backend
+        self.targetSessionIsReadOnlyReview = (activeSession?.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        self.objectiveEditor.reset(text: "")
+        self.checkCommandEditor.reset(text: "")
+        self.focusedField = .objective
+        self.turnBudgets = Self.defaultTurnBudgets
+        self.selectedTurnBudgetIndex = 1 // 10 turns default
+        self.verifyChoices = Self.defaultVerifyChoices
+        self.selectedVerifyIndex = 0 // Off default
+        self.errorMessage = nil
+        self.isSubmitting = false
+    }
+}
+
 // MARK: - Modal Sheet Hit Actions & Regions
 
 public enum ModalSheetHitAction: Equatable, Sendable {
@@ -1282,6 +1483,12 @@ public enum ModalSheetHitAction: Equatable, Sendable {
     case focusPairHostURL
     case focusPairCode
     case submitPairCode
+    case focusGoalObjective
+    case focusGoalCheckCommand
+    case selectGoalTurnBudget(Int)
+    case selectGoalVerifyBackend(Int)
+    case submitGoalLauncher
+    case openNewSessionFromGoalLauncher
 }
 
 public struct ModalSheetHitRegion: Equatable, Sendable {
@@ -2635,6 +2842,370 @@ public enum ModalSheetsView {
         ))
 
         let activeRect = sheet.focusedField == .hostURL ? hostWellRect : codeSectionRect
+        return (hitRegions: hits, promptFieldRectPt: activeRect)
+    }
+
+    /// Renders the centered Floating Liquid Glass "Start Goal" launcher sheet (`⌘G`)
+    /// using canonical `UIPrimitives` controls across Dark Obsidian and Light Opal themes.
+    public static func renderGoalLauncherSheet(
+        ctx: RenderContext,
+        sheet: GoalLauncherSheetState,
+        elapsedTime: Double,
+        windowW: Float,
+        windowH: Float,
+        caretBlinkVisible: Bool = true,
+        objectiveFocused: Bool? = nil,
+        checkCommandFocused: Bool? = nil
+    ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?) {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+
+        var hits: [ModalSheetHitRegion] = []
+        hits.reserveCapacity(20)
+
+        let sheetW: Float = min(520, max(368, windowW - 72))
+        let padX: Float = 22
+        let innerW = sheetW - padX * 2
+
+        let statusText: String? = {
+            if let err = sheet.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                return err
+            }
+            if let blocker = sheet.validationBlocker?.trimmingCharacters(in: .whitespacesAndNewlines), !blocker.isEmpty {
+                return blocker
+            }
+            return nil
+        }()
+        let statusIsError = !(sheet.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || sheet.checkCommandExceedsLimit
+        let hasStatus = (statusText != nil)
+
+        let maxSheetH: Float = max(360, windowH - 28)
+        let spaciousH: Float = 62 + 16 + (20 + 78) + 14 + (20 + 36) + 14 + (20 + 32) + 14 + (20 + 32) + (hasStatus ? 26 : 0) + 16 + 54
+        let compact = spaciousH > maxSheetH
+
+        let headerH: Float = compact ? 54 : 62
+        let bodyPadTop: Float = compact ? 10 : 16
+        let labelH: Float = compact ? 18 : 20
+        let objWellH: Float = compact ? 58 : 78
+        let checkWellH: Float = compact ? 32 : 36
+        let segH: Float = compact ? 28 : 32
+        let sectionGap: Float = compact ? 10 : 14
+        let statusBlockH: Float = hasStatus ? (compact ? 22 : 26) : 0
+        let bodyPadBottom: Float = compact ? 10 : 16
+        let footerH: Float = compact ? 46 : 54
+
+        let sheetH: Float = headerH
+            + bodyPadTop
+            + (labelH + objWellH) + sectionGap
+            + (labelH + checkWellH) + sectionGap
+            + (labelH + segH) + sectionGap
+            + (labelH + segH)
+            + statusBlockH
+            + bodyPadBottom
+            + footerH
+
+        let chrome = UIPrimitives.drawModalChrome(
+            ctx: ctx,
+            windowW: windowW,
+            windowH: windowH,
+            sheetW: sheetW,
+            sheetH: sheetH,
+            title: "Start Goal",
+            subtitle: sheet.targetSubtitle
+        )
+        let sheetX = chrome.sheetX
+        let sheetY = chrome.sheetY
+        let sheetClip = chrome.sheetClip
+        let sheetBounds = CGRect(x: CGFloat(sheetX), y: CGFloat(sheetY), width: CGFloat(sheetW), height: CGFloat(sheetH))
+
+        hits.append(ModalSheetHitRegion(
+            rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
+            action: .dismissSheet,
+            controlKey: "modal:scrim"
+        ))
+        hits.append(ModalSheetHitRegion(
+            rectPt: sheetBounds,
+            action: sheet.focusedField == .checkCommand ? .focusGoalCheckCommand : .focusGoalObjective
+        ))
+        hits.append(ModalSheetHitRegion(
+            rectPt: chrome.closeRect,
+            action: .dismissSheet,
+            controlKey: "modal:close",
+            accessibilityLabel: "Close Start Goal"
+        ))
+        ctx.addAXStaticText(
+            id: "modal-goal-title",
+            region: .modal,
+            text: "Start Goal",
+            rectPt: CGRect(x: CGFloat(sheetX + padX), y: CGFloat(sheetY + 14), width: CGFloat(sheetW - 72), height: 26),
+            isHeading: true
+        )
+
+        let innerX = sheetX + padX
+        ctx.addSolidRect(
+            x: sheetX + 18, y: sheetY + headerH, w: sheetW - 36, h: 0.75,
+            radius: 0, fill: pal.hairlineColor, opacity: 1.0, clipPx: sheetClip
+        )
+
+        var cy = sheetY + headerH + bodyPadTop
+
+        // 1. Objective (multiline TextEditor)
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Objective", x: innerX, y: cy, clipPx: sheetClip)
+        cy += labelH
+
+        let objRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(objWellH))
+        let isObjFocused = objectiveFocused ?? (!sheet.isSubmitting && sheet.focusedField == .objective)
+        UIPrimitives.drawTextWell(
+            ctx: ctx,
+            x: innerX, y: cy, w: innerW, h: objWellH,
+            focused: isObjFocused, radius: 10, clipPx: sheetClip
+        )
+        let objInnerRect = CGRect(
+            x: CGFloat(innerX + 12),
+            y: CGFloat(cy + 9),
+            width: CGFloat(max(60, innerW - 24)),
+            height: CGFloat(max(18, objWellH - 18))
+        )
+        let objPlaceholder = "What should this thread accomplish autonomously?"
+        let objRender = TextEditorRenderer.render(
+            ctx: ctx,
+            editor: sheet.objectiveEditor,
+            viewportRectPt: objInnerRect,
+            placeholder: objPlaceholder,
+            placeholderColor: pal.skyTextMuted,
+            placeholderOpacity: 0.60,
+            textColor: pal.skyTextPrimary,
+            textOpacity: 0.98,
+            focused: isObjFocused && !sheet.isSubmitting,
+            caretBlinkVisible: caretBlinkVisible,
+            role: .regular,
+            fontSizePt: 13.0,
+            lineHeightPt: 17.8,
+            outerClipPx: sheetClip
+        )
+        ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+            id: .goalObjective,
+            kind: .standard,
+            title: "Objective",
+            placeholder: objPlaceholder,
+            frameRectPt: objRect,
+            textRectPt: objInnerRect,
+            caretRectPt: objRender.caretRectPt,
+            role: .regular,
+            fontSizePt: 13.0,
+            lineHeightPt: 17.8,
+            isMultiline: true,
+            scrollX: 0,
+            scrollY: objRender.clampedScrollY,
+            layout: objRender.layout
+        ))
+        hits.append(ModalSheetHitRegion(rectPt: objRect, action: .focusGoalObjective))
+        cy += objWellH + sectionGap
+
+        // 2. Verification check (optional host-run shell command)
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Verification check", x: innerX, y: cy, clipPx: sheetClip)
+        let optHint = "Optional host command"
+        let optHintW = Float(atlas.measureWidth(text: optHint, role: .regular, sizePt: 10.2))
+        ctx.drawLine(
+            optHint,
+            x: innerX + innerW - optHintW, y: cy + 1,
+            role: .regular, sizePt: 10.2,
+            color: pal.skyTextMuted, opacity: 0.62, clipPx: sheetClip
+        )
+        cy += labelH
+
+        let checkRect = CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: CGFloat(checkWellH))
+        let isCheckFocused = checkCommandFocused ?? (!sheet.isSubmitting && sheet.focusedField == .checkCommand)
+        UIPrimitives.drawTextWell(
+            ctx: ctx,
+            x: innerX, y: cy, w: innerW, h: checkWellH,
+            focused: isCheckFocused, radius: 9, clipPx: sheetClip
+        )
+        let checkInnerRect = CGRect(
+            x: CGFloat(innerX + 12),
+            y: CGFloat(cy + max(6, (checkWellH - 16) * 0.5)),
+            width: CGFloat(max(60, innerW - 24)),
+            height: 16
+        )
+        let checkPlaceholder = "npm test or swift test"
+        let checkRender = TextEditorRenderer.renderSingleLine(
+            ctx: ctx,
+            editor: sheet.checkCommandEditor,
+            textRectPt: checkInnerRect,
+            placeholder: checkPlaceholder,
+            placeholderColor: pal.skyTextMuted,
+            placeholderOpacity: 0.60,
+            textColor: pal.skyTextPrimary,
+            textOpacity: 0.98,
+            focused: isCheckFocused && !sheet.isSubmitting,
+            caretBlinkVisible: caretBlinkVisible,
+            role: .mono,
+            fontSizePt: 11.8,
+            outerClipPx: sheetClip
+        )
+        ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+            id: .goalCheckCommand,
+            kind: .standard,
+            title: "Verification check",
+            placeholder: checkPlaceholder,
+            frameRectPt: checkRect,
+            textRectPt: checkInnerRect,
+            caretRectPt: checkRender.caretRectPt,
+            role: .mono,
+            fontSizePt: 11.8,
+            lineHeightPt: 16.0,
+            isMultiline: false,
+            scrollX: checkRender.clampedScrollX,
+            scrollY: 0
+        ))
+        hits.append(ModalSheetHitRegion(rectPt: checkRect, action: .focusGoalCheckCommand))
+        cy += checkWellH + sectionGap
+
+        // 3. Turn budget segmented selector (`5`, `10`, `20` turns)
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Turn budget", x: innerX, y: cy, clipPx: sheetClip)
+        cy += labelH
+
+        let turnLabels = sheet.turnBudgets.map { "\($0) turns" }
+        let turnRects = UIPrimitives.drawSegmentedControl(
+            ctx: ctx,
+            labels: turnLabels,
+            selectedIndex: sheet.selectedTurnBudgetIndex,
+            amberIndex: nil,
+            x: innerX, y: cy, w: innerW, h: segH,
+            clipPx: sheetClip
+        )
+        for (idx, rect) in turnRects.enumerated() {
+            hits.append(ModalSheetHitRegion(
+                rectPt: rect,
+                action: .selectGoalTurnBudget(idx),
+                isEnabled: !sheet.isSubmitting,
+                controlKey: "modal:goal-turns:\(idx)",
+                accessibilityLabel: "Turn budget \(turnLabels[idx])",
+                semantics: .radioOption(selected: idx == sheet.selectedTurnBudgetIndex, groupId: "goal-turns")
+            ))
+        }
+        cy += segH + sectionGap
+
+        // 4. Blind reviewer fluid segmented selector (`Off`, `Auto`, `Claude`, `Codex`, `Gemini`)
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Blind reviewer", x: innerX, y: cy, clipPx: sheetClip)
+        let verifyHint = "Cross-family audit"
+        let verifyHintW = Float(atlas.measureWidth(text: verifyHint, role: .regular, sizePt: 10.2))
+        ctx.drawLine(
+            verifyHint,
+            x: innerX + innerW - verifyHintW, y: cy + 1,
+            role: .regular, sizePt: 10.2,
+            color: pal.skyTextMuted, opacity: 0.62, clipPx: sheetClip
+        )
+        cy += labelH
+
+        let verifyLabels = sheet.verifyChoices.map(\.displayLabel)
+        let verifyRects = UIPrimitives.drawSegmentedControl(
+            ctx: ctx,
+            labels: verifyLabels,
+            selectedIndex: sheet.selectedVerifyIndex,
+            amberIndex: nil,
+            x: innerX, y: cy, w: innerW, h: segH,
+            clipPx: sheetClip
+        )
+        for (idx, rect) in verifyRects.enumerated() {
+            hits.append(ModalSheetHitRegion(
+                rectPt: rect,
+                action: .selectGoalVerifyBackend(idx),
+                isEnabled: !sheet.isSubmitting,
+                controlKey: "modal:goal-verify:\(idx)",
+                accessibilityLabel: "Blind reviewer \(verifyLabels[idx])",
+                semantics: .radioOption(selected: idx == sheet.selectedVerifyIndex, groupId: "goal-verify")
+            ))
+        }
+        cy += segH
+
+        // 5. Optional inline status / validation guidance (strictly rose for error, neutral muted for hint — never decorative amber)
+        if let msg = statusText {
+            cy += compact ? 8 : 10
+            let fitted = atlas.truncateSingleLine(text: msg, role: .medium, sizePt: 11.2, maxWidthPt: CGFloat(innerW))
+            ctx.drawLine(
+                fitted,
+                x: innerX + 2, y: cy,
+                role: .medium, sizePt: 11.2,
+                color: statusIsError ? pal.badRose : pal.skyTextMuted,
+                opacity: statusIsError ? 0.96 : 0.88,
+                clipPx: sheetClip
+            )
+            ctx.addAXStaticText(
+                id: "modal-goal-status",
+                region: .modal,
+                text: msg,
+                rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(cy), width: CGFloat(innerW), height: 18),
+                isError: statusIsError
+            )
+        }
+
+        // 6. Clean footer: optional "New Session" helper when no thread is active + Cancel + Primary monochrome CTA
+        let footerY = sheetY + sheetH - footerH
+        ctx.addSolidRect(
+            x: sheetX + 18, y: footerY, w: sheetW - 36, h: 0.75,
+            radius: 0, fill: pal.hairlineColor, opacity: 0.90, clipPx: sheetClip
+        )
+
+        let btnH: Float = 30
+        let btnY = footerY + (footerH - btnH) * 0.5
+
+        if sheet.targetSessionId == nil || sheet.targetSessionId?.isEmpty == true {
+            let nsLabel = "New Session"
+            let nsW = max(96, Float(atlas.measureWidth(text: nsLabel, role: .medium, sizePt: 12)) + 22)
+            let nsRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: nsLabel,
+                x: innerX, y: btnY, w: nsW, h: btnH,
+                tone: .neutral,
+                clipPx: sheetClip
+            )
+            hits.append(ModalSheetHitRegion(
+                rectPt: nsRect,
+                action: .openNewSessionFromGoalLauncher,
+                controlKey: "modal:goal-new-session",
+                accessibilityLabel: "Start New Session"
+            ))
+        }
+
+        let ctaLabel = sheet.isSubmitting ? "Starting…" : "Start Goal"
+        let ctaW = max(98, Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28)
+        let cancelW: Float = 76
+        let ctaX = innerX + innerW - ctaW
+        let cancelX = ctaX - cancelW - 8
+
+        let cancelRect = UIPrimitives.drawQuietButton(
+            ctx: ctx,
+            label: "Cancel",
+            x: cancelX, y: btnY, w: cancelW, h: btnH,
+            tone: .neutral,
+            clipPx: sheetClip
+        )
+        hits.append(ModalSheetHitRegion(
+            rectPt: cancelRect,
+            action: .dismissSheet,
+            controlKey: "modal:cancel",
+            accessibilityLabel: "Cancel"
+        ))
+
+        let ctaReady = sheet.canSubmit
+        let ctaRect = UIPrimitives.drawPrimaryButton(
+            ctx: ctx,
+            label: ctaLabel,
+            x: ctaX, y: btnY, w: ctaW, h: btnH,
+            enabled: ctaReady,
+            clipPx: sheetClip
+        )
+        hits.append(ModalSheetHitRegion(
+            rectPt: ctaRect,
+            action: .submitGoalLauncher,
+            isEnabled: ctaReady,
+            controlKey: "modal:goal-submit",
+            accessibilityLabel: ctaLabel
+        ))
+
+        let activeRect = sheet.focusedField == .checkCommand ? checkRect : objRect
         return (hitRegions: hits, promptFieldRectPt: activeRect)
     }
 

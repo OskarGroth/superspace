@@ -8,6 +8,7 @@ import simd
 public enum ActiveNavigationScope: Equatable, Sendable {
     case newSession
     case pairHost
+    case goalLauncher
     case commandPalette
     case orbQuickMenu
     case voiceMode
@@ -91,6 +92,7 @@ public enum KeyboardFocusNavigator {
     ) -> ActiveNavigationScope {
         if state.newSessionSheet.isOpen { return .newSession }
         if state.pairHostSheet.isOpen { return .pairHost }
+        if state.goalLauncherSheet.isOpen { return .goalLauncher }
         if commandPalette.isOpen { return .commandPalette }
         if state.showOrbQuickMenu { return .orbQuickMenu }
         if state.voiceModeActive { return .voiceMode }
@@ -148,7 +150,9 @@ public enum KeyboardFocusNavigator {
              .modalSheetAction(.focusNewSessionPrompt),
              .modalSheetAction(.focusNewSessionFolderSearch),
              .modalSheetAction(.focusPairHostURL),
-             .modalSheetAction(.focusPairCode):
+             .modalSheetAction(.focusPairCode),
+             .modalSheetAction(.focusGoalObjective),
+             .modalSheetAction(.focusGoalCheckCommand):
             return true
         default:
             return false
@@ -348,6 +352,16 @@ public enum KeyboardFocusNavigator {
             return "flow-project:\(proj ?? "all")"
         case .launchFlowBlindAudit(let sid, _):
             return "flow-audit:\(sid)"
+        case .resumeFlowGoal(let gid, _):
+            return "flow-goal-resume:\(gid)"
+        case .continueFlowGoal(let gid, let add, _, _):
+            return "flow-goal-continue:\(gid):\(add)"
+        case .stopFlowGoal(let gid, _):
+            return "flow-goal-stop:\(gid)"
+        case .openFlowGoalDiffs(let sid):
+            return "flow-goal-diffs:\(sid)"
+        case .openFlowGoalConstellation(let sid):
+            return "flow-goal-constellation:\(sid)"
         case .acceptPendingPeekOffer:
             return "peek-offer-accept"
         case .dismissPendingPeekOffer:
@@ -542,6 +556,12 @@ public enum KeyboardFocusNavigator {
         case .focusPairHostURL: return "pair-url"
         case .focusPairCode: return "pair-code"
         case .submitPairCode: return "pair-submit"
+        case .focusGoalObjective: return "goal-objective"
+        case .focusGoalCheckCommand: return "goal-check"
+        case .selectGoalTurnBudget(let i): return "goal-turns-\(i)"
+        case .selectGoalVerifyBackend(let i): return "goal-verify-\(i)"
+        case .submitGoalLauncher: return "goal-submit"
+        case .openNewSessionFromGoalLauncher: return "goal-new-session"
         }
     }
 
@@ -594,7 +614,7 @@ public enum KeyboardFocusNavigator {
 
     public static func isActionAllowed(_ action: HitAction, in scope: ActiveNavigationScope) -> Bool {
         switch scope {
-        case .newSession, .pairHost:
+        case .newSession, .pairHost, .goalLauncher:
             if case .modalSheetAction = action { return true }
             return false
         case .commandPalette:
@@ -704,6 +724,8 @@ public enum KeyboardFocusNavigator {
             return id == .newSessionFolderSearch || id == .newSessionPrompt
         case .pairHost:
             return id == .pairHostURL || id == .pairHostCode
+        case .goalLauncher:
+            return id == .goalObjective || id == .goalCheckCommand
         case .commandPalette:
             if let inActionPanel = commandPaletteInActionPanel {
                 return inActionPanel ? (id == .commandPaletteSubAction) : (id == .commandPaletteQuery)
@@ -772,11 +794,15 @@ public enum KeyboardFocusNavigator {
             if (field.id == .newSessionPrompt || field.id == .newSessionFolderSearch) && state.newSessionSheet.isSubmitting {
                 return false
             }
+            if (field.id == .goalObjective || field.id == .goalCheckCommand) && state.goalLauncherSheet.isSubmitting {
+                return false
+            }
             return true
         }
         func fieldRegion(_ id: SecondaryTextFieldID) -> FocusRegion {
             switch id {
             case .newSessionFolderSearch, .newSessionPrompt, .pairHostURL, .pairHostCode,
+                 .goalObjective, .goalCheckCommand,
                  .commandPaletteQuery, .commandPaletteSubAction:
                 return .modal
             case .settingsSearch, .appWindowFilter, .documentReviewNote:
@@ -828,6 +854,23 @@ public enum KeyboardFocusNavigator {
             let closeBtn = scopedControls.first { $0.target == .control("modal:close") || $0.target == .control("modal:dismiss") }
             let cancelBtn = scopedControls.first { $0.target == .control("modal:cancel") || $0.target == .control("modal:dismiss#1") }
             let submitBtn = scopedControls.first { $0.target == .control("modal:pair-submit") }
+            if let cancelBtn { ordered.append(cancelBtn) }
+            if let submitBtn { ordered.append(submitBtn) }
+            if let closeBtn { ordered.append(closeBtn) }
+            return ordered
+
+        case .goalLauncher:
+            var ordered: [KeyboardFocusItem] = []
+            if let objField = fieldItem(.goalObjective, radius: 10) { ordered.append(objField) }
+            if let checkField = fieldItem(.goalCheckCommand, radius: 9) { ordered.append(checkField) }
+            let closeBtn = scopedControls.first { $0.target == .control("modal:close") || $0.target == .control("modal:dismiss") }
+            let cancelBtn = scopedControls.first { $0.target == .control("modal:cancel") || $0.target == .control("modal:dismiss#1") }
+            let submitBtn = scopedControls.first { $0.target == .control("modal:goal-submit") }
+            let newSessionBtn = scopedControls.first { $0.target == .control("modal:goal-new-session") }
+            let footerAndCloseTargets: Set<KeyboardFocusTarget> = Set([closeBtn?.target, cancelBtn?.target, submitBtn?.target, newSessionBtn?.target].compactMap { $0 })
+            let middleControls = scopedControls.filter { !footerAndCloseTargets.contains($0.target) }
+            ordered.append(contentsOf: middleControls)
+            if let newSessionBtn { ordered.append(newSessionBtn) }
             if let cancelBtn { ordered.append(cancelBtn) }
             if let submitBtn { ordered.append(submitBtn) }
             if let closeBtn { ordered.append(closeBtn) }
@@ -995,6 +1038,11 @@ public enum KeyboardFocusNavigator {
                 ? .secondaryTextField(.pairHostURL)
                 : .secondaryTextField(.pairHostCode)
         }
+        if state.goalLauncherSheet.isOpen {
+            return state.goalLauncherSheet.focusedField == .checkCommand
+                ? .secondaryTextField(.goalCheckCommand)
+                : .secondaryTextField(.goalObjective)
+        }
         if commandPalette.isOpen {
             return commandPalette.isInActionPanel
                 ? .secondaryTextField(.commandPaletteSubAction)
@@ -1036,10 +1084,11 @@ public enum KeyboardFocusNavigator {
             guard isSecondaryFieldAllowed(fieldId, in: scope) else { return nil }
             if (fieldId == .pairHostURL || fieldId == .pairHostCode) && state.pairHostSheet.isSubmitting { return nil }
             if (fieldId == .newSessionPrompt || fieldId == .newSessionFolderSearch) && state.newSessionSheet.isSubmitting { return nil }
+            if (fieldId == .goalObjective || fieldId == .goalCheckCommand) && state.goalLauncherSheet.isSubmitting { return nil }
             for field in scene.secondaryTextFields where field.id == fieldId {
                 let radius: Float
                 switch fieldId {
-                case .newSessionFolderSearch, .pairHostURL: radius = 9
+                case .newSessionFolderSearch, .pairHostURL, .goalCheckCommand: radius = 9
                 case .pairHostCode: radius = 11
                 default: radius = 10
                 }

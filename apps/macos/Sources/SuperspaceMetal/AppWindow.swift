@@ -205,6 +205,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         renderer.commandPalette.isOpen
             || state.newSessionSheet.isOpen
             || state.pairHostSheet.isOpen
+            || state.goalLauncherSheet.isOpen
             || state.voiceModeActive
     }
 
@@ -921,6 +922,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         // Preserve newer modal/palette/voice focus if the user opened one while capture ran.
                         let modalOwnsFocus = self.state.newSessionSheet.isOpen
                             || self.state.pairHostSheet.isOpen
+                            || self.state.goalLauncherSheet.isOpen
                             || self.renderer.commandPalette.isOpen
                             || self.state.voiceModeActive
                             || self.state.showOrbQuickMenu
@@ -1493,6 +1495,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return !state.pairHostSheet.isSubmitting
             case .newSessionPrompt, .newSessionFolderSearch:
                 return !state.newSessionSheet.isSubmitting
+            case .goalObjective, .goalCheckCommand:
+                return !state.goalLauncherSheet.isSubmitting
             default:
                 return true
             }
@@ -5094,8 +5098,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
 
-        // Modal sheets (`⌘N` / `⌘P`) capture all clicks until dismissed
-        if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen {
+        // Modal sheets (`⌘N` / `⌘P` / `⌘G`) capture all clicks until dismissed
+        if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || state.goalLauncherSheet.isOpen {
             if let region = topHitRegion(at: pt), case .modalSheetAction(let action) = region.action {
                 guard region.isEnabled else { return }
                 if handleSecondaryTextFieldClickIfHit(at: pt, event: event, regionAction: region.action) {
@@ -5240,6 +5244,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 pendingInlineClickAction = nil
                 let normOffset = state.normalizedOrbPokeOffset(forPointerPoint: pt)
                 controller.handleTapCompanionOrb(atNormalizedOffset: normOffset)
+                return
+            case .resumeFlowGoal, .continueFlowGoal, .stopFlowGoal:
+                pendingInlineClickAction = nil
+                guard event.clickCount <= 1 else { return }
+                updatePreviewIntent(forAction: region.action)
+                controller.handle(action: region.action)
                 return
             default:
                 pendingInlineClickAction = nil
@@ -5581,6 +5591,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if state.expansionSpring.position < 0.5,
            !state.newSessionSheet.isOpen,
            !state.pairHostSheet.isOpen,
+           !state.goalLauncherSheet.isOpen,
            !renderer.commandPalette.isOpen,
            let scene = renderer.lastScene,
            scene.chatColumnRectPt.contains(pt),
@@ -5867,9 +5878,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // Scroll multiline secondary text fields (`.newSessionPrompt` and `.documentReviewNote`)
+        // Scroll multiline secondary text fields (`.newSessionPrompt`, `.goalObjective`, and `.documentReviewNote`)
         if let scene = renderer.lastScene {
-            for fieldId in [SecondaryTextFieldID.newSessionPrompt, SecondaryTextFieldID.documentReviewNote] {
+            for fieldId in [SecondaryTextFieldID.newSessionPrompt, SecondaryTextFieldID.goalObjective, SecondaryTextFieldID.documentReviewNote] {
                 if let field = scene.secondaryTextField(fieldId),
                    field.isMultiline,
                    field.frameRectPt.contains(pt) {
@@ -5880,6 +5891,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         let maxScroll = max(0, layout.totalHeightPt - Float(field.textRectPt.height))
                         mutateSecondaryEditor(for: fieldId) { ed in
                             ed.scrollY = max(0, min(maxScroll, ed.scrollY + delta))
+                            ed.manualScrollY = true
                         }
                         invalidateIMECoordinatesIfComposing()
                         return
@@ -7328,6 +7340,22 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.markDirty()
         case .submitPairCode:
             submitPairHostSheet()
+        case .focusGoalObjective:
+            controller.focusSecondaryTextField(.goalObjective, fromKeyboard: false)
+            resetCaretBlinkTimer()
+        case .focusGoalCheckCommand:
+            controller.focusSecondaryTextField(.goalCheckCommand, fromKeyboard: false)
+            resetCaretBlinkTimer()
+        case .selectGoalTurnBudget(let idx):
+            state.goalLauncherSheet.selectTurnBudget(at: idx)
+            state.markDirty()
+        case .selectGoalVerifyBackend(let idx):
+            state.goalLauncherSheet.selectVerifyBackend(at: idx)
+            state.markDirty()
+        case .submitGoalLauncher:
+            controller.submitGoalLauncherSheet()
+        case .openNewSessionFromGoalLauncher:
+            controller.openNewSessionSheet()
         }
     }
 
@@ -7554,6 +7582,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             submitNewSessionSheet()
         case .submitPairHostSheet:
             submitPairHostSheet()
+        case .submitGoalLauncherSheet:
+            controller.submitGoalLauncherSheet()
         case .forwardToTerminal:
             guard let event else { return }
             if let data = LocalTerminalPTY.encodeKeyEvent(

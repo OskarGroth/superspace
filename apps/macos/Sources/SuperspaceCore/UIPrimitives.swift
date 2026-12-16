@@ -122,30 +122,37 @@ public enum UIPrimitives {
         w: Float,
         h: Float,
         tone: ButtonTone = .neutral,
+        hovered: Bool = false,
+        enabled: Bool = true,
+        opacity: Float = 1.0,
+        fontSizePt: CGFloat = 12,
         clipPx: SIMD4<Float> = .zero
     ) -> CGRect {
         let pal = ctx.pal
+        let effectiveHover = hovered && enabled
         let fill: SIMD4<Float>
         let ink: SIMD4<Float>
-        let inkOpacity: Float
+        let baseInkOpacity: Float
 
         switch tone {
         case .neutral:
             fill = mixColor(
-                SIMD4<Float>(1, 1, 1, 0.075),
-                SIMD4<Float>(0.07, 0.07, 0.08, 0.060),
+                SIMD4<Float>(1, 1, 1, effectiveHover ? 0.145 : 0.078),
+                SIMD4<Float>(0.07, 0.07, 0.08, effectiveHover ? 0.115 : 0.062),
                 pal.light
             )
             ink = pal.skyTextPrimary
-            inkOpacity = 0.92
+            baseInkOpacity = 0.92
         case .subtle:
-            fill = .zero
-            ink = pal.skyTextMuted
-            inkOpacity = 0.92
+            fill = effectiveHover
+                ? mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.060), pal.light)
+                : .zero
+            ink = effectiveHover ? pal.skyTextPrimary : pal.skyTextMuted
+            baseInkOpacity = effectiveHover ? 0.94 : 0.90
         case .danger:
             fill = mixColor(
-                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.16),
-                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.12),
+                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, effectiveHover ? 0.22 : 0.14),
+                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, effectiveHover ? 0.18 : 0.11),
                 pal.light
             )
             ink = mixColor(
@@ -153,11 +160,11 @@ public enum UIPrimitives {
                 pal.badRose,
                 pal.light
             )
-            inkOpacity = 1.0
+            baseInkOpacity = 0.98
         case .amber:
             fill = mixColor(
-                SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.18),
-                SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, 0.14),
+                SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, effectiveHover ? 0.24 : 0.18),
+                SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, effectiveHover ? 0.20 : 0.14),
                 pal.light
             )
             ink = mixColor(
@@ -165,9 +172,10 @@ public enum UIPrimitives {
                 pal.warnAmber,
                 pal.light
             )
-            inkOpacity = 1.0
+            baseInkOpacity = 0.98
         }
 
+        let inkOpacity = (enabled ? baseInkOpacity : baseInkOpacity * 0.50) * opacity
         if fill.w > 0.001 {
             ctx.addSolidRect(
                 x: x, y: y, w: w, h: h,
@@ -175,23 +183,23 @@ public enum UIPrimitives {
                 fill: fill,
                 border: .zero,
                 borderWidth: 0,
-                opacity: 1.0,
+                opacity: opacity,
                 clipPx: clipPx
             )
         }
 
         if !label.isEmpty {
             let maxTextW = CGFloat(max(8, w - 16))
-            let fitted = ctx.atlas.truncateSingleLine(text: label, role: .medium, sizePt: 12, maxWidthPt: maxTextW)
-            let textW = Float(ctx.atlas.measureWidth(text: fitted, role: .medium, sizePt: 12))
+            let fitted = ctx.atlas.truncateSingleLine(text: label, role: .medium, sizePt: fontSizePt, maxWidthPt: maxTextW)
+            let textW = Float(ctx.atlas.measureWidth(text: fitted, role: .medium, sizePt: fontSizePt))
             let textX = x + (w - textW) * 0.5
-            let textY = y + (h - 14.4) * 0.5
+            let textY = y + (h - Float(fontSizePt) * 1.2) * 0.5
             ctx.drawLine(
                 fitted,
                 x: textX,
                 y: textY,
                 role: .medium,
-                sizePt: 12,
+                sizePt: fontSizePt,
                 color: ink,
                 opacity: inkOpacity,
                 clipPx: clipPx

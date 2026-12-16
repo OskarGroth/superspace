@@ -1401,6 +1401,57 @@ describe('Track B & C: Host-owned Goal Contract, sealed cohorts, and opt-in blin
       cleanup();
     }
   });
+
+  it('stopGoal refuses to interrupt the session or mutate terminal (exhausted/met/stopped) goals', async () => {
+    const { db, cleanup } = tempDb();
+    try {
+      const interruptedSessions: string[] = [];
+      const engine = new GoalEngine({
+        db,
+        now: () => 1_760_000_000_000,
+        sendToSession: async (_sessionId, _prompt, _cid, assertBeforeWrite) => {
+          assertBeforeWrite?.();
+        },
+        sessionMeta: () => ({ backend: 'claude', cwd: '/tmp/repo' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        sessionChecklist: () => undefined,
+        progressFingerprint: async () => 'fp-1',
+        availableBackends: async () => ['claude', 'codex'],
+        quotaStatus: () => 'ok',
+        launchBlindAudit: async ({ round, targetBackend }) => ({
+          auditorSessionId: `aud-stop-${round}`,
+          backend: targetBackend,
+        }),
+        interruptSession: async (sid) => {
+          interruptedSessions.push(sid);
+        },
+      });
+
+      // 1. Exhausted goal: stopGoal returns unchanged and NEVER calls interruptSession
+      const gExh = await engine.createGoal('s-stop-guard', 'main', { objective: 'Exhausted test', maxTurns: 1 }, 'oskar');
+      await engine.onSessionIdle('s-stop-guard');
+      expect(engine.getGoal(gExh.id)?.status).toBe('exhausted');
+      const revBefore = engine.getGoal(gExh.id)!.revision;
+      const stoppedExh = await engine.stopGoal(gExh.id, 'oskar', revBefore);
+      expect(stoppedExh.status).toBe('exhausted');
+      expect(stoppedExh.revision).toBe(revBefore);
+      expect(interruptedSessions).toEqual([]);
+
+      // 2. Active owning goal: stopGoal transitions to stopped and interrupts session once; second call is a no-op
+      const gOpen = await engine.createGoal('s-stop-guard', 'main', { objective: 'Active stop test', maxTurns: 5 }, 'oskar');
+      const stoppedOpen = await engine.stopGoal(gOpen.id, 'oskar', gOpen.revision);
+      expect(stoppedOpen.status).toBe('stopped');
+      expect(interruptedSessions).toEqual(['s-stop-guard']);
+      const stoppedAgain = await engine.stopGoal(gOpen.id, 'oskar', stoppedOpen.revision);
+      expect(stoppedAgain.status).toBe('stopped');
+      expect(stoppedAgain.revision).toBe(stoppedOpen.revision);
+      expect(interruptedSessions).toEqual(['s-stop-guard']);
+    } finally {
+      cleanup();
+    }
+  });
 });
 
 describe('Antigravity parity: live pulse telemetry, non-swallowing narration, and CSS tokens', () => {

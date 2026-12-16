@@ -8,6 +8,7 @@ public enum PaletteAction: Equatable {
     case selectArtifact(String)
     case toggleSlot(CompanionSlotKind)
     case newSession
+    case openGoalLauncher
     case toggleFullscreen
     case toggleTheme
     case toggleHud
@@ -762,6 +763,15 @@ public final class CommandPaletteController {
                 .newSession,
                 "create start agent claude codex gemini prompt",
                 95
+            ),
+            (
+                "cmd:start-goal",
+                "Start Goal…",
+                "Launch an autonomous Goal with optional check command & blind reviewer",
+                "⌘G",
+                .openGoalLauncher,
+                "goal autonomous verify check budget turns blind reviewer audit",
+                94
             ),
             (
                 "cmd:toggle-os-plane",

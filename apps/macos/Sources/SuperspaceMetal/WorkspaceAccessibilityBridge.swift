@@ -343,7 +343,7 @@ final class WorkspaceAccessibilityBridge {
 
     private func focusRegion(for fieldId: SecondaryTextFieldID) -> FocusRegion {
         switch fieldId {
-        case .commandPaletteQuery, .commandPaletteSubAction, .newSessionFolderSearch, .newSessionPrompt, .pairHostURL, .pairHostCode:
+        case .commandPaletteQuery, .commandPaletteSubAction, .newSessionFolderSearch, .newSessionPrompt, .pairHostURL, .pairHostCode, .goalObjective, .goalCheckCommand:
             return .modal
         case .settingsSearch, .appWindowFilter, .documentReviewNote:
             return .slot
@@ -1155,6 +1155,16 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "constellation-play", title: explicit ?? "Toggle Constellation Replay", approvalSnapshot: nil)
         case .orchestrationGoalAction(let gid, let act, let rev):
             return ButtonDescriptor(key: "constellation-goal:\(gid):\(act):\(rev)", title: explicit ?? "Goal \(act.capitalized)", approvalSnapshot: nil)
+        case .resumeFlowGoal(let gid, _):
+            return ButtonDescriptor(key: "flow-goal-resume:\(gid)", title: explicit ?? "Resume Goal", approvalSnapshot: nil)
+        case .continueFlowGoal(let gid, let add, _, _):
+            return ButtonDescriptor(key: "flow-goal-continue:\(gid):\(add)", title: explicit ?? "Continue +\(add)", approvalSnapshot: nil)
+        case .stopFlowGoal(let gid, _):
+            return ButtonDescriptor(key: "flow-goal-stop:\(gid)", title: explicit ?? "Stop Goal", approvalSnapshot: nil)
+        case .openFlowGoalDiffs(let sid):
+            return ButtonDescriptor(key: "flow-goal-diffs:\(sid)", title: explicit ?? "Open Goal Diffs", approvalSnapshot: nil)
+        case .openFlowGoalConstellation(let sid):
+            return ButtonDescriptor(key: "flow-goal-constellation:\(sid)", title: explicit ?? "Open Goal Constellation", approvalSnapshot: nil)
         case .closeOrchestrationSlot:
             return ButtonDescriptor(key: "constellation-close", title: explicit ?? "Close Constellation", approvalSnapshot: nil)
         case .swiftuiSetMode(let mode):
@@ -1364,6 +1374,22 @@ final class WorkspaceAccessibilityBridge {
             return "Pairing Code Field"
         case .submitPairCode:
             return "Connect and Pair Host"
+        case .focusGoalObjective:
+            return "Goal Objective Field"
+        case .focusGoalCheckCommand:
+            return "Verification Check Field"
+        case .selectGoalTurnBudget(let idx):
+            let budgets = state.goalLauncherSheet.turnBudgets
+            if idx >= 0 && idx < budgets.count { return "Turn Budget: \(budgets[idx]) turns" }
+            return "Select Turn Budget"
+        case .selectGoalVerifyBackend(let idx):
+            let choices = state.goalLauncherSheet.verifyChoices
+            if idx >= 0 && idx < choices.count { return "Blind Reviewer: \(choices[idx].displayLabel)" }
+            return "Select Blind Reviewer"
+        case .submitGoalLauncher:
+            return "Start Goal"
+        case .openNewSessionFromGoalLauncher:
+            return "New Session"
         }
     }
 
@@ -1377,6 +1403,7 @@ final class WorkspaceAccessibilityBridge {
         case .selectArtifact(let aid): return "Open Artifact \(aid)"
         case .toggleSlot(let kind): return "Toggle \(kind.label)"
         case .newSession: return "New Session"
+        case .openGoalLauncher: return "Start Goal"
         case .toggleFullscreen: return "Toggle Fullscreen"
         case .toggleTheme: return "Toggle Dark / Light Theme"
         case .toggleHud: return "Toggle Telemetry HUD"
@@ -2141,6 +2168,9 @@ final class TextInputAccessibilityElement: NSAccessibilityElement {
                 return true
             case .pairHostURL, .pairHostCode:
                 host.handleModalSheetAction(.submitPairCode)
+                return true
+            case .goalObjective, .goalCheckCommand:
+                host.handleModalSheetAction(.submitGoalLauncher)
                 return true
             case .documentReviewNote:
                 guard host.state.documentReviewSubmittingKey == nil else { return false }

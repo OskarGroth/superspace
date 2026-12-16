@@ -3042,8 +3042,25 @@ public final class SuperspaceClient: @unchecked Sendable {
         body: [String: Any],
         context: AtomicRequestContext
     ) -> URLRequest {
+        makeAuthenticatedJSONRequest(url: url, method: "POST", body: body, context: context)
+    }
+
+    internal static func makeAuthenticatedPatch(
+        url: URL,
+        body: [String: Any],
+        context: AtomicRequestContext
+    ) -> URLRequest {
+        makeAuthenticatedJSONRequest(url: url, method: "PATCH", body: body, context: context)
+    }
+
+    private static func makeAuthenticatedJSONRequest(
+        url: URL,
+        method: String,
+        body: [String: Any],
+        context: AtomicRequestContext
+    ) -> URLRequest {
         var req = URLRequest(url: url)
-        req.httpMethod = "POST"
+        req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(context.origin, forHTTPHeaderField: "Origin")
         if let devId = context.clientDeviceId, !devId.isEmpty {
@@ -5569,6 +5586,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 if let sid = activeSid {
                     self.fetchOrchestration(sessionId: sid)
                 }
+                _ = await self.fetchFlowSnapshot()
             } catch {
                 // Non-fatal
             }

@@ -1471,12 +1471,19 @@ export class GoalEngine {
   }
 
   async stopGoal(goalId: string, by: string, expectedRevision?: number): Promise<GoalRecord> {
-    const updated = this.tx(() => {
+    const { goal: updated, shouldInterrupt, alreadyTerminal } = this.tx(() => {
       const row = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as GoalRow | undefined;
       if (!row) throw new DriveError(404, 'Goal not found');
       if (expectedRevision !== undefined && Number(row.revision) !== expectedRevision) {
         throw new DriveError(409, 'Goal changed concurrently; refresh and try again.');
       }
+      if (row.status === 'met' || row.status === 'stopped' || row.status === 'exhausted') {
+        return { goal: this.getGoal(goalId)!, shouldInterrupt: false, alreadyTerminal: true };
+      }
+      const latestForSession = this.deps.db.sql
+        .prepare('SELECT id FROM goals WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+        .get(row.session_id) as { id?: string } | undefined;
+      const isOwningGoal = !latestForSession?.id || latestForSession.id === row.id;
       const ts = this.now();
       this.deps.db.sql
         .prepare("UPDATE goal_audits SET status = 'superseded', verdict_excerpt = COALESCE(verdict_excerpt, 'Goal stopped by user.'), settled_at = ? WHERE goal_id = ? AND status = 'running'")
@@ -1490,12 +1497,17 @@ export class GoalEngine {
            WHERE id = ?`,
         )
         .run(ts, ts, goalId);
-      return this.getGoal(goalId)!;
+      return { goal: this.getGoal(goalId)!, shouldInterrupt: isOwningGoal, alreadyTerminal: false };
     });
+    if (alreadyTerminal) {
+      return updated;
+    }
     this.abortActiveCheck(goalId);
     oplog('goal-stopped', { goalId, sessionId: updated.sessionId, by });
     this.deps.onChange?.(updated.sessionId);
-    await this.deps.interruptSession?.(updated.sessionId, by).catch(() => {});
+    if (shouldInterrupt) {
+      await this.deps.interruptSession?.(updated.sessionId, by).catch(() => {});
+    }
     return updated;
   }
 

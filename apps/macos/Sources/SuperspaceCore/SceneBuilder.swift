@@ -1052,6 +1052,37 @@ public enum SceneBuilder {
                 ))
             }
             modalPromptRectPt = result.promptFieldRectPt
+        } else if state.goalLauncherSheet.isOpen {
+            let objFocused: Bool = {
+                if let kb = state.keyboardFocusTarget { return kb == .secondaryTextField(.goalObjective) }
+                return state.goalLauncherSheet.focusedField == .objective
+            }()
+            let checkFocused: Bool = {
+                if let kb = state.keyboardFocusTarget { return kb == .secondaryTextField(.goalCheckCommand) }
+                return state.goalLauncherSheet.focusedField == .checkCommand
+            }()
+            let result = ModalSheetsView.renderGoalLauncherSheet(
+                ctx: ctx,
+                sheet: state.goalLauncherSheet,
+                elapsedTime: state.elapsedTime,
+                windowW: W,
+                windowH: H,
+                caretBlinkVisible: state.caretBlinkVisible,
+                objectiveFocused: objFocused,
+                checkCommandFocused: checkFocused
+            )
+            for hit in result.hitRegions {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: hit.rectPt,
+                    action: .modalSheetAction(hit.action),
+                    accessibilityLabel: hit.accessibilityLabel,
+                    isEnabled: hit.isEnabled,
+                    controlKey: hit.controlKey,
+                    region: .modal,
+                    semantics: hit.semantics
+                ))
+            }
+            modalPromptRectPt = result.promptFieldRectPt
         } else if commandPalette.isOpen {
             commandPaletteRectPt = CommandPaletteView.renderPalette(
                 ctx: ctx,
@@ -1277,6 +1308,14 @@ public enum SceneBuilder {
                 region: .modal,
                 role: .sheet,
                 label: "Connect Host",
+                rectPt: windowRectPt
+            ))
+        case .goalLauncher:
+            containers.append(AXContainerDescriptor(
+                id: "container:modal:goal-launcher",
+                region: .modal,
+                role: .sheet,
+                label: "Start Goal",
                 rectPt: windowRectPt
             ))
         case .commandPalette:
