@@ -438,4 +438,242 @@ final class DesktopOverlayCraftTests: XCTestCase {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
         )
     }
+
+    // MARK: - 7. Cross-Display Ambient Orb Drag (Bezel Crossing, Mixed-DPI Continuity & Persistence)
+
+    func testCrossDisplayAmbientDragBezelSelectionAllFourDirectionsAndOffsetFallback() {
+        let primary = DesktopScreenDescriptor(
+            id: "display-primary",
+            appKitFrame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+            backingScaleFactor: 2.0,
+            isPrimary: true
+        )
+        let right = DesktopScreenDescriptor(
+            id: "display-right",
+            appKitFrame: CGRect(x: 1728, y: -120, width: 2560, height: 1440),
+            backingScaleFactor: 2.0
+        )
+        let left = DesktopScreenDescriptor(
+            id: "display-left",
+            appKitFrame: CGRect(x: -1920, y: 117, width: 1920, height: 1080),
+            backingScaleFactor: 1.0
+        )
+        let top = DesktopScreenDescriptor(
+            id: "display-top",
+            appKitFrame: CGRect(x: 0, y: 1117, width: 2560, height: 1440),
+            backingScaleFactor: 2.0
+        )
+        let bottom = DesktopScreenDescriptor(
+            id: "display-bottom",
+            appKitFrame: CGRect(x: 0, y: -1080, width: 1920, height: 1080),
+            backingScaleFactor: 1.0
+        )
+        let space = DesktopScreenSpace(screens: [primary, right, left, top, bottom])
+
+        // Staying inside primary reports didCrossDisplay == false
+        let inside = space.resolveAmbientDragTarget(
+            globalAppKitPt: CGPoint(x: 864, y: 500),
+            currentScreenID: primary.id
+        )
+        XCTAssertEqual(inside?.screen.id, primary.id)
+        XCTAssertEqual(inside?.didCrossDisplay, false)
+
+        // Crossing right bezel -> right display
+        let crossedRight = space.resolveAmbientDragTarget(
+            globalAppKitPt: CGPoint(x: 1728.0, y: 500),
+            currentScreenID: primary.id
+        )
+        XCTAssertEqual(crossedRight?.screen.id, right.id)
+        XCTAssertEqual(crossedRight?.didCrossDisplay, true)
+
+        // Crossing left bezel -> left display
+        let crossedLeft = space.resolveAmbientDragTarget(
+            globalAppKitPt: CGPoint(x: -1.0, y: 500),
+            currentScreenID: primary.id
+        )
+        XCTAssertEqual(crossedLeft?.screen.id, left.id)
+        XCTAssertEqual(crossedLeft?.didCrossDisplay, true)
+
+        // Crossing top bezel -> top display (AppKit +Y upward)
+        let crossedTop = space.resolveAmbientDragTarget(
+            globalAppKitPt: CGPoint(x: 500, y: 1117.0),
+            currentScreenID: primary.id
+        )
+        XCTAssertEqual(crossedTop?.screen.id, top.id)
+        XCTAssertEqual(crossedTop?.didCrossDisplay, true)
+
+        // Crossing bottom bezel -> bottom display (AppKit -Y downward)
+        let crossedBottom = space.resolveAmbientDragTarget(
+            globalAppKitPt: CGPoint(x: 500, y: -1.0),
+            currentScreenID: primary.id
+        )
+        XCTAssertEqual(crossedBottom?.screen.id, bottom.id)
+        XCTAssertEqual(crossedBottom?.didCrossDisplay, true)
+
+        // Sliding along outermost right outer edge (`x == 4288`) stays on right display
+        let outerRightEdge = space.resolveAmbientDragTarget(
+            globalAppKitPt: CGPoint(x: 4288.0, y: 600),
+            currentScreenID: right.id
+        )
+        XCTAssertEqual(outerRightEdge?.screen.id, right.id)
+        XCTAssertEqual(outerRightEdge?.didCrossDisplay, false)
+
+        // Overshooting slightly into an L-shaped offset gap below `left` (`x = -200, y = 40`, where left starts at y = 117)
+        // resolves deterministically to the nearest screen without NaN or nil.
+        let gapTarget = space.resolveAmbientDragTarget(
+            globalAppKitPt: CGPoint(x: -200, y: 40),
+            currentScreenID: left.id
+        )
+        XCTAssertNotNil(gapTarget)
+        XCTAssertEqual(gapTarget?.screen.id, left.id)
+        XCTAssertTrue(gapTarget?.localFlippedPoint.x.isFinite ?? false)
+        XCTAssertTrue(gapTarget?.localFlippedPoint.y.isFinite ?? false)
+    }
+
+    func testCrossDisplayMixedDPICoordinateConversionZeroJumpAtSeam() {
+        let macbook2x = DesktopScreenDescriptor(
+            id: "mbp-2x",
+            appKitFrame: CGRect(x: 0, y: 0, width: 1728, height: 1117),
+            backingScaleFactor: 2.0,
+            isPrimary: true
+        )
+        // Vertically offset 1x external monitor to the right (top edge at y = 1117, bottom edge at y = 37)
+        let external1x = DesktopScreenDescriptor(
+            id: "ext-1x",
+            appKitFrame: CGRect(x: 1728, y: 37, width: 1920, height: 1080),
+            backingScaleFactor: 1.0
+        )
+        // Stacked 2x monitor directly above MacBook
+        let studioTop2x = DesktopScreenDescriptor(
+            id: "studio-top-2x",
+            appKitFrame: CGRect(x: 0, y: 1117, width: 2560, height: 1440),
+            backingScaleFactor: 2.0
+        )
+        let space = DesktopScreenSpace(screens: [macbook2x, external1x, studioTop2x])
+
+        // Walk across the horizontal 2x -> 1x seam at global AppKit y = 600
+        let beforeSeamPt = CGPoint(x: 1727.5, y: 600.0)
+        let onSeamPt = CGPoint(x: 1728.0, y: 600.0)
+        let afterSeamPt = CGPoint(x: 1728.5, y: 600.0)
+
+        let beforeTarget = space.resolveAmbientDragTarget(globalAppKitPt: beforeSeamPt, currentScreenID: macbook2x.id)!
+        let onTarget = space.resolveAmbientDragTarget(globalAppKitPt: onSeamPt, currentScreenID: macbook2x.id)!
+        let afterTarget = space.resolveAmbientDragTarget(globalAppKitPt: afterSeamPt, currentScreenID: external1x.id)!
+
+        XCTAssertEqual(beforeTarget.screen.id, macbook2x.id)
+        XCTAssertFalse(beforeTarget.didCrossDisplay)
+        XCTAssertEqual(onTarget.screen.id, external1x.id)
+        XCTAssertTrue(onTarget.didCrossDisplay)
+        XCTAssertEqual(onTarget.screen.backingScaleFactor, 1.0, accuracy: 0.001)
+        XCTAssertEqual(afterTarget.screen.id, external1x.id)
+        XCTAssertFalse(afterTarget.didCrossDisplay)
+
+        // Verify local flipped coordinates match exact global physical positions with ZERO jump across the seam
+        XCTAssertEqual(beforeTarget.localFlippedPoint.x, 1727.5, accuracy: 1e-6)
+        XCTAssertEqual(beforeTarget.localFlippedPoint.y, 517.0, accuracy: 1e-6) // 1117 - 600
+        XCTAssertEqual(onTarget.localFlippedPoint.x, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(onTarget.localFlippedPoint.y, 517.0, accuracy: 1e-6)     // (37 + 1080) - 600
+        XCTAssertEqual(afterTarget.localFlippedPoint.x, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(afterTarget.localFlippedPoint.y, 517.0, accuracy: 1e-6)
+
+        // Round-trip back to global AppKit must match exact global pointer coordinates
+        let backBefore = space.screenLocalFlippedToAppKit(beforeTarget.localFlippedPoint, on: beforeTarget.screen)
+        let backOn = space.screenLocalFlippedToAppKit(onTarget.localFlippedPoint, on: onTarget.screen)
+        XCTAssertEqual(backBefore.x, beforeSeamPt.x, accuracy: 1e-6)
+        XCTAssertEqual(backBefore.y, beforeSeamPt.y, accuracy: 1e-6)
+        XCTAssertEqual(backOn.x, onSeamPt.x, accuracy: 1e-6)
+        XCTAssertEqual(backOn.y, onSeamPt.y, accuracy: 1e-6)
+
+        // Walk across the vertical seam onto studioTop2x
+        let belowTopSeam = space.resolveAmbientDragTarget(globalAppKitPt: CGPoint(x: 400, y: 1116.5), currentScreenID: macbook2x.id)!
+        let aboveTopSeam = space.resolveAmbientDragTarget(globalAppKitPt: CGPoint(x: 400, y: 1117.5), currentScreenID: macbook2x.id)!
+        XCTAssertEqual(belowTopSeam.screen.id, macbook2x.id)
+        XCTAssertEqual(belowTopSeam.localFlippedPoint.y, 0.5, accuracy: 1e-6)       // top edge of mbp-2x
+        XCTAssertEqual(aboveTopSeam.screen.id, studioTop2x.id)
+        XCTAssertTrue(aboveTopSeam.didCrossDisplay)
+        XCTAssertEqual(aboveTopSeam.localFlippedPoint.y, 1439.5, accuracy: 1e-6)    // bottom edge of studio-top-2x
+
+        // Verify clamped anchor honors notch top safe area (e.g. 38pt MacBook notch)
+        let topNotchClamped = DesktopScreenSpace.clampedAmbientDragAnchor(
+            localFlippedPt: CGPoint(x: 864, y: 4),
+            viewportSize: macbook2x.appKitFrame.size,
+            capsuleSize: CGSize(width: 44, height: 44),
+            safeAreaTop: 38,
+            safeAreaBottom: 0
+        )
+        // minCenterY = max(16, 38 + 12) + 22 = 72pt -> 72 / 1117
+        XCTAssertEqual(topNotchClamped.y, 72.0 / 1117.0, accuracy: 1e-5)
+    }
+
+    func testCrossDisplayAmbientDragDropPersistsDisplayBWithoutClobberingDisplayA() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-cross-display-drag-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let prefURL = tmpDir.appendingPathComponent("preferences.json")
+
+        let state = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+
+        // Pre-existing saved positions on Display A and Display B
+        state.setActiveDisplayKey("display-A")
+        state.commitAmbientAnchor(normX: 0.22, normY: 0.34)
+        state.setActiveDisplayKey("display-B")
+        state.commitAmbientAnchor(normX: 0.88, normY: 0.82)
+        state.setActiveDisplayKey("display-A")
+        XCTAssertEqual(state.ambientAnchorNormX ?? -1, 0.22, accuracy: 1e-5)
+        XCTAssertEqual(state.ambientAnchorNormY ?? -1, 0.34, accuracy: 1e-5)
+
+        // Begin drag on Display A toward the right bezel
+        state.isDraggingAmbientCapsule = true
+        state.setLiveAmbientAnchor(normX: 0.97, normY: 0.52)
+        // Display A's saved position must NOT be overwritten mid-drag!
+        XCTAssertEqual(state.ambientOrbPositionsByDisplay["display-A"], AmbientAnchorPoint(x: 0.22, y: 0.34))
+
+        // Cross onto Display B: switching activeDisplayKey mid-drag must NOT snap back to Display B's old (0.88, 0.82)!
+        state.setLiveAmbientAnchor(normX: 0.02, normY: 0.52)
+        state.setActiveDisplayKey("display-B")
+        XCTAssertEqual(state.activeDisplayKey, "display-B")
+        XCTAssertEqual(state.ambientAnchorNormX ?? -1, 0.02, accuracy: 1e-5, "Active drag must preserve live cursor anchor instead of snapping to Display B's old saved anchor")
+        XCTAssertEqual(state.ambientAnchorNormY ?? -1, 0.52, accuracy: 1e-5)
+
+        // Continue dragging on Display B and drop at (0.15, 0.52)
+        state.setLiveAmbientAnchor(normX: 0.15, normY: 0.52)
+        state.isDraggingAmbientCapsule = false
+        state.setActiveDisplayKey("display-B", restoreSavedAnchor: false)
+        state.commitAmbientAnchor(normX: state.ambientAnchorNormX!, normY: state.ambientAnchorNormY!)
+        state.currentPreferences.save(to: prefURL)
+
+        // Reload preferences and verify Display B updated, lastAmbientDisplayKey persisted, and Display A intact
+        let loaded = AppPreferences.load(from: prefURL)
+        XCTAssertEqual(loaded.lastAmbientDisplayKey, "display-B")
+        XCTAssertEqual(loaded.ambientOrbPositionsByDisplay?["display-B"], AmbientAnchorPoint(x: 0.15, y: 0.52))
+        XCTAssertEqual(
+            loaded.ambientOrbPositionsByDisplay?["display-A"],
+            AmbientAnchorPoint(x: 0.22, y: 0.34),
+            "Dropping on Display B must never clobber Display A's saved position"
+        )
+
+        let restored = WorkspaceState(hostURL: URL(string: "http://localhost:4317")!, demoMode: false)
+        restored.applyPreferences(loaded, immediate: true)
+        XCTAssertEqual(restored.lastAmbientDisplayKey, "display-B")
+
+        // Verify SpaceSurfaceController display selection honors `lastAmbientDisplayKey` instead of snapping back to Display A
+        let screenA = DesktopScreenDescriptor(id: "display-A", appKitFrame: CGRect(x: 0, y: 0, width: 1728, height: 1117), backingScaleFactor: 2.0, isPrimary: true)
+        let screenB = DesktopScreenDescriptor(id: "display-B", appKitFrame: CGRect(x: 1728, y: 0, width: 2560, height: 1440), backingScaleFactor: 2.0)
+        let bothScreens = DesktopScreenSpace(screens: [screenA, screenB])
+        let chosen = bothScreens.preferredAmbientScreen(
+            lastAmbientDisplayKey: restored.lastAmbientDisplayKey,
+            pointerAppKitPt: CGPoint(x: 400, y: 400), // pointer is back on Display A!
+            currentScreenID: screenA.id
+        )
+        XCTAssertEqual(chosen?.id, "display-B", "Overlay must honor the user's chosen ambient display even when pointer moves back to Display A")
+
+        // If Display B is later disconnected, gracefully fall back to the screen under the pointer
+        let onlyScreenA = DesktopScreenSpace(screens: [screenA])
+        let fallback = onlyScreenA.preferredAmbientScreen(
+            lastAmbientDisplayKey: restored.lastAmbientDisplayKey,
+            pointerAppKitPt: CGPoint(x: 400, y: 400),
+            currentScreenID: screenA.id
+        )
+        XCTAssertEqual(fallback?.id, "display-A")
+    }
 }
