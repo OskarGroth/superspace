@@ -67,6 +67,22 @@ public enum WorkDetailView {
             || !item.links.isEmpty
     }
 
+    /// True if EITHER the displayed `item` OR the authoritative un-overridden host snapshot
+    /// reports unmet `blockingDependencies` — ensuring unconfirmed optimistic local blocker
+    /// completions can NEVER unlock Goal launch, Resume Goal, or Continue +5 before host confirmation.
+    public static func hasAuthoritativeBlockingDependencies(
+        for item: FlowWorkItemModel,
+        in state: WorkspaceState
+    ) -> Bool {
+        if !(item.blockingDependencies ?? []).isEmpty { return true }
+        if let snap = state.effectiveFlowSnapshot,
+           let raw = state.findRawWorkItem(id: item.id, in: snap),
+           !(raw.blockingDependencies ?? []).isEmpty {
+            return true
+        }
+        return false
+    }
+
     public static func statusLabel(for item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> String {
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
@@ -1028,7 +1044,7 @@ public enum WorkDetailView {
 
         var actions: [DetailAction] = []
         let isRunning = item.working || item.derivedState.lowercased() == "working"
-        let hasBlockingDeps = !(item.blockingDependencies ?? []).isEmpty
+        let hasBlockingDeps = hasAuthoritativeBlockingDependencies(for: item, in: state)
         // Only treat an item as having an existing delegatable thread when `delegateThread` is explicitly claimed
         // (never suppress worktree creation merely because `sessionId != nil` without `delegateThread`!).
         let hasExistingDelegate = (item.delegateThread?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
@@ -1349,9 +1365,9 @@ public enum WorkDetailView {
 
         let goalId = item.goalId ?? ""
         let gs = item.goalStatus?.lowercased() ?? ""
-        let hasBlockingDeps = !blockingDeps.isEmpty
+        let hasBlockingDeps = hasAuthoritativeBlockingDependencies(for: item, in: state)
         let hasBlockedResumableGoal = hasBlockingDeps && !goalId.isEmpty && (item.goalCanResume == true || gs == "exhausted" || gs == "needs_human" || gs == "paused")
-        // Blocked Goals MUST NOT offer Resume Goal or Continue +5 while unmet blocking dependencies remain!
+        // Blocked Goals MUST NOT offer Resume Goal or Continue +5 while unmet blocking dependencies remain (including unconfirmed optimistic completions)!
         let canResumeGoal = !hasBlockingDeps && !goalId.isEmpty && item.goalRevision != nil && (gs == "needs_human" || gs == "paused")
         let canExtendGoal = !hasBlockingDeps && !goalId.isEmpty && item.goalRevision != nil && (item.goalCanResume == true || gs == "exhausted" || gs == "needs_human" || gs == "paused")
 

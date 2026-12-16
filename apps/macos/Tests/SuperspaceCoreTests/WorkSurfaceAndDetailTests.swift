@@ -3131,5 +3131,64 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
             ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.toggleCompletedSubItems(workId: "w-long-ms")) }),
             "Narrow desktop rows must NEVER drop the clickable completed-milestone expand/collapse pill"
         )
+
+        // Pass-2 P1: Optimistically marking a blocker `done` clears displayed `blockingDependencies`,
+        // but Goal launch / Resume Goal / Continue +5 MUST stay gated on the authoritative host snapshot until confirmed!
+        let blockerItem = FlowWorkItemModel(id: "w-opt-blocker", projectName: "superspace", title: "Blocker", status: "active", derivedState: "active", revision: 1)
+        let dependentGoal = FlowWorkItemModel(
+            id: "w-opt-dep-goal",
+            projectName: "superspace",
+            title: "Dependent paused Goal",
+            status: "blocked",
+            derivedState: "blocked",
+            stuck: true,
+            blockingDependencies: [FlowWorkBlockingDependencyModel(id: "w-opt-blocker", title: "Blocker", status: "active")],
+            sessionId: "sess-opt-dep",
+            goalId: "goal-opt-dep",
+            goalRevision: 2,
+            goalStatus: "needs_human",
+            goalCanResume: true,
+            revision: 3
+        )
+        let optDepState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let optDepCtrl = WorkspaceController(state: optDepState)
+        optDepState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: [blockerItem, dependentGoal]))
+        // Simulate unconfirmed local optimistic Mark Done on the blocker
+        optDepState.optimisticWorkOverridesById["w-opt-blocker"] = WorkspaceState.OptimisticWorkOverride(
+            status: "done",
+            derivedState: "done",
+            snoozeUntilMs: nil,
+            archived: false,
+            baseRevision: 1,
+            seq: 1
+        )
+        let displayedDependent = try XCTUnwrap(optDepState.findWorkItem(id: "w-opt-dep-goal", in: optDepState.effectiveFlowSnapshot!))
+        XCTAssertNil(displayedDependent.blockingDependencies, "Optimistic override clears displayed dependency whisper")
+        XCTAssertTrue(
+            WorkDetailView.hasAuthoritativeBlockingDependencies(for: displayedDependent, in: optDepState),
+            "Authoritative host snapshot still reports unmet blockingDependencies before host confirms"
+        )
+        optDepCtrl.handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: displayedDependent.id, createWorktree: true)))
+        XCTAssertFalse(optDepState.goalLauncherSheet.isOpen, "Unconfirmed optimistic blocker completion must NOT unlock Start Goal")
+
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        WorkDetailView.render(
+            ctx: ctx,
+            state: optDepState,
+            item: displayedDependent,
+            x: 24,
+            bodyTopY: 40,
+            width: 780,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 1800, 2400),
+            hitClipRect: CGRect(x: 0, y: 0, width: 900, height: 1200),
+            canHit: true,
+            isCompactPhone: false
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .resumeFlowGoal = $0.action { return true }; return false }), "Optimistic blocker completion must NOT unlock Resume Goal before host confirms")
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .continueFlowGoal = $0.action { return true }; return false }), "Optimistic blocker completion must NOT unlock Continue +5 before host confirms")
     }
 }

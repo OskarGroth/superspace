@@ -3731,7 +3731,7 @@ public final class WorkspaceController {
         case .openGoalLauncherForWork(let workId, let createWorktree):
             guard let snap = state.effectiveFlowSnapshot,
                   let item = state.findWorkItem(id: workId, in: snap) else { return }
-            if !(item.blockingDependencies ?? []).isEmpty {
+            if WorkDetailView.hasAuthoritativeBlockingDependencies(for: item, in: state) {
                 state.composerStatusNote = "Resolve blocking dependencies before starting a Goal"
                 state.composerStatusExpiry = state.elapsedTime + 2.6
                 state.markDirty()
