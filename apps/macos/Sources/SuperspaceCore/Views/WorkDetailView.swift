@@ -240,7 +240,7 @@ public enum WorkDetailView {
             return WorkSurfaceView.quietReadableInk(pal: pal)
         }()
         let metaColor: SIMD4<Float> = {
-            if glyphSpec.isAmber { return mixColor(SIMD4<Float>(0.98, 0.76, 0.42, 0.96), pal.warnAmber, pal.light) }
+            if glyphSpec.isAmber { return WorkSurfaceView.needsYouAmberInk(pal: pal) }
             if glyphSpec.isStuckCoral { return WorkSurfaceView.stuckCoralColor(pal: pal) }
             return WorkSurfaceView.quietReadableInk(pal: pal)
         }()
@@ -1029,11 +1029,12 @@ public enum WorkDetailView {
         var actions: [DetailAction] = []
         let isRunning = item.working || item.derivedState.lowercased() == "working"
         let hasBlockingDeps = !(item.blockingDependencies ?? []).isEmpty
+        // Only treat an item as having an existing delegatable thread when `delegateThread` is explicitly claimed
+        // (never suppress worktree creation merely because `sessionId != nil` without `delegateThread`!).
         let hasExistingDelegate = (item.delegateThread?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            || (item.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         let goalId = item.goalId ?? ""
         let gs = item.goalStatus?.lowercased() ?? ""
-        let canResumeGoal = !goalId.isEmpty && item.goalRevision != nil && (gs == "needs_human" || gs == "paused")
+        let canResumeGoal = !hasBlockingDeps && !goalId.isEmpty && item.goalRevision != nil && (gs == "needs_human" || gs == "paused")
 
         if !isTerminal && !isRunning && item.hasUnlandedWorktree == true, let sid = item.sessionId, !sid.isEmpty {
             actions.append(DetailAction(
@@ -1348,8 +1349,11 @@ public enum WorkDetailView {
 
         let goalId = item.goalId ?? ""
         let gs = item.goalStatus?.lowercased() ?? ""
-        let canResumeGoal = !goalId.isEmpty && item.goalRevision != nil && (gs == "needs_human" || gs == "paused")
-        let canExtendGoal = !goalId.isEmpty && item.goalRevision != nil && (item.goalCanResume == true || gs == "exhausted" || gs == "needs_human" || gs == "paused")
+        let hasBlockingDeps = !blockingDeps.isEmpty
+        let hasBlockedResumableGoal = hasBlockingDeps && !goalId.isEmpty && (item.goalCanResume == true || gs == "exhausted" || gs == "needs_human" || gs == "paused")
+        // Blocked Goals MUST NOT offer Resume Goal or Continue +5 while unmet blocking dependencies remain!
+        let canResumeGoal = !hasBlockingDeps && !goalId.isEmpty && item.goalRevision != nil && (gs == "needs_human" || gs == "paused")
+        let canExtendGoal = !hasBlockingDeps && !goalId.isEmpty && item.goalRevision != nil && (item.goalCanResume == true || gs == "exhausted" || gs == "needs_human" || gs == "paused")
 
         struct BlockerAction {
             let label: String
@@ -1386,6 +1390,7 @@ public enum WorkDetailView {
         // Pre-measure clickable `Waiting on` dependency links when present
         let depRowH: Float = isCompactPhone ? 44 : 28
         let depSectionH: Float = blockingDeps.isEmpty ? 0 : (10 + 18 + Float(blockingDeps.count) * depRowH)
+        let blockedGoalHintH: Float = hasBlockedResumableGoal ? 22 : 0
 
         // Pre-measure wrapped rows so narrow slots (down to 200pt) NEVER clip blocker actions!
         let btnVisualH: Float = isCompactPhone ? 38 : 28
@@ -1405,7 +1410,7 @@ public enum WorkDetailView {
             ? (10 + Float(btnRows) * btnHitH + Float(max(0, btnRows - 1)) * rowGap)
             : 0
 
-        let cardH: Float = 24 + Float(max(1, lines.count)) * 18.0 + depSectionH + actionsTotalH
+        let cardH: Float = 24 + Float(max(1, lines.count)) * 18.0 + depSectionH + blockedGoalHintH + actionsTotalH
         UIPrimitives.drawSettingsGroup(ctx: ctx, x: x, y: cy, w: width, h: cardH, radius: 12, opacity: alpha, clipPx: clipPx)
 
         // Semantic dot: amber strictly for human needs_you, muted coral strictly for agent stuck, calm monochrome for snoozed/paused
@@ -1479,6 +1484,29 @@ public enum WorkDetailView {
                 }
                 ty += depRowH
             }
+        }
+
+        if hasBlockedResumableGoal {
+            ty += 6
+            let hintText = "Waiting on dependencies before resuming"
+            let fitHint = atlas.truncateSingleLine(text: hintText, role: .regular, sizePt: 11.4, maxWidthPt: CGFloat(innerW))
+            ctx.drawLine(
+                fitHint,
+                x: x + padX,
+                y: ty,
+                role: .regular,
+                sizePt: 11.4,
+                color: WorkSurfaceView.quietReadableInk(pal: pal),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            ctx.addAXStaticText(
+                id: "work-detail:blocked-goal-hint:\(item.id)",
+                region: .slot,
+                text: hintText,
+                rectPt: CGRect(x: CGFloat(x + padX), y: CGFloat(ty), width: CGFloat(innerW), height: 16)
+            )
+            ty += 16
         }
 
         if !blockerActions.isEmpty {
@@ -1575,7 +1603,7 @@ public enum WorkDetailView {
                 let sw = Float(atlas.measureWidth(text: s, role: .medium, sizePt: sigFontPt))
                 let sigColor: SIMD4<Float> = {
                     if g.isStuckCoral { return WorkSurfaceView.stuckCoralColor(pal: pal) }
-                    if g.isAmber && s == "Waiting" { return mixColor(SIMD4<Float>(0.98, 0.76, 0.42, 0.96), pal.warnAmber, pal.light) }
+                    if g.isAmber && s == "Waiting" { return WorkSurfaceView.needsYouAmberInk(pal: pal) }
                     if s == "Verified" { return mixColor(SIMD4<Float>(0.42, 0.88, 0.64, 0.94), pal.goodGreen, pal.light) }
                     return WorkSurfaceView.quietReadableInk(pal: pal)
                 }()

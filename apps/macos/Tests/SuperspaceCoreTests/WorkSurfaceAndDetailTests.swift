@@ -2861,4 +2861,275 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         XCTAssertEqual(desktopPeekDiffs.count, 1)
         XCTAssertTrue(desktopExtraOpenDiffs.isEmpty, "Desktop diff proof rows must show ONE clear Peek action without redundant Open Diffs fork")
     }
+
+    func testPR54AstraAuditAllFourteenRegressions() throws {
+        let now: Double = 1_760_000_900_000
+        let hostURL = URL(string: "http://127.0.0.1:4317")!
+
+        // P1 #3 & P2 #11: Host switch clears newSessionSheet.folders + explicit repo path; removed explicit repo falls back cleanly
+        let hostState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        hostState.newSessionSheet.folders = ["/Users/hostA/secret-repo"]
+        hostState.workQuickCaptureRepoPath = "/Users/hostA/secret-repo"
+        XCTAssertEqual(hostState.resolvedQuickCaptureRepo()?.path, "/Users/hostA/secret-repo")
+        hostState.resetWorkStateForHostSwitch()
+        XCTAssertTrue(hostState.newSessionSheet.folders.isEmpty, "Host switch must clear newSessionSheet.folders to prevent cross-host path leakage")
+        XCTAssertNil(hostState.workQuickCaptureRepoPath)
+        XCTAssertTrue(hostState.quickCaptureRepoOptions().isEmpty)
+
+        // P2 #11: Removed explicit repo falls back immediately to valid host option & prunes on applyFlowSnapshot
+        hostState.startOptions = StartOptionsModel(folders: ["/Users/hostB/alpha", "/Users/hostB/beta"], backends: [])
+        hostState.workQuickCaptureRepoPath = "/Users/hostB/deleted-repo"
+        XCTAssertEqual(hostState.resolvedQuickCaptureRepo()?.path, "/Users/hostB/alpha")
+        hostState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: []))
+        XCTAssertNil(hostState.workQuickCaptureRepoPath, "Stale removed explicit repo must be pruned cleanly on snapshot refresh")
+
+        // P2 #5: Deep >8-segment duplicate basenames disambiguate cleanly without capping at 8 segments
+        let deepA = "/orgA/s1/s2/s3/s4/s5/s6/s7/s8/s9/app"
+        let deepB = "/orgB/s1/s2/s3/s4/s5/s6/s7/s8/s9/app"
+        let deepLabels = WorkspaceState.disambiguatedProjectLabels(keysAndBaseNames: [
+            (key: deepA, baseName: "app"),
+            (key: deepB, baseName: "app")
+        ])
+        XCTAssertNotEqual(deepLabels[deepA], deepLabels[deepB], "Deep colliding paths (>8 segments) must produce genuinely unique labels")
+        XCTAssertTrue(deepLabels[deepA]?.contains("orgA") == true)
+        XCTAssertTrue(deepLabels[deepB]?.contains("orgB") == true)
+
+        // P2 #6: Cross-project child nested under visible parent aligns rollup/exceptions/backends with parent's rendered section!
+        let crossChild = FlowWorkItemModel(
+            id: "w-cross-child",
+            projectKey: "/Users/oskar/child-only-repo",
+            projectName: "child-only-repo",
+            parentId: "w-cross-parent",
+            title: "Child running in other repo",
+            status: "blocked",
+            derivedState: "blocked",
+            working: true,
+            activeBackends: ["codex"],
+            stuck: true,
+            stuckReason: "Check failed",
+            revision: 1,
+            updatedAt: now
+        )
+        let crossParent = FlowWorkItemModel(
+            id: "w-cross-parent",
+            projectKey: "/Users/oskar/parent-repo",
+            projectName: "parent-repo",
+            title: "Parent task",
+            status: "active",
+            derivedState: "active",
+            revision: 1,
+            updatedAt: now,
+            subItems: [crossChild]
+        )
+        let crossState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        crossState.workGroupingMode = .project
+        let crossLayout = crossState.buildWorkProjectionLayout(in: FlowSnapshotModel(generatedAt: now, workItems: [crossParent]))
+        XCTAssertEqual(crossLayout.groups.map(\.title), ["parent-repo"])
+        XCTAssertEqual(crossLayout.groups[0].projectAltitude?.totalCount, 1)
+        XCTAssertEqual(crossLayout.groups[0].projectAltitude?.stuckCount, 1)
+        XCTAssertEqual(crossLayout.groups[0].projectAltitude?.activeBackends, ["codex"])
+
+        // P1 #4: `sessionId != nil` WITHOUT `delegateThread` MUST NOT suppress worktree creation!
+        let sessionOnlyItem = FlowWorkItemModel(
+            id: "w-sess-only",
+            projectName: "superspace",
+            title: "Linked session without delegate thread",
+            status: "active",
+            derivedState: "active",
+            sessionId: "sess-linked-1",
+            delegateThread: nil,
+            revision: 2
+        )
+        let delegateItem = FlowWorkItemModel(
+            id: "w-with-delegate",
+            projectName: "superspace",
+            title: "Claimed delegate thread",
+            status: "active",
+            derivedState: "active",
+            sessionId: "sess-del-1",
+            delegateThread: "sess-del-1",
+            revision: 2
+        )
+        let p4State = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let p4Ctrl = WorkspaceController(state: p4State)
+        p4State.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: [sessionOnlyItem, delegateItem]))
+        p4Ctrl.handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: sessionOnlyItem.id, createWorktree: true)))
+        XCTAssertTrue(p4State.goalLauncherSheet.isOpen)
+        XCTAssertTrue(p4State.goalLauncherSheet.targetWorkCreateWorktree, "sessionId without delegateThread must NOT suppress worktree")
+        p4State.goalLauncherSheet.isOpen = false
+        p4Ctrl.handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: delegateItem.id, createWorktree: true)))
+        XCTAssertTrue(p4State.goalLauncherSheet.isOpen)
+        XCTAssertFalse(p4State.goalLauncherSheet.targetWorkCreateWorktree, "Explicit delegateThread should target existing thread (createWorktree: false)")
+        p4State.goalLauncherSheet.isOpen = false
+
+        // P2 #10: Quick Capture repo pill action reports isQuickCaptureAction == true while normal project collapse does not
+        XCTAssertTrue(WorkSurfaceHitAction.cycleQuickCaptureRepo.isQuickCaptureAction)
+        XCTAssertFalse(WorkSurfaceHitAction.toggleProjectCollapsed("superspace").isQuickCaptureAction)
+
+        // P2 #9: J/K navigation clears prior keyboard focus on a toggle so Return/Space act on the newly selected row
+        let navState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let navCtrl = WorkspaceController(state: navState)
+        navState.companionSlots = [.flow]
+        navState.flowDisplayMode = .work
+        navState.applyFlowSnapshot(makeWorkAltitudeSnapshot())
+        navState.keyboardFocusTarget = .control("work:completed-subs:w-alt-ready")
+        XCTAssertTrue(navCtrl.handleFlowKeyCommand(.nextItem))
+        XCTAssertNil(navState.keyboardFocusTarget, "J/K navigation must clear stale keyboard focus on milestone/running toggles")
+
+        // P2 #12: Work Detail back-stack A -> B -> A skips self-entry cleanly (never a dead click!)
+        let backState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let backCtrl = WorkspaceController(state: backState)
+        backState.companionSlots = [.flow]
+        backState.flowDisplayMode = .work
+        let itemA = FlowWorkItemModel(id: "w-loop-a", projectName: "superspace", title: "Item A", status: "active", derivedState: "active", revision: 1)
+        let itemB = FlowWorkItemModel(id: "w-loop-b", projectName: "superspace", title: "Item B", status: "active", derivedState: "active", revision: 1)
+        backState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: [itemA, itemB]))
+        backCtrl.openWorkDetail(workId: "w-loop-a")
+        backCtrl.openWorkDetail(workId: "w-loop-b")
+        backCtrl.openWorkDetail(workId: "w-loop-a")
+        // Now suppose item B disappeared from snapshot while stack holds ["w-loop-a", "w-loop-b"] and active is "w-loop-a"
+        backState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now + 10, workItems: [itemA]))
+        backCtrl.closeWorkDetail()
+        XCTAssertNil(backState.activeWorkDetailId, "Back on A->B->A when B vanished must skip self-entry A and unwind cleanly to Work list")
+
+        // P2 #14: Light Opal WCAG AA contrast >= 4.5:1 on amber Waiting ink, selected row secondary ink, and Quick Capture repo pill ink
+        func lin(_ c: Float) -> Float { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+        func lum(_ rgb: SIMD3<Float>) -> Float { 0.2126 * lin(rgb.x) + 0.7152 * lin(rgb.y) + 0.0722 * lin(rgb.z) }
+        func ratio(_ fg: SIMD4<Float>, over bg: SIMD3<Float>) -> Float {
+            let a = max(0, min(1, fg.w))
+            let b = SIMD3<Float>(fg.x * a + bg.x * (1 - a), fg.y * a + bg.y * (1 - a), fg.z * a + bg.z * (1 - a))
+            let l1 = lum(b), l2 = lum(bg)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+        let lightPal = ThemePalette.resolve(lightMode: 1)
+        let darkPal = ThemePalette.resolve(lightMode: 0)
+        let lightCanvas = SIMD3<Float>(0.955, 0.957, 0.965)
+        let lightSelectedBg = SIMD3<Float>(0.891, 0.893, 0.901)
+        let lightRepoPillBg = SIMD3<Float>(0.904, 0.906, 0.914)
+        let darkCanvas = SIMD3<Float>(0.055, 0.055, 0.062)
+
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.needsYouAmberInk(pal: lightPal), over: lightCanvas), 4.5)
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.needsYouAmberInk(pal: lightPal), over: lightSelectedBg), 4.5)
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.needsYouAmberInk(pal: darkPal), over: darkCanvas), 4.5)
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.selectedRowSecondaryInk(pal: lightPal), over: lightSelectedBg), 4.5)
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.quietReadableInk(pal: lightPal), over: lightRepoPillBg), 4.5)
+
+        // GPU render regressions: P1 #1 (blocked Goal hides Resume + Continue +5), P2 #7 (44pt compact milestone below 2-line title), P2 #8 (narrow desktop keeps milestone pill)
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+
+        // P1 #1: Blocked resumable Goal MUST NOT emit resumeFlowGoal or continueFlowGoal, and MUST show calm hint
+        let blockedGoalItem = FlowWorkItemModel(
+            id: "w-blk-goal",
+            projectName: "superspace",
+            title: "Blocked Goal awaiting dependency",
+            status: "blocked",
+            derivedState: "blocked",
+            stuck: true,
+            stuckReason: "Blocked by dependency",
+            blockingDependencies: [FlowWorkBlockingDependencyModel(id: "w-dep-1", title: "Schema migration", status: "active")],
+            sessionId: "sess-blk-goal",
+            goalId: "goal-blk-1",
+            goalRevision: 3,
+            goalStatus: "needs_human",
+            goalCanResume: true,
+            revision: 4
+        )
+        let bgState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        bgState.isCompactPhoneLayout = true
+        bgState.supportsLocalDesktopPreviews = false
+        bgState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: [blockedGoalItem]))
+        ctx.beginFrame(scale: 3.0, light: 1.0)
+        WorkDetailView.render(
+            ctx: ctx,
+            state: bgState,
+            item: blockedGoalItem,
+            x: 14,
+            bodyTopY: 16,
+            width: 362,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 1170, 3000),
+            hitClipRect: CGRect(x: 0, y: 0, width: 390, height: 1200),
+            canHit: true,
+            isCompactPhone: true
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .resumeFlowGoal = $0.action { return true }; return false }), "Blocked Goal must NOT expose Resume Goal")
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .continueFlowGoal = $0.action { return true }; return false }), "Blocked Goal must NOT expose Continue +5")
+        XCTAssertTrue(ctx.axStaticTexts.contains(where: { $0.text == "Waiting on dependencies before resuming" }))
+
+        // P2 #7 & P2 #8: Completed milestone with long 2-line title on compact phone (no title overlap!) AND narrow 260pt desktop (pill still present!)
+        let longMilestone = FlowWorkItemModel(
+            id: "w-long-ms",
+            projectName: "superspace",
+            title: "Eliminate Dual-Kawase shader banding across Dark Obsidian and Light Opal Retina displays",
+            status: "review",
+            derivedState: "review",
+            verified: true,
+            revision: 3,
+            subItems: [
+                FlowWorkItemModel(id: "w-ms-1", projectName: "superspace", parentId: "w-long-ms", title: "Sub 1", status: "done", derivedState: "done"),
+                FlowWorkItemModel(id: "w-ms-2", projectName: "superspace", parentId: "w-long-ms", title: "Sub 2", status: "done", derivedState: "done")
+            ]
+        )
+        let msSnap = FlowSnapshotModel(generatedAt: now, workItems: [longMilestone])
+        let msState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        msState.isCompactPhoneLayout = true
+        msState.supportsLocalDesktopPreviews = false
+        msState.applyFlowSnapshot(msSnap)
+
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 3.0, light: 0.0)
+        WorkSurfaceView.render(
+            ctx: ctx,
+            state: msState,
+            snapshot: msSnap,
+            x: 14,
+            bodyTopY: 44,
+            bodyH: 700,
+            width: 362,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 1170, 2532),
+            hitClipRect: CGRect(x: 0, y: 0, width: 390, height: 844),
+            canHit: true,
+            isCompactPhone: true
+        )
+        let msRowFrame = try XCTUnwrap(msState.workRowFramesById["w-long-ms"])
+        let compactPillHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleCompletedSubItems(workId: "w-long-ms")) }))
+        let expectedTitleBottomY = 44.0 + Double(msRowFrame.minY) + 10.0 + 2.0 * 18.5
+        XCTAssertGreaterThanOrEqual(compactPillHit.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(compactPillHit.rectPt.minY, expectedTitleBottomY + 1.5, "Compact 44pt milestone pill must sit strictly below 2-line title bottom")
+
+        // P2 #8: Narrow 260pt desktop slot still emits clickable `▸ 2/2 ✓` pill!
+        msState.isCompactPhoneLayout = false
+        msState.supportsLocalDesktopPreviews = true
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        WorkSurfaceView.render(
+            ctx: ctx,
+            state: msState,
+            snapshot: msSnap,
+            x: 12,
+            bodyTopY: 44,
+            bodyH: 600,
+            width: 260,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 600, 1400),
+            hitClipRect: CGRect(x: 0, y: 0, width: 300, height: 700),
+            canHit: true,
+            isCompactPhone: false
+        )
+        XCTAssertTrue(
+            ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.toggleCompletedSubItems(workId: "w-long-ms")) }),
+            "Narrow desktop rows must NEVER drop the clickable completed-milestone expand/collapse pill"
+        )
+    }
 }

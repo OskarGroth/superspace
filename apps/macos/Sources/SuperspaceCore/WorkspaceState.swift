@@ -1892,6 +1892,21 @@ public enum WorkSurfaceHitAction: Equatable, Sendable {
         }
     }
 
+    /// True for Quick Capture actions that should preserve keyboard focus while editing the capture bar.
+    public var isQuickCaptureAction: Bool {
+        switch self {
+        case .focusQuickCapture,
+             .toggleQuickCaptureStartGoal,
+             .toggleQuickCaptureWorktree,
+             .submitQuickCapture:
+            return true
+        case .toggleProjectCollapsed(let token):
+            return token == Self.quickCaptureCycleRepoToken
+        default:
+            return false
+        }
+    }
+
     /// Namespaced helper tokens carried over `.toggleProjectCollapsed` so `KeyboardFocusNavigation`
     /// gets unique focus keys without introducing new top-level `HitAction` cases.
     public static let quickCaptureCycleRepoToken: String = "__ss_quick_capture_cycle_repo__"
@@ -3388,6 +3403,9 @@ public final class WorkspaceState: @unchecked Sendable {
         workQuickCaptureCreateWorktree = false
         workQuickCaptureRepoPath = nil
         workQuickCaptureSubmitting = false
+        newSessionSheet.folders = []
+        newSessionSheet.selectedFolderIndex = 0
+        newSessionSheet.folderHighlightIndex = 0
         pendingQuickCaptureOperationId = nil
         pendingQuickCaptureSignature = nil
         workQuickCaptureError = nil
@@ -7174,12 +7192,15 @@ public final class WorkspaceState: @unchecked Sendable {
                 }
                 continue
             }
-            // Start with 2 path segments (`parent/base`) and widen until every colliding key is unique.
+            // Start with 2 path segments (`parent/base`) and walk all the way up until every colliding key is unique,
+            // falling back to the full canonical key if any collision remains.
+            let maxSegments = collidingKeys.map { $0.split(separator: "/").count }.max() ?? 2
             var depth = 2
             var resolved: [String: String] = [:]
-            while depth <= 8 {
+            var allUnique = false
+            while depth <= max(2, maxSegments) {
                 var seen = Set<String>()
-                var allUnique = true
+                allUnique = true
                 resolved.removeAll(keepingCapacity: true)
                 for key in collidingKeys {
                     let comps = key.split(separator: "/").map(String.init)
@@ -7197,6 +7218,18 @@ public final class WorkspaceState: @unchecked Sendable {
                 }
                 if allUnique { break }
                 depth += 1
+            }
+            if !allUnique {
+                // Disambiguate any still-colliding labels with their full canonical key.
+                var counts: [String: Int] = [:]
+                for v in resolved.values {
+                    counts[v.lowercased(), default: 0] += 1
+                }
+                for key in collidingKeys {
+                    if let cur = resolved[key], (counts[cur.lowercased()] ?? 0) > 1 {
+                        resolved[key] = key
+                    }
+                }
             }
             for (k, v) in resolved {
                 result[k] = v
@@ -7253,15 +7286,15 @@ public final class WorkspaceState: @unchecked Sendable {
         }
     }
 
-    /// Resolves the active Quick Capture target repository (explicit user choice, else active session repo, else first known repo).
+    /// Resolves the active Quick Capture target repository (explicit user choice if still present in host options,
+    /// else active session repo, else first known repo). Never gets stuck on a removed repository.
     public func resolvedQuickCaptureRepo(in snapshot: FlowSnapshotModel? = nil) -> QuickCaptureRepoOption? {
         let options = quickCaptureRepoOptions(in: snapshot)
         if let explicit = workQuickCaptureRepoPath.map(Self.normalizedCanonicalPath), !explicit.isEmpty {
             if let match = options.first(where: { $0.path == explicit }) {
                 return match
             }
-            let last = (explicit as NSString).lastPathComponent
-            return QuickCaptureRepoOption(path: explicit, label: last.isEmpty ? explicit : last)
+            // Stale explicit path no longer exists in known host options; fall through cleanly to active/first option.
         }
         if let rawCwd = activeSession?.cwd {
             let activeCwd = Self.normalizedCanonicalPath(rawCwd)
@@ -7611,17 +7644,23 @@ public final class WorkspaceState: @unchecked Sendable {
                 }
             }
 
-            // Collect canonical `(projectKey, baseName)` pairs across all items & sub-items for duplicate basename disambiguation
+            // Collect canonical `(projectKey, baseName)` pairs for all rendered project sections
             var keyBasePairs: [(key: String, baseName: String)] = []
             for item in allItems {
-                keyBasePairs.append((
-                    key: Self.canonicalWorkProjectKey(for: item),
-                    baseName: Self.workProjectBaseName(for: item)
-                ))
-                for sub in item.subItems {
+                let isPromotedOnlyParent = item.archivedAt != nil
+                    || item.status.lowercased() == "canceled"
+                    || (Self.isTerminalWorkItem(item) && !workShowDone)
+                if isPromotedOnlyParent {
+                    for sub in item.subItems where sub.archivedAt == nil && !Self.isTerminalWorkItem(sub) {
+                        keyBasePairs.append((
+                            key: Self.canonicalWorkProjectKey(for: sub, fallback: item),
+                            baseName: Self.workProjectBaseName(for: sub, fallback: item)
+                        ))
+                    }
+                } else {
                     keyBasePairs.append((
-                        key: Self.canonicalWorkProjectKey(for: sub, fallback: item),
-                        baseName: Self.workProjectBaseName(for: sub, fallback: item)
+                        key: Self.canonicalWorkProjectKey(for: item),
+                        baseName: Self.workProjectBaseName(for: item)
                     ))
                 }
             }
@@ -7631,7 +7670,8 @@ public final class WorkspaceState: @unchecked Sendable {
             for item in allItems {
                 let validSubs = item.subItems.filter { $0.archivedAt == nil && $0.status.lowercased() != "canceled" }
                 if item.archivedAt != nil || item.status.lowercased() == "canceled" {
-                    for sub in validSubs {
+                    // Canceled/archived parents hide themselves and promote open children to top-level under each child's own project.
+                    for sub in validSubs where !Self.isTerminalWorkItem(sub) {
                         let subKey = Self.canonicalWorkProjectKey(for: sub, fallback: item)
                         var subBuilder = altitudeByProjectKey[subKey] ?? ProjectRollupBuilder()
                         subBuilder.recordPresenceAndExceptions(sub, refNowMs: refNowMs)
@@ -7643,21 +7683,38 @@ public final class WorkspaceState: @unchecked Sendable {
                     }
                     continue
                 }
-                let key = Self.canonicalWorkProjectKey(for: item)
-                var builder = altitudeByProjectKey[key] ?? ProjectRollupBuilder()
-                builder.recordPresenceAndExceptions(item, refNowMs: refNowMs)
-                if !validSubs.isEmpty {
-                    altitudeByProjectKey[key] = builder
+                if Self.isTerminalWorkItem(item) && !workShowDone && !validSubs.isEmpty {
+                    // Terminal parent hidden while Show Done is OFF: count promoted open children under their own project
+                    // and done children under parent's project so rollups always match rendered sections.
+                    let parentKey = Self.canonicalWorkProjectKey(for: item)
                     for sub in validSubs {
-                        let subKey = Self.canonicalWorkProjectKey(for: sub, fallback: item)
-                        var subBuilder = altitudeByProjectKey[subKey] ?? ProjectRollupBuilder()
+                        let targetKey = Self.isTerminalWorkItem(sub)
+                            ? parentKey
+                            : Self.canonicalWorkProjectKey(for: sub, fallback: item)
+                        var subBuilder = altitudeByProjectKey[targetKey] ?? ProjectRollupBuilder()
                         subBuilder.recordPresenceAndExceptions(sub, refNowMs: refNowMs)
                         if subBuilder.countedLeafIds.insert(sub.id).inserted {
                             subBuilder.totalCount += 1
                             if sub.status.lowercased() == "done" { subBuilder.doneCount += 1 }
                         }
-                        altitudeByProjectKey[subKey] = subBuilder
+                        altitudeByProjectKey[targetKey] = subBuilder
                     }
+                    continue
+                }
+                // Visible parent: attribute both the parent and its nested children strictly to the parent's project
+                // section (where those children actually render!) so rollups, backends, and exceptions always reconcile 1:1.
+                let key = Self.canonicalWorkProjectKey(for: item)
+                var builder = altitudeByProjectKey[key] ?? ProjectRollupBuilder()
+                builder.recordPresenceAndExceptions(item, refNowMs: refNowMs)
+                if !validSubs.isEmpty {
+                    for sub in validSubs {
+                        builder.recordPresenceAndExceptions(sub, refNowMs: refNowMs)
+                        if builder.countedLeafIds.insert(sub.id).inserted {
+                            builder.totalCount += 1
+                            if sub.status.lowercased() == "done" { builder.doneCount += 1 }
+                        }
+                    }
+                    altitudeByProjectKey[key] = builder
                 } else {
                     if builder.countedLeafIds.insert(item.id).inserted {
                         builder.totalCount += 1
@@ -7847,6 +7904,14 @@ public final class WorkspaceState: @unchecked Sendable {
             let distinct = next.digest?.distinctProjects ?? []
             if distinct.count <= 1 || !distinct.contains(selProject) {
                 flowSelectedProjectFilter = nil
+            }
+        }
+
+        // Prune stale explicit Quick Capture repo path if it no longer exists in this host's known repos.
+        if let explicit = workQuickCaptureRepoPath.map(Self.normalizedCanonicalPath), !explicit.isEmpty {
+            let validPaths = Set(quickCaptureRepoOptions(in: next).map(\.path))
+            if !validPaths.contains(explicit) {
+                workQuickCaptureRepoPath = nil
             }
         }
 

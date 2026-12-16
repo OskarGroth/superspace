@@ -3661,6 +3661,11 @@ public final class WorkspaceController {
                     }
                     state.invalidateQuickCaptureOperation()
                     state.markDirty()
+                } else {
+                    // Clear any stale explicit repo if options shrank to <= 1
+                    state.workQuickCaptureRepoPath = options.first?.path
+                    state.invalidateQuickCaptureOperation()
+                    state.markDirty()
                 }
                 return
             }
@@ -3732,8 +3737,9 @@ public final class WorkspaceController {
                 state.markDirty()
                 return
             }
+            // Only suppress worktree creation when the item actually has an existing claimed `delegateThread`
+            // (never when only `sessionId` is present without `delegateThread`, which would spawn an unintended fresh session in checkout!).
             let hasExistingDelegate = (item.delegateThread?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-                || (item.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             openGoalLauncherSheet(forWorkItem: item, createWorktree: hasExistingDelegate ? false : createWorktree)
 
         case .requestLandWorktree(let workId, let sessionId):
@@ -3993,10 +3999,12 @@ public final class WorkspaceController {
     }
 
     public func closeWorkDetail(popToRoot: Bool = false) {
-        guard state.activeWorkDetailId != nil else { return }
+        guard let currentId = state.activeWorkDetailId else { return }
         if !popToRoot && !state.workDetailBackStack.isEmpty {
             let snap = state.effectiveFlowSnapshot
             while let prevId = state.workDetailBackStack.popLast() {
+                // Skip self-entries (e.g. A -> B -> A where B vanished) so Back is NEVER a dead click!
+                if prevId == currentId { continue }
                 if snap == nil || state.findWorkItem(id: prevId, in: snap!) != nil {
                     openWorkDetail(workId: prevId, recordBackStack: false)
                     return
@@ -4273,9 +4281,11 @@ public final class WorkspaceController {
         state.workQuickCaptureSubmitting = true
         state.markDirty()
         Task {
+            // Pass ONLY `cwd` (`projectKey: nil`) so the host authoritatively canonicalizes subdirectory
+            // captures via `resolveProjectKey(cwd)` instead of splitting subdirectory captures from repo root!
             let res = await client.createWorkItem(
                 title: title,
-                projectKey: cwd,
+                projectKey: nil,
                 cwd: cwd,
                 startGoal: startGoal,
                 createWorktree: createWorktree,
@@ -4284,11 +4294,12 @@ public final class WorkspaceController {
             )
             DispatchQueue.main.async {
                 guard let ctrl = controllerBox.controller else { return }
-                ctrl.state.workQuickCaptureSubmitting = false
+                // Guard host switch generation BEFORE touching `workQuickCaptureSubmitting` so an old host's
+                // late response can NEVER unlock an in-flight capture on the newly connected host!
                 guard client.currentHostSwitchGen == pinnedHostGen else {
-                    ctrl.state.markDirty()
                     return
                 }
+                ctrl.state.workQuickCaptureSubmitting = false
                 if res.ok {
                     // Only clear draft if text was not concurrently edited
                     if ctrl.state.workQuickCaptureText == submittedRawText {
@@ -6844,6 +6855,9 @@ public final class WorkspaceController {
                 state.selectedWorkId = nextId
                 revealWorkRowIfNeeded(workId: nextId)
             }
+            // Clear any prior Tab keyboard focus on a milestone pill or running-band toggle so Return/Space
+            // act immediately on the newly J/K-selected Work row instead of re-firing an old toggle!
+            state.clearKeyboardFocus()
             state.selectedFlowItemId = nextId
             state.markDirty()
             return true

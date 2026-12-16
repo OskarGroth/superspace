@@ -43,6 +43,16 @@ public enum WorkSurfaceView {
         )
     }
 
+    /// Semantic warm amber ink strictly for human `needs_you` (`>= 4.5:1` WCAG AA in both Dark Obsidian & Light Opal:
+    /// luminous apricot `#fab864` on Dark Obsidian, deep readable amber `#9a4b00` on Light Opal).
+    public static func needsYouAmberInk(pal: ThemePalette) -> SIMD4<Float> {
+        mixColor(
+            SIMD4<Float>(0.980, 0.757, 0.420, 0.96),
+            SIMD4<Float>(0.604, 0.294, 0.000, 0.98),
+            pal.light
+        )
+    }
+
     /// Quiet, WCAG-AA readable (>= 4.5:1) monochrome secondary ink for completion rollups (`2/6`, `2/2 ✓`),
     /// completed milestone whispers, and `↳ Waiting on:` dependency lines in both Dark Obsidian & Light Opal.
     /// Always render at full `alpha` without compounding a second dim opacity multiplier.
@@ -50,6 +60,16 @@ public enum WorkSurfaceView {
         mixColor(
             SIMD4<Float>(0.74, 0.74, 0.78, 0.92),
             SIMD4<Float>(0.28, 0.28, 0.32, 0.94),
+            pal.light
+        )
+    }
+
+    /// Higher-contrast secondary ink for metadata and `↳ Waiting on:` whispers sitting over a selected row tint
+    /// (`>= 4.5:1` WCAG AA even over the darkened Light Opal selection surface).
+    public static func selectedRowSecondaryInk(pal: ThemePalette) -> SIMD4<Float> {
+        mixColor(
+            SIMD4<Float>(0.82, 0.82, 0.86, 0.96),
+            SIMD4<Float>(0.22, 0.22, 0.26, 0.96),
             pal.light
         )
     }
@@ -746,20 +766,44 @@ public enum WorkSurfaceView {
             if let activeRepo = state.resolvedQuickCaptureRepo(in: snapshot) {
                 let canCycle = repoOptions.count > 1
                 let repoLabel = canCycle ? "\(activeRepo.label) ⌄" : activeRepo.label
-                let estRepoW = min(isCompactPhone ? 180 : 190, max(64, Float(ctx.atlas.measureWidth(text: repoLabel, role: .medium, sizePt: 11.5)) + 20))
+                let repoFontPt: CGFloat = 11.5
+                let rawRepoTextW = Float(ctx.atlas.measureWidth(text: repoLabel, role: .medium, sizePt: repoFontPt))
+                let maxRepoW = min(isCompactPhone ? 200 : 210, max(64, width))
+                let estRepoW = min(maxRepoW, max(64, rawRepoTextW + 20))
                 if px + estRepoW > x + width && px > x {
                     px = x
                     pillsRowY += chipRowH + rowGap
                 }
-                let repoChip = UIPrimitives.drawQuietChip(
-                    ctx: ctx,
-                    label: repoLabel,
-                    x: px,
-                    y: pillsRowY + (chipRowH - chipH) * 0.5,
-                    maxW: min(isCompactPhone ? 200 : 210, max(64, (x + width) - px)),
-                    selected: false,
-                    amberAccent: false,
-                    h: chipH,
+                let availRepoW = min(maxRepoW, max(64, (x + width) - px))
+                let fitRepoLabel = ctx.atlas.truncateSingleLine(
+                    text: repoLabel,
+                    role: .medium,
+                    sizePt: repoFontPt,
+                    maxWidthPt: CGFloat(max(24, availRepoW - 20))
+                )
+                let fitRepoW = min(availRepoW, max(44, Float(ctx.atlas.measureWidth(text: fitRepoLabel, role: .medium, sizePt: repoFontPt)) + 20))
+                let pillY = pillsRowY + (chipRowH - chipH) * 0.5
+                let repoChip = CGRect(x: CGFloat(px), y: CGFloat(pillY), width: CGFloat(fitRepoW), height: CGFloat(chipH))
+                let repoHovered = !isCompactPhone && canCycle && (state.hoverPointPt.map { repoChip.contains($0) } ?? false)
+                let repoFill = mixColor(
+                    SIMD4<Float>(1, 1, 1, repoHovered ? 0.11 : 0.068),
+                    SIMD4<Float>(0.07, 0.07, 0.08, repoHovered ? 0.095 : 0.058),
+                    pal.light
+                )
+                ctx.addSolidRect(
+                    x: px, y: pillY, w: fitRepoW, h: chipH,
+                    radius: chipH * 0.5, fill: repoFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clipPx
+                )
+                ctx.drawLine(
+                    fitRepoLabel,
+                    x: px + 10,
+                    y: pillY + (chipH - Float(repoFontPt) * 1.2) * 0.5,
+                    role: .medium,
+                    sizePt: repoFontPt,
+                    color: repoHovered ? pal.textPrimary : quietReadableInk(pal: pal),
+                    opacity: alpha,
                     clipPx: clipPx
                 )
                 let repoHit = isCompactPhone
@@ -879,15 +923,14 @@ public enum WorkSurfaceView {
                     let lbl = "\(alt.needsYouCount) needs you"
                     let w = Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: rightFontPt))
                     rightCursorX -= w
-                    let amberInk = mixColor(SIMD4<Float>(0.98, 0.76, 0.42, 0.96), pal.warnAmber, pal.light)
                     ctx.drawLine(
                         lbl,
                         x: rightCursorX,
                         y: rightY,
                         role: .medium,
                         sizePt: rightFontPt,
-                        color: amberInk,
-                        opacity: alpha * 0.96,
+                        color: needsYouAmberInk(pal: pal),
+                        opacity: alpha,
                         clipPx: clipPx
                     )
                     hasTrailingRightSegment = true
@@ -1277,10 +1320,17 @@ public enum WorkSurfaceView {
         let compactTitleLineCount = max(1, compactTitleLines.count)
 
         let hasDesktopPresence = !isCompactPhone && (presenceText != nil)
+        let compactTitleTopPad: Float = isSubItem ? 8.5 : 10.0
+        let compactDefaultRowH: Float = isSubItem
+            ? (compactTitleLineCount > 1 ? 70 : 52)
+            : (compactTitleLineCount > 1 ? 76 : 58)
+        // When a compact phone row carries an interactive 44pt `▸ N/N ✓` milestone pill below its title,
+        // guarantee the row is tall enough that the 44pt touch target sits strictly BELOW the title bottom (zero overlap!).
+        let compactMilestoneMinRowH: Float = isAllDoneMilestone
+            ? ceil(compactTitleTopPad + Float(compactTitleLineCount) * compactTitleLineH + 2.0 + 44.0)
+            : 0
         let baseRowH: Float = isCompactPhone
-            ? (isSubItem
-                ? (compactTitleLineCount > 1 ? 70 : 52)
-                : (compactTitleLineCount > 1 ? 76 : 58))
+            ? max(compactDefaultRowH, compactMilestoneMinRowH)
             : (hasDesktopPresence ? (isSubItem ? 46 : 54) : (isSubItem ? 34 : 42))
         let totalRowH: Float = baseRowH + depH + depBottomPad
 
@@ -1361,7 +1411,7 @@ public enum WorkSurfaceView {
                 y: depY + (depH - Float(fontPt) * 1.2) * 0.5,
                 role: .regular,
                 sizePt: fontPt,
-                color: depHovered ? pal.textPrimary : (isSelected ? pal.textSecondary : quietReadableInk(pal: pal)),
+                color: depHovered ? pal.textPrimary : (isSelected ? selectedRowSecondaryInk(pal: pal) : quietReadableInk(pal: pal)),
                 opacity: alpha,
                 clipPx: clipPx
             )
@@ -1379,8 +1429,11 @@ public enum WorkSurfaceView {
             // Left status glyph + 2-line scannable title & single-line metadata/signal + subtle right chevron `›`.
             let glyphSize: CGFloat = isSubItem ? 12.6 : 13.8
             let metaFontPt: CGFloat = isSubItem ? 11.2 : 11.8
-            let titleY = y + (isSubItem ? 8.5 : 10.0)
-            let metaY = titleY + Float(compactTitleLineCount) * compactTitleLineH + 3.0
+            let titleY = y + compactTitleTopPad
+            let titleBottomY = titleY + Float(compactTitleLineCount) * compactTitleLineH
+            let metaY: Float = isAllDoneMilestone
+                ? (titleBottomY + 2.0 + (44.0 - Float(metaFontPt) * 1.2) * 0.5)
+                : (titleBottomY + 3.0)
 
             ctx.drawLine(
                 glyphSpec.glyph,
@@ -1433,7 +1486,7 @@ public enum WorkSurfaceView {
             if let sig = leadingMeta {
                 let sigColor: SIMD4<Float> = {
                     if glyphSpec.isAmber && sig == "Waiting" {
-                        return mixColor(SIMD4<Float>(0.98, 0.76, 0.42, 0.96), pal.warnAmber, pal.light)
+                        return needsYouAmberInk(pal: pal)
                     }
                     if glyphSpec.isStuckCoral {
                         return stuckCoralColor(pal: pal)
@@ -1442,9 +1495,9 @@ public enum WorkSurfaceView {
                         return mixColor(SIMD4<Float>(0.42, 0.88, 0.64, 0.94), pal.goodGreen, pal.light)
                     }
                     if presenceText != nil {
-                        return quietReadableInk(pal: pal)
+                        return isSelected ? selectedRowSecondaryInk(pal: pal) : quietReadableInk(pal: pal)
                     }
-                    return pal.textSecondary
+                    return isSelected ? selectedRowSecondaryInk(pal: pal) : pal.textSecondary
                 }()
                 let sigRole: FontRole = (presenceText != nil && !glyphSpec.isAmber && !glyphSpec.isStuckCoral) ? .regular : .medium
                 let fitSig = atlas.truncateSingleLine(text: sig, role: sigRole, sizePt: metaFontPt, maxWidthPt: CGFloat(metaMaxW))
@@ -1472,7 +1525,7 @@ public enum WorkSurfaceView {
                             y: metaY,
                             role: .regular,
                             sizePt: metaFontPt,
-                            color: isSelected ? pal.textSecondary : quietReadableInk(pal: pal),
+                            color: isSelected ? selectedRowSecondaryInk(pal: pal) : quietReadableInk(pal: pal),
                             opacity: alpha,
                             clipPx: clipPx
                         )
@@ -1489,7 +1542,7 @@ public enum WorkSurfaceView {
                     y: metaY,
                     role: .regular,
                     sizePt: metaFontPt,
-                    color: isSelected ? pal.textSecondary : quietReadableInk(pal: pal),
+                    color: isSelected ? selectedRowSecondaryInk(pal: pal) : quietReadableInk(pal: pal),
                     opacity: alpha,
                     clipPx: clipPx
                 )
@@ -1498,23 +1551,28 @@ public enum WorkSurfaceView {
 
             if isAllDoneMilestone, let r = rollup, let rLbl = rollupLabel {
                 let pillX = (metaCursorX > compactTitleX) ? (metaCursorX + 8) : compactTitleX
-                let pillH: Float = 20
-                let pillY = metaY - 2.5
+                let pillH: Float = 22
+                let touchYPt = titleBottomY + 2.0
+                let pillY = touchYPt + (44.0 - pillH) * 0.5
                 let pillFill = mixColor(SIMD4<Float>(1, 1, 1, 0.068), SIMD4<Float>(0.07, 0.07, 0.08, 0.056), pal.light)
                 ctx.addSolidRect(x: pillX, y: pillY, w: milestonePillW, h: pillH, radius: 6, fill: pillFill, opacity: alpha, clipPx: clipPx)
                 ctx.drawLine(
                     rLbl,
                     x: pillX + 7,
-                    y: metaY,
+                    y: pillY + (pillH - Float(metaFontPt) * 1.2) * 0.5,
                     role: .medium,
                     sizePt: metaFontPt,
-                    color: quietReadableInk(pal: pal),
+                    color: isSelected ? selectedRowSecondaryInk(pal: pal) : quietReadableInk(pal: pal),
                     opacity: alpha,
                     clipPx: clipPx
                 )
-                let touchH: CGFloat = 44.0
-                let touchY = CGFloat(max(y, min(y + baseRowH - Float(touchH), pillY + (pillH - Float(touchH)) * 0.5)))
-                let pillHitRect = CGRect(x: CGFloat(pillX - 4), y: touchY, width: CGFloat(max(56, milestonePillW + 8)), height: touchH)
+                // Strictly positioned below `titleBottomY + 2` so the 44pt target never overlaps 1-line or 2-line title text!
+                let pillHitRect = CGRect(
+                    x: CGFloat(pillX - 4),
+                    y: CGFloat(touchYPt),
+                    width: CGFloat(max(56, milestonePillW + 8)),
+                    height: 44.0
+                )
                 appendHit(
                     pillHitRect,
                     action: .workSurfaceAction(.toggleCompletedSubItems(workId: item.id)),
@@ -1592,7 +1650,7 @@ public enum WorkSurfaceView {
             let sigY = line1CenterY - Float(signalFontPt) * 0.6
             let sigColor: SIMD4<Float> = {
                 if glyphSpec.isAmber && sig == "Waiting" {
-                    return mixColor(SIMD4<Float>(0.98, 0.76, 0.42, 0.96), pal.warnAmber, pal.light)
+                    return needsYouAmberInk(pal: pal)
                 }
                 if glyphSpec.isStuckCoral {
                     return stuckCoralColor(pal: pal)
@@ -1600,7 +1658,7 @@ public enum WorkSurfaceView {
                 if sig == "Verified" {
                     return mixColor(SIMD4<Float>(0.42, 0.88, 0.64, 0.94), pal.goodGreen, pal.light)
                 }
-                return isSelected ? pal.textSecondary : quietReadableInk(pal: pal)
+                return isSelected ? selectedRowSecondaryInk(pal: pal) : quietReadableInk(pal: pal)
             }()
             ctx.drawLine(
                 fitSig,
@@ -1636,10 +1694,14 @@ public enum WorkSurfaceView {
         let projTag: String? = (showProjectTag && !isSubItem && !item.projectName.isEmpty) ? item.projectName : nil
         let projW: Float = projTag.map { Float(atlas.measureWidth(text: $0, role: .regular, sizePt: metaFontPt)) + 12 } ?? 0
         let availForLine1 = max(48, width - (titleX - x) - rightReserve)
-        let shouldDrawRollup = (rollupLabel != nil && availForLine1 > rollupW + (isAllDoneMilestone ? 60 : 100))
-        let remAfterRollup = availForLine1 - (shouldDrawRollup ? rollupW : 0)
+        // Never suppress the interactive `▸ N/N ✓` completed-milestone toggle on narrow desktop widths —
+        // reserve its width ahead of truncating the title so collapsed sub-items always remain expandable!
+        let shouldDrawRollup = isAllDoneMilestone
+            ? (rollupLabel != nil)
+            : (rollupLabel != nil && availForLine1 > rollupW + 100)
+        let remAfterRollup = max(24, availForLine1 - (shouldDrawRollup ? rollupW : 0))
         let shouldDrawProj = (projTag != nil && remAfterRollup > projW + 110)
-        let titleMaxW = CGFloat(max(44, remAfterRollup - (shouldDrawProj ? projW : 0)))
+        let titleMaxW = CGFloat(max(24, remAfterRollup - (shouldDrawProj ? projW : 0)))
         let fittedTitle = atlas.truncateSingleLine(text: rawTitle, role: titleRole, sizePt: titleFontPt, maxWidthPt: titleMaxW)
         let fittedTitleW = Float(atlas.measureWidth(text: fittedTitle, role: titleRole, sizePt: titleFontPt))
         let titleY = line1CenterY - Float(titleFontPt) * 0.6
@@ -1714,7 +1776,7 @@ public enum WorkSurfaceView {
                 y: inlineMetaY,
                 role: .regular,
                 sizePt: metaFontPt,
-                color: isSelected ? pal.textSecondary : quietReadableInk(pal: pal),
+                color: isSelected ? selectedRowSecondaryInk(pal: pal) : quietReadableInk(pal: pal),
                 opacity: alpha,
                 clipPx: clipPx
             )
@@ -1732,7 +1794,7 @@ public enum WorkSurfaceView {
                 y: presY,
                 role: .regular,
                 sizePt: presFontPt,
-                color: isSelected ? pal.textSecondary : quietReadableInk(pal: pal),
+                color: isSelected ? selectedRowSecondaryInk(pal: pal) : quietReadableInk(pal: pal),
                 opacity: alpha,
                 clipPx: clipPx
             )
