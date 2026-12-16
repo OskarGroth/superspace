@@ -6,10 +6,10 @@
  *   1. Authenticated loopback Metal `llama-server` (Qwen3.5-4B-Q4_K_M on 127.0.0.1:18499)
  *   2. Isolated dev Superspace host (`PORT=4399`, `SUPERSPACE_STATE_DIR=/tmp/ss-cua-dev-state`,
  *      `SUPERSPACE_PREVIEW_PORT=off`) — NEVER touches live `:4317` or `~/.superspace`
- *   3. Native `superspace-metal` pointed at `http://127.0.0.1:4399` with `SUPERSPACE_LOCAL_CUA_URL`
+ *   3. Native `superspace` pointed at `http://127.0.0.1:4399` with `SUPERSPACE_LOCAL_CUA_URL`
  *      and `SUPERSPACE_LOCAL_CUA_TOKEN` wired in
  *
- * Cleanly terminates ALL child processes when `superspace-metal` exits or on SIGINT/SIGTERM.
+ * Cleanly terminates ALL child processes when `superspace` exits or on SIGINT/SIGTERM.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -66,7 +66,7 @@ async function waitForHttp(url: string, label: string, timeoutMs = 20_000): Prom
 
 const llamaBin = findLlamaServer();
 const modelPath = findQwen4B();
-const metalBin = join(REPO_ROOT, 'apps', 'macos', '.build', 'debug', 'superspace-metal');
+const metalBin = join(REPO_ROOT, 'apps', 'macos', '.build', 'debug', 'superspace');
 
 if (!llamaBin) {
   console.error('Could not find llama-server binary (set LLAMA_SERVER_BIN or brew install llama.cpp).');
