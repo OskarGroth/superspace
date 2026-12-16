@@ -507,7 +507,8 @@ public enum SkyOverlayView {
         // On top-edge hover: a borderless Dual-Kawase atmospheric glass mist blooms flush from y = 0,
         // flanking the MacBook Pro notch natively with airy SF Pro typography & luminous micro-light indicators.
         let menuReveal = Float(clamp01(state.menuBarRevealSpring.position))
-        if workspaceAlpha > 0.05 {
+        // On compact phone (`windowW < 680`), the dedicated calm compact header bar owns top navigation.
+        if workspaceAlpha > 0.05 && windowW >= 680 {
             let hasNotchBand = (state.safeArea.top >= 24 && state.safeArea.topCutoutRectPt.width > 20)
             let ribbonH: Float = hasNotchBand ? max(32, state.safeArea.top) : 36
 

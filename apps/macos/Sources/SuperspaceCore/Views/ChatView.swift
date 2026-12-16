@@ -64,11 +64,13 @@ public enum ChatView {
         windowW: Float,
         windowH: Float,
         topInset: Float = 0,
+        bottomInset: Float = 0,
         composerH: Float,
         expClamped: Float,
         splitChatAlpha: Float,
         imageCache: ChatImageTextureCache? = nil,
-        onRequestSessionImage: ((String, String) -> Void)? = nil
+        onRequestSessionImage: ((String, String) -> Void)? = nil,
+        isCompactPhone: Bool = false
     ) -> (clipPx: SIMD4<Float>, maxScrollY: Double, anchoredScrollY: Double?, viewportRectPt: CGRect) {
         guard splitChatAlpha > 0.01 else {
             state.heroCompanionVisible = false
@@ -92,8 +94,8 @@ public enum ChatView {
         let cx = chatX + driftX
         let cw = chatW
 
-        // Positioned cleanly at `y = 14 + topInset` so it never collides with the top-edge whisper cue.
-        let headerY = 14 + topInset + driftY * 0.25
+        // Positioned cleanly at `y = 14 + topInset` on desktop, or `y = 6 + topInset` right beneath the compact phone header.
+        let headerY = (isCompactPhone ? 6 : 14) + topInset + driftY * 0.25
         let hasParentCrumb = (state.activeSession?.parentOrReviewId != nil)
         ctx.addCloudRegion(
             x: cx + 10, y: headerY - 6,
@@ -101,21 +103,23 @@ public enum ChatView {
             radius: 22, opacity: splitChatAlpha
         )
 
-        // Chat header right-side controls: Archive, Stop (when working), Permission Mode pill
+        // Chat header right-side controls: Archive (desktop), Stop (when working), Permission Mode pill
         var headerRightX = cx + cw - 14
 
-        // Archive control (quiet borderless Gestalt typography — zero pill box clutter)
-        let archW: Float = 52
-        let archRect = CGRect(x: CGFloat(headerRightX - archW), y: CGFloat(headerY), width: CGFloat(archW), height: 22)
-        ctx.drawLine(
-            "Archive",
-            x: Float(archRect.minX) + 6, y: Float(archRect.minY) + 4.5,
-            role: .medium, sizePt: 11.0, color: pal.textMuted, opacity: splitChatAlpha * 0.84
-        )
-        if splitChatAlpha > 0.5 {
-            ctx.hitRegions.append(HitRegion(rectPt: archRect, action: .archiveActiveSession, region: .chatHeader))
+        // Archive control (quiet borderless Gestalt typography — omitted on narrow compact phone to preserve title breathing room)
+        if !isCompactPhone {
+            let archW: Float = 52
+            let archRect = CGRect(x: CGFloat(headerRightX - archW), y: CGFloat(headerY), width: CGFloat(archW), height: 22)
+            ctx.drawLine(
+                "Archive",
+                x: Float(archRect.minX) + 6, y: Float(archRect.minY) + 4.5,
+                role: .medium, sizePt: 11.0, color: pal.textMuted, opacity: splitChatAlpha * 0.84
+            )
+            if splitChatAlpha > 0.5 {
+                ctx.hitRegions.append(HitRegion(rectPt: archRect, action: .archiveActiveSession, region: .chatHeader))
+            }
+            headerRightX -= (archW + 6)
         }
-        headerRightX -= (archW + 6)
 
         // Stop pill when working (borderless soft rose tonal wash)
         if state.livePhase == "working" {
@@ -161,8 +165,8 @@ public enum ChatView {
         }
         headerRightX -= (modeW + 8)
 
-        // Quiet borderless Constellation pill — visible ONLY on multi-agent threads (zero chrome on solo chat!)
-        if state.activeSessionHasConstellation {
+        // Quiet borderless Constellation pill — visible ONLY on desktop multi-agent threads (compact phone already has `Orbit` in top bar!)
+        if !isCompactPhone && state.activeSessionHasConstellation {
             let isOpen = state.companionSlots.contains(.orchestration)
             let needsCount = state.orchestrationSnapshot?.needsYouCount ?? 0
             let workCount = state.orchestrationSnapshot?.activeCount ?? 0
@@ -273,10 +277,11 @@ public enum ChatView {
         }
 
         // Reserve bottom dock space for optional Live Error/Limit banner, Queued notice & collapsible Steps strip above composer
-        let threadTop: Float = 56 + headerExtraH + topInset
-        var dockCursorY: Float = windowH - composerH - 28
-        let dockW = max(80, cw - 40)
-        let dockX = cx + 20
+        let threadTop: Float = (isCompactPhone ? 38 : 56) + headerExtraH + topInset
+        var dockCursorY: Float = windowH - composerH - bottomInset - (isCompactPhone ? 20 : 28)
+        let dockPad: Float = isCompactPhone ? 12 : 20
+        let dockW = max(80, cw - dockPad * 2)
+        let dockX = cx + dockPad
         let subtleSurfaceFill = mixColor(SIMD4<Float>(1, 1, 1, 0.052), SIMD4<Float>(0.07, 0.07, 0.08, 0.048), light)
 
         // Native Two-Step Digest-Bound Forward Review Confirmation Bar (only on completed blind review sessions)

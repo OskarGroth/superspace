@@ -532,6 +532,14 @@ public enum KeyboardFocusNavigator {
             return "update-notes"
         case .toggleAutoCheckUpdates:
             return "update-auto-check"
+        case .toggleCompactDrawer:
+            return "compact-drawer-toggle"
+        case .closeCompactDrawer:
+            return "compact-drawer-close"
+        case .selectCompactPosture(let posture):
+            return "compact-posture:\(posture.rawValue)"
+        case .openQRScanner:
+            return "pair-open-qr-scanner"
         }
     }
 

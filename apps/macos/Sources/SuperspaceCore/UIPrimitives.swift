@@ -514,6 +514,8 @@ public enum UIPrimitives {
         sheetW: Float,
         sheetH: Float,
         sheetY: Float? = nil,
+        safeTopInset: Float = 0,
+        bottomKeyboardInset: Float = 0,
         title: String,
         subtitle: String? = nil
     ) -> (sheetX: Float, sheetY: Float, sheetClip: SIMD4<Float>, closeRect: CGRect) {
@@ -529,9 +531,20 @@ public enum UIPrimitives {
         )
         ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
 
-        // 2. Centered sheet geometry
+        // 2. Centered sheet geometry (honors hardware safe top & live iOS keyboard bottom clearance when provided)
         let sx = (windowW - sheetW) * 0.5
-        let sy = sheetY ?? max(44, min(windowH - sheetH - 28, (windowH - sheetH) * 0.44))
+        let sy: Float
+        if let explicitY = sheetY {
+            sy = explicitY
+        } else if safeTopInset > 0 || bottomKeyboardInset > 0 {
+            let minY = max(16, safeTopInset + 10)
+            let availBottom = max(minY + 120, windowH - max(18, bottomKeyboardInset + 12))
+            let availH = availBottom - minY
+            let centered = minY + (availH - sheetH) * 0.44
+            sy = max(minY, min(availBottom - sheetH, centered))
+        } else {
+            sy = max(44, min(windowH - sheetH - 28, (windowH - sheetH) * 0.44))
+        }
         let sheetClip = SIMD4<Float>(sx * scale, sy * scale, sheetW * scale, sheetH * scale)
 
         // 3. Continuous ambient lift shadow + Apple Liquid Glass card (curved optical lensing + directional catchlight rim)

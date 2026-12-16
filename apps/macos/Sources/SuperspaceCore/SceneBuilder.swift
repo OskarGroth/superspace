@@ -47,8 +47,17 @@ public enum SceneBuilder {
         let ambientBlend = (state.presentationMode == .osPlane) ? (1.0 - smoothstep(0.05, 0.85, summonRaw)) : 0.0
         let safeTopPt: Float = max(0, state.safeArea.top)
         let safeBottomPt: Float = max(0, state.safeArea.bottom)
-        let hasNotchBand = (state.safeArea.top >= 24 && state.safeArea.topCutoutRectPt.width > 20)
-        let nonNotchMenuPush: Float = hasNotchBand ? 0.0 : (Float(clamp01(state.menuBarRevealSpring.position)) * 30.0)
+        let safeLeftPt: Float = max(0, state.safeArea.left)
+        let safeRightPt: Float = max(0, state.safeArea.right)
+        let isCompactPhone = (W < 680)
+        let keyboardPt: Float = isCompactPhone ? max(0, state.keyboardHeightPt) : 0
+        let bottomLiftPt: Float = isCompactPhone ? max(safeBottomPt, keyboardPt) : safeBottomPt
+        let compactHeaderTopPt: Float = max(12, safeTopPt)
+        let compactHeaderH: Float = isCompactPhone ? 44.0 : 0.0
+        let compactStageTopPt: Float = compactHeaderTopPt + compactHeaderH
+        let compactStageW: Float = max(320, W - safeLeftPt - safeRightPt)
+        let hasNotchBand = !isCompactPhone && (state.safeArea.top >= 24 && state.safeArea.topCutoutRectPt.width > 20)
+        let nonNotchMenuPush: Float = (hasNotchBand || isCompactPhone) ? 0.0 : (Float(clamp01(state.menuBarRevealSpring.position)) * 30.0)
         let bloomLiftY: Float = (state.presentationMode == .osPlane) ? (1.0 - summonRaw) * 28.0 : 0.0
         let workspaceTopOffset: Float = safeTopPt + bloomLiftY
         let ambientPillExpand: Float = (state.presentationMode == .osPlane)
@@ -177,9 +186,14 @@ public enum SceneBuilder {
             width: CGFloat(soloChatW),
             height: CGFloat(H)
         )
-        let chatRect = (companionPresence < 0.999)
-            ? lerpRect(soloChatRect, splitChatRect, t: CGFloat(companionPresence))
-            : splitChatRect
+        let chatRect: CGRect
+        if isCompactPhone {
+            chatRect = CGRect(x: CGFloat(safeLeftPt), y: 0, width: CGFloat(compactStageW), height: CGFloat(H))
+        } else {
+            chatRect = (companionPresence < 0.999)
+                ? lerpRect(soloChatRect, splitChatRect, t: CGFloat(companionPresence))
+                : splitChatRect
+        }
 
         let rawVoiceT = Float(clamp01(state.voiceModeSpring.position))
         // When collapsed in Ambient Floating Sky (`osPlane` hidden), smoothly fold full-canvas Voice Mode
@@ -201,7 +215,12 @@ public enum SceneBuilder {
         )
         let splitChromeAlpha = (1.0 - smoothstep(0.04, 0.48, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
         let rawSplitChatAlpha = (1.0 - smoothstep(0.08, 0.56, expClamped)) * workspaceAlpha * voiceWorkspaceReveal
-        let splitChatAlpha = rawSplitChatAlpha * (1.0 - smoothstep(0.0, 0.65, standaloneCanvasT))
+        let compactActiveSlotKind: CompanionSlotKind? = isCompactPhone
+            ? (slots.contains(.settings) ? .settings : (activeFSKind ?? slots.last))
+            : nil
+        let splitChatAlpha: Float = isCompactPhone
+            ? ((compactActiveSlotKind == nil) ? (workspaceAlpha * voiceWorkspaceReveal) : 0.0)
+            : (rawSplitChatAlpha * (1.0 - smoothstep(0.0, 0.65, standaloneCanvasT)))
         state.isChatVisible = (splitChatAlpha > 0.25)
         if voiceT <= 0.55 {
             state.lastVoiceModeVisibleDecisionTarget = nil
@@ -211,7 +230,20 @@ public enum SceneBuilder {
         var displaySlotRectsPt: [CGRect] = []
         displaySlotRectsPt.reserveCapacity(displayCount)
         let fullWindowRect = CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H))
+        let compactSlotBottomClearance: Float = (compactActiveSlotKind == .settings)
+            ? (14 + safeBottomPt)
+            : (composerH + bottomLiftPt + 18)
+        let compactStageSlotRect = CGRect(
+            x: CGFloat(safeLeftPt),
+            y: CGFloat(compactStageTopPt),
+            width: CGFloat(compactStageW),
+            height: CGFloat(max(120, H - compactStageTopPt - compactSlotBottomClearance))
+        )
         for i in 0..<displayCount {
+            if isCompactPhone {
+                displaySlotRectsPt.append(compactStageSlotRect)
+                continue
+            }
             let kind = displaySlots[i]
             let p = state.slotPresence(kind)
             let splitSlotRect = resolved.rect(for: "slot-\(i)") ?? CGRect(x: splitChatRect.maxX + 10, y: 46, width: 420, height: CGFloat(H - 60))
@@ -293,13 +325,16 @@ public enum SceneBuilder {
 
         for idx in drawOrder {
             let kind = displaySlots[idx]
+            if isCompactPhone && kind != compactActiveSlotKind {
+                continue
+            }
             let rectPt = displaySlotRectsPt[idx]
             let isFS = (idx == displayFSIdx)
             let presence = state.slotPresence(kind)
-            let presenceAlpha = smoothstep(0.0, 0.72, presence)
+            let presenceAlpha = isCompactPhone ? 1.0 : smoothstep(0.0, 0.72, presence)
             let isPeekedSlot = (voicePeekSlotIdx == idx && kind != .settings)
             let slotVoiceAlpha = isPeekedSlot ? max(voiceWorkspaceReveal, voicePeekT) : voiceWorkspaceReveal
-            let baseAlpha: Float = (isFS || (isPeekedSlot && voicePeekT > 0.01)) ? workspaceAlpha : splitChromeAlpha
+            let baseAlpha: Float = (isCompactPhone || isFS || (isPeekedSlot && voicePeekT > 0.01)) ? workspaceAlpha : splitChromeAlpha
             let slotAlpha: Float = baseAlpha * presenceAlpha * slotVoiceAlpha
             if slotAlpha <= 0.01 || rectPt.width < 48 { continue }
 
@@ -535,17 +570,20 @@ public enum SceneBuilder {
             }
         }
 
-        // 1. Sidebar & 2. Split Chat Thread (`.base`)
+        // 1. Sidebar (desktop) & 2. Split Chat Thread (`.base`)
         let sidebarTopPush: Float = (state.presentationMode == .osPlane) ? nonNotchMenuPush : 0.0
-        let sidebarMaxScrollY = SidebarView.render(
-            ctx: ctx,
-            state: state,
-            sidebarRect: sidebarRect,
-            windowH: H,
-            topInset: workspaceTopOffset + sidebarTopPush,
-            expClamped: expClamped,
-            splitChromeAlpha: splitChromeAlpha
-        )
+        var sidebarMaxScrollY: Double = state.sidebarMaxScrollY
+        if !isCompactPhone {
+            sidebarMaxScrollY = SidebarView.render(
+                ctx: ctx,
+                state: state,
+                sidebarRect: sidebarRect,
+                windowH: H,
+                topInset: workspaceTopOffset + sidebarTopPush,
+                expClamped: expClamped,
+                splitChromeAlpha: splitChromeAlpha
+            )
+        }
 
         let chatResult = ChatView.render(
             ctx: ctx,
@@ -554,12 +592,14 @@ public enum SceneBuilder {
             chatRect: chatRect,
             windowW: W,
             windowH: H,
-            topInset: workspaceTopOffset + nonNotchMenuPush,
+            topInset: isCompactPhone ? compactStageTopPt : (workspaceTopOffset + nonNotchMenuPush),
+            bottomInset: isCompactPhone ? bottomLiftPt : 0,
             composerH: composerH,
-            expClamped: expClamped,
+            expClamped: isCompactPhone ? 0 : expClamped,
             splitChatAlpha: splitChatAlpha,
             imageCache: imageCache,
-            onRequestSessionImage: onRequestSessionImage
+            onRequestSessionImage: onRequestSessionImage,
+            isCompactPhone: isCompactPhone
         )
         ctx.renderSelectionAndSearchHighlights(
             chatClipPx: chatResult.clipPx,
@@ -568,10 +608,9 @@ public enum SceneBuilder {
             selectionDragPreviewPt: selectionDragUpdatePt
         )
 
-        // 2B. Floating 120Hz hover-only column resize handles — drawn strictly AFTER all `.base` ContentBlurLayers
-        // so optical blur never dims or bisects either handle.
+        // 2B. Floating 120Hz hover-only column resize handles — desktop only
         ctx.activeLayer = .base
-        if splitChromeAlpha > 0.25 {
+        if !isCompactPhone && splitChromeAlpha > 0.25 {
             let sideTrackX = Float(sidebarRect.width) - 56.0 * expClamped
             let isDragging = (state.activeResizeDivider == "sidebar")
             let focus = Float(max(0.0, min(1.0, state.sidebarHandleFocusSpring.position)))
@@ -594,7 +633,7 @@ public enum SceneBuilder {
                 ))
             }
         }
-        if displayCount > 0 && companionPresence > 0.25 && splitChatAlpha > 0.25 {
+        if !isCompactPhone && displayCount > 0 && companionPresence > 0.25 && splitChatAlpha > 0.25 {
             let chatTrackX = Float(chatRect.maxX) + 1.5
             let isDragging = (state.activeResizeDivider == "chat")
             let focus = Float(max(0.0, min(1.0, state.chatHandleFocusSpring.position)))
@@ -657,9 +696,20 @@ public enum SceneBuilder {
             anchorNormX: state.ambientAnchorNormX,
             anchorNormY: state.ambientAnchorNormY
         )
-        let capsuleRect = (state.presentationMode == .osPlane)
-            ? lerpRect(ambientCompRect, workspaceCompRect, t: CGFloat(summonRaw))
-            : workspaceCompRect
+        let capsuleRect: CGRect
+        if isCompactPhone {
+            let phoneCapW = max(240, CGFloat(compactStageW) - 24)
+            capsuleRect = CGRect(
+                x: CGFloat(safeLeftPt) + 12,
+                y: CGFloat(H - composerH - bottomLiftPt - 10),
+                width: phoneCapW,
+                height: CGFloat(composerH)
+            )
+        } else {
+            capsuleRect = (state.presentationMode == .osPlane)
+                ? lerpRect(ambientCompRect, workspaceCompRect, t: CGFloat(summonRaw))
+                : workspaceCompRect
+        }
 
         // 4. Approval Card & Wallet Turn Deck (`.skyBack` / `.skyFront`)
         let ambientHitPad: CGFloat = (ambientPillExpand < 0.5) ? 8 : 12
@@ -739,6 +789,8 @@ public enum SceneBuilder {
         }
 
         // 5. Top Chrome, Stage Bar, Port/Shader Pills, Search Bar, Morphing Sky Capsule & HUD (`.skyTop`)
+        let drawerT: Float = isCompactPhone ? Float(clamp01(state.compactDrawerSpring.position)) : 0.0
+        let hideCompactSettingsCapsule = isCompactPhone ? (compactActiveSlotKind == .settings || drawerT > 0.25) : isSettingsSolePosture
         let composerOut: SkyOverlayView.ComposerRenderOutput
         if voiceWorkspaceReveal > 0.02 {
             composerOut = SkyOverlayView.renderTopChromeAndCapsule(
@@ -756,16 +808,16 @@ public enum SceneBuilder {
                 chatRect: chatRect,
                 capsuleRect: capsuleRect,
                 windowW: W,
-                expClamped: expClamped,
+                expClamped: isCompactPhone ? 0 : expClamped,
                 splitChatAlpha: splitChatAlpha,
                 workspaceAlpha: workspaceAlpha * voiceWorkspaceReveal,
-                ambientBlend: ambientBlend,
-                ambientPillExpand: ambientPillExpand,
-                topInset: workspaceTopOffset,
+                ambientBlend: isCompactPhone ? 0 : ambientBlend,
+                ambientPillExpand: isCompactPhone ? 1.0 : ambientPillExpand,
+                topInset: isCompactPhone ? compactStageTopPt : workspaceTopOffset,
                 useNativeOverlayComposer: useNativeOverlayComposer,
                 imageCache: imageCache,
                 isCommandPaletteOpen: commandPalette.isOpen,
-                hideCapsule: isSettingsSolePosture
+                hideCapsule: hideCompactSettingsCapsule
             )
         } else {
             composerOut = SkyOverlayView.ComposerRenderOutput(
@@ -775,6 +827,37 @@ public enum SceneBuilder {
                 clampedScrollY: 0,
                 layout: nil
             )
+        }
+
+        // 5P. Compact Phone Top Header Bar & Liquid Glass Slide-Over Threads Drawer (`W < 680`)
+        var compactDrawerRectPt: CGRect = .zero
+        if isCompactPhone && voiceWorkspaceReveal > 0.02 {
+            let underDrawerHeaderAlpha = workspaceAlpha * voiceWorkspaceReveal * (1.0 - smoothstep(0.05, 0.45, drawerT))
+            if underDrawerHeaderAlpha > 0.02 {
+                Self.renderCompactPhoneHeader(
+                    ctx: ctx,
+                    state: state,
+                    activeSlotKind: compactActiveSlotKind,
+                    safeLeftPt: safeLeftPt,
+                    headerTopPt: compactHeaderTopPt,
+                    stageW: compactStageW,
+                    headerH: compactHeaderH,
+                    alpha: underDrawerHeaderAlpha
+                )
+            }
+            if drawerT > 0.01 {
+                let drawerRes = Self.renderCompactPhoneDrawer(
+                    ctx: ctx,
+                    state: state,
+                    windowW: W,
+                    windowH: H,
+                    safeTopPt: compactHeaderTopPt,
+                    safeBottomPt: safeBottomPt,
+                    drawerT: drawerT * workspaceAlpha * voiceWorkspaceReveal
+                )
+                compactDrawerRectPt = drawerRes.drawerRectPt
+                sidebarMaxScrollY = drawerRes.maxScrollY
+            }
         }
 
         // 5V. Dedicated Serene Full-Canvas Voice Mode (ChatGPT-style Living Glass Companion stage)
@@ -1008,7 +1091,9 @@ public enum SceneBuilder {
                 windowH: H,
                 caretBlinkVisible: state.caretBlinkVisible,
                 promptFocused: promptFocused,
-                folderSearchFocused: folderSearchFocused
+                folderSearchFocused: folderSearchFocused,
+                safeTopInset: isCompactPhone ? compactHeaderTopPt : 0,
+                bottomKeyboardInset: isCompactPhone ? bottomLiftPt : 0
             )
             state.newSessionSheet.folderListViewportH = result.folderListViewportH
             for hit in result.hitRegions {
@@ -1038,7 +1123,10 @@ public enum SceneBuilder {
                 windowW: W,
                 windowH: H,
                 caretBlinkVisible: state.caretBlinkVisible,
-                textFieldFocused: pairFieldFocused
+                textFieldFocused: pairFieldFocused,
+                safeTopInset: isCompactPhone ? compactHeaderTopPt : 0,
+                bottomKeyboardInset: isCompactPhone ? bottomLiftPt : 0,
+                showScanQRButton: state.supportsQRScanner
             )
             for hit in result.hitRegions {
                 ctx.hitRegions.append(HitRegion(
@@ -1069,7 +1157,9 @@ public enum SceneBuilder {
                 windowH: H,
                 caretBlinkVisible: state.caretBlinkVisible,
                 objectiveFocused: objFocused,
-                checkCommandFocused: checkFocused
+                checkCommandFocused: checkFocused,
+                safeTopInset: isCompactPhone ? compactHeaderTopPt : 0,
+                bottomKeyboardInset: isCompactPhone ? bottomLiftPt : 0
             )
             for hit in result.hitRegions {
                 ctx.hitRegions.append(HitRegion(
@@ -1124,8 +1214,8 @@ public enum SceneBuilder {
         }()
 
         let shaderIdx: Float = state.sceneMode.isContinuouslyAnimatedShader ? Float(state.sceneMode.rawValue) : 0.0
-        let sidebarTrackXPt: Float? = splitChromeAlpha > 0.5 ? (Float(sidebarRect.width) - 56.0 * expClamped) : nil
-        let chatTrackXPt: Float? = (displayCount > 0 && companionPresence > 0.25 && splitChatAlpha > 0.5) ? (Float(chatRect.maxX) + 1.5) : nil
+        let sidebarTrackXPt: Float? = (!isCompactPhone && splitChromeAlpha > 0.5) ? (Float(sidebarRect.width) - 56.0 * expClamped) : nil
+        let chatTrackXPt: Float? = (!isCompactPhone && displayCount > 0 && companionPresence > 0.25 && splitChatAlpha > 0.5) ? (Float(chatRect.maxX) + 1.5) : nil
 
         let accessibilitySnapshot = Self.buildAccessibilitySnapshot(
             state: state,
@@ -1178,7 +1268,8 @@ public enum SceneBuilder {
             chatColumnRectPt: chatRect,
             chatThreadViewportRectPt: chatResult.viewportRectPt,
             activeSessionId: state.activeSessionId,
-            sidebarWidthPt: sidebarW,
+            sidebarWidthPt: isCompactPhone ? 0 : sidebarW,
+            compactDrawerRectPt: compactDrawerRectPt,
             webSlotGeo: webSlotGeo,
             shaderSlotGeo: shaderSlotGeo,
             appWindowSlotGeo: appWindowSlotGeo,
@@ -1457,5 +1548,285 @@ public enum SceneBuilder {
             staticTexts: staticTexts,
             readOnlyTextAreas: readOnlyTextAreas
         )
+    }
+
+    // MARK: - Compact Phone Header Bar & Liquid Glass Slide-Over Drawer (`W < 680pt`)
+
+    private static func renderCompactPhoneHeader(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        activeSlotKind: CompanionSlotKind?,
+        safeLeftPt: Float,
+        headerTopPt: Float,
+        stageW: Float,
+        headerH: Float,
+        alpha: Float
+    ) {
+        guard alpha > 0.02 else { return }
+        let pal = ctx.pal
+        let light = ctx.light
+        let prevLayer = ctx.activeLayer
+        // Render on `.skyFront` so `.skyTop` Slide-Over Drawer & Modal Sheets layer cleanly above with zero text bleed!
+        ctx.activeLayer = .skyFront
+
+        let canHit = (alpha > 0.5 && state.compactDrawerSpring.position < 0.2)
+        let headerMidY = headerTopPt + headerH * 0.5
+
+        // Whisper hairline separation below compact header (zero enclosing box or dark bar)
+        ctx.addSolidRect(
+            x: safeLeftPt + 14, y: headerTopPt + headerH - 0.5,
+            w: max(20, stageW - 28), h: 0.5,
+            radius: 0, fill: pal.hairlineColor, opacity: alpha * 0.45
+        )
+
+        // 1. Left: Drawer Toggle (`☰`, 3 crisp geometric rounded bars inside a 44×44pt touch target)
+        let drawerBtnX = safeLeftPt + 4
+        let drawerBtnW: Float = 44
+        let drawerHitRect = CGRect(x: CGFloat(drawerBtnX), y: CGFloat(headerTopPt), width: CGFloat(drawerBtnW), height: CGFloat(headerH))
+        let iconCenterX = drawerBtnX + drawerBtnW * 0.5
+        let barW: Float = 16.0
+        let barH: Float = 1.65
+        let barColor = pal.textPrimary
+        for i in -1...1 {
+            let by = headerMidY + Float(i) * 5.0 - barH * 0.5
+            ctx.addSolidRect(
+                x: iconCenterX - barW * 0.5, y: by,
+                w: barW, h: barH, radius: barH * 0.5,
+                fill: barColor, opacity: alpha * 0.88
+            )
+        }
+        // Semantic amber dot ONLY when another thread needs attention
+        let otherSessionNeedsYou = state.sessions.contains { $0.needsAttention && $0.id != state.activeSessionId }
+        if otherSessionNeedsYou {
+            ctx.addSolidRect(
+                x: iconCenterX + 8.5, y: headerMidY - 9.5,
+                w: 5.5, h: 5.5, radius: 2.75,
+                fill: pal.warnAmber, opacity: alpha * 0.96
+            )
+        }
+        if canHit {
+            ctx.hitRegions.append(HitRegion(
+                rectPt: drawerHitRect,
+                action: .toggleCompactDrawer,
+                accessibilityLabel: "Sessions drawer",
+                region: .topBar
+            ))
+        }
+
+        // 2. Right: Settings button + Voice Mode orb/waveform button (each 40×44pt touch target)
+        let rightBtnW: Float = 38
+        let rightEdge = safeLeftPt + stageW - 6
+        let settingsBtnX = rightEdge - rightBtnW
+        let voiceBtnX = settingsBtnX - rightBtnW - 2
+
+        let isSettingsOpen = (activeSlotKind == .settings)
+        let circleSz: Float = 30
+        let circleY = headerMidY - circleSz * 0.5
+        let quietCircleFill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.075),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.062),
+            light
+        )
+        let activeCircleFill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.16),
+            SIMD4<Float>(0.07, 0.07, 0.08, 0.13),
+            light
+        )
+
+        // Voice Mode button (crisp 4-bar audio waveform inside borderless circular well)
+        let voiceCircleX = voiceBtnX + (rightBtnW - circleSz) * 0.5
+        ctx.addSolidRect(
+            x: voiceCircleX, y: circleY, w: circleSz, h: circleSz,
+            radius: circleSz * 0.5, fill: quietCircleFill,
+            border: .zero, borderWidth: 0, opacity: alpha
+        )
+        let waveHeights: [Float] = [6.0, 12.0, 14.0, 8.0]
+        let waveBarW: Float = 1.8
+        let waveGap: Float = 2.6
+        let waveTotalW = Float(waveHeights.count) * waveBarW + Float(waveHeights.count - 1) * waveGap
+        let waveStartX = voiceCircleX + (circleSz - waveTotalW) * 0.5
+        for (i, wh) in waveHeights.enumerated() {
+            let wx = waveStartX + Float(i) * (waveBarW + waveGap)
+            ctx.addSolidRect(
+                x: wx, y: headerMidY - wh * 0.5,
+                w: waveBarW, h: wh, radius: waveBarW * 0.5,
+                fill: pal.textPrimary, opacity: alpha * 0.90
+            )
+        }
+        if canHit {
+            ctx.hitRegions.append(HitRegion(
+                rectPt: CGRect(x: CGFloat(voiceBtnX), y: CGFloat(headerTopPt), width: CGFloat(rightBtnW), height: CGFloat(headerH)),
+                action: .enterVoiceMode,
+                accessibilityLabel: "Voice Mode",
+                region: .topBar
+            ))
+        }
+
+        // Settings button (clean 2-slider monochrome icon; lifted neutral fill when active)
+        let setCircleX = settingsBtnX + (rightBtnW - circleSz) * 0.5
+        if isSettingsOpen {
+            ctx.addSolidRect(
+                x: setCircleX, y: circleY, w: circleSz, h: circleSz,
+                radius: circleSz * 0.5, fill: activeCircleFill,
+                border: .zero, borderWidth: 0, opacity: alpha
+            )
+        }
+        let setCenterX = setCircleX + circleSz * 0.5
+        let sliderW: Float = 14.0
+        let sliderH: Float = 1.5
+        let sliderCol = isSettingsOpen ? pal.textPrimary : pal.textSecondary
+        ctx.addSolidRect(x: setCenterX - sliderW * 0.5, y: headerMidY - 3.6 - sliderH * 0.5, w: sliderW, h: sliderH, radius: 0.75, fill: sliderCol, opacity: alpha * 0.88)
+        ctx.addSolidRect(x: setCenterX + 1.5, y: headerMidY - 3.6 - 2.1, w: 4.2, h: 4.2, radius: 2.1, fill: sliderCol, opacity: alpha * 0.96)
+        ctx.addSolidRect(x: setCenterX - sliderW * 0.5, y: headerMidY + 3.6 - sliderH * 0.5, w: sliderW, h: sliderH, radius: 0.75, fill: sliderCol, opacity: alpha * 0.88)
+        ctx.addSolidRect(x: setCenterX - 5.2, y: headerMidY + 3.6 - 2.1, w: 4.2, h: 4.2, radius: 2.1, fill: sliderCol, opacity: alpha * 0.96)
+        if canHit {
+            ctx.hitRegions.append(HitRegion(
+                rectPt: CGRect(x: CGFloat(settingsBtnX), y: CGFloat(headerTopPt), width: CGFloat(rightBtnW), height: CGFloat(headerH)),
+                action: .toggleSettings,
+                accessibilityLabel: "Settings",
+                region: .topBar,
+                semantics: .switchToggle(isOn: isSettingsOpen)
+            ))
+        }
+
+        // 3. Center: Calm borderless posture switcher (`Flow | Chat | Diffs | Orbit`)
+        let leftLimit = drawerBtnX + drawerBtnW + 4
+        let rightLimit = voiceBtnX - 6
+        let availCenterW = max(140, rightLimit - leftLimit)
+        let segW = min(228, availCenterW)
+        let segX = leftLimit + (availCenterW - segW) * 0.5
+        let segH: Float = 30
+        let segY = headerMidY - segH * 0.5
+
+        let postures: [CompactPhonePosture] = [.flow, .chat, .diffs, .orbit]
+        let selectedIdx: Int = {
+            guard let slot = activeSlotKind else { return 1 } // Chat
+            switch slot {
+            case .flow: return 0
+            case .diffs: return 2
+            case .orchestration: return 3
+            default: return -1
+            }
+        }()
+
+        let segRects = UIPrimitives.drawSegmentedControl(
+            ctx: ctx,
+            labels: postures.map(\.label),
+            selectedIndex: selectedIdx,
+            amberIndex: nil,
+            x: segX, y: segY, w: segW, h: segH,
+            clipPx: .zero
+        )
+        // Semantic warm-amber speck on `Flow` segment when Flow has items needing attention
+        if state.flowNeedsYouCount > 0 && segRects.count == 4 {
+            let flowRect = segRects[0]
+            ctx.addSolidRect(
+                x: Float(flowRect.maxX) - 9.0,
+                y: Float(flowRect.minY) + 6.0,
+                w: 4.5, h: 4.5, radius: 2.25,
+                fill: pal.warnAmber, opacity: alpha * 0.96
+            )
+        }
+        if canHit && segRects.count == postures.count {
+            for (idx, posture) in postures.enumerated() {
+                let r = segRects[idx]
+                let touchRect = CGRect(x: r.minX, y: CGFloat(headerTopPt), width: r.width, height: CGFloat(headerH))
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: touchRect,
+                    action: .selectCompactPosture(posture),
+                    accessibilityLabel: posture.label,
+                    region: .topBar,
+                    semantics: .tab(selected: idx == selectedIdx, groupId: "compact-posture")
+                ))
+            }
+        }
+
+        ctx.activeLayer = prevLayer
+    }
+
+    private static func renderCompactPhoneDrawer(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        windowW: Float,
+        windowH: Float,
+        safeTopPt: Float,
+        safeBottomPt: Float,
+        drawerT: Float
+    ) -> (drawerRectPt: CGRect, maxScrollY: Double) {
+        let pal = ctx.pal
+        let light = ctx.light
+        let prevLayer = ctx.activeLayer
+        // Render on `.skyFront` so `.skyTop` Slide-Over Drawer & Modal Sheets layer cleanly above with zero text bleed!
+        ctx.activeLayer = .skyFront
+
+        // Full-screen translucent tap-to-close scrim
+        let scrimCol = mixColor(
+            SIMD4<Float>(0.015, 0.016, 0.020, 0.50 * drawerT),
+            SIMD4<Float>(0.05, 0.05, 0.06, 0.20 * drawerT),
+            light
+        )
+        ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
+        if drawerT > 0.35 {
+            ctx.hitRegions.append(HitRegion(
+                rectPt: CGRect(x: 0, y: 0, width: CGFloat(windowW), height: CGFloat(windowH)),
+                action: .closeCompactDrawer,
+                accessibilityLabel: "Close Sessions drawer",
+                region: .sidebar
+            ))
+        }
+
+        // 120Hz spring Liquid Glass slide-over drawer card flush with left edge, curved right corners
+        let drawerW: Float = min(320, max(264, windowW * 0.84))
+        let drawerX: Float = -drawerW * (1.0 - drawerT)
+        let drawerRect = CGRect(x: CGFloat(drawerX), y: 0, width: CGFloat(drawerW), height: CGFloat(windowH))
+
+        ctx.addShadowRect(
+            x: drawerX, y: 0, w: drawerW, h: windowH,
+            radius: 24, spread: 36,
+            opacity: mixFloat(0.46, 0.20, light) * drawerT
+        )
+        let drawerBackingFill = mixColor(
+            SIMD4<Float>(0.042, 0.045, 0.052, 0.90),
+            SIMD4<Float>(0.960, 0.964, 0.972, 0.92),
+            light
+        )
+        ctx.addSolidRect(
+            x: drawerX - 24, y: 0, w: drawerW + 24, h: windowH,
+            radius: 24, fill: drawerBackingFill,
+            border: .zero, borderWidth: 0,
+            opacity: min(1.0, drawerT * 1.15)
+        )
+        ctx.addSkyGlassRect(
+            x: drawerX - 24, y: 0, w: drawerW + 24, h: windowH,
+            radius: 24,
+            fill: pal.glassFill,
+            border: pal.glassBorder,
+            borderWidth: 1.0,
+            opacity: min(1.0, drawerT * 1.15),
+            glassStrength: 1.0
+        )
+        if drawerT > 0.35 {
+            ctx.hitRegions.append(HitRegion(
+                rectPt: drawerRect,
+                action: .artifactArea,
+                accessibilityLabel: "Sessions drawer",
+                region: .sidebar
+            ))
+        }
+
+        let maxScrollY = SidebarView.render(
+            ctx: ctx,
+            state: state,
+            sidebarRect: drawerRect,
+            windowH: windowH,
+            topInset: safeTopPt,
+            bottomInset: max(16, safeBottomPt),
+            expClamped: 0,
+            splitChromeAlpha: drawerT,
+            isSlideOverDrawer: true
+        )
+
+        ctx.activeLayer = prevLayer
+        return (drawerRectPt: drawerRect, maxScrollY: maxScrollY)
     }
 }

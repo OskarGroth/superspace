@@ -278,9 +278,17 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(mlxPointerURL, forKey: .mlxPointerURL)
     }
 
+    private static var fallbackApplicationSupportDirectory: URL {
+        #if os(macOS)
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        #else
+        return URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        #endif
+    }
+
     public static var defaultFileURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+            ?? fallbackApplicationSupportDirectory
         return base
             .appendingPathComponent("Superspace", isDirectory: true)
             .appendingPathComponent("preferences.json")
@@ -288,7 +296,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
 
     public static var legacyFileURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+            ?? fallbackApplicationSupportDirectory
         return base
             .appendingPathComponent("SuperspaceMetal", isDirectory: true)
             .appendingPathComponent("preferences.json")
@@ -1802,6 +1810,29 @@ public enum HitAction: Equatable {
     case installReadyUpdate
     case openUpdateReleaseNotes
     case toggleAutoCheckUpdates
+
+    // Compact Phone Posture (iOS / narrow viewport < 680pt) actions
+    case toggleCompactDrawer
+    case closeCompactDrawer
+    case selectCompactPosture(CompactPhonePosture)
+    case openQRScanner
+}
+
+/// Primary single-surface postures shown in the compact phone header switcher (`W < 680pt`).
+public enum CompactPhonePosture: String, CaseIterable, Equatable, Sendable {
+    case flow
+    case chat
+    case diffs
+    case orbit
+
+    public var label: String {
+        switch self {
+        case .flow: return "Flow"
+        case .chat: return "Chat"
+        case .diffs: return "Diffs"
+        case .orbit: return "Orbit"
+        }
+    }
 }
 
 public enum SwiftUIPreviewAppearanceMode: String, Codable, Equatable, CaseIterable, Sendable {
@@ -2369,6 +2400,7 @@ public struct RenderScene {
     public let chatThreadViewportRectPt: CGRect
     public let activeSessionId: String?
     public let sidebarWidthPt: Float
+    public let compactDrawerRectPt: CGRect
     public let webSlotGeo: Pass0SlotGeometry?
     public let shaderSlotGeo: Pass0SlotGeometry?
     public let appWindowSlotGeo: Pass0SlotGeometry?
@@ -2437,6 +2469,7 @@ public struct RenderScene {
         chatThreadViewportRectPt: CGRect = .zero,
         activeSessionId: String? = nil,
         sidebarWidthPt: Float,
+        compactDrawerRectPt: CGRect = .zero,
         webSlotGeo: Pass0SlotGeometry?,
         shaderSlotGeo: Pass0SlotGeometry?,
         appWindowSlotGeo: Pass0SlotGeometry? = nil,
@@ -2504,6 +2537,7 @@ public struct RenderScene {
         self.chatThreadViewportRectPt = chatThreadViewportRectPt
         self.activeSessionId = activeSessionId
         self.sidebarWidthPt = sidebarWidthPt
+        self.compactDrawerRectPt = compactDrawerRectPt
         self.webSlotGeo = webSlotGeo
         self.shaderSlotGeo = shaderSlotGeo
         self.appWindowSlotGeo = appWindowSlotGeo
@@ -3461,11 +3495,34 @@ public final class WorkspaceState: @unchecked Sendable {
     public var presentationMode: WindowPresentationMode = .window
     /// Updated by the macOS host shell when `SpaceSurfaceController` attaches via SkyLight `SLSSpace`.
     public var isSkyLightSpaceActive: Bool = false
-    /// First-class hardware safe-area insets (macOS MacBook Pro notch, future iOS Dynamic Island / Home Indicator).
+    /// First-class hardware safe-area insets (macOS MacBook Pro notch, iOS Dynamic Island / Home Indicator).
     public var safeArea = SafeAreaInsets.zero
     public var safeTopInsetPt: Float {
         get { safeArea.top }
         set { safeArea.top = max(0, newValue) }
+    }
+    /// Live software keyboard height in points on iOS (`0` on macOS or when keyboard is hidden).
+    public var keyboardHeightPt: Float = 0
+    /// Compact phone slide-over Threads & Projects drawer state (`W < 680pt`).
+    public var compactDrawerOpen: Bool = false
+    /// 120Hz Apple spring driving the Liquid Glass slide-over Threads drawer (`0.0` closed -> `1.0` open).
+    public var compactDrawerSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.88, initial: 0.0)
+    /// Set to `true` by the iOS host shell so Pair Host offers native camera QR scanning.
+    public var supportsQRScanner: Bool = false
+
+    public func setCompactDrawerOpen(_ open: Bool, immediate: Bool = false) {
+        compactDrawerOpen = open
+        let target: Double = open ? 1.0 : 0.0
+        if immediate {
+            compactDrawerSpring.snap(to: target)
+        } else {
+            compactDrawerSpring.animate(to: target)
+        }
+        markDirty()
+    }
+
+    public func toggleCompactDrawer() {
+        setCompactDrawerOpen(!compactDrawerOpen)
     }
     /// Controls collapsed Ambient Floating Sky behavior (`orbOnly`, `autoTuck`, or `alwaysBar`).
     public var ambientOrbMode: AmbientOrbMode = .autoTuck
@@ -4160,6 +4217,7 @@ public final class WorkspaceState: @unchecked Sendable {
         orbTapRecoilSpring.isSettled &&
         voiceModeSpring.isSettled &&
         voiceModePeekSpring.isSettled &&
+        compactDrawerSpring.isSettled &&
         skyOrbAnimator.isSettled &&
         slotsSettled
     }
@@ -5520,6 +5578,7 @@ public final class WorkspaceState: @unchecked Sendable {
         voiceModeSpring.step(dt: dt)
         syncVoiceModePeekSpring()
         voiceModePeekSpring.step(dt: dt)
+        compactDrawerSpring.step(dt: dt)
         if stageGlanceTarget != nil && elapsedTime >= stageGlanceExpiresAt {
             stageGlanceTarget = nil
             stageGlanceExpiresAt = 0

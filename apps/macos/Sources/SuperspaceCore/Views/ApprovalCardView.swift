@@ -61,9 +61,13 @@ public enum ApprovalCardView {
 
         ctx.activeLayer = .skyFront
 
-        let cardW = min(max(Float(capsuleRect.width), 420), windowW - 36)
+        let isCompactPhone = windowW < 680
+        let cardW = isCompactPhone
+            ? max(280, min(420, windowW - 24))
+            : min(max(Float(capsuleRect.width), 420), windowW - 36)
         let rawX = Float(capsuleRect.midX) - cardW * 0.5
-        let cardX = max(18, min(windowW - cardW - 18, rawX))
+        let cardMargin: Float = isCompactPhone ? 12 : 18
+        let cardX = max(cardMargin, min(windowW - cardW - cardMargin, rawX))
         let innerW = cardW - 32
 
         let headerTitle = formattedHeaderTitle(for: req)
@@ -138,7 +142,7 @@ public enum ApprovalCardView {
                 bodyH += Float(qLines.count) * 17 + optionsBlockH
             }
         }
-        bodyH += 44 // action buttons row + bottom pad
+        bodyH += isCompactPhone ? 52 : 44 // action buttons row + bottom pad
 
         let maxCardH = max(220, Float(capsuleRect.minY) - 56)
         bodyH = min(bodyH, maxCardH)
@@ -227,7 +231,11 @@ public enum ApprovalCardView {
                 bx += bw + 6
             }
             if req.requiresBiometric {
+                #if os(iOS)
+                let bioLabel = "Face ID"
+                #else
                 let bioLabel = "Touch ID"
+                #endif
                 let bw = min(max(40, cardX + cardW - 16 - bx), Float(atlas.measureWidth(text: bioLabel, role: .medium, sizePt: 10.5)) + 14)
                 if bx + bw <= cardX + cardW - 16 {
                     ctx.addSolidRect(
@@ -344,16 +352,17 @@ public enum ApprovalCardView {
 
         // Action buttons row (snapshot `req.revision` and `req.ended` strictly at render time!)
         var bx = cardX + 16
-        let btnY = cardY + bodyH - 38
-        let btnH: Float = 26
+        let btnH: Float = isCompactPhone ? 34 : 26
+        let btnY = cardY + bodyH - (isCompactPhone ? 46 : 38)
 
         func addActionButton(label: String, fill: SIMD4<Float>, textColor: SIMD4<Float>, action: HitAction) {
-            let bw = Float(atlas.measureWidth(text: label, role: .semibold, sizePt: 11.5)) + 20
+            let bw = Float(atlas.measureWidth(text: label, role: .semibold, sizePt: isCompactPhone ? 12.2 : 11.5)) + (isCompactPhone ? 24 : 20)
             guard bx + bw <= cardX + cardW - 12 else { return }
             let rect = CGRect(x: CGFloat(bx), y: CGFloat(btnY), width: CGFloat(bw), height: CGFloat(btnH))
-            ctx.addSolidRect(x: bx, y: btnY, w: bw, h: btnH, radius: 8, fill: fill, border: .zero, borderWidth: 0, opacity: 1.0, clipPx: cardClip)
-            ctx.drawLine(label, x: bx + 10, y: btnY + 6, role: .semibold, sizePt: 11.5, color: textColor, opacity: 1.0, clipPx: cardClip)
-            ctx.hitRegions.append(HitRegion(rectPt: rect, action: action, region: .approval))
+            ctx.addSolidRect(x: bx, y: btnY, w: bw, h: btnH, radius: isCompactPhone ? 10 : 8, fill: fill, border: .zero, borderWidth: 0, opacity: 1.0, clipPx: cardClip)
+            ctx.drawLine(label, x: bx + (isCompactPhone ? 12 : 10), y: btnY + (btnH - 14) * 0.5, role: .semibold, sizePt: isCompactPhone ? 12.2 : 11.5, color: textColor, opacity: 1.0, clipPx: cardClip)
+            let hitRect = isCompactPhone ? rect.insetBy(dx: -2, dy: -5) : rect
+            ctx.hitRegions.append(HitRegion(rectPt: hitRect, action: action, region: .approval))
             bx += bw + 7
         }
 

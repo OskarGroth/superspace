@@ -1,0 +1,1197 @@
+import UIKit
+import Metal
+import QuartzCore
+import SuperspaceCore
+
+/// Lightweight iOS stub for `WebTextureProvider` (desktop Chromium OSR is macOS-only).
+private final class IOSWebTextureStub: WebTextureProvider {
+    var latestTexture: MTLTexture? { nil }
+    var isAvailable: Bool { false }
+    var isRunning: Bool { false }
+    var frameCount: UInt64 { 0 }
+    var statusNote: String { "Web preview runs on Mac host" }
+}
+
+/// Lightweight iOS terminal snapshot provider (ready for remote Tailscale PTY streaming).
+private final class IOSTerminalProviderStub: TerminalSurfaceProvider {
+    var isRunning: Bool { false }
+    var title: String { "Terminal" }
+    private var cols: Int = 80
+    private var rows: Int = 24
+
+    func snapshot() -> TerminalSnapshot {
+        TerminalSnapshot(
+            cols: cols,
+            rows: rows,
+            lines: [],
+            cursorRow: 0,
+            cursorCol: 0,
+            cursorVisible: false,
+            title: title,
+            scrollbackCount: 0
+        )
+    }
+
+    func resize(cols: Int, rows: Int) {
+        self.cols = max(20, cols)
+        self.rows = max(8, rows)
+    }
+}
+
+/// Breaks `CADisplayLink` strong target retention so the view controller always deallocates cleanly.
+private final class WeakIOSDisplayLinkProxy: NSObject {
+    weak var target: IOSMetalCanvasViewController?
+
+    init(target: IOSMetalCanvasViewController) {
+        self.target = target
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let target else {
+            link.invalidate()
+            return
+        }
+        target.drawFrame(link)
+    }
+}
+
+/// Parsed launch configuration supporting Simulator QA flags (`--demo-host`, `--demo-token`, `--light-mode`, `--surface`).
+struct IOSLaunchOptions {
+    var demoHostURL: URL?
+    var demoToken: String?
+    var forceLightMode: Bool = false
+    var initialSurface: String?
+
+    static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> IOSLaunchOptions {
+        var opts = IOSLaunchOptions()
+        var i = 1
+        while i < arguments.count {
+            let arg = arguments[i]
+            switch arg {
+            case "--demo-host":
+                if i + 1 < arguments.count, let url = URL(string: arguments[i + 1]) {
+                    opts.demoHostURL = url
+                    i += 1
+                }
+            case "--demo-token":
+                if i + 1 < arguments.count {
+                    opts.demoToken = arguments[i + 1]
+                    i += 1
+                }
+            case "--light-mode":
+                opts.forceLightMode = true
+            case "--surface":
+                if i + 1 < arguments.count {
+                    opts.initialSurface = arguments[i + 1].lowercased()
+                    i += 1
+                }
+            default:
+                break
+            }
+            i += 1
+        }
+        return opts
+    }
+}
+
+/// Primary Pure-Metal UIKit ViewController hosting `SuperspaceCore.MetalRenderer` directly at 120Hz ProMotion
+/// with damage-driven 0Hz idle suspension, safe-area & keyboard sync, touch + momentum scroll, edge-swipe drawer,
+/// Face ID high-risk approval gate, camera QR pairing, and Pocket Ari Voice Mode.
+final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegate, UIGestureRecognizerDelegate {
+    private let device: MTLDevice
+    private let canvasView: IOSMetalCanvasView
+    private let webStub = IOSWebTextureStub()
+    private let terminalStub = IOSTerminalProviderStub()
+    private let renderer: MetalRenderer
+    let state: WorkspaceState
+    let client: SuperspaceClient
+    let controller: WorkspaceController
+
+    private let keychainStore = IOSKeychainStore()
+    private let biometricGate = IOSBiometricGate()
+    private lazy var textInputBridge = IOSTextInputBridge(state: state, controller: controller)
+    private lazy var voiceEngine = IOSVoiceEngine(state: state, client: client)
+
+    private var displayLink: CADisplayLink?
+    private var lastFrameTimestamp: CFTimeInterval = 0
+    private var isBackgroundSuspended: Bool = false
+    private var lastReportedLightMode: Bool = false
+    private var caretBlinkTimer: Timer?
+
+    // 120Hz touch scroll + exponential momentum physics
+    private enum ScrollTarget {
+        case none
+        case drawer
+        case chat
+        case flow
+        case diffs
+        case orchestration
+        case settings
+        case surface
+        case fileViewer
+    }
+    private var activeScrollTarget: ScrollTarget = .none
+    private var momentumTarget: ScrollTarget = .none
+    private var momentumVelocityY: Double = 0
+    private var lastPanTranslationY: CGFloat = 0
+
+    // Interactive left-edge drawer swipe state
+    private var edgeDrawerDragActive = false
+
+    private let impactLight = UIImpactFeedbackGenerator(style: .light)
+    private let impactMedium = UIImpactFeedbackGenerator(style: .medium)
+    private let launchOptions: IOSLaunchOptions
+    private var didApplyInitialSurface = false
+    private var lastSpokenAssistantId: String?
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        state.lightModeTarget ? .darkContent : .lightContent
+    }
+
+    init(launchOptions: IOSLaunchOptions = .parse()) {
+        guard let gpu = MTLCreateSystemDefaultDevice() else {
+            fatalError("Superspace iOS requires a Metal-capable device")
+        }
+        self.launchOptions = launchOptions
+        self.device = gpu
+        self.canvasView = IOSMetalCanvasView(device: gpu)
+
+        let savedCreds = keychainStore.loadCredentials()
+        let initialURL = launchOptions.demoHostURL
+            ?? savedCreds?.hostURL
+            ?? URL(string: "http://127.0.0.1:4317")!
+
+        self.state = WorkspaceState(hostURL: initialURL, demoMode: false)
+        self.state.supportsQRScanner = true
+        self.state.presentationMode = .window
+
+        // Load persisted preferences and honor Simulator QA `--light-mode` override
+        let prefs = AppPreferences.load()
+        self.state.applyPreferences(prefs, immediate: true)
+        if launchOptions.forceLightMode {
+            self.state.setLightMode(true, immediate: true)
+        } else if launchOptions.demoHostURL != nil {
+            self.state.setLightMode(false, immediate: true)
+        }
+        self.lastReportedLightMode = self.state.lightModeTarget
+
+        let appSupportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("SuperspaceIOS", isDirectory: true).path
+
+        do {
+            self.client = try SuperspaceClient(
+                baseURL: initialURL,
+                stateDir: appSupportDir,
+                state: self.state,
+                offlineOnly: false
+            )
+            self.renderer = try MetalRenderer(
+                device: gpu,
+                webProvider: self.webStub,
+                terminalProvider: self.terminalStub
+            )
+        } catch {
+            fatalError("Failed to initialize Superspace Metal engine: \(error)")
+        }
+
+        self.controller = WorkspaceController(
+            state: self.state,
+            client: self.client,
+            selection: self.renderer.selection,
+            commandPalette: self.renderer.commandPalette,
+            chatVirtualizer: self.renderer.chatVirtualizer,
+            terminalProvider: self.terminalStub
+        )
+
+        super.init(nibName: nil, bundle: nil)
+        self.controller.hostDelegate = self
+        wireCallbacks(initialToken: launchOptions.demoToken ?? savedCreds?.token)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func loadView() {
+        view = canvasView
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+
+        textInputBridge.attach(to: canvasView)
+        textInputBridge.updateThemeAppearance(isLightMode: state.lightModeTarget)
+        textInputBridge.onSubmitComposer = { [weak self] in
+            self?.submitComposer()
+        }
+        textInputBridge.onSubmitSecondaryField = { [weak self] fieldID in
+            self?.handleSecondaryFieldReturn(fieldID)
+        }
+        textInputBridge.onDidChange = { [weak self] in
+            self?.requestRender()
+        }
+
+        voiceEngine.onSubmitUtterance = { [weak self] text in
+            guard let self else { return }
+            _ = self.client.sendMessage(text: text, voicePrompt: true, voiceMode: true, clearComposer: false)
+            self.state.markDirty()
+            self.requestRender()
+        }
+
+        setupGestureRecognizers()
+        setupKeyboardObservers()
+        setupDisplayLink()
+
+        canvasView.onGeometryChanged = { [weak self] in
+            self?.syncSafeAreaInsets()
+            self?.state.markDirty()
+            self?.requestRender()
+        }
+
+        applyInitialSurfaceIfRequested()
+        startClientConnection()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        syncSafeAreaInsets()
+        state.markDirty()
+        requestRender()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        syncSafeAreaInsets()
+        setNeedsStatusBarAppearanceUpdate()
+        resumeMetalLoop()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        caretBlinkTimer?.invalidate()
+        displayLink?.invalidate()
+        client.stop()
+    }
+
+    // MARK: - Scene Lifecycle (0Hz Background Suspension)
+
+    func suspendMetalLoop() {
+        isBackgroundSuspended = true
+        displayLink?.isPaused = true
+        caretBlinkTimer?.invalidate()
+        caretBlinkTimer = nil
+    }
+
+    func resumeMetalLoop() {
+        isBackgroundSuspended = false
+        lastFrameTimestamp = 0
+        syncSafeAreaInsets()
+        state.markDirty()
+        requestRender()
+    }
+
+    // MARK: - Deep-Link Pairing (`superspace://pair?...`)
+
+    func handleIncomingURL(_ url: URL) {
+        let raw = url.absoluteString
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        // Support `superspace://pair?host=<url>&code=<code>` or `superspace://pair?host=<url>&token=<tok>`
+        if url.scheme?.lowercased() == "superspace",
+           let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            let items = comps.queryItems ?? []
+            let host = items.first(where: { $0.name == "host" || $0.name == "url" })?.value ?? ""
+            let secret = items.first(where: { $0.name == "code" || $0.name == "token" || $0.name == "pair" || $0.name == "key" })?.value ?? ""
+            if !host.isEmpty && !secret.isEmpty {
+                controller.openPairHostSheet()
+                state.pairHostSheet.applyHostURLValue(host)
+                state.pairHostSheet.codeDigits = secret
+                submitPairHostSheet()
+                return
+            }
+        }
+
+        // Standard Pair Host parser (`https://...ts.net/#pair-code=...`, `#pair=...`, etc.)
+        controller.openPairHostSheet()
+        state.pairHostSheet.applyHostURLValue(trimmed)
+        if state.pairHostSheet.canSubmit {
+            submitPairHostSheet()
+        } else {
+            textInputBridge.focus(target: .secondary(.pairHostCode))
+            state.markDirty()
+            requestRender()
+        }
+    }
+
+    // MARK: - Connection & Callbacks
+
+    private func wireCallbacks(initialToken: String?) {
+        client.clientDeviceId = {
+            let key = "sh.superspace.ios.clientDeviceId"
+            if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
+                return existing
+            }
+            let generated = "ios-\(UUID().uuidString.lowercased().prefix(16))"
+            UserDefaults.standard.set(generated, forKey: key)
+            return generated
+        }()
+
+        state.onNeedsDisplay = { [weak self] in
+            self?.requestRender()
+        }
+
+        renderer.onFramePresented = { [weak self] intervalMs in
+            self?.state.recordPresentedInterval(intervalMs)
+        }
+        renderer.onGpuCompleted = { [weak self] gpuMs in
+            self?.state.recordGpuTime(gpuMs)
+        }
+        renderer.onRequestSessionImage = { [weak self] sessionId, imageKey in
+            guard let self, !sessionId.isEmpty, !imageKey.isEmpty else { return }
+            let cacheKey = "\(sessionId)/\(imageKey)"
+            guard self.renderer.imageCache.markFetchInFlight(cacheKey) else { return }
+            Task { [weak self] in
+                guard let self else { return }
+                defer { self.renderer.imageCache.finishFetch(cacheKey) }
+                if let data = await self.client.fetchSessionImage(sessionId: sessionId, imageKey: imageKey) {
+                    self.renderer.imageCache.insertImageData(data, forKey: cacheKey, maxDimension: 1024)
+                    DispatchQueue.main.async {
+                        self.state.markDirty()
+                    }
+                }
+            }
+        }
+
+        client.onHostURLChanged = { [weak self] newURL in
+            guard let self else { return }
+            let token = self.client.currentVerifiedSecret()
+            self.keychainStore.saveCredentials(hostURL: newURL, token: token)
+        }
+
+        client.onSessionsConnected = { [weak self] in
+            guard let self else { return }
+            if let token = self.client.currentVerifiedSecret() {
+                self.keychainStore.saveCredentials(hostURL: self.client.baseURL, token: token)
+            }
+            Task {
+                _ = await self.client.fetchFlowSnapshot()
+            }
+            self.applyInitialSurfaceIfRequested()
+            self.state.markDirty()
+            self.requestRender()
+        }
+
+        client.onAssistantEntriesAppended = { [weak self] _, entries in
+            guard let self, self.state.voiceModeActive else { return }
+            guard let latest = entries.last(where: { $0.kind == "assistant" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+                  latest.id != self.lastSpokenAssistantId else { return }
+            self.lastSpokenAssistantId = latest.id
+            if self.state.voiceReplyMode != .off {
+                self.voiceEngine.speakReply(latest.text, persona: self.state.voiceReplyPersona)
+            }
+        }
+
+        if let initialToken, !initialToken.isEmpty {
+            // Pair/authenticate immediately on start if token was supplied via Keychain or `--demo-token`
+            Task { [weak self] in
+                guard let self else { return }
+                _ = await self.client.switchHostAndPair(
+                    hostURLString: self.client.baseURL.absoluteString,
+                    secretInput: initialToken
+                )
+                DispatchQueue.main.async {
+                    self.applyInitialSurfaceIfRequested()
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
+        }
+    }
+
+    private func startClientConnection() {
+        let initialSecret = launchOptions.demoToken ?? keychainStore.loadCredentials()?.token
+        client.start(initialPairCode: initialSecret)
+        Task { [weak self] in
+            _ = await self?.client.fetchFlowSnapshot()
+        }
+    }
+
+    private func applyInitialSurfaceIfRequested() {
+        guard !didApplyInitialSurface, let surface = launchOptions.initialSurface else { return }
+        didApplyInitialSurface = true
+        switch surface {
+        case "flow":
+            state.setPrimarySlot(.flow)
+            state.snapSpaceSlotTransitions()
+            Task { _ = await client.fetchFlowSnapshot() }
+        case "chat":
+            state.companionSlots = []
+            state.activeFullscreenSlotIndex = 0
+            state.snapSpaceSlotTransitions()
+        case "diffs", "changes":
+            state.setPrimarySlot(.diffs)
+            state.snapSpaceSlotTransitions()
+            if let sid = state.activeSessionId ?? state.sessions.first?.id {
+                client.fetchChanges(sessionId: sid)
+            }
+        case "constellation", "orbit":
+            state.setPrimarySlot(.orchestration)
+            state.snapSpaceSlotTransitions()
+            if let sid = state.activeSessionId ?? state.sessions.first?.id {
+                client.fetchOrchestration(sessionId: sid)
+            }
+        case "settings":
+            state.setPrimarySlot(.settings)
+            state.snapSpaceSlotTransitions()
+        case "voice":
+            state.voiceModeActive = true
+            state.voiceModeSpring.snap(to: 1.0)
+            state.voiceModeShowCaptions = true
+            state.voiceModeLastSpokenText = "All clear — 2 agents working quietly while you're on the go."
+            voiceEngine.startVoiceMode()
+        case "goal":
+            // Wait until sessions arrive before opening Goal Launcher so it targets an active thread cleanly
+            guard !state.sessions.isEmpty else {
+                didApplyInitialSurface = false
+                return
+            }
+            controller.openGoalLauncherSheet()
+        case "drawer":
+            state.setCompactDrawerOpen(true, immediate: true)
+        default:
+            break
+        }
+        state.markDirty()
+        requestRender()
+    }
+
+    // MARK: - Safe Area & Software Keyboard Sync
+
+    private func syncSafeAreaInsets() {
+        let insets = view.safeAreaInsets
+        let next = SafeAreaInsets(
+            top: Float(max(0, insets.top)),
+            left: Float(max(0, insets.left)),
+            bottom: Float(max(0, insets.bottom)),
+            right: Float(max(0, insets.right))
+        )
+        if state.safeArea != next {
+            state.safeArea = next
+            state.markDirty()
+        }
+    }
+
+    private func setupKeyboardObservers() {
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillChangeFrame(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillHide(_:)),
+            name: UIResponder.keyboardWillHideNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleKeyboardWillChangeFrame(_ note: Notification) {
+        guard let frameValue = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue else { return }
+        let screenFrame = frameValue.cgRectValue
+        let localFrame = view.convert(screenFrame, from: nil)
+        let overlap = max(0, view.bounds.maxY - localFrame.minY)
+        let nextHeight = Float(overlap)
+        if abs(state.keyboardHeightPt - nextHeight) > 0.5 {
+            state.keyboardHeightPt = nextHeight
+            state.markDirty()
+            requestRender()
+        }
+    }
+
+    @objc private func handleKeyboardWillHide(_ note: Notification) {
+        if state.keyboardHeightPt != 0 {
+            state.keyboardHeightPt = 0
+            state.markDirty()
+            requestRender()
+        }
+    }
+
+    // MARK: - 120Hz ProMotion DisplayLink & 0Hz Idle Suspension
+
+    private func setupDisplayLink() {
+        let proxy = WeakIOSDisplayLinkProxy(target: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(WeakIOSDisplayLinkProxy.tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+    }
+
+    func requestRender() {
+        guard !isBackgroundSuspended else { return }
+        let wake = { [weak self] in
+            guard let self, !self.isBackgroundSuspended else { return }
+            if self.displayLink?.isPaused == true {
+                self.lastFrameTimestamp = 0
+                self.displayLink?.isPaused = false
+            }
+        }
+        if Thread.isMainThread {
+            wake()
+        } else {
+            DispatchQueue.main.async(execute: wake)
+        }
+    }
+
+    func drawFrame(_ link: CADisplayLink) {
+        guard !isBackgroundSuspended else {
+            link.isPaused = true
+            return
+        }
+        let now = link.timestamp
+        let dt: Double = (lastFrameTimestamp > 0 && now > lastFrameTimestamp)
+            ? min(0.05, now - lastFrameTimestamp)
+            : (1.0 / 120.0)
+        lastFrameTimestamp = now
+
+        // Apply 120Hz exponential scroll momentum when active
+        if momentumTarget != .none && abs(momentumVelocityY) > 12.0 {
+            let deltaY = momentumVelocityY * dt
+            applyScrollDelta(deltaY, to: momentumTarget)
+            momentumVelocityY *= exp(-dt * 4.8)
+            if abs(momentumVelocityY) <= 12.0 {
+                momentumVelocityY = 0
+                momentumTarget = .none
+            }
+            state.markDirty()
+        }
+
+        state.stepSprings(dt: dt)
+
+        // Sync iOS status bar & keyboard appearance whenever theme toggles
+        if state.lightModeTarget != lastReportedLightMode {
+            lastReportedLightMode = state.lightModeTarget
+            setNeedsStatusBarAppearanceUpdate()
+            textInputBridge.updateThemeAppearance(isLightMode: state.lightModeTarget)
+        }
+
+        let geom = canvasView.syncScaleAndDrawableSize()
+        guard geom.windowW >= 1, geom.windowH >= 1 else { return }
+
+        let scene = renderer.prepareScene(
+            state: state,
+            windowW: geom.windowW,
+            windowH: geom.windowH,
+            scale: geom.scale,
+            useNativeOverlayComposer: false
+        )
+        state.applyScrollMetrics(from: scene)
+        syncCaretBlinkTimer()
+
+        guard let drawable = canvasView.metalLayer.nextDrawable() else { return }
+        _ = renderer.encode(scene: scene, state: state, drawable: drawable)
+
+        let hasMomentum = (momentumTarget != .none && abs(momentumVelocityY) > 12.0)
+        let wantsContinuous = !state.allSpringsSettled
+            || hasMomentum
+            || state.voiceModeActive
+            || state.voiceRecording
+            || state.isSpeakingReply
+            || state.livePhase == "working"
+            || state.livePhase == "starting"
+            || state.backdropConfig.style != .void
+            || state.sceneMode.isContinuouslyAnimatedShader
+            || state.orchestrationReplayPlaying
+            || state.hasActiveExplicitAgentPresence
+            || (state.composerStatusNote != nil && state.elapsedTime < state.composerStatusExpiry)
+            || (state.copiedBadgeId != nil && state.elapsedTime < state.copiedBadgeExpiry)
+
+        if !wantsContinuous && (CFAbsoluteTimeGetCurrent() - state.lastActivityWallTime) > 0.45 {
+            link.isPaused = true
+        }
+    }
+
+    private func syncCaretBlinkTimer() {
+        let needsBlink = (textInputBridge.activeTarget != .none)
+        if needsBlink && caretBlinkTimer == nil {
+            caretBlinkTimer = Timer.scheduledTimer(withTimeInterval: 0.54, repeats: true) { [weak self] _ in
+                guard let self, self.textInputBridge.activeTarget != .none else { return }
+                self.state.caretBlinkVisible.toggle()
+                self.state.markDirty()
+                self.requestRender()
+            }
+        } else if !needsBlink && caretBlinkTimer != nil {
+            caretBlinkTimer?.invalidate()
+            caretBlinkTimer = nil
+            state.caretBlinkVisible = true
+        }
+    }
+
+    // MARK: - Touch Gestures (Tap, 120Hz Momentum Pan, Left-Edge Drawer Swipe)
+
+    private func setupGestureRecognizers() {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        canvasView.addGestureRecognizer(tap)
+
+        let edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleLeftEdgePan(_:)))
+        edgePan.edges = .left
+        edgePan.delegate = self
+        canvasView.addGestureRecognizer(edgePan)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.require(toFail: edgePan)
+        pan.delegate = self
+        canvasView.addGestureRecognizer(pan)
+    }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended else { return }
+        momentumVelocityY = 0
+        momentumTarget = .none
+        state.noteUserInput()
+
+        let pt = gesture.location(in: canvasView)
+        guard let scene = renderer.lastScene else { return }
+
+        // 1. Check secondary Metal text fields first (Modals, Command Palette, Settings Search)
+        if let field = scene.secondaryTextFields.last(where: { $0.frameRectPt.insetBy(dx: -6, dy: -6).contains(pt) }) {
+            controller.focusSecondaryTextField(field.id, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(field.id))
+            impactLight.impactOccurred()
+            requestRender()
+            return
+        }
+
+        // 2. Check top-most HitRegion in reverse painter order
+        if let hit = scene.hitRegions.last(where: { $0.rectPt.contains(pt) && $0.isEnabled }) {
+            if hit.action != .focusComposer && textInputBridge.activeTarget == .composer {
+                // Keep keyboard only when sending or tapping composer itself
+                if hit.action != .sendPrompt {
+                    textInputBridge.blur()
+                }
+            }
+            impactLight.impactOccurred()
+            controller.handle(action: hit.action)
+            syncTextInputAfterAction(hit.action)
+            state.markDirty()
+            requestRender()
+            return
+        }
+
+        // 3. Tapping empty space blurs active text keyboard cleanly
+        if textInputBridge.activeTarget != .none {
+            textInputBridge.blur()
+            if state.focusTarget == .composer {
+                controller.setFocus(.none)
+            }
+            requestRender()
+        }
+    }
+
+    @objc private func handleLeftEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
+        guard !state.voiceModeActive,
+              !state.newSessionSheet.isOpen,
+              !state.pairHostSheet.isOpen,
+              !state.goalLauncherSheet.isOpen,
+              !renderer.commandPalette.isOpen else {
+            return
+        }
+        let drawerW = CGFloat(min(320, max(264, Float(canvasView.bounds.width) * 0.84)))
+        let tx = gesture.translation(in: canvasView).x
+        let vx = gesture.velocity(in: canvasView).x
+
+        switch gesture.state {
+        case .began:
+            edgeDrawerDragActive = true
+            textInputBridge.blur()
+            impactLight.impactOccurred()
+        case .changed:
+            let progress = max(0.0, min(1.0, Double(tx / drawerW)))
+            state.compactDrawerSpring.snap(to: progress)
+            state.markDirty()
+            requestRender()
+        case .ended, .cancelled:
+            edgeDrawerDragActive = false
+            let open = (tx > drawerW * 0.34) || (vx > 320)
+            state.setCompactDrawerOpen(open)
+            requestRender()
+        default:
+            break
+        }
+    }
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        let loc = gesture.location(in: canvasView)
+        let trans = gesture.translation(in: canvasView)
+        let vel = gesture.velocity(in: canvasView)
+
+        // Allow swiping an open drawer left to close it smoothly
+        if state.compactDrawerOpen && !edgeDrawerDragActive {
+            let absX = abs(trans.x)
+            let absY = abs(trans.y)
+            if gesture.state == .changed && trans.x < -28 && absX > absY * 1.4 {
+                state.setCompactDrawerOpen(false)
+                gesture.isEnabled = false
+                gesture.isEnabled = true
+                requestRender()
+                return
+            }
+        }
+
+        switch gesture.state {
+        case .began:
+            momentumVelocityY = 0
+            momentumTarget = .none
+            lastPanTranslationY = trans.y
+            activeScrollTarget = resolveScrollTarget(at: loc)
+            state.noteUserInput()
+        case .changed:
+            let dy = Double(trans.y - lastPanTranslationY)
+            lastPanTranslationY = trans.y
+            if activeScrollTarget != .none && abs(dy) > 0.01 {
+                // Natural touch scroll: dragging finger up (negative dy) advances scroll offset downward
+                applyScrollDelta(-dy, to: activeScrollTarget)
+                state.markDirty()
+                requestRender()
+            }
+        case .ended:
+            let target = activeScrollTarget
+            activeScrollTarget = .none
+            if target != .none && abs(vel.y) > 45 {
+                momentumTarget = target
+                momentumVelocityY = Double(-vel.y)
+                requestRender()
+            }
+        case .cancelled, .failed:
+            activeScrollTarget = .none
+        default:
+            break
+        }
+    }
+
+    private func resolveScrollTarget(at pt: CGPoint) -> ScrollTarget {
+        guard let scene = renderer.lastScene else { return .none }
+        if state.compactDrawerSpring.position > 0.35 {
+            return scene.compactDrawerRectPt.contains(pt) ? .drawer : .none
+        }
+        if state.voiceModeActive
+            || state.newSessionSheet.isOpen
+            || state.pairHostSheet.isOpen
+            || state.goalLauncherSheet.isOpen
+            || renderer.commandPalette.isOpen {
+            return .none
+        }
+        if let r = scene.flowSlotRectPt, r.contains(pt) { return .flow }
+        if let r = scene.diffsSlotRectPt, r.contains(pt) { return .diffs }
+        if let r = scene.orchestrationSlotRectPt, r.contains(pt) { return .orchestration }
+        if let r = scene.surfaceSlotRectPt, r.contains(pt) { return .surface }
+        if let r = scene.fileViewerSlotRectPt, r.contains(pt) { return .fileViewer }
+        if state.companionSlots.contains(.settings) { return .settings }
+        if state.isChatVisible { return .chat }
+        return .none
+    }
+
+    private func applyScrollDelta(_ deltaY: Double, to target: ScrollTarget) {
+        switch target {
+        case .none:
+            break
+        case .drawer:
+            let next = max(0, min(state.sidebarMaxScrollY, state.sidebarScrollY + deltaY))
+            state.sidebarScrollY = next
+            state.sidebarScrollSpring.snap(to: next)
+            state.sidebarScrollActivityTime = state.elapsedTime
+        case .chat:
+            // Chat scrollOffset is bottom-anchored (`0` = latest bottom, `max` = older top),
+            // so dragging finger down (`deltaY < 0`) increases offset into history.
+            let next = max(0, min(state.threadMaxScrollY, state.threadScrollY - deltaY))
+            state.threadScrollY = next
+            state.scrollSpring.snap(to: next)
+            state.chatScrollActivityTime = state.elapsedTime
+        case .flow:
+            let next = max(0, min(state.flowMaxScrollY, state.flowScrollY + deltaY))
+            state.flowScrollY = next
+            state.flowScrollSpring.snap(to: next)
+            state.flowScrollActivityTime = state.elapsedTime
+        case .diffs:
+            let next = max(0, min(state.diffMaxScrollY, state.diffScrollY + deltaY))
+            state.diffScrollY = next
+            state.diffScrollSpring.snap(to: next)
+            state.diffScrollActivityTime = state.elapsedTime
+        case .orchestration:
+            let next = max(0, min(state.orchestrationMaxScrollY, state.orchestrationScrollY + deltaY))
+            state.orchestrationScrollY = next
+            state.orchestrationScrollSpring.snap(to: next)
+        case .settings:
+            let next = max(0, min(state.settingsMaxScrollY, state.settingsScrollY + deltaY))
+            state.settingsScrollY = next
+            state.settingsScrollSpring.snap(to: next)
+            state.settingsScrollActivityTime = state.elapsedTime
+        case .surface:
+            let next = max(0, min(state.artifactMaxScrollY, state.artifactScrollY + deltaY))
+            state.artifactScrollY = next
+            state.artifactScrollSpring.snap(to: next)
+            state.surfaceScrollActivityTime = state.elapsedTime
+        case .fileViewer:
+            let next = max(0, min(state.fileViewerMaxScrollY, state.fileViewerScrollY + deltaY))
+            state.fileViewerScrollY = next
+            state.fileViewerScrollSpring.snap(to: next)
+            state.fileViewerScrollActivityTime = state.elapsedTime
+        }
+    }
+
+    private func syncTextInputAfterAction(_ action: HitAction) {
+        switch action {
+        case .focusComposer:
+            textInputBridge.focus(target: .composer)
+        case .promptPairing:
+            textInputBridge.focus(target: .secondary(.pairHostCode))
+        case .promptNewSession:
+            textInputBridge.focus(target: .secondary(.newSessionPrompt))
+        case .toggleCommandPalette:
+            if renderer.commandPalette.isOpen {
+                textInputBridge.focus(target: .secondary(.commandPaletteQuery))
+            } else {
+                textInputBridge.blur()
+            }
+        case .executePaletteItem(.openGoalLauncher):
+            textInputBridge.focus(target: .secondary(.goalObjective))
+        case .settingsSurfaceAction(.focusSettingsSearch):
+            textInputBridge.focus(target: .secondary(.settingsSearch))
+        case .openDocumentReviewFeedback, .focusDocumentReviewNote:
+            textInputBridge.focus(target: .secondary(.documentReviewNote))
+        default:
+            break
+        }
+    }
+
+    private func handleSecondaryFieldReturn(_ fieldID: SecondaryTextFieldID) {
+        switch fieldID {
+        case .pairHostURL:
+            controller.focusSecondaryTextField(.pairHostCode, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(.pairHostCode))
+        case .pairHostCode:
+            submitPairHostSheet()
+        case .newSessionPrompt:
+            submitNewSessionSheet()
+        case .newSessionFolderSearch:
+            state.newSessionSheet.commitHighlightedFolder()
+            textInputBridge.focus(target: .secondary(.newSessionPrompt))
+            state.markDirty()
+        case .goalObjective:
+            controller.focusSecondaryTextField(.goalCheckCommand, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(.goalCheckCommand))
+        case .goalCheckCommand:
+            controller.submitGoalLauncherSheet()
+            textInputBridge.blur()
+        case .commandPaletteQuery, .commandPaletteSubAction:
+            if let first = renderer.commandPalette.results.first {
+                controller.executePaletteCommand(first.action)
+                textInputBridge.blur()
+            }
+        case .settingsSearch, .findInThread, .appWindowFilter, .documentReviewNote:
+            textInputBridge.blur()
+        }
+        requestRender()
+    }
+
+    // MARK: - WorkspaceHostDelegate
+
+    func focusComposer() {
+        textInputBridge.focus(target: .composer)
+        requestRender()
+    }
+
+    func blurComposer() {
+        if textInputBridge.activeTarget == .composer {
+            textInputBridge.blur()
+        }
+        requestRender()
+    }
+
+    func copyToClipboard(_ text: String) {
+        UIPasteboard.general.string = text
+    }
+
+    func openExternalURL(_ url: URL) {
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+
+    func toggleVoiceRecording() {
+        if state.voiceModeActive {
+            voiceEngine.toggleMute()
+        } else {
+            controller.handle(action: .enterVoiceMode)
+        }
+    }
+
+    func enterVoiceMode() {
+        textInputBridge.blur()
+        voiceEngine.startVoiceMode()
+        requestRender()
+    }
+
+    func exitVoiceMode() {
+        voiceEngine.stopVoiceMode()
+        requestRender()
+    }
+
+    func toggleVoiceModeMute() {
+        voiceEngine.toggleMute()
+        requestRender()
+    }
+
+    func handleVoiceModeOrbTap() {
+        voiceEngine.handleOrbTap()
+        requestRender()
+    }
+
+    func performCompanionHaptic() {
+        impactMedium.impactOccurred()
+    }
+
+    func syncOSRLifecycle() {}
+    func shutdownOSR() {}
+    func selectPreviewURL(_ url: URL) {}
+    func notifyWebSlotResized(_ size: CGSize) {}
+    func notifyTerminalGridResized(cols: Int, rows: Int) {
+        terminalStub.resize(cols: cols, rows: rows)
+    }
+    func resetTerminalSession() {}
+
+    func openPairingSheet() {
+        controller.openPairHostSheet()
+        textInputBridge.focus(target: .secondary(.pairHostCode))
+        requestRender()
+    }
+
+    func openNewSessionSheet() {
+        controller.openNewSessionSheet()
+        textInputBridge.focus(target: .secondary(.newSessionPrompt))
+        requestRender()
+    }
+
+    func submitComposer() {
+        let draft = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.isEmpty || !state.pendingAttachments.isEmpty else { return }
+        let attachments = state.pendingAttachments
+        if client.sendMessage(text: draft, attachments: attachments, clearComposer: true) {
+            state.pendingAttachments.removeAll()
+            textInputBridge.syncFromCoreToTextView()
+            textInputBridge.blur()
+            controller.setFocus(.none)
+            impactLight.impactOccurred()
+            state.markDirty()
+            requestRender()
+        }
+    }
+
+    func prefillComposer(_ text: String) {
+        state.composerEditor.setText(text, selectEnd: true, recordUndo: true)
+        textInputBridge.syncFromCoreToTextView()
+        state.markDirty()
+        requestRender()
+    }
+
+    func openMicrophoneSettings() {
+        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(settingsURL, options: [:], completionHandler: nil)
+        }
+    }
+
+    func openQRScanner() {
+        textInputBridge.blur()
+        let scanner = IOSQRScannerViewController()
+        scanner.modalPresentationStyle = .fullScreen
+        scanner.onScannedPayload = { [weak self] payload in
+            guard let self else { return }
+            if let url = URL(string: payload), url.scheme?.lowercased() == "superspace" {
+                self.handleIncomingURL(url)
+                return
+            }
+            self.state.pairHostSheet.applyHostURLValue(payload)
+            if self.state.pairHostSheet.canSubmit {
+                self.submitPairHostSheet()
+            } else {
+                self.textInputBridge.focus(target: .secondary(.pairHostCode))
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
+        present(scanner, animated: true)
+    }
+
+    func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
+        biometricGate.confirm(reason: reason) { ok in
+            completion(ok)
+        }
+    }
+
+    func handleModalSheetAction(_ action: ModalSheetHitAction) {
+        switch action {
+        case .dismissSheet:
+            textInputBridge.blur()
+            controller.dismissActiveOverlay()
+        case .selectNewSessionFolder(let idx):
+            state.newSessionSheet.selectFolder(at: idx)
+        case .cycleNewSessionFolder(let delta):
+            state.newSessionSheet.cycleFolder(delta: delta)
+        case .toggleNewSessionFolderBrowser:
+            state.newSessionSheet.toggleFolderBrowser()
+        case .focusNewSessionFolderSearch:
+            controller.focusSecondaryTextField(.newSessionFolderSearch, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(.newSessionFolderSearch))
+        case .toggleNewSessionLocalBrowse:
+            state.newSessionSheet.browsingLocalDisk.toggle()
+        case .navigateLocalDir(let path):
+            state.newSessionSheet.navigateLocalDirectory(path)
+        case .selectLocalDirAsFolder(let path):
+            state.newSessionSheet.selectLocalDirectoryAsFolder(path)
+        case .selectNewSessionBackend(let idx):
+            state.newSessionSheet.selectBackend(at: idx)
+        case .selectNewSessionProfile(let name):
+            _ = state.newSessionSheet.selectProfile(named: name)
+        case .refreshNewSessionOptions:
+            client.fetchStartOptions()
+            client.fetchQuota()
+        case .openProfileLogin(let name):
+            let pinnedHostGen = client.currentHostSwitchGen
+            Task { [weak self] in
+                _ = await self?.client.openProfileLogin(name: name, expectedHostGen: pinnedHostGen)
+            }
+        case .copyProfileLoginCommand(let cmd):
+            copyToClipboard(cmd)
+        case .selectNewSessionMode(let idx):
+            state.newSessionSheet.selectMode(at: idx)
+        case .focusNewSessionPrompt:
+            state.newSessionSheet.folderBrowserOpen = false
+            controller.focusSecondaryTextField(.newSessionPrompt, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(.newSessionPrompt))
+        case .submitNewSession:
+            submitNewSessionSheet()
+        case .focusPairHostURL:
+            controller.focusSecondaryTextField(.pairHostURL, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(.pairHostURL))
+        case .focusPairCode:
+            controller.focusSecondaryTextField(.pairHostCode, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(.pairHostCode))
+        case .submitPairCode:
+            submitPairHostSheet()
+        case .focusGoalObjective:
+            controller.focusSecondaryTextField(.goalObjective, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(.goalObjective))
+        case .focusGoalCheckCommand:
+            controller.focusSecondaryTextField(.goalCheckCommand, fromKeyboard: false)
+            textInputBridge.focus(target: .secondary(.goalCheckCommand))
+        case .selectGoalTurnBudget(let idx):
+            state.goalLauncherSheet.selectTurnBudget(at: idx)
+        case .selectGoalVerifyBackend(let idx):
+            state.goalLauncherSheet.selectVerifyBackend(at: idx)
+        case .submitGoalLauncher:
+            textInputBridge.blur()
+            controller.submitGoalLauncherSheet()
+        case .openNewSessionFromGoalLauncher:
+            controller.openNewSessionSheet()
+            textInputBridge.focus(target: .secondary(.newSessionPrompt))
+        }
+        state.markDirty()
+        requestRender()
+    }
+
+    // MARK: - Modal Submit Helpers
+
+    private func submitNewSessionSheet() {
+        textInputBridge.blur()
+        guard !state.newSessionSheet.isSubmitting else { return }
+        let prompt = state.newSessionSheet.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else {
+            state.newSessionSheet.errorMessage = "Enter a prompt to start the session"
+            state.markDirty()
+            return
+        }
+        let cwd = state.newSessionSheet.selectedFolder
+        let backend = state.newSessionSheet.selectedBackendId
+        let profile = state.newSessionSheet.selectedProfileName
+        let mode = state.newSessionSheet.selectedModeId
+        let submitEpoch = state.modalInstanceEpoch
+        let pinnedHostGen = client.currentHostSwitchGen
+
+        state.newSessionSheet.isSubmitting = true
+        state.newSessionSheet.errorMessage = nil
+        state.markDirty()
+
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await self.client.createSessionResult(
+                cwd: cwd,
+                backend: backend,
+                prompt: prompt,
+                permissionMode: mode,
+                profile: profile,
+                expectedHostGen: pinnedHostGen
+            )
+            DispatchQueue.main.async {
+                guard self.state.modalInstanceEpoch == submitEpoch,
+                      self.client.currentHostSwitchGen == pinnedHostGen else { return }
+                self.state.newSessionSheet.isSubmitting = false
+                if result.ok {
+                    self.state.newSessionSheet.promptText = ""
+                    self.controller.dismissActiveOverlay()
+                } else {
+                    self.state.newSessionSheet.errorMessage = result.message
+                }
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
+    }
+
+    private func submitPairHostSheet() {
+        textInputBridge.blur()
+        guard !state.pairHostSheet.isSubmitting else { return }
+        guard state.pairHostSheet.canSubmit else {
+            state.pairHostSheet.statusMessage = "Enter a valid Tailscale host URL and 6-digit code"
+            state.pairHostSheet.isError = true
+            state.markDirty()
+            return
+        }
+        let targetHost = state.pairHostSheet.hostURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = state.pairHostSheet.codeDigits
+        let submitEpoch = state.modalInstanceEpoch
+
+        state.pairHostSheet.clearSecretImmediately()
+        state.pairHostSheet.isSubmitting = true
+        state.pairHostSheet.statusMessage = secret.isEmpty ? "Connecting…" : "Pairing…"
+        state.pairHostSheet.isError = false
+        state.markDirty()
+
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await self.client.switchHostAndPair(hostURLString: targetHost, secretInput: secret)
+            DispatchQueue.main.async {
+                guard self.state.modalInstanceEpoch == submitEpoch else { return }
+                self.state.pairHostSheet.isSubmitting = false
+                if result.ok {
+                    self.keychainStore.saveCredentials(
+                        hostURL: self.client.baseURL,
+                        token: self.client.currentVerifiedSecret()
+                    )
+                    self.state.pairHostSheet.reset(hostURL: self.state.hostURL.absoluteString)
+                    self.controller.dismissActiveOverlay()
+                    self.state.composerStatusNote = result.message
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                } else {
+                    self.state.pairHostSheet.statusMessage = result.message
+                    self.state.pairHostSheet.isError = true
+                }
+                self.state.markDirty()
+                self.requestRender()
+            }
+        }
+    }
+}

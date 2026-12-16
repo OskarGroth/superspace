@@ -504,6 +504,7 @@ public final class MetalRenderer {
         }
 
         let presentedCb = self.onFramePresented
+        #if !targetEnvironment(simulator)
         drawable.addPresentedHandler { [weak self] presentedDrawable in
             let t = presentedDrawable.presentedTime
             guard t > 0 else { return }
@@ -516,6 +517,16 @@ public final class MetalRenderer {
                 }
             }
         }
+        #else
+        if let presentedCb {
+            let now = CACurrentMediaTime()
+            let prev = self.lastPresentedHostTime
+            self.lastPresentedHostTime = now
+            if prev > 0 && now > prev {
+                presentedCb((now - prev) * 1000.0)
+            }
+        }
+        #endif
 
         let sem = inflightSemaphore
         let gpuCb = self.onGpuCompleted

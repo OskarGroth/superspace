@@ -4,7 +4,8 @@ import PackageDescription
 let package = Package(
     name: "SuperspaceMetal",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v14),
+        .iOS(.v17)
     ],
     products: [
         .library(name: "SuperspaceCore", targets: ["SuperspaceCore"]),
@@ -39,7 +40,7 @@ let package = Package(
             dependencies: ["SuperspaceCore", "CMachIOSurface"],
             path: "Sources/SuperspaceMetal",
             linkerSettings: [
-                .linkedFramework("AppKit"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
@@ -47,8 +48,8 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("CoreMedia"),
-                .linkedFramework("ScreenCaptureKit"),
-                .linkedFramework("IOKit"),
+                .linkedFramework("ScreenCaptureKit", .when(platforms: [.macOS])),
+                .linkedFramework("IOKit", .when(platforms: [.macOS])),
                 .linkedFramework("IOSurface"),
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("CryptoKit"),
@@ -62,7 +63,7 @@ let package = Package(
             dependencies: ["CMachIOSurface"],
             path: "Sources/SuperspaceSwiftUIHost",
             linkerSettings: [
-                .linkedFramework("AppKit"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("IOSurface"),
@@ -75,7 +76,7 @@ let package = Package(
             publicHeadersPath: "include",
             linkerSettings: [
                 .linkedFramework("Foundation"),
-                .linkedFramework("AppKit"),
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("IOSurface")
             ]
         ),

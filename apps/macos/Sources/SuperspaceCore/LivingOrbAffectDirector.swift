@@ -42,7 +42,7 @@ public enum LivingOrbAffectTrigger: String, Sendable {
 }
 
 #if canImport(FoundationModels)
-@available(macOS 26.0, *)
+@available(macOS 26.0, iOS 26.0, *)
 @Generable
 private struct OnDeviceAffectOutput {
     @Guide(description: "One visual mode: eyes, calm, thinking, exploring, converging, eclipse, raindrop, helix, or eureka (lightbulb). Never needs_you.")
@@ -61,7 +61,7 @@ private struct OnDeviceAffectOutput {
 /// Maintains a single freshly pre-warmed, stateless `LanguageModelSession` ready for instant handoff.
 /// Each evaluation consumes a brand-new clean session (zero cross-turn context contamination and zero
 /// concurrent `isResponding` collisions) while eliminating cold instruction-prefix KV prefill latency.
-@available(macOS 26.0, *)
+@available(macOS 26.0, iOS 26.0, *)
 private actor WarmFoundationModelPool {
     private let instructions: String
     private var warmSession: LanguageModelSession?
@@ -281,7 +281,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
     public init(minIntervalSeconds: Double = 1.6) {
         self.minIntervalSeconds = max(0.0, minIntervalSeconds)
         #if canImport(FoundationModels)
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, iOS 26.0, *) {
             self.warmPoolStorage = WarmFoundationModelPool(instructions: Self.fmInstructions)
         } else {
             self.warmPoolStorage = nil
@@ -294,7 +294,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
     /// Lazily pre-warms a clean on-device FoundationModels session in the background (safe no-op if unavailable).
     public func prewarm() {
         #if canImport(FoundationModels)
-        if #available(macOS 26.0, *), let pool = warmPoolStorage as? WarmFoundationModelPool {
+        if #available(macOS 26.0, iOS 26.0, *), let pool = warmPoolStorage as? WarmFoundationModelPool {
             Task.detached(priority: .utility) {
                 await pool.prewarmIfAvailable()
             }
@@ -306,7 +306,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
     public func shutdown() {
         cancel()
         #if canImport(FoundationModels)
-        if #available(macOS 26.0, *), let pool = warmPoolStorage as? WarmFoundationModelPool {
+        if #available(macOS 26.0, iOS 26.0, *), let pool = warmPoolStorage as? WarmFoundationModelPool {
             Task.detached(priority: .utility) {
                 await pool.clear(shutdown: true)
             }
@@ -317,7 +317,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
     deinit {
         activeTask?.cancel()
         #if canImport(FoundationModels)
-        if #available(macOS 26.0, *), let pool = warmPoolStorage as? WarmFoundationModelPool {
+        if #available(macOS 26.0, iOS 26.0, *), let pool = warmPoolStorage as? WarmFoundationModelPool {
             Task.detached(priority: .utility) {
                 await pool.clear(shutdown: true)
             }
@@ -409,7 +409,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
         guard !Task.isCancelled else { return nil }
 
         #if canImport(FoundationModels)
-        if preferFoundationModels, #available(macOS 26.0, *) {
+        if preferFoundationModels, #available(macOS 26.0, iOS 26.0, *) {
             let fmStart = ProcessInfo.processInfo.systemUptime
             if let fm = await Self.evaluateWithFoundationModels(
                 pool: poolStorage as? WarmFoundationModelPool,
@@ -478,7 +478,7 @@ public final class LivingOrbAffectDirector: @unchecked Sendable {
     }
 
     #if canImport(FoundationModels)
-    @available(macOS 26.0, *)
+    @available(macOS 26.0, iOS 26.0, *)
     private static func evaluateWithFoundationModels(
         pool: WarmFoundationModelPool?,
         snippet: String,
