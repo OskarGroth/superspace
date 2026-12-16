@@ -1043,6 +1043,61 @@ export interface MissionSnapshot {
   alerts: MissionAlert[];
 }
 
+// ---- Canonical Work Ledger (`work_items` / `work_links` / `work_operations`) -----------
+
+export const WORK_STATUSES = ['pending', 'active', 'blocked', 'review', 'done', 'canceled'] as const;
+export type WorkStatus = (typeof WORK_STATUSES)[number];
+
+export const WORK_LINK_KINDS = ['thread', 'worktree', 'goal', 'artifact', 'pr'] as const;
+export type WorkLinkKind = (typeof WORK_LINK_KINDS)[number];
+
+export const WORK_LINK_ROLES = ['builder', 'reviewer', 'proof', 'outcome', 'linked'] as const;
+export type WorkLinkRole = (typeof WORK_LINK_ROLES)[number];
+
+export interface WorkLink {
+  workId: string;
+  kind: WorkLinkKind;
+  target: string;
+  role: WorkLinkRole;
+  /** Optional git OID, diff digest, or artifact revision for freshness validation. */
+  version?: string;
+  createdBy: string;
+  createdAt: number;
+}
+
+export interface WorkItem {
+  id: string;
+  spaceId: string;
+  projectKey?: string;
+  parentId?: string;
+  title: string;
+  description?: string;
+  status: WorkStatus;
+  creatorSession?: string;
+  delegateThread?: string;
+  cohortId?: string;
+  dependsOn: string[];
+  outcomeNote?: string;
+  blockedNote?: string;
+  revision: number;
+  shippedAt?: number;
+  shippedBy?: string;
+  archivedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+  /** Attached links (`thread`, `worktree`, `goal`, `artifact`, `pr`), when hydrated. */
+  links?: WorkLink[];
+}
+
+export interface WorkOperation {
+  actor: string;
+  operationId: string;
+  requestHash: string;
+  workId: string;
+  resultJson: string;
+  createdAt: number;
+}
+
 // ---- Milestone 7B: In-Thread Multi-Model Switching & Delta Handoffs --------------------
 
 export type ThreadHandoffMode = 'initial' | 'full_brief' | 'delta_since_target_last_seen';
@@ -1305,6 +1360,8 @@ export interface GoalRecord {
   id: string;
   sessionId: string;
   spaceId: string;
+  /** Optional canonical Work Ledger item linked to this Goal (`goals.work_id`). */
+  workId?: string;
   objective: string;
   verification: string;
   constraints: string;

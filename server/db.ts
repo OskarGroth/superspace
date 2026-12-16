@@ -9,11 +9,13 @@
 //   conversations and are never written. A new index version simply rebuilds it.
 
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+
+type DataMigration = string | ((sql: DatabaseSync) => void);
 
 /** Steps for Superspace's own data, in order; PRAGMA user_version counts those applied. */
-const DATA_MIGRATIONS: string[] = [
+const DATA_MIGRATIONS: DataMigration[] = [
   `CREATE TABLE archived (session_id TEXT PRIMARY KEY, at INTEGER NOT NULL, by TEXT NOT NULL)`,
   `
     CREATE TABLE agent_mail (
@@ -504,6 +506,188 @@ const DATA_MIGRATIONS: string[] = [
       created_at INTEGER NOT NULL
     );
   `,
+  // 22: Fold ad-hoc goal verification columns + push-dedupe table into numbered migrations and add goals.work_id.
+  (sql: DatabaseSync) => {
+    const cols = sql.prepare('PRAGMA table_info(goals)').all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (existing.size > 0) {
+      if (!existing.has('check_command')) sql.exec('ALTER TABLE goals ADD COLUMN check_command TEXT');
+      if (!existing.has('last_check_json')) sql.exec('ALTER TABLE goals ADD COLUMN last_check_json TEXT');
+      if (!existing.has('resolved_verify_backend')) sql.exec('ALTER TABLE goals ADD COLUMN resolved_verify_backend TEXT');
+      if (!existing.has('check_in_flight_at')) sql.exec('ALTER TABLE goals ADD COLUMN check_in_flight_at INTEGER');
+      if (!existing.has('work_id')) sql.exec('ALTER TABLE goals ADD COLUMN work_id TEXT');
+      sql.exec('CREATE INDEX IF NOT EXISTS goals_work_id ON goals (work_id)');
+    }
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS goal_push_sent (
+        goal_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        sent_at INTEGER NOT NULL,
+        PRIMARY KEY (goal_id, revision)
+      );
+    `);
+  },
+  // 23: Canonical Work Ledger (`work_items`, `work_links`, `work_operations`) migrated in place from `mission_tasks`.
+  (sql: DatabaseSync) => {
+    sql.exec(`
+      CREATE TABLE work_items (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL DEFAULT 'main',
+        project_key TEXT,
+        parent_id TEXT REFERENCES work_items(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        description TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        creator_session TEXT,
+        delegate_thread TEXT,
+        cohort_id TEXT,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        outcome_note TEXT,
+        blocked_note TEXT,
+        revision INTEGER NOT NULL DEFAULT 1,
+        shipped_at INTEGER,
+        shipped_by TEXT,
+        archived_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX work_items_status_archived_updated ON work_items (status, archived_at, updated_at);
+      CREATE INDEX work_items_project_status ON work_items (project_key, status);
+      CREATE INDEX work_items_parent ON work_items (parent_id);
+      CREATE INDEX work_items_delegate_thread ON work_items (delegate_thread);
+
+      CREATE TABLE work_links (
+        work_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'linked',
+        version TEXT,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (work_id, kind, target, role)
+      );
+      CREATE INDEX work_links_kind_target ON work_links (kind, target);
+
+      CREATE TABLE work_operations (
+        actor TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        work_id TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (actor, operation_id)
+      );
+    `);
+
+    const hasMissionTasks = sql
+      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'mission_tasks'")
+      .get() as { ok?: number } | undefined;
+
+    if (hasMissionTasks?.ok === 1) {
+      sql.exec(`
+        INSERT INTO work_items (
+          id, space_id, project_key, parent_id, title, description, status,
+          creator_session, delegate_thread, cohort_id, depends_on_json,
+          outcome_note, blocked_note, revision, shipped_at, shipped_by, archived_at,
+          created_at, updated_at
+        )
+        SELECT
+          m.id,
+          COALESCE(NULLIF(trim(m.space_id), ''), 'main'),
+          NULL,
+          NULL,
+          m.title,
+          m.description,
+          CASE m.status
+            WHEN 'in_progress' THEN 'active'
+            WHEN 'failed' THEN 'blocked'
+            WHEN 'pending' THEN 'pending'
+            WHEN 'active' THEN 'active'
+            WHEN 'blocked' THEN 'blocked'
+            WHEN 'review' THEN 'review'
+            WHEN 'done' THEN 'done'
+            WHEN 'canceled' THEN 'canceled'
+            ELSE 'pending'
+          END,
+          m.creator_session,
+          CASE
+            WHEN m.owner_session IS NOT NULL AND trim(m.owner_session) != ''
+            THEN COALESCE(
+              (SELECT ts.thread_id FROM thread_segments ts WHERE ts.session_id = trim(m.owner_session) LIMIT 1),
+              trim(m.owner_session)
+            )
+            ELSE NULL
+          END,
+          m.cohort_id,
+          COALESCE(m.depends_on_json, '[]'),
+          m.outcome_note,
+          CASE
+            WHEN m.status = 'failed' THEN COALESCE(NULLIF(trim(m.outcome_note), ''), 'Migrated from failed task')
+            WHEN m.status = 'blocked' THEN NULLIF(trim(m.outcome_note), '')
+            ELSE NULL
+          END,
+          1,
+          CASE WHEN m.status = 'done' THEN m.updated_at ELSE NULL END,
+          NULL,
+          NULL,
+          m.created_at,
+          m.updated_at
+        FROM mission_tasks m;
+
+        INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+        SELECT
+          m.id,
+          'artifact',
+          trim(m.outcome_artifact_id),
+          'outcome',
+          NULL,
+          COALESCE(NULLIF(trim(m.creator_session), ''), 'migration'),
+          m.updated_at
+        FROM mission_tasks m
+        WHERE m.outcome_artifact_id IS NOT NULL AND trim(m.outcome_artifact_id) != '';
+
+        INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+        SELECT
+          m.id,
+          'thread',
+          COALESCE(
+            (SELECT ts.thread_id FROM thread_segments ts WHERE ts.session_id = trim(m.owner_session) LIMIT 1),
+            trim(m.owner_session)
+          ),
+          'builder',
+          NULL,
+          COALESCE(NULLIF(trim(m.creator_session), ''), 'migration'),
+          m.created_at
+        FROM mission_tasks m
+        WHERE m.owner_session IS NOT NULL AND trim(m.owner_session) != '';
+
+        DROP TABLE mission_tasks;
+      `);
+    }
+  },
+  // 24: Idempotently upgrade any early v23 `work_links` table from 3-column PK to 4-column PK `(work_id, kind, target, role)`.
+  (sql: DatabaseSync) => {
+    const cols = sql.prepare('PRAGMA table_info(work_links)').all() as Array<{ name: string; pk: number }>;
+    const roleCol = cols.find((c) => c.name === 'role');
+    if (!roleCol || Number(roleCol.pk) > 0) return;
+    sql.exec(`
+      CREATE TABLE work_links_v24 (
+        work_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'linked',
+        version TEXT,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (work_id, kind, target, role)
+      );
+      INSERT INTO work_links_v24 (work_id, kind, target, role, version, created_by, created_at)
+      SELECT work_id, kind, target, role, version, created_by, created_at FROM work_links;
+      DROP TABLE work_links;
+      ALTER TABLE work_links_v24 RENAME TO work_links;
+      CREATE INDEX work_links_kind_target ON work_links (kind, target);
+    `);
+  },
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */
@@ -535,43 +719,264 @@ export function clearStopped(stateDir: string): void {
 /** A step of Superspace's own data failed: the host stops rather than lose that data. */
 export class MigrationError extends Error {}
 
+export interface CorruptionRecoveryInfo {
+  at: number;
+  backupPath: string;
+  reason: string;
+}
+
+const SQLITE_CORRUPT = 11;
+const SQLITE_NOTADB = 26;
+const MAX_PRE_MIGRATION_BACKUPS = 2;
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
+
+function escapeRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isValidSqliteBackupFile(path: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size < SQLITE_HEADER_MAGIC.length) return false;
+    const header = Buffer.alloc(SQLITE_HEADER_MAGIC.length);
+    const bytesRead = readSync(fd, header, 0, header.length, 0);
+    return bytesRead === header.length && header.equals(SQLITE_HEADER_MAGIC);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close failure.
+      }
+    }
+  }
+}
+
+/**
+ * True ONLY for genuine SQLite database corruption errors (`SQLITE_CORRUPT`, `SQLITE_NOTADB`,
+ * malformed disk image, or non-database file).
+ * - If an error carries a numeric SQLite `errcode`, ONLY `SQLITE_CORRUPT` (11) or `SQLITE_NOTADB` (26)
+ *   (comparing primary code `errcode & 0xff`) returns true — never falling through to message regexes.
+ * - If an error carries an OS `errno` or non-SQLite error `code` (e.g. `EACCES`, `EIO`, `ENOSPC`),
+ *   it returns false immediately so filesystem paths can never masquerade as corruption text.
+ * - If `err` is a `MigrationError` wrapping an underlying corruption `cause`, inspects `err.cause`.
+ */
+export function isSqliteCorruptionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if (err instanceof MigrationError) {
+    return err.cause !== undefined && isSqliteCorruptionError(err.cause);
+  }
+  const e = err as { errcode?: unknown; errno?: unknown; code?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof e.errcode === 'number') {
+    const primary = e.errcode & 0xff;
+    return primary === SQLITE_CORRUPT || primary === SQLITE_NOTADB;
+  }
+  if (typeof e.errno === 'number') return false;
+  if (typeof e.code === 'string' && e.code !== 'ERR_SQLITE_ERROR' && /^[A-Z][A-Z0-9_]+$/.test(e.code)) {
+    return false;
+  }
+  const text = `${typeof e.errstr === 'string' ? e.errstr : ''} ${typeof e.message === 'string' ? e.message : ''}`;
+  return /\bSQLITE_CORRUPT\b|\bSQLITE_NOTADB\b|database disk image is malformed|file is not a database/i.test(text);
+}
+
 export class Db {
   readonly sql: DatabaseSync;
+  readonly file: string;
+  /** Non-null when `Db.in()` quarantined a genuinely corrupt database file and started a fresh one. */
+  recoveredFromCorruption: CorruptionRecoveryInfo | null = null;
 
-  constructor(file: string) {
-    this.sql = new DatabaseSync(file, { timeout: 2000 });
-    this.sql.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
-    this.migrateData();
-    this.ensureGoalColumns();
-    this.ensureIndex();
+  constructor(file: string, opts?: { timeout?: number; onCorruptionBeforeClose?: (err: unknown) => void }) {
+    this.file = file;
+    this.sql = new DatabaseSync(file, { timeout: opts?.timeout ?? 2000 });
+    try {
+      this.sql.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      this.migrateData();
+      this.sql.exec('PRAGMA foreign_keys = ON;');
+      this.ensureIndex();
+    } catch (err) {
+      let quarantineErr: unknown;
+      // Quarantine corrupt file + -wal/-shm BEFORE closing, because SQLite unlinks -wal/-shm on close().
+      if (isSqliteCorruptionError(err) && opts?.onCorruptionBeforeClose) {
+        try {
+          opts.onCorruptionBeforeClose(err);
+        } catch (qErr) {
+          quarantineErr = qErr;
+        }
+      }
+      try {
+        this.sql.close();
+      } catch {
+        // Keep the original error.
+      }
+      if (quarantineErr !== undefined) throw quarantineErr;
+      throw err;
+    }
   }
 
   /**
-   * The state folder's database. A file that isn't a usable database (damaged, or not SQLite)
-   * is moved aside, never deleted, and a new one started, so the host doesn't stop over it:
-   * conversations live in the agents' files, and the move keeps Superspace's own data for a
-   * look. A failed data migration still stops the host: it must never quietly lose that data.
+   * The state folder's database. A file that fails with genuine SQLite corruption (`SQLITE_CORRUPT`
+   * / `SQLITE_NOTADB`) is moved aside (never deleted), a fresh DB is started, and
+   * `recoveredFromCorruption` is recorded so `/api/health` surfaces it visibly.
+   * Transient errors (`SQLITE_BUSY`, `SQLITE_LOCKED`, permission/I/O errors) and non-corruption
+   * migration failures throw visibly rather than silently wiping user data.
    */
-  static in(stateDir: string, log: (msg: string) => void = console.error): Db {
+  static in(stateDir: string, log: (msg: string) => void = console.error, opts?: { timeout?: number }): Db {
     const file = join(stateDir, 'superspace.db');
+    let quarantined: { now: number; aside: string; movedMain: boolean } | undefined;
+    const quarantineFiles = () => {
+      if (quarantined) return quarantined;
+      const now = Date.now();
+      const aside = `${file}.corrupt-${now}`;
+      const moved: Array<{ src: string; dst: string }> = [];
+      let movedMain = false;
+      try {
+        for (const suffix of ['', '-wal', '-shm']) {
+          const src = file + suffix;
+          if (!existsSync(src)) continue;
+          const dst = aside + suffix;
+          try {
+            renameSync(src, dst);
+            moved.push({ src, dst });
+            if (suffix === '') movedMain = true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+            throw err;
+          }
+        }
+      } catch (err) {
+        // Roll back already-moved files in reverse order so main DB is never separated from its WAL/SHM.
+        for (let i = moved.length - 1; i >= 0; i--) {
+          const { src, dst } = moved[i]!;
+          try {
+            renameSync(dst, src);
+          } catch {
+            // Best-effort rollback; rethrow original quarantine error.
+          }
+        }
+        throw err;
+      }
+      quarantined = { now, aside, movedMain };
+      return quarantined;
+    };
     try {
-      return new Db(file);
+      return new Db(file, { ...opts, onCorruptionBeforeClose: quarantineFiles });
     } catch (err) {
-      if (err instanceof MigrationError) throw err;
-      const aside = `${file}.corrupt-${Date.now()}`;
-      for (const suffix of ['', '-wal', '-shm']) if (existsSync(file + suffix)) renameSync(file + suffix, aside + suffix);
-      log(`Superspace's database could not be opened (${(err as Error).message}); moved it to ${aside} and started a new one.`);
-      return new Db(file);
+      if (!isSqliteCorruptionError(err)) throw err;
+      const { now, aside, movedMain } = quarantineFiles();
+      if (!movedMain || !existsSync(aside)) {
+        throw new Error(
+          `Superspace's database is corrupted (${(err as Error).message}), but the corrupt file could not be safely quarantined at ${aside}.`,
+          { cause: err },
+        );
+      }
+      const rootErr = err instanceof MigrationError && err.cause instanceof Error ? err.cause : (err as Error);
+      const reason = rootErr.message || 'SQLite database corruption';
+      log(`Superspace's database could not be opened (${reason}); moved it to ${aside} and started a new one.`);
+      const fresh = new Db(file, opts);
+      fresh.recoveredFromCorruption = { at: now, backupPath: aside, reason };
+      return fresh;
+    }
+  }
+
+  /**
+   * Writes a consistent standalone SQLite backup snapshot (safe in WAL mode) via `VACUUM INTO`
+   * and atomically renames it into `destPath`.
+   */
+  createBackup(destPath: string): string {
+    const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    try {
+      this.sql.prepare('VACUUM INTO ?').run(tmpPath);
+      renameSync(tmpPath, destPath);
+      return destPath;
+    } catch (err) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup failure.
+      }
+      throw err;
+    }
+  }
+
+  private backupBeforeMigration(fromVersion: number): void {
+    if (!this.file || this.file === ':memory:') return;
+    let size = 0;
+    try {
+      size = statSync(this.file).size;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+      throw new MigrationError(
+        `Superspace could not inspect its database before migration: ${(err as Error).message}`,
+        { cause: err },
+      );
+    }
+    if (size <= 0) return;
+
+    const dest = `${this.file}.pre-v${fromVersion}.bak`;
+    // Reuse an existing pre-migration snapshot ONLY when it is a non-empty valid SQLite file;
+    // otherwise create a fresh backup so empty/corrupt stub files never bypass backup protection.
+    if (!isValidSqliteBackupFile(dest)) {
+      try {
+        this.createBackup(dest);
+      } catch (err) {
+        throw new MigrationError(
+          `Superspace could not create a pre-migration backup (${dest}): ${(err as Error).message}`,
+          { cause: err },
+        );
+      }
+    }
+
+    // Keep at most MAX_PRE_MIGRATION_BACKUPS pre-migration backups matching exact basename,
+    // ALWAYS preserving the current migration's `dest` backup!
+    try {
+      const dir = dirname(this.file);
+      const exactPattern = new RegExp(`^${escapeRegex(basename(this.file))}\\.pre-v(\\d+)\\.bak$`);
+      const others = readdirSync(dir)
+        .flatMap((name) => {
+          const match = exactPattern.exec(name);
+          if (!match?.[1]) return [];
+          const full = join(dir, name);
+          if (full === dest) return [];
+          let mtimeMs = 0;
+          try {
+            mtimeMs = statSync(full).mtimeMs;
+          } catch {
+            // Ignore stat error.
+          }
+          return [{ full, version: Number(match[1]), mtimeMs }];
+        })
+        .sort((a, b) => b.version - a.version || b.mtimeMs - a.mtimeMs);
+      for (const stale of others.slice(Math.max(0, MAX_PRE_MIGRATION_BACKUPS - 1))) {
+        rmSync(stale.full, { force: true });
+      }
+    } catch {
+      // Non-fatal backup pruning error.
     }
   }
 
   private migrateData(): void {
     const at = Number((this.sql.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+    if (at > 0 && at < DATA_MIGRATIONS.length) {
+      this.backupBeforeMigration(at);
+    }
     for (let v = at; v < DATA_MIGRATIONS.length; v++) {
       // One transaction per step: a failure leaves the data as it was, and the host stops.
-      this.sql.exec('BEGIN');
       try {
-        this.sql.exec(DATA_MIGRATIONS[v]);
+        this.sql.exec('BEGIN IMMEDIATE');
+      } catch (err) {
+        throw new MigrationError(
+          `Superspace's database could not start migration transaction (step ${v + 1}): ${(err as Error).message}`,
+          { cause: err },
+        );
+      }
+      try {
+        const step = DATA_MIGRATIONS[v]!;
+        if (typeof step === 'function') step(this.sql);
+        else this.sql.exec(step);
         this.sql.exec(`PRAGMA user_version = ${v + 1}`);
         this.sql.exec('COMMIT');
       } catch (err) {
@@ -580,37 +985,12 @@ export class Db {
         } catch {
           // The step's own error is the one to report.
         }
-        throw new MigrationError(`Superspace's database could not be updated (step ${v + 1}): ${(err as Error).message}`);
+        throw new MigrationError(
+          `Superspace's database could not be updated (step ${v + 1}): ${(err as Error).message}`,
+          { cause: err },
+        );
       }
     }
-  }
-
-  /** Idempotently ensures additive Goal verification columns and push-dedupe table exist without breaking existing DBs. */
-  private ensureGoalColumns(): void {
-    const cols = this.sql.prepare('PRAGMA table_info(goals)').all() as Array<{ name: string }>;
-    const existing = new Set(cols.map((c) => c.name));
-    if (existing.size > 0) {
-      if (!existing.has('check_command')) {
-        this.sql.exec('ALTER TABLE goals ADD COLUMN check_command TEXT');
-      }
-      if (!existing.has('last_check_json')) {
-        this.sql.exec('ALTER TABLE goals ADD COLUMN last_check_json TEXT');
-      }
-      if (!existing.has('resolved_verify_backend')) {
-        this.sql.exec('ALTER TABLE goals ADD COLUMN resolved_verify_backend TEXT');
-      }
-      if (!existing.has('check_in_flight_at')) {
-        this.sql.exec('ALTER TABLE goals ADD COLUMN check_in_flight_at INTEGER');
-      }
-    }
-    this.sql.exec(`
-      CREATE TABLE IF NOT EXISTS goal_push_sent (
-        goal_id TEXT NOT NULL,
-        revision INTEGER NOT NULL,
-        sent_at INTEGER NOT NULL,
-        PRIMARY KEY (goal_id, revision)
-      );
-    `);
   }
 
   private ensureIndex(): void {

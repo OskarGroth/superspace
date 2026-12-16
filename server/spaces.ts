@@ -670,7 +670,7 @@ export class Spaces {
             const rem = this.db.sql
               .prepare('SELECT COUNT(*) AS n FROM placements WHERE artifact_id = ?')
               .get(row.artifact_id) as { n: number };
-            if (rem.n === 0) {
+            if (rem.n === 0 && !this.isWorkLinkedArtifact(row.artifact_id)) {
               this.db.sql.prepare('DELETE FROM artifacts WHERE id = ?').run(row.artifact_id);
             }
           }
@@ -1691,6 +1691,12 @@ export class Spaces {
          WHERE artifact_id = ?
            AND revision NOT IN (
              SELECT revision FROM artifact_revisions WHERE artifact_id = ? ORDER BY revision DESC LIMIT 20
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM work_links
+             WHERE kind = 'artifact'
+               AND target = artifact_revisions.artifact_id
+               AND version = CAST(artifact_revisions.revision AS TEXT)
            )`,
       )
       .run(existing.id, existing.id);
@@ -2136,6 +2142,13 @@ export class Spaces {
     return next;
   }
 
+  private isWorkLinkedArtifact(artifactId: string): boolean {
+    const linked = this.db.sql
+      .prepare("SELECT 1 AS ok FROM work_links WHERE kind = 'artifact' AND target = ? LIMIT 1")
+      .get(artifactId) as { ok?: number } | undefined;
+    return linked?.ok === 1;
+  }
+
   removePlacement(spaceId: string, placementId: string): void {
     const space = this.needSpace(spaceId);
     const cur = this.readPlacements(space.id).find((p) => p.id === placementId);
@@ -2151,11 +2164,12 @@ export class Spaces {
           .prepare('INSERT OR REPLACE INTO space_dismissed (space_id, artifact_id, at) VALUES (?, ?, ?)')
           .run(space.id, cur.artifactId, now);
       } else {
-        // Reclaim orphaned non-thread artifacts (notes, visuals, diffs) once removed from all Spaces so global quota stays recoverable.
+        // Reclaim orphaned non-thread artifacts (notes, visuals, diffs) once removed from all Spaces so global quota stays recoverable,
+        // unless the artifact is referenced as durable proof/outcome by any work_items row in `work_links`.
         const rem = this.db.sql
           .prepare('SELECT COUNT(*) AS n FROM placements WHERE artifact_id = ?')
           .get(cur.artifactId) as { n: number };
-        if (rem.n === 0) {
+        if (rem.n === 0 && !this.isWorkLinkedArtifact(cur.artifactId)) {
           this.db.sql.prepare('DELETE FROM artifacts WHERE id = ?').run(cur.artifactId);
           this.db.sql.prepare('DELETE FROM space_edges WHERE from_id = ? OR to_id = ?').run(cur.artifactId, cur.artifactId);
           this.db.sql.prepare('DELETE FROM space_dismissed WHERE artifact_id = ?').run(cur.artifactId);
