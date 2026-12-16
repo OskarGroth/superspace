@@ -1,6 +1,8 @@
 import Foundation
 import Darwin
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import SuperspaceCore
 
 // MARK: - Global 5-Finger Trackpad Exposé Controller (Dynamic MultitouchSupport.framework)
@@ -62,6 +64,8 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
     private static let claimedTrackpadPinchDefaultsKey = "dev.superspace.claimedTrackpadPinchPrefs"
     private static let claimedMTTMultiFingerPinchKey = "dev.superspace.claimedMTTMultiFingerPinch"
     private static let trackpadDidChangeNotification = Notification.Name("com.apple.IOTrackpadPropertyDidChangeNotification")
+    /// CoreGraphics `kCGEventGesture` (`NSEvent.EventType.gesture`) raw type used by macOS fluid trackpad gestures.
+    private static let cgEventGestureRawValue: UInt32 = 29
 
     private static let stateLock = NSLock()
     private static weak var sharedActiveInstance: MultitouchSpaceGestureController?
@@ -73,6 +77,9 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
     private var devices: [MTDeviceRef] = []
     private var isStarted: Bool = false
     private var recognizer = FiveFingerGestureRecognizer()
+    private var systemGestureSuppression = FiveFingerSystemGestureSuppressionState()
+    private var gestureSuppressionTap: CFMachPort?
+    private var gestureSuppressionRunLoopSource: CFRunLoopSource?
     private var currentSummonPosition: Float = 1.0
     private var enabled: Bool = true
     private var manageSystemDockGestures: Bool = false
@@ -121,11 +128,13 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         manageSystemDockGestures = manageSystemGestures
         if !isEnabled {
             recognizer.reset()
+            systemGestureSuppression.reset()
         }
         lock.unlock()
 
         if isEnabled {
             start()
+            _ = installGestureSuppressionTapIfPermitted()
             if manageSystemGestures {
                 claimConflictingDockGestures()
             }
@@ -151,6 +160,7 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         }
         isStarted = true
         recognizer.reset()
+        systemGestureSuppression.reset()
         lock.unlock()
 
         Self.stateLock.lock()
@@ -158,6 +168,7 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         Self.stateLock.unlock()
 
         attachDevices(createList: createList, register: register, startDev: startDev)
+        _ = installGestureSuppressionTapIfPermitted()
 
         // Re-attach cleanly after macOS wakes from sleep (trackpad device list can refresh on wake)
         if wakeObserver == nil {
@@ -184,7 +195,10 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         let stopDev = fnStop
         isStarted = false
         recognizer.reset()
+        systemGestureSuppression.reset()
         lock.unlock()
+
+        teardownGestureSuppressionTap()
 
         Self.stateLock.lock()
         if Self.sharedActiveInstance === self {
@@ -203,6 +217,8 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
     }
 
     private func reattachAfterWake() {
+        teardownGestureSuppressionTap()
+
         lock.lock()
         let shouldRun = isStarted && enabled
         let shouldManageDock = manageSystemDockGestures
@@ -214,6 +230,7 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         let startDev = fnStart
         let stopDev = fnStop
         recognizer.reset()
+        systemGestureSuppression.reset()
         lock.unlock()
 
         for dev in oldDevices {
@@ -222,10 +239,139 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
         }
         if shouldRun, let createList, let register, let startDev {
             attachDevices(createList: createList, register: register, startDev: startDev)
+            _ = installGestureSuppressionTapIfPermitted()
             if shouldManageDock {
                 claimConflictingDockGestures()
             }
         }
+    }
+
+    // MARK: - Targeted kCGEventGesture Suppression Tap (Exposé / Mission Control Guard)
+
+    /// Installs a lightweight active `CGEventTap` for `kCGEventGesture` (event type 29) when
+    /// Accessibility permission is granted. Swallows macOS Mission Control / App Exposé fluid
+    /// gestures ONLY while 5+ fingers are touching, a 5-finger scrub is active, or during the
+    /// `300ms` post-lift grace window — leaving normal 3/4-finger Mission Control swipes untouched.
+    /// Gracefully falls back to a no-op without prompting when Accessibility is not granted.
+    @discardableResult
+    func installGestureSuppressionTapIfPermitted() -> Bool {
+        lock.lock()
+        if let existingTap = gestureSuppressionTap {
+            let shouldEnable = isStarted && enabled
+            lock.unlock()
+            if shouldEnable {
+                CGEvent.tapEnable(tap: existingTap, enable: true)
+            }
+            return shouldEnable
+        }
+        guard isStarted, enabled else {
+            lock.unlock()
+            return false
+        }
+        lock.unlock()
+
+        // Active `.defaultTap` requires Accessibility (`AXIsProcessTrusted()`). Check quietly first
+        // so we never trigger an unsolicited system prompt on launch.
+        guard AXIsProcessTrusted() else {
+            return false
+        }
+
+        let mask: CGEventMask = CGEventMask(1) << Self.cgEventGestureRawValue
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: Self.cgEventTapCallback,
+            userInfo: nil
+        ) else {
+            return false
+        }
+
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return false
+        }
+
+        var shouldDiscard = false
+        var installed = false
+        lock.lock()
+        if isStarted && enabled && gestureSuppressionTap == nil {
+            gestureSuppressionTap = tap
+            gestureSuppressionRunLoopSource = source
+            installed = true
+        } else {
+            shouldDiscard = true
+            installed = gestureSuppressionTap != nil
+        }
+        lock.unlock()
+
+        if shouldDiscard {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            return installed
+        }
+
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+        return true
+    }
+
+    private func teardownGestureSuppressionTap() {
+        lock.lock()
+        let tap = gestureSuppressionTap
+        let source = gestureSuppressionRunLoopSource
+        gestureSuppressionTap = nil
+        gestureSuppressionRunLoopSource = nil
+        lock.unlock()
+
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let source {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
+    }
+
+    private func shouldSuppressSystemGestures(at now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.lock()
+        let suppress = isStarted && enabled && systemGestureSuppression.shouldSuppress(at: now)
+        lock.unlock()
+        return suppress
+    }
+
+    private func reenableGestureSuppressionTap() {
+        lock.lock()
+        let tap = (isStarted && enabled) ? gestureSuppressionTap : nil
+        lock.unlock()
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+    }
+
+    private static let cgEventTapCallback: CGEventTapCallBack = { _, eventType, event, _ in
+        MultitouchSpaceGestureController.stateLock.lock()
+        let target = MultitouchSpaceGestureController.sharedActiveInstance
+        MultitouchSpaceGestureController.stateLock.unlock()
+
+        guard let target else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        if eventType == .tapDisabledByTimeout || eventType == .tapDisabledByUserInput {
+            target.reenableGestureSuppressionTap()
+            return Unmanaged.passUnretained(event)
+        }
+
+        if eventType.rawValue == MultitouchSpaceGestureController.cgEventGestureRawValue,
+           target.shouldSuppressSystemGestures() {
+            return nil
+        }
+
+        return Unmanaged.passUnretained(event)
     }
 
     private func attachDevices(
@@ -532,7 +678,8 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
             return
         }
         let scrubbing = recognizer.isActivelyScrubbing
-        if numFingers < 4 && !scrubbing {
+        let suppressionGestureActive = systemGestureSuppression.isGestureActive
+        if numFingers < 4 && !scrubbing && !suppressionGestureActive {
             if numFingers == 0 {
                 _ = recognizer.processFrame(activePoints: [], timestamp: timestamp, currentSummonPosition: currentSummonPosition)
             }
@@ -540,6 +687,7 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
             return
         }
 
+        let now = ProcessInfo.processInfo.systemUptime
         var activePoints: [FiveFingerTouchPoint] = []
         if let base = data, numFingers > 0 {
             let capped = min(Int(numFingers), 16)
@@ -562,6 +710,11 @@ final class MultitouchSpaceGestureController: @unchecked Sendable {
             activePoints: activePoints,
             timestamp: timestamp,
             currentSummonPosition: currentSummonPosition
+        )
+        systemGestureSuppression.update(
+            activeContactCount: activePoints.count,
+            isActivelyScrubbing: recognizer.isActivelyScrubbing,
+            now: now
         )
         let callback = onGestureEvent
         lock.unlock()

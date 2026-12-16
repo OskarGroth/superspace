@@ -3008,6 +3008,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             created.onPermissionsChanged = { [weak self] _ in
                 guard let self else { return }
                 _ = self.desktopInterruptGuard.installTapIfPermitted()
+                _ = self.multitouchGesture.installGestureSuppressionTapIfPermitted()
                 self.desktopBridgeClient?.pushCapabilitiesIfChanged()
             }
             created.onPanelVisibilityChanged = { [weak self] windowNumber, visible in

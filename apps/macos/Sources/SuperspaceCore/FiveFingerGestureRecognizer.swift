@@ -234,3 +234,62 @@ public struct FiveFingerGestureRecognizer: Sendable {
         }
     }
 }
+
+/// Pure-Swift suppression window state machine deciding when Superspace's global
+/// `kCGEventGesture` (`CGEventTap`) should swallow macOS Mission Control / App Exposé
+/// fluid gesture events so 5-finger Space gestures never accidentally trigger Exposé,
+/// while leaving normal 3- and 4-finger Mission Control swipes completely untouched.
+public struct FiveFingerSystemGestureSuppressionState: Equatable, Sendable {
+    /// Post-lift grace window after 5-finger contacts drop or a 5-finger scrub ends,
+    /// preventing staggered finger lift-off from firing macOS Exposé on the way up.
+    public static let postLiftGraceSeconds: Double = 0.30
+
+    public private(set) var fiveFingerContactsActive: Bool = false
+    public private(set) var isScrubbingActive: Bool = false
+    public private(set) var suppressSystemGesturesUntil: Double = 0
+
+    public init() {}
+
+    /// Whether 5+ contacts or an active 5-finger scrub are currently in flight.
+    public var isGestureActive: Bool {
+        fiveFingerContactsActive || isScrubbingActive
+    }
+
+    /// Updates suppression state from the latest filtered multitouch contact count and recognizer state.
+    /// - Parameters:
+    ///   - activeContactCount: Active filtered finger contacts (`state == 3 || state == 4`).
+    ///   - isActivelyScrubbing: Current `FiveFingerGestureRecognizer.isActivelyScrubbing`.
+    ///   - now: Monotonic timestamp in seconds (must share the same clock domain as `shouldSuppress(at:)`).
+    public mutating func update(
+        activeContactCount: Int,
+        isActivelyScrubbing: Bool,
+        now: Double
+    ) {
+        let wasActive = isGestureActive
+        fiveFingerContactsActive = activeContactCount >= 5
+        isScrubbingActive = isActivelyScrubbing
+        let nowActive = isGestureActive
+
+        if nowActive || wasActive {
+            let graceDeadline = now + Self.postLiftGraceSeconds
+            if graceDeadline > suppressSystemGesturesUntil {
+                suppressSystemGesturesUntil = graceDeadline
+            }
+        }
+    }
+
+    /// Returns `true` while 5+ fingers are touching, a 5-finger scrub is active,
+    /// or `now` is within the `300ms` post-lift grace window.
+    public func shouldSuppress(at now: Double) -> Bool {
+        if fiveFingerContactsActive || isScrubbingActive {
+            return true
+        }
+        return now < suppressSystemGesturesUntil
+    }
+
+    public mutating func reset() {
+        fiveFingerContactsActive = false
+        isScrubbingActive = false
+        suppressSystemGesturesUntil = 0
+    }
+}
