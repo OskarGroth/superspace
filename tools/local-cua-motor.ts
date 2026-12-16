@@ -14,6 +14,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { REAL_STATE_DIR } from '../server/stateDir.ts';
 
 interface Args {
   port: number;
@@ -80,7 +81,7 @@ if (!serverBin || !existsSync(serverBin)) {
 
 const token = randomBytes(24).toString('hex');
 const endpointUrl = `http://127.0.0.1:${args.port}/v1/chat/completions`;
-const stateDir = process.env.SUPERSPACE_STATE_DIR?.trim() || join(homedir(), '.superspace');
+const stateDir = process.env.SUPERSPACE_STATE_DIR?.trim() || REAL_STATE_DIR;
 const discoveryPath = join(stateDir, 'local-cua-motor.json');
 try {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
