@@ -957,6 +957,12 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "diff-next-unreviewed:\(sid)", title: explicit ?? "Next unreviewed file", approvalSnapshot: nil)
         case .askAgentDiffHunk(let path, let hunkIndex):
             return ButtonDescriptor(key: "diff-ask:\(sid):\(path):\(hunkIndex)", title: explicit ?? "Ask agent about diff hunk", approvalSnapshot: nil)
+        case .toggleDiffChapter(let chapterId):
+            return ButtonDescriptor(key: "diff-chapter:\(sid):\(chapterId)", title: explicit ?? "Toggle diff chapter \(chapterId)", approvalSnapshot: nil)
+        case .mentionDiffFileInChat(let path):
+            return ButtonDescriptor(key: "diff-mention:\(sid):\(path)", title: explicit ?? "Mention \(path) in chat", approvalSnapshot: nil)
+        case .toggleDiffCollapseUnchanged:
+            return ButtonDescriptor(key: "diff-collapse-unchanged:\(sid)", title: explicit ?? "Toggle unchanged diff lines", approvalSnapshot: nil)
         case .stageClipboardContext:
             return ButtonDescriptor(key: "ambient-clipboard", title: explicit ?? "Stage clipboard context", approvalSnapshot: nil)
         case .snapFrontmostExternalApp:

@@ -57,6 +57,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func grantFrontmostExternalApp()
     func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void)
     func openQRScanner()
+    func didDismissFloatingOverlay()
 }
 
 public extension WorkspaceHostDelegate {
@@ -101,6 +102,7 @@ public extension WorkspaceHostDelegate {
         completion(false)
     }
     func openQRScanner() {}
+    func didDismissFloatingOverlay() {}
 }
 
 /// Keyboard navigation commands routed to the Adaptive Flow Surface when open and no text input is focused.
@@ -1772,6 +1774,15 @@ public final class WorkspaceController {
             setFocus(.composer)
             state.markDirty()
 
+        case .toggleDiffChapter(let chapterId):
+            toggleDiffChapter(chapterId)
+
+        case .mentionDiffFileInChat(let path):
+            _ = mentionDiffFileInChat(path: path)
+
+        case .toggleDiffCollapseUnchanged:
+            toggleDiffCollapseUnchanged()
+
         case .stageClipboardContext:
             onStageClipboardContext?()
 
@@ -1967,6 +1978,9 @@ public final class WorkspaceController {
             if !popAndRestoreFocus() {
                 state.clearKeyboardFocus()
             }
+            if state.presentationMode == .osPlane && !state.isSummonedTarget {
+                hostDelegate?.didDismissFloatingOverlay()
+            }
             state.markDirty()
 
         case .openMicrophoneSettings:
@@ -1977,7 +1991,9 @@ public final class WorkspaceController {
             state.ambientDialogueOpen = false
             state.skyDeckFanned = false
             state.deckFanSpring.animate(to: 0.0)
+            state.ambientPointerHovering = false
             state.syncAmbientPillSpring()
+            hostDelegate?.didDismissFloatingOverlay()
             state.markDirty()
 
         case .voiceModeToggleMute:
@@ -6522,12 +6538,13 @@ public final class WorkspaceController {
         guard let changes = state.resolvedSessionChanges(), !changes.files.isEmpty else {
             return false
         }
+        let orderedFiles = state.cachedDiffGuidance(for: changes).orderedFiles
         let dir = (direction >= 0) ? 1 : -1
-        let selectedPath = state.selectedDiffFilePath ?? changes.files.first?.path
+        let selectedPath = state.selectedDiffFilePath ?? orderedFiles.first?.path
         let currentIdx = selectedPath.flatMap { sel in
-            changes.files.firstIndex(where: { $0.path == sel })
+            orderedFiles.firstIndex(where: { $0.path == sel })
         } ?? 0
-        let currentFile = changes.files[currentIdx]
+        let currentFile = orderedFiles[currentIdx]
         let clampedCurHunk = currentFile.hunks.isEmpty
             ? 0
             : max(0, min(state.activeDiffHunkIndex, currentFile.hunks.count - 1))
@@ -6542,7 +6559,7 @@ public final class WorkspaceController {
                 targetHunkIdx = clampedCurHunk + 1
                 switchedFile = false
             } else {
-                targetFileIdx = (currentIdx + 1) % changes.files.count
+                targetFileIdx = (currentIdx + 1) % orderedFiles.count
                 targetHunkIdx = 0
                 switchedFile = (targetFileIdx != currentIdx)
             }
@@ -6552,20 +6569,24 @@ public final class WorkspaceController {
                 targetHunkIdx = clampedCurHunk - 1
                 switchedFile = false
             } else {
-                targetFileIdx = (currentIdx - 1 + changes.files.count) % changes.files.count
-                let prevFile = changes.files[targetFileIdx]
+                targetFileIdx = (currentIdx - 1 + orderedFiles.count) % orderedFiles.count
+                let prevFile = orderedFiles[targetFileIdx]
                 targetHunkIdx = max(0, prevFile.hunks.count - 1)
                 switchedFile = (targetFileIdx != currentIdx)
             }
         }
 
-        let targetFile = changes.files[targetFileIdx]
+        let targetFile = orderedFiles[targetFileIdx]
         state.selectedDiffFilePath = targetFile.path
         state.activeDiffHunkIndex = targetHunkIdx
         let needsLazyLoad = targetFile.hunks.isEmpty && !targetFile.binary
         state.pendingDiffSelectLastHunkPath = (switchedFile && dir < 0 && needsLazyLoad) ? targetFile.path : nil
 
-        let rawTargetY = Double(DiffsView.hunkContentOffsetY(in: targetFile, hunkIndex: targetHunkIdx))
+        let rawTargetY = Double(DiffsView.hunkContentOffsetY(
+            in: targetFile,
+            hunkIndex: targetHunkIdx,
+            collapseUnchanged: state.diffCollapseUnchanged
+        ))
         if switchedFile {
             state.diffScrollSpring.snap(to: rawTargetY)
             state.diffScrollY = rawTargetY
@@ -6589,14 +6610,15 @@ public final class WorkspaceController {
         guard let changes = state.resolvedSessionChanges(), !changes.files.isEmpty else {
             return false
         }
-        let count = changes.files.count
+        let orderedFiles = state.cachedDiffGuidance(for: changes).orderedFiles
+        let count = orderedFiles.count
         let currentIdx = state.selectedDiffFilePath.flatMap { sel in
-            changes.files.firstIndex(where: { $0.path == sel })
+            orderedFiles.firstIndex(where: { $0.path == sel })
         }
 
         for step in 1...count {
             let idx = currentIdx.map { ($0 + step) % count } ?? ((step - 1) % count)
-            let candidate = changes.files[idx]
+            let candidate = orderedFiles[idx]
             if !state.isDiffFileReviewed(candidate) {
                 state.selectedDiffFilePath = candidate.path
                 state.activeDiffHunkIndex = 0
