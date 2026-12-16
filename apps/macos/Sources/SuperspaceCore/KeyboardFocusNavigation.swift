@@ -354,7 +354,7 @@ public enum KeyboardFocusNavigator {
             return "flow-audit:\(sid)"
         case .resumeFlowGoal(let gid, _):
             return "flow-goal-resume:\(gid)"
-        case .continueFlowGoal(let gid, let add, _):
+        case .continueFlowGoal(let gid, let add, _, _):
             return "flow-goal-continue:\(gid):\(add)"
         case .stopFlowGoal(let gid, _):
             return "flow-goal-stop:\(gid)"

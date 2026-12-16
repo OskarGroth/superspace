@@ -503,16 +503,16 @@ final class GoalLauncherAndFlowCardsTests: XCTestCase {
         XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .openFlowGoalConstellation(sessionId: "sess-verified") }))
         XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .selectSession("sess-verified") }))
 
-        // Blocked Goal actions: Resume, Continue +5, Stop, Open Thread
+        // Blocked Goal actions: Resume, Continue +5 (shouldChainResume: true), Stop, Open Thread
         XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .resumeFlowGoal(goalId: "goal-blocked", expectedRevision: 3) }))
-        XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .continueFlowGoal(goalId: "goal-blocked", addTurns: 5, expectedRevision: 3) }))
+        XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .continueFlowGoal(goalId: "goal-blocked", addTurns: 5, expectedRevision: 3, shouldChainResume: true) }))
         XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .stopFlowGoal(goalId: "goal-blocked", expectedRevision: 3) }))
         XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .selectSession("sess-blocked") }))
 
-        // Budget reached (exhausted) Goal actions: Continue +5, Stop, Open Thread (NO Resume)
+        // Budget reached (exhausted) Goal actions: Continue +5 (shouldChainResume: false), Open Thread (NO Resume, NO Stop!)
         XCTAssertFalse(scene.hitRegions.contains(where: { $0.action == .resumeFlowGoal(goalId: "goal-exhausted", expectedRevision: 11) }))
-        XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .continueFlowGoal(goalId: "goal-exhausted", addTurns: 5, expectedRevision: 11) }))
-        XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .stopFlowGoal(goalId: "goal-exhausted", expectedRevision: 11) }))
+        XCTAssertFalse(scene.hitRegions.contains(where: { $0.action == .stopFlowGoal(goalId: "goal-exhausted", expectedRevision: 11) }), "Exhausted card must NOT expose Stop")
+        XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .continueFlowGoal(goalId: "goal-exhausted", addTurns: 5, expectedRevision: 11, shouldChainResume: false) }))
         XCTAssertTrue(scene.hitRegions.contains(where: { $0.action == .selectSession("sess-exhausted") }))
 
         // Verify controller dispatches Diffs & Constellation cleanly
@@ -573,6 +573,233 @@ final class GoalLauncherAndFlowCardsTests: XCTestCase {
         XCTAssertEqual(state.goalLauncherSheet.selectedMaxTurns, 20)
         controller.handle(action: .modalSheetAction(.selectGoalVerifyBackend(3)))
         XCTAssertEqual(state.goalLauncherSheet.selectedVerifyBackend, .codex)
+    }
+
+    // MARK: - 3B. Astra Audit Hardening Regression Tests
+
+    func testGoalLauncherDraftClearedOnCancelExactSessionMatchAndOversizedCheckRejected() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.sessions = [
+            SessionItem(id: "sess-first", title: "First thread", projectName: "superspace", cwd: "/tmp", backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 1, pendingCount: 0)
+        ]
+        // Exact session match (#4): nil activeSessionId must NEVER fall back to sessions.first
+        state.activeSessionId = nil
+        let controller = WorkspaceController(state: state)
+        controller.openGoalLauncherSheet()
+        XCTAssertNil(state.goalLauncherSheet.targetSessionId, "Must not fall back to sessions.first when activeSessionId is nil")
+        XCTAssertFalse(state.goalLauncherSheet.canSubmit)
+
+        // Exact match with unmatched activeSessionId also returns nil
+        state.activeSessionId = "sess-nonexistent"
+        controller.openGoalLauncherSheet()
+        XCTAssertNil(state.goalLauncherSheet.targetSessionId)
+
+        // Valid active session + oversized checkCommand (> 500 UTF-16 chars) rejected visibly without silent truncation (#5)
+        state.activeSessionId = "sess-first"
+        controller.openGoalLauncherSheet()
+        XCTAssertEqual(state.goalLauncherSheet.targetSessionId, "sess-first")
+        let hugeCmd = String(repeating: "a", count: 520)
+        state.goalLauncherSheet.objectiveText = "Run verification"
+        state.goalLauncherSheet.checkCommandText = hugeCmd
+        XCTAssertEqual(state.goalLauncherSheet.checkCommandText.utf16.count, 520, "Draft must never be silently truncated")
+        XCTAssertTrue(state.goalLauncherSheet.checkCommandExceedsLimit)
+        XCTAssertFalse(state.goalLauncherSheet.canSubmit)
+        XCTAssertNotNil(state.goalLauncherSheet.validationBlocker)
+
+        // Dismiss/cancel clears objective, checkCommand, and error state (#2)
+        state.goalLauncherSheet.errorMessage = "Transient error"
+        controller.dismissActiveOverlay()
+        XCTAssertFalse(state.goalLauncherSheet.isOpen)
+        XCTAssertEqual(state.goalLauncherSheet.objectiveText, "")
+        XCTAssertEqual(state.goalLauncherSheet.checkCommandText, "")
+        XCTAssertNil(state.goalLauncherSheet.errorMessage)
+
+        // Closed submit is a safe no-op (#2)
+        state.goalLauncherSheet.objectiveText = "Ghost submit"
+        controller.submitGoalLauncherSheet()
+        XCTAssertFalse(state.goalLauncherSheet.isSubmitting)
+        XCTAssertNil(state.goalLauncherSheet.errorMessage)
+    }
+
+    func testContinueExtendConcurrencyGuardAndActualBudgetFormatting() throws {
+        func makeGoal(status: String, revision: Int, maxTurns: Int) throws -> GoalRecordModel {
+            let json = """
+            {
+              "id": "g-1", "sessionId": "s-1", "spaceId": "main",
+              "objective": "Test", "verification": "", "constraints": "",
+              "status": "\(status)", "maxTurns": \(maxTurns), "turnsUsed": 5, "maxWallMs": 3600000,
+              "verifyRoundsUsed": 0, "maxVerifyRounds": 1, "stagnantTurns": 0,
+              "revision": \(revision), "createdBy": "human", "createdAt": 1, "updatedAt": 2, "audits": []
+            }
+            """
+            return try JSONDecoder().decode(GoalRecordModel.self, from: Data(json.utf8))
+        }
+
+        // Exact +1 revision on paused/needs_human with shouldChainResume == true chains resume
+        let pausedNext = try makeGoal(status: "paused", revision: 4, maxTurns: 15)
+        XCTAssertTrue(SuperspaceClient.shouldChainResumeAfterExtend(shouldChainResume: true, expectedRevision: 3, updatedGoal: pausedNext))
+
+        // Concurrent human pause bumped revision to +2: MUST NOT override with resume!
+        let concurrentPause = try makeGoal(status: "paused", revision: 5, maxTurns: 15)
+        XCTAssertFalse(SuperspaceClient.shouldChainResumeAfterExtend(shouldChainResume: true, expectedRevision: 3, updatedGoal: concurrentPause))
+
+        // Exhausted card (`shouldChainResume == false`): NEVER chains resume
+        XCTAssertFalse(SuperspaceClient.shouldChainResumeAfterExtend(shouldChainResume: false, expectedRevision: 3, updatedGoal: pausedNext))
+
+        // Actual host budget formatting reports clamped maxTurns (e.g. 50)
+        let clampedGoal = try makeGoal(status: "active", revision: 4, maxTurns: 50)
+        XCTAssertEqual(
+            SuperspaceClient.formatExtendedTurnsStatus(goal: clampedGoal, requestedAddTurns: 5, resumed: false),
+            "Budget extended to 50 turns"
+        )
+    }
+
+    func testMissingGoalRevisionDisablesMutationsAndFocusProofAndSnoozePreserveMetadata() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+
+        // 1. Missing `goalRevision` must emit zero lifecycle mutation hit regions (#8)
+        let noRevBlocked = FlowItemModel(
+            id: "goal:no-rev",
+            kind: .goal,
+            sessionId: "sess-1",
+            sessionTitle: "Blocked without revision",
+            projectName: "superspace",
+            revision: "1",
+            title: "Goal blocked: Missing revision",
+            summary: "Waiting for host refresh.",
+            createdAt: 1,
+            goalId: "no-rev",
+            goalRevision: nil,
+            goalStatus: "needs_human",
+            goalVerified: false,
+            proof: FlowProofRefModel(kind: .artifact, label: "Benchmark", sessionId: "sess-1", artifactId: "art-1", artifactKind: "surface")
+        )
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .focus
+        state.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 100,
+            focus: noRevBlocked,
+            decisions: [noRevBlocked],
+            snoozed: [],
+            streams: [],
+            outcomes: [],
+            workingCount: 0,
+            needsYouCount: 0,
+            openDecisionCount: 0,
+            goalsWaitingCount: 1
+        )
+        state.snapSpaceSlotTransitions()
+
+        _ = renderer.renderToTexture(state: state, sizePt: CGSize(width: 1440, height: 900), backingScale: 2.0)
+        let scene = try XCTUnwrap(renderer.lastScene)
+        XCTAssertFalse(scene.hitRegions.contains(where: {
+            switch $0.action {
+            case .resumeFlowGoal, .continueFlowGoal, .stopFlowGoal: return true
+            default: return false
+            }
+        }), "Nil goalRevision must never register lifecycle mutation hit regions")
+        // Proof Peek action is preserved in Focus mode (#13)
+        XCTAssertTrue(scene.hitRegions.contains(where: {
+            if case .peekFlowProof(let p) = $0.action { return p.artifactId == "art-1" }
+            return false
+        }), "Goal card with item.proof must keep Peek proof action in Focus mode")
+
+        // 2. Optimistic snooze & unsnooze preserves all Goal metadata (#12)
+        let richGoal = makeSampleGoalFlowItems()[0]
+        state.flowSnapshot = FlowSnapshotModel(
+            generatedAt: 200,
+            focus: richGoal,
+            decisions: [richGoal],
+            snoozed: [],
+            streams: [],
+            outcomes: [],
+            workingCount: 0,
+            needsYouCount: 0,
+            openDecisionCount: 0,
+            goalsWaitingCount: 1
+        )
+        let controller = WorkspaceController(state: state)
+        controller.handle(action: .snoozeFlowItem(itemId: richGoal.id, revision: richGoal.revision, durationMs: 900_000))
+        let snoozed = try XCTUnwrap(state.flowSnapshot?.snoozed.first)
+        XCTAssertEqual(snoozed.goalId, richGoal.goalId)
+        XCTAssertEqual(snoozed.goalRevision, richGoal.goalRevision)
+        XCTAssertEqual(snoozed.goalStatus, richGoal.goalStatus)
+        XCTAssertEqual(snoozed.goalVerified, richGoal.goalVerified)
+        XCTAssertEqual(snoozed.goalCheckCommand, richGoal.goalCheckCommand)
+        XCTAssertEqual(snoozed.goalAuditVerdict, richGoal.goalAuditVerdict)
+        XCTAssertEqual(state.flowSnapshot?.goalsWaitingCount, 0)
+
+        controller.handle(action: .unsnoozeFlowItem(richGoal.id))
+        let restored = try XCTUnwrap(state.flowSnapshot?.decisions.first)
+        XCTAssertEqual(restored.goalId, richGoal.goalId)
+        XCTAssertEqual(restored.goalRevision, richGoal.goalRevision)
+        XCTAssertEqual(restored.goalStatus, richGoal.goalStatus)
+        XCTAssertEqual(restored.goalVerified, richGoal.goalVerified)
+        XCTAssertEqual(restored.goalCheckCommand, richGoal.goalCheckCommand)
+        XCTAssertEqual(restored.goalAuditVerdict, richGoal.goalAuditVerdict)
+        XCTAssertEqual(state.flowSnapshot?.goalsWaitingCount, 1)
+    }
+
+    func testManualWheelScrollPreservedDuringPassiveRenderAndResetOnEdit() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+
+        var editor = TextEditorState(text: (1...12).map { "Line \($0) of a long autonomous Goal objective" }.joined(separator: "\n"))
+        // Caret is at bottom; simulate wheel scroll up to top
+        editor.scrollY = 0
+        editor.manualScrollY = true
+
+        let vp = CGRect(x: 0, y: 0, width: 320, height: 60)
+        let res1 = TextEditorRenderer.render(
+            ctx: ctx, editor: editor, viewportRectPt: vp,
+            placeholder: "", placeholderColor: .zero, focused: true, caretBlinkVisible: true
+        )
+        XCTAssertEqual(res1.clampedScrollY, 0, accuracy: 0.5, "Passive render must preserve manual wheel scrollY")
+
+        // Editing resets manualScrollY so caret becomes visible again
+        editor.insertText("!")
+        XCTAssertFalse(editor.manualScrollY)
+        let res2 = TextEditorRenderer.render(
+            ctx: ctx, editor: editor, viewportRectPt: vp,
+            placeholder: "", placeholderColor: .zero, focused: true, caretBlinkVisible: true
+        )
+        XCTAssertGreaterThan(res2.clampedScrollY, 10, "Typing must scroll back to reveal caret")
+    }
+
+    func testAutoPresentArtifactRespectsOpenGoalLauncherSheet() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.sessions = [
+            SessionItem(id: "sess-1", title: "Work", projectName: "superspace", cwd: "/tmp", backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: 1, pendingCount: 0)
+        ]
+        state.activeSessionId = "sess-1"
+        state.companionSlots = []
+        state.goalLauncherSheet.reset(activeSession: state.sessions[0])
+        state.goalLauncherSheet.isOpen = true
+
+        let art = SpaceArtifact(
+            id: "art-bg",
+            kind: "document",
+            title: "Background report",
+            content: "# Hello",
+            sessionId: "sess-1",
+            updatedAt: 100,
+            surfacePayload: nil
+        )
+        state.applySpaceSnapshot([art], autoPresentArtifactId: "art-bg", sourceSessionId: "sess-1")
+        XCTAssertTrue(state.companionSlots.isEmpty, "Open Goal Launcher must not be hijacked by background artifacts")
+        XCTAssertEqual(state.pendingPeekOffer?.artifactId, "art-bg")
     }
 
     // MARK: - 4. Headless Retina (2x) GPU Screenshot Verification

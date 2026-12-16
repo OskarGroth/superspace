@@ -1754,9 +1754,9 @@ public enum HitAction: Equatable {
     case speakFlowCatchUp
     case selectFlowProjectFilter(String?)
     case launchFlowBlindAudit(sessionId: String, sourceBackend: String?)
-    case resumeFlowGoal(goalId: String, expectedRevision: Int?)
-    case continueFlowGoal(goalId: String, addTurns: Int, expectedRevision: Int?)
-    case stopFlowGoal(goalId: String, expectedRevision: Int?)
+    case resumeFlowGoal(goalId: String, expectedRevision: Int)
+    case continueFlowGoal(goalId: String, addTurns: Int, expectedRevision: Int, shouldChainResume: Bool)
+    case stopFlowGoal(goalId: String, expectedRevision: Int)
     case openFlowGoalDiffs(sessionId: String)
     case openFlowGoalConstellation(sessionId: String)
     case voiceModeOpenFlowItem(sessionId: String, itemId: String)
@@ -2784,6 +2784,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var pairHostSheet = PairHostSheetState()
     public var goalLauncherSheet = GoalLauncherSheetState()
     public var goalActionInFlightIds: Set<String> = []
+    public var flowGoalActionCooldownUntil: Double = 0
     public var pendingAttachments: [PendingAttachment] = []
     /// Per-session staged attachment isolation so screenshots never leak across sessions or hosts.
     public var pendingAttachmentsBySession: [String: [PendingAttachment]] = [:]
@@ -5032,6 +5033,7 @@ public final class WorkspaceState: @unchecked Sendable {
                 || companionSlots.contains(.settings)
                 || newSessionSheet.isOpen
                 || pairHostSheet.isOpen
+                || goalLauncherSheet.isOpen
                 || voiceModeActive
                 || showOrbQuickMenu
             if hasProtectedOverlay {

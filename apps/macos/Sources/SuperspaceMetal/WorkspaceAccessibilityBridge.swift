@@ -1157,7 +1157,7 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "constellation-goal:\(gid):\(act):\(rev)", title: explicit ?? "Goal \(act.capitalized)", approvalSnapshot: nil)
         case .resumeFlowGoal(let gid, _):
             return ButtonDescriptor(key: "flow-goal-resume:\(gid)", title: explicit ?? "Resume Goal", approvalSnapshot: nil)
-        case .continueFlowGoal(let gid, let add, _):
+        case .continueFlowGoal(let gid, let add, _, _):
             return ButtonDescriptor(key: "flow-goal-continue:\(gid):\(add)", title: explicit ?? "Continue +\(add)", approvalSnapshot: nil)
         case .stopFlowGoal(let gid, _):
             return ButtonDescriptor(key: "flow-goal-stop:\(gid)", title: explicit ?? "Stop Goal", approvalSnapshot: nil)

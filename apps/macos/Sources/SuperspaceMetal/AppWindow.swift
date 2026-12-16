@@ -5245,6 +5245,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 let normOffset = state.normalizedOrbPokeOffset(forPointerPoint: pt)
                 controller.handleTapCompanionOrb(atNormalizedOffset: normOffset)
                 return
+            case .resumeFlowGoal, .continueFlowGoal, .stopFlowGoal:
+                pendingInlineClickAction = nil
+                guard event.clickCount <= 1 else { return }
+                updatePreviewIntent(forAction: region.action)
+                controller.handle(action: region.action)
+                return
             default:
                 pendingInlineClickAction = nil
                 updatePreviewIntent(forAction: region.action)
@@ -5885,6 +5891,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         let maxScroll = max(0, layout.totalHeightPt - Float(field.textRectPt.height))
                         mutateSecondaryEditor(for: fieldId) { ed in
                             ed.scrollY = max(0, min(maxScroll, ed.scrollY + delta))
+                            ed.manualScrollY = true
                         }
                         invalidateIMECoordinatesIfComposing()
                         return

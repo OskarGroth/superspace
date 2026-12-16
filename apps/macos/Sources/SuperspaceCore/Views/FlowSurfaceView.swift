@@ -1058,10 +1058,12 @@ public enum FlowSurfaceView {
 
         // Build exact 1-click borderless actions per Goal state (strictly NO approval actions!)
         let goalId = item.goalId ?? ""
-        let isBusy = !goalId.isEmpty && state.goalActionInFlightIds.contains(goalId)
+        let isThisGoalBusy = !goalId.isEmpty && state.goalActionInFlightIds.contains(goalId)
+        let anyGoalBusy = !state.goalActionInFlightIds.isEmpty || state.elapsedTime < state.flowGoalActionCooldownUntil
+        let canMutateGoal = !goalId.isEmpty && item.goalRevision != nil && !anyGoalBusy
         struct GoalActionSpec {
             let label: String
-            let action: HitAction
+            let action: HitAction?
             let tone: ButtonTone
             let enabled: Bool
         }
@@ -1069,23 +1071,32 @@ public enum FlowSurfaceView {
         switch pres.tone {
         case .blocked, .paused:
             if !goalId.isEmpty {
+                let rev = item.goalRevision
                 actions.append(GoalActionSpec(
-                    label: isBusy ? "Resuming…" : "Resume",
-                    action: .resumeFlowGoal(goalId: goalId, expectedRevision: item.goalRevision),
+                    label: isThisGoalBusy ? "Resuming…" : "Resume",
+                    action: rev.map { .resumeFlowGoal(goalId: goalId, expectedRevision: $0) },
                     tone: .neutral,
-                    enabled: !isBusy
+                    enabled: canMutateGoal
                 ))
                 actions.append(GoalActionSpec(
                     label: "Continue +5",
-                    action: .continueFlowGoal(goalId: goalId, addTurns: 5, expectedRevision: item.goalRevision),
+                    action: rev.map { .continueFlowGoal(goalId: goalId, addTurns: 5, expectedRevision: $0, shouldChainResume: true) },
                     tone: .neutral,
-                    enabled: !isBusy
+                    enabled: canMutateGoal
                 ))
                 actions.append(GoalActionSpec(
                     label: "Stop",
-                    action: .stopFlowGoal(goalId: goalId, expectedRevision: item.goalRevision),
+                    action: rev.map { .stopFlowGoal(goalId: goalId, expectedRevision: $0) },
                     tone: .danger,
-                    enabled: !isBusy
+                    enabled: canMutateGoal
+                ))
+            }
+            if let proof = item.proof {
+                actions.append(GoalActionSpec(
+                    label: "Peek proof",
+                    action: .peekFlowProof(proof),
+                    tone: .subtle,
+                    enabled: true
                 ))
             }
             if !item.sessionId.isEmpty {
@@ -1099,17 +1110,20 @@ public enum FlowSurfaceView {
 
         case .exhausted:
             if !goalId.isEmpty {
+                let rev = item.goalRevision
                 actions.append(GoalActionSpec(
-                    label: isBusy ? "Extending…" : "Continue +5",
-                    action: .continueFlowGoal(goalId: goalId, addTurns: 5, expectedRevision: item.goalRevision),
+                    label: isThisGoalBusy ? "Extending…" : "Continue +5",
+                    action: rev.map { .continueFlowGoal(goalId: goalId, addTurns: 5, expectedRevision: $0, shouldChainResume: false) },
                     tone: .neutral,
-                    enabled: !isBusy
+                    enabled: canMutateGoal
                 ))
+            }
+            if let proof = item.proof {
                 actions.append(GoalActionSpec(
-                    label: "Stop",
-                    action: .stopFlowGoal(goalId: goalId, expectedRevision: item.goalRevision),
-                    tone: .danger,
-                    enabled: !isBusy
+                    label: "Peek proof",
+                    action: .peekFlowProof(proof),
+                    tone: .subtle,
+                    enabled: true
                 ))
             }
             if !item.sessionId.isEmpty {
@@ -1135,6 +1149,16 @@ public enum FlowSurfaceView {
                     tone: .neutral,
                     enabled: true
                 ))
+            }
+            if let proof = item.proof, proof.kind != .diffs && proof.kind != .constellation {
+                actions.append(GoalActionSpec(
+                    label: "Peek proof",
+                    action: .peekFlowProof(proof),
+                    tone: .subtle,
+                    enabled: true
+                ))
+            }
+            if !item.sessionId.isEmpty {
                 actions.append(GoalActionSpec(
                     label: "Open Thread",
                     action: .selectSession(item.sessionId),
@@ -1398,7 +1422,7 @@ public enum FlowSurfaceView {
                 }
                 let btnRect = CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(bw), height: CGFloat(btnH))
                 let hovered = spec.enabled && (state.hoverPointPt.map { btnRect.contains($0) } ?? false)
-                drawGoalActionButton(
+                _ = UIPrimitives.drawQuietButton(
                     ctx: ctx,
                     label: spec.label,
                     x: bx, y: by, w: bw, h: btnH,
@@ -1406,98 +1430,22 @@ public enum FlowSurfaceView {
                     hovered: hovered,
                     enabled: spec.enabled,
                     opacity: alpha,
+                    fontSizePt: 11.8,
                     clipPx: clipPx
                 )
-                appendHit(
-                    btnRect,
-                    action: spec.action,
-                    label: "\(spec.label) — \(pres.cleanTitle)",
-                    isEnabled: spec.enabled
-                )
+                if let action = spec.action {
+                    appendHit(
+                        btnRect,
+                        action: action,
+                        label: "\(spec.label) — \(pres.cleanTitle)",
+                        isEnabled: spec.enabled
+                    )
+                }
                 bx += bw + btnGap
             }
         }
 
         return totalH
-    }
-
-    /// Draws a borderless hover-reactive Goal card action button (`radius: 8`, `borderWidth: 0`)
-    /// with crisp Dark Obsidian & Light Opal parity.
-    private static func drawGoalActionButton(
-        ctx: RenderContext,
-        label: String,
-        x: Float,
-        y: Float,
-        w: Float,
-        h: Float,
-        tone: ButtonTone,
-        hovered: Bool,
-        enabled: Bool,
-        opacity: Float,
-        clipPx: SIMD4<Float>
-    ) {
-        let pal = ctx.pal
-        let fill: SIMD4<Float>
-        let ink: SIMD4<Float>
-        let inkAlpha: Float
-
-        switch tone {
-        case .neutral:
-            fill = mixColor(
-                SIMD4<Float>(1, 1, 1, hovered ? 0.145 : 0.082),
-                SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.115 : 0.064),
-                pal.light
-            )
-            ink = pal.textPrimary
-            inkAlpha = enabled ? 0.94 : 0.50
-        case .subtle:
-            fill = hovered
-                ? mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.060), pal.light)
-                : .zero
-            ink = hovered ? pal.textPrimary : pal.textMuted
-            inkAlpha = enabled ? (hovered ? 0.94 : 0.88) : 0.48
-        case .danger:
-            fill = mixColor(
-                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, hovered ? 0.22 : 0.12),
-                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, hovered ? 0.18 : 0.10),
-                pal.light
-            )
-            ink = mixColor(
-                SIMD4<Float>(0.98, 0.56, 0.58, 0.96),
-                pal.badRose,
-                pal.light
-            )
-            inkAlpha = enabled ? 0.96 : 0.48
-        case .amber:
-            fill = mixColor(
-                SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, hovered ? 0.24 : 0.16),
-                SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, hovered ? 0.20 : 0.12),
-                pal.light
-            )
-            ink = mixColor(SIMD4<Float>(1.00, 0.78, 0.42, 0.98), pal.warnAmber, pal.light)
-            inkAlpha = enabled ? 0.96 : 0.48
-        }
-
-        if fill.w > 0.001 {
-            ctx.addSolidRect(
-                x: x, y: y, w: w, h: h,
-                radius: 8, fill: fill,
-                border: .zero, borderWidth: 0,
-                opacity: opacity, clipPx: clipPx
-            )
-        }
-
-        let maxTextW = CGFloat(max(8, w - 16))
-        let fitted = ctx.atlas.truncateSingleLine(text: label, role: .medium, sizePt: 11.8, maxWidthPt: maxTextW)
-        let textW = Float(ctx.atlas.measureWidth(text: fitted, role: .medium, sizePt: 11.8))
-        let textX = x + (w - textW) * 0.5
-        let textY = y + (h - 14.2) * 0.5
-        ctx.drawLine(
-            fitted,
-            x: textX, y: textY,
-            role: .medium, sizePt: 11.8,
-            color: ink, opacity: opacity * inkAlpha, clipPx: clipPx
-        )
     }
 
     // MARK: - Overview Mode Lane Renderer

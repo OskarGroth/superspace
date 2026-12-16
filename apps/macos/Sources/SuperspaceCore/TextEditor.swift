@@ -69,9 +69,21 @@ public struct TextEditorState: Equatable, Sendable {
         let anchorUTF16: Int
     }
 
-    public private(set) var text: String
+    public private(set) var text: String {
+        didSet {
+            if text != oldValue {
+                manualScrollY = false
+            }
+        }
+    }
     /// Canonical selection range in UTF-16 code units (`0...utf16Length`), always grapheme-aligned.
-    public private(set) var selectionUTF16: Range<Int>
+    public private(set) var selectionUTF16: Range<Int> {
+        didSet {
+            if selectionUTF16 != oldValue {
+                manualScrollY = false
+            }
+        }
+    }
     /// Anchor offset in UTF-16 code units so Shift+arrows and pointer drags extend cleanly in either direction.
     public private(set) var selectionAnchorUTF16: Int
     /// Active IME / dead-key composition range inside `text` (UTF-16 code units), or `nil` when not composing.
@@ -86,6 +98,9 @@ public struct TextEditorState: Equatable, Sendable {
     public var scrollX: Float
     /// Vertical scroll offset inside a bounded multi-line viewport (in points).
     public var scrollY: Float
+    /// True after explicit pointer wheel scrolling so passive renders preserve `scrollY` instead of snapping back to the caret.
+    /// Automatically resets to `false` on any text edit, selection/caret change, or navigation command.
+    public var manualScrollY: Bool = false
     /// Wall-clock timestamp of last edit/cursor movement (resets caret blink to solid).
     public var lastEditWallTime: TimeInterval
 
@@ -734,6 +749,9 @@ public struct TextEditorState: Equatable, Sendable {
     // MARK: - Command Dispatch
 
     public mutating func apply(_ command: TextEditorCommand, layout: TextEditorLayout? = nil, atlas: CoreTextAtlas? = nil) {
+        if command != .scrollToBeginningOfDocument && command != .scrollToEndOfDocument {
+            manualScrollY = false
+        }
         // Any explicit non-IME command cancels/commits active marked range cleanly
         if hasMarkedText {
             unmarkText()
@@ -1845,13 +1863,19 @@ public enum TextEditorRenderer {
             maxWidthPt: vpW
         )
 
-        let scrollY = layout.clampedScrollY(
-            currentScrollY: editor.scrollY,
-            caretUTF16: editor.caretUTF16,
-            viewportHeightPt: vpH,
-            atlas: atlas,
-            preferPreviousLineAtBoundary: editor.caretTrailingEdgeAffinity
-        )
+        let scrollY: Float
+        if editor.manualScrollY {
+            let maxScroll = max(0, layout.totalHeightPt - vpH)
+            scrollY = max(0, min(maxScroll, editor.scrollY))
+        } else {
+            scrollY = layout.clampedScrollY(
+                currentScrollY: editor.scrollY,
+                caretUTF16: editor.caretUTF16,
+                viewportHeightPt: vpH,
+                atlas: atlas,
+                preferPreviousLineAtBoundary: editor.caretTrailingEdgeAffinity
+            )
+        }
 
         let rawClipPx = SIMD4<Float>(
             (vpX - 2) * scale,

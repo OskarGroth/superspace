@@ -1269,6 +1269,7 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
 
     public static let defaultTurnBudgets: [Int] = [5, 10, 20]
     public static let defaultVerifyChoices: [GoalVerifyBackendChoice] = GoalVerifyBackendChoice.orderedChoices
+    public static let maxCheckCommandUTF16Length: Int = 500
 
     public var isOpen: Bool
     public var targetSessionId: String?
@@ -1384,12 +1385,20 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
         return title.isEmpty ? (proj.isEmpty ? "Active thread" : proj) : title
     }
 
+    public var checkCommandExceedsLimit: Bool {
+        guard let cmd = trimmedCheckCommand else { return false }
+        return cmd.utf16.count > Self.maxCheckCommandUTF16Length
+    }
+
     public var validationBlocker: String? {
         guard let sid = targetSessionId, !sid.isEmpty else {
             return "Open or start a thread first to launch a Goal."
         }
         if targetSessionIsReadOnlyReview {
             return "Review threads are read-only — switch to a builder thread."
+        }
+        if let cmd = trimmedCheckCommand, cmd.utf16.count > Self.maxCheckCommandUTF16Length {
+            return "Verification command must be \(Self.maxCheckCommandUTF16Length) characters or fewer (\(cmd.utf16.count)/\(Self.maxCheckCommandUTF16Length))."
         }
         if let builder = targetSessionBackend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !builder.isEmpty,
@@ -1424,6 +1433,14 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
         }
         selectedVerifyIndex = max(0, min(verifyChoices.count - 1, index))
         errorMessage = nil
+    }
+
+    public mutating func clearDraft() {
+        self.objectiveEditor.reset(text: "")
+        self.checkCommandEditor.reset(text: "")
+        self.focusedField = .objective
+        self.errorMessage = nil
+        self.isSubmitting = false
     }
 
     public mutating func reset(activeSession: SessionItem?) {
@@ -2860,6 +2877,7 @@ public enum ModalSheetsView {
             return nil
         }()
         let statusIsError = !(sheet.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || sheet.checkCommandExceedsLimit
         let hasStatus = (statusText != nil)
 
         let maxSheetH: Float = max(360, windowH - 28)

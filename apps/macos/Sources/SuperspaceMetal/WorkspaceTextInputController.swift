@@ -80,7 +80,6 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         switch id {
         case .settingsSearch, .appWindowFilter: return 80
         case .pairHostCode: return PairHostSheetState.maxCodeLength
-        case .goalCheckCommand: return 500
         default: return nil
         }
     }
@@ -618,7 +617,7 @@ extension MetalWorkspaceView: NSMenuItemValidation {
                 state.pairHostSheet.handleInput(pasteStr)
                 resetCaretBlinkTimer()
                 state.markDirty()
-            case .documentReviewNote, .newSessionPrompt:
+            case .documentReviewNote, .newSessionPrompt, .goalObjective:
                 mutateSecondaryEditor(for: fid) { $0.paste(pasteStr) }
             default:
                 let maxLen = secondaryMaxLength(for: fid)

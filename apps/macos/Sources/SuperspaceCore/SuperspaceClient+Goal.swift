@@ -438,13 +438,39 @@ public extension SuperspaceClient {
         )
     }
 
-    /// Grants `+addTurns` via `PATCH /api/goals/:id`; if the Goal remains `paused` or `needs_human`
-    /// (since `addTurns` auto-resumes `exhausted` Goals directly), follows up with `resumeGoal` at the updated revision.
+    /// Determines whether `continueGoalWithExtraTurns` should chain `POST /api/goals/:id/resume`
+    /// after `PATCH /api/goals/:id`. Only chains when the original card explicitly required resume
+    /// (`paused` / `needs_human`), the Goal is still paused/blocked, AND the server incremented
+    /// revision by exactly +1 (never overriding a concurrent human pause).
+    static func shouldChainResumeAfterExtend(
+        shouldChainResume: Bool,
+        expectedRevision: Int,
+        updatedGoal: GoalRecordModel?
+    ) -> Bool {
+        guard shouldChainResume, let updated = updatedGoal else { return false }
+        guard updated.status == "paused" || updated.status == "needs_human" else { return false }
+        return updated.revision == expectedRevision + 1
+    }
+
+    /// Formats the actual host-reported turn budget after extending a Goal (honest when clamped at 50).
+    static func formatExtendedTurnsStatus(goal: GoalRecordModel?, requestedAddTurns: Int, resumed: Bool = false) -> String {
+        if let goal {
+            return resumed
+                ? "Budget extended to \(goal.maxTurns) turns & resumed"
+                : "Budget extended to \(goal.maxTurns) turns"
+        }
+        return "Added +\(requestedAddTurns) turns"
+    }
+
+    /// Grants `+addTurns` via `PATCH /api/goals/:id`; if `shouldChainResume == true` (for `paused`/`needs_human`,
+    /// never for `exhausted` which the host auto-resumes) AND the server advanced revision by exactly +1,
+    /// follows up with `resumeGoal` and surfaces any resume error honestly.
     @discardableResult
     func continueGoalWithExtraTurns(
         goalId: String,
         addTurns: Int = 5,
-        expectedRevision: Int? = nil,
+        expectedRevision: Int,
+        shouldChainResume: Bool,
         expectedHostGen: UInt64? = nil
     ) async -> GoalActionResult {
         let patchRes = await updateGoal(
@@ -454,16 +480,38 @@ public extension SuperspaceClient {
             expectedHostGen: expectedHostGen
         )
         guard patchRes.ok else { return patchRes }
-        if let updated = patchRes.goal,
-           (updated.status == "paused" || updated.status == "needs_human") {
+        if Self.shouldChainResumeAfterExtend(
+            shouldChainResume: shouldChainResume,
+            expectedRevision: expectedRevision,
+            updatedGoal: patchRes.goal
+        ), let updated = patchRes.goal {
             let resumeRes = await resumeGoal(
                 goalId: goalId,
                 expectedRevision: updated.revision,
                 expectedHostGen: expectedHostGen
             )
-            return resumeRes.ok ? resumeRes : patchRes
+            if !resumeRes.ok {
+                return GoalActionResult(
+                    ok: false,
+                    goal: updated,
+                    statusCode: resumeRes.statusCode,
+                    message: "Budget extended to \(updated.maxTurns) turns, but couldn’t resume: \(resumeRes.message)"
+                )
+            }
+            let finalGoal = resumeRes.goal ?? updated
+            return GoalActionResult(
+                ok: true,
+                goal: finalGoal,
+                statusCode: resumeRes.statusCode,
+                message: Self.formatExtendedTurnsStatus(goal: finalGoal, requestedAddTurns: addTurns, resumed: true)
+            )
         }
-        return patchRes
+        return GoalActionResult(
+            ok: true,
+            goal: patchRes.goal,
+            statusCode: patchRes.statusCode,
+            message: Self.formatExtendedTurnsStatus(goal: patchRes.goal, requestedAddTurns: addTurns, resumed: false)
+        )
     }
 
     private func performGoalLifecycleAction(

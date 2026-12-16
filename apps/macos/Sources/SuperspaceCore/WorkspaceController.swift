@@ -353,6 +353,7 @@ public final class WorkspaceController {
         }
         if target != .goalLauncherSheet && state.goalLauncherSheet.isOpen {
             state.goalLauncherSheet.isOpen = false
+            state.goalLauncherSheet.clearDraft()
             state.bumpModalInstanceEpoch()
         }
         if !keepFindBarOpen && target != .findBar && selection.searchOpen {
@@ -1264,18 +1265,26 @@ public final class WorkspaceController {
         state.markDirty()
     }
 
+    private final class WeakControllerBox: @unchecked Sendable {
+        weak var controller: WorkspaceController?
+        init(_ controller: WorkspaceController) { self.controller = controller }
+    }
+
     public func openGoalLauncherSheet() {
         pushFocusRestorationPoint()
         setFocus(.goalLauncherSheet)
         state.bumpModalInstanceEpoch()
-        state.goalLauncherSheet.reset(activeSession: state.activeSession)
+        let exactActiveSession: SessionItem? = state.activeSessionId.flatMap { sid in
+            state.sessions.first(where: { $0.id == sid })
+        }
+        state.goalLauncherSheet.reset(activeSession: exactActiveSession)
         state.goalLauncherSheet.isOpen = true
         state.markDirty()
     }
 
     public func submitGoalLauncherSheet() {
         hostDelegate?.discardIMEIfNeeded()
-        guard !state.goalLauncherSheet.isSubmitting else { return }
+        guard state.goalLauncherSheet.isOpen, !state.goalLauncherSheet.isSubmitting else { return }
         if let blocker = state.goalLauncherSheet.validationBlocker {
             state.goalLauncherSheet.errorMessage = blocker
             state.markDirty()
@@ -1293,6 +1302,11 @@ public final class WorkspaceController {
             return
         }
         let checkCmd = state.goalLauncherSheet.trimmedCheckCommand
+        if let checkCmd, checkCmd.utf16.count > GoalLauncherSheetState.maxCheckCommandUTF16Length {
+            state.goalLauncherSheet.errorMessage = "Verification command must be \(GoalLauncherSheetState.maxCheckCommandUTF16Length) characters or fewer (\(checkCmd.utf16.count)/\(GoalLauncherSheetState.maxCheckCommandUTF16Length))."
+            state.markDirty()
+            return
+        }
         let maxTurns = state.goalLauncherSheet.selectedMaxTurns
         let verifyBackend = state.goalLauncherSheet.selectedVerifyBackend
 
@@ -1304,12 +1318,12 @@ public final class WorkspaceController {
 
         let submitEpoch = state.modalInstanceEpoch
         let pinnedHostGen = client.currentHostSwitchGen
-        let targetState = state
+        let controllerBox = WeakControllerBox(self)
         state.goalLauncherSheet.isSubmitting = true
         state.goalLauncherSheet.errorMessage = nil
         state.markDirty()
 
-        Task { [weak targetState] in
+        Task {
             let result = await client.createGoal(
                 sessionId: sessionId,
                 objective: objective,
@@ -1319,26 +1333,19 @@ public final class WorkspaceController {
                 expectedHostGen: pinnedHostGen
             )
             DispatchQueue.main.async {
-                guard let targetState,
-                      targetState.modalInstanceEpoch == submitEpoch,
+                guard let ctrl = controllerBox.controller,
+                      ctrl.state.modalInstanceEpoch == submitEpoch,
                       client.currentHostSwitchGen == pinnedHostGen else { return }
-                targetState.goalLauncherSheet.isSubmitting = false
+                ctrl.state.goalLauncherSheet.isSubmitting = false
                 if result.ok {
-                    targetState.goalLauncherSheet.objectiveText = ""
-                    targetState.goalLauncherSheet.checkCommandText = ""
-                    targetState.goalLauncherSheet.errorMessage = nil
-                    targetState.goalLauncherSheet.isOpen = false
-                    if targetState.focusTarget == .goalLauncherSheet {
-                        targetState.focusTarget = .none
-                    }
-                    targetState.clearKeyboardFocus()
-                    targetState.bumpModalInstanceEpoch()
-                    targetState.composerStatusNote = "Goal started (\(maxTurns) turns)"
-                    targetState.composerStatusExpiry = targetState.elapsedTime + 3.0
+                    ctrl.state.goalLauncherSheet.clearDraft()
+                    ctrl.dismissActiveOverlay()
+                    ctrl.state.composerStatusNote = "Goal started (\(maxTurns) turns)"
+                    ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 3.0
                 } else {
-                    targetState.goalLauncherSheet.errorMessage = result.message
+                    ctrl.state.goalLauncherSheet.errorMessage = result.message
                 }
-                targetState.markDirty()
+                ctrl.state.markDirty()
             }
         }
     }
@@ -2716,7 +2723,9 @@ public final class WorkspaceController {
             }
 
         case .resumeFlowGoal(let goalId, let expectedRevision):
-            guard !goalId.isEmpty, !state.goalActionInFlightIds.contains(goalId) else { return }
+            guard !goalId.isEmpty,
+                  state.goalActionInFlightIds.isEmpty,
+                  state.elapsedTime >= state.flowGoalActionCooldownUntil else { return }
             guard let client else {
                 state.composerStatusNote = "Resume Goal requires live host"
                 state.composerStatusExpiry = state.elapsedTime + 2.8
@@ -2732,6 +2741,7 @@ public final class WorkspaceController {
                 DispatchQueue.main.async {
                     guard let targetState else { return }
                     targetState.goalActionInFlightIds.remove(goalId)
+                    targetState.flowGoalActionCooldownUntil = targetState.elapsedTime + 0.35
                     guard client.currentHostSwitchGen == pinnedHostGen else { return }
                     targetState.composerStatusNote = res.message
                     targetState.composerStatusExpiry = targetState.elapsedTime + 2.8
@@ -2739,8 +2749,11 @@ public final class WorkspaceController {
                 }
             }
 
-        case .continueFlowGoal(let goalId, let addTurns, let expectedRevision):
-            guard !goalId.isEmpty, addTurns > 0, !state.goalActionInFlightIds.contains(goalId) else { return }
+        case .continueFlowGoal(let goalId, let addTurns, let expectedRevision, let shouldChainResume):
+            guard !goalId.isEmpty,
+                  addTurns > 0,
+                  state.goalActionInFlightIds.isEmpty,
+                  state.elapsedTime >= state.flowGoalActionCooldownUntil else { return }
             guard let client else {
                 state.composerStatusNote = "Continue +\(addTurns) requires live host"
                 state.composerStatusExpiry = state.elapsedTime + 2.8
@@ -2756,20 +2769,24 @@ public final class WorkspaceController {
                     goalId: goalId,
                     addTurns: addTurns,
                     expectedRevision: expectedRevision,
+                    shouldChainResume: shouldChainResume,
                     expectedHostGen: pinnedHostGen
                 )
                 DispatchQueue.main.async {
                     guard let targetState else { return }
                     targetState.goalActionInFlightIds.remove(goalId)
+                    targetState.flowGoalActionCooldownUntil = targetState.elapsedTime + 0.35
                     guard client.currentHostSwitchGen == pinnedHostGen else { return }
-                    targetState.composerStatusNote = res.ok ? "Added +\(addTurns) turns" : res.message
-                    targetState.composerStatusExpiry = targetState.elapsedTime + 2.8
+                    targetState.composerStatusNote = res.message
+                    targetState.composerStatusExpiry = targetState.elapsedTime + 3.0
                     targetState.markDirty()
                 }
             }
 
         case .stopFlowGoal(let goalId, let expectedRevision):
-            guard !goalId.isEmpty, !state.goalActionInFlightIds.contains(goalId) else { return }
+            guard !goalId.isEmpty,
+                  state.goalActionInFlightIds.isEmpty,
+                  state.elapsedTime >= state.flowGoalActionCooldownUntil else { return }
             guard let client else {
                 state.composerStatusNote = "Stop Goal requires live host"
                 state.composerStatusExpiry = state.elapsedTime + 2.8
@@ -2785,6 +2802,7 @@ public final class WorkspaceController {
                 DispatchQueue.main.async {
                     guard let targetState else { return }
                     targetState.goalActionInFlightIds.remove(goalId)
+                    targetState.flowGoalActionCooldownUntil = targetState.elapsedTime + 0.35
                     guard client.currentHostSwitchGen == pinnedHostGen else { return }
                     targetState.composerStatusNote = res.message
                     targetState.composerStatusExpiry = targetState.elapsedTime + 2.8
@@ -4467,6 +4485,17 @@ public final class WorkspaceController {
             defaultToNo: removed.defaultToNo,
             requestId: removed.requestId,
             artifactId: removed.artifactId,
+            goalId: removed.goalId,
+            goalRevision: removed.goalRevision,
+            goalStatus: removed.goalStatus,
+            goalVerified: removed.goalVerified,
+            goalCheckPassed: removed.goalCheckPassed,
+            goalCheckCommand: removed.goalCheckCommand,
+            goalCheckOutput: removed.goalCheckOutput,
+            goalAuditVerdict: removed.goalAuditVerdict,
+            goalAuditBackend: removed.goalAuditBackend,
+            goalProgress: removed.goalProgress,
+            goalCanResume: removed.goalCanResume,
             proof: removed.proof,
             snoozedUntil: Date().timeIntervalSince1970 * 1000.0 + Double(durationMs)
         )
@@ -4485,6 +4514,7 @@ public final class WorkspaceController {
             workingCount: snap.workingCount,
             needsYouCount: runtimeNeedsCount,
             openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
+            goalsWaitingCount: nextDecisions.filter { $0.kind == .goal }.count,
             digest: snap.digest
         )
         state.flowSnapshot = updated
@@ -4515,6 +4545,17 @@ public final class WorkspaceController {
             defaultToNo: restored.defaultToNo,
             requestId: restored.requestId,
             artifactId: restored.artifactId,
+            goalId: restored.goalId,
+            goalRevision: restored.goalRevision,
+            goalStatus: restored.goalStatus,
+            goalVerified: restored.goalVerified,
+            goalCheckPassed: restored.goalCheckPassed,
+            goalCheckCommand: restored.goalCheckCommand,
+            goalCheckOutput: restored.goalCheckOutput,
+            goalAuditVerdict: restored.goalAuditVerdict,
+            goalAuditBackend: restored.goalAuditBackend,
+            goalProgress: restored.goalProgress,
+            goalCanResume: restored.goalCanResume,
             proof: restored.proof,
             snoozedUntil: nil
         )
@@ -4533,6 +4574,7 @@ public final class WorkspaceController {
             workingCount: snap.workingCount,
             needsYouCount: runtimeNeedsCount,
             openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
+            goalsWaitingCount: nextDecisions.filter { $0.kind == .goal }.count,
             digest: snap.digest
         )
         state.flowSnapshot = updated
