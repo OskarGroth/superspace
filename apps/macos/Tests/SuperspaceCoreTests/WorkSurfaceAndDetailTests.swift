@@ -2090,8 +2090,8 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         }))
         XCTAssertEqual(detailDepHit.action, .workSurfaceAction(.openWorkDetail("w-alt-dep-target")))
 
-        // 8. Compact 390pt iPhone parity: Project Altitude Header, dependency whisper, and completed milestone whisper all >= 44pt!
-        controller.closeWorkDetail()
+        // 8. Compact 390pt iPhone parity: Project Altitude Header, dependency whisper, and completed milestone pill all >= 44pt!
+        controller.closeWorkDetail(popToRoot: true)
         state.workGroupingMode = .project
         state.supportsLocalDesktopPreviews = false
         state.isCompactPhoneLayout = true
@@ -2466,5 +2466,729 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         let lightBg = SIMD3<Float>(0.955, 0.957, 0.965)
         XCTAssertGreaterThanOrEqual(contrastRatio(fg: darkQuiet, bg: darkBg), 4.5, "Dark Obsidian quietReadableInk must meet WCAG AA >= 4.5:1")
         XCTAssertGreaterThanOrEqual(contrastRatio(fg: lightQuiet, bg: lightBg), 4.5, "Light Opal quietReadableInk must meet WCAG AA >= 4.5:1")
+    }
+
+    // MARK: - PR 2: Visual Craft, Project Locality, Detail Back-Stack, Light Opal & iPhone 18 Pro Polish
+
+    func testProjectLocalityCanonicalKeyDisambiguationAndDeterministicChildUrgency() throws {
+        let now: Double = 1_760_000_500_000
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+
+        // Two distinct repos sharing basename `app` -> must disambiguate to `foo/app` and `bar/app`
+        let fooForeground = FlowWorkItemModel(
+            id: "w-foo-fg",
+            projectKey: "/Users/oskar/foo/app",
+            projectName: "app",
+            title: "Ship foo checkout flow",
+            status: "review",
+            derivedState: "review",
+            verified: true,
+            revision: 2,
+            updatedAt: now - 100
+        )
+        let fooRunning = FlowWorkItemModel(
+            id: "w-foo-run",
+            projectKey: "/Users/oskar/foo/app",
+            projectName: "app",
+            title: "Run foo integration suite",
+            status: "active",
+            derivedState: "working",
+            working: true,
+            ephemeralStep: "Running tests…",
+            activeBackends: ["codex"],
+            revision: 1,
+            updatedAt: now - 50
+        )
+        let barRunningOnly = FlowWorkItemModel(
+            id: "w-bar-run",
+            projectKey: "/Users/oskar/bar/app",
+            projectName: "app",
+            title: "Audit bar API latency",
+            status: "active",
+            derivedState: "working",
+            working: true,
+            activeBackends: ["claude"],
+            revision: 1,
+            updatedAt: now - 40
+        )
+        // Parent with a child that needs_you -> must roll up into Needs you in Status view!
+        let parentWithNeedsYouChild = FlowWorkItemModel(
+            id: "w-parent-esc",
+            projectKey: "/Users/oskar/foo/app",
+            projectName: "app",
+            title: "Parent with waiting child",
+            status: "active",
+            derivedState: "working",
+            working: true,
+            revision: 2,
+            updatedAt: now - 10,
+            subItems: [
+                FlowWorkItemModel(
+                    id: "w-child-ny",
+                    projectKey: "/Users/oskar/foo/app",
+                    projectName: "app",
+                    parentId: "w-parent-esc",
+                    title: "Approve migration",
+                    status: "blocked",
+                    derivedState: "needs_you",
+                    needsYouCount: 1,
+                    revision: 1,
+                    updatedAt: now - 5
+                )
+            ]
+        )
+
+        let snap = FlowSnapshotModel(
+            generatedAt: now,
+            workingCount: 2,
+            workItems: [fooForeground, fooRunning, barRunningOnly, parentWithNeedsYouChild],
+            runningWorkCount: 2
+        )
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+        state.applyFlowSnapshot(snap)
+
+        // 1. Status view: child needs_you rolls parent up into "Needs you"; global running drawer holds background running items
+        state.workGroupingMode = .status
+        let statusLayout = state.buildWorkProjectionLayout(in: snap)
+        XCTAssertEqual(statusLayout.groups.first?.title, "Needs you")
+        XCTAssertEqual(statusLayout.groups.first?.items.map(\.id), ["w-parent-esc"])
+        XCTAssertEqual(statusLayout.runningItems.map(\.id), ["w-bar-run", "w-foo-run"])
+
+        // 2. Project view: canonical projectKey disambiguates `foo/app` vs `bar/app`, and keeps running items LOCAL inside each project!
+        state.workGroupingMode = .project
+        let projectLayout = state.buildWorkProjectionLayout(in: snap)
+        XCTAssertTrue(projectLayout.runningItems.isEmpty, "Project grouping must NOT exile running items to a detached global drawer")
+        XCTAssertEqual(projectLayout.groups.map(\.title), ["foo/app", "bar/app"])
+
+        let fooGroup = try XCTUnwrap(projectLayout.groups.first(where: { $0.title == "foo/app" }))
+        XCTAssertEqual(fooGroup.projectAltitude?.projectKey, "/Users/oskar/foo/app")
+        XCTAssertEqual(fooGroup.items.map(\.id), ["w-parent-esc", "w-foo-fg"])
+        XCTAssertEqual(fooGroup.runningItems.map(\.id), ["w-foo-run"])
+
+        let barGroup = try XCTUnwrap(projectLayout.groups.first(where: { $0.title == "bar/app" }))
+        XCTAssertEqual(barGroup.projectAltitude?.projectKey, "/Users/oskar/bar/app")
+        XCTAssertTrue(barGroup.items.isEmpty)
+        XCTAssertEqual(barGroup.runningItems.map(\.id), ["w-bar-run"])
+
+        // Per-project running sub-band toggle controls navigableWorkIds cleanly per project
+        XCTAssertFalse(state.navigableWorkIds(in: snap).contains("w-foo-run"))
+        controller.handle(action: .workSurfaceAction(.toggleProjectRunning("/Users/oskar/foo/app")))
+        XCTAssertTrue(state.navigableWorkIds(in: snap).contains("w-foo-run"))
+        XCTAssertFalse(state.navigableWorkIds(in: snap).contains("w-bar-run"))
+    }
+
+    func testQuickCaptureRepoPillDetailBackStackRunningParityGoalEligibilityAndFocusEmptyLink() throws {
+        let now: Double = 1_760_000_600_000
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+        state.startOptions = StartOptionsModel(
+            folders: ["/Users/oskar/superspace", "/Users/oskar/superspace-ios"],
+            backends: []
+        )
+        state.sessions = [
+            SessionItem(
+                id: "s-active",
+                title: "iOS Work",
+                projectName: "superspace-ios",
+                cwd: "/Users/oskar/superspace-ios",
+                backend: "claude",
+                status: "idle",
+                attention: nil,
+                outcome: nil,
+                glance: nil,
+                lastActivity: now,
+                pendingCount: 0
+            )
+        ]
+        state.activeSessionId = "s-active"
+
+        // 1. Quick Capture repo pill defaults to active session's repo and cycles cleanly through known repos
+        XCTAssertEqual(state.resolvedQuickCaptureRepo()?.path, "/Users/oskar/superspace-ios")
+        XCTAssertEqual(state.resolvedQuickCaptureRepo()?.label, "superspace-ios")
+        controller.handle(action: .workSurfaceAction(.cycleQuickCaptureRepo))
+        XCTAssertEqual(state.resolvedQuickCaptureRepo()?.path, "/Users/oskar/superspace")
+        XCTAssertEqual(state.resolvedQuickCaptureRepo()?.label, "superspace")
+
+        // Offline Quick Capture submission tags the new work item with the explicitly chosen repo!
+        let baseSnap = makeWorkAltitudeSnapshot()
+        state.applyFlowSnapshot(baseSnap)
+        state.workQuickCaptureText = "Add repo-scoped capture test"
+        controller.handle(action: .workSurfaceAction(.submitQuickCapture))
+        let created = try XCTUnwrap(state.flowSnapshot?.workItems.first(where: { $0.title == "Add repo-scoped capture test" }))
+        XCTAssertEqual(created.projectKey, "/Users/oskar/superspace")
+        XCTAssertEqual(created.projectName, "superspace")
+
+        // 2. Work Detail back-stack unwinds through dependency & sub-item hops cleanly before returning to list
+        state.applyFlowSnapshot(baseSnap)
+        state.flowScrollY = 128
+        controller.openWorkDetail(workId: "w-alt-stuck-1")
+        XCTAssertEqual(state.activeWorkDetailId, "w-alt-stuck-1")
+        XCTAssertTrue(state.workDetailBackStack.isEmpty)
+
+        // Drill into blocking dependency -> pushes stuck parent onto back-stack
+        controller.openWorkDetail(workId: "w-alt-dep-target")
+        XCTAssertEqual(state.activeWorkDetailId, "w-alt-dep-target")
+        XCTAssertEqual(state.workDetailBackStack, ["w-alt-stuck-1"])
+
+        // Drill one more hop -> pushes dep-target
+        controller.openWorkDetail(workId: "w-alt-ready")
+        XCTAssertEqual(state.workDetailBackStack, ["w-alt-stuck-1", "w-alt-dep-target"])
+
+        // First Esc pops back to w-alt-dep-target (NOT all the way to the list!)
+        XCTAssertTrue(controller.handleFlowKeyCommand(.escape))
+        XCTAssertEqual(state.activeWorkDetailId, "w-alt-dep-target")
+        XCTAssertEqual(state.workDetailBackStack, ["w-alt-stuck-1"])
+
+        // iOS unwind pops back to w-alt-stuck-1
+        XCTAssertTrue(controller.unwindWorkOrProofNavigation())
+        XCTAssertEqual(state.activeWorkDetailId, "w-alt-stuck-1")
+        XCTAssertTrue(state.workDetailBackStack.isEmpty)
+
+        // Final Esc returns to Work list restoring exact scroll offset!
+        XCTAssertTrue(controller.handleFlowKeyCommand(.escape))
+        XCTAssertNil(state.activeWorkDetailId)
+        XCTAssertEqual(state.flowScrollY, 128, accuracy: 0.1)
+
+        // 3. Running-vs-Ready parity: live working item with unlanded worktree MUST show "Running" & `◐`
+        let runningWithWorktree = FlowWorkItemModel(
+            id: "w-run-wt",
+            projectName: "superspace",
+            title: "Active worker on branch",
+            status: "active",
+            derivedState: "working",
+            working: true,
+            sessionId: "sess-wt-run",
+            hasUnlandedWorktree: true,
+            revision: 3
+        )
+        XCTAssertEqual(WorkDetailView.statusLabel(for: runningWithWorktree, referenceNowMs: now), "Running")
+        XCTAssertEqual(WorkSurfaceView.statusGlyph(for: runningWithWorktree, referenceNowMs: now).glyph, "◐")
+
+        // 4. Goal-launch eligibility parity:
+        //    - Unmet blockingDependencies -> NO Start Goal action & controller rejects openGoalLauncherForWork
+        //    - Existing delegateThread/sessionId with no active Goal -> offers "Start Goal" (`createWorktree: false`)
+        let blockedByDep = FlowWorkItemModel(
+            id: "w-dep-blk",
+            projectName: "superspace",
+            title: "Blocked by schema PR",
+            status: "pending",
+            derivedState: "pending",
+            stuck: true,
+            blockingDependencies: [FlowWorkBlockingDependencyModel(id: "w-alt-dep-target", title: "Schema PR", status: "active")],
+            revision: 1
+        )
+        let claimedDelegate = FlowWorkItemModel(
+            id: "w-claimed-1",
+            projectName: "superspace",
+            title: "Claimed thread without goal",
+            status: "active",
+            derivedState: "active",
+            sessionId: "sess-claimed-1",
+            delegateThread: "sess-claimed-1",
+            revision: 2
+        )
+        let paritySnap = FlowSnapshotModel(generatedAt: now, workItems: [blockedByDep, claimedDelegate])
+        state.applyFlowSnapshot(paritySnap)
+
+        controller.handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: blockedByDep.id, createWorktree: true)))
+        XCTAssertFalse(state.goalLauncherSheet.isOpen, "Item with unmet blockingDependencies must NOT launch Goal")
+
+        controller.handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: claimedDelegate.id, createWorktree: true)))
+        XCTAssertTrue(state.goalLauncherSheet.isOpen)
+        XCTAssertFalse(state.goalLauncherSheet.targetWorkCreateWorktree, "Item with existing delegate must launch Goal on existing thread (createWorktree: false)")
+        state.goalLauncherSheet.isOpen = false
+
+        // 5. Focus empty state copy: "No decisions waiting" + quiet clickable Work link when reviews/stuck await
+        let emptyCopy = FlowSurfaceView.focusEmptyStateCopy(in: baseSnap, state: state)
+        XCTAssertTrue(emptyCopy.headline.hasPrefix("No decisions waiting"))
+        XCTAssertEqual(emptyCopy.workLink, "2 ready to review · 2 stuck in Work →")
+
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        state.applyFlowSnapshot(baseSnap)
+        state.flowDisplayMode = .focus
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(ctx: ctx, state: state, rectPt: CGRect(x: 0, y: 0, width: 800, height: 600), isFullscreenSlot: true, expClamped: 0, alpha: 1.0)
+        let linkHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.accessibilityLabel == "2 ready to review · 2 stuck in Work →" }))
+        XCTAssertEqual(linkHit.action, .setFlowDisplayMode(.work))
+    }
+
+    func testIPhoneCompactChromeTwoLineTitlesAboveTheFoldCTARawUUIDFilterAndCalmSkyCapsule() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let now: Double = 1_760_000_700_000
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.supportsLocalDesktopPreviews = false
+        state.isCompactPhoneLayout = true
+        state.paired = true
+        state.connected = true
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+
+        // 1. Calm Sky Capsule suppresses debug `"Paired with 127.0.0.1"` on iOS when paired & idle!
+        state.composerStatusNote = "Paired with 127.0.0.1"
+        state.composerStatusExpiry = state.elapsedTime + 3.5
+        XCTAssertNil(state.composerStatusNote, "iOS/compact phone must never show debug 'Paired with <ip>' in Sky Capsule")
+        state.sessions = [
+            SessionItem(id: "s-1", title: "Main", projectName: "superspace", cwd: "/Users/oskar/superspace", backend: "claude", status: "idle", attention: nil, outcome: nil, glance: nil, lastActivity: now, pendingCount: 0)
+        ]
+        state.activeSessionId = "s-1"
+        state.entries = [ChatEntry(id: "e-1", kind: "assistant", text: "Ready", toolName: nil, isError: false)]
+        XCTAssertEqual(SkyOverlayView.resolvedComposerPlaceholder(state: state, ambientBlend: 0), "Ask Ari…")
+
+        // 2. Compact phone 2-line wrapped titles + unified dependency containment + inline `▸ 2/2 ✓` pill + >= 104pt bottom clearance
+        let shortItem = FlowWorkItemModel(id: "w-short", projectName: "superspace", title: "Short title", status: "pending", derivedState: "pending", revision: 1, updatedAt: now - 10)
+        let longItem = FlowWorkItemModel(
+            id: "w-long",
+            projectName: "superspace",
+            title: "Eliminate Dual-Kawase banding across Dark Obsidian and Light Opal metal shader passes on Retina",
+            status: "blocked",
+            derivedState: "blocked",
+            stuck: true,
+            stuckReason: "Check failed",
+            blockingDependencies: [FlowWorkBlockingDependencyModel(id: "w-short", title: "Short title", status: "pending")],
+            revision: 2,
+            updatedAt: now - 5
+        )
+        let snap = FlowSnapshotModel(generatedAt: now, workItems: [longItem, shortItem])
+        state.applyFlowSnapshot(snap)
+
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        ctx.beginFrame(scale: 3.0, light: 0.0)
+        let listContentH = WorkSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            snapshot: snap,
+            x: 14,
+            bodyTopY: 44,
+            bodyH: 640,
+            width: 362,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 1170, 2532),
+            hitClipRect: CGRect(x: 0, y: 0, width: 390, height: 844),
+            canHit: true,
+            isCompactPhone: true
+        )
+        let shortFrame = try XCTUnwrap(state.workRowFramesById["w-short"])
+        let longFrame = try XCTUnwrap(state.workRowFramesById["w-long"])
+        XCTAssertEqual(shortFrame.maxY - shortFrame.minY, 58, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(longFrame.maxY - longFrame.minY, 118, "2-line title (76pt) + contained dependency whisper (44pt) must expand row frame cleanly")
+        XCTAssertGreaterThanOrEqual(listContentH - shortFrame.maxY, 104, "Compact phone Work list must include >= 104pt bottom clearance above Sky Capsule")
+
+        // 3. Compact phone WorkDetail: primary CTA hoisted ABOVE Proofs list + raw-UUID unactionable artifact omitted + >= 104pt bottom clearance!
+        let detailWithUUIDProof = FlowWorkItemModel(
+            id: "w-ios-cta",
+            projectName: "superspace",
+            title: "Verify above-the-fold CTA and UUID proof filtering",
+            status: "review",
+            derivedState: "review",
+            verified: true,
+            sessionId: "sess-cta",
+            goalCheckPassed: true,
+            goalCheckCommand: "swift test -Xswiftc -warnings-as-errors",
+            hasUnlandedWorktree: true,
+            proofs: [
+                FlowWorkProofModel(kind: "artifact", label: "f0dc041b-6c86-4ef4-a016-7568a4891234", sessionId: "sess-cta", artifactId: "f0dc041b-6c86-4ef4-a016-7568a4891234", artifactKind: "document"),
+                FlowWorkProofModel(kind: "commits", label: "Worktree branch diff", sessionId: "sess-cta", target: "2 commits · +90 -12")
+            ],
+            revision: 4,
+            updatedAt: now
+        )
+        let detailSnap = FlowSnapshotModel(generatedAt: now, workItems: [detailWithUUIDProof])
+        state.applyFlowSnapshot(detailSnap)
+        controller.openWorkDetail(workId: detailWithUUIDProof.id)
+
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 3.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 390, height: 844),
+            isFullscreenSlot: true,
+            expClamped: 0,
+            alpha: 1.0,
+            isCompactPhone: true
+        )
+        // Compact phone collapses Flow's [Focus | Work] header when inside WorkDetail so back button starts right at the top
+        let backHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.closeWorkDetail) }))
+        XCTAssertLessThan(backHit.rectPt.minY, 20.0, "WorkDetail on compact phone must collapse redundant Flow header")
+
+        let landHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.requestLandWorktree(workId: "w-ios-cta", sessionId: "sess-cta")) }))
+        let diffProofHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.openWorkBranchDiffs(sessionId: "sess-cta")) }))
+        XCTAssertLessThan(landHit.rectPt.minY, diffProofHit.rectPt.minY, "Compact phone MUST hoist primary CTA cleanly ABOVE the Proofs list")
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .workSurfaceAction(.peekWorkProof(_, let p)) = $0.action {
+                return p.artifactId == "f0dc041b-6c86-4ef4-a016-7568a4891234"
+            }
+            return false
+        }), "Unactionable raw-UUID artifact proof must be omitted on compact phone")
+
+        // Desktop Diff proof row shows ONE clear `Peek` action (never redundant side-by-side `Open Diffs` fork)
+        state.supportsLocalDesktopPreviews = true
+        state.isCompactPhoneLayout = false
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 900, height: 800),
+            isFullscreenSlot: true,
+            expClamped: 0,
+            alpha: 1.0,
+            isCompactPhone: false
+        )
+        let desktopPeekDiffs = ctx.hitRegions.filter {
+            if case .workSurfaceAction(.peekWorkProof(workId: "w-ios-cta", _)) = $0.action { return true }
+            return false
+        }
+        let desktopExtraOpenDiffs = ctx.hitRegions.filter {
+            if case .workSurfaceAction(.openWorkBranchDiffs) = $0.action { return true }
+            if case .openFlowGoalDiffs = $0.action { return true }
+            return false
+        }
+        XCTAssertEqual(desktopPeekDiffs.count, 1)
+        XCTAssertTrue(desktopExtraOpenDiffs.isEmpty, "Desktop diff proof rows must show ONE clear Peek action without redundant Open Diffs fork")
+    }
+
+    func testPR54AstraAuditAllFourteenRegressions() throws {
+        let now: Double = 1_760_000_900_000
+        let hostURL = URL(string: "http://127.0.0.1:4317")!
+
+        // P1 #3 & P2 #11: Host switch clears newSessionSheet.folders + explicit repo path; removed explicit repo falls back cleanly
+        let hostState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        hostState.newSessionSheet.folders = ["/Users/hostA/secret-repo"]
+        hostState.workQuickCaptureRepoPath = "/Users/hostA/secret-repo"
+        XCTAssertEqual(hostState.resolvedQuickCaptureRepo()?.path, "/Users/hostA/secret-repo")
+        hostState.resetWorkStateForHostSwitch()
+        XCTAssertTrue(hostState.newSessionSheet.folders.isEmpty, "Host switch must clear newSessionSheet.folders to prevent cross-host path leakage")
+        XCTAssertNil(hostState.workQuickCaptureRepoPath)
+        XCTAssertTrue(hostState.quickCaptureRepoOptions().isEmpty)
+
+        // P2 #11: Removed explicit repo falls back immediately to valid host option & prunes on applyFlowSnapshot
+        hostState.startOptions = StartOptionsModel(folders: ["/Users/hostB/alpha", "/Users/hostB/beta"], backends: [])
+        hostState.workQuickCaptureRepoPath = "/Users/hostB/deleted-repo"
+        XCTAssertEqual(hostState.resolvedQuickCaptureRepo()?.path, "/Users/hostB/alpha")
+        hostState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: []))
+        XCTAssertNil(hostState.workQuickCaptureRepoPath, "Stale removed explicit repo must be pruned cleanly on snapshot refresh")
+
+        // P2 #5: Deep >8-segment duplicate basenames disambiguate cleanly without capping at 8 segments
+        let deepA = "/orgA/s1/s2/s3/s4/s5/s6/s7/s8/s9/app"
+        let deepB = "/orgB/s1/s2/s3/s4/s5/s6/s7/s8/s9/app"
+        let deepLabels = WorkspaceState.disambiguatedProjectLabels(keysAndBaseNames: [
+            (key: deepA, baseName: "app"),
+            (key: deepB, baseName: "app")
+        ])
+        XCTAssertNotEqual(deepLabels[deepA], deepLabels[deepB], "Deep colliding paths (>8 segments) must produce genuinely unique labels")
+        XCTAssertTrue(deepLabels[deepA]?.contains("orgA") == true)
+        XCTAssertTrue(deepLabels[deepB]?.contains("orgB") == true)
+
+        // P2 #6: Cross-project child nested under visible parent aligns rollup/exceptions/backends with parent's rendered section!
+        let crossChild = FlowWorkItemModel(
+            id: "w-cross-child",
+            projectKey: "/Users/oskar/child-only-repo",
+            projectName: "child-only-repo",
+            parentId: "w-cross-parent",
+            title: "Child running in other repo",
+            status: "blocked",
+            derivedState: "blocked",
+            working: true,
+            activeBackends: ["codex"],
+            stuck: true,
+            stuckReason: "Check failed",
+            revision: 1,
+            updatedAt: now
+        )
+        let crossParent = FlowWorkItemModel(
+            id: "w-cross-parent",
+            projectKey: "/Users/oskar/parent-repo",
+            projectName: "parent-repo",
+            title: "Parent task",
+            status: "active",
+            derivedState: "active",
+            revision: 1,
+            updatedAt: now,
+            subItems: [crossChild]
+        )
+        let crossState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        crossState.workGroupingMode = .project
+        let crossLayout = crossState.buildWorkProjectionLayout(in: FlowSnapshotModel(generatedAt: now, workItems: [crossParent]))
+        XCTAssertEqual(crossLayout.groups.map(\.title), ["parent-repo"])
+        XCTAssertEqual(crossLayout.groups[0].projectAltitude?.totalCount, 1)
+        XCTAssertEqual(crossLayout.groups[0].projectAltitude?.stuckCount, 1)
+        XCTAssertEqual(crossLayout.groups[0].projectAltitude?.activeBackends, ["codex"])
+
+        // P1 #4: `sessionId != nil` WITHOUT `delegateThread` MUST NOT suppress worktree creation!
+        let sessionOnlyItem = FlowWorkItemModel(
+            id: "w-sess-only",
+            projectName: "superspace",
+            title: "Linked session without delegate thread",
+            status: "active",
+            derivedState: "active",
+            sessionId: "sess-linked-1",
+            delegateThread: nil,
+            revision: 2
+        )
+        let delegateItem = FlowWorkItemModel(
+            id: "w-with-delegate",
+            projectName: "superspace",
+            title: "Claimed delegate thread",
+            status: "active",
+            derivedState: "active",
+            sessionId: "sess-del-1",
+            delegateThread: "sess-del-1",
+            revision: 2
+        )
+        let p4State = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let p4Ctrl = WorkspaceController(state: p4State)
+        p4State.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: [sessionOnlyItem, delegateItem]))
+        p4Ctrl.handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: sessionOnlyItem.id, createWorktree: true)))
+        XCTAssertTrue(p4State.goalLauncherSheet.isOpen)
+        XCTAssertTrue(p4State.goalLauncherSheet.targetWorkCreateWorktree, "sessionId without delegateThread must NOT suppress worktree")
+        p4State.goalLauncherSheet.isOpen = false
+        p4Ctrl.handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: delegateItem.id, createWorktree: true)))
+        XCTAssertTrue(p4State.goalLauncherSheet.isOpen)
+        XCTAssertFalse(p4State.goalLauncherSheet.targetWorkCreateWorktree, "Explicit delegateThread should target existing thread (createWorktree: false)")
+        p4State.goalLauncherSheet.isOpen = false
+
+        // P2 #10: Quick Capture repo pill action reports isQuickCaptureAction == true while normal project collapse does not
+        XCTAssertTrue(WorkSurfaceHitAction.cycleQuickCaptureRepo.isQuickCaptureAction)
+        XCTAssertFalse(WorkSurfaceHitAction.toggleProjectCollapsed("superspace").isQuickCaptureAction)
+
+        // P2 #9: J/K navigation clears prior keyboard focus on a toggle so Return/Space act on the newly selected row
+        let navState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let navCtrl = WorkspaceController(state: navState)
+        navState.companionSlots = [.flow]
+        navState.flowDisplayMode = .work
+        navState.applyFlowSnapshot(makeWorkAltitudeSnapshot())
+        navState.keyboardFocusTarget = .control("work:completed-subs:w-alt-ready")
+        XCTAssertTrue(navCtrl.handleFlowKeyCommand(.nextItem))
+        XCTAssertNil(navState.keyboardFocusTarget, "J/K navigation must clear stale keyboard focus on milestone/running toggles")
+
+        // P2 #12: Work Detail back-stack A -> B -> A skips self-entry cleanly (never a dead click!)
+        let backState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let backCtrl = WorkspaceController(state: backState)
+        backState.companionSlots = [.flow]
+        backState.flowDisplayMode = .work
+        let itemA = FlowWorkItemModel(id: "w-loop-a", projectName: "superspace", title: "Item A", status: "active", derivedState: "active", revision: 1)
+        let itemB = FlowWorkItemModel(id: "w-loop-b", projectName: "superspace", title: "Item B", status: "active", derivedState: "active", revision: 1)
+        backState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: [itemA, itemB]))
+        backCtrl.openWorkDetail(workId: "w-loop-a")
+        backCtrl.openWorkDetail(workId: "w-loop-b")
+        backCtrl.openWorkDetail(workId: "w-loop-a")
+        // Now suppose item B disappeared from snapshot while stack holds ["w-loop-a", "w-loop-b"] and active is "w-loop-a"
+        backState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now + 10, workItems: [itemA]))
+        backCtrl.closeWorkDetail()
+        XCTAssertNil(backState.activeWorkDetailId, "Back on A->B->A when B vanished must skip self-entry A and unwind cleanly to Work list")
+
+        // P2 #14: Light Opal WCAG AA contrast >= 4.5:1 on amber Waiting ink, selected row secondary ink, and Quick Capture repo pill ink
+        func lin(_ c: Float) -> Float { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+        func lum(_ rgb: SIMD3<Float>) -> Float { 0.2126 * lin(rgb.x) + 0.7152 * lin(rgb.y) + 0.0722 * lin(rgb.z) }
+        func ratio(_ fg: SIMD4<Float>, over bg: SIMD3<Float>) -> Float {
+            let a = max(0, min(1, fg.w))
+            let b = SIMD3<Float>(fg.x * a + bg.x * (1 - a), fg.y * a + bg.y * (1 - a), fg.z * a + bg.z * (1 - a))
+            let l1 = lum(b), l2 = lum(bg)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+        let lightPal = ThemePalette.resolve(lightMode: 1)
+        let darkPal = ThemePalette.resolve(lightMode: 0)
+        let lightCanvas = SIMD3<Float>(0.955, 0.957, 0.965)
+        let lightSelectedBg = SIMD3<Float>(0.891, 0.893, 0.901)
+        let lightRepoPillBg = SIMD3<Float>(0.904, 0.906, 0.914)
+        let darkCanvas = SIMD3<Float>(0.055, 0.055, 0.062)
+
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.needsYouAmberInk(pal: lightPal), over: lightCanvas), 4.5)
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.needsYouAmberInk(pal: lightPal), over: lightSelectedBg), 4.5)
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.needsYouAmberInk(pal: darkPal), over: darkCanvas), 4.5)
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.selectedRowSecondaryInk(pal: lightPal), over: lightSelectedBg), 4.5)
+        XCTAssertGreaterThanOrEqual(ratio(WorkSurfaceView.quietReadableInk(pal: lightPal), over: lightRepoPillBg), 4.5)
+
+        // GPU render regressions: P1 #1 (blocked Goal hides Resume + Continue +5), P2 #7 (44pt compact milestone below 2-line title), P2 #8 (narrow desktop keeps milestone pill)
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+
+        // P1 #1: Blocked resumable Goal MUST NOT emit resumeFlowGoal or continueFlowGoal, and MUST show calm hint
+        let blockedGoalItem = FlowWorkItemModel(
+            id: "w-blk-goal",
+            projectName: "superspace",
+            title: "Blocked Goal awaiting dependency",
+            status: "blocked",
+            derivedState: "blocked",
+            stuck: true,
+            stuckReason: "Blocked by dependency",
+            blockingDependencies: [FlowWorkBlockingDependencyModel(id: "w-dep-1", title: "Schema migration", status: "active")],
+            sessionId: "sess-blk-goal",
+            goalId: "goal-blk-1",
+            goalRevision: 3,
+            goalStatus: "needs_human",
+            goalCanResume: true,
+            revision: 4
+        )
+        let bgState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        bgState.isCompactPhoneLayout = true
+        bgState.supportsLocalDesktopPreviews = false
+        bgState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: [blockedGoalItem]))
+        ctx.beginFrame(scale: 3.0, light: 1.0)
+        WorkDetailView.render(
+            ctx: ctx,
+            state: bgState,
+            item: blockedGoalItem,
+            x: 14,
+            bodyTopY: 16,
+            width: 362,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 1170, 3000),
+            hitClipRect: CGRect(x: 0, y: 0, width: 390, height: 1200),
+            canHit: true,
+            isCompactPhone: true
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .resumeFlowGoal = $0.action { return true }; return false }), "Blocked Goal must NOT expose Resume Goal")
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .continueFlowGoal = $0.action { return true }; return false }), "Blocked Goal must NOT expose Continue +5")
+        XCTAssertTrue(ctx.axStaticTexts.contains(where: { $0.text == "Waiting on dependencies before resuming" }))
+
+        // P2 #7 & P2 #8: Completed milestone with long 2-line title on compact phone (no title overlap!) AND narrow 260pt desktop (pill still present!)
+        let longMilestone = FlowWorkItemModel(
+            id: "w-long-ms",
+            projectName: "superspace",
+            title: "Eliminate Dual-Kawase shader banding across Dark Obsidian and Light Opal Retina displays",
+            status: "review",
+            derivedState: "review",
+            verified: true,
+            revision: 3,
+            subItems: [
+                FlowWorkItemModel(id: "w-ms-1", projectName: "superspace", parentId: "w-long-ms", title: "Sub 1", status: "done", derivedState: "done"),
+                FlowWorkItemModel(id: "w-ms-2", projectName: "superspace", parentId: "w-long-ms", title: "Sub 2", status: "done", derivedState: "done")
+            ]
+        )
+        let msSnap = FlowSnapshotModel(generatedAt: now, workItems: [longMilestone])
+        let msState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        msState.isCompactPhoneLayout = true
+        msState.supportsLocalDesktopPreviews = false
+        msState.applyFlowSnapshot(msSnap)
+
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 3.0, light: 0.0)
+        WorkSurfaceView.render(
+            ctx: ctx,
+            state: msState,
+            snapshot: msSnap,
+            x: 14,
+            bodyTopY: 44,
+            bodyH: 700,
+            width: 362,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 1170, 2532),
+            hitClipRect: CGRect(x: 0, y: 0, width: 390, height: 844),
+            canHit: true,
+            isCompactPhone: true
+        )
+        let msRowFrame = try XCTUnwrap(msState.workRowFramesById["w-long-ms"])
+        let compactPillHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleCompletedSubItems(workId: "w-long-ms")) }))
+        let expectedTitleBottomY = 44.0 + Double(msRowFrame.minY) + 10.0 + 2.0 * 18.5
+        XCTAssertGreaterThanOrEqual(compactPillHit.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(compactPillHit.rectPt.minY, expectedTitleBottomY + 1.5, "Compact 44pt milestone pill must sit strictly below 2-line title bottom")
+
+        // P2 #8: Narrow 260pt desktop slot still emits clickable `▸ 2/2 ✓` pill!
+        msState.isCompactPhoneLayout = false
+        msState.supportsLocalDesktopPreviews = true
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        WorkSurfaceView.render(
+            ctx: ctx,
+            state: msState,
+            snapshot: msSnap,
+            x: 12,
+            bodyTopY: 44,
+            bodyH: 600,
+            width: 260,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 600, 1400),
+            hitClipRect: CGRect(x: 0, y: 0, width: 300, height: 700),
+            canHit: true,
+            isCompactPhone: false
+        )
+        XCTAssertTrue(
+            ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.toggleCompletedSubItems(workId: "w-long-ms")) }),
+            "Narrow desktop rows must NEVER drop the clickable completed-milestone expand/collapse pill"
+        )
+
+        // Pass-2 P1: Optimistically marking a blocker `done` clears displayed `blockingDependencies`,
+        // but Goal launch / Resume Goal / Continue +5 MUST stay gated on the authoritative host snapshot until confirmed!
+        let blockerItem = FlowWorkItemModel(id: "w-opt-blocker", projectName: "superspace", title: "Blocker", status: "active", derivedState: "active", revision: 1)
+        let dependentGoal = FlowWorkItemModel(
+            id: "w-opt-dep-goal",
+            projectName: "superspace",
+            title: "Dependent paused Goal",
+            status: "blocked",
+            derivedState: "blocked",
+            stuck: true,
+            blockingDependencies: [FlowWorkBlockingDependencyModel(id: "w-opt-blocker", title: "Blocker", status: "active")],
+            sessionId: "sess-opt-dep",
+            goalId: "goal-opt-dep",
+            goalRevision: 2,
+            goalStatus: "needs_human",
+            goalCanResume: true,
+            revision: 3
+        )
+        let optDepState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let optDepCtrl = WorkspaceController(state: optDepState)
+        optDepState.applyFlowSnapshot(FlowSnapshotModel(generatedAt: now, workItems: [blockerItem, dependentGoal]))
+        // Simulate unconfirmed local optimistic Mark Done on the blocker
+        optDepState.optimisticWorkOverridesById["w-opt-blocker"] = WorkspaceState.OptimisticWorkOverride(
+            status: "done",
+            derivedState: "done",
+            snoozeUntilMs: nil,
+            archived: false,
+            baseRevision: 1,
+            seq: 1
+        )
+        let displayedDependent = try XCTUnwrap(optDepState.findWorkItem(id: "w-opt-dep-goal", in: optDepState.effectiveFlowSnapshot!))
+        XCTAssertNil(displayedDependent.blockingDependencies, "Optimistic override clears displayed dependency whisper")
+        XCTAssertTrue(
+            WorkDetailView.hasAuthoritativeBlockingDependencies(for: displayedDependent, in: optDepState),
+            "Authoritative host snapshot still reports unmet blockingDependencies before host confirms"
+        )
+        optDepCtrl.handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: displayedDependent.id, createWorktree: true)))
+        XCTAssertFalse(optDepState.goalLauncherSheet.isOpen, "Unconfirmed optimistic blocker completion must NOT unlock Start Goal")
+
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        WorkDetailView.render(
+            ctx: ctx,
+            state: optDepState,
+            item: displayedDependent,
+            x: 24,
+            bodyTopY: 40,
+            width: 780,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 1800, 2400),
+            hitClipRect: CGRect(x: 0, y: 0, width: 900, height: 1200),
+            canHit: true,
+            isCompactPhone: false
+        )
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .resumeFlowGoal = $0.action { return true }; return false }), "Optimistic blocker completion must NOT unlock Resume Goal before host confirms")
+        XCTAssertFalse(ctx.hitRegions.contains(where: { if case .continueFlowGoal = $0.action { return true }; return false }), "Optimistic blocker completion must NOT unlock Continue +5 before host confirms")
     }
 }

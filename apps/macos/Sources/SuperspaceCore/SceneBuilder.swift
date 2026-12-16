@@ -240,7 +240,7 @@ public enum SceneBuilder {
         let isCompactQuickCaptureEditing = isCompactPhone && compactActiveSlotKind == .flow && state.workQuickCaptureFocused
         let compactSlotBottomClearance: Float = (compactActiveSlotKind == .settings)
             ? (14 + safeBottomPt)
-            : (isCompactQuickCaptureEditing ? (12 + bottomLiftPt) : (composerH + bottomLiftPt + 18))
+            : (isCompactQuickCaptureEditing ? (12 + bottomLiftPt) : (composerH + bottomLiftPt + 20))
         let compactStageSlotRect = CGRect(
             x: CGFloat(safeLeftPt),
             y: CGFloat(compactStageTopPt),
