@@ -102,8 +102,8 @@ public enum WorkDetailView {
     }
 
     /// Returns `true` when an artifact proof can actually be rendered inside `NativeSurfaceView`
-    /// (`surface`, `document`, `decision`), preventing `.file` or non-native proofs from opening an
-    /// unrelated artifact fallback in `.surface`.
+    /// (`surface`, `document`, `decision`) AND its exact `artifactId` is present locally so `.surface`
+    /// never falls back to displaying an unrelated artifact.
     public static func canRenderArtifactInNativeSurface(
         rawKind: String,
         artifactKind: String?,
@@ -112,17 +112,38 @@ public enum WorkDetailView {
     ) -> Bool {
         let rk = rawKind.lowercased()
         if rk == "file" { return false }
+        guard let aid = proofRef?.artifactId, !aid.isEmpty else { return false }
+        let localArt = state.spaceArtifacts.first(where: { $0.id == aid })
+            ?? (state.demoMode ? state.resolvedSpaceArtifact(id: aid) : nil)
+        guard let art = localArt else { return false }
+        let ak = (artifactKind ?? art.kind).lowercased()
+        return ak == "surface" || ak == "document" || ak == "decision"
+    }
+
+    /// Returns `true` when an artifact proof has a valid, supported viewer on the current platform:
+    /// - macOS (`supportsLocalDesktopPreviews == true`): allows `swiftui`, `visual`, `preview` in addition to `diff` and locally-present native artifacts.
+    /// - iOS (`supportsLocalDesktopPreviews == false`): allows `diff` and locally-present native artifacts (`swiftui`/`visual`/`preview` render as `"Available on Mac"`).
+    /// - Never allows `.file` proofs or missing native artifacts to open an unrelated fallback in `.surface`.
+    public static func canPreviewArtifactProof(
+        rawKind: String,
+        artifactKind: String?,
+        proofRef: FlowProofRefModel?,
+        sessionId: String?,
+        state: WorkspaceState
+    ) -> Bool {
+        let rk = rawKind.lowercased()
+        if rk == "file" { return false }
         let resolvedKind = (artifactKind ?? proofRef?.artifactId.flatMap { state.resolvedSpaceArtifact(id: $0)?.kind })?.lowercased()
         if let k = resolvedKind {
-            return k == "surface" || k == "document" || k == "decision"
+            if k == "file" { return false }
+            if k == "swiftui" || k == "visual" || k == "preview" {
+                return state.supportsLocalDesktopPreviews
+            }
+            if k == "diff" {
+                return sessionId?.isEmpty == false
+            }
         }
-        // When `artifactKind` is unknown, require the target artifact to exist as a native surface/document/decision
-        if let aid = proofRef?.artifactId, !aid.isEmpty,
-           let art = state.resolvedSpaceArtifact(id: aid) {
-            let ak = art.kind.lowercased()
-            return ak == "surface" || ak == "document" || ak == "decision"
-        }
-        return false
+        return canRenderArtifactInNativeSurface(rawKind: rawKind, artifactKind: artifactKind, proofRef: proofRef, state: state)
     }
 
     /// Renders full-canvas Proof-First `WorkDetailView` inside `FlowSurfaceView`'s scrollable body.
@@ -321,7 +342,13 @@ public enum WorkDetailView {
                     && isMacOnlyLiveProof(rawKind: p.rawKind, artifactKind: p.artifactKind, proofRef: p.proofRef)
                 let isArtifactProof = (p.rawKind == "artifact" || p.rawKind == "file")
                 let artifactActionable = !isArtifactProof
-                    || canRenderArtifactInNativeSurface(rawKind: p.rawKind, artifactKind: p.artifactKind, proofRef: p.proofRef, state: state)
+                    || canPreviewArtifactProof(
+                        rawKind: p.rawKind,
+                        artifactKind: p.artifactKind,
+                        proofRef: p.proofRef,
+                        sessionId: p.sessionId,
+                        state: state
+                    )
 
                 let textX = x + 14
                 let titleFontPt: CGFloat = compact ? 13.4 : 12.6

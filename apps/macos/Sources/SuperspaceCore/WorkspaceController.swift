@@ -5390,6 +5390,16 @@ public final class WorkspaceController {
                         client?.fetchChanges(sessionId: proof.sessionId)
                     }
                 } else if kind == "surface" || kind == "document" || kind == "decision" {
+                    // Verify the exact target artifact exists locally before pushing `.surface` so
+                    // `WorkspaceState.selectedArtifact` can NEVER fall back to an unrelated document or decision!
+                    guard let localArt = state.spaceArtifacts.first(where: { $0.id == aid }),
+                          ["surface", "document", "decision"].contains(localArt.kind.lowercased()) else {
+                        let label = proof.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        state.composerStatusNote = label.isEmpty ? "Artifact is not loaded in this space" : "\(label) — not loaded in this space"
+                        state.composerStatusExpiry = state.elapsedTime + 2.6
+                        state.markDirty()
+                        return
+                    }
                     state.selectedArtifactId = aid
                     state.artifactScrollSpring.snap(to: 0)
                     state.artifactScrollY = 0

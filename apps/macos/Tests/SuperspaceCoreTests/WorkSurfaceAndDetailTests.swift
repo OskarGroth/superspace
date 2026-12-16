@@ -1401,6 +1401,18 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         let snap = FlowSnapshotModel(generatedAt: 1_760_000_120_000, workItems: [detailItem])
         state.companionSlots = [.flow]
         state.flowDisplayMode = .work
+        state.spaceArtifacts = [
+            SpaceArtifact(
+                id: SuperspaceClient.demoComparisonArtifactId,
+                kind: "surface",
+                title: "Architecture checklist",
+                content: "{\"blocks\":[]}",
+                sessionId: "sess-ios-detail",
+                updatedAt: 1_760_000_120_000,
+                surfacePayload: nil,
+                revision: 1
+            )
+        ]
         state.applyFlowSnapshot(snap)
         controller.openWorkDetail(workId: detailItem.id)
 
@@ -1691,5 +1703,37 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         let client = try SuperspaceClient(baseURL: URL(string: "http://127.0.0.1:4317")!, stateDir: nil, state: state, offlineOnly: true)
         XCTAssertEqual(client.lastAppliedFlowFetchGen, 0)
         XCTAssertEqual(client.lastAppliedWorkWithDoneFetchGen, 0)
+
+        // Pass-2 P1 #1: macOS (`supportsLocalDesktopPreviews == true`) keeps SwiftUI & visual/preview artifact proofs actionable (`Peek`)!
+        let macState = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        macState.supportsLocalDesktopPreviews = true
+        macState.isCompactPhoneLayout = false
+        let macSwiftUIRef = FlowProofRefModel(kind: .swiftui, label: "Card #Preview", sessionId: "s-mac", artifactId: "art-sw-1", artifactKind: "swiftui")
+        let macVisualRef = FlowProofRefModel(kind: .artifact, label: "Live UI", sessionId: "s-mac", artifactId: "art-vis-1", artifactKind: "visual")
+        let macFileRef = FlowProofRefModel(kind: .artifact, label: "Notes.txt", sessionId: "s-mac", artifactId: "art-file-mac", artifactKind: "file")
+        XCTAssertTrue(WorkDetailView.canPreviewArtifactProof(rawKind: "artifact", artifactKind: "swiftui", proofRef: macSwiftUIRef, sessionId: "s-mac", state: macState))
+        XCTAssertTrue(WorkDetailView.canPreviewArtifactProof(rawKind: "artifact", artifactKind: "visual", proofRef: macVisualRef, sessionId: "s-mac", state: macState))
+        XCTAssertFalse(WorkDetailView.canPreviewArtifactProof(rawKind: "artifact", artifactKind: "file", proofRef: macFileRef, sessionId: "s-mac", state: macState))
+
+        // Pass-2 P1 #2: Missing native artifactId MUST NOT open `.surface` or fall back to an unrelated artifact!
+        let unrelatedArt = SpaceArtifact(
+            id: "art-unrelated-doc",
+            kind: "document",
+            title: "Unrelated doc",
+            content: "# Unrelated",
+            sessionId: "s-other",
+            updatedAt: 100,
+            surfacePayload: nil,
+            revision: 1
+        )
+        macState.spaceArtifacts = [unrelatedArt]
+        macState.selectedArtifactId = unrelatedArt.id
+        macState.companionSlots = [.flow]
+        let macCtrl = WorkspaceController(state: macState)
+        let missingDocRef = FlowProofRefModel(kind: .artifact, label: "Missing doc", sessionId: "s-mac", artifactId: "art-missing-999", artifactKind: "document")
+        XCTAssertFalse(WorkDetailView.canPreviewArtifactProof(rawKind: "artifact", artifactKind: "document", proofRef: missingDocRef, sessionId: "s-mac", state: macState))
+        macCtrl.handle(action: .workSurfaceAction(.peekWorkProof(workId: "w-1", proof: missingDocRef)))
+        XCTAssertFalse(macState.companionSlots.contains(.surface), "Missing artifactId must NEVER open .surface falling back to an unrelated artifact")
+        XCTAssertEqual(macState.selectedArtifactId, unrelatedArt.id)
     }
 }
