@@ -411,8 +411,9 @@ class FastCUState:
         profiles = self.calibration.get("profiles", {})
         p = profiles.get(profile) or profiles.get("balanced") or {}
         theta = float(p.get("theta", self.bienc.theta_98))
-        tau_margin = float(p.get("tau_margin", -5.5 if profile == "pilot" else -6.0))
-        end_floor = float(p.get("end_floor", 0.15))
+        tau_margin = float(p.get("tau_margin", -1.5))
+        # Floor at 0.62 so ambiguous/garbled commands NEVER misfire on 40% guesses (real matches score 0.85-1.00!)
+        end_floor = max(float(p.get("end_floor", 0.62)), 0.62)
         return theta, tau_margin, end_floor
 
     def decide_step(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -528,6 +529,12 @@ class FastCUState:
                 conf = best_p
 
         total_ms = (time.perf_counter() - t_start) * 1000.0
+        if end_here or (not action.startswith("@")):
+            print(
+                f"[pilot-step] end={end_here} app={app_name!r} words={words!r} -> {action} "
+                f"(stage=valen_2b, p={conf:.2f}, bienc={stage2['bienc_ms']:.1f}ms, valen={valen_ms:.1f}ms)",
+                flush=True,
+            )
         return {
             "action": action,
             "candidate": cand_by_id.get(action),

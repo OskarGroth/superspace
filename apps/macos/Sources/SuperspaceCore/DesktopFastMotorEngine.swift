@@ -899,6 +899,7 @@ public final class DesktopLocalMotorContextGate: @unchecked Sendable {
     private var voiceModeActive: Bool = false
     private var voiceModeActionGen: UInt64 = 0
     private var desktopControlActive: Bool = false
+    private var desktopPilotActive: Bool = false
     private var pendingRequestCount: Int = 0
 
     public init() {}
@@ -907,12 +908,21 @@ public final class DesktopLocalMotorContextGate: @unchecked Sendable {
         lock.withLock { desktopControlActive && pendingRequestCount == 0 }
     }
 
+    /// Dedicated Desktop Pilot Mode is explicitly opted into by the user and operates independently
+    /// of unrelated background coding threads' Flow needs-you items. All hard safety invariants
+    /// (`IsSecureEventInputEnabled`, `DesktopTargetDenylist`, `DesktopSelfImmunity`, `.final` Touch ID)
+    /// remain unconditionally enforced.
+    public var isDesktopPilotArmed: Bool {
+        lock.withLock { desktopPilotActive }
+    }
+
     public func update(
         generation: UInt64,
         activeSessionId: String?,
         voiceModeActive: Bool,
         voiceModeActionGen: UInt64,
         desktopControlActive: Bool,
+        desktopPilotActive: Bool = false,
         pendingRequestCount: Int
     ) {
         lock.withLock {
@@ -921,6 +931,7 @@ public final class DesktopLocalMotorContextGate: @unchecked Sendable {
             self.voiceModeActive = voiceModeActive
             self.voiceModeActionGen = voiceModeActionGen
             self.desktopControlActive = desktopControlActive
+            self.desktopPilotActive = desktopPilotActive
             self.pendingRequestCount = pendingRequestCount
         }
     }

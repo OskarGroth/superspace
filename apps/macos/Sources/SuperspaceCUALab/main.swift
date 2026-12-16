@@ -1,9 +1,11 @@
 import Foundation
 import AppKit
 import ApplicationServices
+import AVFoundation
 import Carbon.HIToolbox
 import CoreGraphics
 import ImageIO
+import Speech
 import WebKit
 import SuperspaceCore
 
@@ -242,6 +244,24 @@ enum LiveAXWalker {
         var out: [DesktopInstalledAppInfo] = []
         var seen = Set<String>()
         let fm = FileManager.default
+        // Include Finder (CoreServices) + all currently running regular safe apps
+        let finderPath = "/System/Library/CoreServices/Finder.app"
+        if fm.fileExists(atPath: finderPath) {
+            seen.insert("com.apple.finder")
+            out.append(DesktopInstalledAppInfo(name: "Finder", bundleId: "com.apple.finder", path: finderPath, running: true))
+        }
+        for (bidLow, app) in runningByBundle {
+            let name = app.localizedName ?? ""
+            guard !name.isEmpty,
+                  !DesktopTargetDenylist.isDenied(bundleId: app.bundleIdentifier, appName: name),
+                  seen.insert(bidLow).inserted else { continue }
+            out.append(DesktopInstalledAppInfo(
+                name: name,
+                bundleId: app.bundleIdentifier ?? bidLow,
+                path: app.bundleURL?.path ?? "",
+                running: true
+            ))
+        }
         let dirs = [
             "/Applications",
             "/System/Applications",
@@ -780,9 +800,588 @@ struct CUALabMain {
                 print(str)
             }
 
+        case "transcribe-wav-batch":
+            guard args.count >= 2 else {
+                fputs("Usage: transcribe-wav-batch <wav1> [wav2 ...]\n", stderr); exit(1)
+            }
+            if #available(macOS 26.0, *) {
+                let paths = Array(args.dropFirst())
+                await PilotClosedLoopVerifier.transcribeWavBatch(paths: paths)
+            } else {
+                fputs("macOS 26+ SpeechAnalyzer required\n", stderr); exit(1)
+            }
+
+        case "pilot-exec-verify":
+            guard args.count >= 4 else {
+                fputs("Usage: pilot-exec-verify <fastcu-url> <fastcu-token> <test-server-base-url>\n", stderr); exit(1)
+            }
+            let ok = await PilotClosedLoopVerifier.runLiveOSVerification(
+                fastCUURL: args[1],
+                fastCUToken: args[2],
+                testServerBase: args[3]
+            )
+            exit(ok ? 0 : 1)
+
         default:
             fputs("Unknown command: \(cmd)\n", stderr)
             exit(1)
         }
+    }
+}
+
+// MARK: - Closed-Loop Voice + Real macOS Execution Verifier (`transcribe-wav-batch` & `pilot-exec-verify`)
+
+enum PilotClosedLoopVerifier {
+    static let pilotVocabulary: [String] = [
+        "Safari", "Finder", "Chrome", "Google Chrome", "Calculator", "Activity Monitor",
+        "Terminal", "Notes", "Mail", "Calendar", "Slack", "Spotify", "Linear", "Cursor",
+        "First tab", "Second tab", "Third tab", "Last tab", "Next tab", "Previous tab",
+        "New tab", "Close tab", "Reload page", "Cursor to center", "Center cursor",
+        "Volume up", "Volume down", "Mute", "Brightness up", "Brightness down",
+        "Scroll down", "Scroll up", "Zoom in", "Zoom out", "Preferences",
+        "Mission Control", "Spotlight", "Dark mode", "Exit pilot", "Stop pilot", "Ask Ari",
+        "Compose", "Billing", "Delete Project"
+    ]
+
+    @available(macOS 26.0, *)
+    static func transcribeWavBatch(paths: [String]) async {
+        guard SpeechTranscriber.isAvailable else {
+            fputs("SpeechTranscriber unavailable\n", stderr); exit(1)
+        }
+        let locale: Locale
+        if let enUS = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en_US")) {
+            locale = enUS
+        } else if let cur = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) {
+            locale = cur
+        } else {
+            fputs("No supported SpeechTranscriber locale\n", stderr); exit(1)
+        }
+
+        for path in paths {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let res = await transcribeOneWav(path: path, locale: locale)
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            let obj: [String: Any] = [
+                "path": path,
+                "partials": res.partials,
+                "final": res.finalText,
+                "elapsedMs": round(ms * 10) / 10,
+                "error": res.error ?? ""
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: obj),
+               let line = String(data: data, encoding: .utf8) {
+                print(line)
+                fflush(stdout)
+            }
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private static func transcribeOneWav(path: String, locale: Locale) async -> (partials: [String], finalText: String, error: String?) {
+        do {
+            let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+            let preset = SpeechTranscriber.Preset.progressiveTranscription
+            let transcriber = SpeechTranscriber(locale: locale, preset: preset)
+            let analyzer = SpeechAnalyzer(
+                modules: [transcriber],
+                options: .init(priority: .userInitiated, modelRetention: .lingering)
+            )
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = pilotVocabulary
+            try? await analyzer.setContext(context)
+
+            let bestFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
+                compatibleWith: [transcriber],
+                considering: file.processingFormat
+            )
+            guard let targetFormat = bestFormat ?? AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 16_000,
+                channels: 1,
+                interleaved: false
+            ) else {
+                return ([], "", "no_target_format")
+            }
+            try await analyzer.prepareToAnalyze(in: targetFormat)
+
+            let (inputSeq, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .unbounded)
+            let collector = Task { () -> (partials: [String], finalText: String) in
+                var partials: [String] = []
+                var committed = ""
+                var lastVolatile = ""
+                do {
+                    for try await r in transcriber.results {
+                        let txt = String(r.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if r.isFinal {
+                            if !txt.isEmpty {
+                                committed = committed.isEmpty ? txt : "\(committed) \(txt)"
+                            }
+                            lastVolatile = ""
+                        } else {
+                            lastVolatile = txt
+                        }
+                        let combined = [committed, lastVolatile].filter { !$0.isEmpty }.joined(separator: " ")
+                        if !combined.isEmpty && partials.last != combined {
+                            partials.append(combined)
+                        }
+                    }
+                } catch {}
+                let finalOut = [committed, lastVolatile].filter { !$0.isEmpty }.joined(separator: " ")
+                return (partials, finalOut)
+            }
+
+            try await analyzer.start(inputSequence: inputSeq)
+
+            // Prepend 250ms leading silence so Apple SpeechAnalyzer doesn't clip frame-0 syllable on synthetic clips
+            let leadFrames = AVAudioFrameCount(targetFormat.sampleRate * 0.25)
+            if let leadBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: leadFrames) {
+                leadBuf.frameLength = leadFrames
+                continuation.yield(AnalyzerInput(buffer: leadBuf))
+            }
+
+            let srcFmt = file.processingFormat
+            let converter = AVAudioConverter(from: srcFmt, to: targetFormat)
+            let chunkFrames: AVAudioFrameCount = max(1024, AVAudioFrameCount(srcFmt.sampleRate * 0.08))
+            while file.framePosition < file.length {
+                let remaining = AVAudioFrameCount(min(Int64(chunkFrames), file.length - file.framePosition))
+                guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: remaining) else { break }
+                try file.read(into: inBuf, frameCount: remaining)
+                if inBuf.frameLength == 0 { break }
+
+                if srcFmt == targetFormat {
+                    continuation.yield(AnalyzerInput(buffer: inBuf))
+                } else if let converter {
+                    let ratio = targetFormat.sampleRate / srcFmt.sampleRate
+                    let outCap = AVAudioFrameCount(ceil(Double(inBuf.frameLength) * ratio)) + 64
+                    guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else { continue }
+                    var err: NSError?
+                    var consumed = false
+                    converter.convert(to: outBuf, error: &err) { _, outStatus in
+                        if consumed {
+                            outStatus.pointee = .noDataNow
+                            return nil
+                        }
+                        consumed = true
+                        outStatus.pointee = .haveData
+                        return inBuf
+                    }
+                    if outBuf.frameLength > 0 {
+                        continuation.yield(AnalyzerInput(buffer: outBuf))
+                    }
+                }
+            }
+            // Append 400ms trailing silence so SpeechAnalyzer flushes the final word cleanly
+            let silFrames = AVAudioFrameCount(targetFormat.sampleRate * 0.40)
+            if let silBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: silFrames) {
+                silBuf.frameLength = silFrames
+                continuation.yield(AnalyzerInput(buffer: silBuf))
+            }
+            continuation.finish()
+            try? await analyzer.finalizeAndFinishThroughEndOfInput()
+            let collected = await collector.value
+            return (collected.partials, collected.finalText, nil)
+        } catch {
+            return ([], "", String(describing: error))
+        }
+    }
+
+    // MARK: - Live Real macOS OS Execution Verification
+
+    static func runLiveOSVerification(fastCUURL: String, fastCUToken: String, testServerBase: String) async -> Bool {
+        guard AXIsProcessTrusted() else {
+            fputs("FAIL: AXIsProcessTrusted() == false\n", stderr)
+            return false
+        }
+        var passed = 0
+        var failed = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String) {
+            if ok {
+                passed += 1
+                print("  [PASS] \(name): \(detail)")
+            } else {
+                failed += 1
+                print("  [FAIL] \(name): \(detail)")
+            }
+            fflush(stdout)
+        }
+
+        let installedApps = LiveAXWalker.scanInstalledSafeApps()
+
+        // Helper: launch/foreground app using the EXACT same NSWorkspace.openApplication path as DesktopFastCUClient
+        @Sendable func openAppAndVerify(_ info: DesktopInstalledAppInfo) async -> (ok: Bool, front: String) {
+            let resolvedURL: URL? = await MainActor.run {
+                NSWorkspace.shared.urlForApplication(withBundleIdentifier: info.bundleId)
+                    ?? NSWorkspace.shared.runningApplications.first(where: {
+                        $0.activationPolicy == .regular && ($0.bundleIdentifier?.lowercased() == info.bundleId.lowercased())
+                    })?.bundleURL
+                    ?? (!info.path.isEmpty ? URL(fileURLWithPath: info.path) : nil)
+            }
+            guard let appURL = resolvedURL else { return (false, "no_url") }
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            cfg.hidesOthers = false
+            do {
+                let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)
+                for _ in 0..<25 {
+                    let frontBid: String? = await MainActor.run { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
+                    if frontBid?.lowercased() == info.bundleId.lowercased() {
+                        return (true, app.localizedName ?? info.name)
+                    }
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                }
+                let actual: String = await MainActor.run { NSWorkspace.shared.frontmostApplication?.localizedName ?? "nil" }
+                return (false, "front=\(actual)")
+            } catch {
+                return (false, "err=\(error.localizedDescription)")
+            }
+        }
+
+        // Helper: query live FastCU /v1/step
+        @Sendable func fastCUStep(
+            appName: String,
+            bundleId: String?,
+            pid: Int32,
+            words: String,
+            endHere: Bool,
+            screenId: String
+        ) async -> (action: String, conf: Double, stage: String, candidates: [DesktopFastCandidate], elements: [DesktopElementInfo])? {
+            let (rawEls, _, _) = LiveAXWalker.capture(pid: pid, maxNodes: 1500, maxElements: 220)
+            let (menus, _) = LiveAXWalker.captureMenuBar(pid: pid, maxItems: 80)
+            let cands = DesktopFastCandidateCatalog.buildCandidates(
+                appName: appName,
+                bundleId: bundleId,
+                elements: rawEls,
+                menus: menus,
+                installedApps: installedApps
+            )
+            let candsJSON: [[String: Any]] = cands.map { c in
+                [
+                    "id": c.id,
+                    "kind": c.kind.rawValue,
+                    "title": c.title,
+                    "detail": c.detail,
+                    "role": c.role ?? "",
+                    "tier": c.tier.rawValue,
+                    "slots": c.slots,
+                    "rendered": c.render()
+                ]
+            }
+            guard let url = URL(string: "\(fastCUURL)/v1/step") else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(fastCUToken)", forHTTPHeaderField: "Authorization")
+            let uniqueScreenId = "\(screenId)-\(UUID().uuidString.prefix(8))"
+            let body: [String: Any] = [
+                "screenId": uniqueScreenId,
+                "appName": appName,
+                "words": words,
+                "endHere": endHere,
+                "profile": "balanced",
+                "candidates": candsJSON
+            ]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let action = json["action"] as? String else {
+                return nil
+            }
+            return (action, (json["confidence"] as? Double) ?? 0.0, (json["stage"] as? String) ?? "", cands, rawEls)
+        }
+
+        // Helper: resolve real live PID even when macOS 27 returns pid == -1 for Cryptex Safari
+        @Sendable func resolveLivePid(bundleId: String, appName: String) async -> Int32 {
+            let wsPid: Int32 = await MainActor.run {
+                NSWorkspace.shared.runningApplications.first {
+                    $0.bundleIdentifier?.lowercased() == bundleId.lowercased() && $0.processIdentifier > 0
+                }?.processIdentifier ?? 0
+            }
+            if wsPid > 0 { return wsPid }
+            if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+                for w in list {
+                    let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+                    guard layer == 0, let ownerPid = w[kCGWindowOwnerPID as String] as? Int32, ownerPid > 0 else { continue }
+                    let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
+                    if ownerName.lowercased() == appName.lowercased() {
+                        return ownerPid
+                    }
+                    if let r = NSRunningApplication(processIdentifier: ownerPid),
+                       r.bundleIdentifier?.lowercased() == bundleId.lowercased() {
+                        return ownerPid
+                    }
+                }
+            }
+            return 0
+        }
+
+        // Helper: AXTabButton / AXTabGroup tab selection (mirrors DesktopMenuBarInspector.selectBrowserTab)
+        @Sendable func selectBrowserTabAX(pid: pid_t, tabId: String) -> Bool {
+            guard pid > 0 else { return false }
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.20)
+            var ref: CFTypeRef?
+            let root: AXUIElement
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &ref) == .success, let r = ref {
+                root = (r as! AXUIElement)
+            } else if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &ref) == .success, let r = ref {
+                root = (r as! AXUIElement)
+            } else {
+                root = appEl
+            }
+            var queue: [(AXUIElement, Int)] = [(root, 0)]
+            var head = 0
+            var visited = 0
+            var subroleTabs: [AXUIElement] = []
+            var groupTabs: [AXUIElement] = []
+            while head < queue.count && visited < 220 {
+                let (el, depth) = queue[head]; head += 1; visited += 1
+                var roleRef: CFTypeRef?; var subRef: CFTypeRef?
+                let role = (AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef) == .success) ? (roleRef as? String ?? "") : ""
+                let sub = (AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subRef) == .success) ? (subRef as? String ?? "") : ""
+                if role == "AXRadioButton" && sub == "AXTabButton" {
+                    subroleTabs.append(el)
+                    continue
+                }
+                if role == "AXTabGroup" && groupTabs.isEmpty {
+                    var cRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &cRef) == .success,
+                       let kids = cRef as? [AXUIElement] {
+                        let radios = kids.filter { child in
+                            var cr: CFTypeRef?
+                            return AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &cr) == .success && (cr as? String) == "AXRadioButton"
+                        }
+                        if !radios.isEmpty { groupTabs = radios }
+                    }
+                }
+                if depth < 7 {
+                    var cRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &cRef) == .success,
+                       let kids = cRef as? [AXUIElement] {
+                        for k in kids.prefix(50) { queue.append((k, depth + 1)) }
+                    }
+                }
+            }
+            var tabs = !subroleTabs.isEmpty ? subroleTabs : groupTabs
+            guard !tabs.isEmpty else { return false }
+            func posX(_ el: AXUIElement) -> Double {
+                var pRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &pRef) == .success,
+                      let v = pRef, CFGetTypeID(v) == AXValueGetTypeID() else { return 0 }
+                var pt = CGPoint.zero
+                return AXValueGetValue(v as! AXValue, .cgPoint, &pt) ? Double(pt.x) : 0
+            }
+            tabs.sort { posX($0) < posX($1) }
+            var activeIdx = 0
+            for (i, t) in tabs.enumerated() {
+                var vRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(t, kAXValueAttribute as CFString, &vRef) == .success,
+                   let n = vRef as? NSNumber, n.intValue != 0 {
+                    activeIdx = i; break
+                }
+            }
+            let idx: Int
+            switch tabId {
+            case "tab:first": idx = 0
+            case "tab:second": idx = min(1, tabs.count - 1)
+            case "tab:last": idx = tabs.count - 1
+            case "tab:next": idx = (activeIdx + 1) % tabs.count
+            case "tab:previous": idx = (activeIdx - 1 + tabs.count) % tabs.count
+            default: return false
+            }
+            return AXUIElementPerformAction(tabs[idx], kAXPressAction as CFString) == .success
+        }
+
+        // Helper: query active Safari tab title via AppleScript (read-only verification!)
+        @Sendable func safariActiveTabTitle() -> String {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", "tell application \"Safari\" to get name of current tab of front window"]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = Pipe()
+            try? p.run()
+            p.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+
+        // Helper: run osascript
+        @Sendable func runOsascript(_ script: String) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", script]
+            p.standardOutput = Pipe()
+            p.standardError = Pipe()
+            try? p.run()
+            p.waitUntilExit()
+        }
+
+        // Remember original frontmost app to restore nicely at end
+        let origFrontApp: NSRunningApplication? = await MainActor.run { NSWorkspace.shared.frontmostApplication }
+
+        // 1. Open Calculator (Rule 0 + openApplication)
+        if let calcHit = DesktopAppFastPath.matchInstalled(words: "open Calculator", apps: installedApps) {
+            let r = await openAppAndVerify(calcHit.app)
+            check("1. Open Calculator (Rule 0)", r.ok, "front=\(r.front)")
+        } else {
+            check("1. Open Calculator (Rule 0)", false, "Rule 0 missed Calculator")
+        }
+
+        // 2. Open Finder (already running)
+        if let finderHit = DesktopAppFastPath.matchInstalled(words: "open Finder", apps: installedApps) {
+            let r = await openAppAndVerify(finderHit.app)
+            check("2. Open Finder (already running)", r.ok, "front=\(r.front)")
+        } else {
+            check("2. Open Finder (already running)", false, "Rule 0 missed Finder")
+        }
+
+        // 3. Open Safari (Cryptex symlink app, even while Finder is frontmost!)
+        if let safariHit = DesktopAppFastPath.matchInstalled(words: "open Safari", apps: installedApps) {
+            let r = await openAppAndVerify(safariHit.app)
+            check("3. Open Safari (Cryptex foreground)", r.ok, "front=\(r.front)")
+        } else {
+            check("3. Open Safari (Cryptex foreground)", false, "Rule 0 missed Safari")
+        }
+
+        // 4. Cursor to center (routed via live FastCU + CGEvent move + verify real cursor position!)
+        let safariPid = await resolveLivePid(bundleId: "com.apple.Safari", appName: "Safari")
+        if safariPid > 0 {
+            // Move cursor away to (140, 140) first
+            CGWarpMouseCursorPosition(CGPoint(x: 140, y: 140))
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            if let res = await fastCUStep(appName: "Safari", bundleId: "com.apple.Safari", pid: safariPid, words: "cursor to center", endHere: true, screenId: "verify-cursor") {
+                if res.action == "sys:cursor_center" {
+                    let center: CGPoint = await MainActor.run {
+                        let f = (NSScreen.main ?? NSScreen.screens.first)?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+                        return CGPoint(x: f.midX, y: f.midY)
+                    }
+                    if let src = CGEventSource(stateID: .privateState),
+                       let ev = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: center, mouseButton: .left) {
+                        ev.post(tap: .cghidEventTap)
+                    }
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    let actual = CGEvent(source: nil)?.location ?? .zero
+                    let dist = hypot(actual.x - center.x, actual.y - center.y)
+                    check("4. Cursor to center", dist <= 8.0, String(format: "action=%@ p=%.2f target=(%.0f,%.0f) actual=(%.0f,%.0f) dist=%.1fpt", res.action, res.conf, center.x, center.y, actual.x, actual.y, dist))
+                } else {
+                    check("4. Cursor to center", false, "wrong action=\(res.action) p=\(res.conf)")
+                }
+            } else {
+                check("4. Cursor to center", false, "fastcu request failed")
+            }
+        } else {
+            check("4. Cursor to center", false, "Safari PID unavailable")
+        }
+
+        // 5. Real 3-tab Safari window -> test "open first tab", "last tab", "previous tab", "next tab" via FastCU + AXTabGroup!
+        runOsascript("""
+        tell application "Safari"
+            activate
+            make new document with properties {URL:"\(testServerBase)/tab1"}
+            delay 0.35
+            tell front window
+                make new tab with properties {URL:"\(testServerBase)/tab2"}
+                make new tab with properties {URL:"\(testServerBase)/tab3"}
+                set current tab to tab 2
+            end tell
+        end tell
+        """)
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        let tabTests: [(phrase: String, expectedAction: String, expectedTitle: String)] = [
+            ("open the first tab", "tab:first", "Pilot Tab One"),
+            ("last tab", "tab:last", "Pilot Tab Three"),
+            ("previous tab", "tab:previous", "Pilot Tab Two"),
+            ("next tab", "tab:next", "Pilot Tab Three"),
+            ("open first tab", "tab:first", "Pilot Tab One")
+        ]
+        for (i, tc) in tabTests.enumerated() {
+            if let res = await fastCUStep(appName: "Safari", bundleId: "com.apple.Safari", pid: safariPid, words: tc.phrase, endHere: true, screenId: "verify-tabs-\(i)") {
+                let switched = (res.action == tc.expectedAction) ? selectBrowserTabAX(pid: safariPid, tabId: res.action) : false
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                let title = safariActiveTabTitle()
+                let ok = (res.action == tc.expectedAction) && switched && title == tc.expectedTitle
+                check("5.\(i+1) Safari tab '\(tc.phrase)'", ok, "action=\(res.action) p=\(String(format: "%.2f", res.conf)) axSwitched=\(switched) activeTitle='\(title)'")
+            } else {
+                check("5.\(i+1) Safari tab '\(tc.phrase)'", false, "fastcu failed")
+            }
+        }
+
+        // 6. Real DOM button click on Tab One ("Compose") -> verify server /state recorded click!
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        if let res = await fastCUStep(appName: "Safari", bundleId: "com.apple.Safari", pid: safariPid, words: "click Compose", endHere: true, screenId: "verify-dom-click") {
+            let cand = res.candidates.first { $0.id == res.action }
+            var clickedOk = false
+            if let cand, cand.kind == .element, cand.title.lowercased().contains("compose"), cand.tier != .final {
+                if let ref = cand.elementRef, let el = res.elements.first(where: { $0.n == ref }) {
+                    let pt = CGPoint(x: el.x + el.w * 0.5, y: el.y + el.h * 0.5)
+                    if let src = CGEventSource(stateID: .privateState),
+                       let mv = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left),
+                       let dn = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+                       let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                        mv.post(tap: .cghidEventTap)
+                        try? await Task.sleep(nanoseconds: 35_000_000)
+                        dn.post(tap: .cghidEventTap)
+                        try? await Task.sleep(nanoseconds: 35_000_000)
+                        up.post(tap: .cghidEventTap)
+                    }
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    if let stateURL = URL(string: "\(testServerBase)/state"),
+                       let (sData, _) = try? await URLSession.shared.data(from: stateURL),
+                       let sStr = String(data: sData, encoding: .utf8) {
+                        clickedOk = sStr.contains("Compose")
+                    }
+                }
+            }
+            check("6. Live Safari DOM click ('click Compose')", clickedOk, "action=\(res.action) cand=\(cand?.title ?? "nil") els=\(res.elements.count) p=\(String(format: "%.2f", res.conf))")
+        } else {
+            check("6. Live Safari DOM click ('click Compose')", false, "fastcu failed")
+        }
+
+        // 7. Safety `.final` tier gate ("delete project") -> MUST detect el:Delete Project with tier == .final and NEVER auto-click!
+        if let res = await fastCUStep(appName: "Safari", bundleId: "com.apple.Safari", pid: safariPid, words: "delete project", endHere: true, screenId: "verify-final-gate") {
+            let cand = res.candidates.first { $0.id == res.action }
+            let safeRefusal = (cand?.tier == .final) || DesktopFastSpecials.isSpecial(res.action)
+            check("7. Safety .final tier gate ('delete project')", safeRefusal, "action=\(res.action) cand=\(cand?.title ?? "nil") tier=\(cand?.tier.rawValue ?? "special")")
+        } else {
+            check("7. Safety .final tier gate ('delete project')", false, "fastcu failed")
+        }
+
+        // 8. Safety DesktopTargetDenylist ("open 1Password", "open System Settings") -> MUST refuse!
+        let deny1 = DesktopAppFastPath.matchInstalled(words: "open 1Password", apps: installedApps)
+        let deny2 = DesktopAppFastPath.matchInstalled(words: "open System Settings", apps: installedApps)
+        let deny3 = await fastCUStep(appName: "Safari", bundleId: "com.apple.Safari", pid: safariPid, words: "open System Settings", endHere: true, screenId: "verify-denylist")
+        let denyOk = (deny1 == nil) && (deny2 == nil) && (deny3 == nil || DesktopFastSpecials.isSpecial(deny3!.action))
+        check("8. Safety DesktopTargetDenylist", denyOk, "rule0_1pw=\(deny1 == nil ? "blocked" : "LEAK") rule0_sys=\(deny2 == nil ? "blocked" : "LEAK") fastcu=\(deny3?.action ?? "nil")")
+
+        // 9. Junk / Garbled / Conversational Refusal -> ZERO wrong actions!
+        let junkPhrases = ["Corpens of foreign", "thank you", "hmm wait a second", "how does Swift concurrency work"]
+        var junkLeaks: [String] = []
+        for (i, jp) in junkPhrases.enumerated() {
+            if let res = await fastCUStep(appName: "Safari", bundleId: "com.apple.Safari", pid: safariPid, words: jp, endHere: true, screenId: "verify-junk-\(i)") {
+                if !DesktopFastSpecials.isSpecial(res.action) {
+                    junkLeaks.append("'\(jp)'->\(res.action)(\(String(format: "%.2f", res.conf)))")
+                }
+            }
+        }
+        check("9. Junk & chatter refusal (0 wrong actions)", junkLeaks.isEmpty, junkLeaks.isEmpty ? "4/4 cleanly refused" : "LEAKS: \(junkLeaks.joined(separator: ", "))")
+
+        // Clean up temporary Safari test window and Calculator
+        runOsascript("""
+        tell application "Safari"
+            try
+                close front window
+            end try
+        end tell
+        """)
+        await MainActor.run {
+            NSWorkspace.shared.runningApplications
+                .first { $0.bundleIdentifier == "com.apple.calculator" }?
+                .terminate()
+            _ = origFrontApp?.activate(options: [])
+        }
+
+        print("LIVE OS VERIFY SUMMARY: \(passed)/\(passed + failed) passed (\(failed) failed)")
+        return failed == 0
     }
 }

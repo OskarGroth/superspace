@@ -86,6 +86,36 @@ final class DesktopFastCUEngineTests: XCTestCase {
             DesktopRouteSlotExtractor.extractQuery(forRoute: "route:type", utterance: "type sounds good to me"),
             "sounds good to me"
         )
+        // Refuse garbled / verb-less utterances so misheard speech never executes phantom routes!
+        XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:type", utterance: "Caserta Center."))
+        XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:page.search", utterance: "Switch to crime."))
+        XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:web.open", utterance: "random chatter"))
+    }
+
+    func testDesktopPilotArmedGateNotBlockedByUnrelatedPendingRequests() {
+        let gate = DesktopLocalMotorContextGate()
+        gate.update(
+            generation: 1,
+            activeSessionId: "s1",
+            voiceModeActive: false,
+            voiceModeActionGen: 0,
+            desktopControlActive: true,
+            desktopPilotActive: true,
+            pendingRequestCount: 2
+        )
+        XCTAssertFalse(gate.isDesktopControlArmed, "Ari Voice Mode gate still pauses on pending requests")
+        XCTAssertTrue(gate.isDesktopPilotArmed, "Dedicated Pilot Mode stays armed despite unrelated Flow items")
+
+        gate.update(
+            generation: 2,
+            activeSessionId: "s1",
+            voiceModeActive: false,
+            voiceModeActionGen: 0,
+            desktopControlActive: false,
+            desktopPilotActive: false,
+            pendingRequestCount: 0
+        )
+        XCTAssertFalse(gate.isDesktopPilotArmed)
     }
 
     func testWhenbigEvaluatorMidSpeechHoldTextAndFinalTierConfirm() {

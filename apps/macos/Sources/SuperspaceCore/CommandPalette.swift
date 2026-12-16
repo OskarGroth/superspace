@@ -1077,7 +1077,7 @@ public final class CommandPaletteController {
             (
                 "cmd:toggle-desktop-pilot",
                 state.desktopPilotActive ? "Exit Desktop Pilot" : "Start Desktop Pilot",
-                state.desktopPilotActive ? "Stop hands-free Mac voice control" : "Dedicated Skydive-style voice Mac control (Earlybird-29M + FastCU, zero Ari chat spam)",
+                state.desktopPilotActive ? "Stop hands-free Mac voice control" : "Dedicated Skydive-style voice Mac control (Apple Speech + FastCU 2B, zero Ari chat spam)",
                 "⌥⌘P",
                 .toggleDesktopPilotMode,
                 "pilot skydive desktop control earlybird fastcu voice hands free mac",

@@ -135,6 +135,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     // Active streaming options
     private var _autoCommitOnSilence: Bool = false
     private var _continuousMode: Bool = false
+    private var _fastEndpointing: Bool = false
     private var _bargeInFiredForUtterance: Bool = false
     private var _utteranceStartTime: CFAbsoluteTime = 0
     private var _softCommitQuietUntil: CFAbsoluteTime = 0
@@ -142,7 +143,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _continuousVocabulary: [String] = []
     private var _wakeTriggerPhrase: String? = nil
     private var _isCommitting: Bool = false
-    private var _pendingRestartAfterCommit: (vocabulary: [String], autoCommit: Bool, continuous: Bool)? = nil
+    private var _pendingRestartAfterCommit: (vocabulary: [String], autoCommit: Bool, continuous: Bool, fastEndpointing: Bool)? = nil
 
     // Raw & projected transcript tracking
     private var _rawCommitted: String = ""
@@ -429,7 +430,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     /// Pass `continuousMode: true` for dedicated full-duplex Voice Mode (no volume ducking, no chimes,
     /// Bluetooth Hi-Fi preservation, echo-safe barge-in, and zero-teardown utterance commits).
     @discardableResult
-    func startStreaming(vocabulary: [String], autoCommitOnSilence: Bool, continuousMode: Bool = false) -> Bool {
+    func startStreaming(vocabulary: [String], autoCommitOnSilence: Bool, continuousMode: Bool = false, fastEndpointing: Bool = false) -> Bool {
         guard #available(macOS 26.0, *), isNativeSpeechAvailable else {
             return false
         }
@@ -448,13 +449,14 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             // Serialize restart behind an in-flight `stopAndCommit()` so rapid mute -> unmute
             // never drops the utterance currently finalizing!
             if _isCommitting {
-                _pendingRestartAfterCommit = (vocabulary: vocabulary, autoCommit: autoCommitOnSilence, continuous: continuousMode)
+                _pendingRestartAfterCommit = (vocabulary: vocabulary, autoCommit: autoCommitOnSilence, continuous: continuousMode, fastEndpointing: fastEndpointing)
                 return .queuedBehindCommit
             }
             if _mode == .streaming {
                 let wasNonContinuous = !_continuousMode
                 _autoCommitOnSilence = autoCommitOnSilence
                 _continuousMode = continuousMode
+                _fastEndpointing = fastEndpointing
                 _continuousVocabulary = vocabulary
                 _bargeInFiredForUtterance = false
                 let flowing = _audioBuffersReceivedCount > 0 && _didFireCaptureReadyForGeneration
@@ -472,6 +474,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 _mode = .streaming
                 _autoCommitOnSilence = autoCommitOnSilence
                 _continuousMode = continuousMode
+                _fastEndpointing = fastEndpointing
                 _continuousVocabulary = vocabulary
                 _bargeInFiredForUtterance = false
                 _utteranceStartTime = 0
@@ -494,6 +497,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _mode = .streaming
             _autoCommitOnSilence = autoCommitOnSilence
             _continuousMode = continuousMode
+            _fastEndpointing = fastEndpointing
             _continuousVocabulary = vocabulary
             _bargeInFiredForUtterance = false
             _utteranceStartTime = 0
@@ -591,7 +595,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             _consumedCommittedCount = _rawCommitted.count
             _baselineVolatilePrefix = _rawVolatile.trimmingCharacters(in: .whitespacesAndNewlines)
             _lastSoftCommittedWords = Set(VoiceBargeInFilter.words(in: combined, minLength: 2))
-            _softCommitQuietUntil = combined.isEmpty ? 0 : (now + 1.8)
+            let quietWindow: CFAbsoluteTime = _fastEndpointing ? 0.55 : 1.8
+            _softCommitQuietUntil = combined.isEmpty ? 0 : (now + quietWindow)
             _hasUnconfirmedEchoCandidate = false
             _lastDisplayFinal = ""
             _lastDisplayVolatile = ""
@@ -677,7 +682,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 let shouldResumeStandby: Bool
                 let phrase: String
                 let vocab: [String]
-                let pendingRestart: (vocabulary: [String], autoCommit: Bool, continuous: Bool)?
+                let pendingRestart: (vocabulary: [String], autoCommit: Bool, continuous: Bool, fastEndpointing: Bool)?
             }
 
             let commitResult: FinalizedCommit? = self.withLock {
@@ -744,7 +749,8 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 _ = self.startStreaming(
                     vocabulary: restart.vocabulary,
                     autoCommitOnSilence: restart.autoCommit,
-                    continuousMode: restart.continuous
+                    continuousMode: restart.continuous,
+                    fastEndpointing: restart.fastEndpointing
                 )
             } else if result.shouldResumeStandby {
                 self.startStandbyWake(phrase: result.phrase, vocabulary: result.vocab)
@@ -1975,13 +1981,16 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                             return .softCommitContinuous
                         }
                         let combinedPrompt = Self.joinTranscript(projected.finalText, projected.volatileText)
-                        let adaptiveSilence = VoiceTurnEndpointer.recommendedSilenceTimeout(for: combinedPrompt)
+                        let adaptiveSilence = _fastEndpointing
+                            ? 0.45
+                            : VoiceTurnEndpointer.recommendedSilenceTimeout(for: combinedPrompt)
+                        let quietFallbackPad: CFAbsoluteTime = _fastEndpointing ? 0.40 : 0.90
                         let quietSinceActivity = now - _lastVoiceActivityTime
                         let quietSinceText = (_lastTranscriptChangeTime > 0) ? (now - _lastTranscriptChangeTime) : quietSinceActivity
                         // Fast commit once SpeechDetector reports silence, OR hard fallback if SpeechDetector stays noisy
                         // in background fan/room noise while no new words arrive and mic RMS is quiet!
                         if (!_speechDetected && quietSinceActivity >= adaptiveSilence)
-                            || (quietSinceText >= (adaptiveSilence + 0.90) && _smoothedLevel < 0.10) {
+                            || (quietSinceText >= (adaptiveSilence + quietFallbackPad) && _smoothedLevel < 0.10) {
                             return .softCommitContinuous
                         }
                     } else if _isHardwareAECActive,

@@ -127,6 +127,102 @@ enum DesktopMenuBarInspector {
         return false
     }
 
+    /// Selects a browser tab directly via macOS Accessibility (`AXRadioButton` with `AXTabButton`
+    /// subrole on macOS 27 Safari/Chrome, falling back to `AXTabGroup` children), avoiding Safari's
+    /// default `⌘1..⌘9` Favorites-bookmark conflict and never touching the mouse cursor!
+    /// Returns `true` if a matching tab was found and pressed; returns `false` so callers can fall back to shortcuts.
+    @discardableResult
+    static func selectBrowserTab(pid: pid_t, tabId: String) -> Bool {
+        guard AXIsProcessTrusted(), pid > 0 else { return false }
+        let supported: Set<String> = ["tab:first", "tab:second", "tab:third", "tab:fourth", "tab:fifth", "tab:last", "tab:next", "tab:previous"]
+        guard supported.contains(tabId) else { return false }
+
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.20)
+        let root: AXUIElement = copyElement(appEl, kAXFocusedWindowAttribute)
+            ?? copyElement(appEl, kAXMainWindowAttribute)
+            ?? appEl
+
+        // Breadth-first search: collect `AXTabButton` radio buttons (Safari macOS 27 places them
+        // as siblings of AXTabGroup!) as well as any AXTabGroup's AXRadioButton children.
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var head = 0
+        var visited = 0
+        var subroleTabs: [AXUIElement] = []
+        var groupTabs: [AXUIElement] = []
+
+        while head < queue.count && visited < 220 {
+            let (el, depth) = queue[head]
+            head += 1
+            visited += 1
+            let role = copyString(el, kAXRoleAttribute) ?? ""
+            let subrole = copyString(el, kAXSubroleAttribute) ?? ""
+            if role == "AXRadioButton" && subrole == "AXTabButton" {
+                subroleTabs.append(el)
+                continue
+            }
+            if role == "AXTabGroup" && groupTabs.isEmpty {
+                let children = copyElementArray(el, kAXChildrenAttribute) ?? []
+                let radios = children.filter { (copyString($0, kAXRoleAttribute) ?? "") == "AXRadioButton" }
+                if !radios.isEmpty {
+                    groupTabs = radios
+                }
+            }
+            if depth < 7, let children = copyElementArray(el, kAXChildrenAttribute), !children.isEmpty {
+                for i in 0..<min(children.count, 50) {
+                    queue.append((children[i], depth + 1))
+                }
+            }
+        }
+
+        var tabButtons = !subroleTabs.isEmpty ? subroleTabs : groupTabs
+        guard !tabButtons.isEmpty else { return false }
+
+        // Sort left-to-right by X position so tab:first / tab:last always match visual tab order
+        tabButtons.sort { a, b in
+            (copyPositionX(a) ?? 0) < (copyPositionX(b) ?? 0)
+        }
+
+        // Determine currently selected tab index (value == 1 / true) for next/previous
+        var activeIdx = 0
+        for (idx, tab) in tabButtons.enumerated() {
+            var valRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(tab, kAXValueAttribute as CFString, &valRef) == .success,
+               let num = valRef as? NSNumber, num.intValue != 0 {
+                activeIdx = idx
+                break
+            }
+        }
+
+        let targetIdx: Int
+        switch tabId {
+        case "tab:first": targetIdx = 0
+        case "tab:second": targetIdx = min(1, tabButtons.count - 1)
+        case "tab:third": targetIdx = min(2, tabButtons.count - 1)
+        case "tab:fourth": targetIdx = min(3, tabButtons.count - 1)
+        case "tab:fifth": targetIdx = min(4, tabButtons.count - 1)
+        case "tab:last": targetIdx = tabButtons.count - 1
+        case "tab:next": targetIdx = (activeIdx + 1) % tabButtons.count
+        case "tab:previous": targetIdx = (activeIdx - 1 + tabButtons.count) % tabButtons.count
+        default: return false
+        }
+
+        let target = tabButtons[targetIdx]
+        if AXUIElementPerformAction(target, kAXPressAction as CFString) == .success {
+            return true
+        }
+        return false
+    }
+
+    private static func copyPositionX(_ el: AXUIElement) -> Double? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &ref) == .success,
+              let val = ref, CFGetTypeID(val) == AXValueGetTypeID() else { return nil }
+        var pt = CGPoint.zero
+        guard AXValueGetValue(val as! AXValue, .cgPoint, &pt) else { return nil }
+        return Double(pt.x)
+    }
+
     private static func formatMenuShortcut(_ entry: AXUIElement) -> String? {
         let rawChar = (copyString(entry, "AXMenuItemCmdChar") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard let scalar = rawChar.unicodeScalars.first, scalar.value >= 33 && scalar.value <= 126 else {
@@ -238,6 +334,12 @@ final class DesktopInstalledAppScanner {
         ]
         var out: [(String, String, String)] = []
         var seen = Set<String>()
+        // Always include Finder (lives in CoreServices, not /Applications)
+        let finderPath = "/System/Library/CoreServices/Finder.app"
+        if fm.fileExists(atPath: finderPath) {
+            seen.insert("com.apple.finder")
+            out.append(("Finder", "com.apple.finder", finderPath))
+        }
         for dir in dirs {
             guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for fname in names where fname.hasSuffix(".app") {

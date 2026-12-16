@@ -231,6 +231,41 @@ final class DesktopAXInspector: @unchecked Sendable {
         }
     }
 
+    /// Resolves the true frontmost application's PID, bundle ID, and localized name.
+    /// On macOS 27+, Cryptex apps like Safari can report `processIdentifier == -1` on
+    /// `NSWorkspace.shared.frontmostApplication` even while actively frontmost; when that
+    /// happens, we resolve the real live PID from `CGWindowListCopyWindowInfo`.
+    @MainActor
+    static func resolveFrontmostApplication() -> (pid: Int32, bundleId: String?, appName: String)? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        let name = front.localizedName ?? "Desktop"
+        let bid = front.bundleIdentifier
+        if front.processIdentifier > 0 {
+            return (pid: front.processIdentifier, bundleId: bid, appName: name)
+        }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        let bidLow = bid?.lowercased()
+        let nameLow = name.lowercased()
+        for w in list {
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer == 0,
+                  let ownerPid = w[kCGWindowOwnerPID as String] as? Int32,
+                  ownerPid > 0 else { continue }
+            if let bidLow,
+               let running = NSRunningApplication(processIdentifier: ownerPid),
+               running.bundleIdentifier?.lowercased() == bidLow {
+                return (pid: ownerPid, bundleId: running.bundleIdentifier ?? bid, appName: running.localizedName ?? name)
+            }
+            let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
+            if !ownerName.isEmpty && ownerName.lowercased() == nameLow {
+                return (pid: ownerPid, bundleId: bid, appName: ownerName)
+            }
+        }
+        return nil
+    }
+
     /// Fast, lightweight lookup resolving a single authoritative window ID for a PID-only grant
     /// BEFORE launching parallel screenshot capture and Accessibility tree traversal so both branches
     /// are guaranteed to target the exact same window.

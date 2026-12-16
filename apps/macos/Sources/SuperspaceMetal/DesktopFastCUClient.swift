@@ -166,8 +166,12 @@ final class DesktopFastCUClient: @unchecked Sendable {
                 consumedWordCount = 0
                 midSpeechSummaries = []
             } else if consumedWordCount > 0 && activeUtterancePrefixWords.count >= consumedWordCount {
-                let oldPrefix = activeUtterancePrefixWords.prefix(consumedWordCount).map { $0.lowercased() }
-                let newPrefix = words.prefix(consumedWordCount).map { $0.lowercased() }
+                let oldPrefix = activeUtterancePrefixWords.prefix(consumedWordCount).map {
+                    $0.lowercased().trimmingCharacters(in: .punctuationCharacters)
+                }
+                let newPrefix = words.prefix(consumedWordCount).map {
+                    $0.lowercased().trimmingCharacters(in: .punctuationCharacters)
+                }
                 if oldPrefix != newPrefix {
                     // STT started a brand new utterance
                     consumedWordCount = 0
@@ -270,7 +274,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
         // Rule 0 (0 ms): Instant app switch on "[and] open <safe app>" BEFORE any network call!
         let installedApps = await MainActor.run { DesktopInstalledAppScanner.shared.snapshot() }
         if let appHit = DesktopAppFastPath.matchInstalled(words: remainingText, apps: installedApps) {
-            let ok = await MainActor.run { self.launchSafeApp(appHit.app) }
+            let ok = await self.launchSafeApp(appHit.app)
             if ok {
                 let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                 let summary = "Opened \(appHit.app.name)"
@@ -420,7 +424,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
         let installedApps = await MainActor.run { DesktopInstalledAppScanner.shared.snapshot() }
         if let appHit = DesktopAppFastPath.matchInstalled(words: remainingText, apps: installedApps),
            appHit.consumedWords >= remainingWords.count {
-            let ok = await MainActor.run { self.launchSafeApp(appHit.app) }
+            let ok = await self.launchSafeApp(appHit.app)
             if ok {
                 invalidateScreenCache()
                 let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
@@ -547,7 +551,10 @@ final class DesktopFastCUClient: @unchecked Sendable {
         hasher.combine(target.pid)
         hasher.combine(winId ?? 0)
         hasher.combine(candidates.count)
-        for c in candidates.prefix(20) { hasher.combine(c.id) }
+        for c in candidates {
+            hasher.combine(c.id)
+            hasher.combine(c.title)
+        }
         let screenId = "\(target.pid):\(winId ?? 0):\(UInt64(bitPattern: Int64(hasher.finalize())))"
 
         var snap = DesktopFastCUScreenSnapshot(
@@ -571,14 +578,15 @@ final class DesktopFastCUClient: @unchecked Sendable {
         return snap
     }
 
+    @MainActor
     private static func resolveTargetApp(ownPid: Int32) -> (pid: Int32, appName: String, bundleId: String?, needsActivation: Bool)? {
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier > 0,
-           front.processIdentifier != ownPid {
+        if let front = DesktopAXInspector.resolveFrontmostApplication(),
+           front.pid > 0,
+           front.pid != ownPid {
             return (
-                pid: front.processIdentifier,
-                appName: front.localizedName ?? "Desktop",
-                bundleId: front.bundleIdentifier,
+                pid: front.pid,
+                appName: front.appName,
+                bundleId: front.bundleId,
                 needsActivation: false
             )
         }
@@ -808,7 +816,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
         case .app:
             let appMatch = screen.installedApps.first { $0.name.lowercased() == cand.title.lowercased() }
             if let appMatch {
-                let ok = await MainActor.run { self.launchSafeApp(appMatch) }
+                let ok = await self.launchSafeApp(appMatch)
                 return ok ? .executed("Opened \(appMatch.name)") : .failed("app_launch_failed")
             }
             return .failed("app_not_found")
@@ -862,13 +870,17 @@ final class DesktopFastCUClient: @unchecked Sendable {
             return ok ? .executed("Clicked \(cand.title)") : .failed("click_failed")
 
         case .tab:
-            guard let sc = cand.shortcut else { return .failed("missing_tab_shortcut") }
             if screen.needsActivation {
                 await activateApp(pid: screen.pid)
             }
             guard (try? await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: true)) != nil else {
                 return .failed("target_unsafe")
             }
+            // Prefer direct AXTabGroup tab selection (works in Safari even when ⌘1..⌘9 open Favorites!)
+            if DesktopMenuBarInspector.selectBrowserTab(pid: screen.pid, tabId: cand.id) {
+                return .executed(cand.title)
+            }
+            guard let sc = cand.shortcut else { return .failed("missing_tab_shortcut") }
             return postTaggedShortcut(sc, tag: syntheticTag)
                 ? .executed(cand.title)
                 : .failed("shortcut_failed")
@@ -1037,35 +1049,68 @@ final class DesktopFastCUClient: @unchecked Sendable {
     // MARK: - Low-Level Safe Input & Media Key Helpers
 
     private func activateApp(pid: Int32) async {
-        await MainActor.run {
-            _ = NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
+        let bundleURL: URL? = await MainActor.run {
+            let app = NSRunningApplication(processIdentifier: pid)
+            _ = app?.activate(options: [.activateAllWindows])
+            return app?.bundleURL
+        }
+        if let appURL = bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            cfg.hidesOthers = false
+            _ = try? await NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)
         }
         // Poll briefly until macOS finishes foreground activation (avoids false self_immunity_blocked!)
-        for _ in 0..<12 {
+        for _ in 0..<14 {
             let currentFront: Int32 = await MainActor.run {
-                NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                DesktopAXInspector.resolveFrontmostApplication()?.pid ?? 0
             }
             if currentFront == pid { return }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
     }
 
-    @MainActor
-    private func launchSafeApp(_ info: DesktopInstalledAppInfo) -> Bool {
+    private func launchSafeApp(_ info: DesktopInstalledAppInfo) async -> Bool {
         guard !DesktopTargetDenylist.isDenied(bundleId: info.bundleId, appName: info.name) else {
             return false
         }
-        if let running = NSWorkspace.shared.runningApplications.first(where: {
-            $0.activationPolicy == .regular && ($0.bundleIdentifier?.lowercased() == info.bundleId.lowercased())
-        }) {
-            return running.activate()
+        // On macOS 14/15/27, `NSRunningApplication.activate()` from a non-active floating pill is
+        // silently ignored by cooperative activation. `NSWorkspace.shared.openApplication(at:)`
+        // reliably foregrounds BOTH running and closed apps (including Cryptex Safari.app!) and
+        // reopens a window if all windows were closed.
+        let resolvedURL: URL? = await MainActor.run {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: info.bundleId)
+                ?? NSWorkspace.shared.runningApplications.first(where: {
+                    $0.activationPolicy == .regular && ($0.bundleIdentifier?.lowercased() == info.bundleId.lowercased())
+                })?.bundleURL
+                ?? (!info.path.isEmpty ? URL(fileURLWithPath: info.path) : nil)
         }
-        guard !info.path.isEmpty else { return false }
-        let url = URL(fileURLWithPath: info.path)
-        let cfg = NSWorkspace.OpenConfiguration()
-        cfg.activates = true
-        NSWorkspace.shared.openApplication(at: url, configuration: cfg, completionHandler: nil)
-        return true
+
+        if let appURL = resolvedURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            cfg.hidesOthers = false
+            if (try? await NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)) != nil {
+                let wantBid = info.bundleId.lowercased()
+                // Poll briefly (up to 300ms) for macOS window server to finish foregrounding
+                for _ in 0..<15 {
+                    let frontBid: String? = await MainActor.run {
+                        DesktopAXInspector.resolveFrontmostApplication()?.bundleId?.lowercased()
+                    }
+                    if frontBid == wantBid { break }
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+                return true
+            }
+        }
+        return await MainActor.run {
+            if let running = NSWorkspace.shared.runningApplications.first(where: {
+                $0.activationPolicy == .regular && ($0.bundleIdentifier?.lowercased() == info.bundleId.lowercased())
+            }) {
+                return running.activate(options: [.activateAllWindows])
+            }
+            return false
+        }
     }
 
     @MainActor

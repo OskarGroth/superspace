@@ -462,13 +462,22 @@ public enum DesktopRouteSlotExtractor {
 
         switch routeId {
         case "route:type":
+            var work = trimmed
+            var workLow = lower
+            for polite in ["uh ", "um ", "please ", "can you ", "could you ", "just "] {
+                if workLow.hasPrefix(polite) {
+                    work = String(work.dropFirst(polite.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    workLow = work.lowercased()
+                }
+            }
             for prefix in ["type ", "write ", "enter ", "dictate ", "input "] {
-                if lower.hasPrefix(prefix) {
-                    let tail = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if workLow.hasPrefix(prefix) {
+                    let tail = String(work.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
                     return tail.isEmpty ? nil : tail
                 }
             }
-            return trimmed
+            // Require explicit dictation verb so garbled speech NEVER gets typed blindly into an app!
+            return nil
 
         case "route:page.search", "route:web.search":
             let patterns = [
@@ -494,22 +503,28 @@ public enum DesktopRouteSlotExtractor {
                     return tail.isEmpty ? nil : tail
                 }
             }
-            return work
+            // Require an explicit search/find/filter/google verb so misheard commands don't pop Cmd+F!
+            return nil
 
         case "route:web.open":
             var work = trimmed
             var workLow = lower
+            var matchedPrefix = false
             for p in ["open website ", "open url ", "go to ", "visit ", "open "] {
                 if workLow.hasPrefix(p) {
                     work = String(work.dropFirst(p.count)).trimmingCharacters(in: .whitespacesAndNewlines)
                     workLow = work.lowercased()
+                    matchedPrefix = true
                 }
             }
+            let hasExplicitDomainCue = workLow.contains(" dot ") || workLow.contains(".") || workLow.contains("://")
+            guard matchedPrefix || hasExplicitDomainCue else { return nil }
             let normalized = " \(workLow) "
                 .replacingOccurrences(of: " dot ", with: ".")
                 .replacingOccurrences(of: " slash ", with: "/")
                 .replacingOccurrences(of: " dash ", with: "-")
                 .replacingOccurrences(of: " ", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".?!\"',"))
             guard !normalized.isEmpty else { return nil }
             let withTld = (normalized.contains(".") || normalized.contains("/")) ? normalized : "\(normalized).com"
             return withTld.contains("://") ? withTld : "https://\(withTld)"

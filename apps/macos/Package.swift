@@ -100,8 +100,10 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("ApplicationServices", .when(platforms: [.macOS])),
+                .linkedFramework("AVFoundation", .when(platforms: [.macOS])),
                 .linkedFramework("CoreGraphics", .when(platforms: [.macOS])),
                 .linkedFramework("Carbon", .when(platforms: [.macOS])),
+                .linkedFramework("Speech", .when(platforms: [.macOS])),
                 .linkedFramework("WebKit", .when(platforms: [.macOS]))
             ]
         ),

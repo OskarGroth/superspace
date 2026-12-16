@@ -502,8 +502,8 @@ final class DesktopActionExecutor: @unchecked Sendable {
         try assertNotPhysicallyYielded()
         try DesktopAXInspector.assertNotSecureInput()
         let frontInfo: (pid: Int32, bundleId: String?, appName: String?)? = await MainActor.run {
-            guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-            return (front.processIdentifier, front.bundleIdentifier, front.localizedName)
+            guard let front = DesktopAXInspector.resolveFrontmostApplication() else { return nil }
+            return (front.pid, front.bundleId, front.appName)
         }
         guard let info = frontInfo, info.pid > 0 else {
             throw DesktopAXError(status: 409, code: "no_frontmost_app", message: "No active target application.")
@@ -2577,8 +2577,8 @@ final class DesktopActionExecutor: @unchecked Sendable {
     private func assertFrontmostAppSafeForKeyboard() async throws -> Int32 {
         try DesktopAXInspector.assertNotSecureInput()
         let frontInfo: (pid: Int32, bundleId: String?, appName: String?)? = await MainActor.run {
-            guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
-            return (front.processIdentifier, front.bundleIdentifier, front.localizedName)
+            guard let front = DesktopAXInspector.resolveFrontmostApplication() else { return nil }
+            return (front.pid, front.bundleId, front.appName)
         }
         guard let info = frontInfo, info.pid > 0 else {
             throw DesktopAXError(status: 409, code: "no_frontmost_app", message: "No active target application for keyboard input.")

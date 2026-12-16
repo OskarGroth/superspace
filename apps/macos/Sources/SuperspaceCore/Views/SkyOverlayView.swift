@@ -2209,8 +2209,7 @@ public enum SkyOverlayView {
             }
             let live = state.desktopPilotLiveText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !live.isEmpty {
-                let guess = state.desktopPilotLiveGuess.trimmingCharacters(in: .whitespacesAndNewlines)
-                return guess.isEmpty ? live : "\(live) \(guess)…"
+                return live
             }
             return "Pilot · listening"
         }

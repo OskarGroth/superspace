@@ -1253,17 +1253,61 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        desktopFastCU.onMidSpeechExecuted = { [weak self] summary, elapsedMs in
+            guard let self, self.state.desktopPilotActive else { return }
+            let ms = Int(elapsedMs.rounded())
+            self.state.desktopPilotLiveText = ""
+            self.state.desktopPilotLiveGuess = ""
+            self.state.composerStatusNote = "⚡ \(summary) · \(ms) ms"
+            self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+            self.state.syncAmbientPillSpring()
+            self.state.markDirty()
+            self.requestRender()
+        }
         realtimeVoice.onLiveTranscript = { [weak self] finalText, volatileText in
             guard let self else { return }
             self.state.voiceLiveFinalText = finalText
             self.state.voiceLiveVolatileText = volatileText
+            let combined = [finalText, volatileText]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+
+            // Dedicated Desktop Pilot Mode: Apple SpeechAnalyzer streaming partials -> Rule 0 / BiencWhen / Valen-2B!
+            if self.state.desktopPilotActive {
+                self.state.desktopPilotLiveText = combined
+                let low = combined.lowercased()
+                if low == "exit pilot" || low == "stop pilot" || low == "leave pilot"
+                    || DesktopLocalReflexMatcher.match(combined) == .emergencyStop {
+                    self.exitDesktopPilotMode()
+                    return
+                }
+                if !combined.isEmpty, let bridge = self.desktopBridgeClient {
+                    let hostBaseURL = self.client.baseURL
+                    let hostPairingKey = self.client.currentVerifiedSecret()
+                    let imm = self.currentDesktopSelfImmunitySnapshot()
+                    let pilotGate = self.desktopLocalMotorContextGate
+                    self.syncLocalMotorContextGate()
+                    self.desktopFastCU.handleStreamingTranscript(
+                        combined,
+                        inspector: bridge.inspector,
+                        executor: bridge.executor,
+                        deviceId: bridge.deviceId,
+                        selfImmunity: imm,
+                        hostBaseURL: hostBaseURL,
+                        hostPairingKey: hostPairingKey,
+                        isStillArmed: { pilotGate.isDesktopPilotArmed }
+                    )
+                }
+                self.state.markDirty()
+                self.requestRender()
+                return
+            }
+
             // <30ms local voice reflex: unconditionally trip emergency stop on "stop" / "abort" / "cancel desktop"
             // whenever desktop control is active or any synthetic inputs are in flight/held!
             if self.state.desktopControlActive || (self.desktopBridgeClient?.executor.shouldMonitorPhysicalYield == true) {
-                let combined = [finalText, volatileText]
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " ")
                 if DesktopLocalReflexMatcher.match(combined) == .emergencyStop {
                     self.desktopInterruptGuard.triggerEmergencyStop(reason: "voice_reflex_stop")
                     self.state.composerStatusNote = "Desktop control stopped"
@@ -1979,15 +2023,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // Cleanly yield Ari Voice Mode / mic so Pilot Mode owns the mic exclusively with zero Ari competition!
+        // Cleanly yield Ari Voice Mode so Dedicated Pilot Mode owns the mic exclusively with zero Ari competition!
         if state.voiceModeActive {
             controller.handle(action: .exitVoiceMode)
         }
+        desktopPilot.stop()
         realtimeVoice.stopStandbyWake()
         realtimeVoice.cancelStreaming()
         voiceOutput.stop(fadeMs: 25)
-        state.voiceRecording = false
-        state.voiceCaptureActive = false
+        desktopFastCU.resetUtteranceCursor()
+        desktopFastCU.invalidateScreenCache()
 
         // Skydive posture: float cleanly over the desktop in the Ambient Pill and yield app focus
         // back to the window behind the pill so Safari/Chrome/Finder is immediately frontmost!
@@ -1999,87 +2044,36 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         NSApp.deactivate()
 
-        desktopPilot.onAudioLevel = { [weak self] level in
-            guard let self, self.state.desktopPilotActive else { return }
-            self.state.voiceAudioLevel = level
-            self.state.markDirty()
-            self.requestRender()
-        }
-        desktopPilot.onLiveTranscript = { [weak self] text, guess in
-            guard let self, self.state.desktopPilotActive else { return }
-            self.state.desktopPilotLiveText = text
-            self.state.desktopPilotLiveGuess = guess
-            self.state.markDirty()
-            self.requestRender()
-        }
-        desktopPilot.onActionExecuted = { [weak self] summary, elapsedMs, _ in
-            guard let self, self.state.desktopPilotActive else { return }
-            let ms = Int(elapsedMs.rounded())
-            self.state.desktopPilotLiveText = ""
-            self.state.desktopPilotLiveGuess = ""
-            self.state.composerStatusNote = "⚡ \(summary) · \(ms) ms"
-            self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
-            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-            self.state.syncAmbientPillSpring()
-            self.state.markDirty()
-            self.requestRender()
-        }
-        desktopPilot.onStatusNote = { [weak self] note in
-            guard let self, self.state.desktopPilotActive else { return }
-            self.state.desktopPilotLiveText = ""
-            self.state.desktopPilotLiveGuess = ""
-            self.state.composerStatusNote = note
-            self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
-            self.state.markDirty()
-            self.requestRender()
-        }
-        desktopPilot.onNeedsApproval = { [weak self] reason, spokenText in
-            guard let self else { return }
-            self.state.composerStatusNote = "Confirm required: \(reason)"
-            self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
-            if !spokenText.isEmpty {
-                self.state.composerEditor.setText(spokenText, selectEnd: true, recordUndo: true)
-                _ = self.submitComposer(fromVoice: true)
-            }
-            self.state.markDirty()
-            self.requestRender()
-        }
-        desktopPilot.onAskAri = { [weak self] prompt in
-            guard let self else { return }
-            self.state.composerStatusNote = "Sent to Ari"
-            self.state.composerStatusExpiry = self.state.elapsedTime + 2.0
-            self.state.composerEditor.setText(prompt, selectEnd: true, recordUndo: true)
-            _ = self.submitComposer(fromVoice: true)
-            self.state.markDirty()
-            self.requestRender()
-        }
-        desktopPilot.onExitRequested = { [weak self] _ in
-            self?.exitDesktopPilotMode()
-        }
+        state.desktopPilotActive = true
+        state.desktopPilotLiveText = ""
+        state.desktopPilotLiveGuess = ""
+        syncLocalMotorContextGate()
 
-        let started = desktopPilot.start(
-            inspector: bridge.inspector,
-            executor: bridge.executor,
-            deviceId: bridge.deviceId,
-            selfImmunityProvider: { [weak self] in
-                guard let self else {
-                    return DesktopSelfImmunitySnapshot(ownPid: ProcessInfo.processInfo.processIdentifier, ambientInteractiveRectsPt: [], approvalCardRectsPt: [], visibleStandardWindowFramePt: nil)
-                }
-                return DispatchQueue.main.sync { self.currentDesktopSelfImmunitySnapshot() }
-            },
-            hostBaseURLProvider: { [weak self] in self?.client.baseURL },
-            hostPairingKeyProvider: { [weak self] in self?.client.currentVerifiedSecret() }
-        )
-
+        let started = startRealtimeVoiceStreaming(autoCommitOnSilence: true, continuousMode: true, fastEndpointing: true)
         if started {
-            state.desktopPilotActive = true
-            state.desktopPilotLiveText = ""
-            state.desktopPilotLiveGuess = ""
-            state.composerStatusNote = "Pilot · listening (Earlybird-29M)"
-            state.composerStatusExpiry = state.elapsedTime + 2.0
+            state.composerStatusNote = "Pilot · listening"
+            state.composerStatusExpiry = state.elapsedTime + 1.8
             NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+            // Pre-warm the frontmost target screen immediately so Stage 2 is cached before word 1!
+            let hostBaseURL = client.baseURL
+            let hostPairingKey = client.currentVerifiedSecret()
+            let inspector = bridge.inspector
+            let deviceId = bridge.deviceId
+            let fastCU = desktopFastCU
+            Task.detached(priority: .userInitiated) {
+                if let backend = fastCU.resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) {
+                    let apps = await MainActor.run { DesktopInstalledAppScanner.shared.snapshot() }
+                    _ = await fastCU.ensureFreshScreen(
+                        backend: backend,
+                        inspector: inspector,
+                        deviceId: deviceId,
+                        installedApps: apps
+                    )
+                }
+            }
         } else {
-            state.composerStatusNote = "Allow Microphone access to start Pilot"
+            state.desktopPilotActive = false
+            state.composerStatusNote = "Allow Microphone / Speech access to start Pilot"
             state.composerStatusExpiry = state.elapsedTime + 3.0
         }
         state.syncAmbientPillSpring()
@@ -2090,12 +2084,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     func exitDesktopPilotMode() {
         guard state.desktopPilotActive || desktopPilot.active else { return }
         desktopPilot.stop()
+        realtimeVoice.cancelStreaming()
+        desktopFastCU.resetUtteranceCursor()
         state.desktopPilotActive = false
         state.desktopPilotLiveText = ""
         state.desktopPilotLiveGuess = ""
+        state.voiceRecording = false
+        state.voiceCaptureActive = false
         state.voiceAudioLevel = 0
         state.composerStatusNote = "Pilot stopped"
         state.composerStatusExpiry = state.elapsedTime + 1.6
+        syncLocalMotorContextGate()
         syncWakeWordStandby()
         state.syncAmbientPillSpring()
         state.markDirty()
@@ -2441,7 +2440,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// All safety invariants (`DesktopLocalRiskGate`, `DesktopTargetDenylist`, `IsSecureEventInputEnabled`,
     /// `DesktopSelfImmunity`, `Double-Esc`, and physical yield) remain unconditionally enforced.
     private var isLocalFastMotorArmed: Bool {
-        state.desktopControlActive || (state.allowDesktopMode && DesktopAXInspector.isAccessibilityTrusted())
+        state.desktopPilotActive || state.desktopControlActive || (state.allowDesktopMode && DesktopAXInspector.isAccessibilityTrusted())
     }
 
     private func syncLocalMotorContextGate() {
@@ -2451,6 +2450,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             voiceModeActive: state.voiceModeActive,
             voiceModeActionGen: voiceModeActionGen,
             desktopControlActive: isLocalFastMotorArmed,
+            desktopPilotActive: state.desktopPilotActive,
             pendingRequestCount: state.pendingRequests.count + state.livePendingCount
         )
         if let activeCtx = desktopLocalMotorActiveContext,
@@ -6530,18 +6530,38 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let projectName = state.activeSession?.projectName
         let branch = state.sessionChanges?.branch
         let changedFiles = state.sessionChanges?.files.map(\.path) ?? []
-        return WakePhraseMatcher.buildContextVocabulary(
+        var vocab = WakePhraseMatcher.buildContextVocabulary(
             projectName: projectName,
             branch: branch,
             changedFiles: changedFiles,
             wakePhrase: state.wakePhrase
         )
+        if state.desktopPilotActive || state.desktopControlActive {
+            let pilotTerms = [
+                "Safari", "Finder", "Chrome", "Google Chrome", "Calculator", "Activity Monitor",
+                "Terminal", "Notes", "Mail", "Calendar", "Slack", "Spotify", "Linear", "Cursor",
+                "First tab", "Second tab", "Third tab", "Last tab", "Next tab", "Previous tab",
+                "New tab", "Close tab", "Reload page", "Cursor to center", "Center cursor",
+                "Volume up", "Volume down", "Mute", "Brightness up", "Brightness down",
+                "Scroll down", "Scroll up", "Zoom in", "Zoom out", "Preferences",
+                "Mission Control", "Spotlight", "Dark mode", "Exit pilot", "Stop pilot", "Ask Ari"
+            ]
+            let appNames = DesktopInstalledAppScanner.shared.snapshot().prefix(30).map(\.name)
+            var seen = Set(vocab.map { $0.lowercased() })
+            for term in pilotTerms + appNames {
+                let low = term.lowercased()
+                if seen.insert(low).inserted {
+                    vocab.append(term)
+                }
+            }
+        }
+        return vocab
     }
 
     private func syncWakeWordStandby() {
         guard !inHarnessMode else { return }
         // Never arm passive wake-word standby while dedicated Voice Mode owns microphone mute/unmute state
-        if state.voiceModeActive {
+        if state.voiceModeActive || state.desktopPilotActive {
             realtimeVoice.stopStandbyWake()
             return
         }
@@ -6800,7 +6820,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     @discardableResult
-    private func startRealtimeVoiceStreaming(autoCommitOnSilence: Bool, continuousMode: Bool = false) -> Bool {
+    private func startRealtimeVoiceStreaming(autoCommitOnSilence: Bool, continuousMode: Bool = false, fastEndpointing: Bool = false) -> Bool {
         if !continuousMode {
             voiceOutput.stop(fadeMs: 25)
         }
@@ -6808,7 +6828,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         return realtimeVoice.startStreaming(
             vocabulary: buildVoiceContextVocabulary(),
             autoCommitOnSilence: autoCommitOnSilence,
-            continuousMode: continuousMode
+            continuousMode: continuousMode,
+            fastEndpointing: fastEndpointing
         )
     }
 
@@ -7526,6 +7547,82 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             state.markDirty()
             requestRender()
+            return
+        }
+
+        // Dedicated Desktop Pilot Mode: handle committed utterance purely via FastCU (zero Ari chat spam, zero TTS!)
+        if state.desktopPilotActive {
+            state.desktopPilotLiveText = ""
+            state.desktopPilotLiveGuess = ""
+            let low = trimmed.lowercased()
+            if low == "exit pilot" || low == "stop pilot" || low == "leave pilot"
+                || DesktopLocalReflexMatcher.match(trimmed) == .emergencyStop {
+                exitDesktopPilotMode()
+                return
+            }
+            for wake in ["ask ari ", "hey ari ", "tell ari "] {
+                if low.hasPrefix(wake) {
+                    let prompt = String(trimmed.dropFirst(wake.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !prompt.isEmpty {
+                        state.composerEditor.setText(prompt, selectEnd: true, recordUndo: true)
+                        _ = submitComposer(fromVoice: true)
+                        state.composerStatusNote = "Sent to Ari"
+                        state.composerStatusExpiry = state.elapsedTime + 2.0
+                        state.markDirty()
+                        requestRender()
+                    }
+                    return
+                }
+            }
+            guard let bridge = desktopBridgeClient else { return }
+            let hostBaseURL = client.baseURL
+            let hostPairingKey = client.currentVerifiedSecret()
+            let imm = currentDesktopSelfImmunitySnapshot()
+            let inspector = bridge.inspector
+            let executor = bridge.executor
+            let deviceId = bridge.deviceId
+            let fastCU = desktopFastCU
+            let pilotGate = desktopLocalMotorContextGate
+            syncLocalMotorContextGate()
+            Task { [weak self] in
+                let outcome = await fastCU.handleCommittedUtterance(
+                    trimmed,
+                    inspector: inspector,
+                    executor: executor,
+                    deviceId: deviceId,
+                    selfImmunity: imm,
+                    hostBaseURL: hostBaseURL,
+                    hostPairingKey: hostPairingKey,
+                    isContextStillCurrent: { pilotGate.isDesktopPilotArmed }
+                )
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.state.desktopPilotActive else { return }
+                    switch outcome {
+                    case .executed(let summary, let elapsedMs, _):
+                        let ms = Int(elapsedMs.rounded())
+                        self.state.composerStatusNote = "⚡ \(summary) · \(ms) ms"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
+                        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                    case .alreadyExecutedMidSpeech(let summary):
+                        self.state.composerStatusNote = "⚡ \(summary)"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 1.8
+                    case .abstainedNone:
+                        break
+                    case .requiresApproval(let reason):
+                        self.state.composerStatusNote = "Confirm required: \(reason)"
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                        self.state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
+                        _ = self.submitComposer(fromVoice: true)
+                    case .handoffToFrontier(let remainder, _):
+                        let label = remainder.isEmpty ? trimmed : remainder
+                        self.state.composerStatusNote = "No control · \"\(label.prefix(26))\""
+                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
+                    }
+                    self.state.syncAmbientPillSpring()
+                    self.state.markDirty()
+                    self.requestRender()
+                }
+            }
             return
         }
 
