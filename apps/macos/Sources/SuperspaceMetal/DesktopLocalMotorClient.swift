@@ -174,148 +174,246 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
             return .abstainedNone
         }
 
-        guard let front = NSWorkspace.shared.frontmostApplication else {
-            return .handoffToFrontier(reason: "no_frontmost_app")
-        }
-        let pid = front.processIdentifier
-        let ownPid = ProcessInfo.processInfo.processIdentifier
-        let appName = front.localizedName ?? "Desktop"
-        let bundleId = front.bundleIdentifier
+        // Multi-turn local fast loop (up to 3 turns):
+        // - Turn 1 handles single-step & focus->type->enter bursts in ~150-250 ms.
+        // - If Turn 1 completes a screen-transitioning step (`truncated == true` or `open <App>`),
+        //   briefly settle (150 ms), re-observe the live frontmost safe app, and finish remaining
+        //   steps locally in ~0.8-1.4 s total without falling back to a 15s frontier turn!
+        let maxTurns = 3
+        var completedHistory: [String] = []
+        var lastTruncated = false
 
-        // Allow `open <AppName>` even if Superspace itself is frontmost, otherwise require safe external app.
-        let snapshot: DesktopGlanceSnapshot?
-        if pid > 0 && pid != ownPid && !DesktopTargetDenylist.isDenied(bundleId: bundleId, appName: appName) {
-            let nowUptime = ProcessInfo.processInfo.systemUptime
-            if let cached = glanceCache.freshSnapshot(forPid: pid, nowUptime: nowUptime) {
-                snapshot = cached
-            } else {
-                let winId = DesktopAXInspector.resolveAuthoritativeWindowID(pid: pid)
-                if let observed = try? await inspector.observeAsync(
-                    grantId: "local-motor-\(pid)",
-                    pid: pid,
-                    windowId: winId,
-                    deviceId: deviceId,
-                    bundleId: bundleId,
-                    appName: appName,
-                    scaleFactor: 2.0
-                ) {
-                    snapshot = DesktopGlanceSnapshot(
-                        pid: pid,
-                        appName: appName,
-                        bundleId: bundleId,
-                        windowId: observed.fence.windowId,
-                        frameId: observed.fence.frameId,
-                        elements: observed.elements,
-                        finishedUptime: ProcessInfo.processInfo.systemUptime
-                    )
-                } else {
-                    snapshot = nil
-                }
-            }
-        } else if pid != ownPid {
-            // Frontmost app is on permanent Hard-Deny (e.g., 1Password / System Settings)
-            return .handoffToFrontier(reason: "frontmost_target_denied")
-        } else {
-            snapshot = nil
-        }
-
-        let rawElements = snapshot?.elements ?? []
-        let shortlisted = DesktopAXShortlister.shortlist(utterance: utterance, elements: rawElements, limit: 24)
-        let elementsByRef = Dictionary(uniqueKeysWithValues: shortlisted.map { ($0.n, $0) })
-
-        guard let rawModelText = await queryLoopbackChatMotor(
-            url: config.url,
-            token: config.token,
-            appName: snapshot?.appName ?? appName,
-            utterance: utterance,
-            shortlisted: shortlisted
-        ) else {
-            return .handoffToFrontier(reason: "local_motor_unavailable")
-        }
-
-        // Re-check utterance freshness immediately after async inference before touching the executor!
-        guard isContextStillCurrent(), !Task.isCancelled else {
-            return .abstainedNone
-        }
-
-        let parsed = DesktopActionLineParser.parseResponse(rawModelText, maxActions: 4)
-        guard !parsed.isEmpty else {
-            return .handoffToFrontier(reason: "empty_parse")
-        }
-        if parsed.contains(.handoff) {
-            return .handoffToFrontier(reason: "model_handoff")
-        }
-        if parsed.allSatisfy({ $0 == .abstain }) {
-            return .abstainedNone
-        }
-
-        // Enforce ScreenTrust batch filtering BEFORE safety & execution!
-        let (permitted, screenTrustTruncated) = DesktopScreenTrust.filterPermitted(parsed, elementsByRef: elementsByRef)
-        guard !permitted.isEmpty else {
-            return .handoffToFrontier(reason: "screen_trust_filtered")
-        }
-
-        // Mandatory Risk & Prompt-Injection Gate (never bypass Touch ID on destructive/committing actions!).
-        switch DesktopLocalRiskGate.evaluate(utterance: utterance, actions: permitted, elementsByRef: elementsByRef) {
-        case .allow:
-            break
-        case .requireApproval(let reason):
-            return .requiresApproval(reason: reason)
-        case .rejectInjection(let reason):
-            return .handoffToFrontier(reason: reason)
-        case .denyTarget(let reason):
-            return .handoffToFrontier(reason: reason)
-        }
-
-        // Execute strictly on DesktopActionExecutor's shared FIFO serialLock with unified emergency-stop,
-        // physical-yield, Secure Input, allowDesktopMode, utterance freshness, and releaseAll() guarantees.
-        let batchOutcome: DesktopFastBatchOutcome
-        do {
-            batchOutcome = try await executor.runSerializedLocalMotor(isStillCurrent: isContextStillCurrent) { ctx in
-                await DesktopFastBatchRunner.execute(
-                    permitted: permitted,
-                    screenTrustTruncated: screenTrustTruncated,
-                    isPermittedToContinue: ctx.isStillPermitted
-                ) { action in
-                    await self.dispatchSingleAction(
-                        action,
-                        executor: executor,
-                        elementsByRef: elementsByRef,
-                        targetPid: pid,
-                        selfImmunity: selfImmunity,
-                        syntheticTag: ctx.syntheticTag,
-                        isStillPermitted: ctx.isStillPermitted
+        for turn in 1...maxTurns {
+            guard isContextStillCurrent(), !Task.isCancelled else {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(
+                        summary: completedHistory.joined(separator: " → "),
+                        remainingNote: "stopped early",
+                        elapsedMs: elapsedMs
                     )
                 }
-            }
-        } catch {
-            if !isContextStillCurrent() || Task.isCancelled {
                 return .abstainedNone
             }
-            return .handoffToFrontier(reason: "local_executor_blocked")
+            guard !DesktopAXInspector.isSecureEventInputActive() else {
+                glanceCache.invalidate()
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(
+                        summary: completedHistory.joined(separator: " → "),
+                        remainingNote: "secure input active",
+                        elapsedMs: elapsedMs
+                    )
+                }
+                return .handoffToFrontier(reason: "secure_input_active")
+            }
+
+            guard let front = NSWorkspace.shared.frontmostApplication else {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: "no frontmost app", elapsedMs: elapsedMs)
+                }
+                return .handoffToFrontier(reason: "no_frontmost_app")
+            }
+            let pid = front.processIdentifier
+            let ownPid = ProcessInfo.processInfo.processIdentifier
+            let appName = front.localizedName ?? "Desktop"
+            let bundleId = front.bundleIdentifier
+
+            let snapshot: DesktopGlanceSnapshot?
+            if pid > 0 && pid != ownPid && !DesktopTargetDenylist.isDenied(bundleId: bundleId, appName: appName) {
+                let nowUptime = ProcessInfo.processInfo.systemUptime
+                if turn == 1, let cached = glanceCache.freshSnapshot(forPid: pid, nowUptime: nowUptime) {
+                    snapshot = cached
+                } else {
+                    let winId = DesktopAXInspector.resolveAuthoritativeWindowID(pid: pid)
+                    if let observed = try? await inspector.observeAsync(
+                        grantId: "local-motor-\(pid)",
+                        pid: pid,
+                        windowId: winId,
+                        deviceId: deviceId,
+                        bundleId: bundleId,
+                        appName: appName,
+                        scaleFactor: 2.0
+                    ) {
+                        snapshot = DesktopGlanceSnapshot(
+                            pid: pid,
+                            appName: appName,
+                            bundleId: bundleId,
+                            windowId: observed.fence.windowId,
+                            frameId: observed.fence.frameId,
+                            elements: observed.elements,
+                            finishedUptime: ProcessInfo.processInfo.systemUptime
+                        )
+                    } else {
+                        snapshot = nil
+                    }
+                }
+            } else if pid != ownPid {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: "target denied", elapsedMs: elapsedMs)
+                }
+                return .handoffToFrontier(reason: "frontmost_target_denied")
+            } else {
+                snapshot = nil
+            }
+
+            let rawElements = snapshot?.elements ?? []
+            let shortlisted = DesktopAXShortlister.shortlist(utterance: utterance, elements: rawElements, limit: 24)
+            let elementsByRef = Dictionary(uniqueKeysWithValues: shortlisted.map { ($0.n, $0) })
+
+            guard let rawModelText = await queryLoopbackChatMotor(
+                url: config.url,
+                token: config.token,
+                appName: snapshot?.appName ?? appName,
+                utterance: utterance,
+                shortlisted: shortlisted,
+                completedHistory: completedHistory
+            ) else {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: "local motor unavailable", elapsedMs: elapsedMs)
+                }
+                return .handoffToFrontier(reason: "local_motor_unavailable")
+            }
+
+            guard isContextStillCurrent(), !Task.isCancelled else {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: "stopped early", elapsedMs: elapsedMs)
+                }
+                return .abstainedNone
+            }
+
+            let parsed = DesktopActionLineParser.parseResponse(rawModelText, maxActions: 5)
+            guard !parsed.isEmpty else {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: "next step unclear", elapsedMs: elapsedMs)
+                }
+                return .handoffToFrontier(reason: "empty_parse")
+            }
+            if parsed.contains(.handoff) {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: "remaining work needs frontier", elapsedMs: elapsedMs)
+                }
+                return .handoffToFrontier(reason: "model_handoff")
+            }
+            if parsed.allSatisfy({ $0 == .abstain }) {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .executed(summary: completedHistory.joined(separator: " → "), elapsedMs: elapsedMs)
+                }
+                return .abstainedNone
+            }
+
+            let (permitted, screenTrustTruncated) = DesktopScreenTrust.filterPermitted(parsed, elementsByRef: elementsByRef)
+            guard !permitted.isEmpty else {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: "screen changed", elapsedMs: elapsedMs)
+                }
+                return .handoffToFrontier(reason: "screen_trust_filtered")
+            }
+
+            switch DesktopLocalRiskGate.evaluate(utterance: utterance, actions: permitted, elementsByRef: elementsByRef) {
+            case .allow:
+                break
+            case .requireApproval(let reason):
+                return .requiresApproval(reason: reason)
+            case .rejectInjection(let reason):
+                return .handoffToFrontier(reason: reason)
+            case .denyTarget(let reason):
+                return .handoffToFrontier(reason: reason)
+            }
+
+            let batchOutcome: DesktopFastBatchOutcome
+            do {
+                batchOutcome = try await executor.runSerializedLocalMotor(isStillCurrent: isContextStillCurrent) { ctx in
+                    await DesktopFastBatchRunner.execute(
+                        permitted: permitted,
+                        screenTrustTruncated: screenTrustTruncated,
+                        isPermittedToContinue: ctx.isStillPermitted
+                    ) { action in
+                        await self.dispatchSingleAction(
+                            action,
+                            executor: executor,
+                            elementsByRef: elementsByRef,
+                            targetPid: pid,
+                            selfImmunity: selfImmunity,
+                            syntheticTag: ctx.syntheticTag,
+                            isStillPermitted: ctx.isStillPermitted
+                        )
+                    }
+                }
+            } catch {
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: "stopped early", elapsedMs: elapsedMs)
+                }
+                if !isContextStillCurrent() || Task.isCancelled {
+                    return .abstainedNone
+                }
+                return .handoffToFrontier(reason: "local_executor_blocked")
+            }
+
+            switch batchOutcome {
+            case .completed(let executedLabels):
+                completedHistory.append(contentsOf: executedLabels)
+                let openedApp = permitted.contains { if case .open = $0 { return true }; return false }
+                // If Turn 1 finished cleanly without ScreenTrust truncation and didn't just launch an app
+                // for a compound command, we're done right now!
+                if !openedApp || turn == maxTurns {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .executed(summary: completedHistory.joined(separator: " → "), elapsedMs: elapsedMs)
+                }
+                // App was opened — settle briefly and check if the utterance had follow-up steps inside the app!
+                try? await Task.sleep(nanoseconds: 220_000_000)
+
+            case .partial(let executedLabels, let failedIdx, let truncated, let aborted):
+                completedHistory.append(contentsOf: executedLabels)
+                lastTruncated = truncated
+                // If truncated cleanly by ScreenTrust (no failure/abort) and we still have turns left,
+                // settle briefly and continue on the updated live screen!
+                if truncated && failedIdx == nil && !aborted && turn < maxTurns {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    continue
+                }
+                let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                var notes: [String] = []
+                if aborted { notes.append("stopped early") }
+                if let idx = failedIdx { notes.append("step \(idx + 1) incomplete") }
+                if truncated { notes.append("remaining steps need fresh screen") }
+                let remainingNote = notes.isEmpty ? "incomplete batch" : notes.joined(separator: ", ")
+                return .partialExecuted(
+                    summary: completedHistory.joined(separator: " → "),
+                    remainingNote: remainingNote,
+                    elapsedMs: elapsedMs
+                )
+
+            case .noneExecuted(let reason):
+                if !completedHistory.isEmpty {
+                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
+                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: reason, elapsedMs: elapsedMs)
+                }
+                if !isContextStillCurrent() || Task.isCancelled {
+                    return .abstainedNone
+                }
+                return .handoffToFrontier(reason: reason)
+            }
         }
 
         let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
-        switch batchOutcome {
-        case .completed(let executedLabels):
-            return .executed(summary: executedLabels.joined(separator: " → "), elapsedMs: elapsedMs)
-        case .partial(let executedLabels, let failedIdx, let truncated, let aborted):
-            var notes: [String] = []
-            if aborted { notes.append("stopped early") }
-            if let idx = failedIdx { notes.append("step \(idx + 1) incomplete") }
-            if truncated { notes.append("remaining steps need fresh screen") }
-            let remainingNote = notes.isEmpty ? "incomplete batch" : notes.joined(separator: ", ")
+        if lastTruncated {
             return .partialExecuted(
-                summary: executedLabels.joined(separator: " → "),
-                remainingNote: remainingNote,
+                summary: completedHistory.joined(separator: " → "),
+                remainingNote: "max local turns reached",
                 elapsedMs: elapsedMs
             )
-        case .noneExecuted(let reason):
-            if !isContextStillCurrent() || Task.isCancelled {
-                return .abstainedNone
-            }
-            return .handoffToFrontier(reason: reason)
         }
+        return .executed(summary: completedHistory.joined(separator: " → "), elapsedMs: elapsedMs)
     }
 
     private func dispatchSingleAction(
@@ -423,14 +521,19 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
         token: String,
         appName: String,
         utterance: String,
-        shortlisted: [DesktopElementInfo]
+        shortlisted: [DesktopElementInfo],
+        completedHistory: [String] = []
     ) async -> String? {
         guard DesktopLoopbackURLValidator.isValid(url) else { return nil }
         let userContent = DesktopFastMotorPrompt.userPrompt(
             appName: appName,
             utterance: utterance,
-            shortlisted: shortlisted
+            shortlisted: shortlisted,
+            completedHistory: completedHistory
         )
+        let systemPrompt = completedHistory.isEmpty
+            ? DesktopFastMotorPrompt.systemPrompt
+            : DesktopFastMotorPrompt.multiTurnSystemPrompt
         let body: [String: Any] = [
             "model": "local-cua",
             "temperature": 0.0,
@@ -438,7 +541,7 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
             "stream": false,
             "chat_template_kwargs": ["enable_thinking": false],
             "messages": [
-                ["role": "system", "content": DesktopFastMotorPrompt.systemPrompt],
+                ["role": "system", "content": systemPrompt],
                 ["role": "user", "content": userContent]
             ]
         ]

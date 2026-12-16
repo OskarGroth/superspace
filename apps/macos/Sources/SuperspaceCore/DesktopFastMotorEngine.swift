@@ -34,18 +34,18 @@ public enum DesktopAXShortlister {
     public static let maxLabelChars: Int = 56
 
     private static let roleBoosts: [String: Double] = [
-        "AXButton": 1.3,
-        "AXSearchField": 1.4,
-        "AXTextField": 1.3,
+        "AXButton": 1.35,
+        "AXSearchField": 1.5,
+        "AXTextField": 1.25,
         "AXTextArea": 1.1,
         "AXComboBox": 1.2,
-        "AXMenuItem": 1.1,
-        "AXMenuButton": 1.1,
+        "AXMenuItem": 1.15,
+        "AXMenuButton": 1.2,
         "AXSlider": 1.1,
-        "AXCheckBox": 1.0,
-        "AXRadioButton": 1.0,
-        "AXPopUpButton": 1.1,
-        "AXTab": 1.1
+        "AXCheckBox": 1.05,
+        "AXRadioButton": 1.35,
+        "AXPopUpButton": 1.15,
+        "AXTab": 1.3
     ]
 
     private static let containerRoles: Set<String> = [
@@ -115,8 +115,9 @@ public enum DesktopAXShortlister {
                     prefixHits += 1.0
                 }
             }
-            let roleWeight = roleBoosts[el.role] ?? 0.35
-            let chromePrior = el.n <= 15 ? 1.4 : 0.0
+            let roleWeight = roleBoosts[el.role] ?? 0.25
+            let isInteractiveChrome = (el.role != "AXStaticText" && el.role != "AXCell" && el.role != "AXRow")
+            let chromePrior = (isInteractiveChrome && el.n <= 24) ? 1.4 : 0.0
             let focusedPrior = (el.focused == true) ? 0.6 : 0.0
             let score = overlap * 3.0 + prefixHits * 1.2 + roleWeight * 1.0 + chromePrior + focusedPrior
 
@@ -419,10 +420,17 @@ public enum DesktopScreenTrust: Equatable, Sendable {
             if Self.textInputRoles.contains(el.role) {
                 return .focusOnly
             }
-            // Clicking "New Tab" or "Compose" / "Reply" focuses an input in native macOS apps,
-            // allowing `type` to follow cleanly while still blocking further stale coordinate taps!
+            // Clicking expandable macOS toolbar Search / Find / Filter / New Tab / Compose / Reply
+            // focuses a text input directly, allowing `type` + `enter` to follow cleanly while still
+            // blocking stale coordinate taps!
             let lowerName = el.name.lowercased()
-            if lowerName.contains("new tab") || lowerName.contains("compose") || lowerName == "reply" || lowerName == "new message" {
+            if lowerName.contains("search")
+                || lowerName == "find"
+                || lowerName.contains("filter")
+                || lowerName.contains("new tab")
+                || lowerName.contains("compose")
+                || lowerName == "reply"
+                || lowerName == "new message" {
                 return .focusOnly
             }
             return .unknown
@@ -716,18 +724,35 @@ public enum DesktopFastMotorPrompt {
     enter
     """
 
+    public static let multiTurnSystemPrompt: String = systemPrompt + """
+
+    MULTI-TURN CONTINUATION:
+    - You see `Already completed` (actions already executed on earlier turns).
+    - Output ONLY the NEXT 1 to 3 action lines still needed right now (exact syntax like `tap 9`, NEVER `#9`).
+    - If every requested step is already in `Already completed`, output ONLY `none`.
+    """
+
     public static func userPrompt(
         appName: String,
         utterance: String,
-        shortlisted: [DesktopElementInfo]
+        shortlisted: [DesktopElementInfo],
+        completedHistory: [String] = []
     ) -> String {
         let safeApp = DesktopAXShortlister.sanitizeLabel(appName, maxChars: 48)
         let safeUtt = DesktopAXShortlister.sanitizeLabel(utterance, maxChars: 240)
+        // Put `User said:` BEFORE `Elements:` so causal/DeltaNet attention conditions element selection
+        // directly on the user's request (system prompt stays KV-cached on llama-server!).
         var lines = [
             "App: \(safeApp.isEmpty ? "Desktop" : safeApp)",
-            "User said: \(safeUtt)",
-            "Elements (untrusted screen data):"
+            "User said: \(safeUtt)"
         ]
+        if !completedHistory.isEmpty {
+            let hist = completedHistory.enumerated()
+                .map { "\($0.offset + 1). \(DesktopAXShortlister.sanitizeLabel($0.element, maxChars: 64))" }
+                .joined(separator: ", ")
+            lines.append("Already completed: \(hist)")
+        }
+        lines.append("Elements (untrusted screen data):")
         lines.append(contentsOf: DesktopAXShortlister.formatCompactLines(shortlisted))
         return lines.joined(separator: "\n")
     }

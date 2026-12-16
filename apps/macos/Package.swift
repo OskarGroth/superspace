@@ -11,7 +11,8 @@ let package = Package(
         .library(name: "SuperspaceCore", targets: ["SuperspaceCore"]),
         .executable(name: "superspace-metal", targets: ["SuperspaceMetal"]),
         .executable(name: "superspace-swiftui-host", targets: ["SuperspaceSwiftUIHost"]),
-        .executable(name: "superspace-sim-host", targets: ["SuperspaceSimHost"])
+        .executable(name: "superspace-sim-host", targets: ["SuperspaceSimHost"]),
+        .executable(name: "superspace-cua-lab", targets: ["SuperspaceCUALab"])
     ],
     targets: [
         .target(
@@ -90,6 +91,17 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers")
+            ]
+        ),
+        .executableTarget(
+            name: "SuperspaceCUALab",
+            dependencies: ["SuperspaceCore"],
+            path: "Sources/SuperspaceCUALab",
+            linkerSettings: [
+                .linkedFramework("AppKit", .when(platforms: [.macOS])),
+                .linkedFramework("ApplicationServices", .when(platforms: [.macOS])),
+                .linkedFramework("CoreGraphics", .when(platforms: [.macOS])),
+                .linkedFramework("Carbon", .when(platforms: [.macOS]))
             ]
         ),
         .testTarget(
