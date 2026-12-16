@@ -22,6 +22,7 @@ import { fromStore } from '../adapter.ts';
 import { post, requestIds } from '../api.ts';
 import { backendLabel, MAIN_PROFILE, plainTitle } from '../format.ts';
 import { Settings, startOptions } from '../settings.tsx';
+import { openFlow } from '../state/flow.ts';
 import { defaultPermissionModeStore, nextPrimaryPermissionMode } from '../state/permissionPrefs.ts';
 import { setTheme, themeStore } from '../theme.ts';
 import { StatusDot } from '../StatusDot.tsx';
@@ -220,7 +221,7 @@ export function SummonBar(props: SummonBarProps) {
     });
     for (const p of sortedPlacements) {
       const art = artById.get(p.artifactId);
-      if (!art) continue;
+      if (!art || art.kind === 'mission') continue;
       const isThread = art.kind === 'thread';
       if (isThread && art.sessionId) placedSessions.add(art.sessionId);
       const s = isThread && art.sessionId ? sessById.get(art.sessionId) : undefined;
@@ -278,6 +279,17 @@ export function SummonBar(props: SummonBarProps) {
 
     // Commands / actions.
     const actions: PaletteItem[] = [
+      {
+        id: 'act:flow-work',
+        label: 'Flow · Work',
+        detail: 'Open Work ledger in Adaptive Flow',
+        badge: 'Work',
+        kind: 'action',
+        run: () => {
+          props.onClose();
+          openFlow('work');
+        },
+      },
       {
         id: 'act:agent',
         label: q ? `New agent: “${query().trim()}”` : 'New agent session…',

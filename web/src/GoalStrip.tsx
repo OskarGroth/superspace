@@ -4,8 +4,8 @@
 // 2. Reusable Goal creation form (`GoalCreateForm`) with optional human-authored check command and fluid
 //    blind reviewer selector (Off | Auto | Claude | Codex | Antigravity — zero hardcoded model roles).
 // 3. Live cross-model Council summary row when blind auditors exist for this thread.
-// 4. Unified Steps list (separate sources of truth: host mission_tasks if created for this thread,
-//    otherwise the backend's unified `session.checklist` across Claude, Codex, and Antigravity).
+// 4. Unified Steps list backed strictly by the backend's unified `session.checklist`
+//    across Claude, Codex, and Antigravity (zero legacy mission_tasks substitution).
 
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import type {
@@ -14,7 +14,6 @@ import type {
   GoalRecord,
   GoalVerifyChoice,
   LiveState,
-  MissionTask,
   QuotaSnapshot,
   SessionSummary,
 } from '../../shared/types.ts';
@@ -39,7 +38,8 @@ import {
 } from './state/goals.ts';
 import { quotaFor } from './state/quota.ts';
 import { select } from './state/route.ts';
-import { missionUpdates, sessions as sessionsState } from './state/sessions.ts';
+import { sessions as sessionsState } from './state/sessions.ts';
+import { openWorkDetailInFlow } from './state/work.ts';
 
 function statusBadgeText(goal: GoalRecord): string {
   switch (goal.status) {
@@ -214,12 +214,10 @@ export function GoalCreateForm(props: GoalCreateFormProps) {
 export function GoalStrip(props: { session: SessionSummary; live?: LiveState; onOpenSession?: (id: string) => void }) {
   const goals = fromStore(goalsStore);
   const feed = fromStore(sessionsState);
-  const missionTick = fromStore(missionUpdates);
 
   const [busy, setBusy] = createSignal(false);
   const [extendCooldown, setExtendCooldown] = createSignal(false);
   const [error, setError] = createSignal<string>();
-  const [threadTasks, setThreadTasks] = createSignal<MissionTask[]>([]);
   const [checkEditOpen, setCheckEditOpen] = createSignal(false);
   const [checkDraft, setCheckDraft] = createSignal('');
   let actionInFlight = false;
@@ -255,47 +253,14 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
     },
   );
 
-  // Hydrate thread-owned/created durable mission_tasks on session switch or mission SSE tick.
-  createEffect(
-    () => `${props.session.id}:${missionTick().seq}`,
-    () => {
-      const sid = props.session.id;
-      if (props.session.reviewOf) {
-        setThreadTasks([]);
-        return;
-      }
-      const ac = new AbortController();
-      void fetch('/api/missions', { cache: 'no-store', signal: ac.signal })
-        .then((r) => (r.ok ? (r.json() as Promise<{ tasks?: MissionTask[] }>) : undefined))
-        .then((snap) => {
-          if (ac.signal.aborted || !snap?.tasks) return;
-          const mine = snap.tasks.filter((t) => t.creatorSession === sid || t.ownerSession === sid);
-          setThreadTasks(mine);
-        })
-        .catch(() => {});
-      return () => ac.abort();
-    },
-  );
-
   // Blind auditors / council members targeting this thread.
   const auditors = createMemo(() => {
     const list = feed().sessions ?? [];
     return list.filter((s) => s.reviewOf === props.session.id && !s.archived);
   });
 
-  // Source priority (never merge two lists):
-  // 1. Durable host mission_tasks for this thread (when any are unfinished).
-  // 2. Otherwise backend's unified SessionSummary.checklist (Claude, Codex, or Antigravity).
-  const activeMissionTodos = createMemo<Todo[]>(() => {
-    const list = threadTasks();
-    if (!list.length || !list.some((t) => t.status !== 'done' && t.status !== 'canceled')) return [];
-    return list.map((t) => ({
-      content: t.title,
-      status: t.status === 'done' || t.status === 'canceled' ? 'completed' : t.status === 'in_progress' ? 'in_progress' : 'pending',
-    }));
-  });
-
-  const backendTodos = createMemo<Todo[]>(() => {
+  // Backend's unified SessionSummary.checklist across Claude, Codex, and Antigravity.
+  const todos = createMemo<Todo[]>(() => {
     const list = props.session.checklist ?? [];
     if (!list.length) return [];
     const hasIncomplete = list.some((c) => c.state !== 'done');
@@ -308,9 +273,7 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
     }));
   });
 
-  const usingMissionTasks = createMemo(() => activeMissionTodos().length > 0);
-  const todos = createMemo(() => (usingMissionTasks() ? activeMissionTodos() : backendTodos()));
-  const stepsStale = createMemo(() => !usingMissionTasks() && props.session.checklistMeta?.stale === true);
+  const stepsStale = createMemo(() => props.session.checklistMeta?.stale === true);
   const doingCount = createMemo(() => todos().filter((t) => t.status === 'in_progress').length);
   const doneCount = createMemo(() => todos().filter((t) => t.status === 'completed').length);
   const hasIncompleteSteps = createMemo(() => todos().some((t) => t.status !== 'completed'));
@@ -461,6 +424,18 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
                       </For>
                     </select>
                   </label>
+                </Show>
+                <Show when={g().workId}>
+                  {(wid) => (
+                    <button
+                      type="button"
+                      class="goal-btn"
+                      title="Open linked Work item in Flow"
+                      onClick={() => openWorkDetailInFlow(wid())}
+                    >
+                      Work ›
+                    </button>
+                  )}
                 </Show>
                 <Show when={g().activeAuditSessionId}>
                   {(aid) => (
@@ -667,7 +642,7 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
           </div>
         </Show>
 
-        {/* 3. Unified Steps hairline collapsible (Mission tasks OR backend checklist) */}
+        {/* 3. Unified Steps hairline collapsible (backend checklist) */}
         <Show when={todos().length > 0}>
           <Collapsible
             id={`tasks:${props.session.id}`}
@@ -675,7 +650,7 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
             open={hasIncompleteSteps()}
             label={
               <>
-                <span class="tool-name">{usingMissionTasks() ? 'Goal steps' : 'Steps'}</span>
+                <span class="tool-name">Steps</span>
                 <span class="tool-summary">{activeStepSummary()}</span>
               </>
             }

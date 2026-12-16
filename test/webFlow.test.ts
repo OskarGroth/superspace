@@ -1515,7 +1515,8 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
     expect(liveTsx).toContain('closeGoalSheet');
     expect(liveTsx).toContain('onCancel={() => closeGoalSheet()}');
 
-    // FlowSurface scopes Goal errors per goalId and keeps footer diff proof for non-open_diff Goals.
+    // FlowSurface scopes Goal errors per goalId, keeps footer diff proof for non-open_diff Goals,
+    // and presents Focus | Work mode cleanly.
     expect(flowTsx).toContain('classifyGoalFlowItem');
     expect(flowTsx).toContain('Open Diff');
     expect(flowTsx).toContain('Open Thread');
@@ -1523,6 +1524,8 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
     expect(flowTsx).toContain('+5 turns');
     expect(flowTsx).toContain('goalError()!.goalId === item().goalId');
     expect(flowTsx).toContain("actions.includes('open_diff')");
+    expect(flowTsx).toContain("setFlowDisplayMode('work')");
+    expect(flowTsx).toContain('<WorkSurface');
 
     // CSS hygiene: no ALL-CAPS title, 44px coarse targets for Goal controls, narrow wrapping in Flow cards.
     expect(liveCss).not.toMatch(/\.goal-sheet-title\s*\{[^}]*text-transform\s*:\s*uppercase/i);

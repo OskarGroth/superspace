@@ -59,7 +59,6 @@ import { TriageQueue } from './TriageQueue.tsx';
 import {
   ArtifactGlyph,
   artifactTitle,
-  type SurfaceMissionContext,
   type SurfaceWidgetContext,
 } from './ArtifactSurface.tsx';
 import { ContentBlurLayer } from './ContentBlurLayer.tsx';
@@ -74,6 +73,7 @@ import {
   restoreParkedSlot,
   sameSlotTarget,
   solveStageSlots,
+  stripLegacyMissionSlots,
   toggleSlotPin,
   toggleStackSlot,
 } from './layoutEngine.ts';
@@ -143,7 +143,6 @@ export interface OrbitalStageProps {
   onUpdateContent: (artifactId: string, content: string) => Promise<void>;
   onOpenSummon: (mode: 'search' | 'agent' | 'preview') => void;
   onOpenSettings: () => void;
-  missionCtx?: SurfaceMissionContext;
   widgetCtx?: SurfaceWidgetContext;
   viewport?: { w: number; h: number };
   workspaceState?: WorkspaceStateResponse;
@@ -252,7 +251,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
     const out: OrbitalItem[] = [];
     for (const p of props.placements) {
       const a = props.artifacts.get(p.artifactId);
-      if (!a || a.kind === 'diff') continue;
+      if (!a || a.kind === 'diff' || a.kind === 'mission') continue;
       const s = a.kind === 'thread' && a.sessionId ? props.sessions.get(a.sessionId) : undefined;
       out.push({ placement: p, artifact: a, session: s });
     }
@@ -347,9 +346,6 @@ export function OrbitalStage(props: OrbitalStageProps) {
     if (item.artifact.kind === 'thread' && item.artifact.sessionId) {
       return { id: baseId, kind: 'thread', sessionId: item.artifact.sessionId };
     }
-    if (item.artifact.kind === 'mission') {
-      return { id: 'mission', kind: 'mission', title: 'Mission Board', artifactId: item.artifact.id };
-    }
     if (item.artifact.kind === 'widget') {
       let widgetId: string | undefined;
       if (item.artifact.content) {
@@ -406,7 +402,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
    */
   const effectiveSlots = createMemo<WorkspaceSlot[]>(() => {
     const eid = ephemeralSessionId();
-    const specSlots = activeSpec().slots;
+    const specSlots = stripLegacyMissionSlots(activeSpec().slots).slots;
     if (eid && props.sessions.has(eid)) {
       const eph: WorkspaceSlot = { id: 'ephemeral-thread', kind: 'thread', sessionId: eid };
       if (specSlots.length <= 1) return [eph];
@@ -1206,6 +1202,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
             <FlowSurface
               sessions={props.sessions}
               artifacts={props.artifacts}
+              spaceId={props.activeSpaceId}
               now={props.now}
               connected={props.connected}
               snapshotSeq={props.snapshotSeq ?? 0}
@@ -1369,7 +1366,6 @@ export function OrbitalStage(props: OrbitalStageProps) {
               sessions={props.sessions}
               placements={props.placements}
               now={props.now}
-              missionCtx={props.missionCtx}
               widgetCtx={props.widgetCtx}
               fallbackSessionId={diffSessionId()}
               onSelectSession={focusSession}
@@ -1397,7 +1393,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
         artifacts={stageArtifacts()}
         sessions={props.sessions}
         now={props.now}
-        missionCtx={props.missionCtx}
+        spaceId={props.activeSpaceId}
         widgetCtx={props.widgetCtx}
         fallbackSessionId={diffSessionId()}
         targetSessionId={props.targetSessionId}

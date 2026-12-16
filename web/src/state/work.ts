@@ -1,0 +1,1110 @@
+// Plain-TypeScript Work Ledger state store, pure grouping/selection helpers, and API actions.
+// Zero Solid dependencies — components read through `fromStore(workStore)` and derive with `createMemo`.
+//
+// Invariants:
+// - Selection & keyboard stepping track stable `FlowWorkItem.id` (NEVER list index).
+// - Every mutating API call attaches a stable `operationId` (or `clientId` for Goal launches) and `expectedRevision`.
+// - Every Goal launch forwards the user's configured `permissionMode` (never escalating above user defaults).
+// - Errors and stale notices are strictly scoped by `workId` so delayed failures never bleed across items.
+// - Monotonic `fetchWorkSeq` discards out-of-order `GET /api/work` responses so stale snapshots never overwrite newer state.
+// - HTTP 409 conflicts auto-refresh `/api/flow` and `/api/work`; revision conflicts show a calm refresh notice
+//   while domain 409s surface the real host error message.
+// - Open sub-items under completed/hidden parents are promoted to top-level visibility (matching host `server/flow.ts`).
+// - Running background work items collapse cleanly by default (`collapseRunningWork`).
+
+import type {
+  FlowProofRef,
+  FlowUnlinkedSession,
+  FlowWorkDerivedState,
+  FlowWorkItem,
+  FlowWorkProof,
+  SessionSummary,
+} from '../../../shared/types.ts';
+import {
+  ApiError,
+  fetchWorkItemsApi,
+  patchWorkItem,
+  postArchiveWorkItem,
+  postPromoteSessionToWork,
+  postWorkItem,
+  postWorkItemGoal,
+  type CreateWorkItemRequest,
+  type CreateWorkItemResponse,
+  type FetchWorkItemsOptions,
+  type LaunchWorkGoalRequest,
+  type LaunchWorkGoalResponse,
+  type PromoteSessionRequest,
+  type UpdateWorkItemPatch,
+  type WorkItemMutationResponse,
+  type WorkListResponse,
+} from '../api.ts';
+import { openFlow, refreshFlow } from './flow.ts';
+import { pairingGeneration, unpaired } from './key.ts';
+import { getHydratedDefaultPermissionMode } from './permissionPrefs.ts';
+import { Store } from './store.ts';
+
+export type WorkGroupBy = 'status' | 'project';
+
+export type WorkStatusBucketKey = 'needs_you' | 'review' | 'blocked' | 'active' | 'pending' | 'done';
+
+export interface WorkGroup {
+  key: string;
+  label: string;
+  tone: 'amber' | 'neutral';
+  items: FlowWorkItem[];
+}
+
+export interface CollapsedRunningWork {
+  main: FlowWorkItem[];
+  running: FlowWorkItem[];
+  runningCount: number;
+}
+
+export interface GroupedWorkResult {
+  groups: WorkGroup[];
+  runningItems: FlowWorkItem[];
+  runningCount: number;
+}
+
+export interface WorkTrailingSignal {
+  label: string;
+  tone: 'amber' | 'verified' | 'muted';
+}
+
+export interface UnlandedWorktreeTarget {
+  sessionId: string;
+  worktreePath: string;
+  label: string;
+  working: boolean;
+  /** True when this worktree has an earlier landing receipt (kept selectable when HEAD advances past it). */
+  previouslyLanded?: boolean;
+}
+
+export type WorkGoalLaunchMode = 'worktree' | 'existing_thread' | null;
+
+export interface WorkDetailActions {
+  canLandToBranch: boolean;
+  /** True when either a worktree Goal launch or an existing-thread Goal launch is available. */
+  canRunAsGoal: boolean;
+  /** True ONLY when the work item is unclaimed (no active delegate) and eligible for a fresh worktree Goal. */
+  canRunAsGoalInWorktree: boolean;
+  /** True when the work item already has a delegate/session and can start a Goal directly on that thread. */
+  canStartGoalOnThread: boolean;
+  goalLaunchMode: WorkGoalLaunchMode;
+  canMarkDone: boolean;
+  canReopen: boolean;
+  canSnooze: boolean;
+  canUnsnooze: boolean;
+  canArchive: boolean;
+  canResumeGoal: boolean;
+  canContinueGoal5: boolean;
+  canOpenThread: boolean;
+  showBlockersSection: boolean;
+}
+
+export interface WorkScopedMessage {
+  /** Target work item id, or `null` for list-level errors/notices. */
+  workId: string | null;
+  message: string;
+}
+
+export interface WorkState {
+  groupBy: WorkGroupBy;
+  showDone: boolean;
+  /** Collapsed by default so background agents stay calm and out of the way. */
+  runningExpanded: boolean;
+  /** Collapsed by default for unlinked casual sessions footer. */
+  unlinkedExpanded: boolean;
+  /** Stable `FlowWorkItem.id` focused by J/K keyboard cursor (never list index). */
+  selectedWorkId: string | null;
+  /** Stable `FlowWorkItem.id` currently open in `WorkDetail`, or `null` for list view. */
+  openWorkId: string | null;
+  /** Latest explicit `GET /api/work` response (used when `showDone` is toggled or explicitly fetched). */
+  workItems: FlowWorkItem[] | null;
+  unlinkedActiveSessions: FlowUnlinkedSession[] | null;
+  runningWorkCount: number | null;
+  loading: boolean;
+  busyByWorkId: Record<string, boolean>;
+  error: WorkScopedMessage | null;
+  staleNotice: WorkScopedMessage | null;
+}
+
+export function initialWorkState(): WorkState {
+  return {
+    groupBy: 'status',
+    showDone: false,
+    runningExpanded: false,
+    unlinkedExpanded: false,
+    selectedWorkId: null,
+    openWorkId: null,
+    workItems: null,
+    unlinkedActiveSessions: null,
+    runningWorkCount: null,
+    loading: false,
+    busyByWorkId: {},
+    error: null,
+    staleNotice: null,
+  };
+}
+
+export function makeWorkOperationId(prefix = 'work-op'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Returns the scoped error message for `workId` (or list-level `null`), preventing cross-item bleed. */
+export function workErrorFor(state: WorkState, workId: string | null): string | null {
+  if (!state.error) return null;
+  return state.error.workId === workId ? state.error.message : null;
+}
+
+/** Returns the scoped stale-revision notice for `workId` (or list-level `null`), preventing cross-item bleed. */
+export function workStaleNoticeFor(state: WorkState, workId: string | null): string | null {
+  if (!state.staleNotice) return null;
+  return state.staleNotice.workId === workId ? state.staleNotice.message : null;
+}
+
+// ---- Pure Grouping, Filtering, Selection & Action Helpers ------------------------------
+
+function isTerminalWorkStatus(item: FlowWorkItem): boolean {
+  return item.status === 'done' || item.status === 'canceled';
+}
+
+/**
+ * Filters a Work Ledger tree for visibility (`showDone` hides `done`/`canceled` and always hides archived).
+ * When a parent is hidden (e.g. completed or archived) but still has visible open sub-items,
+ * promotes those open sub-items to top-level visibility (preserving `parentId`, matching `server/flow.ts`).
+ */
+function filterWorkTree(items: readonly FlowWorkItem[], showDone: boolean): FlowWorkItem[] {
+  const out: FlowWorkItem[] = [];
+  for (const item of items) {
+    const visibleSubs = item.subItems.filter(
+      (sub) => sub.archivedAt == null && (showDone || !isTerminalWorkStatus(sub)),
+    );
+    const parentHidden = item.archivedAt != null || (!showDone && isTerminalWorkStatus(item));
+    if (parentHidden) {
+      for (const sub of visibleSubs) {
+        out.push(sub);
+      }
+      continue;
+    }
+    out.push(visibleSubs.length === item.subItems.length ? item : { ...item, subItems: visibleSubs });
+  }
+  return out;
+}
+
+/** True when a work item is quietly running in the background (working, zero runtime needs-you, non-terminal). */
+export function isBackgroundRunningWork(item: FlowWorkItem): boolean {
+  if (isTerminalWorkStatus(item) || item.archivedAt != null) return false;
+  if (item.needsYouCount > 0 || item.derivedState === 'needs_you') return false;
+  return item.derivedState === 'working';
+}
+
+/**
+ * Separates quietly running background work items into a dedicated collapsible band so the
+ * main Work list stays calm and focused on decisions, reviews, blockers, and queued work.
+ */
+export function collapseRunningWork(items: readonly FlowWorkItem[]): CollapsedRunningWork {
+  const main: FlowWorkItem[] = [];
+  const running: FlowWorkItem[] = [];
+  for (const item of items) {
+    if (isBackgroundRunningWork(item)) {
+      running.push(item);
+    } else {
+      main.push(item);
+    }
+  }
+  return {
+    main,
+    running,
+    runningCount: running.length,
+  };
+}
+
+const STATUS_GROUP_META: ReadonlyArray<{
+  key: WorkStatusBucketKey;
+  label: string;
+  tone: 'amber' | 'neutral';
+}> = [
+  { key: 'needs_you', label: 'Needs you', tone: 'amber' },
+  { key: 'review', label: 'Ready for review', tone: 'neutral' },
+  { key: 'blocked', label: 'Blocked', tone: 'amber' },
+  { key: 'active', label: 'In progress', tone: 'neutral' },
+  { key: 'pending', label: 'Pending', tone: 'neutral' },
+  { key: 'done', label: 'Done', tone: 'neutral' },
+];
+
+function bucketForDerivedState(state: FlowWorkDerivedState): WorkStatusBucketKey {
+  switch (state) {
+    case 'needs_you':
+      return 'needs_you';
+    case 'review':
+      return 'review';
+    case 'blocked':
+      return 'blocked';
+    case 'working':
+    case 'active':
+      return 'active';
+    case 'pending':
+      return 'pending';
+    case 'done':
+    case 'canceled':
+      return 'done';
+  }
+}
+
+/**
+ * Groups `FlowWorkItem[]` by `status` or `project`, optionally collapsing quietly running items
+ * into `runningItems` and hiding terminal (`done`/`canceled`) items unless `showDone` is true
+ * (while promoting any still-open sub-items of completed parents to top-level visibility).
+ */
+export function groupWorkItems(
+  items: readonly FlowWorkItem[],
+  opts: { groupBy: WorkGroupBy; showDone: boolean; collapseRunning?: boolean },
+): GroupedWorkResult {
+  const filtered = filterWorkTree(items, opts.showDone);
+  const { main, running, runningCount } =
+    opts.collapseRunning === false
+      ? { main: filtered, running: [] as FlowWorkItem[], runningCount: 0 }
+      : collapseRunningWork(filtered);
+
+  if (opts.groupBy === 'project') {
+    const byProject = new Map<string, FlowWorkItem[]>();
+    for (const item of main) {
+      const name = item.projectName?.trim() || 'Workspace';
+      const list = byProject.get(name) ?? [];
+      list.push(item);
+      byProject.set(name, list);
+    }
+    const sortedNames = Array.from(byProject.keys()).sort((a, b) => a.localeCompare(b));
+    const groups: WorkGroup[] = sortedNames.map((name) => {
+      const list = byProject.get(name)!;
+      const hasAttention = list.some((i) => i.derivedState === 'needs_you' || i.needsYouCount > 0);
+      return {
+        key: `project:${name}`,
+        label: name,
+        tone: hasAttention ? 'amber' : 'neutral',
+        items: list,
+      };
+    });
+    return { groups, runningItems: running, runningCount };
+  }
+
+  const buckets = new Map<WorkStatusBucketKey, FlowWorkItem[]>();
+  for (const item of main) {
+    const key = bucketForDerivedState(item.derivedState);
+    const list = buckets.get(key) ?? [];
+    list.push(item);
+    buckets.set(key, list);
+  }
+
+  const groups: WorkGroup[] = [];
+  for (const meta of STATUS_GROUP_META) {
+    const list = buckets.get(meta.key);
+    if (!list || list.length === 0) continue;
+    groups.push({
+      key: `status:${meta.key}`,
+      label: meta.label,
+      tone: meta.tone,
+      items: list,
+    });
+  }
+
+  return { groups, runningItems: running, runningCount };
+}
+
+/** Flattens visible top-level and 1-level nested sub-items into an ordered stable-ID list for J/K navigation. */
+export function flattenVisibleWorkIds(
+  groups: readonly WorkGroup[],
+  runningItems: readonly FlowWorkItem[],
+  runningExpanded: boolean,
+): string[] {
+  const ids: string[] = [];
+  const pushWithSubs = (item: FlowWorkItem) => {
+    ids.push(item.id);
+    for (const sub of item.subItems) {
+      ids.push(sub.id);
+    }
+  };
+  for (const group of groups) {
+    for (const item of group.items) {
+      pushWithSubs(item);
+    }
+  }
+  if (runningExpanded) {
+    for (const item of runningItems) {
+      pushWithSubs(item);
+    }
+  }
+  return ids;
+}
+
+/** Pure stable-ID stepping for J (`+1`) / K (`-1`) navigation across visible work items. */
+export function stepWorkItemId(
+  visibleIds: readonly string[],
+  currentId: string | null,
+  delta: 1 | -1,
+): string | null {
+  if (visibleIds.length === 0) return null;
+  if (!currentId) {
+    return delta === 1 ? visibleIds[0]! : visibleIds[visibleIds.length - 1]!;
+  }
+  const idx = visibleIds.indexOf(currentId);
+  if (idx < 0) {
+    return delta === 1 ? visibleIds[0]! : visibleIds[visibleIds.length - 1]!;
+  }
+  const nextIdx = idx + delta;
+  if (nextIdx < 0) return visibleIds[0]!;
+  if (nextIdx >= visibleIds.length) return visibleIds[visibleIds.length - 1]!;
+  return visibleIds[nextIdx]!;
+}
+
+/** Resolves stable keyboard cursor after list changes without jumping arbitrarily. */
+export function resolveSelectedWorkId(
+  prevSelectedId: string | null,
+  visibleIds: readonly string[],
+): string | null {
+  if (visibleIds.length === 0) return null;
+  if (prevSelectedId && visibleIds.includes(prevSelectedId)) return prevSelectedId;
+  return visibleIds[0]!;
+}
+
+/** Finds a `FlowWorkItem` by stable id across top-level items and nested 1-level `subItems`. */
+export function findWorkItemById(
+  items: readonly FlowWorkItem[],
+  workId: string | null,
+): FlowWorkItem | undefined {
+  if (!workId) return undefined;
+  for (const item of items) {
+    if (item.id === workId) return item;
+    for (const sub of item.subItems) {
+      if (sub.id === workId) return sub;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Returns at most ONE quiet trailing signal for a Work row.
+ * Warm amber is reserved strictly for host-owned waiting / blocked states.
+ */
+export function trailingWorkSignal(item: FlowWorkItem, now = Date.now()): WorkTrailingSignal | null {
+  if (item.needsYouCount > 0 || item.derivedState === 'needs_you') {
+    return { label: 'Waiting', tone: 'amber' };
+  }
+  if (item.goalStatus === 'verifying') {
+    return { label: 'Checking', tone: 'muted' };
+  }
+  if (item.verified === true) {
+    return { label: 'Verified', tone: 'verified' };
+  }
+  if (item.derivedState === 'blocked') {
+    return { label: 'Blocked', tone: 'amber' };
+  }
+  if (item.snoozedUntil !== undefined && item.snoozedUntil > now) {
+    return { label: 'Snoozed', tone: 'muted' };
+  }
+  if (item.proofs.length > 0) {
+    return {
+      label: item.proofs.length === 1 ? '1 proof' : `${item.proofs.length} proofs`,
+      tone: 'muted',
+    };
+  }
+  if (item.derivedState === 'working') {
+    return { label: 'Running', tone: 'muted' };
+  }
+  if (item.stale) {
+    return { label: 'Stale', tone: 'muted' };
+  }
+  if (item.status === 'done') {
+    return { label: 'Done', tone: 'muted' };
+  }
+  if (item.status === 'canceled') {
+    return { label: 'Canceled', tone: 'muted' };
+  }
+  return null;
+}
+
+/** Converts a typed `FlowWorkProof` into a `FlowProofRef` for peek/open actions when inspectable. */
+export function workProofToFlowProofRef(proof: FlowWorkProof, fallbackSessionId?: string): FlowProofRef | undefined {
+  const sid = proof.sessionId ?? fallbackSessionId ?? '';
+  if (proof.kind === 'uncommittedChanges' || proof.kind === 'commits') {
+    if (!sid && !proof.artifactId) return undefined;
+    return {
+      kind: 'diffs',
+      label: proof.label,
+      sessionId: sid,
+      ...(proof.artifactId ? { artifactId: proof.artifactId } : {}),
+      ...(proof.artifactKind ? { artifactKind: proof.artifactKind } : {}),
+    };
+  }
+  if (proof.kind === 'preview') {
+    if (!proof.artifactId && !sid) return undefined;
+    return {
+      kind: 'preview',
+      label: proof.label,
+      sessionId: sid,
+      ...(proof.artifactId ? { artifactId: proof.artifactId } : {}),
+      ...(proof.artifactKind ? { artifactKind: proof.artifactKind } : {}),
+      ...(proof.port !== undefined ? { port: proof.port } : {}),
+    };
+  }
+  if (proof.kind === 'artifact' && proof.artifactId) {
+    return {
+      kind: 'artifact',
+      label: proof.label,
+      sessionId: sid,
+      artifactId: proof.artifactId,
+      ...(proof.artifactKind ? { artifactKind: proof.artifactKind } : {}),
+    };
+  }
+  return undefined;
+}
+
+/** Resolves the primary inspectable proof for `Space` Peek Proof on a work item. */
+export function resolvePrimaryWorkProofRef(item: FlowWorkItem): FlowProofRef | undefined {
+  if (item.proof) return item.proof;
+  for (const p of item.proofs) {
+    const ref = workProofToFlowProofRef(p, item.sessionId);
+    if (ref) return ref;
+  }
+  if (item.sessionId) {
+    return { kind: 'diffs', label: 'Changes', sessionId: item.sessionId };
+  }
+  return undefined;
+}
+
+function normalizePath(raw: string): string {
+  return raw.replace(/\/+$/, '');
+}
+
+function pathMatchesWorktree(cwd: string, wtPath: string): boolean {
+  const normCwd = normalizePath(cwd);
+  const normWt = normalizePath(wtPath);
+  if (!normCwd || !normWt) return false;
+  return normCwd === normWt || normCwd.startsWith(`${normWt}/`);
+}
+
+function worktreeShortLabel(wtPath: string, fallbackTitle?: string): string {
+  const clean = normalizePath(wtPath);
+  const tail = clean.split('/').pop();
+  if (fallbackTitle && tail) return `${fallbackTitle} (${tail})`;
+  return fallbackTitle || tail || wtPath;
+}
+
+const WORKTREE_PATH_MARKER = '/.superspace/worktrees/';
+
+function isMainCheckoutSession(s: SessionSummary): boolean {
+  if (!s.project?.path || !s.cwd) return false;
+  return normalizePath(s.cwd) === normalizePath(s.project.path);
+}
+
+/**
+ * Resolves the actual session(s) owning unlanded builder worktree(s) for `Land to Branch`:
+ * - Excludes (and NEVER recurses through) descendant sessions owned by unrelated work items.
+ * - Never permanently excludes a builder worktree just because it has an earlier `outcome`
+ *   landing receipt (its HEAD may have advanced past that receipt — matching `server/flow.ts`).
+ * - Prioritizes never-landed builder worktrees ahead of previously-landed builder worktrees.
+ * - Never falls back to a main-checkout session when linked worktrees exist or `cwd === project.path`.
+ */
+export function resolveUnlandedWorktreeTargets(
+  item: FlowWorkItem,
+  sessions?: ReadonlyMap<string, SessionSummary>,
+  allWorkItems?: readonly FlowWorkItem[],
+): UnlandedWorktreeTarget[] {
+  if (!item.hasUnlandedWorktree) return [];
+
+  // Build explicit session ownership map across all known work items so downward traversal
+  // never spills into an unrelated work item's sessions (mirrors `server/flow.ts`).
+  const explicitOwnersBySession = new Map<string, Set<string>>();
+  const workParentById = new Map<string, string | undefined>();
+  const registerWorkOwnership = (w: FlowWorkItem) => {
+    workParentById.set(w.id, w.parentId);
+    if (w.archivedAt != null) return;
+    const mark = (sid: string | undefined) => {
+      if (!sid) return;
+      let set = explicitOwnersBySession.get(sid);
+      if (!set) {
+        set = new Set<string>();
+        explicitOwnersBySession.set(sid, set);
+      }
+      set.add(w.id);
+    };
+    mark(w.delegateThread);
+    mark(w.sessionId);
+    for (const l of w.links) {
+      if (l.kind === 'thread' && l.target) mark(l.target);
+    }
+    for (const sub of w.subItems) {
+      registerWorkOwnership(sub);
+    }
+  };
+  if (allWorkItems) {
+    for (const w of allWorkItems) registerWorkOwnership(w);
+  }
+  registerWorkOwnership(item);
+
+  const isOwnedByOtherWork = (sid: string): boolean => {
+    const owners = explicitOwnersBySession.get(sid);
+    if (!owners || owners.size === 0) return false;
+    for (const ownerId of owners) {
+      if (ownerId === item.id || workParentById.get(ownerId) === item.id) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const outcomeReceiptRoots = new Set<string>();
+  const builderWorktrees: string[] = [];
+  const linkedSessionIds = new Set<string>();
+
+  if (item.sessionId) linkedSessionIds.add(item.sessionId);
+  if (item.delegateThread) linkedSessionIds.add(item.delegateThread);
+  for (const link of item.links) {
+    if (link.kind === 'thread' && link.target) linkedSessionIds.add(link.target);
+    if (link.kind === 'worktree' && link.target) {
+      const norm = normalizePath(link.target);
+      if (link.role === 'outcome' && link.version) {
+        outcomeReceiptRoots.add(norm);
+      } else if (link.role !== 'outcome' && !builderWorktrees.includes(norm)) {
+        builderWorktrees.push(norm);
+      }
+    }
+  }
+  if (item.worktreePath) {
+    const norm = normalizePath(item.worktreePath);
+    if (!builderWorktrees.includes(norm)) {
+      builderWorktrees.push(norm);
+    }
+  }
+
+  // Include direct descendant worker sessions ONLY when they are NOT explicitly owned by another
+  // unrelated work item (never recurse through sessions owned by another work item!).
+  if (sessions) {
+    const childrenByParent = new Map<string, SessionSummary[]>();
+    for (const s of sessions.values()) {
+      if (s.archived || !s.parent) continue;
+      const list = childrenByParent.get(s.parent) ?? [];
+      list.push(s);
+      childrenByParent.set(s.parent, list);
+    }
+    const queue = Array.from(linkedSessionIds);
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const child of childrenByParent.get(cur) ?? []) {
+        if (linkedSessionIds.has(child.id)) continue;
+        if (isOwnedByOtherWork(child.id)) continue;
+        linkedSessionIds.add(child.id);
+        queue.push(child.id);
+      }
+    }
+  }
+
+  const candidateSessions: SessionSummary[] = [];
+  if (sessions) {
+    for (const sid of linkedSessionIds) {
+      const s = sessions.get(sid);
+      if (s && !s.archived) candidateSessions.push(s);
+    }
+  }
+
+  const freshTargets: UnlandedWorktreeTarget[] = [];
+  const previouslyLandedTargets: UnlandedWorktreeTarget[] = [];
+  const seenSessions = new Set<string>();
+  const pushTarget = (t: UnlandedWorktreeTarget) => {
+    if (!t.sessionId || seenSessions.has(t.sessionId)) return;
+    seenSessions.add(t.sessionId);
+    if (t.previouslyLanded) previouslyLandedTargets.push(t);
+    else freshTargets.push(t);
+  };
+
+  // 1. Match each builder worktree link to its actual session by `cwd`.
+  //    Keep builder worktrees that also have an earlier outcome receipt (HEAD may have advanced),
+  //    ordered strictly behind never-landed builder worktrees.
+  for (const wt of builderWorktrees) {
+    const match = candidateSessions.find((s) => pathMatchesWorktree(s.cwd, wt));
+    if (match) {
+      const hasPriorReceipt = outcomeReceiptRoots.has(wt);
+      pushTarget({
+        sessionId: match.id,
+        worktreePath: wt,
+        label: worktreeShortLabel(wt, match.title),
+        working: match.status === 'working',
+        ...(hasPriorReceipt ? { previouslyLanded: true } : {}),
+      });
+    }
+  }
+
+  // 2. Also detect any linked session running in a `.superspace/worktrees/` (or non-main linked)
+  //    checkout not already matched above, while skipping sessions owned by unrelated work items.
+  for (const s of candidateSessions) {
+    if (seenSessions.has(s.id)) continue;
+    if (isOwnedByOtherWork(s.id)) continue;
+    const normCwd = normalizePath(s.cwd);
+    const isManagedWt = normCwd.includes(WORKTREE_PATH_MARKER);
+    const matchesKnownOutcome = Array.from(outcomeReceiptRoots).some((lr) => pathMatchesWorktree(normCwd, lr));
+    if (!isManagedWt && !matchesKnownOutcome) continue;
+    pushTarget({
+      sessionId: s.id,
+      worktreePath: normCwd,
+      label: worktreeShortLabel(normCwd, s.title),
+      working: s.status === 'working',
+      ...(matchesKnownOutcome ? { previouslyLanded: true } : {}),
+    });
+  }
+
+  // Prefer never-landed builder worktrees; include previously-landed builder worktrees when they
+  // have an explicit builder link OR when no fresh worktrees exist (so advanced-HEAD worktrees are
+  // never permanently locked out!).
+  const combined: UnlandedWorktreeTarget[] = [...freshTargets];
+  for (const t of previouslyLandedTargets) {
+    const isExplicitBuilder = builderWorktrees.some((wt) => pathMatchesWorktree(t.worktreePath, wt));
+    if (freshTargets.length === 0 || isExplicitBuilder) {
+      combined.push(t);
+    }
+  }
+
+  // 3. Fallback when `sessions` wasn't supplied, or when the primary session exists, is NOT archived,
+  //    and is not confirmed to be in the main checkout (`cwd === project.path`).
+  //    NEVER synthesize a target for a missing or archived session when `sessions` is provided!
+  if (combined.length === 0 && item.sessionId) {
+    if (sessions !== undefined) {
+      const primary = sessions.get(item.sessionId);
+      if (primary && !primary.archived) {
+        const primaryIsConfirmedMainCheckout = Boolean(
+          isMainCheckoutSession(primary) &&
+            !builderWorktrees.some((wt) => pathMatchesWorktree(primary.cwd, wt)),
+        );
+        const primaryIsExplicitlyNonWorktree = Boolean(
+          primaryIsConfirmedMainCheckout ||
+            (builderWorktrees.length > 0 &&
+              !builderWorktrees.some((wt) => pathMatchesWorktree(primary.cwd, wt)) &&
+              !normalizePath(primary.cwd).includes(WORKTREE_PATH_MARKER)),
+        );
+        if (!primaryIsExplicitlyNonWorktree) {
+          const wtPath = builderWorktrees[0] ?? item.worktreePath ?? primary.cwd;
+          combined.push({
+            sessionId: item.sessionId,
+            worktreePath: wtPath,
+            label: worktreeShortLabel(wtPath, primary.title),
+            working: primary.status === 'working',
+          });
+        }
+      }
+    } else {
+      const wtPath = builderWorktrees[0] ?? item.worktreePath ?? '';
+      combined.push({
+        sessionId: item.sessionId,
+        worktreePath: wtPath,
+        label: worktreeShortLabel(wtPath),
+        working: item.working,
+      });
+    }
+  }
+
+  return combined;
+}
+
+/** Computes explicit action availability for `WorkDetail` (mutations live strictly in WorkDetail, never on list rows). */
+export function getWorkDetailActions(
+  item: FlowWorkItem,
+  now = Date.now(),
+  sessions?: ReadonlyMap<string, SessionSummary>,
+  allWorkItems?: readonly FlowWorkItem[],
+): WorkDetailActions {
+  const archived = item.archivedAt != null;
+  const terminal = isTerminalWorkStatus(item);
+  const isSnoozed = item.snoozedUntil !== undefined && item.snoozedUntil > now;
+  const hasOpenGoal = Boolean(
+    item.goalId && item.goalStatus !== 'met' && item.goalStatus !== 'stopped',
+  );
+
+  // Server `reserveForLaunch` rejects fresh worktree launches with 409 when the item already has
+  // an active delegate thread (e.g. promoted sessions). Offer `Start Goal` on that existing thread instead!
+  const hasActiveDelegate = Boolean(
+    item.delegateThread &&
+      (item.status === 'active' || item.status === 'review' || item.status === 'blocked'),
+  );
+  const existingThreadId = item.sessionId ?? item.delegateThread;
+  const canStartGoalOnThread = Boolean(
+    !archived && !terminal && !hasOpenGoal && hasActiveDelegate && existingThreadId,
+  );
+  const canRunAsGoalInWorktree = Boolean(
+    !archived && !terminal && !hasOpenGoal && !hasActiveDelegate,
+  );
+  const goalLaunchMode: WorkGoalLaunchMode = canRunAsGoalInWorktree
+    ? 'worktree'
+    : canStartGoalOnThread
+      ? 'existing_thread'
+      : null;
+
+  const landTargets = resolveUnlandedWorktreeTargets(item, sessions, allWorkItems);
+  const hasReadyLandTarget =
+    sessions !== undefined
+      ? landTargets.some((t) => !t.working)
+      : Boolean(item.hasUnlandedWorktree && item.sessionId && !item.working);
+
+  return {
+    canLandToBranch: Boolean(!archived && item.status !== 'canceled' && hasReadyLandTarget),
+    canRunAsGoal: canRunAsGoalInWorktree || canStartGoalOnThread,
+    canRunAsGoalInWorktree,
+    canStartGoalOnThread,
+    goalLaunchMode,
+    canMarkDone: Boolean(!archived && !terminal),
+    canReopen: Boolean(!archived && terminal),
+    canSnooze: Boolean(!archived && !terminal && !isSnoozed),
+    canUnsnooze: Boolean(!archived && isSnoozed),
+    canArchive: !archived,
+    canResumeGoal: Boolean(
+      !archived &&
+        item.goalId &&
+        (item.goalStatus === 'paused' || item.goalStatus === 'needs_human'),
+    ),
+    canContinueGoal5: Boolean(
+      !archived &&
+        item.goalId &&
+        (item.goalStatus === 'exhausted' || item.goalStatus === 'paused' || item.goalStatus === 'needs_human'),
+    ),
+    canOpenThread: Boolean(item.sessionId),
+    showBlockersSection: Boolean(
+      item.needsYouCount > 0 ||
+        item.derivedState === 'blocked' ||
+        Boolean(item.blockedNote) ||
+        item.goalStatus === 'needs_human' ||
+        item.goalStatus === 'paused' ||
+        item.goalStatus === 'exhausted',
+    ),
+  };
+}
+
+// ---- Live Work Store & API Actions -----------------------------------------------------
+
+export const workStore = new Store<WorkState>(initialWorkState());
+
+let workHostGeneration = 0;
+let fetchWorkSeq = 0;
+
+export function invalidateWorkHostContext(): void {
+  workHostGeneration += 1;
+  fetchWorkSeq += 1;
+  workStore.set(initialWorkState());
+}
+
+pairingGeneration.subscribe(() => {
+  invalidateWorkHostContext();
+});
+
+unpaired.subscribe(() => {
+  if (unpaired.get()) {
+    invalidateWorkHostContext();
+  }
+});
+
+export function setWorkGroupBy(groupBy: WorkGroupBy): void {
+  workStore.update((cur) => (cur.groupBy === groupBy ? cur : { ...cur, groupBy }));
+}
+
+export function setWorkShowDone(showDone: boolean): void {
+  workStore.update((cur) => (cur.showDone === showDone ? cur : { ...cur, showDone }));
+}
+
+export function toggleWorkShowDone(): void {
+  setWorkShowDone(!workStore.get().showDone);
+}
+
+export function setWorkRunningExpanded(runningExpanded: boolean): void {
+  workStore.update((cur) => (cur.runningExpanded === runningExpanded ? cur : { ...cur, runningExpanded }));
+}
+
+export function toggleWorkRunningExpanded(): void {
+  setWorkRunningExpanded(!workStore.get().runningExpanded);
+}
+
+export function setWorkUnlinkedExpanded(unlinkedExpanded: boolean): void {
+  workStore.update((cur) => (cur.unlinkedExpanded === unlinkedExpanded ? cur : { ...cur, unlinkedExpanded }));
+}
+
+export function toggleWorkUnlinkedExpanded(): void {
+  setWorkUnlinkedExpanded(!workStore.get().unlinkedExpanded);
+}
+
+export function selectWorkItem(workId: string | null): void {
+  workStore.update((cur) => (cur.selectedWorkId === workId ? cur : { ...cur, selectedWorkId: workId }));
+}
+
+export function openWorkItemDetail(workId: string): void {
+  workStore.update((cur) => ({
+    ...cur,
+    selectedWorkId: workId,
+    openWorkId: workId,
+    error: cur.error && cur.error.workId !== workId ? cur.error : null,
+    staleNotice: cur.staleNotice && cur.staleNotice.workId !== workId ? cur.staleNotice : null,
+  }));
+}
+
+export function closeWorkItemDetail(): void {
+  workStore.update((cur) =>
+    cur.openWorkId === null
+      ? cur
+      : {
+          ...cur,
+          openWorkId: null,
+          error: cur.error?.workId === cur.openWorkId ? null : cur.error,
+          staleNotice: cur.staleNotice?.workId === cur.openWorkId ? null : cur.staleNotice,
+        },
+  );
+}
+
+/** Opens Adaptive Flow directly on `WorkDetail` for a given `workId` (e.g., from `GoalStrip`). */
+export function openWorkDetailInFlow(workId: string): void {
+  openWorkItemDetail(workId);
+  openFlow('work');
+}
+
+export function dismissWorkNotice(workId?: string | null): void {
+  workStore.update((cur) => {
+    const clearErr = workId === undefined || cur.error?.workId === workId;
+    const clearStale = workId === undefined || cur.staleNotice?.workId === workId;
+    if ((!cur.error || !clearErr) && (!cur.staleNotice || !clearStale)) return cur;
+    return {
+      ...cur,
+      error: clearErr ? null : cur.error,
+      staleNotice: clearStale ? null : cur.staleNotice,
+    };
+  });
+}
+
+function clearMessagesForWork(workId: string | null): void {
+  workStore.update((cur) => {
+    const nextError = cur.error?.workId === workId ? null : cur.error;
+    const nextStale = cur.staleNotice?.workId === workId ? null : cur.staleNotice;
+    if (nextError === cur.error && nextStale === cur.staleNotice) return cur;
+    return { ...cur, error: nextError, staleNotice: nextStale };
+  });
+}
+
+function setWorkBusy(workId: string, busy: boolean): void {
+  workStore.update((cur) => {
+    const next = { ...cur.busyByWorkId };
+    if (busy) next[workId] = true;
+    else delete next[workId];
+    return { ...cur, busyByWorkId: next };
+  });
+}
+
+async function refreshWorkAndFlow(gen: number): Promise<void> {
+  if (gen !== workHostGeneration) return;
+  const tasks: Promise<unknown>[] = [refreshFlow()];
+  if (workStore.get().showDone || workStore.get().workItems !== null) {
+    tasks.push(fetchWorkItems({ includeDone: workStore.get().showDone }).catch(() => null));
+  }
+  await Promise.all(tasks);
+}
+
+function isRevisionConflictMessage(message: string): boolean {
+  return /\b(?:revision|stale)\b/i.test(message);
+}
+
+async function handleWorkMutationError(err: unknown, gen: number, workId: string | null): Promise<never> {
+  const isConflict = err instanceof ApiError && err.status === 409;
+  const message = err instanceof Error && err.message.trim() ? err.message.trim() : 'Work update failed';
+  if (isConflict && gen === workHostGeneration) {
+    const isRevConflict = isRevisionConflictMessage(message);
+    await refreshWorkAndFlow(gen);
+    if (gen === workHostGeneration) {
+      if (isRevConflict) {
+        workStore.update((cur) => ({
+          ...cur,
+          staleNotice: {
+            workId,
+            message: 'Updated in the background — refreshed to the latest state.',
+          },
+          error: cur.error?.workId === workId ? null : cur.error,
+        }));
+      } else {
+        // Surface real domain 409 error text (e.g. already has open Goal, delegate conflict, archived)
+        // instead of masking it behind a generic stale-revision notice.
+        workStore.update((cur) => ({
+          ...cur,
+          error: { workId, message },
+          staleNotice: cur.staleNotice?.workId === workId ? null : cur.staleNotice,
+        }));
+      }
+    }
+  } else if (gen === workHostGeneration) {
+    workStore.update((cur) => ({ ...cur, error: { workId, message } }));
+  }
+  throw err;
+}
+
+/** Fetches projected Work Ledger items (`GET /api/work`) with monotonic sequence guarding against out-of-order responses. */
+export async function fetchWorkItems(opts: FetchWorkItemsOptions = {}): Promise<WorkListResponse> {
+  const gen = workHostGeneration;
+  const seq = ++fetchWorkSeq;
+  workStore.update((cur) => ({
+    ...cur,
+    loading: true,
+    error: cur.error?.workId === null ? null : cur.error,
+  }));
+  try {
+    const data = await fetchWorkItemsApi(opts);
+    if (gen === workHostGeneration && seq === fetchWorkSeq) {
+      workStore.update((cur) => ({
+        ...cur,
+        workItems: data.workItems ?? data.items ?? [],
+        unlinkedActiveSessions: data.unlinkedActiveSessions ?? [],
+        runningWorkCount: data.runningWorkCount ?? 0,
+        loading: false,
+        error: cur.error?.workId === null ? null : cur.error,
+      }));
+    }
+    return data;
+  } catch (err) {
+    if (gen === workHostGeneration && seq === fetchWorkSeq) {
+      const message = err instanceof Error ? err.message : 'Could not load work items';
+      workStore.update((cur) => ({ ...cur, loading: false, error: { workId: null, message } }));
+    }
+    throw err;
+  }
+}
+
+/** Creates a Work Ledger item (`POST /api/work`) with a stable `operationId` and hydrated `permissionMode` (never unhydrated `'super'`). */
+export async function createWorkItem(req: CreateWorkItemRequest): Promise<CreateWorkItemResponse> {
+  const gen = workHostGeneration;
+  const operationId = req.operationId ?? makeWorkOperationId('work-create');
+  const hydratedMode = getHydratedDefaultPermissionMode();
+  const normalizedStartGoal =
+    req.startGoal === true
+      ? hydratedMode !== undefined
+        ? { permissionMode: hydratedMode }
+        : true
+      : req.startGoal && typeof req.startGoal === 'object'
+        ? {
+            ...req.startGoal,
+            ...(req.startGoal.permissionMode !== undefined
+              ? { permissionMode: req.startGoal.permissionMode }
+              : hydratedMode !== undefined
+                ? { permissionMode: hydratedMode }
+                : {}),
+          }
+        : undefined;
+
+  clearMessagesForWork(null);
+  try {
+    const res = await postWorkItem({
+      ...req,
+      ...(normalizedStartGoal !== undefined ? { startGoal: normalizedStartGoal } : {}),
+      operationId,
+    });
+    if (gen === workHostGeneration && res.workItem?.id) {
+      workStore.update((cur) => ({ ...cur, selectedWorkId: res.workItem.id }));
+    }
+    await refreshWorkAndFlow(gen);
+    return res;
+  } catch (err) {
+    return handleWorkMutationError(err, gen, null);
+  }
+}
+
+/** Updates a Work Ledger item (`PATCH /api/work/:id`) with `expectedRevision` & stable `operationId`; auto-refreshes on 409. */
+export async function updateWorkItem(
+  workId: string,
+  patch: UpdateWorkItemPatch,
+): Promise<WorkItemMutationResponse> {
+  const gen = workHostGeneration;
+  const operationId = patch.operationId ?? makeWorkOperationId('work-patch');
+  setWorkBusy(workId, true);
+  clearMessagesForWork(workId);
+  try {
+    const res = await patchWorkItem(workId, { ...patch, operationId });
+    await refreshWorkAndFlow(gen);
+    return res;
+  } catch (err) {
+    return handleWorkMutationError(err, gen, workId);
+  } finally {
+    if (gen === workHostGeneration) setWorkBusy(workId, false);
+  }
+}
+
+/** Promotes an unlinked active session into a Work Ledger item (`POST /api/work/:id/promote-session`). */
+export async function promoteSessionToWork(
+  sessionId: string,
+  title?: string,
+  opts: Omit<PromoteSessionRequest, 'title'> = {},
+): Promise<WorkItemMutationResponse> {
+  const gen = workHostGeneration;
+  const operationId = opts.operationId ?? makeWorkOperationId('work-promote');
+  setWorkBusy(sessionId, true);
+  clearMessagesForWork(null);
+  try {
+    const res = await postPromoteSessionToWork(sessionId, {
+      ...opts,
+      ...(title !== undefined && title.trim() ? { title: title.trim() } : {}),
+      operationId,
+    });
+    if (gen === workHostGeneration && res.workItem?.id) {
+      workStore.update((cur) => ({ ...cur, selectedWorkId: res.workItem.id }));
+    }
+    await refreshWorkAndFlow(gen);
+    return res;
+  } catch (err) {
+    return handleWorkMutationError(err, gen, null);
+  } finally {
+    if (gen === workHostGeneration) setWorkBusy(sessionId, false);
+  }
+}
+
+/** Launches a Goal on a Work Ledger item (`POST /api/work/:id/goal`), forwarding `permissionMode` only when explicit or host-hydrated. */
+export async function launchGoalOnWorkItem(
+  workId: string,
+  req: LaunchWorkGoalRequest = {},
+): Promise<LaunchWorkGoalResponse> {
+  const gen = workHostGeneration;
+  const clientId = req.clientId ?? makeWorkOperationId('work-goal');
+  const effectivePermissionMode = req.permissionMode ?? getHydratedDefaultPermissionMode();
+  setWorkBusy(workId, true);
+  clearMessagesForWork(workId);
+  try {
+    const res = await postWorkItemGoal(workId, {
+      ...req,
+      ...(effectivePermissionMode !== undefined ? { permissionMode: effectivePermissionMode } : {}),
+      clientId,
+    });
+    await refreshWorkAndFlow(gen);
+    return res;
+  } catch (err) {
+    return handleWorkMutationError(err, gen, workId);
+  } finally {
+    if (gen === workHostGeneration) setWorkBusy(workId, false);
+  }
+}
+
+/** Archives a Work Ledger item (`POST /api/work/:id/archive`) with `expectedRevision` & stable `operationId`; auto-refreshes on 409. */
+export async function archiveWorkItem(
+  workId: string,
+  expectedRevision?: number,
+  operationId?: string,
+): Promise<WorkItemMutationResponse> {
+  const gen = workHostGeneration;
+  const opId = operationId ?? makeWorkOperationId('work-archive');
+  setWorkBusy(workId, true);
+  clearMessagesForWork(workId);
+  try {
+    const res = await postArchiveWorkItem(workId, {
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      operationId: opId,
+    });
+    if (gen === workHostGeneration) {
+      workStore.update((cur) => (cur.openWorkId === workId ? { ...cur, openWorkId: null } : cur));
+    }
+    await refreshWorkAndFlow(gen);
+    return res;
+  } catch (err) {
+    return handleWorkMutationError(err, gen, workId);
+  } finally {
+    if (gen === workHostGeneration) setWorkBusy(workId, false);
+  }
+}
