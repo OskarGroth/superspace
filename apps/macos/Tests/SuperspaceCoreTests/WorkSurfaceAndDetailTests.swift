@@ -1316,9 +1316,11 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
             }
         }
 
-        // 5. Quiet bottom `Completed · N ▸` & `Other active sessions` disclosures >= 44pt
-        let unlinkedBand = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleUnlinkedSessions) }))
-        XCTAssertGreaterThanOrEqual(unlinkedBand.rectPt.height, 44.0)
+        // 5. Quiet bottom `Completed · N ▸` disclosure >= 44pt, and NO leaked `Other active sessions` footer in Milestones
+        let completedBand = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleShowDone) }))
+        XCTAssertGreaterThanOrEqual(completedBand.rectPt.height, 44.0)
+        XCTAssertNil(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleUnlinkedSessions) }),
+                     "Milestones must end cleanly at Completed · N without leaking Other active sessions footer")
 
         // 6. Zero desktop shortcut keycap hints on compact iOS
         let forbiddenKeycaps = ["⌘", "[J]", "[K]", "[Space]", "↵", "⎋"]
@@ -3655,6 +3657,404 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
             let tex = renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path)
             XCTAssertNotNil(tex, "Failed to render \(v.filename)")
             XCTAssertTrue(FileManager.default.fileExists(atPath: path), "Missing PNG \(path)")
+        }
+    }
+
+    // MARK: - PR #57 Blind Audit & Visual Craft Regression Coverage (All 7 Code P1s + 14 Code P2s + Visual P1/P2s)
+
+    func testPR57AuditFixesAllP1AndP2Regressions() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let nowMs: Double = 1_750_000_000_000
+        let sharedAtlas = CoreTextAtlas(device: device)
+        func makeFlowTestContext() -> RenderContext {
+            let ctx = RenderContext(atlas: sharedAtlas, selection: NativeTextSelectionController())
+            ctx.beginFrame(scale: 2.0, light: 0.0)
+            return ctx
+        }
+
+        // --- P1 #1: `Now` Quick Capture NEVER routes typed text or Return to active chat composer ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let ctrl = WorkspaceController(state: state)
+            state.companionSlots = [.flow]
+            state.flowDisplayMode = .now
+            state.applyFlowSnapshot(makeCalmTasksMilestonesFixture())
+            state.composerEditor.reset(text: "")
+
+            // Press `C` in `Now` -> opens & focuses Quick Capture
+            let cRoute = KeyEventRouter.route(
+                event: KeyEvent(keyCode: 8, characters: "c", charactersIgnoringModifiers: "c"),
+                controller: ctrl,
+                scene: nil
+            )
+            XCTAssertEqual(cRoute, .handled(resetCaret: false))
+            XCTAssertTrue(state.workQuickCaptureOpen)
+            XCTAssertTrue(state.workQuickCaptureFocused)
+            XCTAssertFalse(state.composerFocused)
+
+            // Typing printable char in `Now` Quick Capture routes strictly to `.secondary(.workQuickCapture)`
+            let charRoute = KeyEventRouter.route(
+                event: KeyEvent(keyCode: 4, characters: "h", charactersIgnoringModifiers: "h"),
+                controller: ctrl,
+                scene: nil
+            )
+            XCTAssertEqual(charRoute, .interpretTextInput(.secondary(.workQuickCapture)))
+            XCTAssertEqual(state.composerEditor.text, "", "Typing in Now Quick Capture must NEVER leak into composer")
+
+            // Pressing Return in `Now` Quick Capture submits Quick Capture, NEVER `.submitComposer`!
+            state.workQuickCaptureEditor.reset(text: "Private task from Now")
+            let retRoute = KeyEventRouter.route(
+                event: KeyEvent(keyCode: 36, characters: "\r", charactersIgnoringModifiers: "\r"),
+                controller: ctrl,
+                scene: nil
+            )
+            XCTAssertEqual(retRoute, .handled(resetCaret: false))
+            XCTAssertEqual(state.composerEditor.text, "")
+            XCTAssertFalse(state.workQuickCaptureOpen)
+        }
+
+        // --- P1 #2, P1 #3, Visual P1 #1: Live runtime requests survive snoozed/terminal linked tasks,
+        //     clicking linked decision opens triage (NOT WorkDetail), and duplicate Allow Bash rows carry distinguishing context ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            state.companionSlots = [.flow]
+            state.flowDisplayMode = .now
+
+            let snoozedTask = FlowWorkItemModel(
+                id: "w-snoozed", projectKey: "/repo/acme", projectName: "acme-app",
+                title: "Snoozed work", status: "active", derivedState: "needs_you",
+                snoozedUntil: nowMs + 600_000, revision: 1
+            )
+            let doneTask = FlowWorkItemModel(
+                id: "w-done", projectKey: "/repo/acme", projectName: "acme-app",
+                title: "Done work", status: "done", derivedState: "done", revision: 1
+            )
+            let appr1 = FlowItemModel(
+                id: "appr-1", kind: .approval, sessionId: "s-1", sessionTitle: "API refactor",
+                projectName: "acme-app", backend: "claude", revision: "rev-1",
+                title: "Allow Bash", summary: "npm test", createdAt: nowMs - 2000,
+                requestId: "req-1", workId: "w-snoozed"
+            )
+            let appr2 = FlowItemModel(
+                id: "appr-2", kind: .approval, sessionId: "s-2", sessionTitle: "Release script",
+                projectName: "acme-app", backend: "codex", revision: "rev-2",
+                title: "Allow Bash", summary: "git push origin main", createdAt: nowMs - 1000,
+                requestId: "req-2", workId: "w-done"
+            )
+            let snap = FlowSnapshotModel(
+                generatedAt: nowMs, focus: appr1, decisions: [appr1, appr2],
+                snoozed: [], streams: [], outcomes: [], workingCount: 0, needsYouCount: 2,
+                workItems: [snoozedTask, doneTask]
+            )
+            state.applyFlowSnapshot(snap)
+
+            let proj = state.buildNowProjection(in: snap)
+            XCTAssertEqual(proj.entries.map(\.id), ["appr-1", "appr-2"],
+                           "Live runtime approvals linked to snoozed/terminal tasks must NEVER be dropped from Now")
+            XCTAssertNotEqual(proj.entries[0].contextLabel, proj.entries[1].contextLabel,
+                              "Duplicate-title approvals must carry distinguishing context")
+            XCTAssertTrue(proj.entries[0].contextLabel?.contains("npm test") == true)
+            XCTAssertTrue(proj.entries[1].contextLabel?.contains("git push origin main") == true)
+
+            let ctx = makeFlowTestContext()
+            FlowSurfaceView.render(
+                ctx: ctx, state: state,
+                rectPt: CGRect(x: 0, y: 0, width: 390, height: 844),
+                isFullscreenSlot: true, expClamped: 0, alpha: 1.0, isCompactPhone: true
+            )
+            XCTAssertTrue(ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.openNowTriageFlowItem("appr-1")) }),
+                          "Clicking a linked decision in Now MUST open decision triage, NOT WorkDetail")
+            XCTAssertFalse(ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.openWorkDetail("w-snoozed")) }))
+            // P2 #16: Decision rows also record frames for J/K scrolling
+            XCTAssertNotNil(state.workRowFramesById["appr-1"])
+            XCTAssertNotNil(state.workRowFramesById["appr-2"])
+        }
+
+        // --- P1 #4: Optimistic Flow snooze/unsnooze/resolve preserve `workItems` ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let ctrl = WorkspaceController(state: state)
+            let w1 = FlowWorkItemModel(id: "w-keep", projectName: "superspace", title: "Keep me", status: "active", derivedState: "working", working: true, revision: 1)
+            let dec = FlowItemModel(
+                id: "dec:art-1", kind: .decision, sessionId: "s-1", sessionTitle: "Arch",
+                projectName: "superspace", backend: "claude", revision: "r1",
+                title: "Pick strategy", summary: "", createdAt: nowMs - 500, artifactId: "art-1", workId: "w-keep"
+            )
+            let snap = FlowSnapshotModel(
+                generatedAt: nowMs, focus: dec, decisions: [dec], snoozed: [],
+                streams: [], outcomes: [], workingCount: 1, needsYouCount: 0, openDecisionCount: 1,
+                workItems: [w1], runningWorkCount: 1
+            )
+            state.applyFlowSnapshot(snap)
+
+            ctrl.handle(action: .snoozeFlowItem(itemId: "dec:art-1", revision: "r1", durationMs: 900_000))
+            XCTAssertEqual(state.flowSnapshot?.workItems.map(\.id), ["w-keep"], "Optimistic snooze must preserve workItems")
+            XCTAssertEqual(state.flowSnapshot?.snoozed.first?.workId, "w-keep")
+
+            ctrl.handle(action: .unsnoozeFlowItem("dec:art-1"))
+            XCTAssertEqual(state.flowSnapshot?.workItems.map(\.id), ["w-keep"], "Optimistic unsnooze must preserve workItems")
+            XCTAssertEqual(state.flowSnapshot?.decisions.first?.workId, "w-keep")
+
+            ctrl.handle(action: .submitDecisionChoice(artifactId: "art-1", optionId: "opt-a", expectedRevision: 1))
+            XCTAssertEqual(state.flowSnapshot?.workItems.map(\.id), ["w-keep"], "Optimistic resolve must preserve workItems")
+        }
+
+        // --- P1 #5: Canceling a milestone promotes its unfinished children into `Other tasks` & active repos ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let openChild = FlowWorkItemModel(
+                id: "w-child-open", projectKey: "/repo/beta", projectName: "beta-app",
+                parentId: "m-canceled", title: "Surviving child", status: "active", derivedState: "working", working: true, revision: 1
+            )
+            let canceledMilestone = FlowWorkItemModel(
+                id: "m-canceled", kind: "milestone", projectKey: "/repo/alpha", projectName: "alpha-app",
+                title: "Canceled release", status: "canceled", derivedState: "canceled",
+                revision: 2, subItems: [openChild]
+            )
+            let otherAlpha = FlowWorkItemModel(
+                id: "w-alpha", projectKey: "/repo/alpha", projectName: "alpha-app",
+                title: "Alpha task", status: "pending", derivedState: "pending", revision: 1
+            )
+            let snap = FlowSnapshotModel(
+                generatedAt: nowMs, focus: nil, decisions: [], snoozed: [],
+                streams: [], outcomes: [], workingCount: 1, needsYouCount: 0,
+                workItems: [canceledMilestone, otherAlpha]
+            )
+            let mProj = state.buildMilestonesProjection(in: snap)
+            XCTAssertTrue(mProj.otherTasks.contains(where: { $0.id == "w-child-open" }),
+                          "Unfinished children of canceled milestones must promote into Other tasks")
+            XCTAssertEqual(Set(mProj.distinctRepos.map(\.key)), Set(["/repo/alpha", "/repo/beta"]),
+                           "Promoted children's repos must remain registered in distinctRepos")
+        }
+
+        // --- P1 #6 & Visual P1 #2: Working review task stays Running; downstream-blocked review suppressed from Now; ready review gets emeraldRing + Ready to land ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let workingReview = FlowWorkItemModel(
+                id: "w-working-rev", projectName: "superspace", title: "Still iterating",
+                status: "review", derivedState: "review", working: true, hasUnlandedWorktree: true, revision: 1
+            )
+            let blockedReview = FlowWorkItemModel(
+                id: "w-blocked-rev", projectName: "superspace", title: "Dep reopened",
+                status: "review", derivedState: "review", working: false, isDownstreamBlockedOnly: true, revision: 1
+            )
+            let cleanReview = FlowWorkItemModel(
+                id: "w-clean-rev", projectName: "superspace", title: "Ready task",
+                status: "review", derivedState: "review", working: false, revision: 1
+            )
+            XCTAssertEqual(WorkspaceState.calmWorkRowMicroVerb(for: workingReview, referenceNowMs: nowMs), "Running")
+            XCTAssertEqual(WorkspaceState.calmWorkRowMicroVerb(for: blockedReview, referenceNowMs: nowMs), "Queued")
+            XCTAssertEqual(WorkspaceState.calmWorkRowMicroVerb(for: cleanReview, referenceNowMs: nowMs), "Ready to land")
+            XCTAssertEqual(WorkspaceState.calmWorkRowGlyphTone(for: cleanReview, referenceNowMs: nowMs), .emeraldRing)
+
+            let snap = FlowSnapshotModel(
+                generatedAt: nowMs, focus: nil, decisions: [], snoozed: [],
+                streams: [], outcomes: [], workingCount: 1, needsYouCount: 0,
+                workItems: [workingReview, blockedReview, cleanReview]
+            )
+            let nowProj = state.buildNowProjection(in: snap)
+            XCTAssertEqual(nowProj.entries.map(\.id), ["work:w-clean-rev"])
+            XCTAssertEqual(nowProj.entries[0].glyphTone, .emeraldRing)
+            XCTAssertEqual(nowProj.entries[0].verb, "Ready to land")
+            XCTAssertEqual(nowProj.runningTasks.map(\.id), ["w-working-rev"])
+        }
+
+        // --- P1 #7: `H` snooze & `WorkDetail` round-trip in `Now` never snoozes unrelated decision ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let ctrl = WorkspaceController(state: state)
+            state.companionSlots = [.flow]
+            state.flowDisplayMode = .now
+            let snap = makeCalmTasksMilestonesFixture()
+            state.applyFlowSnapshot(snap)
+
+            ctrl.openWorkDetail(workId: "task-root-stuck-2")
+            XCTAssertEqual(state.selectedFlowItemId, "work:task-root-stuck-2")
+            ctrl.closeWorkDetail()
+            XCTAssertEqual(state.selectedFlowItemId, "work:task-root-stuck-2")
+            XCTAssertNil(state.resolvedFocusedFlowItem(in: snap), "Concrete work:<id> selection must NOT fall back to first decision")
+
+            // Live refresh preserves `work:task-root-stuck-2`
+            state.applyFlowSnapshot(snap)
+            XCTAssertEqual(state.selectedFlowItemId, "work:task-root-stuck-2")
+
+            // Pressing `H` snoozes `task-root-stuck-2` (NOT an unrelated decision!)
+            let initialDecisionCount = state.flowSnapshot?.decisions.count ?? 0
+            XCTAssertTrue(ctrl.handleFlowKeyCommand(.snooze))
+            XCTAssertEqual(state.flowSnapshot?.decisions.count, initialDecisionCount, "H on selected work task must NOT snooze unrelated decision")
+            XCTAssertNotNil(state.optimisticWorkOverridesById["task-root-stuck-2"]?.snoozeUntilMs)
+        }
+
+        // --- P2 #8: Phantom parent `Approve` rows suppressed when attention is inherited from child task or descendant session ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            state.sessions = [
+                SessionItem(id: "s-parent", title: "Parent", projectName: "superspace", cwd: "/repo/ss", backend: "claude", status: "working", attention: nil, outcome: nil, glance: nil, lastActivity: nowMs, pendingCount: 0),
+                SessionItem(id: "s-child", title: "Child", projectName: "superspace", cwd: "/repo/ss", backend: "codex", status: "needs_you", attention: "approval", outcome: nil, glance: nil, lastActivity: nowMs, pendingCount: 1, parent: "s-parent"),
+            ]
+            let childDec = FlowItemModel(
+                id: "appr-child", kind: .approval, sessionId: "s-child", sessionTitle: "Child",
+                projectName: "superspace", backend: "codex", revision: "r1",
+                title: "Allow Bash", summary: "swift test", createdAt: nowMs - 100
+            )
+            let parentWork = FlowWorkItemModel(
+                id: "w-parent-inh", projectName: "superspace", title: "Parent task",
+                status: "active", derivedState: "needs_you", needsYouCount: 1, sessionId: "s-parent", revision: 1
+            )
+            let snap = FlowSnapshotModel(
+                generatedAt: nowMs, focus: childDec, decisions: [childDec], snoozed: [],
+                streams: [], outcomes: [], workingCount: 1, needsYouCount: 1, workItems: [parentWork]
+            )
+            let nowProj = state.buildNowProjection(in: snap)
+            XCTAssertEqual(nowProj.entries.map(\.id), ["appr-child"], "Parent with purely inherited descendant session attention must NOT emit phantom Approve row")
+        }
+
+        // --- P2 #9: Running footer count matches expanded list 1:1 including unlinked running sessions ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let unlinked = FlowUnlinkedSessionModel(
+                sessionId: "s-unlinked-run", title: "Ad-hoc script", projectName: "superspace",
+                backend: "codex", status: "working", lastActivity: nowMs
+            )
+            let snap = FlowSnapshotModel(
+                generatedAt: nowMs, focus: nil, decisions: [], snoozed: [],
+                streams: [], outcomes: [], workingCount: 5, needsYouCount: 0,
+                workItems: [], unlinkedActiveSessions: [unlinked]
+            )
+            state.applyFlowSnapshot(snap)
+            let nowProj = state.buildNowProjection(in: snap)
+            XCTAssertEqual(nowProj.runningCount, 1)
+            XCTAssertEqual(nowProj.runningUnlinkedSessions.map(\.sessionId), ["s-unlinked-run"])
+            state.nowRunningExpanded = true
+            XCTAssertEqual(state.navigableNowIds(in: snap), ["session:s-unlinked-run"])
+        }
+
+        // --- P2 #10: Repo filter strips other-repo children under BOTH milestones AND loose parent tasks ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let subA = FlowWorkItemModel(id: "sub-a", projectKey: "/repo/a", projectName: "repo-a", parentId: "m-multi", title: "Child A", status: "active", derivedState: "working", working: true, revision: 1)
+            let subB = FlowWorkItemModel(id: "sub-b", projectKey: "/repo/b", projectName: "repo-b", parentId: "m-multi", title: "Child B", status: "pending", derivedState: "pending", revision: 1)
+            let mMulti = FlowWorkItemModel(id: "m-multi", kind: "milestone", projectKey: "/repo/a", projectName: "repo-a", title: "Multi", status: "active", derivedState: "working", milestoneTotalCount: 2, milestoneDoneCount: 0, revision: 1, subItems: [subA, subB])
+            let looseSubB = FlowWorkItemModel(id: "loose-sub-b", projectKey: "/repo/b", projectName: "repo-b", parentId: "loose-a", title: "Loose Child B", status: "pending", derivedState: "pending", revision: 1)
+            let looseA = FlowWorkItemModel(id: "loose-a", projectKey: "/repo/a", projectName: "repo-a", title: "Loose A", status: "active", derivedState: "active", revision: 1, subItems: [looseSubB])
+            let snap = FlowSnapshotModel(
+                generatedAt: nowMs, focus: nil, decisions: [], snoozed: [],
+                streams: [], outcomes: [], workingCount: 1, needsYouCount: 0,
+                workItems: [mMulti, looseA]
+            )
+            state.workSelectedRepoFilter = "/repo/a"
+            let mProj = state.buildMilestonesProjection(in: snap)
+            XCTAssertEqual(mProj.activeMilestones.first?.openTasks.map(\.id), ["sub-a"], "Multi-repo milestone must filter out repo-b child")
+            XCTAssertEqual(mProj.otherTasks.first?.subItems.map(\.id), [], "Loose task parent must filter out repo-b child")
+            XCTAssertFalse(state.navigableMilestonesWorkIds(in: snap).contains("sub-b"))
+            XCTAssertFalse(state.navigableMilestonesWorkIds(in: snap).contains("loose-sub-b"))
+        }
+
+        // --- P2 #11, #12, #13, #14, #15, #17, #18, #21 ---
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let ctrl = WorkspaceController(state: state)
+            state.companionSlots = [.flow]
+            state.flowDisplayMode = .now
+            state.connected = true
+
+            // P2 #21: Before first FlowSnapshot arrives, do NOT emit "All clear"
+            let loadingCtx = makeFlowTestContext()
+            FlowSurfaceView.render(
+                ctx: loadingCtx, state: state,
+                rectPt: CGRect(x: 0, y: 0, width: 640, height: 600),
+                isFullscreenSlot: true, expClamped: 0, alpha: 1.0, isCompactPhone: false
+            )
+            XCTAssertFalse(loadingCtx.axStaticTexts.contains(where: { $0.text == "All clear" }),
+                           "Must never claim All clear before first FlowSnapshot arrives")
+
+            // P2 #11: Completed cache deduplication & eviction on collapse/archive
+            let liveSub = FlowWorkItemModel(id: "w-dup", projectName: "superspace", title: "Live", status: "done", derivedState: "done", revision: 2)
+            let liveParent = FlowWorkItemModel(id: "w-live-p", projectName: "superspace", title: "Live P", status: "active", derivedState: "active", revision: 1, subItems: [liveSub])
+            let archivedCached = FlowWorkItemModel(id: "w-arch-c", projectName: "superspace", title: "Archived", status: "done", derivedState: "done", revision: 1, archivedAt: nowMs - 10)
+            let canceledLoose = FlowWorkItemModel(id: "w-canc-loose", projectName: "superspace", title: "Canceled task", status: "canceled", derivedState: "canceled", revision: 1)
+            let emptyMile = FlowWorkItemModel(id: "m-empty", kind: "milestone", projectName: "superspace", title: "Empty Milestone", status: "pending", derivedState: "pending", milestoneTotalCount: 0, milestoneDoneCount: 0, revision: 1)
+            let snap = FlowSnapshotModel(
+                generatedAt: nowMs, focus: nil, decisions: [], snoozed: [],
+                streams: [], outcomes: [], workingCount: 0, needsYouCount: 0,
+                workItems: [liveParent, emptyMile]
+            )
+            state.workShowDone = true
+            state.workItemsWithDone = [liveSub, archivedCached, canceledLoose]
+            let raw = state.rawWorkItems(in: snap)
+            XCTAssertFalse(raw.contains(where: { $0.id == "w-dup" }), "Completed cache must deduplicate nested live IDs")
+            XCTAssertFalse(raw.contains(where: { $0.id == "w-arch-c" }), "Completed cache must never resurrect archived items")
+            XCTAssertTrue(raw.contains(where: { $0.id == "w-canc-loose" }))
+
+            // P2 #13: Canceled loose task reports Canceled & monochrome (not Done)
+            XCTAssertEqual(WorkspaceState.calmWorkRowMicroVerb(for: canceledLoose, referenceNowMs: nowMs), "Canceled")
+            XCTAssertEqual(WorkspaceState.calmWorkRowGlyphTone(for: canceledLoose, referenceNowMs: nowMs), .monochrome)
+
+            // P2 #12: Empty milestone opens WorkDetail directly on tap
+            state.flowDisplayMode = .milestones
+            state.applyFlowSnapshot(snap)
+            let mileCtx = makeFlowTestContext()
+            FlowSurfaceView.render(
+                ctx: mileCtx, state: state,
+                rectPt: CGRect(x: 0, y: 0, width: 390, height: 844),
+                isFullscreenSlot: true, expClamped: 0, alpha: 1.0, isCompactPhone: true
+            )
+            XCTAssertTrue(mileCtx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.openWorkDetail("m-empty")) }),
+                          "Empty milestones must provide a direct touch route to WorkDetail")
+
+            // P2 #11 collapse clears cache
+            ctrl.handle(action: .workSurfaceAction(.toggleShowDone))
+            XCTAssertFalse(state.workShowDone)
+            XCTAssertNil(state.workItemsWithDone)
+
+            // P2 #14: Tapping already-selected Quick Capture kind preserves retry operationId
+            state.workQuickCaptureKind = .task
+            let opId = ctrl.resolveQuickCaptureOperationId(title: "Retry me", kind: .task, startGoal: false, createWorktree: false, cwd: "/repo")
+            ctrl.handle(action: .workSurfaceAction(.setQuickCaptureKind(.task)))
+            XCTAssertEqual(state.pendingQuickCaptureOperationId, opId, "No-op kind tap must preserve idempotency operationId")
+
+            // P2 #15: Command Palette hides Start Goal in Worktree for milestones
+            let palette = CommandPaletteController()
+            palette.open(state: state)
+            palette.updateQuery("Empty Milestone", state: state)
+            XCTAssertTrue(palette.enterActionPanel())
+            XCTAssertFalse(palette.filteredSubActions.contains(where: {
+                if case .startWorkItemGoalInWorktree = $0.action { return true }
+                return false
+            }), "Command Palette must NOT advertise Start Goal in Worktree on milestones")
+
+            // P2 #17 & #18: `⌘Z` Undo works in `Now`, Undo toast clears bottom composer >= 108pt, and `workErrorsById` renders inline in `Now`
+            state.flowDisplayMode = .now
+            state.workErrorsById["w-live-p"] = "Archive conflict (409)"
+            state.activeWorkUndoToast = WorkspaceState.WorkUndoToast(
+                id: 1, workId: "w-live-p", title: "Live P", label: "Marked done",
+                kind: .status(previousStatus: "active", previousDerivedState: "active", appliedStatus: "done"),
+                baseRevision: 1, expiresAt: state.elapsedTime + 5.0
+            )
+            state.workUndoToastSpring.snap(to: 1.0)
+            let nowUndoCtx = makeFlowTestContext()
+            let nowCanvasH: CGFloat = 844
+            FlowSurfaceView.render(
+                ctx: nowUndoCtx, state: state,
+                rectPt: CGRect(x: 0, y: 0, width: 390, height: nowCanvasH),
+                isFullscreenSlot: true, expClamped: 0, alpha: 1.0, isCompactPhone: true
+            )
+            XCTAssertTrue(nowUndoCtx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.dismissWorkError(workId: "w-live-p")) }),
+                          "Now view must render workErrorsById inline with a Dismiss action")
+            let undoHit = try XCTUnwrap(nowUndoCtx.hitRegions.first(where: { $0.action == .workSurfaceAction(.undoWorkMutation) }))
+            XCTAssertGreaterThanOrEqual(undoHit.rectPt.height, 44.0)
+            XCTAssertLessThanOrEqual(undoHit.rectPt.maxY, nowCanvasH - 108.0 + 1.0,
+                                     "Undo toast must lift >= 108pt above bottom Sky composer")
+
+            let cmdZ = KeyEventRouter.route(
+                event: KeyEvent(keyCode: 6, characters: "z", charactersIgnoringModifiers: "z", modifiers: .command),
+                controller: ctrl,
+                scene: nil
+            )
+            XCTAssertEqual(cmdZ, .handled(resetCaret: false))
+            XCTAssertNil(state.activeWorkUndoToast, "⌘Z must trigger Undo in Now as well as Milestones")
         }
     }
 }

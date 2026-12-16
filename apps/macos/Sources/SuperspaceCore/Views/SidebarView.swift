@@ -342,8 +342,8 @@ public enum SidebarView {
             x: 16 + sideShift, y: isSlideOverDrawer ? (headerBaseY + 2) : headerBaseY,
             role: isSlideOverDrawer ? .semibold : .medium,
             sizePt: isSlideOverDrawer ? 15.0 : 11.5,
-            color: isSlideOverDrawer ? pal.skyTextPrimary : pal.textMuted,
-            opacity: splitChromeAlpha * (isSlideOverDrawer ? 0.96 : 0.88),
+            color: isSlideOverDrawer ? pal.skyTextPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+            opacity: splitChromeAlpha * (isSlideOverDrawer ? 0.96 : 0.96),
             clipPx: sideClip
         )
         let drawerClipRect = CGRect(x: CGFloat(clipX), y: 0, width: CGFloat(clipW), height: CGFloat(windowH))

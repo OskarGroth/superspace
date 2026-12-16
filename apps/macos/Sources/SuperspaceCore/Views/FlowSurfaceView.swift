@@ -124,6 +124,7 @@ public enum FlowSurfaceView {
             ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
+        let isTouch = isCompactPhone || !state.supportsLocalDesktopPreviews
         let isNarrowSlot = fw < 500
         let maxStageW: Float = (state.flowDisplayMode == .overview) ? 760 : 700
         let contentW = min(max(200, fw - (isNarrowSlot ? 28 : 48)), maxStageW)
@@ -136,7 +137,7 @@ public enum FlowSurfaceView {
         let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
         ctx.addCloudRegion(x: leftX - 10, y: fy + topOffset - 4, w: contentW + 20, h: max(84, fh - topOffset - 12), radius: 28, opacity: cloudOpacity)
 
-        let headerH: Float = isCompactDetail ? 0 : (isCompactPhone ? 44 : 38)
+        let headerH: Float = isCompactDetail ? 0 : (isTouch ? 44 : 38)
         let headerY = fy + topOffset
         let canHit = (alpha > 0.5)
 
@@ -235,33 +236,36 @@ public enum FlowSurfaceView {
             var rightCursorX = leftX + contentW
 
             if !isCompactPhone {
-                let closeSize: Float = 24
+                let closeSize: Float = 26
                 let closeX = rightCursorX - closeSize
                 let closeY = headerY + (headerH - closeSize) * 0.5
                 let closeRect = CGRect(x: CGFloat(closeX), y: CGFloat(closeY), width: CGFloat(closeSize), height: CGFloat(closeSize))
-                let closeHovered = state.hoverPointPt.map { closeRect.contains($0) } ?? false
+                let closeHitRect = isTouch
+                    ? CGRect(x: CGFloat(closeX - 9), y: CGFloat(headerY), width: 44, height: CGFloat(max(44, headerH)))
+                    : closeRect
+                let closeHovered = !isTouch && (state.hoverPointPt.map { closeRect.contains($0) } ?? false)
                 let closeFill = mixColor(
-                    SIMD4<Float>(1, 1, 1, closeHovered ? 0.11 : 0.055),
-                    SIMD4<Float>(0.07, 0.07, 0.08, closeHovered ? 0.095 : 0.048),
+                    SIMD4<Float>(1, 1, 1, closeHovered ? 0.10 : 0.048),
+                    SIMD4<Float>(0.07, 0.07, 0.08, closeHovered ? 0.088 : 0.044),
                     pal.light
                 )
                 ctx.addSolidRect(
                     x: closeX, y: closeY, w: closeSize, h: closeSize,
-                    radius: 12, fill: closeFill, border: .zero, borderWidth: 0,
+                    radius: closeSize * 0.5, fill: closeFill, border: .zero, borderWidth: 0,
                     opacity: alpha, clipPx: clip
                 )
-                let closeGlyphW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 14))
+                let closeGlyphW = Float(atlas.measureWidth(text: "×", role: .regular, sizePt: 14.5))
                 ctx.drawLine(
                     "×",
                     x: closeX + (closeSize - closeGlyphW) * 0.5,
-                    y: closeY + (closeSize - 16.8) * 0.5,
-                    role: .medium, sizePt: 14,
+                    y: closeY + (closeSize - 17.4) * 0.5 - 0.5,
+                    role: .regular, sizePt: 14.5,
                     color: closeHovered ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
-                    opacity: alpha, clipPx: clip
+                    opacity: alpha * (closeHovered ? 0.96 : 0.88), clipPx: clip
                 )
                 if canHit {
                     ctx.hitRegions.append(HitRegion(
-                        rectPt: closeRect,
+                        rectPt: closeHitRect,
                         action: .closeFlowSlot,
                         accessibilityLabel: "Close Tasks",
                         region: .slot
@@ -272,14 +276,14 @@ public enum FlowSurfaceView {
 
             // Quiet borderless `+` button (toggles on-demand Quick Capture drawer cleanly)
             if !isInDetail {
-                let plusBtnW: Float = isCompactPhone ? 44 : 28
-                let plusBtnH: Float = isCompactPhone ? 44 : 28
+                let plusBtnW: Float = isTouch ? 44 : 26
+                let plusBtnH: Float = isTouch ? 44 : 26
                 let plusX = rightCursorX - plusBtnW
                 let plusY = headerY + (headerH - plusBtnH) * 0.5
                 let plusRect = CGRect(x: CGFloat(plusX), y: CGFloat(plusY), width: CGFloat(plusBtnW), height: CGFloat(plusBtnH))
-                let plusHovered = !isCompactPhone && (state.hoverPointPt.map { plusRect.contains($0) } ?? false)
+                let plusHovered = !isTouch && (state.hoverPointPt.map { plusRect.contains($0) } ?? false)
                 if state.workQuickCaptureOpen || plusHovered {
-                    let bgSz: Float = isCompactPhone ? 32 : 28
+                    let bgSz: Float = isTouch ? 32 : 26
                     let bgX = plusX + (plusBtnW - bgSz) * 0.5
                     let bgY = plusY + (plusBtnH - bgSz) * 0.5
                     let plusFill = mixColor(
@@ -294,23 +298,23 @@ public enum FlowSurfaceView {
                         opacity: alpha, clipPx: clip
                     )
                 }
-                // Crisp optical 12×12pt vector `+` drawn with two 1.5pt bars (zero font baseline drift!)
+                // Crisp optical vector `+` matching desktop `×` stroke weight & visual size
                 let plusCX = plusX + plusBtnW * 0.5
                 let plusCY = plusY + plusBtnH * 0.5
-                let barLen: Float = isCompactPhone ? 13.0 : 11.5
-                let barThick: Float = 1.5
+                let barLen: Float = isTouch ? 12.5 : 10.5
+                let barThick: Float = 1.35
                 let plusColor = (state.workQuickCaptureOpen || plusHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal)
                 ctx.addSolidRect(
                     x: plusCX - barLen * 0.5, y: plusCY - barThick * 0.5,
                     w: barLen, h: barThick, radius: barThick * 0.5,
                     fill: plusColor, border: .zero, borderWidth: 0,
-                    opacity: alpha, clipPx: clip
+                    opacity: alpha * (state.workQuickCaptureOpen || plusHovered ? 0.96 : 0.88), clipPx: clip
                 )
                 ctx.addSolidRect(
                     x: plusCX - barThick * 0.5, y: plusCY - barLen * 0.5,
                     w: barThick, h: barLen, radius: barThick * 0.5,
                     fill: plusColor, border: .zero, borderWidth: 0,
-                    opacity: alpha, clipPx: clip
+                    opacity: alpha * (state.workQuickCaptureOpen || plusHovered ? 0.96 : 0.88), clipPx: clip
                 )
                 if canHit {
                     ctx.hitRegions.append(HitRegion(
@@ -321,7 +325,7 @@ public enum FlowSurfaceView {
                         semantics: .switchToggle(isOn: state.workQuickCaptureOpen)
                     ))
                 }
-                rightCursorX = plusX - (isCompactPhone ? 4 : 10)
+                rightCursorX = plusX - (isTouch ? 4 : 10)
             }
 
             // Quiet borderless `All repos ▾` text filter — ONLY on `Milestones` when `> 1` distinct repo has active items!
@@ -348,7 +352,7 @@ public enum FlowSurfaceView {
                         )
                         let filterW = Float(atlas.measureWidth(text: fitFilter, role: .medium, sizePt: filterFontPt))
                         let filterX = rightCursorX - filterW - 6
-                        let filterH: Float = isCompactPhone ? 44 : 28
+                        let filterH: Float = isTouch ? 44 : 28
                         let filterY = headerY + (headerH - filterH) * 0.5
                         let filterRect = CGRect(
                             x: CGFloat(filterX - 4),
@@ -437,27 +441,30 @@ public enum FlowSurfaceView {
         }
 
         guard let snapshot = state.effectiveFlowSnapshot else {
-            // Serene empty state while connecting or before any snapshot has arrived
+            // Never claim "All clear" before the first FlowSnapshot arrives — show a calm loading/disconnected state!
             let emptyY = drawY(max(cursorY + 32, (bodyH - 54) * 0.36))
-            let msg = "All clear"
-            let msgW = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 15.5))
+            let msg = state.connected ? "Loading tasks…" : "Not connected"
+            let msgW = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 14.5))
             ctx.drawLine(
                 msg,
                 x: leftX + max(0, (contentW - msgW) * 0.5),
                 y: emptyY,
-                role: .medium, sizePt: 15.5,
-                color: pal.textPrimary, opacity: alpha * 0.92, clipPx: bodyClip
+                role: .medium, sizePt: 14.5,
+                color: state.connected ? WorkSurfaceView.quietReadableInk(pal: pal) : pal.textPrimary,
+                opacity: alpha * 0.92, clipPx: bodyClip
             )
-            let sub = state.connected ? "Nothing needs you right now" : "Connect to your host to see live tasks."
-            let fitSub = atlas.truncateSingleLine(text: sub, role: .regular, sizePt: 12.4, maxWidthPt: CGFloat(contentW))
-            let subW = Float(atlas.measureWidth(text: fitSub, role: .regular, sizePt: 12.4))
-            ctx.drawLine(
-                fitSub,
-                x: leftX + max(0, (contentW - subW) * 0.5),
-                y: emptyY + 26,
-                role: .regular, sizePt: 12.4,
-                color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: bodyClip
-            )
+            if !state.connected {
+                let sub = "Connect to your host to see live tasks."
+                let fitSub = atlas.truncateSingleLine(text: sub, role: .regular, sizePt: 12.4, maxWidthPt: CGFloat(contentW))
+                let subW = Float(atlas.measureWidth(text: fitSub, role: .regular, sizePt: 12.4))
+                ctx.drawLine(
+                    fitSub,
+                    x: leftX + max(0, (contentW - subW) * 0.5),
+                    y: emptyY + 26,
+                    role: .regular, sizePt: 12.4,
+                    color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: bodyClip
+                )
+            }
             return 0
         }
 
@@ -586,21 +593,25 @@ public enum FlowSurfaceView {
         }
 
         // Whisper-quiet floating Undo toast at the bottom of the Tasks canvas (0ms optimistic mutations)
+        // Lifted cleanly (`>= 108pt`) above the floating bottom Sky composer so the composer NEVER intercepts Undo clicks!
         if let toast = state.activeWorkUndoToast {
             let toastSpringT = Float(clamp01(state.workUndoToastSpring.position))
             let toastAlpha = alpha * toastSpringT
             if toastAlpha > 0.005 {
-                let pillH: Float = isCompactPhone ? 40 : 34
-                let labelFontPt: CGFloat = isCompactPhone ? 12.8 : 12.2
+                let pillH: Float = isTouch ? 44 : 34
+                let labelFontPt: CGFloat = isTouch ? 12.8 : 12.2
                 let undoLabel = "Undo"
                 let labelW = Float(atlas.measureWidth(text: toast.label, role: .medium, sizePt: labelFontPt))
-                let undoBtnW: Float = max(isCompactPhone ? 58 : 50, Float(atlas.measureWidth(text: undoLabel, role: .semibold, sizePt: labelFontPt)) + 16)
-                let dismissW: Float = isCompactPhone ? 30 : 24
+                let undoBtnW: Float = max(isTouch ? 64 : 50, Float(atlas.measureWidth(text: undoLabel, role: .semibold, sizePt: labelFontPt)) + 16)
+                let dismissW: Float = isTouch ? 44 : 24
                 let rawPillW = 14 + labelW + 10 + undoBtnW + 4 + dismissW + 6
-                let pillW = min(max(140, fw - 24), rawPillW)
+                let pillW = min(max(160, fw - 24), rawPillW)
                 let pillX = fx + (fw - pillW) * 0.5
                 let slideLift = (1.0 - toastSpringT) * 10.0
-                let bottomInset: Float = isCompactPhone ? max(18, state.safeArea.bottom + 12) : 18
+                let clearsBottomComposer = isTouch || isFullscreenSlot || expClamped > 0.05 || state.companionSlots.count == 1
+                let bottomInset: Float = isTouch
+                    ? max(108, state.safeArea.bottom + 84)
+                    : (clearsBottomComposer ? 108 : 22)
                 let pillY = bodyTopY + bodyH - pillH - bottomInset + slideLift
                 let toastClip = SIMD4<Float>(fx * scale, bodyTopY * scale, fw * scale, bodyH * scale)
 
@@ -643,10 +654,13 @@ public enum FlowSurfaceView {
                 )
 
                 let undoX = pillX + pillW - 6 - dismissW - 4 - undoBtnW
-                let undoBtnH: Float = pillH - 8
-                let undoY = pillY + 4
+                let undoBtnH: Float = isTouch ? 34 : (pillH - 8)
+                let undoY = pillY + (pillH - undoBtnH) * 0.5
                 let undoRect = CGRect(x: CGFloat(undoX), y: CGFloat(undoY), width: CGFloat(undoBtnW), height: CGFloat(undoBtnH))
-                let undoHovered = !isCompactPhone && (state.hoverPointPt.map { undoRect.contains($0) } ?? false)
+                let undoHitRect = isTouch
+                    ? CGRect(x: CGFloat(undoX), y: CGFloat(pillY), width: CGFloat(max(44, undoBtnW)), height: CGFloat(max(44, pillH)))
+                    : undoRect
+                let undoHovered = !isTouch && (state.hoverPointPt.map { undoRect.contains($0) } ?? false)
                 _ = UIPrimitives.drawQuietButton(
                     ctx: ctx,
                     label: undoLabel,
@@ -659,7 +673,7 @@ public enum FlowSurfaceView {
                 )
                 if canHit {
                     ctx.hitRegions.append(HitRegion(
-                        rectPt: undoRect,
+                        rectPt: undoHitRect,
                         action: .workSurfaceAction(.undoWorkMutation),
                         accessibilityLabel: "Undo \(toast.label)",
                         region: .slot
@@ -667,8 +681,8 @@ public enum FlowSurfaceView {
                 }
 
                 let dismissX = pillX + pillW - 6 - dismissW
-                let dismissRect = CGRect(x: CGFloat(dismissX), y: CGFloat(pillY), width: CGFloat(dismissW), height: CGFloat(pillH))
-                let dismissHovered = !isCompactPhone && (state.hoverPointPt.map { dismissRect.contains($0) } ?? false)
+                let dismissRect = CGRect(x: CGFloat(dismissX), y: CGFloat(pillY), width: CGFloat(max(isTouch ? 44 : 24, dismissW)), height: CGFloat(max(isTouch ? 44 : 24, pillH)))
+                let dismissHovered = !isTouch && (state.hoverPointPt.map { dismissRect.contains($0) } ?? false)
                 let xW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 13.0))
                 ctx.drawLine(
                     "×",
@@ -713,6 +727,7 @@ public enum FlowSurfaceView {
     ) -> Float {
         let pal = ctx.pal
         let atlas = ctx.atlas
+        let isTouch = isCompactPhone || !state.supportsLocalDesktopPreviews
         var cursorY = startCursorY
         let viewportMinY = bodyTopY - 8
         let viewportMaxY = bodyTopY + bodyH + 8
@@ -731,15 +746,15 @@ public enum FlowSurfaceView {
         // 0. Inline triage drill-in when user clicked a FlowItem (approval/plan/question/decision/goal) from `Now`
         if let triageId = state.activeNowTriageFlowItemId,
            let triageItem = snapshot.decisions.first(where: { $0.id == triageId }) {
-            let navH: Float = isCompactPhone ? 44 : 28
+            let navH: Float = isTouch ? 44 : 28
             let navY = drawY(cursorY)
             let backLabel = "← Now"
-            let backFontPt: CGFloat = isCompactPhone ? 13.0 : 12.0
-            let backVisualH: Float = isCompactPhone ? 34 : 28
+            let backFontPt: CGFloat = isTouch ? 13.0 : 12.0
+            let backVisualH: Float = isTouch ? 34 : 28
             let backVisualY = navY + (navH - backVisualH) * 0.5
-            let backW = max(isCompactPhone ? 84 : 68, Float(atlas.measureWidth(text: backLabel, role: .medium, sizePt: backFontPt)) + 22)
+            let backW = max(isTouch ? 84 : 68, Float(atlas.measureWidth(text: backLabel, role: .medium, sizePt: backFontPt)) + 22)
             let backRect = CGRect(x: CGFloat(x), y: CGFloat(navY), width: CGFloat(backW), height: CGFloat(navH))
-            let hovered = !isCompactPhone && (state.hoverPointPt.map { backRect.contains($0) } ?? false)
+            let hovered = !isTouch && (state.hoverPointPt.map { backRect.contains($0) } ?? false)
             _ = UIPrimitives.drawQuietButton(
                 ctx: ctx, label: backLabel,
                 x: x, y: backVisualY, w: backW, h: backVisualH,
@@ -759,10 +774,60 @@ public enum FlowSurfaceView {
                 alpha: alpha,
                 clipPx: clipPx,
                 hitClipRect: hitClipRect,
-                canHit: canHit
+                canHit: canHit,
+                isTouch: isTouch
             )
-            if isCompactPhone { cursorY += 108 }
+            if isTouch { cursorY += 112 }
             return cursorY
+        }
+
+        // 0B. Scoped mutation error banner (surfaces failed Archive/Undo/Snooze mutations cleanly inside `Now`!)
+        let unlinkedSessionIds = Set(snapshot.unlinkedActiveSessions.map(\.sessionId))
+        let nowErrorEntry: (workId: String, message: String)? = {
+            if let sel = state.selectedWorkId,
+               let msg = state.workErrorsById[sel]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !msg.isEmpty {
+                return (sel, msg)
+            }
+            for (wid, rawMsg) in state.workErrorsById where !unlinkedSessionIds.contains(wid) {
+                let msg = rawMsg.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !msg.isEmpty { return (wid, msg) }
+            }
+            return nil
+        }()
+        if let err = nowErrorEntry {
+            let bannerH: Float = isTouch ? 44 : 34
+            let by = drawY(cursorY)
+            if by + bannerH >= viewportMinY && by <= viewportMaxY {
+                let fill = mixColor(SIMD4<Float>(0.92, 0.36, 0.36, 0.14), SIMD4<Float>(0.82, 0.22, 0.22, 0.10), pal.light)
+                ctx.addSolidRect(
+                    x: x, y: by, w: width, h: bannerH,
+                    radius: 8, fill: fill, border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clipPx
+                )
+                let dismissW: Float = isTouch ? 74 : 62
+                let maxErrW = CGFloat(max(60, width - dismissW - 24))
+                let fitErr = atlas.truncateSingleLine(text: err.message, role: .medium, sizePt: 11.8, maxWidthPt: maxErrW)
+                let errInk = mixColor(SIMD4<Float>(0.98, 0.62, 0.62, 0.96), pal.badRose, pal.light)
+                ctx.drawLine(
+                    fitErr,
+                    x: x + 12,
+                    y: by + (bannerH - 14.2) * 0.5,
+                    role: .medium, sizePt: 11.8,
+                    color: errInk, opacity: alpha, clipPx: clipPx
+                )
+                let dVisualH: Float = isTouch ? 32 : 24
+                let dVisualY = by + (bannerH - dVisualH) * 0.5
+                let dX = x + width - dismissW - 6
+                _ = UIPrimitives.drawQuietButton(
+                    ctx: ctx, label: "Dismiss",
+                    x: dX, y: dVisualY, w: dismissW, h: dVisualH,
+                    tone: .neutral, opacity: alpha, fontSizePt: 11.5, clipPx: clipPx
+                )
+                let dHit = CGRect(x: CGFloat(dX), y: CGFloat(by), width: CGFloat(max(44, dismissW)), height: CGFloat(max(isTouch ? 44 : 24, bannerH)))
+                appendHit(dHit, action: .workSurfaceAction(.dismissWorkError(workId: err.workId)), label: "Dismiss error")
+            }
+            cursorY += bannerH + 10
         }
 
         // 1. Dissolving "Resolved by worker" whisper banner when an active focus item was withdrawn
@@ -805,18 +870,19 @@ public enum FlowSurfaceView {
                     alpha: alpha,
                     clipPx: clipPx,
                     hitClipRect: hitClipRect,
-                    canHit: canHit
+                    canHit: canHit,
+                    isTouch: isTouch
                 )
                 cursorY += cardH + 14
             } else {
-                let whisperH: Float = isCompactPhone ? 44 : 30
+                let whisperH: Float = isTouch ? 44 : 30
                 let wy = drawY(cursorY)
                 if wy + whisperH >= viewportMinY && wy <= viewportMaxY {
-                    let dismissW: Float = isCompactPhone ? 44 : 26
+                    let dismissW: Float = isTouch ? 44 : 26
                     let textRect = CGRect(x: CGFloat(x), y: CGFloat(wy), width: CGFloat(max(40, width - dismissW)), height: CGFloat(whisperH))
                     let dismissRect = CGRect(x: CGFloat(x + width - dismissW), y: CGFloat(wy), width: CGFloat(dismissW), height: CGFloat(whisperH))
-                    let textHovered = !isCompactPhone && (state.hoverPointPt.map { textRect.contains($0) } ?? false)
-                    let dismissHovered = !isCompactPhone && (state.hoverPointPt.map { dismissRect.contains($0) } ?? false)
+                    let textHovered = !isTouch && (state.hoverPointPt.map { textRect.contains($0) } ?? false)
+                    let dismissHovered = !isTouch && (state.hoverPointPt.map { dismissRect.contains($0) } ?? false)
                     if textHovered {
                         ctx.addSolidRect(
                             x: x, y: wy + 1, w: max(40, width - dismissW), h: max(4, whisperH - 2),
@@ -841,15 +907,16 @@ public enum FlowSurfaceView {
                         opacity: alpha,
                         clipPx: clipPx
                     )
-                    let xGlyphW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 13.0))
+                    // Softer inline dismiss `×` so it never visually stacks loudly beneath desktop's top-bar `×`
+                    let xGlyphW = Float(atlas.measureWidth(text: "×", role: .regular, sizePt: 11.8))
                     ctx.drawLine(
                         "×",
                         x: Float(dismissRect.minX) + (dismissW - xGlyphW) * 0.5,
-                        y: wy + (whisperH - 15.6) * 0.5,
-                        role: .medium,
-                        sizePt: 13.0,
+                        y: wy + (whisperH - 14.2) * 0.5,
+                        role: .regular,
+                        sizePt: 11.8,
                         color: dismissHovered ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
-                        opacity: alpha * (dismissHovered ? 0.96 : 0.72),
+                        opacity: alpha * (dismissHovered ? 0.94 : 0.54),
                         clipPx: clipPx
                     )
                     ctx.addSolidRect(
@@ -891,20 +958,23 @@ public enum FlowSurfaceView {
                     x: x, y: drawY(cursorY), width: width,
                     alpha: alpha, clipPx: clipPx, hitClipRect: hitClipRect, interactive: canHit
                 )
+                state.workRowFramesById[entry.id] = (minY: cursorY, maxY: cursorY + inlineH)
                 cursorY += inlineH + 12
                 return
             }
 
+            // Runtime decisions (`approval`/`plan`/`question`/`hold`/`decision`) ALWAYS open decision triage
+            // consistently with keyboard `Return` — never let `WorkDetail` hijack a live pending decision click!
             let rowAction: HitAction = {
-                if let w = entry.workItem {
-                    return .workSurfaceAction(.openWorkDetail(w.id))
-                }
                 if let fi = entry.flowItem {
                     return .workSurfaceAction(.openNowTriageFlowItem(fi.id))
                 }
+                if let w = entry.workItem {
+                    return .workSurfaceAction(.openWorkDetail(w.id))
+                }
                 return .selectFlowItem(entry.id)
             }()
-            let isSelected = (state.selectedFlowItemId == entry.id) || (entry.workItem != nil && state.selectedWorkId == entry.workItem?.id)
+            let isSelected = (state.selectedFlowItemId == entry.id)
             let peekProof: FlowProofRefModel? = entry.flowItem?.proof ?? entry.workItem.flatMap(WorkspaceController.primaryProofRef)
             let blockingDeps: [FlowWorkBlockingDependencyModel] = entry.workItem.map {
                 WorkspaceState.isTerminalWorkItem($0) ? [] : ($0.blockingDependencies ?? [])
@@ -912,7 +982,7 @@ public enum FlowSurfaceView {
             let rowH = WorkSurfaceView.renderCalmRow(
                 ctx: ctx,
                 state: state,
-                rowId: entry.workItem?.id ?? entry.id,
+                rowId: entry.id,
                 title: entry.title,
                 subtitleContext: entry.contextLabel,
                 presenceText: nil,
@@ -1031,13 +1101,14 @@ public enum FlowSurfaceView {
         }
 
         // 4. Single collapsed monochrome footer at bottom of `Now`: `N running quietly ▸`
-        let runningCount = nowProj.runningCount > 0 ? nowProj.runningCount : snapshot.workingCount
+        // `runningCount` ALWAYS equals `runningTasks.count + runningUnlinkedSessions.count` (1:1 match when expanded!)
+        let runningCount = nowProj.runningCount
         if runningCount > 0 {
-            let footerH: Float = isCompactPhone ? 44 : 32
+            let footerH: Float = isTouch ? 44 : 32
             let fy = drawY(cursorY)
             if fy + footerH >= viewportMinY && fy <= viewportMaxY {
                 let rowRect = CGRect(x: CGFloat(x), y: CGFloat(fy), width: CGFloat(width), height: CGFloat(footerH))
-                let hovered = !isCompactPhone && (state.hoverPointPt.map { rowRect.contains($0) } ?? false)
+                let hovered = !isTouch && (state.hoverPointPt.map { rowRect.contains($0) } ?? false)
                 if hovered {
                     ctx.addSolidRect(
                         x: x, y: fy + 1, w: width, h: max(4, footerH - 2),
@@ -1058,25 +1129,24 @@ public enum FlowSurfaceView {
                     opacity: alpha,
                     clipPx: clipPx
                 )
-                if !nowProj.runningTasks.isEmpty {
-                    appendHit(
-                        rowRect,
-                        action: .workSurfaceAction(.toggleNowRunningExpanded),
-                        label: "\(runningCount) running quietly",
-                        semantics: .switchToggle(isOn: state.nowRunningExpanded)
-                    )
-                }
+                appendHit(
+                    rowRect,
+                    action: .workSurfaceAction(.toggleNowRunningExpanded),
+                    label: "\(runningCount) running quietly",
+                    semantics: .switchToggle(isOn: state.nowRunningExpanded)
+                )
             }
             cursorY += footerH + 4
 
-            if state.nowRunningExpanded && !nowProj.runningTasks.isEmpty {
+            if state.nowRunningExpanded {
                 for rTask in nowProj.runningTasks {
                     let presence = WorkspaceState.formatWorkLivePresence(rTask)
                     let ctxLbl = rTask.milestoneTitle ?? (rTask.projectName != "Workspace" ? rTask.projectName : nil)
+                    let rowKey = "work:\(rTask.id)"
                     let rowH = WorkSurfaceView.renderCalmRow(
                         ctx: ctx,
                         state: state,
-                        rowId: rTask.id,
+                        rowId: rowKey,
                         title: rTask.title,
                         subtitleContext: ctxLbl,
                         presenceText: presence,
@@ -1085,11 +1155,49 @@ public enum FlowSurfaceView {
                         isWorking: true,
                         isDone: false,
                         isSubItem: false,
-                        isSelected: state.selectedWorkId == rTask.id,
+                        isSelected: state.selectedFlowItemId == rowKey,
                         blockingDeps: [],
                         action: .workSurfaceAction(.openWorkDetail(rTask.id)),
                         accessibilityLabel: rTask.title,
                         peekProof: WorkspaceController.primaryProofRef(for: rTask),
+                        isCompactPhone: isCompactPhone,
+                        x: x,
+                        contentCursorY: cursorY,
+                        y: drawY(cursorY),
+                        width: width,
+                        viewportMinY: viewportMinY,
+                        viewportMaxY: viewportMaxY,
+                        alpha: alpha,
+                        clipPx: clipPx,
+                        hitClipRect: hitClipRect,
+                        canHit: canHit
+                    )
+                    cursorY += rowH
+                }
+                for uSess in nowProj.runningUnlinkedSessions {
+                    let rowKey = "session:\(uSess.sessionId)"
+                    let ctxLbl = (!uSess.projectName.isEmpty && uSess.projectName != "Workspace") ? uSess.projectName : nil
+                    let rawBackend = uSess.backend?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let presence: String? = rawBackend.isEmpty
+                        ? nil
+                        : WorkspaceState.formatBackendDisplayName(rawBackend)
+                    let rowH = WorkSurfaceView.renderCalmRow(
+                        ctx: ctx,
+                        state: state,
+                        rowId: rowKey,
+                        title: uSess.title.isEmpty ? "Active session" : uSess.title,
+                        subtitleContext: ctxLbl,
+                        presenceText: presence,
+                        microVerb: "Running",
+                        glyphTone: .monochrome,
+                        isWorking: true,
+                        isDone: false,
+                        isSubItem: false,
+                        isSelected: state.selectedFlowItemId == rowKey,
+                        blockingDeps: [],
+                        action: .selectSession(uSess.sessionId),
+                        accessibilityLabel: uSess.title,
+                        peekProof: nil,
                         isCompactPhone: isCompactPhone,
                         x: x,
                         contentCursorY: cursorY,
@@ -1110,7 +1218,7 @@ public enum FlowSurfaceView {
 
         // 5. Optional quiet snoozed disclosure if snoozed flow items exist
         if !snapshot.snoozed.isEmpty {
-            let sH: Float = isCompactPhone ? 44 : 30
+            let sH: Float = isTouch ? 44 : 30
             let sy = drawY(cursorY)
             if sy + sH >= viewportMinY && sy <= viewportMaxY {
                 let rowRect = CGRect(x: CGFloat(x), y: CGFloat(sy), width: CGFloat(width), height: CGFloat(sH))
@@ -1129,23 +1237,28 @@ public enum FlowSurfaceView {
                     let rowH: Float = 44
                     let ry = drawY(cursorY)
                     if ry + rowH >= viewportMinY && ry <= viewportMaxY {
-                        let btnW: Float = 78
+                        let btnW: Float = isTouch ? 88 : 78
+                        let btnVisualH: Float = isTouch ? 34 : 28
+                        let btnVisualY = ry + (rowH - btnVisualH) * 0.5
                         let textMaxW = CGFloat(max(60, width - btnW - 24))
                         let tStr = atlas.truncateSingleLine(text: sItem.title.isEmpty ? sItem.sessionTitle : sItem.title, role: .medium, sizePt: 12.6, maxWidthPt: textMaxW)
                         ctx.drawLine(tStr, x: x + 12, y: ry + 13, role: .medium, sizePt: 12.6, color: pal.textPrimary, opacity: alpha * 0.90, clipPx: clipPx)
-                        let uRect = UIPrimitives.drawQuietButton(
+                        let uVisualRect = UIPrimitives.drawQuietButton(
                             ctx: ctx, label: "Unsnooze",
-                            x: x + width - btnW - 6, y: ry + 8, w: btnW, h: 28,
+                            x: x + width - btnW - 6, y: btnVisualY, w: btnW, h: btnVisualH,
                             tone: .neutral, clipPx: clipPx
                         )
-                        appendHit(uRect, action: .unsnoozeFlowItem(sItem.id), label: "Unsnooze \(sItem.title)")
+                        let uHitRect = isTouch
+                            ? CGRect(x: uVisualRect.minX, y: CGFloat(ry), width: max(44, uVisualRect.width), height: CGFloat(max(44, rowH)))
+                            : uVisualRect
+                        appendHit(uHitRect, action: .unsnoozeFlowItem(sItem.id), label: "Unsnooze \(sItem.title)")
                     }
                     cursorY += rowH
                 }
             }
         }
 
-        if isCompactPhone {
+        if isTouch {
             cursorY += 112
         }
         return cursorY
@@ -1164,7 +1277,8 @@ public enum FlowSurfaceView {
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
-        canHit: Bool
+        canHit: Bool,
+        isTouch: Bool = false
     ) -> Float {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -1291,14 +1405,18 @@ public enum FlowSurfaceView {
                 }
                 let reviewLabel = "Review in thread"
                 let reviewW = min(width, max(132, Float(atlas.measureWidth(text: reviewLabel, role: .semibold, sizePt: 12.0)) + 28))
-                let reviewRect = UIPrimitives.drawPrimaryButton(
+                let reviewH: Float = isTouch ? 44 : 32
+                let reviewVisualH: Float = isTouch ? 36 : 32
+                let reviewVisualY = cy + (reviewH - reviewVisualH) * 0.5
+                _ = UIPrimitives.drawPrimaryButton(
                     ctx: ctx,
                     label: reviewLabel,
-                    x: x, y: cy, w: reviewW, h: 32,
+                    x: x, y: reviewVisualY, w: reviewW, h: reviewVisualH,
                     enabled: true, clipPx: clipPx
                 )
-                appendHit(reviewRect, action: .selectSession(item.sessionId), label: reviewLabel)
-                cy += 44
+                let reviewHit = CGRect(x: CGFloat(x), y: CGFloat(cy), width: CGFloat(max(44, reviewW)), height: CGFloat(reviewH))
+                appendHit(reviewHit, action: .selectSession(item.sessionId), label: reviewLabel)
+                cy += reviewH + 12
             }
         } else if item.kind == .goal {
             // Goal verdict / blocked / paused / budget-reached card (strictly separate from runtime approvals!)
@@ -1367,23 +1485,26 @@ public enum FlowSurfaceView {
 
         var bx = x
         var by = cy
-        let btnH: Float = 28
+        let btnRowH: Float = isTouch ? 44 : 28
+        let btnVisualH: Float = isTouch ? 34 : 28
         for fa in footerActions {
-            let bw = Float(atlas.measureWidth(text: fa.label, role: .medium, sizePt: 12.0)) + 22
+            let bw = max(isTouch ? 44 : 0, Float(atlas.measureWidth(text: fa.label, role: .medium, sizePt: 12.0)) + 22)
             if bx > x && bx + bw > x + width {
                 bx = x
-                by += btnH + 8
+                by += btnRowH + 8
             }
-            let rect = UIPrimitives.drawQuietButton(
+            let drawW = min(width, bw)
+            _ = UIPrimitives.drawQuietButton(
                 ctx: ctx,
                 label: fa.label,
-                x: bx, y: by, w: min(width, bw), h: btnH,
+                x: bx, y: by + (btnRowH - btnVisualH) * 0.5, w: drawW, h: btnVisualH,
                 tone: .neutral, clipPx: clipPx
             )
-            appendHit(rect, action: fa.action, label: fa.label)
-            bx += min(width, bw) + 8
+            let hitRect = CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(max(isTouch ? 44 : 0, drawW)), height: CGFloat(btnRowH))
+            appendHit(hitRect, action: fa.action, label: fa.label)
+            bx += drawW + 8
         }
-        cy = by + btnH + 14
+        cy = by + btnRowH + 14
 
         return cy - y
     }
@@ -1515,7 +1636,8 @@ public enum FlowSurfaceView {
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
-        canHit: Bool
+        canHit: Bool,
+        isTouch: Bool = false
     ) -> Float {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -1980,7 +2102,8 @@ public enum FlowSurfaceView {
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
-        canHit: Bool
+        canHit: Bool,
+        isTouch: Bool = false
     ) -> Float {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -2179,7 +2302,8 @@ public enum FlowSurfaceView {
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
-        canHit: Bool
+        canHit: Bool,
+        isTouch: Bool = false
     ) -> Float {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -2195,7 +2319,7 @@ public enum FlowSurfaceView {
             ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot))
         }
 
-        let headerH: Float = 38
+        let headerH: Float = isTouch ? 44 : 38
         let rowH: Float = 48
         let totalH = headerH + Float(rowCount) * rowH
 
@@ -2206,8 +2330,8 @@ public enum FlowSurfaceView {
         )
 
         // Header row: "Catch-up brief" + quiet borderless "Speak brief" button + quiet `×` close
-        let closeBtnSz: Float = 24
-        let closeBtnX = x + width - 10 - closeBtnSz
+        let closeBtnSz: Float = isTouch ? 44 : 24
+        let closeBtnX = x + width - (isTouch ? 4 : 10) - closeBtnSz
         let closeBtnY = y + (headerH - closeBtnSz) * 0.5
         let closeBtnRect = CGRect(x: CGFloat(closeBtnX), y: CGFloat(closeBtnY), width: CGFloat(closeBtnSz), height: CGFloat(closeBtnSz))
         let closeW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 13.5))
@@ -2223,14 +2347,18 @@ public enum FlowSurfaceView {
         let speakLabel = "Speak brief"
         let speakW = min(max(82, Float(atlas.measureWidth(text: speakLabel, role: .medium, sizePt: 11.8)) + 20), max(82, width * 0.38))
         let speakX = closeBtnX - 6 - speakW
-        let speakY = y + (headerH - 24) * 0.5
-        let speakRect = UIPrimitives.drawQuietButton(
+        let speakVisualH: Float = isTouch ? 32 : 24
+        let speakY = y + (headerH - speakVisualH) * 0.5
+        _ = UIPrimitives.drawQuietButton(
             ctx: ctx,
             label: speakLabel,
-            x: speakX, y: speakY, w: speakW, h: 24,
+            x: speakX, y: speakY, w: speakW, h: speakVisualH,
             tone: .neutral, clipPx: clipPx
         )
-        appendHit(speakRect, action: .speakFlowCatchUp, label: "Speak brief")
+        let speakHit = isTouch
+            ? CGRect(x: CGFloat(speakX), y: CGFloat(y), width: CGFloat(max(44, speakW)), height: CGFloat(max(44, headerH)))
+            : CGRect(x: CGFloat(speakX), y: CGFloat(speakY), width: CGFloat(speakW), height: CGFloat(speakVisualH))
+        appendHit(speakHit, action: .speakFlowCatchUp, label: "Speak brief")
 
         let titleStr: String = {
             if let rev = digest.reviewWorkCount, rev > 0 {
@@ -2316,7 +2444,7 @@ public enum FlowSurfaceView {
                         projText,
                         x: x + width - 14 - actualProjW, y: ry + 9.5,
                         role: .regular, sizePt: 11.0,
-                        color: pal.textMuted, opacity: alpha * 0.78, clipPx: clipPx
+                        color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
                     )
                 }
 
@@ -2342,7 +2470,7 @@ public enum FlowSurfaceView {
                     fittedSub,
                     x: textX, y: ry + 26.5,
                     role: .regular, sizePt: 11.3,
-                    color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx
+                    color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
                 )
 
                 if !item.workId.isEmpty {
@@ -2406,7 +2534,7 @@ public enum FlowSurfaceView {
                     projText,
                     x: x + width - 14 - actualProjW, y: ry + 9.5,
                     role: .regular, sizePt: 11.0,
-                    color: pal.textMuted, opacity: alpha * 0.78, clipPx: clipPx
+                    color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
                 )
             }
 
@@ -2421,7 +2549,7 @@ public enum FlowSurfaceView {
                     fittedSum,
                     x: textX, y: ry + 26.5,
                     role: .regular, sizePt: 11.3,
-                    color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx
+                    color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
                 )
             }
 

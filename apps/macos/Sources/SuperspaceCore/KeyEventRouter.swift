@@ -271,7 +271,6 @@ public enum KeyEventRouter {
                 && !state.workQuickCaptureFocused
                 && !state.settingsSearchFocused
                 && state.companionSlots.contains(.flow)
-                && state.flowDisplayMode == .work
                 && state.activeWorkUndoToastIfVisible != nil {
                 controller.handle(action: .workSurfaceAction(.undoWorkMutation))
                 return .handled(resetCaret: false)
@@ -841,8 +840,8 @@ public enum KeyEventRouter {
             }
         }
 
-        // 17. Composer typing & auto-focus in `.main` scope
-        if !flags.contains(.command) && activeScope == .main {
+        // 17. Composer typing & auto-focus in `.main` scope (NEVER hijack while Quick Capture owns focus!)
+        if !flags.contains(.command) && activeScope == .main && !(state.companionSlots.contains(.flow) && state.workQuickCaptureFocused) {
             if !state.composerFocused {
                 if event.keyCode == keyEscape {
                     return routeEscape(controller: controller, env: env)

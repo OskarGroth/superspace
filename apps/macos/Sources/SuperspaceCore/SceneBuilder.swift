@@ -1741,8 +1741,8 @@ public enum SceneBuilder {
             x: segX, y: segY, w: segW, h: segH,
             clipPx: .zero
         )
-        // Semantic warm-amber speck on `Flow` segment when Flow has items needing attention
-        if state.flowNeedsYouCount > 0 && segRects.count == 4 {
+        // Semantic warm-amber speck on `Tasks` segment ONLY when Tasks has items needing attention AND is NOT already the active tab
+        if state.flowNeedsYouCount > 0 && selectedIdx != 0 && segRects.count == 4 {
             let flowRect = segRects[0]
             ctx.addSolidRect(
                 x: Float(flowRect.maxX) - 9.0,

@@ -2651,6 +2651,11 @@ public final class WorkspaceController {
                     }
                 }
                 state.markDirty()
+            } else if state.activeNowTriageFlowItemId != nil || state.activeWorkDetailId != nil {
+                state.activeNowTriageFlowItemId = nil
+                state.activeWorkDetailId = nil
+                state.workDetailFinishConfirmOpen = false
+                state.markDirty()
             }
 
         case .selectFlowItem(let itemId):
@@ -3569,6 +3574,9 @@ public final class WorkspaceController {
                 Task {
                     _ = await client.fetchWorkItems(includeDone: true)
                 }
+            } else if !state.workShowDone {
+                // Evict stale completed cache on collapse so future expands fetch fresh truth.
+                state.workItemsWithDone = nil
             }
             if let snap = state.effectiveFlowSnapshot {
                 let ids = state.navigableMilestonesWorkIds(in: snap)
@@ -3617,6 +3625,8 @@ public final class WorkspaceController {
 
         case .setQuickCaptureKind(let kind):
             guard !state.workQuickCaptureSubmitting else { return }
+            // Tapping an already-selected chip must NOT invalidate the preserved retry idempotency operationId!
+            guard state.workQuickCaptureKind != kind else { return }
             state.workQuickCaptureKind = kind
             if kind == .milestone {
                 state.workQuickCaptureStartGoal = false
@@ -4118,7 +4128,7 @@ public final class WorkspaceController {
         state.workLandPreviewRequestGen &+= 1
         state.workQuickCaptureFocused = false
         state.selectedWorkId = workId
-        state.selectedFlowItemId = workId
+        state.selectedFlowItemId = (state.flowDisplayMode == .focus) ? "work:\(workId)" : workId
         state.activeWorkDetailId = workId
         state.workDetailExecutionExpanded = false
         state.workDetailFinishConfirmOpen = false
@@ -4156,10 +4166,26 @@ public final class WorkspaceController {
         state.flowScrollSpring.snap(to: restoredScroll)
         state.flowScrollY = restoredScroll
         if let snap = state.effectiveFlowSnapshot {
-            let visibleIds = state.navigableWorkIds(in: snap)
-            if let cur = state.selectedWorkId, !visibleIds.contains(cur) {
-                state.selectedWorkId = visibleIds.first
-                state.selectedFlowItemId = state.selectedWorkId
+            if state.flowDisplayMode == .focus {
+                let visibleNowIds = state.navigableNowIds(in: snap)
+                let workNowKey = "work:\(currentId)"
+                if visibleNowIds.contains(workNowKey) {
+                    state.selectedFlowItemId = workNowKey
+                    state.selectedWorkId = currentId
+                } else {
+                    state.selectedFlowItemId = visibleNowIds.first
+                    if let first = visibleNowIds.first, first.hasPrefix("work:") {
+                        state.selectedWorkId = String(first.dropFirst(5))
+                    }
+                }
+            } else {
+                let visibleIds = state.navigableMilestonesWorkIds(in: snap)
+                if let cur = state.selectedWorkId, !visibleIds.contains(cur) {
+                    state.selectedWorkId = visibleIds.first
+                    state.selectedFlowItemId = state.selectedWorkId
+                } else {
+                    state.selectedFlowItemId = state.selectedWorkId
+                }
             }
         }
         state.markDirty()
@@ -4717,6 +4743,7 @@ public final class WorkspaceController {
         let prevSnoozedUntil = baselineItem?.snoozedUntil
 
         state.workErrorsById.removeValue(forKey: workId)
+        state.evictFromCompletedCache(workId: workId)
         let overrideSeq = applyOptimisticWorkOverride(workId: workId, baseRevision: expectedRevision) { ov in
             ov.archived = true
         }
@@ -5493,6 +5520,9 @@ public final class WorkspaceController {
             state.activeFullscreenSlotIndex = idx
         }
         state.flowDisplayMode = .work
+        state.activeNowTriageFlowItemId = nil
+        state.workQuickCaptureFocused = false
+        state.workQuickCaptureOpen = false
     }
 
     private func openWorkspaceFileImpl(path: String, jumpToLine: Int?) {
@@ -6197,6 +6227,7 @@ public final class WorkspaceController {
             defaultToNo: removed.defaultToNo,
             requestId: removed.requestId,
             artifactId: removed.artifactId,
+            workId: removed.workId,
             goalId: removed.goalId,
             goalRevision: removed.goalRevision,
             goalStatus: removed.goalStatus,
@@ -6227,6 +6258,9 @@ public final class WorkspaceController {
             needsYouCount: runtimeNeedsCount,
             openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
             goalsWaitingCount: nextDecisions.filter { $0.kind == .goal }.count,
+            workItems: snap.workItems,
+            unlinkedActiveSessions: snap.unlinkedActiveSessions,
+            runningWorkCount: snap.runningWorkCount,
             digest: snap.digest
         )
         state.flowSnapshot = updated
@@ -6257,6 +6291,7 @@ public final class WorkspaceController {
             defaultToNo: restored.defaultToNo,
             requestId: restored.requestId,
             artifactId: restored.artifactId,
+            workId: restored.workId,
             goalId: restored.goalId,
             goalRevision: restored.goalRevision,
             goalStatus: restored.goalStatus,
@@ -6287,6 +6322,9 @@ public final class WorkspaceController {
             needsYouCount: runtimeNeedsCount,
             openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
             goalsWaitingCount: nextDecisions.filter { $0.kind == .goal }.count,
+            workItems: snap.workItems,
+            unlinkedActiveSessions: snap.unlinkedActiveSessions,
+            runningWorkCount: snap.runningWorkCount,
             digest: snap.digest
         )
         state.flowSnapshot = updated
@@ -6349,6 +6387,10 @@ public final class WorkspaceController {
                 workingCount: snap.workingCount,
                 needsYouCount: runtimeNeedsCount,
                 openDecisionCount: nextDecisions.filter { $0.kind == .decision }.count,
+                goalsWaitingCount: nextDecisions.filter { $0.kind == .goal }.count,
+                workItems: snap.workItems,
+                unlinkedActiveSessions: snap.unlinkedActiveSessions,
+                runningWorkCount: snap.runningWorkCount,
                 digest: snap.digest
             )
             state.flowSnapshot = updated
@@ -7049,10 +7091,15 @@ public final class WorkspaceController {
             if isWorkMode {
                 state.selectedWorkId = nextId
                 revealWorkRowIfNeeded(workId: nextId)
-            } else if nextId.hasPrefix("work:") {
-                let wid = String(nextId.dropFirst(5))
-                state.selectedWorkId = wid
-                revealWorkRowIfNeeded(workId: wid)
+            } else {
+                if nextId.hasPrefix("work:") {
+                    let wid = String(nextId.dropFirst(5))
+                    state.selectedWorkId = wid
+                    revealWorkRowIfNeeded(workId: state.workRowFramesById[nextId] != nil ? nextId : wid)
+                } else {
+                    // Scroll ALL `Now` rows (decisions, work items, and expanded unlinked running sessions)!
+                    revealWorkRowIfNeeded(workId: nextId)
+                }
             }
             // Clear any prior Tab keyboard focus on a milestone pill or running-band toggle so Return/Space
             // act immediately on the newly J/K-selected row instead of re-firing an old toggle!
@@ -7119,13 +7166,22 @@ public final class WorkspaceController {
                    let item = state.findWorkItem(id: detailId, in: snap),
                    !WorkspaceState.isTerminalWorkItem(item) {
                     handle(action: .workSurfaceAction(.snoozeWorkItem(workId: item.id, expectedRevision: item.revision, durationMs: 900_000)))
-                } else if let sel = state.selectedFlowItemId, sel.hasPrefix("work:") {
-                    let wid = String(sel.dropFirst(5))
-                    if let item = state.findWorkItem(id: wid, in: snap), !WorkspaceState.isTerminalWorkItem(item) {
-                        handle(action: .workSurfaceAction(.snoozeWorkItem(workId: item.id, expectedRevision: item.revision, durationMs: 900_000)))
+                } else {
+                    let visibleNowIds = state.navigableNowIds(in: snap)
+                    let targetId = state.selectedFlowItemId ?? visibleNowIds.first
+                    if let targetId, targetId.hasPrefix("work:") {
+                        let wid = String(targetId.dropFirst(5))
+                        if let item = state.findWorkItem(id: wid, in: snap), !WorkspaceState.isTerminalWorkItem(item) {
+                            handle(action: .workSurfaceAction(.snoozeWorkItem(workId: item.id, expectedRevision: item.revision, durationMs: 900_000)))
+                        }
+                    } else if let targetId, targetId.hasPrefix("session:") {
+                        // Unlinked running sessions cannot be snoozed via H — never fall through to an unrelated decision!
+                        return true
+                    } else if let targetId,
+                              let item = snap.decisions.first(where: { $0.id == targetId }),
+                              item.snoozedUntil == nil {
+                        handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
                     }
-                } else if let item = state.resolvedFocusedFlowItem(in: snap), item.snoozedUntil == nil {
-                    handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
                 }
             }
             return true
@@ -7155,6 +7211,8 @@ public final class WorkspaceController {
                 if let targetId {
                     if targetId.hasPrefix("work:") {
                         openWorkDetail(workId: String(targetId.dropFirst(5)))
+                    } else if targetId.hasPrefix("session:") {
+                        handle(action: .selectSession(String(targetId.dropFirst(8))))
                     } else {
                         handle(action: .workSurfaceAction(.openNowTriageFlowItem(targetId)))
                     }

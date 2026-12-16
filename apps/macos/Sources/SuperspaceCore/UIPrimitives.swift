@@ -471,8 +471,13 @@ public enum UIPrimitives {
                 SIMD4<Float>(0.07, 0.07, 0.08, 0.052),
                 pal.light
             )
-            ink = pal.skyTextMuted
-            inkOpacity = 0.88
+            // WCAG AA >= 4.5:1 composited contrast in both Dark Obsidian and Light Opal
+            ink = mixColor(
+                SIMD4<Float>(0.78, 0.78, 0.82, 0.94),
+                SIMD4<Float>(0.24, 0.24, 0.28, 0.96),
+                pal.light
+            )
+            inkOpacity = 1.0
         }
 
         ctx.addSolidRect(

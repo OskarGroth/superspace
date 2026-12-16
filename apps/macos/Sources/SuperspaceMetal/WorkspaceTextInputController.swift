@@ -40,7 +40,7 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             if state.companionSlots.contains(.settings) && state.settingsSearchFocused {
                 return .settingsSearch
             }
-            if state.companionSlots.contains(.flow) && state.flowDisplayMode == .work && state.activeWorkDetailId == nil && state.workQuickCaptureFocused && !state.workQuickCaptureSubmitting {
+            if state.companionSlots.contains(.flow) && state.activeWorkDetailId == nil && state.activeNowTriageFlowItemId == nil && state.workQuickCaptureFocused && !state.workQuickCaptureSubmitting {
                 return .workQuickCapture
             }
             if state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil && state.appWindowFilterFocused {
@@ -400,6 +400,10 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         }
         let activeScope = KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette)
         if activeScope != .main || hasBlockingModalOpen || state.showOrbQuickMenu {
+            return .none
+        }
+        // Defense-in-depth: never route IME/typing into the active chat composer while Quick Capture owns focus (even mid-submit)!
+        if state.companionSlots.contains(.flow) && state.workQuickCaptureFocused {
             return .none
         }
         return .composer

@@ -399,7 +399,7 @@ public final class CommandPaletteController {
             let rev = workItem?.revision ?? 0
             let hasProof = workItem.flatMap { WorkspaceController.primaryProofRef(for: $0) } != nil
             let canStartGoalInWorktree: Bool = {
-                guard let w = workItem, w.archivedAt == nil, !isTerminal else { return false }
+                guard let w = workItem, w.archivedAt == nil, !isTerminal, !w.isMilestone else { return false }
                 let hasUnmetDeps = !(w.blockingDependencies ?? []).isEmpty
                 if hasUnmetDeps { return false }
                 let gs = w.goalStatus?.lowercased() ?? ""

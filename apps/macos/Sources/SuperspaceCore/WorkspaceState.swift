@@ -6931,8 +6931,13 @@ public final class WorkspaceState: @unchecked Sendable {
 
     /// Resolves the active Focus item strictly by stable item ID (`selectedFlowItemId`),
     /// falling back to `snapshot.focus ?? snapshot.decisions.first`. Never indexes by list position!
+    /// Returns `nil` when `selectedFlowItemId` explicitly targets a concrete Work task (`work:<id>`)
+    /// or unlinked session (`session:<id>`) so keyboard actions NEVER silently fall back to an unrelated decision!
     public func resolvedFocusedFlowItem(in snapshot: FlowSnapshotModel) -> FlowItemModel? {
         if let selId = selectedFlowItemId {
+            if selId.hasPrefix("work:") || selId.hasPrefix("session:") {
+                return nil
+            }
             if let match = snapshot.decisions.first(where: { $0.id == selId }) {
                 return match
             }
@@ -7150,6 +7155,30 @@ public final class WorkspaceState: @unchecked Sendable {
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
         return ds == "done" || ds == "canceled" || st == "done" || st == "canceled"
+    }
+
+    public static func isCanceledWorkItem(_ item: FlowWorkItemModel) -> Bool {
+        let ds = item.derivedState.lowercased()
+        let st = item.status.lowercased()
+        return ds == "canceled" || st == "canceled"
+    }
+
+    public static func isActivelyWorkingWorkItem(_ item: FlowWorkItemModel) -> Bool {
+        if isTerminalWorkItem(item) || item.archivedAt != nil { return false }
+        return item.working || item.derivedState.lowercased() == "working"
+    }
+
+    /// Ready for human review / landing: strictly excludes terminal, archived, actively working,
+    /// downstream-blocked-only, needs-you, and stuck tasks so working or reopened-dependency tasks
+    /// NEVER falsely claim readiness!
+    public static func isReadyForReviewOrLanding(_ item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> Bool {
+        if isTerminalWorkItem(item) || item.archivedAt != nil { return false }
+        if isActivelyWorkingWorkItem(item) { return false }
+        if item.isDownstreamBlockedOnly == true { return false }
+        if isNeedsYouWorkItem(item) || isStuckWorkItem(item, referenceNowMs: referenceNowMs) { return false }
+        let ds = item.derivedState.lowercased()
+        let st = item.status.lowercased()
+        return ds == "review" || st == "review" || item.hasUnlandedWorktree == true || item.verified == true
     }
 
     public static func hasChildNeedsYou(_ item: FlowWorkItemModel) -> Bool {
@@ -7589,18 +7618,125 @@ public final class WorkspaceState: @unchecked Sendable {
             return snapshot.workItems
         }
         var liveIds = Set<String>()
-        for item in snapshot.workItems {
-            liveIds.insert(item.id)
-            for sub in item.subItems {
-                liveIds.insert(sub.id)
+        func collectIds(_ list: [FlowWorkItemModel]) {
+            for item in list {
+                liveIds.insert(item.id)
+                if !item.subItems.isEmpty {
+                    collectIds(item.subItems)
+                }
             }
         }
+        collectIds(snapshot.workItems)
+        let archivedIds = Set(optimisticWorkOverridesById.compactMap { $0.value.archived ? $0.key : nil })
+
+        func pruneCachedItem(_ cached: FlowWorkItemModel) -> FlowWorkItemModel? {
+            guard cached.archivedAt == nil,
+                  !liveIds.contains(cached.id),
+                  !archivedIds.contains(cached.id) else {
+                return nil
+            }
+            let prunedSubs = cached.subItems.compactMap { sub -> FlowWorkItemModel? in
+                guard sub.archivedAt == nil,
+                      !liveIds.contains(sub.id),
+                      !archivedIds.contains(sub.id),
+                      Self.isTerminalWorkItem(sub) else {
+                    return nil
+                }
+                return pruneCachedItem(sub)
+            }
+            guard Self.isTerminalWorkItem(cached) else { return nil }
+            if prunedSubs.count == cached.subItems.count {
+                return cached
+            }
+            return Self.copyWorkItem(cached, subItems: prunedSubs)
+        }
+
         var merged = snapshot.workItems
+        var seenCachedIds = Set<String>()
         for cached in withDone {
-            guard Self.isTerminalWorkItem(cached), !liveIds.contains(cached.id) else { continue }
-            merged.append(cached)
+            guard seenCachedIds.insert(cached.id).inserted else { continue }
+            if let clean = pruneCachedItem(cached) {
+                merged.append(clean)
+            }
         }
         return merged
+    }
+
+    /// Creates a copy of a `FlowWorkItemModel` replacing only its `subItems` (preserving every other field).
+    public static func copyWorkItem(_ item: FlowWorkItemModel, subItems: [FlowWorkItemModel]) -> FlowWorkItemModel {
+        FlowWorkItemModel(
+            id: item.id,
+            spaceId: item.spaceId,
+            kind: item.kind,
+            projectKey: item.projectKey,
+            projectName: item.projectName,
+            parentId: item.parentId,
+            milestoneId: item.milestoneId,
+            milestoneTitle: item.milestoneTitle,
+            title: item.title,
+            description: item.description,
+            status: item.status,
+            derivedState: item.derivedState,
+            verified: item.verified,
+            stale: item.stale,
+            snoozedUntil: item.snoozedUntil,
+            snoozeVersion: item.snoozeVersion,
+            needsYouCount: item.needsYouCount,
+            working: item.working,
+            ephemeralStep: item.ephemeralStep,
+            activeBackends: item.activeBackends,
+            activeWorkerCount: item.activeWorkerCount,
+            stuck: item.stuck,
+            stuckReason: item.stuckReason,
+            isDownstreamBlockedOnly: item.isDownstreamBlockedOnly,
+            milestoneTotalCount: item.milestoneTotalCount,
+            milestoneDoneCount: item.milestoneDoneCount,
+            milestoneCompleted: item.milestoneCompleted,
+            blockingDependencies: item.blockingDependencies,
+            sessionId: item.sessionId,
+            delegateThread: item.delegateThread,
+            backend: item.backend,
+            goalId: item.goalId,
+            goalRevision: item.goalRevision,
+            goalStatus: item.goalStatus,
+            goalCheckPassed: item.goalCheckPassed,
+            goalCheckCommand: item.goalCheckCommand,
+            goalCheckOutput: item.goalCheckOutput,
+            goalAuditVerdict: item.goalAuditVerdict,
+            goalAuditBackend: item.goalAuditBackend,
+            goalProgress: item.goalProgress,
+            goalCanResume: item.goalCanResume,
+            hasUnlandedWorktree: item.hasUnlandedWorktree,
+            worktreePath: item.worktreePath,
+            proofs: item.proofs,
+            proof: item.proof,
+            dependsOn: item.dependsOn,
+            outcomeNote: item.outcomeNote,
+            blockedNote: item.blockedNote,
+            revision: item.revision,
+            shippedAt: item.shippedAt,
+            shippedBy: item.shippedBy,
+            archivedAt: item.archivedAt,
+            createdAt: item.createdAt,
+            updatedAt: item.updatedAt,
+            subItems: subItems,
+            links: item.links
+        )
+    }
+
+    /// Recursively removes an archived or deleted `workId` from cached `workItemsWithDone`.
+    public func evictFromCompletedCache(workId: String) {
+        guard let cached = workItemsWithDone, !cached.isEmpty else { return }
+        func filterList(_ list: [FlowWorkItemModel]) -> [FlowWorkItemModel] {
+            list.compactMap { item in
+                guard item.id != workId else { return nil }
+                if item.subItems.isEmpty { return item }
+                let nextSubs = filterList(item.subItems)
+                return nextSubs.count == item.subItems.count ? item : Self.copyWorkItem(item, subItems: nextSubs)
+            }
+        }
+        let filtered = filterList(cached)
+        workItemsWithDone = filtered.isEmpty ? nil : filtered
     }
 
     /// Finds the raw (pre-override) server-truth work item by stable `workId`.
@@ -7982,6 +8118,7 @@ public final class WorkspaceState: @unchecked Sendable {
         public let actionNeeded: [NowEntry]
         public let readyToLand: [NowEntry]
         public let runningTasks: [FlowWorkItemModel]
+        public let runningUnlinkedSessions: [FlowUnlinkedSessionModel]
         public let runningCount: Int
 
         public init(
@@ -7990,6 +8127,7 @@ public final class WorkspaceState: @unchecked Sendable {
             actionNeeded: [NowEntry],
             readyToLand: [NowEntry],
             runningTasks: [FlowWorkItemModel],
+            runningUnlinkedSessions: [FlowUnlinkedSessionModel] = [],
             runningCount: Int
         ) {
             self.entries = entries
@@ -7997,6 +8135,7 @@ public final class WorkspaceState: @unchecked Sendable {
             self.actionNeeded = actionNeeded
             self.readyToLand = readyToLand
             self.runningTasks = runningTasks
+            self.runningUnlinkedSessions = runningUnlinkedSessions
             self.runningCount = runningCount
         }
     }
@@ -8073,12 +8212,12 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Strict 1-Dot Color Budget: returns concise 1-2 word neutral right-side micro-verb (ALWAYS drawn in muted neutral ink!).
     public static func calmWorkRowMicroVerb(for item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> String? {
         let nowMs = referenceNowMs ?? (Date().timeIntervalSince1970 * 1000.0)
+        if isCanceledWorkItem(item) { return "Canceled" }
+        if isTerminalWorkItem(item) { return "Done" }
         if isNeedsYouWorkItem(item) { return "Approve" }
         if let until = item.snoozedUntil, until > nowMs { return "Snoozed" }
+        if item.isDownstreamBlockedOnly == true { return "Queued" }
         if isStuckWorkItem(item, referenceNowMs: nowMs) {
-            if item.isDownstreamBlockedOnly == true {
-                return "Queued"
-            }
             if let reason = item.stuckReason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
                 return reason
             }
@@ -8086,16 +8225,13 @@ public final class WorkspaceState: @unchecked Sendable {
             return "Stuck"
         }
         if item.goalStatus?.lowercased() == "verifying" { return "Checking" }
+        // Check active work BEFORE review/unlanded/verified so actively running tasks NEVER falsely claim Ready to land!
+        if isActivelyWorkingWorkItem(item) { return "Running" }
+        if isReadyForReviewOrLanding(item, referenceNowMs: nowMs) {
+            return "Ready to land"
+        }
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
-        if item.hasUnlandedWorktree == true && !item.working && ds != "working" { return "Ready to land" }
-        if ds == "review" || st == "review" {
-            return item.verified == true ? "Ready to land" : "Review"
-        }
-        if item.verified == true && !item.working && !isTerminalWorkItem(item) { return "Ready to land" }
-        if ds == "working" || item.working { return "Running" }
-        if st == "done" || ds == "done" { return "Done" }
-        if st == "canceled" || ds == "canceled" { return "Canceled" }
         if st == "pending" || ds == "pending" { return "Queued" }
         return nil
     }
@@ -8103,11 +8239,14 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Strict 1-Dot Color Budget: ONLY the 6pt left glyph carries semantic color.
     public static func calmWorkRowGlyphTone(for item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> CalmGlyphTone {
         let nowMs = referenceNowMs ?? (Date().timeIntervalSince1970 * 1000.0)
+        if isCanceledWorkItem(item) { return .monochrome }
+        if isTerminalWorkItem(item) { return .emeraldRing }
         if isNeedsYouWorkItem(item) { return .amber }
         if let until = item.snoozedUntil, until > nowMs { return .monochrome }
-        if isStuckWorkItem(item, referenceNowMs: nowMs) && item.isDownstreamBlockedOnly != true { return .coral }
-        if item.verified == true && !isTerminalWorkItem(item) && !item.working { return .emeraldRing }
-        if item.status.lowercased() == "done" { return .emeraldRing }
+        if item.isDownstreamBlockedOnly == true { return .monochrome }
+        if isStuckWorkItem(item, referenceNowMs: nowMs) { return .coral }
+        if isActivelyWorkingWorkItem(item) { return .monochrome }
+        if isReadyForReviewOrLanding(item, referenceNowMs: nowMs) { return .emeraldRing }
         return .monochrome
     }
 
@@ -8174,34 +8313,127 @@ public final class WorkspaceState: @unchecked Sendable {
         var entries: [NowEntry] = []
         var representedWorkIds = Set<String>()
 
+        // Index all live & snoozed runtime decisions by workId and sessionId so parent tasks whose
+        // attention is purely inherited from a child task or descendant session never emit phantom `Approve` rows.
+        var decisionWorkIds = Set<String>()
+        var decisionSessionIds = Set<String>()
+        for fi in snapshot.decisions + snapshot.snoozed {
+            if let wid = fi.workId, !wid.isEmpty { decisionWorkIds.insert(wid) }
+            if !fi.sessionId.isEmpty { decisionSessionIds.insert(fi.sessionId) }
+        }
+        var childSessionsByParent: [String: [String]] = [:]
+        for s in sessions {
+            if let p = s.parent, !p.isEmpty {
+                childSessionsByParent[p, default: []].append(s.id)
+            }
+            if let r = s.reviewOf, !r.isEmpty {
+                childSessionsByParent[r, default: []].append(s.id)
+            }
+        }
+        func descendantSessionIds(of rootId: String) -> Set<String> {
+            var visited = Set<String>()
+            var queue = childSessionsByParent[rootId] ?? []
+            while let cur = queue.popLast() {
+                if visited.insert(cur).inserted {
+                    if let more = childSessionsByParent[cur] {
+                        queue.append(contentsOf: more)
+                    }
+                }
+            }
+            return visited
+        }
+        func hasAnyChildTaskNeedingAttention(_ item: FlowWorkItemModel) -> Bool {
+            for sub in item.subItems {
+                if Self.isNeedsYouWorkItem(sub) || decisionWorkIds.contains(sub.id) {
+                    return true
+                }
+                if let sid = sub.sessionId, !sid.isEmpty, decisionSessionIds.contains(sid) {
+                    return true
+                }
+                if let dt = sub.delegateThread, !dt.isEmpty, decisionSessionIds.contains(dt) {
+                    return true
+                }
+                if !sub.subItems.isEmpty && hasAnyChildTaskNeedingAttention(sub) {
+                    return true
+                }
+            }
+            return false
+        }
+        func isInheritedAttentionOnly(_ task: FlowWorkItemModel) -> Bool {
+            // Direct Goal waiting on human always needs attention on this task itself.
+            if task.goalStatus?.lowercased() == "needs_human" { return false }
+            let ownSessions = [task.sessionId, task.delegateThread].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            // If this task's own session already has a live or snoozed decision in the snapshot, it is already represented.
+            if ownSessions.contains(where: { decisionSessionIds.contains($0) }) {
+                return true
+            }
+            if hasAnyChildTaskNeedingAttention(task) {
+                return true
+            }
+            for sid in ownSessions {
+                if !descendantSessionIds(of: sid).isDisjoint(with: decisionSessionIds) {
+                    return true
+                }
+            }
+            return false
+        }
+
         // 1. Runtime approvals / plans / questions / holds / decisions / goals from `snapshot.decisions`
         for fi in snapshot.decisions {
             if let until = fi.snoozedUntil, until > nowMs { continue }
-            let linkedTask = fi.workId.flatMap { taskById[$0] }
-            if let lt = linkedTask, Self.isTerminalWorkItem(lt) || isSnoozed(lt) { continue }
             let isRuntimeOrDecision: Bool = {
                 switch fi.kind {
                 case .approval, .plan, .question, .hold, .decision: return true
                 default: return false
                 }
             }()
+            let linkedTask = fi.workId.flatMap { taskById[$0] }
+            // NEVER drop live human runtime requests (`approval`/`plan`/`question`/`hold`/`decision`)
+            // just because their linked work item was snoozed or marked terminal!
+            if !isRuntimeOrDecision, let lt = linkedTask, Self.isTerminalWorkItem(lt) || isSnoozed(lt) { continue }
             if !isRuntimeOrDecision && fi.kind == .goal && linkedTask != nil {
                 continue
             }
             let isMetGoal = (fi.kind == .goal && fi.goalStatus?.lowercased() == "met")
             let tier: NowPriorityTier = isMetGoal ? .ready : .needsYou
             let glyphTone: CalmGlyphTone = isMetGoal
-                ? (fi.goalVerified == true ? .emeraldRing : .monochrome)
+                ? .emeraldRing
                 : (fi.kind == .decision ? .monochrome : .amber)
             if let wid = fi.workId, !wid.isEmpty {
                 representedWorkIds.insert(wid)
             }
             let ctxLabel: String? = {
+                var parts: [String] = []
                 if let mt = linkedTask?.milestoneTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !mt.isEmpty {
-                    return mt
+                    parts.append(mt)
+                } else {
+                    let pn = fi.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !pn.isEmpty && pn != "Workspace" {
+                        parts.append(pn)
+                    }
                 }
-                let pn = fi.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-                return (!pn.isEmpty && pn != "Workspace") ? pn : nil
+                let rawTitle = (fi.title.isEmpty ? fi.sessionTitle : fi.title).trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanSummary = fi.summary
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "\n", with: " ")
+                let cleanSession = fi.sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                let genericSummaries: Set<String> = [
+                    "permission prompt", "approval requested", "waiting for approval",
+                    "tool approval", "needs approval", "needs input", "action needed",
+                ]
+                let hasSpecificSummary = !cleanSummary.isEmpty
+                    && cleanSummary.caseInsensitiveCompare(rawTitle) != .orderedSame
+                    && !genericSummaries.contains(cleanSummary.lowercased())
+                if hasSpecificSummary {
+                    parts.append(cleanSummary)
+                } else if !cleanSession.isEmpty
+                    && cleanSession.caseInsensitiveCompare(rawTitle) != .orderedSame
+                    && cleanSession.caseInsensitiveCompare(parts.first ?? "") != .orderedSame {
+                    parts.append(cleanSession)
+                } else if !cleanSummary.isEmpty && cleanSummary.caseInsensitiveCompare(rawTitle) != .orderedSame {
+                    parts.append(cleanSummary)
+                }
+                return parts.isEmpty ? nil : parts.joined(separator: " · ")
             }()
             entries.append(NowEntry(
                 id: fi.id,
@@ -8211,15 +8443,16 @@ public final class WorkspaceState: @unchecked Sendable {
                 verb: Self.nowVerb(for: fi),
                 glyphTone: glyphTone,
                 flowItem: fi,
-                workItem: linkedTask,
+                workItem: isRuntimeOrDecision ? nil : linkedTask,
                 createdAt: fi.createdAt
             ))
         }
 
-        // 2. Concrete tasks needing human input (not already represented above)
+        // 2. Concrete tasks directly needing human input (not already represented above or inherited from children)
         for task in flatTasks {
             if Self.isTerminalWorkItem(task) || isSnoozed(task) || representedWorkIds.contains(task.id) { continue }
             if Self.isNeedsYouWorkItem(task) {
+                if isInheritedAttentionOnly(task) { continue }
                 representedWorkIds.insert(task.id)
                 entries.append(NowEntry(
                     id: "work:\(task.id)",
@@ -8260,22 +8493,18 @@ public final class WorkspaceState: @unchecked Sendable {
             }
         }
 
-        // 4. Ready to review / Ready to land concrete tasks (excluding milestones)
+        // 4. Ready to review / Ready to land concrete tasks (strictly excluding working, downstream-blocked, and milestones!)
         for task in flatTasks {
             if Self.isTerminalWorkItem(task) || isSnoozed(task) || representedWorkIds.contains(task.id) { continue }
-            let ds = task.derivedState.lowercased()
-            let st = task.status.lowercased()
-            let isReady = (ds == "review" || st == "review" || (task.hasUnlandedWorktree == true && !task.working && ds != "working") || (task.verified == true && !task.working && ds != "working"))
-            if isReady {
+            if Self.isReadyForReviewOrLanding(task, referenceNowMs: nowMs) {
                 representedWorkIds.insert(task.id)
-                let verb = (task.hasUnlandedWorktree == true || task.verified == true) ? "Ready to land" : "Review"
                 entries.append(NowEntry(
                     id: "work:\(task.id)",
                     tier: .ready,
                     title: task.title.isEmpty ? "Untitled task" : task.title,
                     contextLabel: taskContextLabel(task),
-                    verb: verb,
-                    glyphTone: task.verified == true ? .emeraldRing : .monochrome,
+                    verb: "Ready to land",
+                    glyphTone: .emeraldRing,
                     workItem: task,
                     createdAt: task.updatedAt
                 ))
@@ -8301,8 +8530,43 @@ public final class WorkspaceState: @unchecked Sendable {
         let runningTasks = flatTasks.filter { task in
             !Self.isTerminalWorkItem(task)
                 && !representedWorkIds.contains(task.id)
-                && (task.working || task.derivedState.lowercased() == "working")
+                && Self.isActivelyWorkingWorkItem(task)
         }.sorted { Self.compareWorkItems($0, $1, referenceNowMs: nowMs) }
+
+        // Include actively working unlinked sessions so `N running quietly ▸` ALWAYS equals the exact expanded list count!
+        var seenRunningSessionIds = Set<String>()
+        for rt in runningTasks {
+            if let sid = rt.sessionId, !sid.isEmpty { seenRunningSessionIds.insert(sid) }
+            if let dt = rt.delegateThread, !dt.isEmpty { seenRunningSessionIds.insert(dt) }
+        }
+        for e in entries {
+            if let sid = e.flowItem?.sessionId, !sid.isEmpty { seenRunningSessionIds.insert(sid) }
+            if let sid = e.workItem?.sessionId, !sid.isEmpty { seenRunningSessionIds.insert(sid) }
+            if let dt = e.workItem?.delegateThread, !dt.isEmpty { seenRunningSessionIds.insert(dt) }
+        }
+        var runningUnlinkedSessions: [FlowUnlinkedSessionModel] = []
+        for u in snapshot.unlinkedActiveSessions where !u.sessionId.isEmpty {
+            let stLower = u.status.lowercased()
+            guard stLower == "working" || stLower == "running" else { continue }
+            if seenRunningSessionIds.insert(u.sessionId).inserted {
+                runningUnlinkedSessions.append(u)
+            }
+        }
+        if runningTasks.isEmpty && runningUnlinkedSessions.isEmpty {
+            for st in snapshot.streams where st.state == .working && !st.sessionId.isEmpty {
+                if seenRunningSessionIds.insert(st.sessionId).inserted {
+                    runningUnlinkedSessions.append(FlowUnlinkedSessionModel(
+                        sessionId: st.sessionId,
+                        title: st.title,
+                        projectName: st.projectName,
+                        backend: st.backend,
+                        status: "working",
+                        lastActivity: st.lastActivity,
+                        summary: st.summary
+                    ))
+                }
+            }
+        }
 
         let actionNeeded = entries.filter { $0.tier == .needsYou || $0.tier == .stuck }
         let readyToLand = entries.filter { $0.tier == .ready }
@@ -8313,7 +8577,8 @@ public final class WorkspaceState: @unchecked Sendable {
             actionNeeded: actionNeeded,
             readyToLand: readyToLand,
             runningTasks: runningTasks,
-            runningCount: runningTasks.count
+            runningUnlinkedSessions: runningUnlinkedSessions,
+            runningCount: runningTasks.count + runningUnlinkedSessions.count
         )
     }
 
@@ -8327,11 +8592,13 @@ public final class WorkspaceState: @unchecked Sendable {
         let nowMs = snapshot.generatedAt > 0 ? snapshot.generatedAt : (Date().timeIntervalSince1970 * 1000.0)
         let items = effectiveWorkItems(in: snapshot)
 
-        // Collect canonical `(key, baseName)` pairs for disambiguated repo labels
+        // Collect canonical `(key, baseName)` pairs for disambiguated repo labels (including unfinished children of canceled/archived milestones)
         var keyBasePairs: [(key: String, baseName: String)] = []
-        for item in items where item.archivedAt == nil && item.status.lowercased() != "canceled" {
-            if !(item.isMilestone && (item.projectKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) {
-                keyBasePairs.append((key: Self.canonicalWorkProjectKey(for: item), baseName: Self.workProjectBaseName(for: item)))
+        for item in items {
+            if item.archivedAt == nil && item.status.lowercased() != "canceled" {
+                if !(item.isMilestone && (item.projectKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) {
+                    keyBasePairs.append((key: Self.canonicalWorkProjectKey(for: item), baseName: Self.workProjectBaseName(for: item)))
+                }
             }
             for sub in item.subItems where sub.archivedAt == nil && sub.status.lowercased() != "canceled" {
                 keyBasePairs.append((key: Self.canonicalWorkProjectKey(for: sub, fallback: item), baseName: Self.workProjectBaseName(for: sub, fallback: item)))
@@ -8352,8 +8619,10 @@ public final class WorkspaceState: @unchecked Sendable {
             }
         }
         for item in items {
-            if item.archivedAt != nil || item.status.lowercased() == "canceled" { continue }
-            registerActiveRepo(item)
+            if item.archivedAt == nil && item.status.lowercased() != "canceled" {
+                registerActiveRepo(item)
+            }
+            // Even if a parent milestone/task was canceled or archived, keep its unfinished children's repos active!
             for sub in item.subItems {
                 registerActiveRepo(sub, fallback: item)
             }
@@ -8382,16 +8651,36 @@ public final class WorkspaceState: @unchecked Sendable {
         var completedTasks: [FlowWorkItemModel] = []
 
         for item in items {
-            if item.archivedAt != nil { continue }
+            if item.archivedAt != nil {
+                // Promote unfinished non-archived children of archived milestones/parents so open work never vanishes!
+                for sub in item.subItems where sub.archivedAt == nil && itemMatchesRepo(sub, fallback: item) {
+                    if Self.isTerminalWorkItem(sub) {
+                        completedTasks.append(sub)
+                    } else {
+                        otherTasks.append(sub)
+                    }
+                }
+                continue
+            }
 
             if item.isMilestone {
-                if item.status.lowercased() == "canceled" { continue }
+                if item.status.lowercased() == "canceled" {
+                    // Promote unfinished children of canceled milestones into `Other tasks` so open work never hides!
+                    for sub in item.subItems where sub.archivedAt == nil && itemMatchesRepo(sub, fallback: item) {
+                        if Self.isTerminalWorkItem(sub) {
+                            completedTasks.append(sub)
+                        } else {
+                            otherTasks.append(sub)
+                        }
+                    }
+                    continue
+                }
                 let validSubs = item.subItems.filter { $0.archivedAt == nil && $0.status.lowercased() != "canceled" }
-                let filteredSubs: [FlowWorkItemModel] = {
-                    guard activeFilter != nil else { return validSubs }
-                    if itemMatchesRepo(item) { return validSubs }
-                    return validSubs.filter { itemMatchesRepo($0, fallback: item) }
-                }()
+                // Strictly filter children by `activeFilter` even when the milestone itself matches the repo
+                // so multi-repo milestones NEVER leak other-repo children!
+                let filteredSubs: [FlowWorkItemModel] = activeFilter == nil
+                    ? validSubs
+                    : validSubs.filter { itemMatchesRepo($0, fallback: item) }
                 if activeFilter != nil && !itemMatchesRepo(item) && filteredSubs.isEmpty {
                     continue
                 }
@@ -8466,7 +8755,13 @@ public final class WorkspaceState: @unchecked Sendable {
                     otherTasks.append(sub)
                 }
             } else {
-                otherTasks.append(item)
+                // Strictly filter nested sub-items by `activeFilter` so ordinary parent tasks never leak other-repo children!
+                if activeFilter != nil && !item.subItems.isEmpty {
+                    let matchedSubs = item.subItems.filter { $0.archivedAt == nil && itemMatchesRepo($0, fallback: item) }
+                    otherTasks.append(matchedSubs.count == item.subItems.count ? item : Self.copyWorkItem(item, subItems: matchedSubs))
+                } else {
+                    otherTasks.append(item)
+                }
             }
         }
 
@@ -8495,6 +8790,9 @@ public final class WorkspaceState: @unchecked Sendable {
         if nowRunningExpanded {
             for t in proj.runningTasks {
                 ids.append("work:\(t.id)")
+            }
+            for u in proj.runningUnlinkedSessions {
+                ids.append("session:\(u.sessionId)")
             }
         }
         return ids
@@ -8664,6 +8962,7 @@ public final class WorkspaceState: @unchecked Sendable {
 
         let nextDecisionIds = Set(next.decisions.map(\.id))
         let nextSnoozedIds = Set(next.snoozed.map(\.id))
+        let nextNowIds = Set(navigableNowIds(in: next))
         let nextStreamIds = Set(navigableFlowIds(in: next))
 
         if flowDisplayMode == .overview {
@@ -8676,8 +8975,8 @@ public final class WorkspaceState: @unchecked Sendable {
             }
         } else {
             if let sel = selectedFlowItemId,
-               nextDecisionIds.contains(sel) || (flowShowSnoozed && nextSnoozedIds.contains(sel)) {
-                // Stable-ID survival: keep cursor pinned to the exact same item even when earlier items disappear.
+               nextNowIds.contains(sel) || nextDecisionIds.contains(sel) || (flowShowSnoozed && nextSnoozedIds.contains(sel)) {
+                // Stable-ID survival: keep cursor pinned to the exact same `Now` row (`work:<id>`, `session:<id>`, or decision) across live refreshes!
             } else {
                 if let prevItem = prevFocusedItem,
                    prevItem.kind == .decision,
@@ -8691,7 +8990,7 @@ public final class WorkspaceState: @unchecked Sendable {
                     flowBannerSpring.snap(to: 0.05)
                     flowBannerSpring.animate(to: 1.0)
                 }
-                selectedFlowItemId = next.focus?.id ?? next.decisions.first?.id
+                selectedFlowItemId = navigableNowIds(in: next).first ?? next.focus?.id ?? next.decisions.first?.id
             }
         }
 
