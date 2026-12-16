@@ -1267,6 +1267,35 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
+        desktopFastCU.onTargetClicked = { [weak self] rect, _ in
+            guard let self, self.state.desktopPilotActive else { return }
+            let activeBounds: CGRect = {
+                var count: UInt32 = 0
+                var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+                if CGGetActiveDisplayList(16, &displays, &count) == .success {
+                    let pt = CGPoint(x: rect.midX, y: rect.midY)
+                    for i in 0..<Int(count) {
+                        let b = CGDisplayBounds(displays[i])
+                        if b.contains(pt) { return b }
+                    }
+                }
+                return CGDisplayBounds(CGMainDisplayID())
+            }()
+            _ = self.desktopCalloutOverlay.showGlobalCallout(
+                kind: .ring,
+                x: rect.midX,
+                y: rect.midY,
+                w: max(30, min(rect.width + 12, 240)),
+                h: max(26, min(rect.height + 12, 160)),
+                boundingFrame: activeBounds,
+                label: nil,
+                ttlSec: 0.45
+            )
+            if let tick = NSSound(named: NSSound.Name("Tink")) {
+                tick.volume = 0.14
+                tick.play()
+            }
+        }
         // Dedicated single-purpose Desktop Pilot voice pipeline (100% isolated from Ari Voice Mode & RealtimeVoiceEngine!)
         desktopPilotVoice.onAudioLevel = { [weak self] level in
             guard let self, self.state.desktopPilotActive else { return }
@@ -2214,6 +2243,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let hostPairingKey = client.currentVerifiedSecret()
         let imm = currentDesktopSelfImmunitySnapshot()
         let inspector = bridge.inspector
+        let observer = bridge.observer
         let executor = bridge.executor
         let deviceId = bridge.deviceId
         let fastCU = desktopFastCU
@@ -2232,6 +2262,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 utteranceId: utteranceId,
                 trimmed,
                 inspector: inspector,
+                observer: observer,
                 executor: executor,
                 deviceId: deviceId,
                 selfImmunity: imm,

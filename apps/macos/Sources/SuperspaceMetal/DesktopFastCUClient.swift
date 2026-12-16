@@ -3,7 +3,9 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
+import ImageIO
 import SuperspaceCore
+import UniformTypeIdentifiers
 
 /// Typed transport error distinguishing host drift (404), auth failure (401), offline sidecar (503),
 /// and network/timeout errors so Pilot UI NEVER disguises broken plumbing as `"No control"`.
@@ -128,6 +130,10 @@ final class DesktopFastCUClient: @unchecked Sendable {
 
     /// Fired on MainActor whenever a command executes mid-speech.
     var onMidSpeechExecuted: (@MainActor @Sendable (String, Double) -> Void)?
+    /// Fired on MainActor whenever Pilot clicks a target element/coordinate (drives subtle target ring pulse + audio tick).
+    var onTargetClicked: (@MainActor @Sendable (CGRect, String) -> Void)?
+
+    private let visionPointer = DesktopVisionPointer()
 
     enum FastCUBackend: Sendable {
         case localLoopback(baseURL: URL, token: String)
@@ -565,6 +571,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
         utteranceId: UInt64 = 0,
         _ rawText: String,
         inspector: DesktopAXInspector,
+        observer: DesktopObserver? = nil,
         executor: DesktopActionExecutor,
         deviceId: String,
         selfImmunity: DesktopSelfImmunitySnapshot,
@@ -758,6 +765,20 @@ final class DesktopFastCUClient: @unchecked Sendable {
         }
         if actionId == DesktopFastSpecials.handOff || actionId == DesktopFastSpecials.notYet {
             Self.logPilot("commit_valen_handoff app=\(screen.appName) words=\(remainingText) action=\(actionId) p=\(String(format: "%.2f", resp.confidence))")
+            if let visualOutcome = await attemptVisualFallback(
+                utterance: remainingText,
+                screen: screen,
+                observer: observer,
+                executor: executor,
+                selfImmunity: selfImmunity,
+                backend: backend,
+                startedAt: t0,
+                combinedSummaries: combinedSummaries,
+                normCommit: normCommit,
+                isStillArmed: isContextStillCurrent
+            ) {
+                return visualOutcome
+            }
             return .handoffToFrontier(remainder: remainingText, reason: "valen_handoff")
         }
         guard let cand = screen.candidatesById[actionId] else {
@@ -768,6 +789,20 @@ final class DesktopFastCUClient: @unchecked Sendable {
         // overlap with the app name whenever Valen proposes launching an app.
         if cand.kind == .app && !DesktopAppFastPath.utteranceMentionsApp(utterance: remainingText, appName: cand.title) {
             Self.logPilot("commit_app_mismatch app=\(screen.appName) words=\(remainingText) rejected=\(cand.id) p=\(String(format: "%.2f", resp.confidence))")
+            if let visualOutcome = await attemptVisualFallback(
+                utterance: remainingText,
+                screen: screen,
+                observer: observer,
+                executor: executor,
+                selfImmunity: selfImmunity,
+                backend: backend,
+                startedAt: t0,
+                combinedSummaries: combinedSummaries,
+                normCommit: normCommit,
+                isStillArmed: isContextStillCurrent
+            ) {
+                return visualOutcome
+            }
             return .handoffToFrontier(remainder: remainingText, reason: "app_name_mismatch")
         }
 
@@ -1221,11 +1256,19 @@ final class DesktopFastCUClient: @unchecked Sendable {
             // 1. O(1) direct AXPress on exact cached AXUIElement handle (works even >220 nodes deep in Web DOM!)
             if let ref = cand.elementRef, let frameId = screen.frameId,
                inspector.pressCachedElement(grantId: screen.grantId, frameId: frameId, ref: ref) {
+                let pulseRect: CGRect? = inspector.liveRectForCachedElement(grantId: screen.grantId, frameId: frameId, ref: ref)
+                    ?? screen.elementsByRef[ref].map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
+                if let pulseRect, let cb = onTargetClicked {
+                    await cb(pulseRect, cand.title)
+                }
                 return .executed("Clicked \(cand.title)")
             }
             // 2. Fallback direct AXPress by title/role (skip for non-pressable AXStaticText / AXImage tiles)
             if cand.role != "AXStaticText" && cand.role != "AXImage",
                DesktopMenuBarInspector.pressElementDirectly(pid: screen.pid, title: cand.title, role: cand.role) {
+                if let ref = cand.elementRef, let el = screen.elementsByRef[ref], let cb = onTargetClicked {
+                    await cb(CGRect(x: el.x, y: el.y, width: el.w, height: el.h), cand.title)
+                }
                 return .executed("Clicked \(cand.title)")
             }
             // 3. Coordinate click fallback — re-read live AX rect and verify BOTH SelfImmunity AND topmost window PID!
@@ -1254,6 +1297,9 @@ final class DesktopFastCUClient: @unchecked Sendable {
             }
             executor.interruptGuard?.recordSyntheticPointerLocation(clickPt)
             let ok = await postTaggedClick(at: clickPt, tag: syntheticTag)
+            if ok, let cb = onTargetClicked {
+                await cb(liveRect, cand.title)
+            }
             return ok ? .executed("Clicked \(cand.title)") : .failed("click_failed")
 
         case .tab:
@@ -1685,6 +1731,236 @@ final class DesktopFastCUClient: @unchecked Sendable {
         ]
         guard let code = keyMap[keyPart] else { return false }
         return postTaggedKey(keyCode: CGKeyCode(code), flags: flags, tag: tag)
+    }
+
+    // MARK: - Tier 2 Visual Fallback (2a: On-Device Apple Vision OCR -> 2b: Valen-1.5 Vision Bbox)
+
+    private struct VisionBboxResponse: Sendable {
+        let found: Bool
+        let x: Double
+        let y: Double
+        let bbox: [Double]?
+        let confidence: Double
+        let presentProb: Double
+        let valenMs: Double
+    }
+
+    private func attemptVisualFallback(
+        utterance: String,
+        screen: DesktopFastCUScreenSnapshot,
+        observer: DesktopObserver?,
+        executor: DesktopActionExecutor,
+        selfImmunity: DesktopSelfImmunitySnapshot,
+        backend: FastCUBackend,
+        startedAt: CFAbsoluteTime,
+        combinedSummaries: [String],
+        normCommit: String,
+        isStillArmed: @escaping @Sendable () -> Bool
+    ) async -> DesktopFastCUOutcome? {
+        guard let observer else { return nil }
+        guard let targetQuery = DesktopVisualFallbackMatcher.extractTargetQuery(from: utterance) else { return nil }
+        if DesktopFastCandidateCatalog.classifyTier(label: targetQuery, defaultTier: .change) == .final {
+            Self.logPilot("visual_final_confirm app=\(screen.appName) target=\(targetQuery)")
+            return .requiresApproval(reason: "\"\(targetQuery)\" requires explicit confirmation.")
+        }
+        guard isStillArmed(), !DesktopAXInspector.isSecureEventInputActive() else { return nil }
+
+        let frame: DesktopRawCapturedFrame
+        do {
+            frame = try await observer.captureMaskedCGImage(
+                pid: screen.pid,
+                windowId: nil,
+                bundleId: screen.bundleId,
+                appName: screen.appName,
+                posture: "app",
+                maxWidthPx: 1024
+            )
+        } catch {
+            Self.logPilot("visual_capture_skip app=\(screen.appName) err=\(error.localizedDescription)")
+            return nil
+        }
+
+        // Tier 2a (~40-90 ms, 100% on-device Apple Vision OCR): catches custom SwiftUI / Electron text labels AX hid!
+        if let ocrCands = try? visionPointer.recognizeTextCandidates(in: frame.cgImage, targetFramePt: frame.targetFramePt),
+           let ocrMatch = DesktopPointerGrounding.bestOCRMatch(instruction: targetQuery, candidates: ocrCands),
+           ocrMatch.score >= 0.65 {
+            let label = ocrMatch.candidate.text
+            if DesktopFastCandidateCatalog.classifyTier(label: label, defaultTier: .change) == .final {
+                Self.logPilot("ocr_final_confirm app=\(screen.appName) target=\(label)")
+                return .requiresApproval(reason: "\"\(label)\" requires explicit confirmation.")
+            }
+            let clickRect = CGRect(
+                x: ocrMatch.candidate.centerX - max(14, ocrMatch.candidate.width * 0.5),
+                y: ocrMatch.candidate.centerY - max(12, ocrMatch.candidate.height * 0.5),
+                width: max(28, ocrMatch.candidate.width),
+                height: max(24, ocrMatch.candidate.height)
+            )
+            let clickOutcome = await clickVisualPoint(
+                rect: clickRect,
+                label: label,
+                screen: screen,
+                executor: executor,
+                selfImmunity: selfImmunity,
+                isStillArmed: isStillArmed
+            )
+            if case .executed(let summary) = clickOutcome {
+                let elapsed = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+                invalidateScreenCache()
+                lock.withLock { lastCommittedExec = (normCommit, ProcessInfo.processInfo.systemUptime) }
+                let full = combinedSummaries.isEmpty ? summary : (combinedSummaries + [summary]).joined(separator: " → ")
+                Self.logPilot("commit_vision_ocr app=\(screen.appName) words=\(utterance) match=\(label) score=\(String(format: "%.2f", ocrMatch.score)) -> OK \(Int(elapsed))ms")
+                return .executed(summary: full, elapsedMs: elapsed, stage: "vision_ocr")
+            }
+        }
+
+        // Tier 2b (~250-500 ms, Mac Studio Valen-1.5 Vision bbox): handles unlabeled icons & pure-image cards!
+        guard isStillArmed(), !DesktopAXInspector.isSecureEventInputActive() else { return nil }
+        guard let jpegData = Self.encodeJPEG(frame.cgImage, quality: 0.72),
+              let vResp = await postVisionGrounding(
+                backend: backend,
+                imageBase64: jpegData.base64EncodedString(),
+                instruction: targetQuery,
+                appName: screen.appName
+              ),
+              vResp.found,
+              vResp.confidence >= 0.62,
+              vResp.presentProb >= 0.55 else {
+            return nil
+        }
+
+        let wf = frame.targetFramePt
+        let cx = wf.minX + vResp.x * wf.width
+        let cy = wf.minY + vResp.y * wf.height
+        let pulseRect: CGRect
+        if let bb = vResp.bbox, bb.count == 4 {
+            let rx = wf.minX + bb[0] * wf.width
+            let ry = wf.minY + bb[1] * wf.height
+            let rw = max(28, (bb[2] - bb[0]) * wf.width)
+            let rh = max(24, (bb[3] - bb[1]) * wf.height)
+            pulseRect = CGRect(x: rx, y: ry, width: rw, height: rh)
+        } else {
+            pulseRect = CGRect(x: cx - 22, y: cy - 18, width: 44, height: 36)
+        }
+        let clickOutcome = await clickVisualPoint(
+            rect: pulseRect,
+            label: targetQuery,
+            screen: screen,
+            executor: executor,
+            selfImmunity: selfImmunity,
+            isStillArmed: isStillArmed
+        )
+        if case .executed(let summary) = clickOutcome {
+            let elapsed = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000.0
+            invalidateScreenCache()
+            lock.withLock { lastCommittedExec = (normCommit, ProcessInfo.processInfo.systemUptime) }
+            let full = combinedSummaries.isEmpty ? summary : (combinedSummaries + [summary]).joined(separator: " → ")
+            Self.logPilot("commit_valen_vision app=\(screen.appName) words=\(utterance) target=\(targetQuery) conf=\(String(format: "%.2f", vResp.confidence)) present=\(String(format: "%.2f", vResp.presentProb)) valen=\(Int(vResp.valenMs))ms -> OK \(Int(elapsed))ms")
+            return .executed(summary: full, elapsedMs: elapsed, stage: "valen_vision")
+        }
+        return nil
+    }
+
+    private func clickVisualPoint(
+        rect: CGRect,
+        label: String,
+        screen: DesktopFastCUScreenSnapshot,
+        executor: DesktopActionExecutor,
+        selfImmunity: DesktopSelfImmunitySnapshot,
+        isStillArmed: @escaping @Sendable () -> Bool
+    ) async -> ExecResult {
+        executor.clearStalePhysicalYieldFlag()
+        do {
+            return try await executor.runSerializedLocalMotor(
+                requireAllowDesktopMode: false,
+                isStillCurrent: isStillArmed
+            ) { ctx in
+                if screen.needsActivation {
+                    await self.activateApp(pid: screen.pid)
+                }
+                do {
+                    try await executor.assertLocalMotorTargetSafe(expectedPid: screen.pid, forKeyboard: false)
+                } catch {
+                    return .failed("target_unsafe:\(error.localizedDescription)")
+                }
+                let pt = CGPoint(x: rect.midX, y: rect.midY)
+                guard !DesktopSelfImmunity.isPointBlockedBySuperspace(
+                    pointPt: pt,
+                    ownPid: selfImmunity.ownPid,
+                    targetPid: screen.pid,
+                    ambientInteractiveRectsPt: selfImmunity.ambientInteractiveRectsPt,
+                    approvalCardRectsPt: selfImmunity.approvalCardRectsPt,
+                    visibleStandardWindowFramePt: selfImmunity.visibleStandardWindowFramePt
+                ) else {
+                    return .failed("blocked_by_superspace_surface")
+                }
+                guard executor.assertPointHitsExpectedApp(pointPt: pt, expectedPid: screen.pid) else {
+                    return .failed("point_occluded_by_other_window")
+                }
+                executor.interruptGuard?.recordSyntheticPointerLocation(pt)
+                let ok = await self.postTaggedClick(at: pt, tag: ctx.syntheticTag)
+                if ok, let cb = self.onTargetClicked {
+                    await cb(rect, label)
+                }
+                return ok ? .executed("Clicked \(label.prefix(28))") : .failed("visual_click_failed")
+            }
+        } catch {
+            return .failed("blocked:\(error.localizedDescription)")
+        }
+    }
+
+    private func postVisionGrounding(
+        backend: FastCUBackend,
+        imageBase64: String,
+        instruction: String,
+        appName: String
+    ) async -> VisionBboxResponse? {
+        let payload: [String: Any] = [
+            "imageBase64": imageBase64,
+            "instruction": instruction,
+            "appName": appName
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        var req: URLRequest
+        switch backend {
+        case .localLoopback(let baseURL, let token):
+            req = URLRequest(url: baseURL.appendingPathComponent("v1/vision"))
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        case .pairedHostRelay(let baseURL, let key):
+            req = URLRequest(url: baseURL.appendingPathComponent("api/desktop/fast-cu/vision"))
+            req.setValue(key, forHTTPHeaderField: "x-superspace-key")
+        }
+        req.httpMethod = "POST"
+        req.timeoutInterval = 5.2
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                return nil
+            }
+            let found = (json["found"] as? Bool) ?? false
+            let x = (json["x"] as? Double) ?? 0
+            let y = (json["y"] as? Double) ?? 0
+            let bbox = json["bbox"] as? [Double]
+            let conf = (json["confidence"] as? Double) ?? 0
+            let present = (json["presentProb"] as? Double) ?? 0
+            let valenMs = (json["valenMs"] as? Double) ?? 0
+            return VisionBboxResponse(found: found, x: x, y: y, bbox: bbox, confidence: conf, presentProb: present, valenMs: valenMs)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func encodeJPEG(_ cgImage: CGImage, quality: CGFloat) -> Data? {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, cgImage, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     private func tokenizeWords(_ raw: String) -> [String] {

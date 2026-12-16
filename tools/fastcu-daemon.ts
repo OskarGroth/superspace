@@ -30,6 +30,7 @@ function arg(name: string, fallback: string): string {
 const PORT = Number(arg('port', '18496'));
 const VALEN_PORT = Number(arg('valen-port', '18497'));
 const GGUF_PATH = arg('gguf', path.join(MODELS_DIR, 'superspace-fastcu-valen-2b-q8_0.gguf'));
+const MMPROJ_PATH = arg('mmproj', path.join(MODELS_DIR, 'vision-native-limits-F32.gguf'));
 const BIENC_DIR = arg('bienc', path.join(MODELS_DIR, 'bienc-minilm'));
 const EARLYBIRD_DIR = arg('earlybird', path.join(MODELS_DIR, 'earlybird-29m'));
 const CAL_PATH = arg('calibration', path.join(MODELS_DIR, 'calibration.json'));
@@ -64,17 +65,20 @@ async function main() {
   const token = crypto.randomBytes(32).toString('hex');
   fs.mkdirSync(STATE_DIR, { recursive: true });
 
-  console.log(`[fastcu-daemon] Launching Valen Metal llama-server on 127.0.0.1:${VALEN_PORT}...`);
+  const hasVision = fs.existsSync(MMPROJ_PATH);
+  const valenArgs = [
+    '-m', GGUF_PATH,
+    '--host', '127.0.0.1',
+    '--port', String(VALEN_PORT),
+    '-ngl', '99',
+    '-c', hasVision ? '8192' : '4096',
+    ...(hasVision ? ['--mmproj', MMPROJ_PATH, '-b', '4096', '-ub', '4096'] : []),
+    '--cache-ram', '0',
+  ];
+  console.log(`[fastcu-daemon] Launching Valen Metal llama-server on 127.0.0.1:${VALEN_PORT} (vision=${hasVision ? 'on' : 'off'})...`);
   const valenProc = spawn(
     LLAMA_BIN,
-    [
-      '-m', GGUF_PATH,
-      '--host', '127.0.0.1',
-      '--port', String(VALEN_PORT),
-      '-ngl', '99',
-      '-c', '4096',
-      '--cache-ram', '0',
-    ],
+    valenArgs,
     { stdio: ['ignore', 'pipe', 'pipe'] },
   );
 
@@ -105,6 +109,9 @@ async function main() {
   }
   if (fs.existsSync(CAL_PATH)) {
     pyArgs.push('--calibration', CAL_PATH);
+  }
+  if (hasVision) {
+    pyArgs.push('--vision-ready');
   }
 
   console.log(`[fastcu-daemon] Launching FastCU 3-Stage Service on 127.0.0.1:${PORT}...`);

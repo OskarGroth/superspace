@@ -431,14 +431,14 @@ public enum VoiceTurnEndpointer {
 /// `"Switch the 1st"` / `"tab"`) while still committing complete commands crisply even on
 /// MacBook Pro mics where `SpeechDetector` can stay noisy in room/fan ambience.
 public enum VoicePilotEndpointingPolicy {
-    public static let completeSilenceSeconds: TimeInterval = 0.65
-    public static let completeTextQuiescenceSeconds: TimeInterval = 0.55
-    public static let noisyFallbackSeconds: TimeInterval = 0.95
+    public static let completeSilenceSeconds: TimeInterval = 0.42
+    public static let completeTextQuiescenceSeconds: TimeInterval = 0.36
+    public static let noisyFallbackSeconds: TimeInterval = 0.72
     public static let incompleteFragmentSilenceSeconds: TimeInterval = 1.25
 
     private static let danglingCommandWords: Set<String> = [
         "open", "launch", "switch", "go", "click", "tap", "press", "close", "scroll",
-        "volume", "brightness", "move", "cursor", "type", "write", "enter", "dictate",
+        "volume", "brightness", "move", "cursor", "type", "write", "dictate",
         "search", "find", "filter", "google", "visit", "show", "hide", "select",
         "the", "a", "an", "to", "for", "in", "on", "at", "of", "and", "or", "with",
         "1st", "2nd", "3rd", "4th", "5th", "first", "second", "third", "fourth", "fifth",
@@ -460,7 +460,10 @@ public enum VoicePilotEndpointingPolicy {
         }
         // Single short token (e.g. "Minim", "Op", "Clo") without sentence-final punctuation — give ASR time to finish decoding!
         if words.count == 1 && last.count <= 5 && !trimmed.hasSuffix(".") && !trimmed.hasSuffix("!") && !trimmed.hasSuffix("?") {
-            let validShortSingleCommands: Set<String> = ["mute", "undo", "redo", "copy", "paste", "save", "stop", "back", "quit", "hide"]
+            let validShortSingleCommands: Set<String> = [
+                "mute", "undo", "redo", "copy", "paste", "save", "stop", "back", "quit", "hide",
+                "enter", "tab", "send"
+            ]
             if !validShortSingleCommands.contains(last) {
                 return true
             }

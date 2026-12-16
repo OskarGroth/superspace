@@ -653,6 +653,55 @@ public enum DesktopAppFastPath {
     }
 }
 
+// MARK: - Visual Fallback Target Extractor (`DesktopVisualFallbackMatcher`)
+
+/// Extracts a clean visual target description ONLY for explicit pointing/selection imperatives
+/// (`"Select the watercolor"`, `"Click send icon"`, `"Tap the blue button"`, `"Choose dunes"`)
+/// so Tier 2a (on-device Vision OCR) and Tier 2b (Valen-1.5 Vision bbox) never fire on casual chatter.
+public enum DesktopVisualFallbackMatcher {
+    private static let politePrefixes = ["uh", "um", "please", "can you", "could you", "just"]
+    private static let targetingVerbs = [
+        "click on", "tap on", "press on", "select", "click", "tap", "press", "choose", "pick", "hit", "open"
+    ]
+
+    public static func extractTargetQuery(from raw: String) -> String? {
+        var work = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !work.isEmpty, !work.hasSuffix("?") else { return nil }
+        let sepChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",:"))
+        var stripped = true
+        while stripped {
+            stripped = false
+            let low = work.lowercased()
+            for p in politePrefixes {
+                if low.hasPrefix(p) {
+                    let after = work.index(work.startIndex, offsetBy: p.count)
+                    if after < work.endIndex, let sc = work[after].unicodeScalars.first, sepChars.contains(sc) {
+                        work = String(work[after...]).trimmingCharacters(in: sepChars)
+                        stripped = true
+                        break
+                    }
+                }
+            }
+        }
+        let workLow = work.lowercased()
+        for verb in targetingVerbs {
+            guard workLow.hasPrefix(verb) else { continue }
+            let after = work.index(work.startIndex, offsetBy: verb.count)
+            guard after < work.endIndex, let sc = work[after].unicodeScalars.first, sepChars.contains(sc) else { continue }
+            var tail = String(work[after...]).trimmingCharacters(in: sepChars.union(CharacterSet(charactersIn: ".!\"'")))
+            for article in ["the ", "a ", "an "] {
+                if tail.lowercased().hasPrefix(article) {
+                    tail = String(tail.dropFirst(article.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            let wordCount = tail.split(whereSeparator: { $0.isWhitespace }).count
+            guard !tail.isEmpty, wordCount <= 7 else { return nil }
+            return tail
+        }
+        return nil
+    }
+}
+
 // MARK: - Free-Text Route Slot Extractor (`DesktopRouteSlotExtractor`)
 
 public enum DesktopRouteSlotExtractor {

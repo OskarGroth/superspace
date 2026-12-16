@@ -2223,10 +2223,10 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     parts[1] === 'desktop'
     && parts[2] === 'fast-cu'
     && parts.length === 4
-    && (parts[3] === 'screen' || parts[3] === 'step' || parts[3] === 'audio')
+    && (parts[3] === 'screen' || parts[3] === 'step' || parts[3] === 'audio' || parts[3] === 'vision')
   ) {
     const endpoint = parts[3];
-    const bodyLimit = endpoint === 'screen' ? 512 * 1024 : 256 * 1024;
+    const bodyLimit = endpoint === 'vision' ? 1_500_000 : endpoint === 'screen' ? 512 * 1024 : 256 * 1024;
     const fastBody = await readPairedDesktopRemoteJson(req, bodyLimit);
     if (!fastBody || typeof fastBody !== 'object') {
       return json(res, { ok: false, error: 'Invalid fast-cu payload.' }, 400);
@@ -2275,7 +2275,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           Authorization: `Bearer ${fastCfg.token}`,
         },
         redirect: 'error',
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(endpoint === 'vision' ? 5000 : 4000),
         body: JSON.stringify(fastBody),
       });
       if (!upstream.ok) {
@@ -2283,11 +2283,17 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       }
       const data = (await upstream.json()) as Record<string, unknown>;
       const elapsedMs = Date.now() - t0;
-      if (endpoint === 'step' || (endpoint === 'audio' && typeof data.action === 'string' && !data.action.startsWith('@'))) {
+      if (
+        endpoint === 'step'
+        || endpoint === 'vision'
+        || (endpoint === 'audio' && typeof data.action === 'string' && !data.action.startsWith('@'))
+      ) {
         oplog('desktop-fast-cu', {
           endpoint,
-          action: typeof data.action === 'string' ? data.action.slice(0, 48) : 'unknown',
-          stage: typeof data.stage === 'string' ? data.stage : 'unknown',
+          action: endpoint === 'vision'
+            ? (data.found ? 'vision_bbox' : 'vision_miss')
+            : (typeof data.action === 'string' ? data.action.slice(0, 48) : 'unknown'),
+          stage: endpoint === 'vision' ? 'valen_vision' : (typeof data.stage === 'string' ? data.stage : 'unknown'),
           firedMid: Boolean(data.firedMid),
           earlybirdMs: typeof data.earlybirdMs === 'number' ? data.earlybirdMs : 0,
           biencMs: typeof data.biencMs === 'number' ? data.biencMs : 0,

@@ -176,16 +176,22 @@ final class DesktopFastCUEngineTests: XCTestCase {
         XCTAssertFalse(VoicePilotEndpointingPolicy.shouldCommit(
             transcript: "Minim", speechDetected: false, rmsActive: false, quietSinceVoice: 0.80, quietSinceText: 0.80
         ))
-        // Complete command ("Open Safari", "Minimize", "Close tab") commits cleanly at 0.65s silence!
+        // Complete command ("Open Safari", "Minimize", "Close tab", "Enter") commits crisply at 0.42s silence!
         XCTAssertFalse(VoicePilotEndpointingPolicy.isIncompleteFragment("Open Safari"))
         XCTAssertFalse(VoicePilotEndpointingPolicy.isIncompleteFragment("Minimize"))
+        XCTAssertFalse(VoicePilotEndpointingPolicy.isIncompleteFragment("Enter"))
         XCTAssertTrue(VoicePilotEndpointingPolicy.shouldCommit(
-            transcript: "Open Safari", speechDetected: false, rmsActive: false, quietSinceVoice: 0.66, quietSinceText: 0.56
+            transcript: "Open Safari", speechDetected: false, rmsActive: false, quietSinceVoice: 0.43, quietSinceText: 0.37
         ))
-        // Sticky SpeechDetector in MBP room noise (speechDetected: true, rmsActive: false) commits at 0.95s!
+        // Sticky SpeechDetector in MBP room noise (speechDetected: true, rmsActive: false) commits at 0.72s!
         XCTAssertTrue(VoicePilotEndpointingPolicy.shouldCommit(
-            transcript: "Go to 2nd tab", speechDetected: true, rmsActive: false, quietSinceVoice: 0.96, quietSinceText: 0.96
+            transcript: "Go to 2nd tab", speechDetected: true, rmsActive: false, quietSinceVoice: 0.73, quietSinceText: 0.73
         ))
+        // Visual fallback matcher accepts pointing imperatives & rejects questions/chatter
+        XCTAssertEqual(DesktopVisualFallbackMatcher.extractTargetQuery(from: "Select the watercolor."), "watercolor")
+        XCTAssertEqual(DesktopVisualFallbackMatcher.extractTargetQuery(from: "Please click on the send icon"), "send icon")
+        XCTAssertNil(DesktopVisualFallbackMatcher.extractTargetQuery(from: "Why don't you love me?"))
+        XCTAssertNil(DesktopVisualFallbackMatcher.extractTargetQuery(from: "It's kind of working okay"))
         // Exit matcher: punctuation-safe & never kills Pilot mid-speech on "Stop music"!
         XCTAssertTrue(VoicePilotEndpointingPolicy.shouldExitPilot(transcript: "Exit pilot.", isFinalCommit: false))
         XCTAssertFalse(VoicePilotEndpointingPolicy.shouldExitPilot(transcript: "Stop", isFinalCommit: false))

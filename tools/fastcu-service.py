@@ -431,12 +431,13 @@ def query_valen_server(
 
 
 class FastCUState:
-    def __init__(self, bienc: BiencRuntime, valen_url: str, calibration: dict[str, Any], token: str, earlybird: EarlybirdRuntime | None = None):
+    def __init__(self, bienc: BiencRuntime, valen_url: str, calibration: dict[str, Any], token: str, earlybird: EarlybirdRuntime | None = None, vision_ready: bool = False):
         self.bienc = bienc
         self.valen_url = valen_url
         self.calibration = calibration
         self.token = token
         self.earlybird = earlybird
+        self.vision_ready = vision_ready
 
     def thresholds(self, profile: str = "balanced") -> tuple[float, float, float]:
         profiles = self.calibration.get("profiles", {})
@@ -594,6 +595,96 @@ class FastCUState:
             "totalMs": round(total_ms, 2),
         }
 
+        self._send_valen_vision_lock = threading.Lock()
+
+    def handle_vision_grounding(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Single-pass Valen-Decision-1.5-2B Vision bbox + presence grounding (0 generated tokens!)."""
+        t0 = time.perf_counter()
+        if not self.vision_ready:
+            return {"ok": False, "found": False, "error": "vision_not_loaded"}
+        img_b64 = str(req.get("imageBase64") or "").strip()
+        instruction = str(req.get("instruction") or "").strip()
+        app_name = str(req.get("appName") or "").strip()
+        if not img_b64 or len(img_b64) > 1_400_000 or not instruction:
+            return {"ok": False, "found": False, "error": "invalid_vision_request"}
+
+        target_desc = f"{instruction} in {app_name}" if app_name else instruction
+        payload = {
+            "state": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
+                        ],
+                    }
+                ]
+            },
+            "questions": {
+                "target": {"type": "bbox", "instructions": target_desc, "image": 0},
+                "present": {
+                    "type": "noul",
+                    "instructions": f"The UI element or visual item '{instruction}' is clearly visible in this window.",
+                },
+            },
+        }
+        body_bytes = json.dumps(payload).encode("utf-8")
+        http_req = urllib.request.Request(
+            f"{self.valen_url.rstrip('/')}/v1/systemone",
+            data=body_bytes,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self._send_valen_vision_lock:
+            with urllib.request.urlopen(http_req, timeout=4.2) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+        valen_ms = (time.perf_counter() - t0) * 1000.0
+
+        answers = raw.get("answers") or raw.get("results") or raw
+        t_ans = answers.get("target") if isinstance(answers, dict) else None
+        p_ans = answers.get("present") if isinstance(answers, dict) else None
+        if not isinstance(t_ans, dict):
+            return {"ok": True, "found": False, "valenMs": round(valen_ms, 2)}
+
+        pt = t_ans.get("point")
+        bbox = t_ans.get("bbox")
+        conf = float(t_ans.get("confidence", 0.0) or 0.0)
+        present_prob = 1.0
+        if isinstance(p_ans, dict):
+            if "probability" in p_ans:
+                present_prob = float(p_ans["probability"])
+            elif "score" in p_ans:
+                present_prob = float(p_ans["score"])
+            elif "probabilities" in p_ans and isinstance(p_ans["probabilities"], dict):
+                present_prob = float(p_ans["probabilities"].get("true", p_ans["probabilities"].get("yes", 1.0)))
+
+        if isinstance(pt, list) and len(pt) == 2:
+            x, y = float(pt[0]), float(pt[1])
+        elif isinstance(bbox, list) and len(bbox) == 4:
+            x = 0.5 * (float(bbox[0]) + float(bbox[2]))
+            y = 0.5 * (float(bbox[1]) + float(bbox[3]))
+        else:
+            return {"ok": True, "found": False, "valenMs": round(valen_ms, 2)}
+
+        x = max(0.0, min(1.0, x))
+        y = max(0.0, min(1.0, y))
+        found = bool(conf > 0.0 and present_prob > 0.0)
+        print(
+            f"[pilot-vision] app={app_name!r} target={instruction!r} -> found={found} pt=({x:.3f},{y:.3f}) "
+            f"conf={conf:.2f} present={present_prob:.2f} valen={valen_ms:.1f}ms",
+            flush=True,
+        )
+        return {
+            "ok": True,
+            "found": found,
+            "x": round(x, 4),
+            "y": round(y, 4),
+            "bbox": [round(float(v), 4) for v in bbox] if isinstance(bbox, list) and len(bbox) == 4 else None,
+            "confidence": round(conf, 4),
+            "presentProb": round(present_prob, 4),
+            "valenMs": round(valen_ms, 2),
+        }
+
     def handle_audio_chunk(self, req: dict[str, Any]) -> dict[str, Any]:
         """Dedicated Desktop Pilot Mode endpoint: 80ms PCM16 -> Earlybird-29M -> BiencWhen -> Valen-2B in 1 hop!"""
         t_start = time.perf_counter()
@@ -727,6 +818,7 @@ def make_handler(state: FastCUState):
                     "biencDevice": str(state.bienc.device),
                     "cachedScreens": len(state.bienc.screens),
                     "valenReady": valen_ok,
+                    "visionReady": bool(state.vision_ready and valen_ok),
                     "thresholds": {"theta": theta, "tau_margin": tau_margin, "end_floor": end_floor},
                 })
                 return
@@ -773,6 +865,14 @@ def make_handler(state: FastCUState):
                     self._send(500, {"error": str(e), "action": "@not_yet"})
                 return
 
+            if self.path == "/v1/vision":
+                try:
+                    res = state.handle_vision_grounding(body)
+                    self._send(200, res)
+                except Exception as e:
+                    self._send(500, {"ok": False, "found": False, "error": str(e)})
+                return
+
             self._send(404, {"error": "not_found"})
 
     return Handler
@@ -787,6 +887,7 @@ def main():
     ap.add_argument("--valen-url", default="http://127.0.0.1:18497")
     ap.add_argument("--calibration", default=None, help="JSON file with calibrated theta/tau_margin/end_floor profiles")
     ap.add_argument("--token", default=os.environ.get("SUPERSPACE_FASTCU_TOKEN", ""))
+    ap.add_argument("--vision-ready", action="store_true", help="Valen llama-server loaded with --mmproj vision weights")
     ap.add_argument("--device", default="mps")
     args = ap.parse_args()
 
@@ -803,11 +904,11 @@ def main():
     if args.calibration and Path(args.calibration).exists():
         cal = json.loads(Path(args.calibration).read_text())
 
-    state = FastCUState(bienc, args.valen_url, cal, args.token, earlybird=earlybird)
+    state = FastCUState(bienc, args.valen_url, cal, args.token, earlybird=earlybird, vision_ready=bool(args.vision_ready))
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     print(
         f"[fastcu-service] Listening on http://{args.host}:{args.port} "
-        f"(earlybird={'on' if earlybird else 'off'}, bienc={args.bienc_dir} on {bienc.device}, valen={args.valen_url})",
+        f"(earlybird={'on' if earlybird else 'off'}, vision={'on' if args.vision_ready else 'off'}, bienc={args.bienc_dir} on {bienc.device}, valen={args.valen_url})",
         flush=True,
     )
     srv.serve_forever()

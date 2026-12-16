@@ -87,6 +87,20 @@ describe('3-Stage FastCU host relay & Codex cua_repl suppression', () => {
           }));
           return;
         }
+        if (req.url === '/v1/vision') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            found: true,
+            x: 0.42,
+            y: 0.61,
+            bbox: [0.35, 0.55, 0.49, 0.67],
+            confidence: 0.93,
+            presentProb: 0.95,
+            valenMs: 214.5,
+          }));
+          return;
+        }
         res.writeHead(404);
         res.end();
       });
@@ -223,6 +237,22 @@ describe('3-Stage FastCU host relay & Codex cua_repl suppression', () => {
       expect(audioJson.action).toBe('sys:volume_up');
       expect(audioJson.firedMid).toBe(true);
       expect(audioJson.earlybirdMs).toBeCloseTo(8.9, 1);
+
+      const visionRes = await fetch(`${origin}/api/desktop/fast-cu/vision`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          imageBase64: Buffer.from('fake-jpeg').toString('base64'),
+          instruction: 'watercolor',
+          appName: 'Backdrop',
+        }),
+      });
+      expect(visionRes.status).toBe(200);
+      const visionJson = (await visionRes.json()) as { ok: boolean; found: boolean; x: number; y: number; confidence: number };
+      expect(visionJson.ok).toBe(true);
+      expect(visionJson.found).toBe(true);
+      expect(visionJson.x).toBeCloseTo(0.42, 2);
+      expect(visionJson.confidence).toBeCloseTo(0.93, 2);
     } finally {
       child.kill('SIGTERM');
       mockFastCU.close();
