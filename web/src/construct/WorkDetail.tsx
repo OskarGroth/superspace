@@ -412,11 +412,15 @@ export function WorkDetail(props: WorkDetailProps) {
     const it = props.item;
     const nextStatus = actions().canMarkDone ? 'done' : 'active';
     try {
-      await updateWorkItem(it.id, {
-        status: nextStatus,
-        expectedRevision: it.revision,
-        operationId: makeWorkOperationId('work-status'),
-      });
+      await updateWorkItem(
+        it.id,
+        {
+          status: nextStatus,
+          expectedRevision: it.revision,
+          operationId: makeWorkOperationId('work-status'),
+        },
+        { item: it },
+      );
     } catch {
       // Handled via scoped workStore error / staleNotice.
     }
@@ -426,11 +430,15 @@ export function WorkDetail(props: WorkDetailProps) {
     if (isBusy() || !props.connected) return;
     const it = props.item;
     try {
-      await updateWorkItem(it.id, {
-        snooze: actions().canUnsnooze ? false : { durationMs: DEFAULT_FLOW_SNOOZE_MS },
-        expectedRevision: it.revision,
-        operationId: makeWorkOperationId('work-snooze'),
-      });
+      await updateWorkItem(
+        it.id,
+        {
+          snooze: actions().canUnsnooze ? false : { durationMs: DEFAULT_FLOW_SNOOZE_MS },
+          expectedRevision: it.revision,
+          operationId: makeWorkOperationId('work-snooze'),
+        },
+        { item: it },
+      );
     } catch {
       // Handled via scoped workStore error / staleNotice.
     }
@@ -438,10 +446,10 @@ export function WorkDetail(props: WorkDetailProps) {
 
   const handleArchive = async () => {
     if (isBusy() || !props.connected) return;
-    const targetWorkId = props.item.id;
-    const rev = props.item.revision;
+    const it = props.item;
+    const targetWorkId = it.id;
     try {
-      await archiveWorkItem(targetWorkId, rev, makeWorkOperationId('work-archive'));
+      await archiveWorkItem(targetWorkId, it.revision, makeWorkOperationId('work-archive'), { item: it });
       if (!disposed && props.item.id === targetWorkId) {
         props.onBack();
       }

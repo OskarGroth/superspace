@@ -1458,6 +1458,15 @@ final class WorkspaceAccessibilityBridge {
         case .grantFrontmostExternalApp: return "Grant Frontmost App to Ari"
         case .openDesktopPermissionsCoach: return "Desktop Permissions"
         case .triggerDesktopEmergencyStop: return "Stop Desktop Control"
+        case .openFlowWork: return "Flow · Work"
+        case .openWorkItem(let wid):
+            let title = state.effectiveFlowSnapshot.flatMap { state.findWorkItem(id: wid, in: $0)?.title } ?? wid
+            return "Open Work: \(title)"
+        case .peekWorkItemProof: return "Peek Proof"
+        case .startWorkItemGoalInWorktree: return "Start Goal in Worktree"
+        case .toggleWorkItemDone(_, let markDone, _): return markDone ? "Mark Done" : "Reopen"
+        case .toggleWorkItemSnooze(_, let snooze, _): return snooze ? "Snooze" : "Unsnooze"
+        case .archiveWorkItemFromPalette: return "Archive Work Item"
         }
     }
 
@@ -1467,6 +1476,7 @@ final class WorkspaceAccessibilityBridge {
         case .focusSettingsSearch: return "Search Settings"
         case .clearSettingsSearch: return "Clear Settings Search"
         case .setLightMode(let light): return light ? "Light Theme" : "Dark Theme"
+        case .setPaletteContrast(let c): return "Contrast: \(c.label)"
         case .selectCompanionPreset(let preset): return "Companion Preset: \(preset.label)"
         case .setCompanionEyeColor(let color): return "Companion Eyes: \(color.label)"
         case .setCompanionVesselFinish(let finish): return "Companion Vessel Finish: \(finish.label)"

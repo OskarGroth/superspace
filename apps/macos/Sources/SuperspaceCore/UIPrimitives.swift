@@ -776,11 +776,7 @@ public enum UIPrimitives {
     ) {
         guard w > 4, h > 4, opacity > 0.005 else { return }
         let pal = ctx.pal
-        let fill = mixColor(
-            SIMD4<Float>(1.0, 1.0, 1.0, 0.038),
-            SIMD4<Float>(0.07, 0.07, 0.08, 0.036),
-            pal.light
-        )
+        let fill = pal.surfaceStepFill
         ctx.addSolidRect(
             x: x, y: y, w: w, h: h,
             radius: radius,

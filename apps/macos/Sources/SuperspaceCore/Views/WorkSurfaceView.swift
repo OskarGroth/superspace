@@ -251,7 +251,52 @@ public enum WorkSurfaceView {
             isCompactPhone: compact
         )
         state.workQuickCaptureFrameY = (minY: qcStartY, maxY: qcStartY + qcH)
-        cursorY += qcH + 16
+        cursorY += qcH + 14
+
+        // 2B. Scoped list-level error banner (surfaces rollback/409 errors for items acted on from Work list or after closing Detail)
+        let unlinkedSessionIds = Set(snapshot.unlinkedActiveSessions.map(\.sessionId))
+        let listErrorEntry: (workId: String, message: String)? = {
+            if let sel = state.selectedWorkId,
+               let msg = state.workErrorsById[sel]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !msg.isEmpty {
+                return (sel, msg)
+            }
+            for (wid, rawMsg) in state.workErrorsById where !unlinkedSessionIds.contains(wid) {
+                let msg = rawMsg.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !msg.isEmpty {
+                    return (wid, msg)
+                }
+            }
+            return nil
+        }()
+        if let err = listErrorEntry {
+            let errInnerW = max(60, width - (compact ? 60 : 52))
+            let errLines = atlas.wrapLines(text: err.message, role: .medium, sizePt: 11.6, maxWidthPt: CGFloat(errInnerW), maxLines: 3)
+            let errH: Float = max(compact ? 44 : 32, 16 + Float(errLines.count) * 16.0)
+            let ey = drawY(cursorY)
+            if ey + errH >= viewportMinY && ey <= viewportMaxY {
+                let errFill = mixColor(
+                    SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14),
+                    SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.10),
+                    pal.light
+                )
+                let errInk = mixColor(SIMD4<Float>(0.98, 0.56, 0.58, 0.98), pal.badRose, pal.light)
+                ctx.addSolidRect(x: x, y: ey, w: width, h: errH, radius: 10, fill: errFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
+                var lty = ey + (errH - Float(errLines.count) * 16.0) * 0.5
+                for ln in errLines {
+                    ctx.drawLine(ln, x: x + 12, y: lty, role: .medium, sizePt: 11.6, color: errInk, opacity: alpha * 0.96, clipPx: clipPx)
+                    lty += 16.0
+                }
+                let closeBtnRect = compact
+                    ? CGRect(x: CGFloat(x + width - 44), y: CGFloat(ey), width: 44, height: CGFloat(max(44, errH)))
+                    : CGRect(x: CGFloat(x + width - 30), y: CGFloat(ey + (errH - 22) * 0.5), width: 22, height: 22)
+                ctx.drawLine("×", x: x + width - (compact ? 26 : 23), y: ey + (errH - 16) * 0.5, role: .medium, sizePt: 13.5, color: errInk, opacity: alpha * 0.85, clipPx: clipPx)
+                appendHit(closeBtnRect, action: .workSurfaceAction(.dismissWorkError(workId: err.workId)), label: "Dismiss error")
+            }
+            cursorY += errH + 12
+        } else {
+            cursorY += 2
+        }
 
         // 3. Work Ledger projection groups
         let layout = state.buildWorkProjectionLayout(in: snapshot)

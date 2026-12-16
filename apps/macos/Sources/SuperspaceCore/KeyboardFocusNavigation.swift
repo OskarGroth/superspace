@@ -579,6 +579,8 @@ public enum KeyboardFocusNavigator {
         case .promoteUnlinkedSession(let sid, _): return "promote:\(sid)"
         case .openWorkBranchDiffs(let sid): return "branch-diffs:\(sid)"
         case .dismissWorkError(let wid): return "dismiss-err:\(wid)"
+        case .undoWorkMutation: return "undo-toast"
+        case .dismissWorkUndoToast: return "dismiss-undo-toast"
         }
     }
 
@@ -618,6 +620,7 @@ public enum KeyboardFocusNavigator {
         case .focusSettingsSearch: return "search"
         case .clearSettingsSearch: return "clear-search"
         case .setLightMode(let l): return "theme:\(l ? "light" : "dark")"
+        case .setPaletteContrast(let c): return "contrast:\(c.rawValue)"
         case .selectCompanionPreset(let p): return "preset:\(p.rawValue)"
         case .setCompanionEyeColor(let c): return "eye:\(c.rawValue)"
         case .setCompanionVesselFinish(let f): return "vessel:\(f.rawValue)"

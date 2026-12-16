@@ -131,7 +131,7 @@ public enum CommandPaletteView {
         } else if palette.isFileMode {
             placeholder = "Open file in workspace…"
         } else {
-            placeholder = "Search sessions, surfaces, commands…"
+            placeholder = "Search sessions, work, surfaces, commands…"
         }
         let fieldId: SecondaryTextFieldID = isActionPanel ? .commandPaletteSubAction : .commandPaletteQuery
         let isQueryFocused: Bool = {

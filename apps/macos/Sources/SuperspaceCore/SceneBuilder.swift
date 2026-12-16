@@ -66,7 +66,12 @@ public enum SceneBuilder {
             ? Float(clamp01(state.ambientPillSpring.position))
             : 1.0
 
-        ctx.beginFrame(scale: scale, light: light)
+        ctx.beginFrame(
+            scale: scale,
+            light: light,
+            contrast: state.paletteContrast,
+            contrastFactor: Float(state.contrastSpring.position)
+        )
 
         let slots: [CompanionSlotKind] = Array(state.companionSlots.prefix(2))
         let fsIdx = slots.isEmpty ? 0 : max(0, min(state.activeFullscreenSlotIndex, slots.count - 1))
