@@ -13,9 +13,9 @@
 // - Running background work items collapse cleanly by default (`collapseRunningWork`).
 
 import type {
+  BackendId,
   FlowProofRef,
   FlowUnlinkedSession,
-  FlowWorkDerivedState,
   FlowWorkItem,
   FlowWorkProof,
   SessionSummary,
@@ -45,13 +45,30 @@ import { Store } from './store.ts';
 
 export type WorkGroupBy = 'status' | 'project';
 
-export type WorkStatusBucketKey = 'needs_you' | 'review' | 'blocked' | 'active' | 'pending' | 'done';
+export type WorkStatusBucketKey = 'needs_you' | 'stuck' | 'review' | 'active' | 'pending' | 'done';
+
+export interface WorkProjectAltitude {
+  projectName: string;
+  doneCount: number;
+  totalCount: number;
+  activeBackends: BackendId[];
+  needsYouCount: number;
+  stuckCount: number;
+}
+
+export interface WorkSubItemProgress {
+  done: number;
+  total: number;
+  allDone: boolean;
+  rawSubItems: FlowWorkItem[];
+}
 
 export interface WorkGroup {
   key: string;
   label: string;
-  tone: 'amber' | 'neutral';
+  tone: 'amber' | 'coral' | 'neutral';
   items: FlowWorkItem[];
+  projectAltitude?: WorkProjectAltitude;
 }
 
 export interface CollapsedRunningWork {
@@ -64,11 +81,12 @@ export interface GroupedWorkResult {
   groups: WorkGroup[];
   runningItems: FlowWorkItem[];
   runningCount: number;
+  subItemProgressById: Record<string, WorkSubItemProgress>;
 }
 
 export interface WorkTrailingSignal {
   label: string;
-  tone: 'amber' | 'verified' | 'muted';
+  tone: 'amber' | 'coral' | 'verified' | 'muted';
 }
 
 export interface UnlandedWorktreeTarget {
@@ -153,6 +171,10 @@ export interface WorkState {
   runningExpanded: boolean;
   /** Collapsed by default for unlinked casual sessions footer. */
   unlinkedExpanded: boolean;
+  /** Per-project collapse state in Project altitude grouping (reset on host switch). */
+  collapsedProjects: Record<string, boolean>;
+  /** Per-parent expanded state for auto-collapsed completed milestone sub-items (reset on host switch). */
+  expandedCompletedMilestones: Record<string, boolean>;
   /** Stable `FlowWorkItem.id` focused by J/K keyboard cursor (never list index). */
   selectedWorkId: string | null;
   /** Stable `FlowWorkItem.id` currently open in `WorkDetail`, or `null` for list view. */
@@ -177,6 +199,8 @@ export function initialWorkState(): WorkState {
     showDone: false,
     runningExpanded: false,
     unlinkedExpanded: false,
+    collapsedProjects: {},
+    expandedCompletedMilestones: {},
     selectedWorkId: null,
     openWorkId: null,
     workItems: null,
@@ -223,6 +247,16 @@ export function applyOptimisticWorkOverrides(
   const keys = Object.keys(overrides);
   if (keys.length === 0) return items as FlowWorkItem[];
 
+  const optimisticallyDoneIds = new Set<string>();
+  const optimisticallyArchivedIds = new Set<string>();
+  for (const [id, ov] of Object.entries(overrides)) {
+    if (ov.status === 'done') {
+      optimisticallyDoneIds.add(id);
+    } else if (ov.archived) {
+      optimisticallyArchivedIds.add(id);
+    }
+  }
+
   const mapItems = (list: readonly FlowWorkItem[]): FlowWorkItem[] => {
     const out: FlowWorkItem[] = [];
     for (const item of list) {
@@ -241,27 +275,111 @@ export function applyOptimisticWorkOverrides(
         mappedSubs.length !== item.subItems.length ||
         mappedSubs.some((sub, idx) => sub !== item.subItems[idx]);
 
-      if (!ov && !subChanged) {
+      const nextStatus = ov?.status ?? item.status;
+      const nextDerived = ov?.derivedState ?? item.derivedState;
+      const becameTerminal = nextStatus === 'done' || nextStatus === 'canceled';
+
+      // Reconcile `blockingDependencies` against optimistic blocker transitions:
+      // - Optimistically `done` blockers are satisfied and removed immediately.
+      // - Optimistically archived non-done blockers remain blocking (matching `server/work.ts`)
+      //   but are labeled `archived: true` so UI renders them as non-clickable.
+      let nextDeps = item.blockingDependencies;
+      let depsChanged = false;
+      if (!becameTerminal && item.blockingDependencies && item.blockingDependencies.length > 0) {
+        const updatedDeps: typeof item.blockingDependencies = [];
+        for (const dep of item.blockingDependencies) {
+          if (optimisticallyDoneIds.has(dep.id)) {
+            depsChanged = true;
+            continue;
+          }
+          const depOv = overrides[dep.id];
+          const nextDepStatus = depOv?.status ?? dep.status;
+          const nextDepArchived = optimisticallyArchivedIds.has(dep.id) ? true : dep.archived;
+          if (nextDepStatus !== dep.status || nextDepArchived !== dep.archived) {
+            depsChanged = true;
+            updatedDeps.push({
+              ...dep,
+              status: nextDepStatus,
+              ...(nextDepArchived ? { archived: true } : {}),
+            });
+          } else {
+            updatedDeps.push(dep);
+          }
+        }
+        if (depsChanged) {
+          nextDeps = updatedDeps.length > 0 ? updatedDeps : undefined;
+        }
+      }
+
+      if (!ov && !subChanged && !depsChanged) {
         out.push(item);
         continue;
       }
 
-      const nextStatus = ov?.status ?? item.status;
-      const nextDerived = ov?.derivedState ?? item.derivedState;
-      const nextWorking =
-        nextStatus === 'done' || nextStatus === 'canceled' ? false : item.working;
+      const nextWorking = becameTerminal ? false : item.working;
       const nextSnoozedUntil =
         ov?.snoozedUntil !== undefined
           ? ov.snoozedUntil > 0
             ? ov.snoozedUntil
             : undefined
           : item.snoozedUntil;
+      const clearStuck = becameTerminal || (ov?.snoozedUntil !== undefined && ov.snoozedUntil > 0);
+
+      let nextStuck = item.stuck;
+      let nextStuckReason = item.stuckReason;
+      if (clearStuck) {
+        nextStuck = undefined;
+        nextStuckReason = undefined;
+      } else if (depsChanged) {
+        const hasDeps = (nextDeps?.length ?? 0) > 0;
+        const hasOtherStuckCause =
+          nextStatus === 'blocked' ||
+          nextDerived === 'blocked' ||
+          item.stale === true ||
+          item.goalStatus === 'exhausted' ||
+          item.goalCheckPassed === false ||
+          item.goalAuditVerdict === 'changes_required';
+        const stillStuck = hasDeps || hasOtherStuckCause;
+        if (!stillStuck) {
+          nextStuck = undefined;
+          nextStuckReason = undefined;
+        } else {
+          nextStuck = true;
+          if (item.goalCheckPassed === false) {
+            nextStuckReason = 'Check failed';
+          } else if (item.goalAuditVerdict === 'changes_required') {
+            nextStuckReason = 'Audit requested changes';
+          } else if (item.goalStatus === 'exhausted') {
+            nextStuckReason = 'Turn budget exhausted';
+          } else if (hasDeps) {
+            nextStuckReason = 'Blocked by dependency';
+          } else if (item.stale === true) {
+            nextStuckReason = 'Session stalled';
+          } else if (item.blockedNote?.trim()) {
+            nextStuckReason = item.blockedNote.trim().slice(0, 72);
+          } else if (item.stuckReason === 'Blocked by dependency') {
+            nextStuckReason = undefined;
+          }
+        }
+      }
 
       out.push({
         ...item,
         status: nextStatus,
         derivedState: nextDerived,
         working: nextWorking,
+        ...(becameTerminal
+          ? {
+              ephemeralStep: undefined,
+              activeBackends: undefined,
+              activeWorkerCount: undefined,
+              blockingDependencies: undefined,
+            }
+          : depsChanged
+            ? { blockingDependencies: nextDeps }
+            : {}),
+        stuck: nextStuck,
+        stuckReason: nextStuckReason,
         snoozedUntil: nextSnoozedUntil,
         subItems: subChanged ? mappedSubs : item.subItems,
       });
@@ -276,6 +394,96 @@ export function applyOptimisticWorkOverrides(
 
 function isTerminalWorkStatus(item: FlowWorkItem): boolean {
   return item.status === 'done' || item.status === 'canceled';
+}
+
+/** Human bottleneck state (amber): runtime pending approval/plan/question or Goal waiting on human. */
+export function isNeedsYouWorkItem(item: FlowWorkItem): boolean {
+  if (isTerminalWorkStatus(item) || item.archivedAt != null) return false;
+  return item.needsYouCount > 0 || item.derivedState === 'needs_you' || item.goalStatus === 'needs_human';
+}
+
+/** Agent-hit-a-wall state (muted coral): strictly distinct from human `needs_you` and snoozed/terminal items. */
+export function isStuckWorkItem(item: FlowWorkItem, now = Date.now()): boolean {
+  if (isTerminalWorkStatus(item) || item.archivedAt != null) return false;
+  if (item.snoozedUntil !== undefined && item.snoozedUntil > now) return false;
+  if (isNeedsYouWorkItem(item)) return false;
+  if (item.stuck !== undefined) return item.stuck;
+  return (
+    item.derivedState === 'blocked' ||
+    item.status === 'blocked' ||
+    item.stale === true ||
+    item.goalStatus === 'exhausted' ||
+    item.goalCheckPassed === false ||
+    item.goalAuditVerdict === 'changes_required' ||
+    (item.blockingDependencies?.length ?? 0) > 0
+  );
+}
+
+/** Human-readable display label for any host-reported backend id (zero hardcoded model roles). */
+export function formatBackendDisplayName(backend: string): string {
+  const clean = backend.trim();
+  if (!clean) return 'Agent';
+  switch (clean.toLowerCase()) {
+    case 'claude':
+      return 'Claude';
+    case 'codex':
+      return 'Codex';
+    case 'antigravity':
+      return 'Antigravity';
+    default:
+      return clean.charAt(0).toUpperCase() + clean.slice(1);
+  }
+}
+
+/**
+ * Formats quiet read-only live agent presence for an actively working row:
+ * e.g. `"Codex · Running Swift tests…"` or `"Claude + 2 workers · Auditing PR…"`.
+ * Returns `null` when `working === false` so ephemeral chatter vanishes cleanly.
+ */
+export function formatWorkLivePresence(item: FlowWorkItem): string | null {
+  if (!item.working || isTerminalWorkStatus(item)) return null;
+  const backends: string[] =
+    item.activeBackends && item.activeBackends.length > 0
+      ? item.activeBackends
+      : item.backend
+        ? [item.backend]
+        : [];
+  const workerCount = item.activeWorkerCount ?? 0;
+
+  let who = '';
+  if (backends.length === 1) {
+    const label = formatBackendDisplayName(backends[0]!);
+    if (workerCount > 1) {
+      const extra = workerCount - 1;
+      who = `${label} + ${extra} ${extra === 1 ? 'worker' : 'workers'}`;
+    } else {
+      who = label;
+    }
+  } else if (backends.length > 1) {
+    const joined = backends.map(formatBackendDisplayName).join(', ');
+    who = workerCount > backends.length ? `${joined} (${workerCount})` : joined;
+  } else if (workerCount > 1) {
+    who = `${workerCount} workers`;
+  }
+
+  const step = item.ephemeralStep?.trim() || '';
+  if (who && step) return `${who} · ${step}`;
+  if (who) return who;
+  if (step) return step;
+  return null;
+}
+
+/** Computes completion rollup across non-archived, non-canceled sub-items of a parent work item. */
+export function computeWorkSubItemProgress(item: FlowWorkItem): WorkSubItemProgress | null {
+  const validSubs = item.subItems.filter((sub) => sub.archivedAt == null && sub.status !== 'canceled');
+  if (validSubs.length === 0) return null;
+  const done = validSubs.filter((sub) => sub.status === 'done').length;
+  return {
+    done,
+    total: validSubs.length,
+    allDone: validSubs.length > 0 && done === validSubs.length,
+    rawSubItems: validSubs,
+  };
 }
 
 /**
@@ -301,22 +509,29 @@ function filterWorkTree(items: readonly FlowWorkItem[], showDone: boolean): Flow
   return out;
 }
 
-/** True when a work item is quietly running in the background (working, zero runtime needs-you, non-terminal). */
-export function isBackgroundRunningWork(item: FlowWorkItem): boolean {
+/** True when a work item is quietly running in the background (working, zero runtime needs-you, not stuck, non-terminal, and no visible child needs attention). */
+export function isBackgroundRunningWork(item: FlowWorkItem, now = Date.now()): boolean {
   if (isTerminalWorkStatus(item) || item.archivedAt != null) return false;
-  if (item.needsYouCount > 0 || item.derivedState === 'needs_you') return false;
+  if (isNeedsYouWorkItem(item) || isStuckWorkItem(item, now)) return false;
+  if (
+    item.subItems.some(
+      (sub) => sub.archivedAt == null && (isNeedsYouWorkItem(sub) || isStuckWorkItem(sub, now)),
+    )
+  ) {
+    return false;
+  }
   return item.derivedState === 'working';
 }
 
 /**
  * Separates quietly running background work items into a dedicated collapsible band so the
- * main Work list stays calm and focused on decisions, reviews, blockers, and queued work.
+ * main Work list stays calm and focused on decisions, stuck blockers, reviews, and queued work.
  */
-export function collapseRunningWork(items: readonly FlowWorkItem[]): CollapsedRunningWork {
+export function collapseRunningWork(items: readonly FlowWorkItem[], now = Date.now()): CollapsedRunningWork {
   const main: FlowWorkItem[] = [];
   const running: FlowWorkItem[] = [];
   for (const item of items) {
-    if (isBackgroundRunningWork(item)) {
+    if (isBackgroundRunningWork(item, now)) {
       running.push(item);
     } else {
       main.push(item);
@@ -332,33 +547,139 @@ export function collapseRunningWork(items: readonly FlowWorkItem[]): CollapsedRu
 const STATUS_GROUP_META: ReadonlyArray<{
   key: WorkStatusBucketKey;
   label: string;
-  tone: 'amber' | 'neutral';
+  tone: 'amber' | 'coral' | 'neutral';
 }> = [
   { key: 'needs_you', label: 'Needs you', tone: 'amber' },
-  { key: 'review', label: 'Ready for review', tone: 'neutral' },
-  { key: 'blocked', label: 'Blocked', tone: 'amber' },
+  { key: 'stuck', label: 'Stuck', tone: 'coral' },
+  { key: 'review', label: 'Ready to review', tone: 'neutral' },
   { key: 'active', label: 'In progress', tone: 'neutral' },
-  { key: 'pending', label: 'Pending', tone: 'neutral' },
+  { key: 'pending', label: 'Up next', tone: 'neutral' },
   { key: 'done', label: 'Done', tone: 'neutral' },
 ];
 
-function bucketForDerivedState(state: FlowWorkDerivedState): WorkStatusBucketKey {
-  switch (state) {
-    case 'needs_you':
-      return 'needs_you';
-    case 'review':
-      return 'review';
-    case 'blocked':
-      return 'blocked';
-    case 'working':
-    case 'active':
-      return 'active';
-    case 'pending':
-      return 'pending';
-    case 'done':
-    case 'canceled':
-      return 'done';
+function bucketForWorkItem(item: FlowWorkItem, now: number): WorkStatusBucketKey {
+  if (isTerminalWorkStatus(item)) return 'done';
+  if (isNeedsYouWorkItem(item)) return 'needs_you';
+  if (isStuckWorkItem(item, now)) return 'stuck';
+  if (
+    item.derivedState === 'review' ||
+    item.status === 'review' ||
+    item.hasUnlandedWorktree === true ||
+    (item.verified === true && !item.working)
+  ) {
+    return 'review';
   }
+  if (item.derivedState === 'working' || item.derivedState === 'active' || item.status === 'active') {
+    return 'active';
+  }
+  return 'pending';
+}
+
+function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): Map<string, WorkProjectAltitude> {
+  const map = new Map<
+    string,
+    {
+      projectName: string;
+      doneCount: number;
+      totalCount: number;
+      backends: BackendId[];
+      backendSet: Set<BackendId>;
+      needsYouCount: number;
+      stuckCount: number;
+      countedLeafIds: Set<string>;
+      countedExceptionIds: Set<string>;
+    }
+  >();
+
+  const ensure = (rawName: string | undefined) => {
+    const name = rawName?.trim() || 'Workspace';
+    let entry = map.get(name);
+    if (!entry) {
+      entry = {
+        projectName: name,
+        doneCount: 0,
+        totalCount: 0,
+        backends: [],
+        backendSet: new Set<BackendId>(),
+        needsYouCount: 0,
+        stuckCount: 0,
+        countedLeafIds: new Set<string>(),
+        countedExceptionIds: new Set<string>(),
+      };
+      map.set(name, entry);
+    }
+    return entry;
+  };
+
+  const recordPresenceAndExceptions = (entry: ReturnType<typeof ensure>, w: FlowWorkItem) => {
+    if (w.archivedAt != null || w.status === 'canceled') return;
+    if (w.working && !isTerminalWorkStatus(w)) {
+      const list = w.activeBackends && w.activeBackends.length > 0 ? w.activeBackends : w.backend ? [w.backend] : [];
+      for (const b of list) {
+        if (!entry.backendSet.has(b)) {
+          entry.backendSet.add(b);
+          entry.backends.push(b);
+        }
+      }
+    }
+    if (!entry.countedExceptionIds.has(w.id)) {
+      entry.countedExceptionIds.add(w.id);
+      if (isNeedsYouWorkItem(w)) {
+        entry.needsYouCount += 1;
+      } else if (isStuckWorkItem(w, now)) {
+        entry.stuckCount += 1;
+      }
+    }
+  };
+
+  for (const item of items) {
+    const validSubs = item.subItems.filter((sub) => sub.archivedAt == null && sub.status !== 'canceled');
+    if (item.archivedAt != null || item.status === 'canceled') {
+      // Canceled or archived parents hide themselves while promoting still-open children into
+      // top-level project visibility — include those promoted children in project rollups!
+      for (const sub of validSubs) {
+        const subEntry = ensure(sub.projectName || item.projectName);
+        recordPresenceAndExceptions(subEntry, sub);
+        if (!subEntry.countedLeafIds.has(sub.id)) {
+          subEntry.countedLeafIds.add(sub.id);
+          subEntry.totalCount += 1;
+          if (sub.status === 'done') subEntry.doneCount += 1;
+        }
+      }
+      continue;
+    }
+    const entry = ensure(item.projectName);
+    recordPresenceAndExceptions(entry, item);
+
+    if (validSubs.length > 0) {
+      for (const sub of validSubs) {
+        const subEntry = ensure(sub.projectName || item.projectName);
+        recordPresenceAndExceptions(subEntry, sub);
+        if (!subEntry.countedLeafIds.has(sub.id)) {
+          subEntry.countedLeafIds.add(sub.id);
+          subEntry.totalCount += 1;
+          if (sub.status === 'done') subEntry.doneCount += 1;
+        }
+      }
+    } else if (!entry.countedLeafIds.has(item.id)) {
+      entry.countedLeafIds.add(item.id);
+      entry.totalCount += 1;
+      if (item.status === 'done') entry.doneCount += 1;
+    }
+  }
+
+  const out = new Map<string, WorkProjectAltitude>();
+  for (const [name, entry] of map.entries()) {
+    out.set(name, {
+      projectName: name,
+      doneCount: entry.doneCount,
+      totalCount: entry.totalCount,
+      activeBackends: entry.backends,
+      needsYouCount: entry.needsYouCount,
+      stuckCount: entry.stuckCount,
+    });
+  }
+  return out;
 }
 
 /**
@@ -368,15 +689,24 @@ function bucketForDerivedState(state: FlowWorkDerivedState): WorkStatusBucketKey
  */
 export function groupWorkItems(
   items: readonly FlowWorkItem[],
-  opts: { groupBy: WorkGroupBy; showDone: boolean; collapseRunning?: boolean },
+  opts: { groupBy: WorkGroupBy; showDone: boolean; collapseRunning?: boolean; now?: number },
 ): GroupedWorkResult {
+  const now = opts.now ?? Date.now();
+  const subItemProgressById: Record<string, WorkSubItemProgress> = {};
+  for (const item of items) {
+    if (item.archivedAt != null) continue;
+    const prog = computeWorkSubItemProgress(item);
+    if (prog) subItemProgressById[item.id] = prog;
+  }
+
   const filtered = filterWorkTree(items, opts.showDone);
   const { main, running, runningCount } =
     opts.collapseRunning === false
       ? { main: filtered, running: [] as FlowWorkItem[], runningCount: 0 }
-      : collapseRunningWork(filtered);
+      : collapseRunningWork(filtered, now);
 
   if (opts.groupBy === 'project') {
+    const altitudeByProject = buildProjectAltitudeMap(items, now);
     const byProject = new Map<string, FlowWorkItem[]>();
     for (const item of main) {
       const name = item.projectName?.trim() || 'Workspace';
@@ -387,20 +717,30 @@ export function groupWorkItems(
     const sortedNames = Array.from(byProject.keys()).sort((a, b) => a.localeCompare(b));
     const groups: WorkGroup[] = sortedNames.map((name) => {
       const list = byProject.get(name)!;
-      const hasAttention = list.some((i) => i.derivedState === 'needs_you' || i.needsYouCount > 0);
+      const altitude = altitudeByProject.get(name) ?? {
+        projectName: name,
+        doneCount: 0,
+        totalCount: list.length,
+        activeBackends: [],
+        needsYouCount: 0,
+        stuckCount: 0,
+      };
+      const tone: WorkGroup['tone'] =
+        altitude.needsYouCount > 0 ? 'amber' : altitude.stuckCount > 0 ? 'coral' : 'neutral';
       return {
         key: `project:${name}`,
         label: name,
-        tone: hasAttention ? 'amber' : 'neutral',
+        tone,
         items: list,
+        projectAltitude: altitude,
       };
     });
-    return { groups, runningItems: running, runningCount };
+    return { groups, runningItems: running, runningCount, subItemProgressById };
   }
 
   const buckets = new Map<WorkStatusBucketKey, FlowWorkItem[]>();
   for (const item of main) {
-    const key = bucketForDerivedState(item.derivedState);
+    const key = bucketForWorkItem(item, now);
     const list = buckets.get(key) ?? [];
     list.push(item);
     buckets.set(key, list);
@@ -418,7 +758,7 @@ export function groupWorkItems(
     });
   }
 
-  return { groups, runningItems: running, runningCount };
+  return { groups, runningItems: running, runningCount, subItemProgressById };
 }
 
 /** Flattens visible top-level and 1-level nested sub-items into an ordered stable-ID list for J/K navigation. */
@@ -426,15 +766,31 @@ export function flattenVisibleWorkIds(
   groups: readonly WorkGroup[],
   runningItems: readonly FlowWorkItem[],
   runningExpanded: boolean,
+  opts?: {
+    collapsedProjects?: Readonly<Record<string, boolean>>;
+    expandedCompletedMilestones?: Readonly<Record<string, boolean>>;
+    subItemProgressById?: Readonly<Record<string, WorkSubItemProgress>>;
+  },
 ): string[] {
   const ids: string[] = [];
+  const collapsedProjects = opts?.collapsedProjects;
+  const expandedMilestones = opts?.expandedCompletedMilestones;
+  const progressById = opts?.subItemProgressById;
+
   const pushWithSubs = (item: FlowWorkItem) => {
     ids.push(item.id);
-    for (const sub of item.subItems) {
+    const prog = progressById?.[item.id];
+    const autoCollapsed = Boolean(prog?.allDone && !expandedMilestones?.[item.id]);
+    if (autoCollapsed) return;
+    const subsToWalk = prog?.allDone && expandedMilestones?.[item.id] ? prog.rawSubItems : item.subItems;
+    for (const sub of subsToWalk) {
       ids.push(sub.id);
     }
   };
   for (const group of groups) {
+    if (group.projectAltitude && collapsedProjects?.[group.projectAltitude.projectName]) {
+      continue;
+    }
     for (const item of group.items) {
       pushWithSubs(item);
     }
@@ -494,20 +850,20 @@ export function findWorkItemById(
 
 /**
  * Returns at most ONE quiet trailing signal for a Work row.
- * Warm amber is reserved strictly for host-owned waiting / blocked states.
+ * Warm amber is reserved strictly for human `needs_you`; muted coral strictly for agent `stuck`.
  */
 export function trailingWorkSignal(item: FlowWorkItem, now = Date.now()): WorkTrailingSignal | null {
-  if (item.needsYouCount > 0 || item.derivedState === 'needs_you') {
+  if (isNeedsYouWorkItem(item)) {
     return { label: 'Waiting', tone: 'amber' };
+  }
+  if (isStuckWorkItem(item, now)) {
+    return { label: item.stuckReason || 'Stuck', tone: 'coral' };
   }
   if (item.goalStatus === 'verifying') {
     return { label: 'Checking', tone: 'muted' };
   }
   if (item.verified === true) {
     return { label: 'Verified', tone: 'verified' };
-  }
-  if (item.derivedState === 'blocked') {
-    return { label: 'Blocked', tone: 'amber' };
   }
   if (item.snoozedUntil !== undefined && item.snoozedUntil > now) {
     return { label: 'Snoozed', tone: 'muted' };
@@ -518,7 +874,7 @@ export function trailingWorkSignal(item: FlowWorkItem, now = Date.now()): WorkTr
       tone: 'muted',
     };
   }
-  if (item.derivedState === 'working') {
+  if (item.derivedState === 'working' || item.working) {
     return { label: 'Running', tone: 'muted' };
   }
   if (item.stale) {
@@ -876,9 +1232,11 @@ export function getWorkDetailActions(
     ),
     canOpenThread: Boolean(item.sessionId),
     showBlockersSection: Boolean(
-      item.needsYouCount > 0 ||
+      isNeedsYouWorkItem(item) ||
+        isStuckWorkItem(item, now) ||
         item.derivedState === 'blocked' ||
         Boolean(item.blockedNote) ||
+        (item.blockingDependencies?.length ?? 0) > 0 ||
         item.goalStatus === 'needs_human' ||
         item.goalStatus === 'paused' ||
         item.goalStatus === 'exhausted',
@@ -942,6 +1300,26 @@ export function setWorkUnlinkedExpanded(unlinkedExpanded: boolean): void {
 
 export function toggleWorkUnlinkedExpanded(): void {
   setWorkUnlinkedExpanded(!workStore.get().unlinkedExpanded);
+}
+
+export function toggleWorkProjectCollapsed(projectName: string): void {
+  const key = projectName.trim() || 'Workspace';
+  workStore.update((cur) => {
+    const next = { ...cur.collapsedProjects };
+    if (next[key]) delete next[key];
+    else next[key] = true;
+    return { ...cur, collapsedProjects: next };
+  });
+}
+
+export function toggleWorkCompletedMilestoneExpanded(workId: string): void {
+  if (!workId) return;
+  workStore.update((cur) => {
+    const next = { ...cur.expandedCompletedMilestones };
+    if (next[workId]) delete next[workId];
+    else next[workId] = true;
+    return { ...cur, expandedCompletedMilestones: next };
+  });
 }
 
 export function selectWorkItem(workId: string | null): void {

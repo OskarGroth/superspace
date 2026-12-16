@@ -1621,6 +1621,15 @@ export type FlowWorkDerivedState =
   | 'done'
   | 'canceled';
 
+/** Unfinished same-space dependency resolved by the host onto a `FlowWorkItem` (bounded, sanitized). */
+export interface FlowWorkBlockingDependency {
+  id: string;
+  title: string;
+  status: WorkStatus;
+  /** True when the unmet dependency is archived (still blocks completion on host; non-navigable in UI). */
+  archived?: boolean;
+}
+
 /** Single-owner Work Ledger projection enriched with live runtime truth, Goal verification, and typed proofs. */
 export interface FlowWorkItem {
   id: string;
@@ -1644,6 +1653,18 @@ export interface FlowWorkItem {
   needsYouCount: number;
   /** True when at least one linked session is actively working. */
   working: boolean;
+  /** Short sanitized live step whisper (<= 72 chars) strictly while `working === true`; omitted when idle. */
+  ephemeralStep?: string;
+  /** Distinct backends actively running on linked/descendant working sessions; omitted when idle. */
+  activeBackends?: BackendId[];
+  /** Count of actively running linked/descendant worker sessions when > 1; omitted otherwise. */
+  activeWorkerCount?: number;
+  /** Host-derived agent-stuck flag (strictly distinct from human `needs_you`); never persisted. */
+  stuck?: boolean;
+  /** Crisp bounded host-derived reason (<= 72 chars, sanitized) when `stuck === true`. */
+  stuckReason?: string;
+  /** Resolved unfinished same-space `dependsOn` items (max 3, sanitized single-line titles <= 80 chars). */
+  blockingDependencies?: FlowWorkBlockingDependency[];
   sessionId?: string;
   delegateThread?: string;
   backend?: BackendId;
@@ -1732,6 +1753,8 @@ export interface FlowDigest {
   reviewWorkCount?: number;
   verifiedWorkCount?: number;
   blockedWorkCount?: number;
+  needsYouWorkCount?: number;
+  stuckWorkCount?: number;
   runningWorkCount?: number;
   /** Exact unlinked/unrepresented counts so mixed tracked + unlinked flows never mask outstanding work. */
   unlinkedReadyCount?: number;

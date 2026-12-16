@@ -1493,7 +1493,7 @@ export function getCatchUpWorkBriefItems(snapshot: FlowSnapshot | null | undefin
 export function formatWorkBriefStatus(item: FlowWorkBriefItem): string {
   if (item.derivedState === 'needs_you') return 'Needs your input';
   if (item.derivedState === 'working') return 'Running in background';
-  if (item.derivedState === 'blocked' || item.status === 'blocked') return 'Blocked · waiting on input';
+  if (item.derivedState === 'blocked' || item.status === 'blocked') return 'Stuck · needs attention';
   if (item.derivedState === 'review' || item.status === 'review') {
     if (item.verified && item.hasUnlandedWorktree) return 'Verified · unlanded branch';
     if (item.verified) return 'Verified · ready to review';
@@ -1516,7 +1516,8 @@ export function composeTrustedCatchUpBrief(snapshot: FlowSnapshot): string {
 
   let derivedReview = 0;
   let derivedVerified = 0;
-  let derivedBlocked = 0;
+  let derivedNeedsYou = 0;
+  let derivedStuck = 0;
   let derivedRunning = 0;
   const blockedWorkIds = new Set<string>();
   const representedWorkIds = new Set<string>();
@@ -1525,22 +1526,31 @@ export function composeTrustedCatchUpBrief(snapshot: FlowSnapshot): string {
     for (const w of workItems) {
       if (w.archivedAt != null || w.status === 'canceled') continue;
       if (w.snoozedUntil !== undefined && w.snoozedUntil > nowMs) continue;
-      const isWaitingGoal =
+      const isNeedsYou =
         w.status !== 'done' &&
-        (w.goalStatus === 'needs_human' || w.goalStatus === 'exhausted' || w.goalStatus === 'paused');
-      const isNeedsYou = w.derivedState === 'needs_you' || w.needsYouCount > 0;
-      const isBlocked = w.derivedState === 'blocked' || w.status === 'blocked' || isWaitingGoal;
+        (w.derivedState === 'needs_you' || w.needsYouCount > 0 || w.goalStatus === 'needs_human');
+      const isStuck =
+        w.status !== 'done' &&
+        !isNeedsYou &&
+        (w.stuck === true ||
+          w.derivedState === 'blocked' ||
+          w.status === 'blocked' ||
+          w.goalStatus === 'exhausted' ||
+          w.goalStatus === 'paused' ||
+          w.goalCheckPassed === false ||
+          w.goalAuditVerdict === 'changes_required' ||
+          (w.blockingDependencies?.length ?? 0) > 0);
       const isRunning = w.status !== 'done' && (w.working || w.subItems.some((sub) => sub.working));
       const isReview = w.status !== 'done' && !w.working && (w.derivedState === 'review' || w.status === 'review');
       // Trust ONLY canonical host `verified === true` (never passing command check while audit is pending).
       const isVerified = w.verified === true;
 
       if (isNeedsYou) {
-        derivedBlocked += 1;
+        derivedNeedsYou += 1;
         blockedWorkIds.add(w.id);
         representedWorkIds.add(w.id);
-      } else if (isBlocked) {
-        derivedBlocked += 1;
+      } else if (isStuck) {
+        derivedStuck += 1;
         blockedWorkIds.add(w.id);
         representedWorkIds.add(w.id);
       } else if (isReview) {
@@ -1553,8 +1563,12 @@ export function composeTrustedCatchUpBrief(snapshot: FlowSnapshot): string {
     }
   } else if (briefItems.length > 0) {
     for (const b of briefItems) {
-      if (b.derivedState === 'needs_you' || b.derivedState === 'blocked' || b.status === 'blocked') {
-        derivedBlocked += 1;
+      if (b.derivedState === 'needs_you') {
+        derivedNeedsYou += 1;
+        blockedWorkIds.add(b.workId);
+        representedWorkIds.add(b.workId);
+      } else if (b.derivedState === 'blocked' || b.status === 'blocked') {
+        derivedStuck += 1;
         blockedWorkIds.add(b.workId);
         representedWorkIds.add(b.workId);
       } else if (b.derivedState === 'working') {
@@ -1567,9 +1581,24 @@ export function composeTrustedCatchUpBrief(snapshot: FlowSnapshot): string {
     }
   }
 
+  const derivedBlocked = derivedNeedsYou + derivedStuck;
   const reviewWork = snapshot.digest?.reviewWorkCount ?? derivedReview;
   const verifiedWork = Math.min(reviewWork, snapshot.digest?.verifiedWorkCount ?? derivedVerified);
-  const blockedWork = snapshot.digest?.blockedWorkCount ?? derivedBlocked;
+  const hasExplicitSplit =
+    snapshot.digest?.needsYouWorkCount !== undefined || snapshot.digest?.stuckWorkCount !== undefined;
+  const needsYouWork = hasExplicitSplit
+    ? (snapshot.digest?.needsYouWorkCount ?? 0)
+    : snapshot.digest?.blockedWorkCount !== undefined
+      ? 0
+      : derivedNeedsYou;
+  const stuckWork = hasExplicitSplit
+    ? (snapshot.digest?.stuckWorkCount ?? 0)
+    : snapshot.digest?.blockedWorkCount !== undefined
+      ? 0
+      : derivedStuck;
+  const blockedWork = hasExplicitSplit
+    ? Math.max(snapshot.digest?.blockedWorkCount ?? 0, needsYouWork + stuckWork)
+    : (snapshot.digest?.blockedWorkCount ?? derivedBlocked);
   const runningWork =
     snapshot.digest?.runningWorkCount ??
     (workItems.length > 0 || briefItems.length > 0 ? derivedRunning : (snapshot.runningWorkCount ?? 0));
@@ -1630,7 +1659,14 @@ export function composeTrustedCatchUpBrief(snapshot: FlowSnapshot): string {
         clauses.push(`${spokenBriefNumber(reviewWork)} ${noun} ready to review`);
       }
     }
-    if (blockedWork > 0) {
+    if (needsYouWork > 0 || stuckWork > 0) {
+      if (needsYouWork > 0) {
+        clauses.push(`${spokenBriefNumber(needsYouWork)} ${needsYouWork === 1 ? 'needs' : 'need'} your input`);
+      }
+      if (stuckWork > 0) {
+        clauses.push(`${spokenBriefNumber(stuckWork)} ${stuckWork === 1 ? 'is' : 'are'} stuck`);
+      }
+    } else if (blockedWork > 0) {
       clauses.push(`${spokenBriefNumber(blockedWork)} ${blockedWork === 1 ? 'is' : 'are'} blocked waiting on your input`);
     }
     if (unlinkedNeedsYou > 0) {

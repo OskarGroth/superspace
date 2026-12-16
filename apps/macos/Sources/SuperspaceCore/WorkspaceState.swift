@@ -1870,6 +1870,8 @@ public enum WorkSurfaceHitAction: Equatable, Sendable {
     case dismissWorkError(workId: String)
     case undoWorkMutation
     case dismissWorkUndoToast
+    case toggleProjectCollapsed(String)
+    case toggleCompletedSubItems(workId: String)
 
     /// True for state-mutating actions that must ignore rapid double-clicks (`clickCount > 1`)
     /// so a fast completion never immediately reverses the user's intent.
@@ -3180,6 +3182,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public var collapseRunningWork: Bool = true
     /// Quiet bottom band for unlinked active sessions (collapsed by default).
     public var workUnlinkedSessionsExpanded: Bool = false
+    /// Per-project collapse state in Project altitude grouping (reset on host switch).
+    public var collapsedWorkProjectNames: Set<String> = []
+    /// Per-parent expanded state for auto-collapsed completed milestone sub-items (reset on host switch).
+    public var expandedCompletedMilestoneIds: Set<String> = []
     /// Selected stable `workId` in `WorkSurfaceView` (navigated by J/K/↑/↓, peeked by Space, opened by Return).
     public var selectedWorkId: String? = nil
     /// Non-nil when full-canvas Proof-First `WorkDetailView` is open for a specific `workId`.
@@ -3331,6 +3337,8 @@ public final class WorkspaceState: @unchecked Sendable {
         workShowDone = false
         collapseRunningWork = true
         workUnlinkedSessionsExpanded = false
+        collapsedWorkProjectNames.removeAll()
+        expandedCompletedMilestoneIds.removeAll()
         selectedWorkId = nil
         activeWorkDetailId = nil
         workDetailSavedScrollY = 0
@@ -6813,15 +6821,67 @@ public final class WorkspaceState: @unchecked Sendable {
 
     // MARK: - Work Ledger Projection & Stable-ID Navigation Helpers
 
+    public struct WorkProjectAltitudeSummary: Equatable, Sendable {
+        public let projectName: String
+        public let doneCount: Int
+        public let totalCount: Int
+        public let activeBackends: [String]
+        public let needsYouCount: Int
+        public let stuckCount: Int
+
+        public init(
+            projectName: String,
+            doneCount: Int,
+            totalCount: Int,
+            activeBackends: [String] = [],
+            needsYouCount: Int = 0,
+            stuckCount: Int = 0
+        ) {
+            self.projectName = projectName
+            self.doneCount = doneCount
+            self.totalCount = totalCount
+            self.activeBackends = activeBackends
+            self.needsYouCount = needsYouCount
+            self.stuckCount = stuckCount
+        }
+    }
+
+    public struct WorkSubItemRollup: Equatable, Sendable {
+        public let doneCount: Int
+        public let totalCount: Int
+        public var allDone: Bool { totalCount > 0 && doneCount == totalCount }
+
+        public init(doneCount: Int, totalCount: Int) {
+            self.doneCount = doneCount
+            self.totalCount = totalCount
+        }
+    }
+
     public struct WorkDisplayGroup: Equatable, Sendable {
+        public enum Tone: Equatable, Sendable {
+            case neutral
+            case amber
+            case coral
+        }
+
         public let id: String
         public let title: String
         public let items: [FlowWorkItemModel]
+        public let tone: Tone
+        public let projectAltitude: WorkProjectAltitudeSummary?
 
-        public init(id: String, title: String, items: [FlowWorkItemModel]) {
+        public init(
+            id: String,
+            title: String,
+            items: [FlowWorkItemModel],
+            tone: Tone = .neutral,
+            projectAltitude: WorkProjectAltitudeSummary? = nil
+        ) {
             self.id = id
             self.title = title
             self.items = items
+            self.tone = tone
+            self.projectAltitude = projectAltitude
         }
     }
 
@@ -6837,12 +6897,105 @@ public final class WorkspaceState: @unchecked Sendable {
         }
     }
 
-    /// Returns true when the work item is actively running in the background (eligible for the collapsed
-    /// "Running in background (N)" band) without needing human attention or being ready for review.
-    public static func isBackgroundRunningWorkItem(_ item: FlowWorkItemModel) -> Bool {
+    /// Human bottleneck state (amber): runtime pending approval/plan/question or Goal waiting on human.
+    public static func isNeedsYouWorkItem(_ item: FlowWorkItemModel) -> Bool {
+        if isTerminalWorkItem(item) || item.archivedAt != nil { return false }
+        let ds = item.derivedState.lowercased()
+        let gs = item.goalStatus?.lowercased() ?? ""
+        return item.needsYouCount > 0 || ds == "needs_you" || gs == "needs_human"
+    }
+
+    /// Agent-hit-a-wall state (muted coral): strictly distinct from human `needs_you` and snoozed/terminal items.
+    public static func isStuckWorkItem(_ item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> Bool {
+        if isTerminalWorkItem(item) || item.archivedAt != nil { return false }
+        if let until = item.snoozedUntil {
+            let nowMs = referenceNowMs ?? (Date().timeIntervalSince1970 * 1000.0)
+            if until > nowMs { return false }
+        }
+        if isNeedsYouWorkItem(item) { return false }
+        if let explicitStuck = item.stuck {
+            return explicitStuck
+        }
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
-        if item.needsYouCount > 0 || ds == "needs_you" || ds == "blocked" || st == "blocked" || ds == "review" || st == "done" || st == "canceled" {
+        let gs = item.goalStatus?.lowercased() ?? ""
+        let audit = item.goalAuditVerdict?.lowercased() ?? ""
+        return ds == "blocked"
+            || st == "blocked"
+            || item.stale == true
+            || gs == "exhausted"
+            || item.goalCheckPassed == false
+            || audit == "changes_required"
+            || !(item.blockingDependencies ?? []).isEmpty
+    }
+
+    /// Computes quiet completion rollup across non-archived, non-canceled sub-items.
+    public static func subItemRollup(for item: FlowWorkItemModel) -> WorkSubItemRollup? {
+        let validSubs = item.subItems.filter { $0.archivedAt == nil && $0.status.lowercased() != "canceled" }
+        guard !validSubs.isEmpty else { return nil }
+        let done = validSubs.filter { $0.status.lowercased() == "done" }.count
+        return WorkSubItemRollup(doneCount: done, totalCount: validSubs.count)
+    }
+
+    /// Human-readable display label for any host-reported backend id (zero hardcoded model roles).
+    public static func formatBackendDisplayName(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return "Agent" }
+        switch clean.lowercased() {
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "antigravity": return "Antigravity"
+        default:
+            return clean.prefix(1).uppercased() + clean.dropFirst()
+        }
+    }
+
+    /// Formats quiet read-only live agent presence for an actively working Work item:
+    /// e.g. `"Codex · Running Swift tests…"` or `"Claude + 2 workers · Auditing PR…"`.
+    /// Returns `nil` when `working == false` so ephemeral chatter vanishes cleanly.
+    public static func formatWorkLivePresence(_ item: FlowWorkItemModel) -> String? {
+        guard item.working && !isTerminalWorkItem(item) else { return nil }
+        let backends: [String] = {
+            if let active = item.activeBackends, !active.isEmpty { return active }
+            if let b = item.backend?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty { return [b] }
+            return []
+        }()
+        let workers = item.activeWorkerCount ?? 0
+        var who = ""
+        if backends.count == 1 {
+            let label = formatBackendDisplayName(backends[0])
+            if workers > 1 {
+                let extra = workers - 1
+                who = "\(label) + \(extra) \(extra == 1 ? "worker" : "workers")"
+            } else {
+                who = label
+            }
+        } else if backends.count > 1 {
+            let joined = backends.map(formatBackendDisplayName).joined(separator: ", ")
+            who = workers > backends.count ? "\(joined) (\(workers))" : joined
+        } else if workers > 1 {
+            who = "\(workers) workers"
+        }
+
+        let step = item.ephemeralStep?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !who.isEmpty && !step.isEmpty { return "\(who) · \(step)" }
+        if !who.isEmpty { return who }
+        if !step.isEmpty { return step }
+        return nil
+    }
+
+    /// Returns true when the work item is actively running in the background (eligible for the collapsed
+    /// "Running in background (N)" band) without needing human attention, being stuck, being ready for review,
+    /// or having any visible sub-item that needs human attention or is stuck.
+    public static func isBackgroundRunningWorkItem(_ item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> Bool {
+        let ds = item.derivedState.lowercased()
+        let st = item.status.lowercased()
+        if isNeedsYouWorkItem(item) || isStuckWorkItem(item, referenceNowMs: referenceNowMs) || ds == "review" || st == "done" || st == "canceled" {
+            return false
+        }
+        if item.subItems.contains(where: { sub in
+            sub.archivedAt == nil && (isNeedsYouWorkItem(sub) || isStuckWorkItem(sub, referenceNowMs: referenceNowMs))
+        }) {
             return false
         }
         return ds == "working" || item.working
@@ -6854,134 +7007,199 @@ public final class WorkspaceState: @unchecked Sendable {
         return ds == "done" || ds == "canceled" || st == "done" || st == "canceled"
     }
 
-    public static func workUrgencyRank(_ item: FlowWorkItemModel) -> Int {
+    public static func workUrgencyRank(_ item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> Int {
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
-        if ds == "needs_you" || item.needsYouCount > 0 { return 0 }
-        if ds == "blocked" || st == "blocked" { return 1 }
+        if isNeedsYouWorkItem(item) { return 0 }
+        if isStuckWorkItem(item, referenceNowMs: referenceNowMs) { return 1 }
         if ds == "review" || item.hasUnlandedWorktree == true || (item.verified == true && !isTerminalWorkItem(item) && !item.working) { return 2 }
         if ds == "active" || (st == "active" && !item.working) { return 3 }
         if ds == "pending" || st == "pending" { return 4 }
-        if isBackgroundRunningWorkItem(item) { return 5 }
+        if isBackgroundRunningWorkItem(item, referenceNowMs: referenceNowMs) { return 5 }
         return 6
     }
 
     /// Applies 0ms optimistic display overrides onto a Work Ledger item tree WITHOUT ever mutating server `revision`s.
     public func applyingOptimisticOverrides(to items: [FlowWorkItemModel]) -> [FlowWorkItemModel] {
         guard !optimisticWorkOverridesById.isEmpty else { return items }
+        var optimisticallyDoneIds = Set<String>()
+        var optimisticallyArchivedIds = Set<String>()
+        for (id, ov) in optimisticWorkOverridesById {
+            if ov.status == "done" {
+                optimisticallyDoneIds.insert(id)
+            } else if ov.archived {
+                optimisticallyArchivedIds.insert(id)
+            }
+        }
+        return applyingOptimisticOverrides(
+            to: items,
+            optimisticallyDoneIds: optimisticallyDoneIds,
+            optimisticallyArchivedIds: optimisticallyArchivedIds
+        )
+    }
+
+    private func applyingOptimisticOverrides(
+        to items: [FlowWorkItemModel],
+        optimisticallyDoneIds: Set<String>,
+        optimisticallyArchivedIds: Set<String>
+    ) -> [FlowWorkItemModel] {
         var out: [FlowWorkItemModel] = []
         out.reserveCapacity(items.count)
         for item in items {
-            let mappedSubs = item.subItems.isEmpty ? item.subItems : applyingOptimisticOverrides(to: item.subItems)
-            if let ov = optimisticWorkOverridesById[item.id], ov.archived {
+            let mappedSubs = item.subItems.isEmpty
+                ? item.subItems
+                : applyingOptimisticOverrides(
+                    to: item.subItems,
+                    optimisticallyDoneIds: optimisticallyDoneIds,
+                    optimisticallyArchivedIds: optimisticallyArchivedIds
+                )
+            let ov = optimisticWorkOverridesById[item.id]
+            if let ov, ov.archived {
                 // Promote non-archived children to top-level visibility (matching `server/flow.ts` & terminal parent promotion).
                 for sub in mappedSubs where !Self.isTerminalWorkItem(sub) || workShowDone {
                     out.append(sub)
                 }
                 continue
             }
-            if let ov = optimisticWorkOverridesById[item.id] {
-                let nextStatus = ov.status ?? item.status
-                let nextDerived = ov.derivedState ?? item.derivedState
-                let nextWorking = (nextStatus == "done" || nextStatus == "canceled") ? false : item.working
-                let nextSnoozedUntil: Double? = {
-                    if let s = ov.snoozeUntilMs {
-                        return s > 0 ? s : nil
+
+            let nextStatus = ov?.status ?? item.status
+            let nextDerived = ov?.derivedState ?? item.derivedState
+            let becameTerminal = (nextStatus == "done" || nextStatus == "canceled")
+
+            var nextDeps = item.blockingDependencies
+            var depsChanged = false
+            if !becameTerminal, let existingDeps = item.blockingDependencies, !existingDeps.isEmpty {
+                var updated: [FlowWorkBlockingDependencyModel] = []
+                for dep in existingDeps {
+                    if optimisticallyDoneIds.contains(dep.id) {
+                        depsChanged = true
+                        continue
                     }
-                    return item.snoozedUntil
-                }()
-                out.append(FlowWorkItemModel(
-                    id: item.id,
-                    spaceId: item.spaceId,
-                    projectKey: item.projectKey,
-                    projectName: item.projectName,
-                    parentId: item.parentId,
-                    title: item.title,
-                    description: item.description,
-                    status: nextStatus,
-                    derivedState: nextDerived,
-                    verified: item.verified,
-                    stale: item.stale,
-                    snoozedUntil: nextSnoozedUntil,
-                    needsYouCount: item.needsYouCount,
-                    working: nextWorking,
-                    sessionId: item.sessionId,
-                    delegateThread: item.delegateThread,
-                    backend: item.backend,
-                    goalId: item.goalId,
-                    goalRevision: item.goalRevision,
-                    goalStatus: item.goalStatus,
-                    goalCheckPassed: item.goalCheckPassed,
-                    goalCheckCommand: item.goalCheckCommand,
-                    goalCheckOutput: item.goalCheckOutput,
-                    goalAuditVerdict: item.goalAuditVerdict,
-                    goalAuditBackend: item.goalAuditBackend,
-                    goalProgress: item.goalProgress,
-                    goalCanResume: item.goalCanResume,
-                    hasUnlandedWorktree: item.hasUnlandedWorktree,
-                    worktreePath: item.worktreePath,
-                    proofs: item.proofs,
-                    proof: item.proof,
-                    dependsOn: item.dependsOn,
-                    outcomeNote: item.outcomeNote,
-                    blockedNote: item.blockedNote,
-                    revision: item.revision,
-                    shippedAt: item.shippedAt,
-                    shippedBy: item.shippedBy,
-                    archivedAt: item.archivedAt,
-                    createdAt: item.createdAt,
-                    updatedAt: item.updatedAt,
-                    subItems: mappedSubs,
-                    links: item.links
-                ))
-            } else if mappedSubs != item.subItems {
-                out.append(FlowWorkItemModel(
-                    id: item.id,
-                    spaceId: item.spaceId,
-                    projectKey: item.projectKey,
-                    projectName: item.projectName,
-                    parentId: item.parentId,
-                    title: item.title,
-                    description: item.description,
-                    status: item.status,
-                    derivedState: item.derivedState,
-                    verified: item.verified,
-                    stale: item.stale,
-                    snoozedUntil: item.snoozedUntil,
-                    needsYouCount: item.needsYouCount,
-                    working: item.working,
-                    sessionId: item.sessionId,
-                    delegateThread: item.delegateThread,
-                    backend: item.backend,
-                    goalId: item.goalId,
-                    goalRevision: item.goalRevision,
-                    goalStatus: item.goalStatus,
-                    goalCheckPassed: item.goalCheckPassed,
-                    goalCheckCommand: item.goalCheckCommand,
-                    goalCheckOutput: item.goalCheckOutput,
-                    goalAuditVerdict: item.goalAuditVerdict,
-                    goalAuditBackend: item.goalAuditBackend,
-                    goalProgress: item.goalProgress,
-                    goalCanResume: item.goalCanResume,
-                    hasUnlandedWorktree: item.hasUnlandedWorktree,
-                    worktreePath: item.worktreePath,
-                    proofs: item.proofs,
-                    proof: item.proof,
-                    dependsOn: item.dependsOn,
-                    outcomeNote: item.outcomeNote,
-                    blockedNote: item.blockedNote,
-                    revision: item.revision,
-                    shippedAt: item.shippedAt,
-                    shippedBy: item.shippedBy,
-                    archivedAt: item.archivedAt,
-                    createdAt: item.createdAt,
-                    updatedAt: item.updatedAt,
-                    subItems: mappedSubs,
-                    links: item.links
-                ))
-            } else {
-                out.append(item)
+                    let depOv = optimisticWorkOverridesById[dep.id]
+                    let nextDepStatus = depOv?.status ?? dep.status
+                    let nextDepArchived = optimisticallyArchivedIds.contains(dep.id) ? true : dep.archived
+                    if nextDepStatus != dep.status || nextDepArchived != dep.archived {
+                        depsChanged = true
+                        updated.append(FlowWorkBlockingDependencyModel(
+                            id: dep.id,
+                            title: dep.title,
+                            status: nextDepStatus,
+                            archived: nextDepArchived
+                        ))
+                    } else {
+                        updated.append(dep)
+                    }
+                }
+                if depsChanged {
+                    nextDeps = updated.isEmpty ? nil : updated
+                }
             }
+
+            let subsChanged = (mappedSubs != item.subItems)
+            if ov == nil && !subsChanged && !depsChanged {
+                out.append(item)
+                continue
+            }
+
+            let nextWorking = becameTerminal ? false : item.working
+            let nextSnoozedUntil: Double? = {
+                if let s = ov?.snoozeUntilMs {
+                    return s > 0 ? s : nil
+                }
+                return item.snoozedUntil
+            }()
+            let clearStuck = becameTerminal || ((ov?.snoozeUntilMs ?? 0) > 0)
+
+            var nextStuck = item.stuck
+            var nextStuckReason = item.stuckReason
+            if clearStuck {
+                nextStuck = nil
+                nextStuckReason = nil
+            } else if depsChanged {
+                let hasDeps = !(nextDeps?.isEmpty ?? true)
+                let ds = nextDerived.lowercased()
+                let st = nextStatus.lowercased()
+                let gs = item.goalStatus?.lowercased() ?? ""
+                let hasOtherStuckCause =
+                    st == "blocked" ||
+                    ds == "blocked" ||
+                    item.stale == true ||
+                    gs == "exhausted" ||
+                    item.goalCheckPassed == false ||
+                    item.goalAuditVerdict?.lowercased() == "changes_required"
+                if !hasDeps && !hasOtherStuckCause {
+                    nextStuck = nil
+                    nextStuckReason = nil
+                } else {
+                    nextStuck = true
+                    if item.goalCheckPassed == false {
+                        nextStuckReason = "Check failed"
+                    } else if item.goalAuditVerdict?.lowercased() == "changes_required" {
+                        nextStuckReason = "Audit requested changes"
+                    } else if gs == "exhausted" {
+                        nextStuckReason = "Turn budget exhausted"
+                    } else if hasDeps {
+                        nextStuckReason = "Blocked by dependency"
+                    } else if item.stale == true {
+                        nextStuckReason = "Session stalled"
+                    } else if let note = item.blockedNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                        nextStuckReason = String(note.prefix(72))
+                    } else if item.stuckReason == "Blocked by dependency" {
+                        nextStuckReason = nil
+                    }
+                }
+            }
+
+            out.append(FlowWorkItemModel(
+                id: item.id,
+                spaceId: item.spaceId,
+                projectKey: item.projectKey,
+                projectName: item.projectName,
+                parentId: item.parentId,
+                title: item.title,
+                description: item.description,
+                status: nextStatus,
+                derivedState: nextDerived,
+                verified: item.verified,
+                stale: item.stale,
+                snoozedUntil: nextSnoozedUntil,
+                needsYouCount: item.needsYouCount,
+                working: nextWorking,
+                ephemeralStep: becameTerminal ? nil : item.ephemeralStep,
+                activeBackends: becameTerminal ? nil : item.activeBackends,
+                activeWorkerCount: becameTerminal ? nil : item.activeWorkerCount,
+                stuck: nextStuck,
+                stuckReason: nextStuckReason,
+                blockingDependencies: becameTerminal ? nil : nextDeps,
+                sessionId: item.sessionId,
+                delegateThread: item.delegateThread,
+                backend: item.backend,
+                goalId: item.goalId,
+                goalRevision: item.goalRevision,
+                goalStatus: item.goalStatus,
+                goalCheckPassed: item.goalCheckPassed,
+                goalCheckCommand: item.goalCheckCommand,
+                goalCheckOutput: item.goalCheckOutput,
+                goalAuditVerdict: item.goalAuditVerdict,
+                goalAuditBackend: item.goalAuditBackend,
+                goalProgress: item.goalProgress,
+                goalCanResume: item.goalCanResume,
+                hasUnlandedWorktree: item.hasUnlandedWorktree,
+                worktreePath: item.worktreePath,
+                proofs: item.proofs,
+                proof: item.proof,
+                dependsOn: item.dependsOn,
+                outcomeNote: item.outcomeNote,
+                blockedNote: item.blockedNote,
+                revision: item.revision,
+                shippedAt: item.shippedAt,
+                shippedBy: item.shippedBy,
+                archivedAt: item.archivedAt,
+                createdAt: item.createdAt,
+                updatedAt: item.updatedAt,
+                subItems: mappedSubs,
+                links: item.links
+            ))
         }
         return out
     }
@@ -7043,12 +7261,13 @@ public final class WorkspaceState: @unchecked Sendable {
     /// those unfinished children are promoted to top-level rows so open work is never hidden.
     public func buildWorkProjectionLayout(in snapshot: FlowSnapshotModel) -> WorkProjectionLayout {
         let allItems = effectiveWorkItems(in: snapshot)
+        let refNowMs: Double? = snapshot.generatedAt > 0 ? snapshot.generatedAt : nil
         var runningItems: [FlowWorkItemModel] = []
         var doneItems: [FlowWorkItemModel] = []
         var foregroundItems: [FlowWorkItemModel] = []
 
         func classifyActiveItem(_ item: FlowWorkItemModel) {
-            if Self.isBackgroundRunningWorkItem(item) {
+            if Self.isBackgroundRunningWorkItem(item, referenceNowMs: refNowMs) {
                 runningItems.append(item)
             } else {
                 foregroundItems.append(item)
@@ -7072,12 +7291,12 @@ public final class WorkspaceState: @unchecked Sendable {
         var groups: [WorkDisplayGroup] = []
         switch workGroupingMode {
         case .status:
-            let needsYou = foregroundItems.filter { $0.derivedState.lowercased() == "needs_you" || $0.needsYouCount > 0 }
+            let needsYou = foregroundItems.filter { Self.isNeedsYouWorkItem($0) }
             let needsYouIds = Set(needsYou.map(\.id))
-            let blocked = foregroundItems.filter { !needsYouIds.contains($0.id) && ($0.derivedState.lowercased() == "blocked" || $0.status.lowercased() == "blocked") }
-            let blockedIds = Set(blocked.map(\.id))
+            let stuck = foregroundItems.filter { !needsYouIds.contains($0.id) && Self.isStuckWorkItem($0, referenceNowMs: refNowMs) }
+            let stuckIds = Set(stuck.map(\.id))
             let ready = foregroundItems.filter {
-                !needsYouIds.contains($0.id) && !blockedIds.contains($0.id) && (
+                !needsYouIds.contains($0.id) && !stuckIds.contains($0.id) && (
                     $0.derivedState.lowercased() == "review" ||
                     $0.hasUnlandedWorktree == true ||
                     ($0.verified == true && !$0.working)
@@ -7085,21 +7304,101 @@ public final class WorkspaceState: @unchecked Sendable {
             }
             let readyIds = Set(ready.map(\.id))
             let active = foregroundItems.filter {
-                !needsYouIds.contains($0.id) && !blockedIds.contains($0.id) && !readyIds.contains($0.id) &&
-                ($0.derivedState.lowercased() == "active" || $0.status.lowercased() == "active")
+                !needsYouIds.contains($0.id) && !stuckIds.contains($0.id) && !readyIds.contains($0.id) &&
+                ($0.derivedState.lowercased() == "working" || $0.working || $0.derivedState.lowercased() == "active" || $0.status.lowercased() == "active")
             }
             let activeIds = Set(active.map(\.id))
             let pending = foregroundItems.filter {
-                !needsYouIds.contains($0.id) && !blockedIds.contains($0.id) && !readyIds.contains($0.id) && !activeIds.contains($0.id)
+                !needsYouIds.contains($0.id) && !stuckIds.contains($0.id) && !readyIds.contains($0.id) && !activeIds.contains($0.id)
             }
 
-            if !needsYou.isEmpty { groups.append(WorkDisplayGroup(id: "status:needs_you", title: "Needs you", items: needsYou)) }
-            if !blocked.isEmpty { groups.append(WorkDisplayGroup(id: "status:blocked", title: "Blocked", items: blocked)) }
-            if !ready.isEmpty { groups.append(WorkDisplayGroup(id: "status:review", title: "Ready to review", items: ready)) }
-            if !active.isEmpty { groups.append(WorkDisplayGroup(id: "status:active", title: "In progress", items: active)) }
-            if !pending.isEmpty { groups.append(WorkDisplayGroup(id: "status:pending", title: "Up next", items: pending)) }
+            if !needsYou.isEmpty { groups.append(WorkDisplayGroup(id: "status:needs_you", title: "Needs you", items: needsYou, tone: .amber)) }
+            if !stuck.isEmpty { groups.append(WorkDisplayGroup(id: "status:stuck", title: "Stuck", items: stuck, tone: .coral)) }
+            if !ready.isEmpty { groups.append(WorkDisplayGroup(id: "status:review", title: "Ready to review", items: ready, tone: .neutral)) }
+            if !active.isEmpty { groups.append(WorkDisplayGroup(id: "status:active", title: "In progress", items: active, tone: .neutral)) }
+            if !pending.isEmpty { groups.append(WorkDisplayGroup(id: "status:pending", title: "Up next", items: pending, tone: .neutral)) }
 
         case .project:
+            struct ProjectRollupBuilder {
+                var doneCount: Int = 0
+                var totalCount: Int = 0
+                var activeBackends: [String] = []
+                var activeBackendSet: Set<String> = []
+                var needsYouCount: Int = 0
+                var stuckCount: Int = 0
+                var countedLeafIds: Set<String> = []
+                var countedExceptionIds: Set<String> = []
+
+                mutating func recordPresenceAndExceptions(_ w: FlowWorkItemModel, refNowMs: Double?) {
+                    guard w.archivedAt == nil && w.status.lowercased() != "canceled" else { return }
+                    if w.working && !WorkspaceState.isTerminalWorkItem(w) {
+                        let bList: [String] = {
+                            if let active = w.activeBackends, !active.isEmpty { return active }
+                            if let b = w.backend?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty { return [b] }
+                            return []
+                        }()
+                        for b in bList where activeBackendSet.insert(b).inserted {
+                            activeBackends.append(b)
+                        }
+                    }
+                    if countedExceptionIds.insert(w.id).inserted {
+                        if WorkspaceState.isNeedsYouWorkItem(w) {
+                            needsYouCount += 1
+                        } else if WorkspaceState.isStuckWorkItem(w, referenceNowMs: refNowMs) {
+                            stuckCount += 1
+                        }
+                    }
+                }
+            }
+
+            var altitudeByProject: [String: ProjectRollupBuilder] = [:]
+            func normalizedProjectKey(_ primary: String, fallback: String = "") -> String {
+                let raw = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty { return raw }
+                let fb = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+                return fb.isEmpty ? "Workspace" : fb
+            }
+            for item in allItems {
+                let validSubs = item.subItems.filter { $0.archivedAt == nil && $0.status.lowercased() != "canceled" }
+                if item.archivedAt != nil || item.status.lowercased() == "canceled" {
+                    // Canceled or archived parents hide themselves while promoting open children to top-level visibility;
+                    // count those promoted children under their project's completion and exception rollups!
+                    for sub in validSubs {
+                        let subKey = normalizedProjectKey(sub.projectName, fallback: item.projectName)
+                        var subBuilder = altitudeByProject[subKey] ?? ProjectRollupBuilder()
+                        subBuilder.recordPresenceAndExceptions(sub, refNowMs: refNowMs)
+                        if subBuilder.countedLeafIds.insert(sub.id).inserted {
+                            subBuilder.totalCount += 1
+                            if sub.status.lowercased() == "done" { subBuilder.doneCount += 1 }
+                        }
+                        altitudeByProject[subKey] = subBuilder
+                    }
+                    continue
+                }
+                let key = normalizedProjectKey(item.projectName)
+                var builder = altitudeByProject[key] ?? ProjectRollupBuilder()
+                builder.recordPresenceAndExceptions(item, refNowMs: refNowMs)
+                if !validSubs.isEmpty {
+                    altitudeByProject[key] = builder
+                    for sub in validSubs {
+                        let subKey = normalizedProjectKey(sub.projectName, fallback: item.projectName)
+                        var subBuilder = altitudeByProject[subKey] ?? ProjectRollupBuilder()
+                        subBuilder.recordPresenceAndExceptions(sub, refNowMs: refNowMs)
+                        if subBuilder.countedLeafIds.insert(sub.id).inserted {
+                            subBuilder.totalCount += 1
+                            if sub.status.lowercased() == "done" { subBuilder.doneCount += 1 }
+                        }
+                        altitudeByProject[subKey] = subBuilder
+                    }
+                } else {
+                    if builder.countedLeafIds.insert(item.id).inserted {
+                        builder.totalCount += 1
+                        if item.status.lowercased() == "done" { builder.doneCount += 1 }
+                    }
+                    altitudeByProject[key] = builder
+                }
+            }
+
             var order: [String] = []
             var byProject: [String: [FlowWorkItemModel]] = [:]
             for item in foregroundItems {
@@ -7113,13 +7412,30 @@ public final class WorkspaceState: @unchecked Sendable {
             }
             for project in order {
                 let sorted = (byProject[project] ?? []).sorted { a, b in
-                    let ra = Self.workUrgencyRank(a)
-                    let rb = Self.workUrgencyRank(b)
+                    let ra = Self.workUrgencyRank(a, referenceNowMs: refNowMs)
+                    let rb = Self.workUrgencyRank(b, referenceNowMs: refNowMs)
                     if ra != rb { return ra < rb }
                     return a.updatedAt > b.updatedAt
                 }
                 if !sorted.isEmpty {
-                    groups.append(WorkDisplayGroup(id: "project:\(project)", title: project, items: sorted))
+                    let b = altitudeByProject[project] ?? ProjectRollupBuilder()
+                    let summary = WorkProjectAltitudeSummary(
+                        projectName: project,
+                        doneCount: b.doneCount,
+                        totalCount: b.totalCount,
+                        activeBackends: b.activeBackends,
+                        needsYouCount: b.needsYouCount,
+                        stuckCount: b.stuckCount
+                    )
+                    let tone: WorkDisplayGroup.Tone =
+                        summary.needsYouCount > 0 ? .amber : (summary.stuckCount > 0 ? .coral : .neutral)
+                    groups.append(WorkDisplayGroup(
+                        id: "project:\(project)",
+                        title: project,
+                        items: sorted,
+                        tone: tone,
+                        projectAltitude: summary
+                    ))
                 }
             }
         }
@@ -7139,17 +7455,24 @@ public final class WorkspaceState: @unchecked Sendable {
     }
 
     /// Ordered stable `workId`s currently visible & navigable via `J`/`K` (and `↑`/`↓`) in `WorkSurfaceView`.
+    /// Respects collapsed Project Altitude sections and auto-collapsed completed milestone sub-items.
     /// Never returns session IDs!
     public func navigableWorkIds(in snapshot: FlowSnapshotModel) -> [String] {
         let layout = buildWorkProjectionLayout(in: snapshot)
         var ids: [String] = []
         func appendItemAndSubItems(_ item: FlowWorkItemModel) {
             ids.append(item.id)
+            if let rollup = Self.subItemRollup(for: item), rollup.allDone, !expandedCompletedMilestoneIds.contains(item.id) {
+                return
+            }
             for sub in item.subItems {
                 ids.append(sub.id)
             }
         }
         for group in layout.groups {
+            if let alt = group.projectAltitude, collapsedWorkProjectNames.contains(alt.projectName) {
+                continue
+            }
             for item in group.items {
                 appendItemAndSubItems(item)
             }

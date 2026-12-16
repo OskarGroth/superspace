@@ -24,6 +24,7 @@ import type {
   FlowStream,
   FlowStreamState,
   FlowUnlinkedSession,
+  FlowWorkBlockingDependency,
   FlowWorkBriefItem,
   FlowWorkDerivedState,
   FlowWorkItem,
@@ -84,6 +85,8 @@ export interface DeriveFlowInputs {
   liveBySession?: Map<string, LiveState>;
   /** Optional set of session ids with known uncommitted git changes. */
   dirtySessionIds?: Set<string>;
+  /** Optional lookup for resolving archived or filtered-out `dependsOn` work items by id without surfacing them as top-level items. */
+  resolveWorkItemById?: (id: string) => WorkItem | undefined;
 }
 
 function cleanText(raw: string | undefined | null, max = 280): string {
@@ -158,15 +161,19 @@ function primaryBriefProofKind(w: FlowWorkItem): FlowWorkProofKind | undefined {
 }
 
 function workBriefSummaryForStatus(w: FlowWorkItem): string {
-  if (w.derivedState === 'needs_you') return 'Waiting on your input';
+  if (w.derivedState === 'needs_you' || w.needsYouCount > 0 || w.goalStatus === 'needs_human') {
+    return 'Waiting on your input';
+  }
+  if (w.stuck) {
+    return w.stuckReason || 'Stuck';
+  }
   if (
     w.derivedState === 'blocked' ||
     w.status === 'blocked' ||
-    w.goalStatus === 'needs_human' ||
     w.goalStatus === 'exhausted' ||
     w.goalStatus === 'paused'
   ) {
-    return 'Blocked waiting on input';
+    return 'Stuck';
   }
   if (w.derivedState === 'working' || w.working) return 'Running in the background';
   if (w.derivedState === 'review' || w.status === 'review') {
@@ -1124,12 +1131,71 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     let itemNeedsYou = 0;
     let working = false;
     let latestLinkedActivity = 0;
+    const workingSessions: SessionSummary[] = [];
+    const seenWorkingSessionIds = new Set<string>();
+    const addWorkingSession = (sess: SessionSummary | undefined) => {
+      if (!sess || sess.archived || sess.status !== 'working' || seenWorkingSessionIds.has(sess.id)) return;
+      seenWorkingSessionIds.add(sess.id);
+      workingSessions.push(sess);
+    };
+    if (primarySession && runtimeSessionIds.has(primarySession.id)) {
+      addWorkingSession(primarySession);
+    }
     for (const sid of runtimeSessionIds) {
       itemNeedsYou += runtimeNeedsYouBySession.get(sid) ?? 0;
       const sess = sessionById.get(sid);
       if (sess && !sess.archived) {
-        if (sess.status === 'working') working = true;
+        if (sess.status === 'working') {
+          working = true;
+          addWorkingSession(sess);
+        }
         if (sess.lastActivity > latestLinkedActivity) latestLinkedActivity = sess.lastActivity;
+      }
+    }
+
+    const isTerminalWork = w.status === 'done' || w.status === 'canceled' || w.archivedAt != null;
+
+    // Live presence (`ephemeralStep`, `activeBackends`, `activeWorkerCount`) strictly when actively working & non-terminal.
+    let ephemeralStep: string | undefined;
+    let activeBackends: BackendId[] | undefined;
+    let activeWorkerCount: number | undefined;
+    if (working && !isTerminalWork && workingSessions.length > 0) {
+      const seenBackends = new Set<BackendId>();
+      const backendList: BackendId[] = [];
+      for (const sess of workingSessions) {
+        const b: BackendId = sess.backend ?? 'claude';
+        if (!seenBackends.has(b)) {
+          seenBackends.add(b);
+          backendList.push(b);
+        }
+      }
+      if (backendList.length > 0) activeBackends = backendList;
+      if (workingSessions.length > 1) activeWorkerCount = workingSessions.length;
+
+      for (const sess of workingSessions) {
+        const live = liveBySession?.get(sess.id);
+        const rawFocus = live?.focus ? sanitizeBriefLabel(live.focus, 72) : '';
+        if (rawFocus) {
+          ephemeralStep = rawFocus;
+          break;
+        }
+        const activeTool = live?.activeTools?.[live.activeTools.length - 1];
+        const rawTool = activeTool ? sanitizeBriefLabel(activeTool.summary || activeTool.name, 72) : '';
+        if (rawTool) {
+          ephemeralStep = rawTool;
+          break;
+        }
+        const doing = sess.checklist?.find((item) => item.state === 'doing');
+        const rawDoing = doing?.text ? sanitizeBriefLabel(doing.text, 72) : '';
+        if (rawDoing) {
+          ephemeralStep = rawDoing;
+          break;
+        }
+        const rawGlance = sess.glance ? sanitizeBriefLabel(sess.glance, 72) : '';
+        if (rawGlance) {
+          ephemeralStep = rawGlance;
+          break;
+        }
       }
     }
 
@@ -1358,6 +1424,64 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const cleanOutcome = w.outcomeNote ? cleanText(w.outcomeNote, 280) || undefined : undefined;
     const cleanBlocked = w.blockedNote ? cleanText(w.blockedNote, 280) || undefined : undefined;
 
+    // Resolve unmet same-space `dependsOn` items matching `server/work.ts` (`dep.status !== 'done'`,
+    // including canceled or archived non-done blockers; max 3, sanitized single-line titles <= 80 chars).
+    const blockingDependencies: FlowWorkBlockingDependency[] = [];
+    if (!isTerminalWork && Array.isArray(w.dependsOn) && w.dependsOn.length > 0) {
+      const seenDeps = new Set<string>();
+      for (const depId of w.dependsOn) {
+        if (!depId || depId === w.id || seenDeps.has(depId)) continue;
+        seenDeps.add(depId);
+        const dep = workById.get(depId) ?? inputs.resolveWorkItemById?.(depId);
+        if (!dep || dep.spaceId !== w.spaceId) continue;
+        if (dep.status === 'done') continue;
+        blockingDependencies.push({
+          id: dep.id,
+          title: sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
+          status: dep.status,
+          ...(dep.archivedAt != null ? { archived: true } : {}),
+        });
+        if (blockingDependencies.length >= 3) break;
+      }
+    }
+
+    // Strictly distinguish Stuck (agent hit a wall) from Needs you (human approval/plan/question/needs_human).
+    const isSnoozed = snoozedUntil !== undefined && snoozedUntil > now;
+    const isNeedsYou =
+      itemNeedsYou > 0 || derivedState === 'needs_you' || linkedGoal?.status === 'needs_human';
+    const checkFailed = linkedGoal?.lastCheck?.passed === false;
+    const auditChangesRequired = latestAudit?.status === 'changes_required';
+    const budgetExhausted = linkedGoal?.status === 'exhausted';
+    const hasBlockingDeps = blockingDependencies.length > 0;
+    const isBlockedStatus = w.status === 'blocked' || derivedState === 'blocked';
+    const stuck =
+      !isTerminalWork &&
+      !isSnoozed &&
+      !isNeedsYou &&
+      (isBlockedStatus ||
+        stale ||
+        budgetExhausted ||
+        checkFailed ||
+        auditChangesRequired ||
+        hasBlockingDeps);
+
+    let stuckReason: string | undefined;
+    if (stuck) {
+      if (checkFailed) {
+        stuckReason = 'Check failed';
+      } else if (auditChangesRequired) {
+        stuckReason = 'Audit requested changes';
+      } else if (budgetExhausted) {
+        stuckReason = 'Turn budget exhausted';
+      } else if (hasBlockingDeps) {
+        stuckReason = 'Blocked by dependency';
+      } else if (stale) {
+        stuckReason = 'Session stalled';
+      } else {
+        stuckReason = sanitizeBriefLabel(w.blockedNote, 72) || 'Blocked';
+      }
+    }
+
     return {
       id: w.id,
       spaceId: w.spaceId,
@@ -1373,6 +1497,12 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       ...(snoozedUntil !== undefined ? { snoozedUntil } : {}),
       needsYouCount: itemNeedsYou,
       working,
+      ...(ephemeralStep ? { ephemeralStep } : {}),
+      ...(activeBackends ? { activeBackends } : {}),
+      ...(activeWorkerCount !== undefined ? { activeWorkerCount } : {}),
+      ...(stuck ? { stuck: true } : {}),
+      ...(stuckReason ? { stuckReason } : {}),
+      ...(blockingDependencies.length > 0 ? { blockingDependencies } : {}),
       ...(primarySession ? { sessionId: primarySession.id } : w.delegateThread ? { sessionId: w.delegateThread } : {}),
       ...(w.delegateThread ? { delegateThread: w.delegateThread } : {}),
       ...(primarySession?.backend ? { backend: primarySession.backend } : {}),
@@ -1464,6 +1594,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   let reviewWorkCount = 0;
   let verifiedWorkCount = 0;
   let blockedWorkCount = 0;
+  let needsYouWorkCount = 0;
+  let stuckWorkCount = 0;
   let digestRunningWorkCount = 0;
   const blockedWorkIds = new Set<string>();
   const representedWorkIds = new Set<string>();
@@ -1481,11 +1613,17 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const isSnoozed = w.snoozedUntil !== undefined && w.snoozedUntil > now;
     if (isSnoozed) continue;
 
-    const isWaitingGoal =
+    const isNeedsYou =
+      w.derivedState === 'needs_you' ||
+      w.needsYouCount > 0 ||
+      (w.status !== 'done' && w.goalStatus === 'needs_human');
+    const isStuckOrBlocked =
       w.status !== 'done' &&
-      (w.goalStatus === 'needs_human' || w.goalStatus === 'exhausted' || w.goalStatus === 'paused');
-    const isNeedsYou = w.derivedState === 'needs_you' || w.needsYouCount > 0;
-    const isBlocked = w.derivedState === 'blocked' || w.status === 'blocked' || isWaitingGoal;
+      (w.stuck === true ||
+        w.derivedState === 'blocked' ||
+        w.status === 'blocked' ||
+        w.goalStatus === 'exhausted' ||
+        w.goalStatus === 'paused');
     const isRunning = w.status !== 'done' && (w.working || w.subItems.some((sub) => sub.working));
     const isReview = w.status !== 'done' && !w.working && (w.derivedState === 'review' || w.status === 'review');
     // Trust ONLY canonical host `verified === true` (never a passing command check while an audit is pending).
@@ -1495,6 +1633,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
 
     if (isNeedsYou) {
       blockedWorkCount += 1;
+      needsYouWorkCount += 1;
       blockedWorkIds.add(w.id);
       representedWorkIds.add(w.id);
       workBriefCandidates.push({
@@ -1503,8 +1642,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         hasProof: w.proofs.length > 0 || Boolean(w.proof),
         work: w,
       });
-    } else if (isBlocked) {
+    } else if (isStuckOrBlocked) {
       blockedWorkCount += 1;
+      stuckWorkCount += 1;
       blockedWorkIds.add(w.id);
       representedWorkIds.add(w.id);
       workBriefCandidates.push({
@@ -1567,7 +1707,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         ordinal: idx + 1,
         workId: w.id,
         status: w.status,
-        derivedState: w.derivedState,
+        derivedState: w.stuck === true && w.derivedState !== 'needs_you' ? 'blocked' : w.derivedState,
         label: sanitizeBriefLabel(w.title, 110) || 'Work item',
         projectName: normalizeProjectName(w.projectName),
         ...(w.verified !== undefined ? { verified: w.verified } : {}),
@@ -1648,9 +1788,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     if (highlights.length >= 3) break;
     const w = entry.work;
     const hlKind =
-      w.derivedState === 'needs_you'
+      w.derivedState === 'needs_you' || w.needsYouCount > 0 || w.goalStatus === 'needs_human'
         ? 'needs_you'
-        : w.derivedState === 'blocked' || w.status === 'blocked'
+        : w.stuck || w.derivedState === 'blocked' || w.status === 'blocked'
           ? 'decision'
           : w.derivedState === 'review' || w.status === 'review' || w.status === 'done'
             ? 'ready'
@@ -1709,6 +1849,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
+    needsYouWorkCount,
+    stuckWorkCount,
     runningWorkCount: digestRunningWorkCount,
   });
 
@@ -1721,6 +1863,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
+    needsYouWorkCount,
+    stuckWorkCount,
     runningWorkCount: digestRunningWorkCount,
     unlinkedReadyCount,
     unlinkedNeedsYouCount,
@@ -1764,6 +1908,8 @@ function buildSpokenDigestBrief(opts: {
   reviewWorkCount: number;
   verifiedWorkCount: number;
   blockedWorkCount: number;
+  needsYouWorkCount?: number;
+  stuckWorkCount?: number;
   runningWorkCount: number;
 }): string {
   const {
@@ -1778,14 +1924,21 @@ function buildSpokenDigestBrief(opts: {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
+    needsYouWorkCount,
+    stuckWorkCount,
     runningWorkCount,
   } = opts;
 
-  const hasWorkSignal = reviewWorkCount > 0 || blockedWorkCount > 0 || runningWorkCount > 0;
+  const hasSplitBlockedCounts = needsYouWorkCount !== undefined || stuckWorkCount !== undefined;
+  const effNeedsYouWork = needsYouWorkCount ?? 0;
+  const effStuckWork = stuckWorkCount ?? 0;
+  const totalBlockedOrStuckWork = hasSplitBlockedCounts ? effNeedsYouWork + effStuckWork : blockedWorkCount;
+
+  const hasWorkSignal = reviewWorkCount > 0 || totalBlockedOrStuckWork > 0 || runningWorkCount > 0;
   if (hasWorkSignal) {
     if (
       reviewWorkCount === 0 &&
-      blockedWorkCount === 0 &&
+      totalBlockedOrStuckWork === 0 &&
       unlinkedNeedsYouCount === 0 &&
       openDecisionCount === 0 &&
       unlinkedGoalsWaitingCount === 0 &&
@@ -1811,7 +1964,18 @@ function buildSpokenDigestBrief(opts: {
         clauses.push(`${spokenNumberEn(reviewWorkCount)} ${noun} ready to review`);
       }
     }
-    if (blockedWorkCount > 0) {
+    if (hasSplitBlockedCounts) {
+      if (effNeedsYouWork > 0) {
+        clauses.push(
+          `${spokenNumberEn(effNeedsYouWork)} ${effNeedsYouWork === 1 ? 'needs' : 'need'} your input`,
+        );
+      }
+      if (effStuckWork > 0) {
+        clauses.push(
+          `${spokenNumberEn(effStuckWork)} ${effStuckWork === 1 ? 'is' : 'are'} stuck`,
+        );
+      }
+    } else if (blockedWorkCount > 0) {
       clauses.push(
         `${spokenNumberEn(blockedWorkCount)} ${blockedWorkCount === 1 ? 'is' : 'are'} blocked waiting on your input`,
       );

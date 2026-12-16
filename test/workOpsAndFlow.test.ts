@@ -1160,6 +1160,97 @@ describe('Wave 1B: Human Work HTTP API E2E (/api/work, PATCH, archive, /api/flow
       workItems: Array<{ id: string; archivedAt?: number }>;
     };
     expect(withArchived.workItems.find((w) => w.id === c1Body.workItem.id)?.archivedAt).toBeDefined();
+
+    // PR #52 Pass-2 P1 regression: archived non-done dependency must remain blocking in BOTH `/api/work` and `/api/flow`
+    // (default `includeArchived=false`) while keeping the archived blocker itself hidden from top-level items!
+    const archDepBlockerRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title: 'Archived unfinished prereq', cwd: projectDir }),
+    });
+    expect(archDepBlockerRes.status).toBe(200);
+    const archDepBlocker = (await archDepBlockerRes.json()) as { workItem: { id: string; revision: number } };
+
+    const archDependentRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Dependent blocked by archived prereq',
+        cwd: projectDir,
+      }),
+    });
+    expect(archDependentRes.status).toBe(200);
+    const archDependentCreated = (await archDependentRes.json()) as { workItem: { id: string; revision: number } };
+
+    const linkDepRes = await fetch(`${origin}/api/work/${encodeURIComponent(archDependentCreated.workItem.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        dependsOn: [archDepBlocker.workItem.id],
+        expectedRevision: archDependentCreated.workItem.revision,
+      }),
+    });
+    expect(linkDepRes.status).toBe(200);
+    const archDependent = (await linkDepRes.json()) as { workItem: { id: string; revision: number } };
+
+    const archivePrereqRes = await fetch(`${origin}/api/work/${encodeURIComponent(archDepBlocker.workItem.id)}/archive`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ expectedRevision: archDepBlocker.workItem.revision }),
+    });
+    expect(archivePrereqRes.status).toBe(200);
+
+    const workAfterArch = (await (await fetch(`${origin}/api/work`)).json()) as {
+      workItems: Array<{
+        id: string;
+        stuck?: boolean;
+        stuckReason?: string;
+        blockingDependencies?: Array<{ id: string; title: string; status: string; archived?: boolean }>;
+      }>;
+    };
+    expect(workAfterArch.workItems.find((w) => w.id === archDepBlocker.workItem.id)).toBeUndefined();
+    const depInWork = workAfterArch.workItems.find((w) => w.id === archDependent.workItem.id);
+    expect(depInWork?.stuck).toBe(true);
+    expect(depInWork?.stuckReason).toBe('Blocked by dependency');
+    expect(depInWork?.blockingDependencies).toEqual([
+      {
+        id: archDepBlocker.workItem.id,
+        title: 'Archived unfinished prereq',
+        status: 'pending',
+        archived: true,
+      },
+    ]);
+
+    const flowAfterArch = (await (await fetch(`${origin}/api/flow`)).json()) as {
+      workItems?: Array<{
+        id: string;
+        stuck?: boolean;
+        stuckReason?: string;
+        blockingDependencies?: Array<{ id: string; title: string; status: string; archived?: boolean }>;
+      }>;
+      digest?: { stuckWorkCount?: number; spokenBrief?: string };
+    };
+    expect(flowAfterArch.workItems?.find((w) => w.id === archDepBlocker.workItem.id)).toBeUndefined();
+    const depInFlow = flowAfterArch.workItems?.find((w) => w.id === archDependent.workItem.id);
+    expect(depInFlow?.stuck).toBe(true);
+    expect(depInFlow?.stuckReason).toBe('Blocked by dependency');
+    expect(depInFlow?.blockingDependencies?.[0]).toEqual({
+      id: archDepBlocker.workItem.id,
+      title: 'Archived unfinished prereq',
+      status: 'pending',
+      archived: true,
+    });
+    expect(flowAfterArch.digest?.stuckWorkCount).toBe(1);
+    expect(flowAfterArch.digest?.spokenBrief).toContain('One is stuck');
+    expect(flowAfterArch.digest?.spokenBrief).not.toMatch(/All clear/i);
+
+    // Completing the dependent still fails with HTTP 409 (strict parity between projection and PATCH!)
+    const blockedDoneAttempt = await fetch(`${origin}/api/work/${encodeURIComponent(archDependent.workItem.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'done', expectedRevision: archDependent.workItem.revision }),
+    });
+    expect(blockedDoneAttempt.status).toBe(409);
   }, 30_000);
 });
 

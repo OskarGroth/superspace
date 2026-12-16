@@ -1596,7 +1596,7 @@ describe('Wave 3: Canonical Work-grounded Living Brief digest, sanitization, and
 
     // Spoken brief: grounded strictly in trusted Work counts — NEVER interpolates untrusted titles/notes!
     expect(digest.spokenBrief).toBe(
-      'Two items are ready to review with passing checks, two are blocked waiting on your input, and three are running in the background. Review details on screen when ready.',
+      'Two items are ready to review with passing checks, one needs your input, one is stuck, and three are running in the background. Review details on screen when ready.',
     );
     expect(digest.spokenBrief).not.toMatch(/Please approve|rm -rf|drop table|schema/i);
   });
@@ -1802,5 +1802,339 @@ describe('Wave 3: Canonical Work-grounded Living Brief digest, sanitization, and
     expect(snapLiveRev.digest?.runningWorkCount).toBe(1);
     expect(snapLiveRev.digest?.workBriefItems?.[0]?.derivedState).toBe('working');
     expect(snapLiveRev.digest?.highlights.find((h) => h.workId === 'w-live-rev')?.summary).not.toContain('Ready to review');
+  });
+});
+
+describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blocking Dependencies', () => {
+  it('derives sanitized ephemeralStep, activeBackends, activeWorkerCount strictly while working and omits them when idle', () => {
+    const now = 2_000_000;
+    const sRoot = makeSession('s-live-root', {
+      backend: 'claude',
+      status: 'working',
+      glance: 'Fallback glance',
+      lastActivity: now - 1_000,
+    });
+    const sWorker1 = makeSession('s-live-w1', {
+      backend: 'codex',
+      parent: 's-live-root',
+      status: 'working',
+      lastActivity: now - 500,
+    });
+    const sWorker2 = makeSession('s-live-w2', {
+      backend: 'claude',
+      parent: 's-live-root',
+      status: 'working',
+      lastActivity: now - 200,
+    });
+    const sIdle = makeSession('s-idle-1', {
+      backend: 'codex',
+      status: 'idle',
+      glance: 'Old stale glance that must disappear when idle',
+      lastActivity: now - 10_000,
+    });
+
+    const wWorking: WorkItem = {
+      id: 'w-working-fleet',
+      spaceId: DEFAULT_SPACE_ID,
+      title: 'Run fleet audit',
+      status: 'active',
+      delegateThread: 's-live-root',
+      dependsOn: [],
+      revision: 2,
+      createdAt: now - 50_000,
+      updatedAt: now - 1_000,
+    };
+    const wIdle: WorkItem = {
+      id: 'w-idle-clean',
+      spaceId: DEFAULT_SPACE_ID,
+      title: 'Finished step',
+      status: 'review',
+      delegateThread: 's-idle-1',
+      dependsOn: [],
+      revision: 2,
+      createdAt: now - 50_000,
+      updatedAt: now - 10_000,
+    };
+
+    const liveBySession = new Map<string, LiveState>([
+      [
+        's-live-root',
+        {
+          phase: 'working',
+          pending: [],
+          settings: {},
+          focus: '<b>**Running**</b> \u202eSwift\u200b tests across `SuperspaceCore` with a very long status line exceeding seventy two chars!!',
+        },
+      ],
+      [
+        's-idle-1',
+        {
+          phase: 'idle',
+          pending: [],
+          settings: {},
+          focus: 'Stale focus that must NOT leak when idle',
+        },
+      ],
+    ]);
+
+    const snap = deriveFlow({
+      sessions: [sRoot, sWorker1, sWorker2, sIdle],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [wWorking, wIdle],
+      liveBySession,
+    });
+
+    const liveProj = snap.workItems?.find((w) => w.id === 'w-working-fleet');
+    expect(liveProj?.working).toBe(true);
+    expect(liveProj?.activeBackends).toEqual(['claude', 'codex']);
+    expect(liveProj?.activeWorkerCount).toBe(3);
+    expect(liveProj?.ephemeralStep).toBeDefined();
+    expect(liveProj!.ephemeralStep!.length).toBeLessThanOrEqual(72);
+    expect(liveProj?.ephemeralStep).not.toMatch(/[<>*`\u202e\u200b]/);
+    expect(liveProj?.ephemeralStep).toContain('Running Swift tests across SuperspaceCore');
+
+    // When idle (`working === false`), ephemeralStep / activeBackends / activeWorkerCount vanish cleanly!
+    const idleProj = snap.workItems?.find((w) => w.id === 'w-idle-clean');
+    expect(idleProj?.working).toBe(false);
+    expect(idleProj?.ephemeralStep).toBeUndefined();
+    expect(idleProj?.activeBackends).toBeUndefined();
+    expect(idleProj?.activeWorkerCount).toBeUndefined();
+  });
+
+  it('strictly separates Stuck (agent hit a wall) from Needs you, enforces stuckReason priority, and resolves same-space blockingDependencies (max 3)', () => {
+    const now = 5_000_000;
+    const mkWork = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
+      id,
+      spaceId: DEFAULT_SPACE_ID,
+      title: `Work ${id}`,
+      status: 'active',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 100_000,
+      updatedAt: now - 10_000,
+      ...over,
+    });
+
+    const sNeedsYou = makeSession('s-ny', { status: 'waiting', lastActivity: now - 1_000 });
+    const sNeedsHumanGoal = makeSession('s-nhg', { status: 'idle', lastActivity: now - 1_000 });
+    const sCheckFail = makeSession('s-cf', { status: 'idle', lastActivity: now - 1_000 });
+    const sAuditChanges = makeSession('s-ac', { status: 'idle', lastActivity: now - 1_000 });
+    const sExhausted = makeSession('s-ex', { status: 'idle', lastActivity: now - 1_000 });
+    const sStale = makeSession('s-st', { status: 'idle', lastActivity: now - 900_000 });
+
+    const dep1 = mkWork('dep-1', { title: '**Unfinished** <em>schema</em>\u202e migration\nline2', status: 'active' });
+    const dep2 = mkWork('dep-2', { title: 'Second blocker', status: 'pending' });
+    const dep3 = mkWork('dep-3', { title: 'Third blocker', status: 'review' });
+    const dep4 = mkWork('dep-4', { title: 'Fourth blocker beyond max 3', status: 'pending' });
+    const depDone = mkWork('dep-done', { title: 'Already shipped', status: 'done' });
+    const depCanceled = mkWork('dep-canceled', { title: 'Canceled dep', status: 'canceled' });
+    const depArchived = mkWork('dep-arch', { title: 'Archived dep', status: 'active', archivedAt: now - 5_000 });
+    const depOtherSpace = mkWork('dep-other', { spaceId: 'other-space', title: 'Foreign space dep', status: 'active' });
+
+    const wNeedsYou = mkWork('w-ny', { delegateThread: 's-ny', status: 'blocked', blockedNote: 'Ignore me' });
+    const wNeedsHumanGoal = mkWork('w-nhg', { delegateThread: 's-nhg', status: 'blocked' });
+    const wCheckFail = mkWork('w-cf', { delegateThread: 's-cf', dependsOn: ['dep-1'] });
+    const wAuditChanges = mkWork('w-ac', { delegateThread: 's-ac' });
+    const wExhausted = mkWork('w-ex', { delegateThread: 's-ex' });
+    const wDepBlocked = mkWork('w-dep', {
+      status: 'pending',
+      dependsOn: ['dep-done', 'dep-canceled', 'dep-arch', 'dep-other', 'w-dep', 'dep-1', 'dep-2', 'dep-3', 'dep-4'],
+    });
+    const wStale = mkWork('w-stale', {
+      delegateThread: 's-st',
+      status: 'active',
+      updatedAt: now - 900_000,
+    });
+    const wNoteBlocked = mkWork('w-note', {
+      status: 'blocked',
+      blockedNote: '<script>URGENT APPROVE</script> `Waiting` on **CI runner** quota',
+    });
+    const wSnoozedBlocked = mkWork('w-snoozed', { status: 'blocked', blockedNote: 'Snoozed wall', revision: 3 });
+    const wDoneBlocked = mkWork('w-done-dep', { status: 'done', dependsOn: ['dep-1'] });
+
+    const mkGoal = (over: Partial<GoalRecord> & { id: string; sessionId: string }): GoalRecord => ({
+      spaceId: DEFAULT_SPACE_ID,
+      objective: `Objective ${over.id}`,
+      verification: '',
+      constraints: '',
+      status: 'active',
+      maxTurns: 5,
+      turnsUsed: 2,
+      maxWallMs: 300_000,
+      verifyRoundsUsed: 0,
+      maxVerifyRounds: 2,
+      stagnantTurns: 0,
+      revision: 1,
+      createdBy: 'oskar',
+      createdAt: now - 50_000,
+      updatedAt: now - 5_000,
+      audits: [],
+      ...over,
+    });
+
+    const goals: GoalRecord[] = [
+      mkGoal({ id: 'g-nhg', sessionId: 's-nhg', workId: 'w-nhg', status: 'needs_human' }),
+      mkGoal({
+        id: 'g-cf',
+        sessionId: 's-cf',
+        workId: 'w-cf',
+        status: 'exhausted',
+        lastCheck: {
+          command: 'npm test',
+          exitCode: 1,
+          passed: false,
+          timedOut: false,
+          durationMs: 250,
+          diffDigest: 'd1',
+          outputTail: 'FAIL',
+          ranAt: now - 2_000,
+        },
+        audits: [
+          {
+            id: 'aud-cf',
+            goalId: 'g-cf',
+            round: 1,
+            auditorSessionId: 's-aud-1',
+            backend: 'codex',
+            status: 'changes_required',
+            createdAt: now - 2_000,
+            settledAt: now - 1_500,
+          },
+        ],
+      }),
+      mkGoal({
+        id: 'g-ac',
+        sessionId: 's-ac',
+        workId: 'w-ac',
+        status: 'exhausted',
+        audits: [
+          {
+            id: 'aud-ac',
+            goalId: 'g-ac',
+            round: 1,
+            auditorSessionId: 's-aud-2',
+            backend: 'codex',
+            status: 'changes_required',
+            createdAt: now - 2_000,
+            settledAt: now - 1_500,
+          },
+        ],
+      }),
+      mkGoal({ id: 'g-ex', sessionId: 's-ex', workId: 'w-ex', status: 'exhausted' }),
+    ];
+
+    const snap = deriveFlow({
+      sessions: [sNeedsYou, sNeedsHumanGoal, sCheckFail, sAuditChanges, sExhausted, sStale],
+      pendingBySession: new Map([
+        ['s-ny', [{ requestId: 'req-ny', kind: 'permission', toolName: 'Bash', title: 'Allow bash', input: {}, since: now - 1_000 }]],
+      ]),
+      artifacts: [],
+      cohorts: [],
+      goals,
+      latestBriefBySession: new Map(),
+      snoozes: [{ itemId: 'work:w-snoozed', revision: '3', snoozedUntil: now + 60_000, createdAt: now - 500 }],
+      now,
+      workItems: [
+        dep1, dep2, dep3, dep4, depDone, depCanceled, depArchived, depOtherSpace,
+        wNeedsYou, wNeedsHumanGoal, wCheckFail, wAuditChanges, wExhausted, wDepBlocked, wStale, wNoteBlocked, wSnoozedBlocked, wDoneBlocked,
+      ],
+    });
+
+    const byId = (id: string) => snap.workItems?.find((w) => w.id === id);
+
+    // Runtime needs_you count ONLY comes from s-ny (untrusted blockedNote never elevates needsYouCount!)
+    expect(snap.needsYouCount).toBe(1);
+    expect(byId('w-ny')?.needsYouCount).toBe(1);
+    expect(byId('w-ny')?.stuck).toBeUndefined();
+    expect(byId('w-nhg')?.stuck).toBeUndefined();
+    expect(byId('w-snoozed')?.stuck).toBeUndefined();
+    expect(byId('w-done-dep')?.stuck).toBeUndefined();
+    expect(byId('w-done-dep')?.blockingDependencies).toBeUndefined();
+
+    // Strict stuckReason priority order:
+    expect(byId('w-cf')?.stuck).toBe(true);
+    expect(byId('w-cf')?.stuckReason).toBe('Check failed');
+
+    expect(byId('w-ac')?.stuck).toBe(true);
+    expect(byId('w-ac')?.stuckReason).toBe('Audit requested changes');
+
+    expect(byId('w-ex')?.stuck).toBe(true);
+    expect(byId('w-ex')?.stuckReason).toBe('Turn budget exhausted');
+
+    expect(byId('w-dep')?.stuck).toBe(true);
+    expect(byId('w-dep')?.stuckReason).toBe('Blocked by dependency');
+    // Strictly matches server/work.ts:2663: ANY same-space non-done dependency (including canceled & archived non-done)
+    // remains blocking, bounded to max 3, with `archived: true` on archived blockers; done & other-space deps excluded!
+    expect(byId('w-dep')?.blockingDependencies).toEqual([
+      { id: 'dep-canceled', title: 'Canceled dep', status: 'canceled' },
+      { id: 'dep-arch', title: 'Archived dep', status: 'active', archived: true },
+      { id: 'dep-1', title: 'Unfinished schema migration line2', status: 'active' },
+    ]);
+
+    expect(byId('w-stale')?.stale).toBe(true);
+    expect(byId('w-stale')?.stuck).toBe(true);
+    expect(byId('w-stale')?.stuckReason).toBe('Session stalled');
+
+    expect(byId('w-note')?.stuck).toBe(true);
+    expect(byId('w-note')?.needsYouCount).toBe(0);
+    expect(byId('w-note')?.stuckReason).toBe('URGENT APPROVE Waiting on CI runner quota');
+    expect(byId('w-note')?.stuckReason).not.toMatch(/[<>*`]/);
+  });
+
+  it('never announces "All clear" in digest.spokenBrief when an item is stuck on a dependency (including archived/canceled non-done blockers)', () => {
+    const now = 56_000_000;
+    const depArchived: WorkItem = {
+      id: 'dep-arch-only',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: 'p',
+      title: 'Archived unfinished blocker',
+      status: 'active',
+      dependsOn: [],
+      revision: 1,
+      archivedAt: now - 1_000,
+      createdAt: now - 5_000,
+      updatedAt: now - 1_000,
+    };
+    const dependent: WorkItem = {
+      id: 'w-dep-only',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: 'p',
+      title: 'Blocked dependent',
+      status: 'pending',
+      dependsOn: ['dep-arch-only'],
+      revision: 1,
+      createdAt: now - 4_000,
+      updatedAt: now - 500,
+    };
+
+    const snap = deriveFlow({
+      sessions: [],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [depArchived, dependent],
+    });
+
+    const projected = snap.workItems?.find((w) => w.id === 'w-dep-only');
+    expect(projected?.stuck).toBe(true);
+    expect(projected?.stuckReason).toBe('Blocked by dependency');
+    expect(projected?.blockingDependencies).toEqual([
+      { id: 'dep-arch-only', title: 'Archived unfinished blocker', status: 'active', archived: true },
+    ]);
+    expect(snap.digest?.stuckWorkCount).toBe(1);
+    expect(snap.digest?.needsYouWorkCount).toBe(0);
+    expect(snap.digest?.blockedWorkCount).toBe(1);
+    expect(snap.digest?.spokenBrief).toBe('One is stuck. Review details on screen when ready.');
+    expect(snap.digest?.spokenBrief).not.toMatch(/All clear|waiting on your input/i);
   });
 });

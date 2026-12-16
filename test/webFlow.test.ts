@@ -1647,7 +1647,7 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
 
     const extracted = getCatchUpWorkBriefItems(snap);
     expect(extracted).toHaveLength(3);
-    expect(formatWorkBriefStatus(extracted[0]!)).toBe('Blocked · waiting on input');
+    expect(formatWorkBriefStatus(extracted[0]!)).toBe('Stuck · needs attention');
     expect(formatWorkBriefStatus(extracted[1]!)).toBe('Verified · unlanded branch');
     expect(formatWorkBriefStatus(extracted[2]!)).toBe('Running in background');
 
@@ -1666,6 +1666,23 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
     expect(flowTsx).toContain('getCatchUpWorkBriefItems');
     expect(flowTsx).toContain('openWorkDetailInFlow(item.workId)');
     expect(flowTsx).toContain('formatWorkBriefStatus(item)');
+
+    // PR #52 audit P2 #5: dependency-blocked stuck item never announces "All clear" or "waiting on your input"
+    const stuckDepSnap = makeSnapshot({
+      generatedAt: 50_000,
+      workItems: [
+        makeWorkItem('w-dep-stuck', {
+          status: 'pending',
+          derivedState: 'pending',
+          stuck: true,
+          stuckReason: 'Blocked by dependency',
+          blockingDependencies: [{ id: 'w-blocker', title: 'Blocker', status: 'active' }],
+        }),
+      ],
+    });
+    const stuckBrief = composeTrustedCatchUpBrief(stuckDepSnap);
+    expect(stuckBrief).toBe('One is stuck. Review details on screen when ready.');
+    expect(stuckBrief).not.toMatch(/All clear|waiting on your input/i);
 
     // Audit regressions #3, #4, #6, #7, #8 on web:
     // #8: Live `working` takes precedence over stored `review` status

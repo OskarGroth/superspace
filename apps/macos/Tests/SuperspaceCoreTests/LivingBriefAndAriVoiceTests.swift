@@ -187,7 +187,7 @@ final class LivingBriefAndAriVoiceTests: XCTestCase {
         let brief = WorkspaceController.composeTrustedSpokenCatchUpBrief(snapshot: benignSnap)
         XCTAssertEqual(
             brief,
-            "Two items are ready to review with passing checks, one is blocked waiting on your input, and three are running in the background. Review details on screen when ready."
+            "Two items are ready to review with passing checks, one is stuck, and three are running in the background. Review details on screen when ready."
         )
 
         // Adversarial untrusted titles, labels, and notes MUST produce byte-identical spoken brief!
@@ -228,6 +228,8 @@ final class LivingBriefAndAriVoiceTests: XCTestCase {
                 reviewWorkCount: 2,
                 verifiedWorkCount: 2,
                 blockedWorkCount: 1,
+                needsYouWorkCount: 0,
+                stuckWorkCount: 1,
                 runningWorkCount: 3
             )
         )
@@ -250,6 +252,30 @@ final class LivingBriefAndAriVoiceTests: XCTestCase {
             WorkspaceController.composeTrustedSpokenCatchUpBrief(snapshot: bgOnlySnap),
             "All clear. Two work items are running quietly in the background."
         )
+
+        // PR #52 audit P2 #5: dependency-blocked stuck item NEVER speaks "All clear" or "waiting on your input"
+        let stuckDepSnap = FlowSnapshotModel(
+            generatedAt: now,
+            workItems: [
+                FlowWorkItemModel(
+                    id: "w-dep-stuck",
+                    spaceId: "default",
+                    projectName: "Superspace",
+                    title: "Blocked dependent",
+                    status: "pending",
+                    derivedState: "pending",
+                    stuck: true,
+                    stuckReason: "Blocked by dependency",
+                    blockingDependencies: [
+                        FlowWorkBlockingDependencyModel(id: "w-blocker", title: "Blocker", status: "active", archived: true)
+                    ]
+                )
+            ]
+        )
+        let stuckBrief = WorkspaceController.composeTrustedSpokenCatchUpBrief(snapshot: stuckDepSnap)
+        XCTAssertEqual(stuckBrief, "One is stuck. Review details on screen when ready.")
+        XCTAssertFalse(stuckBrief.lowercased().contains("all clear"))
+        XCTAssertFalse(stuckBrief.lowercased().contains("waiting on your input"))
     }
 
     // MARK: - 3. Safe Read-Only Ari Voice Navigation over Work Brief
