@@ -228,6 +228,13 @@ describe('database', () => {
         { role: 'outcome', version: '2' },
         { role: 'proof', version: '1' },
       ]);
+      // Migration v27 adds `kind TEXT NOT NULL DEFAULT 'task'` to `work_items` cleanly with existing rows defaulting to 'task'.
+      const workCols = upgraded.sql.prepare('PRAGMA table_info(work_items)').all() as Array<{ name: string; dflt_value: string | null }>;
+      expect(workCols.find((c) => c.name === 'kind')).toBeDefined();
+      const rowKind = upgraded.sql.prepare("SELECT kind FROM work_items WHERE id = 'work:1'").get() as { kind: string } | undefined;
+      expect(rowKind?.kind).toBe('task');
+      const userVer = upgraded.sql.prepare('PRAGMA user_version').get() as { user_version: number };
+      expect(userVer.user_version).toBeGreaterThanOrEqual(27);
     } finally {
       upgraded.close();
     }

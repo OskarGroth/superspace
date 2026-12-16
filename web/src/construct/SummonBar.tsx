@@ -281,9 +281,9 @@ export function SummonBar(props: SummonBarProps) {
     const actions: PaletteItem[] = [
       {
         id: 'act:flow-work',
-        label: 'Flow · Work',
-        detail: 'Open Work ledger in Adaptive Flow',
-        badge: 'Work',
+        label: 'Tasks · Milestones',
+        detail: 'Open Milestones & tasks',
+        badge: 'Tasks',
         kind: 'action',
         run: () => {
           props.onClose();

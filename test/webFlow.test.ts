@@ -1555,6 +1555,7 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
     const makeWorkItem = (id: string, overrides: Partial<FlowWorkItem> = {}): FlowWorkItem => ({
       id,
       spaceId: 'main',
+      kind: overrides.kind ?? 'task',
       projectName: 'superspace',
       title: `Work ${id}`,
       status: 'pending',

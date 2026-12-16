@@ -1157,7 +1157,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
                   <button
                     type="button"
                     class={['orbital-rail-triage-btn', { 'is-active': flowOpen() || triageOpen() }]}
-                    title="Open Adaptive Flow"
+                    title="Open Tasks"
                     onClick={() => {
                       if (flowOpen() || triageOpen()) {
                         closeFlow();
@@ -1168,7 +1168,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
                       }
                     }}
                   >
-                    {flowOpen() || triageOpen() ? 'Close' : 'Flow'}
+                    {flowOpen() || triageOpen() ? 'Close' : 'Tasks'}
                   </button>
                 </div>
                 <For each={railTree().waiting}>{(node) => renderRootNode(node, true)}</For>
@@ -1248,7 +1248,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
                 <button
                   type="button"
                   class="orbital-triage-pill"
-                  title={`Open Adaptive Flow (${railTree().waiting.length} waiting)`}
+                  title={`Open Tasks (${railTree().waiting.length} waiting)`}
                   aria-label={`Needs you, ${railTree().waiting.length} ${railTree().waiting.length === 1 ? 'session' : 'sessions'} waiting`}
                   onClick={() => openFlow('focus')}
                 >
@@ -1282,8 +1282,8 @@ export function OrbitalStage(props: OrbitalStageProps) {
             <button
               type="button"
               class={['orbital-tool-btn', { 'is-active': flowOpen() }]}
-              title="Open Adaptive Flow"
-              aria-label="Open Adaptive Flow"
+              title="Open Tasks"
+              aria-label="Open Tasks"
               onClick={() => {
                 if (flowOpen()) closeFlow();
                 else openFlow('focus');
@@ -1295,7 +1295,7 @@ export function OrbitalStage(props: OrbitalStageProps) {
               >
                 <span class="orbital-triage-dot" aria-hidden="true" />
               </Show>
-              <span class="orbital-tool-label">Flow</span>
+              <span class="orbital-tool-label">Tasks</span>
             </button>
             <Show when={Boolean(diffSessionId())}>
               <button

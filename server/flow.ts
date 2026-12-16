@@ -37,6 +37,7 @@ import type {
   SessionSummary,
   SystemStatusSnapshot,
   WorkItem,
+  WorkKind,
 } from '../shared/types.ts';
 import type { TurnBrief } from './briefs.ts';
 import type { Db } from './db.ts';
@@ -45,6 +46,7 @@ import { isGoalVerified, latestSettledGoalAudit } from './goals.ts';
 import {
   isHostLandingReceiptLink,
   isLinkedGitWorktreeSync,
+  MAX_WORK_NOTE_CHARS,
   readGitHeadOidSync,
   resolveWorktreeRootSync,
 } from './work.ts';
@@ -87,6 +89,8 @@ export interface DeriveFlowInputs {
   dirtySessionIds?: Set<string>;
   /** Optional lookup for resolving archived or filtered-out `dependsOn` work items by id without surfacing them as top-level items. */
   resolveWorkItemById?: (id: string) => WorkItem | undefined;
+  /** Optional set of session IDs owned by work items / goals in OTHER spaces when `workItems` is space-filtered (prevents cross-space presence/ephemeralStep leaks). */
+  foreignSessionIds?: ReadonlySet<string>;
 }
 
 function cleanText(raw: string | undefined | null, max = 280): string {
@@ -114,7 +118,14 @@ function cleanText(raw: string | undefined | null, max = 280): string {
   const collapsed = out.replace(/\s+/g, ' ').trim();
   if (!collapsed) return '';
   if (collapsed.length <= max) return collapsed;
-  return `${collapsed.slice(0, max - 1).trimEnd()}…`;
+  let cut = Math.max(0, max - 1);
+  if (cut > 0) {
+    const lastCode = collapsed.charCodeAt(cut - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return `${collapsed.slice(0, cut).trimEnd()}…`;
 }
 
 function normalizeProjectName(raw: string | undefined | null): string {
@@ -1055,13 +1066,26 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     if (isWorkVisible(w)) visibleWorkIds.add(w.id);
   }
 
+  const allActiveChildrenByParent = new Map<string, WorkItem[]>();
+  for (const w of rawWorkItems) {
+    if (w.archivedAt != null || w.status === 'canceled') continue;
+    if (w.parentId) {
+      const parent = workById.get(w.parentId);
+      if (parent && parent.spaceId !== w.spaceId) continue;
+      const list = allActiveChildrenByParent.get(w.parentId) ?? [];
+      list.push(w);
+      allActiveChildrenByParent.set(w.parentId, list);
+    }
+  }
+
   const childrenByParent = new Map<string, WorkItem[]>();
   const topLevelWork: WorkItem[] = [];
   for (const w of rawWorkItems) {
     if (!visibleWorkIds.has(w.id)) continue;
-    // If parent is visible, nest under parent; if parent is hidden (e.g. done/canceled/archived),
-    // surface still-open children at top-level with `parentId` preserved so unfinished work is never hidden.
-    if (w.parentId && visibleWorkIds.has(w.parentId)) {
+    // If same-space parent is visible, nest under parent; if parent is hidden (or in another space),
+    // surface still-open children at top-level so unfinished work is never hidden and spaces never leak.
+    const parentInSameSpace = w.parentId ? workById.get(w.parentId)?.spaceId === w.spaceId : false;
+    if (w.parentId && visibleWorkIds.has(w.parentId) && parentInSameSpace) {
       const list = childrenByParent.get(w.parentId) ?? [];
       list.push(w);
       childrenByParent.set(w.parentId, list);
@@ -1131,6 +1155,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
 
   const collidingProjectNames = disambiguatedProjectLabelsByKey(rawWorkItems);
   const hasOwnNeedsYouByWorkId = new Map<string, boolean>();
+  const unmetDepsByWorkId = new Map<string, Array<{ id: string; title: string; archived: boolean }>>();
 
   const projectWorkItem = (w: WorkItem, depth: number): FlowWorkItem => {
     const links = w.links ?? [];
@@ -1161,16 +1186,24 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       const cur = bfsQueue.shift()!;
       for (const childSid of directChildrenBySession.get(cur) ?? []) {
         if (runtimeSessionIds.has(childSid)) continue;
+        if (inputs.foreignSessionIds?.has(childSid)) continue;
+        const childGoal = goalBySession.get(childSid);
+        if (childGoal && childGoal.spaceId !== w.spaceId) continue;
         const owners = explicitWorkOwnersBySession.get(childSid);
         if (owners && owners.size > 0) {
           let belongsToOtherWork = true;
+          let ownedByForeignSpace = false;
           for (const ownerId of owners) {
-            if (ownerId === w.id || workById.get(ownerId)?.parentId === w.id) {
-              belongsToOtherWork = false;
+            const ownerWork = workById.get(ownerId) ?? inputs.resolveWorkItemById?.(ownerId);
+            if (ownerWork && ownerWork.spaceId !== w.spaceId) {
+              ownedByForeignSpace = true;
               break;
             }
+            if (ownerId === w.id || (ownerWork && ownerWork.parentId === w.id && ownerWork.spaceId === w.spaceId)) {
+              belongsToOtherWork = false;
+            }
           }
-          if (belongsToOtherWork) continue;
+          if (ownedByForeignSpace || belongsToOtherWork) continue;
         }
         runtimeSessionIds.add(childSid);
         bfsQueue.push(childSid);
@@ -1215,7 +1248,10 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
             owners &&
               owners.size > 0 &&
               !owners.has(w.id) &&
-              Array.from(owners).some((oid) => workById.get(oid)?.parentId === w.id),
+              Array.from(owners).some((oid) => {
+                const ow = workById.get(oid);
+                return ow?.parentId === w.id && ow.spaceId === w.spaceId;
+              }),
           );
         if (!ownedByChildOnly) {
           ownNeedsYou += sidNeedsYou;
@@ -1494,14 +1530,54 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       ? resolveProofForSessionIds(sessionIdList, primarySession.id)
       : undefined;
 
+    const kind: WorkKind = w.kind === 'milestone' ? 'milestone' : 'task';
+    const validChildren = allActiveChildrenByParent.get(w.id) ?? [];
+    const hasMilestoneProgress = kind === 'milestone' || validChildren.length > 0;
+    const milestoneTotalCount = hasMilestoneProgress ? validChildren.length : undefined;
+    const milestoneDoneCount = hasMilestoneProgress
+      ? validChildren.filter((c) => c.status === 'done').length
+      : undefined;
+    const milestoneCompleted = hasMilestoneProgress
+      ? validChildren.length >= 1 && milestoneDoneCount === validChildren.length
+      : undefined;
+
+    let milestoneId: string | undefined;
+    let milestoneTitle: string | undefined;
+    if (w.parentId) {
+      const parentItem = workById.get(w.parentId) ?? inputs.resolveWorkItemById?.(w.parentId);
+      // Strict same-space boundary: NEVER expose a milestone title across spaces (even for legacy rows).
+      if (parentItem && parentItem.kind === 'milestone' && parentItem.spaceId === w.spaceId) {
+        milestoneId = parentItem.id;
+        milestoneTitle = sanitizeBriefLabel(parentItem.title, 80) || 'Milestone';
+      }
+    }
+
     const disambiguatedProject = w.projectKey ? collidingProjectNames.get(w.projectKey.trim()) : undefined;
-    const projectName = disambiguatedProject
-      ? disambiguatedProject
-      : primarySession
-        ? normalizeProjectName(primarySession.project.name)
-        : w.projectKey
-          ? normalizeProjectName(basename(w.projectKey))
-          : 'Workspace';
+    let projectName: string;
+    if (disambiguatedProject) {
+      projectName = disambiguatedProject;
+    } else if (primarySession) {
+      projectName = normalizeProjectName(primarySession.project.name);
+    } else if (w.projectKey) {
+      projectName = normalizeProjectName(basename(w.projectKey));
+    } else if (kind === 'milestone' && validChildren.length > 0) {
+      const childProjects = new Set<string>();
+      for (const c of validChildren) {
+        const ck = c.projectKey?.trim();
+        if (ck) {
+          childProjects.add(collidingProjectNames.get(ck) ?? normalizeProjectName(basename(ck)));
+        }
+      }
+      if (childProjects.size === 1) {
+        projectName = Array.from(childProjects)[0]!;
+      } else if (childProjects.size > 1) {
+        projectName = 'Multi-repo';
+      } else {
+        projectName = 'Workspace';
+      }
+    } else {
+      projectName = 'Workspace';
+    }
 
     const subItems =
       depth === 0
@@ -1513,8 +1589,10 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     const cleanBlocked = w.blockedNote ? cleanText(w.blockedNote, 280) || undefined : undefined;
 
     // Resolve unmet same-space `dependsOn` items matching `server/work.ts` (`dep.status !== 'done'`,
-    // including canceled or archived non-done blockers; max 3, sanitized single-line titles <= 80 chars).
+    // including canceled or archived non-done blockers; max 3 for UI display summary, while tracking
+    // ALL unmet non-archived dependency IDs/records for exact `isDownstreamBlockedOnly` classification).
     const blockingDependencies: FlowWorkBlockingDependency[] = [];
+    const allUnmetDeps: Array<{ id: string; title: string; archived: boolean }> = [];
     if (!isTerminalWork && Array.isArray(w.dependsOn) && w.dependsOn.length > 0) {
       const seenDeps = new Set<string>();
       for (const depId of w.dependsOn) {
@@ -1523,28 +1601,36 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         const dep = workById.get(depId) ?? inputs.resolveWorkItemById?.(depId);
         if (!dep) {
           if (inputs.resolveWorkItemById) {
-            blockingDependencies.push({
-              id: depId,
-              title: sanitizeBriefLabel(depId, 80) || 'Missing dependency',
-              status: 'pending',
-              archived: true,
-            });
-            if (blockingDependencies.length >= 3) break;
+            allUnmetDeps.push({ id: depId, title: depId, archived: true });
+            if (blockingDependencies.length < 3) {
+              blockingDependencies.push({
+                id: depId,
+                title: sanitizeBriefLabel(depId, 80) || 'Missing dependency',
+                status: 'pending',
+                archived: true,
+              });
+            }
           }
           continue;
         }
         if (dep.status === 'done') continue;
         const isForeignSpace = dep.spaceId !== w.spaceId;
-        blockingDependencies.push({
-          id: dep.id,
-          title: isForeignSpace
-            ? 'Dependency in another space'
-            : sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
-          status: dep.status,
-          ...(dep.archivedAt != null || isForeignSpace ? { archived: true } : {}),
-        });
-        if (blockingDependencies.length >= 3) break;
+        const depArchived = dep.archivedAt != null || isForeignSpace;
+        allUnmetDeps.push({ id: dep.id, title: dep.title, archived: depArchived });
+        if (blockingDependencies.length < 3) {
+          blockingDependencies.push({
+            id: dep.id,
+            title: isForeignSpace
+              ? 'Dependency in another space'
+              : sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
+            status: dep.status,
+            ...(depArchived ? { archived: true } : {}),
+          });
+        }
       }
+    }
+    if (allUnmetDeps.length > 0) {
+      unmetDepsByWorkId.set(w.id, allUnmetDeps);
     }
 
     // Strictly distinguish Stuck (agent hit a wall) from Needs you (human approval/plan/question/needs_human).
@@ -1587,9 +1673,12 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     return {
       id: w.id,
       spaceId: w.spaceId,
+      kind,
       ...(w.projectKey ? { projectKey: w.projectKey } : {}),
       projectName,
       ...(w.parentId ? { parentId: w.parentId } : {}),
+      ...(milestoneId ? { milestoneId } : {}),
+      ...(milestoneTitle ? { milestoneTitle } : {}),
       title: cleanText(w.title, 160) || 'Untitled work',
       ...(cleanDesc ? { description: cleanDesc } : {}),
       status: w.status,
@@ -1605,6 +1694,9 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       ...(activeWorkerCount !== undefined ? { activeWorkerCount } : {}),
       ...(stuck ? { stuck: true } : {}),
       ...(stuckReason ? { stuckReason } : {}),
+      ...(milestoneTotalCount !== undefined ? { milestoneTotalCount } : {}),
+      ...(milestoneDoneCount !== undefined ? { milestoneDoneCount } : {}),
+      ...(milestoneCompleted !== undefined ? { milestoneCompleted } : {}),
       ...(blockingDependencies.length > 0 ? { blockingDependencies } : {}),
       ...(primarySession ? { sessionId: primarySession.id } : w.delegateThread ? { sessionId: w.delegateThread } : {}),
       ...(w.delegateThread ? { delegateThread: w.delegateThread } : {}),
@@ -1643,6 +1735,155 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
 
   const projectedWorkItems = topLevelWork.map((w) => projectWorkItem(w, 0));
 
+  // Second pass: mark `isDownstreamBlockedOnly` when a task is `stuck === true` solely because of
+  // unmet `dependsOn` items AND at least one unfinished dependency is already actively working or
+  // actionable in `Now` (and the task has NO independent failure).
+  const projectedById = new Map<string, FlowWorkItem>();
+  const indexProjected = (list: readonly FlowWorkItem[]) => {
+    for (const item of list) {
+      projectedById.set(item.id, item);
+      if (item.subItems.length > 0) indexProjected(item.subItems);
+    }
+  };
+  indexProjected(projectedWorkItems);
+
+  // Normalize whitespace & strip control chars WITHOUT truncating, so `isDependencyBlockedNote`
+  // compares against the FULL raw untruncated `blockedNote` (never fooled by blockers past char 280!).
+  const normalizeFullBlockedNote = (raw: string | undefined | null): string => {
+    if (!raw) return '';
+    return cleanText(raw, Number.MAX_SAFE_INTEGER).toLowerCase();
+  };
+
+  const isDependencyBlockedNote = (item: FlowWorkItem): boolean => {
+    // Compare against the RAW untruncated `WorkItem.blockedNote` (before 280-char UI truncation).
+    const rawNote = workById.get(item.id)?.blockedNote ?? item.blockedNote;
+    const normalized = normalizeFullBlockedNote(rawNote);
+    if (!normalized) return true;
+    if (
+      normalized === 'waiting on unfinished dependencies' ||
+      normalized === 'waiting on unfinished dependencies.' ||
+      normalized === 'blocked by dependency' ||
+      normalized === 'blocked by dependency.'
+    ) {
+      return true;
+    }
+    const unmet = unmetDepsByWorkId.get(item.id);
+    if (!unmet || unmet.length === 0) return false;
+    const buildCandidates = (list: ReadonlyArray<{ id: string; title: string }>): string[] => {
+      const titles = list.map((u) => u.title).join(', ');
+      const ids = list.map((u) => u.id).join(', ');
+      const titledWithIds = list
+        .map((u) => (u.title && u.title !== u.id ? `${u.title} (${u.id})` : u.id))
+        .join(', ');
+      return [
+        `Waiting on unfinished dependencies: ${titles}`,
+        `Waiting on unfinished dependencies: ${titles}.`,
+        `Waiting on unfinished dependencies: ${titledWithIds}`,
+        `Waiting on unfinished dependencies: ${titledWithIds}.`,
+        `Waiting on unfinished dependencies: ${ids}`,
+        `Waiting on unfinished dependencies: ${ids}.`,
+        `Landed commits, but waiting on unfinished dependencies: ${titles}`,
+        `Landed commits, but waiting on unfinished dependencies: ${titles}.`,
+        `Landed commits, but waiting on unfinished dependencies: ${titledWithIds}`,
+        `Landed commits, but waiting on unfinished dependencies: ${titledWithIds}.`,
+      ];
+    };
+    const candidates = buildCandidates(unmet);
+    if (item.dependsOn.length > unmet.length) {
+      const allDepRecords = item.dependsOn.map((depId) => {
+        const dep = workById.get(depId) ?? inputs.resolveWorkItemById?.(depId);
+        return { id: depId, title: dep?.title ?? depId };
+      });
+      candidates.push(...buildCandidates(allDepRecords));
+    }
+    return candidates.some((candidate) => {
+      const full = normalizeFullBlockedNote(candidate);
+      if (full === normalized) return true;
+      // Host storage (`MAX_WORK_NOTE_CHARS = 500` in `server/work.ts`) caps stored notes at 500 chars
+      // (both plain `.slice(0, 500)` from `syncWorkForGoalTransition` and `capText` ellipsis truncation).
+      if (candidate.length > MAX_WORK_NOTE_CHARS) {
+        if (normalizeFullBlockedNote(candidate.slice(0, MAX_WORK_NOTE_CHARS)) === normalized) {
+          return true;
+        }
+        if (normalizeFullBlockedNote(`${candidate.slice(0, MAX_WORK_NOTE_CHARS - 1)}…`) === normalized) {
+          return true;
+        }
+      }
+      return false;
+    });
+  };
+
+  const hasIndependentFailureOrNeedsYou = (item: FlowWorkItem): boolean => {
+    if (item.needsYouCount > 0 || item.derivedState === 'needs_you' || item.goalStatus === 'needs_human') {
+      return true;
+    }
+    if (
+      item.goalCheckPassed === false ||
+      item.goalAuditVerdict === 'changes_required' ||
+      item.goalStatus === 'exhausted' ||
+      item.stale === true
+    ) {
+      return true;
+    }
+    if ((item.status === 'blocked' || item.derivedState === 'blocked') && !isDependencyBlockedNote(item)) {
+      return true;
+    }
+    return false;
+  };
+
+  const isDepActiveOrActionableInNow = (depId: string, visited: Set<string>): boolean => {
+    if (visited.has(depId)) return false;
+    visited.add(depId);
+    const dep = projectedById.get(depId);
+    if (!dep || dep.archivedAt != null || dep.status === 'done' || dep.status === 'canceled') return false;
+    // Raw `kind: 'milestone'` containers are NEVER surfaced directly in `Now` or `workBriefItems`,
+    // so a milestone only absorbs downstream visibility if at least one concrete child task is active
+    // or actionable in `Now` (never merely because the milestone container itself is blocked!).
+    if (dep.kind === 'milestone') {
+      return dep.subItems.some((sub) => isDepActiveOrActionableInNow(sub.id, visited));
+    }
+    if (dep.snoozedUntil !== undefined && dep.snoozedUntil > now) return false;
+    if (dep.working || dep.derivedState === 'working') return true;
+    if (dep.needsYouCount > 0 || dep.derivedState === 'needs_you' || dep.goalStatus === 'needs_human') return true;
+    if (
+      dep.derivedState === 'review' ||
+      dep.status === 'review' ||
+      dep.hasUnlandedWorktree === true ||
+      (dep.verified === true && !dep.working)
+    ) {
+      return true;
+    }
+    if (dep.stuck === true) {
+      if (hasIndependentFailureOrNeedsYou(dep)) return true;
+      const unmetDepIds = unmetDepsByWorkId.get(dep.id)?.filter((u) => !u.archived).map((u) => u.id) ?? [];
+      if (unmetDepIds.length > 0) {
+        return unmetDepIds.some((id) => isDepActiveOrActionableInNow(id, visited));
+      }
+      return true;
+    }
+    return false;
+  };
+
+  const markDownstreamBlockedOnly = (list: FlowWorkItem[]) => {
+    for (const item of list) {
+      if (item.subItems.length > 0) markDownstreamBlockedOnly(item.subItems);
+      const unmetDeps = unmetDepsByWorkId.get(item.id) ?? [];
+      if (
+        item.stuck === true &&
+        unmetDeps.length > 0 &&
+        !hasIndependentFailureOrNeedsYou(item)
+      ) {
+        const hasActiveOrActionableDep = unmetDeps.some(
+          (bd) => !bd.archived && isDepActiveOrActionableInNow(bd.id, new Set([item.id])),
+        );
+        if (hasActiveOrActionableDep) {
+          item.isDownstreamBlockedOnly = true;
+        }
+      }
+    }
+  };
+  markDownstreamBlockedOnly(projectedWorkItems);
+
   projectedWorkItems.sort((a, b) => {
     const ra = workDerivedStateRank(a.derivedState);
     const rb = workDerivedStateRank(b.derivedState);
@@ -1658,6 +1899,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
   const unlinkedActiveSessions: FlowUnlinkedSession[] = [];
   for (const root of rootSessions) {
     if (root.reviewOf) continue;
+    if (inputs.foreignSessionIds?.has(root.id)) continue;
     const workers = workersByRoot.get(root.id) ?? [];
     const anyLinked =
       linkedSessionIdsAnyWork.has(root.id) ||
@@ -1721,7 +1963,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     return sub.derivedState === 'needs_you' || sub.needsYouCount > 0 || sub.goalStatus === 'needs_human';
   };
 
-  const collectNestedWorkSignals = (subs: readonly FlowWorkItem[]): void => {
+  const collectNestedWorkSignals = (subs: readonly FlowWorkItem[], parentIsMilestone = false): void => {
     for (const sub of subs) {
       if (sub.archivedAt != null || sub.status === 'canceled' || sub.status === 'done') continue;
       const subSnoozed = sub.snoozedUntil !== undefined && sub.snoozedUntil > now;
@@ -1732,6 +1974,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
           sub.goalStatus === 'needs_human';
         const subStuckOrBlocked =
           !subNeedsYou &&
+          sub.isDownstreamBlockedOnly !== true &&
           (sub.stuck === true ||
             sub.derivedState === 'blocked' ||
             sub.status === 'blocked' ||
@@ -1740,6 +1983,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         const subReview =
           !subNeedsYou &&
           !subStuckOrBlocked &&
+          sub.isDownstreamBlockedOnly !== true &&
           !sub.working &&
           (sub.derivedState === 'review' || sub.status === 'review');
         if (subNeedsYou) {
@@ -1777,13 +2021,28 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
             hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
             work: sub,
           });
+        } else if (parentIsMilestone && sub.working) {
+          countedDigestIds.add(sub.id);
+          digestRunningWorkCount += 1;
+          workBriefCandidates.push({
+            tier: 4,
+            hasUnlanded: Boolean(sub.hasUnlandedWorktree),
+            hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
+            work: sub,
+          });
         }
       }
-      if (sub.subItems.length > 0) collectNestedWorkSignals(sub.subItems);
+      if (sub.subItems.length > 0) collectNestedWorkSignals(sub.subItems, sub.kind === 'milestone');
     }
   };
 
   for (const w of projectedWorkItems) {
+    // Never surface `kind: 'milestone'` containers directly inside `Now` or `workBriefItems` —
+    // surface only their concrete actionable child tasks (which carry `milestoneTitle` as quiet context).
+    if (w.kind === 'milestone') {
+      if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems, true);
+      continue;
+    }
     if (w.archivedAt != null || w.status === 'canceled') {
       if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems);
       continue;
@@ -1808,13 +2067,18 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     const isNeedsYou = rawNeedsYou && !inheritedChildNeedsYouOnly;
     const isStuckOrBlocked =
       w.status !== 'done' &&
+      w.isDownstreamBlockedOnly !== true &&
       (w.stuck === true ||
         w.derivedState === 'blocked' ||
         w.status === 'blocked' ||
         w.goalStatus === 'exhausted' ||
         w.goalStatus === 'paused');
     const isRunning = w.status !== 'done' && (w.working || w.subItems.some((sub) => sub.working));
-    const isReview = w.status !== 'done' && !w.working && (w.derivedState === 'review' || w.status === 'review');
+    const isReview =
+      w.status !== 'done' &&
+      w.isDownstreamBlockedOnly !== true &&
+      !w.working &&
+      (w.derivedState === 'review' || w.status === 'review');
     // Trust ONLY canonical host `verified === true` (never a passing command check while an audit is pending).
     const isVerifiedWin = w.verified === true;
     const isRecentShipped =

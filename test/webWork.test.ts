@@ -19,9 +19,14 @@ import {
 import {
   applyOptimisticWorkOverrides,
   archiveWorkItem,
+  buildMilestonesProjection,
+  buildNowProjection,
+  calmWorkRowGlyphTone,
+  calmWorkRowMicroVerb,
   collapseRunningWork,
   computeWorkSubItemProgress,
   createWorkItem,
+  cycleWorkSelectedRepo,
   dismissWorkUndoToast,
   fetchWorkItems,
   findWorkItemById,
@@ -36,9 +41,12 @@ import {
   launchGoalOnWorkItem,
   openWorkItemDetail,
   promoteSessionToWork,
+  resolveLiveWorkItemsForView,
   resolvePrimaryWorkProofRef,
   resolveSelectedWorkId,
   resolveUnlandedWorktreeTargets,
+  setWorkCaptureOpen,
+  setWorkCompletedExpanded,
   setWorkShowDone,
   stepWorkItemId,
   toggleWorkCompletedMilestoneExpanded,
@@ -59,6 +67,7 @@ import {
 function makeWork(overrides: Partial<FlowWorkItem> & { id: string }): FlowWorkItem {
   return {
     spaceId: overrides.spaceId ?? 'main',
+    kind: overrides.kind ?? 'task',
     projectName: overrides.projectName ?? 'Superspace',
     title: overrides.title ?? `Work ${overrides.id}`,
     status: overrides.status ?? 'pending',
@@ -870,9 +879,15 @@ describe('Blind Codex Astra audit regressions (#1–#17)', () => {
     expect(flowCss).toMatch(/\.work-capture-check,[\s\S]{0,80}\.work-capture-folder,[\s\S]{0,120}min-height:\s*44px/);
     expect(flowCss).toMatch(/\.work-row-project\s*\{[^}]*max-width:\s*110px[^}]*text-overflow:\s*ellipsis/s);
 
-    // #17: Light Opal dark-amber contrast override on waiting signal
-    expect(flowCss).toContain(":root[data-theme='light'] .work-row-signal.is-amber");
-    expect(flowCss).toContain(":root:not([data-theme='dark']) .work-row-signal.is-amber");
+    // #17: 1-dot calm color budget — right-side `.work-row-signal` stays neutral muted (NO colored right-side text!)
+    expect(flowCss).not.toContain('.work-row-signal.is-amber');
+    expect(flowCss).not.toContain('.work-row-signal.is-coral');
+    expect(flowCss).not.toContain('.work-row-signal.is-verified');
+    expect(flowCss).toContain('.work-glyph.is-tone-amber');
+    expect(flowCss).toContain('.work-glyph.is-tone-coral');
+    expect(flowCss).toContain('.work-glyph.is-tone-emerald_ring');
+    expect(flowCss).toContain(":root[data-theme='light'] .work-altitude-needs");
+    expect(flowCss).toContain(":root:not([data-theme='dark']) .work-altitude-needs");
     expect(flowCss).toContain('#9a4b00');
   });
 });
@@ -1133,11 +1148,11 @@ describe('Pass-2 Blind Codex Astra P1 edge cases (#1–#5)', () => {
   });
 
   it('Pass-3 #2: Quick Capture idempotency key excludes permissionMode so retries reuse the exact same operationId', () => {
-    const workSurfaceTsx = readFileSync(
-      fileURLToPath(new URL('../web/src/construct/WorkSurface.tsx', import.meta.url)),
+    const flowSurfaceTsx = readFileSync(
+      fileURLToPath(new URL('../web/src/construct/FlowSurface.tsx', import.meta.url)),
       'utf8',
     );
-    const keyBlock = workSurfaceTsx.match(/const payloadKey\s*=\s*\{[\s\S]*?\};/);
+    const keyBlock = flowSurfaceTsx.match(/const payloadKey\s*=\s*\{[\s\S]*?\};/);
     expect(keyBlock).not.toBeNull();
     expect(keyBlock![0]).not.toContain('permissionMode');
     expect(keyBlock![0]).toContain('title');
@@ -1232,25 +1247,38 @@ describe('Legacy mission layout migration & MissionBoard / GoalStrip subtraction
     const goalStripTsx = readFileSync(fileURLToPath(new URL('../web/src/GoalStrip.tsx', import.meta.url)), 'utf8');
     const constructTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/Construct.tsx', import.meta.url)), 'utf8');
 
-    // FlowSurface: Focus | Work (zero Overview, zero Stack | Feed, zero Display Options popover)
+    // FlowSurface: Calm ADHD-first Tasks (`Now` · `Milestones`) — zero boxed pill track, zero persistent Brief header button
     expect(flowTsx).toContain("setFlowDisplayMode('work')");
     expect(flowTsx).toContain('<WorkSurface');
+    expect(flowTsx).toMatch(/>\s*Now\s*</);
+    expect(flowTsx).toMatch(/>\s*Milestones\s*</);
+    expect(flowTsx).toContain('aria-label="Tasks"');
+    expect(flowTsx).toContain('Nothing needs you right now');
+    expect(flowTsx).toContain('running quietly');
+    expect(flowTsx).toContain('While you were away');
+    expect(flowTsx).toContain('New task…');
+    expect(flowTsx).toContain('New milestone…');
+    expect(flowTsx).toContain('Run as Goal');
+    expect(flowTsx).toContain('Worktree');
     expect(flowTsx).not.toContain('Overview');
     expect(flowTsx).not.toContain('Display Options');
     expect(flowTsx).not.toMatch(/Stack\s*\|\s*Feed/);
+    expect(flowTsx).not.toContain('flow-brief-btn');
+    expect(flowTsx).not.toContain('class="flow-segmented"');
 
-    // WorkSurface: calm rows with zero trailing mutating buttons, zero <kbd>, full keyboard grammar
-    expect(workSurfaceTsx).toContain('Status');
-    expect(workSurfaceTsx).toContain('Project');
-    expect(workSurfaceTsx).toContain('Show done');
-    expect(workSurfaceTsx).toContain('Add work…');
-    expect(workSurfaceTsx).toContain('Run as Goal in worktree');
-    expect(workSurfaceTsx).toContain('Running in background');
+    // WorkSurface: Strategic Milestones view — zero [Status | Project] bar, zero Show done switch, zero trailing mutating buttons, zero <kbd>
+    expect(workSurfaceTsx).toContain('Other tasks');
+    expect(workSurfaceTsx).toContain('Completed ·');
     expect(workSurfaceTsx).toContain('Other active sessions');
-    expect(workSurfaceTsx).toContain('Promote to Work');
-    expect(workSurfaceTsx).not.toContain('<kbd');
-    expect(workSurfaceTsx).not.toContain('Archive');
-    expect(workSurfaceTsx).not.toContain('Mark Done');
+    expect(workSurfaceTsx).toContain('Promote to Task');
+    const stripComments = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+    const cleanWorkSurfaceTsx = stripComments(workSurfaceTsx);
+    expect(cleanWorkSurfaceTsx).not.toContain('work-group-seg');
+    expect(cleanWorkSurfaceTsx).not.toContain('work-done-toggle');
+    expect(cleanWorkSurfaceTsx).not.toContain('Show done');
+    expect(cleanWorkSurfaceTsx).not.toContain('<kbd');
+    expect(cleanWorkSurfaceTsx).not.toContain('Archive');
+    expect(cleanWorkSurfaceTsx).not.toContain('Mark Done');
 
     // WorkDetail: proof-first sections, explicit mutating actions with expectedRevision, never renders revision visibly
     expect(workDetailTsx).toContain('Proof');
@@ -2160,5 +2188,819 @@ describe('PR #52: Work Altitude, Live Presence, Stuck Clarity & Completed Milest
       'org-a/team/svc/pkg/app',
       'org-b/team/svc/pkg/app',
     ]);
+  });
+});
+
+describe('ADHD-Calm Tasks Redesign (`Now` · `Milestones`) & 1-Dot Color Budget', () => {
+  it('buildNowProjection excludes milestone containers & isDownstreamBlockedOnly tasks, stays flat <= 7, and splits into 2 monochrome sections > 7', () => {
+    const now = 90_000_000;
+    const ms = makeWork({
+      id: 'ms-launch',
+      kind: 'milestone',
+      title: 'v0.1 Launch',
+      status: 'active',
+      derivedState: 'active',
+      milestoneTotalCount: 4,
+      milestoneDoneCount: 0,
+      milestoneCompleted: false,
+      subItems: [
+        makeWork({
+          id: 't-needs',
+          parentId: 'ms-launch',
+          milestoneId: 'ms-launch',
+          milestoneTitle: 'v0.1 Launch',
+          title: 'Approve migration',
+          status: 'active',
+          derivedState: 'needs_you',
+          needsYouCount: 1,
+        }),
+        makeWork({
+          id: 't-root-stuck',
+          parentId: 'ms-launch',
+          milestoneId: 'ms-launch',
+          milestoneTitle: 'v0.1 Launch',
+          title: 'Fix failing tests',
+          status: 'active',
+          derivedState: 'active',
+          stuck: true,
+          stuckReason: 'Check failed',
+        }),
+        makeWork({
+          id: 't-downstream',
+          parentId: 'ms-launch',
+          milestoneId: 'ms-launch',
+          milestoneTitle: 'v0.1 Launch',
+          title: 'Wait on API deploy',
+          status: 'pending',
+          derivedState: 'pending',
+          stuck: true,
+          stuckReason: 'Blocked by dependency',
+          isDownstreamBlockedOnly: true,
+        }),
+        makeWork({
+          id: 't-running',
+          parentId: 'ms-launch',
+          milestoneId: 'ms-launch',
+          milestoneTitle: 'v0.1 Launch',
+          title: 'Build SwiftUI sheet',
+          status: 'active',
+          derivedState: 'working',
+          working: true,
+        }),
+      ],
+    });
+    const readyTask = makeWork({
+      id: 't-ready',
+      title: 'Land auth PR',
+      status: 'review',
+      derivedState: 'review',
+      verified: true,
+      hasUnlandedWorktree: true,
+    });
+
+    const proj = buildNowProjection(makeFlowSnap([ms, readyTask]), [ms, readyTask], now);
+    expect(proj.splitIntoSections).toBe(false);
+    expect(proj.entries.map((e) => e.id)).toEqual(['work:t-needs', 'work:t-root-stuck', 'work:t-ready']);
+    // Milestone container & downstream-blocked-only task never pollute Now!
+    expect(proj.entries.find((e) => e.id.includes('ms-launch'))).toBeUndefined();
+    expect(proj.entries.find((e) => e.id.includes('t-downstream'))).toBeUndefined();
+    // Child task carries subtle milestone context
+    expect(proj.entries[0]?.contextLabel).toBe('v0.1 Launch');
+    expect(proj.entries[0]?.glyphTone).toBe('amber');
+    expect(proj.entries[1]?.glyphTone).toBe('coral');
+    expect(proj.entries[1]?.verb).toBe('Check failed');
+    expect(proj.entries[2]?.glyphTone).toBe('emerald_ring');
+    expect(proj.entries[2]?.verb).toBe('Ready to land');
+    // Quiet running footer captures background concrete task
+    expect(proj.runningCount).toBe(1);
+    expect(proj.runningTasks.map((t) => t.id)).toEqual(['t-running']);
+
+    // > 7 items splits cleanly into 2 monochrome sections (`Action needed` / `Ready to land`)
+    const manyTasks = Array.from({ length: 8 }, (_, idx) =>
+      makeWork({
+        id: `t-many-${idx}`,
+        title: `Task ${idx}`,
+        status: idx < 5 ? 'blocked' : 'review',
+        derivedState: idx < 5 ? 'blocked' : 'review',
+        stuck: idx < 5 ? true : undefined,
+        stuckReason: idx < 5 ? 'Check failed' : undefined,
+      }),
+    );
+    const bigProj = buildNowProjection(makeFlowSnap(manyTasks), manyTasks, now);
+    expect(bigProj.entries).toHaveLength(8);
+    expect(bigProj.splitIntoSections).toBe(true);
+    expect(bigProj.actionNeeded).toHaveLength(5);
+    expect(bigProj.readyToLand).toHaveLength(3);
+  });
+
+  it('buildMilestonesProjection separates active milestones, auto-collapses completed & untouched upcoming milestones, keeps Other tasks & Completed disclosure, and exposes All repos filter only when > 1 repo', () => {
+    const now = 91_000_000;
+    const msActive = makeWork({
+      id: 'ms-active',
+      kind: 'milestone',
+      title: 'v0.1 Launch',
+      projectName: 'Multi-repo',
+      status: 'active',
+      milestoneTotalCount: 2,
+      milestoneDoneCount: 1,
+      milestoneCompleted: false,
+      subItems: [
+        makeWork({
+          id: 't-a1',
+          parentId: 'ms-active',
+          projectKey: '/Users/oskar/backend',
+          projectName: 'backend',
+          title: 'Ship API',
+          status: 'active',
+          derivedState: 'working',
+          working: true,
+          activeBackends: ['codex'],
+        }),
+        makeWork({
+          id: 't-a2',
+          parentId: 'ms-active',
+          projectKey: '/Users/oskar/ios',
+          projectName: 'ios',
+          title: 'Ship iOS sheet',
+          status: 'done',
+          derivedState: 'done',
+        }),
+      ],
+    });
+    const msCompleted = makeWork({
+      id: 'ms-done',
+      kind: 'milestone',
+      title: 'Alpha Prep',
+      status: 'active',
+      milestoneTotalCount: 2,
+      milestoneDoneCount: 2,
+      milestoneCompleted: true,
+      subItems: [],
+    });
+    const msUpcoming = makeWork({
+      id: 'ms-upcoming',
+      kind: 'milestone',
+      title: 'v0.2 Polish',
+      status: 'pending',
+      milestoneTotalCount: 2,
+      milestoneDoneCount: 0,
+      milestoneCompleted: false,
+      subItems: [
+        makeWork({ id: 't-u1', parentId: 'ms-upcoming', projectKey: '/Users/oskar/ios', projectName: 'ios', status: 'pending' }),
+        makeWork({ id: 't-u2', parentId: 'ms-upcoming', projectKey: '/Users/oskar/ios', projectName: 'ios', status: 'pending' }),
+      ],
+    });
+    const looseOpen = makeWork({
+      id: 't-loose-open',
+      projectKey: '/Users/oskar/backend',
+      projectName: 'backend',
+      title: 'Fix README typo',
+      status: 'pending',
+    });
+    const looseDone = makeWork({
+      id: 't-loose-done',
+      projectKey: '/Users/oskar/backend',
+      projectName: 'backend',
+      title: 'Clean old fixture',
+      status: 'done',
+      derivedState: 'done',
+    });
+
+    const all = [msActive, msCompleted, msUpcoming, looseOpen, looseDone];
+    const proj = buildMilestonesProjection(all, { now });
+    expect(proj.distinctRepos.map((r) => r.label)).toEqual(['backend', 'ios']);
+    expect(proj.activeMilestones.map((m) => m.milestone.id)).toEqual(['ms-active']);
+    expect(proj.activeMilestones[0]?.doneCount).toBe(1);
+    expect(proj.activeMilestones[0]?.totalCount).toBe(2);
+    expect(proj.activeMilestones[0]?.activeBackends).toEqual(['codex']);
+    expect(proj.quietMilestones.map((m) => m.milestone.id)).toEqual(['ms-upcoming', 'ms-done']);
+    expect(proj.quietMilestones[0]?.untouchedUpcoming).toBe(true);
+    expect(proj.quietMilestones[1]?.completed).toBe(true);
+    expect(proj.otherTasks.map((t) => t.id)).toEqual(['t-loose-open']);
+    expect(proj.completedTasks.map((t) => t.id)).toEqual(['t-loose-done']);
+
+    // Repo cycling & filtering matches multi-repo milestone by constituent child repo
+    invalidateWorkHostContext();
+    cycleWorkSelectedRepo(proj.distinctRepos);
+    expect(workStore.get().selectedRepo).toBe('/Users/oskar/backend');
+    const backendProj = buildMilestonesProjection(all, { selectedRepo: workStore.get().selectedRepo, now });
+    expect(backendProj.activeMilestones.map((m) => m.milestone.id)).toEqual(['ms-active']);
+    expect(backendProj.activeMilestones[0]?.openTasks.map((t) => t.id)).toEqual(['t-a1']);
+    expect(backendProj.quietMilestones.map((m) => m.milestone.id)).toEqual([]); // ms-upcoming only has ios tasks
+
+    // Store helpers for capture drawer & completed disclosure
+    setWorkCaptureOpen(true);
+    expect(workStore.get().captureOpen).toBe(true);
+    setWorkCompletedExpanded(true);
+    expect(workStore.get().completedExpanded).toBe(true);
+    expect(workStore.get().showDone).toBe(true);
+
+    // 1-dot calm micro-verbs and glyph tones
+    expect(calmWorkRowMicroVerb(makeWork({ id: 'v1', needsYouCount: 1, derivedState: 'needs_you' }), now)).toBe('Approve');
+    expect(calmWorkRowGlyphTone(makeWork({ id: 'v1', needsYouCount: 1, derivedState: 'needs_you' }), now)).toBe('amber');
+    expect(calmWorkRowGlyphTone(makeWork({ id: 'v2', stuck: true, isDownstreamBlockedOnly: true }), now)).toBe('monochrome');
+    expect(calmWorkRowGlyphTone(makeWork({ id: 'v3', verified: true, status: 'review', derivedState: 'review' }), now)).toBe('emerald_ring');
+    invalidateWorkHostContext();
+  });
+
+  it('retires user-facing "Flow" labels in favor of "Tasks" across OrbitalStage, SummonBar, and WorkDetail', () => {
+    const orbitalTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/OrbitalStage.tsx', import.meta.url)), 'utf8');
+    const summonTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/SummonBar.tsx', import.meta.url)), 'utf8');
+    const detailTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkDetail.tsx', import.meta.url)), 'utf8');
+
+    expect(orbitalTsx).toContain('Open Tasks');
+    expect(orbitalTsx).toContain('>Tasks<');
+    expect(orbitalTsx).not.toContain('Open Adaptive Flow');
+    expect(orbitalTsx).not.toContain('>Flow<');
+    expect(summonTsx).toContain('Tasks · Milestones');
+    expect(summonTsx).not.toContain('Flow · Work');
+    expect(detailTsx).toContain('<span>Tasks</span>');
+  });
+
+  it('audit regressions: P1 #1/#4/#5 and P2 #8/#9/#10/#11/#12/#14 across Now, Milestones, WorkDetail, Undo, and Light Opal contrast', () => {
+    const now = 90_000_000;
+
+    // P1 #1: Runtime decisions (`approval`, `question`, `plan`) linked to `done` or snoozed tasks MUST NEVER be dropped from `Now`!
+    const doneTask = makeWork({
+      id: 'w-done-linked',
+      title: 'Finished task',
+      status: 'done',
+      derivedState: 'done',
+      milestoneTitle: 'v0.1 Launch',
+    });
+    const snoozedTask = makeWork({
+      id: 'w-snoozed-linked',
+      title: 'Snoozed task',
+      status: 'active',
+      derivedState: 'working',
+      snoozedUntil: now + 600_000,
+    });
+    const runtimeSnap: FlowSnapshot = {
+      generatedAt: now,
+      decisions: [
+        {
+          id: 'appr-on-done',
+          kind: 'approval',
+          sessionId: 's-1',
+          sessionTitle: 'Worker 1',
+          projectName: 'superspace',
+          title: 'Approve rm command',
+          summary: 'Needs approval',
+          revision: '1',
+          createdAt: now - 5_000,
+          workId: 'w-done-linked',
+        },
+        {
+          id: 'quest-on-snoozed',
+          kind: 'question',
+          sessionId: 's-2',
+          sessionTitle: 'Worker 2',
+          projectName: 'superspace',
+          title: 'Clarify API shape',
+          summary: 'Needs answer',
+          revision: '1',
+          createdAt: now - 4_000,
+          workId: 'w-snoozed-linked',
+        },
+        {
+          id: 'plan-on-done',
+          kind: 'plan',
+          sessionId: 's-3',
+          sessionTitle: 'Worker 3',
+          projectName: 'superspace',
+          title: 'Review migration plan',
+          summary: 'Needs plan review',
+          revision: '1',
+          createdAt: now - 3_000,
+          workId: 'w-done-linked',
+        },
+      ],
+      snoozed: [],
+      outcomes: [],
+      needsYouCount: 3,
+      openDecisionCount: 3,
+      workingCount: 0,
+      streams: [],
+      workItems: [doneTask, snoozedTask],
+    };
+    const nowFromLinked = buildNowProjection(runtimeSnap, [doneTask, snoozedTask], now);
+    expect(nowFromLinked.entries.map((e) => e.id)).toEqual(['appr-on-done', 'quest-on-snoozed', 'plan-on-done']);
+    expect(nowFromLinked.entries[0]?.contextLabel).toBe('v0.1 Launch');
+
+    // P1 #4: Expanding then collapsing `Completed` resets `showDone: false`, and `Now` NEVER prefers stale cached items over fresh `flowSnapshot`!
+    invalidateWorkHostContext();
+    const staleCachedActive = makeWork({ id: 'w-live', title: 'Stale title', status: 'active', working: true });
+    const cachedDone = makeWork({ id: 'w-old-done', title: 'Archived-era done', status: 'done', derivedState: 'done' });
+    workStore.update((cur) => ({ ...cur, workItems: [staleCachedActive, cachedDone] }));
+    setWorkCompletedExpanded(true);
+    expect(workStore.get().completedExpanded).toBe(true);
+    expect(workStore.get().showDone).toBe(true);
+    setWorkCompletedExpanded(false);
+    expect(workStore.get().completedExpanded).toBe(false);
+    expect(workStore.get().showDone).toBe(false);
+    // Pass-3 P2 #3: Collapsing `Completed` clears stale cached `workItems` so archived done items never flash on re-expand!
+    expect(workStore.get().workItems).toBeNull();
+
+    const freshLiveActive = makeWork({ id: 'w-live', title: 'Fresh snapshot title', status: 'review', derivedState: 'review' });
+    const nowItems = resolveLiveWorkItemsForView([freshLiveActive], [staleCachedActive, cachedDone], { includeDone: false });
+    expect(nowItems.map((i) => `${i.id}:${i.title}`)).toEqual(['w-live:Fresh snapshot title']);
+    // Even while `Completed` IS expanded, live active items win over stale cached active items while retaining cached done items!
+    const expandedItems = resolveLiveWorkItemsForView([freshLiveActive], [staleCachedActive, cachedDone], { includeDone: true });
+    expect(expandedItems.map((i) => `${i.id}:${i.title}`)).toEqual([
+      'w-live:Fresh snapshot title',
+      'w-old-done:Archived-era done',
+    ]);
+    invalidateWorkHostContext();
+
+    // P1 #5: `WorkDetail` hides/disables Goal launch controls on `kind === 'milestone'`
+    const msDetail = makeWork({ id: 'ms-no-goal', kind: 'milestone', title: 'Q1 Launch', status: 'active' });
+    const msActions = getWorkDetailActions(msDetail, now);
+    expect(msActions.canRunAsGoal).toBe(false);
+    expect(msActions.canRunAsGoalInWorktree).toBe(false);
+    expect(msActions.canStartGoalOnThread).toBe(false);
+    expect(msActions.goalLaunchMode).toBeNull();
+    expect(msActions.canLandToBranch).toBe(false);
+
+    // P2 #8: Actively `working` task with `hasUnlandedWorktree: true` MUST NOT claim "Ready to land" in Now or Milestones!
+    const workingWithWorktree = makeWork({
+      id: 'w-working-wt',
+      title: 'Still implementing feature',
+      status: 'active',
+      derivedState: 'working',
+      working: true,
+      hasUnlandedWorktree: true,
+    });
+    expect(calmWorkRowMicroVerb(workingWithWorktree, now)).toBe('Running');
+    const nowWorkingProj = buildNowProjection(null, [workingWithWorktree], now);
+    expect(nowWorkingProj.entries).toHaveLength(0);
+    expect(nowWorkingProj.runningTasks.map((t) => t.id)).toEqual(['w-working-wt']);
+
+    // P2 #9: Canceling a milestone promotes its unfinished children into `Other tasks` so open work never vanishes!
+    const canceledMs = makeWork({
+      id: 'ms-canceled',
+      kind: 'milestone',
+      title: 'Canceled Milestone',
+      status: 'canceled',
+      subItems: [
+        makeWork({ id: 't-promoted-1', parentId: 'ms-canceled', title: 'Still active child', status: 'active' }),
+        makeWork({ id: 't-promoted-2', parentId: 'ms-canceled', title: 'Pending child', status: 'pending' }),
+        makeWork({ id: 't-done-child', parentId: 'ms-canceled', title: 'Done child', status: 'done', derivedState: 'done' }),
+      ],
+    });
+    const canceledProj = buildMilestonesProjection([canceledMs], { now });
+    expect(canceledProj.activeMilestones).toHaveLength(0);
+    expect(canceledProj.quietMilestones).toHaveLength(0);
+    expect(canceledProj.otherTasks.map((t) => t.id)).toEqual(['t-promoted-1', 't-promoted-2']);
+    expect(canceledProj.completedTasks.map((t) => t.id)).toEqual(['t-done-child']);
+
+    // P2 #10: Selecting a repo matching a 2-repo milestone's own `projectKey` MUST NOT leak children from other repos!
+    const twoRepoMs = makeWork({
+      id: 'ms-two-repo',
+      kind: 'milestone',
+      title: 'Two-repo launch',
+      projectKey: '/repos/alpha',
+      projectName: 'alpha',
+      status: 'active',
+      milestoneTotalCount: 2,
+      milestoneDoneCount: 0,
+      subItems: [
+        makeWork({ id: 't-alpha', parentId: 'ms-two-repo', projectKey: '/repos/alpha', projectName: 'alpha', status: 'active' }),
+        makeWork({ id: 't-beta', parentId: 'ms-two-repo', projectKey: '/repos/beta', projectName: 'beta', status: 'active' }),
+      ],
+    });
+    const alphaFiltered = buildMilestonesProjection([twoRepoMs], { selectedRepo: '/repos/alpha', now });
+    expect(alphaFiltered.distinctRepos.map((r) => r.key)).toEqual(['/repos/alpha', '/repos/beta']);
+    expect(alphaFiltered.activeMilestones).toHaveLength(1);
+    expect(alphaFiltered.activeMilestones[0]?.openTasks.map((t) => t.id)).toEqual(['t-alpha']);
+    expect(alphaFiltered.activeMilestones[0]?.totalCount).toBe(1);
+
+    // P2 #11: When active repos drop to <= 1, a stale `selectedRepo` MUST be ignored so nothing is trapped!
+    const singleRepoActive = makeWork({
+      id: 't-only-alpha',
+      projectKey: '/repos/alpha',
+      projectName: 'alpha',
+      status: 'active',
+    });
+    const untargetedLoose = makeWork({
+      id: 't-no-repo',
+      projectName: 'Workspace',
+      status: 'pending',
+    });
+    const staleFilterProj = buildMilestonesProjection([singleRepoActive, untargetedLoose], {
+      selectedRepo: '/repos/alpha',
+      now,
+    });
+    expect(staleFilterProj.distinctRepos).toHaveLength(1);
+    expect(staleFilterProj.otherTasks.map((t) => t.id)).toEqual(['t-only-alpha', 't-no-repo']);
+
+    // P2 #12: Undo toast + ⌘Z shortcut live in FlowSurface (shared across Now & Milestones) with zero duplicate in WorkSurface
+    const flowTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/FlowSurface.tsx', import.meta.url)), 'utf8');
+    const workTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkSurface.tsx', import.meta.url)), 'utf8');
+    expect(flowTsx).toContain('work-undo-toast');
+    expect(flowTsx).toContain('undoLastWorkMutation');
+    expect(workTsx).not.toContain('work-undo-toast');
+    expect(workTsx).not.toContain('undoLastWorkMutation');
+
+    // P2 #14: Light Opal selected-row micro-verbs darken to `--text-2` (`#424245` -> 7.8:1 WCAG AA on `#e3e3e4`) in both light rules
+    const flowCss = readFileSync(fileURLToPath(new URL('../web/src/construct/flowSurface.css', import.meta.url)), 'utf8');
+    expect(flowCss).toContain(":root[data-theme='light'] .work-row.is-selected .work-row-signal");
+    expect(flowCss).toContain(":root:not([data-theme='dark']) .work-row.is-selected .work-row-signal");
+  });
+
+  it('Pass-2 P2 #4/#5/#6/#7/#8 regressions: cache resurrection & dedup, ordinary parent repo filter, downstream review suppression, inherited parent approval dedup, and unlinked running footer parity', () => {
+    const now = 95_000_000;
+
+    // Pass-2 P2 #4: `resolveLiveWorkItemsForView` never resurrects an archived completed milestone or stale non-terminal children, and never duplicates IDs!
+    const archivedCompletedMsInCache = makeWork({
+      id: 'ms-archived-now',
+      kind: 'milestone',
+      title: 'Archived completed milestone',
+      status: 'active',
+      milestoneTotalCount: 1,
+      milestoneDoneCount: 1,
+      milestoneCompleted: true,
+      subItems: [
+        makeWork({ id: 't-stale-child', parentId: 'ms-archived-now', title: 'Stale cached child', status: 'done', derivedState: 'done' }),
+      ],
+    });
+    const cachedDoneParentWithStaleActiveChild = makeWork({
+      id: 't-done-parent',
+      title: 'Done parent',
+      status: 'done',
+      derivedState: 'done',
+      subItems: [
+        makeWork({ id: 't-still-open', parentId: 't-done-parent', title: 'Stale active child', status: 'active' }),
+        makeWork({ id: 't-promoted-live', parentId: 't-done-parent', title: 'Promoted to live', status: 'done', derivedState: 'done' }),
+      ],
+    });
+    const livePromotedItem = makeWork({
+      id: 't-promoted-live',
+      title: 'Promoted to live (fresh)',
+      status: 'active',
+    });
+    const mergedWithDone = resolveLiveWorkItemsForView(
+      [livePromotedItem],
+      [archivedCompletedMsInCache, cachedDoneParentWithStaleActiveChild],
+      { includeDone: true },
+    );
+    expect(mergedWithDone.map((i) => i.id)).toEqual(['t-promoted-live', 't-done-parent']);
+    const mergedDoneParent = mergedWithDone.find((i) => i.id === 't-done-parent')!;
+    expect(mergedDoneParent.subItems).toEqual([]); // neither stale active child nor duplicate `t-promoted-live`!
+
+    // Pass-2 P2 #5: Repo filter filters sub-children beneath ordinary task parents in `Other tasks`!
+    const ordinaryParent = makeWork({
+      id: 't-ord-parent',
+      projectKey: '/repos/alpha',
+      projectName: 'alpha',
+      title: 'Ordinary Alpha parent',
+      status: 'active',
+      subItems: [
+        makeWork({ id: 't-ord-sub-alpha', parentId: 't-ord-parent', projectKey: '/repos/alpha', projectName: 'alpha', status: 'active' }),
+        makeWork({ id: 't-ord-sub-beta', parentId: 't-ord-parent', projectKey: '/repos/beta', projectName: 'beta', status: 'active' }),
+      ],
+    });
+    const ordFiltered = buildMilestonesProjection([ordinaryParent], { selectedRepo: '/repos/alpha', now });
+    expect(ordFiltered.otherTasks).toHaveLength(1);
+    expect(ordFiltered.otherTasks[0]?.subItems.map((s) => s.id)).toEqual(['t-ord-sub-alpha']);
+
+    // Pass-2 P2 #6: Downstream-blocked-only review/unlanded task MUST stay suppressed from `Now`!
+    const downstreamReview = makeWork({
+      id: 't-downstream-review',
+      title: 'Review task whose dep reopened',
+      status: 'review',
+      derivedState: 'blocked',
+      stuck: true,
+      hasUnlandedWorktree: true,
+      isDownstreamBlockedOnly: true,
+    });
+    const nowDownstreamReview = buildNowProjection(null, [downstreamReview], now);
+    expect(nowDownstreamReview.entries).toHaveLength(0);
+
+    // Pass-2 P2 #7: One child approval MUST NOT produce a duplicate `Approve` row for its parent via inherited attention!
+    const childWithApproval = makeWork({
+      id: 't-child-appr',
+      parentId: 't-parent-inherited',
+      title: 'Child needing approval',
+      status: 'active',
+      derivedState: 'needs_you',
+      needsYouCount: 1,
+    });
+    const parentInherited = makeWork({
+      id: 't-parent-inherited',
+      title: 'Parent inheriting child attention',
+      status: 'active',
+      derivedState: 'needs_you',
+      needsYouCount: 1,
+      subItems: [childWithApproval],
+    });
+    const parentWithOwnGoalNeed = makeWork({
+      id: 't-parent-own-need',
+      title: 'Parent with own goal need',
+      status: 'active',
+      derivedState: 'needs_you',
+      needsYouCount: 1,
+      goalId: 'g-parent',
+      goalStatus: 'needs_human',
+      updatedAt: now - 1_000,
+      subItems: [
+        makeWork({
+          id: 't-child-appr-2',
+          parentId: 't-parent-own-need',
+          title: 'Child 2 needing approval',
+          status: 'active',
+          derivedState: 'needs_you',
+          needsYouCount: 1,
+        }),
+      ],
+    });
+    const apprSnap: FlowSnapshot = {
+      generatedAt: now,
+      decisions: [
+        {
+          id: 'fi-child-appr',
+          kind: 'approval',
+          sessionId: 's-child-1',
+          sessionTitle: 'Child worker',
+          projectName: 'superspace',
+          title: 'Run deploy script',
+          summary: 'Needs approval',
+          revision: '1',
+          createdAt: now - 2_000,
+          workId: 't-child-appr',
+        },
+        {
+          id: 'fi-child-appr-2',
+          kind: 'approval',
+          sessionId: 's-child-2',
+          sessionTitle: 'Child worker 2',
+          projectName: 'superspace',
+          title: 'Run migration',
+          summary: 'Needs approval',
+          revision: '1',
+          createdAt: now - 1_500,
+          workId: 't-child-appr-2',
+        },
+      ],
+      snoozed: [],
+      outcomes: [],
+      needsYouCount: 2,
+      openDecisionCount: 2,
+      workingCount: 0,
+      streams: [],
+      workItems: [parentInherited, parentWithOwnGoalNeed],
+    };
+    const nowDedup = buildNowProjection(apprSnap, [parentInherited, parentWithOwnGoalNeed], now);
+    expect(nowDedup.entries.map((e) => e.id)).toEqual([
+      'fi-child-appr',
+      'fi-child-appr-2',
+      'work:t-parent-own-need',
+    ]);
+    expect(nowDedup.entries.map((e) => e.id)).not.toContain('work:t-parent-inherited');
+
+    // Pass-2 P2 #8: Unlinked working sessions appear inside `runningUnlinkedSessions` so `runningCount` ALWAYS equals expanded row count!
+    const unlinkedRunningSnap: FlowSnapshot = {
+      generatedAt: now,
+      decisions: [],
+      snoozed: [],
+      outcomes: [],
+      needsYouCount: 0,
+      openDecisionCount: 0,
+      workingCount: 2,
+      streams: [],
+      workItems: [],
+      unlinkedActiveSessions: [
+        {
+          sessionId: 's-unlinked-1',
+          title: 'Exploring logs',
+          projectName: 'superspace',
+          backend: 'claude',
+          status: 'working',
+          lastActivity: now - 1_000,
+          summary: 'Scanning error traces',
+        },
+        {
+          sessionId: 's-unlinked-2',
+          title: 'Running benchmarks',
+          projectName: 'backend',
+          backend: 'codex',
+          status: 'working',
+          lastActivity: now - 500,
+        },
+        {
+          sessionId: 's-unlinked-idle',
+          title: 'Idle scratchpad',
+          projectName: 'superspace',
+          status: 'idle',
+          lastActivity: now - 5_000,
+        },
+      ],
+    };
+    const nowUnlinked = buildNowProjection(unlinkedRunningSnap, [], now);
+    expect(nowUnlinked.runningTasks).toHaveLength(0);
+    expect(nowUnlinked.runningUnlinkedSessions.map((s) => s.sessionId)).toEqual(['s-unlinked-1', 's-unlinked-2']);
+    expect(nowUnlinked.runningCount).toBe(
+      nowUnlinked.runningTasks.length + nowUnlinked.runningUnlinkedSessions.length,
+    );
+    expect(nowUnlinked.runningCount).toBe(2);
+
+    const flowTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/FlowSurface.tsx', import.meta.url)), 'utf8');
+    expect(flowTsx).toContain('nowProjection().runningUnlinkedSessions');
+    expect(flowTsx).toContain('const runningQuietCount = createMemo(() => nowProjection().runningCount);');
+  });
+
+  it('Pass-3 P2 #3/#4/#6 regressions: evicts archived done milestone from cache, filters subItemProgressById.rawSubItems by repo, and deduplicates parent Approve when canceled child session has live approval', async () => {
+    const now = 98_000_000;
+
+    // Pass-3 P2 #3: Archiving a `done` milestone evicts it from cached `workItems` immediately so re-expanding `Completed` never resurrects it!
+    invalidateWorkHostContext();
+    const doneMs = makeWork({
+      id: 'ms-done-archive',
+      kind: 'milestone',
+      title: 'Finished Milestone',
+      status: 'done',
+      derivedState: 'done',
+      revision: 2,
+    });
+    const otherDone = makeWork({ id: 't-other-done', title: 'Other Done', status: 'done', derivedState: 'done' });
+    workStore.update((cur) => ({ ...cur, completedExpanded: true, showDone: true, workItems: [doneMs, otherDone] }));
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/work/ms-done-archive/archive')) {
+        return new Response(
+          JSON.stringify({ workItem: { id: 'ms-done-archive', revision: 3, archivedAt: now } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/work')) {
+        return new Response(JSON.stringify({ workItems: [otherDone] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({ generatedAt: now, decisions: [], snoozed: [], outcomes: [], streams: [], workingCount: 0, needsYouCount: 0, openDecisionCount: 0, workItems: [] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await archiveWorkItem('ms-done-archive', 2, 'op-archive-done-ms', { item: doneMs, skipUndoToast: true });
+      expect(workStore.get().workItems?.map((w) => w.id)).toEqual(['t-other-done']);
+      setWorkCompletedExpanded(false);
+      expect(workStore.get().workItems).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWorkHostContext();
+    }
+
+    // Pass-3 P2 #4: `subItemProgressById[id].rawSubItems` strictly honors active `selectedRepo`!
+    const multiRepoParent = makeWork({
+      id: 't-parent-multi',
+      projectKey: '/repos/alpha',
+      projectName: 'alpha',
+      title: 'Parent with mixed completed children',
+      status: 'active',
+      subItems: [
+        makeWork({ id: 'sub-alpha-done', parentId: 't-parent-multi', projectKey: '/repos/alpha', projectName: 'alpha', status: 'done', derivedState: 'done' }),
+        makeWork({ id: 'sub-beta-done', parentId: 't-parent-multi', projectKey: '/repos/beta', projectName: 'beta', status: 'done', derivedState: 'done' }),
+      ],
+    });
+    const betaActiveAnchor = makeWork({
+      id: 't-beta-anchor',
+      projectKey: '/repos/beta',
+      projectName: 'beta',
+      status: 'active',
+    });
+    const filteredProg = buildMilestonesProjection([multiRepoParent, betaActiveAnchor], {
+      selectedRepo: '/repos/alpha',
+      now,
+    });
+    const parentProgress = filteredProg.subItemProgressById['t-parent-multi'];
+    expect(parentProgress?.rawSubItems.map((s) => s.id)).toEqual(['sub-alpha-done']);
+    expect(parentProgress?.done).toBe(1);
+    expect(parentProgress?.total).toBe(1);
+
+    // Pass-3 P2 #6: Canceled child task (omitted from active subItems!) whose child session has a live pending approval
+    // MUST NOT produce a duplicate parent `Approve` row in `Now`!
+    const parentWithCanceledChildSession = makeWork({
+      id: 't-parent-canceled-child',
+      title: 'Parent task',
+      status: 'active',
+      derivedState: 'needs_you',
+      needsYouCount: 1,
+      delegateThread: 's-parent-main',
+      sessionId: 's-parent-main',
+      subItems: [], // canceled child omitted when includeDoneWork: false!
+    });
+    const canceledChildSnap: FlowSnapshot = {
+      generatedAt: now,
+      decisions: [
+        {
+          id: 'fi-canceled-child-appr',
+          kind: 'approval',
+          sessionId: 's-child-worker',
+          sessionTitle: 'Canceled child worker',
+          projectName: 'superspace',
+          title: 'Child approval',
+          summary: 'Needs approval',
+          revision: '1',
+          createdAt: now - 1_000,
+          workId: 't-child-canceled',
+        },
+      ],
+      snoozed: [],
+      outcomes: [],
+      needsYouCount: 1,
+      openDecisionCount: 1,
+      workingCount: 0,
+      streams: [],
+      workItems: [parentWithCanceledChildSession],
+    };
+    const sessionMap = new Map<string, SessionSummary>([
+      [
+        's-parent-main',
+        {
+          id: 's-parent-main',
+          backend: 'claude',
+          project: { key: '/repo', name: 'superspace', path: '/repo' },
+          cwd: '/repo',
+          title: 'Parent session',
+          lastActivity: now - 2_000,
+          size: 10,
+          status: 'idle',
+        },
+      ],
+      [
+        's-child-worker',
+        {
+          id: 's-child-worker',
+          parent: 's-parent-main',
+          backend: 'codex',
+          project: { key: '/repo', name: 'superspace', path: '/repo' },
+          cwd: '/repo',
+          title: 'Child session',
+          lastActivity: now - 1_000,
+          size: 10,
+          status: 'waiting',
+        },
+      ],
+    ]);
+    const nowCanceledChild = buildNowProjection(
+      canceledChildSnap,
+      [parentWithCanceledChildSession],
+      now,
+      sessionMap,
+    );
+    expect(nowCanceledChild.entries.map((e) => e.id)).toEqual(['fi-canceled-child-appr']);
+    expect(nowCanceledChild.entries.map((e) => e.id)).not.toContain('work:t-parent-canceled-child');
+
+    // Pass-4 P2: Stale in-flight `fetchWorkItems({ includeDone: true })` resolving AFTER `setWorkCompletedExpanded(false)`
+    // MUST NOT repopulate cleared `workStore.workItems`!
+    invalidateWorkHostContext();
+    setWorkCompletedExpanded(true);
+    let resolveStaleFetch!: (res: Response) => void;
+    const staleFetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveStaleFetch = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', staleFetchMock);
+    try {
+      const inFlight = fetchWorkItems({ includeDone: true });
+      // User collapses `Completed` while `includeDone=1` request is still in-flight!
+      setWorkCompletedExpanded(false);
+      expect(workStore.get().workItems).toBeNull();
+      // Now the stale pre-collapse response resolves -> MUST be discarded!
+      resolveStaleFetch(
+        new Response(JSON.stringify({ workItems: [doneMs] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await inFlight;
+      expect(workStore.get().workItems).toBeNull();
+      expect(workStore.get().loading).toBe(false);
+
+      // Pass-5 P2: Calling `setWorkCompletedExpanded(false)` when ALREADY false while a fetch is in-flight
+      // MUST STILL clear `loading: false` (never leave `loading: true` stuck!).
+      const inFlightWhileCollapsed = fetchWorkItems({ includeDone: true });
+      expect(workStore.get().loading).toBe(true);
+      setWorkCompletedExpanded(false);
+      expect(workStore.get().loading).toBe(false);
+      resolveStaleFetch(
+        new Response(JSON.stringify({ workItems: [doneMs] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await inFlightWhileCollapsed;
+      expect(workStore.get().workItems).toBeNull();
+      expect(workStore.get().loading).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWorkHostContext();
+    }
   });
 });

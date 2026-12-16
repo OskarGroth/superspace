@@ -2396,4 +2396,571 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
     expect(pBeta?.projectName).toBe('org-beta/team/svc/pkg/app');
     expect(pAlpha?.projectName).not.toBe(pBeta?.projectName);
   });
+
+  it('derives milestone completion, milestoneTitle context, isDownstreamBlockedOnly suppression, and excludes milestone containers from workBriefItems', () => {
+    const now = 60_000_000;
+    const mk = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
+      id,
+      spaceId: DEFAULT_SPACE_ID,
+      kind: 'task',
+      title: `Item ${id}`,
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 20_000,
+      updatedAt: now - 5_000,
+      ...over,
+    });
+
+    // 1. Multi-repo active milestone with 1 working root task, 1 downstream-only dependent, 1 independent-failure dependent, and 1 done task
+    const msActive = mk('ms-active', { kind: 'milestone', title: 'v0.1 **Launch** <script>x</script>', status: 'active' });
+    const tDone = mk('t-done', { parentId: 'ms-active', projectKey: '/Users/oskar/backend', title: 'DB schema', status: 'done' });
+    const tWorking = mk('t-working', {
+      parentId: 'ms-active',
+      projectKey: '/Users/oskar/backend',
+      title: 'Build API',
+      status: 'active',
+      delegateThread: 's-working',
+    });
+    const tDownstream = mk('t-downstream', {
+      parentId: 'ms-active',
+      projectKey: '/Users/oskar/ios',
+      title: 'Wire iOS client',
+      status: 'pending',
+      dependsOn: ['t-working'],
+    });
+    const tTransitive = mk('t-transitive', {
+      parentId: 'ms-active',
+      projectKey: '/Users/oskar/ios',
+      title: 'Run E2E suite',
+      status: 'pending',
+      dependsOn: ['t-downstream'],
+    });
+    const tIndependentFail = mk('t-indep-fail', {
+      parentId: 'ms-active',
+      projectKey: '/Users/oskar/backend',
+      title: 'Verify billing',
+      status: 'active',
+      delegateThread: 's-fail',
+      dependsOn: ['t-working'],
+    });
+
+    // 2. Completed milestone (all non-archived, non-canceled children done -> milestoneCompleted = true even when includeDoneWork: false!)
+    const msDone = mk('ms-done', { kind: 'milestone', title: 'Alpha Polish', status: 'active' });
+    const tDoneA = mk('t-done-a', { parentId: 'ms-done', title: 'Task A', status: 'done' });
+    const tDoneB = mk('t-done-b', { parentId: 'ms-done', title: 'Task B', status: 'done' });
+    const tCanceledC = mk('t-cancel-c', { parentId: 'ms-done', title: 'Task C', status: 'canceled' });
+
+    // 3. Task blocked on an IDLE pending dep (NOT working/actionable in Now -> NOT downstreamBlockedOnly)
+    const tIdleDep = mk('t-idle-dep', { title: 'Unstarted prerequisite', status: 'pending' });
+    const tBlockedOnIdle = mk('t-blocked-idle', {
+      title: 'Blocked on unstarted dep',
+      status: 'pending',
+      dependsOn: ['t-idle-dep'],
+    });
+
+    const sessions: SessionSummary[] = [
+      {
+        id: 's-working',
+        backend: 'codex',
+        project: { key: '/Users/oskar/backend', name: 'backend', path: '/Users/oskar/backend' },
+        cwd: '/Users/oskar/backend',
+        title: 'Build API',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+      {
+        id: 's-fail',
+        backend: 'claude',
+        project: { key: '/Users/oskar/backend', name: 'backend', path: '/Users/oskar/backend' },
+        cwd: '/Users/oskar/backend',
+        title: 'Verify billing',
+        lastActivity: now - 2_000,
+        size: 10,
+        status: 'idle',
+      },
+    ];
+    const goals: GoalRecord[] = [
+      {
+        id: 'g-fail',
+        sessionId: 's-fail',
+        spaceId: DEFAULT_SPACE_ID,
+        workId: 't-indep-fail',
+        objective: 'Verify billing',
+        verification: '',
+        constraints: '',
+        status: 'active',
+        maxTurns: 5,
+        turnsUsed: 2,
+        maxWallMs: 300_000,
+        verifyRoundsUsed: 0,
+        maxVerifyRounds: 2,
+        stagnantTurns: 0,
+        revision: 1,
+        createdBy: 'oskar',
+        createdAt: now - 10_000,
+        updatedAt: now - 2_000,
+        audits: [],
+        lastCheck: {
+          command: 'npm test',
+          exitCode: 1,
+          passed: false,
+          timedOut: false,
+          durationMs: 120,
+          diffDigest: 'abc',
+          outputTail: 'FAIL',
+          ranAt: now - 2_000,
+        },
+      },
+    ];
+
+    const snap = deriveFlow({
+      sessions,
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals,
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      includeDoneWork: false,
+      workItems: [
+        msActive, tDone, tWorking, tDownstream, tTransitive, tIndependentFail,
+        msDone, tDoneA, tDoneB, tCanceledC,
+        tIdleDep, tBlockedOnIdle,
+      ],
+    });
+
+    const pMsActive = snap.workItems?.find((w) => w.id === 'ms-active');
+    expect(pMsActive?.kind).toBe('milestone');
+    expect(pMsActive?.projectName).toBe('Multi-repo');
+    expect(pMsActive?.milestoneTotalCount).toBe(5);
+    expect(pMsActive?.milestoneDoneCount).toBe(1);
+    expect(pMsActive?.milestoneCompleted).toBe(false);
+
+    // Completed milestone derived even when `includeDoneWork: false` hides done subItems!
+    const pMsDone = snap.workItems?.find((w) => w.id === 'ms-done');
+    expect(pMsDone?.kind).toBe('milestone');
+    expect(pMsDone?.milestoneTotalCount).toBe(2); // excludes canceled child!
+    expect(pMsDone?.milestoneDoneCount).toBe(2);
+    expect(pMsDone?.milestoneCompleted).toBe(true);
+
+    // Child tasks carry sanitized single-line `milestoneId` and `milestoneTitle`
+    const pDownstream = pMsActive?.subItems.find((s) => s.id === 't-downstream');
+    const pTransitive = pMsActive?.subItems.find((s) => s.id === 't-transitive');
+    const pIndepFail = pMsActive?.subItems.find((s) => s.id === 't-indep-fail');
+    expect(pDownstream?.milestoneId).toBe('ms-active');
+    expect(pDownstream?.milestoneTitle).toBe('v0.1 Launch x');
+    expect(pDownstream?.stuck).toBe(true);
+    expect(pDownstream?.isDownstreamBlockedOnly).toBe(true);
+    expect(pTransitive?.stuck).toBe(true);
+    expect(pTransitive?.isDownstreamBlockedOnly).toBe(true);
+
+    // Independent failure (`Check failed`) is NEVER suppressed as downstream-blocked-only
+    expect(pIndepFail?.stuck).toBe(true);
+    expect(pIndepFail?.stuckReason).toBe('Check failed');
+    expect(pIndepFail?.isDownstreamBlockedOnly).toBeUndefined();
+
+    // Task blocked on an idle unstarted dep is NOT downstream-blocked-only
+    const pBlockedIdle = snap.workItems?.find((w) => w.id === 't-blocked-idle');
+    expect(pBlockedIdle?.stuck).toBe(true);
+    expect(pBlockedIdle?.isDownstreamBlockedOnly).toBeUndefined();
+
+    // Milestone containers NEVER surface in `workBriefItems`, and downstream-only tasks do NOT inflate `stuckWorkCount`!
+    const briefIds = snap.digest?.workBriefItems?.map((i) => i.workId) ?? [];
+    expect(briefIds).not.toContain('ms-active');
+    expect(briefIds).not.toContain('ms-done');
+    expect(briefIds).not.toContain('t-downstream');
+    expect(briefIds).not.toContain('t-transitive');
+    expect(briefIds).toContain('t-indep-fail');
+    expect(briefIds).toContain('t-blocked-idle');
+    expect(snap.digest?.stuckWorkCount).toBe(2); // ONLY t-indep-fail and t-blocked-idle!
+  });
+
+  it('audit regressions: blocked milestone does not suppress dependent, strict blockedNote matching, >3 unmet deps, and surrogate-safe milestoneTitle truncation', () => {
+    const now = 65_000_000;
+    const mk = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
+      id,
+      spaceId: DEFAULT_SPACE_ID,
+      kind: 'task',
+      title: `Item ${id}`,
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 20_000,
+      updatedAt: now - 5_000,
+      ...over,
+    });
+
+    // P1 #2: Blocked milestone (excluded from Now/workBriefItems) MUST NOT absorb downstream task visibility!
+    const blockedMilestone = mk('ms-blocked', {
+      kind: 'milestone',
+      title: 'Blocked Milestone',
+      status: 'blocked',
+      blockedNote: 'Waiting on vendor',
+    });
+    const depOnBlockedMs = mk('t-dep-blocked-ms', {
+      title: 'Depends on blocked milestone',
+      status: 'pending',
+      dependsOn: ['ms-blocked'],
+    });
+
+    // P1 #2 companion: A milestone WITH an actively working concrete child DOES absorb its downstream dependent!
+    const activeChildMs = mk('ms-working-child', {
+      kind: 'milestone',
+      title: `${'a'.repeat(78)}🚀 launch suffix`, // Also tests P2 #13 surrogate-safe truncation at 80 chars!
+      status: 'active',
+    });
+    const workingChild = mk('t-ms-worker', {
+      parentId: 'ms-working-child',
+      title: 'Concrete working child',
+      status: 'active',
+      delegateThread: 's-ms-worker',
+    });
+    const depOnWorkingMs = mk('t-dep-working-ms', {
+      title: 'Depends on milestone with active child',
+      status: 'pending',
+      dependsOn: ['ms-working-child'],
+    });
+
+    // P1 #3: Freeform blockedNote starting with "Waiting on unfinished dependencies..." MUST NOT be suppressed!
+    const tFreeformBlocked = mk('t-freeform-blocked', {
+      title: 'Needs legal sign-off too',
+      status: 'blocked',
+      blockedNote: 'Waiting on unfinished dependencies and legal sign-off',
+      dependsOn: ['t-ms-worker'],
+    });
+    // Exact host-generated blockedNote IS suppressed when its dep is working
+    const tHostDepNote = mk('t-host-dep-note', {
+      title: 'Auto-blocked on working dep',
+      status: 'blocked',
+      blockedNote: 'Waiting on unfinished dependencies: Concrete working child',
+      dependsOn: ['t-ms-worker'],
+    });
+
+    // P2 #7: Task with 4 unmet deps where the first 3 are idle/pending and the 4th is actively working
+    const dep1 = mk('t-dep-1', { title: 'Dep 1', status: 'pending' });
+    const dep2 = mk('t-dep-2', { title: 'Dep 2', status: 'pending' });
+    const dep3 = mk('t-dep-3', { title: 'Dep 3', status: 'pending' });
+    const dep4Working = mk('t-dep-4', {
+      title: 'Dep 4 Working',
+      status: 'active',
+      delegateThread: 's-dep-4',
+    });
+    const tFourDeps = mk('t-four-deps', {
+      title: 'Task with 4 dependencies',
+      status: 'pending',
+      dependsOn: ['t-dep-1', 't-dep-2', 't-dep-3', 't-dep-4'],
+    });
+
+    const sessions: SessionSummary[] = [
+      {
+        id: 's-ms-worker',
+        backend: 'codex',
+        project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+        cwd: '/repo/a',
+        title: 'Concrete working child',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+      {
+        id: 's-dep-4',
+        backend: 'claude',
+        project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+        cwd: '/repo/a',
+        title: 'Dep 4 Working',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+    ];
+
+    const snap = deriveFlow({
+      sessions,
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [
+        blockedMilestone,
+        depOnBlockedMs,
+        activeChildMs,
+        workingChild,
+        depOnWorkingMs,
+        tFreeformBlocked,
+        tHostDepNote,
+        dep1,
+        dep2,
+        dep3,
+        dep4Working,
+        tFourDeps,
+      ],
+    });
+
+    // P1 #2: Blocked milestone does NOT suppress `t-dep-blocked-ms` — both Now and workBriefItems keep it visible!
+    const pDepOnBlockedMs = snap.workItems?.find((w) => w.id === 't-dep-blocked-ms');
+    expect(pDepOnBlockedMs?.stuck).toBe(true);
+    expect(pDepOnBlockedMs?.isDownstreamBlockedOnly).toBeUndefined();
+    const briefIds = snap.digest?.workBriefItems?.map((i) => i.workId) ?? [];
+    expect(briefIds).not.toContain('ms-blocked');
+    expect(briefIds).toContain('t-dep-blocked-ms');
+
+    // Milestone with active working child DOES suppress its dependent
+    const pDepOnWorkingMs = snap.workItems?.find((w) => w.id === 't-dep-working-ms');
+    expect(pDepOnWorkingMs?.isDownstreamBlockedOnly).toBe(true);
+    expect(briefIds).not.toContain('t-dep-working-ms');
+
+    // P1 #3: Freeform blockedNote with independent blocker is NOT suppressed; exact host-generated note IS suppressed
+    const pFreeform = snap.workItems?.find((w) => w.id === 't-freeform-blocked');
+    const pHostDepNote = snap.workItems?.find((w) => w.id === 't-host-dep-note');
+    expect(pFreeform?.stuck).toBe(true);
+    expect(pFreeform?.isDownstreamBlockedOnly).toBeUndefined();
+    expect(briefIds).toContain('t-freeform-blocked');
+    expect(pHostDepNote?.isDownstreamBlockedOnly).toBe(true);
+    expect(briefIds).not.toContain('t-host-dep-note');
+
+    // P2 #7: 4th unmet dependency (beyond 3-item UI slice) still marks `t-four-deps` downstream-blocked-only!
+    const pFourDeps = snap.workItems?.find((w) => w.id === 't-four-deps');
+    expect(pFourDeps?.blockingDependencies).toHaveLength(3); // UI summary stays capped at 3
+    expect(pFourDeps?.isDownstreamBlockedOnly).toBe(true); // classification inspects ALL 4!
+    expect(briefIds).not.toContain('t-four-deps');
+
+    // P2 #13: Surrogate-safe truncation on `milestoneTitle` (78 ASCII + 🚀 + suffix -> no lone high surrogate!)
+    const pWorkingMs = snap.workItems?.find((w) => w.id === 'ms-working-child');
+    const pWorkingChild = pWorkingMs?.subItems.find((s) => s.id === 't-ms-worker');
+    const mTitle = pWorkingChild?.milestoneTitle ?? '';
+    expect(mTitle.length).toBeLessThanOrEqual(80);
+    expect(mTitle).toBe(`${'a'.repeat(78)}…`);
+    // Verify zero lone UTF-16 surrogates remain
+    const strippedValidPairs = mTitle.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '');
+    expect(/[\uD800-\uDFFF]/.test(strippedValidPairs)).toBe(false);
+  });
+
+  it('Pass-2 P1 #1 & #3: compares RAW untruncated blockedNote past 280 chars and never leaks cross-space milestoneTitle', () => {
+    const now = 66_000_000;
+    const mk = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
+      id,
+      spaceId: DEFAULT_SPACE_ID,
+      kind: 'task',
+      title: `Item ${id}`,
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 20_000,
+      updatedAt: now - 5_000,
+      ...over,
+    });
+
+    // Pass-2 P1 #1: Dependency title > 260 chars + independent blocker past char 280!
+    const longDepTitle = 'A'.repeat(260);
+    const workingDep = mk('t-long-dep', {
+      title: longDepTitle,
+      status: 'active',
+      delegateThread: 's-long-dep',
+    });
+    const longNoteTask = mk('t-long-note', {
+      title: 'Long blockedNote with independent blocker past char 280',
+      status: 'blocked',
+      blockedNote: `Waiting on unfinished dependencies: ${longDepTitle} and legal sign-off`,
+      dependsOn: ['t-long-dep'],
+    });
+    expect(longNoteTask.blockedNote!.length).toBeGreaterThan(280);
+
+    // Pass-2 P1 #3: Legacy child in `space-b` pointing to a secret milestone in `space-a`
+    const secretSpaceAMilestone = mk('ms-secret-a', {
+      spaceId: 'space-a',
+      kind: 'milestone',
+      title: 'TOP SECRET SPACE A ROADMAP',
+      status: 'active',
+    });
+    const spaceBChild = mk('t-space-b', {
+      spaceId: 'space-b',
+      parentId: 'ms-secret-a',
+      title: 'Space B task',
+      status: 'active',
+    });
+
+    const snap = deriveFlow({
+      sessions: [
+        {
+          id: 's-long-dep',
+          backend: 'codex',
+          project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+          cwd: '/repo/a',
+          title: 'Working dep',
+          lastActivity: now - 1_000,
+          size: 10,
+          status: 'working',
+        },
+      ],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [workingDep, longNoteTask, spaceBChild],
+      resolveWorkItemById: (id) => (id === 'ms-secret-a' ? secretSpaceAMilestone : undefined),
+    });
+
+    // Pass-2 P1 #1: Independent blocker past char 280 MUST keep task visible in Now & Brief!
+    const pLongNote = snap.workItems?.find((w) => w.id === 't-long-note');
+    expect(pLongNote?.stuck).toBe(true);
+    expect(pLongNote?.isDownstreamBlockedOnly).toBeUndefined();
+    const briefIds = snap.digest?.workBriefItems?.map((i) => i.workId) ?? [];
+    expect(briefIds).toContain('t-long-note');
+
+    // Pass-2 P1 #3: Cross-space milestone title MUST NEVER leak into `space-b` projection!
+    const pSpaceB = snap.workItems?.find((w) => w.id === 't-space-b');
+    expect(pSpaceB?.milestoneId).toBeUndefined();
+    expect(pSpaceB?.milestoneTitle).toBeUndefined();
+    expect(JSON.stringify(snap)).not.toContain('TOP SECRET SPACE A ROADMAP');
+  });
+
+  it('Pass-3 P1 #1 & P2 #2/#5: blocks cross-space ephemeralStep leak, honors 500-char MAX_WORK_NOTE_CHARS cap, and excludes downstream-blocked review tasks from digest.reviewWorkCount', () => {
+    const now = 67_000_000;
+    const mk = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
+      id,
+      spaceId: DEFAULT_SPACE_ID,
+      kind: 'task',
+      title: `Item ${id}`,
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 20_000,
+      updatedAt: now - 5_000,
+      ...over,
+    });
+
+    // Pass-3 P1 #1: Milestone in Space A + legacy child work item in Space B whose session is a child of Space A's session
+    const msSpaceA = mk('ms-a', {
+      spaceId: 'space-a',
+      kind: 'milestone',
+      title: 'Space A Milestone',
+      status: 'active',
+      delegateThread: 's-space-a',
+    });
+    const childSpaceB = mk('t-b', {
+      spaceId: 'space-b',
+      parentId: 'ms-a',
+      title: 'Space B Child',
+      status: 'active',
+      delegateThread: 's-space-b',
+    });
+
+    // Pass-3 P2 #2: Host-generated dependency list exceeding 500 chars (`MAX_WORK_NOTE_CHARS = 500`) truncated at 500 chars
+    const depLong1 = mk('t-dep-long-1', {
+      title: `Backend schema migration ${'X'.repeat(230)}`,
+      status: 'active',
+      delegateThread: 's-dep-long-1',
+    });
+    const depLong2 = mk('t-dep-long-2', {
+      title: `Frontend client rollout ${'Y'.repeat(230)}`,
+      status: 'pending',
+    });
+    const fullHostNote = `Waiting on unfinished dependencies: ${depLong1.title}, ${depLong2.title}`;
+    expect(fullHostNote.length).toBeGreaterThan(500);
+    const tTrunc500 = mk('t-trunc-500', {
+      title: 'Blocked on 500-char truncated host dependency list',
+      status: 'blocked',
+      blockedNote: fullHostNote.slice(0, 500),
+      dependsOn: ['t-dep-long-1', 't-dep-long-2'],
+    });
+
+    // Pass-3 P2 #5: Review task whose dependency reopened (`isDownstreamBlockedOnly === true`) MUST NOT inflate `digest.reviewWorkCount` or `workBriefItems`!
+    const tDownstreamReview = mk('t-downstream-rev', {
+      title: 'Downstream review task',
+      status: 'review',
+      dependsOn: ['t-dep-long-1'],
+    });
+
+    const sessions: SessionSummary[] = [
+      {
+        id: 's-space-a',
+        backend: 'claude',
+        project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+        cwd: '/repo/a',
+        title: 'Space A root',
+        lastActivity: now - 5_000,
+        size: 10,
+        status: 'idle',
+      },
+      {
+        id: 's-space-b',
+        parent: 's-space-a',
+        backend: 'codex',
+        project: { key: '/repo/b', name: 'b', path: '/repo/b' },
+        cwd: '/repo/b',
+        title: 'Space B child session',
+        glance: 'Private space B step',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+      {
+        id: 's-dep-long-1',
+        backend: 'codex',
+        project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+        cwd: '/repo/a',
+        title: 'Working dep',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+    ];
+
+    const snap = deriveFlow({
+      sessions,
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [msSpaceA, childSpaceB, depLong1, depLong2, tTrunc500, tDownstreamReview],
+    });
+
+    // Pass-3 P1 #1: Space A milestone MUST NOT inherit Space B's `ephemeralStep` or `working`!
+    const pMsA = snap.workItems?.find((w) => w.id === 'ms-a');
+    expect(pMsA?.ephemeralStep).toBeUndefined();
+    expect(pMsA?.working).toBe(false);
+
+    // Pass-4 P1: Space-filtered `deriveFlow` (Space A workItems ONLY + `foreignSessionIds` from Space B)
+    // MUST ALSO block Space B's `ephemeralStep` and `working` from leaking into Space A's milestone!
+    const spaceFilteredSnap = deriveFlow({
+      sessions,
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [msSpaceA], // Space B work item filtered out just like `GET /api/work?space=space-a`!
+      foreignSessionIds: new Set(['s-space-b']),
+    });
+    const pMsAFiltered = spaceFilteredSnap.workItems?.find((w) => w.id === 'ms-a');
+    expect(pMsAFiltered?.ephemeralStep).toBeUndefined();
+    expect(pMsAFiltered?.working).toBe(false);
+    expect(spaceFilteredSnap.unlinkedActiveSessions?.map((s) => s.sessionId)).not.toContain('s-space-b');
+
+    // Pass-3 P2 #2: 500-char truncated host dependency note IS recognized as dependency-only!
+    const pTrunc500 = snap.workItems?.find((w) => w.id === 't-trunc-500');
+    expect(pTrunc500?.isDownstreamBlockedOnly).toBe(true);
+    const briefIds = snap.digest?.workBriefItems?.map((i) => i.workId) ?? [];
+    expect(briefIds).not.toContain('t-trunc-500');
+
+    // Pass-3 P2 #5: Downstream-blocked review task MUST NOT increment `digest.reviewWorkCount` or appear in `workBriefItems`!
+    const pDownRev = snap.workItems?.find((w) => w.id === 't-downstream-rev');
+    expect(pDownRev?.isDownstreamBlockedOnly).toBe(true);
+    expect(snap.digest?.reviewWorkCount).toBe(0);
+    expect(briefIds).not.toContain('t-downstream-rev');
+  });
 });

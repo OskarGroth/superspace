@@ -788,6 +788,10 @@ export class GoalEngine {
 
   private unmetDependencyReason(workId: string | null | undefined): string | undefined {
     if (!workId) return undefined;
+    const item = this.work.getWorkItem(workId);
+    if (item?.kind === 'milestone') {
+      return 'Milestones are grouping containers and cannot run a Goal — start a Goal on a child task instead.';
+    }
     const unmet = this.work.getUnmetDependencies(workId);
     if (unmet.length === 0) return undefined;
     const labels = unmet.map((u) => (u.title && u.title !== u.id ? `${u.title} (${u.id})` : u.id));
@@ -1513,6 +1517,13 @@ export class GoalEngine {
       throw new DriveError(409, 'Parallel workers are still running before turn dispatch');
     }
     if (cur.workId) {
+      const linkedWork = this.work.getWorkItem(cur.workId);
+      if (linkedWork?.kind === 'milestone') {
+        throw new DriveError(
+          400,
+          'Milestones are grouping containers and cannot launch or run a Goal — start a Goal on a child task instead.',
+        );
+      }
       this.work.assertDependenciesMetForGoal(cur.workId, 'resume');
     }
     const meta = this.deps.sessionMeta(cur.sessionId);
@@ -1541,6 +1552,13 @@ export class GoalEngine {
         throw new DriveError(409, `Goal is already ${row.status}.`);
       }
       if (row.work_id) {
+        const linkedWork = this.work.getWorkItem(row.work_id);
+        if (linkedWork?.kind === 'milestone') {
+          throw new DriveError(
+            400,
+            'Milestones are grouping containers and cannot launch or run a Goal — start a Goal on a child task instead.',
+          );
+        }
         this.work.assertDependenciesMetForGoal(row.work_id, 'resume');
       }
       const latestForSession = this.deps.db.sql

@@ -1251,6 +1251,72 @@ describe('Wave 1B: Human Work HTTP API E2E (/api/work, PATCH, archive, /api/flow
       body: JSON.stringify({ status: 'done', expectedRevision: archDependent.workItem.revision }),
     });
     expect(blockedDoneAttempt.status).toBe(409);
+
+    // Milestone HTTP API: create multi-repo milestone, reject milestone-in-milestone, reject startGoal on milestone, and convert via PATCH
+    const msCreateRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title: 'v0.1 Launch', kind: 'milestone', operationId: 'op-http-ms-1' }),
+    });
+    expect(msCreateRes.status).toBe(200);
+    const msCreated = (await msCreateRes.json()) as { workItem: { id: string; kind?: string; revision: number } };
+    expect(msCreated.workItem.kind).toBe('milestone');
+
+    const nestedMsRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Nested Milestone',
+        kind: 'milestone',
+        parentId: msCreated.workItem.id,
+        operationId: 'op-http-ms-nested',
+      }),
+    });
+    expect([400, 409]).toContain(nestedMsRes.status);
+    const nestedErr = (await nestedMsRes.json()) as { error?: string };
+    expect(nestedErr.error).toMatch(/Milestones cannot be nested inside another milestone/i);
+
+    const msGoalRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Milestone with goal',
+        kind: 'milestone',
+        startGoal: { objective: 'Nope' },
+        operationId: 'op-http-ms-goal',
+      }),
+    });
+    expect(msGoalRes.status).toBe(400);
+
+    // P1 #5: Existing milestones MUST also reject POST /api/work/:id/goal with 400!
+    const existingMsGoalRes = await fetch(`${origin}/api/work/${encodeURIComponent(msCreated.workItem.id)}/goal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ objective: 'Launch goal on existing milestone' }),
+    });
+    expect(existingMsGoalRes.status).toBe(400);
+    const existingMsGoalErr = (await existingMsGoalRes.json()) as { error?: string };
+    expect(existingMsGoalErr.error).toMatch(/Milestones are grouping containers and cannot launch a Goal/i);
+
+    const msChildRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Milestone child task',
+        parentId: msCreated.workItem.id,
+        operationId: 'op-http-ms-child',
+      }),
+    });
+    expect(msChildRes.status).toBe(200);
+    const msChild = (await msChildRes.json()) as { workItem: { id: string; revision: number } };
+
+    // Converting nested child into a milestone is rejected cleanly via PATCH
+    const badPatchKindRes = await fetch(`${origin}/api/work/${encodeURIComponent(msChild.workItem.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ kind: 'milestone', expectedRevision: msChild.workItem.revision }),
+    });
+    expect([400, 409]).toContain(badPatchKindRes.status);
   }, 30_000);
 });
 
@@ -3013,8 +3079,40 @@ describe('PR 1 Work Truth & Consistency Regressions', () => {
       expect(projLegacy?.blockingDependencies).toEqual([
         { id: foreignBlocker.id, title: 'Dependency in another space', status: 'pending', archived: true },
       ]);
+
+      // Pass-2 P1 #2: Reject converting a Goal-linked task into a milestone AND block resuming a Goal on a milestone!
+      const goalLinkedTask = ledger.createWorkItem({ title: 'Goal-linked task' }).data;
+      const linkedGoal = await engine.createGoal(
+        'sess-p2-ms-goal',
+        DEFAULT_SPACE_ID,
+        { objective: 'Run goal on task', workId: goalLinkedTask.id },
+        'oskar',
+      );
+      const pausedLinkedGoal = engine.pauseGoal(linkedGoal.id, 'oskar', linkedGoal.revision, 'Pausing before conversion test');
+      const refreshedGoalTask = ledger.getWorkItem(goalLinkedTask.id)!;
+      expect(() =>
+        ledger.updateWorkItem(goalLinkedTask.id, {
+          kind: 'milestone',
+          expectedRevision: refreshedGoalTask.revision,
+        }),
+      ).toThrow(/Cannot convert a Goal-linked task into a milestone/i);
+
+      // Defense-in-depth: even if SQLite was mutated directly to `kind = 'milestone'`, GoalEngine refuses resume & dispatches 0 turns!
+      db.sql.prepare("UPDATE work_items SET kind = 'milestone' WHERE id = ?").run(goalLinkedTask.id);
+      await expect(
+        engine.resumeGoal(pausedLinkedGoal.id, 'oskar', pausedLinkedGoal.revision),
+      ).rejects.toThrow(/Milestones are grouping containers and cannot launch or run a Goal/i);
     } finally {
       db.close();
     }
+  });
+
+  it('exposes kind ("task" | "milestone") and anti-spam guidance on the work MCP tool spec', () => {
+    const workSpec = TOOL_SPECS.find((t) => t.name === 'work');
+    expect(workSpec).toBeDefined();
+    expect(workSpec?.description).toMatch(/never wrap a single standalone task in a 1-task milestone/i);
+    const props = (workSpec?.inputSchema as { properties?: Record<string, { enum?: string[]; description?: string }> })?.properties;
+    expect(props?.kind?.enum).toEqual(['task', 'milestone']);
+    expect(props?.kind?.description).toMatch(/multi-task outcomes \(2\+ tasks\)/i);
   });
 });

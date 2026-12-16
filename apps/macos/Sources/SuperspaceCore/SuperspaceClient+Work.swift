@@ -235,6 +235,7 @@ public extension SuperspaceClient {
     /// Builds the canonical JSON payload for `POST /api/work`.
     static func buildCreateWorkPayload(
         title: String,
+        kind: String? = nil,
         projectKey: String? = nil,
         cwd: String? = nil,
         description: String? = nil,
@@ -254,6 +255,9 @@ public extension SuperspaceClient {
             "title": trimmedTitle,
             "operationId": resolvedOpId
         ]
+        if let rawKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines), !rawKind.isEmpty {
+            body["kind"] = rawKind
+        }
         if let pk = projectKey?.trimmingCharacters(in: .whitespacesAndNewlines), !pk.isEmpty {
             body["projectKey"] = pk
         }
@@ -488,6 +492,7 @@ public extension SuperspaceClient {
     @discardableResult
     func createWorkItem(
         title: String,
+        kind: String? = nil,
         projectKey: String? = nil,
         cwd: String? = nil,
         description: String? = nil,
@@ -511,6 +516,7 @@ public extension SuperspaceClient {
         }
         let body = Self.buildCreateWorkPayload(
             title: trimmed,
+            kind: kind,
             projectKey: projectKey,
             cwd: cwd,
             description: description,

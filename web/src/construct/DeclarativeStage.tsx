@@ -1156,16 +1156,16 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
 
                     <Match when={slot().kind === 'mission'}>
                       <div class="dstage-empty">
-                        <div class="dstage-empty-title">Work moved to Flow</div>
+                        <div class="dstage-empty-title">Tasks moved to Tasks</div>
                         <p class="dstage-empty-detail">
-                          Mission Board has been replaced by the Work ledger inside Flow.
+                          Mission Board has been replaced by Tasks (Now &amp; Milestones).
                         </p>
                         <button
                           type="button"
                           class="btn primary small"
                           onClick={() => openFlow('work')}
                         >
-                          Open Work
+                          Open Tasks
                         </button>
                       </div>
                     </Match>

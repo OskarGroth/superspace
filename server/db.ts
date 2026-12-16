@@ -712,6 +712,15 @@ const DATA_MIGRATIONS: DataMigration[] = [
       sql.exec('ALTER TABLE flow_snoozes ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
     }
   },
+  // 27: Lightweight first-class Milestones (`kind` column on `work_items`: 'task' | 'milestone').
+  (sql: DatabaseSync) => {
+    const cols = sql.prepare('PRAGMA table_info(work_items)').all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (existing.size === 0) return;
+    if (!existing.has('kind')) {
+      sql.exec("ALTER TABLE work_items ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'");
+    }
+  },
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

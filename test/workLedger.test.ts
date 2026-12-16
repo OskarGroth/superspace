@@ -7,6 +7,7 @@
 // - `/api/health` visibility when recovering from a corrupt database
 
 import { afterEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -759,6 +760,254 @@ describe('Wave 1A: P1/P2 audit invariants (concurrency, deps, proof revisions, l
       expect(after.projectKey).toBe(expectedSepKey);
       expect(after.revision).toBe(2);
       expect(after.updatedAt).toBe(2000);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('enforces all 4 Milestone invariants: default task kind, max 2 levels (no milestone-in-milestone), multi-repo milestones, and clean kind conversion', async () => {
+    const dir = makeTempDir('superspace-milestones-');
+    const db = Db.in(dir);
+    try {
+      const ledger = new WorkLedger(db);
+
+      // Default kind is 'task'
+      const looseTask = ledger.createWorkItem({ title: 'Fix typo' }).data;
+      expect(looseTask.kind).toBe('task');
+
+      // Multi-repo milestone: projectKey is optional and NOT force-backfilled
+      const milestone = ledger.createWorkItem({
+        title: 'v0.1 Launch',
+        kind: 'milestone',
+        creatorSession: 's-creator',
+      }).data;
+      expect(milestone.kind).toBe('milestone');
+      expect(milestone.projectKey).toBeUndefined();
+
+      const backfilled = await backfillWorkProjectKeys(db, () => '/Users/oskar/superspace');
+      expect(backfilled).toBe(0);
+      expect(ledger.getWorkItem(milestone.id)?.projectKey).toBeUndefined();
+
+      // Tasks can live under a milestone across multiple repos
+      const childA = ledger.createWorkItem({
+        title: 'Ship API',
+        parentId: milestone.id,
+        projectKey: '/Users/oskar/backend',
+      }).data;
+      const childB = ledger.createWorkItem({
+        title: 'Ship iOS UI',
+        parentId: milestone.id,
+        projectKey: '/Users/oskar/ios',
+      }).data;
+      expect(childA.kind).toBe('task');
+      expect(childA.parentId).toBe(milestone.id);
+      expect(childB.parentId).toBe(milestone.id);
+
+      // Invariant 1: Reject creating a milestone inside another milestone
+      expect(() =>
+        ledger.createWorkItem({ title: 'Nested milestone', kind: 'milestone', parentId: milestone.id }),
+      ).toThrow(/Milestones cannot be nested inside another milestone/i);
+
+      // Reject moving an existing milestone inside another milestone
+      const milestone2 = ledger.createWorkItem({ title: 'v0.2 Polish', kind: 'milestone' }).data;
+      expect(() =>
+        ledger.updateWorkItem(milestone2.id, { parentId: milestone.id, expectedRevision: milestone2.revision }),
+      ).toThrow(/Milestones cannot be nested inside another milestone/i);
+
+      // Reject converting a nested child task into a milestone
+      expect(() =>
+        ledger.updateWorkItem(childA.id, { kind: 'milestone', expectedRevision: childA.revision }),
+      ).toThrow(/Milestones cannot be nested inside another milestone/i);
+
+      // Reject agentCreateChild with kind: 'milestone' inside a milestone
+      const latestMs = ledger.getWorkItem(milestone.id)!;
+      expect(() =>
+        ledger.agentCreateChild({
+          parentId: milestone.id,
+          kind: 'milestone',
+          title: 'Sub milestone',
+          expectedRevision: latestMs.revision,
+          operationId: 'op-bad-ms',
+          actor: 'agent-1',
+          creatorSession: 'agent-1',
+        }),
+      ).toThrow(/Milestones cannot be nested inside another milestone/i);
+
+      // Converting a top-level task cleanly to a milestone succeeds
+      const promoted = ledger.updateWorkItem(looseTask.id, {
+        kind: 'milestone',
+        expectedRevision: looseTask.revision,
+      }).data;
+      expect(promoted.kind).toBe('milestone');
+
+      // P1 #5: Milestones cannot reserve or attach a Goal at the ledger layer
+      expect(() => ledger.reserveForLaunch(milestone.id, 'attempt-ms-goal')).toThrow(
+        /Milestones are grouping containers and cannot launch a Goal/i,
+      );
+      expect(() =>
+        ledger.attachGoalToWorkItem({ workId: milestone.id, threadId: 's-creator' }),
+      ).toThrow(/Milestones are grouping containers and cannot launch a Goal/i);
+
+      // Pass-2 P1 #3: Reject cross-space parenting on both create and reparent!
+      const spaceAMilestone = ledger.createWorkItem({
+        spaceId: 'space-a',
+        title: 'Space A Milestone',
+        kind: 'milestone',
+      }).data;
+      expect(() =>
+        ledger.createWorkItem({
+          spaceId: 'space-b',
+          title: 'Cross-space child',
+          parentId: spaceAMilestone.id,
+        }),
+      ).toThrow(/same space/i);
+      const spaceBTask = ledger.createWorkItem({
+        spaceId: 'space-b',
+        title: 'Space B loose task',
+      }).data;
+      expect(() =>
+        ledger.updateWorkItem(spaceBTask.id, {
+          parentId: spaceAMilestone.id,
+          expectedRevision: spaceBTask.revision,
+        }),
+      ).toThrow(/same space/i);
+
+      // Pass-4 Bonus: Legacy `work_links` (`kind = 'goal'`) without `goals.work_id` also blocks conversion to milestone!
+      const legacyGoalTask = ledger.createWorkItem({ title: 'Legacy linked-goal task' }).data;
+      ledger.addLink({ workId: legacyGoalTask.id, kind: 'goal', target: 'goal-legacy-1', role: 'linked' });
+      const latestLegacyGoalTask = ledger.getWorkItem(legacyGoalTask.id)!;
+      expect(() =>
+        ledger.updateWorkItem(legacyGoalTask.id, {
+          kind: 'milestone',
+          expectedRevision: latestLegacyGoalTask.revision,
+        }),
+      ).toThrow(/Cannot convert a Goal-linked task into a milestone/i);
+
+      // Pass-5 P1: Unbounded `listForeignSpaceSessionIds` returns foreign-space Goal sessions even with >50 Goals!
+      for (let i = 0; i < 55; i += 1) {
+        const sp = i === 0 ? 'space-b' : 'space-a';
+        db.sql
+          .prepare(
+            `INSERT INTO goals (id, session_id, space_id, objective, status, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'active', 'oskar', ?, ?)`,
+          )
+          .run(`g-cap-${i}`, `s-goal-cap-${i}`, sp, `Obj ${i}`, 1000 + i, 1000 + i);
+      }
+      const foreignForA = ledger.listForeignSpaceSessionIds('space-a');
+      expect(foreignForA.has('s-goal-cap-0')).toBe(true);
+      expect(foreignForA.has('s-goal-cap-54')).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P2 #6: preserves pre-v27 idempotency request hashes for createWorkItem and agentCreateChild retries', () => {
+    const dir = makeTempDir('superspace-v27-idemp-');
+    const db = Db.in(dir);
+    try {
+      const ledger = new WorkLedger(db);
+      const stableStringify = (value: unknown): string => {
+        if (value === null || typeof value !== 'object') return JSON.stringify(value);
+        if (Array.isArray(value)) return `[${value.map((v) => stableStringify(v)).join(',')}]`;
+        const entries = Object.entries(value as Record<string, unknown>)
+          .filter(([, v]) => v !== undefined)
+          .sort(([a], [b]) => a.localeCompare(b));
+        return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(',')}}`;
+      };
+      const sha = (payload: unknown) => createHash('sha256').update(stableStringify(payload)).digest('hex');
+
+      // 1. Seed a pre-v27 `createWorkItem` receipt (NO `kind` field in the hashed payload!)
+      const preV27CreatePayload = {
+        op: 'createWorkItem',
+        spaceId: DEFAULT_SPACE_ID,
+        projectKey: null,
+        cwd: null,
+        parentId: null,
+        title: 'Pre-v27 task',
+        description: null,
+        status: 'pending',
+        creatorSession: null,
+        delegateThread: null,
+        cohortId: null,
+        dependsOn: [],
+        outcomeNote: null,
+        blockedNote: null,
+        force: false,
+      };
+      const legacyResult = {
+        id: 'work:legacy-create',
+        spaceId: DEFAULT_SPACE_ID,
+        kind: 'task',
+        title: 'Pre-v27 task',
+        status: 'pending',
+        dependsOn: [],
+        revision: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      };
+      db.sql
+        .prepare(
+          `INSERT INTO work_operations (actor, operation_id, request_hash, work_id, result_json, status, created_at)
+           VALUES ('owner', 'op-pre-v27-create', ?, 'work:legacy-create', ?, 'completed', 1000)`,
+        )
+        .run(sha(preV27CreatePayload), JSON.stringify(legacyResult));
+
+      // Retry `createWorkItem` without `kind` (and with explicit default `kind: 'task'`) -> MUST replay cleanly!
+      const replayedCreate = ledger.createWorkItem({
+        title: 'Pre-v27 task',
+        operationId: 'op-pre-v27-create',
+      });
+      expect(replayedCreate.replayed).toBe(true);
+      expect(replayedCreate.data.id).toBe('work:legacy-create');
+
+      // Retrying the same operationId with `kind: 'milestone'` MUST still conflict with 409!
+      expect(() =>
+        ledger.createWorkItem({
+          title: 'Pre-v27 task',
+          kind: 'milestone',
+          operationId: 'op-pre-v27-create',
+        }),
+      ).toThrow(/Idempotency conflict/i);
+
+      // 2. Seed a pre-v27 `agentCreateChild` receipt (NO `kind` field in the hashed payload!)
+      const parent = ledger.createWorkItem({ title: 'Parent task' }).data;
+      const preV27ChildPayload = {
+        op: 'agentCreateChild',
+        parentId: parent.id,
+        title: 'Pre-v27 child',
+        description: null,
+        dependsOn: [],
+        expectedRevision: parent.revision,
+      };
+      const legacyChild = {
+        id: 'work:legacy-child',
+        spaceId: DEFAULT_SPACE_ID,
+        kind: 'task',
+        parentId: parent.id,
+        title: 'Pre-v27 child',
+        status: 'pending',
+        dependsOn: [],
+        revision: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      };
+      db.sql
+        .prepare(
+          `INSERT INTO work_operations (actor, operation_id, request_hash, work_id, result_json, status, created_at)
+           VALUES ('agent-1', 'op-pre-v27-child', ?, 'work:legacy-child', ?, 'completed', 1000)`,
+        )
+        .run(sha(preV27ChildPayload), JSON.stringify(legacyChild));
+
+      const replayedChild = ledger.agentCreateChild({
+        parentId: parent.id,
+        title: 'Pre-v27 child',
+        expectedRevision: parent.revision,
+        operationId: 'op-pre-v27-child',
+        actor: 'agent-1',
+        creatorSession: 'agent-1',
+      });
+      expect(replayedChild.replayed).toBe(true);
+      expect(replayedChild.data.id).toBe('work:legacy-child');
     } finally {
       db.close();
     }
