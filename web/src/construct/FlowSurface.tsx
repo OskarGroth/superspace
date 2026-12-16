@@ -821,11 +821,14 @@ export function FlowSurface(props: FlowSurfaceProps) {
                             'flow-brief-dot',
                             {
                               'is-needs-you': item.derivedState === 'needs_you',
-                              'is-decision': item.derivedState === 'blocked' || item.status === 'blocked',
+                              'is-working': item.derivedState === 'working',
+                              'is-decision':
+                                item.derivedState !== 'working' &&
+                                (item.derivedState === 'blocked' || item.status === 'blocked'),
                               'is-ready':
+                                item.derivedState !== 'working' &&
                                 (item.derivedState === 'review' || item.status === 'review') &&
                                 item.verified === true,
-                              'is-working': item.derivedState === 'working',
                             },
                           ]}
                           aria-hidden="true"

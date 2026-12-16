@@ -2765,8 +2765,11 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .speakFlowCatchUp:
-            // Speak strictly from trusted host-owned counts & templates (never untrusted agent titles).
-            let brief = Self.composeTrustedSpokenCatchUpBrief(snapshot: state.effectiveFlowSnapshot)
+            // Speak strictly from trusted host-owned counts & templates (never untrusted agent titles),
+            // and pin the spoken brief's 1-based ordinal -> workId mapping for follow-up voice navigation.
+            let snap = state.effectiveFlowSnapshot
+            pinSpokenWorkBriefOrdinals(from: snap)
+            let brief = Self.composeTrustedSpokenCatchUpBrief(snapshot: snap)
             state.voiceModeLastSpokenText = brief
             state.composerStatusNote = "Speaking brief"
             state.composerStatusExpiry = state.elapsedTime + 2.2
@@ -4694,7 +4697,8 @@ public final class WorkspaceController {
 
         switch command {
         case .briefMe:
-            if let snap = state.effectiveFlowSnapshot {
+            let snap = state.effectiveFlowSnapshot
+            if let snap {
                 let announcedItem = snap.focus ?? snap.decisions.first ?? snap.outcomes.first
                 state.lastAnnouncedPulseItem = announcedItem.map {
                     (id: $0.id, sessionId: $0.sessionId, revision: $0.revision, proof: $0.proof)
@@ -4702,7 +4706,18 @@ public final class WorkspaceController {
             } else {
                 state.lastAnnouncedPulseItem = nil
             }
-            handle(action: .triggerVoicePulse)
+            pinSpokenWorkBriefOrdinals(from: snap)
+            // Share one canonical Work-grounded trusted spoken brief across "Catch me up" and Brief button.
+            let brief = Self.composeTrustedSpokenCatchUpBrief(snapshot: snap)
+            state.voiceModeLastSpokenText = brief
+            state.composerStatusNote = "Speaking brief"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            if let speak = state.onSpeakVoicePulse {
+                speak(brief)
+            } else {
+                state.onTriggerVoicePulse?(brief)
+            }
+            state.markDirty()
             return true
 
         case .peekProof:
@@ -5420,21 +5435,39 @@ public final class WorkspaceController {
         }
     }
 
+    /// Pins the 1-based ordinal -> `workId` mapping for the spoken Catch-Up Brief so follow-up
+    /// Ari voice commands (`"open the second one"`) stay bound to the brief just spoken across refreshes.
+    private func pinSpokenWorkBriefOrdinals(from snapshot: FlowSnapshotModel?) {
+        guard let snap = snapshot else {
+            state.lastSpokenWorkBriefOrdinals = [:]
+            return
+        }
+        let items = Self.resolvedWorkBriefItems(in: snap)
+        var pinned: [Int: String] = [:]
+        for (idx, item) in items.enumerated() {
+            let ord = item.ordinal > 0 ? item.ordinal : (idx + 1)
+            if !item.workId.isEmpty {
+                pinned[ord] = item.workId
+            }
+        }
+        state.lastSpokenWorkBriefOrdinals = pinned
+    }
+
+    private static func spokenEnglishNumber(_ n: Int, capitalized: Bool = false) -> String {
+        let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+        let word = (n >= 0 && n < words.count) ? words[n] : "\(n)"
+        if capitalized, let first = word.first {
+            return first.uppercased() + word.dropFirst()
+        }
+        return word
+    }
+
     /// Composes a calm spoken catch-up brief strictly from trusted host-owned counts & templates,
     /// grounded directly in canonical `work_items` / `digest.workBriefItems` when present.
     /// Never interpolates untrusted agent-authored decision questions, work titles, brief labels, or prose.
     public static func composeTrustedSpokenCatchUpBrief(snapshot: FlowSnapshotModel?) -> String {
         guard let snap = snapshot else {
             return "All clear. Nothing needs your attention right now."
-        }
-
-        func spokenNum(_ n: Int, capitalized: Bool = false) -> String {
-            let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
-            let word = (n >= 0 && n < words.count) ? words[n] : "\(n)"
-            if capitalized, let first = word.first {
-                return first.uppercased() + word.dropFirst()
-            }
-            return word
         }
 
         func joinNatural(_ clauses: [String]) -> String {
@@ -5456,8 +5489,8 @@ public final class WorkspaceController {
         var derivedVerified = 0
         var derivedBlocked = 0
         var derivedRunning = 0
-        var linkedNeedsYou = 0
-        var linkedWaitingGoals = 0
+        var blockedWorkIds: Set<String> = []
+        var representedWorkIds: Set<String> = []
 
         if !snap.workItems.isEmpty {
             for w in snap.workItems {
@@ -5466,24 +5499,25 @@ public final class WorkspaceController {
                 let isWaitingGoal = w.status != "done" && (
                     w.goalStatus == "needs_human" || w.goalStatus == "exhausted" || w.goalStatus == "paused"
                 )
-                let isMetGoal = w.status != "done" && w.goalStatus == "met"
                 let isNeedsYou = w.derivedState == "needs_you" || w.needsYouCount > 0
                 let isBlocked = w.derivedState == "blocked" || w.status == "blocked" || isWaitingGoal
-                let isRunning = w.working || w.subItems.contains(where: { $0.working })
+                let isRunning = w.status != "done" && (w.working || w.subItems.contains(where: { $0.working }))
                 let isReview = w.status != "done" && !w.working && (w.derivedState == "review" || w.status == "review")
-                let isVerified = (w.verified == true) || (w.goalCheckPassed == true)
+                // Trust ONLY canonical host `verified == true` (never passing command check while audit is pending).
+                let isVerified = (w.verified == true)
 
                 if isNeedsYou {
                     derivedBlocked += 1
-                    linkedNeedsYou += max(1, w.needsYouCount)
-                    if isWaitingGoal || isMetGoal { linkedWaitingGoals += 1 }
+                    blockedWorkIds.insert(w.id)
+                    representedWorkIds.insert(w.id)
                 } else if isBlocked {
                     derivedBlocked += 1
-                    if isWaitingGoal || isMetGoal { linkedWaitingGoals += 1 }
+                    blockedWorkIds.insert(w.id)
+                    representedWorkIds.insert(w.id)
                 } else if isReview {
                     derivedReview += 1
+                    representedWorkIds.insert(w.id)
                     if isVerified { derivedVerified += 1 }
-                    if isWaitingGoal || isMetGoal { linkedWaitingGoals += 1 }
                 } else if isRunning {
                     derivedRunning += 1
                 }
@@ -5492,11 +5526,14 @@ public final class WorkspaceController {
             for b in briefItems {
                 if b.derivedState == "needs_you" || b.derivedState == "blocked" || b.status == "blocked" {
                     derivedBlocked += 1
-                } else if b.derivedState == "review" || b.status == "review" {
-                    derivedReview += 1
-                    if b.verified == true { derivedVerified += 1 }
+                    blockedWorkIds.insert(b.workId)
+                    representedWorkIds.insert(b.workId)
                 } else if b.derivedState == "working" {
                     derivedRunning += 1
+                } else if b.derivedState == "review" || b.status == "review" {
+                    derivedReview += 1
+                    representedWorkIds.insert(b.workId)
+                    if b.verified == true { derivedVerified += 1 }
                 }
             }
         }
@@ -5504,16 +5541,52 @@ public final class WorkspaceController {
         let reviewWork = snap.digest?.reviewWorkCount ?? derivedReview
         let verifiedWork = min(reviewWork, snap.digest?.verifiedWorkCount ?? derivedVerified)
         let blockedWork = snap.digest?.blockedWorkCount ?? derivedBlocked
-        let runningWork = snap.digest?.runningWorkCount ?? max(snap.runningWorkCount, derivedRunning)
+        let hasWorkItemsOrBrief = !snap.workItems.isEmpty || !(snap.digest?.workBriefItems.isEmpty ?? true)
+        let runningWork = snap.digest?.runningWorkCount ?? (hasWorkItemsOrBrief ? derivedRunning : snap.runningWorkCount)
         let hasWorkSignal = reviewWork > 0 || blockedWork > 0 || runningWork > 0
 
         if hasWorkSignal {
-            let unlinkedNeedsYou = max(0, snap.needsYouCount - linkedNeedsYou)
-            let unlinkedGoals = max(0, snap.goalsWaitingCount - linkedWaitingGoals)
-            if reviewWork == 0 && blockedWork == 0 && unlinkedNeedsYou == 0 && snap.openDecisionCount == 0 && unlinkedGoals == 0 {
+            // Exact set-based dedupe over unsnoozed `decisions` and ready `streams` so snoozed/completed items
+            // never mask unrelated outstanding approvals, goals, or ready outcomes.
+            let unlinkedNeedsYou: Int = {
+                if let explicit = snap.digest?.unlinkedNeedsYouCount { return max(0, explicit) }
+                if !snap.decisions.isEmpty {
+                    return snap.decisions.filter { item in
+                        let isRuntime = (item.kind == .approval || item.kind == .plan || item.kind == .question || item.kind == .hold)
+                        guard isRuntime else { return false }
+                        if let wid = item.workId, blockedWorkIds.contains(wid) { return false }
+                        return true
+                    }.count
+                }
+                return blockedWork == 0 ? max(0, snap.needsYouCount) : 0
+            }()
+            let unlinkedGoals: Int = {
+                if let explicit = snap.digest?.unlinkedGoalsWaitingCount { return max(0, explicit) }
+                if !snap.decisions.isEmpty {
+                    return snap.decisions.filter { item in
+                        guard item.kind == .goal else { return false }
+                        if let wid = item.workId, representedWorkIds.contains(wid) { return false }
+                        return true
+                    }.count
+                }
+                return representedWorkIds.isEmpty ? max(0, snap.goalsWaitingCount) : 0
+            }()
+            let unlinkedReady: Int = {
+                if let explicit = snap.digest?.unlinkedReadyCount { return max(0, explicit) }
+                if !snap.streams.isEmpty {
+                    return snap.streams.filter { st in
+                        guard st.state == .ready else { return false }
+                        if let wid = st.workId, representedWorkIds.contains(wid) { return false }
+                        return true
+                    }.count
+                }
+                return representedWorkIds.isEmpty ? max(0, snap.digest?.readyCount ?? 0) : 0
+            }()
+
+            if reviewWork == 0 && blockedWork == 0 && unlinkedNeedsYou == 0 && snap.openDecisionCount == 0 && unlinkedGoals == 0 && unlinkedReady == 0 {
                 if runningWork > 0 {
                     let noun = runningWork == 1 ? "work item is" : "work items are"
-                    return "All clear. \(spokenNum(runningWork, capitalized: true)) \(noun) running quietly in the background."
+                    return "All clear. \(spokenEnglishNumber(runningWork, capitalized: true)) \(noun) running quietly in the background."
                 }
                 return "All clear. Nothing needs your attention right now."
             }
@@ -5522,29 +5595,32 @@ public final class WorkspaceController {
             if reviewWork > 0 {
                 let noun = reviewWork == 1 ? "item is" : "items are"
                 if verifiedWork > 0 && verifiedWork == reviewWork {
-                    clauses.append("\(spokenNum(reviewWork)) \(noun) ready to review with passing checks")
+                    clauses.append("\(spokenEnglishNumber(reviewWork)) \(noun) ready to review with passing checks")
                 } else if verifiedWork > 0 {
-                    clauses.append("\(spokenNum(reviewWork)) \(noun) ready to review, \(spokenNum(verifiedWork)) verified")
+                    clauses.append("\(spokenEnglishNumber(reviewWork)) \(noun) ready to review, \(spokenEnglishNumber(verifiedWork)) verified")
                 } else {
-                    clauses.append("\(spokenNum(reviewWork)) \(noun) ready to review")
+                    clauses.append("\(spokenEnglishNumber(reviewWork)) \(noun) ready to review")
                 }
             }
             if blockedWork > 0 {
-                clauses.append("\(spokenNum(blockedWork)) \(blockedWork == 1 ? "is" : "are") blocked waiting on your input")
+                clauses.append("\(spokenEnglishNumber(blockedWork)) \(blockedWork == 1 ? "is" : "are") blocked waiting on your input")
             }
             if unlinkedNeedsYou > 0 {
-                clauses.append("\(spokenNum(unlinkedNeedsYou)) \(unlinkedNeedsYou == 1 ? "approval needs" : "approvals need") your input")
+                clauses.append("\(spokenEnglishNumber(unlinkedNeedsYou)) \(unlinkedNeedsYou == 1 ? "item needs" : "items need") your input")
             }
             if unlinkedGoals > 0 {
-                clauses.append("\(spokenNum(unlinkedGoals)) \(unlinkedGoals == 1 ? "goal needs" : "goals need") review")
+                clauses.append("\(spokenEnglishNumber(unlinkedGoals)) \(unlinkedGoals == 1 ? "goal needs" : "goals need") review")
             }
             if snap.openDecisionCount > 0 {
-                clauses.append("\(spokenNum(snap.openDecisionCount)) open \(snap.openDecisionCount == 1 ? "decision" : "decisions")")
+                clauses.append("\(spokenEnglishNumber(snap.openDecisionCount)) open \(snap.openDecisionCount == 1 ? "decision" : "decisions")")
+            }
+            if unlinkedReady > 0 {
+                clauses.append("\(spokenEnglishNumber(unlinkedReady)) \(unlinkedReady == 1 ? "workstream is" : "workstreams are") ready to review")
             }
             if runningWork > 0 {
-                clauses.append("\(spokenNum(runningWork)) \(runningWork == 1 ? "is" : "are") running in the background")
+                clauses.append("\(spokenEnglishNumber(runningWork)) \(runningWork == 1 ? "is" : "are") running in the background")
             } else if snap.workingCount > 0 {
-                clauses.append("\(spokenNum(snap.workingCount)) still working")
+                clauses.append("\(spokenEnglishNumber(snap.workingCount)) still working")
             }
             return "\(joinNatural(clauses)). Review details on screen when ready."
         }
@@ -5598,9 +5674,10 @@ public final class WorkspaceController {
             )
             let isNeedsYou = w.derivedState == "needs_you" || w.needsYouCount > 0
             let isBlocked = w.derivedState == "blocked" || w.status == "blocked" || isWaitingGoal
-            let isRunning = w.working || w.subItems.contains(where: { $0.working })
+            let isRunning = w.status != "done" && (w.working || w.subItems.contains(where: { $0.working }))
             let isReview = w.status != "done" && !w.working && (w.derivedState == "review" || w.status == "review")
-            let isVerified = (w.verified == true) || (w.goalCheckPassed == true)
+            // Trust ONLY canonical host `verified == true`.
+            let isVerified = (w.verified == true)
             let isRecentShipped = w.status == "done" && (w.shippedAt.map { nowMs - $0 <= goalMetWindowMs } ?? false)
             let hasUnlanded = (w.hasUnlandedWorktree == true)
             let hasProof = !w.proofs.isEmpty || w.proof != nil
@@ -5651,16 +5728,79 @@ public final class WorkspaceController {
     /// - ONLY switches view, selects a Work item, opens `WorkDetailView`, or opens Space Proof Peek.
     /// - NEVER approves permissions, launches Goals, lands/merges branches, archives/deletes work,
     ///   snoozes, or mutates any host state via voice — mutating utterances MUST return `nil`.
+    /// - Recognized navigation commands with an unavailable/empty target return `.unavailable(message:)`
+    ///   so callers consume the utterance calmly without ever falling through to an agent prompt or approval denial.
     @discardableResult
     public func handleAriWorkVoiceNavigation(_ utterance: String) -> AriWorkNavigationOutcome? {
         guard let intent = AriWorkNavigationParser.parse(utterance) else {
             return nil
         }
 
+        func closeFlowPeekedSlotIfOpen() {
+            guard let peeked = state.flowPeekedSlotKind, peeked != .flow else {
+                state.flowPeekedSlotKind = nil
+                return
+            }
+            let hadWeb = state.hasWebSlotOpen
+            let hadAppWindow = (peeked == .appWindow)
+            if state.companionSlots.contains(peeked) {
+                state.companionSlots.removeAll { $0 == peeked }
+            }
+            state.flowPeekedSlotKind = nil
+            state.flowPeekSavedWorkId = nil
+            state.flowPeekSavedScrollY = nil
+            if peeked == .diffs && state.focusTarget == .diffs {
+                setFocus(.none)
+            }
+            if hadAppWindow {
+                state.selectedAppWindowID = nil
+                state.capturedAppWindow = nil
+                state.onStopAppWindowCapture?()
+            }
+            if hadWeb != state.hasWebSlotOpen {
+                state.onWebContentChanged?()
+            }
+            hostDelegate?.syncOSRLifecycle()
+            hostDelegate?.syncTerminalLifecycle()
+        }
+
         func ensureFlowOpenInWorkMode() {
+            pauseFollowIfUserNavigated(reason: "ariWorkVoiceNav")
+            state.showOrbQuickMenu = false
+            if state.focusTarget == .composer {
+                setFocus(.none)
+            }
+            let hadAppWindow = state.hasAppWindowSlotOpen
+            let hadWeb = state.hasWebSlotOpen
             if !state.companionSlots.contains(.flow) {
                 state.toggleCompanionSlot(.flow)
             }
+            if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
+                state.activeFullscreenSlotIndex = flowIdx
+            }
+            if !state.companionSlots.contains(.settings) {
+                state.settingsSearchFocused = false
+                if state.focusTarget == .settings {
+                    setFocus(.none)
+                }
+            }
+            if !state.companionSlots.contains(.diffs) && state.focusTarget == .diffs {
+                setFocus(.none)
+            }
+            if let peeked = state.flowPeekedSlotKind, !state.companionSlots.contains(peeked) {
+                state.flowPeekedSlotKind = nil
+            }
+            if hadAppWindow && !state.hasAppWindowSlotOpen {
+                state.selectedAppWindowID = nil
+                state.capturedAppWindow = nil
+                state.onStopAppWindowCapture?()
+            }
+            if hadWeb != state.hasWebSlotOpen {
+                state.onWebContentChanged?()
+            }
+            hostDelegate?.syncOSRLifecycle()
+            hostDelegate?.syncTerminalLifecycle()
+
             if state.flowDisplayMode != .work {
                 state.flowDisplayMode = .work
                 state.workQuickCaptureFocused = false
@@ -5676,27 +5816,64 @@ public final class WorkspaceController {
 
         switch intent {
         case .openBriefOrdinal(let ordinal):
-            guard let snap = state.effectiveFlowSnapshot else { return nil }
-            let briefItems = Self.resolvedWorkBriefItems(in: snap)
-            guard !briefItems.isEmpty else { return nil }
-            let target: FlowWorkBriefItemModel? =
-                briefItems.first(where: { $0.ordinal == ordinal })
-                ?? (ordinal >= 1 && ordinal <= briefItems.count ? briefItems[ordinal - 1] : nil)
-            guard let target, !target.workId.isEmpty else { return nil }
-            // Verify target still exists in `workItems` when `workItems` is populated.
-            if !snap.workItems.isEmpty, state.findWorkItem(id: target.workId, in: snap) == nil {
-                return nil
+            guard let snap = state.effectiveFlowSnapshot else {
+                return .unavailable(message: "Your brief is empty right now.")
             }
+            // Prefer the pinned spoken brief ordinals captured when Ari spoke the brief so background
+            // snapshot refreshes never silently retarget "open the second one", falling back to current snapshot.
+            let ordinalMap: [Int: String] = {
+                if !state.lastSpokenWorkBriefOrdinals.isEmpty {
+                    return state.lastSpokenWorkBriefOrdinals
+                }
+                var derived: [Int: String] = [:]
+                for (idx, item) in Self.resolvedWorkBriefItems(in: snap).enumerated() {
+                    let ord = item.ordinal > 0 ? item.ordinal : (idx + 1)
+                    if !item.workId.isEmpty {
+                        derived[ord] = item.workId
+                    }
+                }
+                return derived
+            }()
+            guard !ordinalMap.isEmpty else {
+                return .unavailable(message: "Your brief is empty right now.")
+            }
+            guard let targetWorkId = ordinalMap[ordinal], !targetWorkId.isEmpty else {
+                let count = ordinalMap.count
+                let msg = count == 1
+                    ? "There is only one item in your brief."
+                    : "There are only \(Self.spokenEnglishNumber(count)) items in your brief."
+                return .unavailable(message: msg)
+            }
+            // Strictly verify the target Work item actually exists in current `workItems` (even if empty!).
+            guard state.findWorkItem(id: targetWorkId, in: snap) != nil else {
+                return .unavailable(message: "That item is no longer in your work list.")
+            }
+            closeFlowPeekedSlotIfOpen()
             ensureFlowOpenInWorkMode()
-            openWorkDetail(workId: target.workId)
+            openWorkDetail(workId: targetWorkId)
+            if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
+                state.activeFullscreenSlotIndex = flowIdx
+            }
             revealVoiceModePeekIfActive()
             state.composerStatusNote = "Opened item #\(ordinal)"
             state.composerStatusExpiry = state.elapsedTime + 2.2
             state.markDirty()
-            return .openedWorkDetail(workId: target.workId, ordinal: ordinal)
+            return .openedWorkDetail(workId: targetWorkId, ordinal: ordinal)
 
         case .openProofOrDiff(let preferDiff):
-            guard let snap = state.effectiveFlowSnapshot else { return nil }
+            // Finding #11: If Voice Pulse just announced an explicit Pulse target and the user is NOT
+            // focused on a Work Detail or Work surface, defer overlapping "show proof" / "show the diff"
+            // to Voice Pulse so Ari opens the exact announced Pulse target instead of hijacking it.
+            if state.lastAnnouncedPulseItem != nil,
+               state.activeWorkDetailId == nil,
+               state.flowDisplayMode != .work {
+                return nil
+            }
+            guard let snap = state.effectiveFlowSnapshot else {
+                return VoicePulseCommand.parse(utterance) != nil
+                    ? nil
+                    : .unavailable(message: "There is no work item selected to inspect.")
+            }
             var targetItem: FlowWorkItemModel?
             if let activeId = state.activeWorkDetailId {
                 targetItem = state.findWorkItem(id: activeId, in: snap)
@@ -5705,11 +5882,21 @@ public final class WorkspaceController {
                 targetItem = state.findWorkItem(id: selectedId, in: snap)
             }
             if targetItem == nil, state.flowDisplayMode == .work || state.activeWorkDetailId != nil {
-                if let firstBrief = Self.resolvedWorkBriefItems(in: snap).first {
+                if let firstPinnedId = state.lastSpokenWorkBriefOrdinals[1] {
+                    targetItem = state.findWorkItem(id: firstPinnedId, in: snap)
+                }
+                if targetItem == nil, let firstBrief = Self.resolvedWorkBriefItems(in: snap).first {
                     targetItem = state.findWorkItem(id: firstBrief.workId, in: snap)
                 }
             }
-            guard let item = targetItem else { return nil }
+            guard let item = targetItem else {
+                // If an overlapping VoicePulseCommand exists (e.g. "show proof" while viewing Focus),
+                // let Voice Pulse handle it; otherwise consume cleanly as `.unavailable`.
+                if VoicePulseCommand.parse(utterance) != nil {
+                    return nil
+                }
+                return .unavailable(message: "Select a work item first to open its diff or proof.")
+            }
 
             let resolvedProof: FlowProofRefModel? = {
                 if preferDiff {
@@ -5736,7 +5923,9 @@ public final class WorkspaceController {
                 }
                 return nil
             }()
-            guard let proof = resolvedProof else { return nil }
+            guard let proof = resolvedProof else {
+                return .unavailable(message: "There is no diff or proof available for that item.")
+            }
             ensureFlowOpenInWorkMode()
             handle(action: .workSurfaceAction(.peekWorkProof(workId: item.id, proof: proof)))
             revealVoiceModePeekIfActive()
@@ -5744,20 +5933,13 @@ public final class WorkspaceController {
             return .peekedWorkProof(workId: item.id, proofKind: proof.kind)
 
         case .showWorkSurface:
+            closeFlowPeekedSlotIfOpen()
             ensureFlowOpenInWorkMode()
-            if let peeked = state.flowPeekedSlotKind, peeked != .flow, state.companionSlots.contains(peeked) {
-                let hadWeb = state.hasWebSlotOpen
-                state.companionSlots.removeAll { $0 == peeked }
-                state.flowPeekedSlotKind = nil
-                state.activeFullscreenSlotIndex = max(0, min(state.activeFullscreenSlotIndex, max(0, state.companionSlots.count - 1)))
-                if hadWeb != state.hasWebSlotOpen {
-                    state.onWebContentChanged?()
-                }
-                hostDelegate?.syncOSRLifecycle()
-                hostDelegate?.syncTerminalLifecycle()
-            }
             if state.activeWorkDetailId != nil {
                 closeWorkDetail()
+            }
+            if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
+                state.activeFullscreenSlotIndex = flowIdx
             }
             if let snap = state.effectiveFlowSnapshot {
                 let ids = state.navigableWorkIds(in: snap)
@@ -5773,8 +5955,14 @@ public final class WorkspaceController {
             return .showedWorkSurface
 
         case .closeWorkDetail:
-            guard state.activeWorkDetailId != nil else { return nil }
+            guard state.activeWorkDetailId != nil else {
+                return .unavailable(message: "No work detail is open right now.")
+            }
+            closeFlowPeekedSlotIfOpen()
             closeWorkDetail()
+            if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
+                state.activeFullscreenSlotIndex = flowIdx
+            }
             state.markDirty()
             return .closedWorkDetail
         }

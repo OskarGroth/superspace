@@ -1733,6 +1733,10 @@ export interface FlowDigest {
   verifiedWorkCount?: number;
   blockedWorkCount?: number;
   runningWorkCount?: number;
+  /** Exact unlinked/unrepresented counts so mixed tracked + unlinked flows never mask outstanding work. */
+  unlinkedReadyCount?: number;
+  unlinkedNeedsYouCount?: number;
+  unlinkedGoalsWaitingCount?: number;
 }
 
 export interface FlowSnapshot {

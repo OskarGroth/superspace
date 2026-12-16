@@ -518,4 +518,242 @@ final class LivingBriefAndAriVoiceTests: XCTestCase {
         }
         XCTAssertTrue(hasOpenWorkHit, "Expanded Catch-Up Brief card must expose a hit target opening WorkDetail for w-brief-1")
     }
+
+    // MARK: - 6. Codex Astra Audit Regressions (#1–#12)
+
+    func testAuditP1UnavailableNavigationTargetReturnsUnavailableInsteadOfNilAndNeverFallsThrough() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.voiceModeActive = true
+
+        let snap = FlowSnapshotModel(
+            generatedAt: 10_000_000,
+            workItems: [
+                makeWorkItem(id: "w-1", title: "Item 1", status: "blocked", derivedState: "blocked"),
+                makeWorkItem(id: "w-2", title: "Item 2", status: "review", derivedState: "review", verified: true),
+            ],
+            digest: FlowDigestModel(
+                workBriefItems: [
+                    FlowWorkBriefItemModel(ordinal: 1, workId: "w-1", status: "blocked", derivedState: "blocked", label: "Item 1"),
+                    FlowWorkBriefItemModel(ordinal: 2, workId: "w-2", status: "review", derivedState: "review", label: "Item 2", verified: true),
+                ],
+                reviewWorkCount: 1,
+                verifiedWorkCount: 1,
+                blockedWorkCount: 1
+            )
+        )
+        state.applyFlowSnapshot(snap)
+
+        // #1: Requesting item 5 from a 2-item brief MUST return .unavailable (never nil!) so AppWindow consumes it cleanly.
+        let outOfRange = controller.handleAriWorkVoiceNavigation("show #5")
+        XCTAssertEqual(outOfRange, .unavailable(message: "There are only two items in your brief."))
+        XCTAssertNil(state.activeWorkDetailId)
+
+        // #1: "close detail" when no WorkDetail is open returns .unavailable (never nil!)
+        XCTAssertEqual(
+            controller.handleAriWorkVoiceNavigation("close detail"),
+            .unavailable(message: "No work detail is open right now.")
+        )
+
+        // #9: Empty workItems MUST fail closed with .unavailable even if digest.workBriefItems has stale entries!
+        let staleDigestSnap = FlowSnapshotModel(
+            generatedAt: 10_000_100,
+            workItems: [],
+            digest: FlowDigestModel(
+                workBriefItems: [
+                    FlowWorkBriefItemModel(ordinal: 1, workId: "w-ghost", status: "review", derivedState: "review", label: "Gone item")
+                ]
+            )
+        )
+        state.applyFlowSnapshot(staleDigestSnap)
+        XCTAssertEqual(
+            controller.handleAriWorkVoiceNavigation("open the first one"),
+            .unavailable(message: "That item is no longer in your work list.")
+        )
+        XCTAssertNil(state.activeWorkDetailId)
+    }
+
+    func testAuditP1OpeningWorkByVoiceStopsAppWindowCaptureAndClosesPeekedProofWhenSwitchingOrdinals() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.voiceModeActive = true
+
+        // #2: Simulate active .appWindow screen capture in slot 1 (replaced when Flow opens by voice)
+        var stoppedCapture = false
+        state.onStopAppWindowCapture = { stoppedCapture = true }
+        state.companionSlots = [.terminal, .appWindow]
+        state.selectedAppWindowID = 4242
+
+        let work1 = makeWorkItem(
+            id: "w-1",
+            title: "First",
+            status: "review",
+            derivedState: "review",
+            verified: true,
+            sessionId: "sess-1",
+            hasUnlandedWorktree: true,
+            proofs: [FlowWorkProofModel(kind: "commits", label: "Branch", sessionId: "sess-1")]
+        )
+        let work2 = makeWorkItem(
+            id: "w-2",
+            title: "Second",
+            status: "review",
+            derivedState: "review",
+            verified: true,
+            sessionId: "sess-2"
+        )
+        let snap = FlowSnapshotModel(
+            generatedAt: 10_000_000,
+            workItems: [work1, work2],
+            digest: FlowDigestModel(
+                workBriefItems: [
+                    FlowWorkBriefItemModel(ordinal: 1, workId: "w-1", status: "review", derivedState: "review", label: "First", verified: true, hasUnlandedWorktree: true, sessionId: "sess-1"),
+                    FlowWorkBriefItemModel(ordinal: 2, workId: "w-2", status: "review", derivedState: "review", label: "Second", verified: true, sessionId: "sess-2"),
+                ]
+            )
+        )
+        state.applyFlowSnapshot(snap)
+
+        XCTAssertEqual(controller.handleAriWorkVoiceNavigation("open the first one"), .openedWorkDetail(workId: "w-1", ordinal: 1))
+        XCTAssertTrue(stoppedCapture, "Opening Flow/Work by voice MUST stop active .appWindow capture when replaced")
+        XCTAssertNil(state.selectedAppWindowID)
+        XCTAssertTrue(state.companionSlots.contains(.flow))
+
+        // #10: Peek diff on #1, then open #2 -> MUST close peeked .diffs slot and focus .flow!
+        XCTAssertEqual(controller.handleAriWorkVoiceNavigation("open the diff"), .peekedWorkProof(workId: "w-1", proofKind: .branchDiffs))
+        XCTAssertTrue(state.companionSlots.contains(.diffs))
+        XCTAssertEqual(state.flowPeekedSlotKind, .diffs)
+
+        XCTAssertEqual(controller.handleAriWorkVoiceNavigation("open the second one"), .openedWorkDetail(workId: "w-2", ordinal: 2))
+        XCTAssertNil(state.flowPeekedSlotKind, "Opening another ordinal must close prior peeked proof slot")
+        XCTAssertFalse(state.companionSlots.contains(.diffs), "Prior peeked diff slot must be removed when switching ordinals")
+        XCTAssertEqual(state.activeFullscreenSlotIndex, state.companionSlots.firstIndex(of: .flow))
+        XCTAssertEqual(state.activeWorkDetailId, "w-2")
+    }
+
+    func testAuditP1PendingAuditNotVerifiedAndP2MixedUnlinkedReadySnoozedRunningAndAccurateItemPhrasing() {
+        let now: Double = 20_000_000
+        let snap = FlowSnapshotModel(
+            generatedAt: now,
+            decisions: [
+                FlowItemModel(
+                    id: "req:s-q:1",
+                    kind: .question,
+                    sessionId: "s-q",
+                    sessionTitle: "Unlinked Q",
+                    projectName: "superspace",
+                    revision: "1",
+                    title: "Question",
+                    summary: "Pick an approach",
+                    createdAt: now - 1_000
+                )
+            ],
+            streams: [
+                FlowStreamModel(
+                    sessionId: "s-ready",
+                    title: "Unlinked ready stream",
+                    projectName: "superspace",
+                    state: .ready,
+                    summary: "Finished"
+                )
+            ],
+            workingCount: 2,
+            needsYouCount: 1,
+            workItems: [
+                // #3: Passing command check while audit is pending (`verified == false`) MUST NOT be treated as verified
+                makeWorkItem(id: "w-unverified", title: "Audit pending", status: "review", derivedState: "review", verified: false, goalCheckPassed: true),
+                makeWorkItem(id: "w-run-1", title: "Live running", status: "active", derivedState: "working", working: true),
+                // #6: Snoozed running work MUST NOT be announced as running
+                makeWorkItem(id: "w-run-snoozed", title: "Snoozed running", status: "active", derivedState: "working", working: true, snoozedUntil: now + 60_000),
+            ],
+            runningWorkCount: 2
+        )
+
+        let brief = WorkspaceController.composeTrustedSpokenCatchUpBrief(snapshot: snap)
+        XCTAssertFalse(brief.contains("All clear"))
+        XCTAssertFalse(brief.contains("passing checks"), "Pending audit with verified == false must never announce passing checks")
+        XCTAssertFalse(brief.contains("verified"), "Pending audit with verified == false must never announce verified")
+        XCTAssertFalse(brief.contains("approval"), "Unlinked questions/holds must not be mislabeled as approvals")
+        XCTAssertTrue(brief.contains("One item is ready to review"))
+        XCTAssertTrue(brief.contains("one item needs your input"))
+        XCTAssertTrue(brief.contains("one workstream is ready to review"))
+        XCTAssertTrue(brief.contains("one is running in the background"))
+    }
+
+    func testAuditP2PinnedOrdinalsVoicePulseShowProofDeferralAndCatchMeUpWorkGrounding() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.voiceModeActive = true
+        state.flowDisplayMode = .focus
+
+        let focusProof = FlowProofRefModel(kind: .artifact, label: "Focus proof", sessionId: "s-focus", artifactId: "art-focus", artifactKind: "surface")
+        let focusItem = FlowItemModel(
+            id: "dec:art-1",
+            kind: .decision,
+            sessionId: "s-focus",
+            sessionTitle: "Focus decision",
+            projectName: "superspace",
+            revision: "1",
+            title: "Choose strategy",
+            summary: "Pick one",
+            createdAt: 9_000_000,
+            proof: focusProof
+        )
+        let w1 = makeWorkItem(id: "w-1", title: "Standalone blocked work", status: "blocked", derivedState: "blocked", updatedAt: 9_500_000)
+        let w2 = makeWorkItem(id: "w-2", title: "Second work", status: "review", derivedState: "review", verified: true, updatedAt: 9_000_000)
+
+        let initialSnap = FlowSnapshotModel(
+            generatedAt: 10_000_000,
+            focus: focusItem,
+            decisions: [focusItem],
+            workItems: [w1, w2],
+            digest: FlowDigestModel(
+                workBriefItems: [
+                    FlowWorkBriefItemModel(ordinal: 1, workId: "w-1", status: "blocked", derivedState: "blocked", label: "Standalone blocked work"),
+                    FlowWorkBriefItemModel(ordinal: 2, workId: "w-2", status: "review", derivedState: "review", label: "Second work", verified: true),
+                ],
+                reviewWorkCount: 1,
+                verifiedWorkCount: 1,
+                blockedWorkCount: 1
+            )
+        )
+        state.applyFlowSnapshot(initialSnap)
+
+        // #12: "Catch me up" via handleVoicePulseCommand(.briefMe) speaks Work-grounded brief (never "All clear")
+        // AND pins lastSpokenWorkBriefOrdinals!
+        var spoken: String?
+        state.onSpeakVoicePulse = { spoken = $0 }
+        XCTAssertTrue(controller.handleVoicePulseCommand(.briefMe))
+        XCTAssertNotNil(spoken)
+        XCTAssertFalse(spoken?.contains("All clear") == true)
+        XCTAssertTrue(spoken?.contains("blocked waiting on your input") == true)
+        XCTAssertEqual(state.lastSpokenWorkBriefOrdinals, [1: "w-1", 2: "w-2"])
+
+        // #11: Because Voice Pulse just announced `focusItem` and user is NOT on Work Detail or Work surface,
+        // "show proof" MUST defer (return nil) so Voice Pulse opens `focusItem.proof` without hijacking!
+        XCTAssertNil(controller.handleAriWorkVoiceNavigation("show proof"))
+
+        // #9: Background refresh reorders brief items ([w-3, w-1, w-2]), yet "open the second one"
+        // MUST still resolve the pinned spoken #2 (`w-2`) rather than silently shifting to `w-1`!
+        let w3 = makeWorkItem(id: "w-3", title: "New urgent work", status: "blocked", derivedState: "blocked", updatedAt: 10_000_500)
+        let refreshedSnap = FlowSnapshotModel(
+            generatedAt: 10_000_600,
+            focus: focusItem,
+            decisions: [focusItem],
+            workItems: [w3, w1, w2],
+            digest: FlowDigestModel(
+                workBriefItems: [
+                    FlowWorkBriefItemModel(ordinal: 1, workId: "w-3", status: "blocked", derivedState: "blocked", label: "New urgent work"),
+                    FlowWorkBriefItemModel(ordinal: 2, workId: "w-1", status: "blocked", derivedState: "blocked", label: "Standalone blocked work"),
+                    FlowWorkBriefItemModel(ordinal: 3, workId: "w-2", status: "review", derivedState: "review", label: "Second work", verified: true),
+                ]
+            )
+        )
+        state.applyFlowSnapshot(refreshedSnap)
+        XCTAssertEqual(
+            controller.handleAriWorkVoiceNavigation("open the second one"),
+            .openedWorkDetail(workId: "w-2", ordinal: 2),
+            "Ordinal follow-up must honor pinned spoken brief ordinals across background snapshot refreshes"
+        )
+    }
 }

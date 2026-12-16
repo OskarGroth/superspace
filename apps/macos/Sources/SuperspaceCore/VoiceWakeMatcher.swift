@@ -879,11 +879,16 @@ public enum AriWorkNavigationIntent: Equatable, Sendable {
 }
 
 /// Strictly read-only UI navigation outcomes returned by `WorkspaceController.handleAriWorkVoiceNavigation(_:)`.
+/// Returns `nil` ONLY when the utterance is unmatched (or rejected by the mutating/approval denylist)
+/// so normal voice handling proceeds; returns `.unavailable(message:)` when a recognized navigation
+/// command targets a missing/empty item so the utterance is consumed cleanly without ever falling
+/// through to an agent prompt or pending approval denial.
 public enum AriWorkNavigationOutcome: Equatable, Sendable {
     case openedWorkDetail(workId: String, ordinal: Int)
     case peekedWorkProof(workId: String, proofKind: FlowProofKind)
     case showedWorkSurface
     case closedWorkDetail
+    case unavailable(message: String)
 }
 
 /// Deterministic, strictly read-only voice navigation parser for Ari catch-up follow-ups over `work_items`.

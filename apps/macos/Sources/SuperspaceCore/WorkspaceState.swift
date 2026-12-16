@@ -6577,6 +6577,10 @@ public final class WorkspaceState: @unchecked Sendable {
     /// (`show proof`, `snooze`, `open thread`) bind strictly to what Ari announced and never silently retarget!
     public var lastAnnouncedPulseItem: (id: String, sessionId: String, revision: String, proof: FlowProofRefModel?)? = nil
 
+    /// Pinned 1-based ordinal -> `workId` map captured when Ari speaks a Catch-Up Brief so follow-up
+    /// ordinal commands (`"open the second one"`) stay bound to the spoken brief even across background refreshes.
+    public var lastSpokenWorkBriefOrdinals: [Int: String] = [:]
+
     /// Dedicated focus-only callback for focusing a running macOS app window WITHOUT starting screen capture.
     public var onFocusAppWindowOnly: ((UInt32) -> Void)?
 

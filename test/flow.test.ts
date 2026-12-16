@@ -1651,4 +1651,156 @@ describe('Wave 3: Canonical Work-grounded Living Brief digest, sanitization, and
     expect(adversarial.digest?.spokenBrief).toBe(benign.digest?.spokenBrief);
     expect(adversarial.digest?.spokenBrief).not.toMatch(/approve|allow|ignore|deploy|rm -rf/i);
   });
+
+  it('fixes Codex Astra audit findings #3–#8: pending audit not verified, mixed unlinked ready outcomes, exact set dedupe, snoozed running exclusion, accurate item phrasing, and live working precedence', () => {
+    const now = 30_000_000;
+
+    // #3: Passing command check with pending independent audit (`verified === false`) MUST NOT be counted as verified!
+    const sPendingAudit = makeSession('s-pend-aud', { status: 'idle', lastActivity: now - 2_000 });
+    const gPendingAudit = makeGoal('g-pend-aud', {
+      sessionId: 's-pend-aud',
+      workId: 'w-pend-aud',
+      status: 'verifying',
+      checkCommand: 'npm test',
+      verifyBackend: 'codex',
+      lastCheck: {
+        command: 'npm test',
+        exitCode: 0,
+        passed: true,
+        timedOut: false,
+        diffDigest: 'sha-pend',
+        outputTail: 'ok',
+        ranAt: now - 2_000,
+        durationMs: 400,
+      },
+      audits: [], // No approved audit yet -> isGoalVerified === false!
+    });
+    const wPendingAudit = makeWork('w-pend-aud', {
+      title: 'Awaiting blind audit',
+      status: 'review',
+      delegateThread: 's-pend-aud',
+      updatedAt: now - 2_000,
+    });
+    const snapPendingAudit = deriveFlow({
+      sessions: [sPendingAudit],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [gPendingAudit],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [wPendingAudit],
+    });
+    expect(snapPendingAudit.workItems?.[0]?.verified).toBe(false);
+    expect(snapPendingAudit.digest?.reviewWorkCount).toBe(1);
+    expect(snapPendingAudit.digest?.verifiedWorkCount).toBe(0);
+    expect(snapPendingAudit.digest?.spokenBrief).toBe('One item is ready to review. Review details on screen when ready.');
+    expect(snapPendingAudit.digest?.spokenBrief).not.toContain('passing checks');
+    expect(snapPendingAudit.digest?.spokenBrief).not.toContain('verified');
+
+    // #4 + #6: Mixed tracked running work + unlinked ready stream MUST NOT say "All clear",
+    // and snoozed running work MUST NOT be counted in `digest.runningWorkCount`.
+    const sTrackedRun = makeSession('s-tr-run', { status: 'working', lastActivity: now - 1_000 });
+    const sSnoozedRun = makeSession('s-sn-run', { status: 'working', lastActivity: now - 1_000 });
+    const sUnlinkedReady = makeSession('s-unlinked-ready', {
+      status: 'idle',
+      outcome: 'Finished unlinked task',
+      lastActivity: now - 5_000,
+    });
+    const wTrackedRun = makeWork('w-tr-run', {
+      title: 'Active tracked work',
+      status: 'active',
+      delegateThread: 's-tr-run',
+      updatedAt: now - 1_000,
+    });
+    const wSnoozedRun = makeWork('w-sn-run', {
+      title: 'Snoozed running work',
+      status: 'active',
+      revision: 2,
+      delegateThread: 's-sn-run',
+      updatedAt: now - 1_000,
+    });
+    const snapMixed = deriveFlow({
+      sessions: [sTrackedRun, sSnoozedRun, sUnlinkedReady],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [{ itemId: 'work:w-sn-run', revision: '2', snoozedUntil: now + 60_000, createdAt: now - 500 }],
+      now,
+      workItems: [wTrackedRun, wSnoozedRun],
+    });
+    expect(snapMixed.digest?.runningWorkCount).toBe(1); // wSnoozedRun excluded!
+    expect(snapMixed.digest?.unlinkedReadyCount).toBe(1);
+    expect(snapMixed.digest?.spokenBrief).not.toContain('All clear');
+    expect(snapMixed.digest?.spokenBrief).toContain('One workstream is ready to review');
+    expect(snapMixed.digest?.spokenBrief).toContain('one is running in the background');
+
+    // #5 + #7: Snoozed linked work item with pending request MUST NOT mask an unrelated unsnoozed question,
+    // and unlinked question/hold MUST say "item needs your input" (NOT "approval needs your input").
+    const sLinkedMulti = makeSession('s-linked-multi', { status: 'waiting', lastActivity: now - 2_000 });
+    const sUnlinkedQuestion = makeSession('s-unlinked-q', { status: 'waiting', lastActivity: now - 1_000 });
+    const wLinkedMulti = makeWork('w-linked-multi', {
+      title: 'Linked blocked work',
+      status: 'active',
+      delegateThread: 's-linked-multi',
+      updatedAt: now - 2_000,
+    });
+    const snapExactDedupe = deriveFlow({
+      sessions: [sLinkedMulti, sUnlinkedQuestion],
+      pendingBySession: new Map([
+        [
+          's-linked-multi',
+          [
+            { requestId: 'req-a', kind: 'permission', toolName: 'Bash', title: 'Run A', input: {}, since: now - 4_000 },
+            { requestId: 'req-b', kind: 'permission', toolName: 'Bash', title: 'Run B', input: {}, since: now - 3_000 },
+          ],
+        ],
+        [
+          's-unlinked-q',
+          [{ requestId: 'req-q', kind: 'question', toolName: 'AskUserQuestion', title: 'Pick mode', input: {}, since: now - 1_000 }],
+        ],
+      ]),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      // Snooze the two linked requests on s-linked-multi so only s-unlinked-q is unsnoozed in decisions!
+      snoozes: [
+        { itemId: 'req:s-linked-multi:req-a', revision: String(now - 4_000), snoozedUntil: now + 60_000, createdAt: now - 100 },
+        { itemId: 'req:s-linked-multi:req-b', revision: String(now - 3_000), snoozedUntil: now + 60_000, createdAt: now - 100 },
+      ],
+      now,
+      workItems: [wLinkedMulti],
+    });
+    expect(snapExactDedupe.digest?.unlinkedNeedsYouCount).toBe(1);
+    expect(snapExactDedupe.digest?.spokenBrief).toContain('one item needs your input');
+    expect(snapExactDedupe.digest?.spokenBrief).not.toContain('approval needs');
+
+    // #8: Stored `review` status with live `working: true` shows running summary rather than "Ready to review"
+    const sLiveReview = makeSession('s-live-rev', { status: 'working', lastActivity: now - 1_000 });
+    const wLiveReview = makeWork('w-live-rev', {
+      title: 'Re-running review item',
+      status: 'review',
+      delegateThread: 's-live-rev',
+      updatedAt: now - 1_000,
+    });
+    const snapLiveRev = deriveFlow({
+      sessions: [sLiveReview],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [wLiveReview],
+    });
+    expect(snapLiveRev.digest?.reviewWorkCount).toBe(0);
+    expect(snapLiveRev.digest?.runningWorkCount).toBe(1);
+    expect(snapLiveRev.digest?.workBriefItems?.[0]?.derivedState).toBe('working');
+    expect(snapLiveRev.digest?.highlights.find((h) => h.workId === 'w-live-rev')?.summary).not.toContain('Ready to review');
+  });
 });

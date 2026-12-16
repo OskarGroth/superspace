@@ -168,13 +168,13 @@ function workBriefSummaryForStatus(w: FlowWorkItem): string {
   ) {
     return 'Blocked waiting on input';
   }
+  if (w.derivedState === 'working' || w.working) return 'Running in the background';
   if (w.derivedState === 'review' || w.status === 'review') {
     if (w.verified && w.hasUnlandedWorktree) return 'Verified · unlanded branch';
     if (w.verified) return 'Verified · ready to review';
     if (w.hasUnlandedWorktree) return 'Ready to review · unlanded branch';
     return 'Ready to review';
   }
-  if (w.working) return 'Running in the background';
   if (w.status === 'active') return 'In progress';
   if (w.status === 'done') return 'Recently shipped';
   return 'Work update';
@@ -1464,8 +1464,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   let reviewWorkCount = 0;
   let verifiedWorkCount = 0;
   let blockedWorkCount = 0;
-  let linkedNeedsYouCount = 0;
-  let linkedWaitingGoalCount = 0;
+  let digestRunningWorkCount = 0;
+  const blockedWorkIds = new Set<string>();
+  const representedWorkIds = new Set<string>();
 
   interface RankedWorkBriefCandidate {
     tier: number;
@@ -1483,19 +1484,19 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const isWaitingGoal =
       w.status !== 'done' &&
       (w.goalStatus === 'needs_human' || w.goalStatus === 'exhausted' || w.goalStatus === 'paused');
-    const isMetGoal = w.status !== 'done' && w.goalStatus === 'met';
     const isNeedsYou = w.derivedState === 'needs_you' || w.needsYouCount > 0;
     const isBlocked = w.derivedState === 'blocked' || w.status === 'blocked' || isWaitingGoal;
-    const isRunning = w.working || w.subItems.some((sub) => sub.working);
+    const isRunning = w.status !== 'done' && (w.working || w.subItems.some((sub) => sub.working));
     const isReview = w.status !== 'done' && !w.working && (w.derivedState === 'review' || w.status === 'review');
-    const isVerifiedWin = w.verified === true || w.goalCheckPassed === true;
+    // Trust ONLY canonical host `verified === true` (never a passing command check while an audit is pending).
+    const isVerifiedWin = w.verified === true;
     const isRecentShipped =
       w.status === 'done' && w.shippedAt !== undefined && now - w.shippedAt <= GOAL_MET_WINDOW_MS;
 
     if (isNeedsYou) {
       blockedWorkCount += 1;
-      linkedNeedsYouCount += Math.max(1, w.needsYouCount);
-      if (isWaitingGoal || isMetGoal) linkedWaitingGoalCount += 1;
+      blockedWorkIds.add(w.id);
+      representedWorkIds.add(w.id);
       workBriefCandidates.push({
         tier: 0,
         hasUnlanded: Boolean(w.hasUnlandedWorktree),
@@ -1504,7 +1505,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       });
     } else if (isBlocked) {
       blockedWorkCount += 1;
-      if (isWaitingGoal || isMetGoal) linkedWaitingGoalCount += 1;
+      blockedWorkIds.add(w.id);
+      representedWorkIds.add(w.id);
       workBriefCandidates.push({
         tier: 1,
         hasUnlanded: Boolean(w.hasUnlandedWorktree),
@@ -1513,8 +1515,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       });
     } else if (isReview) {
       reviewWorkCount += 1;
+      representedWorkIds.add(w.id);
       if (isVerifiedWin) verifiedWorkCount += 1;
-      if (isWaitingGoal || isMetGoal) linkedWaitingGoalCount += 1;
       workBriefCandidates.push({
         tier: isVerifiedWin ? 2 : 3,
         hasUnlanded: Boolean(w.hasUnlandedWorktree),
@@ -1522,6 +1524,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (isRunning) {
+      digestRunningWorkCount += 1;
       workBriefCandidates.push({
         tier: 4,
         hasUnlanded: Boolean(w.hasUnlandedWorktree),
@@ -1676,8 +1679,24 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     });
   }
 
-  const unlinkedNeedsYouCount = Math.max(0, needsYouCount - linkedNeedsYouCount);
-  const unlinkedGoalsWaitingCount = Math.max(0, goalsWaitingCount - linkedWaitingGoalCount);
+  // Exact set-based dedupe so snoozed/completed/multi-pending items never mask unrelated unsnoozed items.
+  let unlinkedNeedsYouCount = 0;
+  let unlinkedGoalsWaitingCount = 0;
+  for (const item of decisions) {
+    if (isRuntimeNeedsYouKind(item.kind)) {
+      if (!item.workId || !blockedWorkIds.has(item.workId)) {
+        unlinkedNeedsYouCount += 1;
+      }
+    } else if (item.kind === 'goal') {
+      if (!item.workId || !representedWorkIds.has(item.workId)) {
+        unlinkedGoalsWaitingCount += 1;
+      }
+    }
+  }
+  const unlinkedReadyCount = streams.filter(
+    (st) => st.state === 'ready' && (!st.workId || !representedWorkIds.has(st.workId)),
+  ).length;
+
   const spokenBrief = buildSpokenDigestBrief({
     needsYouCount,
     unlinkedNeedsYouCount,
@@ -1685,11 +1704,12 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     unlinkedGoalsWaitingCount,
     openDecisionCount,
     readyCount,
+    unlinkedReadyCount,
     workingCount,
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
-    runningWorkCount,
+    runningWorkCount: digestRunningWorkCount,
   });
 
   const digest: FlowDigest = {
@@ -1701,7 +1721,10 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
-    runningWorkCount,
+    runningWorkCount: digestRunningWorkCount,
+    unlinkedReadyCount,
+    unlinkedNeedsYouCount,
+    unlinkedGoalsWaitingCount,
   };
 
   return {
@@ -1736,6 +1759,7 @@ function buildSpokenDigestBrief(opts: {
   unlinkedGoalsWaitingCount: number;
   openDecisionCount: number;
   readyCount: number;
+  unlinkedReadyCount: number;
   workingCount: number;
   reviewWorkCount: number;
   verifiedWorkCount: number;
@@ -1749,6 +1773,7 @@ function buildSpokenDigestBrief(opts: {
     unlinkedGoalsWaitingCount,
     openDecisionCount,
     readyCount,
+    unlinkedReadyCount,
     workingCount,
     reviewWorkCount,
     verifiedWorkCount,
@@ -1763,7 +1788,8 @@ function buildSpokenDigestBrief(opts: {
       blockedWorkCount === 0 &&
       unlinkedNeedsYouCount === 0 &&
       openDecisionCount === 0 &&
-      unlinkedGoalsWaitingCount === 0
+      unlinkedGoalsWaitingCount === 0 &&
+      unlinkedReadyCount === 0
     ) {
       if (runningWorkCount > 0) {
         return cleanText(
@@ -1792,7 +1818,7 @@ function buildSpokenDigestBrief(opts: {
     }
     if (unlinkedNeedsYouCount > 0) {
       clauses.push(
-        `${spokenNumberEn(unlinkedNeedsYouCount)} ${unlinkedNeedsYouCount === 1 ? 'approval needs' : 'approvals need'} your input`,
+        `${spokenNumberEn(unlinkedNeedsYouCount)} ${unlinkedNeedsYouCount === 1 ? 'item needs' : 'items need'} your input`,
       );
     }
     if (unlinkedGoalsWaitingCount > 0) {
@@ -1803,6 +1829,11 @@ function buildSpokenDigestBrief(opts: {
     if (openDecisionCount > 0) {
       clauses.push(
         `${spokenNumberEn(openDecisionCount)} open ${openDecisionCount === 1 ? 'decision' : 'decisions'}`,
+      );
+    }
+    if (unlinkedReadyCount > 0) {
+      clauses.push(
+        `${spokenNumberEn(unlinkedReadyCount)} ${unlinkedReadyCount === 1 ? 'workstream is' : 'workstreams are'} ready to review`,
       );
     }
     if (runningWorkCount > 0) {

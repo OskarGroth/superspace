@@ -986,6 +986,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.reviewForwardClientIdByOpKey.removeAll()
             s.pendingPeekOffer = nil
             s.lastAnnouncedPulseItem = nil
+            s.lastSpokenWorkBriefOrdinals = [:]
             s.withdrawnBannerItem = nil
             s.simGrants = []
             s.selectedSimulatorUDID = nil

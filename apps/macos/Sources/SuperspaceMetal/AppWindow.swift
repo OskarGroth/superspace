@@ -6943,10 +6943,24 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Safe read-only Ari Work Brief voice navigation ("show me the first one", "open the diff", "back to work").
         // HARD SECURITY INVARIANT: Strictly read-only UI navigation — NEVER approves, lands, launches, or mutates state.
-        if state.voiceModeActive, controller.handleAriWorkVoiceNavigation(trimmed) != nil {
+        // Recognized navigation commands whose target is unavailable return `.unavailable(message)` and are consumed
+        // cleanly here so they NEVER fall through to send an agent prompt or deny a pending approval!
+        if state.voiceModeActive, let navOutcome = controller.handleAriWorkVoiceNavigation(trimmed) {
             voiceOutput.stop(fadeMs: 20)
-            if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
-                scheduleVoiceModeAutoResume(delay: 0.25)
+            switch navOutcome {
+            case .unavailable(let message):
+                state.voiceModeLastSpokenText = message
+                state.composerStatusNote = message
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                if let speak = state.onSpeakVoicePulse {
+                    speak(message)
+                } else {
+                    state.onTriggerVoicePulse?(message)
+                }
+            case .openedWorkDetail, .peekedWorkProof, .showedWorkSurface, .closedWorkDetail:
+                if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
+                    scheduleVoiceModeAutoResume(delay: 0.25)
+                }
             }
             requestRender()
             return

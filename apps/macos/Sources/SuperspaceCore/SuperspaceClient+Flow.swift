@@ -880,6 +880,9 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
     public let verifiedWorkCount: Int?
     public let blockedWorkCount: Int?
     public let runningWorkCount: Int?
+    public let unlinkedReadyCount: Int?
+    public let unlinkedNeedsYouCount: Int?
+    public let unlinkedGoalsWaitingCount: Int?
 
     public init(
         readyCount: Int = 0,
@@ -890,7 +893,10 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
         reviewWorkCount: Int? = nil,
         verifiedWorkCount: Int? = nil,
         blockedWorkCount: Int? = nil,
-        runningWorkCount: Int? = nil
+        runningWorkCount: Int? = nil,
+        unlinkedReadyCount: Int? = nil,
+        unlinkedNeedsYouCount: Int? = nil,
+        unlinkedGoalsWaitingCount: Int? = nil
     ) {
         self.readyCount = readyCount
         self.distinctProjects = distinctProjects
@@ -901,11 +907,15 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
         self.verifiedWorkCount = verifiedWorkCount
         self.blockedWorkCount = blockedWorkCount
         self.runningWorkCount = runningWorkCount
+        self.unlinkedReadyCount = unlinkedReadyCount
+        self.unlinkedNeedsYouCount = unlinkedNeedsYouCount
+        self.unlinkedGoalsWaitingCount = unlinkedGoalsWaitingCount
     }
 
     private enum CodingKeys: String, CodingKey {
         case readyCount, distinctProjects, highlights, spokenBrief
         case workBriefItems, reviewWorkCount, verifiedWorkCount, blockedWorkCount, runningWorkCount
+        case unlinkedReadyCount, unlinkedNeedsYouCount, unlinkedGoalsWaitingCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -919,6 +929,9 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
         self.verifiedWorkCount = try c.decodeIfPresent(Int.self, forKey: .verifiedWorkCount)
         self.blockedWorkCount = try c.decodeIfPresent(Int.self, forKey: .blockedWorkCount)
         self.runningWorkCount = try c.decodeIfPresent(Int.self, forKey: .runningWorkCount)
+        self.unlinkedReadyCount = try c.decodeIfPresent(Int.self, forKey: .unlinkedReadyCount)
+        self.unlinkedNeedsYouCount = try c.decodeIfPresent(Int.self, forKey: .unlinkedNeedsYouCount)
+        self.unlinkedGoalsWaitingCount = try c.decodeIfPresent(Int.self, forKey: .unlinkedGoalsWaitingCount)
     }
 }
 

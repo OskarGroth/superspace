@@ -1801,9 +1801,10 @@ public enum FlowSurfaceView {
                     )
                 }
 
-                // Semantic dot: amber strictly for needs_you, green for verified review, neutral muted otherwise
+                // Semantic dot: amber strictly for needs_you, muted for live working, green for verified review, neutral otherwise
                 let dotColor: SIMD4<Float> = {
                     if item.derivedState == "needs_you" { return pal.warnAmber }
+                    if item.derivedState == "working" { return pal.textMuted }
                     if (item.derivedState == "review" || item.status == "review") && item.verified == true { return pal.goodGreen }
                     if item.derivedState == "blocked" || item.status == "blocked" { return pal.textSecondary }
                     return pal.textMuted
@@ -1844,6 +1845,7 @@ public enum FlowSurfaceView {
 
                 let subText: String = {
                     if item.derivedState == "needs_you" { return "Needs your input" }
+                    if item.derivedState == "working" { return "Running in background" }
                     if item.derivedState == "blocked" || item.status == "blocked" { return "Blocked · waiting on input" }
                     if item.derivedState == "review" || item.status == "review" {
                         if item.verified == true && item.hasUnlandedWorktree == true { return "Verified · unlanded branch" }
@@ -1851,7 +1853,6 @@ public enum FlowSurfaceView {
                         if item.hasUnlandedWorktree == true { return "Ready to review · unlanded branch" }
                         return "Ready to review"
                     }
-                    if item.derivedState == "working" { return "Running in background" }
                     if item.status == "done" { return "Recently shipped" }
                     return "In progress"
                 }()

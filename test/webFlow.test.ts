@@ -125,6 +125,9 @@ function makeSnapshot(overrides: Partial<FlowSnapshot> = {}): FlowSnapshot {
     workingCount: overrides.workingCount ?? 0,
     needsYouCount,
     openDecisionCount,
+    ...(overrides.goalsWaitingCount !== undefined ? { goalsWaitingCount: overrides.goalsWaitingCount } : {}),
+    ...(overrides.workItems !== undefined ? { workItems: overrides.workItems } : {}),
+    ...(overrides.runningWorkCount !== undefined ? { runningWorkCount: overrides.runningWorkCount } : {}),
     ...(overrides.digest !== undefined ? { digest: overrides.digest } : {}),
   };
 }
@@ -1663,5 +1666,57 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
     expect(flowTsx).toContain('getCatchUpWorkBriefItems');
     expect(flowTsx).toContain('openWorkDetailInFlow(item.workId)');
     expect(flowTsx).toContain('formatWorkBriefStatus(item)');
+
+    // Audit regressions #3, #4, #6, #7, #8 on web:
+    // #8: Live `working` takes precedence over stored `review` status
+    expect(
+      formatWorkBriefStatus({
+        ordinal: 1,
+        workId: 'w-live',
+        status: 'review',
+        derivedState: 'working',
+        label: 'Re-running',
+        projectName: 'superspace',
+        verified: true,
+      }),
+    ).toBe('Running in background');
+
+    // #3 + #4 + #6 + #7: passing check with verified:false not verified, unlinked ready preserved,
+    // snoozed running excluded, and unlinked question says "item needs your input" (not "approval").
+    const auditSnap = makeSnapshot({
+      generatedAt: now,
+      needsYouCount: 1,
+      runningWorkCount: 2, // includes snoozed running item on raw snapshot
+      decisions: [
+        makeItem({ id: 'req:s-q:1', kind: 'question', sessionId: 's-q', title: 'Question' }),
+      ],
+      streams: [
+        makeStream({ sessionId: 's-ready-unlinked', state: 'ready', projectName: 'superspace' }),
+      ],
+      workItems: [
+        makeWorkItem('w-unverified', {
+          status: 'review',
+          derivedState: 'review',
+          verified: false,
+          goalCheckPassed: true,
+        }),
+        makeWorkItem('w-run-live', { status: 'active', derivedState: 'working', working: true }),
+        makeWorkItem('w-run-snoozed', {
+          status: 'active',
+          derivedState: 'working',
+          working: true,
+          snoozedUntil: now + 60_000,
+        }),
+      ],
+    });
+    const auditBrief = composeTrustedCatchUpBrief(auditSnap);
+    expect(auditBrief).not.toContain('All clear');
+    expect(auditBrief).not.toContain('passing checks');
+    expect(auditBrief).not.toContain('verified');
+    expect(auditBrief).not.toContain('approval');
+    expect(auditBrief).toContain('One item is ready to review');
+    expect(auditBrief).toContain('one item needs your input');
+    expect(auditBrief).toContain('one workstream is ready to review');
+    expect(auditBrief).toContain('one is running in the background');
   });
 });
