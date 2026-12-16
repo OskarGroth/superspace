@@ -86,9 +86,35 @@ extension WorkspaceController {
         state.markDirty()
     }
 
-    /// Toggles collapsing unchanged (` `) context lines inside diff hunks.
+    /// Toggles collapsing unchanged (` `) context lines inside diff hunks, clearing any active diff
+    /// text selection spanning collapsed context and re-anchoring scroll cleanly to the active hunk.
     public func toggleDiffCollapseUnchanged() {
         state.diffCollapseUnchanged.toggle()
+        if selection.activeSurface == "diff" {
+            selection.clearSelection()
+        }
+        if let changes = state.resolvedSessionChanges() {
+            let ordered = state.cachedDiffGuidance(for: changes).orderedFiles
+            let selectedPath = state.selectedDiffFilePath ?? ordered.first?.path
+            if let file = selectedPath.flatMap({ sel in ordered.first(where: { $0.path == sel }) }) ?? ordered.first {
+                let targetY: Double
+                if !file.hunks.isEmpty && state.activeDiffHunkIndex > 0 {
+                    let clampedHunk = max(0, min(state.activeDiffHunkIndex, file.hunks.count - 1))
+                    targetY = Double(DiffsView.hunkContentOffsetY(
+                        in: file,
+                        hunkIndex: clampedHunk,
+                        collapseUnchanged: state.diffCollapseUnchanged
+                    ))
+                } else {
+                    targetY = 0
+                }
+                state.diffScrollSpring.snap(to: targetY)
+                state.diffScrollY = targetY
+            } else {
+                state.diffScrollSpring.snap(to: 0)
+                state.diffScrollY = 0
+            }
+        }
         if state.companionSlots.contains(.diffs) {
             setFocus(.diffs)
         }

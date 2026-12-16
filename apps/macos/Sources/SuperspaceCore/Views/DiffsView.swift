@@ -80,16 +80,24 @@ public enum DiffsView {
         return false
     }
 
+    /// Adaptive file header height: single crisp 26pt row on desktop widths (`>= 420pt`),
+    /// wrapping the action strip cleanly onto a second row (`50pt`) on narrow (`< 420pt`) splits
+    /// so `Mention in chat`, `Copy path`, and `Mark reviewed` remain visible & clickable at 320pt.
+    public static func fileHeaderHeight(forInnerWidth innerW: Float) -> Float {
+        innerW < 420 ? 50.0 : fileHeaderHeightPt
+    }
+
     /// Returns the exact scroll-body Y offset for `hunkIndex` inside `file` so `]` / `[`
     /// hunk stepping lands the hunk header directly at the top of the diff viewport.
     public static func hunkContentOffsetY(
         in file: ChangedFileModel,
         hunkIndex: Int,
-        collapseUnchanged: Bool = false
+        collapseUnchanged: Bool = false,
+        fileHeaderHeight: Float = fileHeaderHeightPt
     ) -> Float {
         guard !file.hunks.isEmpty else { return 0 }
         let targetIdx = max(0, min(hunkIndex, file.hunks.count - 1))
-        var cursor: Float = 4.0 + fileHeaderHeightPt
+        var cursor: Float = 4.0 + fileHeaderHeight
         if targetIdx > 0 {
             for idx in 0..<targetIdx {
                 cursor += hunkHeaderHeightPt
@@ -214,7 +222,9 @@ public enum DiffsView {
             return 0
         }
 
-        let orderedFiles = DiffGuidance.orderedFiles(changes.files)
+        // Strict O(1) per-frame memoized guidance snapshot (zero per-frame line scanning or re-sorting).
+        let guidance = state.cachedDiffGuidance(for: changes)
+        let orderedFiles = guidance.orderedFiles
         let selectedPath = state.selectedDiffFilePath ?? orderedFiles.first?.path
         let selectedFile = selectedPath.flatMap { sel in
             orderedFiles.first(where: { $0.path == sel })
@@ -316,7 +326,7 @@ public enum DiffsView {
             let reviewWhisper = "\(reviewedCount)/\(changes.files.count) reviewed"
             let whisperW = Float(atlas.measureWidth(text: reviewWhisper, role: .medium, sizePt: 10.5))
 
-            let nextUnrevLbl = "Next unreviewed"
+            let nextUnrevLbl = innerW < 360 ? "Next" : "Next unreviewed"
             let nextUnrevW = Float(atlas.measureWidth(text: nextUnrevLbl, role: .medium, sizePt: 10.5)) + 16
             if navX + nextUnrevW <= innerX + innerW {
                 let nuRect = CGRect(x: CGFloat(navX), y: CGFloat(controlsY), width: CGFloat(nextUnrevW), height: CGFloat(navH))
@@ -332,24 +342,41 @@ public enum DiffsView {
                         ctx.hitRegions.append(HitRegion(rectPt: clipped, action: .jumpToNextUnreviewedDiffFile, accessibilityLabel: "Jump to next unreviewed file", region: .slot))
                     }
                 }
-                navX += nextUnrevW + 8
+                navX += nextUnrevW + 6
             }
 
-            // Quiet `Collapse unchanged` / `Expand all` toggle when hunks carry context lines
+            // Quiet `Collapse unchanged` / `Expand all` toggle (gracefully compacts to `Compact` / `Full` at narrow widths
+            // so it stays visible and clickable even at 320pt split width).
             let canToggleUnchanged = state.diffCollapseUnchanged || hasUnchangedContextLines(in: selectedFile)
             if canToggleUnchanged {
-                let toggleCtxLbl = state.diffCollapseUnchanged ? "Expand all" : "Collapse unchanged"
-                let toggleCtxW = Float(atlas.measureWidth(text: toggleCtxLbl, role: .medium, sizePt: 10.5)) + 16
-                if navX + toggleCtxW <= innerX + innerW - whisperW - 8 {
-                    let ctxRect = CGRect(x: CGFloat(navX), y: CGFloat(controlsY), width: CGFloat(toggleCtxW), height: CGFloat(navH))
+                let fullToggleLbl = state.diffCollapseUnchanged ? "Expand all" : "Collapse unchanged"
+                let fullToggleW = Float(atlas.measureWidth(text: fullToggleLbl, role: .medium, sizePt: 10.5)) + 16
+                let compactToggleLbl = state.diffCollapseUnchanged ? "Full" : "Compact"
+                let compactToggleW = Float(atlas.measureWidth(text: compactToggleLbl, role: .medium, sizePt: 10.5)) + 14
+
+                let chosenLbl: String
+                let chosenW: Float
+                if innerW >= 420 && navX + fullToggleW <= innerX + innerW - whisperW - 8 {
+                    chosenLbl = fullToggleLbl
+                    chosenW = fullToggleW
+                } else if navX + fullToggleW <= innerX + innerW {
+                    chosenLbl = (innerW < 420) ? compactToggleLbl : fullToggleLbl
+                    chosenW = (innerW < 420) ? compactToggleW : fullToggleW
+                } else {
+                    chosenLbl = compactToggleLbl
+                    chosenW = compactToggleW
+                }
+
+                if navX + chosenW <= innerX + innerW {
+                    let ctxRect = CGRect(x: CGFloat(navX), y: CGFloat(controlsY), width: CGFloat(chosenW), height: CGFloat(navH))
                     ctx.addSolidRect(
-                        x: navX, y: controlsY, w: toggleCtxW, h: navH, radius: 10,
+                        x: navX, y: controlsY, w: chosenW, h: navH, radius: 10,
                         fill: state.diffCollapseUnchanged ? pal.activePillFill : subtleChipFill,
                         border: .zero, borderWidth: 0,
                         opacity: alpha, clipPx: clipPx
                     )
                     ctx.drawLine(
-                        toggleCtxLbl, x: navX + 8, y: controlsY + 3.5,
+                        chosenLbl, x: navX + (chosenLbl == compactToggleLbl ? 7 : 8), y: controlsY + 3.5,
                         role: .medium, sizePt: 10.5,
                         color: state.diffCollapseUnchanged ? pal.textPrimary : pal.textSecondary,
                         opacity: alpha, clipPx: clipPx
@@ -360,13 +387,13 @@ public enum DiffsView {
                             ctx.hitRegions.append(HitRegion(
                                 rectPt: clipped,
                                 action: .toggleDiffCollapseUnchanged,
-                                accessibilityLabel: toggleCtxLbl,
+                                accessibilityLabel: state.diffCollapseUnchanged ? "Expand all unchanged lines" : "Collapse unchanged lines",
                                 region: .slot,
                                 semantics: .switchToggle(isOn: state.diffCollapseUnchanged)
                             ))
                         }
                     }
-                    navX += toggleCtxW + 8
+                    navX += chosenW + 6
                 }
             }
 
@@ -379,6 +406,12 @@ public enum DiffsView {
             nextRowY += 26
         }
 
+        // Precompute bottom pin-tray reserve and hard-cap the file-list height so the diff content viewport
+        // ALWAYS retains at least `max(180, floor(ah * 0.45))` points (never collapsing to 0pt on 320x640 splits).
+        let hasReviewPins = !state.currentReviewPins.isEmpty && ah > 140
+        let trayH: Float = 34
+        let trayReserve: Float = hasReviewPins ? (trayH + 10) : 0
+
         // Row 3+: Risk-first file chips list (collapsible chapters when >= 3 files; ultra-minimal flat row for 1–2 files)
         var chipsBottomY = nextRowY
         if !orderedFiles.isEmpty {
@@ -389,6 +422,18 @@ public enum DiffsView {
             let chapterGap: Float = 4
             let maxChipW = max(72, innerW * 0.55)
             let idleChipFill = mixColor(SIMD4<Float>(1, 1, 1, 0.035), SIMD4<Float>(0.07, 0.07, 0.08, 0.035), pal.light)
+
+            let availableAfterHeader = max(60, (ay + ah) - nextRowY - trayReserve - 10)
+            let guaranteedBodyH: Float = min(
+                max(88, availableAfterHeader - (chipH + 28)),
+                max(180, floor(ah * 0.45))
+            )
+            let maxFileListBottomY: Float = max(
+                nextRowY + chipH + 8,
+                (ay + ah) - guaranteedBodyH - trayReserve - 10
+            )
+            let toggleRowReserveH: Float = chipH + 6
+            let chipsContentLimitY: Float = max(nextRowY + chipH, maxFileListBottomY - toggleRowReserveH)
 
             struct DiffChipInfo {
                 let file: ChangedFileModel
@@ -401,7 +446,7 @@ public enum DiffsView {
             func makeChipInfo(for file: ChangedFileModel) -> DiffChipInfo {
                 let leaf = (file.path as NSString).lastPathComponent
                 let reviewed = state.isDiffFileReviewed(file)
-                let supCount = DiffGuidance.lintSuppressionCount(in: file)
+                let supCount = guidance.suppressionCount(for: file.path)
                 let prefix = reviewed ? "✓ " : ""
                 let text = "\(prefix)\(leaf) +\(file.added)/-\(file.removed)"
                 let dotReserve: Float = supCount > 0 ? 10 : 0
@@ -444,11 +489,11 @@ public enum DiffsView {
             }
 
             if DiffGuidance.shouldShowChapters(fileCount: orderedFiles.count) {
-                let chapterGroups = DiffGuidance.chapters(for: orderedFiles)
+                let chapterGroups = guidance.chapters
                 let chapterInfos: [(group: DiffChapterGroup, chips: [DiffChipInfo])] = chapterGroups.map { grp in
                     (grp, grp.files.map { makeChipInfo(for: $0) })
                 }
-                let compactBudgetH: Float = 160
+                let compactBudgetH: Float = min(160, max(64, chipsContentLimitY - nextRowY))
                 let (estimatedFullH, maxRowsInAnyChapter): (Float, Int) = {
                     var totalH: Float = 0
                     var maxRows: Int = 0
@@ -475,9 +520,9 @@ public enum DiffsView {
                 let fitsCompactly = (maxRowsInAnyChapter <= 1 && estimatedFullH <= compactBudgetH)
 
                 var cy = nextRowY
-                let maxChipsAreaBottom = state.diffFilesExpanded
-                    ? max(nextRowY + chipH + chapterHeaderH, ay + ah - 88)
-                    : min(nextRowY + compactBudgetH, max(nextRowY + chipH + chapterHeaderH, ay + ah - 110))
+                let maxChipsAreaBottom: Float = state.diffFilesExpanded
+                    ? chipsContentLimitY
+                    : min(nextRowY + compactBudgetH, chipsContentLimitY)
                 var drawnVisibleFiles = 0
                 var totalVisibleFiles = 0
                 for entry in chapterInfos where !state.collapsedDiffChapters.contains(entry.group.chapter.id) {
@@ -485,9 +530,11 @@ public enum DiffsView {
                 }
 
                 for (groupIdx, entry) in chapterInfos.enumerated() {
-                    if groupIdx > 0 { cy += chapterGap }
-                    if cy + chapterHeaderH > maxChipsAreaBottom && groupIdx > 0 {
-                        break
+                    if groupIdx > 0 {
+                        if cy + chapterGap + chapterHeaderH > maxChipsAreaBottom {
+                            break
+                        }
+                        cy += chapterGap
                     }
                     let isCollapsed = state.collapsedDiffChapters.contains(entry.group.chapter.id)
                     let chevron = isCollapsed ? "▸" : "▾"
@@ -524,9 +571,13 @@ public enum DiffsView {
                     cy += chapterHeaderH
 
                     if !isCollapsed {
+                        if cy + 3 + chipH > maxChipsAreaBottom && groupIdx > 0 {
+                            break
+                        }
                         cy += 3
                         var cx = innerX
                         var chapterRowsDrawn = 0
+                        var drewAnyChipInChapter = false
                         let maxRowsPerChapter = state.diffFilesExpanded ? Int.max : (fitsCompactly ? Int.max : 1)
                         let reserveExpandOnRow: Float = (!state.diffFilesExpanded && !fitsCompactly && groupIdx == chapterInfos.count - 1) ? 116 : 0
                         for chip in entry.chips {
@@ -535,19 +586,26 @@ public enum DiffsView {
                                 if chapterRowsDrawn + 1 >= maxRowsPerChapter {
                                     break
                                 }
+                                let nextChipY = cy + chipH + chipRowGap
+                                if nextChipY + chipH > maxChipsAreaBottom {
+                                    break
+                                }
                                 cx = innerX
-                                cy += chipH + chipRowGap
+                                cy = nextChipY
                                 chapterRowsDrawn += 1
                             }
-                            if cy + chipH > maxChipsAreaBottom && cy > nextRowY + chapterHeaderH + 4 {
+                            if cy + chipH > maxChipsAreaBottom && drewAnyChipInChapter {
                                 break
                             }
                             let drawnW = min(chip.width, max(44, (innerX + innerW) - cx))
                             drawFileChip(chip, x: cx, y: cy, width: drawnW)
                             cx += drawnW + chipGap
                             drawnVisibleFiles += 1
+                            drewAnyChipInChapter = true
                         }
-                        cy += chipH + 2
+                        if drewAnyChipInChapter {
+                            cy += chipH + 2
+                        }
                     }
                 }
 
@@ -558,7 +616,7 @@ public enum DiffsView {
                         ? (hiddenOverflow > 0 ? "+\(hiddenOverflow) more · Collapse" : "Collapse")
                         : "Show all \(orderedFiles.count) files"
                     let toggleW = min(innerW, Float(atlas.measureWidth(text: toggleLbl, role: .medium, sizePt: 10.5)) + 16)
-                    let toggleY = cy + 3
+                    let toggleY = min(cy + 3, max(nextRowY, maxFileListBottomY - chipH))
                     let toggleRect = CGRect(x: CGFloat(innerX), y: CGFloat(toggleY), width: CGFloat(toggleW), height: CGFloat(chipH))
                     ctx.addSolidRect(
                         x: innerX, y: toggleY, w: toggleW, h: chipH, radius: 11,
@@ -585,7 +643,7 @@ public enum DiffsView {
                     }
                     cy = toggleY + chipH
                 }
-                chipsBottomY = cy + 8
+                chipsBottomY = min(maxFileListBottomY + 8, cy + 8)
             } else {
                 // 1–2 files: ultra-minimal flat row with zero chapter headers
                 let allChipInfos = orderedFiles.map { makeChipInfo(for: $0) }
@@ -603,15 +661,15 @@ public enum DiffsView {
                 if state.diffFilesExpanded || singleRowFitsAll {
                     var cx = innerX
                     var cy = nextRowY
-                    let maxChipsAreaBottom = max(nextRowY + chipH, ay + ah - 88)
                     var drawnCount = 0
                     for item in allChipInfos {
                         if cx > innerX && cx + item.width > innerX + innerW {
+                            let nextChipY = cy + chipH + chipRowGap
+                            if nextChipY + chipH > chipsContentLimitY {
+                                break
+                            }
                             cx = innerX
-                            cy += chipH + chipRowGap
-                        }
-                        if cy + chipH > maxChipsAreaBottom && cy > nextRowY {
-                            break
+                            cy = nextChipY
                         }
                         drawFileChip(item, x: cx, y: cy, width: item.width)
                         cx += item.width + chipGap
@@ -623,7 +681,7 @@ public enum DiffsView {
                         let collapseW = min(innerW, Float(atlas.measureWidth(text: collapseLbl, role: .medium, sizePt: 10.5)) + 16)
                         if cx > innerX && cx + collapseW > innerX + innerW {
                             cx = innerX
-                            cy += chipH + chipRowGap
+                            cy = min(cy + chipH + chipRowGap, max(nextRowY, maxFileListBottomY - chipH))
                         }
                         let toggleRect = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(collapseW), height: CGFloat(chipH))
                         ctx.addSolidRect(
@@ -644,7 +702,7 @@ public enum DiffsView {
                             }
                         }
                     }
-                    chipsBottomY = cy + chipH + 8
+                    chipsBottomY = min(maxFileListBottomY + 8, cy + chipH + 8)
                 } else {
                     let expandLbl = "Show all \(orderedFiles.count) files"
                     let expandW = min(innerW * 0.48, Float(atlas.measureWidth(text: expandLbl, role: .medium, sizePt: 10.5)) + 16)
@@ -684,9 +742,6 @@ public enum DiffsView {
         let bodyTop = changes.files.isEmpty ? (headerY + 32) : chipsBottomY
         ctx.addSolidRect(x: innerX, y: bodyTop - 4, w: innerW, h: 0.75, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: clipPx)
 
-        let hasReviewPins = !state.currentReviewPins.isEmpty && ah > 140
-        let trayH: Float = 34
-        let trayReserve: Float = hasReviewPins ? (trayH + 10) : 0
         let rawBodyH = max(0, (ay + ah) - bodyTop - 6 - trayReserve)
         let bodyRect = CGRect(x: CGFloat(ax), y: CGFloat(bodyTop), width: CGFloat(max(0, aw)), height: CGFloat(rawBodyH)).intersection(rectPt)
         if hasReviewPins {
@@ -746,146 +801,278 @@ public enum DiffsView {
             let fileExt = (file.path as NSString).pathExtension
             let isReviewed = state.isDiffFileReviewed(file)
 
-            // File path label + optional semantic amber lint suppression whisper + per-file quick actions
-            if scrollVP.isVisible(y: contentCursor, height: fileHeaderHeightPt) {
+            // File path label + optional semantic amber lint suppression whisper + per-file quick actions.
+            // On narrow (`< 420pt`) slots, wrap the action strip cleanly onto row 2 so all quick actions stay visible & clickable.
+            let activeFileHeaderH = Self.fileHeaderHeight(forInnerWidth: innerW)
+            let wrapActionsRow = innerW < 420
+            if scrollVP.isVisible(y: contentCursor, height: activeFileHeaderH) {
                 let drawY = bodyTop + contentCursor - scrollVP.scrollOffset
                 let canReview = DiffFileHash.hasVerifiableContent(for: file)
                 let revLabel = canReview ? (isReviewed ? "✓ Reviewed" : "Mark reviewed") : (file.binary ? "Binary" : "Load to review")
                 let revW = Float(atlas.measureWidth(text: revLabel, role: .medium, sizePt: 10.5)) + 16
                 let pillH: Float = 20
                 let pillGap: Float = 6
-                var rightCursorX = innerX + innerW
-
-                // 1. Rightmost: `Mark reviewed` / `✓ Reviewed`
-                let revX = rightCursorX - revW
-                let revRect = CGRect(x: CGFloat(revX), y: CGFloat(drawY), width: CGFloat(revW), height: CGFloat(pillH))
-                ctx.addSolidRect(
-                    x: revX, y: drawY, w: revW, h: pillH, radius: 10,
-                    fill: (canReview && isReviewed) ? pal.activePillFill : subtleChipFill,
-                    border: .zero, borderWidth: 0,
-                    opacity: alpha * (canReview ? 1.0 : 0.65), clipPx: bodyClipPx
-                )
-                ctx.drawLine(
-                    revLabel, x: revX + 8, y: drawY + 3.5,
-                    role: .medium, sizePt: 10.5,
-                    color: (canReview && isReviewed) ? pal.textPrimary : (canReview ? pal.textSecondary : pal.textMuted),
-                    opacity: alpha, clipPx: bodyClipPx
-                )
-                let clippedRevRect = revRect.intersection(bodyRect)
-                if alpha > 0.5 && (canReview || !file.binary) && !clippedRevRect.isNull && clippedRevRect.width >= 4 && clippedRevRect.height >= 4 {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: clippedRevRect,
-                        action: .toggleDiffFileReviewed(file.path),
-                        accessibilityLabel: isReviewed ? "Mark \(file.path) unreviewed" : "Mark \(file.path) reviewed",
-                        region: .slot,
-                        semantics: .switchToggle(isOn: isReviewed)
-                    ))
-                }
-                rightCursorX = revX - pillGap
-
-                // 2. `Mention in chat` (inserts `@<relativePath> ` into composer without wiping draft)
-                let mentionLbl = "Mention in chat"
-                let mentionW = Float(atlas.measureWidth(text: mentionLbl, role: .medium, sizePt: 10.5)) + 16
-                if rightCursorX - mentionW >= innerX + 76 {
-                    let mentionX = rightCursorX - mentionW
-                    let mentionRect = CGRect(x: CGFloat(mentionX), y: CGFloat(drawY), width: CGFloat(mentionW), height: CGFloat(pillH))
-                    ctx.addSolidRect(
-                        x: mentionX, y: drawY, w: mentionW, h: pillH, radius: 10,
-                        fill: subtleChipFill, border: .zero, borderWidth: 0,
-                        opacity: alpha, clipPx: bodyClipPx
-                    )
-                    ctx.drawLine(
-                        mentionLbl, x: mentionX + 8, y: drawY + 3.5,
-                        role: .medium, sizePt: 10.5,
-                        color: pal.textSecondary, opacity: alpha, clipPx: bodyClipPx
-                    )
-                    let clippedMention = mentionRect.intersection(bodyRect)
-                    if alpha > 0.5 && !clippedMention.isNull && clippedMention.width >= 4 && clippedMention.height >= 4 {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: clippedMention,
-                            action: .mentionDiffFileInChat(file.path),
-                            accessibilityLabel: "Mention \(file.path) in chat",
-                            region: .slot
-                        ))
-                    }
-                    rightCursorX = mentionX - pillGap
-                }
-
-                // 3. `Copy path` (switches quietly to `Copied` via shared badge state)
+                let suppressionCount = guidance.suppressionCount(for: file.path)
                 let copyBadgeId = "diff-path:\(file.path)"
                 let isCopied = (state.copiedBadgeId == copyBadgeId && state.elapsedTime < state.copiedBadgeExpiry)
                 let copyLbl = isCopied ? "Copied" : "Copy path"
                 let copyW = Float(atlas.measureWidth(text: copyLbl, role: .medium, sizePt: 10.5)) + 16
-                if rightCursorX - copyW >= innerX + 96 {
-                    let copyX = rightCursorX - copyW
-                    let copyRect = CGRect(x: CGFloat(copyX), y: CGFloat(drawY), width: CGFloat(copyW), height: CGFloat(pillH))
-                    ctx.addSolidRect(
-                        x: copyX, y: drawY, w: copyW, h: pillH, radius: 10,
-                        fill: isCopied ? pal.activePillFill : subtleChipFill,
-                        border: .zero, borderWidth: 0,
-                        opacity: alpha, clipPx: bodyClipPx
-                    )
-                    ctx.drawLine(
-                        copyLbl, x: copyX + 8, y: drawY + 3.5,
-                        role: .medium, sizePt: 10.5,
-                        color: isCopied ? pal.textPrimary : pal.textSecondary,
-                        opacity: alpha, clipPx: bodyClipPx
-                    )
-                    let clippedCopy = copyRect.intersection(bodyRect)
-                    if alpha > 0.5 && !clippedCopy.isNull && clippedCopy.width >= 4 && clippedCopy.height >= 4 {
-                        ctx.hitRegions.append(HitRegion(
-                            rectPt: clippedCopy,
-                            action: .copyTextWithBadge(text: file.path, badgeId: copyBadgeId),
-                            accessibilityLabel: "Copy path \(file.path)",
-                            region: .slot
-                        ))
-                    }
-                    rightCursorX = copyX - pillGap
-                }
+                let mentionLbl = (wrapActionsRow && innerW < 270) ? "Mention" : "Mention in chat"
+                let mentionW = Float(atlas.measureWidth(text: mentionLbl, role: .medium, sizePt: 10.5)) + 16
 
-                // 4. Optional semantic amber whisper when added lines contain lint/type suppressions
-                let suppressionCount = DiffGuidance.lintSuppressionCount(in: file)
-                if suppressionCount > 0 {
-                    let supLbl = DiffGuidance.lintSuppressionLabel(count: suppressionCount)
-                    let supW = Float(atlas.measureWidth(text: supLbl, role: .medium, sizePt: 10.2)) + 14
-                    if rightCursorX - supW >= innerX + 72 {
-                        let supX = rightCursorX - supW
-                        let supBg = mixColor(SIMD4<Float>(0.96, 0.72, 0.30, 0.14), SIMD4<Float>(0.76, 0.44, 0.06, 0.12), pal.light)
+                if wrapActionsRow {
+                    // Row 1: file.path (left) + optional semantic amber lint suppression whisper (right)
+                    var row1RightX = innerX + innerW
+                    if suppressionCount > 0 {
+                        let supLbl = DiffGuidance.lintSuppressionLabel(count: suppressionCount)
+                        let supW = Float(atlas.measureWidth(text: supLbl, role: .medium, sizePt: 10.2)) + 14
+                        if row1RightX - supW >= innerX + 60 {
+                            let supX = row1RightX - supW
+                            let supBg = mixColor(SIMD4<Float>(0.96, 0.72, 0.30, 0.14), SIMD4<Float>(0.76, 0.44, 0.06, 0.12), pal.light)
+                            ctx.addSolidRect(
+                                x: supX, y: drawY + 1, w: supW, h: pillH - 2, radius: 9,
+                                fill: supBg, border: .zero, borderWidth: 0,
+                                opacity: alpha, clipPx: bodyClipPx
+                            )
+                            ctx.drawLine(
+                                supLbl, x: supX + 7, y: drawY + 3.5,
+                                role: .medium, sizePt: 10.2,
+                                color: pal.warnAmber, opacity: alpha * 0.96, clipPx: bodyClipPx
+                            )
+                            ctx.addAXStaticText(
+                                id: "diff:suppression:\(file.path)",
+                                region: .slot,
+                                text: supLbl,
+                                rectPt: CGRect(x: CGFloat(supX), y: CGFloat(drawY), width: CGFloat(supW), height: CGFloat(pillH))
+                            )
+                            row1RightX = supX - pillGap
+                        }
+                    }
+                    let pathMaxW = max(40, row1RightX - innerX - 4)
+                    ctx.drawLine(
+                        atlas.truncateSingleLine(text: file.path, role: .monoMedium, sizePt: 11, maxWidthPt: CGFloat(pathMaxW)),
+                        x: innerX, y: drawY + 3, role: .monoMedium, sizePt: 11, color: pal.textSecondary, opacity: alpha, clipPx: bodyClipPx
+                    )
+                    ctx.addAXStaticText(
+                        id: "diff:file:\(file.path)",
+                        region: .slot,
+                        text: file.path,
+                        rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(pathMaxW), height: CGFloat(pillH)),
+                        isHeading: true
+                    )
+
+                    // Row 2: left-aligned action strip (`Mention in chat` · `Copy path` · `Mark reviewed`)
+                    let actionY = drawY + 24
+                    var axCursor = innerX
+
+                    // `Mention in chat`
+                    if axCursor + mentionW <= innerX + innerW {
+                        let mentionRect = CGRect(x: CGFloat(axCursor), y: CGFloat(actionY), width: CGFloat(mentionW), height: CGFloat(pillH))
                         ctx.addSolidRect(
-                            x: supX, y: drawY + 1, w: supW, h: pillH - 2, radius: 9,
-                            fill: supBg, border: .zero, borderWidth: 0,
+                            x: axCursor, y: actionY, w: mentionW, h: pillH, radius: 10,
+                            fill: subtleChipFill, border: .zero, borderWidth: 0,
                             opacity: alpha, clipPx: bodyClipPx
                         )
                         ctx.drawLine(
-                            supLbl, x: supX + 7, y: drawY + 3.5,
-                            role: .medium, sizePt: 10.2,
-                            color: pal.warnAmber, opacity: alpha * 0.96, clipPx: bodyClipPx
+                            mentionLbl, x: axCursor + 8, y: actionY + 3.5,
+                            role: .medium, sizePt: 10.5,
+                            color: pal.textSecondary, opacity: alpha, clipPx: bodyClipPx
                         )
-                        ctx.addAXStaticText(
-                            id: "diff:suppression:\(file.path)",
-                            region: .slot,
-                            text: supLbl,
-                            rectPt: CGRect(x: CGFloat(supX), y: CGFloat(drawY), width: CGFloat(supW), height: CGFloat(pillH))
-                        )
-                        rightCursorX = supX - pillGap
+                        let clippedMention = mentionRect.intersection(bodyRect)
+                        if alpha > 0.5 && !clippedMention.isNull && clippedMention.width >= 4 && clippedMention.height >= 4 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: clippedMention,
+                                action: .mentionDiffFileInChat(file.path),
+                                accessibilityLabel: "Mention \(file.path) in chat",
+                                region: .slot
+                            ))
+                        }
+                        axCursor += mentionW + pillGap
                     }
-                }
 
-                // 5. Left: relative file path
-                let pathMaxW = max(40, rightCursorX - innerX - 4)
-                ctx.drawLine(
-                    atlas.truncateSingleLine(text: file.path, role: .monoMedium, sizePt: 11, maxWidthPt: CGFloat(pathMaxW)),
-                    x: innerX, y: drawY + 3, role: .monoMedium, sizePt: 11, color: pal.textSecondary, opacity: alpha, clipPx: bodyClipPx
-                )
-                ctx.addAXStaticText(
-                    id: "diff:file:\(file.path)",
-                    region: .slot,
-                    text: file.path,
-                    rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(pathMaxW), height: CGFloat(pillH)),
-                    isHeading: true
-                )
+                    // `Copy path`
+                    if axCursor + copyW <= innerX + innerW {
+                        let copyRect = CGRect(x: CGFloat(axCursor), y: CGFloat(actionY), width: CGFloat(copyW), height: CGFloat(pillH))
+                        ctx.addSolidRect(
+                            x: axCursor, y: actionY, w: copyW, h: pillH, radius: 10,
+                            fill: isCopied ? pal.activePillFill : subtleChipFill,
+                            border: .zero, borderWidth: 0,
+                            opacity: alpha, clipPx: bodyClipPx
+                        )
+                        ctx.drawLine(
+                            copyLbl, x: axCursor + 8, y: actionY + 3.5,
+                            role: .medium, sizePt: 10.5,
+                            color: isCopied ? pal.textPrimary : pal.textSecondary,
+                            opacity: alpha, clipPx: bodyClipPx
+                        )
+                        let clippedCopy = copyRect.intersection(bodyRect)
+                        if alpha > 0.5 && !clippedCopy.isNull && clippedCopy.width >= 4 && clippedCopy.height >= 4 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: clippedCopy,
+                                action: .copyTextWithBadge(text: file.path, badgeId: copyBadgeId),
+                                accessibilityLabel: "Copy path \(file.path)",
+                                region: .slot
+                            ))
+                        }
+                        axCursor += copyW + pillGap
+                    }
+
+                    // `Mark reviewed` / `✓ Reviewed`
+                    let narrowRevLbl = (axCursor + revW > innerX + innerW && canReview) ? (isReviewed ? "✓ Done" : "Review") : revLabel
+                    let narrowRevW = min(max(44, innerX + innerW - axCursor), Float(atlas.measureWidth(text: narrowRevLbl, role: .medium, sizePt: 10.5)) + 16)
+                    if axCursor + 44 <= innerX + innerW {
+                        let revRect = CGRect(x: CGFloat(axCursor), y: CGFloat(actionY), width: CGFloat(narrowRevW), height: CGFloat(pillH))
+                        ctx.addSolidRect(
+                            x: axCursor, y: actionY, w: narrowRevW, h: pillH, radius: 10,
+                            fill: (canReview && isReviewed) ? pal.activePillFill : subtleChipFill,
+                            border: .zero, borderWidth: 0,
+                            opacity: alpha * (canReview ? 1.0 : 0.65), clipPx: bodyClipPx
+                        )
+                        ctx.drawLine(
+                            atlas.truncateSingleLine(text: narrowRevLbl, role: .medium, sizePt: 10.5, maxWidthPt: CGFloat(max(20, narrowRevW - 14))),
+                            x: axCursor + 8, y: actionY + 3.5,
+                            role: .medium, sizePt: 10.5,
+                            color: (canReview && isReviewed) ? pal.textPrimary : (canReview ? pal.textSecondary : pal.textMuted),
+                            opacity: alpha, clipPx: bodyClipPx
+                        )
+                        let clippedRevRect = revRect.intersection(bodyRect)
+                        if alpha > 0.5 && (canReview || !file.binary) && !clippedRevRect.isNull && clippedRevRect.width >= 4 && clippedRevRect.height >= 4 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: clippedRevRect,
+                                action: .toggleDiffFileReviewed(file.path),
+                                accessibilityLabel: isReviewed ? "Mark \(file.path) unreviewed" : "Mark \(file.path) reviewed",
+                                region: .slot,
+                                semantics: .switchToggle(isOn: isReviewed)
+                            ))
+                        }
+                    }
+                } else {
+                    var rightCursorX = innerX + innerW
+
+                    // 1. Rightmost: `Mark reviewed` / `✓ Reviewed`
+                    let revX = rightCursorX - revW
+                    let revRect = CGRect(x: CGFloat(revX), y: CGFloat(drawY), width: CGFloat(revW), height: CGFloat(pillH))
+                    ctx.addSolidRect(
+                        x: revX, y: drawY, w: revW, h: pillH, radius: 10,
+                        fill: (canReview && isReviewed) ? pal.activePillFill : subtleChipFill,
+                        border: .zero, borderWidth: 0,
+                        opacity: alpha * (canReview ? 1.0 : 0.65), clipPx: bodyClipPx
+                    )
+                    ctx.drawLine(
+                        revLabel, x: revX + 8, y: drawY + 3.5,
+                        role: .medium, sizePt: 10.5,
+                        color: (canReview && isReviewed) ? pal.textPrimary : (canReview ? pal.textSecondary : pal.textMuted),
+                        opacity: alpha, clipPx: bodyClipPx
+                    )
+                    let clippedRevRect = revRect.intersection(bodyRect)
+                    if alpha > 0.5 && (canReview || !file.binary) && !clippedRevRect.isNull && clippedRevRect.width >= 4 && clippedRevRect.height >= 4 {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: clippedRevRect,
+                            action: .toggleDiffFileReviewed(file.path),
+                            accessibilityLabel: isReviewed ? "Mark \(file.path) unreviewed" : "Mark \(file.path) reviewed",
+                            region: .slot,
+                            semantics: .switchToggle(isOn: isReviewed)
+                        ))
+                    }
+                    rightCursorX = revX - pillGap
+
+                    // 2. `Mention in chat`
+                    if rightCursorX - mentionW >= innerX + 76 {
+                        let mentionX = rightCursorX - mentionW
+                        let mentionRect = CGRect(x: CGFloat(mentionX), y: CGFloat(drawY), width: CGFloat(mentionW), height: CGFloat(pillH))
+                        ctx.addSolidRect(
+                            x: mentionX, y: drawY, w: mentionW, h: pillH, radius: 10,
+                            fill: subtleChipFill, border: .zero, borderWidth: 0,
+                            opacity: alpha, clipPx: bodyClipPx
+                        )
+                        ctx.drawLine(
+                            mentionLbl, x: mentionX + 8, y: drawY + 3.5,
+                            role: .medium, sizePt: 10.5,
+                            color: pal.textSecondary, opacity: alpha, clipPx: bodyClipPx
+                        )
+                        let clippedMention = mentionRect.intersection(bodyRect)
+                        if alpha > 0.5 && !clippedMention.isNull && clippedMention.width >= 4 && clippedMention.height >= 4 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: clippedMention,
+                                action: .mentionDiffFileInChat(file.path),
+                                accessibilityLabel: "Mention \(file.path) in chat",
+                                region: .slot
+                            ))
+                        }
+                        rightCursorX = mentionX - pillGap
+                    }
+
+                    // 3. `Copy path`
+                    if rightCursorX - copyW >= innerX + 96 {
+                        let copyX = rightCursorX - copyW
+                        let copyRect = CGRect(x: CGFloat(copyX), y: CGFloat(drawY), width: CGFloat(copyW), height: CGFloat(pillH))
+                        ctx.addSolidRect(
+                            x: copyX, y: drawY, w: copyW, h: pillH, radius: 10,
+                            fill: isCopied ? pal.activePillFill : subtleChipFill,
+                            border: .zero, borderWidth: 0,
+                            opacity: alpha, clipPx: bodyClipPx
+                        )
+                        ctx.drawLine(
+                            copyLbl, x: copyX + 8, y: drawY + 3.5,
+                            role: .medium, sizePt: 10.5,
+                            color: isCopied ? pal.textPrimary : pal.textSecondary,
+                            opacity: alpha, clipPx: bodyClipPx
+                        )
+                        let clippedCopy = copyRect.intersection(bodyRect)
+                        if alpha > 0.5 && !clippedCopy.isNull && clippedCopy.width >= 4 && clippedCopy.height >= 4 {
+                            ctx.hitRegions.append(HitRegion(
+                                rectPt: clippedCopy,
+                                action: .copyTextWithBadge(text: file.path, badgeId: copyBadgeId),
+                                accessibilityLabel: "Copy path \(file.path)",
+                                region: .slot
+                            ))
+                        }
+                        rightCursorX = copyX - pillGap
+                    }
+
+                    // 4. Optional semantic amber whisper when added lines contain lint/type suppressions
+                    if suppressionCount > 0 {
+                        let supLbl = DiffGuidance.lintSuppressionLabel(count: suppressionCount)
+                        let supW = Float(atlas.measureWidth(text: supLbl, role: .medium, sizePt: 10.2)) + 14
+                        if rightCursorX - supW >= innerX + 72 {
+                            let supX = rightCursorX - supW
+                            let supBg = mixColor(SIMD4<Float>(0.96, 0.72, 0.30, 0.14), SIMD4<Float>(0.76, 0.44, 0.06, 0.12), pal.light)
+                            ctx.addSolidRect(
+                                x: supX, y: drawY + 1, w: supW, h: pillH - 2, radius: 9,
+                                fill: supBg, border: .zero, borderWidth: 0,
+                                opacity: alpha, clipPx: bodyClipPx
+                            )
+                            ctx.drawLine(
+                                supLbl, x: supX + 7, y: drawY + 3.5,
+                                role: .medium, sizePt: 10.2,
+                                color: pal.warnAmber, opacity: alpha * 0.96, clipPx: bodyClipPx
+                            )
+                            ctx.addAXStaticText(
+                                id: "diff:suppression:\(file.path)",
+                                region: .slot,
+                                text: supLbl,
+                                rectPt: CGRect(x: CGFloat(supX), y: CGFloat(drawY), width: CGFloat(supW), height: CGFloat(pillH))
+                            )
+                            rightCursorX = supX - pillGap
+                        }
+                    }
+
+                    // 5. Left: relative file path
+                    let pathMaxW = max(40, rightCursorX - innerX - 4)
+                    ctx.drawLine(
+                        atlas.truncateSingleLine(text: file.path, role: .monoMedium, sizePt: 11, maxWidthPt: CGFloat(pathMaxW)),
+                        x: innerX, y: drawY + 3, role: .monoMedium, sizePt: 11, color: pal.textSecondary, opacity: alpha, clipPx: bodyClipPx
+                    )
+                    ctx.addAXStaticText(
+                        id: "diff:file:\(file.path)",
+                        region: .slot,
+                        text: file.path,
+                        rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(pathMaxW), height: CGFloat(pillH)),
+                        isHeading: true
+                    )
+                }
             }
-            contentCursor += fileHeaderHeightPt
+            contentCursor += activeFileHeaderH
 
             if file.binary {
                 if scrollVP.isVisible(y: contentCursor, height: 22) {
@@ -974,11 +1161,16 @@ public enum DiffsView {
                         if scrollVP.isVisible(y: contentCursor, height: lineH) {
                             let drawY = bodyTop + contentCursor - scrollVP.scrollOffset
                             let collapsedLbl = "⋯ \(hiddenCount) unchanged \(hiddenCount == 1 ? "line" : "lines")"
+                            ctx.addSolidRect(
+                                x: innerX, y: drawY + 1, w: innerW, h: lineH - 2, radius: 4,
+                                fill: subtleChipFill, border: .zero, borderWidth: 0,
+                                opacity: alpha * 0.45, clipPx: bodyClipPx
+                            )
                             ctx.drawLine(
                                 collapsedLbl,
                                 x: innerX + gutterW + 14, y: drawY + 2,
-                                role: .regular, sizePt: 10.5,
-                                color: pal.textMuted, opacity: alpha * 0.78, clipPx: bodyClipPx
+                                role: .medium, sizePt: 10.5,
+                                color: pal.textSecondary, opacity: alpha * 0.94, clipPx: bodyClipPx
                             )
                             let rowRect = CGRect(x: CGFloat(innerX), y: CGFloat(drawY), width: CGFloat(innerW), height: CGFloat(lineH)).intersection(bodyRect)
                             if alpha > 0.5 && !rowRect.isNull && rowRect.width >= 4 && rowRect.height >= 4 {

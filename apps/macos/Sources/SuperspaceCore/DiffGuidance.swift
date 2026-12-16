@@ -39,6 +39,35 @@ public struct DiffChapterGroup: Equatable, Sendable {
     }
 }
 
+/// Precomputed, immutable guidance snapshot for a `SessionChangesModel` so 120Hz `DiffsView.render`
+/// performs strict O(1) lookups per frame with zero per-frame line scanning or sorting.
+public struct DiffGuidanceSnapshot: Equatable, Sendable {
+    public let orderedFiles: [ChangedFileModel]
+    public let chapters: [DiffChapterGroup]
+    public let riskByPath: [String: DiffRiskChapter]
+    public let suppressionCountByPath: [String: Int]
+
+    public init(
+        orderedFiles: [ChangedFileModel],
+        chapters: [DiffChapterGroup],
+        riskByPath: [String: DiffRiskChapter],
+        suppressionCountByPath: [String: Int]
+    ) {
+        self.orderedFiles = orderedFiles
+        self.chapters = chapters
+        self.riskByPath = riskByPath
+        self.suppressionCountByPath = suppressionCountByPath
+    }
+
+    public func suppressionCount(for path: String) -> Int {
+        suppressionCountByPath[path] ?? 0
+    }
+
+    public func riskChapter(for path: String) -> DiffRiskChapter {
+        riskByPath[path] ?? DiffGuidance.classify(path: path)
+    }
+}
+
 /// Pure, deterministic guided-diff classifier and lint-suppression scanner (AppKit-free).
 public enum DiffGuidance {
     /// Minimum total changed files required before showing collapsible chapter headers
@@ -48,6 +77,46 @@ public enum DiffGuidance {
     /// Returns `true` when collapsible chapter headers should be displayed.
     public static func shouldShowChapters(fileCount: Int) -> Bool {
         fileCount >= minimumFilesForChapters
+    }
+
+    /// Computes risk chapters, risk-first ordering, and per-file lint suppression counts once
+    /// for a `SessionChangesModel` snapshot.
+    public static func analyze(_ changes: SessionChangesModel) -> DiffGuidanceSnapshot {
+        guard !changes.files.isEmpty else {
+            return DiffGuidanceSnapshot(
+                orderedFiles: [],
+                chapters: [],
+                riskByPath: [:],
+                suppressionCountByPath: [:]
+            )
+        }
+        var buckets: [DiffRiskChapter: [ChangedFileModel]] = [:]
+        var riskByPath: [String: DiffRiskChapter] = [:]
+        var suppressionCountByPath: [String: Int] = [:]
+        riskByPath.reserveCapacity(changes.files.count)
+        suppressionCountByPath.reserveCapacity(changes.files.count)
+
+        for file in changes.files {
+            let chapter = classify(file: file)
+            riskByPath[file.path] = chapter
+            buckets[chapter, default: []].append(file)
+            let count = lintSuppressionCount(in: file)
+            if count > 0 {
+                suppressionCountByPath[file.path] = count
+            }
+        }
+
+        let groups: [DiffChapterGroup] = DiffRiskChapter.allCases.compactMap { chapter in
+            guard let list = buckets[chapter], !list.isEmpty else { return nil }
+            return DiffChapterGroup(chapter: chapter, files: list)
+        }
+        let ordered = groups.flatMap(\.files)
+        return DiffGuidanceSnapshot(
+            orderedFiles: ordered,
+            chapters: groups,
+            riskByPath: riskByPath,
+            suppressionCountByPath: suppressionCountByPath
+        )
     }
 
     /// Classifies a changed diff file into `.highRisk`, `.coreLogic`, or `.testsAndDocs`.
@@ -136,13 +205,17 @@ public enum DiffGuidance {
         lintSuppressionLines(in: file).count
     }
 
-    /// Returns all added (`+`) diff lines in `file` containing a lint/typecheck suppression pragma.
+    /// Returns all added (`+`) diff lines in `file` whose comment or preprocessor directive text
+    /// introduces a lint/typecheck suppression pragma.
+    /// Removed (`-`), context (` `), unified diff file header (`+++ a/` / `+++ b/` / `+++ /dev/null`),
+    /// and string-literal-only occurrences are ignored; valid added code lines starting with `++`
+    /// (e.g. `+++i; // eslint-disable-line`) ARE scanned cleanly.
     public static func lintSuppressionLines(in file: ChangedFileModel) -> [String] {
         guard !file.binary, !file.hunks.isEmpty else { return [] }
         var matches: [String] = []
         for hunk in file.hunks {
             for rawLine in hunk.lines {
-                guard rawLine.hasPrefix("+"), !rawLine.hasPrefix("+++") else { continue }
+                guard rawLine.hasPrefix("+"), !isUnifiedDiffFileHeader(rawLine) else { continue }
                 let addedContent = String(rawLine.dropFirst())
                 if containsLintSuppressionPragma(addedContent) {
                     matches.append(addedContent)
@@ -152,13 +225,122 @@ public enum DiffGuidance {
         return matches
     }
 
-    /// Returns `true` if `line` contains any supported lint/type suppression pragma.
+    /// Returns `true` if `line` contains any supported lint/type suppression pragma inside a comment
+    /// (`//`, `/* ... */`, `* ...` block-comment continuation, `--`, `#`) or `#pragma` directive,
+    /// ignoring occurrences embedded inside string literals.
     public static func containsLintSuppressionPragma(_ line: String) -> Bool {
-        let lower = line.lowercased()
+        let commentText = extractCommentAndDirectiveText(from: line)
+        guard !commentText.isEmpty else { return false }
+        let lower = commentText.lowercased()
         for pragma in literalSuppressionPragmas where lower.contains(pragma) {
             return true
         }
         return containsWordBoundedNolint(lower)
+    }
+
+    /// Identifies unified diff file headers (`+++ b/...`, `+++ a/...`, `+++ /dev/null`) without
+    /// misclassifying real added code lines like `+++i; // eslint-disable-line`.
+    private static func isUnifiedDiffFileHeader(_ rawLine: String) -> Bool {
+        rawLine.hasPrefix("+++ b/")
+            || rawLine.hasPrefix("+++ a/")
+            || rawLine == "+++ /dev/null"
+    }
+
+    /// Extracts comment & `#pragma` directive text from `line`, skipping characters inside
+    /// single-quoted, double-quoted, and backtick-quoted string literals (respecting `\` escapes).
+    private static func extractCommentAndDirectiveText(from line: String) -> String {
+        let bytes = Array(line.utf8)
+        let n = bytes.count
+        guard n > 0 else { return "" }
+
+        // Handle multi-line block comment continuation lines (`   * eslint-disable-next-line ...`)
+        var firstNonWS = 0
+        while firstNonWS < n && (bytes[firstNonWS] == 0x20 || bytes[firstNonWS] == 0x09) {
+            firstNonWS += 1
+        }
+        if firstNonWS < n && bytes[firstNonWS] == 0x2A /* '*' */ {
+            let afterStar = firstNonWS + 1
+            if afterStar >= n || bytes[afterStar] == 0x20 || bytes[afterStar] == 0x09 || bytes[afterStar] == 0x2F /* '/' */ {
+                return String(decoding: bytes[firstNonWS..<n], as: UTF8.self)
+            }
+        }
+
+        var extracted: [UInt8] = []
+        var activeQuote: UInt8? = nil
+        var escaped = false
+        var inBlockComment = false
+        var i = 0
+
+        while i < n {
+            let b = bytes[i]
+
+            if inBlockComment {
+                extracted.append(b)
+                if b == 0x2A /* '*' */ && i + 1 < n && bytes[i + 1] == 0x2F /* '/' */ {
+                    extracted.append(0x2F)
+                    extracted.append(0x20)
+                    inBlockComment = false
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+
+            if let quote = activeQuote {
+                if escaped {
+                    escaped = false
+                } else if b == 0x5C /* '\\' */ {
+                    escaped = true
+                } else if b == quote {
+                    activeQuote = nil
+                }
+                i += 1
+                continue
+            }
+
+            // Outside strings & comments
+            if b == 0x22 /* '"' */ || b == 0x27 /* '\'' */ || b == 0x60 /* '`' */ {
+                activeQuote = b
+                escaped = false
+                i += 1
+                continue
+            }
+
+            // Line comment `//`
+            if b == 0x2F /* '/' */ && i + 1 < n && bytes[i + 1] == 0x2F /* '/' */ {
+                extracted.append(contentsOf: bytes[i..<n])
+                break
+            }
+
+            // Block comment `/*`
+            if b == 0x2F /* '/' */ && i + 1 < n && bytes[i + 1] == 0x2A /* '*' */ {
+                extracted.append(0x2F)
+                extracted.append(0x2A)
+                inBlockComment = true
+                i += 2
+                continue
+            }
+
+            // `#pragma` directive or `#` comment (Python / Shell / YAML / Ruby)
+            if b == 0x23 /* '#' */ {
+                extracted.append(contentsOf: bytes[i..<n])
+                break
+            }
+
+            // SQL / Lua / Haskell line comment `--` (require whitespace or end after `--` so `i--` is not a comment)
+            if b == 0x2D /* '-' */ && i + 1 < n && bytes[i + 1] == 0x2D /* '-' */ {
+                let after = i + 2
+                if after >= n || bytes[after] == 0x20 || bytes[after] == 0x09 {
+                    extracted.append(contentsOf: bytes[i..<n])
+                    break
+                }
+            }
+
+            i += 1
+        }
+
+        return extracted.isEmpty ? "" : String(decoding: extracted, as: UTF8.self)
     }
 
     /// Formats a quiet singular/plural whisper label (`1 lint suppression`, `3 lint suppressions`).

@@ -6538,7 +6538,7 @@ public final class WorkspaceController {
         guard let changes = state.resolvedSessionChanges(), !changes.files.isEmpty else {
             return false
         }
-        let orderedFiles = DiffGuidance.orderedFiles(changes.files)
+        let orderedFiles = state.cachedDiffGuidance(for: changes).orderedFiles
         let dir = (direction >= 0) ? 1 : -1
         let selectedPath = state.selectedDiffFilePath ?? orderedFiles.first?.path
         let currentIdx = selectedPath.flatMap { sel in
@@ -6610,7 +6610,7 @@ public final class WorkspaceController {
         guard let changes = state.resolvedSessionChanges(), !changes.files.isEmpty else {
             return false
         }
-        let orderedFiles = DiffGuidance.orderedFiles(changes.files)
+        let orderedFiles = state.cachedDiffGuidance(for: changes).orderedFiles
         let count = orderedFiles.count
         let currentIdx = state.selectedDiffFilePath.flatMap { sel in
             orderedFiles.firstIndex(where: { $0.path == sel })

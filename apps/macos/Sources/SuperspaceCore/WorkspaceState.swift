@@ -2916,7 +2916,37 @@ public final class WorkspaceState: @unchecked Sendable {
         case branch
     }
 
-    public var sessionChanges: SessionChangesModel? = nil
+    public var sessionChanges: SessionChangesModel? = nil {
+        didSet {
+            sessionChangesVersion &+= 1
+            cachedDiffGuidanceEntry = nil
+        }
+    }
+    /// Monotonic generation incremented whenever `sessionChanges` is assigned, enabling strict O(1)
+    /// memoization of risk-chapter classification & lint-suppression counts during 120Hz `DiffsView.render`.
+    public private(set) var sessionChangesVersion: UInt64 = 0
+    private var cachedDiffGuidanceEntry: (version: UInt64, isDemo: Bool, fileCount: Int, snapshot: DiffGuidanceSnapshot)? = nil
+
+    /// Returns the memoized `DiffGuidanceSnapshot` for `changes` in strict O(1) time per 120Hz frame,
+    /// computing risk classification and lint suppression counts at most once per changes snapshot.
+    public func cachedDiffGuidance(for changes: SessionChangesModel) -> DiffGuidanceSnapshot {
+        let isDemo = (sessionChanges == nil && demoMode)
+        let fileCount = changes.files.count
+        if let entry = cachedDiffGuidanceEntry,
+           entry.version == sessionChangesVersion,
+           entry.isDemo == isDemo,
+           entry.fileCount == fileCount {
+            return entry.snapshot
+        }
+        let snapshot = DiffGuidance.analyze(changes)
+        cachedDiffGuidanceEntry = (
+            version: sessionChangesVersion,
+            isDemo: isDemo,
+            fileCount: fileCount,
+            snapshot: snapshot
+        )
+        return snapshot
+    }
     /// The diff source currently requested/active for `sessionChanges`.
     public var sessionChangesSource: SessionDiffSource = .workingTree
     /// The diff source of the payload actually loaded in `sessionChanges` (nil while cleared/loading),

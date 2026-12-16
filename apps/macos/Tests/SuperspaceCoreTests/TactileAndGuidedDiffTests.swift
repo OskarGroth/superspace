@@ -538,6 +538,341 @@ final class TactileAndGuidedDiffTests: XCTestCase {
         ])
     }
 
+    // MARK: - 9. Codex Astra Audit Regressions (Performance, Viewport Cap, Narrow Widths, Scanner, Swipe Cancel, Cooldown)
+
+    func testAmbientMagneticSnapCooldownPreservedAcrossConsecutiveDrags() {
+        var tracker = AmbientMagneticSnapTracker()
+        let screenFrame = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let capsuleSize = CGSize(width: 44, height: 44)
+
+        // Drag 1 snaps to center at t = 10.000 -> triggers haptic
+        let r1 = tracker.update(
+            localFlippedPt: CGPoint(x: 502, y: 400),
+            screenFrame: screenFrame,
+            visibleFrame: screenFrame,
+            capsuleSize: capsuleSize,
+            now: 10.000
+        )
+        XCTAssertTrue(r1.shouldTriggerHaptic)
+
+        // End drag 1 & start drag 2 (`reset()` clears snap axes WITHOUT clearing `lastHapticTimestamp`)
+        tracker.reset()
+        XCTAssertNil(tracker.lastHorizontalTarget)
+        XCTAssertEqual(tracker.lastHapticTimestamp, 10.000)
+
+        // Drag 2 enters snap only 25ms later (< 50ms cooldown) -> MUST NOT trigger haptic
+        let r2 = tracker.update(
+            localFlippedPt: CGPoint(x: 502, y: 400),
+            screenFrame: screenFrame,
+            visibleFrame: screenFrame,
+            capsuleSize: capsuleSize,
+            now: 10.025
+        )
+        XCTAssertEqual(r2.horizontalTarget, .center)
+        XCTAssertFalse(r2.shouldTriggerHaptic, "50ms haptic cooldown must persist across consecutive drags")
+
+        // Reset for drag 3 after >= 50ms (t = 10.060) -> triggers haptic cleanly
+        tracker.reset()
+        let r3 = tracker.update(
+            localFlippedPt: CGPoint(x: 502, y: 400),
+            screenFrame: screenFrame,
+            visibleFrame: screenFrame,
+            capsuleSize: capsuleSize,
+            now: 10.060
+        )
+        XCTAssertTrue(r3.shouldTriggerHaptic)
+    }
+
+    func testTrackpadSwipeBackCancelledGestureNeverNavigatesBackward() {
+        var rec = TrackpadSwipeBackRecognizer(triggerThresholdPt: 54.0, horizontalDominanceRatio: 1.6)
+
+        XCTAssertFalse(rec.processScroll(
+            deltaX: 25, deltaY: 0, isDirectionInvertedFromDevice: true,
+            hasPreciseDeltas: true, phase: .began, isMomentum: false, isEligibleSurface: true
+        ))
+        XCTAssertFalse(rec.processScroll(
+            deltaX: 20, deltaY: 0, isDirectionInvertedFromDevice: true,
+            hasPreciseDeltas: true, phase: .changed, isMomentum: false, isEligibleSurface: true
+        ))
+        // Even if the final `.cancelled` event carries +30pt (total 75pt > 54pt), cancelled MUST NOT navigate back!
+        XCTAssertFalse(rec.processScroll(
+            deltaX: 30, deltaY: 0, isDirectionInvertedFromDevice: true,
+            hasPreciseDeltas: true, phase: .cancelled, isMomentum: false, isEligibleSurface: true
+        ), "Cancelled swipe gesture must never trigger backward navigation")
+        XCTAssertFalse(rec.isTracking)
+        XCTAssertEqual(rec.accumulatedRightX, 0)
+    }
+
+    func testDiffGuidanceLintScannerIgnoresStringLiteralsAndCatchesPlusPlusCode() {
+        let file = makeChangedFile(
+            path: "apps/macos/Sources/SuperspaceCore/DiffGuidance.swift",
+            lines: [
+                "+++ b/apps/macos/Sources/SuperspaceCore/DiffGuidance.swift", // unified header -> ignored
+                "+        \"oxlint-disable\",",                              // string literal -> ignored
+                "+        \"eslint-disable\",",                              // string literal -> ignored
+                "+        let msg = \"// @ts-ignore in string literal\";",   // string literal -> ignored
+                "+        let p = \"#pragma warning disable CS0168\";",      // string literal -> ignored
+                "+        let q = '/* swiftlint:disable force_cast */';",    // single-quoted string -> ignored
+                "+++i; // eslint-disable-line no-plusplus",                  // real added `++i` code + comment -> MATCH (1)
+                "+const x = foo(); /* @ts-expect-error legacy */",           // block comment -> MATCH (2)
+                "+ * swiftlint:disable force_cast",                          // block-comment continuation -> MATCH (3)
+                "+#pragma warning disable CS0168",                           // preprocessor directive -> MATCH (4)
+                "+SELECT 1 -- nolint",                                       // SQL comment -> MATCH (5)
+            ]
+        )
+
+        let matched = DiffGuidance.lintSuppressionLines(in: file)
+        XCTAssertEqual(matched.count, 5, "Must flag real comments/directives including `++i` lines while ignoring string literals")
+        XCTAssertTrue(matched[0].contains("++i; // eslint-disable-line"))
+    }
+
+    func testDiffGuidanceMemoizationPrevents120HzFrameStallOnLargeDiffs() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.activeSessionId = "sess-perf"
+        state.companionSlots = [.diffs]
+
+        // 30 files × 250 lines = 7,500 lines (previously caused ~103ms/frame rescanning every file per frame)
+        let bigLines: [String] = (0..<250).map { i in
+            i == 42 ? "+// @ts-ignore intentional check" : "+let value_\(i) = \"normal code line \(i)\""
+        }
+        let files: [ChangedFileModel] = (0..<30).map { idx in
+            makeChangedFile(path: "server/module_\(idx).ts", lines: bigLines)
+        }
+        state.sessionChanges = SessionChangesModel(git: true, branch: "feat/perf", files: files, note: nil)
+        let v1 = state.sessionChangesVersion
+        let snap1 = state.cachedDiffGuidance(for: state.sessionChanges!)
+        XCTAssertEqual(snap1.suppressionCount(for: "server/module_0.ts"), 1)
+
+        // Render 60 consecutive frames: must hit O(1) cache every frame with zero version churn
+        let slotRect = CGRect(x: 420, y: 20, width: 520, height: 640)
+        let start = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<60 {
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: 0.0)
+            _ = DiffsView.render(ctx: ctx, state: state, rectPt: slotRect, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertEqual(state.sessionChangesVersion, v1)
+        XCTAssertLessThan(elapsed, 2.0, "60 frames of DiffsView on 30 large files must stay fast via O(1) guidance memoization (took \(elapsed)s)")
+
+        // Mutating `sessionChanges` bumps `sessionChangesVersion` and invalidates the cache immediately
+        let updatedFiles = [makeChangedFile(path: "server/clean.ts", lines: ["+const ok = 1;"])]
+        state.sessionChanges = SessionChangesModel(git: true, branch: "feat/perf", files: updatedFiles, note: nil)
+        XCTAssertGreaterThan(state.sessionChangesVersion, v1)
+        let snap2 = state.cachedDiffGuidance(for: state.sessionChanges!)
+        XCTAssertEqual(snap2.orderedFiles.map(\.path), ["server/clean.ts"])
+        XCTAssertEqual(snap2.suppressionCount(for: "server/clean.ts"), 0)
+    }
+
+    func testDiffsViewExpanded20LongFilenamesAt320x640PreservesDiffViewportAndNarrowControls() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        state.activeSessionId = "sess-narrow"
+        state.companionSlots = [.diffs]
+        state.diffFilesExpanded = true
+
+        var files: [ChangedFileModel] = [
+            makeChangedFile(
+                path: "server/auth/SuperLongAuthenticationMiddlewareImplementation.ts",
+                lines: [
+                    " const a = 1;",
+                    "-const b = 2;",
+                    "+// @ts-ignore check",
+                    "+const b = 3;",
+                    " const c = 4;",
+                ]
+            )
+        ]
+        for idx in 1..<20 {
+            files.append(makeChangedFile(
+                path: "apps/macos/Sources/SuperspaceCore/VeryLongFeatureModuleFilenameNumber\(idx).swift",
+                lines: [" let ctx = 0", "+let v\(idx) = \(idx)"]
+            ))
+        }
+        state.sessionChanges = SessionChangesModel(git: true, branch: "feat/narrow", files: files, note: nil)
+        state.selectedDiffFilePath = files[0].path
+
+        let narrowSlot = CGRect(x: 0, y: 0, width: 320, height: 640)
+        for lightVal: Float in [0.0, 1.0] {
+            ctx.clearFrameLists()
+            ctx.beginFrame(scale: 2.0, light: lightVal)
+            _ = DiffsView.render(ctx: ctx, state: state, rectPt: narrowSlot, isFullscreenSlot: false, expClamped: 0, alpha: 1.0)
+
+            // Diff viewport MUST remain visible with active hunk + file quick actions (never crushed to 0pt!)
+            let askHit = ctx.hitRegions.first {
+                if case .askAgentDiffHunk = $0.action { return true }
+                return false
+            }
+            XCTAssertNotNil(askHit, "Diff body must remain visible at 320x640 with 20 expanded long filenames")
+            if let askHit {
+                // Ensure the file list left substantial room (ask hunk starts well above bottom half)
+                XCTAssertLessThan(askHit.rectPt.minY, narrowSlot.maxY - 120)
+            }
+
+            // All narrow quick actions + collapse unchanged toggle MUST remain visible and clickable at 320pt!
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .toggleDiffCollapseUnchanged = $0.action { return true }
+                return false
+            }), "Collapse unchanged / Compact toggle must stay visible at 320pt width")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .mentionDiffFileInChat(files[0].path) = $0.action { return true }
+                return false
+            }), "Mention in chat must stay visible on narrow 320pt file header")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .copyTextWithBadge(text: files[0].path, badgeId: _) = $0.action { return true }
+                return false
+            }), "Copy path must stay visible on narrow 320pt file header")
+            XCTAssertTrue(ctx.hitRegions.contains(where: {
+                if case .toggleDiffFileReviewed(files[0].path) = $0.action { return true }
+                return false
+            }), "Mark reviewed must stay visible on narrow 320pt file header")
+        }
+    }
+
+    func testLiveSessionChangesLoadSelectsRiskFirstFileAndRespectsCollapseUnchangedOnBackwardLazyLoad() throws {
+        let base = URL(string: "http://127.0.0.1:4317")!
+        let state = WorkspaceState(hostURL: base)
+        let client = try SuperspaceClient(baseURL: base, stateDir: nil, state: state, offlineOnly: true)
+        state.activeSessionId = "sess-live-risk"
+        state.companionSlots = [.diffs]
+
+        // 1. Live fetch returns Tests & Docs first, Core Logic second, High Risk last -> must auto-select High Risk!
+        let rawChanges = SessionChangesModel(
+            git: true,
+            branch: "feat/live",
+            files: [
+                makeChangedFile(path: "README.md", lines: ["+docs"]),
+                ChangedFileModel(path: "server/main.ts", oldPath: nil, status: "M", hunks: [], added: 20, removed: 2, binary: false, tier: "on-demand"),
+                makeChangedFile(path: "server/auth.ts", lines: ["+verify()"]),
+            ],
+            note: nil
+        )
+        client.applyFetchedSessionChangesOnMain(
+            rawChanges,
+            sessionId: "sess-live-risk",
+            file: nil,
+            source: .workingTree,
+            requestGen: state.sessionChangesRequestGen,
+            hostGen: client.currentHostSwitchGen
+        )
+        XCTAssertEqual(state.selectedDiffFilePath, "server/auth.ts", "Live diff load must default to first risk-ordered file")
+
+        // 2. Lazy-loaded backward navigation (`pendingDiffSelectLastHunkPath`) respects `state.diffCollapseUnchanged`
+        state.diffCollapseUnchanged = true
+        state.selectedDiffFilePath = "server/main.ts"
+        state.pendingDiffSelectLastHunkPath = "server/main.ts"
+
+        let loadedMain = ChangedFileModel(
+            path: "server/main.ts",
+            oldPath: nil,
+            status: "M",
+            hunks: [
+                DiffHunkModel(oldStart: 1, oldLines: 12, newStart: 1, newLines: 13, lines: [
+                    " line 1", " line 2", " line 3", " line 4", " line 5",
+                    "+added 1",
+                    " line 6", " line 7", " line 8", " line 9", " line 10", " line 11",
+                ]),
+                DiffHunkModel(oldStart: 50, oldLines: 3, newStart: 51, newLines: 4, lines: [
+                    " tail ctx",
+                    "+tail added",
+                ]),
+            ],
+            added: 2,
+            removed: 0,
+            binary: false,
+            tier: "inline"
+        )
+        client.applyFetchedSessionChangesOnMain(
+            SessionChangesModel(git: true, branch: "feat/live", files: [loadedMain], note: nil),
+            sessionId: "sess-live-risk",
+            file: "server/main.ts",
+            source: .workingTree,
+            requestGen: state.sessionChangesRequestGen,
+            hostGen: client.currentHostSwitchGen
+        )
+
+        let expectedCollapsedOffset = Double(DiffsView.hunkContentOffsetY(in: loadedMain, hunkIndex: 1, collapseUnchanged: true))
+        let uncollapsedOffset = Double(DiffsView.hunkContentOffsetY(in: loadedMain, hunkIndex: 1, collapseUnchanged: false))
+        XCTAssertLessThan(expectedCollapsedOffset, uncollapsedOffset)
+        XCTAssertEqual(state.activeDiffHunkIndex, 1)
+        XCTAssertEqual(state.diffScrollY, expectedCollapsedOffset, accuracy: 0.01)
+    }
+
+    func testToggleDiffCollapseUnchangedClearsDiffSelectionAndReanchorsScroll() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        let controller = WorkspaceController(state: state, selection: selection)
+        state.activeSessionId = "sess-sel"
+        state.companionSlots = [.diffs]
+
+        let multiHunk = ChangedFileModel(
+            path: "server/main.ts",
+            oldPath: nil,
+            status: "M",
+            hunks: [
+                DiffHunkModel(oldStart: 1, oldLines: 10, newStart: 1, newLines: 11, lines: [
+                    " ctx1", " ctx2", " ctx3", " ctx4", " ctx5", " ctx6",
+                    "+added",
+                    " ctx7", " ctx8", " ctx9",
+                ]),
+                DiffHunkModel(oldStart: 40, oldLines: 2, newStart: 41, newLines: 3, lines: [
+                    " ctxA",
+                    "+addedB",
+                ]),
+            ],
+            added: 2,
+            removed: 0,
+            binary: false,
+            tier: "inline"
+        )
+        state.sessionChanges = SessionChangesModel(git: true, branch: "main", files: [multiHunk], note: nil)
+        state.selectedDiffFilePath = multiHunk.path
+        state.activeDiffHunkIndex = 1
+        state.diffScrollY = 850
+        state.diffScrollSpring.snap(to: 850)
+
+        // Create an active diff text selection spanning context lines
+        selection.beginFrame()
+        selection.registerLine(
+            surface: "diff",
+            blockId: multiHunk.path,
+            lineOrdinal: 0,
+            text: "ctx1",
+            rectPt: CGRect(x: 100, y: 100, width: 120, height: 16),
+            role: .mono,
+            sizePt: 11.5
+        )
+        _ = selection.beginSelection(at: CGPoint(x: 110, y: 108), clickCount: 2, atlas: atlas)
+        selection.endSelection()
+        XCTAssertTrue(selection.hasSelection)
+        XCTAssertEqual(selection.activeSurface, "diff")
+
+        // Toggling collapse unchanged must clear stale diff selection and re-anchor scroll to hunk 1's collapsed offset
+        controller.toggleDiffCollapseUnchanged()
+        XCTAssertTrue(state.diffCollapseUnchanged)
+        XCTAssertFalse(selection.hasSelection, "Toggling collapse unchanged must clear active diff selection")
+        let expectedY = Double(DiffsView.hunkContentOffsetY(in: multiHunk, hunkIndex: 1, collapseUnchanged: true))
+        XCTAssertEqual(state.diffScrollY, expectedY, accuracy: 0.01)
+        XCTAssertEqual(state.diffScrollSpring.position, expectedY, accuracy: 0.01)
+    }
+
     // MARK: - Helpers
 
     private func makeChangedFile(path: String, lines: [String]) -> ChangedFileModel {

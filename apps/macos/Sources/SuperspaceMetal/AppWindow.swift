@@ -204,7 +204,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var ambientMagneticSnapTracker = AmbientMagneticSnapTracker()
     private var trackpadSwipeBackRecognizer = TrackpadSwipeBackRecognizer()
     private var forceTouchLatch = ForceTouchStageLatch()
-    private var forceTouchPressedWorkRowId: String? = nil
+    private var forceTouchTargetWorkId: String? = nil
     private var forceTouchPressedWorkRowHadDetailBefore: Bool = false
 
     var hasBlockingModalOpen: Bool {
@@ -5364,7 +5364,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             case .workSurfaceAction(.openWorkDetail(let wid)),
                  .workSurfaceAction(.selectWorkItem(let wid)):
                 pendingInlineClickAction = nil
-                forceTouchPressedWorkRowId = wid
+                forceTouchTargetWorkId = wid
                 forceTouchPressedWorkRowHadDetailBefore = (state.activeWorkDetailId != nil)
                 updatePreviewIntent(forAction: region.action)
                 controller.handle(action: region.action)
@@ -5575,7 +5575,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
         forceTouchLatch.reset()
-        forceTouchPressedWorkRowId = nil
+        forceTouchTargetWorkId = nil
         forceTouchPressedWorkRowHadDetailBefore = false
         if ambientDragArmed {
             let didMove = ambientDragMoved
@@ -6255,6 +6255,30 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func pressureChange(with event: NSEvent) {
+        if event.stage <= 0 {
+            forceTouchLatch.reset()
+            forceTouchTargetWorkId = nil
+            forceTouchPressedWorkRowHadDetailBefore = false
+            super.pressureChange(with: event)
+            return
+        }
+
+        // Capture target Work row strictly at Stage 1 (if not already captured by Stage 1 `mouseDown`),
+        // NEVER re-hit-testing a mutated Detail hit map at Stage 2.
+        if event.stage == 1 && forceTouchTargetWorkId == nil {
+            let pt = convert(event.locationInWindow, from: nil)
+            if let region = topHitRegion(at: pt) {
+                switch region.action {
+                case .workSurfaceAction(.openWorkDetail(let wid)),
+                     .workSurfaceAction(.selectWorkItem(let wid)):
+                    forceTouchTargetWorkId = wid
+                    forceTouchPressedWorkRowHadDetailBefore = (state.activeWorkDetailId != nil)
+                default:
+                    break
+                }
+            }
+        }
+
         guard forceTouchLatch.update(stage: event.stage) else {
             super.pressureChange(with: event)
             return
@@ -6265,19 +6289,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
               !state.showOrbQuickMenu else {
             return
         }
-        let pt = convert(event.locationInWindow, from: nil)
-        var hoveredWorkId: String? = nil
-        if let region = topHitRegion(at: pt) {
-            switch region.action {
-            case .workSurfaceAction(.openWorkDetail(let wid)),
-                 .workSurfaceAction(.selectWorkItem(let wid)):
-                hoveredWorkId = wid
-            default:
-                break
-            }
-        }
-        let targetWorkId = hoveredWorkId ?? forceTouchPressedWorkRowId
-        guard let workId = targetWorkId, !workId.isEmpty else { return }
+        guard let workId = forceTouchTargetWorkId, !workId.isEmpty else { return }
 
         // If Stage 1 mouseDown just opened WorkDetailView on this same press, unwind it cleanly
         // when the item has a live proof so Force Touch lands directly in instant 120Hz Space Proof Peek.

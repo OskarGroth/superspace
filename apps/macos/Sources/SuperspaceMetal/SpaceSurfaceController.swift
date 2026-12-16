@@ -348,11 +348,11 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
            Self.isExternalApplication(front) {
             return front.processIdentifier
         }
-        if let prev = previousFrontApp, Self.isExternalApplication(prev) {
-            return prev.processIdentifier
-        }
         if let observed = lastObservedExternalApp, Self.isExternalApplication(observed) {
             return observed.processIdentifier
+        }
+        if let prev = previousFrontApp, Self.isExternalApplication(prev) {
+            return prev.processIdentifier
         }
         return nil
     }
@@ -586,6 +586,9 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
                   let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             if Self.isExternalApplication(app) {
                 self.lastObservedExternalApp = app
+                // Always keep `previousFrontApp` synced to the most recent external app in `.osPlane`
+                // so switching App A -> overlay -> App B -> overlay never yields back to stale App A.
+                self.previousFrontApp = (self.activeMode == .osPlane) ? app : nil
             } else if self.activeMode == .osPlane,
                       self.latestState?.isSummonedTarget == false {
                 // User activated Superspace's floating Ambient Orb / Sky Capsule from an external app.
@@ -766,9 +769,9 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
            Self.isExternalApplication(front) {
             lastObservedExternalApp = front
             previousFrontApp = front
-        } else if previousFrontApp == nil,
-                  let observed = lastObservedExternalApp,
+        } else if let observed = lastObservedExternalApp,
                   Self.isExternalApplication(observed) {
+            // Always refresh to the latest observed external app (never leave a stale prior app pinned).
             previousFrontApp = observed
         }
     }

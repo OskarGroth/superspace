@@ -84,7 +84,15 @@ public struct AmbientMagneticSnapTracker: Equatable, Sendable {
         self.policy = policy
     }
 
+    /// Clears active snap target edges between drags while preserving `lastHapticTimestamp`
+    /// so the strict `>= 50ms` haptic cooldown is enforced even across rapid consecutive drags.
     public mutating func reset() {
+        lastHorizontalTarget = nil
+        lastVerticalTarget = nil
+    }
+
+    /// Resets both active snap target edges and the haptic cooldown timestamp.
+    public mutating func resetIncludingCooldown() {
         lastHorizontalTarget = nil
         lastVerticalTarget = nil
         lastHapticTimestamp = nil
@@ -342,7 +350,7 @@ public struct TrackpadSwipeBackRecognizer: Equatable, Sendable {
                 isTracking = true
             }
 
-        case .ended, .cancelled:
+        case .ended:
             let didTrigger = evaluatePendingDelta(
                 deltaX: deltaX,
                 deltaY: deltaY,
@@ -352,6 +360,11 @@ public struct TrackpadSwipeBackRecognizer: Equatable, Sendable {
             )
             reset()
             return didTrigger
+
+        case .cancelled:
+            // A cancelled trackpad gesture must NEVER trigger backward navigation on its final delta.
+            reset()
+            return false
 
         case .none:
             return false

@@ -3448,7 +3448,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
         let validFiles = s.sessionChanges?.files ?? []
         if s.selectedDiffFilePath == nil || !validFiles.contains(where: { $0.path == s.selectedDiffFilePath }) {
-            s.selectedDiffFilePath = validFiles.first?.path
+            let riskOrderedFirst = s.sessionChanges.map { s.cachedDiffGuidance(for: $0).orderedFiles.first?.path } ?? DiffGuidance.orderedFiles(validFiles).first?.path
+            s.selectedDiffFilePath = riskOrderedFirst
             s.activeDiffHunkIndex = 0
             s.pendingDiffSelectLastHunkPath = nil
             s.diffScrollSpring.snap(to: 0)
@@ -3460,7 +3461,11 @@ public final class SuperspaceClient: @unchecked Sendable {
             let lastIdx = loaded.hunks.count - 1
             s.activeDiffHunkIndex = lastIdx
             s.pendingDiffSelectLastHunkPath = nil
-            let offsetY = Double(DiffsView.hunkContentOffsetY(in: loaded, hunkIndex: lastIdx))
+            let offsetY = Double(DiffsView.hunkContentOffsetY(
+                in: loaded,
+                hunkIndex: lastIdx,
+                collapseUnchanged: s.diffCollapseUnchanged
+            ))
             s.diffScrollSpring.snap(to: offsetY)
             s.diffScrollY = offsetY
         }
