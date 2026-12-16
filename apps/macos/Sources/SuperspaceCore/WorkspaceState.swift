@@ -2905,7 +2905,8 @@ public final class WorkspaceState: @unchecked Sendable {
     // Live Pending Requests, Permission Mode, Diffs, Terminal, Options & Previews
     public var pendingRequests: [PendingRequestModel] = []
     public var questionDraftAnswers: [String: [String: String]] = [:] // requestId -> [question: selectedLabel]
-    public var activePermissionMode: String = "default"
+    public var defaultPermissionMode: String = "super"
+    public var activePermissionMode: String = "super"
     /// Tracks which diff endpoint currently backs `sessionChanges` so lazy file hunk loads,
     /// refreshes, and late-arriving HTTP responses never mix working-tree (`/changes`) with branch (`/branch`) diffs.
     public enum SessionDiffSource: String, Equatable, Sendable {

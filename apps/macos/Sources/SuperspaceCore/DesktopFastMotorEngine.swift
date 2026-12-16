@@ -775,7 +775,7 @@ public enum DesktopFastMotorPrompt {
     type "<text>"          type literal words the user asked to type/search
     enter                  press Return / Search
     open "<AppName>"       switch to a DIFFERENT macOS app (NEVER emit open for the current App; if the target is a listed element, use tap <n>)
-    key "<shortcut>"       keyboard shortcut (cmd+w, cmd+t, cmd+r, cmd+[, cmd+], cmd+plus, cmd+minus, cmd+l, cmd+f, cmd+n)
+    key "<shortcut>"       keyboard shortcut (cmd+1..cmd+8 for 1st..8th tab, cmd+9 for last tab, ctrl+tab next tab, ctrl+shift+tab previous tab, cmd+w close tab, cmd+t new tab, cmd+r reload, cmd+[ back, cmd+] forward, cmd+plus, cmd+minus, cmd+l, cmd+f, cmd+n)
     scroll <up|down>       scroll the active window
     confirm "<what>"       emit BEFORE any destructive/sending action (delete, trash, send, pay, quit)
     handoff                emit whenever the user is talking to Ari, asking a question, OR the exact requested button/link is NOT clearly in Elements
@@ -792,6 +792,9 @@ public enum DesktopFastMotorPrompt {
     User: "hey Ari what's on this page?" -> handoff
     User: "summarize my unread emails" -> handoff
     User: "click the export button" (when no Export button is in Elements) -> handoff
+    User: "open the first tab" -> key "cmd+1"
+    User: "last tab in the browser" -> key "cmd+9"
+    User: "next tab" -> key "ctrl+tab"
     User: "search Notes for Q4 numbers" ->
     tap 4
     type "Q4 numbers"
@@ -870,7 +873,7 @@ public struct DesktopLocalMotorUtteranceContext: Equatable, Sendable {
         pendingRequestCount: Int
     ) -> Bool {
         guard generation == currentGeneration else { return false }
-        guard currentVoiceModeActive == voiceModeActive, voiceModeActive else { return false }
+        guard currentVoiceModeActive == voiceModeActive else { return false }
         guard currentVoiceModeActionGen == voiceModeActionGen else { return false }
         guard currentDesktopControlActive == desktopControlActive, desktopControlActive else { return false }
         guard let currentSessionId, currentSessionId == sessionId, !sessionId.isEmpty else { return false }

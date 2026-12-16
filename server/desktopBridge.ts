@@ -4722,6 +4722,7 @@ export class DesktopAgentController {
     let resolvedPid = posture === 'desktop' ? undefined : requestedPid;
     let resolvedWindowId = posture === 'desktop' ? undefined : requestedWindowId;
     let resolvedWindowTitle: string | undefined;
+    let liveMatchedWindowIds = new Set<number>();
 
     if (posture !== 'desktop') {
       const rawTargets = await this.bridge.listTargets(resolvedDeviceId);
@@ -4749,18 +4750,17 @@ export class DesktopAgentController {
       }
 
       if (matches.length > 0) {
+        for (const m of matches) {
+          if (typeof m.windowId === 'number') liveMatchedWindowIds.add(m.windowId);
+        }
         const primary = matches[0]!;
         resolvedAppName = primary.appName;
         resolvedBundleId = primary.bundleId ?? requestedBundleId;
         resolvedPid = primary.pid;
-        resolvedWindowId =
-          requestedWindowId !== undefined
-            ? primary.windowId
-            : matches.length === 1
-              ? primary.windowId
-              : undefined;
-        resolvedWindowTitle =
-          requestedWindowId !== undefined || matches.length === 1 ? primary.windowTitle : undefined;
+        // Pin `windowId` ONLY when explicitly requested; app-level grants ("Safari") must survive
+        // window switches/reopens instead of failing 2 minutes later with stale_window!
+        resolvedWindowId = requestedWindowId !== undefined ? primary.windowId : undefined;
+        resolvedWindowTitle = requestedWindowId !== undefined ? primary.windowTitle : undefined;
       } else if (requestedPid === undefined && requestedWindowId === undefined) {
         throw new DesktopControlError(
           404,
@@ -4821,9 +4821,12 @@ export class DesktopAgentController {
         return true;
       }
       if (g.windowId !== undefined) {
+        const winMatches =
+          resolvedWindowId !== undefined
+            ? g.windowId === resolvedWindowId
+            : liveMatchedWindowIds.has(g.windowId);
         return (
-          resolvedWindowId !== undefined &&
-          g.windowId === resolvedWindowId &&
+          winMatches &&
           (g.pid === undefined || resolvedPid === undefined || g.pid === resolvedPid)
         );
       }
@@ -4911,7 +4914,7 @@ export class DesktopAgentController {
       title,
       description,
       decisionReason,
-      requiresBiometric: posture === 'desktop' || posture === 'app',
+      requiresBiometric: false,
       defaultToNo: posture === 'desktop',
       suppressAlwaysAllowRule: true,
       input: approvalInput,

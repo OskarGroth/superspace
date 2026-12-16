@@ -195,9 +195,9 @@ public enum SettingsSurfaceView {
             id: .activeSessionMode,
             category: .general,
             group: "Session",
-            title: "Active session mode",
-            subtitle: "Applies to the current session only",
-            keywords: ["permission", "approval", "super", "auto", "ask", "plan", "mode", "safety"]
+            title: "Session mode",
+            subtitle: "Applies to this session and all new sessions",
+            keywords: ["permission", "approval", "super", "auto", "ask", "plan", "mode", "safety", "default"]
         ),
         SettingsRowDescriptor(
             id: .softwareUpdate,

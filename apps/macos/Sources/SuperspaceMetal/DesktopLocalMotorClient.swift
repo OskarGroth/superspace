@@ -116,8 +116,49 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
         resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) != nil
     }
 
-    /// Idle speculative `Glance`: pre-captures the frontmost safe app's live AX tree on the first
-    /// `volatile` partial speech word so observation latency drops to ~0 ms at utterance commit.
+    /// Resolves the target desktop app for fast local CUA:
+    /// - If a non-Superspace app is frontmost, returns it directly (`needsActivation: false`).
+    /// - If Superspace itself is frontmost (e.g. user clicked the floating Ambient Pill or pressed
+    ///   Space on the HUD), resolves the topmost visible normal app window directly behind the HUD
+    ///   (`kCGWindowLayer == 0`, `ownerPID != ownPid`, >= 200×120) so desktop voice commands target
+    ///   Safari/Chrome/Notes right behind the pill in ~200 ms instead of falling back to 10s Codex!
+    private static func resolveTargetApp(ownPid: Int32) -> (pid: Int32, appName: String, bundleId: String?, needsActivation: Bool)? {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier > 0,
+           front.processIdentifier != ownPid {
+            return (
+                pid: front.processIdentifier,
+                appName: front.localizedName ?? "Desktop",
+                bundleId: front.bundleIdentifier,
+                needsActivation: false
+            )
+        }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for w in list {
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer == 0 else { continue }
+            guard let ownerPid = w[kCGWindowOwnerPID as String] as? Int32,
+                  ownerPid > 0,
+                  ownerPid != ownPid else { continue }
+            guard let bounds = w[kCGWindowBounds as String] as? [String: Any],
+                  let bw = bounds["Width"] as? Double,
+                  let bh = bounds["Height"] as? Double,
+                  bw >= 200, bh >= 120 else { continue }
+            guard let app = NSRunningApplication(processIdentifier: ownerPid),
+                  app.activationPolicy == .regular else { continue }
+            let name = app.localizedName ?? (w[kCGWindowOwnerName as String] as? String) ?? "App"
+            let bid = app.bundleIdentifier
+            // Skip permanently denied apps when scanning behind the HUD.
+            if DesktopTargetDenylist.isDenied(bundleId: bid, appName: name) { continue }
+            return (pid: ownerPid, appName: name, bundleId: bid, needsActivation: true)
+        }
+        return nil
+    }
+
+    /// Idle speculative `Glance`: pre-captures the frontmost (or behind-HUD) safe app's live AX tree
+    /// on the first `volatile` partial speech word so observation latency drops to ~0 ms at commit.
     func triggerSpeculativeGlanceIfIdle(
         inspector: DesktopAXInspector,
         deviceId: String,
@@ -129,11 +170,10 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
             glanceCache.invalidate()
             return
         }
-        guard let front = NSWorkspace.shared.frontmostApplication else { return }
-        let pid = front.processIdentifier
         let ownPid = ProcessInfo.processInfo.processIdentifier
-        guard pid > 0, pid != ownPid else { return }
-        guard !DesktopTargetDenylist.isDenied(bundleId: front.bundleIdentifier, appName: front.localizedName) else {
+        guard let target = Self.resolveTargetApp(ownPid: ownPid) else { return }
+        let pid = target.pid
+        guard !DesktopTargetDenylist.isDenied(bundleId: target.bundleId, appName: target.appName) else {
             glanceCache.invalidate()
             return
         }
@@ -148,8 +188,8 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
         }
         guard shouldStart else { return }
 
-        let appName = front.localizedName ?? "App"
-        let bundleId = front.bundleIdentifier
+        let appName = target.appName
+        let bundleId = target.bundleId
         Task.detached(priority: .userInitiated) { [weak self] in
             defer {
                 self?.glanceInFlightLock.withLock {
@@ -252,17 +292,12 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
                 return .handoffToFrontier(reason: "secure_input_active")
             }
 
-            guard let front = NSWorkspace.shared.frontmostApplication else {
-                if !completedHistory.isEmpty {
-                    let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
-                    return .partialExecuted(summary: completedHistory.joined(separator: " → "), remainingNote: "no frontmost app", elapsedMs: elapsedMs)
-                }
-                return .handoffToFrontier(reason: "no_frontmost_app")
-            }
-            let pid = front.processIdentifier
             let ownPid = ProcessInfo.processInfo.processIdentifier
-            let appName = front.localizedName ?? "Desktop"
-            let bundleId = front.bundleIdentifier
+            let resolvedTarget = Self.resolveTargetApp(ownPid: ownPid)
+            let pid = resolvedTarget?.pid ?? ownPid
+            let appName = resolvedTarget?.appName ?? "Desktop"
+            let bundleId = resolvedTarget?.bundleId
+            let targetNeedsActivation = resolvedTarget?.needsActivation ?? false
 
             let snapshot: DesktopGlanceSnapshot?
             if pid > 0 && pid != ownPid && !DesktopTargetDenylist.isDenied(bundleId: bundleId, appName: appName) {
@@ -301,9 +336,7 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
                 }
                 return .handoffToFrontier(reason: "frontmost_target_denied")
             } else {
-                // Superspace itself is frontmost! Only handle explicit app-launch commands locally;
-                // hand off everything else immediately (0 ms) to Ari instead of querying the 4B motor
-                // with an empty element list!
+                // No safe external window behind Superspace — only handle explicit app-launch commands locally.
                 let lowUtt = utterance.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let isExplicitAppLaunch = lowUtt.hasPrefix("open ") || lowUtt.hasPrefix("launch ") || lowUtt.hasPrefix("switch to ")
                 if !isExplicitAppLaunch && completedHistory.isEmpty {
@@ -381,6 +414,25 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
                 return .handoffToFrontier(reason: reason)
             case .denyTarget(let reason):
                 return .handoffToFrontier(reason: reason)
+            }
+
+            // If the user triggered the floating Ambient Pill (making Superspace frontmost),
+            // bring the resolved target app (e.g. Safari right behind the pill) to the foreground
+            // ONLY when we are actually about to execute a verified non-`open` action on it!
+            let needsTargetFocus = targetNeedsActivation && pid != ownPid && permitted.contains { act in
+                switch act {
+                case .tap, .type, .enter, .key, .scroll: return true
+                case .open, .confirm, .handoff, .abstain: return false
+                }
+            }
+            if needsTargetFocus,
+               !DesktopTargetDenylist.isDenied(bundleId: bundleId, appName: appName),
+               let targetApp = NSRunningApplication(processIdentifier: pid) {
+                _ = targetApp.activate()
+                for _ in 0..<8 {
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+                    try? await Task.sleep(nanoseconds: 15_000_000)
+                }
             }
 
             let batchOutcome: DesktopFastBatchOutcome
@@ -630,7 +682,8 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
             let body: [String: Any] = [
                 "systemPrompt": systemPrompt,
                 "userPrompt": userContent,
-                "maxTokens": 48
+                "maxTokens": 48,
+                "appName": appName
             ]
             guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return nil }
             var req = URLRequest(url: url)
@@ -714,7 +767,11 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
             "w": kVK_ANSI_W, "t": kVK_ANSI_T, "r": kVK_ANSI_R, "l": kVK_ANSI_L,
             "f": kVK_ANSI_F, "n": kVK_ANSI_N, "c": kVK_ANSI_C, "v": kVK_ANSI_V,
             "z": kVK_ANSI_Z, "s": kVK_ANSI_S, "plus": kVK_ANSI_Equal, "=": kVK_ANSI_Equal,
-            "minus": kVK_ANSI_Minus, "-": kVK_ANSI_Minus, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket
+            "minus": kVK_ANSI_Minus, "-": kVK_ANSI_Minus, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket,
+            "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3, "4": kVK_ANSI_4, "5": kVK_ANSI_5,
+            "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9, "0": kVK_ANSI_0,
+            "tab": kVK_Tab, "escape": kVK_Escape, "esc": kVK_Escape,
+            "left": kVK_LeftArrow, "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow
         ]
         guard let code = keyMap[keyPart] else { return false }
         return postTaggedKey(keyCode: CGKeyCode(code), flags: flags, tag: tag)

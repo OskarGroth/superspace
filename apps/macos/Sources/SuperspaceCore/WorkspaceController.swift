@@ -4381,12 +4381,17 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .setPermissionMode(let mode):
+            state.defaultPermissionMode = mode
+            if let idx = state.newSessionSheet.modes.firstIndex(where: { $0.id == mode }) {
+                state.newSessionSheet.selectedModeIndex = idx
+            }
+            client?.setDefaultPermissionMode(mode: mode)
             if let sid = activeSessionId, let client {
                 // Keep UI honest: wait for host HTTP 2xx ack before updating `activePermissionMode` so rejected changes never stick
                 client.setPermissionMode(sessionId: sid, mode: mode)
             } else {
                 state.activePermissionMode = mode
-                state.composerStatusNote = "Mode: \(permissionModeLabel(mode))"
+                state.composerStatusNote = "Default mode: \(permissionModeLabel(mode))"
                 state.composerStatusExpiry = state.elapsedTime + 2.5
             }
             state.markDirty()
