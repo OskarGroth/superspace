@@ -731,16 +731,21 @@ export class MissionEngine {
             .prepare("SELECT target FROM work_links WHERE work_id = ? AND kind = 'artifact' AND role = 'outcome'")
             .all(id) as Array<{ target: string }>
         ).map((r) => r.target);
-        this.db.sql
-          .prepare("DELETE FROM work_links WHERE work_id = ? AND kind = 'artifact' AND role = 'outcome'")
-          .run(id);
         if (nextArtifact) {
+          // Delete only stale outcome links so an unchanged outcomeArtifactId preserves its pinned `version`.
+          this.db.sql
+            .prepare("DELETE FROM work_links WHERE work_id = ? AND kind = 'artifact' AND role = 'outcome' AND target != ?")
+            .run(id, nextArtifact);
           this.db.sql
             .prepare(
               `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
                VALUES (?, 'artifact', ?, 'outcome', NULL, 'owner', ?)`,
             )
             .run(id, nextArtifact, ts);
+        } else {
+          this.db.sql
+            .prepare("DELETE FROM work_links WHERE work_id = ? AND kind = 'artifact' AND role = 'outcome'")
+            .run(id);
         }
         const removed = prevOutcomeTargets.filter((target) => target !== nextArtifact);
         if (removed.length > 0) {

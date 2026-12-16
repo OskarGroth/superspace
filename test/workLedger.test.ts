@@ -618,6 +618,18 @@ describe('Wave 1A: P1/P2 audit invariants (concurrency, deps, proof revisions, l
       spaces.removePlacement(DEFAULT_SPACE_ID, doc.placement.id);
       expect(db.sql.prepare('SELECT id FROM artifacts WHERE id = ?').get(doc.artifact.id)).toBeDefined();
 
+      // Pin version on the `outcome` link too, then re-pass the unchanged outcomeArtifactId via legacy updateTask — version MUST stay intact!
+      engine.work.addLink({
+        workId: task.id,
+        kind: 'artifact',
+        target: doc.artifact.id,
+        role: 'outcome',
+        version: '3',
+      });
+      engine.updateTask(task.id, { outcomeArtifactId: doc.artifact.id });
+      const outcomeLink = engine.work.listLinks(task.id).find((l) => l.kind === 'artifact' && l.role === 'outcome');
+      expect(outcomeLink?.version).toBe('3');
+
       // Clearing legacy `outcomeArtifactId` must NOT destroy the independent `proof` link or the artifact.
       engine.updateTask(task.id, { outcomeArtifactId: null });
       const remainingLinks = engine.work.listLinks(task.id).filter((l) => l.kind === 'artifact');

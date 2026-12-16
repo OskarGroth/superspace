@@ -9,7 +9,7 @@
 //   conversations and are never written. A new index version simply rebuilds it.
 
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 type DataMigration = string | ((sql: DatabaseSync) => void);
@@ -665,6 +665,29 @@ const DATA_MIGRATIONS: DataMigration[] = [
       `);
     }
   },
+  // 24: Idempotently upgrade any early v23 `work_links` table from 3-column PK to 4-column PK `(work_id, kind, target, role)`.
+  (sql: DatabaseSync) => {
+    const cols = sql.prepare('PRAGMA table_info(work_links)').all() as Array<{ name: string; pk: number }>;
+    const roleCol = cols.find((c) => c.name === 'role');
+    if (!roleCol || Number(roleCol.pk) > 0) return;
+    sql.exec(`
+      CREATE TABLE work_links_v24 (
+        work_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'linked',
+        version TEXT,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (work_id, kind, target, role)
+      );
+      INSERT INTO work_links_v24 (work_id, kind, target, role, version, created_by, created_at)
+      SELECT work_id, kind, target, role, version, created_by, created_at FROM work_links;
+      DROP TABLE work_links;
+      ALTER TABLE work_links_v24 RENAME TO work_links;
+      CREATE INDEX work_links_kind_target ON work_links (kind, target);
+    `);
+  },
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */
@@ -705,9 +728,32 @@ export interface CorruptionRecoveryInfo {
 const SQLITE_CORRUPT = 11;
 const SQLITE_NOTADB = 26;
 const MAX_PRE_MIGRATION_BACKUPS = 2;
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
 
 function escapeRegex(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isValidSqliteBackupFile(path: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size < SQLITE_HEADER_MAGIC.length) return false;
+    const header = Buffer.alloc(SQLITE_HEADER_MAGIC.length);
+    const bytesRead = readSync(fd, header, 0, header.length, 0);
+    return bytesRead === header.length && header.equals(SQLITE_HEADER_MAGIC);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close failure.
+      }
+    }
+  }
 }
 
 /**
@@ -785,17 +831,33 @@ export class Db {
       if (quarantined) return quarantined;
       const now = Date.now();
       const aside = `${file}.corrupt-${now}`;
+      const moved: Array<{ src: string; dst: string }> = [];
       let movedMain = false;
-      for (const suffix of ['', '-wal', '-shm']) {
-        const src = file + suffix;
-        if (!existsSync(src)) continue;
-        try {
-          renameSync(src, aside + suffix);
-          if (suffix === '') movedMain = true;
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
-          throw err;
+      try {
+        for (const suffix of ['', '-wal', '-shm']) {
+          const src = file + suffix;
+          if (!existsSync(src)) continue;
+          const dst = aside + suffix;
+          try {
+            renameSync(src, dst);
+            moved.push({ src, dst });
+            if (suffix === '') movedMain = true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+            throw err;
+          }
         }
+      } catch (err) {
+        // Roll back already-moved files in reverse order so main DB is never separated from its WAL/SHM.
+        for (let i = moved.length - 1; i >= 0; i--) {
+          const { src, dst } = moved[i]!;
+          try {
+            renameSync(dst, src);
+          } catch {
+            // Best-effort rollback; rethrow original quarantine error.
+          }
+        }
+        throw err;
       }
       quarantined = { now, aside, movedMain };
       return quarantined;
@@ -855,8 +917,9 @@ export class Db {
     if (size <= 0) return;
 
     const dest = `${this.file}.pre-v${fromVersion}.bak`;
-    // Never overwrite an earlier recovery snapshot for this source version (preserves pre-upgrade state across retries).
-    if (!existsSync(dest)) {
+    // Reuse an existing pre-migration snapshot ONLY when it is a non-empty valid SQLite file;
+    // otherwise create a fresh backup so empty/corrupt stub files never bypass backup protection.
+    if (!isValidSqliteBackupFile(dest)) {
       try {
         this.createBackup(dest);
       } catch (err) {
@@ -867,15 +930,17 @@ export class Db {
       }
     }
 
-    // Keep at most the latest MAX_PRE_MIGRATION_BACKUPS pre-migration backups matching exact basename.
+    // Keep at most MAX_PRE_MIGRATION_BACKUPS pre-migration backups matching exact basename,
+    // ALWAYS preserving the current migration's `dest` backup!
     try {
       const dir = dirname(this.file);
       const exactPattern = new RegExp(`^${escapeRegex(basename(this.file))}\\.pre-v(\\d+)\\.bak$`);
-      const entries = readdirSync(dir)
+      const others = readdirSync(dir)
         .flatMap((name) => {
           const match = exactPattern.exec(name);
           if (!match?.[1]) return [];
           const full = join(dir, name);
+          if (full === dest) return [];
           let mtimeMs = 0;
           try {
             mtimeMs = statSync(full).mtimeMs;
@@ -885,7 +950,7 @@ export class Db {
           return [{ full, version: Number(match[1]), mtimeMs }];
         })
         .sort((a, b) => b.version - a.version || b.mtimeMs - a.mtimeMs);
-      for (const stale of entries.slice(MAX_PRE_MIGRATION_BACKUPS)) {
+      for (const stale of others.slice(Math.max(0, MAX_PRE_MIGRATION_BACKUPS - 1))) {
         rmSync(stale.full, { force: true });
       }
     } catch {

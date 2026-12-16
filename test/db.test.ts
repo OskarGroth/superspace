@@ -130,34 +130,48 @@ describe('database', () => {
       inspect.close();
     }
 
-    // Plant 2 older pre-migration backups + 1 non-matching user backup file.
+    // Plant 2 pre-migration backups (including a higher version than `fromVer`) + 1 non-matching user backup file.
     writeFileSync(join(state, 'superspace.db.pre-v10.bak'), 'old-10');
-    writeFileSync(join(state, 'superspace.db.pre-v15.bak'), 'old-15');
+    writeFileSync(join(state, 'superspace.db.pre-v99.bak'), 'higher-99');
     writeFileSync(join(state, 'superspace.db.pre-v10.saved.bak'), 'user-saved');
 
     const raw = new DatabaseSync(join(state, 'superspace.db'));
     const currentVer = Number((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
-    const fromVer = currentVer - 1;
+    const fromVer = currentVer - 2;
     raw.exec(`PRAGMA user_version = ${fromVer}`);
     raw.exec('DROP TABLE work_links; DROP TABLE work_operations; DROP TABLE work_items;');
     raw.close();
 
+    // Plant an empty 0-byte stub at `pre-v<fromVer>.bak` — must be replaced with a real SQLite backup, NOT reused!
+    const currentBakPath = join(state, `superspace.db.pre-v${fromVer}.bak`);
+    writeFileSync(currentBakPath, '');
+
     const migrated = Db.in(state);
     migrated.close();
 
+    // Current migration backup MUST survive pruning (even alongside `pre-v99.bak`) and contain valid SQLite data.
     const preBaks = readdirSync(state)
       .filter((f) => /^superspace\.db\.pre-v\d+\.bak$/.test(f))
       .sort();
     expect(preBaks.length).toBe(2);
     expect(preBaks).toContain(`superspace.db.pre-v${fromVer}.bak`);
-    expect(preBaks).toContain('superspace.db.pre-v15.bak');
+    expect(preBaks).toContain('superspace.db.pre-v99.bak');
     expect(preBaks).not.toContain('superspace.db.pre-v10.bak');
     // Non-matching `.saved.bak` file must NEVER be pruned.
     expect(existsSync(join(state, 'superspace.db.pre-v10.saved.bak'))).toBe(true);
 
-    // Retry from the same source version must preserve the original recovery snapshot without overwriting it.
-    const sentinel = 'original-pre-upgrade-snapshot';
-    writeFileSync(join(state, `superspace.db.pre-v${fromVer}.bak`), sentinel);
+    const checkReplaced = new DatabaseSync(currentBakPath);
+    try {
+      expect(checkReplaced.prepare('SELECT session_id FROM archived').all()).toEqual([{ session_id: 'keep-me' }]);
+    } finally {
+      checkReplaced.close();
+    }
+
+    // Retry from the same source version must preserve an existing VALID SQLite recovery snapshot without overwriting it.
+    const sentinelDb = new DatabaseSync(currentBakPath);
+    sentinelDb.exec("CREATE TABLE IF NOT EXISTS sentinel_marker (tag TEXT PRIMARY KEY); INSERT OR REPLACE INTO sentinel_marker VALUES ('original');");
+    sentinelDb.close();
+
     const rawRetry = new DatabaseSync(join(state, 'superspace.db'));
     rawRetry.exec(`PRAGMA user_version = ${fromVer}`);
     rawRetry.exec('DROP TABLE work_links; DROP TABLE work_operations; DROP TABLE work_items;');
@@ -165,7 +179,58 @@ describe('database', () => {
 
     const retried = Db.in(state);
     retried.close();
-    expect(readFileSync(join(state, `superspace.db.pre-v${fromVer}.bak`), 'utf8')).toBe(sentinel);
+    const inspectSentinel = new DatabaseSync(currentBakPath);
+    try {
+      expect(inspectSentinel.prepare('SELECT tag FROM sentinel_marker').all()).toEqual([{ tag: 'original' }]);
+    } finally {
+      inspectSentinel.close();
+    }
+  });
+
+  it('idempotently upgrades an early v23 3-column work_links PK to 4-column (work_id, kind, target, role)', () => {
+    const state = join(root, 'work-links-v24');
+    mkdirSync(state);
+    const seed = Db.in(state);
+    seed.close();
+
+    const early = new DatabaseSync(join(state, 'superspace.db'));
+    early.exec(`
+      PRAGMA foreign_keys = OFF;
+      DROP TABLE work_links;
+      CREATE TABLE work_links (
+        work_id TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'linked',
+        version TEXT,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (work_id, kind, target)
+      );
+      INSERT INTO work_items (id, space_id, title, status, depends_on_json, revision, created_at, updated_at)
+      VALUES ('work:1', 'main', 'Upgrade link PK', 'active', '[]', 1, 100, 100);
+      INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+      VALUES ('work:1', 'artifact', 'doc:1', 'proof', '1', 'oskar', 100);
+      PRAGMA user_version = 23;
+    `);
+    early.close();
+
+    const upgraded = Db.in(state);
+    try {
+      const cols = upgraded.sql.prepare('PRAGMA table_info(work_links)').all() as Array<{ name: string; pk: number }>;
+      expect(cols.find((c) => c.name === 'role')?.pk).toBeGreaterThan(0);
+      // Coexisting proof + outcome links on same target now succeed.
+      upgraded.sql
+        .prepare("INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at) VALUES ('work:1', 'artifact', 'doc:1', 'outcome', '2', 'oskar', 200)")
+        .run();
+      const rows = upgraded.sql.prepare("SELECT role, version FROM work_links WHERE work_id = 'work:1' ORDER BY role").all();
+      expect(rows).toEqual([
+        { role: 'outcome', version: '2' },
+        { role: 'proof', version: '1' },
+      ]);
+    } finally {
+      upgraded.close();
+    }
   });
 
   it('rebuilds the index, never the data, when the index changes version', () => {
