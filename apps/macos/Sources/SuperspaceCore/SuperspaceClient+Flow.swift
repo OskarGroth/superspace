@@ -1250,6 +1250,9 @@ public extension SuperspaceClient {
             workingCount: 2,
             needsYouCount: 1,
             openDecisionCount: 1,
+            workItems: demoWorkItems,
+            unlinkedActiveSessions: demoUnlinkedSessions,
+            runningWorkCount: 1,
             digest: digest
         )
     }

@@ -777,10 +777,13 @@ public enum FlowDisplayMode: String, CaseIterable, Equatable, Sendable {
     case focus
     case overview
 
+    /// Canonical alias for the Work Ledger list/detail projection (`Focus | Work`).
+    public static let work: FlowDisplayMode = .overview
+
     public var label: String {
         switch self {
         case .focus: return "Focus"
-        case .overview: return "Overview"
+        case .overview: return "Work"
         }
     }
 }
@@ -1825,6 +1828,35 @@ public enum HitAction: Equatable {
     case closeCompactDrawer
     case selectCompactPosture(CompactPhonePosture)
     case openQRScanner
+
+    // Work Surface & Proof-First Work Detail actions (Wave 2A-Mac)
+    case workSurfaceAction(WorkSurfaceHitAction)
+}
+
+public enum WorkSurfaceHitAction: Equatable, Sendable {
+    case setGrouping(WorkGroupingMode)
+    case toggleShowDone
+    case toggleCollapseRunning
+    case toggleUnlinkedSessions
+    case focusQuickCapture
+    case toggleQuickCaptureStartGoal
+    case toggleQuickCaptureWorktree
+    case submitQuickCapture
+    case selectWorkItem(String)
+    case openWorkDetail(String)
+    case closeWorkDetail
+    case peekWorkProof(workId: String, proof: FlowProofRefModel)
+    case markWorkDone(workId: String, expectedRevision: Int)
+    case reopenWorkItem(workId: String, expectedRevision: Int)
+    case snoozeWorkItem(workId: String, expectedRevision: Int, durationMs: Int)
+    case unsnoozeWorkItem(workId: String, expectedRevision: Int)
+    case archiveWorkItem(workId: String, expectedRevision: Int)
+    case openGoalLauncherForWork(workId: String, createWorktree: Bool)
+    case requestLandWorktree(workId: String, sessionId: String)
+    case confirmLandWorktree(workId: String, sessionId: String)
+    case cancelLandWorktree
+    case toggleDetailExecutionHistory
+    case promoteUnlinkedSession(sessionId: String, title: String)
 }
 
 /// Primary single-surface postures shown in the compact phone header switcher (`W < 680pt`).
@@ -3042,6 +3074,47 @@ public final class WorkspaceState: @unchecked Sendable {
     public var blindAuditLaunchingSessionIds: Set<String> = []
     public var councilLaunchingSessionIds: Set<String> = []
 
+    // Canonical Work Surface & Proof-First Work Detail state (stable `workId` cursor, never session IDs!)
+    public var workGroupingMode: WorkGroupingMode = .status
+    public var workShowDone: Bool = false
+    /// Cached `/api/work?includeDone=1` items when `workShowDone` is toggled on.
+    public var workItemsWithDone: [FlowWorkItemModel]? = nil
+    /// Invisible Entropy Control: actively running background work collapses into a calm band by default.
+    public var collapseRunningWork: Bool = true
+    /// Quiet bottom band for unlinked active sessions (collapsed by default).
+    public var workUnlinkedSessionsExpanded: Bool = false
+    /// Selected stable `workId` in `WorkSurfaceView` (navigated by J/K/↑/↓, peeked by Space, opened by Return).
+    public var selectedWorkId: String? = nil
+    /// Non-nil when full-canvas Proof-First `WorkDetailView` is open for a specific `workId`.
+    public var activeWorkDetailId: String? = nil
+    /// Saved list scroll offset restored cleanly when returning from `WorkDetailView` (`Esc` or `← Work`).
+    public var workDetailSavedScrollY: Double = 0
+    /// Execution History section inside `WorkDetailView` (collapsed by default).
+    public var workDetailExecutionExpanded: Bool = false
+    /// Guarded fast-forward worktree landing state inside `WorkDetailView`.
+    public var workDetailFinishPreviewWorkId: String? = nil
+    public var workDetailFinishPreview: FinishPreviewModel? = nil
+    public var workDetailFinishConfirmOpen: Bool = false
+    public var workDetailFinishLoading: Bool = false
+    public var workDetailLandingInFlight: Bool = false
+    /// In-flight mutation guard keyed by `workId` or unlinked `sessionId`.
+    public var workActionInFlightIds: Set<String> = []
+    /// 1-line Quick Capture inline editor (`+ Add work…`) inside `WorkSurfaceView`.
+    public var workQuickCaptureEditor = TextEditorState()
+    public var workQuickCaptureFocused: Bool = false
+    public var workQuickCaptureStartGoal: Bool = false
+    public var workQuickCaptureCreateWorktree: Bool = false
+    public var workQuickCaptureSubmitting: Bool = false
+    public var workQuickCaptureText: String {
+        get { workQuickCaptureEditor.text }
+        set {
+            let clean = TextEditorState.sanitizeSingleLine(newValue, stripNewlines: true)
+            if clean != workQuickCaptureEditor.text {
+                workQuickCaptureEditor.setText(clean, selectEnd: true, recordUndo: false)
+            }
+        }
+    }
+
     // Native Two-Step Digest-Bound Forward Review Confirmation Bar state
     public var reviewForwardOpen: Bool = false
     public var reviewForwardOpenedAt: Double = -10.0
@@ -4056,6 +4129,8 @@ public final class WorkspaceState: @unchecked Sendable {
                 goalLauncherSheet.objectiveEditor.scrollY = field.scrollY
             case .goalCheckCommand:
                 goalLauncherSheet.checkCommandEditor.scrollX = field.scrollX
+            case .workQuickCapture:
+                workQuickCaptureEditor.scrollX = field.scrollX
             case .commandPaletteQuery, .commandPaletteSubAction, .findInThread, .pairHostCode:
                 break
             }
@@ -6439,6 +6514,205 @@ public final class WorkspaceState: @unchecked Sendable {
         return snapshot.decisions.first
     }
 
+    // MARK: - Work Ledger Projection & Stable-ID Navigation Helpers
+
+    public struct WorkDisplayGroup: Equatable, Sendable {
+        public let id: String
+        public let title: String
+        public let items: [FlowWorkItemModel]
+
+        public init(id: String, title: String, items: [FlowWorkItemModel]) {
+            self.id = id
+            self.title = title
+            self.items = items
+        }
+    }
+
+    public struct WorkProjectionLayout: Equatable, Sendable {
+        public let groups: [WorkDisplayGroup]
+        public let runningItems: [FlowWorkItemModel]
+        public let doneItems: [FlowWorkItemModel]
+
+        public init(groups: [WorkDisplayGroup], runningItems: [FlowWorkItemModel], doneItems: [FlowWorkItemModel]) {
+            self.groups = groups
+            self.runningItems = runningItems
+            self.doneItems = doneItems
+        }
+    }
+
+    /// Returns true when the work item is actively running in the background (eligible for the collapsed
+    /// "Running in background (N)" band) without needing human attention or being ready for review.
+    public static func isBackgroundRunningWorkItem(_ item: FlowWorkItemModel) -> Bool {
+        let ds = item.derivedState.lowercased()
+        let st = item.status.lowercased()
+        if item.needsYouCount > 0 || ds == "needs_you" || ds == "blocked" || st == "blocked" || ds == "review" || st == "done" || st == "canceled" {
+            return false
+        }
+        return ds == "working" || item.working
+    }
+
+    public static func isTerminalWorkItem(_ item: FlowWorkItemModel) -> Bool {
+        let ds = item.derivedState.lowercased()
+        let st = item.status.lowercased()
+        return ds == "done" || ds == "canceled" || st == "done" || st == "canceled"
+    }
+
+    public static func workUrgencyRank(_ item: FlowWorkItemModel) -> Int {
+        let ds = item.derivedState.lowercased()
+        let st = item.status.lowercased()
+        if ds == "needs_you" || item.needsYouCount > 0 { return 0 }
+        if ds == "blocked" || st == "blocked" { return 1 }
+        if ds == "review" || item.hasUnlandedWorktree == true || (item.verified == true && !isTerminalWorkItem(item) && !item.working) { return 2 }
+        if ds == "active" || (st == "active" && !item.working) { return 3 }
+        if ds == "pending" || st == "pending" { return 4 }
+        if isBackgroundRunningWorkItem(item) { return 5 }
+        return 6
+    }
+
+    /// Canonical list of top-level Work Ledger items for rendering & navigation, merging done items when `workShowDone` is ON.
+    public func effectiveWorkItems(in snapshot: FlowSnapshotModel) -> [FlowWorkItemModel] {
+        if workShowDone, let withDone = workItemsWithDone, !withDone.isEmpty {
+            return withDone
+        }
+        return snapshot.workItems
+    }
+
+    /// Finds a work item by stable `workId` across both top-level items and nested 1-level `subItems`.
+    public func findWorkItem(id: String, in snapshot: FlowSnapshotModel) -> FlowWorkItemModel? {
+        guard !id.isEmpty else { return nil }
+        for item in effectiveWorkItems(in: snapshot) {
+            if item.id == id { return item }
+            if let sub = item.subItems.first(where: { $0.id == id }) {
+                return sub
+            }
+        }
+        // Also search snapshot.workItems in case workItemsWithDone lagged behind a fresh snapshot
+        for item in snapshot.workItems {
+            if item.id == id { return item }
+            if let sub = item.subItems.first(where: { $0.id == id }) {
+                return sub
+            }
+        }
+        return nil
+    }
+
+    /// Computes canonical display groups (`Status | Project`), collapsed running band, and optional Done group.
+    public func buildWorkProjectionLayout(in snapshot: FlowSnapshotModel) -> WorkProjectionLayout {
+        let allItems = effectiveWorkItems(in: snapshot)
+        var runningItems: [FlowWorkItemModel] = []
+        var doneItems: [FlowWorkItemModel] = []
+        var foregroundItems: [FlowWorkItemModel] = []
+
+        for item in allItems {
+            if Self.isTerminalWorkItem(item) {
+                if workShowDone {
+                    doneItems.append(item)
+                }
+            } else if Self.isBackgroundRunningWorkItem(item) {
+                runningItems.append(item)
+            } else {
+                foregroundItems.append(item)
+            }
+        }
+
+        var groups: [WorkDisplayGroup] = []
+        switch workGroupingMode {
+        case .status:
+            let needsYou = foregroundItems.filter { $0.derivedState.lowercased() == "needs_you" || $0.needsYouCount > 0 }
+            let needsYouIds = Set(needsYou.map(\.id))
+            let blocked = foregroundItems.filter { !needsYouIds.contains($0.id) && ($0.derivedState.lowercased() == "blocked" || $0.status.lowercased() == "blocked") }
+            let blockedIds = Set(blocked.map(\.id))
+            let ready = foregroundItems.filter {
+                !needsYouIds.contains($0.id) && !blockedIds.contains($0.id) && (
+                    $0.derivedState.lowercased() == "review" ||
+                    $0.hasUnlandedWorktree == true ||
+                    ($0.verified == true && !$0.working)
+                )
+            }
+            let readyIds = Set(ready.map(\.id))
+            let active = foregroundItems.filter {
+                !needsYouIds.contains($0.id) && !blockedIds.contains($0.id) && !readyIds.contains($0.id) &&
+                ($0.derivedState.lowercased() == "active" || $0.status.lowercased() == "active")
+            }
+            let activeIds = Set(active.map(\.id))
+            let pending = foregroundItems.filter {
+                !needsYouIds.contains($0.id) && !blockedIds.contains($0.id) && !readyIds.contains($0.id) && !activeIds.contains($0.id)
+            }
+
+            if !needsYou.isEmpty { groups.append(WorkDisplayGroup(id: "status:needs_you", title: "Needs you", items: needsYou)) }
+            if !blocked.isEmpty { groups.append(WorkDisplayGroup(id: "status:blocked", title: "Blocked", items: blocked)) }
+            if !ready.isEmpty { groups.append(WorkDisplayGroup(id: "status:review", title: "Ready to review", items: ready)) }
+            if !active.isEmpty { groups.append(WorkDisplayGroup(id: "status:active", title: "In progress", items: active)) }
+            if !pending.isEmpty { groups.append(WorkDisplayGroup(id: "status:pending", title: "Up next", items: pending)) }
+
+        case .project:
+            var order: [String] = []
+            var byProject: [String: [FlowWorkItemModel]] = [:]
+            for item in foregroundItems {
+                let raw = item.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = raw.isEmpty ? "Workspace" : raw
+                if byProject[key] == nil {
+                    order.append(key)
+                    byProject[key] = []
+                }
+                byProject[key]?.append(item)
+            }
+            for project in order {
+                let sorted = (byProject[project] ?? []).sorted { a, b in
+                    let ra = Self.workUrgencyRank(a)
+                    let rb = Self.workUrgencyRank(b)
+                    if ra != rb { return ra < rb }
+                    return a.updatedAt > b.updatedAt
+                }
+                if !sorted.isEmpty {
+                    groups.append(WorkDisplayGroup(id: "project:\(project)", title: project, items: sorted))
+                }
+            }
+        }
+
+        return WorkProjectionLayout(groups: groups, runningItems: runningItems, doneItems: doneItems)
+    }
+
+    /// True when `Flow: Work` should render the canonical `WorkSurfaceView` rather than legacy stream lanes.
+    public func shouldRenderWorkSurface(in snapshot: FlowSnapshotModel) -> Bool {
+        if activeWorkDetailId != nil { return true }
+        if !effectiveWorkItems(in: snapshot).isEmpty || !snapshot.unlinkedActiveSessions.isEmpty {
+            return true
+        }
+        // Empty workspace with no legacy streams/goals renders WorkSurfaceView (+ Add work…)
+        let hasLegacyGoals = snapshot.decisions.contains(where: { $0.kind == .goal })
+        return snapshot.streams.isEmpty && !hasLegacyGoals
+    }
+
+    /// Ordered stable `workId`s currently visible & navigable via `J`/`K` (and `↑`/`↓`) in `WorkSurfaceView`.
+    /// Never returns session IDs!
+    public func navigableWorkIds(in snapshot: FlowSnapshotModel) -> [String] {
+        let layout = buildWorkProjectionLayout(in: snapshot)
+        var ids: [String] = []
+        func appendItemAndSubItems(_ item: FlowWorkItemModel) {
+            ids.append(item.id)
+            for sub in item.subItems {
+                ids.append(sub.id)
+            }
+        }
+        for group in layout.groups {
+            for item in group.items {
+                appendItemAndSubItems(item)
+            }
+        }
+        if !collapseRunningWork {
+            for item in layout.runningItems {
+                appendItemAndSubItems(item)
+            }
+        }
+        if workShowDone {
+            for item in layout.doneItems {
+                appendItemAndSubItems(item)
+            }
+        }
+        return ids
+    }
+
     /// Ordered stable IDs currently navigable via `J`/`K` in the active Flow mode.
     public func navigableFlowIds(in snapshot: FlowSnapshotModel) -> [String] {
         switch flowDisplayMode {
@@ -6451,6 +6725,9 @@ public final class WorkspaceState: @unchecked Sendable {
             }
             return []
         case .overview:
+            if shouldRenderWorkSurface(in: snapshot) {
+                return navigableWorkIds(in: snapshot)
+            }
             let activeProject = resolvedFlowProjectFilter(in: snapshot)
             let visibleStreams = activeProject.map { proj in
                 snapshot.streams.filter { $0.projectName == proj }
@@ -6485,12 +6762,29 @@ public final class WorkspaceState: @unchecked Sendable {
             }
         }
 
+        // Preserve stable `workId` selection and active `WorkDetailView` cleanly across refreshes.
+        let nextWorkIds = navigableWorkIds(in: next)
+        let nextWorkIdSet = Set(nextWorkIds)
+        if let selW = selectedWorkId, nextWorkIdSet.contains(selW) {
+            // Keep exact stable workId pinned across reorders/removals.
+        } else {
+            selectedWorkId = nextWorkIds.first
+        }
+        if let detailId = activeWorkDetailId, findWorkItem(id: detailId, in: next) == nil {
+            activeWorkDetailId = nil
+            workDetailFinishConfirmOpen = false
+            workDetailFinishPreview = nil
+            workDetailFinishPreviewWorkId = nil
+        }
+
         let nextDecisionIds = Set(next.decisions.map(\.id))
         let nextSnoozedIds = Set(next.snoozed.map(\.id))
         let nextStreamIds = Set(navigableFlowIds(in: next))
 
         if flowDisplayMode == .overview {
-            if let sel = selectedFlowItemId, nextStreamIds.contains(sel) {
+            if shouldRenderWorkSurface(in: next) {
+                selectedFlowItemId = selectedWorkId
+            } else if let sel = selectedFlowItemId, nextStreamIds.contains(sel) {
                 // Keep exact stable stream ID selected across reorders/removals.
             } else {
                 selectedFlowItemId = navigableFlowIds(in: next).first

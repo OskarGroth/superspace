@@ -708,6 +708,34 @@ public enum KeyEventRouter {
             return .interpretTextInput(.secondary(.appWindowFilter))
         }
 
+        // 10B. Active Work Surface 1-line Quick Capture editor
+        if state.companionSlots.contains(.flow)
+            && state.flowDisplayMode == .work
+            && state.activeWorkDetailId == nil
+            && state.workQuickCaptureFocused {
+            let composing = state.workQuickCaptureEditor.hasMarkedText
+            if !composing {
+                if event.keyCode == keyEscape {
+                    if !state.workQuickCaptureText.isEmpty {
+                        state.workQuickCaptureText = ""
+                    } else {
+                        state.workQuickCaptureFocused = false
+                        state.clearKeyboardFocus()
+                    }
+                    state.markDirty()
+                    return .handled(resetCaret: false)
+                }
+                if event.keyCode == keyReturn || event.keyCode == keyKeypadEnter {
+                    controller.handle(action: .workSurfaceAction(.submitQuickCapture))
+                    return .handled(resetCaret: false)
+                }
+            }
+            if !state.workQuickCaptureSubmitting {
+                return .interpretTextInput(.secondary(.workQuickCapture))
+            }
+            return .handled(resetCaret: false)
+        }
+
         // 11. Active Find-in-Thread search bar
         if selection.searchOpen && !state.composerFocused {
             let composing = selection.searchEditor.hasMarkedText
@@ -1024,7 +1052,8 @@ public enum KeyEventRouter {
                   state.focusTarget != .swiftuiPreview,
                   state.focusTarget != .findBar,
                   state.focusTarget != .documentReviewNote,
-                  !state.settingsSearchFocused else {
+                  !state.settingsSearchFocused,
+                  !state.workQuickCaptureFocused else {
                 return nil
             }
             controller.handle(action: .toggleSlot(.orchestration))
@@ -1035,7 +1064,8 @@ public enum KeyEventRouter {
                   state.focusTarget != .swiftuiPreview,
                   state.focusTarget != .findBar,
                   state.focusTarget != .documentReviewNote,
-                  !state.settingsSearchFocused else {
+                  !state.settingsSearchFocused,
+                  !state.workQuickCaptureFocused else {
                 return nil
             }
             return controller.stepRootSession(direction: -1) ? .handled(resetCaret: false) : nil
@@ -1045,7 +1075,8 @@ public enum KeyEventRouter {
                   state.focusTarget != .swiftuiPreview,
                   state.focusTarget != .findBar,
                   state.focusTarget != .documentReviewNote,
-                  !state.settingsSearchFocused else {
+                  !state.settingsSearchFocused,
+                  !state.workQuickCaptureFocused else {
                 return nil
             }
             return controller.stepRootSession(direction: 1) ? .handled(resetCaret: false) : nil

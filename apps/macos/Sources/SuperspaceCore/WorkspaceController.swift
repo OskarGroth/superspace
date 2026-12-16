@@ -344,6 +344,9 @@ public final class WorkspaceController {
         if state.appWindowFilterFocused {
             state.appWindowFilterFocused = false
         }
+        if state.workQuickCaptureFocused {
+            state.workQuickCaptureFocused = false
+        }
         if target != .newSessionSheet && state.newSessionSheet.isOpen {
             state.newSessionSheet.isOpen = false
             state.bumpModalInstanceEpoch()
@@ -470,6 +473,13 @@ public final class WorkspaceController {
             state.goalLauncherSheet.focusedField = .checkCommand
             state.focusTarget = .goalLauncherSheet
             hostDelegate?.makeWorkspaceFirstResponder()
+        case .workQuickCapture:
+            guard state.companionSlots.contains(.flow),
+                  state.flowDisplayMode == .work,
+                  state.activeWorkDetailId == nil else { return }
+            setFocus(.none, preserveKeyboardFocus: fromKeyboard, keepFindBarOpen: true)
+            state.workQuickCaptureFocused = true
+            hostDelegate?.makeWorkspaceFirstResponder()
         }
         state.keyboardFocusTarget = fromKeyboard ? .secondaryTextField(id) : nil
         state.caretBlinkVisible = true
@@ -511,6 +521,7 @@ public final class WorkspaceController {
         let scope = KeyboardFocusNavigator.activeScope(state: state, commandPalette: commandPalette)
         state.settingsSearchFocused = false
         state.appWindowFilterFocused = false
+        state.workQuickCaptureFocused = false
         let pinTopBar = (region == .topBar)
         if state.menuBarKeyboardPinned != pinTopBar {
             state.menuBarKeyboardPinned = pinTopBar
@@ -890,6 +901,7 @@ public final class WorkspaceController {
         let textFieldTookFocus = state.composerFocused
             || state.settingsSearchFocused
             || state.appWindowFilterFocused
+            || state.workQuickCaptureFocused
             || state.focusTarget == .documentReviewNote
             || state.focusTarget == .findBar
         // NEVER restore a previous control after an action transitions navigation scope or focuses a text field!
@@ -1272,14 +1284,18 @@ public final class WorkspaceController {
         init(_ controller: WorkspaceController) { self.controller = controller }
     }
 
-    public func openGoalLauncherSheet() {
+    public func openGoalLauncherSheet(forWorkItem workItem: FlowWorkItemModel? = nil, createWorktree: Bool = true) {
         pushFocusRestorationPoint()
         setFocus(.goalLauncherSheet)
         state.bumpModalInstanceEpoch()
-        let exactActiveSession: SessionItem? = state.activeSessionId.flatMap { sid in
-            state.sessions.first(where: { $0.id == sid })
+        if let workItem {
+            state.goalLauncherSheet.resetForWorkItem(workItem, createWorktree: createWorktree)
+        } else {
+            let exactActiveSession: SessionItem? = state.activeSessionId.flatMap { sid in
+                state.sessions.first(where: { $0.id == sid })
+            }
+            state.goalLauncherSheet.reset(activeSession: exactActiveSession)
         }
-        state.goalLauncherSheet.reset(activeSession: exactActiveSession)
         state.goalLauncherSheet.isOpen = true
         state.markDirty()
     }
@@ -1292,10 +1308,15 @@ public final class WorkspaceController {
             state.markDirty()
             return
         }
-        guard let sessionId = state.goalLauncherSheet.targetSessionId, !sessionId.isEmpty else {
-            state.goalLauncherSheet.errorMessage = "Open or start a thread first to launch a Goal."
-            state.markDirty()
-            return
+        let targetWorkId = state.goalLauncherSheet.targetWorkId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTargetWork = (targetWorkId?.isEmpty == false)
+        let targetSessionId = state.goalLauncherSheet.targetSessionId
+        if !hasTargetWork {
+            guard let sessionId = targetSessionId, !sessionId.isEmpty else {
+                state.goalLauncherSheet.errorMessage = "Open or start a thread first to launch a Goal."
+                state.markDirty()
+                return
+            }
         }
         let objective = state.goalLauncherSheet.objectiveText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !objective.isEmpty else {
@@ -1311,6 +1332,7 @@ public final class WorkspaceController {
         }
         let maxTurns = state.goalLauncherSheet.selectedMaxTurns
         let verifyBackend = state.goalLauncherSheet.selectedVerifyBackend
+        let createWorktree = state.goalLauncherSheet.targetWorkCreateWorktree
 
         guard let client else {
             state.goalLauncherSheet.errorMessage = "Connect to your host to start a Goal."
@@ -1326,28 +1348,55 @@ public final class WorkspaceController {
         state.markDirty()
 
         Task {
-            let result = await client.createGoal(
-                sessionId: sessionId,
-                objective: objective,
-                checkCommand: checkCmd,
-                maxTurns: maxTurns,
-                verifyBackend: verifyBackend,
-                expectedHostGen: pinnedHostGen
-            )
-            DispatchQueue.main.async {
-                guard let ctrl = controllerBox.controller,
-                      ctrl.state.modalInstanceEpoch == submitEpoch,
-                      client.currentHostSwitchGen == pinnedHostGen else { return }
-                ctrl.state.goalLauncherSheet.isSubmitting = false
-                if result.ok {
-                    ctrl.state.goalLauncherSheet.clearDraft()
-                    ctrl.dismissActiveOverlay()
-                    ctrl.state.composerStatusNote = "Goal started (\(maxTurns) turns)"
-                    ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 3.0
-                } else {
-                    ctrl.state.goalLauncherSheet.errorMessage = result.message
+            if let workId = targetWorkId, !workId.isEmpty {
+                let result = await client.launchGoalOnWorkItem(
+                    workId: workId,
+                    objective: objective,
+                    checkCommand: checkCmd,
+                    maxTurns: maxTurns,
+                    verifyBackend: verifyBackend,
+                    createWorktree: createWorktree,
+                    expectedHostGen: pinnedHostGen
+                )
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller,
+                          ctrl.state.modalInstanceEpoch == submitEpoch,
+                          client.currentHostSwitchGen == pinnedHostGen else { return }
+                    ctrl.state.goalLauncherSheet.isSubmitting = false
+                    if result.ok {
+                        ctrl.state.goalLauncherSheet.clearDraft()
+                        ctrl.dismissActiveOverlay()
+                        ctrl.state.composerStatusNote = createWorktree ? "Goal started in worktree (\(maxTurns) turns)" : "Goal started (\(maxTurns) turns)"
+                        ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 3.0
+                    } else {
+                        ctrl.state.goalLauncherSheet.errorMessage = result.message
+                    }
+                    ctrl.state.markDirty()
                 }
-                ctrl.state.markDirty()
+            } else if let sessionId = targetSessionId, !sessionId.isEmpty {
+                let result = await client.createGoal(
+                    sessionId: sessionId,
+                    objective: objective,
+                    checkCommand: checkCmd,
+                    maxTurns: maxTurns,
+                    verifyBackend: verifyBackend,
+                    expectedHostGen: pinnedHostGen
+                )
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller,
+                          ctrl.state.modalInstanceEpoch == submitEpoch,
+                          client.currentHostSwitchGen == pinnedHostGen else { return }
+                    ctrl.state.goalLauncherSheet.isSubmitting = false
+                    if result.ok {
+                        ctrl.state.goalLauncherSheet.clearDraft()
+                        ctrl.dismissActiveOverlay()
+                        ctrl.state.composerStatusNote = "Goal started (\(maxTurns) turns)"
+                        ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 3.0
+                    } else {
+                        ctrl.state.goalLauncherSheet.errorMessage = result.message
+                    }
+                    ctrl.state.markDirty()
+                }
             }
         }
     }
@@ -2526,11 +2575,23 @@ public final class WorkspaceController {
         case .setFlowDisplayMode(let mode):
             if state.flowDisplayMode != mode {
                 state.flowDisplayMode = mode
+                state.workQuickCaptureFocused = false
+                if mode == .focus {
+                    state.activeWorkDetailId = nil
+                    state.workDetailFinishConfirmOpen = false
+                }
                 state.flowScrollSpring.snap(to: 0)
                 state.flowScrollY = 0
                 if let snap = state.effectiveFlowSnapshot {
                     let ids = state.navigableFlowIds(in: snap)
-                    if let cur = state.selectedFlowItemId, ids.contains(cur) {
+                    if mode == .work && state.shouldRenderWorkSurface(in: snap) {
+                        if let curW = state.selectedWorkId, ids.contains(curW) {
+                            state.selectedFlowItemId = curW
+                        } else {
+                            state.selectedWorkId = ids.first
+                            state.selectedFlowItemId = ids.first
+                        }
+                    } else if let cur = state.selectedFlowItemId, ids.contains(cur) {
                         // Keep stable ID
                     } else {
                         state.selectedFlowItemId = ids.first
@@ -3417,8 +3478,441 @@ public final class WorkspaceController {
         case .openQRScanner:
             hostDelegate?.openQRScanner()
 
+        case .workSurfaceAction(let workAction):
+            handleWorkSurfaceAction(workAction)
+
         case .artifactArea:
             break
+        }
+    }
+
+    private func handleWorkSurfaceAction(_ action: WorkSurfaceHitAction) {
+        switch action {
+        case .setGrouping(let mode):
+            if state.workGroupingMode != mode {
+                state.workGroupingMode = mode
+                state.flowScrollSpring.snap(to: 0)
+                state.flowScrollY = 0
+                if let snap = state.effectiveFlowSnapshot {
+                    let ids = state.navigableWorkIds(in: snap)
+                    if let cur = state.selectedWorkId, ids.contains(cur) {
+                        // Keep stable workId selected across regrouping
+                    } else {
+                        state.selectedWorkId = ids.first
+                    }
+                }
+                state.markDirty()
+            }
+
+        case .toggleShowDone:
+            state.workShowDone.toggle()
+            if state.workShowDone, let client {
+                Task {
+                    _ = await client.fetchWorkItems(includeDone: true)
+                }
+            }
+            if let snap = state.effectiveFlowSnapshot {
+                let ids = state.navigableWorkIds(in: snap)
+                if let cur = state.selectedWorkId, !ids.contains(cur) {
+                    state.selectedWorkId = ids.first
+                }
+            }
+            state.markDirty()
+
+        case .toggleCollapseRunning:
+            state.collapseRunningWork.toggle()
+            if let snap = state.effectiveFlowSnapshot {
+                let ids = state.navigableWorkIds(in: snap)
+                if let cur = state.selectedWorkId, !ids.contains(cur) {
+                    state.selectedWorkId = ids.first
+                }
+            }
+            state.markDirty()
+
+        case .toggleUnlinkedSessions:
+            state.workUnlinkedSessionsExpanded.toggle()
+            state.markDirty()
+
+        case .focusQuickCapture:
+            focusSecondaryTextField(.workQuickCapture, fromKeyboard: false)
+
+        case .toggleQuickCaptureStartGoal:
+            state.workQuickCaptureStartGoal.toggle()
+            if !state.workQuickCaptureStartGoal {
+                state.workQuickCaptureCreateWorktree = false
+            }
+            state.markDirty()
+
+        case .toggleQuickCaptureWorktree:
+            state.workQuickCaptureCreateWorktree.toggle()
+            if state.workQuickCaptureCreateWorktree {
+                state.workQuickCaptureStartGoal = true
+            }
+            state.markDirty()
+
+        case .submitQuickCapture:
+            submitWorkQuickCapture()
+
+        case .selectWorkItem(let workId):
+            state.workQuickCaptureFocused = false
+            state.selectedWorkId = workId
+            state.selectedFlowItemId = workId
+            state.markDirty()
+
+        case .openWorkDetail(let workId):
+            openWorkDetail(workId: workId)
+
+        case .closeWorkDetail:
+            closeWorkDetail()
+
+        case .peekWorkProof(let workId, let proof):
+            state.selectedWorkId = workId
+            state.selectedFlowItemId = workId
+            pauseFollowIfUserNavigated(reason: "peekWorkProof")
+            peekFlowProof(proof)
+
+        case .markWorkDone(let workId, let expectedRevision):
+            performWorkStatusPatch(workId: workId, status: "done", expectedRevision: expectedRevision, successNote: "Marked done")
+
+        case .reopenWorkItem(let workId, let expectedRevision):
+            performWorkStatusPatch(workId: workId, status: "active", expectedRevision: expectedRevision, successNote: "Reopened")
+
+        case .snoozeWorkItem(let workId, let expectedRevision, let durationMs):
+            performWorkSnoozePatch(workId: workId, expectedRevision: expectedRevision, durationMs: durationMs)
+
+        case .unsnoozeWorkItem(let workId, let expectedRevision):
+            performWorkSnoozePatch(workId: workId, expectedRevision: expectedRevision, durationMs: nil)
+
+        case .archiveWorkItem(let workId, let expectedRevision):
+            guard !state.workActionInFlightIds.contains(workId) else { return }
+            guard let client else {
+                state.composerStatusNote = "Connect to your host to archive work"
+                state.composerStatusExpiry = state.elapsedTime + 2.4
+                state.markDirty()
+                return
+            }
+            let pinnedHostGen = client.currentHostSwitchGen
+            let controllerBox = WeakControllerBox(self)
+            state.workActionInFlightIds.insert(workId)
+            state.markDirty()
+            Task {
+                let res = await client.archiveWorkItem(
+                    workId: workId,
+                    expectedRevision: expectedRevision,
+                    expectedHostGen: pinnedHostGen
+                )
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller, client.currentHostSwitchGen == pinnedHostGen else { return }
+                    ctrl.state.workActionInFlightIds.remove(workId)
+                    if res.ok, ctrl.state.activeWorkDetailId == workId {
+                        ctrl.closeWorkDetail()
+                    }
+                    ctrl.state.composerStatusNote = res.message
+                    ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 2.4
+                    ctrl.state.markDirty()
+                }
+            }
+
+        case .openGoalLauncherForWork(let workId, let createWorktree):
+            guard let snap = state.effectiveFlowSnapshot,
+                  let item = state.findWorkItem(id: workId, in: snap) else { return }
+            openGoalLauncherSheet(forWorkItem: item, createWorktree: createWorktree)
+
+        case .requestLandWorktree(let workId, let sessionId):
+            guard !sessionId.isEmpty, !state.workDetailFinishLoading, !state.workDetailLandingInFlight else { return }
+            state.workDetailFinishPreviewWorkId = workId
+            state.workDetailFinishConfirmOpen = true
+            guard let client else {
+                state.workDetailFinishPreview = nil
+                state.composerStatusNote = "Connect to your host to preview branch landing"
+                state.composerStatusExpiry = state.elapsedTime + 2.6
+                state.markDirty()
+                return
+            }
+            let pinnedHostGen = client.currentHostSwitchGen
+            let controllerBox = WeakControllerBox(self)
+            state.workDetailFinishLoading = true
+            state.workDetailFinishPreview = nil
+            state.markDirty()
+            Task {
+                let preview = await client.fetchFinishPreview(sessionId: sessionId)
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller, client.currentHostSwitchGen == pinnedHostGen else { return }
+                    ctrl.state.workDetailFinishLoading = false
+                    if ctrl.state.activeWorkDetailId == workId {
+                        ctrl.state.workDetailFinishPreview = preview
+                        if preview == nil {
+                            ctrl.state.composerStatusNote = "Couldn’t inspect worktree branch state"
+                            ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 2.8
+                        }
+                    }
+                    ctrl.state.markDirty()
+                }
+            }
+
+        case .confirmLandWorktree(let workId, let sessionId):
+            guard !state.workDetailLandingInFlight,
+                  state.workDetailFinishPreviewWorkId == workId,
+                  let preview = state.workDetailFinishPreview,
+                  preview.canFastForward,
+                  let baseBranch = preview.baseBranch,
+                  let baseOid = preview.baseOid,
+                  let sourceOid = preview.sourceOid,
+                  let mainRoot = preview.mainRoot else {
+                state.composerStatusNote = state.workDetailFinishPreview?.reason ?? "Worktree cannot fast-forward yet"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+                return
+            }
+            guard let client else { return }
+            let pinnedHostGen = client.currentHostSwitchGen
+            let controllerBox = WeakControllerBox(self)
+            state.workDetailLandingInFlight = true
+            state.markDirty()
+            Task {
+                let res = await client.finishFastForward(
+                    sessionId: sessionId,
+                    expectedBaseBranch: baseBranch,
+                    expectedBaseOid: baseOid,
+                    expectedSourceOid: sourceOid,
+                    confirmTarget: mainRoot,
+                    expectedHostGen: pinnedHostGen
+                )
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller, client.currentHostSwitchGen == pinnedHostGen else { return }
+                    ctrl.state.workDetailLandingInFlight = false
+                    if res.ok {
+                        ctrl.state.workDetailFinishConfirmOpen = false
+                        ctrl.state.workDetailFinishPreview = nil
+                        ctrl.state.workDetailFinishPreviewWorkId = nil
+                    }
+                    ctrl.state.composerStatusNote = res.message
+                    ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 3.0
+                    ctrl.state.markDirty()
+                }
+            }
+
+        case .cancelLandWorktree:
+            state.workDetailFinishConfirmOpen = false
+            state.workDetailFinishLoading = false
+            state.markDirty()
+
+        case .toggleDetailExecutionHistory:
+            state.workDetailExecutionExpanded.toggle()
+            state.markDirty()
+
+        case .promoteUnlinkedSession(let sessionId, let title):
+            guard !sessionId.isEmpty, !state.workActionInFlightIds.contains(sessionId) else { return }
+            guard let client else {
+                state.composerStatusNote = "Connect to your host to promote session"
+                state.composerStatusExpiry = state.elapsedTime + 2.4
+                state.markDirty()
+                return
+            }
+            let pinnedHostGen = client.currentHostSwitchGen
+            let controllerBox = WeakControllerBox(self)
+            state.workActionInFlightIds.insert(sessionId)
+            state.markDirty()
+            Task {
+                let res = await client.promoteSessionToWork(
+                    sessionId: sessionId,
+                    title: title,
+                    expectedHostGen: pinnedHostGen
+                )
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller, client.currentHostSwitchGen == pinnedHostGen else { return }
+                    ctrl.state.workActionInFlightIds.remove(sessionId)
+                    if res.ok, let newWorkId = res.workItem?.id {
+                        ctrl.state.selectedWorkId = newWorkId
+                        ctrl.state.selectedFlowItemId = newWorkId
+                    }
+                    ctrl.state.composerStatusNote = res.message
+                    ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 2.6
+                    ctrl.state.markDirty()
+                }
+            }
+        }
+    }
+
+    public func openWorkDetail(workId: String) {
+        guard !workId.isEmpty else { return }
+        if state.activeWorkDetailId == nil {
+            state.workDetailSavedScrollY = state.flowScrollY
+        }
+        state.workQuickCaptureFocused = false
+        state.selectedWorkId = workId
+        state.selectedFlowItemId = workId
+        state.activeWorkDetailId = workId
+        state.workDetailExecutionExpanded = false
+        state.workDetailFinishConfirmOpen = false
+        state.workDetailFinishPreview = nil
+        state.workDetailFinishPreviewWorkId = nil
+        state.workDetailFinishLoading = false
+        state.flowScrollSpring.snap(to: 0)
+        state.flowScrollY = 0
+        state.markDirty()
+    }
+
+    public func closeWorkDetail() {
+        guard state.activeWorkDetailId != nil else { return }
+        state.activeWorkDetailId = nil
+        state.workDetailFinishConfirmOpen = false
+        state.workDetailFinishPreview = nil
+        state.workDetailFinishPreviewWorkId = nil
+        state.workDetailFinishLoading = false
+        let restoredScroll = max(0, state.workDetailSavedScrollY)
+        state.flowScrollSpring.snap(to: restoredScroll)
+        state.flowScrollY = restoredScroll
+        state.markDirty()
+    }
+
+    private func submitWorkQuickCapture() {
+        hostDelegate?.discardIMEIfNeeded()
+        guard !state.workQuickCaptureSubmitting else { return }
+        let title = state.workQuickCaptureText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else {
+            state.workQuickCaptureFocused = false
+            state.markDirty()
+            return
+        }
+        let startGoal = state.workQuickCaptureStartGoal
+        let createWorktree = state.workQuickCaptureCreateWorktree
+        let cwd = state.activeSession?.cwd
+
+        guard let client else {
+            // Local/demo fallback so offline capture stays responsive
+            let localItem = FlowWorkItemModel(
+                id: "local-work-\(UUID().uuidString.prefix(8).lowercased())",
+                projectName: state.activeSession?.projectName ?? "superspace",
+                title: title,
+                status: startGoal ? "active" : "pending",
+                derivedState: startGoal ? "working" : "pending",
+                working: startGoal,
+                revision: 1,
+                createdAt: Date().timeIntervalSince1970 * 1000,
+                updatedAt: Date().timeIntervalSince1970 * 1000
+            )
+            if let snap = state.flowSnapshot {
+                let updated = FlowSnapshotModel(
+                    generatedAt: snap.generatedAt,
+                    focus: snap.focus,
+                    decisions: snap.decisions,
+                    snoozed: snap.snoozed,
+                    streams: snap.streams,
+                    outcomes: snap.outcomes,
+                    workingCount: snap.workingCount,
+                    needsYouCount: snap.needsYouCount,
+                    openDecisionCount: snap.openDecisionCount,
+                    goalsWaitingCount: snap.goalsWaitingCount,
+                    workItems: [localItem] + snap.workItems,
+                    unlinkedActiveSessions: snap.unlinkedActiveSessions,
+                    runningWorkCount: snap.runningWorkCount + (startGoal ? 1 : 0),
+                    digest: snap.digest
+                )
+                state.applyFlowSnapshot(updated)
+            }
+            state.workQuickCaptureText = ""
+            state.workQuickCaptureStartGoal = false
+            state.workQuickCaptureCreateWorktree = false
+            state.workQuickCaptureFocused = false
+            state.selectedWorkId = localItem.id
+            state.composerStatusNote = "Added work"
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.markDirty()
+            return
+        }
+
+        let pinnedHostGen = client.currentHostSwitchGen
+        let controllerBox = WeakControllerBox(self)
+        let opId = SuperspaceClient.makeWorkOperationId(prefix: "native-work-capture")
+        state.workQuickCaptureSubmitting = true
+        state.markDirty()
+        Task {
+            let res = await client.createWorkItem(
+                title: title,
+                cwd: cwd,
+                startGoal: startGoal,
+                createWorktree: createWorktree,
+                operationId: opId,
+                expectedHostGen: pinnedHostGen
+            )
+            DispatchQueue.main.async {
+                guard let ctrl = controllerBox.controller, client.currentHostSwitchGen == pinnedHostGen else { return }
+                ctrl.state.workQuickCaptureSubmitting = false
+                if res.ok {
+                    ctrl.state.workQuickCaptureText = ""
+                    ctrl.state.workQuickCaptureStartGoal = false
+                    ctrl.state.workQuickCaptureCreateWorktree = false
+                    ctrl.state.workQuickCaptureFocused = false
+                    if let wid = res.workItem?.id {
+                        ctrl.state.selectedWorkId = wid
+                        ctrl.state.selectedFlowItemId = wid
+                    }
+                }
+                ctrl.state.composerStatusNote = res.message
+                ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 2.8
+                ctrl.state.markDirty()
+            }
+        }
+    }
+
+    private func performWorkStatusPatch(workId: String, status: String, expectedRevision: Int, successNote: String) {
+        guard !state.workActionInFlightIds.contains(workId) else { return }
+        guard let client else {
+            state.composerStatusNote = "Connect to your host to update work"
+            state.composerStatusExpiry = state.elapsedTime + 2.4
+            state.markDirty()
+            return
+        }
+        let pinnedHostGen = client.currentHostSwitchGen
+        let controllerBox = WeakControllerBox(self)
+        state.workActionInFlightIds.insert(workId)
+        state.markDirty()
+        Task {
+            let res = await client.updateWorkItem(
+                workId: workId,
+                status: status,
+                expectedRevision: expectedRevision,
+                expectedHostGen: pinnedHostGen
+            )
+            DispatchQueue.main.async {
+                guard let ctrl = controllerBox.controller, client.currentHostSwitchGen == pinnedHostGen else { return }
+                ctrl.state.workActionInFlightIds.remove(workId)
+                ctrl.state.composerStatusNote = res.ok ? successNote : res.message
+                ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 2.6
+                ctrl.state.markDirty()
+            }
+        }
+    }
+
+    private func performWorkSnoozePatch(workId: String, expectedRevision: Int, durationMs: Int?) {
+        guard !state.workActionInFlightIds.contains(workId) else { return }
+        let snoozeUntil: Double = durationMs.map { Date().timeIntervalSince1970 * 1000.0 + Double(max(60_000, $0)) } ?? 0
+        let label = durationMs.map { $0 >= 3_600_000 ? "Snoozed for 1h" : "Snoozed for 15m" } ?? "Unsnoozed"
+        guard let client else {
+            state.composerStatusNote = label
+            state.composerStatusExpiry = state.elapsedTime + 2.2
+            state.markDirty()
+            return
+        }
+        let pinnedHostGen = client.currentHostSwitchGen
+        let controllerBox = WeakControllerBox(self)
+        state.workActionInFlightIds.insert(workId)
+        state.markDirty()
+        Task {
+            let res = await client.updateWorkItem(
+                workId: workId,
+                snoozeUntil: snoozeUntil,
+                expectedRevision: expectedRevision,
+                expectedHostGen: pinnedHostGen
+            )
+            DispatchQueue.main.async {
+                guard let ctrl = controllerBox.controller, client.currentHostSwitchGen == pinnedHostGen else { return }
+                ctrl.state.workActionInFlightIds.remove(workId)
+                ctrl.state.composerStatusNote = res.ok ? label : res.message
+                ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 2.4
+                ctrl.state.markDirty()
+            }
         }
     }
 
@@ -4365,6 +4859,9 @@ public final class WorkspaceController {
 
     private func closeFlowSlot() {
         let hadWeb = state.hasWebSlotOpen
+        state.workQuickCaptureFocused = false
+        state.activeWorkDetailId = nil
+        state.workDetailFinishConfirmOpen = false
         state.companionSlots.removeAll { $0 == .flow }
         if state.companionSlots.isEmpty && (state.expansionSpring.target > 0.5 || state.expansionSpring.position > 0.05) {
             state.setFullscreen(false)
@@ -4761,6 +5258,7 @@ public final class WorkspaceController {
     public func handleFlowKeyCommand(_ command: FlowKeyCommand) -> Bool {
         guard state.companionSlots.contains(.flow) else { return false }
         guard state.focusTarget == .none,
+              !state.workQuickCaptureFocused,
               !commandPalette.isOpen,
               !state.newSessionSheet.isOpen,
               !state.pairHostSheet.isOpen,
@@ -4772,8 +5270,11 @@ public final class WorkspaceController {
 
         switch command {
         case .escape:
-            // Close ONLY a Flow-owned peeked proof slot first (never remove unrelated user-opened slots!),
-            // then close Flow itself.
+            // Unwind in strict layered order:
+            // 1. Flow-owned peeked proof slot (restoring exact Work selection & scroll)
+            // 2. Active Land-to-Branch confirmation banner
+            // 3. Full-canvas WorkDetailView -> Work list (restoring exact selection & scroll)
+            // 4. Close Flow slot
             if let peeked = state.flowPeekedSlotKind,
                peeked != .flow,
                state.companionSlots.contains(peeked) {
@@ -4793,6 +5294,12 @@ public final class WorkspaceController {
                 hostDelegate?.syncOSRLifecycle()
                 hostDelegate?.syncTerminalLifecycle()
                 state.markDirty()
+            } else if state.workDetailFinishConfirmOpen {
+                state.workDetailFinishConfirmOpen = false
+                state.workDetailFinishLoading = false
+                state.markDirty()
+            } else if state.activeWorkDetailId != nil {
+                closeWorkDetail()
             } else {
                 state.flowPeekedSlotKind = nil
                 closeFlowSlot()
@@ -4801,21 +5308,37 @@ public final class WorkspaceController {
 
         case .nextItem, .prevItem:
             guard let snap = state.effectiveFlowSnapshot else { return true }
+            if state.flowDisplayMode == .work && state.activeWorkDetailId != nil {
+                return true
+            }
             let ids = state.navigableFlowIds(in: snap)
             guard !ids.isEmpty else { return true }
             let delta = (command == .nextItem) ? 1 : -1
-            if let cur = state.selectedFlowItemId, let idx = ids.firstIndex(of: cur) {
+            let isWorkMode = (state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap))
+            let curId = isWorkMode ? state.selectedWorkId : state.selectedFlowItemId
+            let nextId: String
+            if let cur = curId, let idx = ids.firstIndex(of: cur) {
                 let nextIdx = (idx + delta + ids.count) % ids.count
-                state.selectedFlowItemId = ids[nextIdx]
+                nextId = ids[nextIdx]
             } else {
-                state.selectedFlowItemId = (delta > 0) ? ids.first : ids.last
+                nextId = ((delta > 0) ? ids.first : ids.last) ?? ids[0]
             }
+            if isWorkMode {
+                state.selectedWorkId = nextId
+            }
+            state.selectedFlowItemId = nextId
             state.markDirty()
             return true
 
         case .peekProof:
             guard let snap = state.effectiveFlowSnapshot else { return true }
-            if state.flowDisplayMode == .overview {
+            if state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap) {
+                let wid = state.activeWorkDetailId ?? state.selectedWorkId ?? state.navigableWorkIds(in: snap).first
+                if let wid, let item = state.findWorkItem(id: wid, in: snap),
+                   let proof = Self.primaryProofRef(for: item) {
+                    handle(action: .workSurfaceAction(.peekWorkProof(workId: item.id, proof: proof)))
+                }
+            } else if state.flowDisplayMode == .overview {
                 let sid = state.selectedFlowItemId ?? state.navigableFlowIds(in: snap).first
                 if let stream = snap.streams.first(where: { $0.sessionId == sid }),
                    let proof = stream.proof {
@@ -4830,16 +5353,28 @@ public final class WorkspaceController {
 
         case .snooze:
             guard let snap = state.effectiveFlowSnapshot else { return true }
-            if state.flowDisplayMode == .focus,
-               let item = state.resolvedFocusedFlowItem(in: snap),
-               item.snoozedUntil == nil {
+            if state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap) {
+                let wid = state.activeWorkDetailId ?? state.selectedWorkId ?? state.navigableWorkIds(in: snap).first
+                if let wid, let item = state.findWorkItem(id: wid, in: snap),
+                   !WorkspaceState.isTerminalWorkItem(item) {
+                    handle(action: .workSurfaceAction(.snoozeWorkItem(workId: item.id, expectedRevision: item.revision, durationMs: 900_000)))
+                }
+            } else if state.flowDisplayMode == .focus,
+                      let item = state.resolvedFocusedFlowItem(in: snap),
+                      item.snoozedUntil == nil {
                 handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
             }
             return true
 
         case .openThread:
             guard let snap = state.effectiveFlowSnapshot else { return true }
-            if state.flowDisplayMode == .overview {
+            if state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap) {
+                if state.activeWorkDetailId == nil {
+                    if let wid = state.selectedWorkId ?? state.navigableWorkIds(in: snap).first, !wid.isEmpty {
+                        openWorkDetail(workId: wid)
+                    }
+                }
+            } else if state.flowDisplayMode == .overview {
                 if let sid = state.selectedFlowItemId ?? state.navigableFlowIds(in: snap).first, !sid.isEmpty {
                     handle(action: .selectSession(sid))
                 }
@@ -4849,6 +5384,53 @@ public final class WorkspaceController {
                 }
             }
             return true
+        }
+    }
+
+    /// Resolves the primary live proof reference for a `FlowWorkItemModel` for 120Hz `Space` Proof Peek.
+    public static func primaryProofRef(for item: FlowWorkItemModel) -> FlowProofRefModel? {
+        if let direct = item.proof {
+            return direct
+        }
+        if let first = item.proofs.first {
+            return proofRef(from: first, fallbackSessionId: item.sessionId)
+        }
+        if item.hasUnlandedWorktree == true, let sid = item.sessionId, !sid.isEmpty {
+            return FlowProofRefModel(kind: .diffs, label: "Changes", sessionId: sid)
+        }
+        return nil
+    }
+
+    /// Converts a typed `FlowWorkProofModel` into a live `FlowProofRefModel` for side-by-side Peek.
+    public static func proofRef(from proof: FlowWorkProofModel, fallbackSessionId: String?) -> FlowProofRefModel? {
+        let sid = (proof.sessionId?.isEmpty == false) ? proof.sessionId! : (fallbackSessionId ?? "")
+        switch proof.kind {
+        case "uncommittedChanges", "commits":
+            guard !sid.isEmpty else { return nil }
+            return FlowProofRefModel(kind: .diffs, label: proof.label.isEmpty ? "Changes" : proof.label, sessionId: sid)
+        case "artifact":
+            let kind: FlowProofKind = (proof.artifactKind == "swiftui") ? .swiftui : .artifact
+            return FlowProofRefModel(
+                kind: kind,
+                label: proof.label.isEmpty ? "Artifact" : proof.label,
+                sessionId: sid,
+                artifactId: proof.artifactId,
+                artifactKind: proof.artifactKind
+            )
+        case "preview":
+            return FlowProofRefModel(
+                kind: .preview,
+                label: proof.label.isEmpty ? "Preview" : proof.label,
+                sessionId: sid,
+                artifactId: proof.artifactId,
+                artifactKind: proof.artifactKind,
+                port: proof.port
+            )
+        default:
+            if !sid.isEmpty {
+                return FlowProofRefModel(kind: .diffs, label: proof.label.isEmpty ? "Proof" : proof.label, sessionId: sid)
+            }
+            return nil
         }
     }
 
@@ -5003,6 +5585,7 @@ public final class WorkspaceController {
               !selection.searchOpen,
               !state.settingsSearchFocused,
               !state.appWindowFilterFocused,
+              !state.workQuickCaptureFocused,
               !state.voiceModeActive else {
             return false
         }
