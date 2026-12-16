@@ -40,7 +40,7 @@ import {
 } from '../api.ts';
 import { openFlow, refreshFlow } from './flow.ts';
 import { pairingGeneration, unpaired } from './key.ts';
-import { defaultPermissionModeStore } from './permissionPrefs.ts';
+import { getHydratedDefaultPermissionMode } from './permissionPrefs.ts';
 import { Store } from './store.ts';
 
 export type WorkGroupBy = 'status' | 'project';
@@ -76,6 +76,8 @@ export interface UnlandedWorktreeTarget {
   worktreePath: string;
   label: string;
   working: boolean;
+  /** True when this worktree has an earlier landing receipt (kept selectable when HEAD advances past it). */
+  previouslyLanded?: boolean;
 }
 
 export type WorkGoalLaunchMode = 'worktree' | 'existing_thread' | null;
@@ -494,17 +496,68 @@ function worktreeShortLabel(wtPath: string, fallbackTitle?: string): string {
 
 const WORKTREE_PATH_MARKER = '/.superspace/worktrees/';
 
+function isMainCheckoutSession(s: SessionSummary): boolean {
+  if (!s.project?.path || !s.cwd) return false;
+  return normalizePath(s.cwd) === normalizePath(s.project.path);
+}
+
 /**
- * Resolves the actual session(s) owning unlanded builder worktree(s) for `Land to Branch`,
- * rather than blindly assuming `item.sessionId` is the unlanded worktree checkout.
+ * Resolves the actual session(s) owning unlanded builder worktree(s) for `Land to Branch`:
+ * - Excludes (and NEVER recurses through) descendant sessions owned by unrelated work items.
+ * - Never permanently excludes a builder worktree just because it has an earlier `outcome`
+ *   landing receipt (its HEAD may have advanced past that receipt — matching `server/flow.ts`).
+ * - Prioritizes never-landed builder worktrees ahead of previously-landed builder worktrees.
+ * - Never falls back to a main-checkout session when linked worktrees exist or `cwd === project.path`.
  */
 export function resolveUnlandedWorktreeTargets(
   item: FlowWorkItem,
   sessions?: ReadonlyMap<string, SessionSummary>,
+  allWorkItems?: readonly FlowWorkItem[],
 ): UnlandedWorktreeTarget[] {
   if (!item.hasUnlandedWorktree) return [];
 
-  const landedRoots = new Set<string>();
+  // Build explicit session ownership map across all known work items so downward traversal
+  // never spills into an unrelated work item's sessions (mirrors `server/flow.ts`).
+  const explicitOwnersBySession = new Map<string, Set<string>>();
+  const workParentById = new Map<string, string | undefined>();
+  const registerWorkOwnership = (w: FlowWorkItem) => {
+    workParentById.set(w.id, w.parentId);
+    if (w.archivedAt != null) return;
+    const mark = (sid: string | undefined) => {
+      if (!sid) return;
+      let set = explicitOwnersBySession.get(sid);
+      if (!set) {
+        set = new Set<string>();
+        explicitOwnersBySession.set(sid, set);
+      }
+      set.add(w.id);
+    };
+    mark(w.delegateThread);
+    mark(w.sessionId);
+    for (const l of w.links) {
+      if (l.kind === 'thread' && l.target) mark(l.target);
+    }
+    for (const sub of w.subItems) {
+      registerWorkOwnership(sub);
+    }
+  };
+  if (allWorkItems) {
+    for (const w of allWorkItems) registerWorkOwnership(w);
+  }
+  registerWorkOwnership(item);
+
+  const isOwnedByOtherWork = (sid: string): boolean => {
+    const owners = explicitOwnersBySession.get(sid);
+    if (!owners || owners.size === 0) return false;
+    for (const ownerId of owners) {
+      if (ownerId === item.id || workParentById.get(ownerId) === item.id) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const outcomeReceiptRoots = new Set<string>();
   const builderWorktrees: string[] = [];
   const linkedSessionIds = new Set<string>();
 
@@ -515,7 +568,7 @@ export function resolveUnlandedWorktreeTargets(
     if (link.kind === 'worktree' && link.target) {
       const norm = normalizePath(link.target);
       if (link.role === 'outcome' && link.version) {
-        landedRoots.add(norm);
+        outcomeReceiptRoots.add(norm);
       } else if (link.role !== 'outcome' && !builderWorktrees.includes(norm)) {
         builderWorktrees.push(norm);
       }
@@ -523,20 +576,29 @@ export function resolveUnlandedWorktreeTargets(
   }
   if (item.worktreePath) {
     const norm = normalizePath(item.worktreePath);
-    if (!builderWorktrees.includes(norm)) builderWorktrees.push(norm);
+    if (!builderWorktrees.includes(norm)) {
+      builderWorktrees.push(norm);
+    }
   }
 
-  // Include direct child worker sessions under linked threads when `sessions` is available.
+  // Include direct descendant worker sessions ONLY when they are NOT explicitly owned by another
+  // unrelated work item (never recurse through sessions owned by another work item!).
   if (sessions) {
-    let added = true;
-    while (added) {
-      added = false;
-      for (const s of sessions.values()) {
-        if (s.archived) continue;
-        if (s.parent && linkedSessionIds.has(s.parent) && !linkedSessionIds.has(s.id)) {
-          linkedSessionIds.add(s.id);
-          added = true;
-        }
+    const childrenByParent = new Map<string, SessionSummary[]>();
+    for (const s of sessions.values()) {
+      if (s.archived || !s.parent) continue;
+      const list = childrenByParent.get(s.parent) ?? [];
+      list.push(s);
+      childrenByParent.set(s.parent, list);
+    }
+    const queue = Array.from(linkedSessionIds);
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const child of childrenByParent.get(cur) ?? []) {
+        if (linkedSessionIds.has(child.id)) continue;
+        if (isOwnedByOtherWork(child.id)) continue;
+        linkedSessionIds.add(child.id);
+        queue.push(child.id);
       }
     }
   }
@@ -549,56 +611,81 @@ export function resolveUnlandedWorktreeTargets(
     }
   }
 
-  const targets: UnlandedWorktreeTarget[] = [];
+  const freshTargets: UnlandedWorktreeTarget[] = [];
+  const previouslyLandedTargets: UnlandedWorktreeTarget[] = [];
   const seenSessions = new Set<string>();
   const pushTarget = (t: UnlandedWorktreeTarget) => {
     if (!t.sessionId || seenSessions.has(t.sessionId)) return;
     seenSessions.add(t.sessionId);
-    targets.push(t);
+    if (t.previouslyLanded) previouslyLandedTargets.push(t);
+    else freshTargets.push(t);
   };
 
-  // 1. Match each non-landed builder worktree link to its actual session by `cwd`.
-  const unlandedBuilderRoots = builderWorktrees.filter((wt) => !landedRoots.has(wt));
-  for (const wt of unlandedBuilderRoots) {
+  // 1. Match each builder worktree link to its actual session by `cwd`.
+  //    Keep builder worktrees that also have an earlier outcome receipt (HEAD may have advanced),
+  //    ordered strictly behind never-landed builder worktrees.
+  for (const wt of builderWorktrees) {
     const match = candidateSessions.find((s) => pathMatchesWorktree(s.cwd, wt));
     if (match) {
+      const hasPriorReceipt = outcomeReceiptRoots.has(wt);
       pushTarget({
         sessionId: match.id,
         worktreePath: wt,
         label: worktreeShortLabel(wt, match.title),
         working: match.status === 'working',
+        ...(hasPriorReceipt ? { previouslyLanded: true } : {}),
       });
     }
   }
 
-  // 2. Also detect any linked session running in an unlanded `.superspace/worktrees/` checkout
-  //    not already matched above (e.g. multi-worktree builder sessions).
+  // 2. Also detect any linked session running in a `.superspace/worktrees/` (or non-main linked)
+  //    checkout not already matched above, while skipping sessions owned by unrelated work items.
   for (const s of candidateSessions) {
     if (seenSessions.has(s.id)) continue;
+    if (isOwnedByOtherWork(s.id)) continue;
     const normCwd = normalizePath(s.cwd);
-    if (!normCwd.includes(WORKTREE_PATH_MARKER)) continue;
-    const isLanded = Array.from(landedRoots).some((lr) => pathMatchesWorktree(normCwd, lr));
-    if (isLanded) continue;
+    const isManagedWt = normCwd.includes(WORKTREE_PATH_MARKER);
+    const matchesKnownOutcome = Array.from(outcomeReceiptRoots).some((lr) => pathMatchesWorktree(normCwd, lr));
+    if (!isManagedWt && !matchesKnownOutcome) continue;
     pushTarget({
       sessionId: s.id,
       worktreePath: normCwd,
       label: worktreeShortLabel(normCwd, s.title),
       working: s.status === 'working',
+      ...(matchesKnownOutcome ? { previouslyLanded: true } : {}),
     });
   }
 
+  // Prefer never-landed builder worktrees; include previously-landed builder worktrees when they
+  // have an explicit builder link OR when no fresh worktrees exist (so advanced-HEAD worktrees are
+  // never permanently locked out!).
+  const combined: UnlandedWorktreeTarget[] = [...freshTargets];
+  for (const t of previouslyLandedTargets) {
+    const isExplicitBuilder = builderWorktrees.some((wt) => pathMatchesWorktree(t.worktreePath, wt));
+    if (freshTargets.length === 0 || isExplicitBuilder) {
+      combined.push(t);
+    }
+  }
+
   // 3. Fallback when `sessions` wasn't supplied or worktree session metadata isn't hydrated yet.
-  if (targets.length === 0 && item.sessionId) {
+  //    NEVER fall back to a session that is confirmed to be in the main checkout (`cwd === project.path`).
+  if (combined.length === 0 && item.sessionId) {
     const primary = sessions?.get(item.sessionId);
+    const primaryIsConfirmedMainCheckout = Boolean(
+      primary &&
+        isMainCheckoutSession(primary) &&
+        !builderWorktrees.some((wt) => pathMatchesWorktree(primary.cwd, wt)),
+    );
     const primaryIsExplicitlyNonWorktree = Boolean(
       primary &&
-        unlandedBuilderRoots.length > 0 &&
-        !unlandedBuilderRoots.some((wt) => pathMatchesWorktree(primary.cwd, wt)) &&
-        !normalizePath(primary.cwd).includes(WORKTREE_PATH_MARKER),
+        (primaryIsConfirmedMainCheckout ||
+          (builderWorktrees.length > 0 &&
+            !builderWorktrees.some((wt) => pathMatchesWorktree(primary.cwd, wt)) &&
+            !normalizePath(primary.cwd).includes(WORKTREE_PATH_MARKER))),
     );
     if (!primaryIsExplicitlyNonWorktree) {
-      const wtPath = unlandedBuilderRoots[0] ?? item.worktreePath ?? primary?.cwd ?? '';
-      pushTarget({
+      const wtPath = builderWorktrees[0] ?? item.worktreePath ?? primary?.cwd ?? '';
+      combined.push({
         sessionId: item.sessionId,
         worktreePath: wtPath,
         label: worktreeShortLabel(wtPath, primary?.title),
@@ -607,7 +694,7 @@ export function resolveUnlandedWorktreeTargets(
     }
   }
 
-  return targets;
+  return combined;
 }
 
 /** Computes explicit action availability for `WorkDetail` (mutations live strictly in WorkDetail, never on list rows). */
@@ -615,6 +702,7 @@ export function getWorkDetailActions(
   item: FlowWorkItem,
   now = Date.now(),
   sessions?: ReadonlyMap<string, SessionSummary>,
+  allWorkItems?: readonly FlowWorkItem[],
 ): WorkDetailActions {
   const archived = item.archivedAt != null;
   const terminal = isTerminalWorkStatus(item);
@@ -642,7 +730,7 @@ export function getWorkDetailActions(
       ? 'existing_thread'
       : null;
 
-  const landTargets = resolveUnlandedWorktreeTargets(item, sessions);
+  const landTargets = resolveUnlandedWorktreeTargets(item, sessions, allWorkItems);
   const hasReadyLandTarget =
     sessions !== undefined
       ? landTargets.some((t) => !t.working)
@@ -872,18 +960,24 @@ export async function fetchWorkItems(opts: FetchWorkItemsOptions = {}): Promise<
   }
 }
 
-/** Creates a Work Ledger item (`POST /api/work`) with a stable `operationId` and configured `permissionMode` on Goal launches. */
+/** Creates a Work Ledger item (`POST /api/work`) with a stable `operationId` and hydrated `permissionMode` (never unhydrated `'super'`). */
 export async function createWorkItem(req: CreateWorkItemRequest): Promise<CreateWorkItemResponse> {
   const gen = workHostGeneration;
   const operationId = req.operationId ?? makeWorkOperationId('work-create');
-  const configuredMode = defaultPermissionModeStore.get();
+  const hydratedMode = getHydratedDefaultPermissionMode();
   const normalizedStartGoal =
     req.startGoal === true
-      ? { permissionMode: configuredMode }
+      ? hydratedMode !== undefined
+        ? { permissionMode: hydratedMode }
+        : true
       : req.startGoal && typeof req.startGoal === 'object'
         ? {
             ...req.startGoal,
-            permissionMode: req.startGoal.permissionMode ?? configuredMode,
+            ...(req.startGoal.permissionMode !== undefined
+              ? { permissionMode: req.startGoal.permissionMode }
+              : hydratedMode !== undefined
+                ? { permissionMode: hydratedMode }
+                : {}),
           }
         : undefined;
 
@@ -952,18 +1046,22 @@ export async function promoteSessionToWork(
   }
 }
 
-/** Launches a Goal on a Work Ledger item (`POST /api/work/:id/goal`), forwarding configured `permissionMode`. */
+/** Launches a Goal on a Work Ledger item (`POST /api/work/:id/goal`), forwarding `permissionMode` only when explicit or host-hydrated. */
 export async function launchGoalOnWorkItem(
   workId: string,
   req: LaunchWorkGoalRequest = {},
 ): Promise<LaunchWorkGoalResponse> {
   const gen = workHostGeneration;
   const clientId = req.clientId ?? makeWorkOperationId('work-goal');
-  const permissionMode = req.permissionMode ?? defaultPermissionModeStore.get();
+  const effectivePermissionMode = req.permissionMode ?? getHydratedDefaultPermissionMode();
   setWorkBusy(workId, true);
   clearMessagesForWork(workId);
   try {
-    const res = await postWorkItemGoal(workId, { ...req, permissionMode, clientId });
+    const res = await postWorkItemGoal(workId, {
+      ...req,
+      ...(effectivePermissionMode !== undefined ? { permissionMode: effectivePermissionMode } : {}),
+      clientId,
+    });
     await refreshWorkAndFlow(gen);
     return res;
   } catch (err) {

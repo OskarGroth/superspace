@@ -9,7 +9,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FlowSnapshot, FlowWorkItem, SessionSummary, WorkItem, WorkspaceSpec } from '../shared/types.ts';
 import { closeFlow, flowStore, initialFlowState } from '../web/src/state/flow.ts';
 import { pair } from '../web/src/state/key.ts';
-import { defaultPermissionModeStore } from '../web/src/state/permissionPrefs.ts';
+import {
+  defaultPermissionModeStore,
+  getHydratedDefaultPermissionMode,
+  hydrateDefaultPermissionMode,
+  resetDefaultPermissionModeHydration,
+  resolveConfiguredPermissionMode,
+} from '../web/src/state/permissionPrefs.ts';
 import {
   archiveWorkItem,
   collapseRunningWork,
@@ -108,6 +114,7 @@ afterEach(() => {
   closeFlow();
   flowStore.set(initialFlowState());
   workStore.set(initialWorkState());
+  resetDefaultPermissionModeHydration();
   defaultPermissionModeStore.set('super');
 });
 
@@ -451,7 +458,6 @@ describe('Work API payloads (expectedRevision + operationId) & 409 stale-revisio
     expect(goalCall.body).toEqual({
       objective: 'Verify tests',
       createWorktree: true,
-      permissionMode: 'super',
       clientId: 'cid-goal-1',
     });
 
@@ -632,9 +638,9 @@ describe('Blind Codex Astra audit regressions (#1–#17)', () => {
     expect(allVisibleIds).not.toContain('w-parent-arch');
   });
 
-  it('#4: forwards configured default permissionMode (e.g. plan) on Quick Capture & WorkDetail Goal launches', async () => {
+  it('#4: forwards configured default permissionMode (e.g. plan) once host-hydrated on Quick Capture & WorkDetail Goal launches', async () => {
     installPairingKey();
-    defaultPermissionModeStore.set('plan');
+    hydrateDefaultPermissionMode('plan');
 
     const sentBodies: Array<{ url: string; body: unknown }> = [];
     vi.stubGlobal(
@@ -856,6 +862,231 @@ describe('Blind Codex Astra audit regressions (#1–#17)', () => {
     expect(flowCss).toContain(":root[data-theme='light'] .work-row-signal.is-amber");
     expect(flowCss).toContain(":root:not([data-theme='dark']) .work-row-signal.is-amber");
     expect(flowCss).toContain('#9a4b00');
+  });
+});
+
+describe('Pass-2 Blind Codex Astra P1 edge cases (#1–#5)', () => {
+  const mkSess = (
+    id: string,
+    cwd: string,
+    parent?: string,
+    status: SessionSummary['status'] = 'idle',
+  ): SessionSummary => ({
+    id,
+    project: { key: '/repo', name: 'Repo', path: '/repo' },
+    cwd,
+    title: `Session ${id}`,
+    lastActivity: 1000,
+    size: 10,
+    status,
+    ...(parent ? { parent } : {}),
+  });
+
+  it('Pass-2 #1: omits permissionMode before host hydration (never silently sends super) and hydrates host plan via /api/options', async () => {
+    installPairingKey();
+    resetDefaultPermissionModeHydration();
+    // Even if local store has default 'super', unhydrated launches MUST NOT send permissionMode: 'super'!
+    expect(defaultPermissionModeStore.get()).toBe('super');
+    expect(getHydratedDefaultPermissionMode()).toBeUndefined();
+
+    const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/options') {
+          return new Response(
+            JSON.stringify({
+              folders: [],
+              models: [],
+              commands: [],
+              profiles: [],
+              defaultPermissionMode: 'plan',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (method === 'POST') {
+          sent.push({ url, body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {} });
+        }
+        if (url === '/api/flow') {
+          return new Response(JSON.stringify(makeFlowSnap()), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/work') {
+          return new Response(JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-unhyd' }) }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            workItem: makeRawWorkItem({ id: 'w-unhyd' }),
+            goal: { id: 'g-1', sessionId: 's-1' },
+            sessionId: 's-1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    );
+
+    // 1. Before hydration: permissionMode MUST be omitted!
+    await createWorkItem({
+      title: 'Unhydrated quick capture',
+      createWorktree: true,
+      startGoal: { objective: 'Unhydrated quick capture', createWorktree: true },
+      operationId: 'op-unhyd-1',
+    });
+    expect((sent[0]?.body.startGoal as Record<string, unknown>)?.permissionMode).toBeUndefined();
+
+    await launchGoalOnWorkItem('w-unhyd', { createWorktree: true, clientId: 'cid-unhyd-1' });
+    expect(sent[1]?.body.permissionMode).toBeUndefined();
+
+    // 2. resolveConfiguredPermissionMode fetches /api/options and hydrates host 'plan'
+    const resolved = await resolveConfiguredPermissionMode();
+    expect(resolved).toBe('plan');
+    expect(getHydratedDefaultPermissionMode()).toBe('plan');
+
+    await launchGoalOnWorkItem('w-unhyd', { createWorktree: true, clientId: 'cid-hyd-2' });
+    expect(sent[2]?.body.permissionMode).toBe('plan');
+  });
+
+  it('Pass-2 #2: WorkDetail omits sessionId when launching Start Goal on a delegated thread so host resolves active segment', () => {
+    const workDetailTsx = readFileSync(
+      fileURLToPath(new URL('../web/src/construct/WorkDetail.tsx', import.meta.url)),
+      'utf8',
+    );
+    expect(workDetailTsx).toContain('...(!it.delegateThread && it.sessionId ? { sessionId: it.sessionId } : {})');
+    expect(workDetailTsx).not.toContain('const existingSid = it.sessionId ?? it.delegateThread');
+  });
+
+  it('Pass-2 #3: resolveUnlandedWorktreeTargets excludes (and does not recurse through) sessions owned by unrelated work items', () => {
+    const workA = makeWork({
+      id: 'w-a',
+      status: 'review',
+      derivedState: 'review',
+      hasUnlandedWorktree: true,
+      sessionId: 'sess-root',
+      delegateThread: 'sess-root',
+      links: [
+        { workId: 'w-a', kind: 'thread', target: 'sess-root', role: 'builder', createdBy: 'oskar', createdAt: 1 },
+      ],
+    });
+    const workB = makeWork({
+      id: 'w-b',
+      status: 'active',
+      derivedState: 'active',
+      hasUnlandedWorktree: true,
+      sessionId: 'sess-b-child',
+      delegateThread: 'sess-b-child',
+      worktreePath: '/repo/.superspace/worktrees/wt-b',
+      links: [
+        { workId: 'w-b', kind: 'thread', target: 'sess-b-child', role: 'builder', createdBy: 'oskar', createdAt: 2 },
+        { workId: 'w-b', kind: 'worktree', target: '/repo/.superspace/worktrees/wt-b', role: 'builder', createdBy: 'oskar', createdAt: 2 },
+      ],
+    });
+
+    const sessions = new Map<string, SessionSummary>([
+      ['sess-root', mkSess('sess-root', '/repo')],
+      // Direct child of sess-root, but explicitly owned by unrelated workB!
+      ['sess-b-child', mkSess('sess-b-child', '/repo/.superspace/worktrees/wt-b', 'sess-root')],
+      // Grandchild under sess-b-child (must NOT be reached by recursing through workB's session!)
+      ['sess-b-grandchild', mkSess('sess-b-grandchild', '/repo/.superspace/worktrees/wt-b-sub', 'sess-b-child')],
+    ]);
+
+    const targetsA = resolveUnlandedWorktreeTargets(workA, sessions, [workA, workB]);
+    expect(targetsA).toEqual([]);
+    expect(getWorkDetailActions(workA, 5000, sessions, [workA, workB]).canLandToBranch).toBe(false);
+
+    // Work B still resolves its own builder worktree + its own unowned grandchild cleanly
+    const targetsB = resolveUnlandedWorktreeTargets(workB, sessions, [workA, workB]);
+    expect(targetsB.map((t) => t.sessionId)).toEqual(['sess-b-child', 'sess-b-grandchild']);
+  });
+
+  it('Pass-2 #4: keeps a previously-landed builder worktree selectable when HEAD advances (hasUnlandedWorktree=true) and never falls back to main checkout', () => {
+    const work = makeWork({
+      id: 'w-reland',
+      status: 'review',
+      derivedState: 'review',
+      hasUnlandedWorktree: true,
+      sessionId: 'sess-main',
+      delegateThread: 'sess-main',
+      worktreePath: '/repo/.superspace/worktrees/wt-1',
+      links: [
+        { workId: 'w-reland', kind: 'thread', target: 'sess-main', role: 'builder', createdBy: 'oskar', createdAt: 1 },
+        { workId: 'w-reland', kind: 'worktree', target: '/repo/.superspace/worktrees/wt-1', role: 'builder', createdBy: 'oskar', createdAt: 1 },
+        // Historical landing receipt from an earlier commit (HEAD has since advanced!)
+        { workId: 'w-reland', kind: 'worktree', target: '/repo/.superspace/worktrees/wt-1', role: 'outcome', version: 'deadbeef0001', createdBy: 'oskar', createdAt: 2 },
+      ],
+    });
+
+    const sessions = new Map<string, SessionSummary>([
+      ['sess-main', mkSess('sess-main', '/repo')],
+      ['sess-wt-1', mkSess('sess-wt-1', '/repo/.superspace/worktrees/wt-1', 'sess-main')],
+    ]);
+
+    const targets = resolveUnlandedWorktreeTargets(work, sessions, [work]);
+    expect(targets).toHaveLength(1);
+    expect(targets[0]?.sessionId).toBe('sess-wt-1');
+    expect(targets[0]?.worktreePath).toBe('/repo/.superspace/worktrees/wt-1');
+    expect(targets[0]?.previouslyLanded).toBe(true);
+    // Main checkout session must NEVER be returned as the landing target!
+    expect(targets.some((t) => t.sessionId === 'sess-main')).toBe(false);
+  });
+
+  it('Pass-2 #5: WorkDetail binds landPreview to targetSessionId, posts only to bound target, and invalidates on status transition', () => {
+    const workDetailTsx = readFileSync(
+      fileURLToPath(new URL('../web/src/construct/WorkDetail.tsx', import.meta.url)),
+      'utf8',
+    );
+    expect(workDetailTsx).toContain('interface BoundLandPreview');
+    expect(workDetailTsx).toContain('const sid = bound.targetSessionId;');
+    expect(workDetailTsx).toContain('landPreviewValidityKey');
+    expect(workDetailTsx).toContain('if (!readyLandTargets().some((t) => t.sessionId === sid))');
+
+    // Verify reactive invalidation logic with real @solidjs/signals when previewed worker A starts working
+    let invalidations = 0;
+    let dispose!: () => void;
+    let setReadyIds!: (next: string[]) => void;
+    let readBound!: () => { workId: string; targetSessionId: string } | undefined;
+    createRoot((d) => {
+      dispose = d;
+      const [readyIds, _setReadyIds] = createSignal<string[]>(['sess-worker-a', 'sess-worker-b']);
+      const [bound, setBound] = createSignal<{ workId: string; targetSessionId: string } | undefined>({
+        workId: 'w-1',
+        targetSessionId: 'sess-worker-a',
+      });
+      setReadyIds = _setReadyIds;
+      readBound = bound;
+      const validityKey = createMemo(() => {
+        const b = bound();
+        if (!b) return '';
+        return readyIds().includes(b.targetSessionId) ? `ok:${b.targetSessionId}` : `invalid:${b.targetSessionId}`;
+      });
+      createEffect(
+        () => validityKey(),
+        (key) => {
+          if (!key.startsWith('invalid:')) return;
+          invalidations += 1;
+          setBound(undefined);
+        },
+      );
+    });
+
+    flush();
+    expect(invalidations).toBe(0);
+    expect(readBound()?.targetSessionId).toBe('sess-worker-a');
+
+    // Worker A transitions to 'working' -> drops out of readyIds while Worker B remains ready!
+    setReadyIds(['sess-worker-b']);
+    flush();
+
+    expect(invalidations).toBe(1);
+    expect(readBound()).toBeUndefined();
+    dispose();
   });
 });
 

@@ -27,7 +27,7 @@ import { ApiError, post, sessionPath } from '../api.ts';
 import { ago, backendLabel, plainTitle } from '../format.ts';
 import { DEFAULT_FLOW_SNOOZE_MS, refreshFlow } from '../state/flow.ts';
 import { resumeGoalById, updateGoal } from '../state/goals.ts';
-import { defaultPermissionModeStore } from '../state/permissionPrefs.ts';
+import { resolveConfiguredPermissionMode } from '../state/permissionPrefs.ts';
 import {
   archiveWorkItem,
   dismissWorkNotice,
@@ -46,6 +46,7 @@ import { ChevronLeftIcon, FileTextIcon, GitDiffIcon, GlobeIcon, LayersIcon } fro
 
 export interface WorkDetailProps {
   item: FlowWorkItem;
+  allWorkItems?: readonly FlowWorkItem[];
   sessions: Map<string, SessionSummary>;
   now: number;
   connected: boolean;
@@ -54,6 +55,12 @@ export interface WorkDetailProps {
   onOpenThread: (sessionId: string) => void;
   onPeekProof: (proof: FlowProofRef) => void;
   onOpenArtifact: (artifactId: string) => void;
+}
+
+interface BoundLandPreview {
+  workId: string;
+  targetSessionId: string;
+  preview: FinishPreview;
 }
 
 function statusPillLabel(item: FlowWorkItem): string {
@@ -117,15 +124,17 @@ export function WorkDetail(props: WorkDetailProps) {
   const [landTargetSessionId, setLandTargetSessionId] = createSignal<string>('');
   const [landLoading, setLandLoading] = createSignal(false);
   const [landBusy, setLandBusy] = createSignal(false);
-  const [landPreview, setLandPreview] = createSignal<FinishPreview | undefined>(undefined);
+  const [landPreview, setLandPreview] = createSignal<BoundLandPreview | undefined>(undefined);
   const [landError, setLandError] = createSignal<string | undefined>(undefined);
   const [landSuccess, setLandSuccess] = createSignal<string | undefined>(undefined);
 
   const [goalActionBusy, setGoalActionBusy] = createSignal(false);
+  const [goalLaunchPending, setGoalLaunchPending] = createSignal(false);
   const [goalExtendCooldown, setGoalExtendCooldown] = createSignal(false);
   const [goalActionError, setGoalActionError] = createSignal<string | undefined>(undefined);
 
   let goalActionInFlight = false;
+  let goalLaunchInFlight = false;
   let goalExtendLatchTimer: ReturnType<typeof setTimeout> | undefined;
   let landFetchSeq = 0;
   let landAc: AbortController | undefined;
@@ -147,6 +156,7 @@ export function WorkDetail(props: WorkDetailProps) {
       landFetchSeq += 1;
       landAc?.abort();
       goalActionInFlight = false;
+      goalLaunchInFlight = false;
       if (goalExtendLatchTimer !== undefined) {
         clearTimeout(goalExtendLatchTimer);
         goalExtendLatchTimer = undefined;
@@ -159,12 +169,15 @@ export function WorkDetail(props: WorkDetailProps) {
       setLandError(undefined);
       setLandSuccess(undefined);
       setGoalActionBusy(false);
+      setGoalLaunchPending(false);
       setGoalExtendCooldown(false);
       setGoalActionError(undefined);
     },
   );
 
-  const unlandedTargets = createMemo(() => resolveUnlandedWorktreeTargets(props.item, props.sessions));
+  const unlandedTargets = createMemo(() =>
+    resolveUnlandedWorktreeTargets(props.item, props.sessions, props.allWorkItems),
+  );
   const readyLandTargets = createMemo(() => unlandedTargets().filter((t) => !t.working));
   const effectiveLandSessionId = createMemo<string | undefined>(() => {
     const ready = readyLandTargets();
@@ -174,8 +187,35 @@ export function WorkDetail(props: WorkDetailProps) {
     return ready[0]?.sessionId;
   });
 
-  const actions = createMemo(() => getWorkDetailActions(props.item, props.now, props.sessions));
-  const isBusy = createMemo(() => Boolean(ui().busyByWorkId[props.item.id]) || landBusy() || goalActionBusy());
+  // Invalidate any bound landing preview immediately if its target session disappears or becomes busy,
+  // preventing a live session-status transition from silently retargeting Confirm onto another worker!
+  const landPreviewValidityKey = createMemo(() => {
+    const bound = landPreview();
+    if (!bound) return '';
+    const stillValid =
+      bound.workId === props.item.id &&
+      readyLandTargets().some((t) => t.sessionId === bound.targetSessionId);
+    return stillValid
+      ? `ok:${bound.workId}:${bound.targetSessionId}`
+      : `invalid:${bound.workId}:${bound.targetSessionId}`;
+  });
+  createEffect(
+    () => landPreviewValidityKey(),
+    (key) => {
+      if (!key.startsWith('invalid:')) return;
+      landFetchSeq += 1;
+      landAc?.abort();
+      setLandPreview(undefined);
+      setLandError('Worktree session status changed — select a ready worktree to refresh before landing.');
+    },
+  );
+
+  const actions = createMemo(() =>
+    getWorkDetailActions(props.item, props.now, props.sessions, props.allWorkItems),
+  );
+  const isBusy = createMemo(
+    () => Boolean(ui().busyByWorkId[props.item.id]) || landBusy() || goalActionBusy() || goalLaunchPending(),
+  );
   const isSnoozed = createMemo(() => props.item.snoozedUntil !== undefined && props.item.snoozedUntil > props.now);
 
   // Strictly scoped error & stale notice for THIS work item only (never bleeds from item A to item B).
@@ -236,7 +276,7 @@ export function WorkDetail(props: WorkDetailProps) {
       }
       const preview = (await res.json()) as FinishPreview;
       if (disposed || seq !== landFetchSeq || props.item.id !== targetWorkId) return;
-      setLandPreview(preview);
+      setLandPreview({ workId: targetWorkId, targetSessionId: sid, preview });
     } catch (err) {
       if (disposed || seq !== landFetchSeq || props.item.id !== targetWorkId || (err as Error)?.name === 'AbortError') {
         return;
@@ -267,14 +307,23 @@ export function WorkDetail(props: WorkDetailProps) {
   const handleSelectLandTarget = (nextSid: string) => {
     const targetWorkId = props.item.id;
     setLandTargetSessionId(nextSid);
+    setLandPreview(undefined);
     setLandError(undefined);
     void fetchLandPreviewForSession(targetWorkId, nextSid);
   };
 
   const confirmLandBranch = async () => {
     const targetWorkId = props.item.id;
-    const sid = effectiveLandSessionId();
-    const pv = landPreview();
+    const bound = landPreview();
+    if (!bound || bound.workId !== targetWorkId) return;
+    // ALWAYS post to the exact `targetSessionId` that produced this preview — never a reactive fallback!
+    const sid = bound.targetSessionId;
+    if (!readyLandTargets().some((t) => t.sessionId === sid)) {
+      setLandPreview(undefined);
+      setLandError('Worktree session is no longer ready — refresh before landing.');
+      return;
+    }
+    const pv = bound.preview;
     if (
       !sid ||
       !pv ||
@@ -321,32 +370,40 @@ export function WorkDetail(props: WorkDetailProps) {
   };
 
   const handleLaunchGoal = async () => {
-    if (isBusy() || !props.connected) return;
+    if (isBusy() || goalLaunchInFlight || !props.connected) return;
+    const targetWorkId = props.item.id;
     const it = props.item;
     const mode = actions().goalLaunchMode;
     if (!mode) return;
-    const permissionMode = defaultPermissionModeStore.get();
+    goalLaunchInFlight = true;
+    setGoalLaunchPending(true);
     try {
+      const permissionMode = await resolveConfiguredPermissionMode();
+      if (disposed || props.item.id !== targetWorkId) return;
       // Omit `objective` and `verification` so the host uses the full persisted `work_items.title`
       // and `work_items.description` (never overwriting them with truncated 400-char display copies!).
       if (mode === 'existing_thread') {
-        const existingSid = it.sessionId ?? it.delegateThread;
+        // Omit `sessionId` when `delegateThread` is set so the host resolves the live active
+        // backend segment (`threadSwitch.getState(existing.delegateThread)?.activeSessionId`).
         await launchGoalOnWorkItem(it.id, {
           createWorktree: false,
-          ...(existingSid ? { sessionId: existingSid } : {}),
-          permissionMode,
+          ...(!it.delegateThread && it.sessionId ? { sessionId: it.sessionId } : {}),
+          ...(permissionMode !== undefined ? { permissionMode } : {}),
           clientId: makeWorkOperationId('work-goal'),
         });
       } else {
         await launchGoalOnWorkItem(it.id, {
           createWorktree: true,
           ...(it.projectKey ? { cwd: it.projectKey } : {}),
-          permissionMode,
+          ...(permissionMode !== undefined ? { permissionMode } : {}),
           clientId: makeWorkOperationId('work-goal'),
         });
       }
     } catch {
       // Handled via scoped workStore error / staleNotice.
+    } finally {
+      goalLaunchInFlight = false;
+      if (!disposed && props.item.id === targetWorkId) setGoalLaunchPending(false);
     }
   };
 
@@ -809,28 +866,30 @@ export function WorkDetail(props: WorkDetailProps) {
             </Show>
 
             <Show when={landPreview()}>
-              {(pv) => (
+              {(bound) => (
                 <Show
-                  when={pv().canFastForward}
+                  when={bound().preview.canFastForward}
                   fallback={
                     <div class="work-land-copy">
                       <p class="work-detail-desc">
-                        {pv().reason || pv().busyCheckout || 'This worktree cannot fast-forward cleanly right now.'}
+                        {bound().preview.reason ||
+                          bound().preview.busyCheckout ||
+                          'This worktree cannot fast-forward cleanly right now.'}
                       </p>
                       <div class="work-detail-actions">
-                        <Show when={effectiveLandSessionId()}>
-                          {(sid) => (
-                            <button
-                              type="button"
-                              class="flow-quiet-btn"
-                              onClick={() =>
-                                props.onPeekProof({ kind: 'diffs', label: 'Changes', sessionId: sid() })
-                              }
-                            >
-                              Open Changes
-                            </button>
-                          )}
-                        </Show>
+                        <button
+                          type="button"
+                          class="flow-quiet-btn"
+                          onClick={() =>
+                            props.onPeekProof({
+                              kind: 'diffs',
+                              label: 'Changes',
+                              sessionId: bound().targetSessionId,
+                            })
+                          }
+                        >
+                          Open Changes
+                        </button>
                         <button
                           type="button"
                           class="flow-quiet-btn is-muted"
@@ -844,9 +903,11 @@ export function WorkDetail(props: WorkDetailProps) {
                 >
                   <div class="work-land-copy">
                     <p class="work-detail-desc">
-                      Fast-forward <strong>{pv().ahead}</strong> {pv().ahead === 1 ? 'commit' : 'commits'} from{' '}
-                      <code>{pv().sourceBranch}</code> onto <code>{pv().baseBranch}</code> in{' '}
-                      <code>{pv().mainRoot}</code>. Local only (never pushes).
+                      Fast-forward <strong>{bound().preview.ahead}</strong>{' '}
+                      {bound().preview.ahead === 1 ? 'commit' : 'commits'} from{' '}
+                      <code>{bound().preview.sourceBranch}</code> onto{' '}
+                      <code>{bound().preview.baseBranch}</code> in{' '}
+                      <code>{bound().preview.mainRoot}</code>. Local only (never pushes).
                     </p>
                     <div class="work-detail-actions">
                       <button

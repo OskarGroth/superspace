@@ -24,7 +24,7 @@ import { fromStore } from '../adapter.ts';
 import { requestIds } from '../api.ts';
 import { ago, plainTitle } from '../format.ts';
 import { DEFAULT_FLOW_SNOOZE_MS } from '../state/flow.ts';
-import { defaultPermissionModeStore } from '../state/permissionPrefs.ts';
+import { resolveConfiguredPermissionMode } from '../state/permissionPrefs.ts';
 import {
   closeWorkItemDetail,
   createWorkItem,
@@ -151,6 +151,14 @@ export function WorkSurface(props: WorkSurfaceProps) {
   let captureIdFor = requestIds();
   const rowEls = new Map<string, HTMLButtonElement>();
 
+  // Warm host-configured default permission mode on mount so Quick Capture Goal launches never
+  // fall back to an unhydrated client default.
+  onSettled(() => {
+    if (props.connected) {
+      void resolveConfiguredPermissionMode();
+    }
+  });
+
   // Primitive string key prevents store `loading`/`workItems` updates from ever re-triggering fetches!
   const showDoneFetchKey = createMemo(() =>
     ui().showDone && props.connected ? `1:${props.snapshot?.generatedAt ?? 0}` : '',
@@ -241,13 +249,13 @@ export function WorkSurface(props: WorkSurfaceProps) {
     setCaptureError(null);
     const wantsGoal = runAsGoalInWorktree();
     const cwd = effectiveCaptureCwd();
-    const permissionMode = defaultPermissionModeStore.get();
+    const permissionMode = wantsGoal ? await resolveConfiguredPermissionMode() : undefined;
     const payloadKey = {
       spaceId: props.spaceId,
       title,
       wantsGoal,
       cwd: cwd ?? null,
-      permissionMode: wantsGoal ? permissionMode : null,
+      permissionMode: wantsGoal ? (permissionMode ?? null) : null,
     };
     const operationId = captureIdFor(payloadKey);
     try {
@@ -261,7 +269,7 @@ export function WorkSurface(props: WorkSurfaceProps) {
               startGoal: {
                 objective: title,
                 createWorktree: true,
-                permissionMode,
+                ...(permissionMode !== undefined ? { permissionMode } : {}),
                 ...(cwd ? { cwd } : {}),
               },
             }
@@ -421,6 +429,7 @@ export function WorkSurface(props: WorkSurfaceProps) {
             {(detailItem) => (
               <WorkDetail
                 item={detailItem()}
+                allWorkItems={sourceWorkItems()}
                 sessions={props.sessions}
                 now={props.now}
                 connected={props.connected}
