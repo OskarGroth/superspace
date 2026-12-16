@@ -2498,12 +2498,14 @@ describe('ADHD-Calm Tasks Redesign (`Now` · `Milestones`) & 1-Dot Color Budget'
     setWorkCompletedExpanded(false);
     expect(workStore.get().completedExpanded).toBe(false);
     expect(workStore.get().showDone).toBe(false);
+    // Pass-3 P2 #3: Collapsing `Completed` clears stale cached `workItems` so archived done items never flash on re-expand!
+    expect(workStore.get().workItems).toBeNull();
 
     const freshLiveActive = makeWork({ id: 'w-live', title: 'Fresh snapshot title', status: 'review', derivedState: 'review' });
-    const nowItems = resolveLiveWorkItemsForView([freshLiveActive], workStore.get().workItems, { includeDone: false });
+    const nowItems = resolveLiveWorkItemsForView([freshLiveActive], [staleCachedActive, cachedDone], { includeDone: false });
     expect(nowItems.map((i) => `${i.id}:${i.title}`)).toEqual(['w-live:Fresh snapshot title']);
     // Even while `Completed` IS expanded, live active items win over stale cached active items while retaining cached done items!
-    const expandedItems = resolveLiveWorkItemsForView([freshLiveActive], workStore.get().workItems, { includeDone: true });
+    const expandedItems = resolveLiveWorkItemsForView([freshLiveActive], [staleCachedActive, cachedDone], { includeDone: true });
     expect(expandedItems.map((i) => `${i.id}:${i.title}`)).toEqual([
       'w-live:Fresh snapshot title',
       'w-old-done:Archived-era done',
@@ -2804,5 +2806,153 @@ describe('ADHD-Calm Tasks Redesign (`Now` · `Milestones`) & 1-Dot Color Budget'
     const flowTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/FlowSurface.tsx', import.meta.url)), 'utf8');
     expect(flowTsx).toContain('nowProjection().runningUnlinkedSessions');
     expect(flowTsx).toContain('const runningQuietCount = createMemo(() => nowProjection().runningCount);');
+  });
+
+  it('Pass-3 P2 #3/#4/#6 regressions: evicts archived done milestone from cache, filters subItemProgressById.rawSubItems by repo, and deduplicates parent Approve when canceled child session has live approval', async () => {
+    const now = 98_000_000;
+
+    // Pass-3 P2 #3: Archiving a `done` milestone evicts it from cached `workItems` immediately so re-expanding `Completed` never resurrects it!
+    invalidateWorkHostContext();
+    const doneMs = makeWork({
+      id: 'ms-done-archive',
+      kind: 'milestone',
+      title: 'Finished Milestone',
+      status: 'done',
+      derivedState: 'done',
+      revision: 2,
+    });
+    const otherDone = makeWork({ id: 't-other-done', title: 'Other Done', status: 'done', derivedState: 'done' });
+    workStore.update((cur) => ({ ...cur, completedExpanded: true, showDone: true, workItems: [doneMs, otherDone] }));
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/work/ms-done-archive/archive')) {
+        return new Response(
+          JSON.stringify({ workItem: { id: 'ms-done-archive', revision: 3, archivedAt: now } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/work')) {
+        return new Response(JSON.stringify({ workItems: [otherDone] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({ generatedAt: now, decisions: [], snoozed: [], outcomes: [], streams: [], workingCount: 0, needsYouCount: 0, openDecisionCount: 0, workItems: [] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await archiveWorkItem('ms-done-archive', 2, 'op-archive-done-ms', { item: doneMs, skipUndoToast: true });
+      expect(workStore.get().workItems?.map((w) => w.id)).toEqual(['t-other-done']);
+      setWorkCompletedExpanded(false);
+      expect(workStore.get().workItems).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWorkHostContext();
+    }
+
+    // Pass-3 P2 #4: `subItemProgressById[id].rawSubItems` strictly honors active `selectedRepo`!
+    const multiRepoParent = makeWork({
+      id: 't-parent-multi',
+      projectKey: '/repos/alpha',
+      projectName: 'alpha',
+      title: 'Parent with mixed completed children',
+      status: 'active',
+      subItems: [
+        makeWork({ id: 'sub-alpha-done', parentId: 't-parent-multi', projectKey: '/repos/alpha', projectName: 'alpha', status: 'done', derivedState: 'done' }),
+        makeWork({ id: 'sub-beta-done', parentId: 't-parent-multi', projectKey: '/repos/beta', projectName: 'beta', status: 'done', derivedState: 'done' }),
+      ],
+    });
+    const betaActiveAnchor = makeWork({
+      id: 't-beta-anchor',
+      projectKey: '/repos/beta',
+      projectName: 'beta',
+      status: 'active',
+    });
+    const filteredProg = buildMilestonesProjection([multiRepoParent, betaActiveAnchor], {
+      selectedRepo: '/repos/alpha',
+      now,
+    });
+    const parentProgress = filteredProg.subItemProgressById['t-parent-multi'];
+    expect(parentProgress?.rawSubItems.map((s) => s.id)).toEqual(['sub-alpha-done']);
+    expect(parentProgress?.done).toBe(1);
+    expect(parentProgress?.total).toBe(1);
+
+    // Pass-3 P2 #6: Canceled child task (omitted from active subItems!) whose child session has a live pending approval
+    // MUST NOT produce a duplicate parent `Approve` row in `Now`!
+    const parentWithCanceledChildSession = makeWork({
+      id: 't-parent-canceled-child',
+      title: 'Parent task',
+      status: 'active',
+      derivedState: 'needs_you',
+      needsYouCount: 1,
+      delegateThread: 's-parent-main',
+      sessionId: 's-parent-main',
+      subItems: [], // canceled child omitted when includeDoneWork: false!
+    });
+    const canceledChildSnap: FlowSnapshot = {
+      generatedAt: now,
+      decisions: [
+        {
+          id: 'fi-canceled-child-appr',
+          kind: 'approval',
+          sessionId: 's-child-worker',
+          sessionTitle: 'Canceled child worker',
+          projectName: 'superspace',
+          title: 'Child approval',
+          summary: 'Needs approval',
+          revision: '1',
+          createdAt: now - 1_000,
+          workId: 't-child-canceled',
+        },
+      ],
+      snoozed: [],
+      outcomes: [],
+      needsYouCount: 1,
+      openDecisionCount: 1,
+      workingCount: 0,
+      streams: [],
+      workItems: [parentWithCanceledChildSession],
+    };
+    const sessionMap = new Map<string, SessionSummary>([
+      [
+        's-parent-main',
+        {
+          id: 's-parent-main',
+          backend: 'claude',
+          project: { key: '/repo', name: 'superspace', path: '/repo' },
+          cwd: '/repo',
+          title: 'Parent session',
+          lastActivity: now - 2_000,
+          size: 10,
+          status: 'idle',
+        },
+      ],
+      [
+        's-child-worker',
+        {
+          id: 's-child-worker',
+          parent: 's-parent-main',
+          backend: 'codex',
+          project: { key: '/repo', name: 'superspace', path: '/repo' },
+          cwd: '/repo',
+          title: 'Child session',
+          lastActivity: now - 1_000,
+          size: 10,
+          status: 'waiting',
+        },
+      ],
+    ]);
+    const nowCanceledChild = buildNowProjection(
+      canceledChildSnap,
+      [parentWithCanceledChildSession],
+      now,
+      sessionMap,
+    );
+    expect(nowCanceledChild.entries.map((e) => e.id)).toEqual(['fi-canceled-child-appr']);
+    expect(nowCanceledChild.entries.map((e) => e.id)).not.toContain('work:t-parent-canceled-child');
   });
 });

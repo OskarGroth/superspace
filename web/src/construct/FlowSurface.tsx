@@ -386,7 +386,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
   );
 
   const nowProjection = createMemo(() =>
-    buildNowProjection(snapshot(), nowSourceWorkItems(), props.now),
+    buildNowProjection(snapshot(), nowSourceWorkItems(), props.now, props.sessions),
   );
 
   const milestonesProjection = createMemo(() =>

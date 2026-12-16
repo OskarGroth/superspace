@@ -2822,4 +2822,126 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
     expect(pSpaceB?.milestoneTitle).toBeUndefined();
     expect(JSON.stringify(snap)).not.toContain('TOP SECRET SPACE A ROADMAP');
   });
+
+  it('Pass-3 P1 #1 & P2 #2/#5: blocks cross-space ephemeralStep leak, honors 500-char MAX_WORK_NOTE_CHARS cap, and excludes downstream-blocked review tasks from digest.reviewWorkCount', () => {
+    const now = 67_000_000;
+    const mk = (id: string, over: Partial<WorkItem> = {}): WorkItem => ({
+      id,
+      spaceId: DEFAULT_SPACE_ID,
+      kind: 'task',
+      title: `Item ${id}`,
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 20_000,
+      updatedAt: now - 5_000,
+      ...over,
+    });
+
+    // Pass-3 P1 #1: Milestone in Space A + legacy child work item in Space B whose session is a child of Space A's session
+    const msSpaceA = mk('ms-a', {
+      spaceId: 'space-a',
+      kind: 'milestone',
+      title: 'Space A Milestone',
+      status: 'active',
+      delegateThread: 's-space-a',
+    });
+    const childSpaceB = mk('t-b', {
+      spaceId: 'space-b',
+      parentId: 'ms-a',
+      title: 'Space B Child',
+      status: 'active',
+      delegateThread: 's-space-b',
+    });
+
+    // Pass-3 P2 #2: Host-generated dependency list exceeding 500 chars (`MAX_WORK_NOTE_CHARS = 500`) truncated at 500 chars
+    const depLong1 = mk('t-dep-long-1', {
+      title: `Backend schema migration ${'X'.repeat(230)}`,
+      status: 'active',
+      delegateThread: 's-dep-long-1',
+    });
+    const depLong2 = mk('t-dep-long-2', {
+      title: `Frontend client rollout ${'Y'.repeat(230)}`,
+      status: 'pending',
+    });
+    const fullHostNote = `Waiting on unfinished dependencies: ${depLong1.title}, ${depLong2.title}`;
+    expect(fullHostNote.length).toBeGreaterThan(500);
+    const tTrunc500 = mk('t-trunc-500', {
+      title: 'Blocked on 500-char truncated host dependency list',
+      status: 'blocked',
+      blockedNote: fullHostNote.slice(0, 500),
+      dependsOn: ['t-dep-long-1', 't-dep-long-2'],
+    });
+
+    // Pass-3 P2 #5: Review task whose dependency reopened (`isDownstreamBlockedOnly === true`) MUST NOT inflate `digest.reviewWorkCount` or `workBriefItems`!
+    const tDownstreamReview = mk('t-downstream-rev', {
+      title: 'Downstream review task',
+      status: 'review',
+      dependsOn: ['t-dep-long-1'],
+    });
+
+    const sessions: SessionSummary[] = [
+      {
+        id: 's-space-a',
+        backend: 'claude',
+        project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+        cwd: '/repo/a',
+        title: 'Space A root',
+        lastActivity: now - 5_000,
+        size: 10,
+        status: 'idle',
+      },
+      {
+        id: 's-space-b',
+        parent: 's-space-a',
+        backend: 'codex',
+        project: { key: '/repo/b', name: 'b', path: '/repo/b' },
+        cwd: '/repo/b',
+        title: 'Space B child session',
+        glance: 'Private space B step',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+      {
+        id: 's-dep-long-1',
+        backend: 'codex',
+        project: { key: '/repo/a', name: 'a', path: '/repo/a' },
+        cwd: '/repo/a',
+        title: 'Working dep',
+        lastActivity: now - 1_000,
+        size: 10,
+        status: 'working',
+      },
+    ];
+
+    const snap = deriveFlow({
+      sessions,
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [msSpaceA, childSpaceB, depLong1, depLong2, tTrunc500, tDownstreamReview],
+    });
+
+    // Pass-3 P1 #1: Space A milestone MUST NOT inherit Space B's `ephemeralStep` or `working`!
+    const pMsA = snap.workItems?.find((w) => w.id === 'ms-a');
+    expect(pMsA?.ephemeralStep).toBeUndefined();
+    expect(pMsA?.working).toBe(false);
+
+    // Pass-3 P2 #2: 500-char truncated host dependency note IS recognized as dependency-only!
+    const pTrunc500 = snap.workItems?.find((w) => w.id === 't-trunc-500');
+    expect(pTrunc500?.isDownstreamBlockedOnly).toBe(true);
+    const briefIds = snap.digest?.workBriefItems?.map((i) => i.workId) ?? [];
+    expect(briefIds).not.toContain('t-trunc-500');
+
+    // Pass-3 P2 #5: Downstream-blocked review task MUST NOT increment `digest.reviewWorkCount` or appear in `workBriefItems`!
+    const pDownRev = snap.workItems?.find((w) => w.id === 't-downstream-rev');
+    expect(pDownRev?.isDownstreamBlockedOnly).toBe(true);
+    expect(snap.digest?.reviewWorkCount).toBe(0);
+    expect(briefIds).not.toContain('t-downstream-rev');
+  });
 });

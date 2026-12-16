@@ -46,6 +46,7 @@ import { isGoalVerified, latestSettledGoalAudit } from './goals.ts';
 import {
   isHostLandingReceiptLink,
   isLinkedGitWorktreeSync,
+  MAX_WORK_NOTE_CHARS,
   readGitHeadOidSync,
   resolveWorktreeRootSync,
 } from './work.ts';
@@ -1186,13 +1187,18 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         const owners = explicitWorkOwnersBySession.get(childSid);
         if (owners && owners.size > 0) {
           let belongsToOtherWork = true;
+          let ownedByForeignSpace = false;
           for (const ownerId of owners) {
-            if (ownerId === w.id || workById.get(ownerId)?.parentId === w.id) {
-              belongsToOtherWork = false;
+            const ownerWork = workById.get(ownerId) ?? inputs.resolveWorkItemById?.(ownerId);
+            if (ownerWork && ownerWork.spaceId !== w.spaceId) {
+              ownedByForeignSpace = true;
               break;
             }
+            if (ownerId === w.id || (ownerWork && ownerWork.parentId === w.id && ownerWork.spaceId === w.spaceId)) {
+              belongsToOtherWork = false;
+            }
           }
-          if (belongsToOtherWork) continue;
+          if (ownedByForeignSpace || belongsToOtherWork) continue;
         }
         runtimeSessionIds.add(childSid);
         bfsQueue.push(childSid);
@@ -1237,7 +1243,10 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
             owners &&
               owners.size > 0 &&
               !owners.has(w.id) &&
-              Array.from(owners).some((oid) => workById.get(oid)?.parentId === w.id),
+              Array.from(owners).some((oid) => {
+                const ow = workById.get(oid);
+                return ow?.parentId === w.id && ow.spaceId === w.spaceId;
+              }),
           );
         if (!ownedByChildOnly) {
           ownNeedsYou += sidNeedsYou;
@@ -1785,9 +1794,15 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     return candidates.some((candidate) => {
       const full = normalizeFullBlockedNote(candidate);
       if (full === normalized) return true;
-      // Host storage (`MAX_WORK_NOTE_CHARS = 1000` in `server/work.ts`) caps stored notes at 1000 chars.
-      if (candidate.length > 1000 && normalizeFullBlockedNote(candidate.slice(0, 1000)) === normalized) {
-        return true;
+      // Host storage (`MAX_WORK_NOTE_CHARS = 500` in `server/work.ts`) caps stored notes at 500 chars
+      // (both plain `.slice(0, 500)` from `syncWorkForGoalTransition` and `capText` ellipsis truncation).
+      if (candidate.length > MAX_WORK_NOTE_CHARS) {
+        if (normalizeFullBlockedNote(candidate.slice(0, MAX_WORK_NOTE_CHARS)) === normalized) {
+          return true;
+        }
+        if (normalizeFullBlockedNote(`${candidate.slice(0, MAX_WORK_NOTE_CHARS - 1)}…`) === normalized) {
+          return true;
+        }
       }
       return false;
     });
@@ -1962,6 +1977,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         const subReview =
           !subNeedsYou &&
           !subStuckOrBlocked &&
+          sub.isDownstreamBlockedOnly !== true &&
           !sub.working &&
           (sub.derivedState === 'review' || sub.status === 'review');
         if (subNeedsYou) {
@@ -2052,7 +2068,11 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         w.goalStatus === 'exhausted' ||
         w.goalStatus === 'paused');
     const isRunning = w.status !== 'done' && (w.working || w.subItems.some((sub) => sub.working));
-    const isReview = w.status !== 'done' && !w.working && (w.derivedState === 'review' || w.status === 'review');
+    const isReview =
+      w.status !== 'done' &&
+      w.isDownstreamBlockedOnly !== true &&
+      !w.working &&
+      (w.derivedState === 'review' || w.status === 'review');
     // Trust ONLY canonical host `verified === true` (never a passing command check while an audit is pending).
     const isVerifiedWin = w.verified === true;
     const isRecentShipped =

@@ -1134,10 +1134,13 @@ export function buildNowProjection(
   snapshot: FlowSnapshot | null,
   workItems: readonly FlowWorkItem[],
   now = Date.now(),
+  sessions?: ReadonlyMap<string, SessionSummary>,
 ): NowProjection {
   const flatTasks: FlowWorkItem[] = [];
+  const allWorkById = new Map<string, FlowWorkItem>();
   const collectTasks = (list: readonly FlowWorkItem[]) => {
     for (const item of list) {
+      allWorkById.set(item.id, item);
       if (item.archivedAt != null) continue;
       if (item.kind !== 'milestone') {
         flatTasks.push(item);
@@ -1155,6 +1158,7 @@ export function buildNowProjection(
   const entries: NowEntry[] = [];
   const representedWorkIds = new Set<string>();
   const representedNeedsYouCountByWorkId = new Map<string, number>();
+  const surfacedNeedsYouDecisions: FlowItem[] = [];
   const decisions = snapshot?.decisions ?? [];
 
   // 1. Runtime approvals / plans / questions / holds / decisions / goals from `snapshot.decisions`
@@ -1182,6 +1186,9 @@ export function buildNowProjection(
       : fi.kind === 'decision'
         ? 'monochrome'
         : 'amber';
+    if (tier === 'needs_you') {
+      surfacedNeedsYouDecisions.push(fi);
+    }
     if (fi.workId) {
       representedWorkIds.add(fi.workId);
       if (tier === 'needs_you') {
@@ -1205,21 +1212,53 @@ export function buildNowProjection(
     });
   }
 
+  // Helper: checks whether `sessionId` is a strict descendant (or same session) of `ancestorSessionId`
+  // via `sessions` parent links, so live approvals on canceled/excluded child tasks still deduct cleanly
+  // from their parent's inherited `needsYouCount`.
+  const isSessionUnderAncestor = (sessionId: string | undefined, ancestorIds: ReadonlySet<string>): boolean => {
+    if (!sessionId || ancestorIds.size === 0) return false;
+    if (ancestorIds.has(sessionId)) return true;
+    if (!sessions) return false;
+    const visited = new Set<string>();
+    let cur: string | undefined = sessionId;
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      const parentSid: string | undefined = sessions.get(cur)?.parent;
+      if (!parentSid) return false;
+      if (ancestorIds.has(parentSid)) return true;
+      cur = parentSid;
+    }
+    return false;
+  };
+
   // 2. Concrete tasks needing human input (not already represented by a FlowItem above)
   for (const task of flatTasks) {
     if (isTerminalWorkStatus(task) || isWorkSnoozed(task, now)) continue;
     if (representedWorkIds.has(task.id)) continue;
     if (isNeedsYouWorkItem(task)) {
       // Avoid emitting a duplicate `Approve` row for a parent whose `needs_you` state is solely
-      // inherited from a child task's active approval/decision already surfaced in `Now`.
-      if (task.subItems.length > 0 && task.goalStatus !== 'needs_human') {
+      // inherited from a child task (including canceled/terminal children) or descendant child session
+      // whose live approval/decision is already surfaced in `Now`.
+      if (task.goalStatus !== 'needs_human') {
+        const parentSessionIds = new Set<string>();
+        if (task.delegateThread) parentSessionIds.add(task.delegateThread);
+        if (task.sessionId) parentSessionIds.add(task.sessionId);
+
+        const deductedDecisionIds = new Set<string>();
         let childNeedsYouCount = 0;
         let hasChildNeedingHuman = false;
+
+        // 2a. Count all surfaced decisions + active needs-you state across child subItems (including canceled/done children!)
         for (const sub of task.subItems) {
-          if (sub.archivedAt != null || sub.status === 'canceled') continue;
-          const fromDecisions = representedNeedsYouCountByWorkId.get(sub.id) ?? 0;
+          let fromDecisions = 0;
+          for (const fi of surfacedNeedsYouDecisions) {
+            if (fi.workId === sub.id && !deductedDecisionIds.has(fi.id)) {
+              deductedDecisionIds.add(fi.id);
+              fromDecisions += 1;
+            }
+          }
           const fromChildState =
-            !isTerminalWorkStatus(sub) && !isWorkSnoozed(sub, now) && isNeedsYouWorkItem(sub)
+            sub.archivedAt == null && !isTerminalWorkStatus(sub) && !isWorkSnoozed(sub, now) && isNeedsYouWorkItem(sub)
               ? Math.max(1, sub.needsYouCount)
               : 0;
           const effectiveChild = Math.max(fromDecisions, fromChildState);
@@ -1228,6 +1267,20 @@ export function buildNowProjection(
             childNeedsYouCount += effectiveChild;
           }
         }
+
+        // 2b. Also deduct surfaced live decisions whose workId is a child of `task` (even if canceled and absent from `subItems`)
+        // OR whose `sessionId` is a descendant of `task`'s delegate/primary session!
+        for (const fi of surfacedNeedsYouDecisions) {
+          if (deductedDecisionIds.has(fi.id)) continue;
+          const workBelongsToChild = Boolean(fi.workId && allWorkById.get(fi.workId)?.parentId === task.id);
+          const sessionUnderParent = isSessionUnderAncestor(fi.sessionId, parentSessionIds);
+          if (workBelongsToChild || sessionUnderParent) {
+            deductedDecisionIds.add(fi.id);
+            hasChildNeedingHuman = true;
+            childNeedsYouCount += 1;
+          }
+        }
+
         if (hasChildNeedingHuman && task.needsYouCount <= childNeedsYouCount) {
           continue;
         }
@@ -1358,12 +1411,6 @@ export function buildMilestonesProjection(
 ): MilestonesProjection {
   const now = opts.now ?? Date.now();
   const labelsByGroupKey = buildDisambiguatedProjectLabels(items);
-  const subItemProgressById: Record<string, WorkSubItemProgress> = {};
-  for (const item of items) {
-    if (item.archivedAt != null) continue;
-    const prog = computeWorkSubItemProgress(item);
-    if (prog) subItemProgressById[item.id] = prog;
-  }
 
   // Distinct active repos across all non-archived, non-canceled items + children.
   const activeRepoMap = new Map<string, string>();
@@ -1413,6 +1460,27 @@ export function buildMilestonesProjection(
     return key === activeFilter;
   };
 
+  const childMatchesParentRepo = (sub: FlowWorkItem, parent: FlowWorkItem): boolean => {
+    if (!activeFilter) return true;
+    const subHasOwnRepo = Boolean(
+      sub.projectKey?.trim() ||
+        (sub.projectName?.trim() && sub.projectName !== 'Workspace' && sub.projectName !== 'Multi-repo'),
+    );
+    if (!subHasOwnRepo) return itemMatchesRepo(parent);
+    return itemMatchesRepo(sub);
+  };
+
+  // Compute sub-item progress AFTER `activeFilter` so `rawSubItems` / `done` / `total` strictly honor `selectedRepo`.
+  const subItemProgressById: Record<string, WorkSubItemProgress> = {};
+  for (const item of items) {
+    if (item.archivedAt != null) continue;
+    const filteredForProgress = activeFilter
+      ? { ...item, subItems: item.subItems.filter((sub) => childMatchesParentRepo(sub, item)) }
+      : item;
+    const prog = computeWorkSubItemProgress(filteredForProgress);
+    if (prog) subItemProgressById[item.id] = prog;
+  }
+
   const activeMilestones: MilestoneGroupView[] = [];
   const quietMilestones: MilestoneGroupView[] = [];
   const otherTasks: FlowWorkItem[] = [];
@@ -1435,16 +1503,7 @@ export function buildMilestonesProjection(
         continue;
       }
       const validSubs = item.subItems.filter((s) => s.archivedAt == null && s.status !== 'canceled');
-      const childMatchesRepo = (sub: FlowWorkItem): boolean => {
-        if (!activeFilter) return true;
-        const subHasOwnRepo = Boolean(
-          sub.projectKey?.trim() ||
-            (sub.projectName?.trim() && sub.projectName !== 'Workspace' && sub.projectName !== 'Multi-repo'),
-        );
-        if (!subHasOwnRepo) return itemMatchesRepo(item);
-        return itemMatchesRepo(sub);
-      };
-      const filteredSubs = activeFilter ? validSubs.filter(childMatchesRepo) : validSubs;
+      const filteredSubs = activeFilter ? validSubs.filter((sub) => childMatchesParentRepo(sub, item)) : validSubs;
       if (activeFilter && !itemMatchesRepo(item) && filteredSubs.length === 0) {
         continue;
       }
@@ -1532,17 +1591,8 @@ export function buildMilestonesProjection(
         }
       }
     } else {
-      const childMatchesParentRepo = (sub: FlowWorkItem): boolean => {
-        if (!activeFilter) return true;
-        const subHasOwnRepo = Boolean(
-          sub.projectKey?.trim() ||
-            (sub.projectName?.trim() && sub.projectName !== 'Workspace' && sub.projectName !== 'Multi-repo'),
-        );
-        if (!subHasOwnRepo) return itemMatchesRepo(item);
-        return itemMatchesRepo(sub);
-      };
       const visibleSubs = item.subItems.filter(
-        (sub) => sub.archivedAt == null && !isTerminalWorkStatus(sub) && childMatchesParentRepo(sub),
+        (sub) => sub.archivedAt == null && !isTerminalWorkStatus(sub) && childMatchesParentRepo(sub, item),
       );
       otherTasks.push(visibleSubs.length === item.subItems.length ? item : { ...item, subItems: visibleSubs });
     }
@@ -2084,15 +2134,24 @@ export function toggleWorkShowDone(): void {
 }
 
 export function setWorkCompletedExpanded(completedExpanded: boolean): void {
-  workStore.update((cur) =>
-    cur.completedExpanded === completedExpanded && cur.showDone === completedExpanded
-      ? cur
-      : {
-          ...cur,
-          completedExpanded,
-          showDone: completedExpanded,
-        },
-  );
+  workStore.update((cur) => {
+    // Clearing cached `workItems` on collapse ensures stale `includeDone=1` entries (e.g. a `done`
+    // milestone archived while collapsed or on another device) can NEVER reappear before refetch.
+    const nextWorkItems = completedExpanded ? cur.workItems : null;
+    if (
+      cur.completedExpanded === completedExpanded &&
+      cur.showDone === completedExpanded &&
+      cur.workItems === nextWorkItems
+    ) {
+      return cur;
+    }
+    return {
+      ...cur,
+      completedExpanded,
+      showDone: completedExpanded,
+      workItems: nextWorkItems,
+    };
+  });
 }
 
 export function toggleWorkCompletedExpanded(): void {
@@ -2749,6 +2808,21 @@ export async function archiveWorkItem(
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       operationId: opId,
     });
+    // Immediately evict the archived item from any cached `workItems` snapshot so re-expanding
+    // `Completed` can NEVER briefly resurrect an archived terminal task/milestone before refetch.
+    if (gen === workHostGeneration) {
+      workStore.update((cur) => {
+        if (!cur.workItems) return cur;
+        const nextItems = cur.workItems
+          .filter((item) => item.id !== workId)
+          .map((item) =>
+            item.subItems.some((sub) => sub.id === workId)
+              ? { ...item, subItems: item.subItems.filter((sub) => sub.id !== workId) }
+              : item,
+          );
+        return { ...cur, workItems: nextItems };
+      });
+    }
     await refreshWorkAndFlow(gen);
     if (gen === workHostGeneration) {
       const settledRev = res.workItem?.revision ?? baseRevision + 1;
