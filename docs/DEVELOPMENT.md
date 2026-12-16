@@ -54,7 +54,7 @@ It combines **T3 Code’s** BYOS multi-model control, **bb’s** malleable works
 - **Plain-English PR & closeout summaries:** Lead with what changed for the user, what was actually observed in the running app vs. unit-tested, any remaining risk, and explicitly separate *merged to `main`* from *released/deployed*. Use `Closes #N` only when the full promised outcome is complete.
 
 ### Verification
-- Run focused tests (`npm test`), `npm run typecheck`, `npm run lint`, and `npm run build` for server/web changes, plus `cd apps/macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors` (0 warnings, zero `import AppKit`/`import SwiftUI` in `SuperspaceCore`) and `.build/debug/superspace-metal --verify-ax` for native macOS changes. See [TESTING.md](TESTING.md) for test lanes and `npm run contract` (required after Claude Code or Agent SDK updates).
+- Run focused tests (`npm test`), `npm run typecheck`, `npm run lint`, and `npm run build` for server/web changes, plus `cd apps/macos && swift build -Xswiftc -warnings-as-errors && swift test -Xswiftc -warnings-as-errors` (0 warnings, zero `import AppKit`/`import SwiftUI` in `SuperspaceCore`) and `.build/debug/superspace --verify-ax` for native macOS changes. See [TESTING.md](TESTING.md) for test lanes and `npm run contract` (required after Claude Code or Agent SDK updates).
 - For any visible UI change, verify it in the running surface (desktop and phone width) using synthetic data (`tools/demo.ts`) on a separate `PORT`.
 
 ### Worktrees & shared state

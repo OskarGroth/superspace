@@ -533,6 +533,9 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var sessionSelectionGen: UInt64 = 0
     private var orchestrationFetchGen: UInt64 = 0
     internal var flowFetchGen: UInt64 = 0
+    internal var lastAppliedFlowFetchGen: UInt64 = 0
+    internal var workWithDoneFetchGen: UInt64 = 0
+    internal var lastAppliedWorkWithDoneFetchGen: UInt64 = 0
     internal var hostSwitchGen: UInt64 = 0
     internal var reviewForwardInfoGen: UInt64 = 0
     internal var reviewForwardSendGen: UInt64 = 0
@@ -913,6 +916,9 @@ public final class SuperspaceClient: @unchecked Sendable {
         _firstSessionId = nil
         _endedRequestIds.removeAll()
         flowFetchGen &+= 1
+        lastAppliedFlowFetchGen = flowFetchGen
+        workWithDoneFetchGen &+= 1
+        lastAppliedWorkWithDoneFetchGen = workWithDoneFetchGen
         hostSwitchGen &+= 1
         reviewForwardInfoGen &+= 1
         reviewForwardSendGen &+= 1
@@ -986,6 +992,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.reviewForwardClientIdByOpKey.removeAll()
             s.pendingPeekOffer = nil
             s.lastAnnouncedPulseItem = nil
+            s.lastSpokenWorkBriefOrdinals = [:]
             s.withdrawnBannerItem = nil
             s.simGrants = []
             s.selectedSimulatorUDID = nil

@@ -421,6 +421,10 @@ public extension SuperspaceClient {
         let captured = snapshotRequestContextWithHostGen()
         let ctx = captured.context
         let myHostGen = captured.hostGen
+        let myWorkDoneGen: UInt64? = includeDone ? stateLock.withLock {
+            workWithDoneFetchGen &+= 1
+            return workWithDoneFetchGen
+        } : nil
         var queryItems: [URLQueryItem] = []
         if includeDone {
             queryItems.append(URLQueryItem(name: "includeDone", value: "1"))
@@ -444,7 +448,15 @@ public extension SuperspaceClient {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.currentHostSwitchGen == myHostGen, self.originString == ctx.origin, let s = self.state else { return }
-                if includeDone {
+                if includeDone, let myDoneGen = myWorkDoneGen {
+                    let allowApply = self.stateLock.withLock { () -> Bool in
+                        guard self.hostSwitchGen == myHostGen, myDoneGen > self.lastAppliedWorkWithDoneFetchGen else {
+                            return false
+                        }
+                        self.lastAppliedWorkWithDoneFetchGen = myDoneGen
+                        return true
+                    }
+                    guard allowApply else { return }
                     s.workItemsWithDone = decoded.workItems
                 }
                 if s.flowSnapshot == nil {

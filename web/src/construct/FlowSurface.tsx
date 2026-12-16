@@ -15,6 +15,7 @@ import type {
   FlowDigestHighlight,
   FlowItem,
   FlowProofRef,
+  FlowWorkBriefItem,
   LiveState,
   PendingRequest,
   SessionSummary,
@@ -31,6 +32,8 @@ import {
   DEFAULT_FLOW_SNOOZE_MS,
   dismissWithdrawnBanner,
   flowStore,
+  formatWorkBriefStatus,
+  getCatchUpWorkBriefItems,
   isConfirmedWithdrawnArtifact,
   isRuntimeNeedsYouItem,
   nextFlowItem,
@@ -49,6 +52,7 @@ import {
   unsnoozeFlow,
 } from '../state/flow.ts';
 import { resumeGoalById, stopGoalById, updateGoal } from '../state/goals.ts';
+import { openWorkDetailInFlow } from '../state/work.ts';
 import { parseDecisionPayload, type ReviewSubmitBody, type ReviewSubmitResult } from './DecisionPane.tsx';
 import { ChevronLeftIcon, ChevronRightIcon, XIcon } from './icons.tsx';
 import { reviewArtifact as submitArtifactReview } from './store.ts';
@@ -183,6 +187,8 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const workingCount = createMemo(() => snapshot()?.workingCount ?? 0);
   const digest = createMemo(() => snapshot()?.digest);
   const digestHighlights = createMemo<FlowDigestHighlight[]>(() => (digest()?.highlights ?? []).slice(0, 3));
+  const workBriefItems = createMemo<FlowWorkBriefItem[]>(() => getCatchUpWorkBriefItems(snapshot()));
+  const hasBriefContent = createMemo(() => workBriefItems().length > 0 || digestHighlights().length > 0);
 
   const selectedItem = createMemo<FlowItem | undefined>(() => {
     const list = decisions();
@@ -564,13 +570,13 @@ export function FlowSurface(props: FlowSurfaceProps) {
       return;
     }
     const snap = snapshot();
-    if (!snap?.digest) return;
+    if (!snap) return;
     const seq = ++briefSpeechSeq;
     setPulseSpeaking(false);
     setBriefSpeechNote(undefined);
     setBriefSpeaking(true);
     try {
-      const outcome = await speakCatchUpBrief(snap.digest.spokenBrief, snap);
+      const outcome = await speakCatchUpBrief(snap.digest?.spokenBrief, snap);
       if (seq === briefSpeechSeq && outcome === 'unavailable') {
         setBriefSpeechNote('Local voice unavailable on this device.');
       }
@@ -688,7 +694,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
         </div>
 
         <div class="flow-head-right">
-          <Show when={digestHighlights().length > 0}>
+          <Show when={hasBriefContent()}>
             <button
               type="button"
               class={['flow-brief-btn', { 'is-active': briefOpen() }]}
@@ -730,7 +736,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
             </div>
           </Show>
 
-          <Show when={briefOpen() && digestHighlights().length > 0}>
+          <Show when={briefOpen() && hasBriefContent()}>
             <section class="flow-brief-card" aria-label="Since you were away">
               <div class="flow-brief-head">
                 <h2 class="flow-brief-title">Since you were away</h2>
@@ -753,45 +759,94 @@ export function FlowSurface(props: FlowSurfaceProps) {
                 </div>
               </div>
               <div class="flow-brief-list">
-                <For each={digestHighlights()}>
-                  {(hl) => (
-                    <button
-                      type="button"
-                      class="flow-brief-row"
-                      disabled={!hl.sessionId}
-                      onClick={() => {
-                        if (hl.sessionId) {
+                <Show
+                  when={workBriefItems().length > 0}
+                  fallback={
+                    <For each={digestHighlights()}>
+                      {(hl) => (
+                        <button
+                          type="button"
+                          class="flow-brief-row"
+                          disabled={!hl.workId && !hl.sessionId}
+                          onClick={() => {
+                            if (hl.workId) {
+                              closeBriefCard();
+                              openWorkDetailInFlow(hl.workId);
+                            } else if (hl.sessionId) {
+                              closeBriefCard();
+                              props.onOpenThread(hl.sessionId);
+                            }
+                          }}
+                        >
+                          <span
+                            class={[
+                              'flow-brief-dot',
+                              {
+                                'is-needs-you': hl.kind === 'needs_you',
+                                'is-decision': hl.kind === 'decision',
+                                'is-ready': hl.kind === 'ready',
+                                'is-working': hl.kind === 'working',
+                              },
+                            ]}
+                            aria-hidden="true"
+                          />
+                          <span class="flow-brief-row-body">
+                            <span class="flow-brief-row-top">
+                              <span class="flow-brief-row-title">{plainTitle(hl.title)}</span>
+                              <Show when={hl.projectName}>
+                                <span class="flow-stream-meta">{hl.projectName}</span>
+                              </Show>
+                            </span>
+                            <Show when={hl.summary}>
+                              <span class="flow-brief-row-summary">{hl.summary}</span>
+                            </Show>
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                  }
+                >
+                  <For each={workBriefItems()}>
+                    {(item) => (
+                      <button
+                        type="button"
+                        class="flow-brief-row"
+                        onClick={() => {
                           closeBriefCard();
-                          props.onOpenThread(hl.sessionId);
-                        }
-                      }}
-                    >
-                      <span
-                        class={[
-                          'flow-brief-dot',
-                          {
-                            'is-needs-you': hl.kind === 'needs_you',
-                            'is-decision': hl.kind === 'decision',
-                            'is-ready': hl.kind === 'ready',
-                            'is-working': hl.kind === 'working',
-                          },
-                        ]}
-                        aria-hidden="true"
-                      />
-                      <span class="flow-brief-row-body">
-                        <span class="flow-brief-row-top">
-                          <span class="flow-brief-row-title">{plainTitle(hl.title)}</span>
-                          <Show when={hl.projectName}>
-                            <span class="flow-stream-meta">{hl.projectName}</span>
-                          </Show>
+                          openWorkDetailInFlow(item.workId);
+                        }}
+                      >
+                        <span
+                          class={[
+                            'flow-brief-dot',
+                            {
+                              'is-needs-you': item.derivedState === 'needs_you',
+                              'is-working': item.derivedState === 'working',
+                              'is-decision':
+                                item.derivedState !== 'working' &&
+                                (item.derivedState === 'blocked' || item.status === 'blocked'),
+                              'is-ready':
+                                item.derivedState !== 'working' &&
+                                (item.derivedState === 'review' || item.status === 'review') &&
+                                item.verified === true,
+                            },
+                          ]}
+                          aria-hidden="true"
+                        />
+                        <span class="flow-brief-row-body">
+                          <span class="flow-brief-row-top">
+                            <span class="flow-brief-ordinal">{item.ordinal}.</span>
+                            <span class="flow-brief-row-title">{item.label}</span>
+                            <Show when={item.projectName}>
+                              <span class="flow-stream-meta">{item.projectName}</span>
+                            </Show>
+                          </span>
+                          <span class="flow-brief-row-summary">{formatWorkBriefStatus(item)}</span>
                         </span>
-                        <Show when={hl.summary}>
-                          <span class="flow-brief-row-summary">{hl.summary}</span>
-                        </Show>
-                      </span>
-                    </button>
-                  )}
-                </For>
+                      </button>
+                    )}
+                  </For>
+                </Show>
               </div>
               <Show when={briefSpeechNote()}>
                 {(note) => (

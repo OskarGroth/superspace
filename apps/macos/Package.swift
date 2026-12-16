@@ -9,7 +9,7 @@ let package = Package(
     ],
     products: [
         .library(name: "SuperspaceCore", targets: ["SuperspaceCore"]),
-        .executable(name: "superspace-metal", targets: ["SuperspaceMetal"]),
+        .executable(name: "superspace", targets: ["SuperspaceMetal"]),
         .executable(name: "superspace-swiftui-host", targets: ["SuperspaceSwiftUIHost"]),
         .executable(name: "superspace-sim-host", targets: ["SuperspaceSimHost"]),
         .executable(name: "superspace-cua-lab", targets: ["SuperspaceCUALab"])

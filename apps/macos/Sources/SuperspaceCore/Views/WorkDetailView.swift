@@ -76,6 +76,76 @@ public enum WorkDetailView {
         return "Up next"
     }
 
+    /// Returns `true` for live local macOS preview proofs (SwiftUI `#Preview`, `CoreSimulator`,
+    /// local Chromium OSR / desktop app previews) that cannot run natively on iOS remote clients.
+    public static func isMacOnlyLiveProof(
+        rawKind: String,
+        artifactKind: String?,
+        proofRef: FlowProofRefModel?
+    ) -> Bool {
+        let rk = rawKind.lowercased()
+        if rk == "swiftui" || rk == "simulator" || rk == "preview" || rk == "macapp" || rk == "appwindow" {
+            return true
+        }
+        if let ak = artifactKind?.lowercased(), ak == "swiftui" || ak == "preview" || ak == "visual" {
+            return true
+        }
+        if let refKind = proofRef?.kind {
+            switch refKind {
+            case .swiftui, .simulator, .preview:
+                return true
+            default:
+                break
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` when an artifact proof can actually be rendered inside `NativeSurfaceView`
+    /// (`surface`, `document`, `decision`) AND its exact `artifactId` is present locally so `.surface`
+    /// never falls back to displaying an unrelated artifact.
+    public static func canRenderArtifactInNativeSurface(
+        rawKind: String,
+        artifactKind: String?,
+        proofRef: FlowProofRefModel?,
+        state: WorkspaceState
+    ) -> Bool {
+        let rk = rawKind.lowercased()
+        if rk == "file" { return false }
+        guard let aid = proofRef?.artifactId, !aid.isEmpty else { return false }
+        let localArt = state.spaceArtifacts.first(where: { $0.id == aid })
+            ?? (state.demoMode ? state.resolvedSpaceArtifact(id: aid) : nil)
+        guard let art = localArt else { return false }
+        let ak = (artifactKind ?? art.kind).lowercased()
+        return ak == "surface" || ak == "document" || ak == "decision"
+    }
+
+    /// Returns `true` when an artifact proof has a valid, supported viewer on the current platform:
+    /// - macOS (`supportsLocalDesktopPreviews == true`): allows `swiftui`, `visual`, `preview` in addition to `diff` and locally-present native artifacts.
+    /// - iOS (`supportsLocalDesktopPreviews == false`): allows `diff` and locally-present native artifacts (`swiftui`/`visual`/`preview` render as `"Available on Mac"`).
+    /// - Never allows `.file` proofs or missing native artifacts to open an unrelated fallback in `.surface`.
+    public static func canPreviewArtifactProof(
+        rawKind: String,
+        artifactKind: String?,
+        proofRef: FlowProofRefModel?,
+        sessionId: String?,
+        state: WorkspaceState
+    ) -> Bool {
+        let rk = rawKind.lowercased()
+        if rk == "file" { return false }
+        let resolvedKind = (artifactKind ?? proofRef?.artifactId.flatMap { state.resolvedSpaceArtifact(id: $0)?.kind })?.lowercased()
+        if let k = resolvedKind {
+            if k == "file" { return false }
+            if k == "swiftui" || k == "visual" || k == "preview" {
+                return state.supportsLocalDesktopPreviews
+            }
+            if k == "diff" {
+                return sessionId?.isEmpty == false
+            }
+        }
+        return canRenderArtifactInNativeSurface(rawKind: rawKind, artifactKind: artifactKind, proofRef: proofRef, state: state)
+    }
+
     /// Renders full-canvas Proof-First `WorkDetailView` inside `FlowSurfaceView`'s scrollable body.
     @discardableResult
     public static func render(
@@ -90,8 +160,10 @@ public enum WorkDetailView {
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
-        canHit: Bool
+        canHit: Bool,
+        isCompactPhone: Bool? = nil
     ) -> Float {
+        let compact = (isCompactPhone ?? state.isCompactPhoneLayout) || !state.supportsLocalDesktopPreviews
         let pal = ctx.pal
         let atlas = ctx.atlas
         var cursorY = startCursorY
@@ -113,20 +185,23 @@ public enum WorkDetailView {
         }
 
         // 0. Calm top bar: `← Work` back button | status glyph + label · canonical project name
-        let navH: Float = 28
+        let navH: Float = compact ? 44 : 28
         let navY = drawY(cursorY)
         let backLabel = "← Work"
-        let backW = max(72, Float(atlas.measureWidth(text: backLabel, role: .medium, sizePt: 12.0)) + 20)
+        let backFontPt: CGFloat = compact ? 13.0 : 12.0
+        let backVisualH: Float = compact ? 34 : 28
+        let backVisualY = navY + (navH - backVisualH) * 0.5
+        let backW = max(compact ? 88 : 72, Float(atlas.measureWidth(text: backLabel, role: .medium, sizePt: backFontPt)) + (compact ? 24 : 20))
         let backRect = CGRect(x: CGFloat(x), y: CGFloat(navY), width: CGFloat(backW), height: CGFloat(navH))
-        let backHovered = state.hoverPointPt.map { backRect.contains($0) } ?? false
+        let backHovered = !compact && (state.hoverPointPt.map { backRect.contains($0) } ?? false)
         _ = UIPrimitives.drawQuietButton(
             ctx: ctx,
             label: backLabel,
-            x: x, y: navY, w: backW, h: navH,
+            x: x, y: backVisualY, w: backW, h: backVisualH,
             tone: .neutral,
             hovered: backHovered,
             opacity: alpha,
-            fontSizePt: 12.0,
+            fontSizePt: backFontPt,
             clipPx: clipPx
         )
         appendHit(backRect, action: .workSurfaceAction(.closeWorkDetail), label: "Back to Work list")
@@ -136,9 +211,10 @@ public enum WorkDetailView {
         let stLabel = statusLabel(for: item)
         let proj = item.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
         let rightMeta = proj.isEmpty ? stLabel : "\(stLabel) · \(proj)"
+        let metaFontPt: CGFloat = compact ? 12.2 : 11.8
         let availMetaW = max(60, width - backW - 28)
-        let fitMeta = atlas.truncateSingleLine(text: rightMeta, role: .medium, sizePt: 11.8, maxWidthPt: CGFloat(availMetaW))
-        let metaW = Float(atlas.measureWidth(text: fitMeta, role: .medium, sizePt: 11.8))
+        let fitMeta = atlas.truncateSingleLine(text: rightMeta, role: .medium, sizePt: metaFontPt, maxWidthPt: CGFloat(availMetaW))
+        let metaW = Float(atlas.measureWidth(text: fitMeta, role: .medium, sizePt: metaFontPt))
         let metaX = x + width - metaW
         let glyphColor: SIMD4<Float> = {
             if glyphSpec.isAmber { return pal.warnAmber }
@@ -148,19 +224,19 @@ public enum WorkDetailView {
         ctx.drawLine(
             glyphSpec.glyph,
             x: metaX - 15,
-            y: navY + 6.5,
+            y: navY + (navH - 14.4) * 0.5,
             role: .medium, sizePt: 12.0,
             color: glyphColor, opacity: alpha * 0.96, clipPx: clipPx
         )
         ctx.drawLine(
             fitMeta,
             x: metaX,
-            y: navY + 7.0,
-            role: .medium, sizePt: 11.8,
+            y: navY + (navH - Float(metaFontPt) * 1.2) * 0.5,
+            role: .medium, sizePt: metaFontPt,
             color: glyphSpec.isAmber ? mixColor(SIMD4<Float>(0.98, 0.76, 0.42, 0.96), pal.warnAmber, pal.light) : pal.textMuted,
             opacity: alpha * 0.92, clipPx: clipPx
         )
-        cursorY += navH + 16
+        cursorY += navH + (compact ? 12 : 16)
 
         // Crisp title + optional description
         let titleLines = atlas.wrapLines(
@@ -242,7 +318,7 @@ public enum WorkDetailView {
         // 1B. Typed Proof Outputs (`Diffs / Uncommitted Changes`, `PR`, `Artifacts`, `Previews`)
         let displayProofs = buildDisplayProofs(for: item)
         if !displayProofs.isEmpty {
-            let rowH: Float = 46
+            let rowH: Float = compact ? 58 : 46
             let groupH = Float(displayProofs.count) * rowH
             let gy = drawY(cursorY)
             UIPrimitives.drawSettingsGroup(
@@ -255,40 +331,161 @@ public enum WorkDetailView {
                 if idx > 0 {
                     UIPrimitives.drawSettingsRowDivider(ctx: ctx, x: x, y: ry, w: width, insetX: 14, opacity: alpha, clipPx: clipPx)
                 }
-                let kindTag = proofKindLabel(p.rawKind)
+                let kindTag = proofKindLabel(p.rawKind, artifactKind: p.artifactKind)
+                let displayTitle = formattedProofTitle(p, kindTag: kindTag)
+                let displayDetail = formattedProofDetail(p, displayTitle: displayTitle)
                 let isPRProof = (p.rawKind == "pullRequest")
                 let prURL = isPRProof ? p.proofRef?.url : nil
                 let isCommitProof = (p.rawKind == "commits")
                 let isWorkingDiffProof = (p.rawKind == "uncommittedChanges")
+                let macOnlyUnavailable = !state.supportsLocalDesktopPreviews
+                    && isMacOnlyLiveProof(rawKind: p.rawKind, artifactKind: p.artifactKind, proofRef: p.proofRef)
+                let isArtifactProof = (p.rawKind == "artifact" || p.rawKind == "file")
+                let artifactActionable = !isArtifactProof
+                    || canPreviewArtifactProof(
+                        rawKind: p.rawKind,
+                        artifactKind: p.artifactKind,
+                        proofRef: p.proofRef,
+                        sessionId: p.sessionId,
+                        state: state
+                    )
 
+                let textX = x + 14
+                let titleFontPt: CGFloat = compact ? 13.4 : 12.6
+                let subFontPt: CGFloat = compact ? 11.6 : 11.2
+                let titleY = compact ? (ry + 11) : (ry + 8)
+                let subY = compact ? (ry + 31) : (ry + 26)
+
+                if macOnlyUnavailable {
+                    // Calm, honest remote state on iOS — zero dead button, zero blank viewport!
+                    let noteText = "Available on Mac"
+                    let noteFontPt: CGFloat = compact ? 11.4 : 11.2
+                    let noteW = Float(atlas.measureWidth(text: noteText, role: .medium, sizePt: noteFontPt))
+                    let showTrailingNote = (width >= 280)
+                    let rightReserve: Float = showTrailingNote ? (noteW + 24) : 14
+                    let textMaxW = CGFloat(max(60, width - 28 - rightReserve))
+
+                    let fitLabel = atlas.truncateSingleLine(
+                        text: displayTitle,
+                        role: .medium, sizePt: titleFontPt, maxWidthPt: textMaxW
+                    )
+                    ctx.drawLine(
+                        fitLabel,
+                        x: textX, y: titleY,
+                        role: .medium, sizePt: titleFontPt,
+                        color: pal.textPrimary, opacity: alpha * 0.90, clipPx: clipPx
+                    )
+                    let baseSub = displayDetail.isEmpty ? kindTag : "\(kindTag) · \(displayDetail)"
+                    let subLine = showTrailingNote ? baseSub : "\(baseSub) · \(noteText)"
+                    let fitSub = atlas.truncateSingleLine(text: subLine, role: .regular, sizePt: subFontPt, maxWidthPt: textMaxW)
+                    ctx.drawLine(
+                        fitSub,
+                        x: textX, y: subY,
+                        role: .regular, sizePt: subFontPt,
+                        color: pal.textMuted, opacity: alpha * 0.80, clipPx: clipPx
+                    )
+                    if showTrailingNote {
+                        ctx.drawLine(
+                            noteText,
+                            x: x + width - 14 - noteW,
+                            y: ry + (rowH - Float(noteFontPt) * 1.2) * 0.5,
+                            role: .medium, sizePt: noteFontPt,
+                            color: pal.textMuted, opacity: alpha * 0.72, clipPx: clipPx
+                        )
+                    }
+                    ctx.addAXStaticText(
+                        id: "work-detail:proof-mac-only:\(item.id):\(idx)",
+                        region: .slot,
+                        text: "\(displayTitle) — Available on Mac",
+                        rectPt: CGRect(x: CGFloat(x), y: CGFloat(ry), width: CGFloat(width), height: CGFloat(rowH))
+                    )
+                    continue
+                }
+
+                if compact {
+                    // Touch-first compact phone proof row: ONE clear action pill + full 58pt row tap (zero button clusters!)
+                    var singleAction: (label: String, hitAction: HitAction, axLabel: String)? = nil
+                    if isPRProof, let urlStr = prURL {
+                        singleAction = ("Open PR", .openURL(urlStr), "Open pull request \(displayTitle)")
+                    } else if isCommitProof, let sid = p.sessionId, !sid.isEmpty {
+                        singleAction = ("Open Diffs", .workSurfaceAction(.openWorkBranchDiffs(sessionId: sid)), "Open Diffs for \(item.title)")
+                    } else if isWorkingDiffProof, let sid = p.sessionId, !sid.isEmpty {
+                        // Route uncommitted-change proofs through Work proof peek so Flow + WorkDetail stay in the unwind stack!
+                        let diffRef = FlowProofRefModel(kind: .diffs, label: displayTitle, sessionId: sid)
+                        singleAction = ("Open Diffs", .workSurfaceAction(.peekWorkProof(workId: item.id, proof: diffRef)), "Open Diffs for \(item.title)")
+                    } else if artifactActionable, let ref = p.proofRef {
+                        singleAction = ("View", .workSurfaceAction(.peekWorkProof(workId: item.id, proof: ref)), "View \(displayTitle)")
+                    }
+
+                    let btnVisualH: Float = 32
+                    let btnW: Float = singleAction.map {
+                        max(68, Float(atlas.measureWidth(text: $0.label, role: .medium, sizePt: 12.0)) + 22)
+                    } ?? 0
+                    let textMaxW = CGFloat(max(60, width - 28 - (btnW > 0 ? btnW + 12 : 0)))
+
+                    let fitLabel = atlas.truncateSingleLine(
+                        text: displayTitle,
+                        role: .medium, sizePt: titleFontPt, maxWidthPt: textMaxW
+                    )
+                    ctx.drawLine(
+                        fitLabel,
+                        x: textX, y: titleY,
+                        role: .medium, sizePt: titleFontPt,
+                        color: pal.textPrimary, opacity: alpha * 0.96, clipPx: clipPx
+                    )
+                    let subLine = displayDetail.isEmpty ? kindTag : "\(kindTag) · \(displayDetail)"
+                    let fitSub = atlas.truncateSingleLine(text: subLine, role: .regular, sizePt: subFontPt, maxWidthPt: textMaxW)
+                    ctx.drawLine(
+                        fitSub,
+                        x: textX, y: subY,
+                        role: .regular, sizePt: subFontPt,
+                        color: pal.textMuted, opacity: alpha * 0.84, clipPx: clipPx
+                    )
+
+                    if let act = singleAction {
+                        let bx = x + width - 12 - btnW
+                        let by = ry + (rowH - btnVisualH) * 0.5
+                        _ = UIPrimitives.drawQuietButton(
+                            ctx: ctx, label: act.label,
+                            x: bx, y: by, w: btnW, h: btnVisualH,
+                            tone: .neutral, hovered: false,
+                            opacity: alpha, fontSizePt: 12.0, clipPx: clipPx
+                        )
+                        // Entire 58pt proof row is a single comfortable touch target
+                        let fullRowRect = CGRect(x: CGFloat(x), y: CGFloat(ry), width: CGFloat(width), height: CGFloat(rowH))
+                        appendHit(fullRowRect, action: act.hitAction, label: act.axLabel)
+                    }
+                    continue
+                }
+
+                // Desktop / wide canvas proof row
                 let primaryBtnLabel: String? = isPRProof
                     ? (prURL != nil ? "Open PR" : nil)
-                    : (p.proofRef != nil ? "Peek" : nil)
+                    : ((artifactActionable && p.proofRef != nil) ? "Peek" : nil)
                 let primaryBtnW: Float = primaryBtnLabel.map {
                     max(62, Float(atlas.measureWidth(text: $0, role: .medium, sizePt: 11.6)) + 20)
                 } ?? 0
                 let openDiffBtn = (isWorkingDiffProof || isCommitProof) && (p.sessionId?.isEmpty == false)
                 let openDiffW: Float = openDiffBtn ? 78 : 0
                 let totalBtnW = primaryBtnW + (openDiffBtn && primaryBtnW > 0 ? 6 : 0) + openDiffW
-                let textX = x + 14
                 let textMaxW = CGFloat(max(44, width - 28 - totalBtnW - 10))
 
                 let fitLabel = atlas.truncateSingleLine(
-                    text: p.label.isEmpty ? kindTag : p.label,
-                    role: .medium, sizePt: 12.6, maxWidthPt: textMaxW
+                    text: displayTitle,
+                    role: .medium, sizePt: titleFontPt, maxWidthPt: textMaxW
                 )
                 ctx.drawLine(
                     fitLabel,
-                    x: textX, y: ry + 8,
-                    role: .medium, sizePt: 12.6,
+                    x: textX, y: titleY,
+                    role: .medium, sizePt: titleFontPt,
                     color: pal.textPrimary, opacity: alpha * 0.96, clipPx: clipPx
                 )
-                let subLine = p.detail.isEmpty ? kindTag : "\(kindTag) · \(p.detail)"
-                let fitSub = atlas.truncateSingleLine(text: subLine, role: .regular, sizePt: 11.2, maxWidthPt: textMaxW)
+                let subLine = displayDetail.isEmpty ? kindTag : "\(kindTag) · \(displayDetail)"
+                let fitSub = atlas.truncateSingleLine(text: subLine, role: .regular, sizePt: subFontPt, maxWidthPt: textMaxW)
                 ctx.drawLine(
                     fitSub,
-                    x: textX, y: ry + 26,
-                    role: .regular, sizePt: 11.2,
+                    x: textX, y: subY,
+                    role: .regular, sizePt: subFontPt,
                     color: pal.textMuted, opacity: alpha * 0.84, clipPx: clipPx
                 )
 
@@ -356,6 +553,7 @@ public enum WorkDetailView {
             ctx: ctx,
             state: state,
             item: item,
+            isCompactPhone: compact,
             x: x,
             y: drawY(cursorY),
             width: width,
@@ -368,9 +566,9 @@ public enum WorkDetailView {
 
         // 1C-err. Per-item scoped error banner (never leaks to other work items!)
         if let errMsg = state.workErrorsById[item.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !errMsg.isEmpty {
-            let errInnerW = max(60, width - 52)
+            let errInnerW = max(60, width - (compact ? 60 : 52))
             let errLines = atlas.wrapLines(text: errMsg, role: .medium, sizePt: 11.6, maxWidthPt: CGFloat(errInnerW), maxLines: 3)
-            let errH: Float = max(32, 16 + Float(errLines.count) * 16.0)
+            let errH: Float = max(compact ? 44 : 32, 16 + Float(errLines.count) * 16.0)
             let ey = drawY(cursorY)
             let errFill = mixColor(
                 SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14),
@@ -379,25 +577,32 @@ public enum WorkDetailView {
             )
             let errInk = mixColor(SIMD4<Float>(0.98, 0.56, 0.58, 0.98), pal.badRose, pal.light)
             ctx.addSolidRect(x: x, y: ey, w: width, h: errH, radius: 10, fill: errFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
-            var lty = ey + 8
+            var lty = ey + (errH - Float(errLines.count) * 16.0) * 0.5
             for ln in errLines {
                 ctx.drawLine(ln, x: x + 12, y: lty, role: .medium, sizePt: 11.6, color: errInk, opacity: alpha * 0.96, clipPx: clipPx)
                 lty += 16.0
             }
-            let closeBtnRect = CGRect(x: CGFloat(x + width - 30), y: CGFloat(ey + (errH - 22) * 0.5), width: 22, height: 22)
-            ctx.drawLine("×", x: x + width - 23, y: ey + (errH - 16) * 0.5, role: .medium, sizePt: 13.5, color: errInk, opacity: alpha * 0.85, clipPx: clipPx)
+            let closeBtnRect = compact
+                ? CGRect(x: CGFloat(x + width - 44), y: CGFloat(ey), width: 44, height: CGFloat(max(44, errH)))
+                : CGRect(x: CGFloat(x + width - 30), y: CGFloat(ey + (errH - 22) * 0.5), width: 22, height: 22)
+            ctx.drawLine("×", x: x + width - (compact ? 26 : 23), y: ey + (errH - 16) * 0.5, role: .medium, sizePt: 13.5, color: errInk, opacity: alpha * 0.85, clipPx: clipPx)
             appendHit(closeBtnRect, action: .workSurfaceAction(.dismissWorkError(workId: item.id)), label: "Dismiss error")
             cursorY += errH + 10
         }
 
-        // 1D. Guarded Land-to-Branch confirmation strip (when requested for an unlanded worktree)
-        if state.workDetailFinishConfirmOpen && state.workDetailFinishPreviewWorkId == item.id,
+        // 1D. Guarded Land-to-Branch confirmation strip (strictly bound to workId + sessionId!)
+        if state.workDetailFinishConfirmOpen,
+           state.workDetailFinishPreviewWorkId == item.id,
            let sid = item.sessionId, !sid.isEmpty {
+            let boundSid = state.workDetailFinishPreviewSessionId
+            let sessionMatches = (boundSid == nil || boundSid == sid)
             cursorY += renderLandConfirmationStrip(
                 ctx: ctx,
                 state: state,
                 workId: item.id,
-                sessionId: sid,
+                sessionId: boundSid ?? sid,
+                sessionMatches: sessionMatches,
+                isCompactPhone: compact,
                 x: x,
                 y: drawY(cursorY),
                 width: width,
@@ -419,6 +624,7 @@ public enum WorkDetailView {
                 ctx: ctx,
                 state: state,
                 item: item,
+                isCompactPhone: compact,
                 x: x,
                 y: drawY(cursorY),
                 width: width,
@@ -438,6 +644,7 @@ public enum WorkDetailView {
                 ctx: ctx,
                 state: state,
                 subItems: item.subItems,
+                isCompactPhone: compact,
                 x: x,
                 y: drawY(cursorY),
                 width: width,
@@ -457,6 +664,7 @@ public enum WorkDetailView {
                 ctx: ctx,
                 state: state,
                 item: item,
+                isCompactPhone: compact,
                 x: x,
                 y: drawY(cursorY),
                 width: width,
@@ -475,6 +683,7 @@ public enum WorkDetailView {
 
     private struct DisplayProof {
         let rawKind: String
+        let artifactKind: String?
         let label: String
         let detail: String
         let sessionId: String?
@@ -492,6 +701,7 @@ public enum WorkDetailView {
             let ref = WorkspaceController.proofRef(from: p, fallbackSessionId: item.sessionId)
             out.append(DisplayProof(
                 rawKind: p.kind,
+                artifactKind: p.artifactKind,
                 label: p.label,
                 detail: detail,
                 sessionId: p.sessionId ?? item.sessionId,
@@ -502,6 +712,7 @@ public enum WorkDetailView {
             let wtName = item.worktreePath.map { ($0 as NSString).lastPathComponent } ?? "worktree"
             out.insert(DisplayProof(
                 rawKind: "commits",
+                artifactKind: nil,
                 label: "Worktree branch changes",
                 detail: wtName,
                 sessionId: sid,
@@ -511,6 +722,7 @@ public enum WorkDetailView {
         if out.isEmpty, let direct = item.proof {
             out.append(DisplayProof(
                 rawKind: direct.kind.rawValue,
+                artifactKind: direct.artifactKind,
                 label: direct.label,
                 detail: "",
                 sessionId: direct.sessionId,
@@ -520,12 +732,21 @@ public enum WorkDetailView {
         return out
     }
 
-    private static func proofKindLabel(_ rawKind: String) -> String {
+    private static func proofKindLabel(_ rawKind: String, artifactKind: String? = nil) -> String {
+        if let ak = artifactKind?.lowercased() {
+            switch ak {
+            case "swiftui": return "SwiftUI preview"
+            case "preview", "visual": return "Live preview"
+            case "file": return "File"
+            default: break
+            }
+        }
         switch rawKind {
         case "uncommittedChanges": return "Diffs"
         case "commits": return "Commits"
         case "pullRequest": return "Pull request"
         case "artifact": return "Artifact"
+        case "file": return "File"
         case "preview": return "Live preview"
         case "diffs": return "Diffs"
         case "swiftui": return "SwiftUI preview"
@@ -533,6 +754,46 @@ public enum WorkDetailView {
         case "constellation": return "Constellation"
         default: return "Proof"
         }
+    }
+
+    /// Formats a proof title cleanly: turns GitHub PR URLs into `PR #N · org/repo` and replaces raw
+    /// 36-char UUIDs with a compact `<Kind> · <short8>` label so raw UUIDs never clutter the proof card.
+    public static func formattedProofTitle(rawKind: String, rawLabel: String, kindTag: String) -> String {
+        let raw = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return kindTag }
+        if rawKind == "pullRequest", let url = URL(string: raw), let host = url.host {
+            let comps = url.pathComponents.filter { $0 != "/" }
+            if comps.count >= 4 && comps[2] == "pull" {
+                return "PR #\(comps[3]) · \(comps[0])/\(comps[1])"
+            }
+            return "\(host)\(url.path)"
+        }
+        if UUID(uuidString: raw) != nil {
+            return "\(kindTag) · \(raw.prefix(8).lowercased())"
+        }
+        return raw
+    }
+
+    private static func formattedProofTitle(_ p: DisplayProof, kindTag: String) -> String {
+        formattedProofTitle(rawKind: p.rawKind, rawLabel: p.label, kindTag: kindTag)
+    }
+
+    private static func formattedProofDetail(_ p: DisplayProof, displayTitle: String) -> String {
+        let raw = p.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "" }
+        if raw == p.label || raw == displayTitle {
+            if p.rawKind == "pullRequest", let url = URL(string: raw), let host = url.host {
+                return host
+            }
+            return ""
+        }
+        if UUID(uuidString: raw) != nil {
+            return ""
+        }
+        if p.rawKind == "commits" && raw.hasPrefix("/") {
+            return (raw as NSString).lastPathComponent
+        }
+        return raw
     }
 
     private static func renderVerificationReceipt(
@@ -629,6 +890,7 @@ public enum WorkDetailView {
         ctx: RenderContext,
         state: WorkspaceState,
         item: FlowWorkItemModel,
+        isCompactPhone: Bool,
         x: Float,
         y: Float,
         width: Float,
@@ -730,35 +992,39 @@ public enum WorkDetailView {
             enabled: !isBusy
         ))
 
-        let btnH: Float = 30
-        let gap: Float = 8
+        let btnH: Float = isCompactPhone ? 40 : 30
+        let hitRowH: Float = isCompactPhone ? 44 : 30
+        let gap: Float = isCompactPhone ? 10 : 8
+        let rowGap: Float = isCompactPhone ? 10 : 8
+        let fontPt: CGFloat = isCompactPhone ? 13.0 : 12.0
         var bx = x
         var by = y
         for act in actions {
             let fontRole: FontRole = act.primary ? .semibold : .medium
-            let bw = min(width, max(64, Float(atlas.measureWidth(text: act.label, role: fontRole, sizePt: 12.0)) + 24))
+            let bw = min(width, max(isCompactPhone ? 76 : 64, Float(atlas.measureWidth(text: act.label, role: fontRole, sizePt: fontPt)) + (isCompactPhone ? 28 : 24)))
             if bx > x && bx + bw > x + width {
                 bx = x
-                by += btnH + 8
+                by += hitRowH + rowGap
             }
-            let rect = CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(bw), height: CGFloat(btnH))
-            let hovered = act.enabled && (state.hoverPointPt.map { rect.contains($0) } ?? false)
+            let visualY = by + (hitRowH - btnH) * 0.5
+            let hitRect = CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(bw), height: CGFloat(hitRowH))
+            let hovered = !isCompactPhone && act.enabled && (state.hoverPointPt.map { hitRect.contains($0) } ?? false)
             if act.primary {
                 _ = UIPrimitives.drawPrimaryButton(
                     ctx: ctx, label: act.label,
-                    x: bx, y: by, w: bw, h: btnH,
+                    x: bx, y: visualY, w: bw, h: btnH,
                     enabled: act.enabled, opacity: alpha, clipPx: clipPx
                 )
             } else {
                 _ = UIPrimitives.drawQuietButton(
                     ctx: ctx, label: act.label,
-                    x: bx, y: by, w: bw, h: btnH,
+                    x: bx, y: visualY, w: bw, h: btnH,
                     tone: act.tone, hovered: hovered, enabled: act.enabled,
-                    opacity: alpha, fontSizePt: 12.0, clipPx: clipPx
+                    opacity: alpha, fontSizePt: fontPt, clipPx: clipPx
                 )
             }
             if canHit {
-                let clipped = rect.intersection(hitClipRect)
+                let clipped = hitRect.intersection(hitClipRect)
                 if !clipped.isNull, clipped.width >= 4, clipped.height >= 4 {
                     ctx.hitRegions.append(HitRegion(
                         rectPt: clipped,
@@ -772,7 +1038,7 @@ public enum WorkDetailView {
             bx += bw + gap
         }
 
-        return (by + btnH) - y
+        return (by + hitRowH) - y
     }
 
     private static func renderLandConfirmationStrip(
@@ -780,6 +1046,8 @@ public enum WorkDetailView {
         state: WorkspaceState,
         workId: String,
         sessionId: String,
+        sessionMatches: Bool,
+        isCompactPhone: Bool,
         x: Float,
         y: Float,
         width: Float,
@@ -805,6 +1073,9 @@ public enum WorkDetailView {
         if state.workDetailFinishLoading {
             summary = "Inspecting worktree branch and target checkout…"
             canConfirm = false
+        } else if !sessionMatches {
+            summary = "Worktree session changed — re-inspecting branch state…"
+            canConfirm = false
         } else if let preview = state.workDetailFinishPreview {
             if preview.canFastForward {
                 let src = preview.sourceBranch ?? "worktree"
@@ -822,12 +1093,15 @@ public enum WorkDetailView {
         }
 
         let lines = atlas.wrapLines(text: summary, role: .regular, sizePt: 12.0, maxWidthPt: CGFloat(innerW), maxLines: 3)
+        let btnVisualH: Float = isCompactPhone ? 38 : 28
+        let btnHitH: Float = isCompactPhone ? 44 : 28
+        let btnRowGap: Float = isCompactPhone ? 8 : 6
         let confirmLabel = state.workDetailLandingInFlight ? "Landing…" : "Confirm Land"
-        let confirmW = canConfirm ? min(innerW, max(106, Float(atlas.measureWidth(text: confirmLabel, role: .semibold, sizePt: 12.0)) + 24)) : 0
+        let confirmW = canConfirm ? min(innerW, max(isCompactPhone ? 124 : 106, Float(atlas.measureWidth(text: confirmLabel, role: .semibold, sizePt: 12.0)) + 26)) : 0
         let cancelLabel = canConfirm ? "Cancel" : "Dismiss"
-        let cancelW: Float = min(innerW, 72)
+        let cancelW: Float = min(innerW, isCompactPhone ? 84 : 72)
         let btnsWrap = canConfirm && (confirmW + 8 + cancelW > innerW)
-        let btnsH: Float = btnsWrap ? (28 + 6 + 28) : 28
+        let btnsH: Float = btnsWrap ? (btnHitH + btnRowGap + btnHitH) : btnHitH
         let cardH: Float = 24 + Float(max(1, lines.count)) * 17.0 + 10 + btnsH
         UIPrimitives.drawSettingsGroup(ctx: ctx, x: x, y: y, w: width, h: cardH, radius: 12, opacity: alpha, clipPx: clipPx)
 
@@ -841,25 +1115,36 @@ public enum WorkDetailView {
         var bx = x + padX
         var by = cy
         if canConfirm {
-            let cRect = UIPrimitives.drawPrimaryButton(
+            let visualY = by + (btnHitH - btnVisualH) * 0.5
+            _ = UIPrimitives.drawPrimaryButton(
                 ctx: ctx, label: confirmLabel,
-                x: bx, y: by, w: confirmW, h: 28,
+                x: bx, y: visualY, w: confirmW, h: btnVisualH,
                 enabled: !state.workDetailLandingInFlight, opacity: alpha, clipPx: clipPx
             )
-            appendHit(cRect, action: .workSurfaceAction(.confirmLandWorktree(workId: workId, sessionId: sessionId)), label: "Confirm Land to Branch", isEnabled: !state.workDetailLandingInFlight)
+            appendHit(
+                CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(confirmW), height: CGFloat(btnHitH)),
+                action: .workSurfaceAction(.confirmLandWorktree(workId: workId, sessionId: sessionId)),
+                label: "Confirm Land to Branch",
+                isEnabled: !state.workDetailLandingInFlight
+            )
             if btnsWrap {
                 bx = x + padX
-                by += 28 + 6
+                by += btnHitH + btnRowGap
             } else {
                 bx += confirmW + 8
             }
         }
-        let cancelRect = UIPrimitives.drawQuietButton(
+        let cancelVisualY = by + (btnHitH - btnVisualH) * 0.5
+        _ = UIPrimitives.drawQuietButton(
             ctx: ctx, label: cancelLabel,
-            x: bx, y: by, w: cancelW, h: 28,
-            tone: .neutral, opacity: alpha, fontSizePt: 11.8, clipPx: clipPx
+            x: bx, y: cancelVisualY, w: cancelW, h: btnVisualH,
+            tone: .neutral, opacity: alpha, fontSizePt: isCompactPhone ? 12.4 : 11.8, clipPx: clipPx
         )
-        appendHit(cancelRect, action: .workSurfaceAction(.cancelLandWorktree), label: cancelLabel)
+        appendHit(
+            CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(cancelW), height: CGFloat(btnHitH)),
+            action: .workSurfaceAction(.cancelLandWorktree),
+            label: cancelLabel
+        )
 
         return cardH
     }
@@ -868,6 +1153,7 @@ public enum WorkDetailView {
         ctx: RenderContext,
         state: WorkspaceState,
         item: FlowWorkItemModel,
+        isCompactPhone: Bool,
         x: Float,
         y: Float,
         width: Float,
@@ -908,20 +1194,22 @@ public enum WorkDetailView {
             let axLabel: String
             let width: Float
         }
+        let btnFontPt: CGFloat = isCompactPhone ? 12.6 : 11.8
+        let btnPadW: Float = isCompactPhone ? 24 : 20
         var blockerActions: [BlockerAction] = []
         if let sid = item.sessionId, !sid.isEmpty {
             let lbl = "Open Thread"
-            let bw = min(innerW, max(92, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.8)) + 20))
+            let bw = min(innerW, max(92, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: btnFontPt)) + btnPadW))
             blockerActions.append(BlockerAction(label: lbl, action: .selectSession(sid), tone: .amber, axLabel: "Open Thread", width: bw))
         }
         if canResumeGoal, let rev = item.goalRevision {
             let lbl = "Resume Goal"
-            let bw = min(innerW, max(96, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.8)) + 20))
+            let bw = min(innerW, max(96, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: btnFontPt)) + btnPadW))
             blockerActions.append(BlockerAction(label: lbl, action: .resumeFlowGoal(goalId: goalId, expectedRevision: rev), tone: .neutral, axLabel: "Resume Goal", width: bw))
         }
         if canExtendGoal, let rev = item.goalRevision {
             let lbl = "Continue +5"
-            let bw = min(innerW, max(90, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: 11.8)) + 20))
+            let bw = min(innerW, max(90, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: btnFontPt)) + btnPadW))
             blockerActions.append(BlockerAction(
                 label: lbl,
                 action: .continueFlowGoal(goalId: goalId, addTurns: 5, expectedRevision: rev, shouldChainResume: gs == "needs_human" || gs == "paused"),
@@ -932,9 +1220,10 @@ public enum WorkDetailView {
         }
 
         // Pre-measure wrapped rows so narrow slots (down to 200pt) NEVER clip blocker actions!
-        let btnH: Float = 28
-        let btnGap: Float = 8
-        let rowGap: Float = 6
+        let btnVisualH: Float = isCompactPhone ? 38 : 28
+        let btnHitH: Float = isCompactPhone ? 44 : 28
+        let btnGap: Float = isCompactPhone ? 10 : 8
+        let rowGap: Float = isCompactPhone ? 8 : 6
         var simX: Float = 0
         var btnRows: Int = blockerActions.isEmpty ? 0 : 1
         for ba in blockerActions {
@@ -945,7 +1234,7 @@ public enum WorkDetailView {
             simX += ba.width + btnGap
         }
         let actionsTotalH: Float = btnRows > 0
-            ? (10 + Float(btnRows) * btnH + Float(max(0, btnRows - 1)) * rowGap)
+            ? (10 + Float(btnRows) * btnHitH + Float(max(0, btnRows - 1)) * rowGap)
             : 0
 
         let cardH: Float = 24 + Float(max(1, lines.count)) * 18.0 + actionsTotalH
@@ -969,14 +1258,19 @@ public enum WorkDetailView {
             for ba in blockerActions {
                 if bx > x + padX && bx + ba.width > x + padX + innerW {
                     bx = x + padX
-                    by += btnH + rowGap
+                    by += btnHitH + rowGap
                 }
-                let rect = UIPrimitives.drawQuietButton(
+                let visualY = by + (btnHitH - btnVisualH) * 0.5
+                _ = UIPrimitives.drawQuietButton(
                     ctx: ctx, label: ba.label,
-                    x: bx, y: by, w: ba.width, h: btnH,
-                    tone: ba.tone, opacity: alpha, fontSizePt: 11.8, clipPx: clipPx
+                    x: bx, y: visualY, w: ba.width, h: btnVisualH,
+                    tone: ba.tone, opacity: alpha, fontSizePt: btnFontPt, clipPx: clipPx
                 )
-                appendHit(rect, action: ba.action, label: ba.axLabel)
+                appendHit(
+                    CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(ba.width), height: CGFloat(btnHitH)),
+                    action: ba.action,
+                    label: ba.axLabel
+                )
                 bx += ba.width + btnGap
             }
         }
@@ -988,6 +1282,7 @@ public enum WorkDetailView {
         ctx: RenderContext,
         state: WorkspaceState,
         subItems: [FlowWorkItemModel],
+        isCompactPhone: Bool,
         x: Float,
         y: Float,
         width: Float,
@@ -1012,7 +1307,7 @@ public enum WorkDetailView {
         )
         cy += 22
 
-        let rowH: Float = 38
+        let rowH: Float = isCompactPhone ? 52 : 38
         let groupH = Float(subItems.count) * rowH
         UIPrimitives.drawSettingsGroup(ctx: ctx, x: x, y: cy, w: width, h: groupH, radius: 12, opacity: alpha, clipPx: clipPx)
 
@@ -1022,31 +1317,39 @@ public enum WorkDetailView {
                 UIPrimitives.drawSettingsRowDivider(ctx: ctx, x: x, y: ry, w: width, insetX: 14, opacity: alpha, clipPx: clipPx)
             }
             let rowRect = CGRect(x: CGFloat(x), y: CGFloat(ry), width: CGFloat(width), height: CGFloat(rowH))
-            if state.hoverPointPt.map({ rowRect.contains($0) }) == true {
+            if !isCompactPhone, state.hoverPointPt.map({ rowRect.contains($0) }) == true {
                 let hoverFill = mixColor(SIMD4<Float>(1, 1, 1, 0.045), SIMD4<Float>(0.07, 0.07, 0.08, 0.040), pal.light)
                 ctx.addSolidRect(x: x + 3, y: ry + 2, w: max(4, width - 6), h: max(4, rowH - 4), radius: 8, fill: hoverFill, opacity: alpha, clipPx: clipPx)
             }
 
             let g = WorkSurfaceView.statusGlyph(for: sub)
             let gCol: SIMD4<Float> = g.isAmber ? pal.warnAmber : (g.isVerifiedGreen ? pal.goodGreen : (g.isMuted ? pal.textMuted : pal.textSecondary))
-            ctx.drawLine(g.glyph, x: x + 14, y: ry + 11.5, role: .medium, sizePt: 12.2, color: gCol, opacity: alpha * 0.94, clipPx: clipPx)
+            let glyphPt: CGFloat = isCompactPhone ? 13.0 : 12.2
+            ctx.drawLine(g.glyph, x: x + 14, y: ry + (rowH - Float(glyphPt) * 1.2) * 0.5, role: .medium, sizePt: glyphPt, color: gCol, opacity: alpha * 0.94, clipPx: clipPx)
 
             let sig = WorkSurfaceView.trailingSignal(for: sub)
-            let sigW: Float = sig.map { Float(atlas.measureWidth(text: $0, role: .medium, sizePt: 11.0)) + 16 } ?? 12
+            let chevReserve: Float = isCompactPhone ? 20 : 0
+            let sigFontPt: CGFloat = isCompactPhone ? 11.4 : 11.0
+            let sigW: Float = sig.map { Float(atlas.measureWidth(text: $0, role: .medium, sizePt: sigFontPt)) + 16 } ?? 12
+            let titleFontPt: CGFloat = isCompactPhone ? 13.2 : 12.6
             let fitTitle = atlas.truncateSingleLine(
                 text: sub.title.isEmpty ? "Untitled sub-item" : sub.title,
-                role: .regular, sizePt: 12.6,
-                maxWidthPt: CGFloat(max(60, width - 34 - sigW - 10))
+                role: .regular, sizePt: titleFontPt,
+                maxWidthPt: CGFloat(max(60, width - 34 - sigW - chevReserve - 10))
             )
             let isDone = WorkspaceState.isTerminalWorkItem(sub)
-            ctx.drawLine(fitTitle, x: x + 34, y: ry + 11.5, role: .regular, sizePt: 12.6, color: isDone ? pal.textMuted : pal.textPrimary, opacity: alpha * (isDone ? 0.78 : 0.95), clipPx: clipPx)
+            ctx.drawLine(fitTitle, x: x + 34, y: ry + (rowH - Float(titleFontPt) * 1.2) * 0.5, role: .regular, sizePt: titleFontPt, color: isDone ? pal.textMuted : pal.textPrimary, opacity: alpha * (isDone ? 0.78 : 0.95), clipPx: clipPx)
 
             if let s = sig {
-                let sw = Float(atlas.measureWidth(text: s, role: .medium, sizePt: 11.0))
+                let sw = Float(atlas.measureWidth(text: s, role: .medium, sizePt: sigFontPt))
                 let sigColor: SIMD4<Float> = (s == "Verified")
                     ? mixColor(SIMD4<Float>(0.42, 0.88, 0.64, 0.92), pal.goodGreen, pal.light)
                     : pal.textMuted
-                ctx.drawLine(s, x: x + width - 14 - sw, y: ry + 12.5, role: .medium, sizePt: 11.0, color: sigColor, opacity: alpha * 0.88, clipPx: clipPx)
+                ctx.drawLine(s, x: x + width - 14 - chevReserve - sw, y: ry + (rowH - Float(sigFontPt) * 1.2) * 0.5, role: .medium, sizePt: sigFontPt, color: sigColor, opacity: alpha * 0.88, clipPx: clipPx)
+            }
+            if isCompactPhone {
+                let chevW = Float(atlas.measureWidth(text: "›", role: .medium, sizePt: 14.5))
+                ctx.drawLine("›", x: x + width - 12 - chevW, y: ry + (rowH - 17.4) * 0.5, role: .medium, sizePt: 14.5, color: pal.textMuted, opacity: alpha * 0.52, clipPx: clipPx)
             }
 
             if canHit {
@@ -1069,6 +1372,7 @@ public enum WorkDetailView {
         ctx: RenderContext,
         state: WorkspaceState,
         item: FlowWorkItemModel,
+        isCompactPhone: Bool,
         x: Float,
         y: Float,
         width: Float,
@@ -1094,9 +1398,9 @@ public enum WorkDetailView {
         if item.goalId?.isEmpty == false { parts.append(item.goalProgress ?? "Goal") }
         let summaryRight = parts.joined(separator: " · ")
 
-        let bandH: Float = 36
+        let bandH: Float = isCompactPhone ? 44 : 36
         let bandRect = CGRect(x: CGFloat(x), y: CGFloat(cy), width: CGFloat(width), height: CGFloat(bandH))
-        let hovered = state.hoverPointPt.map { bandRect.contains($0) } ?? false
+        let hovered = !isCompactPhone && (state.hoverPointPt.map { bandRect.contains($0) } ?? false)
         let bandFill = mixColor(
             SIMD4<Float>(1, 1, 1, hovered ? 0.056 : 0.032),
             SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.052 : 0.030),
@@ -1104,13 +1408,15 @@ public enum WorkDetailView {
         )
         ctx.addSolidRect(x: x, y: cy, w: width, h: bandH, radius: 10, fill: bandFill, opacity: alpha, clipPx: clipPx)
         let chevron = state.workDetailExecutionExpanded ? "▾" : "▸"
-        ctx.drawLine(chevron, x: x + 12, y: cy + 9.5, role: .medium, sizePt: 13.0, color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx)
-        ctx.drawLine("Execution history", x: x + 28, y: cy + 10.0, role: .medium, sizePt: 12.2, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx)
+        ctx.drawLine(chevron, x: x + 12, y: cy + (bandH - 15.6) * 0.5, role: .medium, sizePt: 13.0, color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx)
+        let bandFontPt: CGFloat = isCompactPhone ? 13.0 : 12.2
+        ctx.drawLine("Execution history", x: x + 28, y: cy + (bandH - Float(bandFontPt) * 1.2) * 0.5, role: .medium, sizePt: bandFontPt, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx)
         if !summaryRight.isEmpty {
             let maxSumW = max(40, width - 170)
-            let fitSum = atlas.truncateSingleLine(text: summaryRight, role: .regular, sizePt: 11.2, maxWidthPt: CGFloat(maxSumW))
-            let sw = Float(atlas.measureWidth(text: fitSum, role: .regular, sizePt: 11.2))
-            ctx.drawLine(fitSum, x: x + width - 14 - sw, y: cy + 10.8, role: .regular, sizePt: 11.2, color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx)
+            let sumFontPt: CGFloat = isCompactPhone ? 11.6 : 11.2
+            let fitSum = atlas.truncateSingleLine(text: summaryRight, role: .regular, sizePt: sumFontPt, maxWidthPt: CGFloat(maxSumW))
+            let sw = Float(atlas.measureWidth(text: fitSum, role: .regular, sizePt: sumFontPt))
+            ctx.drawLine(fitSum, x: x + width - 14 - sw, y: cy + (bandH - Float(sumFontPt) * 1.2) * 0.5, role: .regular, sizePt: sumFontPt, color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx)
         }
         appendHit(
             bandRect,
@@ -1138,11 +1444,14 @@ public enum WorkDetailView {
 
             let rowH: Float = 26
             let innerExecW = max(60, width - 28)
-            let threadW: Float = min(innerExecW, 96)
-            let constW: Float = min(innerExecW, 104)
-            let execBtnsWrap = (threadW + 8 + constW > innerExecW)
+            let btnVisualH: Float = isCompactPhone ? 36 : 26
+            let btnHitH: Float = isCompactPhone ? 44 : 26
+            let btnRowGap: Float = isCompactPhone ? 8 : 6
+            let threadW: Float = min(innerExecW, isCompactPhone ? 112 : 96)
+            let constW: Float = min(innerExecW, isCompactPhone ? 118 : 104)
+            let execBtnsWrap = (threadW + 10 + constW > innerExecW)
             let hasFooterBtns = (item.sessionId?.isEmpty == false)
-            let footerBtnsH: Float = hasFooterBtns ? (execBtnsWrap ? (12 + 26 + 6 + 26) : 38) : 0
+            let footerBtnsH: Float = hasFooterBtns ? (execBtnsWrap ? (12 + btnHitH + btnRowGap + btnHitH) : (12 + btnHitH)) : 0
             let boxH: Float = 16 + Float(rows.count) * rowH + footerBtnsH
             UIPrimitives.drawSettingsGroup(ctx: ctx, x: x, y: cy, w: width, h: boxH, radius: 12, opacity: alpha, clipPx: clipPx)
 
@@ -1160,24 +1469,34 @@ public enum WorkDetailView {
             if let sid = item.sessionId, !sid.isEmpty {
                 var bx = x + 14
                 var by = iy + 6
-                let tRect = UIPrimitives.drawQuietButton(
+                let tVisY = by + (btnHitH - btnVisualH) * 0.5
+                _ = UIPrimitives.drawQuietButton(
                     ctx: ctx, label: "Open Thread",
-                    x: bx, y: by, w: threadW, h: 26,
-                    tone: .neutral, opacity: alpha, fontSizePt: 11.6, clipPx: clipPx
+                    x: bx, y: tVisY, w: threadW, h: btnVisualH,
+                    tone: .neutral, opacity: alpha, fontSizePt: isCompactPhone ? 12.2 : 11.6, clipPx: clipPx
                 )
-                appendHit(tRect, action: .selectSession(sid), label: "Open linked thread")
+                appendHit(
+                    CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(threadW), height: CGFloat(btnHitH)),
+                    action: .selectSession(sid),
+                    label: "Open linked thread"
+                )
                 if execBtnsWrap {
                     bx = x + 14
-                    by += 26 + 6
+                    by += btnHitH + btnRowGap
                 } else {
-                    bx += threadW + 8
+                    bx += threadW + 10
                 }
-                let cRect = UIPrimitives.drawQuietButton(
+                let cVisY = by + (btnHitH - btnVisualH) * 0.5
+                _ = UIPrimitives.drawQuietButton(
                     ctx: ctx, label: "Constellation",
-                    x: bx, y: by, w: constW, h: 26,
-                    tone: .subtle, opacity: alpha, fontSizePt: 11.6, clipPx: clipPx
+                    x: bx, y: cVisY, w: constW, h: btnVisualH,
+                    tone: .subtle, opacity: alpha, fontSizePt: isCompactPhone ? 12.2 : 11.6, clipPx: clipPx
                 )
-                appendHit(cRect, action: .openFlowGoalConstellation(sessionId: sid), label: "Open Constellation")
+                appendHit(
+                    CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(constW), height: CGFloat(btnHitH)),
+                    action: .openFlowGoalConstellation(sessionId: sid),
+                    label: "Open Constellation"
+                )
             }
 
             cy += boxH

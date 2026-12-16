@@ -24,9 +24,11 @@ import type {
   FlowStream,
   FlowStreamState,
   FlowUnlinkedSession,
+  FlowWorkBriefItem,
   FlowWorkDerivedState,
   FlowWorkItem,
   FlowWorkProof,
+  FlowWorkProofKind,
   GoalRecord,
   LiveState,
   MissionCohort,
@@ -54,6 +56,7 @@ export const DEFAULT_SNOOZE_MS = 900_000;
 export const MAX_SNOOZE_ITEM_ID_CHARS = 200;
 export const MAX_SNOOZE_REVISION_CHARS = 100;
 export const DEFAULT_WORK_STALE_MS = 5 * 60_000;
+export const MAX_WORK_BRIEF_ITEMS = 5;
 
 const WORKTREE_PATH_RE = /\/(?:\.claude|\.superspace)\/worktrees\//;
 
@@ -113,6 +116,68 @@ function cleanText(raw: string | undefined | null, max = 280): string {
 
 function normalizeProjectName(raw: string | undefined | null): string {
   return cleanText(raw, 80) || 'Workspace';
+}
+
+/**
+ * Strictly sanitizes a brief item label into plain single-line text:
+ * strips HTML tags, markdown formatting punctuation, C0/C1/DEL, and Unicode bidi/zero-width
+ * controls, then bounds to `max` characters. Never passes raw agent prose or markup.
+ */
+function sanitizeBriefLabel(raw: string | undefined | null, max = 110): string {
+  if (!raw) return '';
+  const withoutHtml = raw.replace(/<[^>]*>/g, ' ');
+  const withoutMarkup = withoutHtml.replace(/[`*_#~<>[\]{}|\\]/g, ' ');
+  return cleanText(withoutMarkup, max);
+}
+
+function spokenNumberEn(n: number, capitalize = false): string {
+  const words = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+  const word = n >= 0 && n < words.length ? words[n]! : String(n);
+  if (!capitalize) return word;
+  return word.charAt(0).toUpperCase() + word.slice(1);
+}
+
+function joinNaturalClauses(clauses: string[]): string {
+  if (clauses.length === 0) return '';
+  const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+  if (clauses.length === 1) return cap(clauses[0]!);
+  if (clauses.length === 2) return `${cap(clauses[0]!)}, and ${clauses[1]!}`;
+  return `${cap(clauses[0]!)}, ${clauses.slice(1, -1).join(', ')}, and ${clauses[clauses.length - 1]!}`;
+}
+
+function primaryBriefProofKind(w: FlowWorkItem): FlowWorkProofKind | undefined {
+  const firstProof = w.proofs[0];
+  if (firstProof) return firstProof.kind;
+  if (w.hasUnlandedWorktree) return 'commits';
+  if (w.proof) {
+    if (w.proof.kind === 'preview') return 'preview';
+    if (w.proof.kind === 'diffs') return 'uncommittedChanges';
+    return 'artifact';
+  }
+  return undefined;
+}
+
+function workBriefSummaryForStatus(w: FlowWorkItem): string {
+  if (w.derivedState === 'needs_you') return 'Waiting on your input';
+  if (
+    w.derivedState === 'blocked' ||
+    w.status === 'blocked' ||
+    w.goalStatus === 'needs_human' ||
+    w.goalStatus === 'exhausted' ||
+    w.goalStatus === 'paused'
+  ) {
+    return 'Blocked waiting on input';
+  }
+  if (w.derivedState === 'working' || w.working) return 'Running in the background';
+  if (w.derivedState === 'review' || w.status === 'review') {
+    if (w.verified && w.hasUnlandedWorktree) return 'Verified · unlanded branch';
+    if (w.verified) return 'Verified · ready to review';
+    if (w.hasUnlandedWorktree) return 'Ready to review · unlanded branch';
+    return 'Ready to review';
+  }
+  if (w.status === 'active') return 'In progress';
+  if (w.status === 'done') return 'Recently shipped';
+  return 'Work update';
 }
 
 function shortDigest(raw: string): string {
@@ -1381,14 +1446,136 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     b.lastActivity !== a.lastActivity ? b.lastActivity - a.lastActivity : a.sessionId.localeCompare(b.sessionId),
   );
 
-  // ---- Calm "Since You Were Away" Catch-Up Digest (host-derived, strictly sanitized) ----
+  // ---- Calm "Since You Were Away" Catch-Up Digest (Work-grounded, host-derived, strictly sanitized) ----
   const projectSet = new Set<string>();
   for (const st of streams) {
     const p = normalizeProjectName(st.projectName);
     if (p) projectSet.add(p);
   }
+  for (const w of projectedWorkItems) {
+    if (w.archivedAt != null || w.status === 'canceled') continue;
+    const p = normalizeProjectName(w.projectName);
+    if (p) projectSet.add(p);
+  }
   const distinctProjects = Array.from(projectSet).sort((a, b) => a.localeCompare(b));
   const readyCount = streams.filter((st) => st.state === 'ready').length;
+
+  // Classify non-archived, non-canceled, non-snoozed top-level Work items for canonical Living Brief.
+  let reviewWorkCount = 0;
+  let verifiedWorkCount = 0;
+  let blockedWorkCount = 0;
+  let digestRunningWorkCount = 0;
+  const blockedWorkIds = new Set<string>();
+  const representedWorkIds = new Set<string>();
+
+  interface RankedWorkBriefCandidate {
+    tier: number;
+    hasUnlanded: boolean;
+    hasProof: boolean;
+    work: FlowWorkItem;
+  }
+  const workBriefCandidates: RankedWorkBriefCandidate[] = [];
+
+  for (const w of projectedWorkItems) {
+    if (w.archivedAt != null || w.status === 'canceled') continue;
+    const isSnoozed = w.snoozedUntil !== undefined && w.snoozedUntil > now;
+    if (isSnoozed) continue;
+
+    const isWaitingGoal =
+      w.status !== 'done' &&
+      (w.goalStatus === 'needs_human' || w.goalStatus === 'exhausted' || w.goalStatus === 'paused');
+    const isNeedsYou = w.derivedState === 'needs_you' || w.needsYouCount > 0;
+    const isBlocked = w.derivedState === 'blocked' || w.status === 'blocked' || isWaitingGoal;
+    const isRunning = w.status !== 'done' && (w.working || w.subItems.some((sub) => sub.working));
+    const isReview = w.status !== 'done' && !w.working && (w.derivedState === 'review' || w.status === 'review');
+    // Trust ONLY canonical host `verified === true` (never a passing command check while an audit is pending).
+    const isVerifiedWin = w.verified === true;
+    const isRecentShipped =
+      w.status === 'done' && w.shippedAt !== undefined && now - w.shippedAt <= GOAL_MET_WINDOW_MS;
+
+    if (isNeedsYou) {
+      blockedWorkCount += 1;
+      blockedWorkIds.add(w.id);
+      representedWorkIds.add(w.id);
+      workBriefCandidates.push({
+        tier: 0,
+        hasUnlanded: Boolean(w.hasUnlandedWorktree),
+        hasProof: w.proofs.length > 0 || Boolean(w.proof),
+        work: w,
+      });
+    } else if (isBlocked) {
+      blockedWorkCount += 1;
+      blockedWorkIds.add(w.id);
+      representedWorkIds.add(w.id);
+      workBriefCandidates.push({
+        tier: 1,
+        hasUnlanded: Boolean(w.hasUnlandedWorktree),
+        hasProof: w.proofs.length > 0 || Boolean(w.proof),
+        work: w,
+      });
+    } else if (isReview) {
+      reviewWorkCount += 1;
+      representedWorkIds.add(w.id);
+      if (isVerifiedWin) verifiedWorkCount += 1;
+      workBriefCandidates.push({
+        tier: isVerifiedWin ? 2 : 3,
+        hasUnlanded: Boolean(w.hasUnlandedWorktree),
+        hasProof: w.proofs.length > 0 || Boolean(w.proof),
+        work: w,
+      });
+    } else if (isRunning) {
+      digestRunningWorkCount += 1;
+      workBriefCandidates.push({
+        tier: 4,
+        hasUnlanded: Boolean(w.hasUnlandedWorktree),
+        hasProof: w.proofs.length > 0 || Boolean(w.proof),
+        work: w,
+      });
+    } else if (w.status === 'active' && !w.stale) {
+      workBriefCandidates.push({
+        tier: 5,
+        hasUnlanded: Boolean(w.hasUnlandedWorktree),
+        hasProof: w.proofs.length > 0 || Boolean(w.proof),
+        work: w,
+      });
+    } else if (isRecentShipped) {
+      workBriefCandidates.push({
+        tier: 6,
+        hasUnlanded: Boolean(w.hasUnlandedWorktree),
+        hasProof: w.proofs.length > 0 || Boolean(w.proof),
+        work: w,
+      });
+    }
+  }
+
+  workBriefCandidates.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.tier === 2 || a.tier === 3) {
+      if (a.hasUnlanded !== b.hasUnlanded) return a.hasUnlanded ? -1 : 1;
+      if (a.hasProof !== b.hasProof) return a.hasProof ? -1 : 1;
+    }
+    if (b.work.updatedAt !== a.work.updatedAt) return b.work.updatedAt - a.work.updatedAt;
+    return a.work.id.localeCompare(b.work.id);
+  });
+
+  const workBriefItems: FlowWorkBriefItem[] = workBriefCandidates
+    .slice(0, MAX_WORK_BRIEF_ITEMS)
+    .map((entry, idx) => {
+      const w = entry.work;
+      const proofKind = primaryBriefProofKind(w);
+      return {
+        ordinal: idx + 1,
+        workId: w.id,
+        status: w.status,
+        derivedState: w.derivedState,
+        label: sanitizeBriefLabel(w.title, 110) || 'Work item',
+        projectName: normalizeProjectName(w.projectName),
+        ...(w.verified !== undefined ? { verified: w.verified } : {}),
+        ...(proofKind ? { proofKind } : {}),
+        ...(w.hasUnlandedWorktree ? { hasUnlandedWorktree: true } : {}),
+        ...(w.sessionId ? { sessionId: w.sessionId } : {}),
+      };
+    });
 
   const highlights: FlowDigestHighlight[] = [];
   const seenHighlightKeys = new Set<string>();
@@ -1414,6 +1601,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       projectName: item.projectName,
       title: item.title,
       summary: item.summary || item.sessionTitle,
+      ...(item.workId ? { workId: item.workId } : {}),
     });
   }
   // 2. Goal review items (blocked/exhausted/paused/verified; NEVER runtime needs_you)
@@ -1426,6 +1614,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       projectName: item.projectName,
       title: item.title,
       summary: item.summary || item.sessionTitle,
+      ...(item.workId ? { workId: item.workId } : {}),
     });
   }
   // 3. Open structured decisions
@@ -1438,9 +1627,10 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       projectName: item.projectName,
       title: item.title,
       summary: item.summary || item.sessionTitle,
+      ...(item.workId ? { workId: item.workId } : {}),
     });
   }
-  // 3. Ready-to-review workstreams
+  // 4. Ready-to-review workstreams
   for (const st of streams) {
     if (st.state !== 'ready') continue;
     pushHighlight({
@@ -1450,9 +1640,32 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       projectName: st.projectName,
       title: st.title,
       summary: st.summary || 'Ready for review',
+      ...(st.workId ? { workId: st.workId } : {}),
     });
   }
-  // 4. Active working streams if fewer than 3 highlights
+  // 5. Canonical Work items not yet surfaced via decisions/streams
+  for (const entry of workBriefCandidates) {
+    if (highlights.length >= 3) break;
+    const w = entry.work;
+    const hlKind =
+      w.derivedState === 'needs_you'
+        ? 'needs_you'
+        : w.derivedState === 'blocked' || w.status === 'blocked'
+          ? 'decision'
+          : w.derivedState === 'review' || w.status === 'review' || w.status === 'done'
+            ? 'ready'
+            : 'working';
+    pushHighlight({
+      id: `work:${w.id}`,
+      kind: hlKind,
+      sessionId: w.sessionId ?? '',
+      projectName: w.projectName,
+      title: sanitizeBriefLabel(w.title, 110) || 'Work item',
+      summary: workBriefSummaryForStatus(w),
+      workId: w.id,
+    });
+  }
+  // 6. Active working streams if fewer than 3 highlights
   for (const st of streams) {
     if (st.state !== 'working') continue;
     pushHighlight({
@@ -1462,15 +1675,41 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       projectName: st.projectName,
       title: st.title,
       summary: st.ephemeralStep || st.summary || 'Working quietly',
+      ...(st.workId ? { workId: st.workId } : {}),
     });
   }
 
+  // Exact set-based dedupe so snoozed/completed/multi-pending items never mask unrelated unsnoozed items.
+  let unlinkedNeedsYouCount = 0;
+  let unlinkedGoalsWaitingCount = 0;
+  for (const item of decisions) {
+    if (isRuntimeNeedsYouKind(item.kind)) {
+      if (!item.workId || !blockedWorkIds.has(item.workId)) {
+        unlinkedNeedsYouCount += 1;
+      }
+    } else if (item.kind === 'goal') {
+      if (!item.workId || !representedWorkIds.has(item.workId)) {
+        unlinkedGoalsWaitingCount += 1;
+      }
+    }
+  }
+  const unlinkedReadyCount = streams.filter(
+    (st) => st.state === 'ready' && (!st.workId || !representedWorkIds.has(st.workId)),
+  ).length;
+
   const spokenBrief = buildSpokenDigestBrief({
     needsYouCount,
+    unlinkedNeedsYouCount,
     goalsWaitingCount,
+    unlinkedGoalsWaitingCount,
     openDecisionCount,
     readyCount,
+    unlinkedReadyCount,
     workingCount,
+    reviewWorkCount,
+    verifiedWorkCount,
+    blockedWorkCount,
+    runningWorkCount: digestRunningWorkCount,
   });
 
   const digest: FlowDigest = {
@@ -1478,6 +1717,14 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     distinctProjects,
     highlights,
     spokenBrief,
+    workBriefItems,
+    reviewWorkCount,
+    verifiedWorkCount,
+    blockedWorkCount,
+    runningWorkCount: digestRunningWorkCount,
+    unlinkedReadyCount,
+    unlinkedNeedsYouCount,
+    unlinkedGoalsWaitingCount,
   };
 
   return {
@@ -1500,17 +1747,105 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
 
 /**
  * Generates a calm spoken catch-up brief strictly from trusted host-owned templates and counts.
- * Never interpolates untrusted agent-authored decision questions, session titles, or prose so
- * untrusted content can never impersonate spoken approval instructions.
+ * Grounded directly in canonical `work_items` counts & verified milestones when present, with
+ * seamless fallback to stream/decision counts for unlinked sessions.
+ * Never interpolates untrusted agent-authored decision questions, session titles, work titles, or prose
+ * so untrusted content can never impersonate spoken approval instructions.
  */
 function buildSpokenDigestBrief(opts: {
   needsYouCount: number;
+  unlinkedNeedsYouCount: number;
   goalsWaitingCount: number;
+  unlinkedGoalsWaitingCount: number;
   openDecisionCount: number;
   readyCount: number;
+  unlinkedReadyCount: number;
   workingCount: number;
+  reviewWorkCount: number;
+  verifiedWorkCount: number;
+  blockedWorkCount: number;
+  runningWorkCount: number;
 }): string {
-  const { needsYouCount, goalsWaitingCount, openDecisionCount, readyCount, workingCount } = opts;
+  const {
+    needsYouCount,
+    unlinkedNeedsYouCount,
+    goalsWaitingCount,
+    unlinkedGoalsWaitingCount,
+    openDecisionCount,
+    readyCount,
+    unlinkedReadyCount,
+    workingCount,
+    reviewWorkCount,
+    verifiedWorkCount,
+    blockedWorkCount,
+    runningWorkCount,
+  } = opts;
+
+  const hasWorkSignal = reviewWorkCount > 0 || blockedWorkCount > 0 || runningWorkCount > 0;
+  if (hasWorkSignal) {
+    if (
+      reviewWorkCount === 0 &&
+      blockedWorkCount === 0 &&
+      unlinkedNeedsYouCount === 0 &&
+      openDecisionCount === 0 &&
+      unlinkedGoalsWaitingCount === 0 &&
+      unlinkedReadyCount === 0
+    ) {
+      if (runningWorkCount > 0) {
+        return cleanText(
+          `All clear. ${spokenNumberEn(runningWorkCount, true)} ${runningWorkCount === 1 ? 'work item is' : 'work items are'} running quietly in the background.`,
+          280,
+        );
+      }
+      return 'All clear. Nothing needs your attention right now.';
+    }
+
+    const clauses: string[] = [];
+    if (reviewWorkCount > 0) {
+      const noun = reviewWorkCount === 1 ? 'item is' : 'items are';
+      if (verifiedWorkCount > 0 && verifiedWorkCount === reviewWorkCount) {
+        clauses.push(`${spokenNumberEn(reviewWorkCount)} ${noun} ready to review with passing checks`);
+      } else if (verifiedWorkCount > 0) {
+        clauses.push(`${spokenNumberEn(reviewWorkCount)} ${noun} ready to review, ${spokenNumberEn(verifiedWorkCount)} verified`);
+      } else {
+        clauses.push(`${spokenNumberEn(reviewWorkCount)} ${noun} ready to review`);
+      }
+    }
+    if (blockedWorkCount > 0) {
+      clauses.push(
+        `${spokenNumberEn(blockedWorkCount)} ${blockedWorkCount === 1 ? 'is' : 'are'} blocked waiting on your input`,
+      );
+    }
+    if (unlinkedNeedsYouCount > 0) {
+      clauses.push(
+        `${spokenNumberEn(unlinkedNeedsYouCount)} ${unlinkedNeedsYouCount === 1 ? 'item needs' : 'items need'} your input`,
+      );
+    }
+    if (unlinkedGoalsWaitingCount > 0) {
+      clauses.push(
+        `${spokenNumberEn(unlinkedGoalsWaitingCount)} ${unlinkedGoalsWaitingCount === 1 ? 'goal needs' : 'goals need'} review`,
+      );
+    }
+    if (openDecisionCount > 0) {
+      clauses.push(
+        `${spokenNumberEn(openDecisionCount)} open ${openDecisionCount === 1 ? 'decision' : 'decisions'}`,
+      );
+    }
+    if (unlinkedReadyCount > 0) {
+      clauses.push(
+        `${spokenNumberEn(unlinkedReadyCount)} ${unlinkedReadyCount === 1 ? 'workstream is' : 'workstreams are'} ready to review`,
+      );
+    }
+    if (runningWorkCount > 0) {
+      clauses.push(
+        `${spokenNumberEn(runningWorkCount)} ${runningWorkCount === 1 ? 'is' : 'are'} running in the background`,
+      );
+    } else if (workingCount > 0) {
+      clauses.push(`${spokenNumberEn(workingCount)} still working`);
+    }
+    return cleanText(`${joinNaturalClauses(clauses)}. Review details on screen when ready.`, 280);
+  }
+
   if (needsYouCount === 0 && goalsWaitingCount === 0 && openDecisionCount === 0 && readyCount === 0) {
     if (workingCount > 0) {
       return `All clear. ${workingCount} ${workingCount === 1 ? 'agent is' : 'agents are'} working quietly.`;

@@ -33,7 +33,7 @@ final class IOSSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {
-        rootCanvasController?.resumeMetalLoop()
+        rootCanvasController?.handleWillEnterForeground()
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
