@@ -1318,6 +1318,8 @@ public enum SecondaryTextFieldID: String, Hashable, CaseIterable, Sendable {
     case newSessionPrompt
     case pairHostURL
     case pairHostCode
+    case goalObjective
+    case goalCheckCommand
 }
 
 public enum SecondaryTextFieldKind: String, Equatable, Sendable {

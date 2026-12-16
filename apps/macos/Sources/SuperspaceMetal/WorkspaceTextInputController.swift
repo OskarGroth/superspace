@@ -31,6 +31,9 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             if state.pairHostSheet.isOpen {
                 return (state.pairHostSheet.focusedField == .hostURL) ? .pairHostURL : .pairHostCode
             }
+            if state.goalLauncherSheet.isOpen {
+                return (state.goalLauncherSheet.focusedField == .checkCommand) ? .goalCheckCommand : .goalObjective
+            }
             if renderer.commandPalette.isOpen {
                 return renderer.commandPalette.isInActionPanel ? .commandPaletteSubAction : .commandPaletteQuery
             }
@@ -68,6 +71,8 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         case .newSessionPrompt: return state.newSessionSheet.promptEditor
         case .pairHostURL: return state.pairHostSheet.hostURLEditor
         case .pairHostCode: return state.pairHostSheet.codeEditor
+        case .goalObjective: return state.goalLauncherSheet.objectiveEditor
+        case .goalCheckCommand: return state.goalLauncherSheet.checkCommandEditor
         }
     }
 
@@ -75,12 +80,13 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         switch id {
         case .settingsSearch, .appWindowFilter: return 80
         case .pairHostCode: return PairHostSheetState.maxCodeLength
+        case .goalCheckCommand: return 500
         default: return nil
         }
     }
 
     func isSecondaryFieldMultiline(_ id: SecondaryTextFieldID) -> Bool {
-        id == .documentReviewNote || id == .newSessionPrompt
+        id == .documentReviewNote || id == .newSessionPrompt || id == .goalObjective
     }
 
     /// Reuses the cached `TextEditorLayout` on `RenderedSecondaryTextField` whenever text & width match,
@@ -166,6 +172,20 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             if state.pairHostSheet.codeEditor.text != prev && state.pairHostSheet.isError {
                 state.pairHostSheet.isError = false
                 state.pairHostSheet.statusMessage = nil
+            }
+        case .goalObjective:
+            guard !state.goalLauncherSheet.isSubmitting else { return }
+            let prev = state.goalLauncherSheet.objectiveEditor.text
+            body(&state.goalLauncherSheet.objectiveEditor)
+            if state.goalLauncherSheet.objectiveEditor.text != prev {
+                state.goalLauncherSheet.errorMessage = nil
+            }
+        case .goalCheckCommand:
+            guard !state.goalLauncherSheet.isSubmitting else { return }
+            let prev = state.goalLauncherSheet.checkCommandEditor.text
+            body(&state.goalLauncherSheet.checkCommandEditor)
+            if state.goalLauncherSheet.checkCommandEditor.text != prev {
+                state.goalLauncherSheet.errorMessage = nil
             }
         }
         resetCaretBlinkTimer()

@@ -499,6 +499,11 @@ public enum FlowSurfaceView {
                 cursorY = chipRowY + chipH + 14
             }
 
+            let visibleGoalItems: [FlowItemModel] = {
+                let allGoals = snapshot.decisions.filter { $0.kind == .goal }
+                guard let proj = activeProject else { return allGoals }
+                return allGoals.filter { $0.projectName == proj }
+            }()
             let visibleStreams: [FlowStreamModel] = {
                 guard let proj = activeProject else { return snapshot.streams }
                 return snapshot.streams.filter { $0.projectName == proj }
@@ -517,16 +522,49 @@ public enum FlowSurfaceView {
             if !needsYou.isEmpty { lanes.append(("Needs you", .needsYou, needsYou)) }
             if !working.isEmpty { lanes.append(("Working", .working, working)) }
             if !ready.isEmpty { lanes.append(("Ready to review", .ready, ready)) }
-            if lanes.isEmpty && !idle.isEmpty { lanes.append(("Recent", .idle, idle)) }
+            if lanes.isEmpty && visibleGoalItems.isEmpty && !idle.isEmpty { lanes.append(("Recent", .idle, idle)) }
 
-            if lanes.isEmpty && visibleOutcomes.isEmpty {
+            if lanes.isEmpty && visibleGoalItems.isEmpty && visibleOutcomes.isEmpty {
                 let emptyY = drawY(max(cursorY + 24, (bodyH - 48) * 0.34))
                 let msg = activeProject.map { "All clear in \($0)" } ?? "All clear"
                 let mw = Float(atlas.measureWidth(text: msg, role: .medium, sizePt: 14.5))
                 ctx.drawLine(msg, x: leftX + max(0, (contentW - mw) * 0.5), y: emptyY, role: .medium, sizePt: 14.5, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: bodyClip)
                 cursorY += 120
             } else {
+                var renderedGoalsSection = false
+                func renderGoalsSectionIfNeeded() {
+                    guard !renderedGoalsSection, !visibleGoalItems.isEmpty else { return }
+                    renderedGoalsSection = true
+                    UIPrimitives.drawFieldLabel(
+                        ctx: ctx,
+                        text: visibleGoalItems.count == 1 ? "Goal" : "Goals",
+                        x: leftX, y: drawY(cursorY),
+                        opacity: alpha * 0.92, clipPx: bodyClip
+                    )
+                    cursorY += 22
+                    for (idx, gItem) in visibleGoalItems.enumerated() {
+                        let cardH = renderGoalCard(
+                            ctx: ctx,
+                            state: state,
+                            item: gItem,
+                            x: leftX,
+                            y: drawY(cursorY),
+                            width: contentW,
+                            showProjectInHeader: true,
+                            showSnoozeAction: false,
+                            alpha: alpha,
+                            clipPx: bodyClip,
+                            hitClipRect: bodyViewportRect,
+                            canHit: canHit
+                        )
+                        cursorY += cardH + (idx + 1 < visibleGoalItems.count ? 12 : 18)
+                    }
+                }
+
                 for lane in lanes {
+                    if lane.state != .needsYou {
+                        renderGoalsSectionIfNeeded()
+                    }
                     let laneH = renderOverviewLane(
                         ctx: ctx,
                         state: state,
@@ -543,7 +581,8 @@ public enum FlowSurfaceView {
                     )
                     cursorY += laneH + 16
                 }
-                if lanes.isEmpty && !visibleOutcomes.isEmpty {
+                renderGoalsSectionIfNeeded()
+                if lanes.isEmpty && visibleGoalItems.isEmpty && !visibleOutcomes.isEmpty {
                     let outcomeStreams = visibleOutcomes.map { out in
                         FlowStreamModel(
                             sessionId: out.sessionId,
@@ -743,6 +782,24 @@ public enum FlowSurfaceView {
                 appendHit(reviewRect, action: .selectSession(item.sessionId), label: reviewLabel)
                 cy += 44
             }
+        } else if item.kind == .goal {
+            // Goal verdict / blocked / paused / budget-reached card (strictly separate from runtime approvals!)
+            let cardH = renderGoalCard(
+                ctx: ctx,
+                state: state,
+                item: item,
+                x: x,
+                y: cy,
+                width: width,
+                showProjectInHeader: false,
+                showSnoozeAction: true,
+                alpha: alpha,
+                clipPx: clipPx,
+                hitClipRect: hitClipRect,
+                canHit: canHit
+            )
+            cy += cardH + 12
+            return cy - y
         } else {
             // Calm hold / outcome item
             let titleLines = atlas.wrapLines(
@@ -811,6 +868,636 @@ public enum FlowSurfaceView {
         cy = by + btnH + 14
 
         return cy - y
+    }
+
+    // MARK: - Calm Flow Goal Verdict / Blocked / Exhausted Card
+
+    public enum GoalCardTone: Equatable, Sendable {
+        case verified
+        case completed
+        case blocked
+        case paused
+        case exhausted
+        case active
+    }
+
+    public struct GoalCardPresentation: Equatable, Sendable {
+        public let tone: GoalCardTone
+        public let stateLabel: String
+        public let cleanTitle: String
+        public let progressLabel: String?
+        public let checkSummary: String?
+        public let auditSummary: String?
+    }
+
+    /// Computes canonical, honest presentation metadata for a `FlowItemKind.goal` card.
+    public static func goalCardPresentation(for item: FlowItemModel) -> GoalCardPresentation {
+        let status = item.goalStatus?.lowercased() ?? ""
+        let isVerified = (item.goalVerified == true)
+
+        let tone: GoalCardTone
+        let stateLabel: String
+        switch status {
+        case "met":
+            if isVerified {
+                tone = .verified
+                stateLabel = "Verified"
+            } else {
+                tone = .completed
+                stateLabel = "Completed"
+            }
+        case "needs_human":
+            tone = .blocked
+            stateLabel = "Blocked"
+        case "paused":
+            tone = .paused
+            stateLabel = "Paused"
+        case "exhausted":
+            tone = .exhausted
+            stateLabel = "Budget reached"
+        default:
+            tone = .active
+            stateLabel = "Goal"
+        }
+
+        let rawTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = [
+            "Verified: ",
+            "Completed: ",
+            "Goal blocked: ",
+            "Goal budget reached: ",
+            "Goal paused: "
+        ]
+        var cleanTitle = rawTitle
+        for prefix in prefixes where cleanTitle.hasPrefix(prefix) {
+            cleanTitle = String(cleanTitle.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+        if cleanTitle.isEmpty {
+            cleanTitle = item.sessionTitle.isEmpty ? "Goal" : item.sessionTitle
+        }
+
+        let progressLabel: String? = {
+            let trimmed = item.goalProgress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+
+        let checkSummary: String? = {
+            let cmd = item.goalCheckCommand?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !cmd.isEmpty || item.goalCheckPassed != nil else { return nil }
+            let verdict: String
+            if item.goalCheckPassed == true {
+                verdict = "Check passed"
+            } else if item.goalCheckPassed == false {
+                verdict = "Check failed"
+            } else {
+                verdict = "Check"
+            }
+            return cmd.isEmpty ? verdict : "\(verdict) · \(cmd)"
+        }()
+
+        let auditSummary: String? = {
+            guard let verdict = item.goalAuditVerdict?.trimmingCharacters(in: .whitespacesAndNewlines), !verdict.isEmpty else {
+                return nil
+            }
+            let reviewer: String = {
+                if let b = item.goalAuditBackend?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
+                    return GoalVerifyBackendChoice(wireValue: b).displayLabel
+                }
+                return "blind reviewer"
+            }()
+            if verdict == "approved" {
+                return "Approved by \(reviewer)"
+            }
+            if verdict == "changes_required" {
+                return "Changes requested by \(reviewer)"
+            }
+            return "Reviewed by \(reviewer)"
+        }()
+
+        return GoalCardPresentation(
+            tone: tone,
+            stateLabel: stateLabel,
+            cleanTitle: cleanTitle,
+            progressLabel: progressLabel,
+            checkSummary: checkSummary,
+            auditSummary: auditSummary
+        )
+    }
+
+    private static func renderGoalCard(
+        ctx: RenderContext,
+        state: WorkspaceState,
+        item: FlowItemModel,
+        x: Float,
+        y: Float,
+        width: Float,
+        showProjectInHeader: Bool,
+        showSnoozeAction: Bool,
+        alpha: Float,
+        clipPx: SIMD4<Float>,
+        hitClipRect: CGRect,
+        canHit: Bool
+    ) -> Float {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let pres = goalCardPresentation(for: item)
+
+        func appendHit(_ rect: CGRect, action: HitAction, label: String, isEnabled: Bool = true) {
+            guard canHit else { return }
+            let clipped = rect.intersection(hitClipRect)
+            guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            ctx.hitRegions.append(HitRegion(
+                rectPt: clipped,
+                action: action,
+                accessibilityLabel: label,
+                isEnabled: isEnabled,
+                region: .slot
+            ))
+        }
+
+        let padX: Float = 16
+        let padTop: Float = 14
+        let padBottom: Float = 14
+        let innerW = max(120, width - padX * 2)
+
+        // Pre-wrap body lines so we size the borderless flat tonal card cleanly before drawing
+        let titleFontPt: CGFloat = showProjectInHeader ? 13.8 : 15.0
+        let titleLineH: Float = showProjectInHeader ? 19.0 : 21.0
+        let titleLines = atlas.wrapLines(
+            text: pres.cleanTitle,
+            role: .semibold,
+            sizePt: titleFontPt,
+            maxWidthPt: CGFloat(innerW),
+            maxLines: 2
+        )
+
+        let summaryText = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryLines = summaryText.isEmpty ? [] : atlas.wrapLines(
+            text: summaryText,
+            role: .regular,
+            sizePt: 12.2,
+            maxWidthPt: CGFloat(innerW),
+            maxLines: 3
+        )
+        let summaryLineH: Float = 17.4
+
+        let checkOutputText = item.goalCheckOutput?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasCheckLine = (pres.checkSummary != nil)
+        let hasCheckOutput = hasCheckLine && !checkOutputText.isEmpty
+        let hasAuditLine = (pres.auditSummary != nil)
+        let hasReceiptStrip = hasCheckLine || hasAuditLine
+
+        var receiptH: Float = 0
+        if hasReceiptStrip {
+            receiptH += 16 // top + bottom 8pt padding
+            if hasCheckLine { receiptH += 16 }
+            if hasCheckOutput { receiptH += 15 }
+            if hasAuditLine { receiptH += (hasCheckLine ? 4 : 0) + 16 }
+        }
+
+        // Build exact 1-click borderless actions per Goal state (strictly NO approval actions!)
+        let goalId = item.goalId ?? ""
+        let isBusy = !goalId.isEmpty && state.goalActionInFlightIds.contains(goalId)
+        struct GoalActionSpec {
+            let label: String
+            let action: HitAction
+            let tone: ButtonTone
+            let enabled: Bool
+        }
+        var actions: [GoalActionSpec] = []
+        switch pres.tone {
+        case .blocked, .paused:
+            if !goalId.isEmpty {
+                actions.append(GoalActionSpec(
+                    label: isBusy ? "Resuming…" : "Resume",
+                    action: .resumeFlowGoal(goalId: goalId, expectedRevision: item.goalRevision),
+                    tone: .neutral,
+                    enabled: !isBusy
+                ))
+                actions.append(GoalActionSpec(
+                    label: "Continue +5",
+                    action: .continueFlowGoal(goalId: goalId, addTurns: 5, expectedRevision: item.goalRevision),
+                    tone: .neutral,
+                    enabled: !isBusy
+                ))
+                actions.append(GoalActionSpec(
+                    label: "Stop",
+                    action: .stopFlowGoal(goalId: goalId, expectedRevision: item.goalRevision),
+                    tone: .danger,
+                    enabled: !isBusy
+                ))
+            }
+            if !item.sessionId.isEmpty {
+                actions.append(GoalActionSpec(
+                    label: "Open Thread",
+                    action: .selectSession(item.sessionId),
+                    tone: .subtle,
+                    enabled: true
+                ))
+            }
+
+        case .exhausted:
+            if !goalId.isEmpty {
+                actions.append(GoalActionSpec(
+                    label: isBusy ? "Extending…" : "Continue +5",
+                    action: .continueFlowGoal(goalId: goalId, addTurns: 5, expectedRevision: item.goalRevision),
+                    tone: .neutral,
+                    enabled: !isBusy
+                ))
+                actions.append(GoalActionSpec(
+                    label: "Stop",
+                    action: .stopFlowGoal(goalId: goalId, expectedRevision: item.goalRevision),
+                    tone: .danger,
+                    enabled: !isBusy
+                ))
+            }
+            if !item.sessionId.isEmpty {
+                actions.append(GoalActionSpec(
+                    label: "Open Thread",
+                    action: .selectSession(item.sessionId),
+                    tone: .subtle,
+                    enabled: true
+                ))
+            }
+
+        case .verified, .completed, .active:
+            if !item.sessionId.isEmpty {
+                actions.append(GoalActionSpec(
+                    label: "Diffs",
+                    action: .openFlowGoalDiffs(sessionId: item.sessionId),
+                    tone: .neutral,
+                    enabled: true
+                ))
+                actions.append(GoalActionSpec(
+                    label: "Constellation",
+                    action: .openFlowGoalConstellation(sessionId: item.sessionId),
+                    tone: .neutral,
+                    enabled: true
+                ))
+                actions.append(GoalActionSpec(
+                    label: "Open Thread",
+                    action: .selectSession(item.sessionId),
+                    tone: .subtle,
+                    enabled: true
+                ))
+            }
+        }
+
+        if showSnoozeAction {
+            if item.snoozedUntil != nil {
+                actions.append(GoalActionSpec(
+                    label: "Unsnooze",
+                    action: .unsnoozeFlowItem(item.id),
+                    tone: .subtle,
+                    enabled: true
+                ))
+            } else {
+                actions.append(GoalActionSpec(
+                    label: "Snooze 15m",
+                    action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000),
+                    tone: .subtle,
+                    enabled: true
+                ))
+            }
+        }
+
+        // Pre-measure action row wrapping
+        let btnH: Float = 26
+        let btnGap: Float = 8
+        var actionWidths: [Float] = []
+        actionWidths.reserveCapacity(actions.count)
+        var simX: Float = 0
+        var actionRows: Int = actions.isEmpty ? 0 : 1
+        for spec in actions {
+            let bw = min(innerW, max(48, Float(atlas.measureWidth(text: spec.label, role: .medium, sizePt: 11.8)) + 20))
+            actionWidths.append(bw)
+            if simX > 0 && simX + bw > innerW {
+                simX = 0
+                actionRows += 1
+            }
+            simX += bw + btnGap
+        }
+        let actionsTotalH: Float = actionRows > 0
+            ? Float(actionRows) * btnH + Float(max(0, actionRows - 1)) * 6
+            : 0
+
+        // Compute exact total card height
+        let headerRowH: Float = 18
+        let titleBlockH: Float = Float(max(1, titleLines.count)) * titleLineH
+        let summaryBlockH: Float = summaryLines.isEmpty ? 0 : (6 + Float(summaryLines.count) * summaryLineH)
+        let receiptBlockH: Float = hasReceiptStrip ? (10 + receiptH) : 0
+        let actionsBlockH: Float = actionsTotalH > 0 ? (12 + actionsTotalH) : 0
+        let totalH: Float = padTop + headerRowH + 6 + titleBlockH + summaryBlockH + receiptBlockH + actionsBlockH + padBottom
+
+        // Draw borderless flat tonal card (`radius: 12`, `borderWidth: 0`)
+        UIPrimitives.drawSettingsGroup(
+            ctx: ctx,
+            x: x, y: y, w: width, h: totalH,
+            radius: 12, opacity: alpha, clipPx: clipPx
+        )
+
+        // Semantic dot color & label color (emerald = verified, amber = blocked / budget reached, neutral/muted otherwise)
+        let dotColor: SIMD4<Float>
+        let stateInk: SIMD4<Float>
+        switch pres.tone {
+        case .verified:
+            dotColor = pal.goodGreen
+            stateInk = mixColor(
+                SIMD4<Float>(0.38, 0.88, 0.62, 0.96),
+                SIMD4<Float>(0.08, 0.50, 0.30, 0.96),
+                pal.light
+            )
+        case .blocked, .exhausted:
+            dotColor = pal.warnAmber
+            stateInk = mixColor(
+                SIMD4<Float>(0.98, 0.76, 0.42, 0.96),
+                SIMD4<Float>(0.68, 0.40, 0.04, 0.96),
+                pal.light
+            )
+        case .completed, .active:
+            dotColor = pal.textSecondary
+            stateInk = pal.textSecondary
+        case .paused:
+            dotColor = pal.textMuted
+            stateInk = pal.textMuted
+        }
+
+        let innerX = x + padX
+        var cy = y + padTop
+
+        // 1. Header line: semantic dot + sentence-case state label + optional project name | right-aligned progress
+        let progressW: Float = pres.progressLabel.map {
+            Float(atlas.measureWidth(text: $0, role: .medium, sizePt: 11.0)) + 12
+        } ?? 0
+        ctx.addSolidRect(
+            x: innerX, y: cy + 5.0, w: 6.5, h: 6.5,
+            radius: 3.25, fill: dotColor,
+            opacity: alpha * 0.96, clipPx: clipPx
+        )
+        let stateLabelX = innerX + 12
+        let stateMaxW = CGFloat(max(44, innerW - 12 - progressW))
+        let fittedState = atlas.truncateSingleLine(text: pres.stateLabel, role: .semibold, sizePt: 11.8, maxWidthPt: stateMaxW)
+        let fittedStateW = Float(atlas.measureWidth(text: fittedState, role: .semibold, sizePt: 11.8))
+        ctx.drawLine(
+            fittedState,
+            x: stateLabelX, y: cy + 1.0,
+            role: .semibold, sizePt: 11.8,
+            color: stateInk, opacity: alpha * 0.96, clipPx: clipPx
+        )
+
+        if showProjectInHeader && !item.projectName.isEmpty {
+            let projX = stateLabelX + fittedStateW + 6
+            let availProjW = innerX + innerW - progressW - projX
+            if availProjW > 36 {
+                let fittedProj = atlas.truncateSingleLine(
+                    text: "· \(item.projectName)",
+                    role: .regular, sizePt: 11.2,
+                    maxWidthPt: CGFloat(availProjW)
+                )
+                ctx.drawLine(
+                    fittedProj,
+                    x: projX, y: cy + 1.2,
+                    role: .regular, sizePt: 11.2,
+                    color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx
+                )
+            }
+        }
+
+        if let prog = pres.progressLabel {
+            let pw = Float(atlas.measureWidth(text: prog, role: .medium, sizePt: 11.0))
+            ctx.drawLine(
+                prog,
+                x: innerX + innerW - pw, y: cy + 1.5,
+                role: .medium, sizePt: 11.0,
+                color: pal.textMuted, opacity: alpha * 0.82, clipPx: clipPx
+            )
+        }
+        cy += headerRowH + 6
+
+        // 2. Clean title
+        for ln in titleLines {
+            ctx.drawLine(
+                ln,
+                x: innerX, y: cy,
+                role: .semibold, sizePt: titleFontPt,
+                color: pal.textPrimary, opacity: alpha * 0.98, clipPx: clipPx
+            )
+            cy += titleLineH
+        }
+        ctx.addAXStaticText(
+            id: "flow:goal:\(item.id)",
+            region: .slot,
+            text: "\(pres.stateLabel): \(pres.cleanTitle)\(summaryText.isEmpty ? "" : " — \(summaryText)")",
+            rectPt: CGRect(x: CGFloat(innerX), y: CGFloat(y + padTop), width: CGFloat(innerW), height: CGFloat(headerRowH + 6 + titleBlockH))
+        )
+
+        // 3. Summary / blocker / budget reason
+        if !summaryLines.isEmpty {
+            cy += 6
+            for ln in summaryLines {
+                ctx.drawLine(
+                    ln,
+                    x: innerX, y: cy,
+                    role: .regular, sizePt: 12.2,
+                    color: pal.textSecondary, opacity: alpha * 0.90, clipPx: clipPx
+                )
+                cy += summaryLineH
+            }
+        }
+
+        // 4. Optional host check receipt + blind audit verdict strip (borderless flat tonal inset)
+        if hasReceiptStrip {
+            cy += 10
+            let stripFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.036),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.042),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: innerX, y: cy, w: innerW, h: receiptH,
+                radius: 8, fill: stripFill,
+                border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clipPx
+            )
+            var ry = cy + 8
+            let rInnerX = innerX + 10
+            let rInnerW = max(60, innerW - 20)
+
+            if let checkStr = pres.checkSummary {
+                let cDot: SIMD4<Float> = {
+                    if item.goalCheckPassed == true { return pal.goodGreen }
+                    if item.goalCheckPassed == false { return pal.badRose }
+                    return pal.textMuted
+                }()
+                ctx.addSolidRect(
+                    x: rInnerX, y: ry + 4.5, w: 5.5, h: 5.5,
+                    radius: 2.75, fill: cDot, opacity: alpha * 0.94, clipPx: clipPx
+                )
+                let fittedCheck = atlas.truncateSingleLine(
+                    text: checkStr,
+                    role: .mono, sizePt: 10.8,
+                    maxWidthPt: CGFloat(max(40, rInnerW - 12))
+                )
+                ctx.drawLine(
+                    fittedCheck,
+                    x: rInnerX + 11, y: ry + 0.5,
+                    role: .mono, sizePt: 10.8,
+                    color: pal.textSecondary, opacity: alpha * 0.94, clipPx: clipPx
+                )
+                ry += 16
+
+                if hasCheckOutput {
+                    let fittedOut = atlas.truncateSingleLine(
+                        text: checkOutputText,
+                        role: .mono, sizePt: 10.2,
+                        maxWidthPt: CGFloat(max(40, rInnerW - 12))
+                    )
+                    ctx.drawLine(
+                        fittedOut,
+                        x: rInnerX + 11, y: ry + 0.5,
+                        role: .mono, sizePt: 10.2,
+                        color: pal.textSecondary, opacity: alpha * 0.78, clipPx: clipPx
+                    )
+                    ry += 15
+                }
+            }
+
+            if let auditStr = pres.auditSummary {
+                if hasCheckLine { ry += 4 }
+                let aDot: SIMD4<Float> = (item.goalAuditVerdict == "approved") ? pal.goodGreen : pal.warnAmber
+                ctx.addSolidRect(
+                    x: rInnerX, y: ry + 4.5, w: 5.5, h: 5.5,
+                    radius: 2.75, fill: aDot, opacity: alpha * 0.94, clipPx: clipPx
+                )
+                let fittedAudit = atlas.truncateSingleLine(
+                    text: auditStr,
+                    role: .medium, sizePt: 11.0,
+                    maxWidthPt: CGFloat(max(40, rInnerW - 12))
+                )
+                ctx.drawLine(
+                    fittedAudit,
+                    x: rInnerX + 11, y: ry + 0.5,
+                    role: .medium, sizePt: 11.0,
+                    color: pal.textSecondary, opacity: alpha * 0.94, clipPx: clipPx
+                )
+            }
+            cy += receiptH
+        }
+
+        // 5. Borderless hover-reactive 1-click action row (`borderWidth: 0`)
+        if !actions.isEmpty {
+            cy += 12
+            var bx = innerX
+            var by = cy
+            for (idx, spec) in actions.enumerated() {
+                let bw = actionWidths[idx]
+                if bx > innerX && bx + bw > innerX + innerW {
+                    bx = innerX
+                    by += btnH + 6
+                }
+                let btnRect = CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(bw), height: CGFloat(btnH))
+                let hovered = spec.enabled && (state.hoverPointPt.map { btnRect.contains($0) } ?? false)
+                drawGoalActionButton(
+                    ctx: ctx,
+                    label: spec.label,
+                    x: bx, y: by, w: bw, h: btnH,
+                    tone: spec.tone,
+                    hovered: hovered,
+                    enabled: spec.enabled,
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(
+                    btnRect,
+                    action: spec.action,
+                    label: "\(spec.label) — \(pres.cleanTitle)",
+                    isEnabled: spec.enabled
+                )
+                bx += bw + btnGap
+            }
+        }
+
+        return totalH
+    }
+
+    /// Draws a borderless hover-reactive Goal card action button (`radius: 8`, `borderWidth: 0`)
+    /// with crisp Dark Obsidian & Light Opal parity.
+    private static func drawGoalActionButton(
+        ctx: RenderContext,
+        label: String,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        tone: ButtonTone,
+        hovered: Bool,
+        enabled: Bool,
+        opacity: Float,
+        clipPx: SIMD4<Float>
+    ) {
+        let pal = ctx.pal
+        let fill: SIMD4<Float>
+        let ink: SIMD4<Float>
+        let inkAlpha: Float
+
+        switch tone {
+        case .neutral:
+            fill = mixColor(
+                SIMD4<Float>(1, 1, 1, hovered ? 0.145 : 0.082),
+                SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.115 : 0.064),
+                pal.light
+            )
+            ink = pal.textPrimary
+            inkAlpha = enabled ? 0.94 : 0.50
+        case .subtle:
+            fill = hovered
+                ? mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.060), pal.light)
+                : .zero
+            ink = hovered ? pal.textPrimary : pal.textMuted
+            inkAlpha = enabled ? (hovered ? 0.94 : 0.88) : 0.48
+        case .danger:
+            fill = mixColor(
+                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, hovered ? 0.22 : 0.12),
+                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, hovered ? 0.18 : 0.10),
+                pal.light
+            )
+            ink = mixColor(
+                SIMD4<Float>(0.98, 0.56, 0.58, 0.96),
+                pal.badRose,
+                pal.light
+            )
+            inkAlpha = enabled ? 0.96 : 0.48
+        case .amber:
+            fill = mixColor(
+                SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, hovered ? 0.24 : 0.16),
+                SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, hovered ? 0.20 : 0.12),
+                pal.light
+            )
+            ink = mixColor(SIMD4<Float>(1.00, 0.78, 0.42, 0.98), pal.warnAmber, pal.light)
+            inkAlpha = enabled ? 0.96 : 0.48
+        }
+
+        if fill.w > 0.001 {
+            ctx.addSolidRect(
+                x: x, y: y, w: w, h: h,
+                radius: 8, fill: fill,
+                border: .zero, borderWidth: 0,
+                opacity: opacity, clipPx: clipPx
+            )
+        }
+
+        let maxTextW = CGFloat(max(8, w - 16))
+        let fitted = ctx.atlas.truncateSingleLine(text: label, role: .medium, sizePt: 11.8, maxWidthPt: maxTextW)
+        let textW = Float(ctx.atlas.measureWidth(text: fitted, role: .medium, sizePt: 11.8))
+        let textX = x + (w - textW) * 0.5
+        let textY = y + (h - 14.2) * 0.5
+        ctx.drawLine(
+            fitted,
+            x: textX, y: textY,
+            role: .medium, sizePt: 11.8,
+            color: ink, opacity: opacity * inkAlpha, clipPx: clipPx
+        )
     }
 
     // MARK: - Overview Mode Lane Renderer

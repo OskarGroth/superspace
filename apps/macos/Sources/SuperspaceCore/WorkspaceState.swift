@@ -1754,6 +1754,11 @@ public enum HitAction: Equatable {
     case speakFlowCatchUp
     case selectFlowProjectFilter(String?)
     case launchFlowBlindAudit(sessionId: String, sourceBackend: String?)
+    case resumeFlowGoal(goalId: String, expectedRevision: Int?)
+    case continueFlowGoal(goalId: String, addTurns: Int, expectedRevision: Int?)
+    case stopFlowGoal(goalId: String, expectedRevision: Int?)
+    case openFlowGoalDiffs(sessionId: String)
+    case openFlowGoalConstellation(sessionId: String)
     case voiceModeOpenFlowItem(sessionId: String, itemId: String)
     case voiceModeNextFlowItem
 
@@ -2308,6 +2313,7 @@ public enum FocusTarget: Equatable, Sendable {
     case findBar
     case newSessionSheet
     case pairHostSheet
+    case goalLauncherSheet
     case settings
     case documentReviewNote
 }
@@ -2776,6 +2782,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var hoverPointPt: CGPoint? = nil
     public var newSessionSheet = NewSessionSheetState()
     public var pairHostSheet = PairHostSheetState()
+    public var goalLauncherSheet = GoalLauncherSheetState()
+    public var goalActionInFlightIds: Set<String> = []
     public var pendingAttachments: [PendingAttachment] = []
     /// Per-session staged attachment isolation so screenshots never leak across sessions or hosts.
     public var pendingAttachmentsBySession: [String: [PendingAttachment]] = [:]
@@ -3959,6 +3967,10 @@ public final class WorkspaceState: @unchecked Sendable {
                 newSessionSheet.promptEditor.scrollY = field.scrollY
             case .pairHostURL:
                 pairHostSheet.hostURLEditor.scrollX = field.scrollX
+            case .goalObjective:
+                goalLauncherSheet.objectiveEditor.scrollY = field.scrollY
+            case .goalCheckCommand:
+                goalLauncherSheet.checkCommandEditor.scrollX = field.scrollX
             case .commandPaletteQuery, .commandPaletteSubAction, .findInThread, .pairHostCode:
                 break
             }

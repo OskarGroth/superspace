@@ -131,6 +131,7 @@ public enum KeyRouteResult: Equatable {
     case submitComposer
     case submitNewSessionSheet
     case submitPairHostSheet
+    case submitGoalLauncherSheet
     case forwardToTerminal
     case forwardToWebOSR
     case forwardToSwiftUI
@@ -169,7 +170,7 @@ public enum KeyEventRouter {
         let chars = event.charactersIgnoringModifiers
         let lower = chars.lowercased()
         let activeScope = KeyboardFocusNavigator.activeScope(state: state, commandPalette: palette)
-        let hasBlockingModalOpen = state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || palette.isOpen
+        let hasBlockingModalOpen = state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || state.goalLauncherSheet.isOpen || palette.isOpen
 
         // 0. Global macOS Top Bar keyboard reachability (`Ctrl+F2` or `⌘⇧M`) in `.main` scope
         if activeScope == .main && !env.hasMarkedText {
@@ -309,7 +310,7 @@ public enum KeyEventRouter {
                     controller.handle(action: .dismissOrbQuickMenu)
                 } else if state.voiceModeActive {
                     controller.handle(action: .exitVoiceMode)
-                } else if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen {
+                } else if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || state.goalLauncherSheet.isOpen {
                     controller.dismissActiveOverlay()
                 } else if palette.isOpen {
                     if !controller.exitCommandPaletteActionPanel() {
@@ -333,7 +334,7 @@ public enum KeyEventRouter {
             // Return on a push button presses that button.
             if (event.keyCode == keySpace || event.keyCode == keyReturn || event.keyCode == keyKeypadEnter) && event.noMeaningfulMods {
                 let isReturn = (event.keyCode == keyReturn || event.keyCode == keyKeypadEnter)
-                if isReturn && (activeScope == .newSession || activeScope == .pairHost) {
+                if isReturn && (activeScope == .newSession || activeScope == .pairHost || activeScope == .goalLauncher) {
                     let items = KeyboardFocusNavigator.focusableItems(in: scene, state: state, commandPalette: palette)
                     if let focusedItem = items.first(where: { $0.target == .control(focusedKey) }) {
                         if case .radioOption = focusedItem.semantics {
@@ -343,6 +344,12 @@ public enum KeyEventRouter {
                                 }
                                 // If prompt is empty, focus the prompt field instead of silently doing nothing
                                 controller.focusSecondaryTextField(.newSessionPrompt, fromKeyboard: true)
+                                return .handled(resetCaret: true)
+                            } else if activeScope == .goalLauncher {
+                                if state.goalLauncherSheet.canSubmit {
+                                    return .submitGoalLauncherSheet
+                                }
+                                controller.focusSecondaryTextField(.goalObjective, fromKeyboard: true)
                                 return .handled(resetCaret: true)
                             } else {
                                 return .submitPairHostSheet
@@ -522,6 +529,33 @@ public enum KeyEventRouter {
                 return .handled(resetCaret: false)
             }
             return .handleSecurePairCode
+        }
+
+        // 7B. Active "Start Goal" launcher sheet
+        if state.goalLauncherSheet.isOpen {
+            let isCheckField = (state.goalLauncherSheet.focusedField == .checkCommand)
+            let fieldId: SecondaryTextFieldID = isCheckField ? .goalCheckCommand : .goalObjective
+            let composing = isCheckField
+                ? state.goalLauncherSheet.checkCommandEditor.hasMarkedText
+                : state.goalLauncherSheet.objectiveEditor.hasMarkedText
+            if !composing {
+                if event.keyCode == keyEscape {
+                    controller.dismissActiveOverlay()
+                    return .handled(resetCaret: false)
+                }
+                if event.keyCode == keyReturn || event.keyCode == keyKeypadEnter {
+                    if !isCheckField && (flags.contains(.shift) || flags.contains(.option)) {
+                        state.goalLauncherSheet.objectiveEditor.apply(.insertNewline)
+                        state.markDirty()
+                        return .handled(resetCaret: true)
+                    }
+                    return .submitGoalLauncherSheet
+                }
+            }
+            if !state.goalLauncherSheet.isSubmitting {
+                return .interpretTextInput(.secondary(fieldId))
+            }
+            return .handled(resetCaret: false)
         }
 
         // 8. Active Command Palette
@@ -790,7 +824,7 @@ public enum KeyEventRouter {
             controller.handle(action: .exitVoiceMode)
             return .handled(resetCaret: false)
         }
-        if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || controller.commandPalette.isOpen || controller.selection.searchOpen {
+        if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || state.goalLauncherSheet.isOpen || controller.commandPalette.isOpen || controller.selection.searchOpen {
             controller.dismissActiveOverlay()
             return .handled(resetCaret: false)
         }
@@ -863,7 +897,7 @@ public enum KeyEventRouter {
 
         // Isolate blocking modals/popovers/review forms/Voice Mode: never execute background shortcuts behind them!
         switch activeScope {
-        case .newSession, .pairHost, .orbQuickMenu, .documentReview:
+        case .newSession, .pairHost, .goalLauncher, .orbQuickMenu, .documentReview:
             if chars == "q" && plainCmd { return .terminateApp }
             return nil
 
@@ -965,6 +999,9 @@ public enum KeyEventRouter {
                 controller.nextFindMatch()
             }
             return .handled(resetCaret: false)
+        case "g" where plainCmd:
+            controller.openGoalLauncherSheet()
+            return .handled(resetCaret: true)
         case "n":
             controller.openNewSessionSheet()
             return .handled(resetCaret: true)
