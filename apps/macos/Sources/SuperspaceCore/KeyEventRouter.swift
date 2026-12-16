@@ -716,7 +716,11 @@ public enum KeyEventRouter {
             let composing = state.workQuickCaptureEditor.hasMarkedText
             if !composing {
                 if event.keyCode == keyEscape {
-                    if !state.workQuickCaptureText.isEmpty {
+                    if state.workQuickCaptureSubmitting {
+                        // Never clear the draft or invalidate its retry operationId while submission is in flight.
+                        state.workQuickCaptureFocused = false
+                        state.clearKeyboardFocus()
+                    } else if !state.workQuickCaptureText.isEmpty {
                         state.workQuickCaptureText = ""
                     } else {
                         state.workQuickCaptureFocused = false
@@ -726,7 +730,9 @@ public enum KeyEventRouter {
                     return .handled(resetCaret: false)
                 }
                 if event.keyCode == keyReturn || event.keyCode == keyKeypadEnter {
-                    controller.handle(action: .workSurfaceAction(.submitQuickCapture))
+                    if !state.workQuickCaptureSubmitting {
+                        controller.handle(action: .workSurfaceAction(.submitQuickCapture))
+                    }
                     return .handled(resetCaret: false)
                 }
             }

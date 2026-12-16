@@ -2906,7 +2906,29 @@ public final class WorkspaceState: @unchecked Sendable {
     public var pendingRequests: [PendingRequestModel] = []
     public var questionDraftAnswers: [String: [String: String]] = [:] // requestId -> [question: selectedLabel]
     public var activePermissionMode: String = "default"
+    /// Tracks which diff endpoint currently backs `sessionChanges` so lazy file hunk loads,
+    /// refreshes, and late-arriving HTTP responses never mix working-tree (`/changes`) with branch (`/branch`) diffs.
+    public enum SessionDiffSource: String, Equatable, Sendable {
+        case workingTree
+        case branch
+    }
+
     public var sessionChanges: SessionChangesModel? = nil
+    public var sessionChangesSource: SessionDiffSource = .workingTree
+    public var sessionChangesRequestGen: UInt64 = 0
+
+    /// Returns `true` only when a diff HTTP response still matches the active session, requested diff source,
+    /// and latest monotonic request generation (preventing late `/changes` responses from clobbering `/branch` proofs).
+    public func shouldApplySessionChangesResponse(
+        sessionId: String,
+        source: SessionDiffSource,
+        requestGen: UInt64
+    ) -> Bool {
+        guard activeSessionId == sessionId else { return false }
+        guard sessionChangesSource == source else { return false }
+        guard sessionChangesRequestGen == requestGen else { return false }
+        return true
+    }
     public var selectedDiffFilePath: String? = nil
     public var diffFilesExpanded: Bool = false
     public var activeDiffHunkIndex: Int = 0
@@ -3194,6 +3216,8 @@ public final class WorkspaceState: @unchecked Sendable {
         pendingQuickCaptureOperationId = nil
         pendingQuickCaptureSignature = nil
         workQuickCaptureError = nil
+        sessionChangesSource = .workingTree
+        sessionChangesRequestGen &+= 1
     }
 
     // Native Two-Step Digest-Bound Forward Review Confirmation Bar state

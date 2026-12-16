@@ -1719,7 +1719,7 @@ public final class WorkspaceController {
             if let sid = activeSessionId,
                let file = state.sessionChanges?.files.first(where: { $0.path == path }),
                file.hunks.isEmpty && !file.binary {
-                client?.fetchChanges(sessionId: sid, file: path)
+                fetchActiveDiffs(sessionId: sid, file: path)
             }
             state.markDirty()
 
@@ -1728,7 +1728,7 @@ public final class WorkspaceController {
                 setFocus(.diffs)
             }
             if let sid = activeSessionId {
-                client?.fetchChanges(sessionId: sid)
+                fetchActiveDiffs(sessionId: sid)
             }
 
         case .toggleDiffFilesExpanded:
@@ -3551,6 +3551,7 @@ public final class WorkspaceController {
             focusSecondaryTextField(.workQuickCapture, fromKeyboard: false)
 
         case .toggleQuickCaptureStartGoal:
+            guard !state.workQuickCaptureSubmitting else { return }
             state.workQuickCaptureStartGoal.toggle()
             if !state.workQuickCaptureStartGoal {
                 state.workQuickCaptureCreateWorktree = false
@@ -3559,6 +3560,7 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .toggleQuickCaptureWorktree:
+            guard !state.workQuickCaptureSubmitting else { return }
             state.workQuickCaptureCreateWorktree.toggle()
             if state.workQuickCaptureCreateWorktree {
                 state.workQuickCaptureStartGoal = true
@@ -5626,15 +5628,41 @@ public final class WorkspaceController {
         }
     }
 
+    /// Routes on-demand diff file hunk loads and refreshes to whichever diff endpoint
+    /// currently backs `state.sessionChanges` (`.branch` → `/branch`, `.workingTree` → `/changes`).
+    public func fetchActiveDiffs(sessionId: String, file: String? = nil) {
+        if state.sessionChangesSource == .branch {
+            client?.fetchBranchDiff(sessionId: sessionId, file: file)
+        } else {
+            client?.fetchChanges(sessionId: sessionId, file: file)
+        }
+    }
+
     /// Resolves the primary live proof reference for a `FlowWorkItemModel` for 120Hz `Space` Proof Peek.
+    /// Prioritizes rich non-diff proofs and typed commit/branch proofs over generic fallback `.diffs`
+    /// so clean worktrees with committed changes open `.branchDiffs` (`/branch`) instead of an empty working-tree diff.
     public static func primaryProofRef(for item: FlowWorkItemModel) -> FlowProofRefModel? {
-        if let direct = item.proof {
+        if let direct = item.proof, direct.kind != .diffs {
             return direct
+        }
+        if let commitProof = item.proofs.first(where: { $0.kind == "commits" }),
+           let mapped = proofRef(from: commitProof, fallbackSessionId: item.sessionId) {
+            return mapped
+        }
+        let hasUncommittedProof = item.proofs.contains(where: { $0.kind == "uncommittedChanges" })
+        if item.hasUnlandedWorktree == true && !hasUncommittedProof {
+            let sid = (item.proof?.sessionId.isEmpty == false ? item.proof?.sessionId : nil) ?? item.sessionId
+            if let sid, !sid.isEmpty {
+                return FlowProofRefModel(kind: .branchDiffs, label: "Branch diff", sessionId: sid)
+            }
         }
         for p in item.proofs {
             if let mapped = proofRef(from: p, fallbackSessionId: item.sessionId) {
                 return mapped
             }
+        }
+        if let direct = item.proof {
+            return direct
         }
         if item.hasUnlandedWorktree == true, let sid = item.sessionId, !sid.isEmpty {
             return FlowProofRefModel(kind: .branchDiffs, label: "Branch diff", sessionId: sid)
@@ -5703,7 +5731,7 @@ public final class WorkspaceController {
         }
         guard DiffFileHash.hasVerifiableContent(for: file) else {
             if !file.binary, let sid = activeSessionId {
-                client?.fetchChanges(sessionId: sid, file: file.path)
+                fetchActiveDiffs(sessionId: sid, file: file.path)
                 state.composerStatusNote = "Loading diff before marking reviewed…"
                 state.composerStatusExpiry = state.elapsedTime + 2.2
             } else {
@@ -5782,7 +5810,7 @@ public final class WorkspaceController {
             state.diffScrollSpring.snap(to: rawTargetY)
             state.diffScrollY = rawTargetY
             if let sid = activeSessionId, needsLazyLoad {
-                client?.fetchChanges(sessionId: sid, file: targetFile.path)
+                fetchActiveDiffs(sessionId: sid, file: targetFile.path)
             }
         } else {
             let clampedY = state.diffMaxScrollY > 0 ? min(state.diffMaxScrollY, rawTargetY) : rawTargetY
@@ -5816,7 +5844,7 @@ public final class WorkspaceController {
                 state.diffScrollY = 0
                 state.diffScrollActivityTime = state.elapsedTime
                 if let sid = activeSessionId, candidate.hunks.isEmpty && !candidate.binary {
-                    client?.fetchChanges(sessionId: sid, file: candidate.path)
+                    fetchActiveDiffs(sessionId: sid, file: candidate.path)
                 }
                 state.markDirty()
                 return true

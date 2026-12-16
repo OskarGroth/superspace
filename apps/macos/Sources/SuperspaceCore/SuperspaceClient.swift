@@ -541,6 +541,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var flowDebounceTask: Task<Void, Never>?
     private var sessionFilesFetchGen: UInt64 = 0
     private var filePreviewFetchGen: UInt64 = 0
+    private var changesFetchGen: UInt64 = 0
+    private var activeChangesSource: WorkspaceState.SessionDiffSource = .workingTree
     private var sessionFilesDebounceTask: Task<Void, Never>?
     private var outboxBySession: [String: [OutboxMessage]] = [:]
     private var confirmedServerEntryIdsBySession: [String: Set<String>] = [:]
@@ -857,6 +859,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         sessionSelectionGen &+= 1
         sessionFilesFetchGen &+= 1
         filePreviewFetchGen &+= 1
+        changesFetchGen &+= 1
+        activeChangesSource = .workingTree
         prevEvents = eventsTask
         prevSession = sessionStreamTask
         prevSpaces = spacesTask
@@ -916,6 +920,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         inFlightThreadSwitchSessionIds.removeAll()
         sessionFilesFetchGen &+= 1
         filePreviewFetchGen &+= 1
+        changesFetchGen &+= 1
+        activeChangesSource = .workingTree
         let prevFlowTask = flowDebounceTask
         let prevFilesTask = sessionFilesDebounceTask
         flowDebounceTask = nil
@@ -1385,6 +1391,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         sessionSelectionGen &+= 1
         sessionFilesFetchGen &+= 1
         filePreviewFetchGen &+= 1
+        changesFetchGen &+= 1
+        activeChangesSource = .workingTree
         reviewForwardInfoGen &+= 1
         reviewForwardSendGen &+= 1
         inFlightCouncilSessionIds.removeAll()
@@ -2913,20 +2921,69 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Pure URL builder for `GET /api/sessions/:id/changes` (optional `?file=...`).
+    public static func changesURL(baseURL: URL, sessionId: String, file: String? = nil) -> URL? {
+        guard let encodedSid = encodePathSegment(sessionId),
+              var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/changes"
+        if let file, !file.isEmpty {
+            comps.queryItems = [URLQueryItem(name: "file", value: file)]
+        }
+        return comps.url
+    }
+
+    /// Pure URL builder for `GET /api/sessions/:id/branch` (optional `?file=...` for lazy hunk loading).
+    public static func branchDiffURL(baseURL: URL, sessionId: String, file: String? = nil) -> URL? {
+        guard let encodedSid = encodePathSegment(sessionId),
+              var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/branch"
+        if let file, !file.isEmpty {
+            comps.queryItems = [URLQueryItem(name: "file", value: file)]
+        }
+        return comps.url
+    }
+
+    /// Atomically advances the monotonic diff request generation and active diff source under `stateLock`
+    /// and mirrors both onto `WorkspaceState` so late responses from an older source or generation are dropped.
+    private func beginChangesFetch(source: WorkspaceState.SessionDiffSource) -> UInt64 {
+        let gen: UInt64 = stateLock.withLock {
+            changesFetchGen &+= 1
+            activeChangesSource = source
+            return changesFetchGen
+        }
+        if Thread.isMainThread {
+            if let s = self.state {
+                s.sessionChangesSource = source
+                s.sessionChangesRequestGen = gen
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let stillLatest = self.stateLock.withLock { self.changesFetchGen == gen && self.activeChangesSource == source }
+                guard stillLatest, let s = self.state else { return }
+                s.sessionChangesSource = source
+                s.sessionChangesRequestGen = gen
+            }
+        }
+        return gen
+    }
+
     /// Fetches uncommitted git diffs for a session (`GET /api/sessions/:id/changes` or `?file=...`).
     public func fetchChanges(sessionId: String, file: String? = nil) {
         guard !sessionId.hasPrefix("offline-") else { return }
+        let reqGen = beginChangesFetch(source: .workingTree)
         Task { [weak self] in
-            await self?.performFetchChanges(sessionId: sessionId, file: file)
+            await self?.performFetchChanges(sessionId: sessionId, file: file, requestGen: reqGen)
         }
     }
 
-    /// Fetches cumulative branch diff (`mergeBase..HEAD`) for a worktree session (`GET /api/sessions/:id/branch`),
+    /// Fetches cumulative branch diff (`mergeBase..HEAD`) for a worktree session (`GET /api/sessions/:id/branch` or `?file=...`),
     /// so committed worktree changes display cleanly even when the working tree is clean.
-    public func fetchBranchDiff(sessionId: String) {
+    public func fetchBranchDiff(sessionId: String, file: String? = nil) {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
+        let reqGen = beginChangesFetch(source: .branch)
         Task { [weak self] in
-            await self?.performFetchBranchDiff(sessionId: sessionId)
+            await self?.performFetchBranchDiff(sessionId: sessionId, file: file, requestGen: reqGen)
         }
     }
 
@@ -3319,28 +3376,28 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    private func performFetchChanges(sessionId: String, file: String?) async {
-        guard let encodedSid = Self.encodePathSegment(sessionId),
-              var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return }
-        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/changes"
-        if let file, !file.isEmpty {
-            comps.queryItems = [URLQueryItem(name: "file", value: file)]
-        }
-        guard let url = comps.url else { return }
-
-        var req = URLRequest(url: url)
-        applyAuthHeaders(to: &req)
-
-        do {
-            let (data, resp) = try await session.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-            let parsed = parseSessionChanges(obj)
-
-            DispatchQueue.main.async { [weak self] in
-                guard let s = self?.state, s.activeSessionId == sessionId else { return }
-                if let targetFile = file, let existing = s.sessionChanges,
-                   let loaded = parsed.files.first(where: { $0.path == targetFile }) {
+    private func applyFetchedSessionChanges(
+        _ parsed: SessionChangesModel,
+        sessionId: String,
+        file: String?,
+        source: WorkspaceState.SessionDiffSource,
+        requestGen: UInt64,
+        hostGen: UInt64
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let isLatest: Bool = self.stateLock.withLock {
+                self.hostSwitchGen == hostGen
+                    && self.changesFetchGen == requestGen
+                    && self.activeChangesSource == source
+            }
+            guard isLatest,
+                  let s = self.state,
+                  s.shouldApplySessionChangesResponse(sessionId: sessionId, source: source, requestGen: requestGen) else {
+                return
+            }
+            if let targetFile = file, let existing = s.sessionChanges {
+                if let loaded = parsed.files.first(where: { $0.path == targetFile }) {
                     // Merge on-demand file hunks into existing file list
                     let mergedFiles = existing.files.map { $0.path == targetFile ? loaded : $0 }
                     s.sessionChanges = SessionChangesModel(
@@ -3349,45 +3406,65 @@ public final class SuperspaceClient: @unchecked Sendable {
                         files: mergedFiles,
                         note: parsed.note ?? existing.note
                     )
-                } else {
-                    s.sessionChanges = parsed
                 }
-                let validFiles = s.sessionChanges?.files ?? []
-                if s.selectedDiffFilePath == nil || !validFiles.contains(where: { $0.path == s.selectedDiffFilePath }) {
-                    s.selectedDiffFilePath = validFiles.first?.path
-                    s.activeDiffHunkIndex = 0
-                    s.pendingDiffSelectLastHunkPath = nil
-                    s.diffScrollSpring.snap(to: 0)
-                    s.diffScrollY = 0
-                } else if let pendingPath = s.pendingDiffSelectLastHunkPath,
-                          pendingPath == s.selectedDiffFilePath,
-                          let loaded = validFiles.first(where: { $0.path == pendingPath }),
-                          !loaded.hunks.isEmpty {
-                    let lastIdx = loaded.hunks.count - 1
-                    s.activeDiffHunkIndex = lastIdx
-                    s.pendingDiffSelectLastHunkPath = nil
-                    let offsetY = Double(DiffsView.hunkContentOffsetY(in: loaded, hunkIndex: lastIdx))
-                    s.diffScrollSpring.snap(to: offsetY)
-                    s.diffScrollY = offsetY
-                }
-                s.markDirty()
-                if let latestChanges = s.sessionChanges {
-                    self?.onSessionChangesUpdated?(sessionId, latestChanges)
-                }
+            } else {
+                s.sessionChanges = parsed
             }
+            let validFiles = s.sessionChanges?.files ?? []
+            if s.selectedDiffFilePath == nil || !validFiles.contains(where: { $0.path == s.selectedDiffFilePath }) {
+                s.selectedDiffFilePath = validFiles.first?.path
+                s.activeDiffHunkIndex = 0
+                s.pendingDiffSelectLastHunkPath = nil
+                s.diffScrollSpring.snap(to: 0)
+                s.diffScrollY = 0
+            } else if let pendingPath = s.pendingDiffSelectLastHunkPath,
+                      pendingPath == s.selectedDiffFilePath,
+                      let loaded = validFiles.first(where: { $0.path == pendingPath }),
+                      !loaded.hunks.isEmpty {
+                let lastIdx = loaded.hunks.count - 1
+                s.activeDiffHunkIndex = lastIdx
+                s.pendingDiffSelectLastHunkPath = nil
+                let offsetY = Double(DiffsView.hunkContentOffsetY(in: loaded, hunkIndex: lastIdx))
+                s.diffScrollSpring.snap(to: offsetY)
+                s.diffScrollY = offsetY
+            }
+            s.markDirty()
+            if let latestChanges = s.sessionChanges {
+                self.onSessionChangesUpdated?(sessionId, latestChanges)
+            }
+        }
+    }
+
+    private func performFetchChanges(sessionId: String, file: String?, requestGen: UInt64) async {
+        let captured = snapshotRequestContextWithHostGen()
+        let ctx = captured.context
+        let myHostGen = captured.hostGen
+        guard let url = Self.changesURL(baseURL: ctx.baseURL, sessionId: sessionId, file: file) else { return }
+
+        let req = Self.makeAuthenticatedGet(url: url, context: ctx)
+        do {
+            let (data, resp) = try await ctx.session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let parsed = parseSessionChanges(obj)
+            applyFetchedSessionChanges(
+                parsed,
+                sessionId: sessionId,
+                file: file,
+                source: .workingTree,
+                requestGen: requestGen,
+                hostGen: myHostGen
+            )
         } catch {
             // Host offline or session folder has no git repo
         }
     }
 
-    private func performFetchBranchDiff(sessionId: String) async {
+    private func performFetchBranchDiff(sessionId: String, file: String?, requestGen: UInt64) async {
         let captured = snapshotRequestContextWithHostGen()
         let ctx = captured.context
         let myHostGen = captured.hostGen
-        guard let encodedSid = Self.encodePathSegment(sessionId),
-              var comps = URLComponents(url: ctx.baseURL, resolvingAgainstBaseURL: false) else { return }
-        comps.percentEncodedPath = "/api/sessions/\(encodedSid)/branch"
-        guard let url = comps.url else { return }
+        guard let url = Self.branchDiffURL(baseURL: ctx.baseURL, sessionId: sessionId, file: file) else { return }
 
         let req = Self.makeAuthenticatedGet(url: url, context: ctx)
         do {
@@ -3409,18 +3486,14 @@ public final class SuperspaceClient: @unchecked Sendable {
                 files: rawParsed.files,
                 note: rawParsed.note
             )
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.currentHostSwitchGen == myHostGen,
-                      let s = self.state, s.activeSessionId == sessionId else { return }
-                s.sessionChanges = parsed
-                s.selectedDiffFilePath = parsed.files.first?.path
-                s.activeDiffHunkIndex = 0
-                s.pendingDiffSelectLastHunkPath = nil
-                s.diffScrollSpring.snap(to: 0)
-                s.diffScrollY = 0
-                s.markDirty()
-                self.onSessionChangesUpdated?(sessionId, parsed)
-            }
+            applyFetchedSessionChanges(
+                parsed,
+                sessionId: sessionId,
+                file: file,
+                source: .branch,
+                requestGen: requestGen,
+                hostGen: myHostGen
+            )
         } catch {
             // Host offline or not a git worktree
         }
@@ -7093,7 +7166,11 @@ public final class SuperspaceClient: @unchecked Sendable {
                 self.onLiveStateUpdated?(sessionId, isBaseline)
 
                 if wasWorking && phase != "working" {
-                    self.fetchChanges(sessionId: sessionId)
+                    if s.sessionChangesSource == .branch {
+                        self.fetchBranchDiff(sessionId: sessionId)
+                    } else {
+                        self.fetchChanges(sessionId: sessionId)
+                    }
                     self.fetchCheckpoints(for: sessionId)
                 }
             }

@@ -851,4 +851,217 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Pass-2 P1 Audit Regressions
+
+    func testSpacePeekPrioritizesTypedCommitAndUnlandedWorktreeProofsOverGenericDiffs() {
+        // 1. Host sends generic `proof: .diffs` alongside typed `commits` proof on a clean worktree.
+        // Space Peek MUST resolve to `.branchDiffs` so committed changes do not appear empty!
+        let itemWithCommitAndGenericDiff = FlowWorkItemModel(
+            id: "w-commit-peek",
+            projectName: "superspace",
+            title: "Committed worktree branch",
+            status: "review",
+            derivedState: "review",
+            sessionId: "sess-wt-1",
+            hasUnlandedWorktree: true,
+            proofs: [
+                FlowWorkProofModel(kind: "commits", label: "Worktree branch", sessionId: "sess-wt-1", target: "/tmp/wt-1")
+            ],
+            proof: FlowProofRefModel(kind: .diffs, label: "Changes", sessionId: "sess-wt-1")
+        )
+        let resolved1 = WorkspaceController.primaryProofRef(for: itemWithCommitAndGenericDiff)
+        XCTAssertEqual(resolved1?.kind, .branchDiffs)
+        XCTAssertEqual(resolved1?.sessionId, "sess-wt-1")
+
+        // 2. Host sends generic `proof: .diffs` with `hasUnlandedWorktree == true` and no `uncommittedChanges` proof.
+        let itemUnlandedCleanWorktree = FlowWorkItemModel(
+            id: "w-unlanded-clean",
+            projectName: "superspace",
+            title: "Clean unlanded worktree",
+            status: "review",
+            derivedState: "review",
+            sessionId: "sess-wt-2",
+            hasUnlandedWorktree: true,
+            proofs: [],
+            proof: FlowProofRefModel(kind: .diffs, label: "Changes", sessionId: "sess-wt-2")
+        )
+        let resolved2 = WorkspaceController.primaryProofRef(for: itemUnlandedCleanWorktree)
+        XCTAssertEqual(resolved2?.kind, .branchDiffs)
+        XCTAssertEqual(resolved2?.sessionId, "sess-wt-2")
+
+        // 3. Rich non-diff `item.proof` (e.g. `.artifact`) remains highest priority.
+        let itemWithArtifact = FlowWorkItemModel(
+            id: "w-artifact",
+            projectName: "superspace",
+            title: "Interactive artifact",
+            status: "review",
+            derivedState: "review",
+            sessionId: "sess-art-1",
+            proofs: [
+                FlowWorkProofModel(kind: "commits", label: "Worktree branch", sessionId: "sess-art-1")
+            ],
+            proof: FlowProofRefModel(kind: .artifact, label: "Spec", sessionId: "sess-art-1", artifactId: "art-9", artifactKind: "doc")
+        )
+        XCTAssertEqual(WorkspaceController.primaryProofRef(for: itemWithArtifact)?.kind, .artifact)
+
+        // 4. Plain dirty working tree with `uncommittedChanges` only still peeks `.diffs`.
+        let itemDirtyOnly = FlowWorkItemModel(
+            id: "w-dirty-only",
+            projectName: "superspace",
+            title: "Uncommitted WIP",
+            status: "active",
+            derivedState: "active",
+            sessionId: "sess-dirty-1",
+            hasUnlandedWorktree: nil,
+            proofs: [
+                FlowWorkProofModel(kind: "uncommittedChanges", label: "Uncommitted changes", sessionId: "sess-dirty-1")
+            ],
+            proof: FlowProofRefModel(kind: .diffs, label: "Changes", sessionId: "sess-dirty-1")
+        )
+        XCTAssertEqual(WorkspaceController.primaryProofRef(for: itemDirtyOnly)?.kind, .diffs)
+    }
+
+    func testSessionDiffSourceAndRequestGenerationRejectStaleResponses() throws {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        let client = try SuperspaceClient(baseURL: URL(string: "http://127.0.0.1:4317")!, stateDir: nil, state: state, offlineOnly: true)
+        state.activeSessionId = "sess-race-1"
+
+        // Issue a working-tree fetch, then immediately supersede it with a branch diff fetch (same race as Space Peek).
+        client.fetchChanges(sessionId: "sess-race-1")
+        let workingTreeGen = state.sessionChangesRequestGen
+        XCTAssertEqual(state.sessionChangesSource, .workingTree)
+        XCTAssertGreaterThan(workingTreeGen, 0)
+
+        client.fetchBranchDiff(sessionId: "sess-race-1")
+        let branchGen = state.sessionChangesRequestGen
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        XCTAssertGreaterThan(branchGen, workingTreeGen)
+
+        // Late working-tree response MUST be rejected; current branch response MUST be accepted.
+        XCTAssertFalse(state.shouldApplySessionChangesResponse(sessionId: "sess-race-1", source: .workingTree, requestGen: workingTreeGen))
+        XCTAssertFalse(state.shouldApplySessionChangesResponse(sessionId: "sess-race-1", source: .workingTree, requestGen: branchGen))
+        XCTAssertTrue(state.shouldApplySessionChangesResponse(sessionId: "sess-race-1", source: .branch, requestGen: branchGen))
+        XCTAssertFalse(state.shouldApplySessionChangesResponse(sessionId: "sess-other", source: .branch, requestGen: branchGen))
+
+        // Host switch resets source to `.workingTree` and invalidates prior generation.
+        state.resetWorkStateForHostSwitch()
+        XCTAssertEqual(state.sessionChangesSource, .workingTree)
+        XCTAssertGreaterThan(state.sessionChangesRequestGen, branchGen)
+        XCTAssertFalse(state.shouldApplySessionChangesResponse(sessionId: "sess-race-1", source: .branch, requestGen: branchGen))
+    }
+
+    func testBranchDiffLazyFileURLAndActiveDiffSourceRouting() throws {
+        let base = URL(string: "http://127.0.0.1:4317")!
+        let fullBranchURL = SuperspaceClient.branchDiffURL(baseURL: base, sessionId: "sess/1")
+        XCTAssertEqual(fullBranchURL?.absoluteString, "http://127.0.0.1:4317/api/sessions/sess%2F1/branch")
+
+        let fileBranchURL = SuperspaceClient.branchDiffURL(baseURL: base, sessionId: "sess-1", file: "Sources/App.swift")
+        XCTAssertEqual(fileBranchURL?.path, "/api/sessions/sess-1/branch")
+        let comps = fileBranchURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        XCTAssertEqual(comps?.queryItems?.first(where: { $0.name == "file" })?.value, "Sources/App.swift")
+
+        // When viewing a branch diff, lazy hunk loads (`selectDiffFile`, `stepDiffHunk`, `jumpToNextUnreviewedDiffFile`)
+        // and `refreshDiffs` MUST stay on `.branch` rather than calling `/changes` and switching to `.workingTree`.
+        let state = WorkspaceState(hostURL: base)
+        let client = try SuperspaceClient(baseURL: base, stateDir: nil, state: state, offlineOnly: true)
+        let controller = WorkspaceController(state: state, client: client)
+        state.activeSessionId = "sess-branch-lazy"
+        state.companionSlots = [.diffs]
+        client.fetchBranchDiff(sessionId: "sess-branch-lazy")
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        state.sessionChanges = SessionChangesModel(
+            git: true,
+            branch: "feat/work vs main",
+            files: [
+                ChangedFileModel(
+                    path: "Sources/A.swift",
+                    oldPath: nil,
+                    status: "M",
+                    hunks: [
+                        DiffHunkModel(oldStart: 1, oldLines: 2, newStart: 1, newLines: 3, lines: ["+hello"])
+                    ],
+                    added: 10,
+                    removed: 2,
+                    binary: false,
+                    tier: "inline"
+                ),
+                ChangedFileModel(
+                    path: "Sources/B.swift",
+                    oldPath: nil,
+                    status: "M",
+                    hunks: [],
+                    added: 800,
+                    removed: 100,
+                    binary: false,
+                    tier: "on-demand"
+                )
+            ],
+            note: nil
+        )
+        state.selectedDiffFilePath = "Sources/A.swift"
+
+        // 1. Selecting an on-demand file with empty hunks routes to branch diff (`.branch`), NOT `.workingTree`.
+        let genBeforeSelect = state.sessionChangesRequestGen
+        controller.handle(action: .selectDiffFile("Sources/B.swift"))
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        XCTAssertGreaterThan(state.sessionChangesRequestGen, genBeforeSelect)
+
+        // 2. Refreshing diffs while on branch diff keeps `.branch`.
+        let genBeforeRefresh = state.sessionChangesRequestGen
+        controller.handle(action: .refreshDiffs)
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        XCTAssertGreaterThan(state.sessionChangesRequestGen, genBeforeRefresh)
+
+        // 3. Stepping into an on-demand file via `stepDiffHunk` keeps `.branch`.
+        state.selectedDiffFilePath = "Sources/A.swift"
+        state.activeDiffHunkIndex = 0
+        let genBeforeStep = state.sessionChangesRequestGen
+        XCTAssertTrue(controller.stepDiffHunk(direction: 1))
+        XCTAssertEqual(state.selectedDiffFilePath, "Sources/B.swift")
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        XCTAssertGreaterThan(state.sessionChangesRequestGen, genBeforeStep)
+
+        // 4. Jumping to next unreviewed file with empty hunks keeps `.branch`.
+        state.selectedDiffFilePath = "Sources/A.swift"
+        let genBeforeJump = state.sessionChangesRequestGen
+        XCTAssertTrue(controller.jumpToNextUnreviewedDiffFile())
+        XCTAssertEqual(state.selectedDiffFilePath, "Sources/B.swift")
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        XCTAssertGreaterThan(state.sessionChangesRequestGen, genBeforeJump)
+    }
+
+    func testEscapeDuringQuickCaptureSubmissionPreservesDraftAndRetryOperationId() {
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!)
+        let controller = WorkspaceController(state: state)
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+        state.activeWorkDetailId = nil
+        state.workQuickCaptureFocused = true
+        state.workQuickCaptureText = "Ship Pass-2 branch diff guard"
+        state.pendingQuickCaptureOperationId = "op-stable-retry-123"
+        state.pendingQuickCaptureSignature = "sig-stable-retry-123"
+        state.workQuickCaptureSubmitting = true
+
+        let escEvent = KeyEvent(keyCode: 53)
+        let result = KeyEventRouter.route(event: escEvent, controller: controller, scene: nil)
+        if case .handled = result {
+            // Expected
+        } else {
+            XCTFail("Expected Escape during Quick Capture submission to be handled")
+        }
+
+        // Draft and retry operationId MUST stay intact so retry after a lost response reuses host idempotency.
+        XCTAssertEqual(state.workQuickCaptureText, "Ship Pass-2 branch diff guard")
+        XCTAssertEqual(state.pendingQuickCaptureOperationId, "op-stable-retry-123")
+        XCTAssertEqual(state.pendingQuickCaptureSignature, "sig-stable-retry-123")
+        XCTAssertFalse(state.workQuickCaptureFocused)
+
+        // Toggling Goal / Worktree chips while submitting is also blocked so retry operationId is preserved.
+        controller.handle(action: .workSurfaceAction(.toggleQuickCaptureStartGoal))
+        controller.handle(action: .workSurfaceAction(.toggleQuickCaptureWorktree))
+        XCTAssertFalse(state.workQuickCaptureStartGoal)
+        XCTAssertFalse(state.workQuickCaptureCreateWorktree)
+        XCTAssertEqual(state.pendingQuickCaptureOperationId, "op-stable-retry-123")
+    }
 }
