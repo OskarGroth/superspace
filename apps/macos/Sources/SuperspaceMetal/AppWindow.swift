@@ -6941,6 +6941,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         voiceModeDecisionTargetAtSpeechStart = nil
 
+        // Safe read-only Ari Work Brief voice navigation ("show me the first one", "open the diff", "back to work").
+        // HARD SECURITY INVARIANT: Strictly read-only UI navigation — NEVER approves, lands, launches, or mutates state.
+        if state.voiceModeActive, controller.handleAriWorkVoiceNavigation(trimmed) != nil {
+            voiceOutput.stop(fadeMs: 20)
+            if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
+                scheduleVoiceModeAutoResume(delay: 0.25)
+            }
+            requestRender()
+            return
+        }
+
         // Safe Voice Pulse hands-free navigation/triage commands ("brief me", "show proof", "snooze", "open thread").
         // HARD SECURITY INVARIANT: Voice Pulse commands NEVER approve, deny, or resolve runtime approvals or decisions.
         if state.voiceModeActive, let pulseCmd = VoicePulseCommand.parse(trimmed) {

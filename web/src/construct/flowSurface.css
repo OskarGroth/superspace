@@ -325,6 +325,14 @@
   overflow-wrap: anywhere;
 }
 
+.flow-brief-ordinal {
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
 .flow-brief-row-summary {
   font-size: 12.5px;
   line-height: 1.4;
