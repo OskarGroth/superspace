@@ -1626,6 +1626,8 @@ export interface FlowWorkBlockingDependency {
   id: string;
   title: string;
   status: WorkStatus;
+  /** True when the unmet dependency is archived (still blocks completion on host; non-navigable in UI). */
+  archived?: boolean;
 }
 
 /** Single-owner Work Ledger projection enriched with live runtime truth, Goal verification, and typed proofs. */
@@ -1751,6 +1753,8 @@ export interface FlowDigest {
   reviewWorkCount?: number;
   verifiedWorkCount?: number;
   blockedWorkCount?: number;
+  needsYouWorkCount?: number;
+  stuckWorkCount?: number;
   runningWorkCount?: number;
   /** Exact unlinked/unrepresented counts so mixed tracked + unlinked flows never mask outstanding work. */
   unlinkedReadyCount?: number;

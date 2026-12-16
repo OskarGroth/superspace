@@ -68,6 +68,7 @@ interface BoundLandPreview {
 
 function statusPillLabel(item: FlowWorkItem, now: number): string {
   if (isNeedsYouWorkItem(item)) return 'Needs you';
+  if (item.snoozedUntil !== undefined && item.snoozedUntil > now) return 'Snoozed';
   if (isStuckWorkItem(item, now)) return 'Stuck';
   switch (item.derivedState) {
     case 'needs_you':
@@ -597,13 +598,15 @@ export function WorkDetail(props: WorkDetailProps) {
             class={[
               itemIsNeedsYou()
                 ? 'flow-runtime-dot'
-                : itemIsStuck()
-                  ? 'flow-stuck-dot'
-                  : props.item.verified
-                    ? 'flow-emerald-dot'
-                    : props.item.derivedState === 'working'
-                      ? 'flow-working-dot'
-                      : 'flow-monochrome-dot',
+                : isSnoozed()
+                  ? 'flow-monochrome-dot'
+                  : itemIsStuck()
+                    ? 'flow-stuck-dot'
+                    : props.item.verified
+                      ? 'flow-emerald-dot'
+                      : props.item.derivedState === 'working'
+                        ? 'flow-working-dot'
+                        : 'flow-monochrome-dot',
             ]}
             aria-hidden="true"
           />
@@ -611,7 +614,8 @@ export function WorkDetail(props: WorkDetailProps) {
             class={[
               'flow-pill',
               {
-                'is-verified': props.item.verified === true && !itemIsNeedsYou() && !itemIsStuck(),
+                'is-verified':
+                  props.item.verified === true && !itemIsNeedsYou() && !itemIsStuck() && !isSnoozed(),
                 'is-warn': itemIsNeedsYou(),
                 'is-stuck': itemIsStuck(),
               },
@@ -961,13 +965,38 @@ export function WorkDetail(props: WorkDetailProps) {
 
       {/* Section 2: Blockers / Decisions / Stuck */}
       <Show when={actions().showBlockersSection}>
-        <section class="work-detail-section" aria-label={itemIsStuck() ? 'Stuck details' : 'Blockers and decisions'}>
+        <section
+          class="work-detail-section"
+          aria-label={
+            itemIsNeedsYou()
+              ? 'Blockers and decisions'
+              : itemIsStuck()
+                ? 'Stuck details'
+                : isSnoozed()
+                  ? 'Snoozed details'
+                  : 'Blockers and decisions'
+          }
+        >
           <div class="work-section-head">
             <span
-              class={[itemIsNeedsYou() ? 'flow-runtime-dot' : itemIsStuck() ? 'flow-stuck-dot' : 'flow-runtime-dot']}
+              class={[
+                itemIsNeedsYou()
+                  ? 'flow-runtime-dot'
+                  : itemIsStuck()
+                    ? 'flow-stuck-dot'
+                    : 'flow-monochrome-dot',
+              ]}
               aria-hidden="true"
             />
-            <h3 class="work-section-title">{itemIsStuck() ? 'Stuck' : 'Blockers & decisions'}</h3>
+            <h3 class="work-section-title">
+              {itemIsNeedsYou()
+                ? 'Blockers & decisions'
+                : itemIsStuck()
+                  ? 'Stuck'
+                  : isSnoozed()
+                    ? 'Snoozed'
+                    : 'Blockers & decisions'}
+            </h3>
           </div>
 
           <div class="work-blocker-card">
@@ -1008,13 +1037,22 @@ export function WorkDetail(props: WorkDetailProps) {
                 <div class="work-waiting-on-links">
                   <For each={blockingDeps()} keyed={(dep) => dep.id}>
                     {(dep) => (
-                      <button
-                        type="button"
-                        class="work-waiting-on-link"
-                        onClick={() => props.onSelectWork(dep().id)}
+                      <Show
+                        when={!dep().archived}
+                        fallback={
+                          <span class="work-waiting-on-link is-archived">
+                            ↳ {dep().title} (archived)
+                          </span>
+                        }
                       >
-                        ↳ {dep().title}
-                      </button>
+                        <button
+                          type="button"
+                          class="work-waiting-on-link"
+                          onClick={() => props.onSelectWork(dep().id)}
+                        >
+                          ↳ {dep().title}
+                        </button>
+                      </Show>
                     )}
                   </For>
                 </div>

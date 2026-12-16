@@ -247,6 +247,16 @@ export function applyOptimisticWorkOverrides(
   const keys = Object.keys(overrides);
   if (keys.length === 0) return items as FlowWorkItem[];
 
+  const optimisticallyDoneIds = new Set<string>();
+  const optimisticallyArchivedIds = new Set<string>();
+  for (const [id, ov] of Object.entries(overrides)) {
+    if (ov.status === 'done') {
+      optimisticallyDoneIds.add(id);
+    } else if (ov.archived) {
+      optimisticallyArchivedIds.add(id);
+    }
+  }
+
   const mapItems = (list: readonly FlowWorkItem[]): FlowWorkItem[] => {
     const out: FlowWorkItem[] = [];
     for (const item of list) {
@@ -265,14 +275,47 @@ export function applyOptimisticWorkOverrides(
         mappedSubs.length !== item.subItems.length ||
         mappedSubs.some((sub, idx) => sub !== item.subItems[idx]);
 
-      if (!ov && !subChanged) {
+      const nextStatus = ov?.status ?? item.status;
+      const nextDerived = ov?.derivedState ?? item.derivedState;
+      const becameTerminal = nextStatus === 'done' || nextStatus === 'canceled';
+
+      // Reconcile `blockingDependencies` against optimistic blocker transitions:
+      // - Optimistically `done` blockers are satisfied and removed immediately.
+      // - Optimistically archived non-done blockers remain blocking (matching `server/work.ts`)
+      //   but are labeled `archived: true` so UI renders them as non-clickable.
+      let nextDeps = item.blockingDependencies;
+      let depsChanged = false;
+      if (!becameTerminal && item.blockingDependencies && item.blockingDependencies.length > 0) {
+        const updatedDeps: typeof item.blockingDependencies = [];
+        for (const dep of item.blockingDependencies) {
+          if (optimisticallyDoneIds.has(dep.id)) {
+            depsChanged = true;
+            continue;
+          }
+          const depOv = overrides[dep.id];
+          const nextDepStatus = depOv?.status ?? dep.status;
+          const nextDepArchived = optimisticallyArchivedIds.has(dep.id) ? true : dep.archived;
+          if (nextDepStatus !== dep.status || nextDepArchived !== dep.archived) {
+            depsChanged = true;
+            updatedDeps.push({
+              ...dep,
+              status: nextDepStatus,
+              ...(nextDepArchived ? { archived: true } : {}),
+            });
+          } else {
+            updatedDeps.push(dep);
+          }
+        }
+        if (depsChanged) {
+          nextDeps = updatedDeps.length > 0 ? updatedDeps : undefined;
+        }
+      }
+
+      if (!ov && !subChanged && !depsChanged) {
         out.push(item);
         continue;
       }
 
-      const nextStatus = ov?.status ?? item.status;
-      const nextDerived = ov?.derivedState ?? item.derivedState;
-      const becameTerminal = nextStatus === 'done' || nextStatus === 'canceled';
       const nextWorking = becameTerminal ? false : item.working;
       const nextSnoozedUntil =
         ov?.snoozedUntil !== undefined
@@ -281,6 +324,44 @@ export function applyOptimisticWorkOverrides(
             : undefined
           : item.snoozedUntil;
       const clearStuck = becameTerminal || (ov?.snoozedUntil !== undefined && ov.snoozedUntil > 0);
+
+      let nextStuck = item.stuck;
+      let nextStuckReason = item.stuckReason;
+      if (clearStuck) {
+        nextStuck = undefined;
+        nextStuckReason = undefined;
+      } else if (depsChanged) {
+        const hasDeps = (nextDeps?.length ?? 0) > 0;
+        const hasOtherStuckCause =
+          nextStatus === 'blocked' ||
+          nextDerived === 'blocked' ||
+          item.stale === true ||
+          item.goalStatus === 'exhausted' ||
+          item.goalCheckPassed === false ||
+          item.goalAuditVerdict === 'changes_required';
+        const stillStuck = hasDeps || hasOtherStuckCause;
+        if (!stillStuck) {
+          nextStuck = undefined;
+          nextStuckReason = undefined;
+        } else {
+          nextStuck = true;
+          if (item.goalCheckPassed === false) {
+            nextStuckReason = 'Check failed';
+          } else if (item.goalAuditVerdict === 'changes_required') {
+            nextStuckReason = 'Audit requested changes';
+          } else if (item.goalStatus === 'exhausted') {
+            nextStuckReason = 'Turn budget exhausted';
+          } else if (hasDeps) {
+            nextStuckReason = 'Blocked by dependency';
+          } else if (item.stale === true) {
+            nextStuckReason = 'Session stalled';
+          } else if (item.blockedNote?.trim()) {
+            nextStuckReason = item.blockedNote.trim().slice(0, 72);
+          } else if (item.stuckReason === 'Blocked by dependency') {
+            nextStuckReason = undefined;
+          }
+        }
+      }
 
       out.push({
         ...item,
@@ -294,8 +375,11 @@ export function applyOptimisticWorkOverrides(
               activeWorkerCount: undefined,
               blockingDependencies: undefined,
             }
-          : {}),
-        ...(clearStuck ? { stuck: undefined, stuckReason: undefined } : {}),
+          : depsChanged
+            ? { blockingDependencies: nextDeps }
+            : {}),
+        stuck: nextStuck,
+        stuckReason: nextStuckReason,
         snoozedUntil: nextSnoozedUntil,
         subItems: subChanged ? mappedSubs : item.subItems,
       });
@@ -425,10 +509,17 @@ function filterWorkTree(items: readonly FlowWorkItem[], showDone: boolean): Flow
   return out;
 }
 
-/** True when a work item is quietly running in the background (working, zero runtime needs-you, not stuck, non-terminal). */
+/** True when a work item is quietly running in the background (working, zero runtime needs-you, not stuck, non-terminal, and no visible child needs attention). */
 export function isBackgroundRunningWork(item: FlowWorkItem, now = Date.now()): boolean {
   if (isTerminalWorkStatus(item) || item.archivedAt != null) return false;
   if (isNeedsYouWorkItem(item) || isStuckWorkItem(item, now)) return false;
+  if (
+    item.subItems.some(
+      (sub) => sub.archivedAt == null && (isNeedsYouWorkItem(sub) || isStuckWorkItem(sub, now)),
+    )
+  ) {
+    return false;
+  }
   return item.derivedState === 'working';
 }
 
@@ -542,18 +633,32 @@ function buildProjectAltitudeMap(items: readonly FlowWorkItem[], now: number): M
   };
 
   for (const item of items) {
-    if (item.archivedAt != null || item.status === 'canceled') continue;
+    const validSubs = item.subItems.filter((sub) => sub.archivedAt == null && sub.status !== 'canceled');
+    if (item.archivedAt != null || item.status === 'canceled') {
+      // Canceled or archived parents hide themselves while promoting still-open children into
+      // top-level project visibility — include those promoted children in project rollups!
+      for (const sub of validSubs) {
+        const subEntry = ensure(sub.projectName || item.projectName);
+        recordPresenceAndExceptions(subEntry, sub);
+        if (!subEntry.countedLeafIds.has(sub.id)) {
+          subEntry.countedLeafIds.add(sub.id);
+          subEntry.totalCount += 1;
+          if (sub.status === 'done') subEntry.doneCount += 1;
+        }
+      }
+      continue;
+    }
     const entry = ensure(item.projectName);
     recordPresenceAndExceptions(entry, item);
 
-    const validSubs = item.subItems.filter((sub) => sub.archivedAt == null && sub.status !== 'canceled');
     if (validSubs.length > 0) {
       for (const sub of validSubs) {
-        recordPresenceAndExceptions(entry, sub);
-        if (!entry.countedLeafIds.has(sub.id)) {
-          entry.countedLeafIds.add(sub.id);
-          entry.totalCount += 1;
-          if (sub.status === 'done') entry.doneCount += 1;
+        const subEntry = ensure(sub.projectName || item.projectName);
+        recordPresenceAndExceptions(subEntry, sub);
+        if (!subEntry.countedLeafIds.has(sub.id)) {
+          subEntry.countedLeafIds.add(sub.id);
+          subEntry.totalCount += 1;
+          if (sub.status === 'done') subEntry.doneCount += 1;
         }
       }
     } else if (!entry.countedLeafIds.has(item.id)) {

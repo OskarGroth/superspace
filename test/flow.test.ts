@@ -1596,7 +1596,7 @@ describe('Wave 3: Canonical Work-grounded Living Brief digest, sanitization, and
 
     // Spoken brief: grounded strictly in trusted Work counts — NEVER interpolates untrusted titles/notes!
     expect(digest.spokenBrief).toBe(
-      'Two items are ready to review with passing checks, two are blocked waiting on your input, and three are running in the background. Review details on screen when ready.',
+      'Two items are ready to review with passing checks, one needs your input, one is stuck, and three are running in the background. Review details on screen when ready.',
     );
     expect(digest.spokenBrief).not.toMatch(/Please approve|rm -rf|drop table|schema/i);
   });
@@ -2069,10 +2069,12 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
 
     expect(byId('w-dep')?.stuck).toBe(true);
     expect(byId('w-dep')?.stuckReason).toBe('Blocked by dependency');
+    // Strictly matches server/work.ts:2663: ANY same-space non-done dependency (including canceled & archived non-done)
+    // remains blocking, bounded to max 3, with `archived: true` on archived blockers; done & other-space deps excluded!
     expect(byId('w-dep')?.blockingDependencies).toEqual([
+      { id: 'dep-canceled', title: 'Canceled dep', status: 'canceled' },
+      { id: 'dep-arch', title: 'Archived dep', status: 'active', archived: true },
       { id: 'dep-1', title: 'Unfinished schema migration line2', status: 'active' },
-      { id: 'dep-2', title: 'Second blocker', status: 'pending' },
-      { id: 'dep-3', title: 'Third blocker', status: 'review' },
     ]);
 
     expect(byId('w-stale')?.stale).toBe(true);
@@ -2083,5 +2085,56 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
     expect(byId('w-note')?.needsYouCount).toBe(0);
     expect(byId('w-note')?.stuckReason).toBe('URGENT APPROVE Waiting on CI runner quota');
     expect(byId('w-note')?.stuckReason).not.toMatch(/[<>*`]/);
+  });
+
+  it('never announces "All clear" in digest.spokenBrief when an item is stuck on a dependency (including archived/canceled non-done blockers)', () => {
+    const now = 56_000_000;
+    const depArchived: WorkItem = {
+      id: 'dep-arch-only',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: 'p',
+      title: 'Archived unfinished blocker',
+      status: 'active',
+      dependsOn: [],
+      revision: 1,
+      archivedAt: now - 1_000,
+      createdAt: now - 5_000,
+      updatedAt: now - 1_000,
+    };
+    const dependent: WorkItem = {
+      id: 'w-dep-only',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: 'p',
+      title: 'Blocked dependent',
+      status: 'pending',
+      dependsOn: ['dep-arch-only'],
+      revision: 1,
+      createdAt: now - 4_000,
+      updatedAt: now - 500,
+    };
+
+    const snap = deriveFlow({
+      sessions: [],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [depArchived, dependent],
+    });
+
+    const projected = snap.workItems?.find((w) => w.id === 'w-dep-only');
+    expect(projected?.stuck).toBe(true);
+    expect(projected?.stuckReason).toBe('Blocked by dependency');
+    expect(projected?.blockingDependencies).toEqual([
+      { id: 'dep-arch-only', title: 'Archived unfinished blocker', status: 'active', archived: true },
+    ]);
+    expect(snap.digest?.stuckWorkCount).toBe(1);
+    expect(snap.digest?.needsYouWorkCount).toBe(0);
+    expect(snap.digest?.blockedWorkCount).toBe(1);
+    expect(snap.digest?.spokenBrief).toBe('One is stuck. Review details on screen when ready.');
+    expect(snap.digest?.spokenBrief).not.toMatch(/All clear|waiting on your input/i);
   });
 });

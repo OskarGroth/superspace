@@ -88,6 +88,7 @@ function WorkRow(props: WorkRowProps) {
   const signal = createMemo(() => trailingWorkSignal(props.item, props.now));
   const glyphState = createMemo(() => {
     if (isNeedsYouWorkItem(props.item)) return 'needs_you';
+    if (props.item.snoozedUntil !== undefined && props.item.snoozedUntil > props.now) return 'snoozed';
     if (isStuckWorkItem(props.item, props.now)) return 'stuck';
     return props.item.derivedState;
   });
@@ -177,16 +178,28 @@ function WorkRow(props: WorkRowProps) {
       </button>
       <Show when={firstBlockingDep()}>
         {(dep) => (
-          <button
-            type="button"
-            class={['work-dep-whisper', { 'is-sub': props.nested }]}
-            onClick={() => props.onSelect(dep().id)}
+          <Show
+            when={!dep().archived}
+            fallback={
+              <div class={['work-dep-whisper', 'is-archived', { 'is-sub': props.nested }]}>
+                <span class="work-dep-whisper-text">
+                  ↳ Waiting on: {dep().title} (archived)
+                  {extraBlockingCount() > 0 ? ` +${extraBlockingCount()} more` : ''}
+                </span>
+              </div>
+            }
           >
-            <span class="work-dep-whisper-text">
-              ↳ Waiting on: {dep().title}
-              {extraBlockingCount() > 0 ? ` +${extraBlockingCount()} more` : ''}
-            </span>
-          </button>
+            <button
+              type="button"
+              class={['work-dep-whisper', { 'is-sub': props.nested }]}
+              onClick={() => props.onSelect(dep().id)}
+            >
+              <span class="work-dep-whisper-text">
+                ↳ Waiting on: {dep().title}
+                {extraBlockingCount() > 0 ? ` +${extraBlockingCount()} more` : ''}
+              </span>
+            </button>
+          </Show>
         )}
       </Show>
     </div>

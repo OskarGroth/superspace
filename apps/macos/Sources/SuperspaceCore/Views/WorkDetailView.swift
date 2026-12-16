@@ -67,11 +67,13 @@ public enum WorkDetailView {
             || !item.links.isEmpty
     }
 
-    public static func statusLabel(for item: FlowWorkItemModel) -> String {
+    public static func statusLabel(for item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> String {
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
+        let nowMs = referenceNowMs ?? Date().timeIntervalSince1970 * 1000.0
         if WorkspaceState.isNeedsYouWorkItem(item) { return "Needs you" }
-        if WorkspaceState.isStuckWorkItem(item) { return "Stuck" }
+        if let until = item.snoozedUntil, until > nowMs { return "Snoozed" }
+        if WorkspaceState.isStuckWorkItem(item, referenceNowMs: nowMs) { return "Stuck" }
         if ds == "done" || st == "done" { return "Done" }
         if ds == "canceled" || st == "canceled" { return "Canceled" }
         if ds == "review" || item.hasUnlandedWorktree == true || (item.verified == true && !item.working) {
@@ -212,9 +214,13 @@ public enum WorkDetailView {
         )
         appendHit(backRect, action: .workSurfaceAction(.closeWorkDetail), label: "Back to Work list")
 
-        // Right-aligned status badge + canonical project name (monochrome; amber strictly for blocked/needs_you)
-        let glyphSpec = WorkSurfaceView.statusGlyph(for: item)
-        let stLabel = statusLabel(for: item)
+        // Right-aligned status badge + canonical project name (monochrome; amber strictly for needs_you, coral for stuck)
+        let referenceNowMs: Double = {
+            if let gen = state.effectiveFlowSnapshot?.generatedAt, gen > 0 { return gen }
+            return Date().timeIntervalSince1970 * 1000.0
+        }()
+        let glyphSpec = WorkSurfaceView.statusGlyph(for: item, referenceNowMs: referenceNowMs)
+        let stLabel = statusLabel(for: item, referenceNowMs: referenceNowMs)
         let proj = item.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
         let rightMeta = proj.isEmpty ? stLabel : "\(stLabel) · \(proj)"
         let metaFontPt: CGFloat = compact ? 12.2 : 11.8
@@ -648,6 +654,7 @@ public enum WorkDetailView {
                 ctx: ctx,
                 state: state,
                 item: item,
+                referenceNowMs: referenceNowMs,
                 isCompactPhone: compact,
                 x: x,
                 y: drawY(cursorY),
@@ -1177,6 +1184,7 @@ public enum WorkDetailView {
         ctx: RenderContext,
         state: WorkspaceState,
         item: FlowWorkItemModel,
+        referenceNowMs: Double,
         isCompactPhone: Bool,
         x: Float,
         y: Float,
@@ -1198,8 +1206,9 @@ public enum WorkDetailView {
         }
 
         let isNeedsYou = WorkspaceState.isNeedsYouWorkItem(item)
-        let isStuck = !isNeedsYou && WorkspaceState.isStuckWorkItem(item)
-        let sectionTitle = isStuck ? "Stuck" : "Waiting on you"
+        let isSnoozed = !isNeedsYou && (item.snoozedUntil.map { $0 > referenceNowMs } ?? false)
+        let isStuck = !isNeedsYou && !isSnoozed && WorkspaceState.isStuckWorkItem(item, referenceNowMs: referenceNowMs)
+        let sectionTitle = isNeedsYou ? "Waiting on you" : (isStuck ? "Stuck" : (isSnoozed ? "Snoozed" : "Paused"))
         UIPrimitives.drawFieldLabel(ctx: ctx, text: sectionTitle, x: x, y: cy, opacity: alpha * 0.92, clipPx: clipPx)
         cy += 22
 
@@ -1286,8 +1295,10 @@ public enum WorkDetailView {
         let cardH: Float = 24 + Float(max(1, lines.count)) * 18.0 + depSectionH + actionsTotalH
         UIPrimitives.drawSettingsGroup(ctx: ctx, x: x, y: cy, w: width, h: cardH, radius: 12, opacity: alpha, clipPx: clipPx)
 
-        // Semantic dot: amber for human needs_you, muted coral for agent stuck
-        let beaconDotColor = isStuck ? WorkSurfaceView.stuckCoralColor(pal: pal) : pal.warnAmber
+        // Semantic dot: amber strictly for human needs_you, muted coral strictly for agent stuck, calm monochrome for snoozed/paused
+        let beaconDotColor: SIMD4<Float> = isNeedsYou
+            ? pal.warnAmber
+            : (isStuck ? WorkSurfaceView.stuckCoralColor(pal: pal) : pal.textMuted)
         ctx.addSolidRect(
             x: x + padX, y: cy + 17.5, w: 6.5, h: 6.5,
             radius: 3.25, fill: beaconDotColor,
@@ -1307,14 +1318,15 @@ public enum WorkDetailView {
                 y: ty,
                 role: .medium,
                 sizePt: 11.2,
-                color: pal.textMuted,
-                opacity: alpha * 0.85,
+                color: WorkSurfaceView.quietReadableInk(pal: pal),
+                opacity: alpha,
                 clipPx: clipPx
             )
             ty += 18
             for dep in blockingDeps {
+                let isArchivedDep = (dep.archived == true)
                 let dRect = CGRect(x: CGFloat(x + padX), y: CGFloat(ty), width: CGFloat(innerW), height: CGFloat(depRowH))
-                let hovered = !isCompactPhone && (state.hoverPointPt.map { dRect.contains($0) } ?? false)
+                let hovered = !isArchivedDep && !isCompactPhone && (state.hoverPointPt.map { dRect.contains($0) } ?? false)
                 let rowFill = mixColor(
                     SIMD4<Float>(1, 1, 1, hovered ? 0.075 : 0.040),
                     SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.070 : 0.036),
@@ -1328,9 +1340,10 @@ public enum WorkDetailView {
                     opacity: alpha, clipPx: clipPx
                 )
                 let dFontPt: CGFloat = isCompactPhone ? 12.6 : 11.8
+                let depDisplay = isArchivedDep ? "↳ \(dep.title) (archived)" : "↳ \(dep.title)"
                 let fitDep = atlas.truncateSingleLine(
-                    text: "↳ \(dep.title)",
-                    role: .medium,
+                    text: depDisplay,
+                    role: isArchivedDep ? .regular : .medium,
                     sizePt: dFontPt,
                     maxWidthPt: CGFloat(max(40, innerW - 20))
                 )
@@ -1338,17 +1351,19 @@ public enum WorkDetailView {
                     fitDep,
                     x: x + padX + 10,
                     y: visualY + (visualH - Float(dFontPt) * 1.2) * 0.5,
-                    role: .medium,
+                    role: isArchivedDep ? .regular : .medium,
                     sizePt: dFontPt,
-                    color: pal.textPrimary,
-                    opacity: alpha * 0.92,
+                    color: isArchivedDep ? WorkSurfaceView.quietReadableInk(pal: pal) : pal.textPrimary,
+                    opacity: isArchivedDep ? alpha : alpha * 0.92,
                     clipPx: clipPx
                 )
-                appendHit(
-                    dRect,
-                    action: .workSurfaceAction(.openWorkDetail(dep.id)),
-                    label: "Open blocking work item \(dep.title)"
-                )
+                if !isArchivedDep {
+                    appendHit(
+                        dRect,
+                        action: .workSurfaceAction(.openWorkDetail(dep.id)),
+                        label: "Open blocking work item \(dep.title)"
+                    )
+                }
                 ty += depRowH
             }
         }

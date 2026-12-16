@@ -2178,4 +2178,293 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
             XCTAssertEqual(tex?.height, 1800)
         }
     }
+
+    func testPR52AuditRegressionsAllNineFindings() throws {
+        let now: Double = 1_760_000_500_000
+
+        // P1 #1: Archived non-done dependency decodes `archived: true`, stays blocking, and is non-clickable in WorkSurfaceView & WorkDetailView
+        let archivedDepJSON = """
+        {
+          "id": "w-dep-arch-target",
+          "spaceId": "default",
+          "projectName": "Superspace",
+          "title": "Blocked by archived dep",
+          "status": "pending",
+          "derivedState": "pending",
+          "stuck": true,
+          "stuckReason": "Blocked by dependency",
+          "blockingDependencies": [
+            { "id": "w-arch-blocker", "title": "Archived schema work", "status": "active", "archived": true }
+          ],
+          "proofs": [],
+          "dependsOn": ["w-arch-blocker"],
+          "revision": 1,
+          "createdAt": 1760000000000,
+          "updatedAt": 1760000100000,
+          "subItems": [],
+          "links": []
+        }
+        """
+        let decodedArchItem = try JSONDecoder().decode(FlowWorkItemModel.self, from: Data(archivedDepJSON.utf8))
+        XCTAssertEqual(decodedArchItem.blockingDependencies?.first?.archived, true)
+
+        let hostURL = URL(string: "http://127.0.0.1:4317")!
+        let surfaceState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        surfaceState.flowSnapshot = FlowSnapshotModel(generatedAt: now, workItems: [decodedArchItem])
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        WorkSurfaceView.render(
+            ctx: ctx,
+            state: surfaceState,
+            snapshot: surfaceState.flowSnapshot!,
+            x: 24,
+            bodyTopY: 40,
+            bodyH: 620,
+            width: 872,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 1840, 1400),
+            hitClipRect: CGRect(x: 0, y: 0, width: 920, height: 700),
+            canHit: true
+        )
+        XCTAssertFalse(
+            ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.openWorkDetail("w-arch-blocker")) }),
+            "Archived blocking dependency must NOT emit a clickable openWorkDetail hit target in WorkSurfaceView"
+        )
+        ctx.hitRegions.removeAll()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        WorkDetailView.render(
+            ctx: ctx,
+            state: surfaceState,
+            item: decodedArchItem,
+            x: 24,
+            bodyTopY: 40,
+            width: 872,
+            scrollOffset: 0,
+            startCursorY: 0,
+            alpha: 1.0,
+            clipPx: SIMD4<Float>(0, 0, 1840, 1400),
+            hitClipRect: CGRect(x: 0, y: 0, width: 920, height: 700),
+            canHit: true
+        )
+        XCTAssertFalse(
+            ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.openWorkDetail("w-arch-blocker")) }),
+            "Archived blocking dependency must NOT emit a clickable openWorkDetail hit target in WorkDetailView"
+        )
+
+        // P1 #2: Jumping to a dependency in a collapsed project expands it & closing Detail reconciles selection;
+        // keyboard H / Space / Return NEVER targets a hidden item in a collapsed project!
+        let ctrlState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let ctrl = WorkspaceController(state: ctrlState)
+        ctrl.state.companionSlots = [.flow]
+        ctrl.state.flowDisplayMode = .work
+        ctrl.state.workGroupingMode = .project
+        let itemInA = FlowWorkItemModel(
+            id: "w-proj-a",
+            spaceId: "default",
+            projectName: "ProjectA",
+            title: "Task in A",
+            status: "active",
+            derivedState: "active",
+            revision: 1,
+            updatedAt: now - 100
+        )
+        let itemInB = FlowWorkItemModel(
+            id: "w-proj-b",
+            spaceId: "default",
+            projectName: "ProjectB",
+            title: "Hidden dep in B",
+            status: "active",
+            derivedState: "active",
+            sessionId: "s-b",
+            proofs: [FlowWorkProofModel(kind: "diffs", label: "Diffs", sessionId: "s-b")],
+            revision: 2,
+            updatedAt: now - 200
+        )
+        ctrl.state.flowSnapshot = FlowSnapshotModel(generatedAt: now, workItems: [itemInA, itemInB])
+        ctrl.state.collapsedWorkProjectNames = ["ProjectB"]
+        XCTAssertEqual(ctrl.state.navigableWorkIds(in: ctrl.state.flowSnapshot!), ["w-proj-a"])
+
+        // Jump to dependency inside collapsed ProjectB -> expands ProjectB cleanly
+        ctrl.openWorkDetail(workId: "w-proj-b")
+        XCTAssertFalse(ctrl.state.collapsedWorkProjectNames.contains("ProjectB"))
+        ctrl.closeWorkDetail()
+        XCTAssertEqual(ctrl.state.selectedWorkId, "w-proj-b")
+
+        // Force a hidden selection (collapsed project) and confirm H / Space / Return do NOT fire on invisible item!
+        ctrl.state.collapsedWorkProjectNames = ["ProjectB"]
+        ctrl.state.selectedWorkId = "w-proj-b"
+        XCTAssertTrue(ctrl.handleFlowKeyCommand(.snooze))
+        XCTAssertNil(ctrl.state.optimisticWorkOverridesById["w-proj-b"], "Pressing H must NEVER snooze a hidden work item")
+        XCTAssertTrue(ctrl.handleFlowKeyCommand(.openThread))
+        XCTAssertNil(ctrl.state.activeWorkDetailId, "Pressing Return must NEVER open Detail for a hidden work item")
+        XCTAssertTrue(ctrl.handleFlowKeyCommand(.peekProof))
+        XCTAssertNil(ctrl.state.flowPeekedSlotKind, "Pressing Space must NEVER peek proof for a hidden work item")
+
+        // P1 #3 & P2 #8: Working parent with a stuck child MUST stay in foreground (not collapsed into runningItems),
+        // and Running in background count matches layout.runningItems.count (never inflated by snapshot.runningWorkCount!)
+        let parentRunningWithStuckChild = FlowWorkItemModel(
+            id: "w-parent-run",
+            spaceId: "default",
+            projectName: "Superspace",
+            title: "Working parent with stuck child",
+            status: "active",
+            derivedState: "working",
+            working: true,
+            subItems: [
+                FlowWorkItemModel(
+                    id: "w-child-stuck",
+                    spaceId: "default",
+                    projectName: "Superspace",
+                    parentId: "w-parent-run",
+                    title: "Stuck child",
+                    status: "blocked",
+                    derivedState: "blocked",
+                    stuck: true,
+                    stuckReason: "Check failed"
+                )
+            ]
+        )
+        let quietBgItem = FlowWorkItemModel(
+            id: "w-bg-only",
+            spaceId: "default",
+            projectName: "Superspace",
+            title: "Quiet background worker",
+            status: "active",
+            derivedState: "working",
+            working: true
+        )
+        let bgState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        bgState.workGroupingMode = .status
+        let bgSnap = FlowSnapshotModel(
+            generatedAt: now,
+            workItems: [parentRunningWithStuckChild, quietBgItem],
+            runningWorkCount: 5
+        )
+        let bgLayout = bgState.buildWorkProjectionLayout(in: bgSnap)
+        XCTAssertEqual(bgLayout.runningItems.map(\.id), ["w-bg-only"])
+        XCTAssertTrue(bgLayout.groups.flatMap(\.items).contains(where: { $0.id == "w-parent-run" }))
+
+        // P2 #4: Snoozed blocker shows neutral "Snoozed" (never coral "Stuck" or amber "Waiting on you")
+        let snoozedBlocker = FlowWorkItemModel(
+            id: "w-snoozed-blk",
+            spaceId: "default",
+            projectName: "Superspace",
+            title: "Snoozed blocked work",
+            status: "blocked",
+            derivedState: "blocked",
+            snoozedUntil: now + 600_000
+        )
+        let snoozedGlyph = WorkSurfaceView.statusGlyph(for: snoozedBlocker, referenceNowMs: now)
+        XCTAssertFalse(snoozedGlyph.isAmber)
+        XCTAssertFalse(snoozedGlyph.isStuckCoral)
+        XCTAssertTrue(snoozedGlyph.isMuted)
+        XCTAssertEqual(WorkDetailView.statusLabel(for: snoozedBlocker, referenceNowMs: now), "Snoozed")
+
+        // P2 #6: Promoted open blocked child of a canceled parent MUST be counted in Project Altitude rollup & stuckCount
+        let canceledParent = FlowWorkItemModel(
+            id: "w-canceled-parent",
+            spaceId: "default",
+            projectName: "Alpha",
+            title: "Canceled parent",
+            status: "canceled",
+            derivedState: "canceled",
+            subItems: [
+                FlowWorkItemModel(
+                    id: "w-promoted-child",
+                    spaceId: "default",
+                    projectName: "Alpha",
+                    parentId: "w-canceled-parent",
+                    title: "Promoted stuck child",
+                    status: "blocked",
+                    derivedState: "blocked",
+                    stuck: true,
+                    stuckReason: "Check failed"
+                )
+            ]
+        )
+        let doneAlpha = FlowWorkItemModel(
+            id: "w-alpha-done",
+            spaceId: "default",
+            projectName: "Alpha",
+            title: "Done alpha task",
+            status: "done",
+            derivedState: "done"
+        )
+        let projState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        projState.workGroupingMode = .project
+        let projSnap = FlowSnapshotModel(generatedAt: now, workItems: [canceledParent, doneAlpha])
+        let projLayout = projState.buildWorkProjectionLayout(in: projSnap)
+        let alphaGroup = projLayout.groups.first(where: { $0.title == "Alpha" })
+        XCTAssertEqual(alphaGroup?.projectAltitude?.doneCount, 1)
+        XCTAssertEqual(alphaGroup?.projectAltitude?.totalCount, 2)
+        XCTAssertEqual(alphaGroup?.projectAltitude?.stuckCount, 1)
+
+        // P2 #7: Optimistic blocker done removes it & clears stuck; optimistic archive marks it `archived: true`
+        let optState = WorkspaceState(hostURL: hostURL, demoMode: false)
+        let bDone = FlowWorkItemModel(id: "w-b1", spaceId: "default", projectName: "Superspace", title: "B1", status: "active", derivedState: "active")
+        let bArch = FlowWorkItemModel(id: "w-b2", spaceId: "default", projectName: "Superspace", title: "B2", status: "active", derivedState: "active")
+        let dDone = FlowWorkItemModel(
+            id: "w-d1",
+            spaceId: "default",
+            projectName: "Superspace",
+            title: "Dep on B1",
+            status: "pending",
+            derivedState: "pending",
+            stuck: true,
+            stuckReason: "Blocked by dependency",
+            blockingDependencies: [FlowWorkBlockingDependencyModel(id: "w-b1", title: "B1", status: "active")]
+        )
+        let dArch = FlowWorkItemModel(
+            id: "w-d2",
+            spaceId: "default",
+            projectName: "Superspace",
+            title: "Dep on B2",
+            status: "pending",
+            derivedState: "pending",
+            stuck: true,
+            stuckReason: "Blocked by dependency",
+            blockingDependencies: [FlowWorkBlockingDependencyModel(id: "w-b2", title: "B2", status: "active")]
+        )
+        optState.optimisticWorkOverridesById["w-b1"] = WorkspaceState.OptimisticWorkOverride(status: "done", derivedState: "done", snoozeUntilMs: nil, archived: false, baseRevision: 1, seq: 1)
+        optState.optimisticWorkOverridesById["w-b2"] = WorkspaceState.OptimisticWorkOverride(status: nil, derivedState: nil, snoozeUntilMs: nil, archived: true, baseRevision: 1, seq: 2)
+        let overlaid = optState.applyingOptimisticOverrides(to: [bDone, bArch, dDone, dArch])
+        let outD1 = overlaid.first(where: { $0.id == "w-d1" })
+        XCTAssertNil(outD1?.blockingDependencies)
+        XCTAssertNil(outD1?.stuck)
+        XCTAssertNil(outD1?.stuckReason)
+        let outD2 = overlaid.first(where: { $0.id == "w-d2" })
+        XCTAssertEqual(outD2?.stuck, true)
+        XCTAssertEqual(outD2?.blockingDependencies?.first?.archived, true)
+
+        // P2 #9: quietReadableInk achieves >= 4.5:1 WCAG AA contrast in BOTH Dark Obsidian and Light Opal
+        func linearChannel(_ c: Float) -> Float {
+            c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        func luminance(_ rgb: SIMD3<Float>) -> Float {
+            0.2126 * linearChannel(rgb.x) + 0.7152 * linearChannel(rgb.y) + 0.0722 * linearChannel(rgb.z)
+        }
+        func contrastRatio(fg: SIMD4<Float>, bg: SIMD3<Float>) -> Float {
+            let a = max(0, min(1, fg.w))
+            let blended = SIMD3<Float>(
+                fg.x * a + bg.x * (1 - a),
+                fg.y * a + bg.y * (1 - a),
+                fg.z * a + bg.z * (1 - a)
+            )
+            let l1 = luminance(blended)
+            let l2 = luminance(bg)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+        let darkQuiet = WorkSurfaceView.quietReadableInk(pal: ThemePalette.resolve(lightMode: 0))
+        let lightQuiet = WorkSurfaceView.quietReadableInk(pal: ThemePalette.resolve(lightMode: 1))
+        let darkBg = SIMD3<Float>(0.055, 0.055, 0.062)
+        let lightBg = SIMD3<Float>(0.955, 0.957, 0.965)
+        XCTAssertGreaterThanOrEqual(contrastRatio(fg: darkQuiet, bg: darkBg), 4.5, "Dark Obsidian quietReadableInk must meet WCAG AA >= 4.5:1")
+        XCTAssertGreaterThanOrEqual(contrastRatio(fg: lightQuiet, bg: lightBg), 4.5, "Light Opal quietReadableInk must meet WCAG AA >= 4.5:1")
+    }
 }

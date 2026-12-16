@@ -1561,6 +1561,12 @@
   background: var(--work-stuck);
 }
 
+.work-glyph.is-snoozed {
+  border-color: var(--muted);
+  background: transparent;
+  opacity: 0.72;
+}
+
 .work-glyph.is-working {
   border-color: var(--text-2);
   background: var(--text-2);
@@ -1692,6 +1698,15 @@
 .work-dep-whisper:hover {
   color: var(--text-2);
   background: rgb(255 255 255 / 0.03);
+}
+
+.work-dep-whisper.is-archived {
+  cursor: default;
+}
+
+.work-dep-whisper.is-archived:hover {
+  color: var(--muted);
+  background: transparent;
 }
 
 .work-dep-whisper-text {
@@ -2099,6 +2114,16 @@
 .work-waiting-on-link:hover {
   background: rgb(255 255 255 / 0.09);
   color: var(--text);
+}
+
+.work-waiting-on-link.is-archived {
+  color: var(--muted);
+  cursor: default;
+}
+
+.work-waiting-on-link.is-archived:hover {
+  background: rgb(255 255 255 / 0.05);
+  color: var(--muted);
 }
 
 .work-history-details {

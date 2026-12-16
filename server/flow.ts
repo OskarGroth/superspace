@@ -159,15 +159,19 @@ function primaryBriefProofKind(w: FlowWorkItem): FlowWorkProofKind | undefined {
 }
 
 function workBriefSummaryForStatus(w: FlowWorkItem): string {
-  if (w.derivedState === 'needs_you') return 'Waiting on your input';
+  if (w.derivedState === 'needs_you' || w.needsYouCount > 0 || w.goalStatus === 'needs_human') {
+    return 'Waiting on your input';
+  }
+  if (w.stuck) {
+    return w.stuckReason || 'Stuck';
+  }
   if (
     w.derivedState === 'blocked' ||
     w.status === 'blocked' ||
-    w.goalStatus === 'needs_human' ||
     w.goalStatus === 'exhausted' ||
     w.goalStatus === 'paused'
   ) {
-    return 'Blocked waiting on input';
+    return 'Stuck';
   }
   if (w.derivedState === 'working' || w.working) return 'Running in the background';
   if (w.derivedState === 'review' || w.status === 'review') {
@@ -1418,7 +1422,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const cleanOutcome = w.outcomeNote ? cleanText(w.outcomeNote, 280) || undefined : undefined;
     const cleanBlocked = w.blockedNote ? cleanText(w.blockedNote, 280) || undefined : undefined;
 
-    // Resolve unfinished same-space `dependsOn` items (max 3, sanitized single-line titles <= 80 chars).
+    // Resolve unmet same-space `dependsOn` items matching `server/work.ts` (`dep.status !== 'done'`,
+    // including canceled or archived non-done blockers; max 3, sanitized single-line titles <= 80 chars).
     const blockingDependencies: FlowWorkBlockingDependency[] = [];
     if (!isTerminalWork && Array.isArray(w.dependsOn) && w.dependsOn.length > 0) {
       const seenDeps = new Set<string>();
@@ -1426,12 +1431,13 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         if (!depId || depId === w.id || seenDeps.has(depId)) continue;
         seenDeps.add(depId);
         const dep = workById.get(depId);
-        if (!dep || dep.spaceId !== w.spaceId || dep.archivedAt != null) continue;
-        if (dep.status === 'done' || dep.status === 'canceled') continue;
+        if (!dep || dep.spaceId !== w.spaceId) continue;
+        if (dep.status === 'done') continue;
         blockingDependencies.push({
           id: dep.id,
           title: sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
           status: dep.status,
+          ...(dep.archivedAt != null ? { archived: true } : {}),
         });
         if (blockingDependencies.length >= 3) break;
       }
@@ -1586,6 +1592,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   let reviewWorkCount = 0;
   let verifiedWorkCount = 0;
   let blockedWorkCount = 0;
+  let needsYouWorkCount = 0;
+  let stuckWorkCount = 0;
   let digestRunningWorkCount = 0;
   const blockedWorkIds = new Set<string>();
   const representedWorkIds = new Set<string>();
@@ -1603,11 +1611,17 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const isSnoozed = w.snoozedUntil !== undefined && w.snoozedUntil > now;
     if (isSnoozed) continue;
 
-    const isWaitingGoal =
+    const isNeedsYou =
+      w.derivedState === 'needs_you' ||
+      w.needsYouCount > 0 ||
+      (w.status !== 'done' && w.goalStatus === 'needs_human');
+    const isStuckOrBlocked =
       w.status !== 'done' &&
-      (w.goalStatus === 'needs_human' || w.goalStatus === 'exhausted' || w.goalStatus === 'paused');
-    const isNeedsYou = w.derivedState === 'needs_you' || w.needsYouCount > 0;
-    const isBlocked = w.derivedState === 'blocked' || w.status === 'blocked' || isWaitingGoal;
+      (w.stuck === true ||
+        w.derivedState === 'blocked' ||
+        w.status === 'blocked' ||
+        w.goalStatus === 'exhausted' ||
+        w.goalStatus === 'paused');
     const isRunning = w.status !== 'done' && (w.working || w.subItems.some((sub) => sub.working));
     const isReview = w.status !== 'done' && !w.working && (w.derivedState === 'review' || w.status === 'review');
     // Trust ONLY canonical host `verified === true` (never a passing command check while an audit is pending).
@@ -1617,6 +1631,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
 
     if (isNeedsYou) {
       blockedWorkCount += 1;
+      needsYouWorkCount += 1;
       blockedWorkIds.add(w.id);
       representedWorkIds.add(w.id);
       workBriefCandidates.push({
@@ -1625,8 +1640,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         hasProof: w.proofs.length > 0 || Boolean(w.proof),
         work: w,
       });
-    } else if (isBlocked) {
+    } else if (isStuckOrBlocked) {
       blockedWorkCount += 1;
+      stuckWorkCount += 1;
       blockedWorkIds.add(w.id);
       representedWorkIds.add(w.id);
       workBriefCandidates.push({
@@ -1689,7 +1705,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         ordinal: idx + 1,
         workId: w.id,
         status: w.status,
-        derivedState: w.derivedState,
+        derivedState: w.stuck === true && w.derivedState !== 'needs_you' ? 'blocked' : w.derivedState,
         label: sanitizeBriefLabel(w.title, 110) || 'Work item',
         projectName: normalizeProjectName(w.projectName),
         ...(w.verified !== undefined ? { verified: w.verified } : {}),
@@ -1770,9 +1786,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     if (highlights.length >= 3) break;
     const w = entry.work;
     const hlKind =
-      w.derivedState === 'needs_you'
+      w.derivedState === 'needs_you' || w.needsYouCount > 0 || w.goalStatus === 'needs_human'
         ? 'needs_you'
-        : w.derivedState === 'blocked' || w.status === 'blocked'
+        : w.stuck || w.derivedState === 'blocked' || w.status === 'blocked'
           ? 'decision'
           : w.derivedState === 'review' || w.status === 'review' || w.status === 'done'
             ? 'ready'
@@ -1831,6 +1847,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
+    needsYouWorkCount,
+    stuckWorkCount,
     runningWorkCount: digestRunningWorkCount,
   });
 
@@ -1843,6 +1861,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
+    needsYouWorkCount,
+    stuckWorkCount,
     runningWorkCount: digestRunningWorkCount,
     unlinkedReadyCount,
     unlinkedNeedsYouCount,
@@ -1886,6 +1906,8 @@ function buildSpokenDigestBrief(opts: {
   reviewWorkCount: number;
   verifiedWorkCount: number;
   blockedWorkCount: number;
+  needsYouWorkCount?: number;
+  stuckWorkCount?: number;
   runningWorkCount: number;
 }): string {
   const {
@@ -1900,14 +1922,21 @@ function buildSpokenDigestBrief(opts: {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
+    needsYouWorkCount,
+    stuckWorkCount,
     runningWorkCount,
   } = opts;
 
-  const hasWorkSignal = reviewWorkCount > 0 || blockedWorkCount > 0 || runningWorkCount > 0;
+  const hasSplitBlockedCounts = needsYouWorkCount !== undefined || stuckWorkCount !== undefined;
+  const effNeedsYouWork = needsYouWorkCount ?? 0;
+  const effStuckWork = stuckWorkCount ?? 0;
+  const totalBlockedOrStuckWork = hasSplitBlockedCounts ? effNeedsYouWork + effStuckWork : blockedWorkCount;
+
+  const hasWorkSignal = reviewWorkCount > 0 || totalBlockedOrStuckWork > 0 || runningWorkCount > 0;
   if (hasWorkSignal) {
     if (
       reviewWorkCount === 0 &&
-      blockedWorkCount === 0 &&
+      totalBlockedOrStuckWork === 0 &&
       unlinkedNeedsYouCount === 0 &&
       openDecisionCount === 0 &&
       unlinkedGoalsWaitingCount === 0 &&
@@ -1933,7 +1962,18 @@ function buildSpokenDigestBrief(opts: {
         clauses.push(`${spokenNumberEn(reviewWorkCount)} ${noun} ready to review`);
       }
     }
-    if (blockedWorkCount > 0) {
+    if (hasSplitBlockedCounts) {
+      if (effNeedsYouWork > 0) {
+        clauses.push(
+          `${spokenNumberEn(effNeedsYouWork)} ${effNeedsYouWork === 1 ? 'needs' : 'need'} your input`,
+        );
+      }
+      if (effStuckWork > 0) {
+        clauses.push(
+          `${spokenNumberEn(effStuckWork)} ${effStuckWork === 1 ? 'is' : 'are'} stuck`,
+        );
+      }
+    } else if (blockedWorkCount > 0) {
       clauses.push(
         `${spokenNumberEn(blockedWorkCount)} ${blockedWorkCount === 1 ? 'is' : 'are'} blocked waiting on your input`,
       );

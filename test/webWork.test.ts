@@ -1808,4 +1808,132 @@ describe('PR #52: Work Altitude, Live Presence, Stuck Clarity & Completed Milest
     expect(workStore.get().collapsedProjects).toEqual({});
     expect(workStore.get().expandedCompletedMilestones).toEqual({});
   });
+
+  it('keeps working parents with stuck/needs_you children in foreground, counts promoted children of canceled/archived parents in Project Altitude, and reconciles optimistic dependency transitions', () => {
+    const now = 90_000;
+
+    // P1 #3: Working parent with a stuck child MUST stay in foreground (never collapsed into Running in background)
+    const workingParentWithStuckChild = makeWork({
+      id: 'w-run-parent',
+      projectName: 'Superspace',
+      status: 'active',
+      derivedState: 'working',
+      working: true,
+      subItems: [
+        makeWork({
+          id: 'w-stuck-child',
+          parentId: 'w-run-parent',
+          projectName: 'Superspace',
+          status: 'blocked',
+          derivedState: 'blocked',
+          stuck: true,
+          stuckReason: 'Check failed',
+        }),
+      ],
+    });
+    const quietRunning = makeWork({
+      id: 'w-quiet-run',
+      projectName: 'Superspace',
+      status: 'active',
+      derivedState: 'working',
+      working: true,
+    });
+
+    const groupedStatus = groupWorkItems([workingParentWithStuckChild, quietRunning], {
+      groupBy: 'status',
+      showDone: false,
+      now,
+    });
+    expect(groupedStatus.runningItems.map((i) => i.id)).toEqual(['w-quiet-run']);
+    expect(groupedStatus.groups.flatMap((g) => g.items.map((i) => i.id))).toContain('w-run-parent');
+
+    // P2 #6: Promoted open blocked child of a canceled/archived parent MUST be counted in Project Altitude
+    const canceledParentWithBlockedChild = makeWork({
+      id: 'w-canceled-parent',
+      projectName: 'Alpha',
+      status: 'canceled',
+      derivedState: 'canceled',
+      subItems: [
+        makeWork({
+          id: 'w-promoted-stuck',
+          parentId: 'w-canceled-parent',
+          projectName: 'Alpha',
+          status: 'blocked',
+          derivedState: 'blocked',
+          stuck: true,
+          stuckReason: 'Check failed',
+        }),
+      ],
+    });
+    const doneSibling = makeWork({
+      id: 'w-alpha-done',
+      projectName: 'Alpha',
+      status: 'done',
+      derivedState: 'done',
+    });
+
+    const groupedProj = groupWorkItems([canceledParentWithBlockedChild, doneSibling], {
+      groupBy: 'project',
+      showDone: false,
+      now,
+    });
+    const alphaAlt = groupedProj.groups.find((g) => g.label === 'Alpha')?.projectAltitude;
+    expect(alphaAlt).toEqual({
+      projectName: 'Alpha',
+      doneCount: 1,
+      totalCount: 2,
+      activeBackends: [],
+      needsYouCount: 0,
+      stuckCount: 1,
+    });
+
+    // P2 #7: Optimistic blocker done clears dependent's blockingDependencies & stuck;
+    // optimistic archive of non-done blocker keeps it blocking with `archived: true`
+    const blockerDone = makeWork({ id: 'w-b1', status: 'active', derivedState: 'active' });
+    const blockerArch = makeWork({ id: 'w-b2', status: 'active', derivedState: 'active' });
+    const depOnDone = makeWork({
+      id: 'w-dep-done',
+      status: 'pending',
+      derivedState: 'pending',
+      stuck: true,
+      stuckReason: 'Blocked by dependency',
+      blockingDependencies: [{ id: 'w-b1', title: 'Blocker 1', status: 'active' }],
+    });
+    const depOnArch = makeWork({
+      id: 'w-dep-arch',
+      status: 'pending',
+      derivedState: 'pending',
+      stuck: true,
+      stuckReason: 'Blocked by dependency',
+      blockingDependencies: [{ id: 'w-b2', title: 'Blocker 2', status: 'active' }],
+    });
+
+    const overlaid = applyOptimisticWorkOverrides([blockerDone, blockerArch, depOnDone, depOnArch], {
+      'w-b1': { status: 'done', derivedState: 'done', baseRevision: 1, seq: 1 },
+      'w-b2': { archived: true, baseRevision: 1, seq: 2 },
+    });
+    const nextDepDone = overlaid.find((w) => w.id === 'w-dep-done');
+    expect(nextDepDone?.blockingDependencies).toBeUndefined();
+    expect(nextDepDone?.stuck).toBeUndefined();
+    expect(nextDepDone?.stuckReason).toBeUndefined();
+
+    const nextDepArch = overlaid.find((w) => w.id === 'w-dep-arch');
+    expect(nextDepArch?.stuck).toBe(true);
+    expect(nextDepArch?.blockingDependencies).toEqual([
+      { id: 'w-b2', title: 'Blocker 2', status: 'active', archived: true },
+    ]);
+
+    // P2 #4: Snoozed blocker stays calm/neutral (not stuck) and WorkDetail/WorkSurface check snooze first
+    const snoozedBlocker = makeWork({
+      id: 'w-snoozed-blk',
+      status: 'blocked',
+      derivedState: 'blocked',
+      snoozedUntil: now + 60_000,
+    });
+    expect(isStuckWorkItem(snoozedBlocker, now)).toBe(false);
+    expect(trailingWorkSignal(snoozedBlocker, now)).toEqual({ label: 'Snoozed', tone: 'muted' });
+    const detailTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkDetail.tsx', import.meta.url)), 'utf8');
+    expect(detailTsx).toContain("if (item.snoozedUntil !== undefined && item.snoozedUntil > now) return 'Snoozed';");
+    expect(detailTsx).toContain("? 'Snoozed'");
+  });
 });

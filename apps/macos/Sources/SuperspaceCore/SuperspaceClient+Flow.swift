@@ -538,15 +538,17 @@ public struct FlowWorkBlockingDependencyModel: Identifiable, Equatable, Sendable
     public let id: String
     public let title: String
     public let status: String
+    public let archived: Bool?
 
-    public init(id: String, title: String, status: String = "pending") {
+    public init(id: String, title: String, status: String = "pending", archived: Bool? = nil) {
         self.id = id
         self.title = title
         self.status = status
+        self.archived = archived
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, status
+        case id, title, status, archived
     }
 
     public init(from decoder: Decoder) throws {
@@ -554,6 +556,7 @@ public struct FlowWorkBlockingDependencyModel: Identifiable, Equatable, Sendable
         self.id = try c.decode(String.self, forKey: .id)
         self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Untitled work"
         self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "pending"
+        self.archived = try c.decodeIfPresent(Bool.self, forKey: .archived)
     }
 }
 
@@ -927,6 +930,8 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
     public let reviewWorkCount: Int?
     public let verifiedWorkCount: Int?
     public let blockedWorkCount: Int?
+    public let needsYouWorkCount: Int?
+    public let stuckWorkCount: Int?
     public let runningWorkCount: Int?
     public let unlinkedReadyCount: Int?
     public let unlinkedNeedsYouCount: Int?
@@ -941,6 +946,8 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
         reviewWorkCount: Int? = nil,
         verifiedWorkCount: Int? = nil,
         blockedWorkCount: Int? = nil,
+        needsYouWorkCount: Int? = nil,
+        stuckWorkCount: Int? = nil,
         runningWorkCount: Int? = nil,
         unlinkedReadyCount: Int? = nil,
         unlinkedNeedsYouCount: Int? = nil,
@@ -954,6 +961,8 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
         self.reviewWorkCount = reviewWorkCount
         self.verifiedWorkCount = verifiedWorkCount
         self.blockedWorkCount = blockedWorkCount
+        self.needsYouWorkCount = needsYouWorkCount
+        self.stuckWorkCount = stuckWorkCount
         self.runningWorkCount = runningWorkCount
         self.unlinkedReadyCount = unlinkedReadyCount
         self.unlinkedNeedsYouCount = unlinkedNeedsYouCount
@@ -962,7 +971,8 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
 
     private enum CodingKeys: String, CodingKey {
         case readyCount, distinctProjects, highlights, spokenBrief
-        case workBriefItems, reviewWorkCount, verifiedWorkCount, blockedWorkCount, runningWorkCount
+        case workBriefItems, reviewWorkCount, verifiedWorkCount, blockedWorkCount
+        case needsYouWorkCount, stuckWorkCount, runningWorkCount
         case unlinkedReadyCount, unlinkedNeedsYouCount, unlinkedGoalsWaitingCount
     }
 
@@ -976,6 +986,8 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
         self.reviewWorkCount = try c.decodeIfPresent(Int.self, forKey: .reviewWorkCount)
         self.verifiedWorkCount = try c.decodeIfPresent(Int.self, forKey: .verifiedWorkCount)
         self.blockedWorkCount = try c.decodeIfPresent(Int.self, forKey: .blockedWorkCount)
+        self.needsYouWorkCount = try c.decodeIfPresent(Int.self, forKey: .needsYouWorkCount)
+        self.stuckWorkCount = try c.decodeIfPresent(Int.self, forKey: .stuckWorkCount)
         self.runningWorkCount = try c.decodeIfPresent(Int.self, forKey: .runningWorkCount)
         self.unlinkedReadyCount = try c.decodeIfPresent(Int.self, forKey: .unlinkedReadyCount)
         self.unlinkedNeedsYouCount = try c.decodeIfPresent(Int.self, forKey: .unlinkedNeedsYouCount)

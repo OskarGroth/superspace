@@ -43,15 +43,30 @@ public enum WorkSurfaceView {
         )
     }
 
+    /// Quiet, WCAG-AA readable (>= 4.5:1) monochrome secondary ink for completion rollups (`2/6`, `2/2 ✓`),
+    /// completed milestone whispers, and `↳ Waiting on:` dependency lines in both Dark Obsidian & Light Opal.
+    /// Always render at full `alpha` without compounding a second dim opacity multiplier.
+    public static func quietReadableInk(pal: ThemePalette) -> SIMD4<Float> {
+        mixColor(
+            SIMD4<Float>(0.74, 0.74, 0.78, 0.92),
+            SIMD4<Float>(0.28, 0.28, 0.32, 0.94),
+            pal.light
+        )
+    }
+
     /// Maps a `FlowWorkItemModel` to its exact calm 4-state status glyph (`●` amber / `●` coral / `◎` / `◐` / `○` / `✓`).
     /// Warm amber is reserved strictly for human `needs_you`; muted coral strictly for agent `stuck`.
     public static func statusGlyph(for item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> StatusGlyphSpec {
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
+        let nowMs = referenceNowMs ?? Date().timeIntervalSince1970 * 1000.0
         if WorkspaceState.isNeedsYouWorkItem(item) {
             return StatusGlyphSpec(glyph: "●", isAmber: true)
         }
-        if WorkspaceState.isStuckWorkItem(item, referenceNowMs: referenceNowMs) {
+        if let until = item.snoozedUntil, until > nowMs {
+            return StatusGlyphSpec(glyph: "○", isMuted: true)
+        }
+        if WorkspaceState.isStuckWorkItem(item, referenceNowMs: nowMs) {
             return StatusGlyphSpec(glyph: "●", isStuckCoral: true)
         }
         if ds == "done" || st == "done" || ds == "canceled" || st == "canceled" {
@@ -383,7 +398,7 @@ public enum WorkSurfaceView {
 
             // 4. Invisible Entropy Control: Collapsed "Running in background (N)" band
             if !layout.runningItems.isEmpty {
-                let runningCount = max(layout.runningItems.count, snapshot.runningWorkCount)
+                let runningCount = layout.runningItems.count
                 let bandH: Float = compact ? 44 : 36
                 let bandY = drawY(cursorY)
                 if bandY + bandH >= viewportMinY && bandY <= viewportMaxY {
@@ -832,8 +847,8 @@ public enum WorkSurfaceView {
                         y: rightY,
                         role: .regular,
                         sizePt: rightFontPt,
-                        color: pal.textMuted,
-                        opacity: alpha * 0.80,
+                        color: quietReadableInk(pal: pal),
+                        opacity: alpha,
                         clipPx: clipPx
                     )
                     rightCursorX -= 10
@@ -848,8 +863,8 @@ public enum WorkSurfaceView {
                     y: cy + (headerH - Float(chevSize) * 1.2) * 0.5 - 1,
                     role: .medium,
                     sizePt: chevSize,
-                    color: pal.textMuted,
-                    opacity: alpha * 0.85,
+                    color: quietReadableInk(pal: pal),
+                    opacity: alpha,
                     clipPx: clipPx
                 )
                 let nameFontPt: CGFloat = isCompactPhone ? 13.0 : 12.2
@@ -881,8 +896,8 @@ public enum WorkSurfaceView {
                         y: rightY,
                         role: .regular,
                         sizePt: rightFontPt,
-                        color: pal.textMuted,
-                        opacity: alpha * 0.74,
+                        color: quietReadableInk(pal: pal),
+                        opacity: alpha,
                         clipPx: clipPx
                     )
                 }
@@ -998,17 +1013,19 @@ public enum WorkSurfaceView {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let indentX: Float = isCompactPhone ? (isSubItem ? 30 : 32) : (isSubItem ? 28 : 30)
+        let isArchivedDep = (first.archived == true)
         let depRect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(depH))
-        let hovered = !isCompactPhone && (state.hoverPointPt.map { depRect.contains($0) } ?? false)
+        let hovered = !isArchivedDep && !isCompactPhone && (state.hoverPointPt.map { depRect.contains($0) } ?? false)
         if hovered {
             let hFill = mixColor(SIMD4<Float>(1, 1, 1, 0.030), SIMD4<Float>(0.07, 0.07, 0.08, 0.026), pal.light)
             ctx.addSolidRect(x: x + indentX - 6, y: y + 1, w: max(20, width - indentX + 2), h: max(4, depH - 2), radius: 7, fill: hFill, opacity: alpha, clipPx: clipPx)
         }
 
         let extra = deps.count - 1
+        let archivedSuffix = isArchivedDep ? " (archived)" : ""
         let rawLabel = extra > 0
-            ? "↳ Waiting on: \(first.title) +\(extra) more"
-            : "↳ Waiting on: \(first.title)"
+            ? "↳ Waiting on: \(first.title)\(archivedSuffix) +\(extra) more"
+            : "↳ Waiting on: \(first.title)\(archivedSuffix)"
         let fontPt: CGFloat = isCompactPhone ? 11.6 : 11.0
         let maxW = CGFloat(max(60, width - indentX - 12))
         let fitLabel = atlas.truncateSingleLine(text: rawLabel, role: .regular, sizePt: fontPt, maxWidthPt: maxW)
@@ -1018,11 +1035,11 @@ public enum WorkSurfaceView {
             y: y + (depH - Float(fontPt) * 1.2) * 0.5,
             role: .regular,
             sizePt: fontPt,
-            color: hovered ? pal.textSecondary : pal.textMuted,
-            opacity: alpha * (hovered ? 0.92 : 0.78),
+            color: hovered ? pal.textPrimary : quietReadableInk(pal: pal),
+            opacity: alpha,
             clipPx: clipPx
         )
-        if canHit {
+        if canHit && !isArchivedDep {
             let clipped = depRect.intersection(hitClipRect)
             if !clipped.isNull, clipped.width >= 4, clipped.height >= 4 {
                 ctx.hitRegions.append(HitRegion(
@@ -1126,8 +1143,8 @@ public enum WorkSurfaceView {
                         y: cy + (whisperH - Float(fontPt) * 1.2) * 0.5,
                         role: .medium,
                         sizePt: fontPt,
-                        color: hovered ? pal.textSecondary : pal.textMuted,
-                        opacity: alpha * (hovered ? 0.92 : 0.78),
+                        color: hovered ? pal.textPrimary : quietReadableInk(pal: pal),
+                        opacity: alpha,
                         clipPx: clipPx
                     )
                     if canHit {
@@ -1541,8 +1558,8 @@ public enum WorkSurfaceView {
                 y: inlineMetaY,
                 role: .regular,
                 sizePt: metaFontPt,
-                color: pal.textMuted,
-                opacity: alpha * 0.78,
+                color: quietReadableInk(pal: pal),
+                opacity: alpha,
                 clipPx: clipPx
             )
             inlineMetaX += Float(atlas.measureWidth(text: rLbl, role: .regular, sizePt: metaFontPt)) + 10
