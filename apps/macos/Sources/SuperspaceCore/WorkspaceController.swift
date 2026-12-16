@@ -3661,6 +3661,71 @@ public final class WorkspaceController {
             state.workUndoToastSpring.snap(to: 0.0)
             state.markDirty()
 
+        case .toggleProjectCollapsed(let projectName):
+            if projectName == WorkSurfaceHitAction.quickCaptureCycleRepoToken {
+                guard !state.workQuickCaptureSubmitting else { return }
+                let options = state.quickCaptureRepoOptions(in: state.effectiveFlowSnapshot)
+                if options.count > 1 {
+                    let currentPath = state.resolvedQuickCaptureRepo(in: state.effectiveFlowSnapshot)?.path
+                    if let cur = currentPath, let idx = options.firstIndex(where: { $0.path == cur }) {
+                        state.workQuickCaptureRepoPath = options[(idx + 1) % options.count].path
+                    } else {
+                        state.workQuickCaptureRepoPath = options[0].path
+                    }
+                    state.invalidateQuickCaptureOperation()
+                    state.markDirty()
+                } else {
+                    // Clear any stale explicit repo if options shrank to <= 1
+                    state.workQuickCaptureRepoPath = options.first?.path
+                    state.invalidateQuickCaptureOperation()
+                    state.markDirty()
+                }
+                return
+            }
+            if projectName.hasPrefix(WorkSurfaceHitAction.projectRunningTogglePrefix) {
+                let pKey = String(projectName.dropFirst(WorkSurfaceHitAction.projectRunningTogglePrefix.count))
+                guard !pKey.isEmpty else { return }
+                let nextExpanded = !state.isProjectRunningExpanded(for: pKey)
+                state.projectRunningExpandedOverrides[pKey] = nextExpanded
+                if let snap = state.effectiveFlowSnapshot {
+                    let ids = state.navigableWorkIds(in: snap)
+                    if let cur = state.selectedWorkId, !ids.contains(cur) {
+                        state.selectedWorkId = ids.first
+                    }
+                }
+                state.markDirty()
+                return
+            }
+            let key = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = key.isEmpty ? "Workspace" : key
+            if state.collapsedWorkProjectNames.contains(norm) {
+                state.collapsedWorkProjectNames.remove(norm)
+            } else {
+                state.collapsedWorkProjectNames.insert(norm)
+            }
+            if let snap = state.effectiveFlowSnapshot {
+                let ids = state.navigableWorkIds(in: snap)
+                if let cur = state.selectedWorkId, !ids.contains(cur) {
+                    state.selectedWorkId = ids.first
+                }
+            }
+            state.markDirty()
+
+        case .toggleCompletedSubItems(let workId):
+            guard !workId.isEmpty else { return }
+            if state.expandedCompletedMilestoneIds.contains(workId) {
+                state.expandedCompletedMilestoneIds.remove(workId)
+            } else {
+                state.expandedCompletedMilestoneIds.insert(workId)
+            }
+            if let snap = state.effectiveFlowSnapshot {
+                let ids = state.navigableWorkIds(in: snap)
+                if let cur = state.selectedWorkId, !ids.contains(cur) {
+                    state.selectedWorkId = ids.first
+                }
+            }
+            state.markDirty()
+
         case .markWorkDone(let workId, let expectedRevision):
             performWorkStatusPatch(workId: workId, status: "done", expectedRevision: expectedRevision, successNote: "Marked done")
 
@@ -3679,7 +3744,16 @@ public final class WorkspaceController {
         case .openGoalLauncherForWork(let workId, let createWorktree):
             guard let snap = state.effectiveFlowSnapshot,
                   let item = state.findWorkItem(id: workId, in: snap) else { return }
-            openGoalLauncherSheet(forWorkItem: item, createWorktree: createWorktree)
+            if WorkDetailView.hasAuthoritativeBlockingDependencies(for: item, in: state) {
+                state.composerStatusNote = "Resolve blocking dependencies before starting a Goal"
+                state.composerStatusExpiry = state.elapsedTime + 2.6
+                state.markDirty()
+                return
+            }
+            // Only suppress worktree creation when the item actually has an existing claimed `delegateThread`
+            // (never when only `sessionId` is present without `delegateThread`, which would spawn an unintended fresh session in checkout!).
+            let hasExistingDelegate = (item.delegateThread?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            openGoalLauncherSheet(forWorkItem: item, createWorktree: hasExistingDelegate ? false : createWorktree)
 
         case .requestLandWorktree(let workId, let sessionId):
             requestFinishPreview(workId: workId, sessionId: sessionId)
@@ -3864,18 +3938,42 @@ public final class WorkspaceController {
         }
     }
 
-    public func openWorkDetail(workId: String) {
+    public func openWorkDetail(workId: String, recordBackStack: Bool = true) {
         guard !workId.isEmpty else { return }
-        if let snap = state.effectiveFlowSnapshot, state.findWorkItem(id: workId, in: snap) == nil {
-            state.activeWorkDetailId = nil
-            let validIds = state.navigableWorkIds(in: snap)
-            if let cur = state.selectedWorkId, !validIds.contains(cur) {
-                state.selectedWorkId = validIds.first
+        if workId == state.activeWorkDetailId { return }
+        if let snap = state.effectiveFlowSnapshot {
+            guard let targetItem = state.findWorkItem(id: workId, in: snap) else {
+                state.activeWorkDetailId = nil
+                state.workDetailBackStack.removeAll()
+                let validIds = state.navigableWorkIds(in: snap)
+                if let cur = state.selectedWorkId, !validIds.contains(cur) {
+                    state.selectedWorkId = validIds.first
+                }
+                state.composerStatusNote = "Work item is no longer available"
+                state.composerStatusExpiry = state.elapsedTime + 2.4
+                state.markDirty()
+                return
             }
-            state.composerStatusNote = "Work item is no longer available"
-            state.composerStatusExpiry = state.elapsedTime + 2.4
-            state.markDirty()
-            return
+            // If jumping to a dependency or sub-item inside a collapsed project or completed milestone,
+            // expand its container so closing Detail returns cleanly onto the visible row.
+            let canonicalKey = WorkspaceState.canonicalWorkProjectKey(for: targetItem)
+            let baseProjName = WorkspaceState.workProjectBaseName(for: targetItem)
+            state.collapsedWorkProjectNames.remove(canonicalKey)
+            state.collapsedWorkProjectNames.remove(baseProjName)
+            if WorkspaceState.isBackgroundRunningWorkItem(targetItem) && state.workGroupingMode == .project {
+                state.projectRunningExpandedOverrides[canonicalKey] = true
+            }
+            if let parentId = targetItem.parentId, !parentId.isEmpty {
+                if let parentItem = state.findWorkItem(id: parentId, in: snap) {
+                    let parentCanonicalKey = WorkspaceState.canonicalWorkProjectKey(for: parentItem)
+                    let parentBaseName = WorkspaceState.workProjectBaseName(for: parentItem)
+                    state.collapsedWorkProjectNames.remove(parentCanonicalKey)
+                    state.collapsedWorkProjectNames.remove(parentBaseName)
+                    if WorkspaceState.subItemRollup(for: parentItem)?.allDone == true {
+                        state.expandedCompletedMilestoneIds.insert(parentItem.id)
+                    }
+                }
+            }
         }
         if state.focusTarget == .composer || state.composerFocused {
             setFocus(.none)
@@ -3884,8 +3982,18 @@ public final class WorkspaceController {
             state.flowDisplayMode = .work
         }
         state.flowCatchUpExpanded = false
-        if state.activeWorkDetailId == nil {
+        if let prevDetailId = state.activeWorkDetailId {
+            if recordBackStack && prevDetailId != workId {
+                if state.workDetailBackStack.last != prevDetailId {
+                    state.workDetailBackStack.append(prevDetailId)
+                    if state.workDetailBackStack.count > 24 {
+                        state.workDetailBackStack.removeFirst(state.workDetailBackStack.count - 24)
+                    }
+                }
+            }
+        } else {
             state.workDetailSavedScrollY = state.flowScrollY
+            state.workDetailBackStack.removeAll()
         }
         state.workLandPreviewRequestGen &+= 1
         state.workQuickCaptureFocused = false
@@ -3903,8 +4011,20 @@ public final class WorkspaceController {
         state.markDirty()
     }
 
-    public func closeWorkDetail() {
-        guard state.activeWorkDetailId != nil else { return }
+    public func closeWorkDetail(popToRoot: Bool = false) {
+        guard let currentId = state.activeWorkDetailId else { return }
+        if !popToRoot && !state.workDetailBackStack.isEmpty {
+            let snap = state.effectiveFlowSnapshot
+            while let prevId = state.workDetailBackStack.popLast() {
+                // Skip self-entries (e.g. A -> B -> A where B vanished) so Back is NEVER a dead click!
+                if prevId == currentId { continue }
+                if snap == nil || state.findWorkItem(id: prevId, in: snap!) != nil {
+                    openWorkDetail(workId: prevId, recordBackStack: false)
+                    return
+                }
+            }
+        }
+        state.workDetailBackStack.removeAll()
         state.workLandPreviewRequestGen &+= 1
         state.activeWorkDetailId = nil
         state.workDetailFinishConfirmOpen = false
@@ -3915,6 +4035,13 @@ public final class WorkspaceController {
         let restoredScroll = max(0, state.workDetailSavedScrollY)
         state.flowScrollSpring.snap(to: restoredScroll)
         state.flowScrollY = restoredScroll
+        if let snap = state.effectiveFlowSnapshot {
+            let visibleIds = state.navigableWorkIds(in: snap)
+            if let cur = state.selectedWorkId, !visibleIds.contains(cur) {
+                state.selectedWorkId = visibleIds.first
+                state.selectedFlowItemId = state.selectedWorkId
+            }
+        }
         state.markDirty()
     }
 
@@ -4110,7 +4237,8 @@ public final class WorkspaceController {
         }
         let startGoal = state.workQuickCaptureStartGoal
         let createWorktree = state.workQuickCaptureCreateWorktree
-        let cwd = state.activeSession?.cwd
+        let selectedRepo = state.resolvedQuickCaptureRepo(in: state.effectiveFlowSnapshot)
+        let cwd = selectedRepo?.path ?? state.activeSession?.cwd
         let opId = resolveQuickCaptureOperationId(title: title, startGoal: startGoal, createWorktree: createWorktree, cwd: cwd)
         state.workQuickCaptureError = nil
 
@@ -4118,7 +4246,8 @@ public final class WorkspaceController {
             // Local/demo fallback so offline capture stays responsive
             let localItem = FlowWorkItemModel(
                 id: "local-work-\(UUID().uuidString.prefix(8).lowercased())",
-                projectName: state.activeSession?.projectName ?? "superspace",
+                projectKey: cwd,
+                projectName: selectedRepo?.label ?? state.activeSession?.projectName ?? "superspace",
                 title: title,
                 status: startGoal ? "active" : "pending",
                 derivedState: startGoal ? "working" : "pending",
@@ -4165,8 +4294,11 @@ public final class WorkspaceController {
         state.workQuickCaptureSubmitting = true
         state.markDirty()
         Task {
+            // Pass ONLY `cwd` (`projectKey: nil`) so the host authoritatively canonicalizes subdirectory
+            // captures via `resolveProjectKey(cwd)` instead of splitting subdirectory captures from repo root!
             let res = await client.createWorkItem(
                 title: title,
+                projectKey: nil,
                 cwd: cwd,
                 startGoal: startGoal,
                 createWorktree: createWorktree,
@@ -4175,11 +4307,12 @@ public final class WorkspaceController {
             )
             DispatchQueue.main.async {
                 guard let ctrl = controllerBox.controller else { return }
-                ctrl.state.workQuickCaptureSubmitting = false
+                // Guard host switch generation BEFORE touching `workQuickCaptureSubmitting` so an old host's
+                // late response can NEVER unlock an in-flight capture on the newly connected host!
                 guard client.currentHostSwitchGen == pinnedHostGen else {
-                    ctrl.state.markDirty()
                     return
                 }
+                ctrl.state.workQuickCaptureSubmitting = false
                 if res.ok {
                     // Only clear draft if text was not concurrently edited
                     if ctrl.state.workQuickCaptureText == submittedRawText {
@@ -6131,7 +6264,8 @@ public final class WorkspaceController {
         let nowMs = snap.generatedAt > 0 ? snap.generatedAt : Date().timeIntervalSince1970 * 1000.0
         var derivedReview = 0
         var derivedVerified = 0
-        var derivedBlocked = 0
+        var derivedNeedsYou = 0
+        var derivedStuck = 0
         var derivedRunning = 0
         var blockedWorkIds: Set<String> = []
         var representedWorkIds: Set<String> = []
@@ -6140,22 +6274,30 @@ public final class WorkspaceController {
             for w in snap.workItems {
                 if w.archivedAt != nil || w.status == "canceled" { continue }
                 if let until = w.snoozedUntil, until > nowMs { continue }
-                let isWaitingGoal = w.status != "done" && (
-                    w.goalStatus == "needs_human" || w.goalStatus == "exhausted" || w.goalStatus == "paused"
+                let isNeedsYou = w.status != "done" && (
+                    w.derivedState == "needs_you" || w.needsYouCount > 0 || w.goalStatus == "needs_human"
                 )
-                let isNeedsYou = w.derivedState == "needs_you" || w.needsYouCount > 0
-                let isBlocked = w.derivedState == "blocked" || w.status == "blocked" || isWaitingGoal
+                let isStuck = w.status != "done" && !isNeedsYou && (
+                    w.stuck == true ||
+                    w.derivedState == "blocked" ||
+                    w.status == "blocked" ||
+                    w.goalStatus == "exhausted" ||
+                    w.goalStatus == "paused" ||
+                    w.goalCheckPassed == false ||
+                    w.goalAuditVerdict?.lowercased() == "changes_required" ||
+                    !(w.blockingDependencies?.isEmpty ?? true)
+                )
                 let isRunning = w.status != "done" && (w.working || w.subItems.contains(where: { $0.working }))
                 let isReview = w.status != "done" && !w.working && (w.derivedState == "review" || w.status == "review")
                 // Trust ONLY canonical host `verified == true` (never passing command check while audit is pending).
                 let isVerified = (w.verified == true)
 
                 if isNeedsYou {
-                    derivedBlocked += 1
+                    derivedNeedsYou += 1
                     blockedWorkIds.insert(w.id)
                     representedWorkIds.insert(w.id)
-                } else if isBlocked {
-                    derivedBlocked += 1
+                } else if isStuck {
+                    derivedStuck += 1
                     blockedWorkIds.insert(w.id)
                     representedWorkIds.insert(w.id)
                 } else if isReview {
@@ -6168,8 +6310,12 @@ public final class WorkspaceController {
             }
         } else if let briefItems = snap.digest?.workBriefItems, !briefItems.isEmpty {
             for b in briefItems {
-                if b.derivedState == "needs_you" || b.derivedState == "blocked" || b.status == "blocked" {
-                    derivedBlocked += 1
+                if b.derivedState == "needs_you" {
+                    derivedNeedsYou += 1
+                    blockedWorkIds.insert(b.workId)
+                    representedWorkIds.insert(b.workId)
+                } else if b.derivedState == "blocked" || b.status == "blocked" {
+                    derivedStuck += 1
                     blockedWorkIds.insert(b.workId)
                     representedWorkIds.insert(b.workId)
                 } else if b.derivedState == "working" {
@@ -6182,9 +6328,19 @@ public final class WorkspaceController {
             }
         }
 
+        let derivedBlocked = derivedNeedsYou + derivedStuck
         let reviewWork = snap.digest?.reviewWorkCount ?? derivedReview
         let verifiedWork = min(reviewWork, snap.digest?.verifiedWorkCount ?? derivedVerified)
-        let blockedWork = snap.digest?.blockedWorkCount ?? derivedBlocked
+        let hasExplicitSplit = (snap.digest?.needsYouWorkCount != nil || snap.digest?.stuckWorkCount != nil)
+        let needsYouWork: Int = hasExplicitSplit
+            ? max(0, snap.digest?.needsYouWorkCount ?? 0)
+            : (snap.digest?.blockedWorkCount != nil ? 0 : derivedNeedsYou)
+        let stuckWork: Int = hasExplicitSplit
+            ? max(0, snap.digest?.stuckWorkCount ?? 0)
+            : (snap.digest?.blockedWorkCount != nil ? 0 : derivedStuck)
+        let blockedWork: Int = hasExplicitSplit
+            ? max(snap.digest?.blockedWorkCount ?? 0, needsYouWork + stuckWork)
+            : (snap.digest?.blockedWorkCount ?? derivedBlocked)
         let hasWorkItemsOrBrief = !snap.workItems.isEmpty || !(snap.digest?.workBriefItems.isEmpty ?? true)
         let runningWork = snap.digest?.runningWorkCount ?? (hasWorkItemsOrBrief ? derivedRunning : snap.runningWorkCount)
         let hasWorkSignal = reviewWork > 0 || blockedWork > 0 || runningWork > 0
@@ -6246,7 +6402,14 @@ public final class WorkspaceController {
                     clauses.append("\(spokenEnglishNumber(reviewWork)) \(noun) ready to review")
                 }
             }
-            if blockedWork > 0 {
+            if needsYouWork > 0 || stuckWork > 0 {
+                if needsYouWork > 0 {
+                    clauses.append("\(spokenEnglishNumber(needsYouWork)) \(needsYouWork == 1 ? "needs" : "need") your input")
+                }
+                if stuckWork > 0 {
+                    clauses.append("\(spokenEnglishNumber(stuckWork)) \(stuckWork == 1 ? "is" : "are") stuck")
+                }
+            } else if blockedWork > 0 {
                 clauses.append("\(spokenEnglishNumber(blockedWork)) \(blockedWork == 1 ? "is" : "are") blocked waiting on your input")
             }
             if unlinkedNeedsYou > 0 {
@@ -6494,7 +6657,8 @@ public final class WorkspaceController {
             }
             closeFlowPeekedSlotIfOpen()
             ensureFlowOpenInWorkMode()
-            openWorkDetail(workId: targetWorkId)
+            state.workDetailBackStack.removeAll()
+            openWorkDetail(workId: targetWorkId, recordBackStack: false)
             if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
                 state.activeFullscreenSlotIndex = flowIdx
             }
@@ -6583,7 +6747,7 @@ public final class WorkspaceController {
             closeFlowPeekedSlotIfOpen()
             ensureFlowOpenInWorkMode()
             if state.activeWorkDetailId != nil {
-                closeWorkDetail()
+                closeWorkDetail(popToRoot: true)
             }
             if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
                 state.activeFullscreenSlotIndex = flowIdx
@@ -6606,7 +6770,7 @@ public final class WorkspaceController {
                 return .unavailable(message: "No work detail is open right now.")
             }
             closeFlowPeekedSlotIfOpen()
-            closeWorkDetail()
+            closeWorkDetail(popToRoot: true)
             if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
                 state.activeFullscreenSlotIndex = flowIdx
             }
@@ -6711,6 +6875,9 @@ public final class WorkspaceController {
                 state.selectedWorkId = nextId
                 revealWorkRowIfNeeded(workId: nextId)
             }
+            // Clear any prior Tab keyboard focus on a milestone pill or running-band toggle so Return/Space
+            // act immediately on the newly J/K-selected Work row instead of re-firing an old toggle!
+            state.clearKeyboardFocus()
             state.selectedFlowItemId = nextId
             state.markDirty()
             return true
@@ -6718,7 +6885,14 @@ public final class WorkspaceController {
         case .peekProof:
             guard let snap = state.effectiveFlowSnapshot else { return true }
             if state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap) {
-                let wid = state.activeWorkDetailId ?? state.selectedWorkId ?? state.navigableWorkIds(in: snap).first
+                let visibleIds = state.navigableWorkIds(in: snap)
+                let wid: String? = {
+                    if let detailId = state.activeWorkDetailId { return detailId }
+                    if let sel = state.selectedWorkId {
+                        return visibleIds.contains(sel) ? sel : nil
+                    }
+                    return visibleIds.first
+                }()
                 if let wid, let item = state.findWorkItem(id: wid, in: snap),
                    let proof = Self.primaryProofRef(for: item) {
                     handle(action: .workSurfaceAction(.peekWorkProof(workId: item.id, proof: proof)))
@@ -6739,7 +6913,14 @@ public final class WorkspaceController {
         case .snooze:
             guard let snap = state.effectiveFlowSnapshot else { return true }
             if state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap) {
-                let wid = state.activeWorkDetailId ?? state.selectedWorkId ?? state.navigableWorkIds(in: snap).first
+                let visibleIds = state.navigableWorkIds(in: snap)
+                let wid: String? = {
+                    if let detailId = state.activeWorkDetailId { return detailId }
+                    if let sel = state.selectedWorkId {
+                        return visibleIds.contains(sel) ? sel : nil
+                    }
+                    return visibleIds.first
+                }()
                 if let wid, let item = state.findWorkItem(id: wid, in: snap),
                    !WorkspaceState.isTerminalWorkItem(item) {
                     handle(action: .workSurfaceAction(.snoozeWorkItem(workId: item.id, expectedRevision: item.revision, durationMs: 900_000)))
@@ -6755,7 +6936,14 @@ public final class WorkspaceController {
             guard let snap = state.effectiveFlowSnapshot else { return true }
             if state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap) {
                 if state.activeWorkDetailId == nil {
-                    if let wid = state.selectedWorkId ?? state.navigableWorkIds(in: snap).first, !wid.isEmpty {
+                    let visibleIds = state.navigableWorkIds(in: snap)
+                    let wid: String? = {
+                        if let sel = state.selectedWorkId {
+                            return visibleIds.contains(sel) ? sel : nil
+                        }
+                        return visibleIds.first
+                    }()
+                    if let wid, !wid.isEmpty {
                         openWorkDetail(workId: wid)
                     }
                 }

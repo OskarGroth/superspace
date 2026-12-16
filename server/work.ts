@@ -18,11 +18,13 @@ import {
   WORK_LINK_KINDS,
   WORK_LINK_ROLES,
   WORK_STATUSES,
+  type GoalStatus,
   type WorkItem,
   type WorkLink,
   type WorkLinkKind,
   type WorkLinkRole,
   type WorkOperation,
+  type WorkOperationStatus,
   type WorkStatus,
 } from '../shared/types.ts';
 import type { Db } from './db.ts';
@@ -645,6 +647,7 @@ interface WorkOperationRow {
   request_hash: string;
   work_id: string;
   result_json: string;
+  status?: string;
   created_at: number;
 }
 
@@ -768,6 +771,10 @@ export class WorkLedger {
   private readonly db: Db;
   private readonly now: () => number;
   private readonly resolveThreadIdFn: (sessionId: string) => string;
+  private readonly inFlightAsyncOps = new Map<
+    string,
+    { requestHash: string; promise: Promise<{ workId: string; data: unknown }> }
+  >();
 
   constructor(db: Db, opts: WorkLedgerOptions = {}) {
     this.db = db;
@@ -786,6 +793,11 @@ export class WorkLedger {
     const clean = sessionId.trim();
     if (!clean) return clean;
     return this.resolveThreadIdFn(clean);
+  }
+
+  /** Runs `fn` atomically inside a SQLite `BEGIN IMMEDIATE` transaction (or nested SAVEPOINT). */
+  runInTransaction<T>(fn: () => T): T {
+    return this.tx(fn);
   }
 
   private tx<T>(fn: () => T): T {
@@ -839,8 +851,8 @@ export class WorkLedger {
 
     return this.tx(() => {
       const existing = this.db.sql
-        .prepare('SELECT request_hash, result_json FROM work_operations WHERE actor = ? AND operation_id = ?')
-        .get(actor, cleanOpId) as { request_hash: string; result_json: string } | undefined;
+        .prepare('SELECT request_hash, result_json, status FROM work_operations WHERE actor = ? AND operation_id = ?')
+        .get(actor, cleanOpId) as { request_hash: string; result_json: string; status?: string } | undefined;
       if (existing) {
         if (existing.request_hash !== requestHash) {
           throw new DriveError(
@@ -848,14 +860,17 @@ export class WorkLedger {
             `Idempotency conflict: operationId "${cleanOpId}" was already used with a different request payload.`,
           );
         }
+        if (existing.status === 'pending') {
+          throw new DriveError(409, `Operation "${cleanOpId}" is already in progress.`);
+        }
         return { data: JSON.parse(existing.result_json) as T, replayed: true };
       }
 
       const { workId, data } = opts.run();
       this.db.sql
         .prepare(
-          `INSERT INTO work_operations (actor, operation_id, request_hash, work_id, result_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO work_operations (actor, operation_id, request_hash, work_id, result_json, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'completed', ?)`,
         )
         .run(actor, cleanOpId, requestHash, workId, JSON.stringify(data), this.now());
       return { data, replayed: false };
@@ -867,12 +882,15 @@ export class WorkLedger {
       .prepare('SELECT * FROM work_operations WHERE actor = ? AND operation_id = ?')
       .get(actor, operationId) as unknown as WorkOperationRow | undefined;
     if (!row) return undefined;
+    const status: WorkOperationStatus =
+      row.status === 'pending' || row.status === 'failed' || row.status === 'completed' ? row.status : 'completed';
     return {
       actor: row.actor,
       operationId: row.operation_id,
       requestHash: row.request_hash,
       workId: row.work_id,
       resultJson: row.result_json,
+      status,
       createdAt: Number(row.created_at),
     };
   }
@@ -1042,6 +1060,193 @@ export class WorkLedger {
   }
 
   /**
+   * Atomic, exactly-once async multi-step operation backed by `work_operations` + in-flight coalescing.
+   *
+   * Guarantees:
+   * - Reserves `(actor, operationId)` AND runs `createShell()` in one `BEGIN IMMEDIATE` transaction
+   *   before any `await`, so two concurrent identical requests NEVER create two work items or launch
+   *   two Goals: the second request awaits the first in-flight promise and returns `{ replayed: true }`.
+   * - Reusing `operationId` with a different payload rejects immediately with HTTP 409.
+   * - If `execute` throws after partial durable persistence (e.g. a persisted paused Goal), `onFailure`
+   *   returns `{ keepReceipt: true, data }` so the row is saved as `status = 'failed'` with `work_id`,
+   *   and subsequent retries reconcile against that exact `workId` without creating duplicates.
+   * - If `execute` fails before any durable side effects and the work shell is rolled back, `onFailure`
+   *   returns `{ keepReceipt: false }` and the pending reservation is deleted so retries start fresh.
+   */
+  async runAsyncWorkOperation<T>(opts: {
+    actor?: string;
+    operationId?: string;
+    payload: unknown;
+    createShell: () => { workId: string };
+    execute: (
+      workId: string,
+      ctx: { isRetryReconcile: boolean; previousResult?: T },
+    ) => Promise<{ workId: string; data: T }>;
+    onFailure?: (
+      workId: string,
+      err: unknown,
+    ) => { keepReceipt: boolean; data?: T } | Promise<{ keepReceipt: boolean; data?: T }>;
+    hydrateReplay?: (stored: T, workId: string) => T;
+  }): Promise<WorkMutationResult<T>> {
+    const cleanOpId = optionalTrimmed(opts.operationId);
+    if (!cleanOpId) {
+      const { workId } = this.tx(() => opts.createShell());
+      try {
+        const executed = await opts.execute(workId, { isRetryReconcile: false });
+        return { data: executed.data, replayed: false };
+      } catch (err) {
+        if (opts.onFailure) {
+          await opts.onFailure(workId, err);
+        }
+        throw err;
+      }
+    }
+    if (cleanOpId.length > MAX_OPERATION_ID_CHARS) {
+      throw new DriveError(400, `operationId must be ${MAX_OPERATION_ID_CHARS} characters or fewer.`);
+    }
+    const actor = optionalTrimmed(opts.actor) ?? 'owner';
+    const requestHash = hashRequestPayload(opts.payload);
+    const opKey = `${actor}\0${cleanOpId}`;
+
+    // Coalesce concurrent identical in-flight requests BEFORE opening any write transaction or shell.
+    const inFlight = this.inFlightAsyncOps.get(opKey);
+    if (inFlight) {
+      if (inFlight.requestHash !== requestHash) {
+        throw new DriveError(
+          409,
+          `Idempotency conflict: operationId "${cleanOpId}" was already used with a different request payload.`,
+        );
+      }
+      const resolved = await inFlight.promise;
+      const data = opts.hydrateReplay
+        ? opts.hydrateReplay(resolved.data as T, resolved.workId)
+        : (resolved.data as T);
+      return { data, replayed: true };
+    }
+
+    const reservation = this.tx(() => {
+      const existing = this.db.sql
+        .prepare('SELECT request_hash, work_id, result_json, status FROM work_operations WHERE actor = ? AND operation_id = ?')
+        .get(actor, cleanOpId) as
+        | { request_hash: string; work_id: string; result_json: string; status?: string }
+        | undefined;
+      if (existing) {
+        if (existing.request_hash !== requestHash) {
+          throw new DriveError(
+            409,
+            `Idempotency conflict: operationId "${cleanOpId}" was already used with a different request payload.`,
+          );
+        }
+        const status = existing.status ?? 'completed';
+        if (status === 'completed') {
+          return {
+            kind: 'completed' as const,
+            workId: existing.work_id,
+            data: JSON.parse(existing.result_json) as T,
+          };
+        }
+        const existingWork = existing.work_id ? this.getWorkItem(existing.work_id) : undefined;
+        if (existingWork) {
+          let previousResult: T | undefined;
+          if (existing.result_json) {
+            try {
+              previousResult = JSON.parse(existing.result_json) as T;
+            } catch {
+              previousResult = undefined;
+            }
+          }
+          this.db.sql
+            .prepare("UPDATE work_operations SET status = 'pending' WHERE actor = ? AND operation_id = ?")
+            .run(actor, cleanOpId);
+          return {
+            kind: 'reconcile' as const,
+            workId: existingWork.id,
+            previousResult,
+          };
+        }
+        // Prior pending/failed shell was already rolled back — remove stale row and reserve fresh.
+        this.db.sql
+          .prepare('DELETE FROM work_operations WHERE actor = ? AND operation_id = ?')
+          .run(actor, cleanOpId);
+      }
+
+      const { workId } = opts.createShell();
+      this.db.sql
+        .prepare(
+          `INSERT INTO work_operations (actor, operation_id, request_hash, work_id, result_json, status, created_at)
+           VALUES (?, ?, ?, ?, '', 'pending', ?)`,
+        )
+        .run(actor, cleanOpId, requestHash, workId, this.now());
+      return { kind: 'reserved' as const, workId };
+    });
+
+    if (reservation.kind === 'completed') {
+      const data = opts.hydrateReplay
+        ? opts.hydrateReplay(reservation.data, reservation.workId)
+        : reservation.data;
+      return { data, replayed: true };
+    }
+
+    let execPromise!: Promise<{ workId: string; data: unknown }>;
+    execPromise = (async (): Promise<{ workId: string; data: unknown }> => {
+      try {
+        const executed = await opts.execute(reservation.workId, {
+          isRetryReconcile: reservation.kind === 'reconcile',
+          ...(reservation.kind === 'reconcile' ? { previousResult: reservation.previousResult } : {}),
+        });
+        this.db.sql
+          .prepare(
+            `UPDATE work_operations
+             SET work_id = ?, result_json = ?, status = 'completed'
+             WHERE actor = ? AND operation_id = ?`,
+          )
+          .run(executed.workId, JSON.stringify(executed.data), actor, cleanOpId);
+        return executed;
+      } catch (err) {
+        let keepReceipt = false;
+        let failedData: T | undefined;
+        if (opts.onFailure) {
+          try {
+            const outcome = await opts.onFailure(reservation.workId, err);
+            keepReceipt = outcome.keepReceipt;
+            failedData = outcome.data;
+          } catch {
+            // Preserve the original execution error while marking the receipt failed if the shell still exists.
+            keepReceipt = Boolean(this.getWorkItem(reservation.workId));
+          }
+        }
+        if (keepReceipt) {
+          this.db.sql
+            .prepare(
+              `UPDATE work_operations
+               SET work_id = ?, result_json = ?, status = 'failed'
+               WHERE actor = ? AND operation_id = ?`,
+            )
+            .run(
+              reservation.workId,
+              failedData !== undefined ? JSON.stringify(failedData) : '',
+              actor,
+              cleanOpId,
+            );
+        } else {
+          this.db.sql
+            .prepare('DELETE FROM work_operations WHERE actor = ? AND operation_id = ?')
+            .run(actor, cleanOpId);
+        }
+        throw err;
+      } finally {
+        if (this.inFlightAsyncOps.get(opKey)?.promise === execPromise) {
+          this.inFlightAsyncOps.delete(opKey);
+        }
+      }
+    })();
+
+    this.inFlightAsyncOps.set(opKey, { requestHash, promise: execPromise });
+    const executed = await execPromise;
+    return { data: executed.data as T, replayed: false };
+  }
+
+  /**
    * Pre-check for async multi-step idempotent operations (e.g. 1-step `POST /api/work` + `startGoal`).
    * Throws 409 if `operationId` was already used with a different payload; returns `{ replayed: true, data }`
    * if a completed receipt exists; otherwise returns `{ replayed: false, requestHash }` without writing yet.
@@ -1059,8 +1264,8 @@ export class WorkLedger {
     const cleanActor = optionalTrimmed(actor) ?? 'owner';
     const requestHash = hashRequestPayload(payload);
     const existing = this.db.sql
-      .prepare('SELECT request_hash, result_json FROM work_operations WHERE actor = ? AND operation_id = ?')
-      .get(cleanActor, cleanOpId) as { request_hash: string; result_json: string } | undefined;
+      .prepare('SELECT request_hash, result_json, status FROM work_operations WHERE actor = ? AND operation_id = ?')
+      .get(cleanActor, cleanOpId) as { request_hash: string; result_json: string; status?: string } | undefined;
     if (existing) {
       if (existing.request_hash !== requestHash) {
         throw new DriveError(
@@ -1068,7 +1273,9 @@ export class WorkLedger {
           `Idempotency conflict: operationId "${cleanOpId}" was already used with a different request payload.`,
         );
       }
-      return { replayed: true, data: JSON.parse(existing.result_json) as T };
+      if ((existing.status ?? 'completed') === 'completed') {
+        return { replayed: true, data: JSON.parse(existing.result_json) as T };
+      }
     }
     return { replayed: false, requestHash };
   }
@@ -1086,15 +1293,19 @@ export class WorkLedger {
     const cleanActor = optionalTrimmed(actor) ?? 'owner';
     this.db.sql
       .prepare(
-        `INSERT OR IGNORE INTO work_operations (actor, operation_id, request_hash, work_id, result_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO work_operations (actor, operation_id, request_hash, work_id, result_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'completed', ?)
+         ON CONFLICT(actor, operation_id) DO UPDATE SET
+           work_id = excluded.work_id,
+           result_json = excluded.result_json,
+           status = 'completed'`,
       )
       .run(cleanActor, cleanOpId, requestHash, workId, JSON.stringify(data), this.now());
   }
 
   /**
    * Host-only rollback for a brand-new work shell created inside a 1-step `POST /api/work` + `startGoal`
-   * request that failed BEFORE any Goal was persisted. Never exposed to agents.
+   * request that failed BEFORE any Goal, delegate thread, or builder worktree was persisted. Never exposed to agents.
    */
   rollbackUncommittedWorkShell(workId: string): boolean {
     const cleanId = optionalTrimmed(workId);
@@ -1104,6 +1315,13 @@ export class WorkLedger {
         | { ok?: number }
         | undefined;
       if (hasGoal?.ok === 1) return false;
+      const item = this.getWorkItem(cleanId);
+      if (!item) return false;
+      if (item.delegateThread) return false;
+      const hasBuilderLink = this.db.sql
+        .prepare("SELECT 1 AS ok FROM work_links WHERE work_id = ? AND kind IN ('thread', 'worktree', 'goal') LIMIT 1")
+        .get(cleanId) as { ok?: number } | undefined;
+      if (hasBuilderLink?.ok === 1) return false;
       const res = this.db.sql.prepare('DELETE FROM work_items WHERE id = ?').run(cleanId);
       return Number(res.changes) > 0;
     });
@@ -1171,11 +1389,7 @@ export class WorkLedger {
   isWorkReady(id: string): boolean {
     const item = this.getWorkItem(id);
     if (!item) return false;
-    for (const depId of item.dependsOn) {
-      const dep = this.getWorkItem(depId);
-      if (!dep || dep.status !== 'done') return false;
-    }
-    return true;
+    return this.getUnmetDependencies(item).length === 0;
   }
 
   // ---- Mutations ------------------------------------------------------------------------
@@ -1251,9 +1465,9 @@ export class WorkLedger {
           this.assertValidParent(id, parentId);
         }
         if (dependsOn.length > 0) {
-          this.assertDependenciesValid(id, dependsOn);
+          this.assertDependenciesValid(id, dependsOn, spaceId);
           if (input.force !== true) {
-            this.assertDependenciesReady(title, status, dependsOn);
+            this.assertDependenciesReady(title, status, dependsOn, spaceId);
           }
         }
         const shippedAt = status === 'done' ? ts : null;
@@ -1449,11 +1663,11 @@ export class WorkLedger {
         let nextDependsOn = existing.dependsOn;
         if (patch.dependsOn !== undefined) {
           nextDependsOn = normalizeIdList(patch.dependsOn);
-          this.assertDependenciesValid(id, nextDependsOn);
+          this.assertDependenciesValid(id, nextDependsOn, existing.spaceId);
         }
 
         if ((patch.status !== undefined || patch.dependsOn !== undefined) && patch.force !== true) {
-          this.assertDependenciesReady(nextTitle, nextStatus, nextDependsOn);
+          this.assertDependenciesReady(nextTitle, nextStatus, nextDependsOn, existing.spaceId);
         }
 
         const ts = this.now();
@@ -1614,7 +1828,202 @@ export class WorkLedger {
     });
   }
 
-  // ---- Pre-Launch Atomic Reservation & Cohort / Landing Sync ----------------------------
+  // ---- Pre-Launch Atomic Reservation & Unified Goal Lifecycle Policy --------------------
+
+  /** Resolves all unfinished (`status !== 'done'`) persisted dependencies for a work item or dependency ID list (including legacy cross-space rows). */
+  getUnmetDependencies(
+    workOrDependsOn: string | Pick<WorkItem, 'dependsOn' | 'spaceId'> | readonly string[],
+    _spaceId?: string,
+  ): Array<{ id: string; title: string; status: WorkStatus; archived: boolean }> {
+    let depIds: readonly string[];
+    if (typeof workOrDependsOn === 'string') {
+      const item = this.getWorkItem(workOrDependsOn);
+      depIds = item?.dependsOn ?? [];
+    } else if ('dependsOn' in workOrDependsOn) {
+      depIds = workOrDependsOn.dependsOn;
+    } else {
+      depIds = workOrDependsOn;
+    }
+    const unmet: Array<{ id: string; title: string; status: WorkStatus; archived: boolean }> = [];
+    for (const depId of depIds) {
+      const dep = this.getWorkItem(depId);
+      if (!dep || dep.status !== 'done') {
+        unmet.push({
+          id: depId,
+          title: dep?.title ?? depId,
+          status: dep?.status ?? 'pending',
+          archived: dep?.archivedAt != null,
+        });
+      }
+    }
+    return unmet;
+  }
+
+  /**
+   * Central ledger dependency gate enforced before spawning, attaching, resuming, or completing Goals.
+   * Rejects with HTTP 409 whenever any `dependsOn` work item is not `'done'`.
+   */
+  assertDependenciesMetForGoal(
+    workOrId: string | Pick<WorkItem, 'id' | 'title' | 'dependsOn' | 'spaceId'>,
+    action: 'start' | 'resume' | 'complete' = 'start',
+  ): void {
+    const item = typeof workOrId === 'string' ? this.getWorkItem(workOrId) : workOrId;
+    if (!item || item.dependsOn.length === 0) return;
+    const unmet = this.getUnmetDependencies(item);
+    if (unmet.length === 0) return;
+    const labels = unmet.map((u) => (u.title && u.title !== u.id ? `${u.title} (${u.id})` : u.id));
+    const verb = action === 'resume' ? 'resume' : action === 'complete' ? 'complete' : 'start';
+    throw new DriveError(
+      409,
+      `Cannot ${verb} Goal while waiting on unfinished dependencies: ${labels.join(', ')}.`,
+    );
+  }
+
+  /**
+   * Ledger-owned attachment and promotion of a work item when a Goal is created on a session.
+   * Enforces archived/canceled/delegate-ownership/unmet-dependency invariants inside the caller's transaction.
+   */
+  attachGoalToWorkItem(opts: {
+    workId: string;
+    threadId: string;
+    projectKey?: string;
+    ts?: number;
+  }): WorkItem {
+    const cleanWorkId = optionalTrimmed(opts.workId);
+    if (!cleanWorkId) throw new DriveError(400, 'workId is required.');
+    const ts = opts.ts ?? this.now();
+    return this.tx(() => {
+      const existingWork = this.getWorkItem(cleanWorkId);
+      if (!existingWork) throw new DriveError(404, `Work item not found: ${cleanWorkId}`);
+      if (existingWork.archivedAt != null) throw new DriveError(409, `Work item ${cleanWorkId} is archived.`);
+      if (existingWork.status === 'canceled') throw new DriveError(409, `Work item ${cleanWorkId} is canceled.`);
+      if (
+        existingWork.status === 'blocked' &&
+        existingWork.delegateThread &&
+        existingWork.delegateThread !== opts.threadId
+      ) {
+        throw new DriveError(
+          409,
+          `Work item ${cleanWorkId} is blocked on thread ${existingWork.delegateThread}; release or reclaim it before launching a Goal on a different session.`,
+        );
+      }
+      this.assertDependenciesMetForGoal(existingWork, 'start');
+
+      this.db.sql
+        .prepare(
+          `UPDATE work_items
+           SET status = CASE WHEN status IN ('pending', 'blocked', 'review') THEN 'active' ELSE status END,
+               blocked_note = NULL,
+               delegate_thread = COALESCE(delegate_thread, ?),
+               project_key = COALESCE(project_key, ?),
+               revision = revision + 1,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(opts.threadId, opts.projectKey ?? null, ts, existingWork.id);
+      return this.getWorkItem(existingWork.id, { includeLinks: true })!;
+    });
+  }
+
+  /**
+   * Ledger-owned synchronization when a linked Goal transitions state.
+   * Enforces unmet-dependency invariants centrally so Goal completion or activation can NEVER
+   * advance a dependency-blocked work item to `active`, `review`, or `done`.
+   */
+  syncWorkForGoalTransition(opts: {
+    workId: string;
+    goalStatus: GoalStatus;
+    verified: boolean;
+    hasUnlandedWorktree: boolean;
+    summary?: string;
+    pauseReason?: string;
+    ts?: number;
+  }): void {
+    const workItem = this.getWorkItem(opts.workId, { includeLinks: true });
+    if (!workItem || workItem.archivedAt != null || workItem.status === 'canceled') return;
+    const ts = opts.ts ?? this.now();
+    const unmet = this.getUnmetDependencies(workItem);
+
+    if (opts.goalStatus === 'met') {
+      const note = opts.summary
+        ? opts.summary.replace(/\s+/g, ' ').trim().slice(0, MAX_WORK_NOTE_CHARS)
+        : workItem.outcomeNote;
+      if (unmet.length > 0) {
+        const reason = `Waiting on unfinished dependencies: ${unmet.map((u) => u.title).join(', ')}`.slice(
+          0,
+          MAX_WORK_NOTE_CHARS,
+        );
+        this.db.sql
+          .prepare(
+            `UPDATE work_items
+             SET status = 'blocked', outcome_note = ?, blocked_note = ?,
+                 launch_attempt_id = NULL, reserved_at = NULL,
+                 revision = revision + 1, updated_at = ?
+             WHERE id = ? AND status NOT IN ('done', 'canceled')`,
+          )
+          .run(note ?? null, reason, ts, opts.workId);
+        return;
+      }
+
+      if (opts.verified && !opts.hasUnlandedWorktree) {
+        // Verified Goal with NO unlanded worktree -> done (shipped_by = 'verified_goal').
+        this.db.sql
+          .prepare(
+            `UPDATE work_items
+             SET status = 'done', outcome_note = ?, blocked_note = NULL,
+                 shipped_at = COALESCE(shipped_at, ?), shipped_by = 'verified_goal',
+                 launch_attempt_id = NULL, reserved_at = NULL,
+                 revision = revision + 1, updated_at = ?
+             WHERE id = ? AND status NOT IN ('done', 'canceled')`,
+          )
+          .run(note ?? null, ts, ts, opts.workId);
+      } else if (workItem.status !== 'done') {
+        // Verified Goal WITH unlanded worktree OR unverified Goal -> 'review' (NEVER auto-mark 'done'!).
+        this.db.sql
+          .prepare(
+            `UPDATE work_items
+             SET status = 'review', outcome_note = ?, blocked_note = NULL,
+                 launch_attempt_id = NULL, reserved_at = NULL,
+                 revision = revision + 1, updated_at = ?
+             WHERE id = ? AND status NOT IN ('done', 'canceled')`,
+          )
+          .run(note ?? null, ts, opts.workId);
+      }
+      return;
+    }
+
+    if (opts.goalStatus === 'needs_human' || opts.goalStatus === 'exhausted' || opts.goalStatus === 'paused') {
+      if (workItem.status === 'active' || workItem.status === 'pending') {
+        const reason = (opts.pauseReason || opts.summary || `Goal ${opts.goalStatus.replace(/_/g, ' ')}`)
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, MAX_WORK_NOTE_CHARS);
+        this.db.sql
+          .prepare(
+            `UPDATE work_items
+             SET status = 'blocked', blocked_note = ?,
+                 revision = revision + 1, updated_at = ?
+             WHERE id = ? AND status IN ('active', 'pending')`,
+          )
+          .run(reason || null, ts, opts.workId);
+      }
+      return;
+    }
+
+    if (opts.goalStatus === 'active' || opts.goalStatus === 'verifying') {
+      if (unmet.length > 0) return;
+      if (workItem.status === 'blocked' || workItem.status === 'pending') {
+        this.db.sql
+          .prepare(
+            `UPDATE work_items
+             SET status = 'active', blocked_note = NULL,
+                 revision = revision + 1, updated_at = ?
+             WHERE id = ? AND status IN ('blocked', 'pending')`,
+          )
+          .run(ts, opts.workId);
+      }
+    }
+  }
 
   /**
    * Atomically reserves a work item BEFORE `start_session` creates a worktree or runner,
@@ -1623,7 +2032,7 @@ export class WorkLedger {
   reserveForLaunch(
     workId: string,
     attemptId: string,
-    opts?: { callerThread?: string; checkDependencies?: boolean },
+    opts?: { callerThread?: string },
   ): WorkItem {
     const cleanWorkId = optionalTrimmed(workId);
     const cleanAttempt = optionalTrimmed(attemptId);
@@ -1661,8 +2070,8 @@ export class WorkLedger {
           `Work item ${cleanWorkId} is already claimed by thread ${existing.delegateThread}.`,
         );
       }
-      if (opts?.checkDependencies !== false && existing.dependsOn.length > 0) {
-        this.assertDependenciesReady(existing.title, 'active', existing.dependsOn);
+      if (existing.dependsOn.length > 0) {
+        this.assertDependenciesMetForGoal(existing, 'start');
       }
 
       const ts = this.now();
@@ -1951,7 +2360,25 @@ export class WorkLedger {
           : note;
 
         const stillUnlanded = this.hasUnlandedWorktree(wid);
-        if (!stillUnlanded) {
+        const unmet = this.getUnmetDependencies(item);
+        if (unmet.length > 0) {
+          // Commits landed in git and the outcome receipt is recorded, but unfinished dependencies
+          // forbid advancing the work item to `done` or `review` — keep it `blocked`!
+          const blockedReason = capText(
+            `Landed commits, but waiting on unfinished dependencies: ${unmet.map((u) => u.title).join(', ')}`,
+            MAX_WORK_NOTE_CHARS,
+          );
+          this.db.sql
+            .prepare(
+              `UPDATE work_items
+               SET status = 'blocked', outcome_note = ?, blocked_note = ?,
+                   shipped_at = NULL, shipped_by = NULL,
+                   launch_attempt_id = NULL, reserved_at = NULL,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(mergedNote, blockedReason, ts, wid);
+        } else if (!stillUnlanded) {
           this.db.sql
             .prepare(
               `UPDATE work_items
@@ -2065,7 +2492,7 @@ export class WorkLedger {
         const id = `work:${randomUUID().slice(0, 10)}`;
         this.assertValidParent(id, parentId);
         if (dependsOn.length > 0) {
-          this.assertDependenciesValid(id, dependsOn);
+          this.assertDependenciesValid(id, dependsOn, parent.spaceId);
         }
         const projectKey = parent.projectKey ?? (input.cwd ? resolveProjectKey(input.cwd) : undefined);
         const ts = this.now();
@@ -2150,7 +2577,7 @@ export class WorkLedger {
           throw new DriveError(403, `Work item ${id} is already owned by another thread (${existing.delegateThread}).`);
         }
         if (existing.dependsOn.length > 0) {
-          this.assertDependenciesReady(existing.title, 'active', existing.dependsOn);
+          this.assertDependenciesReady(existing.title, 'active', existing.dependsOn, existing.spaceId);
         }
 
         const ts = this.now();
@@ -2218,7 +2645,7 @@ export class WorkLedger {
         }
         const nextStatus = input.status ?? existing.status;
         if (nextStatus === 'active' && existing.dependsOn.length > 0) {
-          this.assertDependenciesReady(existing.title, 'active', existing.dependsOn);
+          this.assertDependenciesReady(existing.title, 'active', existing.dependsOn, existing.spaceId);
         }
         const nextBlockedNote =
           nextStatus === 'blocked'
@@ -2395,7 +2822,7 @@ export class WorkLedger {
           );
         }
         if (existing.dependsOn.length > 0) {
-          this.assertDependenciesReady(existing.title, 'review', existing.dependsOn);
+          this.assertDependenciesReady(existing.title, 'review', existing.dependsOn, existing.spaceId);
         }
 
         const nextOutcomeNote = note ?? existing.outcomeNote;
@@ -2655,13 +3082,9 @@ export class WorkLedger {
 
   // ---- Internal validation --------------------------------------------------------------
 
-  private assertDependenciesReady(title: string, status: WorkStatus, dependsOn: string[]): void {
+  private assertDependenciesReady(title: string, status: WorkStatus, dependsOn: string[], spaceId?: string): void {
     if (status !== 'active' && status !== 'review' && status !== 'done') return;
-    const unmet: string[] = [];
-    for (const depId of dependsOn) {
-      const dep = this.getWorkItem(depId);
-      if (!dep || dep.status !== 'done') unmet.push(depId);
-    }
+    const unmet = this.getUnmetDependencies(dependsOn, spaceId).map((u) => u.id);
     if (unmet.length > 0) {
       throw new DriveError(
         409,
@@ -2700,14 +3123,17 @@ export class WorkLedger {
     }
   }
 
-  private assertDependenciesValid(itemId: string, dependsOn: string[]): void {
-    const allRows = this.db.sql.prepare('SELECT id, depends_on_json FROM work_items').all() as Array<{
+  private assertDependenciesValid(itemId: string, dependsOn: string[], spaceId?: string): void {
+    const allRows = this.db.sql.prepare('SELECT id, space_id, depends_on_json FROM work_items').all() as Array<{
       id: string;
+      space_id: string;
       depends_on_json: string;
     }>;
     const graph = new Map<string, string[]>();
+    const spaceById = new Map<string, string>();
     for (const row of allRows) {
       graph.set(row.id, parseDependsOn(row.depends_on_json));
+      spaceById.set(row.id, row.space_id);
     }
 
     for (const depId of dependsOn) {
@@ -2716,6 +3142,9 @@ export class WorkLedger {
       }
       if (!graph.has(depId)) {
         throw new DriveError(400, `Dependency work item not found: ${depId}`);
+      }
+      if (spaceId && spaceById.get(depId) !== spaceId) {
+        throw new DriveError(400, `Dependency work item ${depId} belongs to a different space.`);
       }
     }
 

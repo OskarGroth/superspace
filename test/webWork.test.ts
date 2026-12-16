@@ -20,15 +20,19 @@ import {
   applyOptimisticWorkOverrides,
   archiveWorkItem,
   collapseRunningWork,
+  computeWorkSubItemProgress,
   createWorkItem,
   dismissWorkUndoToast,
   fetchWorkItems,
   findWorkItemById,
   flattenVisibleWorkIds,
+  formatWorkLivePresence,
   getWorkDetailActions,
   groupWorkItems,
   initialWorkState,
   invalidateWorkHostContext,
+  isNeedsYouWorkItem,
+  isStuckWorkItem,
   launchGoalOnWorkItem,
   openWorkItemDetail,
   promoteSessionToWork,
@@ -37,6 +41,8 @@ import {
   resolveUnlandedWorktreeTargets,
   setWorkShowDone,
   stepWorkItemId,
+  toggleWorkCompletedMilestoneExpanded,
+  toggleWorkProjectCollapsed,
   trailingWorkSignal,
   undoLastWorkMutation,
   updateWorkItem,
@@ -180,11 +186,12 @@ describe('Work grouping & collapsed running background band', () => {
     const byStatusOpen = groupWorkItems(items, { groupBy: 'status', showDone: false });
     expect(byStatusOpen.groups.map((g) => g.label)).toEqual([
       'Needs you',
-      'Ready for review',
-      'Blocked',
+      'Stuck',
+      'Ready to review',
       'In progress',
-      'Pending',
+      'Up next',
     ]);
+    expect(byStatusOpen.groups.find((g) => g.key === 'status:stuck')?.tone).toBe('coral');
     expect(byStatusOpen.runningItems.map((w) => w.id)).toEqual(['w-running']);
     expect(byStatusOpen.runningCount).toBe(1);
     const parentInProgress = byStatusOpen.groups.find((g) => g.key === 'status:active')?.items[0];
@@ -198,7 +205,8 @@ describe('Work grouping & collapsed running background band', () => {
     const byProject = groupWorkItems(items, { groupBy: 'project', showDone: false });
     expect(byProject.groups.map((g) => g.label)).toEqual(['Alpha', 'Beta', 'Gamma']);
     expect(byProject.groups.find((g) => g.label === 'Gamma')?.tone).toBe('amber');
-    expect(byProject.groups.find((g) => g.label === 'Alpha')?.tone).toBe('neutral');
+    expect(byProject.groups.find((g) => g.label === 'Alpha')?.tone).toBe('coral');
+    expect(byProject.groups.find((g) => g.label === 'Beta')?.tone).toBe('neutral');
   });
 
   it('steps J/K over stable workIds including nested sub-items and respects runningExpanded visibility', () => {
@@ -1631,5 +1639,526 @@ describe('0ms optimistic Work mutations, rollback on 409/error, and 1-click Undo
     const workSurfaceTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkSurface.tsx', import.meta.url)), 'utf8');
     expect(workSurfaceTsx).toContain('workStore.get().busyByWorkId[curItem.id]');
     expect(workSurfaceTsx).toContain('!findWorkItemById(sourceWorkItems(), st.error.workId)');
+  });
+});
+
+describe('PR #52: Work Altitude, Live Presence, Stuck Clarity & Completed Milestone Auto-Collapse', () => {
+  it('separates Needs you (amber) from Stuck (coral), formats live agent presence cleanly, and keeps WorkDetail blockers aligned', () => {
+    const now = 50_000;
+    const needsHuman = makeWork({ id: 'w-nh', status: 'active', derivedState: 'active', goalStatus: 'needs_human' });
+    const stuckCheck = makeWork({
+      id: 'w-stuck',
+      status: 'active',
+      derivedState: 'active',
+      stuck: true,
+      stuckReason: 'Check failed',
+      blockingDependencies: [{ id: 'w-dep', title: 'Ship core types', status: 'active' }],
+    });
+    const snoozedStuck = makeWork({
+      id: 'w-snz',
+      status: 'blocked',
+      derivedState: 'blocked',
+      snoozedUntil: now + 60_000,
+    });
+
+    expect(isNeedsYouWorkItem(needsHuman)).toBe(true);
+    expect(isStuckWorkItem(needsHuman, now)).toBe(false);
+    expect(trailingWorkSignal(needsHuman, now)).toEqual({ label: 'Waiting', tone: 'amber' });
+
+    expect(isNeedsYouWorkItem(stuckCheck)).toBe(false);
+    expect(isStuckWorkItem(stuckCheck, now)).toBe(true);
+    expect(trailingWorkSignal(stuckCheck, now)).toEqual({ label: 'Check failed', tone: 'coral' });
+    expect(getWorkDetailActions(stuckCheck, now).showBlockersSection).toBe(true);
+
+    expect(isStuckWorkItem(snoozedStuck, now)).toBe(false);
+
+    // Live presence formatting (zero hardcoded model roles; vanishes when working === false)
+    expect(
+      formatWorkLivePresence(
+        makeWork({
+          id: 'w-p1',
+          working: true,
+          activeBackends: ['codex'],
+          ephemeralStep: 'Running Swift tests…',
+        }),
+      ),
+    ).toBe('Codex · Running Swift tests…');
+
+    expect(
+      formatWorkLivePresence(
+        makeWork({
+          id: 'w-p2',
+          working: true,
+          activeBackends: ['claude'],
+          activeWorkerCount: 3,
+          ephemeralStep: 'Auditing PR…',
+        }),
+      ),
+    ).toBe('Claude + 2 workers · Auditing PR…');
+
+    expect(
+      formatWorkLivePresence(
+        makeWork({
+          id: 'w-p3',
+          working: false,
+          activeBackends: ['codex'],
+          ephemeralStep: 'Must vanish',
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it('computes Project Altitude rollups, per-project collapse state, auto-collapsed completed milestones, and resets on host switch', () => {
+    const now = 60_000;
+    const items = [
+      makeWork({
+        id: 'w-milestone-done',
+        projectName: 'Superspace',
+        status: 'review',
+        derivedState: 'review',
+        subItems: [
+          makeWork({ id: 'sub-1', parentId: 'w-milestone-done', projectName: 'Superspace', status: 'done', derivedState: 'done' }),
+          makeWork({ id: 'sub-2', parentId: 'w-milestone-done', projectName: 'Superspace', status: 'done', derivedState: 'done' }),
+        ],
+      }),
+      makeWork({
+        id: 'w-active-run',
+        projectName: 'Superspace',
+        status: 'active',
+        derivedState: 'working',
+        working: true,
+        activeBackends: ['claude', 'codex'],
+        ephemeralStep: 'Building Metal shaders',
+      }),
+      makeWork({
+        id: 'w-stuck-proj',
+        projectName: 'Superspace',
+        status: 'blocked',
+        derivedState: 'blocked',
+        stuck: true,
+        stuckReason: 'Audit requested changes',
+      }),
+      makeWork({
+        id: 'w-healthy',
+        projectName: 'QuietApp',
+        status: 'pending',
+        derivedState: 'pending',
+      }),
+      makeWork({
+        id: 'w-shipped',
+        projectName: 'QuietApp',
+        status: 'done',
+        derivedState: 'done',
+      }),
+    ];
+
+    const byProject = groupWorkItems(items, { groupBy: 'project', showDone: false, now });
+    const ssAlt = byProject.groups.find((g) => g.label === 'Superspace')?.projectAltitude;
+    expect(ssAlt).toEqual({
+      projectName: 'Superspace',
+      doneCount: 2,
+      totalCount: 4, // 2 done subs + 1 running + 1 stuck
+      activeBackends: ['claude', 'codex'],
+      needsYouCount: 0,
+      stuckCount: 1,
+    });
+
+    const quietAlt = byProject.groups.find((g) => g.label === 'QuietApp')?.projectAltitude;
+    expect(quietAlt).toEqual({
+      projectName: 'QuietApp',
+      doneCount: 1,
+      totalCount: 2,
+      activeBackends: [],
+      needsYouCount: 0,
+      stuckCount: 0,
+    });
+
+    // Completed milestone sub-items (`2/2 ✓`) auto-collapse by default and expand on toggle
+    const prog = computeWorkSubItemProgress(items[0]!);
+    expect(prog?.allDone).toBe(true);
+    expect(byProject.subItemProgressById['w-milestone-done']?.allDone).toBe(true);
+
+    const collapsedMilestoneIds = flattenVisibleWorkIds(byProject.groups, byProject.runningItems, false, {
+      collapsedProjects: workStore.get().collapsedProjects,
+      expandedCompletedMilestones: workStore.get().expandedCompletedMilestones,
+      subItemProgressById: byProject.subItemProgressById,
+    });
+    // Running items stay INSIDE their own project in Project view (never evicted to a separate bottom band)
+    expect(byProject.runningItems).toEqual([]);
+    expect(byProject.runningCount).toBe(0);
+    expect(collapsedMilestoneIds).toEqual(['w-healthy', 'w-milestone-done', 'w-active-run', 'w-stuck-proj']);
+    expect(collapsedMilestoneIds).not.toContain('sub-1');
+
+    toggleWorkCompletedMilestoneExpanded('w-milestone-done');
+    const expandedMilestoneIds = flattenVisibleWorkIds(byProject.groups, byProject.runningItems, false, {
+      collapsedProjects: workStore.get().collapsedProjects,
+      expandedCompletedMilestones: workStore.get().expandedCompletedMilestones,
+      subItemProgressById: byProject.subItemProgressById,
+    });
+    expect(expandedMilestoneIds).toContain('sub-1');
+    expect(expandedMilestoneIds).toContain('sub-2');
+
+    // Collapsing a Project Altitude section skips all of its rows in J/K navigation and resets on host switch
+    toggleWorkProjectCollapsed('Superspace');
+    const afterProjCollapse = flattenVisibleWorkIds(byProject.groups, byProject.runningItems, false, {
+      collapsedProjects: workStore.get().collapsedProjects,
+      expandedCompletedMilestones: workStore.get().expandedCompletedMilestones,
+      subItemProgressById: byProject.subItemProgressById,
+    });
+    expect(afterProjCollapse).toEqual(['w-healthy']);
+
+    invalidateWorkHostContext();
+    expect(workStore.get().collapsedProjects).toEqual({});
+    expect(workStore.get().expandedCompletedMilestones).toEqual({});
+  });
+
+  it('keeps working parents with stuck/needs_you children in foreground, counts promoted children of canceled/archived parents in Project Altitude, and reconciles optimistic dependency transitions', () => {
+    const now = 90_000;
+
+    // P1 #3: Working parent with a stuck child MUST stay in foreground (never collapsed into Running in background)
+    const workingParentWithStuckChild = makeWork({
+      id: 'w-run-parent',
+      projectName: 'Superspace',
+      status: 'active',
+      derivedState: 'working',
+      working: true,
+      subItems: [
+        makeWork({
+          id: 'w-stuck-child',
+          parentId: 'w-run-parent',
+          projectName: 'Superspace',
+          status: 'blocked',
+          derivedState: 'blocked',
+          stuck: true,
+          stuckReason: 'Check failed',
+        }),
+      ],
+    });
+    const quietRunning = makeWork({
+      id: 'w-quiet-run',
+      projectName: 'Superspace',
+      status: 'active',
+      derivedState: 'working',
+      working: true,
+    });
+
+    const groupedStatus = groupWorkItems([workingParentWithStuckChild, quietRunning], {
+      groupBy: 'status',
+      showDone: false,
+      now,
+    });
+    expect(groupedStatus.runningItems.map((i) => i.id)).toEqual(['w-quiet-run']);
+    expect(groupedStatus.groups.flatMap((g) => g.items.map((i) => i.id))).toContain('w-run-parent');
+
+    // P2 #6: Promoted open blocked child of a canceled/archived parent MUST be counted in Project Altitude
+    const canceledParentWithBlockedChild = makeWork({
+      id: 'w-canceled-parent',
+      projectName: 'Alpha',
+      status: 'canceled',
+      derivedState: 'canceled',
+      subItems: [
+        makeWork({
+          id: 'w-promoted-stuck',
+          parentId: 'w-canceled-parent',
+          projectName: 'Alpha',
+          status: 'blocked',
+          derivedState: 'blocked',
+          stuck: true,
+          stuckReason: 'Check failed',
+        }),
+      ],
+    });
+    const doneSibling = makeWork({
+      id: 'w-alpha-done',
+      projectName: 'Alpha',
+      status: 'done',
+      derivedState: 'done',
+    });
+
+    const groupedProj = groupWorkItems([canceledParentWithBlockedChild, doneSibling], {
+      groupBy: 'project',
+      showDone: false,
+      now,
+    });
+    const alphaAlt = groupedProj.groups.find((g) => g.label === 'Alpha')?.projectAltitude;
+    expect(alphaAlt).toEqual({
+      projectName: 'Alpha',
+      doneCount: 1,
+      totalCount: 2,
+      activeBackends: [],
+      needsYouCount: 0,
+      stuckCount: 1,
+    });
+
+    // P2 #7: Optimistic blocker done clears dependent's blockingDependencies & stuck;
+    // optimistic archive of non-done blocker keeps it blocking with `archived: true`
+    const blockerDone = makeWork({ id: 'w-b1', status: 'active', derivedState: 'active' });
+    const blockerArch = makeWork({ id: 'w-b2', status: 'active', derivedState: 'active' });
+    const depOnDone = makeWork({
+      id: 'w-dep-done',
+      status: 'pending',
+      derivedState: 'pending',
+      stuck: true,
+      stuckReason: 'Blocked by dependency',
+      blockingDependencies: [{ id: 'w-b1', title: 'Blocker 1', status: 'active' }],
+    });
+    const depOnArch = makeWork({
+      id: 'w-dep-arch',
+      status: 'pending',
+      derivedState: 'pending',
+      stuck: true,
+      stuckReason: 'Blocked by dependency',
+      blockingDependencies: [{ id: 'w-b2', title: 'Blocker 2', status: 'active' }],
+    });
+
+    const overlaid = applyOptimisticWorkOverrides([blockerDone, blockerArch, depOnDone, depOnArch], {
+      'w-b1': { status: 'done', derivedState: 'done', baseRevision: 1, seq: 1 },
+      'w-b2': { archived: true, baseRevision: 1, seq: 2 },
+    });
+    const nextDepDone = overlaid.find((w) => w.id === 'w-dep-done');
+    expect(nextDepDone?.blockingDependencies).toBeUndefined();
+    expect(nextDepDone?.stuck).toBeUndefined();
+    expect(nextDepDone?.stuckReason).toBeUndefined();
+
+    const nextDepArch = overlaid.find((w) => w.id === 'w-dep-arch');
+    expect(nextDepArch?.stuck).toBe(true);
+    expect(nextDepArch?.blockingDependencies).toEqual([
+      { id: 'w-b2', title: 'Blocker 2', status: 'active', archived: true },
+    ]);
+
+    // P2 #4: Snoozed blocker stays calm/neutral (not stuck) and WorkDetail/WorkSurface check snooze first
+    const snoozedBlocker = makeWork({
+      id: 'w-snoozed-blk',
+      status: 'blocked',
+      derivedState: 'blocked',
+      snoozedUntil: now + 60_000,
+    });
+    expect(isStuckWorkItem(snoozedBlocker, now)).toBe(false);
+    expect(trailingWorkSignal(snoozedBlocker, now)).toEqual({ label: 'Snoozed', tone: 'muted' });
+    const detailTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkDetail.tsx', import.meta.url)), 'utf8');
+    expect(detailTsx).toContain("if (item.snoozedUntil !== undefined && item.snoozedUntil > now) return 'Snoozed';");
+    expect(detailTsx).toContain("? 'Snoozed'");
+  });
+
+  it('PR 1: groups strictly by canonical projectKey with disambiguated labels, rolls child exceptions into Status buckets, gates Goal eligibility on unmet dependencies, and sends expectedSnoozeVersion on Undo', async () => {
+    const now = 100_000;
+
+    // 1. Canonical projectKey disambiguation + running items stay inside each project in Project view
+    const fooRunning = makeWork({
+      id: 'w-foo-run',
+      projectKey: '/Users/oskar/foo/app',
+      projectName: 'app',
+      status: 'active',
+      derivedState: 'working',
+      working: true,
+    });
+    const barPending = makeWork({
+      id: 'w-bar-pend',
+      projectKey: '/Users/oskar/bar/app',
+      projectName: 'app',
+      status: 'pending',
+      derivedState: 'pending',
+    });
+    const byProj = groupWorkItems([fooRunning, barPending], { groupBy: 'project', showDone: false, now });
+    expect(byProj.runningItems).toEqual([]);
+    expect(byProj.groups.map((g) => g.label)).toEqual(['bar/app', 'foo/app']);
+    expect(byProj.groups.map((g) => g.key)).toEqual([
+      'project:/Users/oskar/bar/app',
+      'project:/Users/oskar/foo/app',
+    ]);
+    expect(byProj.groups.find((g) => g.label === 'foo/app')?.items.map((w) => w.id)).toEqual(['w-foo-run']);
+
+    // Per-project collapse uses canonical projectKey so /foo/app and /bar/app collapse independently
+    toggleWorkProjectCollapsed('/Users/oskar/foo/app');
+    const afterCollapseFoo = flattenVisibleWorkIds(byProj.groups, byProj.runningItems, false, {
+      collapsedProjects: workStore.get().collapsedProjects,
+    });
+    expect(afterCollapseFoo).toEqual(['w-bar-pend']);
+    invalidateWorkHostContext();
+
+    // 2. Child stuck / needs_you under a pending parent rolls into Stuck / Needs you bucket in Status view
+    const pendingParentWithStuckChild = makeWork({
+      id: 'w-p-stuck-child',
+      status: 'pending',
+      derivedState: 'pending',
+      subItems: [
+        makeWork({
+          id: 'w-c-stuck',
+          parentId: 'w-p-stuck-child',
+          status: 'blocked',
+          derivedState: 'blocked',
+          stuck: true,
+          stuckReason: 'Check failed',
+        }),
+      ],
+    });
+    const pendingParentWithNeedsYouChild = makeWork({
+      id: 'w-p-ny-child',
+      status: 'pending',
+      derivedState: 'pending',
+      subItems: [
+        makeWork({
+          id: 'w-c-ny',
+          parentId: 'w-p-ny-child',
+          status: 'active',
+          derivedState: 'needs_you',
+          needsYouCount: 1,
+        }),
+      ],
+    });
+    const byStatus = groupWorkItems([pendingParentWithStuckChild, pendingParentWithNeedsYouChild], {
+      groupBy: 'status',
+      showDone: false,
+      now,
+    });
+    expect(byStatus.groups.find((g) => g.key === 'status:needs_you')?.items.map((w) => w.id)).toEqual([
+      'w-p-ny-child',
+    ]);
+    expect(byStatus.groups.find((g) => g.key === 'status:stuck')?.items.map((w) => w.id)).toEqual([
+      'w-p-stuck-child',
+    ]);
+
+    // 3. Shared Goal-launch eligibility excludes items with unmet blockingDependencies
+    const depBlocked = makeWork({
+      id: 'w-dep-blocked',
+      status: 'pending',
+      derivedState: 'pending',
+      stuck: true,
+      blockingDependencies: [{ id: 'w-upstream', title: 'Upstream API', status: 'active' }],
+    });
+    const depBlockedActs = getWorkDetailActions(depBlocked, now);
+    expect(depBlockedActs.canRunAsGoal).toBe(false);
+    expect(depBlockedActs.canRunAsGoalInWorktree).toBe(false);
+    expect(depBlockedActs.canStartGoalOnThread).toBe(false);
+    expect(depBlockedActs.goalLaunchMode).toBeNull();
+
+    const depBlockedPausedGoal = makeWork({
+      id: 'w-dep-blocked-goal',
+      status: 'blocked',
+      derivedState: 'blocked',
+      goalId: 'g-paused',
+      goalStatus: 'paused',
+      blockingDependencies: [{ id: 'w-upstream', title: 'Upstream API', status: 'active' }],
+    });
+    const depBlockedGoalActs = getWorkDetailActions(depBlockedPausedGoal, now);
+    expect(depBlockedGoalActs.canResumeGoal).toBe(false);
+    expect(depBlockedGoalActs.canContinueGoal5).toBe(false);
+
+    // 4. Versioned Snooze Undo passes expectedSnoozeVersion returned by the forward snooze PATCH
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.includes('/api/work/w-snz') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(body);
+        if (body.snooze !== false) {
+          return new Response(
+            JSON.stringify({
+              workItem: { id: 'w-snz', revision: 1, status: 'pending' },
+              replayed: false,
+              snoozeVersion: 7,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            workItem: { id: 'w-snz', revision: 1, status: 'pending' },
+            replayed: false,
+            snoozeVersion: 8,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ generatedAt: now, decisions: [], snoozed: [], streams: [], outcomes: [], workingCount: 0, needsYouCount: 0, openDecisionCount: 0, workItems: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const target = makeWork({ id: 'w-snz', revision: 1, status: 'pending', derivedState: 'pending' });
+      await updateWorkItem('w-snz', { snooze: { durationMs: 900_000 }, expectedRevision: 1 }, { item: target });
+      expect(workStore.get().undoToast?.settledSnoozeVersion).toBe(7);
+
+      await undoLastWorkMutation();
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[1]?.snooze).toBe(false);
+      expect(sentBodies[1]?.expectedSnoozeVersion).toBe(7);
+    } finally {
+      globalThis.fetch = origFetch;
+      invalidateWorkHostContext();
+    }
+
+    // Audit P2 #16: Snoozed needs_human child MUST NOT promote parent into `Needs you` in Status view!
+    const parentWithSnoozedNeedsHumanChild = makeWork({
+      id: 'w-parent-calm',
+      status: 'pending',
+      derivedState: 'pending',
+      subItems: [
+        makeWork({
+          id: 'w-child-snoozed-nh',
+          parentId: 'w-parent-calm',
+          status: 'blocked',
+          derivedState: 'needs_you',
+          goalStatus: 'needs_human',
+          snoozedUntil: now + 600_000,
+        }),
+      ],
+    });
+    const statusWithSnoozedChild = groupWorkItems([parentWithSnoozedNeedsHumanChild], {
+      groupBy: 'status',
+      showDone: false,
+      now,
+    });
+    expect(statusWithSnoozedChild.groups.find((g) => g.key === 'status:needs_you')).toBeUndefined();
+    expect(statusWithSnoozedChild.groups.find((g) => g.key === 'status:pending')?.items.map((w) => w.id)).toEqual([
+      'w-parent-calm',
+    ]);
+
+    // Audit P2 #19a: Parent with cross-project child rolls child progress into parent's project (never 0/0 header)
+    const crossProjParent = makeWork({
+      id: 'w-cross-parent',
+      projectKey: '/Users/oskar/alpha',
+      projectName: 'alpha',
+      status: 'active',
+      derivedState: 'active',
+      subItems: [
+        makeWork({
+          id: 'w-cross-child',
+          parentId: 'w-cross-parent',
+          projectKey: '/Users/oskar/beta',
+          projectName: 'beta',
+          status: 'done',
+          derivedState: 'done',
+        }),
+      ],
+    });
+    const crossProjGrouped = groupWorkItems([crossProjParent], { groupBy: 'project', showDone: false, now });
+    expect(crossProjGrouped.groups).toHaveLength(1);
+    expect(crossProjGrouped.groups[0]?.projectAltitude?.totalCount).toBe(1);
+    expect(crossProjGrouped.groups[0]?.projectAltitude?.doneCount).toBe(1);
+
+    // Audit P2 #19b: >4-segment colliding projectKeys disambiguate cleanly in Web Project grouping
+    const deepA = makeWork({
+      id: 'w-deep-a',
+      projectKey: '/Users/oskar/org-a/team/svc/pkg/app',
+      projectName: 'app',
+      status: 'pending',
+      derivedState: 'pending',
+    });
+    const deepB = makeWork({
+      id: 'w-deep-b',
+      projectKey: '/Users/oskar/org-b/team/svc/pkg/app',
+      projectName: 'app',
+      status: 'pending',
+      derivedState: 'pending',
+    });
+    const deepGrouped = groupWorkItems([deepA, deepB], { groupBy: 'project', showDone: false, now });
+    expect(deepGrouped.groups.map((g) => g.label)).toEqual([
+      'org-a/team/svc/pkg/app',
+      'org-b/team/svc/pkg/app',
+    ]);
   });
 });

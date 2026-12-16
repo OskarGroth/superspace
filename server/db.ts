@@ -699,6 +699,19 @@ const DATA_MIGRATIONS: DataMigration[] = [
       'CREATE INDEX IF NOT EXISTS work_items_launch_attempt ON work_items (launch_attempt_id) WHERE launch_attempt_id IS NOT NULL',
     );
   },
+  // 26: Atomic async idempotency state (`status`) on `work_operations` & monotonic `version` on `flow_snoozes`.
+  (sql: DatabaseSync) => {
+    const opCols = sql.prepare('PRAGMA table_info(work_operations)').all() as Array<{ name: string }>;
+    const existingOp = new Set(opCols.map((c) => c.name));
+    if (existingOp.size > 0 && !existingOp.has('status')) {
+      sql.exec("ALTER TABLE work_operations ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'");
+    }
+    const snoozeCols = sql.prepare('PRAGMA table_info(flow_snoozes)').all() as Array<{ name: string }>;
+    const existingSnooze = new Set(snoozeCols.map((c) => c.name));
+    if (existingSnooze.size > 0 && !existingSnooze.has('version')) {
+      sql.exec('ALTER TABLE flow_snoozes ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
+    }
+  },
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

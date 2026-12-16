@@ -41,10 +41,16 @@ public enum WorkDetailView {
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
         let gs = item.goalStatus?.lowercased() ?? ""
-        if item.needsYouCount > 0 || ds == "needs_you" || ds == "blocked" || st == "blocked" {
+        if WorkspaceState.isNeedsYouWorkItem(item) || WorkspaceState.isStuckWorkItem(item) {
+            return true
+        }
+        if ds == "blocked" || st == "blocked" {
             return true
         }
         if gs == "needs_human" || gs == "exhausted" || gs == "paused" {
+            return true
+        }
+        if !(item.blockingDependencies ?? []).isEmpty {
             return true
         }
         if let note = item.blockedNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
@@ -61,17 +67,35 @@ public enum WorkDetailView {
             || !item.links.isEmpty
     }
 
-    public static func statusLabel(for item: FlowWorkItemModel) -> String {
+    /// True if EITHER the displayed `item` OR the authoritative un-overridden host snapshot
+    /// reports unmet `blockingDependencies` — ensuring unconfirmed optimistic local blocker
+    /// completions can NEVER unlock Goal launch, Resume Goal, or Continue +5 before host confirmation.
+    public static func hasAuthoritativeBlockingDependencies(
+        for item: FlowWorkItemModel,
+        in state: WorkspaceState
+    ) -> Bool {
+        if !(item.blockingDependencies ?? []).isEmpty { return true }
+        if let snap = state.effectiveFlowSnapshot,
+           let raw = state.findRawWorkItem(id: item.id, in: snap),
+           !(raw.blockingDependencies ?? []).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    public static func statusLabel(for item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> String {
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
-        if item.needsYouCount > 0 || ds == "needs_you" { return "Needs you" }
-        if ds == "blocked" || st == "blocked" { return "Blocked" }
+        let nowMs = referenceNowMs ?? Date().timeIntervalSince1970 * 1000.0
+        if WorkspaceState.isNeedsYouWorkItem(item) { return "Needs you" }
+        if let until = item.snoozedUntil, until > nowMs { return "Snoozed" }
+        if WorkspaceState.isStuckWorkItem(item, referenceNowMs: nowMs) { return "Stuck" }
         if ds == "done" || st == "done" { return "Done" }
         if ds == "canceled" || st == "canceled" { return "Canceled" }
+        if ds == "working" || item.working { return "Running" }
         if ds == "review" || item.hasUnlandedWorktree == true || (item.verified == true && !item.working) {
             return item.verified == true ? "Ready · Verified" : "Ready to review"
         }
-        if ds == "working" || item.working { return "Running" }
         if ds == "active" || st == "active" { return "In progress" }
         return "Up next"
     }
@@ -184,10 +208,11 @@ public enum WorkDetailView {
             ))
         }
 
-        // 0. Calm top bar: `← Work` back button | status glyph + label · canonical project name
+        // 0. Calm top bar: `← Work` / `← Back` button | status glyph + label · canonical project name
         let navH: Float = compact ? 44 : 28
         let navY = drawY(cursorY)
-        let backLabel = "← Work"
+        let hasBackStack = !state.workDetailBackStack.isEmpty
+        let backLabel = hasBackStack ? "← Back" : "← Work"
         let backFontPt: CGFloat = compact ? 13.0 : 12.0
         let backVisualH: Float = compact ? 34 : 28
         let backVisualY = navY + (navH - backVisualH) * 0.5
@@ -204,11 +229,19 @@ public enum WorkDetailView {
             fontSizePt: backFontPt,
             clipPx: clipPx
         )
-        appendHit(backRect, action: .workSurfaceAction(.closeWorkDetail), label: "Back to Work list")
+        appendHit(
+            backRect,
+            action: .workSurfaceAction(.closeWorkDetail),
+            label: hasBackStack ? "Back to previous work item" : "Back to Work list"
+        )
 
-        // Right-aligned status badge + canonical project name (monochrome; amber strictly for blocked/needs_you)
-        let glyphSpec = WorkSurfaceView.statusGlyph(for: item)
-        let stLabel = statusLabel(for: item)
+        // Right-aligned status badge + canonical project name (monochrome; amber strictly for needs_you, coral for stuck)
+        let referenceNowMs: Double = {
+            if let gen = state.effectiveFlowSnapshot?.generatedAt, gen > 0 { return gen }
+            return Date().timeIntervalSince1970 * 1000.0
+        }()
+        let glyphSpec = WorkSurfaceView.statusGlyph(for: item, referenceNowMs: referenceNowMs)
+        let stLabel = statusLabel(for: item, referenceNowMs: referenceNowMs)
         let proj = item.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
         let rightMeta = proj.isEmpty ? stLabel : "\(stLabel) · \(proj)"
         let metaFontPt: CGFloat = compact ? 12.2 : 11.8
@@ -218,43 +251,51 @@ public enum WorkDetailView {
         let metaX = x + width - metaW
         let glyphColor: SIMD4<Float> = {
             if glyphSpec.isAmber { return pal.warnAmber }
+            if glyphSpec.isStuckCoral { return WorkSurfaceView.stuckCoralColor(pal: pal) }
             if glyphSpec.isVerifiedGreen { return pal.goodGreen }
-            return pal.textMuted
+            return WorkSurfaceView.quietReadableInk(pal: pal)
+        }()
+        let metaColor: SIMD4<Float> = {
+            if glyphSpec.isAmber { return WorkSurfaceView.needsYouAmberInk(pal: pal) }
+            if glyphSpec.isStuckCoral { return WorkSurfaceView.stuckCoralColor(pal: pal) }
+            return WorkSurfaceView.quietReadableInk(pal: pal)
         }()
         ctx.drawLine(
             glyphSpec.glyph,
             x: metaX - 15,
             y: navY + (navH - 14.4) * 0.5,
             role: .medium, sizePt: 12.0,
-            color: glyphColor, opacity: alpha * 0.96, clipPx: clipPx
+            color: glyphColor, opacity: alpha, clipPx: clipPx
         )
         ctx.drawLine(
             fitMeta,
             x: metaX,
             y: navY + (navH - Float(metaFontPt) * 1.2) * 0.5,
             role: .medium, sizePt: metaFontPt,
-            color: glyphSpec.isAmber ? mixColor(SIMD4<Float>(0.98, 0.76, 0.42, 0.96), pal.warnAmber, pal.light) : pal.textMuted,
-            opacity: alpha * 0.92, clipPx: clipPx
+            color: metaColor,
+            opacity: alpha, clipPx: clipPx
         )
-        cursorY += navH + (compact ? 12 : 16)
+        cursorY += navH + (compact ? 10 : 16)
 
         // Crisp title + optional description
         let titleLines = atlas.wrapLines(
             text: item.title.isEmpty ? "Untitled work" : item.title,
             role: .semibold,
-            sizePt: 19.0,
+            sizePt: compact ? 18.0 : 19.0,
             maxWidthPt: CGFloat(width),
             maxLines: 3
         )
         let titleStartY = drawY(cursorY)
+        let titleFontPt: CGFloat = compact ? 18.0 : 19.0
+        let titleLineStep: Float = compact ? 24.0 : 25.5
         for ln in titleLines {
             ctx.drawLine(
                 ln,
                 x: x, y: drawY(cursorY),
-                role: .semibold, sizePt: 19.0,
+                role: .semibold, sizePt: titleFontPt,
                 color: pal.textPrimary, opacity: alpha * 0.98, clipPx: clipPx
             )
-            cursorY += 25.5
+            cursorY += titleLineStep
         }
         ctx.addAXStaticText(
             id: "work-detail:title:\(item.id)",
@@ -264,6 +305,18 @@ public enum WorkDetailView {
             isHeading: true
         )
 
+        if let presence = WorkspaceState.formatWorkLivePresence(item) {
+            cursorY += 2
+            let fitPres = atlas.truncateSingleLine(text: presence, role: .regular, sizePt: 12.2, maxWidthPt: CGFloat(width))
+            ctx.drawLine(
+                fitPres,
+                x: x, y: drawY(cursorY),
+                role: .regular, sizePt: 12.2,
+                color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
+            )
+            cursorY += 18.0
+        }
+
         if let desc = item.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
             cursorY += 4
             let descLines = atlas.wrapLines(
@@ -271,52 +324,151 @@ public enum WorkDetailView {
                 role: .regular,
                 sizePt: 13.0,
                 maxWidthPt: CGFloat(width),
-                maxLines: 4
+                maxLines: compact ? 3 : 4
             )
             for ln in descLines {
                 ctx.drawLine(
                     ln,
                     x: x, y: drawY(cursorY),
                     role: .regular, sizePt: 13.0,
-                    color: pal.textSecondary, opacity: alpha * 0.90, clipPx: clipPx
+                    color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx
                 )
                 cursorY += 18.8
             }
         }
-        cursorY += 18
+        cursorY += (compact ? 12 : 18)
 
-        // =========================================================================
-        // 1. PROOF FIRST (Verification receipt, typed proofs, explicit actions)
-        // =========================================================================
-        UIPrimitives.drawFieldLabel(
-            ctx: ctx,
-            text: "Proof",
-            x: x,
-            y: drawY(cursorY),
-            opacity: alpha * 0.92,
-            clipPx: clipPx
-        )
-        cursorY += 22
-
-        // 1A. Verification & Blind Audit Receipt (if host check or blind audit exists)
         let hasCheck = (item.goalCheckCommand?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) || item.goalCheckPassed != nil
         let hasAudit = (item.goalAuditVerdict?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         let hasOutcomeNote = (item.outcomeNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-        if hasCheck || hasAudit || hasOutcomeNote {
-            cursorY += renderVerificationReceipt(
+
+        func renderPrimaryActionsAndGuards() {
+            cursorY += renderActionBar(
                 ctx: ctx,
+                state: state,
                 item: item,
+                isCompactPhone: compact,
                 x: x,
                 y: drawY(cursorY),
                 width: width,
                 alpha: alpha,
+                clipPx: clipPx,
+                hitClipRect: hitClipRect,
+                canHit: canHit
+            )
+            cursorY += 10
+
+            // Per-item scoped error banner (never leaks to other work items!)
+            if let errMsg = state.workErrorsById[item.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !errMsg.isEmpty {
+                let errInnerW = max(60, width - (compact ? 60 : 52))
+                let errLines = atlas.wrapLines(text: errMsg, role: .medium, sizePt: 11.6, maxWidthPt: CGFloat(errInnerW), maxLines: 3)
+                let errH: Float = max(compact ? 44 : 32, 16 + Float(errLines.count) * 16.0)
+                let ey = drawY(cursorY)
+                let errFill = mixColor(
+                    SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14),
+                    SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.10),
+                    pal.light
+                )
+                let errInk = mixColor(SIMD4<Float>(0.98, 0.56, 0.58, 0.98), pal.badRose, pal.light)
+                ctx.addSolidRect(x: x, y: ey, w: width, h: errH, radius: 10, fill: errFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
+                var lty = ey + (errH - Float(errLines.count) * 16.0) * 0.5
+                for ln in errLines {
+                    ctx.drawLine(ln, x: x + 12, y: lty, role: .medium, sizePt: 11.6, color: errInk, opacity: alpha * 0.96, clipPx: clipPx)
+                    lty += 16.0
+                }
+                let closeBtnRect = compact
+                    ? CGRect(x: CGFloat(x + width - 44), y: CGFloat(ey), width: 44, height: CGFloat(max(44, errH)))
+                    : CGRect(x: CGFloat(x + width - 30), y: CGFloat(ey + (errH - 22) * 0.5), width: 22, height: 22)
+                ctx.drawLine("×", x: x + width - (compact ? 26 : 23), y: ey + (errH - 16) * 0.5, role: .medium, sizePt: 13.5, color: errInk, opacity: alpha * 0.85, clipPx: clipPx)
+                appendHit(closeBtnRect, action: .workSurfaceAction(.dismissWorkError(workId: item.id)), label: "Dismiss error")
+                cursorY += errH + 10
+            }
+
+            // Guarded Land-to-Branch confirmation strip (strictly bound to workId + sessionId!)
+            if state.workDetailFinishConfirmOpen,
+               state.workDetailFinishPreviewWorkId == item.id,
+               let sid = item.sessionId, !sid.isEmpty {
+                let boundSid = state.workDetailFinishPreviewSessionId
+                let sessionMatches = (boundSid == nil || boundSid == sid)
+                cursorY += renderLandConfirmationStrip(
+                    ctx: ctx,
+                    state: state,
+                    workId: item.id,
+                    sessionId: boundSid ?? sid,
+                    sessionMatches: sessionMatches,
+                    isCompactPhone: compact,
+                    x: x,
+                    y: drawY(cursorY),
+                    width: width,
+                    alpha: alpha,
+                    clipPx: clipPx,
+                    hitClipRect: hitClipRect,
+                    canHit: canHit
+                )
+                cursorY += 14
+            } else {
+                cursorY += 8
+            }
+        }
+
+        // =========================================================================
+        // 1. PROOF FIRST (Verification receipt, typed proofs, explicit actions)
+        // On compact phone, hoist the primary action bar cleanly ABOVE the Proofs list
+        // (right beneath title + verification receipt) so users never scroll past proofs to act!
+        // =========================================================================
+        let displayProofs = buildDisplayProofs(for: item, state: state, isCompactPhone: compact)
+        if compact {
+            if hasCheck || hasAudit || hasOutcomeNote {
+                cursorY += renderVerificationReceipt(
+                    ctx: ctx,
+                    item: item,
+                    x: x,
+                    y: drawY(cursorY),
+                    width: width,
+                    alpha: alpha,
+                    clipPx: clipPx
+                )
+                cursorY += 12
+            }
+            renderPrimaryActionsAndGuards()
+            if !displayProofs.isEmpty || (!hasCheck && !hasAudit && !hasOutcomeNote) {
+                UIPrimitives.drawFieldLabel(
+                    ctx: ctx,
+                    text: "Proof",
+                    x: x,
+                    y: drawY(cursorY),
+                    opacity: alpha * 0.92,
+                    clipPx: clipPx
+                )
+                cursorY += 22
+            }
+        } else {
+            UIPrimitives.drawFieldLabel(
+                ctx: ctx,
+                text: "Proof",
+                x: x,
+                y: drawY(cursorY),
+                opacity: alpha * 0.92,
                 clipPx: clipPx
             )
-            cursorY += 12
+            cursorY += 22
+
+            // 1A. Verification & Blind Audit Receipt (if host check or blind audit exists)
+            if hasCheck || hasAudit || hasOutcomeNote {
+                cursorY += renderVerificationReceipt(
+                    ctx: ctx,
+                    item: item,
+                    x: x,
+                    y: drawY(cursorY),
+                    width: width,
+                    alpha: alpha,
+                    clipPx: clipPx
+                )
+                cursorY += 12
+            }
         }
 
         // 1B. Typed Proof Outputs (`Diffs / Uncommitted Changes`, `PR`, `Artifacts`, `Previews`)
-        let displayProofs = buildDisplayProofs(for: item)
         if !displayProofs.isEmpty {
             let rowH: Float = compact ? 58 : 46
             let groupH = Float(displayProofs.count) * rowH
@@ -382,7 +534,7 @@ public enum WorkDetailView {
                         fitSub,
                         x: textX, y: subY,
                         role: .regular, sizePt: subFontPt,
-                        color: pal.textMuted, opacity: alpha * 0.80, clipPx: clipPx
+                        color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
                     )
                     if showTrailingNote {
                         ctx.drawLine(
@@ -390,7 +542,7 @@ public enum WorkDetailView {
                             x: x + width - 14 - noteW,
                             y: ry + (rowH - Float(noteFontPt) * 1.2) * 0.5,
                             role: .medium, sizePt: noteFontPt,
-                            color: pal.textMuted, opacity: alpha * 0.72, clipPx: clipPx
+                            color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
                         )
                     }
                     ctx.addAXStaticText(
@@ -439,7 +591,7 @@ public enum WorkDetailView {
                         fitSub,
                         x: textX, y: subY,
                         role: .regular, sizePt: subFontPt,
-                        color: pal.textMuted, opacity: alpha * 0.84, clipPx: clipPx
+                        color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
                     )
 
                     if let act = singleAction {
@@ -458,17 +610,25 @@ public enum WorkDetailView {
                     continue
                 }
 
-                // Desktop / wide canvas proof row
-                let primaryBtnLabel: String? = isPRProof
-                    ? (prURL != nil ? "Open PR" : nil)
-                    : ((artifactActionable && p.proofRef != nil) ? "Peek" : nil)
-                let primaryBtnW: Float = primaryBtnLabel.map {
-                    max(62, Float(atlas.measureWidth(text: $0, role: .medium, sizePt: 11.6)) + 20)
+                // Desktop / wide canvas proof row: ONE clear action per row (zero redundant `[Peek]` + `Open Diffs` fork!)
+                var desktopAction: (label: String, hitAction: HitAction, axLabel: String)? = nil
+                if isPRProof, let urlStr = prURL {
+                    desktopAction = ("Open PR", .openURL(urlStr), "Open pull request \(p.label)")
+                } else if isWorkingDiffProof || isCommitProof {
+                    if let ref = p.proofRef {
+                        desktopAction = ("Peek", .workSurfaceAction(.peekWorkProof(workId: item.id, proof: ref)), "Peek \(p.label)")
+                    } else if let sid = p.sessionId, !sid.isEmpty {
+                        let ref = FlowProofRefModel(kind: isCommitProof ? .branchDiffs : .diffs, label: displayTitle, sessionId: sid)
+                        desktopAction = ("Peek", .workSurfaceAction(.peekWorkProof(workId: item.id, proof: ref)), "Peek \(p.label)")
+                    }
+                } else if artifactActionable, let ref = p.proofRef {
+                    desktopAction = ("Peek", .workSurfaceAction(.peekWorkProof(workId: item.id, proof: ref)), "Peek \(p.label)")
+                }
+
+                let primaryBtnW: Float = desktopAction.map {
+                    max(62, Float(atlas.measureWidth(text: $0.label, role: .medium, sizePt: 11.6)) + 20)
                 } ?? 0
-                let openDiffBtn = (isWorkingDiffProof || isCommitProof) && (p.sessionId?.isEmpty == false)
-                let openDiffW: Float = openDiffBtn ? 78 : 0
-                let totalBtnW = primaryBtnW + (openDiffBtn && primaryBtnW > 0 ? 6 : 0) + openDiffW
-                let textMaxW = CGFloat(max(44, width - 28 - totalBtnW - 10))
+                let textMaxW = CGFloat(max(44, width - 28 - primaryBtnW - (primaryBtnW > 0 ? 10 : 0)))
 
                 let fitLabel = atlas.truncateSingleLine(
                     text: displayTitle,
@@ -486,46 +646,20 @@ public enum WorkDetailView {
                     fitSub,
                     x: textX, y: subY,
                     role: .regular, sizePt: subFontPt,
-                    color: pal.textMuted, opacity: alpha * 0.84, clipPx: clipPx
+                    color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
                 )
 
-                var bx = x + width - 12 - totalBtnW
-                if isPRProof, let urlStr = prURL, let label = primaryBtnLabel {
+                if let act = desktopAction {
+                    let bx = x + width - 12 - primaryBtnW
                     let pRect = CGRect(x: CGFloat(bx), y: CGFloat(ry + 10), width: CGFloat(primaryBtnW), height: 26)
                     let hovered = state.hoverPointPt.map { pRect.contains($0) } ?? false
                     _ = UIPrimitives.drawQuietButton(
-                        ctx: ctx, label: label,
+                        ctx: ctx, label: act.label,
                         x: bx, y: ry + 10, w: primaryBtnW, h: 26,
                         tone: .neutral, hovered: hovered,
                         opacity: alpha, fontSizePt: 11.6, clipPx: clipPx
                     )
-                    appendHit(pRect, action: .openURL(urlStr), label: "Open pull request \(p.label)")
-                    bx += primaryBtnW + 6
-                } else if !isPRProof, let ref = p.proofRef, let label = primaryBtnLabel {
-                    let pRect = CGRect(x: CGFloat(bx), y: CGFloat(ry + 10), width: CGFloat(primaryBtnW), height: 26)
-                    let hovered = state.hoverPointPt.map { pRect.contains($0) } ?? false
-                    _ = UIPrimitives.drawQuietButton(
-                        ctx: ctx, label: label,
-                        x: bx, y: ry + 10, w: primaryBtnW, h: 26,
-                        tone: .neutral, hovered: hovered,
-                        opacity: alpha, fontSizePt: 11.6, clipPx: clipPx
-                    )
-                    appendHit(pRect, action: .workSurfaceAction(.peekWorkProof(workId: item.id, proof: ref)), label: "Peek \(p.label)")
-                    bx += primaryBtnW + 6
-                }
-                if openDiffBtn, let sid = p.sessionId {
-                    let dRect = CGRect(x: CGFloat(bx), y: CGFloat(ry + 10), width: CGFloat(openDiffW), height: 26)
-                    let hovered = state.hoverPointPt.map { dRect.contains($0) } ?? false
-                    _ = UIPrimitives.drawQuietButton(
-                        ctx: ctx, label: "Open Diffs",
-                        x: bx, y: ry + 10, w: openDiffW, h: 26,
-                        tone: .subtle, hovered: hovered,
-                        opacity: alpha, fontSizePt: 11.6, clipPx: clipPx
-                    )
-                    let diffAction: HitAction = isCommitProof
-                        ? .workSurfaceAction(.openWorkBranchDiffs(sessionId: sid))
-                        : .openFlowGoalDiffs(sessionId: sid)
-                    appendHit(dRect, action: diffAction, label: "Open Diffs for \(item.title)")
+                    appendHit(pRect, action: act.hitAction, label: act.axLabel)
                 }
             }
             cursorY += groupH + 14
@@ -543,77 +677,14 @@ public enum WorkDetailView {
                 fitMsg,
                 x: x + 14, y: gy + 15,
                 role: .regular, sizePt: 12.0,
-                color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx
+                color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
             )
             cursorY += emptyProofH + 14
         }
 
-        // 1C. Explicit Mutating Action Bar (strictly here in WorkDetailView — NEVER on list rows!)
-        cursorY += renderActionBar(
-            ctx: ctx,
-            state: state,
-            item: item,
-            isCompactPhone: compact,
-            x: x,
-            y: drawY(cursorY),
-            width: width,
-            alpha: alpha,
-            clipPx: clipPx,
-            hitClipRect: hitClipRect,
-            canHit: canHit
-        )
-        cursorY += 10
-
-        // 1C-err. Per-item scoped error banner (never leaks to other work items!)
-        if let errMsg = state.workErrorsById[item.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !errMsg.isEmpty {
-            let errInnerW = max(60, width - (compact ? 60 : 52))
-            let errLines = atlas.wrapLines(text: errMsg, role: .medium, sizePt: 11.6, maxWidthPt: CGFloat(errInnerW), maxLines: 3)
-            let errH: Float = max(compact ? 44 : 32, 16 + Float(errLines.count) * 16.0)
-            let ey = drawY(cursorY)
-            let errFill = mixColor(
-                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.14),
-                SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, 0.10),
-                pal.light
-            )
-            let errInk = mixColor(SIMD4<Float>(0.98, 0.56, 0.58, 0.98), pal.badRose, pal.light)
-            ctx.addSolidRect(x: x, y: ey, w: width, h: errH, radius: 10, fill: errFill, border: .zero, borderWidth: 0, opacity: alpha, clipPx: clipPx)
-            var lty = ey + (errH - Float(errLines.count) * 16.0) * 0.5
-            for ln in errLines {
-                ctx.drawLine(ln, x: x + 12, y: lty, role: .medium, sizePt: 11.6, color: errInk, opacity: alpha * 0.96, clipPx: clipPx)
-                lty += 16.0
-            }
-            let closeBtnRect = compact
-                ? CGRect(x: CGFloat(x + width - 44), y: CGFloat(ey), width: 44, height: CGFloat(max(44, errH)))
-                : CGRect(x: CGFloat(x + width - 30), y: CGFloat(ey + (errH - 22) * 0.5), width: 22, height: 22)
-            ctx.drawLine("×", x: x + width - (compact ? 26 : 23), y: ey + (errH - 16) * 0.5, role: .medium, sizePt: 13.5, color: errInk, opacity: alpha * 0.85, clipPx: clipPx)
-            appendHit(closeBtnRect, action: .workSurfaceAction(.dismissWorkError(workId: item.id)), label: "Dismiss error")
-            cursorY += errH + 10
-        }
-
-        // 1D. Guarded Land-to-Branch confirmation strip (strictly bound to workId + sessionId!)
-        if state.workDetailFinishConfirmOpen,
-           state.workDetailFinishPreviewWorkId == item.id,
-           let sid = item.sessionId, !sid.isEmpty {
-            let boundSid = state.workDetailFinishPreviewSessionId
-            let sessionMatches = (boundSid == nil || boundSid == sid)
-            cursorY += renderLandConfirmationStrip(
-                ctx: ctx,
-                state: state,
-                workId: item.id,
-                sessionId: boundSid ?? sid,
-                sessionMatches: sessionMatches,
-                isCompactPhone: compact,
-                x: x,
-                y: drawY(cursorY),
-                width: width,
-                alpha: alpha,
-                clipPx: clipPx,
-                hitClipRect: hitClipRect,
-                canHit: canHit
-            )
-            cursorY += 14
-        } else {
-            cursorY += 8
+        // 1C. Explicit Mutating Action Bar on Desktop (strictly here in WorkDetailView — NEVER on list rows!)
+        if !compact {
+            renderPrimaryActionsAndGuards()
         }
 
         // =========================================================================
@@ -624,6 +695,7 @@ public enum WorkDetailView {
                 ctx: ctx,
                 state: state,
                 item: item,
+                referenceNowMs: referenceNowMs,
                 isCompactPhone: compact,
                 x: x,
                 y: drawY(cursorY),
@@ -676,6 +748,11 @@ public enum WorkDetailView {
             cursorY += 16
         }
 
+        // Generous bottom scroll clearance on compact phone so WorkDetail scrolls cleanly above the floating Sky Capsule
+        if compact {
+            cursorY += 108
+        }
+
         return cursorY
     }
 
@@ -690,7 +767,11 @@ public enum WorkDetailView {
         let proofRef: FlowProofRefModel?
     }
 
-    private static func buildDisplayProofs(for item: FlowWorkItemModel) -> [DisplayProof] {
+    private static func buildDisplayProofs(
+        for item: FlowWorkItemModel,
+        state: WorkspaceState,
+        isCompactPhone: Bool
+    ) -> [DisplayProof] {
         var out: [DisplayProof] = []
         var hasDiffKind = false
         for p in item.proofs {
@@ -729,7 +810,45 @@ public enum WorkDetailView {
                 proofRef: direct
             ))
         }
-        return out
+
+        // Filter unactionable raw-UUID artifact links with no viewer on compact phone / iOS,
+        // and stably prioritize actionable proofs above non-actionable / Mac-only proofs!
+        var actionable: [DisplayProof] = []
+        var secondary: [DisplayProof] = []
+        let remoteOrCompact = isCompactPhone || !state.supportsLocalDesktopPreviews
+        for p in out {
+            let isPR = (p.rawKind == "pullRequest")
+            let isDiffOrCommit = (p.rawKind == "uncommittedChanges" || p.rawKind == "commits")
+            let isArtifactOrFile = (p.rawKind == "artifact" || p.rawKind == "file")
+            let macOnly = !state.supportsLocalDesktopPreviews
+                && isMacOnlyLiveProof(rawKind: p.rawKind, artifactKind: p.artifactKind, proofRef: p.proofRef)
+            let isActionable: Bool = {
+                if macOnly { return false }
+                if isPR { return p.proofRef?.url != nil }
+                if isDiffOrCommit { return p.sessionId?.isEmpty == false }
+                if isArtifactOrFile {
+                    return canPreviewArtifactProof(
+                        rawKind: p.rawKind,
+                        artifactKind: p.artifactKind,
+                        proofRef: p.proofRef,
+                        sessionId: p.sessionId,
+                        state: state
+                    )
+                }
+                return p.proofRef != nil
+            }()
+            if isActionable {
+                actionable.append(p)
+            } else {
+                let rawTrim = p.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isRawUUIDArtifact = isArtifactOrFile && (rawTrim.isEmpty || UUID(uuidString: rawTrim) != nil)
+                if remoteOrCompact && isRawUUIDArtifact {
+                    continue
+                }
+                secondary.append(p)
+            }
+        }
+        return actionable + secondary
     }
 
     private static func proofKindLabel(_ rawKind: String, artifactKind: String? = nil) -> String {
@@ -826,8 +945,10 @@ public enum WorkDetailView {
         }()
 
         let outcomeText = item.outcomeNote?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let outcomeIndent: Float = (hasCheckLine || auditText != nil) ? 13 : 0
+        let outcomeMaxW = max(60, innerW - outcomeIndent)
         let outcomeLines = outcomeText.isEmpty ? [] : atlas.wrapLines(
-            text: outcomeText, role: .regular, sizePt: 12.2, maxWidthPt: CGFloat(innerW), maxLines: 3
+            text: outcomeText, role: .regular, sizePt: 12.2, maxWidthPt: CGFloat(outcomeMaxW), maxLines: 3
         )
 
         var totalH: Float = 24
@@ -853,15 +974,21 @@ public enum WorkDetailView {
                 return pal.textMuted
             }()
             let prefix = item.goalCheckPassed == true ? "Check passed" : (item.goalCheckPassed == false ? "Check failed" : "Check")
-            let line = checkCmd.isEmpty ? prefix : "\(prefix) · \(checkCmd)"
+            let prefixDisplay = checkCmd.isEmpty ? prefix : "\(prefix) · "
             ctx.addSolidRect(x: ix, y: cy + 5.0, w: 6.0, h: 6.0, radius: 3.0, fill: cDot, opacity: alpha * 0.96, clipPx: clipPx)
-            let fit = atlas.truncateSingleLine(text: line, role: .mono, sizePt: 11.2, maxWidthPt: CGFloat(max(40, innerW - 14)))
-            ctx.drawLine(fit, x: ix + 13, y: cy + 0.5, role: .mono, sizePt: 11.2, color: pal.textPrimary, opacity: alpha * 0.94, clipPx: clipPx)
+            let availLineW = max(40, innerW - 14)
+            let fitPrefix = atlas.truncateSingleLine(text: prefixDisplay, role: .medium, sizePt: 11.6, maxWidthPt: CGFloat(availLineW))
+            let prefixW = Float(atlas.measureWidth(text: fitPrefix, role: .medium, sizePt: 11.6))
+            ctx.drawLine(fitPrefix, x: ix + 13, y: cy + 0.5, role: .medium, sizePt: 11.6, color: pal.textPrimary, opacity: alpha * 0.94, clipPx: clipPx)
+            if !checkCmd.isEmpty && availLineW - prefixW > 32 {
+                let fitCmd = atlas.truncateSingleLine(text: checkCmd, role: .mono, sizePt: 11.0, maxWidthPt: CGFloat(availLineW - prefixW))
+                ctx.drawLine(fitCmd, x: ix + 13 + prefixW, y: cy + 1.0, role: .mono, sizePt: 11.0, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx)
+            }
             cy += 18
 
             if hasCheckOut {
                 let fitOut = atlas.truncateSingleLine(text: checkOut, role: .mono, sizePt: 10.6, maxWidthPt: CGFloat(max(40, innerW - 14)))
-                ctx.drawLine(fitOut, x: ix + 13, y: cy + 0.5, role: .mono, sizePt: 10.6, color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx)
+                ctx.drawLine(fitOut, x: ix + 13, y: cy + 0.5, role: .mono, sizePt: 10.6, color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx)
                 cy += 16
             }
         }
@@ -878,7 +1005,7 @@ public enum WorkDetailView {
         if !outcomeLines.isEmpty {
             if hasCheckLine || auditText != nil { cy += 8 }
             for ln in outcomeLines {
-                ctx.drawLine(ln, x: ix, y: cy, role: .regular, sizePt: 12.2, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx)
+                ctx.drawLine(ln, x: ix + outcomeIndent, y: cy, role: .regular, sizePt: 12.2, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx)
                 cy += 17.5
             }
         }
@@ -916,7 +1043,16 @@ public enum WorkDetailView {
         }
 
         var actions: [DetailAction] = []
-        if !isTerminal && item.hasUnlandedWorktree == true, let sid = item.sessionId, !sid.isEmpty {
+        let isRunning = item.working || item.derivedState.lowercased() == "working"
+        let hasBlockingDeps = hasAuthoritativeBlockingDependencies(for: item, in: state)
+        // Only treat an item as having an existing delegatable thread when `delegateThread` is explicitly claimed
+        // (never suppress worktree creation merely because `sessionId != nil` without `delegateThread`!).
+        let hasExistingDelegate = (item.delegateThread?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        let goalId = item.goalId ?? ""
+        let gs = item.goalStatus?.lowercased() ?? ""
+        let canResumeGoal = !hasBlockingDeps && !goalId.isEmpty && item.goalRevision != nil && (gs == "needs_human" || gs == "paused")
+
+        if !isTerminal && !isRunning && item.hasUnlandedWorktree == true, let sid = item.sessionId, !sid.isEmpty {
             actions.append(DetailAction(
                 label: state.workDetailLandingInFlight ? "Landing…" : "Land to Branch",
                 action: .workSurfaceAction(.requestLandWorktree(workId: item.id, sessionId: sid)),
@@ -931,14 +1067,39 @@ public enum WorkDetailView {
                 tone: .neutral,
                 enabled: !isBusy
             ))
-        } else if !isTerminal && !hasActiveGoal && (item.status.lowercased() == "pending" || item.goalId == nil) {
+        } else if !isTerminal && isCompactPhone && canResumeGoal, let rev = item.goalRevision {
             actions.append(DetailAction(
-                label: "Run as Goal in Worktree",
-                action: .workSurfaceAction(.openGoalLauncherForWork(workId: item.id, createWorktree: true)),
+                label: "Resume Goal",
+                action: .resumeFlowGoal(goalId: goalId, expectedRevision: rev),
                 primary: true,
                 tone: .neutral,
                 enabled: !isBusy
             ))
+            actions.append(DetailAction(
+                label: "Mark Done",
+                action: .workSurfaceAction(.markWorkDone(workId: item.id, expectedRevision: item.revision)),
+                primary: false,
+                tone: .neutral,
+                enabled: !isBusy
+            ))
+        } else if !isTerminal && !hasActiveGoal && !hasBlockingDeps && (item.status.lowercased() == "pending" || item.goalId == nil) {
+            if hasExistingDelegate {
+                actions.append(DetailAction(
+                    label: "Start Goal",
+                    action: .workSurfaceAction(.openGoalLauncherForWork(workId: item.id, createWorktree: false)),
+                    primary: true,
+                    tone: .neutral,
+                    enabled: !isBusy
+                ))
+            } else {
+                actions.append(DetailAction(
+                    label: "Run as Goal in Worktree",
+                    action: .workSurfaceAction(.openGoalLauncherForWork(workId: item.id, createWorktree: true)),
+                    primary: true,
+                    tone: .neutral,
+                    enabled: !isBusy
+                ))
+            }
             actions.append(DetailAction(
                 label: "Mark Done",
                 action: .workSurfaceAction(.markWorkDone(workId: item.id, expectedRevision: item.revision)),
@@ -970,7 +1131,7 @@ public enum WorkDetailView {
                     label: "Unsnooze",
                     action: .workSurfaceAction(.unsnoozeWorkItem(workId: item.id, expectedRevision: item.revision)),
                     primary: false,
-                    tone: .subtle,
+                    tone: .neutral,
                     enabled: !isBusy
                 ))
             } else {
@@ -978,7 +1139,7 @@ public enum WorkDetailView {
                     label: "Snooze 15m",
                     action: .workSurfaceAction(.snoozeWorkItem(workId: item.id, expectedRevision: item.revision, durationMs: 900_000)),
                     primary: false,
-                    tone: .subtle,
+                    tone: .neutral,
                     enabled: !isBusy
                 ))
             }
@@ -988,7 +1149,7 @@ public enum WorkDetailView {
             label: "Archive",
             action: .workSurfaceAction(.archiveWorkItem(workId: item.id, expectedRevision: item.revision)),
             primary: false,
-            tone: .subtle,
+            tone: .neutral,
             enabled: !isBusy
         ))
 
@@ -1153,6 +1314,7 @@ public enum WorkDetailView {
         ctx: RenderContext,
         state: WorkspaceState,
         item: FlowWorkItemModel,
+        referenceNowMs: Double,
         isCompactPhone: Bool,
         x: Float,
         y: Float,
@@ -1173,19 +1335,41 @@ public enum WorkDetailView {
             ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, isEnabled: isEnabled, region: .slot))
         }
 
-        UIPrimitives.drawFieldLabel(ctx: ctx, text: "Waiting on you", x: x, y: cy, opacity: alpha * 0.92, clipPx: clipPx)
+        let isNeedsYou = WorkspaceState.isNeedsYouWorkItem(item)
+        let isSnoozed = !isNeedsYou && (item.snoozedUntil.map { $0 > referenceNowMs } ?? false)
+        let isStuck = !isNeedsYou && !isSnoozed && WorkspaceState.isStuckWorkItem(item, referenceNowMs: referenceNowMs)
+        let sectionTitle = isNeedsYou ? "Waiting on you" : (isStuck ? "Stuck" : (isSnoozed ? "Snoozed" : "Paused"))
+        UIPrimitives.drawFieldLabel(ctx: ctx, text: sectionTitle, x: x, y: cy, opacity: alpha * 0.92, clipPx: clipPx)
         cy += 22
 
-        let note = item.blockedNote?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? (item.needsYouCount > 0 ? "\(item.needsYouCount) \(item.needsYouCount == 1 ? "decision" : "decisions") waiting in the linked thread." : "Goal is paused or blocked and needs your call.")
+        let rawNote = item.blockedNote?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawReason = item.stuckReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let note: String = {
+            if let r = rawReason, !r.isEmpty, let n = rawNote, !n.isEmpty, r != n {
+                return "\(r) — \(n)"
+            }
+            if let r = rawReason, !r.isEmpty { return r }
+            if let n = rawNote, !n.isEmpty { return n }
+            if item.needsYouCount > 0 {
+                return "\(item.needsYouCount) \(item.needsYouCount == 1 ? "decision" : "decisions") waiting in the linked thread."
+            }
+            if !(item.blockingDependencies ?? []).isEmpty {
+                return "Blocked by dependency."
+            }
+            return "Goal is paused or blocked and needs your call."
+        }()
+        let blockingDeps = item.blockingDependencies ?? []
         let padX: Float = 14
         let innerW = max(80, width - padX * 2)
         let lines = atlas.wrapLines(text: note, role: .regular, sizePt: 12.4, maxWidthPt: CGFloat(innerW - 16), maxLines: 4)
 
         let goalId = item.goalId ?? ""
         let gs = item.goalStatus?.lowercased() ?? ""
-        let canResumeGoal = !goalId.isEmpty && item.goalRevision != nil && (gs == "needs_human" || gs == "paused")
-        let canExtendGoal = !goalId.isEmpty && item.goalRevision != nil && (item.goalCanResume == true || gs == "exhausted" || gs == "needs_human" || gs == "paused")
+        let hasBlockingDeps = hasAuthoritativeBlockingDependencies(for: item, in: state)
+        let hasBlockedResumableGoal = hasBlockingDeps && !goalId.isEmpty && (item.goalCanResume == true || gs == "exhausted" || gs == "needs_human" || gs == "paused")
+        // Blocked Goals MUST NOT offer Resume Goal or Continue +5 while unmet blocking dependencies remain (including unconfirmed optimistic completions)!
+        let canResumeGoal = !hasBlockingDeps && !goalId.isEmpty && item.goalRevision != nil && (gs == "needs_human" || gs == "paused")
+        let canExtendGoal = !hasBlockingDeps && !goalId.isEmpty && item.goalRevision != nil && (item.goalCanResume == true || gs == "exhausted" || gs == "needs_human" || gs == "paused")
 
         struct BlockerAction {
             let label: String
@@ -1200,7 +1384,7 @@ public enum WorkDetailView {
         if let sid = item.sessionId, !sid.isEmpty {
             let lbl = "Open Thread"
             let bw = min(innerW, max(92, Float(atlas.measureWidth(text: lbl, role: .medium, sizePt: btnFontPt)) + btnPadW))
-            blockerActions.append(BlockerAction(label: lbl, action: .selectSession(sid), tone: .amber, axLabel: "Open Thread", width: bw))
+            blockerActions.append(BlockerAction(label: lbl, action: .selectSession(sid), tone: isNeedsYou ? .amber : .neutral, axLabel: "Open Thread", width: bw))
         }
         if canResumeGoal, let rev = item.goalRevision {
             let lbl = "Resume Goal"
@@ -1218,6 +1402,11 @@ public enum WorkDetailView {
                 width: bw
             ))
         }
+
+        // Pre-measure clickable `Waiting on` dependency links when present
+        let depRowH: Float = isCompactPhone ? 44 : 28
+        let depSectionH: Float = blockingDeps.isEmpty ? 0 : (10 + 18 + Float(blockingDeps.count) * depRowH)
+        let blockedGoalHintH: Float = hasBlockedResumableGoal ? 22 : 0
 
         // Pre-measure wrapped rows so narrow slots (down to 200pt) NEVER clip blocker actions!
         let btnVisualH: Float = isCompactPhone ? 38 : 28
@@ -1237,19 +1426,103 @@ public enum WorkDetailView {
             ? (10 + Float(btnRows) * btnHitH + Float(max(0, btnRows - 1)) * rowGap)
             : 0
 
-        let cardH: Float = 24 + Float(max(1, lines.count)) * 18.0 + actionsTotalH
+        let cardH: Float = 24 + Float(max(1, lines.count)) * 18.0 + depSectionH + blockedGoalHintH + actionsTotalH
         UIPrimitives.drawSettingsGroup(ctx: ctx, x: x, y: cy, w: width, h: cardH, radius: 12, opacity: alpha, clipPx: clipPx)
 
-        // Semantic amber beacon dot strictly for active blocker/waiting state
+        // Semantic dot: amber strictly for human needs_you, muted coral strictly for agent stuck, calm monochrome for snoozed/paused
+        let beaconDotColor: SIMD4<Float> = isNeedsYou
+            ? pal.warnAmber
+            : (isStuck ? WorkSurfaceView.stuckCoralColor(pal: pal) : pal.textMuted)
         ctx.addSolidRect(
             x: x + padX, y: cy + 17.5, w: 6.5, h: 6.5,
-            radius: 3.25, fill: pal.warnAmber,
+            radius: 3.25, fill: beaconDotColor,
             opacity: alpha * 0.96, clipPx: clipPx
         )
         var ty = cy + 12
         for ln in lines {
             ctx.drawLine(ln, x: x + padX + 14, y: ty, role: .regular, sizePt: 12.4, color: pal.textPrimary, opacity: alpha * 0.94, clipPx: clipPx)
             ty += 18.0
+        }
+
+        if !blockingDeps.isEmpty {
+            ty += 10
+            ctx.drawLine(
+                "Waiting on",
+                x: x + padX,
+                y: ty,
+                role: .medium,
+                sizePt: 11.2,
+                color: WorkSurfaceView.quietReadableInk(pal: pal),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            ty += 18
+            for dep in blockingDeps {
+                let isArchivedDep = (dep.archived == true)
+                let dRect = CGRect(x: CGFloat(x + padX), y: CGFloat(ty), width: CGFloat(innerW), height: CGFloat(depRowH))
+                let hovered = !isArchivedDep && !isCompactPhone && (state.hoverPointPt.map { dRect.contains($0) } ?? false)
+                let rowFill = mixColor(
+                    SIMD4<Float>(1, 1, 1, hovered ? 0.075 : 0.040),
+                    SIMD4<Float>(0.07, 0.07, 0.08, hovered ? 0.070 : 0.036),
+                    pal.light
+                )
+                let visualH: Float = isCompactPhone ? 36 : 24
+                let visualY = ty + (depRowH - visualH) * 0.5
+                ctx.addSolidRect(
+                    x: x + padX, y: visualY, w: innerW, h: visualH,
+                    radius: 8, fill: rowFill,
+                    opacity: alpha, clipPx: clipPx
+                )
+                let dFontPt: CGFloat = isCompactPhone ? 12.6 : 11.8
+                let depDisplay = isArchivedDep ? "↳ \(dep.title) (archived)" : "↳ \(dep.title)"
+                let fitDep = atlas.truncateSingleLine(
+                    text: depDisplay,
+                    role: isArchivedDep ? .regular : .medium,
+                    sizePt: dFontPt,
+                    maxWidthPt: CGFloat(max(40, innerW - 20))
+                )
+                ctx.drawLine(
+                    fitDep,
+                    x: x + padX + 10,
+                    y: visualY + (visualH - Float(dFontPt) * 1.2) * 0.5,
+                    role: isArchivedDep ? .regular : .medium,
+                    sizePt: dFontPt,
+                    color: isArchivedDep ? WorkSurfaceView.quietReadableInk(pal: pal) : pal.textPrimary,
+                    opacity: isArchivedDep ? alpha : alpha * 0.92,
+                    clipPx: clipPx
+                )
+                if !isArchivedDep {
+                    appendHit(
+                        dRect,
+                        action: .workSurfaceAction(.openWorkDetail(dep.id)),
+                        label: "Open blocking work item \(dep.title)"
+                    )
+                }
+                ty += depRowH
+            }
+        }
+
+        if hasBlockedResumableGoal {
+            ty += 6
+            let hintText = "Waiting on dependencies before resuming"
+            let fitHint = atlas.truncateSingleLine(text: hintText, role: .regular, sizePt: 11.4, maxWidthPt: CGFloat(innerW))
+            ctx.drawLine(
+                fitHint,
+                x: x + padX,
+                y: ty,
+                role: .regular,
+                sizePt: 11.4,
+                color: WorkSurfaceView.quietReadableInk(pal: pal),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            ctx.addAXStaticText(
+                id: "work-detail:blocked-goal-hint:\(item.id)",
+                region: .slot,
+                text: hintText,
+                rectPt: CGRect(x: CGFloat(x + padX), y: CGFloat(ty), width: CGFloat(innerW), height: 16)
+            )
+            ty += 16
         }
 
         if !blockerActions.isEmpty {
@@ -1303,7 +1576,7 @@ public enum WorkDetailView {
             "\(doneCount) of \(subItems.count) done",
             x: x + headerW + 8, y: cy + 0.3,
             role: .regular, sizePt: 11.2,
-            color: pal.textMuted, opacity: alpha * 0.72, clipPx: clipPx
+            color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx
         )
         cy += 22
 
@@ -1323,7 +1596,9 @@ public enum WorkDetailView {
             }
 
             let g = WorkSurfaceView.statusGlyph(for: sub)
-            let gCol: SIMD4<Float> = g.isAmber ? pal.warnAmber : (g.isVerifiedGreen ? pal.goodGreen : (g.isMuted ? pal.textMuted : pal.textSecondary))
+            let gCol: SIMD4<Float> = g.isAmber
+                ? pal.warnAmber
+                : (g.isStuckCoral ? WorkSurfaceView.stuckCoralColor(pal: pal) : (g.isVerifiedGreen ? pal.goodGreen : (g.isMuted ? pal.textMuted : pal.textSecondary)))
             let glyphPt: CGFloat = isCompactPhone ? 13.0 : 12.2
             ctx.drawLine(g.glyph, x: x + 14, y: ry + (rowH - Float(glyphPt) * 1.2) * 0.5, role: .medium, sizePt: glyphPt, color: gCol, opacity: alpha * 0.94, clipPx: clipPx)
 
@@ -1338,14 +1613,17 @@ public enum WorkDetailView {
                 maxWidthPt: CGFloat(max(60, width - 34 - sigW - chevReserve - 10))
             )
             let isDone = WorkspaceState.isTerminalWorkItem(sub)
-            ctx.drawLine(fitTitle, x: x + 34, y: ry + (rowH - Float(titleFontPt) * 1.2) * 0.5, role: .regular, sizePt: titleFontPt, color: isDone ? pal.textMuted : pal.textPrimary, opacity: alpha * (isDone ? 0.78 : 0.95), clipPx: clipPx)
+            ctx.drawLine(fitTitle, x: x + 34, y: ry + (rowH - Float(titleFontPt) * 1.2) * 0.5, role: .regular, sizePt: titleFontPt, color: isDone ? WorkSurfaceView.quietReadableInk(pal: pal) : pal.textPrimary, opacity: isDone ? alpha : alpha * 0.95, clipPx: clipPx)
 
             if let s = sig {
                 let sw = Float(atlas.measureWidth(text: s, role: .medium, sizePt: sigFontPt))
-                let sigColor: SIMD4<Float> = (s == "Verified")
-                    ? mixColor(SIMD4<Float>(0.42, 0.88, 0.64, 0.92), pal.goodGreen, pal.light)
-                    : pal.textMuted
-                ctx.drawLine(s, x: x + width - 14 - chevReserve - sw, y: ry + (rowH - Float(sigFontPt) * 1.2) * 0.5, role: .medium, sizePt: sigFontPt, color: sigColor, opacity: alpha * 0.88, clipPx: clipPx)
+                let sigColor: SIMD4<Float> = {
+                    if g.isStuckCoral { return WorkSurfaceView.stuckCoralColor(pal: pal) }
+                    if g.isAmber && s == "Waiting" { return WorkSurfaceView.needsYouAmberInk(pal: pal) }
+                    if s == "Verified" { return mixColor(SIMD4<Float>(0.42, 0.88, 0.64, 0.94), pal.goodGreen, pal.light) }
+                    return WorkSurfaceView.quietReadableInk(pal: pal)
+                }()
+                ctx.drawLine(s, x: x + width - 14 - chevReserve - sw, y: ry + (rowH - Float(sigFontPt) * 1.2) * 0.5, role: .medium, sizePt: sigFontPt, color: sigColor, opacity: alpha, clipPx: clipPx)
             }
             if isCompactPhone {
                 let chevW = Float(atlas.measureWidth(text: "›", role: .medium, sizePt: 14.5))
@@ -1408,15 +1686,15 @@ public enum WorkDetailView {
         )
         ctx.addSolidRect(x: x, y: cy, w: width, h: bandH, radius: 10, fill: bandFill, opacity: alpha, clipPx: clipPx)
         let chevron = state.workDetailExecutionExpanded ? "▾" : "▸"
-        ctx.drawLine(chevron, x: x + 12, y: cy + (bandH - 15.6) * 0.5, role: .medium, sizePt: 13.0, color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx)
+        ctx.drawLine(chevron, x: x + 12, y: cy + (bandH - 15.6) * 0.5, role: .medium, sizePt: 13.0, color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx)
         let bandFontPt: CGFloat = isCompactPhone ? 13.0 : 12.2
-        ctx.drawLine("Execution history", x: x + 28, y: cy + (bandH - Float(bandFontPt) * 1.2) * 0.5, role: .medium, sizePt: bandFontPt, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx)
+        ctx.drawLine("Execution history", x: x + 28, y: cy + (bandH - Float(bandFontPt) * 1.2) * 0.5, role: .medium, sizePt: bandFontPt, color: pal.textSecondary, opacity: alpha * 0.94, clipPx: clipPx)
         if !summaryRight.isEmpty {
             let maxSumW = max(40, width - 170)
             let sumFontPt: CGFloat = isCompactPhone ? 11.6 : 11.2
             let fitSum = atlas.truncateSingleLine(text: summaryRight, role: .regular, sizePt: sumFontPt, maxWidthPt: CGFloat(maxSumW))
             let sw = Float(atlas.measureWidth(text: fitSum, role: .regular, sizePt: sumFontPt))
-            ctx.drawLine(fitSum, x: x + width - 14 - sw, y: cy + (bandH - Float(sumFontPt) * 1.2) * 0.5, role: .regular, sizePt: sumFontPt, color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx)
+            ctx.drawLine(fitSum, x: x + width - 14 - sw, y: cy + (bandH - Float(sumFontPt) * 1.2) * 0.5, role: .regular, sizePt: sumFontPt, color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx)
         }
         appendHit(
             bandRect,
@@ -1460,9 +1738,9 @@ public enum WorkDetailView {
             let valX = x + 14 + keyColW
             let valMaxW = CGFloat(max(44, width - 28 - keyColW))
             for r in rows {
-                ctx.drawLine(r.key, x: x + 14, y: iy + 3, role: .medium, sizePt: 11.4, color: pal.textMuted, opacity: alpha * 0.85, clipPx: clipPx)
+                ctx.drawLine(r.key, x: x + 14, y: iy + 3, role: .medium, sizePt: 11.4, color: WorkSurfaceView.quietReadableInk(pal: pal), opacity: alpha, clipPx: clipPx)
                 let fitVal = atlas.truncateSingleLine(text: r.value, role: r.mono ? .mono : .regular, sizePt: 11.2, maxWidthPt: valMaxW)
-                ctx.drawLine(fitVal, x: valX, y: iy + 3, role: r.mono ? .mono : .regular, sizePt: 11.2, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx)
+                ctx.drawLine(fitVal, x: valX, y: iy + 3, role: r.mono ? .mono : .regular, sizePt: 11.2, color: pal.textSecondary, opacity: alpha * 0.94, clipPx: clipPx)
                 iy += rowH
             }
 

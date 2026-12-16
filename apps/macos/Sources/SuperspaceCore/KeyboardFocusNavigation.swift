@@ -585,6 +585,8 @@ public enum KeyboardFocusNavigator {
         case .dismissWorkError(let wid): return "dismiss-err:\(wid)"
         case .undoWorkMutation: return "undo-toast"
         case .dismissWorkUndoToast: return "dismiss-undo-toast"
+        case .toggleProjectCollapsed(let project): return "project-collapse:\(project)"
+        case .toggleCompletedSubItems(let wid): return "completed-subs:\(wid)"
         }
     }
 

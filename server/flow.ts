@@ -5,10 +5,10 @@
 // MUST NEVER promote into host runtime `AttentionKind` or `needsYouCount` or `FlowStream.state === 'needs_you'`.
 // Runtime needs-you items come strictly from host-owned `pendingBySession` and host holds/errors.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { statfsSync } from 'node:fs';
 import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os';
-import { basename } from 'node:path';
+import { basename, dirname } from 'node:path';
 import type {
   Artifact,
   BackendId,
@@ -24,6 +24,7 @@ import type {
   FlowStream,
   FlowStreamState,
   FlowUnlinkedSession,
+  FlowWorkBlockingDependency,
   FlowWorkBriefItem,
   FlowWorkDerivedState,
   FlowWorkItem,
@@ -84,6 +85,8 @@ export interface DeriveFlowInputs {
   liveBySession?: Map<string, LiveState>;
   /** Optional set of session ids with known uncommitted git changes. */
   dirtySessionIds?: Set<string>;
+  /** Optional lookup for resolving archived or filtered-out `dependsOn` work items by id without surfacing them as top-level items. */
+  resolveWorkItemById?: (id: string) => WorkItem | undefined;
 }
 
 function cleanText(raw: string | undefined | null, max = 280): string {
@@ -158,15 +161,19 @@ function primaryBriefProofKind(w: FlowWorkItem): FlowWorkProofKind | undefined {
 }
 
 function workBriefSummaryForStatus(w: FlowWorkItem): string {
-  if (w.derivedState === 'needs_you') return 'Waiting on your input';
+  if (w.derivedState === 'needs_you' || w.needsYouCount > 0 || w.goalStatus === 'needs_human') {
+    return 'Waiting on your input';
+  }
+  if (w.stuck) {
+    return w.stuckReason || 'Stuck';
+  }
   if (
     w.derivedState === 'blocked' ||
     w.status === 'blocked' ||
-    w.goalStatus === 'needs_human' ||
     w.goalStatus === 'exhausted' ||
     w.goalStatus === 'paused'
   ) {
-    return 'Blocked waiting on input';
+    return 'Stuck';
   }
   if (w.derivedState === 'working' || w.working) return 'Running in the background';
   if (w.derivedState === 'review' || w.status === 'review') {
@@ -1063,6 +1070,68 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     }
   }
 
+function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string, string> {
+  const keys = new Set<string>();
+  for (const w of items) {
+    const pk = w.projectKey?.trim();
+    if (pk) keys.add(pk);
+  }
+  const byBase = new Map<string, string[]>();
+  for (const pk of keys) {
+    const base = normalizeProjectName(basename(pk)).toLowerCase();
+    const list = byBase.get(base) ?? [];
+    list.push(pk);
+    byBase.set(base, list);
+  }
+  const collisions = new Map<string, string>();
+  for (const group of byBase.values()) {
+    if (group.length < 2) continue;
+    const segmentsFor = (pk: string, depth: number): string => {
+      const parts: string[] = [];
+      let cur = pk.replace(/\/+$/, '') || pk;
+      for (let i = 0; i < depth; i++) {
+        const b = basename(cur);
+        if (!b || b === cur) break;
+        parts.unshift(b);
+        const parent = dirname(cur);
+        if (!parent || parent === cur) break;
+        cur = parent;
+      }
+      return normalizeProjectName(parts.join('/') || basename(pk));
+    };
+    const maxDepth = Math.max(
+      2,
+      ...group.map((pk) => pk.replace(/\/+$/, '').split('/').filter(Boolean).length),
+    );
+    let depth = 2;
+    let resolvedUnique = false;
+    while (depth <= maxDepth) {
+      const seen = new Set<string>();
+      let unique = true;
+      for (const pk of group) {
+        const lbl = segmentsFor(pk, depth).toLowerCase();
+        if (seen.has(lbl)) {
+          unique = false;
+          break;
+        }
+        seen.add(lbl);
+      }
+      if (unique) {
+        resolvedUnique = true;
+        break;
+      }
+      depth += 1;
+    }
+    for (const pk of group) {
+      collisions.set(pk, resolvedUnique ? segmentsFor(pk, depth) : normalizeProjectName(pk));
+    }
+  }
+  return collisions;
+}
+
+  const collidingProjectNames = disambiguatedProjectLabelsByKey(rawWorkItems);
+  const hasOwnNeedsYouByWorkId = new Map<string, boolean>();
+
   const projectWorkItem = (w: WorkItem, depth: number): FlowWorkItem => {
     const links = w.links ?? [];
     let linkedGoal = goalByWorkId.get(w.id);
@@ -1122,14 +1191,93 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     }
 
     let itemNeedsYou = 0;
+    let ownNeedsYou = 0;
     let working = false;
     let latestLinkedActivity = 0;
+    const workingSessions: SessionSummary[] = [];
+    const seenWorkingSessionIds = new Set<string>();
+    const addWorkingSession = (sess: SessionSummary | undefined) => {
+      if (!sess || sess.archived || sess.status !== 'working' || seenWorkingSessionIds.has(sess.id)) return;
+      seenWorkingSessionIds.add(sess.id);
+      workingSessions.push(sess);
+    };
+    if (primarySession && runtimeSessionIds.has(primarySession.id)) {
+      addWorkingSession(primarySession);
+    }
     for (const sid of runtimeSessionIds) {
-      itemNeedsYou += runtimeNeedsYouBySession.get(sid) ?? 0;
+      const sidNeedsYou = runtimeNeedsYouBySession.get(sid) ?? 0;
+      itemNeedsYou += sidNeedsYou;
+      if (sidNeedsYou > 0) {
+        const owners = explicitWorkOwnersBySession.get(sid);
+        const ownedByChildOnly =
+          !directSessionIds.has(sid) &&
+          Boolean(
+            owners &&
+              owners.size > 0 &&
+              !owners.has(w.id) &&
+              Array.from(owners).some((oid) => workById.get(oid)?.parentId === w.id),
+          );
+        if (!ownedByChildOnly) {
+          ownNeedsYou += sidNeedsYou;
+        }
+      }
       const sess = sessionById.get(sid);
       if (sess && !sess.archived) {
-        if (sess.status === 'working') working = true;
+        if (sess.status === 'working') {
+          working = true;
+          addWorkingSession(sess);
+        }
         if (sess.lastActivity > latestLinkedActivity) latestLinkedActivity = sess.lastActivity;
+      }
+    }
+    hasOwnNeedsYouByWorkId.set(
+      w.id,
+      ownNeedsYou > 0 || (w.status !== 'done' && w.status !== 'canceled' && linkedGoal?.status === 'needs_human'),
+    );
+
+    const isTerminalWork = w.status === 'done' || w.status === 'canceled' || w.archivedAt != null;
+
+    // Live presence (`ephemeralStep`, `activeBackends`, `activeWorkerCount`) strictly when actively working & non-terminal.
+    let ephemeralStep: string | undefined;
+    let activeBackends: BackendId[] | undefined;
+    let activeWorkerCount: number | undefined;
+    if (working && !isTerminalWork && workingSessions.length > 0) {
+      const seenBackends = new Set<BackendId>();
+      const backendList: BackendId[] = [];
+      for (const sess of workingSessions) {
+        const b: BackendId = sess.backend ?? 'claude';
+        if (!seenBackends.has(b)) {
+          seenBackends.add(b);
+          backendList.push(b);
+        }
+      }
+      if (backendList.length > 0) activeBackends = backendList;
+      if (workingSessions.length > 1) activeWorkerCount = workingSessions.length;
+
+      for (const sess of workingSessions) {
+        const live = liveBySession?.get(sess.id);
+        const rawFocus = live?.focus ? sanitizeBriefLabel(live.focus, 72) : '';
+        if (rawFocus) {
+          ephemeralStep = rawFocus;
+          break;
+        }
+        const activeTool = live?.activeTools?.[live.activeTools.length - 1];
+        const rawTool = activeTool ? sanitizeBriefLabel(activeTool.summary || activeTool.name, 72) : '';
+        if (rawTool) {
+          ephemeralStep = rawTool;
+          break;
+        }
+        const doing = sess.checklist?.find((item) => item.state === 'doing');
+        const rawDoing = doing?.text ? sanitizeBriefLabel(doing.text, 72) : '';
+        if (rawDoing) {
+          ephemeralStep = rawDoing;
+          break;
+        }
+        const rawGlance = sess.glance ? sanitizeBriefLabel(sess.glance, 72) : '';
+        if (rawGlance) {
+          ephemeralStep = rawGlance;
+          break;
+        }
       }
     }
 
@@ -1149,10 +1297,13 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const workSnooze = snoozeById.get(`work:${w.id}`);
     const goalSnooze = linkedGoal ? snoozeById.get(`goal:${linkedGoal.id}`) : undefined;
     let snoozedUntil: number | undefined;
+    let snoozeVersion: number | undefined;
     if (workSnooze && workSnooze.snoozedUntil > now && workSnooze.revision === String(w.revision)) {
       snoozedUntil = workSnooze.snoozedUntil;
+      snoozeVersion = workSnooze.snoozeVersion;
     } else if (goalSnooze && linkedGoal && goalSnooze.snoozedUntil > now && goalSnooze.revision === String(linkedGoal.revision)) {
       snoozedUntil = goalSnooze.snoozedUntil;
+      snoozeVersion = goalSnooze.snoozeVersion;
     }
 
     const stale =
@@ -1343,11 +1494,14 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       ? resolveProofForSessionIds(sessionIdList, primarySession.id)
       : undefined;
 
-    const projectName = primarySession
-      ? normalizeProjectName(primarySession.project.name)
-      : w.projectKey
-        ? normalizeProjectName(basename(w.projectKey))
-        : 'Workspace';
+    const disambiguatedProject = w.projectKey ? collidingProjectNames.get(w.projectKey.trim()) : undefined;
+    const projectName = disambiguatedProject
+      ? disambiguatedProject
+      : primarySession
+        ? normalizeProjectName(primarySession.project.name)
+        : w.projectKey
+          ? normalizeProjectName(basename(w.projectKey))
+          : 'Workspace';
 
     const subItems =
       depth === 0
@@ -1357,6 +1511,78 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const cleanDesc = w.description ? cleanText(w.description, 400) || undefined : undefined;
     const cleanOutcome = w.outcomeNote ? cleanText(w.outcomeNote, 280) || undefined : undefined;
     const cleanBlocked = w.blockedNote ? cleanText(w.blockedNote, 280) || undefined : undefined;
+
+    // Resolve unmet same-space `dependsOn` items matching `server/work.ts` (`dep.status !== 'done'`,
+    // including canceled or archived non-done blockers; max 3, sanitized single-line titles <= 80 chars).
+    const blockingDependencies: FlowWorkBlockingDependency[] = [];
+    if (!isTerminalWork && Array.isArray(w.dependsOn) && w.dependsOn.length > 0) {
+      const seenDeps = new Set<string>();
+      for (const depId of w.dependsOn) {
+        if (!depId || depId === w.id || seenDeps.has(depId)) continue;
+        seenDeps.add(depId);
+        const dep = workById.get(depId) ?? inputs.resolveWorkItemById?.(depId);
+        if (!dep) {
+          if (inputs.resolveWorkItemById) {
+            blockingDependencies.push({
+              id: depId,
+              title: sanitizeBriefLabel(depId, 80) || 'Missing dependency',
+              status: 'pending',
+              archived: true,
+            });
+            if (blockingDependencies.length >= 3) break;
+          }
+          continue;
+        }
+        if (dep.status === 'done') continue;
+        const isForeignSpace = dep.spaceId !== w.spaceId;
+        blockingDependencies.push({
+          id: dep.id,
+          title: isForeignSpace
+            ? 'Dependency in another space'
+            : sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
+          status: dep.status,
+          ...(dep.archivedAt != null || isForeignSpace ? { archived: true } : {}),
+        });
+        if (blockingDependencies.length >= 3) break;
+      }
+    }
+
+    // Strictly distinguish Stuck (agent hit a wall) from Needs you (human approval/plan/question/needs_human).
+    const isSnoozed = snoozedUntil !== undefined && snoozedUntil > now;
+    const isNeedsYou =
+      itemNeedsYou > 0 || derivedState === 'needs_you' || linkedGoal?.status === 'needs_human';
+    const checkFailed = linkedGoal?.lastCheck?.passed === false;
+    const auditChangesRequired = latestAudit?.status === 'changes_required';
+    const budgetExhausted = linkedGoal?.status === 'exhausted';
+    const hasBlockingDeps = blockingDependencies.length > 0;
+    const isBlockedStatus = w.status === 'blocked' || derivedState === 'blocked';
+    const stuck =
+      !isTerminalWork &&
+      !isSnoozed &&
+      !isNeedsYou &&
+      (isBlockedStatus ||
+        stale ||
+        budgetExhausted ||
+        checkFailed ||
+        auditChangesRequired ||
+        hasBlockingDeps);
+
+    let stuckReason: string | undefined;
+    if (stuck) {
+      if (checkFailed) {
+        stuckReason = 'Check failed';
+      } else if (auditChangesRequired) {
+        stuckReason = 'Audit requested changes';
+      } else if (budgetExhausted) {
+        stuckReason = 'Turn budget exhausted';
+      } else if (hasBlockingDeps) {
+        stuckReason = 'Blocked by dependency';
+      } else if (stale) {
+        stuckReason = 'Session stalled';
+      } else {
+        stuckReason = sanitizeBriefLabel(w.blockedNote, 72) || 'Blocked';
+      }
+    }
 
     return {
       id: w.id,
@@ -1371,8 +1597,15 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       ...(verified !== undefined ? { verified } : {}),
       ...(stale ? { stale: true } : {}),
       ...(snoozedUntil !== undefined ? { snoozedUntil } : {}),
+      ...(snoozeVersion !== undefined ? { snoozeVersion } : {}),
       needsYouCount: itemNeedsYou,
       working,
+      ...(ephemeralStep ? { ephemeralStep } : {}),
+      ...(activeBackends ? { activeBackends } : {}),
+      ...(activeWorkerCount !== undefined ? { activeWorkerCount } : {}),
+      ...(stuck ? { stuck: true } : {}),
+      ...(stuckReason ? { stuckReason } : {}),
+      ...(blockingDependencies.length > 0 ? { blockingDependencies } : {}),
       ...(primarySession ? { sessionId: primarySession.id } : w.delegateThread ? { sessionId: w.delegateThread } : {}),
       ...(w.delegateThread ? { delegateThread: w.delegateThread } : {}),
       ...(primarySession?.backend ? { backend: primarySession.backend } : {}),
@@ -1464,9 +1697,12 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   let reviewWorkCount = 0;
   let verifiedWorkCount = 0;
   let blockedWorkCount = 0;
+  let needsYouWorkCount = 0;
+  let stuckWorkCount = 0;
   let digestRunningWorkCount = 0;
   const blockedWorkIds = new Set<string>();
   const representedWorkIds = new Set<string>();
+  const countedDigestIds = new Set<string>();
 
   interface RankedWorkBriefCandidate {
     tier: number;
@@ -1476,16 +1712,107 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   }
   const workBriefCandidates: RankedWorkBriefCandidate[] = [];
 
-  for (const w of projectedWorkItems) {
-    if (w.archivedAt != null || w.status === 'canceled') continue;
-    const isSnoozed = w.snoozedUntil !== undefined && w.snoozedUntil > now;
-    if (isSnoozed) continue;
+  // Roll nested child `needs_you`, `stuck`, and `review` signals directly into Living Brief counts & items
+  // (preserving the exact child `workId` for navigation) so a blocked, waiting, or review-ready child
+  // under a pending, active, or snoozed parent never lets the Brief or Focus falsely announce "All clear".
+  const isChildNeedsYouUnsnoozed = (sub: FlowWorkItem): boolean => {
+    if (sub.archivedAt != null || sub.status === 'canceled' || sub.status === 'done') return false;
+    if (sub.snoozedUntil !== undefined && sub.snoozedUntil > now) return false;
+    return sub.derivedState === 'needs_you' || sub.needsYouCount > 0 || sub.goalStatus === 'needs_human';
+  };
 
-    const isWaitingGoal =
+  const collectNestedWorkSignals = (subs: readonly FlowWorkItem[]): void => {
+    for (const sub of subs) {
+      if (sub.archivedAt != null || sub.status === 'canceled' || sub.status === 'done') continue;
+      const subSnoozed = sub.snoozedUntil !== undefined && sub.snoozedUntil > now;
+      if (!subSnoozed && !countedDigestIds.has(sub.id)) {
+        const subNeedsYou =
+          sub.derivedState === 'needs_you' ||
+          sub.needsYouCount > 0 ||
+          sub.goalStatus === 'needs_human';
+        const subStuckOrBlocked =
+          !subNeedsYou &&
+          (sub.stuck === true ||
+            sub.derivedState === 'blocked' ||
+            sub.status === 'blocked' ||
+            sub.goalStatus === 'exhausted' ||
+            sub.goalStatus === 'paused');
+        const subReview =
+          !subNeedsYou &&
+          !subStuckOrBlocked &&
+          !sub.working &&
+          (sub.derivedState === 'review' || sub.status === 'review');
+        if (subNeedsYou) {
+          countedDigestIds.add(sub.id);
+          blockedWorkCount += 1;
+          needsYouWorkCount += 1;
+          blockedWorkIds.add(sub.id);
+          representedWorkIds.add(sub.id);
+          workBriefCandidates.push({
+            tier: 0,
+            hasUnlanded: Boolean(sub.hasUnlandedWorktree),
+            hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
+            work: sub,
+          });
+        } else if (subStuckOrBlocked) {
+          countedDigestIds.add(sub.id);
+          blockedWorkCount += 1;
+          stuckWorkCount += 1;
+          blockedWorkIds.add(sub.id);
+          representedWorkIds.add(sub.id);
+          workBriefCandidates.push({
+            tier: 1,
+            hasUnlanded: Boolean(sub.hasUnlandedWorktree),
+            hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
+            work: sub,
+          });
+        } else if (subReview) {
+          countedDigestIds.add(sub.id);
+          reviewWorkCount += 1;
+          representedWorkIds.add(sub.id);
+          if (sub.verified === true) verifiedWorkCount += 1;
+          workBriefCandidates.push({
+            tier: sub.verified === true ? 2 : 3,
+            hasUnlanded: Boolean(sub.hasUnlandedWorktree),
+            hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
+            work: sub,
+          });
+        }
+      }
+      if (sub.subItems.length > 0) collectNestedWorkSignals(sub.subItems);
+    }
+  };
+
+  for (const w of projectedWorkItems) {
+    if (w.archivedAt != null || w.status === 'canceled') {
+      if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems);
+      continue;
+    }
+    const isSnoozed = w.snoozedUntil !== undefined && w.snoozedUntil > now;
+    if (isSnoozed) {
+      if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems);
+      continue;
+    }
+
+    const rawNeedsYou =
+      w.derivedState === 'needs_you' ||
+      w.needsYouCount > 0 ||
+      (w.status !== 'done' && w.goalStatus === 'needs_human');
+    // Avoid double-counting a child approval inherited up the parent's runtime session tree:
+    // when the parent has no direct needs-you of its own and an unsnoozed child owns the approval,
+    // let the exact child own the `needs_you` count and brief item (preserving child workId!).
+    const inheritedChildNeedsYouOnly =
+      rawNeedsYou &&
+      !hasOwnNeedsYouByWorkId.get(w.id) &&
+      w.subItems.some((sub) => isChildNeedsYouUnsnoozed(sub));
+    const isNeedsYou = rawNeedsYou && !inheritedChildNeedsYouOnly;
+    const isStuckOrBlocked =
       w.status !== 'done' &&
-      (w.goalStatus === 'needs_human' || w.goalStatus === 'exhausted' || w.goalStatus === 'paused');
-    const isNeedsYou = w.derivedState === 'needs_you' || w.needsYouCount > 0;
-    const isBlocked = w.derivedState === 'blocked' || w.status === 'blocked' || isWaitingGoal;
+      (w.stuck === true ||
+        w.derivedState === 'blocked' ||
+        w.status === 'blocked' ||
+        w.goalStatus === 'exhausted' ||
+        w.goalStatus === 'paused');
     const isRunning = w.status !== 'done' && (w.working || w.subItems.some((sub) => sub.working));
     const isReview = w.status !== 'done' && !w.working && (w.derivedState === 'review' || w.status === 'review');
     // Trust ONLY canonical host `verified === true` (never a passing command check while an audit is pending).
@@ -1494,7 +1821,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       w.status === 'done' && w.shippedAt !== undefined && now - w.shippedAt <= GOAL_MET_WINDOW_MS;
 
     if (isNeedsYou) {
+      countedDigestIds.add(w.id);
       blockedWorkCount += 1;
+      needsYouWorkCount += 1;
       blockedWorkIds.add(w.id);
       representedWorkIds.add(w.id);
       workBriefCandidates.push({
@@ -1503,8 +1832,13 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         hasProof: w.proofs.length > 0 || Boolean(w.proof),
         work: w,
       });
-    } else if (isBlocked) {
+    } else if (inheritedChildNeedsYouOnly) {
+      representedWorkIds.add(w.id);
+      blockedWorkIds.add(w.id);
+    } else if (isStuckOrBlocked) {
+      countedDigestIds.add(w.id);
       blockedWorkCount += 1;
+      stuckWorkCount += 1;
       blockedWorkIds.add(w.id);
       representedWorkIds.add(w.id);
       workBriefCandidates.push({
@@ -1514,6 +1848,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (isReview) {
+      countedDigestIds.add(w.id);
       reviewWorkCount += 1;
       representedWorkIds.add(w.id);
       if (isVerifiedWin) verifiedWorkCount += 1;
@@ -1524,6 +1859,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (isRunning) {
+      countedDigestIds.add(w.id);
       digestRunningWorkCount += 1;
       workBriefCandidates.push({
         tier: 4,
@@ -1532,6 +1868,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (w.status === 'active' && !w.stale) {
+      countedDigestIds.add(w.id);
       workBriefCandidates.push({
         tier: 5,
         hasUnlanded: Boolean(w.hasUnlandedWorktree),
@@ -1539,6 +1876,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (isRecentShipped) {
+      countedDigestIds.add(w.id);
       workBriefCandidates.push({
         tier: 6,
         hasUnlanded: Boolean(w.hasUnlandedWorktree),
@@ -1546,6 +1884,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     }
+
+    if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems);
   }
 
   workBriefCandidates.sort((a, b) => {
@@ -1567,7 +1907,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         ordinal: idx + 1,
         workId: w.id,
         status: w.status,
-        derivedState: w.derivedState,
+        derivedState: w.stuck === true && w.derivedState !== 'needs_you' ? 'blocked' : w.derivedState,
         label: sanitizeBriefLabel(w.title, 110) || 'Work item',
         projectName: normalizeProjectName(w.projectName),
         ...(w.verified !== undefined ? { verified: w.verified } : {}),
@@ -1648,9 +1988,9 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     if (highlights.length >= 3) break;
     const w = entry.work;
     const hlKind =
-      w.derivedState === 'needs_you'
+      w.derivedState === 'needs_you' || w.needsYouCount > 0 || w.goalStatus === 'needs_human'
         ? 'needs_you'
-        : w.derivedState === 'blocked' || w.status === 'blocked'
+        : w.stuck || w.derivedState === 'blocked' || w.status === 'blocked'
           ? 'decision'
           : w.derivedState === 'review' || w.status === 'review' || w.status === 'done'
             ? 'ready'
@@ -1709,6 +2049,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
+    needsYouWorkCount,
+    stuckWorkCount,
     runningWorkCount: digestRunningWorkCount,
   });
 
@@ -1721,6 +2063,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
+    needsYouWorkCount,
+    stuckWorkCount,
     runningWorkCount: digestRunningWorkCount,
     unlinkedReadyCount,
     unlinkedNeedsYouCount,
@@ -1764,6 +2108,8 @@ function buildSpokenDigestBrief(opts: {
   reviewWorkCount: number;
   verifiedWorkCount: number;
   blockedWorkCount: number;
+  needsYouWorkCount?: number;
+  stuckWorkCount?: number;
   runningWorkCount: number;
 }): string {
   const {
@@ -1778,14 +2124,21 @@ function buildSpokenDigestBrief(opts: {
     reviewWorkCount,
     verifiedWorkCount,
     blockedWorkCount,
+    needsYouWorkCount,
+    stuckWorkCount,
     runningWorkCount,
   } = opts;
 
-  const hasWorkSignal = reviewWorkCount > 0 || blockedWorkCount > 0 || runningWorkCount > 0;
+  const hasSplitBlockedCounts = needsYouWorkCount !== undefined || stuckWorkCount !== undefined;
+  const effNeedsYouWork = needsYouWorkCount ?? 0;
+  const effStuckWork = stuckWorkCount ?? 0;
+  const totalBlockedOrStuckWork = hasSplitBlockedCounts ? effNeedsYouWork + effStuckWork : blockedWorkCount;
+
+  const hasWorkSignal = reviewWorkCount > 0 || totalBlockedOrStuckWork > 0 || runningWorkCount > 0;
   if (hasWorkSignal) {
     if (
       reviewWorkCount === 0 &&
-      blockedWorkCount === 0 &&
+      totalBlockedOrStuckWork === 0 &&
       unlinkedNeedsYouCount === 0 &&
       openDecisionCount === 0 &&
       unlinkedGoalsWaitingCount === 0 &&
@@ -1811,7 +2164,18 @@ function buildSpokenDigestBrief(opts: {
         clauses.push(`${spokenNumberEn(reviewWorkCount)} ${noun} ready to review`);
       }
     }
-    if (blockedWorkCount > 0) {
+    if (hasSplitBlockedCounts) {
+      if (effNeedsYouWork > 0) {
+        clauses.push(
+          `${spokenNumberEn(effNeedsYouWork)} ${effNeedsYouWork === 1 ? 'needs' : 'need'} your input`,
+        );
+      }
+      if (effStuckWork > 0) {
+        clauses.push(
+          `${spokenNumberEn(effStuckWork)} ${effStuckWork === 1 ? 'is' : 'are'} stuck`,
+        );
+      }
+    } else if (blockedWorkCount > 0) {
       clauses.push(
         `${spokenNumberEn(blockedWorkCount)} ${blockedWorkCount === 1 ? 'is' : 'are'} blocked waiting on your input`,
       );
@@ -1882,19 +2246,108 @@ export class FlowSnoozeStore {
     this.now = now;
   }
 
+  private tx<T>(fn: () => T): T {
+    if (this.db.sql.isTransaction) {
+      const sp = `sp_snooze_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      this.db.sql.exec(`SAVEPOINT ${sp}`);
+      try {
+        const res = fn();
+        this.db.sql.exec(`RELEASE SAVEPOINT ${sp}`);
+        return res;
+      } catch (err) {
+        try {
+          this.db.sql.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.sql.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // Keep original error.
+        }
+        throw err;
+      }
+    }
+    this.db.sql.exec('BEGIN IMMEDIATE');
+    try {
+      const res = fn();
+      this.db.sql.exec('COMMIT');
+      return res;
+    } catch (err) {
+      try {
+        this.db.sql.exec('ROLLBACK');
+      } catch {
+        // Keep original error.
+      }
+      throw err;
+    }
+  }
+
+  private parseExpectedVersion(raw: unknown): number | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+      throw new DriveError(400, 'expectedSnoozeVersion must be a non-negative integer.');
+    }
+    return raw;
+  }
+
+  getVersion(itemId: string): number {
+    const trimmed = itemId.trim();
+    if (!trimmed) return 0;
+    const row = this.db.sql
+      .prepare('SELECT version FROM flow_snoozes WHERE item_id = ?')
+      .get(trimmed) as { version?: number } | undefined;
+    return row ? Number(row.version ?? 1) : 0;
+  }
+
+  /** Returns the current active snooze entry (`snoozedUntil > 0`) for `itemId`, if any. */
+  getEntry(itemId: string): FlowSnoozeEntry | undefined {
+    const trimmed = itemId.trim();
+    if (!trimmed) return undefined;
+    const row = this.db.sql
+      .prepare('SELECT item_id, revision, snoozed_until, created_at, version FROM flow_snoozes WHERE item_id = ? AND snoozed_until > 0')
+      .get(trimmed) as
+      | { item_id: string; revision: string; snoozed_until: number; created_at: number; version?: number }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      itemId: row.item_id,
+      revision: row.revision,
+      snoozedUntil: row.snoozed_until,
+      createdAt: row.created_at,
+      snoozeVersion: Number(row.version ?? 1),
+    };
+  }
+
+  /** Validates `expectedSnoozeVersion` before mutating a combined work + snooze PATCH. */
+  assertExpectedVersion(itemId: string, expectedSnoozeVersion: unknown): void {
+    const expected = this.parseExpectedVersion(expectedSnoozeVersion);
+    if (expected === undefined) return;
+    const trimmed = itemId.trim();
+    const currentVersion = this.getVersion(trimmed);
+    if (currentVersion !== expected) {
+      throw new DriveError(
+        409,
+        `Snooze version is stale for ${trimmed}: expected ${expected}, current is ${currentVersion}.`,
+      );
+    }
+  }
+
   listAll(): FlowSnoozeEntry[] {
     const rows = this.db.sql
-      .prepare('SELECT item_id, revision, snoozed_until, created_at FROM flow_snoozes ORDER BY snoozed_until ASC')
-      .all() as Array<{ item_id: string; revision: string; snoozed_until: number; created_at: number }>;
+      .prepare('SELECT item_id, revision, snoozed_until, created_at, version FROM flow_snoozes WHERE snoozed_until > 0 ORDER BY snoozed_until ASC')
+      .all() as Array<{ item_id: string; revision: string; snoozed_until: number; created_at: number; version?: number }>;
     return rows.map((r) => ({
       itemId: r.item_id,
       revision: r.revision,
       snoozedUntil: r.snoozed_until,
       createdAt: r.created_at,
+      snoozeVersion: Number(r.version ?? 1),
     }));
   }
 
-  snooze(input: { itemId: unknown; revision: unknown; durationMs?: unknown }): FlowSnoozeEntry {
+  snooze(input: {
+    itemId: unknown;
+    revision: unknown;
+    durationMs?: unknown;
+    expectedSnoozeVersion?: unknown;
+  }): FlowSnoozeEntry {
     if (typeof input.itemId !== 'string') {
       throw new DriveError(400, 'itemId must be a non-empty string.');
     }
@@ -1918,31 +2371,81 @@ export class FlowSnoozeStore {
       }
       durationMs = Math.max(MIN_SNOOZE_MS, Math.min(MAX_SNOOZE_MS, Math.round(input.durationMs)));
     }
+    const expectedSnoozeVersion = this.parseExpectedVersion(input.expectedSnoozeVersion);
 
     const now = this.now();
     const snoozedUntil = now + durationMs;
-    this.db.sql
-      .prepare(
-        `INSERT OR REPLACE INTO flow_snoozes (item_id, revision, snoozed_until, created_at)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(itemId, revision, snoozedUntil, now);
+    const snoozeVersion = this.tx(() => {
+      const existing = this.db.sql
+        .prepare('SELECT version FROM flow_snoozes WHERE item_id = ?')
+        .get(itemId) as { version?: number } | undefined;
+      const currentVersion = existing ? Number(existing.version ?? 1) : 0;
+      if (expectedSnoozeVersion !== undefined && currentVersion !== expectedSnoozeVersion) {
+        throw new DriveError(
+          409,
+          `Snooze version is stale for ${itemId}: expected ${expectedSnoozeVersion}, current is ${currentVersion}.`,
+        );
+      }
+      const nextVersion = currentVersion + 1;
+      this.db.sql
+        .prepare(
+          `INSERT INTO flow_snoozes (item_id, revision, snoozed_until, created_at, version)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(item_id) DO UPDATE SET
+             revision = excluded.revision,
+             snoozed_until = excluded.snoozed_until,
+             created_at = excluded.created_at,
+             version = excluded.version`,
+        )
+        .run(itemId, revision, snoozedUntil, now, nextVersion);
+      return nextVersion;
+    });
 
     return {
       itemId,
       revision,
       snoozedUntil,
       createdAt: now,
+      snoozeVersion,
     };
   }
 
-  unsnooze(itemId: string): boolean {
+  unsnoozeWithVersion(
+    itemId: string,
+    opts?: { expectedSnoozeVersion?: unknown },
+  ): { unsnoozed: boolean; snoozeVersion: number } {
     const trimmed = itemId.trim();
     if (!trimmed || trimmed.length > MAX_SNOOZE_ITEM_ID_CHARS) {
       throw new DriveError(400, `itemId must be 1..${MAX_SNOOZE_ITEM_ID_CHARS} characters.`);
     }
-    const res = this.db.sql.prepare('DELETE FROM flow_snoozes WHERE item_id = ?').run(trimmed);
-    return Number(res.changes) > 0;
+    const expectedSnoozeVersion = this.parseExpectedVersion(opts?.expectedSnoozeVersion);
+    return this.tx(() => {
+      const existing = this.db.sql
+        .prepare('SELECT version, snoozed_until FROM flow_snoozes WHERE item_id = ?')
+        .get(trimmed) as { version?: number; snoozed_until?: number } | undefined;
+      const currentVersion = existing ? Number(existing.version ?? 1) : 0;
+      if (expectedSnoozeVersion !== undefined && currentVersion !== expectedSnoozeVersion) {
+        throw new DriveError(
+          409,
+          `Snooze version is stale for ${trimmed}: expected ${expectedSnoozeVersion}, current is ${currentVersion}.`,
+        );
+      }
+      if (!existing) {
+        return { unsnoozed: false, snoozeVersion: 0 };
+      }
+      if (Number(existing.snoozed_until ?? 0) <= 0) {
+        return { unsnoozed: false, snoozeVersion: currentVersion };
+      }
+      const nextVersion = currentVersion + 1;
+      this.db.sql
+        .prepare('UPDATE flow_snoozes SET snoozed_until = 0, version = ? WHERE item_id = ?')
+        .run(nextVersion, trimmed);
+      return { unsnoozed: true, snoozeVersion: nextVersion };
+    });
+  }
+
+  unsnooze(itemId: string, opts?: { expectedSnoozeVersion?: unknown }): boolean {
+    return this.unsnoozeWithVersion(itemId, opts).unsnoozed;
   }
 }
 
