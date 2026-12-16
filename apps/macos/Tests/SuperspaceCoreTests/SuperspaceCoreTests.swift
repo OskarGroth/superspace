@@ -878,12 +878,12 @@ final class SuperspaceCoreTests: XCTestCase {
 
     func testSuperspaceClientOutboxModelAndCLIDemoModeDefaultsFalse() {
         // Default CLI arguments must NEVER enable demo mode
-        XCTAssertFalse(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal"]))
-        XCTAssertFalse(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--url", "http://localhost:4317"]))
-        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--demo"]))
-        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--benchmark"]))
-        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--capture-dir=/tmp/cap"]))
-        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace-metal", "--record-demo", "/tmp/rec"]))
+        XCTAssertFalse(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace"]))
+        XCTAssertFalse(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace", "--url", "http://localhost:4317"]))
+        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace", "--demo"]))
+        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace", "--benchmark"]))
+        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace", "--capture-dir=/tmp/cap"]))
+        XCTAssertTrue(SuperspaceClient.cliRequestsDemoMode(arguments: ["superspace", "--record-demo", "/tmp/rec"]))
 
         // OutboxMessage sending & failed state rendering
         var msg = OutboxMessage(
@@ -14049,9 +14049,9 @@ final class SuperspaceCoreTests: XCTestCase {
         let ineligiblePaths = [
             "/Volumes/Superspace 0.2.0/Superspace.app",
             "/private/var/folders/xx/abc/T/AppTranslocation/1234/d/Superspace.app",
-            "/Users/oskar/superspace/apps/macos/.build/release/superspace-metal",
+            "/Users/oskar/superspace/apps/macos/.build/release/superspace",
             "/Users/oskar/superspace/apps/macos/.build/debug/Superspace.app",
-            "/usr/local/bin/superspace-metal"
+            "/usr/local/bin/superspace"
         ]
         for path in ineligiblePaths {
             if case .ineligible(let reason) = AppUpdater.evaluateInstallEligibility(bundlePath: path) {

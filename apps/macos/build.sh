@@ -55,5 +55,5 @@ else
     echo "Warning: node_api.h not found; skipping osr-helper/iosurface_sender.node"
 fi
 
-echo "Built: .build/release/superspace-metal + .build/release/Shaders.metallib"
-ls -lh .build/release/superspace-metal .build/release/Shaders.metallib osr-helper/iosurface_sender.node 2>/dev/null || true
+echo "Built: .build/release/superspace + .build/release/Shaders.metallib"
+ls -lh .build/release/superspace .build/release/Shaders.metallib osr-helper/iosurface_sender.node 2>/dev/null || true

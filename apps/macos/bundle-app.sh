@@ -45,7 +45,7 @@ HELPERS_DIR="$CONTENTS_DIR/Helpers"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 OSR_DIR="$RESOURCES_DIR/osr-helper"
 
-BINARY_SRC="$SCRIPT_DIR/.build/release/superspace-metal"
+BINARY_SRC="$SCRIPT_DIR/.build/release/superspace"
 SWIFTUI_HOST_SRC="$SCRIPT_DIR/.build/release/superspace-swiftui-host"
 SIM_HOST_SRC="$SCRIPT_DIR/.build/release/superspace-sim-host"
 METALLIB_SRC="$SCRIPT_DIR/.build/release/Shaders.metallib"
@@ -137,7 +137,7 @@ if [ -f "$ICON_ICNS_SRC" ]; then
     fi
 elif [ -n "$ICON_PNG_FALLBACK" ]; then
     echo "Generating AppIcon.icns from $ICON_PNG_FALLBACK via iconutil..."
-    TMP_ICON_ROOT="$(mktemp -d /tmp/superspace-metal-icon.XXXXXX)"
+    TMP_ICON_ROOT="$(mktemp -d /tmp/superspace-icon.XXXXXX)"
     TMP_ICONSET="$TMP_ICON_ROOT/AppIcon.iconset"
     mkdir -p "$TMP_ICONSET"
     for spec in \
