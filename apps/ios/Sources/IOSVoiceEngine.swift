@@ -45,6 +45,9 @@ final class IOSVoiceEngine {
     private var scheduledTTSBufferCount = 0
     private var trailingPCMByte: UInt8? = nil
     private var silenceWorkItem: DispatchWorkItem?
+    private var recognitionRestartWorkItem: DispatchWorkItem?
+    private var consecutiveRecognitionErrors = 0
+    private let maxConsecutiveRecognitionErrors = 2
     private var lastSubmittedText: String = ""
 
     init(state: WorkspaceState, client: SuperspaceClient) {
@@ -56,7 +59,10 @@ final class IOSVoiceEngine {
         guard !isActive else { return }
         isActive = true
         isMuted = false
+        consecutiveRecognitionErrors = 0
         lastSubmittedText = ""
+        recognitionRestartWorkItem?.cancel()
+        recognitionRestartWorkItem = nil
         tapLock.withLock {
             $0.isActive = true
             $0.isMuted = false
@@ -88,17 +94,22 @@ final class IOSVoiceEngine {
         isActive = false
         isMuted = false
         hardwareAECActive = false
+        consecutiveRecognitionErrors = 0
         lastSubmittedText = ""
         recognitionGeneration &+= 1
         silenceWorkItem?.cancel()
         silenceWorkItem = nil
+        recognitionRestartWorkItem?.cancel()
+        recognitionRestartWorkItem = nil
 
         tapLock.withLock {
             $0.isActive = false
             $0.isMuted = false
             $0.isSpeakingReply = false
             $0.hardwareAECActive = false
+            let current = $0.recognitionRequest
             $0.recognitionRequest = nil
+            current?.endAudio()
         }
 
         stopPlayback()
@@ -121,11 +132,14 @@ final class IOSVoiceEngine {
         if isMuted {
             silenceWorkItem?.cancel()
             silenceWorkItem = nil
+            recognitionRestartWorkItem?.cancel()
+            recognitionRestartWorkItem = nil
             state?.voiceAudioLevel = 0
             stopRecognitionOnly()
         } else {
+            consecutiveRecognitionErrors = 0
             #if !targetEnvironment(simulator)
-            beginSpeechRecognitionIfPossible()
+            _ = beginSpeechRecognitionIfPossible()
             #endif
         }
         state?.markDirty()
@@ -140,6 +154,25 @@ final class IOSVoiceEngine {
         let pending = combinedTranscript()
         if !pending.isEmpty {
             commitCurrentTranscript(explicitTap: true)
+            return
+        }
+        // If voice capture paused after recognition error, tapping the orb retries capture cleanly.
+        if isActive && !isMuted && state?.voiceCaptureActive == false {
+            consecutiveRecognitionErrors = 0
+            state?.voiceModeErrorMessage = nil
+            state?.voiceModeSetupStatus = "Listening"
+            state?.markDirty()
+            #if !targetEnvironment(simulator)
+            if audioEngine.isRunning {
+                _ = beginSpeechRecognitionIfPossible()
+            } else {
+                requestPermissionsAndBeginCapture()
+            }
+            #else
+            state?.voiceCaptureActive = true
+            state?.voiceModeSetupStatus = nil
+            state?.markDirty()
+            #endif
             return
         }
         toggleMute()
@@ -306,22 +339,27 @@ final class IOSVoiceEngine {
         }
 
         inputNode.removeTap(onBus: 0)
+        var speechStarted = !enableSpeech
         if enableSpeech {
-            beginSpeechRecognitionIfPossible()
+            speechStarted = beginSpeechRecognitionIfPossible()
         }
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self else { return }
-            let snap = self.tapLock.withLock { $0 }
-            guard snap.isActive else { return }
-
-            // When hardware VPIO AEC is unavailable, hard-gate recognition & barge-in during playback to prevent self-echo.
-            let allowMicRecognition = !snap.isMuted && (snap.hardwareAECActive || !snap.isSpeakingReply)
-            if allowMicRecognition {
-                snap.recognitionRequest?.append(buffer)
+            let (active, allowMicRecognition, hardwareAEC, speakingReply) = self.tapLock.withLock { st -> (Bool, Bool, Bool, Bool) in
+                guard st.isActive else { return (false, false, false, false) }
+                // When hardware VPIO AEC is unavailable, hard-gate recognition & barge-in during playback to prevent self-echo.
+                let allowMic = !st.isMuted && (st.hardwareAECActive || !st.isSpeakingReply)
+                if allowMic {
+                    // Serialized under `tapLock` with `endAudio()` so `append(buffer)` can never race after `endAudio()`.
+                    st.recognitionRequest?.append(buffer)
+                }
+                return (true, allowMic, st.hardwareAECActive, st.isSpeakingReply)
             }
+            guard active else { return }
+
             let rms = allowMicRecognition ? Self.computeNormalizedRMS(buffer) : 0
-            let shouldBargeIn = allowMicRecognition && snap.hardwareAECActive && snap.isSpeakingReply && rms > 0.30
+            let shouldBargeIn = allowMicRecognition && hardwareAEC && speakingReply && rms > 0.30
 
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isActive, let state = self.state else { return }
@@ -341,7 +379,7 @@ final class IOSVoiceEngine {
             if !playerNode.isPlaying {
                 playerNode.play()
             }
-            state?.voiceCaptureActive = true
+            state?.voiceCaptureActive = speechStarted
             state?.voiceModeSetupStatus = nil
             state?.markDirty()
         } catch {
@@ -353,20 +391,27 @@ final class IOSVoiceEngine {
         }
     }
 
-    private func beginSpeechRecognitionIfPossible() {
+    @discardableResult
+    private func beginSpeechRecognitionIfPossible() -> Bool {
         stopRecognitionOnly()
         lastSubmittedText = ""
 
         guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else {
+            state?.voiceCaptureActive = false
+            state?.voiceAudioLevel = 0
+            state?.voiceModeSetupStatus = nil
             state?.voiceModeErrorMessage = "On-device speech recognition is currently unavailable."
             state?.markDirty()
-            return
+            return false
         }
         // Hard privacy invariant: NEVER stream microphone audio to cloud speech servers.
         guard recognizer.supportsOnDeviceRecognition else {
+            state?.voiceCaptureActive = false
+            state?.voiceAudioLevel = 0
+            state?.voiceModeSetupStatus = nil
             state?.voiceModeErrorMessage = "On-device speech recognition is unavailable for this language."
             state?.markDirty()
-            return
+            return false
         }
         speechRecognizer = recognizer
 
@@ -388,6 +433,9 @@ final class IOSVoiceEngine {
 
                 if let result {
                     let transcript = result.bestTranscription.formattedString
+                    if !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.consecutiveRecognitionErrors = 0
+                    }
                     if result.isFinal {
                         state.voiceLiveFinalText = transcript
                         state.voiceLiveVolatileText = ""
@@ -403,10 +451,52 @@ final class IOSVoiceEngine {
                     state.markDirty()
                 }
                 if error != nil && self.isActive && !self.isMuted && self.recognitionGeneration == gen {
-                    self.stopRecognitionOnly()
+                    self.handleRecognitionError()
                 }
             }
         }
+        if audioEngine.isRunning {
+            state?.voiceCaptureActive = true
+            state?.voiceModeSetupStatus = nil
+            state?.voiceModeErrorMessage = nil
+            state?.markDirty()
+        }
+        return true
+    }
+
+    private func handleRecognitionError() {
+        stopRecognitionOnly()
+        guard isActive, !isMuted else { return }
+
+        if consecutiveRecognitionErrors < maxConsecutiveRecognitionErrors {
+            consecutiveRecognitionErrors += 1
+            let scheduledGen = recognitionGeneration
+            let work = DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.isActive,
+                      !self.isMuted,
+                      self.recognitionGeneration == scheduledGen else { return }
+                self.recognitionRestartWorkItem = nil
+                if !self.beginSpeechRecognitionIfPossible() {
+                    self.pauseVoiceCaptureAfterError()
+                }
+            }
+            recognitionRestartWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+        } else {
+            pauseVoiceCaptureAfterError()
+        }
+    }
+
+    private func pauseVoiceCaptureAfterError() {
+        stopRecognitionOnly()
+        state?.voiceCaptureActive = false
+        state?.voiceAudioLevel = 0
+        state?.voiceModeSetupStatus = nil
+        if state?.voiceModeErrorMessage == nil {
+            state?.voiceModeErrorMessage = "Voice paused · tap orb to retry"
+        }
+        state?.markDirty()
     }
 
     private func armSilenceAutoSend(generation gen: UInt64) {
@@ -461,12 +551,13 @@ final class IOSVoiceEngine {
         recognitionGeneration &+= 1
         silenceWorkItem?.cancel()
         silenceWorkItem = nil
-        let req = tapLock.withLock { state -> SFSpeechAudioBufferRecognitionRequest? in
+        recognitionRestartWorkItem?.cancel()
+        recognitionRestartWorkItem = nil
+        tapLock.withLock { state in
             let current = state.recognitionRequest
             state.recognitionRequest = nil
-            return current
+            current?.endAudio()
         }
-        req?.endAudio()
         recognitionTask?.cancel()
         recognitionTask = nil
     }

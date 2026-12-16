@@ -695,6 +695,16 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
                 return
             }
 
+            if hit.action == .sendPrompt {
+                textInputBridge.commitMarkedTextIfNeeded()
+            } else if case .modalSheetAction(let modalAction) = hit.action {
+                switch modalAction {
+                case .submitNewSession, .submitPairCode, .submitGoalLauncher:
+                    textInputBridge.commitMarkedTextIfNeeded()
+                default:
+                    break
+                }
+            }
             if textInputBridge.activeTarget != .none && !actionKeepsCurrentKeyboard(hit.action) {
                 textInputBridge.blur()
             }
@@ -1045,6 +1055,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     }
 
     func submitComposer() {
+        textInputBridge.commitMarkedTextIfNeeded()
         let draft = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !draft.isEmpty || !state.pendingAttachments.isEmpty else { return }
         let attachments = state.pendingAttachments
@@ -1161,6 +1172,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case .selectGoalVerifyBackend(let idx):
             state.goalLauncherSheet.selectVerifyBackend(at: idx)
         case .submitGoalLauncher:
+            textInputBridge.commitMarkedTextIfNeeded()
             textInputBridge.blur()
             controller.submitGoalLauncherSheet()
         case .openNewSessionFromGoalLauncher:
@@ -1174,6 +1186,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     // MARK: - Modal Submit Helpers
 
     private func submitNewSessionSheet() {
+        textInputBridge.commitMarkedTextIfNeeded()
         textInputBridge.blur()
         guard !state.newSessionSheet.isSubmitting else { return }
         let prompt = state.newSessionSheet.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1220,6 +1233,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     }
 
     private func submitPairHostSheet() {
+        textInputBridge.commitMarkedTextIfNeeded()
         textInputBridge.blur()
         guard !state.pairHostSheet.isSubmitting else { return }
         guard state.pairHostSheet.canSubmit else {

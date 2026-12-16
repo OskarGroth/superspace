@@ -60,7 +60,21 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
         }
     }
 
+    /// Commits any in-progress IME marked text (e.g. CJK / kana / accent dead-key) and immediately
+    /// flushes `hiddenTextView.text` into the active `TextEditorState` so Send/Submit never loses text.
+    func commitMarkedTextIfNeeded() {
+        guard activeTarget != .none, hiddenTextView.markedTextRange != nil else { return }
+        isSyncingFromCore = true
+        hiddenTextView.unmarkText()
+        isSyncingFromCore = false
+        let updated = hiddenTextView.text ?? ""
+        let sel = hiddenTextView.selectedRange
+        writeCoreTextAndSelection(updated, selection: sel, for: activeTarget)
+        onDidChange?()
+    }
+
     func blur() {
+        commitMarkedTextIfNeeded()
         if hiddenTextView.isFirstResponder {
             hiddenTextView.resignFirstResponder()
         }
