@@ -438,6 +438,7 @@ class FastCUState:
         self.token = token
         self.earlybird = earlybird
         self.vision_ready = vision_ready
+        self._send_valen_vision_lock = threading.Lock()
 
     def thresholds(self, profile: str = "balanced") -> tuple[float, float, float]:
         profiles = self.calibration.get("profiles", {})
@@ -594,8 +595,6 @@ class FastCUState:
             "valenMs": round(valen_ms, 2),
             "totalMs": round(total_ms, 2),
         }
-
-        self._send_valen_vision_lock = threading.Lock()
 
     def handle_vision_grounding(self, req: dict[str, Any]) -> dict[str, Any]:
         """Single-pass Valen-Decision-1.5-2B Vision bbox + presence grounding (0 generated tokens!)."""
