@@ -85,6 +85,8 @@ export interface DeriveFlowInputs {
   liveBySession?: Map<string, LiveState>;
   /** Optional set of session ids with known uncommitted git changes. */
   dirtySessionIds?: Set<string>;
+  /** Optional lookup for resolving archived or filtered-out `dependsOn` work items by id without surfacing them as top-level items. */
+  resolveWorkItemById?: (id: string) => WorkItem | undefined;
 }
 
 function cleanText(raw: string | undefined | null, max = 280): string {
@@ -1430,7 +1432,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       for (const depId of w.dependsOn) {
         if (!depId || depId === w.id || seenDeps.has(depId)) continue;
         seenDeps.add(depId);
-        const dep = workById.get(depId);
+        const dep = workById.get(depId) ?? inputs.resolveWorkItemById?.(depId);
         if (!dep || dep.spaceId !== w.spaceId) continue;
         if (dep.status === 'done') continue;
         blockingDependencies.push({
