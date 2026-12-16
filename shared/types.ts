@@ -1701,6 +1701,24 @@ export interface FlowDigestHighlight {
   projectName: string;
   title: string;
   summary: string;
+  /** Optional canonical Work Ledger item id when this highlight maps to a tracked work item. */
+  workId?: string;
+}
+
+/** One bounded, strictly sanitized canonical Work item surfaced in the Living Catch-Up Brief. */
+export interface FlowWorkBriefItem {
+  /** 1-based ordinal in priority order (1..5) for calm review and read-only Ari voice navigation. */
+  ordinal: number;
+  workId: string;
+  status: WorkStatus;
+  derivedState: FlowWorkDerivedState;
+  /** Plain single-line bounded label (max 110 chars; control/bidi/markdown chars stripped). */
+  label: string;
+  projectName: string;
+  verified?: boolean;
+  proofKind?: FlowWorkProofKind;
+  hasUnlandedWorktree?: boolean;
+  sessionId?: string;
 }
 
 export interface FlowDigest {
@@ -1708,6 +1726,17 @@ export interface FlowDigest {
   distinctProjects: string[];
   highlights: FlowDigestHighlight[];
   spokenBrief: string;
+  /** Top-N (max 5) highest-signal canonical Work items in priority order (waiting/blocked -> verified review -> active/shipped). */
+  workBriefItems?: FlowWorkBriefItem[];
+  /** Canonical Work-grounded counts (derived strictly from non-snoozed `work_items` + host runtime state). */
+  reviewWorkCount?: number;
+  verifiedWorkCount?: number;
+  blockedWorkCount?: number;
+  runningWorkCount?: number;
+  /** Exact unlinked/unrepresented counts so mixed tracked + unlinked flows never mask outstanding work. */
+  unlinkedReadyCount?: number;
+  unlinkedNeedsYouCount?: number;
+  unlinkedGoalsWaitingCount?: number;
 }
 
 export interface FlowSnapshot {

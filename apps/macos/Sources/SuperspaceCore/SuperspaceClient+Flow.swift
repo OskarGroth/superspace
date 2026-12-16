@@ -776,6 +776,7 @@ public struct FlowDigestHighlightModel: Identifiable, Equatable, Sendable, Codab
     public let projectName: String
     public let title: String
     public let summary: String
+    public let workId: String?
 
     public init(
         id: String,
@@ -783,7 +784,8 @@ public struct FlowDigestHighlightModel: Identifiable, Equatable, Sendable, Codab
         sessionId: String,
         projectName: String,
         title: String,
-        summary: String
+        summary: String,
+        workId: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -791,10 +793,11 @@ public struct FlowDigestHighlightModel: Identifiable, Equatable, Sendable, Codab
         self.projectName = projectName
         self.title = title
         self.summary = summary
+        self.workId = workId
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, sessionId, projectName, title, summary
+        case id, kind, sessionId, projectName, title, summary, workId
     }
 
     public init(from decoder: Decoder) throws {
@@ -805,6 +808,65 @@ public struct FlowDigestHighlightModel: Identifiable, Equatable, Sendable, Codab
         self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? ""
         self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
         self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.workId = try c.decodeIfPresent(String.self, forKey: .workId)
+    }
+}
+
+public struct FlowWorkBriefItemModel: Identifiable, Equatable, Sendable, Codable {
+    public var id: String { workId }
+    public let ordinal: Int
+    public let workId: String
+    public let status: String
+    public let derivedState: String
+    public let label: String
+    public let projectName: String
+    public let verified: Bool?
+    public let proofKind: String?
+    public let hasUnlandedWorktree: Bool?
+    public let sessionId: String?
+
+    public init(
+        ordinal: Int,
+        workId: String,
+        status: String,
+        derivedState: String? = nil,
+        label: String,
+        projectName: String = "Workspace",
+        verified: Bool? = nil,
+        proofKind: String? = nil,
+        hasUnlandedWorktree: Bool? = nil,
+        sessionId: String? = nil
+    ) {
+        self.ordinal = ordinal
+        self.workId = workId
+        self.status = status
+        self.derivedState = derivedState ?? status
+        self.label = label
+        self.projectName = projectName
+        self.verified = verified
+        self.proofKind = proofKind
+        self.hasUnlandedWorktree = hasUnlandedWorktree
+        self.sessionId = sessionId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ordinal, workId, status, derivedState, label, projectName
+        case verified, proofKind, hasUnlandedWorktree, sessionId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ordinal = try c.decodeIfPresent(Int.self, forKey: .ordinal) ?? 0
+        self.workId = try c.decodeIfPresent(String.self, forKey: .workId) ?? ""
+        let decodedStatus = try c.decodeIfPresent(String.self, forKey: .status) ?? "pending"
+        self.status = decodedStatus
+        self.derivedState = try c.decodeIfPresent(String.self, forKey: .derivedState) ?? decodedStatus
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? "Work item"
+        self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? "Workspace"
+        self.verified = try c.decodeIfPresent(Bool.self, forKey: .verified)
+        self.proofKind = try c.decodeIfPresent(String.self, forKey: .proofKind)
+        self.hasUnlandedWorktree = try c.decodeIfPresent(Bool.self, forKey: .hasUnlandedWorktree)
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
     }
 }
 
@@ -813,21 +875,47 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
     public let distinctProjects: [String]
     public let highlights: [FlowDigestHighlightModel]
     public let spokenBrief: String
+    public let workBriefItems: [FlowWorkBriefItemModel]
+    public let reviewWorkCount: Int?
+    public let verifiedWorkCount: Int?
+    public let blockedWorkCount: Int?
+    public let runningWorkCount: Int?
+    public let unlinkedReadyCount: Int?
+    public let unlinkedNeedsYouCount: Int?
+    public let unlinkedGoalsWaitingCount: Int?
 
     public init(
         readyCount: Int = 0,
         distinctProjects: [String] = [],
         highlights: [FlowDigestHighlightModel] = [],
-        spokenBrief: String = ""
+        spokenBrief: String = "",
+        workBriefItems: [FlowWorkBriefItemModel] = [],
+        reviewWorkCount: Int? = nil,
+        verifiedWorkCount: Int? = nil,
+        blockedWorkCount: Int? = nil,
+        runningWorkCount: Int? = nil,
+        unlinkedReadyCount: Int? = nil,
+        unlinkedNeedsYouCount: Int? = nil,
+        unlinkedGoalsWaitingCount: Int? = nil
     ) {
         self.readyCount = readyCount
         self.distinctProjects = distinctProjects
         self.highlights = highlights
         self.spokenBrief = spokenBrief
+        self.workBriefItems = workBriefItems
+        self.reviewWorkCount = reviewWorkCount
+        self.verifiedWorkCount = verifiedWorkCount
+        self.blockedWorkCount = blockedWorkCount
+        self.runningWorkCount = runningWorkCount
+        self.unlinkedReadyCount = unlinkedReadyCount
+        self.unlinkedNeedsYouCount = unlinkedNeedsYouCount
+        self.unlinkedGoalsWaitingCount = unlinkedGoalsWaitingCount
     }
 
     private enum CodingKeys: String, CodingKey {
         case readyCount, distinctProjects, highlights, spokenBrief
+        case workBriefItems, reviewWorkCount, verifiedWorkCount, blockedWorkCount, runningWorkCount
+        case unlinkedReadyCount, unlinkedNeedsYouCount, unlinkedGoalsWaitingCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -836,6 +924,14 @@ public struct FlowDigestModel: Equatable, Sendable, Codable {
         self.distinctProjects = try c.decodeIfPresent([String].self, forKey: .distinctProjects) ?? []
         self.highlights = try c.decodeIfPresent([FlowDigestHighlightModel].self, forKey: .highlights) ?? []
         self.spokenBrief = try c.decodeIfPresent(String.self, forKey: .spokenBrief) ?? ""
+        self.workBriefItems = try c.decodeIfPresent([FlowWorkBriefItemModel].self, forKey: .workBriefItems) ?? []
+        self.reviewWorkCount = try c.decodeIfPresent(Int.self, forKey: .reviewWorkCount)
+        self.verifiedWorkCount = try c.decodeIfPresent(Int.self, forKey: .verifiedWorkCount)
+        self.blockedWorkCount = try c.decodeIfPresent(Int.self, forKey: .blockedWorkCount)
+        self.runningWorkCount = try c.decodeIfPresent(Int.self, forKey: .runningWorkCount)
+        self.unlinkedReadyCount = try c.decodeIfPresent(Int.self, forKey: .unlinkedReadyCount)
+        self.unlinkedNeedsYouCount = try c.decodeIfPresent(Int.self, forKey: .unlinkedNeedsYouCount)
+        self.unlinkedGoalsWaitingCount = try c.decodeIfPresent(Int.self, forKey: .unlinkedGoalsWaitingCount)
     }
 }
 

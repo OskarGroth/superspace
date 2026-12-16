@@ -184,11 +184,13 @@ public enum FlowSurfaceView {
             }
         }
 
-        // Quiet borderless `Brief` Catch-Up toggle pill (rendered ONLY when host digest has highlights and not inside WorkDetailView)
+        // Quiet borderless `Brief` Catch-Up toggle pill (rendered ONLY when host digest has Work brief items or highlights and not inside WorkDetailView)
         let showBriefControl = (state.activeWorkDetailId == nil)
         let digestHighlights = showBriefControl ? (state.effectiveFlowSnapshot?.digest?.highlights ?? []) : []
+        let digestWorkBriefItems = showBriefControl ? (state.effectiveFlowSnapshot?.digest?.workBriefItems ?? []) : []
+        let hasBriefContent = !digestWorkBriefItems.isEmpty || !digestHighlights.isEmpty
         var briefRenderedInHeader = false
-        if !digestHighlights.isEmpty {
+        if hasBriefContent {
             let briefOpen = state.flowCatchUpExpanded
             let briefLabel = "Brief"
             let briefRole: FontRole = briefOpen ? .medium : .regular
@@ -282,7 +284,7 @@ public enum FlowSurfaceView {
         func drawY(_ cy: Float) -> Float { bodyTopY + cy - scrollVP.scrollOffset }
 
         // Narrow-slot fallback: keep `Brief` accessible even when header width is tight
-        if !digestHighlights.isEmpty && !briefRenderedInHeader {
+        if hasBriefContent && !briefRenderedInHeader {
             let briefOpen = state.flowCatchUpExpanded
             let briefLabel = briefOpen ? "Hide brief" : "Catch-up brief"
             let briefW = min(contentW, Float(atlas.measureWidth(text: briefLabel, role: .medium, sizePt: 11.5)) + 20.0)
@@ -314,7 +316,7 @@ public enum FlowSurfaceView {
         if state.activeWorkDetailId == nil,
            state.flowCatchUpExpanded,
            let digest = snapshot.digest,
-           !digest.highlights.isEmpty {
+           (!digest.workBriefItems.isEmpty || !digest.highlights.isEmpty) {
             let briefCardH = renderCatchUpBriefCard(
                 ctx: ctx,
                 state: state,
@@ -1718,8 +1720,10 @@ public enum FlowSurfaceView {
     ) -> Float {
         let pal = ctx.pal
         let atlas = ctx.atlas
-        let visibleHighlights = Array(digest.highlights.prefix(3))
-        guard !visibleHighlights.isEmpty else { return 0 }
+        let visibleWorkItems = Array(digest.workBriefItems.prefix(5))
+        let visibleHighlights = visibleWorkItems.isEmpty ? Array(digest.highlights.prefix(3)) : []
+        let rowCount = visibleWorkItems.isEmpty ? visibleHighlights.count : visibleWorkItems.count
+        guard rowCount > 0 else { return 0 }
 
         func appendHit(_ rect: CGRect, action: HitAction, label: String) {
             guard canHit else { return }
@@ -1730,7 +1734,7 @@ public enum FlowSurfaceView {
 
         let headerH: Float = 38
         let rowH: Float = 48
-        let totalH = headerH + Float(visibleHighlights.count) * rowH
+        let totalH = headerH + Float(rowCount) * rowH
 
         UIPrimitives.drawSettingsGroup(
             ctx: ctx,
@@ -1752,6 +1756,9 @@ public enum FlowSurfaceView {
         appendHit(speakRect, action: .speakFlowCatchUp, label: "Speak brief")
 
         let titleStr: String = {
+            if let rev = digest.reviewWorkCount, rev > 0 {
+                return "Catch-up brief · \(rev) to review"
+            }
             if digest.readyCount > 0 {
                 return "Catch-up brief · \(digest.readyCount) ready"
             }
@@ -1775,6 +1782,98 @@ public enum FlowSurfaceView {
             SIMD4<Float>(0.07, 0.07, 0.08, 0.048),
             pal.light
         )
+
+        if !visibleWorkItems.isEmpty {
+            for (idx, item) in visibleWorkItems.enumerated() {
+                let ry = y + headerH + Float(idx) * rowH
+                UIPrimitives.drawSettingsRowDivider(
+                    ctx: ctx, x: x, y: ry, w: width,
+                    insetX: 14, opacity: alpha, clipPx: clipPx
+                )
+
+                let rowRect = CGRect(x: CGFloat(x), y: CGFloat(ry), width: CGFloat(width), height: CGFloat(rowH))
+                if let hp = state.hoverPointPt, rowRect.contains(hp) {
+                    let r: Float = (idx == visibleWorkItems.count - 1) ? 10 : 6
+                    ctx.addSolidRect(
+                        x: x + 3, y: ry + 2, w: max(4, width - 6), h: max(4, rowH - 4),
+                        radius: r, fill: hoverFill, border: .zero, borderWidth: 0,
+                        opacity: alpha, clipPx: clipPx
+                    )
+                }
+
+                // Semantic dot: amber strictly for needs_you, muted for live working, green for verified review, neutral otherwise
+                let dotColor: SIMD4<Float> = {
+                    if item.derivedState == "needs_you" { return pal.warnAmber }
+                    if item.derivedState == "working" { return pal.textMuted }
+                    if (item.derivedState == "review" || item.status == "review") && item.verified == true { return pal.goodGreen }
+                    if item.derivedState == "blocked" || item.status == "blocked" { return pal.textSecondary }
+                    return pal.textMuted
+                }()
+                ctx.addSolidRect(
+                    x: x + 14, y: ry + 13.5, w: 6, h: 6,
+                    radius: 3, fill: dotColor, opacity: alpha * 0.92, clipPx: clipPx
+                )
+
+                let textX = x + 28
+                let projRaw = item.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let projMaxW = CGFloat(min(120, max(44, width * 0.28)))
+                let projText = projRaw.isEmpty
+                    ? ""
+                    : atlas.truncateSingleLine(text: projRaw, role: .regular, sizePt: 11.0, maxWidthPt: projMaxW)
+                let projW: Float = projText.isEmpty ? 0 : (Float(atlas.measureWidth(text: projText, role: .regular, sizePt: 11.0)) + 10)
+                let titleMaxW = CGFloat(max(40, (x + width - 14) - textX - projW))
+                let ordPrefix = item.ordinal > 0 ? "\(item.ordinal). " : ""
+                let fittedTitle = atlas.truncateSingleLine(
+                    text: "\(ordPrefix)\(item.label.isEmpty ? "Work item" : item.label)",
+                    role: .medium, sizePt: 12.5, maxWidthPt: titleMaxW
+                )
+                ctx.drawLine(
+                    fittedTitle,
+                    x: textX, y: ry + 8.5,
+                    role: .medium, sizePt: 12.5,
+                    color: pal.textPrimary, opacity: alpha * 0.94, clipPx: clipPx
+                )
+                if !projText.isEmpty {
+                    let actualProjW = Float(atlas.measureWidth(text: projText, role: .regular, sizePt: 11.0))
+                    ctx.drawLine(
+                        projText,
+                        x: x + width - 14 - actualProjW, y: ry + 9.5,
+                        role: .regular, sizePt: 11.0,
+                        color: pal.textMuted, opacity: alpha * 0.78, clipPx: clipPx
+                    )
+                }
+
+                let subText: String = {
+                    if item.derivedState == "needs_you" { return "Needs your input" }
+                    if item.derivedState == "working" { return "Running in background" }
+                    if item.derivedState == "blocked" || item.status == "blocked" { return "Blocked · waiting on input" }
+                    if item.derivedState == "review" || item.status == "review" {
+                        if item.verified == true && item.hasUnlandedWorktree == true { return "Verified · unlanded branch" }
+                        if item.verified == true { return "Verified · ready to review" }
+                        if item.hasUnlandedWorktree == true { return "Ready to review · unlanded branch" }
+                        return "Ready to review"
+                    }
+                    if item.status == "done" { return "Recently shipped" }
+                    return "In progress"
+                }()
+                let fittedSub = atlas.truncateSingleLine(
+                    text: subText,
+                    role: .regular, sizePt: 11.3,
+                    maxWidthPt: CGFloat(max(40, (x + width - 14) - textX))
+                )
+                ctx.drawLine(
+                    fittedSub,
+                    x: textX, y: ry + 26.5,
+                    role: .regular, sizePt: 11.3,
+                    color: pal.textMuted, opacity: alpha * 0.86, clipPx: clipPx
+                )
+
+                if !item.workId.isEmpty {
+                    appendHit(rowRect, action: .workSurfaceAction(.openWorkDetail(item.workId)), label: "Open \(item.label)")
+                }
+            }
+            return totalH
+        }
 
         for (idx, h) in visibleHighlights.enumerated() {
             let ry = y + headerH + Float(idx) * rowH
@@ -1849,7 +1948,9 @@ public enum FlowSurfaceView {
                 )
             }
 
-            if !h.sessionId.isEmpty {
+            if let workId = h.workId, !workId.isEmpty {
+                appendHit(rowRect, action: .workSurfaceAction(.openWorkDetail(workId)), label: "Open \(h.title)")
+            } else if !h.sessionId.isEmpty {
                 appendHit(rowRect, action: .selectSession(h.sessionId), label: "Open \(h.title)")
             }
         }

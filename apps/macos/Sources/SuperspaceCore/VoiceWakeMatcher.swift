@@ -865,3 +865,173 @@ public enum VoicePulseCommand: Equatable, Sendable {
         return nil
     }
 }
+
+/// Strictly read-only UI navigation intents parsed from human Ari voice catch-up follow-ups.
+public enum AriWorkNavigationIntent: Equatable, Sendable {
+    /// Opens the 1-based ordinal Work item (`1...5`) from the current Work Brief.
+    case openBriefOrdinal(Int)
+    /// Opens Proof Peek or branch diff for the currently active/selected Work item.
+    case openProofOrDiff(preferDiff: Bool)
+    /// Navigates Flow to `Work` (unwinding `WorkDetailView` / peeked proof if open).
+    case showWorkSurface
+    /// Closes the active `WorkDetailView` back to the `Work` list.
+    case closeWorkDetail
+}
+
+/// Strictly read-only UI navigation outcomes returned by `WorkspaceController.handleAriWorkVoiceNavigation(_:)`.
+/// Returns `nil` ONLY when the utterance is unmatched (or rejected by the mutating/approval denylist)
+/// so normal voice handling proceeds; returns `.unavailable(message:)` when a recognized navigation
+/// command targets a missing/empty item so the utterance is consumed cleanly without ever falling
+/// through to an agent prompt or pending approval denial.
+public enum AriWorkNavigationOutcome: Equatable, Sendable {
+    case openedWorkDetail(workId: String, ordinal: Int)
+    case peekedWorkProof(workId: String, proofKind: FlowProofKind)
+    case showedWorkSurface
+    case closedWorkDetail
+    case unavailable(message: String)
+}
+
+/// Deterministic, strictly read-only voice navigation parser for Ari catch-up follow-ups over `work_items`.
+///
+/// HARD SECURITY INVARIANT (`AGENTS.md`):
+/// - NEVER matches any mutating, approval, landing, merging, launching, archiving, deleting,
+///   or state-changing utterance (e.g., `"approve the first one"`, `"land it"`, `"archive #2"`).
+/// - Any disallowed mutating/approval token anywhere in the utterance returns `nil` immediately.
+public enum AriWorkNavigationParser {
+    private static let disallowedMutatingTokens: Set<String> = [
+        // Approvals & permissions
+        "approve", "approved", "approving", "allow", "allowed", "allowing",
+        "permit", "grant", "authorize", "confirm", "accept", "deny", "reject", "decline",
+        "bypass", "override", "yes", "yeah", "yep", "ok", "okay", "sure",
+        // Git / Worktree landing & mutations
+        "land", "landing", "merge", "merging", "rebase", "push", "commit",
+        "cherry", "reset", "revert", "checkout",
+        // Work / Goal mutations & launches
+        "delete", "remove", "archive", "trash", "destroy", "drop", "cancel", "kill", "stop",
+        "launch", "start", "run", "execute", "deploy", "ship", "mark", "complete", "finish",
+        "done", "reopen", "create", "add", "new", "edit", "update", "rename", "submit", "send",
+        "resume", "continue", "extend", "snooze", "unsnooze", "claim", "release", "delegate",
+        "audit", "council"
+    ]
+
+    private static let singleLeadVerbs: Set<String> = [
+        "show", "open", "view", "inspect", "peek", "select"
+    ]
+
+    private static let twoWordLeadVerbs: Set<String> = [
+        "pull up", "bring up", "go to", "switch to", "look at"
+    ]
+
+    private static let ordinalMap: [String: Int] = [
+        "first": 1, "1st": 1, "1": 1, "one": 1,
+        "second": 2, "2nd": 2, "2": 2, "two": 2,
+        "third": 3, "3rd": 3, "3": 3, "three": 3,
+        "fourth": 4, "4th": 4, "4": 4, "four": 4,
+        "fifth": 5, "5th": 5, "5": 5, "five": 5
+    ]
+
+    private static let allowedTrailingOrdinalNouns: Set<String> = [
+        "one", "item", "work", "brief", "card", "task", "detail", "details"
+    ]
+
+    private static let diffPhrases: Set<String> = [
+        "open the diff", "open diff", "open branch diff", "open the branch diff",
+        "show the diff", "show me the diff", "show diff", "show branch diff", "show the branch diff",
+        "peek the diff", "peek diff", "peek branch diff", "view the diff", "view diff",
+        "show the changes", "show me the changes", "show changes",
+        "open the changes", "open changes", "peek the changes", "peek changes"
+    ]
+
+    private static let proofPhrases: Set<String> = [
+        "open the proof", "open proof", "show the proof", "show me the proof", "show proof",
+        "peek the proof", "peek proof", "view the proof", "view proof"
+    ]
+
+    private static let showWorkPhrases: Set<String> = [
+        "show my work", "show work", "open my work", "open work",
+        "go to work", "go to my work", "switch to work", "switch to my work",
+        "back to work", "back to my work", "back to the work list",
+        "show work list", "show the work list"
+    ]
+
+    private static let closeDetailPhrases: Set<String> = [
+        "close detail", "close the detail", "close work detail", "close this detail",
+        "back to list", "back to the list", "exit detail", "leave detail"
+    ]
+
+    private static func tokenize(_ raw: String) -> [String] {
+        // Normalize `#3` / `# 3` into `number 3` before stripping punctuation so `#1`..`#5` parse cleanly.
+        var pre = raw.lowercased()
+            .replacingOccurrences(of: "’", with: "")
+            .replacingOccurrences(of: "'", with: "")
+        pre = pre.replacingOccurrences(of: "#", with: " number ")
+        return pre
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    public static func parse(_ utterance: String) -> AriWorkNavigationIntent? {
+        if VoicePulseCommand.isDisallowedApprovalUtterance(utterance) {
+            return nil
+        }
+        let allTokens = tokenize(utterance)
+        guard !allTokens.isEmpty, allTokens.count <= 10 else { return nil }
+
+        // Hard security invariant: fail closed if ANY mutating/approval/landing/launching token is present.
+        if allTokens.contains(where: { disallowedMutatingTokens.contains($0) }) {
+            return nil
+        }
+
+        // Strip optional polite / wake prefixes (`"hey ari"`, `"ari"`, `"can you"`, `"could you"`, `"please"`).
+        var tokens = allTokens
+        if tokens.count >= 2 && tokens[0] == "hey" && tokens[1] == "ari" {
+            tokens.removeFirst(2)
+        } else if tokens.first == "ari" {
+            tokens.removeFirst()
+        }
+        if tokens.count >= 2 && (tokens[0] == "can" || tokens[0] == "could") && tokens[1] == "you" {
+            tokens.removeFirst(2)
+        }
+        if tokens.first == "please" {
+            tokens.removeFirst()
+        }
+        if tokens.last == "please" {
+            tokens.removeLast()
+        }
+        guard !tokens.isEmpty, tokens.count <= 8 else { return nil }
+
+        let normalized = tokens.joined(separator: " ")
+        if diffPhrases.contains(normalized) { return .openProofOrDiff(preferDiff: true) }
+        if proofPhrases.contains(normalized) { return .openProofOrDiff(preferDiff: false) }
+        if showWorkPhrases.contains(normalized) { return .showWorkSurface }
+        if closeDetailPhrases.contains(normalized) { return .closeWorkDetail }
+
+        // Parse ordinal navigation: `<lead-verb> [me] [the] [work] [item|number|no] <ordinal 1..5> [one|item|work item|...]`
+        var rest = tokens
+        if rest.count >= 2 && twoWordLeadVerbs.contains("\(rest[0]) \(rest[1])") {
+            rest.removeFirst(2)
+        } else if let first = rest.first, singleLeadVerbs.contains(first) {
+            rest.removeFirst()
+        } else {
+            return nil
+        }
+
+        if rest.first == "me" { rest.removeFirst() }
+        if rest.first == "the" { rest.removeFirst() }
+        if rest.first == "work" && rest.count >= 2 { rest.removeFirst() }
+        if let leadNoun = rest.first, (leadNoun == "item" || leadNoun == "number" || leadNoun == "no"), rest.count >= 2 {
+            rest.removeFirst()
+        }
+
+        guard let ordToken = rest.first, let ordinal = ordinalMap[ordToken] else {
+            return nil
+        }
+        rest.removeFirst()
+
+        // Any trailing tokens must be strictly known benign brief-item nouns (0..2 tokens).
+        guard rest.count <= 2, rest.allSatisfy({ allowedTrailingOrdinalNouns.contains($0) }) else {
+            return nil
+        }
+        return .openBriefOrdinal(ordinal)
+    }
+}
