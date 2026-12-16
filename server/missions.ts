@@ -25,7 +25,7 @@ import {
 import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
 import { DEFAULT_SPACE_ID } from './spaces.ts';
-import { WorkLedger } from './work.ts';
+import { reclaimOrphanedArtifacts, WorkLedger } from './work.ts';
 
 export const MAX_TASK_TITLE_CHARS = 160;
 export const MAX_TASK_DESCRIPTION_CHARS = 2000;
@@ -202,8 +202,26 @@ function parseDependsOn(json: string): string[] {
   }
 }
 
-function workStatusToLegacyTaskStatus(status: string): MissionTaskStatus {
+const LEGACY_FAILED_MARKER = '[failed]';
+
+function isLegacyFailedBlockedNote(note: string | null | undefined): boolean {
+  if (!note) return false;
+  return note === LEGACY_FAILED_MARKER || note.startsWith(`${LEGACY_FAILED_MARKER} `);
+}
+
+function stripLegacyFailedMarker(note: string | null | undefined): string | undefined {
+  if (!note) return undefined;
+  if (note === LEGACY_FAILED_MARKER) return undefined;
+  if (note.startsWith(`${LEGACY_FAILED_MARKER} `)) {
+    const rest = note.slice(LEGACY_FAILED_MARKER.length + 1).trim();
+    return rest || undefined;
+  }
+  return note;
+}
+
+function workStatusToLegacyTaskStatus(status: string, blockedNote?: string | null): MissionTaskStatus {
   if (status === 'active' || status === 'review') return 'in_progress';
+  if (status === 'blocked' && isLegacyFailedBlockedNote(blockedNote)) return 'failed';
   return MISSION_TASK_STATUSES.includes(status as MissionTaskStatus) ? (status as MissionTaskStatus) : 'pending';
 }
 
@@ -214,8 +232,10 @@ function legacyTaskStatusToWorkStatus(status: MissionTaskStatus): WorkStatus {
 }
 
 function rowToTask(row: WorkTaskRow, outcomeArtifactId?: string): MissionTask {
-  const status = workStatusToLegacyTaskStatus(row.status);
-  const note = row.outcome_note ?? (row.status === 'blocked' ? row.blocked_note : null);
+  const status = workStatusToLegacyTaskStatus(row.status, row.blocked_note);
+  const note =
+    row.outcome_note ??
+    (row.status === 'blocked' ? stripLegacyFailedMarker(row.blocked_note) ?? null : null);
   return {
     id: row.id,
     spaceId: row.space_id,
@@ -617,9 +637,26 @@ export class MissionEngine {
         }
       }
 
+      const wasLegacyFailed = existingRow.status === 'blocked' && isLegacyFailedBlockedNote(existingRow.blocked_note);
+      const isNowFailed = requestedLegacyStatus === 'failed' || (patch.status === undefined && wasLegacyFailed);
+
       let nextBlockedNote = existingRow.blocked_note ?? undefined;
-      if (requestedLegacyStatus === 'failed' || requestedLegacyStatus === 'blocked') {
-        if (nextOutcomeNote) nextBlockedNote = nextOutcomeNote;
+      if (isNowFailed) {
+        if (patch.outcomeNote === null) {
+          nextBlockedNote = LEGACY_FAILED_MARKER;
+        } else if (nextOutcomeNote) {
+          nextBlockedNote = capText(`${LEGACY_FAILED_MARKER} ${nextOutcomeNote}`, MAX_OUTCOME_NOTE_CHARS);
+        } else {
+          nextBlockedNote = LEGACY_FAILED_MARKER;
+        }
+      } else if (nextWorkStatus === 'blocked') {
+        if (patch.outcomeNote === null) {
+          nextBlockedNote = undefined;
+        } else if (patch.outcomeNote !== undefined) {
+          nextBlockedNote = nextOutcomeNote;
+        } else if (requestedLegacyStatus === 'blocked') {
+          nextBlockedNote = nextOutcomeNote;
+        }
       } else if (patch.status !== undefined) {
         nextBlockedNote = undefined;
       }
@@ -630,7 +667,11 @@ export class MissionEngine {
         this.assertDependenciesValid(id, nextDependsOn);
       }
 
-      if (patch.status !== undefined && (nextWorkStatus === 'active' || nextWorkStatus === 'done') && !force) {
+      if (
+        (patch.status !== undefined || patch.dependsOn !== undefined) &&
+        (nextWorkStatus === 'active' || nextWorkStatus === 'review' || nextWorkStatus === 'done') &&
+        !force
+      ) {
         const unmet: string[] = [];
         for (const depId of nextDependsOn) {
           const dep = this.getTask(depId);
@@ -641,7 +682,7 @@ export class MissionEngine {
         if (unmet.length > 0) {
           throw new DriveError(
             409,
-            `Cannot mark task "${nextTitle}" as ${patch.status}: unmet dependencies (${unmet.join(', ')}).`,
+            `Cannot mark task "${nextTitle}" as ${patch.status ?? existing.status}: unmet dependencies (${unmet.join(', ')}).`,
           );
         }
       }
@@ -654,6 +695,7 @@ export class MissionEngine {
            SET title = ?, description = ?, status = ?, delegate_thread = ?, cohort_id = ?,
                depends_on_json = ?, outcome_note = ?, blocked_note = ?,
                shipped_at = CASE WHEN ? = 'done' THEN COALESCE(shipped_at, ?) ELSE NULL END,
+               shipped_by = CASE WHEN ? = 'done' THEN shipped_by ELSE NULL END,
                revision = revision + 1, updated_at = ?
            WHERE id = ?`,
         )
@@ -668,6 +710,7 @@ export class MissionEngine {
           nextBlockedNote ?? null,
           nextWorkStatus,
           shippedAt,
+          nextWorkStatus,
           ts,
           id,
         );
@@ -675,26 +718,33 @@ export class MissionEngine {
       if (patch.ownerSession !== undefined && nextOwner) {
         this.db.sql
           .prepare(
-            `INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at)
-             VALUES (?, 'thread', ?, 'builder', NULL, 'owner', ?)
-             ON CONFLICT(work_id, kind, target) DO UPDATE SET role = 'builder'`,
+            `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+             VALUES (?, 'thread', ?, 'builder', NULL, 'owner', ?)`,
           )
           .run(id, nextOwner, ts);
       }
 
       if (patch.outcomeArtifactId !== undefined) {
         const nextArtifact = patch.outcomeArtifactId === null ? undefined : optionalTrimmed(patch.outcomeArtifactId);
+        const prevOutcomeTargets = (
+          this.db.sql
+            .prepare("SELECT target FROM work_links WHERE work_id = ? AND kind = 'artifact' AND role = 'outcome'")
+            .all(id) as Array<{ target: string }>
+        ).map((r) => r.target);
         this.db.sql
           .prepare("DELETE FROM work_links WHERE work_id = ? AND kind = 'artifact' AND role = 'outcome'")
           .run(id);
         if (nextArtifact) {
           this.db.sql
             .prepare(
-              `INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at)
-               VALUES (?, 'artifact', ?, 'outcome', NULL, 'owner', ?)
-               ON CONFLICT(work_id, kind, target) DO UPDATE SET role = 'outcome'`,
+              `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+               VALUES (?, 'artifact', ?, 'outcome', NULL, 'owner', ?)`,
             )
             .run(id, nextArtifact, ts);
+        }
+        const removed = prevOutcomeTargets.filter((target) => target !== nextArtifact);
+        if (removed.length > 0) {
+          reclaimOrphanedArtifacts(this.db.sql, removed);
         }
       }
 
@@ -742,9 +792,8 @@ export class MissionEngine {
         .run(delegateThread, nextWorkStatus, ts, cleanTask);
       this.db.sql
         .prepare(
-          `INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at)
-           VALUES (?, 'thread', ?, 'builder', NULL, 'owner', ?)
-           ON CONFLICT(work_id, kind, target) DO UPDATE SET role = 'builder'`,
+          `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+           VALUES (?, 'thread', ?, 'builder', NULL, 'owner', ?)`,
         )
         .run(cleanTask, delegateThread, ts);
 
@@ -1279,6 +1328,28 @@ export class MissionEngine {
 
   // ---- Deterministic Zero-Token Host Stall Watchdog -------------------------------------
 
+  /** Resolves all physical session IDs (active segment first, then all segments & root) for a logical thread ID. */
+  private resolveThreadSessionIds(threadId: string): string[] {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const add = (sid: string | null | undefined) => {
+      const clean = sid?.trim();
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      ordered.push(clean);
+    };
+    const active = this.db.sql
+      .prepare('SELECT active_session_id FROM thread_active WHERE thread_id = ?')
+      .get(threadId) as { active_session_id: string } | undefined;
+    add(active?.active_session_id);
+    const segments = this.db.sql
+      .prepare('SELECT session_id FROM thread_segments WHERE thread_id = ? ORDER BY seq DESC')
+      .all(threadId) as Array<{ session_id: string }>;
+    for (const seg of segments) add(seg.session_id);
+    add(threadId);
+    return ordered;
+  }
+
   evaluateStalls(signals: StallCheckInput): MissionAlert[] {
     const now = this.now();
     const sessionsById = new Map<string, StallSessionSignal>();
@@ -1288,14 +1359,19 @@ export class MissionEngine {
 
     const detected = new Map<string, Omit<MissionAlert, 'alertCount' | 'dismissed'>>();
 
-    // 1. task_stalled: in_progress mission_tasks whose owner is idle/not-running or missing.
+    // 1. task_stalled: active work items whose delegate thread has no active physical session segment.
     const inProgressTasks = this.listTasks().filter((t) => t.status === 'in_progress');
     for (const task of inProgressTasks) {
-      const owner = task.ownerSession ? sessionsById.get(task.ownerSession) : undefined;
-      const ownerInactive = !owner || owner.status === 'idle' || owner.status === 'not-running';
-      if (!ownerInactive) continue;
+      const candidateIds = task.ownerSession ? this.resolveThreadSessionIds(task.ownerSession) : [];
+      const matchingOwners = candidateIds
+        .map((sid) => sessionsById.get(sid))
+        .filter((s): s is StallSessionSignal => s !== undefined);
+      const anyActive = matchingOwners.some((s) => s.status !== 'idle' && s.status !== 'not-running');
+      if (anyActive) continue;
 
-      const since = Math.max(task.updatedAt, owner?.lastActivity ?? 0);
+      const owner = matchingOwners[0];
+      const latestOwnerActivity = matchingOwners.reduce((max, s) => Math.max(max, s.lastActivity), 0);
+      const since = Math.max(task.updatedAt, latestOwnerActivity);
       const elapsed = now - since;
       if (elapsed < this.stallThresholdMs) continue;
 
@@ -1306,7 +1382,7 @@ export class MissionEngine {
       detected.set(id, {
         id,
         kind: 'task_stalled',
-        ...(task.ownerSession ? { sessionId: task.ownerSession } : {}),
+        ...(owner ? { sessionId: owner.id } : task.ownerSession ? { sessionId: task.ownerSession } : {}),
         taskId: task.id,
         title: `Task stalled: ${task.title}`,
         detail,

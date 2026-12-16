@@ -8,7 +8,7 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -470,4 +470,285 @@ describe('Wave 1A: /api/health corruption recovery visibility', () => {
     expect(health?.ok).toBe(false);
     expect(health?.problems?.some((p) => /corrupted database.*superspace\.db\.corrupt-/i.test(p))).toBe(true);
   }, 30_000);
+});
+
+describe('Wave 1A: P1/P2 audit invariants (concurrency, deps, proof revisions, logical thread stalls, separate-git-dir)', () => {
+  it('bumps child revision on parent delete, clears goals.work_id, enforces dep readiness on create/dep-update, and hashes raw caller input', () => {
+    const dir = makeTempDir('superspace-audit-work-');
+    let clock = 1_700_000_000_000;
+    const db = Db.in(dir);
+    try {
+      const ledger = new WorkLedger(db, { now: () => clock });
+      const dep = ledger.createWorkItem({ title: 'Pending dep' }).data;
+
+      // Creating an active/review/done item with an unfinished dependency must fail with 409.
+      for (const badStatus of ['active', 'review', 'done'] as const) {
+        let caught: unknown;
+        try {
+          ledger.createWorkItem({ title: `Bad ${badStatus}`, status: badStatus, dependsOn: [dep.id] });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(DriveError);
+        expect((caught as DriveError).status).toBe(409);
+      }
+
+      // Adding an unfinished dependency to an already-active item must also fail with 409.
+      const active = ledger.createWorkItem({ title: 'Already active', status: 'active' }).data;
+      let depUpdateErr: unknown;
+      try {
+        ledger.updateWorkItem(active.id, { dependsOn: [dep.id] });
+      } catch (err) {
+        depUpdateErr = err;
+      }
+      expect(depUpdateErr).toBeInstanceOf(DriveError);
+      expect((depUpdateErr as DriveError).status).toBe(409);
+
+      // Deleting a parent bumps child revision & updated_at (so stale expectedRevision -> 409) and clears goals.work_id.
+      const parent = ledger.createWorkItem({ title: 'Parent' }).data;
+      const child = ledger.createWorkItem({ title: 'Child', parentId: parent.id }).data;
+      expect(child.revision).toBe(1);
+      db.sql
+        .prepare(
+          `INSERT INTO goals (id, session_id, space_id, work_id, objective, status, created_by, created_at, updated_at)
+           VALUES ('goal-1', 's-1', 'main', ?, 'Ship it', 'active', 'oskar', ?, ?)`,
+        )
+        .run(parent.id, clock, clock);
+
+      clock += 5000;
+      ledger.deleteWorkItem(parent.id);
+      const childAfter = ledger.getWorkItem(child.id)!;
+      expect(childAfter.parentId).toBeUndefined();
+      expect(childAfter.revision).toBe(2);
+      expect(childAfter.updatedAt).toBe(clock);
+      expect(() => ledger.updateWorkItem(child.id, { title: 'Stale', expectedRevision: 1 })).toThrowError(DriveError);
+      expect((db.sql.prepare("SELECT work_id FROM goals WHERE id = 'goal-1'").get() as { work_id: string | null }).work_id).toBeNull();
+
+      // Raw caller input hashing: retrying identical request after session acquires a thread mapping replays cleanly.
+      const first = ledger.createWorkItem({
+        title: 'Idempotent raw hash',
+        delegateThread: 'sess-raw',
+        actor: 'agent-1',
+        operationId: 'op-raw-1',
+      });
+      expect(first.replayed).toBe(false);
+      db.sql
+        .prepare(
+          `INSERT INTO thread_segments (thread_id, seq, session_id, backend, handoff_mode, started_at, last_seen_at, last_seen_entry_count)
+           VALUES ('thread-merged', 0, 'sess-raw', 'claude', 'initial', 1, 1, 1)`,
+        )
+        .run();
+      const replay = ledger.createWorkItem({
+        title: 'Idempotent raw hash',
+        delegateThread: 'sess-raw',
+        actor: 'agent-1',
+        operationId: 'op-raw-1',
+      });
+      expect(replay.replayed).toBe(true);
+      expect(replay.data.id).toBe(first.data.id);
+
+      // addLink request_hash includes createdBy (same operationId with different createdBy -> 409).
+      ledger.addLink({
+        workId: first.data.id,
+        kind: 'pr',
+        target: 'https://example.test/pr/41',
+        role: 'linked',
+        createdBy: 'alice',
+        actor: 'agent-1',
+        operationId: 'op-link-cb',
+      });
+      let linkConflict: unknown;
+      try {
+        ledger.addLink({
+          workId: first.data.id,
+          kind: 'pr',
+          target: 'https://example.test/pr/41',
+          role: 'linked',
+          createdBy: 'bob',
+          actor: 'agent-1',
+          operationId: 'op-link-cb',
+        });
+      } catch (err) {
+        linkConflict = err;
+      }
+      expect(linkConflict).toBeInstanceOf(DriveError);
+      expect((linkConflict as DriveError).status).toBe(409);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('preserves independent proof links + pinned artifact revisions across 25 edits, and reclaims orphaned artifacts on unlink', () => {
+    const dir = makeTempDir('superspace-audit-proof-');
+    const db = Db.in(dir);
+    try {
+      const spaces = new Spaces(db);
+      const engine = new MissionEngine(db);
+      const doc = spaces.createArtifact(DEFAULT_SPACE_ID, {
+        kind: 'document',
+        title: 'Proof Spec',
+        content: 'rev-1 content',
+      });
+
+      const task = engine.createTask({ title: 'Verify proof', outcomeArtifactId: doc.artifact.id });
+      // Attach an independent `proof` link pinned to revision 1 on the exact same artifact.
+      engine.work.addLink({
+        workId: task.id,
+        kind: 'artifact',
+        target: doc.artifact.id,
+        role: 'proof',
+        version: '1',
+      });
+
+      // Edit the artifact 24 more times (exceeding the 20-snapshot prune cap).
+      for (let i = 2; i <= 25; i++) {
+        spaces.updateArtifact(DEFAULT_SPACE_ID, doc.artifact.id, { content: `rev-${i} content` });
+      }
+      // Pinned revision 1 MUST survive pruning, whereas unpinned revision 2 is pruned.
+      const rev1 = db.sql
+        .prepare('SELECT revision, content FROM artifact_revisions WHERE artifact_id = ? AND revision = 1')
+        .get(doc.artifact.id) as { revision: number; content: string } | undefined;
+      const rev2 = db.sql
+        .prepare('SELECT revision FROM artifact_revisions WHERE artifact_id = ? AND revision = 2')
+        .get(doc.artifact.id);
+      expect(rev1).toEqual({ revision: 1, content: 'rev-1 content' });
+      expect(rev2).toBeUndefined();
+
+      // Remove canvas placement: artifact stays because both `proof` and `outcome` links exist.
+      spaces.removePlacement(DEFAULT_SPACE_ID, doc.placement.id);
+      expect(db.sql.prepare('SELECT id FROM artifacts WHERE id = ?').get(doc.artifact.id)).toBeDefined();
+
+      // Clearing legacy `outcomeArtifactId` must NOT destroy the independent `proof` link or the artifact.
+      engine.updateTask(task.id, { outcomeArtifactId: null });
+      const remainingLinks = engine.work.listLinks(task.id).filter((l) => l.kind === 'artifact');
+      expect(remainingLinks.map((l) => l.role)).toEqual(['proof']);
+      expect(db.sql.prepare('SELECT id FROM artifacts WHERE id = ?').get(doc.artifact.id)).toBeDefined();
+
+      // Removing the final `proof` link on the unplaced artifact reclaims it so quota never leaks.
+      engine.work.removeLink(task.id, 'artifact', doc.artifact.id, { role: 'proof' });
+      expect(db.sql.prepare('SELECT id FROM artifacts WHERE id = ?').get(doc.artifact.id)).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('resolves switched logical threads in evaluateStalls, round-trips legacy failed, and clears blocked_note/shipped_by', () => {
+    const dir = makeTempDir('superspace-audit-missions-');
+    let clock = 1_700_000_000_000;
+    const db = Db.in(dir);
+    try {
+      db.sql
+        .prepare(
+          `INSERT INTO thread_segments (thread_id, seq, session_id, backend, handoff_mode, started_at, last_seen_at, last_seen_entry_count)
+           VALUES ('s-root', 0, 's-root', 'claude', 'initial', 1, 1, 1),
+                  ('s-root', 1, 's-codex', 'codex', 'full_brief', 2, 2, 1)`,
+        )
+        .run();
+      db.sql
+        .prepare("INSERT INTO thread_active (thread_id, active_session_id, updated_at) VALUES ('s-root', 's-codex', 2)")
+        .run();
+
+      const engine = new MissionEngine(db, { now: () => clock, stallThresholdMs: 5 * 60_000 });
+      const t = engine.createTask({ title: 'Switched thread work', ownerSession: 's-codex' });
+      engine.updateTask(t.id, { status: 'in_progress' });
+
+      // Advance past stall threshold while root segment is idle, but active switched segment `s-codex` is working.
+      clock += 10 * 60_000;
+      const noStall = engine.evaluateStalls({
+        sessions: [
+          { id: 's-root', title: 'Claude root', status: 'idle', lastActivity: clock - 10 * 60_000 },
+          { id: 's-codex', title: 'Codex active', status: 'working', lastActivity: clock },
+        ],
+      });
+      expect(noStall).toEqual([]);
+
+      // When active switched segment ALSO goes idle past threshold, stall alert fires.
+      const stalled = engine.evaluateStalls({
+        sessions: [
+          { id: 's-root', title: 'Claude root', status: 'idle', lastActivity: clock - 10 * 60_000 },
+          { id: 's-codex', title: 'Codex active', status: 'idle', lastActivity: clock - 10 * 60_000 },
+        ],
+      });
+      expect(stalled.length).toBe(1);
+      expect(stalled[0]!.sessionId).toBe('s-codex');
+
+      // Legacy `failed` round-trips cleanly and clearing outcomeNote clears blocked_note; reopening clears shipped_by.
+      const failed = engine.updateTask(t.id, { status: 'failed', outcomeNote: 'Tests broke' });
+      expect(failed.status).toBe('failed');
+      expect(failed.outcomeNote).toBe('Tests broke');
+      expect(engine.work.getWorkItem(t.id)?.status).toBe('blocked');
+
+      const clearedFailed = engine.updateTask(t.id, { outcomeNote: null });
+      expect(clearedFailed.status).toBe('failed');
+      expect(clearedFailed.outcomeNote).toBeUndefined();
+
+      engine.updateTask(t.id, { status: 'blocked', outcomeNote: 'Need key' });
+      const clearedBlocked = engine.updateTask(t.id, { outcomeNote: null });
+      expect(clearedBlocked.outcomeNote).toBeUndefined();
+      expect(engine.work.getWorkItem(t.id)?.blockedNote).toBeUndefined();
+
+      engine.work.updateWorkItem(t.id, { status: 'done', shippedBy: 'oskar' });
+      expect(engine.work.getWorkItem(t.id)?.shippedBy).toBe('oskar');
+      engine.updateTask(t.id, { status: 'in_progress' });
+      const reopened = engine.work.getWorkItem(t.id)!;
+      expect(reopened.shippedAt).toBeUndefined();
+      expect(reopened.shippedBy).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('handles retargeted symlinks, --separate-git-dir worktrees, and revision-bumped backfillWorkProjectKeys', async () => {
+    const base = makeTempDir('superspace-audit-git-');
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+
+    // 1. --separate-git-dir main checkout and linked worktree must map to identical project_key.
+    const sepGitDir = join(base, 'sep-git-dir');
+    const sepMain = join(base, 'sep-main');
+    const sepWt = join(base, 'sep-wt');
+    execFileSync('git', ['init', '-b', 'main', `--separate-git-dir=${sepGitDir}`, sepMain], { env: gitEnv, stdio: 'ignore' });
+    writeFileSync(join(sepMain, 'a.txt'), 'hi\n');
+    execFileSync('git', ['add', '.'], { cwd: sepMain, env: gitEnv, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: sepMain, env: gitEnv, stdio: 'ignore' });
+    execFileSync('git', ['worktree', 'add', '-b', 'wt1', sepWt], { cwd: sepMain, env: gitEnv, stdio: 'ignore' });
+
+    const expectedSepKey = realpathSync(sepGitDir);
+    expect(resolveProjectKey(sepMain)).toBe(expectedSepKey);
+    expect(resolveProjectKey(sepWt)).toBe(expectedSepKey);
+
+    // 2. Retargeted symlink must NOT return stale cached project_key.
+    const dirA = join(base, 'dir-a');
+    const dirB = join(base, 'dir-b');
+    const linkPath = join(base, 'current-link');
+    mkdirSync(dirA);
+    mkdirSync(dirB);
+    symlinkSync(dirA, linkPath);
+    expect(resolveProjectKey(linkPath)).toBe(realpathSync(dirA));
+    unlinkSync(linkPath);
+    symlinkSync(dirB, linkPath);
+    expect(resolveProjectKey(linkPath)).toBe(realpathSync(dirB));
+
+    // 3. backfillWorkProjectKeys bumps revision & updated_at cleanly.
+    const stateDir = makeTempDir('superspace-audit-bf-');
+    const db = Db.in(stateDir);
+    try {
+      const ledger = new WorkLedger(db, { now: () => 1000 });
+      const item = ledger.createWorkItem({ title: 'Needs backfill', delegateThread: 's-bf' }).data;
+      expect(item.revision).toBe(1);
+      const count = await backfillWorkProjectKeys(db, () => sepWt, { now: () => 2000 });
+      expect(count).toBe(1);
+      const after = ledger.getWorkItem(item.id)!;
+      expect(after.projectKey).toBe(expectedSepKey);
+      expect(after.revision).toBe(2);
+      expect(after.updatedAt).toBe(2000);
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -564,7 +564,7 @@ const DATA_MIGRATIONS: DataMigration[] = [
         version TEXT,
         created_by TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        PRIMARY KEY (work_id, kind, target)
+        PRIMARY KEY (work_id, kind, target, role)
       );
       CREATE INDEX work_links_kind_target ON work_links (kind, target);
 
@@ -706,18 +706,32 @@ const SQLITE_CORRUPT = 11;
 const SQLITE_NOTADB = 26;
 const MAX_PRE_MIGRATION_BACKUPS = 2;
 
+function escapeRegex(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
  * True ONLY for genuine SQLite database corruption errors (`SQLITE_CORRUPT`, `SQLITE_NOTADB`,
- * malformed disk image, or non-database file). Transient/environmental errors like `SQLITE_BUSY`,
- * `SQLITE_LOCKED`, permission errors, or disk I/O errors MUST return false so user data is never
- * quarantined or wiped on a transient failure.
+ * malformed disk image, or non-database file).
+ * - If an error carries a numeric SQLite `errcode`, ONLY `SQLITE_CORRUPT` (11) or `SQLITE_NOTADB` (26)
+ *   (comparing primary code `errcode & 0xff`) returns true — never falling through to message regexes.
+ * - If an error carries an OS `errno` or non-SQLite error `code` (e.g. `EACCES`, `EIO`, `ENOSPC`),
+ *   it returns false immediately so filesystem paths can never masquerade as corruption text.
+ * - If `err` is a `MigrationError` wrapping an underlying corruption `cause`, inspects `err.cause`.
  */
 export function isSqliteCorruptionError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const e = err as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (err instanceof MigrationError) {
+    return err.cause !== undefined && isSqliteCorruptionError(err.cause);
+  }
+  const e = err as { errcode?: unknown; errno?: unknown; code?: unknown; errstr?: unknown; message?: unknown };
   if (typeof e.errcode === 'number') {
     const primary = e.errcode & 0xff;
-    if (primary === SQLITE_CORRUPT || primary === SQLITE_NOTADB) return true;
+    return primary === SQLITE_CORRUPT || primary === SQLITE_NOTADB;
+  }
+  if (typeof e.errno === 'number') return false;
+  if (typeof e.code === 'string' && e.code !== 'ERR_SQLITE_ERROR' && /^[A-Z][A-Z0-9_]+$/.test(e.code)) {
+    return false;
   }
   const text = `${typeof e.errstr === 'string' ? e.errstr : ''} ${typeof e.message === 'string' ? e.message : ''}`;
   return /\bSQLITE_CORRUPT\b|\bSQLITE_NOTADB\b|database disk image is malformed|file is not a database/i.test(text);
@@ -738,12 +752,13 @@ export class Db {
       this.sql.exec('PRAGMA foreign_keys = ON;');
       this.ensureIndex();
     } catch (err) {
+      let quarantineErr: unknown;
       // Quarantine corrupt file + -wal/-shm BEFORE closing, because SQLite unlinks -wal/-shm on close().
-      if (!(err instanceof MigrationError) && isSqliteCorruptionError(err)) {
+      if (isSqliteCorruptionError(err) && opts?.onCorruptionBeforeClose) {
         try {
-          opts?.onCorruptionBeforeClose?.(err);
-        } catch {
-          // Keep the original corruption error.
+          opts.onCorruptionBeforeClose(err);
+        } catch (qErr) {
+          quarantineErr = qErr;
         }
       }
       try {
@@ -751,6 +766,7 @@ export class Db {
       } catch {
         // Keep the original error.
       }
+      if (quarantineErr !== undefined) throw quarantineErr;
       throw err;
     }
   }
@@ -759,26 +775,44 @@ export class Db {
    * The state folder's database. A file that fails with genuine SQLite corruption (`SQLITE_CORRUPT`
    * / `SQLITE_NOTADB`) is moved aside (never deleted), a fresh DB is started, and
    * `recoveredFromCorruption` is recorded so `/api/health` surfaces it visibly.
-   * Transient errors (`SQLITE_BUSY`, `SQLITE_LOCKED`, permission/I/O errors) and failed migrations
-   * throw visibly rather than silently wiping user data.
+   * Transient errors (`SQLITE_BUSY`, `SQLITE_LOCKED`, permission/I/O errors) and non-corruption
+   * migration failures throw visibly rather than silently wiping user data.
    */
   static in(stateDir: string, log: (msg: string) => void = console.error, opts?: { timeout?: number }): Db {
     const file = join(stateDir, 'superspace.db');
-    let quarantined: { now: number; aside: string } | undefined;
+    let quarantined: { now: number; aside: string; movedMain: boolean } | undefined;
     const quarantineFiles = () => {
       if (quarantined) return quarantined;
       const now = Date.now();
       const aside = `${file}.corrupt-${now}`;
-      for (const suffix of ['', '-wal', '-shm']) if (existsSync(file + suffix)) renameSync(file + suffix, aside + suffix);
-      quarantined = { now, aside };
+      let movedMain = false;
+      for (const suffix of ['', '-wal', '-shm']) {
+        const src = file + suffix;
+        if (!existsSync(src)) continue;
+        try {
+          renameSync(src, aside + suffix);
+          if (suffix === '') movedMain = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+          throw err;
+        }
+      }
+      quarantined = { now, aside, movedMain };
       return quarantined;
     };
     try {
       return new Db(file, { ...opts, onCorruptionBeforeClose: quarantineFiles });
     } catch (err) {
-      if (err instanceof MigrationError || !isSqliteCorruptionError(err)) throw err;
-      const { now, aside } = quarantineFiles();
-      const reason = (err as Error).message || 'SQLite database corruption';
+      if (!isSqliteCorruptionError(err)) throw err;
+      const { now, aside, movedMain } = quarantineFiles();
+      if (!movedMain || !existsSync(aside)) {
+        throw new Error(
+          `Superspace's database is corrupted (${(err as Error).message}), but the corrupt file could not be safely quarantined at ${aside}.`,
+          { cause: err },
+        );
+      }
+      const rootErr = err instanceof MigrationError && err.cause instanceof Error ? err.cause : (err as Error);
+      const reason = rootErr.message || 'SQLite database corruption';
       log(`Superspace's database could not be opened (${reason}); moved it to ${aside} and started a new one.`);
       const fresh = new Db(file, opts);
       fresh.recoveredFromCorruption = { at: now, backupPath: aside, reason };
@@ -806,28 +840,41 @@ export class Db {
     }
   }
 
-  private backupBeforeMigration(targetVersion: number): void {
-    if (!this.file || this.file === ':memory:' || !existsSync(this.file)) return;
+  private backupBeforeMigration(fromVersion: number): void {
+    if (!this.file || this.file === ':memory:') return;
     let size = 0;
     try {
       size = statSync(this.file).size;
-    } catch {
-      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+      throw new MigrationError(
+        `Superspace could not inspect its database before migration: ${(err as Error).message}`,
+        { cause: err },
+      );
     }
     if (size <= 0) return;
 
-    const dest = `${this.file}.pre-v${targetVersion}.bak`;
-    this.createBackup(dest);
+    const dest = `${this.file}.pre-v${fromVersion}.bak`;
+    // Never overwrite an earlier recovery snapshot for this source version (preserves pre-upgrade state across retries).
+    if (!existsSync(dest)) {
+      try {
+        this.createBackup(dest);
+      } catch (err) {
+        throw new MigrationError(
+          `Superspace could not create a pre-migration backup (${dest}): ${(err as Error).message}`,
+          { cause: err },
+        );
+      }
+    }
 
-    // Keep at most the latest MAX_PRE_MIGRATION_BACKUPS pre-migration backups.
+    // Keep at most the latest MAX_PRE_MIGRATION_BACKUPS pre-migration backups matching exact basename.
     try {
       const dir = dirname(this.file);
-      const prefix = `${basename(this.file)}.pre-v`;
+      const exactPattern = new RegExp(`^${escapeRegex(basename(this.file))}\\.pre-v(\\d+)\\.bak$`);
       const entries = readdirSync(dir)
-        .filter((name) => name.startsWith(prefix) && name.endsWith('.bak'))
-        .map((name) => {
-          const verStr = name.slice(prefix.length, -4);
-          const version = /^\d+$/.test(verStr) ? Number(verStr) : -1;
+        .flatMap((name) => {
+          const match = exactPattern.exec(name);
+          if (!match?.[1]) return [];
           const full = join(dir, name);
           let mtimeMs = 0;
           try {
@@ -835,7 +882,7 @@ export class Db {
           } catch {
             // Ignore stat error.
           }
-          return { full, version, mtimeMs };
+          return [{ full, version: Number(match[1]), mtimeMs }];
         })
         .sort((a, b) => b.version - a.version || b.mtimeMs - a.mtimeMs);
       for (const stale of entries.slice(MAX_PRE_MIGRATION_BACKUPS)) {
@@ -849,11 +896,18 @@ export class Db {
   private migrateData(): void {
     const at = Number((this.sql.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
     if (at > 0 && at < DATA_MIGRATIONS.length) {
-      this.backupBeforeMigration(DATA_MIGRATIONS.length);
+      this.backupBeforeMigration(at);
     }
     for (let v = at; v < DATA_MIGRATIONS.length; v++) {
       // One transaction per step: a failure leaves the data as it was, and the host stops.
-      this.sql.exec('BEGIN IMMEDIATE');
+      try {
+        this.sql.exec('BEGIN IMMEDIATE');
+      } catch (err) {
+        throw new MigrationError(
+          `Superspace's database could not start migration transaction (step ${v + 1}): ${(err as Error).message}`,
+          { cause: err },
+        );
+      }
       try {
         const step = DATA_MIGRATIONS[v]!;
         if (typeof step === 'function') step(this.sql);
@@ -866,7 +920,10 @@ export class Db {
         } catch {
           // The step's own error is the one to report.
         }
-        throw new MigrationError(`Superspace's database could not be updated (step ${v + 1}): ${(err as Error).message}`);
+        throw new MigrationError(
+          `Superspace's database could not be updated (step ${v + 1}): ${(err as Error).message}`,
+          { cause: err },
+        );
       }
     }
   }

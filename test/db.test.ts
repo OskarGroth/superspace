@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Db, isSqliteCorruptionError } from '../server/db.ts';
+import { Db, isSqliteCorruptionError, MigrationError } from '../server/db.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { Archive } from '../server/archive.ts';
 import { TranscriptIndex } from '../server/sessions.ts';
@@ -99,6 +99,14 @@ describe('database', () => {
     expect(isSqliteCorruptionError({ errcode: 26, message: 'file is not a database' })).toBe(true);
     expect(isSqliteCorruptionError({ errcode: 267, message: 'SQLITE_CORRUPT_VTAB' })).toBe(true);
     expect(isSqliteCorruptionError(new Error('SQLITE_CORRUPT: malformed'))).toBe(true);
+    // Preserves corruption cause wrapped inside MigrationError, while rejecting schema migration errors.
+    expect(
+      isSqliteCorruptionError(new MigrationError('step failed', { cause: { errcode: 11, message: 'database disk image is malformed' } })),
+    ).toBe(true);
+    expect(isSqliteCorruptionError(new MigrationError('step failed', { cause: { errcode: 1, message: 'no such table' } }))).toBe(false);
+    // Non-corruption numeric SQLite error codes or OS errno/codes must NEVER fall through to substring matching.
+    expect(isSqliteCorruptionError({ errcode: 5, message: 'database is locked near /tmp/SQLITE_CORRUPT/db' })).toBe(false);
+    expect(isSqliteCorruptionError({ errno: -13, code: 'EACCES', message: 'EACCES: /tmp/SQLITE_CORRUPT/superspace.db' })).toBe(false);
     expect(isSqliteCorruptionError({ errcode: 5, message: 'database is locked' })).toBe(false);
     expect(isSqliteCorruptionError({ errcode: 6, message: 'database table is locked' })).toBe(false);
     expect(isSqliteCorruptionError({ errcode: 10, message: 'disk I/O error' })).toBe(false);
@@ -106,7 +114,7 @@ describe('database', () => {
     expect(isSqliteCorruptionError(new Error('EACCES: permission denied'))).toBe(false);
   });
 
-  it('creates standalone WAL-safe backups via createBackup and keeps at most 2 pre-migration backups', () => {
+  it('creates standalone WAL-safe backups, names pre-migration backups by source version without overwriting, and prunes strictly', () => {
     const state = join(root, 'backups');
     mkdirSync(state);
     const db = Db.in(state);
@@ -122,12 +130,15 @@ describe('database', () => {
       inspect.close();
     }
 
-    // Plant 2 older pre-migration backups and wind back user_version by 1 so opening triggers a pre-migration backup + prune.
+    // Plant 2 older pre-migration backups + 1 non-matching user backup file.
     writeFileSync(join(state, 'superspace.db.pre-v10.bak'), 'old-10');
     writeFileSync(join(state, 'superspace.db.pre-v15.bak'), 'old-15');
+    writeFileSync(join(state, 'superspace.db.pre-v10.saved.bak'), 'user-saved');
+
     const raw = new DatabaseSync(join(state, 'superspace.db'));
     const currentVer = Number((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
-    raw.exec(`PRAGMA user_version = ${currentVer - 1}`);
+    const fromVer = currentVer - 1;
+    raw.exec(`PRAGMA user_version = ${fromVer}`);
     raw.exec('DROP TABLE work_links; DROP TABLE work_operations; DROP TABLE work_items;');
     raw.close();
 
@@ -135,12 +146,26 @@ describe('database', () => {
     migrated.close();
 
     const preBaks = readdirSync(state)
-      .filter((f) => f.startsWith('superspace.db.pre-v') && f.endsWith('.bak'))
+      .filter((f) => /^superspace\.db\.pre-v\d+\.bak$/.test(f))
       .sort();
     expect(preBaks.length).toBe(2);
-    expect(preBaks).toContain(`superspace.db.pre-v${currentVer}.bak`);
+    expect(preBaks).toContain(`superspace.db.pre-v${fromVer}.bak`);
     expect(preBaks).toContain('superspace.db.pre-v15.bak');
     expect(preBaks).not.toContain('superspace.db.pre-v10.bak');
+    // Non-matching `.saved.bak` file must NEVER be pruned.
+    expect(existsSync(join(state, 'superspace.db.pre-v10.saved.bak'))).toBe(true);
+
+    // Retry from the same source version must preserve the original recovery snapshot without overwriting it.
+    const sentinel = 'original-pre-upgrade-snapshot';
+    writeFileSync(join(state, `superspace.db.pre-v${fromVer}.bak`), sentinel);
+    const rawRetry = new DatabaseSync(join(state, 'superspace.db'));
+    rawRetry.exec(`PRAGMA user_version = ${fromVer}`);
+    rawRetry.exec('DROP TABLE work_links; DROP TABLE work_operations; DROP TABLE work_items;');
+    rawRetry.close();
+
+    const retried = Db.in(state);
+    retried.close();
+    expect(readFileSync(join(state, `superspace.db.pre-v${fromVer}.bak`), 'utf8')).toBe(sentinel);
   });
 
   it('rebuilds the index, never the data, when the index changes version', () => {

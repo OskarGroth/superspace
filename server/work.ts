@@ -13,6 +13,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   WORK_LINK_KINDS,
   WORK_LINK_ROLES,
@@ -37,7 +38,14 @@ const MAX_GIT_META_BYTES = 64 * 1024;
 
 // ---- Canonical Git-Root `project_key` Resolver -------------------------------------------
 
-const projectKeyCache = new Map<string, string>();
+interface ProjectKeyCacheEntry {
+  key: string;
+  realCwdMtimeMs: number;
+  gitPath?: string;
+  gitMtimeMs?: number;
+}
+
+const projectKeyCache = new Map<string, ProjectKeyCacheEntry>();
 
 export function clearProjectKeyCache(): void {
   projectKeyCache.clear();
@@ -97,23 +105,77 @@ function existsSyncNoFollow(path: string): boolean {
   }
 }
 
+function mtimeMsSync(path: string): number | undefined {
+  try {
+    return lstatSync(path).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Safely reads `[core] worktree = ...` from a repository's `config` file without executing `git`.
+ * Used so `--separate-git-dir` main checkouts and their linked worktrees resolve to the exact
+ * same canonical `project_key`.
+ */
+function readCoreWorktreeFromConfig(commonDir: string): string | undefined {
+  const cfgPath = resolve(commonDir, 'config');
+  const raw = readRegularFileSync(cfgPath, 256 * 1024);
+  if (!raw) return undefined;
+  let inCore = false;
+  for (const lineRaw of raw.split(/\r?\n/)) {
+    const line = lineRaw.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    const sec = /^\[([A-Za-z0-9.-]+)(?:\s+"[^"]*")?\]$/.exec(line);
+    if (sec) {
+      inCore = sec[1]!.toLowerCase() === 'core';
+      continue;
+    }
+    if (!inCore) continue;
+    const kv = /^worktree\s*=\s*(.+)$/i.exec(line);
+    if (!kv?.[1]) continue;
+    let val = kv[1].trim();
+    // Strip inline comment outside quotes and optional surrounding double quotes.
+    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+      val = val.slice(1, -1).replace(/\\(.)/g, '$1');
+    } else {
+      val = val.replace(/\s+[#;].*$/, '').trim();
+    }
+    if (val) return val;
+  }
+  return undefined;
+}
+
 /**
  * Resolves `cwd` to its canonical git repository root so both a main checkout and any linked
- * git worktree (whether under `.superspace/worktrees`, `.claude/worktrees`, or external) map to
- * the exact same `project_key`. Falls back to the resolved realpath directory for non-git paths.
+ * git worktree (whether under `.superspace/worktrees`, `.claude/worktrees`, `--separate-git-dir`,
+ * or external) map to the exact same `project_key`. Falls back to the resolved realpath directory
+ * for non-git paths.
  *
- * Reads `.git` / `commondir` metadata directly with `O_NOFOLLOW` + owner checks rather than
- * spawning `git`, honoring Superspace's isolated-git security invariant.
+ * Reads `.git` / `commondir` / `core.worktree` metadata directly with `O_NOFOLLOW` + owner checks
+ * rather than spawning `git`, honoring Superspace's isolated-git security invariant.
  */
 export function resolveProjectKey(cwd: string): string {
   const raw = cwd.trim();
   if (!raw) return '';
   const normalizedInput = trimTrailingSlash(resolve(raw));
-  const cached = projectKeyCache.get(normalizedInput);
-  if (cached !== undefined) return cached;
+  // Resolve symlinks BEFORE cache lookup so retargeted symlinks never serve stale cache entries.
+  const realCwd = safeRealpathSync(normalizedInput);
+  const currentCwdMtime = mtimeMsSync(realCwd);
 
-  let dir = safeRealpathSync(normalizedInput);
+  const cached = projectKeyCache.get(realCwd);
+  if (cached !== undefined && currentCwdMtime !== undefined && cached.realCwdMtimeMs === currentCwdMtime) {
+    if (!cached.gitPath) return cached.key;
+    const currentGitMtime = mtimeMsSync(cached.gitPath);
+    if (currentGitMtime !== undefined && currentGitMtime === cached.gitMtimeMs) {
+      return cached.key;
+    }
+  }
+
+  let dir = realCwd;
   let resolvedKey: string | undefined;
+  let watchedGitPath: string | undefined;
+  let watchedGitMtime: number | undefined;
 
   for (;;) {
     const dotGit = resolve(dir, '.git');
@@ -141,16 +203,29 @@ export function resolveProjectKey(cwd: string): string {
       if (gitDir) {
         const ownGitDir = statOwnedSync(gitDir);
         if (ownGitDir?.isDirectory() && existsSyncNoFollow(resolve(gitDir, 'HEAD'))) {
+          watchedGitPath = dotGit;
+          watchedGitMtime = dotGitStat.mtimeMs;
           if (isGitFile) {
             const commonPath = resolve(gitDir, 'commondir');
             const commonRel = existsSyncNoFollow(commonPath) ? readRegularFileSync(commonPath) : undefined;
-            if (commonRel) {
-              const commonDir = safeRealpathSync(resolve(gitDir, commonRel));
-              // Standard non-bare repo common dir is `<repoRoot>/.git`; bare repos have no `.git` leaf.
-              resolvedKey = basename(commonDir) === '.git' ? trimTrailingSlash(dirname(commonDir)) : commonDir;
+            const commonDir = commonRel
+              ? safeRealpathSync(resolve(gitDir, commonRel))
+              : safeRealpathSync(gitDir);
+
+            if (basename(commonDir) === '.git') {
+              // Standard repo linked worktree: `<repoRoot>/.git` -> `<repoRoot>`.
+              resolvedKey = trimTrailingSlash(dirname(commonDir));
             } else {
-              // Submodule or `--separate-git-dir`: keep this checkout's top-level root.
-              resolvedKey = safeRealpathSync(dir);
+              // `--separate-git-dir`, submodule, or bare repo with worktrees:
+              // resolve `core.worktree` if present & existing so main checkout and linked worktrees
+              // always share one identical canonical identity; otherwise fall back to `commonDir`.
+              const coreWorktree = readCoreWorktreeFromConfig(commonDir);
+              if (coreWorktree) {
+                const resolvedWt = resolve(commonDir, coreWorktree);
+                resolvedKey = existsSyncNoFollow(resolvedWt) ? safeRealpathSync(resolvedWt) : commonDir;
+              } else {
+                resolvedKey = commonDir;
+              }
             }
           } else {
             resolvedKey = safeRealpathSync(dir);
@@ -167,73 +242,157 @@ export function resolveProjectKey(cwd: string): string {
     dir = parent;
   }
 
-  const finalKey = resolvedKey ?? safeRealpathSync(normalizedInput);
+  const finalKey = resolvedKey ?? realCwd;
 
   // Only cache when the path actually exists on disk so pre-creation probes aren't pinned stale.
-  if (existsSyncNoFollow(normalizedInput)) {
+  if (currentCwdMtime !== undefined) {
     if (projectKeyCache.size >= MAX_PROJECT_KEY_CACHE) {
       const oldest = projectKeyCache.keys().next().value;
       if (oldest !== undefined) projectKeyCache.delete(oldest);
     }
-    projectKeyCache.set(normalizedInput, finalKey);
+    projectKeyCache.set(realCwd, {
+      key: finalKey,
+      realCwdMtimeMs: currentCwdMtime,
+      ...(watchedGitPath !== undefined ? { gitPath: watchedGitPath, gitMtimeMs: watchedGitMtime } : {}),
+    });
   }
   return finalKey;
 }
 
 /**
+ * Reclaims orphaned non-thread artifacts (notes, visuals, diffs) that have 0 remaining canvas
+ * placements AND 0 remaining `work_links` references so workspace artifact quota never leaks.
+ */
+export function reclaimOrphanedArtifacts(sql: DatabaseSync, artifactIds: Iterable<string>): number {
+  let reclaimed = 0;
+  for (const rawId of new Set(artifactIds)) {
+    const artifactId = rawId.trim();
+    if (!artifactId) continue;
+    const art = sql.prepare('SELECT kind FROM artifacts WHERE id = ?').get(artifactId) as { kind: string } | undefined;
+    if (!art || art.kind === 'thread') continue;
+    const placed = sql
+      .prepare('SELECT 1 AS ok FROM placements WHERE artifact_id = ? LIMIT 1')
+      .get(artifactId) as { ok?: number } | undefined;
+    if (placed?.ok === 1) continue;
+    const linked = sql
+      .prepare("SELECT 1 AS ok FROM work_links WHERE kind = 'artifact' AND target = ? LIMIT 1")
+      .get(artifactId) as { ok?: number } | undefined;
+    if (linked?.ok === 1) continue;
+    sql.prepare('DELETE FROM artifacts WHERE id = ?').run(artifactId);
+    sql.prepare('DELETE FROM artifact_revisions WHERE artifact_id = ?').run(artifactId);
+    sql.prepare('DELETE FROM space_edges WHERE from_id = ? OR to_id = ?').run(artifactId, artifactId);
+    sql.prepare('DELETE FROM space_dismissed WHERE artifact_id = ?').run(artifactId);
+    reclaimed += 1;
+  }
+  return reclaimed;
+}
+
+/**
  * Asynchronously backfills null `project_key` values on `work_items` rows in small batches
- * without blocking DB migrations or the host event loop.
+ * without blocking DB migrations or the host event loop. Guards every write against concurrent
+ * delegate/link changes and increments `revision` + `updated_at`.
  */
 export async function backfillWorkProjectKeys(
   db: Db,
   resolveCwdForSession: (sessionId: string) => string | undefined,
-  opts?: { batchSize?: number },
+  opts?: { batchSize?: number; now?: () => number },
 ): Promise<number> {
   const batchSize = Math.max(1, Math.min(200, Math.floor(opts?.batchSize ?? 25)));
-  const rows = db.sql
-    .prepare('SELECT id, delegate_thread, creator_session FROM work_items WHERE project_key IS NULL')
-    .all() as Array<{ id: string; delegate_thread: string | null; creator_session: string | null }>;
-  if (rows.length === 0) return 0;
+  const nowFn = opts?.now ?? (() => Date.now());
+  const initialIds = (
+    db.sql.prepare('SELECT id FROM work_items WHERE project_key IS NULL').all() as Array<{ id: string }>
+  ).map((r) => r.id);
+  if (initialIds.length === 0) return 0;
 
+  const readRowStmt = db.sql.prepare(
+    'SELECT id, delegate_thread, creator_session FROM work_items WHERE id = ? AND project_key IS NULL',
+  );
   const linksStmt = db.sql.prepare(
     "SELECT kind, target FROM work_links WHERE work_id = ? AND kind IN ('worktree', 'thread')",
   );
-  const updateStmt = db.sql.prepare('UPDATE work_items SET project_key = ? WHERE id = ? AND project_key IS NULL');
+  const updateFromWorktreeStmt = db.sql.prepare(
+    `UPDATE work_items
+     SET project_key = ?, revision = revision + 1, updated_at = ?
+     WHERE id = ? AND project_key IS NULL
+       AND EXISTS (SELECT 1 FROM work_links WHERE work_id = ? AND kind = 'worktree' AND target = ?)`,
+  );
+  const updateFromDelegateStmt = db.sql.prepare(
+    `UPDATE work_items
+     SET project_key = ?, revision = revision + 1, updated_at = ?
+     WHERE id = ? AND project_key IS NULL AND delegate_thread IS ?`,
+  );
+  const updateFromThreadLinkStmt = db.sql.prepare(
+    `UPDATE work_items
+     SET project_key = ?, revision = revision + 1, updated_at = ?
+     WHERE id = ? AND project_key IS NULL AND delegate_thread IS ?
+       AND EXISTS (SELECT 1 FROM work_links WHERE work_id = ? AND kind = 'thread' AND target = ?)`,
+  );
+  const updateFromCreatorStmt = db.sql.prepare(
+    `UPDATE work_items
+     SET project_key = ?, revision = revision + 1, updated_at = ?
+     WHERE id = ? AND project_key IS NULL AND delegate_thread IS ? AND creator_session IS ?`,
+  );
 
   let updated = 0;
-  for (let i = 0; i < rows.length; i++) {
+  for (let i = 0; i < initialIds.length; i++) {
     if (i > 0 && i % batchSize === 0) {
       await new Promise<void>((r) => setImmediate(r));
     }
-    const row = rows[i]!;
+    const id = initialIds[i]!;
+    const row = readRowStmt.get(id) as
+      | { id: string; delegate_thread: string | null; creator_session: string | null }
+      | undefined;
+    if (!row) continue;
+
     const links = linksStmt.all(row.id) as Array<{ kind: string; target: string }>;
-    let candidateCwd: string | undefined;
+    let source:
+      | { kind: 'worktree'; target: string; cwd: string }
+      | { kind: 'delegate'; cwd: string }
+      | { kind: 'thread_link'; target: string; cwd: string }
+      | { kind: 'creator'; cwd: string }
+      | undefined;
 
     for (const link of links) {
       if (link.kind === 'worktree' && link.target.trim()) {
-        candidateCwd = link.target.trim();
+        source = { kind: 'worktree', target: link.target, cwd: link.target.trim() };
         break;
       }
     }
-    if (!candidateCwd && row.delegate_thread) {
-      candidateCwd = resolveCwdForSession(row.delegate_thread);
+    if (!source && row.delegate_thread) {
+      const cwd = resolveCwdForSession(row.delegate_thread);
+      if (cwd) source = { kind: 'delegate', cwd };
     }
-    if (!candidateCwd) {
+    if (!source) {
       for (const link of links) {
         if (link.kind === 'thread' && link.target.trim()) {
-          candidateCwd = resolveCwdForSession(link.target.trim());
-          if (candidateCwd) break;
+          const cwd = resolveCwdForSession(link.target.trim());
+          if (cwd) {
+            source = { kind: 'thread_link', target: link.target, cwd };
+            break;
+          }
         }
       }
     }
-    if (!candidateCwd && row.creator_session) {
-      candidateCwd = resolveCwdForSession(row.creator_session);
+    if (!source && row.creator_session) {
+      const cwd = resolveCwdForSession(row.creator_session);
+      if (cwd) source = { kind: 'creator', cwd };
     }
-    if (!candidateCwd) continue;
+    if (!source) continue;
 
-    const projectKey = resolveProjectKey(candidateCwd);
+    const projectKey = resolveProjectKey(source.cwd);
     if (!projectKey) continue;
-    const res = updateStmt.run(projectKey, row.id);
+    const ts = nowFn();
+
+    let res: { changes: number | bigint };
+    if (source.kind === 'worktree') {
+      res = updateFromWorktreeStmt.run(projectKey, ts, row.id, row.id, source.target);
+    } else if (source.kind === 'delegate') {
+      res = updateFromDelegateStmt.run(projectKey, ts, row.id, row.delegate_thread);
+    } else if (source.kind === 'thread_link') {
+      res = updateFromThreadLinkStmt.run(projectKey, ts, row.id, row.delegate_thread, row.id, source.target);
+    } else {
+      res = updateFromCreatorStmt.run(projectKey, ts, row.id, row.delegate_thread, row.creator_session);
+    }
     if (Number(res.changes) > 0) updated += 1;
   }
 
@@ -272,6 +431,8 @@ export interface CreateWorkItemInput {
   dependsOn?: string[];
   outcomeNote?: string;
   blockedNote?: string;
+  /** Bypass dependency readiness guard when explicitly forcing an initial active/review/done status. */
+  force?: boolean;
   actor?: string;
   operationId?: string;
 }
@@ -595,7 +756,7 @@ export class WorkLedger {
     const cleanTarget = optionalTrimmed(target);
     if (!cleanTarget) return [];
     const rows = this.db.sql
-      .prepare('SELECT work_id FROM work_links WHERE kind = ? AND target = ? ORDER BY created_at ASC, work_id ASC')
+      .prepare('SELECT DISTINCT work_id FROM work_links WHERE kind = ? AND target = ? ORDER BY work_id ASC')
       .all(kind, cleanTarget) as Array<{ work_id: string }>;
     return rows.map((r) => r.work_id);
   }
@@ -716,13 +877,11 @@ export class WorkLedger {
     }
 
     const spaceId = optionalTrimmed(input.spaceId) ?? DEFAULT_SPACE_ID;
-    const projectKey =
-      optionalTrimmed(input.projectKey) ??
-      (optionalTrimmed(input.cwd) ? resolveProjectKey(input.cwd!.trim()) : undefined);
+    const rawProjectKey = optionalTrimmed(input.projectKey);
+    const rawCwd = optionalTrimmed(input.cwd);
     const parentId = optionalTrimmed(input.parentId);
     const creatorSession = optionalTrimmed(input.creatorSession);
     const rawDelegate = optionalTrimmed(input.delegateThread);
-    const delegateThread = rawDelegate ? this.resolveThreadId(rawDelegate) : undefined;
     const cohortId = optionalTrimmed(input.cohortId);
     const dependsOn = normalizeIdList(input.dependsOn);
     const outcomeNote = input.outcomeNote !== undefined ? capText(input.outcomeNote, MAX_WORK_NOTE_CHARS) || undefined : undefined;
@@ -732,22 +891,27 @@ export class WorkLedger {
     return this.withIdempotency({
       actor,
       operationId: input.operationId,
+      // Hash normalized raw caller input (never dynamically resolved thread/project) so retries replay cleanly.
       payload: {
         op: 'createWorkItem',
         spaceId,
-        projectKey: projectKey ?? null,
+        projectKey: rawProjectKey ?? null,
+        cwd: rawCwd ?? null,
         parentId: parentId ?? null,
         title,
         description: description ?? null,
         status,
         creatorSession: creatorSession ?? null,
-        delegateThread: delegateThread ?? null,
+        delegateThread: rawDelegate ?? null,
         cohortId: cohortId ?? null,
         dependsOn,
         outcomeNote: outcomeNote ?? null,
         blockedNote: blockedNote ?? null,
+        force: input.force === true,
       },
       run: () => {
+        const projectKey = rawProjectKey ?? (rawCwd ? resolveProjectKey(rawCwd) : undefined);
+        const delegateThread = rawDelegate ? this.resolveThreadId(rawDelegate) : undefined;
         const id = `work:${randomUUID().slice(0, 10)}`;
         const ts = this.now();
         if (parentId) {
@@ -755,6 +919,9 @@ export class WorkLedger {
         }
         if (dependsOn.length > 0) {
           this.assertDependenciesValid(id, dependsOn);
+          if (input.force !== true) {
+            this.assertDependenciesReady(title, status, dependsOn);
+          }
         }
         const shippedAt = status === 'done' ? ts : null;
         const shippedBy = status === 'done' ? actor : null;
@@ -809,36 +976,34 @@ export class WorkLedger {
       }
     }
     const actor = optionalTrimmed(patch.actor) ?? 'owner';
-    const resolvedProjectKey =
-      patch.projectKey !== undefined
-        ? patch.projectKey === null
-          ? null
-          : optionalTrimmed(patch.projectKey) ?? null
-        : optionalTrimmed(patch.cwd)
-          ? resolveProjectKey(patch.cwd!.trim())
+    const rawProjectKey =
+      patch.projectKey === null
+        ? null
+        : patch.projectKey !== undefined
+          ? optionalTrimmed(patch.projectKey) ?? null
           : undefined;
-    const resolvedDelegate =
-      patch.delegateThread !== undefined
-        ? patch.delegateThread === null
-          ? null
-          : (() => {
-              const clean = optionalTrimmed(patch.delegateThread);
-              return clean ? this.resolveThreadId(clean) : null;
-            })()
-        : undefined;
+    const rawCwd = optionalTrimmed(patch.cwd);
+    const rawDelegate =
+      patch.delegateThread === null
+        ? null
+        : patch.delegateThread !== undefined
+          ? optionalTrimmed(patch.delegateThread) ?? null
+          : undefined;
 
     return this.withIdempotency({
       actor,
       operationId: patch.operationId,
+      // Hash normalized raw caller input (never dynamically resolved thread/project) so retries replay cleanly.
       payload: {
         op: 'updateWorkItem',
         id,
         title: patch.title,
         description: patch.description,
-        projectKey: resolvedProjectKey,
+        projectKey: rawProjectKey,
+        cwd: rawCwd,
         parentId: patch.parentId,
         status: patch.status,
-        delegateThread: resolvedDelegate,
+        delegateThread: rawDelegate,
         cohortId: patch.cohortId,
         dependsOn: patch.dependsOn,
         outcomeNote: patch.outcomeNote,
@@ -884,6 +1049,12 @@ export class WorkLedger {
           }
         }
 
+        const resolvedProjectKey =
+          rawProjectKey !== undefined
+            ? rawProjectKey
+            : rawCwd
+              ? resolveProjectKey(rawCwd)
+              : undefined;
         const nextProjectKey = resolvedProjectKey !== undefined ? resolvedProjectKey ?? undefined : existing.projectKey;
 
         let nextParentId = existing.parentId;
@@ -909,6 +1080,12 @@ export class WorkLedger {
           nextStatus = patch.status;
         }
 
+        const resolvedDelegate =
+          rawDelegate !== undefined
+            ? rawDelegate === null
+              ? null
+              : this.resolveThreadId(rawDelegate)
+            : undefined;
         const nextDelegate = resolvedDelegate !== undefined ? resolvedDelegate ?? undefined : existing.delegateThread;
 
         let nextCohort = existing.cohortId;
@@ -942,22 +1119,8 @@ export class WorkLedger {
           this.assertDependenciesValid(id, nextDependsOn);
         }
 
-        if (
-          patch.status !== undefined &&
-          (nextStatus === 'active' || nextStatus === 'review' || nextStatus === 'done') &&
-          patch.force !== true
-        ) {
-          const unmet: string[] = [];
-          for (const depId of nextDependsOn) {
-            const dep = this.getWorkItem(depId);
-            if (!dep || dep.status !== 'done') unmet.push(depId);
-          }
-          if (unmet.length > 0) {
-            throw new DriveError(
-              409,
-              `Cannot mark work item "${nextTitle}" as ${nextStatus}: unmet dependencies (${unmet.join(', ')}).`,
-            );
-          }
+        if ((patch.status !== undefined || patch.dependsOn !== undefined) && patch.force !== true) {
+          this.assertDependenciesReady(nextTitle, nextStatus, nextDependsOn);
         }
 
         const ts = this.now();
@@ -1011,9 +1174,8 @@ export class WorkLedger {
         if (nextDelegate && nextDelegate !== existing.delegateThread) {
           this.db.sql
             .prepare(
-              `INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at)
-               VALUES (?, 'thread', ?, 'builder', NULL, ?, ?)
-               ON CONFLICT(work_id, kind, target) DO UPDATE SET role = 'builder'`,
+              `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+               VALUES (?, 'thread', ?, 'builder', NULL, ?, ?)`,
             )
             .run(id, nextDelegate, actor, ts);
         }
@@ -1079,15 +1241,28 @@ export class WorkLedger {
           );
         }
 
-        // Detach direct sub-items and remove work_item (work_links cascades via ON DELETE CASCADE).
-        this.db.sql.prepare('UPDATE work_items SET parent_id = NULL WHERE parent_id = ?').run(id);
+        const ts = this.now();
+        // Capture linked artifact IDs before removing links so unplaced artifacts with zero remaining links are reclaimed.
+        const linkedArtifacts = (
+          this.db.sql
+            .prepare("SELECT DISTINCT target FROM work_links WHERE work_id = ? AND kind = 'artifact'")
+            .all(id) as Array<{ target: string }>
+        ).map((r) => r.target);
+
+        // Detach direct sub-items (bumping revision + updated_at), clear dangling goals.work_id, and delete work item.
+        this.db.sql
+          .prepare('UPDATE work_items SET parent_id = NULL, revision = revision + 1, updated_at = ? WHERE parent_id = ?')
+          .run(ts, id);
+        this.db.sql.prepare('UPDATE goals SET work_id = NULL WHERE work_id = ?').run(id);
         this.db.sql.prepare('DELETE FROM work_links WHERE work_id = ?').run(id);
         this.db.sql.prepare('DELETE FROM work_items WHERE id = ?').run(id);
+        if (linkedArtifacts.length > 0) {
+          reclaimOrphanedArtifacts(this.db.sql, linkedArtifacts);
+        }
 
         const others = this.db.sql
           .prepare("SELECT id, depends_on_json FROM work_items WHERE depends_on_json != '[]'")
           .all() as Array<{ id: string; depends_on_json: string }>;
-        const ts = this.now();
         const updateStmt = this.db.sql.prepare(
           'UPDATE work_items SET depends_on_json = ?, revision = revision + 1, updated_at = ? WHERE id = ?',
         );
@@ -1110,7 +1285,6 @@ export class WorkLedger {
     }
     const rawTarget = optionalTrimmed(input.target);
     if (!rawTarget) throw new DriveError(400, 'Link target is required.');
-    const target = input.kind === 'thread' ? this.resolveThreadId(rawTarget) : rawTarget;
     const role: WorkLinkRole = input.role ?? 'linked';
     if (!WORK_LINK_ROLES.includes(role)) {
       throw new DriveError(400, `Invalid work link role: ${String(input.role)}`);
@@ -1122,15 +1296,18 @@ export class WorkLedger {
     return this.withIdempotency({
       actor,
       operationId: input.operationId,
+      // Hash normalized raw caller payload (including createdBy, before dynamic thread resolution).
       payload: {
         op: 'addLink',
         workId,
         kind: input.kind,
-        target,
+        target: rawTarget,
         role,
         version,
+        createdBy,
       },
       run: () => {
+        const target = input.kind === 'thread' ? this.resolveThreadId(rawTarget) : rawTarget;
         const exists = this.db.sql.prepare('SELECT id FROM work_items WHERE id = ?').get(workId) as
           | { id: string }
           | undefined;
@@ -1140,14 +1317,14 @@ export class WorkLedger {
           .prepare(
             `INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(work_id, kind, target) DO UPDATE SET
-               role = excluded.role,
-               version = excluded.version`,
+             ON CONFLICT(work_id, kind, target, role) DO UPDATE SET
+               version = excluded.version,
+               created_by = excluded.created_by`,
           )
           .run(workId, input.kind, target, role, version, createdBy, ts);
         const row = this.db.sql
-          .prepare('SELECT * FROM work_links WHERE work_id = ? AND kind = ? AND target = ?')
-          .get(workId, input.kind, target) as unknown as WorkLinkRow;
+          .prepare('SELECT * FROM work_links WHERE work_id = ? AND kind = ? AND target = ? AND role = ?')
+          .get(workId, input.kind, target, role) as unknown as WorkLinkRow;
         return { workId, data: rowToLink(row) };
       },
     });
@@ -1157,30 +1334,56 @@ export class WorkLedger {
     workId: string,
     kind: WorkLinkKind,
     target: string,
-    opts?: { actor?: string; operationId?: string },
+    opts?: { role?: WorkLinkRole; actor?: string; operationId?: string },
   ): WorkMutationResult<{ removed: boolean }> {
     const cleanWorkId = optionalTrimmed(workId);
     const rawTarget = optionalTrimmed(target);
     if (!cleanWorkId || !rawTarget) {
       return { data: { removed: false }, replayed: false };
     }
-    const resolvedTarget = kind === 'thread' ? this.resolveThreadId(rawTarget) : rawTarget;
+    if (opts?.role !== undefined && !WORK_LINK_ROLES.includes(opts.role)) {
+      throw new DriveError(400, `Invalid work link role: ${String(opts.role)}`);
+    }
     const actor = optionalTrimmed(opts?.actor) ?? 'owner';
 
     return this.withIdempotency({
       actor,
       operationId: opts?.operationId,
-      payload: { op: 'removeLink', workId: cleanWorkId, kind, target: resolvedTarget },
+      payload: { op: 'removeLink', workId: cleanWorkId, kind, target: rawTarget, role: opts?.role ?? null },
       run: () => {
-        const res = this.db.sql
-          .prepare('DELETE FROM work_links WHERE work_id = ? AND kind = ? AND target = ?')
-          .run(cleanWorkId, kind, resolvedTarget);
-        return { workId: cleanWorkId, data: { removed: Number(res.changes) > 0 } };
+        const resolvedTarget = kind === 'thread' ? this.resolveThreadId(rawTarget) : rawTarget;
+        const res = opts?.role
+          ? this.db.sql
+              .prepare('DELETE FROM work_links WHERE work_id = ? AND kind = ? AND target = ? AND role = ?')
+              .run(cleanWorkId, kind, resolvedTarget, opts.role)
+          : this.db.sql
+              .prepare('DELETE FROM work_links WHERE work_id = ? AND kind = ? AND target = ?')
+              .run(cleanWorkId, kind, resolvedTarget);
+        const removed = Number(res.changes) > 0;
+        if (removed && kind === 'artifact') {
+          reclaimOrphanedArtifacts(this.db.sql, [resolvedTarget]);
+        }
+        return { workId: cleanWorkId, data: { removed } };
       },
     });
   }
 
   // ---- Internal validation --------------------------------------------------------------
+
+  private assertDependenciesReady(title: string, status: WorkStatus, dependsOn: string[]): void {
+    if (status !== 'active' && status !== 'review' && status !== 'done') return;
+    const unmet: string[] = [];
+    for (const depId of dependsOn) {
+      const dep = this.getWorkItem(depId);
+      if (!dep || dep.status !== 'done') unmet.push(depId);
+    }
+    if (unmet.length > 0) {
+      throw new DriveError(
+        409,
+        `Cannot mark work item "${title}" as ${status}: unmet dependencies (${unmet.join(', ')}).`,
+      );
+    }
+  }
 
   private assertValidParent(itemId: string, parentId: string): void {
     if (parentId === itemId) {

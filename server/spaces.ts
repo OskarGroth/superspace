@@ -1691,6 +1691,12 @@ export class Spaces {
          WHERE artifact_id = ?
            AND revision NOT IN (
              SELECT revision FROM artifact_revisions WHERE artifact_id = ? ORDER BY revision DESC LIMIT 20
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM work_links
+             WHERE kind = 'artifact'
+               AND target = artifact_revisions.artifact_id
+               AND version = CAST(artifact_revisions.revision AS TEXT)
            )`,
       )
       .run(existing.id, existing.id);
