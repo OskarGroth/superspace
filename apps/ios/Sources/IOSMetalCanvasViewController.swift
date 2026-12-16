@@ -943,6 +943,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             textInputBridge.focus(target: .secondary(.settingsSearch))
         case .openDocumentReviewFeedback, .focusDocumentReviewNote:
             textInputBridge.focus(target: .secondary(.documentReviewNote))
+        case .workSurfaceAction(.focusQuickCapture):
+            textInputBridge.focus(target: .secondary(.workQuickCapture))
         default:
             break
         }
@@ -973,6 +975,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
                 textInputBridge.blur()
             }
         case .settingsSearch, .findInThread, .appWindowFilter, .documentReviewNote:
+            textInputBridge.blur()
+        case .workQuickCapture:
+            controller.handle(action: .workSurfaceAction(.submitQuickCapture))
             textInputBridge.blur()
         }
         requestRender()

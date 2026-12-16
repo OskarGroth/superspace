@@ -5324,6 +5324,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 updatePreviewIntent(forAction: region.action)
                 controller.handle(action: region.action)
                 return
+            case .workSurfaceAction(let workAct) where workAct.isMutatingAction:
+                pendingInlineClickAction = nil
+                guard event.clickCount <= 1 else { return }
+                updatePreviewIntent(forAction: region.action)
+                controller.handle(action: region.action)
+                return
             default:
                 pendingInlineClickAction = nil
                 updatePreviewIntent(forAction: region.action)

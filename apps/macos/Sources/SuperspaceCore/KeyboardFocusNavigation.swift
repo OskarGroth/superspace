@@ -152,7 +152,8 @@ public enum KeyboardFocusNavigator {
              .modalSheetAction(.focusPairHostURL),
              .modalSheetAction(.focusPairCode),
              .modalSheetAction(.focusGoalObjective),
-             .modalSheetAction(.focusGoalCheckCommand):
+             .modalSheetAction(.focusGoalCheckCommand),
+             .workSurfaceAction(.focusQuickCapture):
             return true
         default:
             return false
@@ -540,6 +541,38 @@ public enum KeyboardFocusNavigator {
             return "compact-posture:\(posture.rawValue)"
         case .openQRScanner:
             return "pair-open-qr-scanner"
+        case .workSurfaceAction(let wAct):
+            return "work:\(workActionKey(wAct))"
+        }
+    }
+
+    private static func workActionKey(_ act: WorkSurfaceHitAction) -> String {
+        switch act {
+        case .setGrouping(let mode): return "group:\(mode.rawValue)"
+        case .toggleShowDone: return "show-done"
+        case .toggleCollapseRunning: return "collapse-running"
+        case .toggleUnlinkedSessions: return "unlinked-sessions"
+        case .focusQuickCapture: return "quick-capture"
+        case .toggleQuickCaptureStartGoal: return "capture-goal"
+        case .toggleQuickCaptureWorktree: return "capture-worktree"
+        case .submitQuickCapture: return "capture-submit"
+        case .selectWorkItem(let wid): return "row:\(wid)"
+        case .openWorkDetail(let wid): return "detail:\(wid)"
+        case .closeWorkDetail: return "back"
+        case .peekWorkProof(let wid, let proof): return "peek:\(wid):\(proof.kind.rawValue)"
+        case .markWorkDone(let wid, _): return "done:\(wid)"
+        case .reopenWorkItem(let wid, _): return "reopen:\(wid)"
+        case .snoozeWorkItem(let wid, _, _): return "snooze:\(wid)"
+        case .unsnoozeWorkItem(let wid, _): return "unsnooze:\(wid)"
+        case .archiveWorkItem(let wid, _): return "archive:\(wid)"
+        case .openGoalLauncherForWork(let wid, _): return "goal:\(wid)"
+        case .requestLandWorktree(let wid, _): return "land-req:\(wid)"
+        case .confirmLandWorktree(let wid, _): return "land-confirm:\(wid)"
+        case .cancelLandWorktree: return "land-cancel"
+        case .toggleDetailExecutionHistory: return "detail-exec-history"
+        case .promoteUnlinkedSession(let sid, _): return "promote:\(sid)"
+        case .openWorkBranchDiffs(let sid): return "branch-diffs:\(sid)"
+        case .dismissWorkError(let wid): return "dismiss-err:\(wid)"
         }
     }
 
@@ -746,7 +779,7 @@ public enum KeyboardFocusNavigator {
         case .documentReview:
             return id == .documentReviewNote
         case .main:
-            return id == .findInThread || id == .appWindowFilter || id == .documentReviewNote
+            return id == .findInThread || id == .appWindowFilter || id == .documentReviewNote || id == .workQuickCapture
         }
     }
 
@@ -813,7 +846,7 @@ public enum KeyboardFocusNavigator {
                  .goalObjective, .goalCheckCommand,
                  .commandPaletteQuery, .commandPaletteSubAction:
                 return .modal
-            case .settingsSearch, .appWindowFilter, .documentReviewNote:
+            case .settingsSearch, .appWindowFilter, .documentReviewNote, .workQuickCapture:
                 return .slot
             case .findInThread:
                 return .chatHeader
@@ -1003,7 +1036,10 @@ public enum KeyboardFocusNavigator {
             }
             ordered.append(contentsOf: capsuleControls.sorted { $0.rectPt.minX < $1.rectPt.minX })
 
-            // 6. Active slot secondary text fields (AppWindow filter, Document Review note) + slot controls
+            // 6. Active slot secondary text fields (Work Quick Capture, AppWindow filter, Document Review note) + slot controls
+            if let workCap = fieldItem(.workQuickCapture, radius: 10) {
+                ordered.append(workCap)
+            }
             if let appFilter = fieldItem(.appWindowFilter, radius: 10) {
                 ordered.append(appFilter)
             }
@@ -1061,6 +1097,9 @@ public enum KeyboardFocusNavigator {
         }
         if state.focusTarget == .documentReviewNote && state.documentReviewFeedbackOpenForKey != nil {
             return .secondaryTextField(.documentReviewNote)
+        }
+        if state.workQuickCaptureFocused && state.companionSlots.contains(.flow) && state.flowDisplayMode == .work && state.activeWorkDetailId == nil {
+            return .secondaryTextField(.workQuickCapture)
         }
         if state.appWindowFilterFocused && state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil {
             return .secondaryTextField(.appWindowFilter)

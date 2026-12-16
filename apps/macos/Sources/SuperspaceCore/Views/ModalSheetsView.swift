@@ -1277,6 +1277,11 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
     public var targetSessionProject: String
     public var targetSessionBackend: String?
     public var targetSessionIsReadOnlyReview: Bool
+    /// Optional Work Ledger item pre-bound to this Goal launcher (`POST /api/work/:id/goal`).
+    public var targetWorkId: String?
+    public var targetWorkTitle: String
+    public var targetWorkProject: String
+    public var targetWorkCreateWorktree: Bool
     public var objectiveEditor: TextEditorState
     public var objectiveText: String {
         get { objectiveEditor.text }
@@ -1311,6 +1316,10 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
         targetSessionProject: String = "",
         targetSessionBackend: String? = nil,
         targetSessionIsReadOnlyReview: Bool = false,
+        targetWorkId: String? = nil,
+        targetWorkTitle: String = "",
+        targetWorkProject: String = "",
+        targetWorkCreateWorktree: Bool = true,
         objectiveText: String = "",
         checkCommandText: String = "",
         focusedField: FocusedField = .objective,
@@ -1327,6 +1336,10 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
         self.targetSessionProject = targetSessionProject
         self.targetSessionBackend = targetSessionBackend
         self.targetSessionIsReadOnlyReview = targetSessionIsReadOnlyReview
+        self.targetWorkId = targetWorkId
+        self.targetWorkTitle = targetWorkTitle
+        self.targetWorkProject = targetWorkProject
+        self.targetWorkCreateWorktree = targetWorkCreateWorktree
         self.objectiveEditor = TextEditorState(text: objectiveText)
         self.checkCommandEditor = TextEditorState(text: TextEditorState.sanitizeSingleLine(checkCommandText, stripNewlines: true))
         self.focusedField = focusedField
@@ -1345,6 +1358,10 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
             && lhs.targetSessionProject == rhs.targetSessionProject
             && lhs.targetSessionBackend == rhs.targetSessionBackend
             && lhs.targetSessionIsReadOnlyReview == rhs.targetSessionIsReadOnlyReview
+            && lhs.targetWorkId == rhs.targetWorkId
+            && lhs.targetWorkTitle == rhs.targetWorkTitle
+            && lhs.targetWorkProject == rhs.targetWorkProject
+            && lhs.targetWorkCreateWorktree == rhs.targetWorkCreateWorktree
             && lhs.objectiveText == rhs.objectiveText
             && lhs.checkCommandText == rhs.checkCommandText
             && lhs.focusedField == rhs.focusedField
@@ -1374,6 +1391,14 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
     }
 
     public var targetSubtitle: String {
+        if let wid = targetWorkId, !wid.isEmpty {
+            let proj = targetWorkProject.trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffix = targetWorkCreateWorktree ? "New worktree" : "Work item"
+            if !proj.isEmpty {
+                return "\(proj) · \(suffix)"
+            }
+            return suffix
+        }
         guard let sid = targetSessionId, !sid.isEmpty else {
             return "No active thread"
         }
@@ -1391,11 +1416,14 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
     }
 
     public var validationBlocker: String? {
-        guard let sid = targetSessionId, !sid.isEmpty else {
-            return "Open or start a thread first to launch a Goal."
-        }
-        if targetSessionIsReadOnlyReview {
-            return "Review threads are read-only — switch to a builder thread."
+        let hasBoundWork = (targetWorkId?.isEmpty == false)
+        if !hasBoundWork {
+            guard let sid = targetSessionId, !sid.isEmpty else {
+                return "Open or start a thread first to launch a Goal."
+            }
+            if targetSessionIsReadOnlyReview {
+                return "Review threads are read-only — switch to a builder thread."
+            }
         }
         if let cmd = trimmedCheckCommand, cmd.utf16.count > Self.maxCheckCommandUTF16Length {
             return "Verification command must be \(Self.maxCheckCommandUTF16Length) characters or fewer (\(cmd.utf16.count)/\(Self.maxCheckCommandUTF16Length))."
@@ -1449,6 +1477,10 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
         self.targetSessionProject = activeSession?.projectName ?? ""
         self.targetSessionBackend = activeSession?.backend
         self.targetSessionIsReadOnlyReview = (activeSession?.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        self.targetWorkId = nil
+        self.targetWorkTitle = ""
+        self.targetWorkProject = ""
+        self.targetWorkCreateWorktree = true
         self.objectiveEditor.reset(text: "")
         self.checkCommandEditor.reset(text: "")
         self.focusedField = .objective
@@ -1456,6 +1488,31 @@ public struct GoalLauncherSheetState: Equatable, Sendable {
         self.selectedTurnBudgetIndex = 1 // 10 turns default
         self.verifyChoices = Self.defaultVerifyChoices
         self.selectedVerifyIndex = 0 // Off default
+        self.errorMessage = nil
+        self.isSubmitting = false
+    }
+
+    public mutating func resetForWorkItem(_ item: FlowWorkItemModel, createWorktree: Bool = true) {
+        let resolvedBuilderBackend: String = {
+            let trimmed = item.backend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            return trimmed.isEmpty ? "claude" : trimmed
+        }()
+        self.targetSessionId = item.sessionId
+        self.targetSessionTitle = item.title
+        self.targetSessionProject = item.projectName
+        self.targetSessionBackend = resolvedBuilderBackend
+        self.targetSessionIsReadOnlyReview = false
+        self.targetWorkId = item.id
+        self.targetWorkTitle = item.title
+        self.targetWorkProject = item.projectName
+        self.targetWorkCreateWorktree = createWorktree
+        self.objectiveEditor.reset(text: item.title)
+        self.checkCommandEditor.reset(text: item.goalCheckCommand ?? "")
+        self.focusedField = .objective
+        self.turnBudgets = Self.defaultTurnBudgets
+        self.selectedTurnBudgetIndex = 1 // 10 turns default
+        self.verifyChoices = Self.defaultVerifyChoices
+        self.selectedVerifyIndex = 1 // Auto verifier default for work Goals
         self.errorMessage = nil
         self.isSubmitting = false
     }

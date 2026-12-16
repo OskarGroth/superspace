@@ -107,8 +107,8 @@ public enum FlowSurfaceView {
             isHeading: true
         )
 
-        // Borderless Apple segmented switch `Focus | Overview`
-        let segW: Float = min(158, max(124, contentW - 96))
+        // Borderless Apple segmented switch `Focus | Work`
+        let segW: Float = min(144, max(116, contentW - 96))
         let segX = isCompactPhone
             ? max(leftX + 52, leftX + contentW - segW)
             : max(leftX + 52, closeX - segW - 10)
@@ -117,7 +117,7 @@ public enum FlowSurfaceView {
         let segIndex = (state.flowDisplayMode == .focus) ? 0 : 1
         let segRects = UIPrimitives.drawSegmentedControl(
             ctx: ctx,
-            labels: ["Focus", "Overview"],
+            labels: ["Focus", "Work"],
             selectedIndex: segIndex,
             amberIndex: nil,
             x: segX, y: segY, w: segW, h: segH,
@@ -126,61 +126,67 @@ public enum FlowSurfaceView {
         if canHit && segRects.count == 2 {
             let hitPadY: CGFloat = isCompactPhone ? -7 : 0
             ctx.hitRegions.append(HitRegion(rectPt: segRects[0].insetBy(dx: 0, dy: hitPadY), action: .setFlowDisplayMode(.focus), accessibilityLabel: "Flow Focus mode", region: .slot, semantics: .tab(selected: segIndex == 0, groupId: "flow-mode")))
-            ctx.hitRegions.append(HitRegion(rectPt: segRects[1].insetBy(dx: 0, dy: hitPadY), action: .setFlowDisplayMode(.overview), accessibilityLabel: "Flow Overview mode", region: .slot, semantics: .tab(selected: segIndex == 1, groupId: "flow-mode")))
+            ctx.hitRegions.append(HitRegion(rectPt: segRects[1].insetBy(dx: 0, dy: hitPadY), action: .setFlowDisplayMode(.work), accessibilityLabel: "Flow Work mode", region: .slot, semantics: .tab(selected: segIndex == 1, groupId: "flow-mode")))
         }
 
-        // Quiet borderless monochrome `Follow` toggle pill (`borderWidth: 0`, elevated neutral fill when ON, never amber)
-        let followOn = state.followProofEnabled
-        let followLabel = "Follow"
-        let followRole: FontRole = followOn ? .medium : .regular
-        let followTextW = Float(atlas.measureWidth(text: followLabel, role: followRole, sizePt: 11.5))
-        let followDotSpace: Float = followOn ? 10.0 : 0.0
-        let followW: Float = followTextW + followDotSpace + 20.0
-        let followH: Float = 26
-        let followX = segX - followW - 8
-        let followY = headerY + 4
-        if followX >= leftX + 48 {
-            let followRect = CGRect(x: CGFloat(followX), y: CGFloat(followY), width: CGFloat(followW), height: CGFloat(followH))
-            let isHoveringFollow = state.hoverPointPt.map { followRect.contains($0) } ?? false
-            let followFill: SIMD4<Float> = followOn
-                ? mixColor(SIMD4<Float>(1, 1, 1, isHoveringFollow ? 0.19 : 0.15), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringFollow ? 0.15 : 0.115), pal.light)
-                : mixColor(SIMD4<Float>(1, 1, 1, isHoveringFollow ? 0.095 : 0.055), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringFollow ? 0.080 : 0.045), pal.light)
-            ctx.addSolidRect(
-                x: followX, y: followY, w: followW, h: followH,
-                radius: followH * 0.5, fill: followFill,
-                border: .zero, borderWidth: 0,
-                opacity: alpha, clipPx: clip
-            )
-            var tx = followX + 10
-            if followOn {
+        // Quiet borderless monochrome `Follow` toggle pill — shown ONLY in `Focus` mode so `Work` stays ultra-calm!
+        var followRenderedInHeader = false
+        var followX: Float = segX
+        if state.flowDisplayMode == .focus {
+            let followOn = state.followProofEnabled
+            let followLabel = "Follow"
+            let followRole: FontRole = followOn ? .medium : .regular
+            let followTextW = Float(atlas.measureWidth(text: followLabel, role: followRole, sizePt: 11.5))
+            let followDotSpace: Float = followOn ? 10.0 : 0.0
+            let followW: Float = followTextW + followDotSpace + 20.0
+            let followH: Float = 26
+            followX = segX - followW - 8
+            let followY = headerY + 4
+            if followX >= leftX + 48 {
+                followRenderedInHeader = true
+                let followRect = CGRect(x: CGFloat(followX), y: CGFloat(followY), width: CGFloat(followW), height: CGFloat(followH))
+                let isHoveringFollow = state.hoverPointPt.map { followRect.contains($0) } ?? false
+                let followFill: SIMD4<Float> = followOn
+                    ? mixColor(SIMD4<Float>(1, 1, 1, isHoveringFollow ? 0.19 : 0.15), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringFollow ? 0.15 : 0.115), pal.light)
+                    : mixColor(SIMD4<Float>(1, 1, 1, isHoveringFollow ? 0.095 : 0.055), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringFollow ? 0.080 : 0.045), pal.light)
                 ctx.addSolidRect(
-                    x: tx, y: followY + (followH - 5.0) * 0.5, w: 5.0, h: 5.0,
-                    radius: 2.5, fill: pal.textPrimary,
-                    opacity: alpha * 0.90, clipPx: clip
+                    x: followX, y: followY, w: followW, h: followH,
+                    radius: followH * 0.5, fill: followFill,
+                    border: .zero, borderWidth: 0,
+                    opacity: alpha, clipPx: clip
                 )
-                tx += followDotSpace
-            }
-            ctx.drawLine(
-                followLabel,
-                x: tx, y: followY + 6.0,
-                role: followRole, sizePt: 11.5,
-                color: followOn ? pal.textPrimary : pal.textMuted,
-                opacity: alpha * (followOn ? 0.96 : 0.84),
-                clipPx: clip
-            )
-            if canHit {
-                ctx.hitRegions.append(HitRegion(
-                    rectPt: followRect,
-                    action: .toggleFollowProof,
-                    accessibilityLabel: followOn ? "Follow Living Proof On" : "Follow Living Proof",
-                    region: .slot,
-                    semantics: .switchToggle(isOn: followOn)
-                ))
+                var tx = followX + 10
+                if followOn {
+                    ctx.addSolidRect(
+                        x: tx, y: followY + (followH - 5.0) * 0.5, w: 5.0, h: 5.0,
+                        radius: 2.5, fill: pal.textPrimary,
+                        opacity: alpha * 0.90, clipPx: clip
+                    )
+                    tx += followDotSpace
+                }
+                ctx.drawLine(
+                    followLabel,
+                    x: tx, y: followY + 6.0,
+                    role: followRole, sizePt: 11.5,
+                    color: followOn ? pal.textPrimary : pal.textMuted,
+                    opacity: alpha * (followOn ? 0.96 : 0.84),
+                    clipPx: clip
+                )
+                if canHit {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: followRect,
+                        action: .toggleFollowProof,
+                        accessibilityLabel: followOn ? "Follow Living Proof On" : "Follow Living Proof",
+                        region: .slot,
+                        semantics: .switchToggle(isOn: followOn)
+                    ))
+                }
             }
         }
 
-        // Quiet borderless `Brief` Catch-Up toggle pill (rendered ONLY when host digest has highlights)
-        let digestHighlights = state.effectiveFlowSnapshot?.digest?.highlights ?? []
+        // Quiet borderless `Brief` Catch-Up toggle pill (rendered ONLY when host digest has highlights and not inside WorkDetailView)
+        let showBriefControl = (state.activeWorkDetailId == nil)
+        let digestHighlights = showBriefControl ? (state.effectiveFlowSnapshot?.digest?.highlights ?? []) : []
         var briefRenderedInHeader = false
         if !digestHighlights.isEmpty {
             let briefOpen = state.flowCatchUpExpanded
@@ -189,7 +195,7 @@ public enum FlowSurfaceView {
             let briefTextW = Float(atlas.measureWidth(text: briefLabel, role: briefRole, sizePt: 11.5))
             let briefW: Float = briefTextW + 20.0
             let briefH: Float = 26
-            let briefAnchorX = (followX >= leftX + 48) ? followX : segX
+            let briefAnchorX = followRenderedInHeader ? followX : segX
             let briefX = briefAnchorX - briefW - 8
             let briefY = headerY + 4
             if briefX >= leftX + 46 {
@@ -304,8 +310,9 @@ public enum FlowSurfaceView {
             cursorY += briefH + 10
         }
 
-        // Optional expanded Calm Catch-Up Brief card (renders cleanly in Focus, Decision Zero, and Overview)
-        if state.flowCatchUpExpanded,
+        // Optional expanded Calm Catch-Up Brief card (hidden while WorkDetailView is open so no undismissable card persists)
+        if state.activeWorkDetailId == nil,
+           state.flowCatchUpExpanded,
            let digest = snapshot.digest,
            !digest.highlights.isEmpty {
             let briefCardH = renderCatchUpBriefCard(
@@ -407,8 +414,8 @@ public enum FlowSurfaceView {
                         : "Show \(snapshot.snoozed.count) snoozed"
                     actionButtons.append((lbl, .toggleFlowShowSnoozed))
                 }
-                if !snapshot.streams.isEmpty {
-                    actionButtons.append(("View streams", .setFlowDisplayMode(.overview)))
+                if !snapshot.workItems.isEmpty || !snapshot.streams.isEmpty {
+                    actionButtons.append(("View work", .setFlowDisplayMode(.work)))
                 }
                 if !actionButtons.isEmpty {
                     let widths = actionButtons.map { Float(atlas.measureWidth(text: $0.label, role: .medium, sizePt: 12.0)) + 24 }
@@ -467,6 +474,44 @@ public enum FlowSurfaceView {
             }
 
         case .overview:
+            // Wave 2A-Mac: Proof-First WorkDetailView & Linear-clarity WorkSurfaceView
+            if let detailId = state.activeWorkDetailId,
+               let detailItem = state.findWorkItem(id: detailId, in: snapshot) {
+                cursorY = WorkDetailView.render(
+                    ctx: ctx,
+                    state: state,
+                    item: detailItem,
+                    x: leftX,
+                    bodyTopY: bodyTopY,
+                    width: contentW,
+                    scrollOffset: scrollVP.scrollOffset,
+                    startCursorY: cursorY,
+                    alpha: alpha,
+                    clipPx: bodyClip,
+                    hitClipRect: bodyViewportRect,
+                    canHit: canHit
+                )
+                break
+            }
+            if state.shouldRenderWorkSurface(in: snapshot) {
+                cursorY = WorkSurfaceView.render(
+                    ctx: ctx,
+                    state: state,
+                    snapshot: snapshot,
+                    x: leftX,
+                    bodyTopY: bodyTopY,
+                    bodyH: bodyH,
+                    width: contentW,
+                    scrollOffset: scrollVP.scrollOffset,
+                    startCursorY: cursorY,
+                    alpha: alpha,
+                    clipPx: bodyClip,
+                    hitClipRect: bodyViewportRect,
+                    canHit: canHit
+                )
+                break
+            }
+
             let distinctProjects = snapshot.digest?.distinctProjects ?? []
             let activeProject = state.resolvedFlowProjectFilter(in: snapshot)
 

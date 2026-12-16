@@ -150,7 +150,7 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 hiddenTextView.autocapitalizationType = .none
                 hiddenTextView.isSecureTextEntry = false
                 hiddenTextView.returnKeyType = .search
-            case .newSessionPrompt, .goalObjective, .documentReviewNote:
+            case .newSessionPrompt, .goalObjective, .documentReviewNote, .workQuickCapture:
                 hiddenTextView.keyboardType = .default
                 hiddenTextView.autocorrectionType = .default
                 hiddenTextView.autocapitalizationType = .sentences
@@ -233,6 +233,8 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 return (state.goalLauncherSheet.objectiveEditor.text, state.goalLauncherSheet.objectiveEditor.selectedNSRange)
             case .goalCheckCommand:
                 return (state.goalLauncherSheet.checkCommandEditor.text, state.goalLauncherSheet.checkCommandEditor.selectedNSRange)
+            case .workQuickCapture:
+                return (state.workQuickCaptureEditor.text, state.workQuickCaptureEditor.selectedNSRange)
             }
         }
     }
@@ -290,6 +292,18 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 state.goalLauncherSheet.checkCommandEditor.setText(TextEditorState.sanitizeSingleLine(text), selectEnd: false, recordUndo: true)
                 state.goalLauncherSheet.checkCommandEditor.setSelection(utf16Range: lo..<hi)
                 state.goalLauncherSheet.errorMessage = nil
+            case .workQuickCapture:
+                guard !state.workQuickCaptureSubmitting else {
+                    syncFromCoreToTextView()
+                    return
+                }
+                let prev = state.workQuickCaptureEditor.text
+                let sanitized = TextEditorState.sanitizeSingleLine(text, stripNewlines: true)
+                state.workQuickCaptureEditor.setText(sanitized, selectEnd: false, recordUndo: true)
+                state.workQuickCaptureEditor.setSelection(utf16Range: lo..<hi)
+                if state.workQuickCaptureEditor.text != prev {
+                    state.invalidateQuickCaptureOperation()
+                }
             }
         }
         state.caretBlinkVisible = true
@@ -332,6 +346,9 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 state.goalLauncherSheet.objectiveEditor.setSelection(utf16Range: lo..<hi)
             case .goalCheckCommand:
                 state.goalLauncherSheet.checkCommandEditor.setSelection(utf16Range: lo..<hi)
+            case .workQuickCapture:
+                guard !state.workQuickCaptureSubmitting else { return }
+                state.workQuickCaptureEditor.setSelection(utf16Range: lo..<hi)
             }
         }
         state.markDirty()

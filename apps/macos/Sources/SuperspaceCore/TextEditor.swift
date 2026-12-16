@@ -1338,6 +1338,7 @@ public enum SecondaryTextFieldID: String, Hashable, CaseIterable, Sendable {
     case pairHostCode
     case goalObjective
     case goalCheckCommand
+    case workQuickCapture
 }
 
 public enum SecondaryTextFieldKind: String, Equatable, Sendable {

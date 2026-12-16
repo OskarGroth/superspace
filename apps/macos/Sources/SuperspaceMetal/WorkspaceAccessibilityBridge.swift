@@ -345,7 +345,7 @@ final class WorkspaceAccessibilityBridge {
         switch fieldId {
         case .commandPaletteQuery, .commandPaletteSubAction, .newSessionFolderSearch, .newSessionPrompt, .pairHostURL, .pairHostCode, .goalObjective, .goalCheckCommand:
             return .modal
-        case .settingsSearch, .appWindowFilter, .documentReviewNote:
+        case .settingsSearch, .appWindowFilter, .documentReviewNote, .workQuickCapture:
             return .slot
         case .findInThread:
             return .chatBody
@@ -1331,6 +1331,10 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "compact-posture:\(posture.rawValue)", title: explicit ?? posture.label, approvalSnapshot: nil)
         case .openQRScanner:
             return ButtonDescriptor(key: "pair-open-qr-scanner", title: explicit ?? "Scan QR", approvalSnapshot: nil)
+        case .workSurfaceAction(let wAct):
+            if case .focusQuickCapture = wAct { return nil }
+            let key = KeyboardFocusNavigator.baseControlKey(for: action, rectPt: .zero, windowSizePt: .zero) ?? "work-action"
+            return ButtonDescriptor(key: key, title: explicit ?? "Work action", approvalSnapshot: nil)
         }
     }
 
@@ -1804,6 +1808,7 @@ final class TextInputAccessibilityElement: NSAccessibilityElement {
                 switch fid {
                 case .settingsSearch: host.state.settingsSearchFocused = false
                 case .appWindowFilter: host.state.appWindowFilterFocused = false
+                case .workQuickCapture: host.state.workQuickCaptureFocused = false
                 case .documentReviewNote:
                     if host.state.focusTarget == .documentReviewNote {
                         host.controller.setFocus(.none)
@@ -2198,6 +2203,9 @@ final class TextInputAccessibilityElement: NSAccessibilityElement {
             case .appWindowFilter:
                 host.state.appWindowFilterFocused = false
                 host.state.markDirty()
+                return true
+            case .workQuickCapture:
+                host.controller.handle(action: .workSurfaceAction(.submitQuickCapture))
                 return true
             }
         }

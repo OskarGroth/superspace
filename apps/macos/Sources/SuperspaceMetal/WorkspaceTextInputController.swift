@@ -40,6 +40,9 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             if state.companionSlots.contains(.settings) && state.settingsSearchFocused {
                 return .settingsSearch
             }
+            if state.companionSlots.contains(.flow) && state.flowDisplayMode == .work && state.activeWorkDetailId == nil && state.workQuickCaptureFocused && !state.workQuickCaptureSubmitting {
+                return .workQuickCapture
+            }
             if state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil && state.appWindowFilterFocused {
                 return .appWindowFilter
             }
@@ -73,6 +76,7 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         case .pairHostCode: return state.pairHostSheet.codeEditor
         case .goalObjective: return state.goalLauncherSheet.objectiveEditor
         case .goalCheckCommand: return state.goalLauncherSheet.checkCommandEditor
+        case .workQuickCapture: return state.workQuickCaptureEditor
         }
     }
 
@@ -185,6 +189,13 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             body(&state.goalLauncherSheet.checkCommandEditor)
             if state.goalLauncherSheet.checkCommandEditor.text != prev {
                 state.goalLauncherSheet.errorMessage = nil
+            }
+        case .workQuickCapture:
+            guard !state.workQuickCaptureSubmitting else { return }
+            let prev = state.workQuickCaptureEditor.text
+            body(&state.workQuickCaptureEditor)
+            if state.workQuickCaptureEditor.text != prev {
+                state.invalidateQuickCaptureOperation()
             }
         }
         resetCaretBlinkTimer()
