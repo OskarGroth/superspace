@@ -4057,4 +4057,115 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
             XCTAssertNil(state.activeWorkUndoToast, "⌘Z must trigger Undo in Now as well as Milestones")
         }
     }
+
+    func testPR57Pass2AstraThreeRegressions() {
+        let nowMs: Double = 1_750_000_000_000
+
+        // 1. [P1] Paste/typing during Quick Capture submission NEVER reaches chat composer
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let ctrl = WorkspaceController(state: state)
+            state.companionSlots = [.flow]
+            state.flowDisplayMode = .now
+            state.workQuickCaptureOpen = true
+            state.workQuickCaptureFocused = false
+            state.workQuickCaptureSubmitting = true
+            state.composerEditor.reset(text: "")
+
+            XCTAssertTrue(state.blocksComposerForWorkQuickCapture,
+                          "Quick Capture mid-submission must block paste & typing from reaching the chat composer")
+            let keyRes = KeyEventRouter.route(
+                event: KeyEvent(keyCode: 9, characters: "v", charactersIgnoringModifiers: "v"),
+                controller: ctrl,
+                scene: nil
+            )
+            XCTAssertNotEqual(keyRes, .interpretTextInput(.composer))
+            XCTAssertFalse(state.composerFocused)
+
+            // Even after Esc closes the Quick Capture drawer while submission is still in flight, composer stays protected!
+            state.workQuickCaptureOpen = false
+            XCTAssertTrue(state.blocksComposerForWorkQuickCapture)
+            state.workQuickCaptureSubmitting = false
+            XCTAssertFalse(state.blocksComposerForWorkQuickCapture)
+        }
+
+        // 2. [P1] Concrete task becoming terminal during live refresh must NOT redirect `H` to an unrelated decision
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let ctrl = WorkspaceController(state: state)
+            state.companionSlots = [.flow]
+            state.flowDisplayMode = .now
+
+            let unrelatedApproval = FlowItemModel(
+                id: "appr-unrelated", kind: .approval, sessionId: "s-other", sessionTitle: "Deploy script",
+                projectName: "acme-app", backend: "claude", revision: "rev-1",
+                title: "Allow Bash", summary: "deploy.sh", createdAt: nowMs - 2000, requestId: "req-1"
+            )
+            let stuckTask = FlowWorkItemModel(
+                id: "w-target", projectName: "superspace", title: "Fix glyph alignment",
+                status: "blocked", derivedState: "blocked", stuck: true, stuckReason: "Check failed", revision: 1
+            )
+            let snap1 = FlowSnapshotModel(
+                generatedAt: nowMs, focus: unrelatedApproval, decisions: [unrelatedApproval],
+                snoozed: [], streams: [], outcomes: [], workingCount: 0, needsYouCount: 1,
+                workItems: [stuckTask]
+            )
+            state.applyFlowSnapshot(snap1)
+            state.selectedFlowItemId = "work:w-target"
+            state.selectedWorkId = "w-target"
+
+            // Live refresh marks `w-target` done -> leaves `Now`
+            let doneTask = FlowWorkItemModel(
+                id: "w-target", projectName: "superspace", title: "Fix glyph alignment",
+                status: "done", derivedState: "done", revision: 2
+            )
+            let snap2 = FlowSnapshotModel(
+                generatedAt: nowMs + 1000, focus: unrelatedApproval, decisions: [unrelatedApproval],
+                snoozed: [], streams: [], outcomes: [], workingCount: 0, needsYouCount: 1,
+                workItems: [doneTask]
+            )
+            state.applyFlowSnapshot(snap2)
+            XCTAssertNil(state.selectedFlowItemId,
+                         "When a selected concrete task turns terminal, selection must clear to nil instead of jumping onto an unrelated decision")
+
+            // Pressing `H` MUST NOT snooze `appr-unrelated`!
+            XCTAssertTrue(ctrl.handleFlowKeyCommand(.snooze))
+            XCTAssertEqual(state.flowSnapshot?.decisions.map(\.id), ["appr-unrelated"],
+                           "Pressing H after a selected task turned terminal must NEVER snooze an unrelated decision")
+            XCTAssertTrue(state.flowSnapshot?.snoozed.isEmpty == true)
+        }
+
+        // 3. [P2] Late `includeDone=1` fetch discarded after collapse or archive
+        do {
+            let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            let ctrl = WorkspaceController(state: state)
+            let liveItem = FlowWorkItemModel(id: "w-live", projectName: "superspace", title: "Live", status: "active", derivedState: "active", revision: 1)
+            let doneItem = FlowWorkItemModel(id: "w-old-done", projectName: "superspace", title: "Old done", status: "done", derivedState: "done", revision: 1)
+            state.applyFlowSnapshot(FlowSnapshotModel(generatedAt: nowMs, workItems: [liveItem]))
+
+            // Expand Completed -> captures fetchSeq1
+            ctrl.handle(action: .workSurfaceAction(.toggleShowDone))
+            XCTAssertTrue(state.workShowDone)
+            let seq1 = state.workCompletedFetchSeq
+
+            // Collapse Completed before fetch1 resolves -> seq increments and cache clears
+            ctrl.handle(action: .workSurfaceAction(.toggleShowDone))
+            XCTAssertFalse(state.workShowDone)
+            XCTAssertGreaterThan(state.workCompletedFetchSeq, seq1)
+            XCTAssertFalse(state.applyCompletedWorkItemsIfCurrent([doneItem], fetchSeq: seq1),
+                           "Late includeDone=1 response arriving after collapse must be discarded")
+            XCTAssertNil(state.workItemsWithDone)
+
+            // Re-expand -> captures seq2, then archive bumps seq -> pre-archive seq2 must be rejected even while expanded!
+            ctrl.handle(action: .workSurfaceAction(.toggleShowDone))
+            let seq2 = state.workCompletedFetchSeq
+            ctrl.handle(action: .workSurfaceAction(.archiveWorkItem(workId: "w-live", expectedRevision: 1)))
+            XCTAssertGreaterThan(state.workCompletedFetchSeq, seq2)
+            XCTAssertFalse(state.applyCompletedWorkItemsIfCurrent([doneItem], fetchSeq: seq2),
+                           "Late includeDone=1 response started before archive must be discarded")
+            XCTAssertTrue(state.applyCompletedWorkItemsIfCurrent([doneItem], fetchSeq: state.workCompletedFetchSeq),
+                          "Current fetchSeq while expanded must apply cleanly")
+            XCTAssertEqual(state.workItemsWithDone?.map(\.id), ["w-old-done"])
+        }
+    }
 }

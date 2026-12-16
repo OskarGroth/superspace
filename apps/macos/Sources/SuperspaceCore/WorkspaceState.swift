@@ -7612,6 +7612,25 @@ public final class WorkspaceState: @unchecked Sendable {
         return out
     }
 
+    /// Monotonic sequence guarding `includeDone=1` completed-items fetches against late responses
+    /// arriving after `Completed` was collapsed (`workShowDone == false`) or an item was archived.
+    public var workCompletedFetchSeq: Int = 0
+
+    /// True when Quick Capture owns input or is mid-submission inside Tasks, so typing/paste must NEVER
+    /// fall through to the active chat composer.
+    public var blocksComposerForWorkQuickCapture: Bool {
+        companionSlots.contains(.flow)
+            && (workQuickCaptureFocused || workQuickCaptureSubmitting || (workQuickCaptureOpen && !composerFocused))
+    }
+
+    /// Applies fetched `/api/work?includeDone=1` items strictly when `Completed` is still expanded
+    /// and the monotonic `fetchSeq` still matches `workCompletedFetchSeq`.
+    @discardableResult
+    public func applyCompletedWorkItemsIfCurrent(_ items: [FlowWorkItemModel], fetchSeq: Int) -> Bool {
+        guard workShowDone, fetchSeq == workCompletedFetchSeq else { return false }
+        workItemsWithDone = items
+        return true
+    }
     /// Raw server-truth Work Ledger items (without optimistic overrides), used to capture baseline state before mutating.
     public func rawWorkItems(in snapshot: FlowSnapshotModel) -> [FlowWorkItemModel] {
         guard workShowDone, let withDone = workItemsWithDone, !withDone.isEmpty else {
@@ -8977,6 +8996,11 @@ public final class WorkspaceState: @unchecked Sendable {
             if let sel = selectedFlowItemId,
                nextNowIds.contains(sel) || nextDecisionIds.contains(sel) || (flowShowSnoozed && nextSnoozedIds.contains(sel)) {
                 // Stable-ID survival: keep cursor pinned to the exact same `Now` row (`work:<id>`, `session:<id>`, or decision) across live refreshes!
+            } else if let prevSel = selectedFlowItemId,
+                      prevSel.hasPrefix("work:") || prevSel.hasPrefix("session:") {
+                // Previously selected concrete task or running session turned terminal / left `Now`:
+                // clear selection cleanly to `nil` rather than auto-jumping onto an unrelated decision!
+                selectedFlowItemId = nil
             } else {
                 if let prevItem = prevFocusedItem,
                    prevItem.kind == .decision,

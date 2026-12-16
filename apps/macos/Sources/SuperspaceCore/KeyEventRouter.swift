@@ -840,8 +840,8 @@ public enum KeyEventRouter {
             }
         }
 
-        // 17. Composer typing & auto-focus in `.main` scope (NEVER hijack while Quick Capture owns focus!)
-        if !flags.contains(.command) && activeScope == .main && !(state.companionSlots.contains(.flow) && state.workQuickCaptureFocused) {
+        // 17. Composer typing & auto-focus in `.main` scope (NEVER hijack while Quick Capture owns focus or is submitting!)
+        if !flags.contains(.command) && activeScope == .main && !state.blocksComposerForWorkQuickCapture {
             if !state.composerFocused {
                 if event.keyCode == keyEscape {
                     return routeEscape(controller: controller, env: env)

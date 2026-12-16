@@ -402,8 +402,8 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         if activeScope != .main || hasBlockingModalOpen || state.showOrbQuickMenu {
             return .none
         }
-        // Defense-in-depth: never route IME/typing into the active chat composer while Quick Capture owns focus (even mid-submit)!
-        if state.companionSlots.contains(.flow) && state.workQuickCaptureFocused {
+        // Defense-in-depth: never route IME/typing into the active chat composer while Quick Capture owns focus or is mid-submission!
+        if state.blocksComposerForWorkQuickCapture {
             return .none
         }
         return .composer
@@ -638,6 +638,11 @@ extension MetalWorkspaceView: NSMenuItemValidation {
                 let maxLen = secondaryMaxLength(for: fid)
                 mutateSecondaryEditor(for: fid) { $0.insertSingleLineText(pasteStr, maxLength: maxLen) }
             }
+            return
+        }
+        // PRIVACY INVARIANT (P1): Never let Cmd+V paste leak into the active chat composer
+        // while Tasks Quick Capture owns focus or is mid-submission (swallow safely while submitting!).
+        if state.blocksComposerForWorkQuickCapture {
             return
         }
         // SECURITY INVARIANT (P0): NEVER fall through to Composer paste when a blocking modal, popover,

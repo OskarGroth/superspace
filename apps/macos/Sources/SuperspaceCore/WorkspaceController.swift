@@ -3570,9 +3570,11 @@ public final class WorkspaceController {
 
         case .toggleShowDone:
             state.workShowDone.toggle()
+            state.workCompletedFetchSeq &+= 1
+            let fetchSeq = state.workCompletedFetchSeq
             if state.workShowDone, let client {
                 Task {
-                    _ = await client.fetchWorkItems(includeDone: true)
+                    _ = await client.fetchWorkItems(includeDone: true, completedFetchSeq: fetchSeq)
                 }
             } else if !state.workShowDone {
                 // Evict stale completed cache on collapse so future expands fetch fresh truth.
@@ -4743,6 +4745,7 @@ public final class WorkspaceController {
         let prevSnoozedUntil = baselineItem?.snoozedUntil
 
         state.workErrorsById.removeValue(forKey: workId)
+        state.workCompletedFetchSeq &+= 1
         state.evictFromCompletedCache(workId: workId)
         let overrideSeq = applyOptimisticWorkOverride(workId: workId, baseRevision: expectedRevision) { ov in
             ov.archived = true
@@ -7167,18 +7170,17 @@ public final class WorkspaceController {
                    !WorkspaceState.isTerminalWorkItem(item) {
                     handle(action: .workSurfaceAction(.snoozeWorkItem(workId: item.id, expectedRevision: item.revision, durationMs: 900_000)))
                 } else {
-                    let visibleNowIds = state.navigableNowIds(in: snap)
-                    let targetId = state.selectedFlowItemId ?? visibleNowIds.first
-                    if let targetId, targetId.hasPrefix("work:") {
+                    // Strictly honor explicit `selectedFlowItemId` — NEVER fall back to an unrelated decision
+                    // if a concrete task (`work:<id>`) or session (`session:<id>`) turned terminal or cleared selection!
+                    guard let targetId = state.selectedFlowItemId else { return true }
+                    if targetId.hasPrefix("work:") {
                         let wid = String(targetId.dropFirst(5))
                         if let item = state.findWorkItem(id: wid, in: snap), !WorkspaceState.isTerminalWorkItem(item) {
                             handle(action: .workSurfaceAction(.snoozeWorkItem(workId: item.id, expectedRevision: item.revision, durationMs: 900_000)))
                         }
-                    } else if let targetId, targetId.hasPrefix("session:") {
-                        // Unlinked running sessions cannot be snoozed via H — never fall through to an unrelated decision!
+                    } else if targetId.hasPrefix("session:") {
                         return true
-                    } else if let targetId,
-                              let item = snap.decisions.first(where: { $0.id == targetId }),
+                    } else if let item = snap.decisions.first(where: { $0.id == targetId }),
                               item.snoozedUntil == nil {
                         handle(action: .snoozeFlowItem(itemId: item.id, revision: item.revision, durationMs: 900_000))
                     }

@@ -428,7 +428,8 @@ public extension SuperspaceClient {
     @discardableResult
     func fetchWorkItems(
         includeDone: Bool = false,
-        includeArchived: Bool = false
+        includeArchived: Bool = false,
+        completedFetchSeq: Int? = nil
     ) async -> WorkListResponseModel? {
         let captured = snapshotRequestContextWithHostGen()
         let ctx = captured.context
@@ -469,7 +470,12 @@ public extension SuperspaceClient {
                         return true
                     }
                     guard allowApply else { return }
-                    s.workItemsWithDone = decoded.workItems
+                    if let seq = completedFetchSeq {
+                        guard s.applyCompletedWorkItemsIfCurrent(decoded.workItems, fetchSeq: seq) else { return }
+                    } else {
+                        guard s.workShowDone else { return }
+                        s.workItemsWithDone = decoded.workItems
+                    }
                 }
                 if s.flowSnapshot == nil {
                     s.applyFlowSnapshot(FlowSnapshotModel(
