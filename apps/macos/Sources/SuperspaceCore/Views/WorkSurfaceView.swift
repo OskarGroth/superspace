@@ -91,6 +91,21 @@ public enum WorkSurfaceView {
         return nil
     }
 
+    /// Concise relative timestamp for compact phone Work rows (`now`, `2m`, `1h`, `3d`).
+    public static func formatCompactRelativeTime(updatedAtMs: Double, referenceNowMs: Double) -> String? {
+        guard updatedAtMs > 0 else { return nil }
+        let ref = referenceNowMs > 0 ? referenceNowMs : (Date().timeIntervalSince1970 * 1000.0)
+        let deltaSec = max(0, (ref - updatedAtMs) / 1000.0)
+        if deltaSec < 60 { return "now" }
+        let mins = Int(deltaSec / 60.0)
+        if mins < 60 { return "\(mins)m" }
+        let hrs = Int(deltaSec / 3600.0)
+        if hrs < 24 { return "\(hrs)h" }
+        let days = Int(deltaSec / 86400.0)
+        if days < 30 { return "\(days)d" }
+        return "\(max(1, days / 30))mo"
+    }
+
     /// Renders the Work list projection inside `FlowSurfaceView`'s scrollable body area.
     /// Returns the total content height consumed starting from `cursorY`.
     @discardableResult
@@ -107,13 +122,16 @@ public enum WorkSurfaceView {
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
-        canHit: Bool
+        canHit: Bool,
+        isCompactPhone: Bool? = nil
     ) -> Float {
+        let compact = (isCompactPhone ?? state.isCompactPhoneLayout) || !state.supportsLocalDesktopPreviews
         let pal = ctx.pal
         let atlas = ctx.atlas
         var cursorY = startCursorY
         let viewportMinY = bodyTopY - 8
         let viewportMaxY = bodyTopY + bodyH + 8
+        let referenceNowMs = snapshot.generatedAt > 0 ? snapshot.generatedAt : (Date().timeIntervalSince1970 * 1000.0)
         state.workRowFramesById.removeAll(keepingCapacity: true)
         state.workViewportHeightPt = bodyH
 
@@ -134,9 +152,11 @@ public enum WorkSurfaceView {
         }
 
         // 1. Inline calm toolbar: borderless `Status | Project` switcher + quiet `Show done` switch
-        let toolbarH: Float = 28
+        let toolbarH: Float = compact ? 44 : 28
         let toolbarY = drawY(cursorY)
-        let segW: Float = min(144, max(116, width * 0.34))
+        let segH: Float = compact ? 32 : 28
+        let segY = toolbarY + (toolbarH - segH) * 0.5
+        let segW: Float = min(compact ? 148 : 144, max(120, width * 0.38))
         let groupIdx = (state.workGroupingMode == .status) ? 0 : 1
         let segRects = UIPrimitives.drawSegmentedControl(
             ctx: ctx,
@@ -144,20 +164,26 @@ public enum WorkSurfaceView {
             selectedIndex: groupIdx,
             amberIndex: nil,
             x: x,
-            y: toolbarY,
+            y: segY,
             w: segW,
-            h: toolbarH,
+            h: segH,
             clipPx: clipPx
         )
         if segRects.count == 2 {
+            let statusHit = compact
+                ? CGRect(x: segRects[0].minX, y: CGFloat(toolbarY), width: segRects[0].width, height: CGFloat(toolbarH))
+                : segRects[0]
+            let projectHit = compact
+                ? CGRect(x: segRects[1].minX, y: CGFloat(toolbarY), width: segRects[1].width, height: CGFloat(toolbarH))
+                : segRects[1]
             appendHit(
-                segRects[0],
+                statusHit,
                 action: .workSurfaceAction(.setGrouping(.status)),
                 label: "Group by Status",
                 semantics: .tab(selected: groupIdx == 0, groupId: "work-grouping")
             )
             appendHit(
-                segRects[1],
+                projectHit,
                 action: .workSurfaceAction(.setGrouping(.project)),
                 label: "Group by Project",
                 semantics: .tab(selected: groupIdx == 1, groupId: "work-grouping")
@@ -166,25 +192,26 @@ public enum WorkSurfaceView {
 
         // Right-aligned quiet `Show done` boolean toggle switch
         let doneLabel = "Show done"
-        let doneLabelW = Float(atlas.measureWidth(text: doneLabel, role: .medium, sizePt: 11.5))
-        let switchW: Float = 32
-        let switchH: Float = 18
+        let doneFontPt: CGFloat = compact ? 12.2 : 11.5
+        let doneLabelW = Float(atlas.measureWidth(text: doneLabel, role: .medium, sizePt: doneFontPt))
+        let switchW: Float = compact ? 36 : 32
+        let switchH: Float = compact ? 20 : 18
         let toggleTotalW = doneLabelW + 8 + switchW
         let toggleX = x + width - toggleTotalW
         if toggleX >= x + segW + 12 {
             let toggleHitRect = CGRect(
-                x: CGFloat(toggleX - 6),
+                x: CGFloat(toggleX - 8),
                 y: CGFloat(toolbarY),
-                width: CGFloat(toggleTotalW + 6),
+                width: CGFloat(toggleTotalW + 8),
                 height: CGFloat(toolbarH)
             )
             let isHoveringDone = state.hoverPointPt.map { toggleHitRect.contains($0) } ?? false
             ctx.drawLine(
                 doneLabel,
                 x: toggleX,
-                y: toolbarY + (toolbarH - 13.8) * 0.5,
+                y: toolbarY + (toolbarH - Float(doneFontPt) * 1.2) * 0.5,
                 role: .medium,
-                sizePt: 11.5,
+                sizePt: doneFontPt,
                 color: state.workShowDone ? pal.textPrimary : pal.textMuted,
                 opacity: alpha * (state.workShowDone ? 0.94 : 0.84),
                 clipPx: clipPx
@@ -207,10 +234,11 @@ public enum WorkSurfaceView {
                 semantics: .switchToggle(isOn: state.workShowDone)
             )
         }
-        cursorY += toolbarH + 12
+        cursorY += toolbarH + (compact ? 10 : 12)
 
         // 2. Compact 1-line Quick Capture (`+ Add work…` + optional Goal/Worktree pills when typing)
-        cursorY += renderQuickCapture(
+        let qcStartY = cursorY
+        let qcH = renderQuickCapture(
             ctx: ctx,
             state: state,
             x: x,
@@ -219,9 +247,11 @@ public enum WorkSurfaceView {
             alpha: alpha,
             clipPx: clipPx,
             hitClipRect: hitClipRect,
-            canHit: canHit
+            canHit: canHit,
+            isCompactPhone: compact
         )
-        cursorY += 16
+        state.workQuickCaptureFrameY = (minY: qcStartY, maxY: qcStartY + qcH)
+        cursorY += qcH + 16
 
         // 3. Work Ledger projection groups
         let layout = state.buildWorkProjectionLayout(in: snapshot)
@@ -266,6 +296,8 @@ public enum WorkSurfaceView {
                     count: group.items.count,
                     items: group.items,
                     showProjectTag: showProjectTag,
+                    referenceNowMs: referenceNowMs,
+                    isCompactPhone: compact,
                     x: x,
                     contentCursorY: cursorY,
                     y: drawY(cursorY),
@@ -283,7 +315,7 @@ public enum WorkSurfaceView {
             // 4. Invisible Entropy Control: Collapsed "Running in background (N)" band
             if !layout.runningItems.isEmpty {
                 let runningCount = max(layout.runningItems.count, snapshot.runningWorkCount)
-                let bandH: Float = 36
+                let bandH: Float = compact ? 44 : 36
                 let bandY = drawY(cursorY)
                 if bandY + bandH >= viewportMinY && bandY <= viewportMaxY {
                     let bandRect = CGRect(x: CGFloat(x), y: CGFloat(bandY), width: CGFloat(width), height: CGFloat(bandH))
@@ -302,23 +334,25 @@ public enum WorkSurfaceView {
                     let chevron = state.collapseRunningWork ? "▸" : "▾"
                     ctx.drawLine(
                         chevron,
-                        x: x + 12, y: bandY + 9.5,
+                        x: x + 12, y: bandY + (bandH - 15.6) * 0.5,
                         role: .medium, sizePt: 13.0,
                         color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx
                     )
+                    let bandFontPt: CGFloat = compact ? 13.0 : 12.2
                     let bandTitle = "Running in background (\(runningCount))"
                     ctx.drawLine(
                         bandTitle,
-                        x: x + 28, y: bandY + 10.0,
-                        role: .medium, sizePt: 12.2,
+                        x: x + 28, y: bandY + (bandH - Float(bandFontPt) * 1.2) * 0.5,
+                        role: .medium, sizePt: bandFontPt,
                         color: pal.textSecondary, opacity: alpha * 0.92, clipPx: clipPx
                     )
                     let toggleHint = state.collapseRunningWork ? "Show" : "Hide"
-                    let hintW = Float(atlas.measureWidth(text: toggleHint, role: .medium, sizePt: 11.2))
+                    let hintFontPt: CGFloat = compact ? 12.0 : 11.2
+                    let hintW = Float(atlas.measureWidth(text: toggleHint, role: .medium, sizePt: hintFontPt))
                     ctx.drawLine(
                         toggleHint,
-                        x: x + width - 14 - hintW, y: bandY + 10.8,
-                        role: .medium, sizePt: 11.2,
+                        x: x + width - 14 - hintW, y: bandY + (bandH - Float(hintFontPt) * 1.2) * 0.5,
+                        role: .medium, sizePt: hintFontPt,
                         color: pal.textMuted, opacity: alpha * 0.78, clipPx: clipPx
                     )
                     appendHit(
@@ -337,6 +371,8 @@ public enum WorkSurfaceView {
                             state: state,
                             item: item,
                             showProjectTag: showProjectTag,
+                            referenceNowMs: referenceNowMs,
+                            isCompactPhone: compact,
                             x: x,
                             contentCursorY: cursorY,
                             y: drawY(cursorY),
@@ -362,6 +398,8 @@ public enum WorkSurfaceView {
                     count: layout.doneItems.count,
                     items: layout.doneItems,
                     showProjectTag: showProjectTag,
+                    referenceNowMs: referenceNowMs,
+                    isCompactPhone: compact,
                     x: x,
                     contentCursorY: cursorY,
                     y: drawY(cursorY),
@@ -383,6 +421,7 @@ public enum WorkSurfaceView {
                 ctx: ctx,
                 state: state,
                 sessions: snapshot.unlinkedActiveSessions,
+                isCompactPhone: compact,
                 x: x,
                 y: drawY(cursorY),
                 width: width,
@@ -410,10 +449,11 @@ public enum WorkSurfaceView {
         alpha: Float,
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
-        canHit: Bool
+        canHit: Bool,
+        isCompactPhone: Bool
     ) -> Float {
         let pal = ctx.pal
-        let wellH: Float = 36
+        let wellH: Float = isCompactPhone ? 44 : 36
         let trimmed = state.workQuickCaptureText.trimmingCharacters(in: .whitespacesAndNewlines)
         let showOptions = state.workQuickCaptureFocused || !trimmed.isEmpty
 
@@ -436,7 +476,7 @@ public enum WorkSurfaceView {
             ctx: ctx,
             x: x, y: y, w: width, h: wellH,
             focused: state.workQuickCaptureFocused,
-            radius: 10,
+            radius: isCompactPhone ? 12 : 10,
             clipPx: clipPx
         )
         if !state.workQuickCaptureFocused, state.hoverPointPt.map({ wellRect.contains($0) }) == true {
@@ -447,31 +487,34 @@ public enum WorkSurfaceView {
             )
             ctx.addSolidRect(
                 x: x, y: y, w: width, h: wellH,
-                radius: 10, fill: hoverFill,
+                radius: isCompactPhone ? 12 : 10, fill: hoverFill,
                 border: .zero, borderWidth: 0,
                 opacity: alpha, clipPx: clipPx
             )
         }
 
         // Leading subtle '+' glyph
+        let plusSize: CGFloat = isCompactPhone ? 15.5 : 14.0
         ctx.drawLine(
             "+",
-            x: x + 12, y: y + (wellH - 16.0) * 0.5,
-            role: .medium, sizePt: 14.0,
+            x: x + (isCompactPhone ? 14 : 12), y: y + (wellH - Float(plusSize) * 1.15) * 0.5,
+            role: .medium, sizePt: plusSize,
             color: state.workQuickCaptureFocused ? pal.textSecondary : pal.textMuted,
             opacity: alpha * 0.86, clipPx: clipPx
         )
 
-        // Optional inline right-aligned Add CTA when text is present
-        let addBtnW: Float = showOptions ? 56 : 0
+        // Optional inline right-aligned Add CTA when focused/typing
+        let addBtnW: Float = showOptions ? (isCompactPhone ? 64 : 56) : 0
         let rightReserve: Float = showOptions ? (addBtnW + 14) : 12
-        let textX = x + 30
+        let textX = x + (isCompactPhone ? 34 : 30)
         let textW = max(60, width - (textX - x) - rightReserve)
+        let inputFontPt: CGFloat = isCompactPhone ? 14.0 : 12.8
+        let inputLineH: Float = isCompactPhone ? 18.0 : 16.0
         let textRect = CGRect(
             x: CGFloat(textX),
-            y: CGFloat(y + 9),
+            y: CGFloat(y + (wellH - inputLineH) * 0.5),
             width: CGFloat(textW),
-            height: CGFloat(max(16, wellH - 18))
+            height: CGFloat(inputLineH)
         )
 
         let sr = TextEditorRenderer.renderSingleLine(
@@ -486,7 +529,7 @@ public enum WorkSurfaceView {
             focused: state.workQuickCaptureFocused,
             caretBlinkVisible: state.caretBlinkVisible,
             role: .regular,
-            fontSizePt: 12.8,
+            fontSizePt: inputFontPt,
             outerClipPx: clipPx
         )
 
@@ -501,8 +544,8 @@ public enum WorkSurfaceView {
                 textRectPt: textRect,
                 caretRectPt: sr.caretRectPt,
                 role: .regular,
-                fontSizePt: 12.8,
-                lineHeightPt: 16.0,
+                fontSizePt: inputFontPt,
+                lineHeightPt: inputLineH,
                 isMultiline: false,
                 scrollX: sr.clampedScrollX,
                 scrollY: 0
@@ -530,59 +573,75 @@ public enum WorkSurfaceView {
         if showOptions {
             let canSubmit = !trimmed.isEmpty && !exceedsUTF16Limit && !state.workQuickCaptureSubmitting
             let addLabel = state.workQuickCaptureSubmitting ? "…" : "Add"
+            let addVisualH: Float = isCompactPhone ? 34 : (wellH - 10)
+            let addVisualY = y + (wellH - addVisualH) * 0.5
             let addRect = UIPrimitives.drawPrimaryButton(
                 ctx: ctx,
                 label: addLabel,
-                x: x + width - addBtnW - 6,
-                y: y + 5,
+                x: x + width - addBtnW - 5,
+                y: addVisualY,
                 w: addBtnW,
-                h: wellH - 10,
+                h: addVisualH,
                 enabled: canSubmit,
                 opacity: alpha,
                 clipPx: clipPx
             )
-            appendHit(addRect, action: .workSurfaceAction(.submitQuickCapture), label: "Add work item", isEnabled: canSubmit)
+            let addHitRect = isCompactPhone
+                ? CGRect(x: addRect.minX - 2, y: CGFloat(y), width: addRect.width + 7, height: CGFloat(wellH))
+                : addRect
+            appendHit(addHitRect, action: .workSurfaceAction(.submitQuickCapture), label: "Add work item", isEnabled: canSubmit)
 
             // Quiet option pills directly underneath when focused/typing: `Run as Goal` + `Worktree`
-            let pillsY = y + wellH + 8
+            let chipH: Float = isCompactPhone ? 32 : 24
+            let chipRowH: Float = isCompactPhone ? 44 : 24
+            let pillsRowY = y + wellH + 8
+            let pillsVisualY = pillsRowY + (chipRowH - chipH) * 0.5
             var px = x
             let goalChip = UIPrimitives.drawQuietChip(
                 ctx: ctx,
                 label: "Run as Goal",
                 x: px,
-                y: pillsY,
-                maxW: min(140, width * 0.5),
+                y: pillsVisualY,
+                maxW: min(isCompactPhone ? 160 : 140, width * 0.52),
                 selected: state.workQuickCaptureStartGoal,
                 amberAccent: false,
+                h: chipH,
                 clipPx: clipPx
             )
+            let goalHit = isCompactPhone
+                ? CGRect(x: goalChip.minX, y: CGFloat(pillsRowY), width: max(44, goalChip.width), height: CGFloat(chipRowH))
+                : goalChip
             appendHit(
-                goalChip,
+                goalHit,
                 action: .workSurfaceAction(.toggleQuickCaptureStartGoal),
                 label: "Run as Goal",
                 semantics: .switchToggle(isOn: state.workQuickCaptureStartGoal),
                 isEnabled: !state.workQuickCaptureSubmitting
             )
-            px += Float(goalChip.width) + 6
+            px += Float(goalChip.width) + (isCompactPhone ? 10 : 6)
 
             let wtChip = UIPrimitives.drawQuietChip(
                 ctx: ctx,
                 label: "Worktree",
                 x: px,
-                y: pillsY,
-                maxW: min(110, max(48, (x + width) - px)),
+                y: pillsVisualY,
+                maxW: min(isCompactPhone ? 130 : 110, max(56, (x + width) - px)),
                 selected: state.workQuickCaptureCreateWorktree,
                 amberAccent: false,
+                h: chipH,
                 clipPx: clipPx
             )
+            let wtHit = isCompactPhone
+                ? CGRect(x: wtChip.minX, y: CGFloat(pillsRowY), width: max(44, wtChip.width), height: CGFloat(chipRowH))
+                : wtChip
             appendHit(
-                wtChip,
+                wtHit,
                 action: .workSurfaceAction(.toggleQuickCaptureWorktree),
                 label: "Isolated Worktree",
                 semantics: .switchToggle(isOn: state.workQuickCaptureCreateWorktree),
                 isEnabled: !state.workQuickCaptureSubmitting
             )
-            totalH = wellH + 8 + 24
+            totalH = wellH + 8 + chipRowH
         }
 
         if let errText = inlineError {
@@ -605,6 +664,8 @@ public enum WorkSurfaceView {
         count: Int,
         items: [FlowWorkItemModel],
         showProjectTag: Bool,
+        referenceNowMs: Double,
+        isCompactPhone: Bool,
         x: Float,
         contentCursorY: Float,
         y: Float,
@@ -657,6 +718,8 @@ public enum WorkSurfaceView {
                 state: state,
                 item: item,
                 showProjectTag: showProjectTag,
+                referenceNowMs: referenceNowMs,
+                isCompactPhone: isCompactPhone,
                 x: x,
                 contentCursorY: localContentY,
                 y: cy,
@@ -680,6 +743,8 @@ public enum WorkSurfaceView {
         state: WorkspaceState,
         item: FlowWorkItemModel,
         showProjectTag: Bool,
+        referenceNowMs: Double,
+        isCompactPhone: Bool,
         x: Float,
         contentCursorY: Float,
         y: Float,
@@ -699,6 +764,8 @@ public enum WorkSurfaceView {
             item: item,
             isSubItem: false,
             showProjectTag: showProjectTag,
+            referenceNowMs: referenceNowMs,
+            isCompactPhone: isCompactPhone,
             x: x,
             contentCursorY: localContentY,
             y: cy,
@@ -715,7 +782,7 @@ public enum WorkSurfaceView {
 
         if !item.subItems.isEmpty {
             let guideStartY = cy + 2
-            let subIndent: Float = 24
+            let subIndent: Float = isCompactPhone ? 20 : 24
             for sub in item.subItems {
                 let subH = renderSingleWorkRow(
                     ctx: ctx,
@@ -723,6 +790,8 @@ public enum WorkSurfaceView {
                     item: sub,
                     isSubItem: true,
                     showProjectTag: false,
+                    referenceNowMs: referenceNowMs,
+                    isCompactPhone: isCompactPhone,
                     x: x + subIndent,
                     contentCursorY: localContentY,
                     y: cy,
@@ -740,7 +809,7 @@ public enum WorkSurfaceView {
             let guideH = max(0, cy - guideStartY - 6)
             if guideH > 4 && guideStartY + guideH >= viewportMinY && guideStartY <= viewportMaxY {
                 ctx.addSolidRect(
-                    x: x + 15.5,
+                    x: x + (isCompactPhone ? 13.5 : 15.5),
                     y: guideStartY,
                     w: 0.5,
                     h: guideH,
@@ -761,6 +830,8 @@ public enum WorkSurfaceView {
         item: FlowWorkItemModel,
         isSubItem: Bool,
         showProjectTag: Bool,
+        referenceNowMs: Double,
+        isCompactPhone: Bool,
         x: Float,
         contentCursorY: Float,
         y: Float,
@@ -772,7 +843,7 @@ public enum WorkSurfaceView {
         hitClipRect: CGRect,
         canHit: Bool
     ) -> Float {
-        let rowH: Float = isSubItem ? 34 : 42
+        let rowH: Float = isCompactPhone ? (isSubItem ? 52 : 58) : (isSubItem ? 34 : 42)
         // Record exact content-space Y span BEFORE viewport culling so J/K auto-reveal scrolls cleanly to offscreen rows
         state.workRowFramesById[item.id] = (minY: contentCursorY, maxY: contentCursorY + rowH)
         // Strict viewport culling BEFORE any text shaping, truncation, or glyph emission!
@@ -784,7 +855,7 @@ public enum WorkSurfaceView {
         let atlas = ctx.atlas
         let rowRect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(rowH))
         let isSelected = (state.selectedWorkId == item.id)
-        let isHovered = state.hoverPointPt.map { rowRect.contains($0) } ?? false
+        let isHovered = !isCompactPhone && (state.hoverPointPt.map { rowRect.contains($0) } ?? false)
 
         func appendHit(_ rect: CGRect, action: HitAction, label: String) {
             guard canHit else { return }
@@ -796,28 +867,174 @@ public enum WorkSurfaceView {
         // Open-canvas borderless flat tonal selection / hover highlight (`borderWidth: 0`)
         if isSelected || isHovered {
             let fill = isSelected
-                ? mixColor(SIMD4<Float>(1, 1, 1, 0.082), SIMD4<Float>(0.07, 0.07, 0.08, 0.072), pal.light)
+                ? mixColor(SIMD4<Float>(1, 1, 1, isCompactPhone ? 0.068 : 0.082), SIMD4<Float>(0.07, 0.07, 0.08, isCompactPhone ? 0.058 : 0.072), pal.light)
                 : mixColor(SIMD4<Float>(1, 1, 1, 0.042), SIMD4<Float>(0.07, 0.07, 0.08, 0.036), pal.light)
             ctx.addSolidRect(
                 x: x, y: y + 1, w: width, h: max(4, rowH - 2),
-                radius: 9, fill: fill,
+                radius: isCompactPhone ? 11 : 9, fill: fill,
                 border: .zero, borderWidth: 0,
                 opacity: alpha, clipPx: clipPx
             )
         }
 
-        // Row click opens Proof-First WorkDetailView (registered before optional proof-signal peek so signal wins if clicked directly)
+        // Row click/tap opens Proof-First WorkDetailView
         appendHit(rowRect, action: .workSurfaceAction(.openWorkDetail(item.id)), label: item.title)
 
         // Status glyph (`○` / `◐` / `●` amber / `◎` / `✓`)
         let glyphSpec = statusGlyph(for: item)
-        let glyphSize: CGFloat = isSubItem ? 11.8 : 13.0
         let glyphColor: SIMD4<Float> = {
             if glyphSpec.isAmber { return pal.warnAmber }
             if glyphSpec.isVerifiedGreen { return pal.goodGreen }
             if glyphSpec.isMuted { return pal.textMuted }
             return pal.textSecondary
         }()
+        let signalText = trailingSignal(for: item)
+        let rawTitle = item.title.isEmpty ? "Untitled work" : item.title
+        let isDone = WorkspaceState.isTerminalWorkItem(item)
+
+        if isCompactPhone {
+            // Touch-first compact phone row (`>= 52pt`, ZERO trailing buttons, ZERO overlapping peek targets):
+            // Left status glyph + 2-line scannable title & single-line metadata/signal + subtle right chevron `›`.
+            let glyphSize: CGFloat = isSubItem ? 12.6 : 13.8
+            let titleFontPt: CGFloat = isSubItem ? 13.2 : 14.0
+            let metaFontPt: CGFloat = isSubItem ? 11.2 : 11.8
+            let titleY = y + (isSubItem ? 8.5 : 10.0)
+            let metaY = titleY + Float(titleFontPt) * 1.34
+            let titleX = x + (isSubItem ? 30 : 32)
+            let chevronReserve: Float = 26
+            let maxContentW = max(60, width - (titleX - x) - chevronReserve)
+
+            ctx.drawLine(
+                glyphSpec.glyph,
+                x: x + 10,
+                y: titleY + (Float(titleFontPt) - Float(glyphSize)) * 0.5,
+                role: .medium,
+                sizePt: glyphSize,
+                color: glyphColor,
+                opacity: alpha * (glyphSpec.isAmber || glyphSpec.isVerifiedGreen ? 0.96 : 0.88),
+                clipPx: clipPx
+            )
+
+            let titleRole: FontRole = isSubItem ? .regular : (isSelected ? .semibold : .medium)
+            let fittedTitle = atlas.truncateSingleLine(
+                text: rawTitle,
+                role: titleRole,
+                sizePt: titleFontPt,
+                maxWidthPt: CGFloat(maxContentW)
+            )
+            ctx.drawLine(
+                fittedTitle,
+                x: titleX,
+                y: titleY,
+                role: titleRole,
+                sizePt: titleFontPt,
+                color: isDone ? pal.textMuted : pal.textPrimary,
+                opacity: alpha * (isDone ? 0.82 : 0.96),
+                clipPx: clipPx
+            )
+
+            // Single-line scannable metadata: [semantic signal] · [project] · [relative time]
+            var mutedParts: [String] = []
+            if showProjectTag && !isSubItem && !item.projectName.isEmpty {
+                mutedParts.append(item.projectName)
+            }
+            if let rel = formatCompactRelativeTime(updatedAtMs: item.updatedAt, referenceNowMs: referenceNowMs) {
+                mutedParts.append(rel)
+            }
+
+            if let sig = signalText {
+                let sigColor: SIMD4<Float> = {
+                    if glyphSpec.isAmber && (sig == "Waiting" || sig == "Blocked") {
+                        return mixColor(SIMD4<Float>(0.98, 0.76, 0.42, 0.96), pal.warnAmber, pal.light)
+                    }
+                    if sig == "Verified" {
+                        return mixColor(SIMD4<Float>(0.42, 0.88, 0.64, 0.94), pal.goodGreen, pal.light)
+                    }
+                    return pal.textSecondary
+                }()
+                let fitSig = atlas.truncateSingleLine(text: sig, role: .medium, sizePt: metaFontPt, maxWidthPt: CGFloat(maxContentW))
+                let sigW = Float(atlas.measureWidth(text: fitSig, role: .medium, sizePt: metaFontPt))
+                ctx.drawLine(
+                    fitSig,
+                    x: titleX,
+                    y: metaY,
+                    role: .medium,
+                    sizePt: metaFontPt,
+                    color: sigColor,
+                    opacity: alpha * 0.92,
+                    clipPx: clipPx
+                )
+                if !mutedParts.isEmpty {
+                    let restText = " · " + mutedParts.joined(separator: " · ")
+                    let remW = maxContentW - sigW
+                    if remW > 24 {
+                        let fitRest = atlas.truncateSingleLine(text: restText, role: .regular, sizePt: metaFontPt, maxWidthPt: CGFloat(remW))
+                        ctx.drawLine(
+                            fitRest,
+                            x: titleX + sigW,
+                            y: metaY,
+                            role: .regular,
+                            sizePt: metaFontPt,
+                            color: pal.textMuted,
+                            opacity: alpha * 0.80,
+                            clipPx: clipPx
+                        )
+                    }
+                }
+            } else if !mutedParts.isEmpty {
+                let metaStr = mutedParts.joined(separator: " · ")
+                let fitMeta = atlas.truncateSingleLine(text: metaStr, role: .regular, sizePt: metaFontPt, maxWidthPt: CGFloat(maxContentW))
+                ctx.drawLine(
+                    fitMeta,
+                    x: titleX,
+                    y: metaY,
+                    role: .regular,
+                    sizePt: metaFontPt,
+                    color: pal.textMuted,
+                    opacity: alpha * 0.80,
+                    clipPx: clipPx
+                )
+            }
+
+            // Quiet trailing disclosure chevron (`›`) — zero buttons!
+            let chevSize: CGFloat = 15.0
+            let chevW = Float(atlas.measureWidth(text: "›", role: .medium, sizePt: chevSize))
+            ctx.drawLine(
+                "›",
+                x: x + width - 10 - chevW,
+                y: y + (rowH - Float(chevSize) * 1.2) * 0.5,
+                role: .medium,
+                sizePt: chevSize,
+                color: pal.textMuted,
+                opacity: alpha * 0.52,
+                clipPx: clipPx
+            )
+
+            // Whisper inset hairline separating rows softly on compact phone (omitted on selected rounded pill)
+            if !isSelected {
+                ctx.addSolidRect(
+                    x: titleX,
+                    y: y + rowH - 0.5,
+                    w: max(0, width - (titleX - x) - 8),
+                    h: 0.5,
+                    radius: 0,
+                    fill: pal.hairlineColor,
+                    opacity: alpha * 0.42,
+                    clipPx: clipPx
+                )
+            }
+
+            ctx.addAXStaticText(
+                id: "work:row:\(item.id)",
+                region: .slot,
+                text: signalText.map { "\(rawTitle) — \($0)" } ?? rawTitle,
+                rectPt: CGRect(x: CGFloat(titleX), y: CGFloat(y + 4), width: CGFloat(maxContentW), height: CGFloat(rowH - 8))
+            )
+            return rowH
+        }
+
+        // Desktop / wide canvas single-line status row
+        let glyphSize: CGFloat = isSubItem ? 11.8 : 13.0
         ctx.drawLine(
             glyphSpec.glyph,
             x: x + 10,
@@ -830,7 +1047,6 @@ public enum WorkSurfaceView {
         )
 
         // ONE quiet trailing monochrome signal (right-aligned, zero button chrome!)
-        let signalText = trailingSignal(for: item)
         let signalFontPt: CGFloat = isSubItem ? 10.8 : 11.4
         var rightReserve: Float = 12
         if let sig = signalText {
@@ -872,7 +1088,6 @@ public enum WorkSurfaceView {
         // Crisp title + subtle inline project tag (when grouped by Status)
         let titleX = x + (isSubItem ? 28 : 30)
         let titleFontPt: CGFloat = isSubItem ? 12.2 : 13.0
-        let isDone = WorkspaceState.isTerminalWorkItem(item)
         let titleRole: FontRole = isSubItem ? .regular : (isSelected ? .semibold : .medium)
         let projTag: String? = (showProjectTag && !isSubItem && !item.projectName.isEmpty) ? item.projectName : nil
         let projFontPt: CGFloat = 11.2
@@ -880,7 +1095,6 @@ public enum WorkSurfaceView {
         let availForTitleAndProj = max(48, width - (titleX - x) - rightReserve)
         let shouldDrawProj = (projTag != nil && availForTitleAndProj > projW + 120)
         let titleMaxW = CGFloat(max(44, availForTitleAndProj - (shouldDrawProj ? projW : 0)))
-        let rawTitle = item.title.isEmpty ? "Untitled work" : item.title
         let fittedTitle = atlas.truncateSingleLine(text: rawTitle, role: titleRole, sizePt: titleFontPt, maxWidthPt: titleMaxW)
         let fittedTitleW = Float(atlas.measureWidth(text: fittedTitle, role: titleRole, sizePt: titleFontPt))
         let titleY = y + (rowH - Float(titleFontPt) * 1.2) * 0.5
@@ -925,6 +1139,7 @@ public enum WorkSurfaceView {
         ctx: RenderContext,
         state: WorkspaceState,
         sessions: [FlowUnlinkedSessionModel],
+        isCompactPhone: Bool,
         x: Float,
         y: Float,
         width: Float,
@@ -953,7 +1168,7 @@ public enum WorkSurfaceView {
             ))
         }
 
-        let bandH: Float = 36
+        let bandH: Float = isCompactPhone ? 44 : 36
         if cy + bandH >= viewportMinY && cy <= viewportMaxY {
             let bandRect = CGRect(x: CGFloat(x), y: CGFloat(cy), width: CGFloat(width), height: CGFloat(bandH))
             let hovered = state.hoverPointPt.map { bandRect.contains($0) } ?? false
@@ -971,23 +1186,25 @@ public enum WorkSurfaceView {
             let chevron = state.workUnlinkedSessionsExpanded ? "▾" : "▸"
             ctx.drawLine(
                 chevron,
-                x: x + 12, y: cy + 9.5,
+                x: x + 12, y: cy + (bandH - 15.6) * 0.5,
                 role: .medium, sizePt: 13.0,
                 color: pal.textMuted, opacity: alpha * 0.90, clipPx: clipPx
             )
+            let bandFontPt: CGFloat = isCompactPhone ? 13.0 : 12.2
             let title = "Other active sessions (\(sessions.count))"
             ctx.drawLine(
                 title,
-                x: x + 28, y: cy + 10.0,
-                role: .medium, sizePt: 12.2,
+                x: x + 28, y: cy + (bandH - Float(bandFontPt) * 1.2) * 0.5,
+                role: .medium, sizePt: bandFontPt,
                 color: pal.textSecondary, opacity: alpha * 0.90, clipPx: clipPx
             )
             let unlinkedHint = state.workUnlinkedSessionsExpanded ? "Hide" : "Show"
-            let unlinkedHintW = Float(atlas.measureWidth(text: unlinkedHint, role: .medium, sizePt: 11.2))
+            let hintFontPt: CGFloat = isCompactPhone ? 12.0 : 11.2
+            let unlinkedHintW = Float(atlas.measureWidth(text: unlinkedHint, role: .medium, sizePt: hintFontPt))
             ctx.drawLine(
                 unlinkedHint,
-                x: x + width - 14 - unlinkedHintW, y: cy + 10.8,
-                role: .medium, sizePt: 11.2,
+                x: x + width - 14 - unlinkedHintW, y: cy + (bandH - Float(hintFontPt) * 1.2) * 0.5,
+                role: .medium, sizePt: hintFontPt,
                 color: pal.textMuted, opacity: alpha * 0.82, clipPx: clipPx
             )
             appendHit(
@@ -1000,16 +1217,72 @@ public enum WorkSurfaceView {
         cy += bandH + 6
 
         if state.workUnlinkedSessionsExpanded {
-            let rowH: Float = 46
             for sess in sessions {
                 let errMsg = state.workErrorsById[sess.sessionId]
+                let busy = state.workActionInFlightIds.contains(sess.sessionId)
+                let promoteLabel = busy ? "Promoting…" : "Promote to Work"
+
+                if isCompactPhone {
+                    let effRowH: Float = (errMsg != nil) ? 116 : 98
+                    if cy + effRowH < viewportMinY || cy > viewportMaxY {
+                        cy += effRowH
+                        continue
+                    }
+                    let textX = x + 12
+                    let textMaxW = CGFloat(max(80, width - 24))
+                    let fitTitle = atlas.truncateSingleLine(
+                        text: sess.title.isEmpty ? "Session" : sess.title,
+                        role: .medium, sizePt: 13.5, maxWidthPt: textMaxW
+                    )
+                    ctx.drawLine(fitTitle, x: textX, y: cy + 8, role: .medium, sizePt: 13.5, color: pal.textPrimary, opacity: alpha * 0.94, clipPx: clipPx)
+                    let sub = sess.summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                        ? "\(sess.projectName) · \(sess.summary!)"
+                        : sess.projectName
+                    let fitSub = atlas.truncateSingleLine(text: sub, role: .regular, sizePt: 11.6, maxWidthPt: textMaxW)
+                    ctx.drawLine(fitSub, x: textX, y: cy + 28, role: .regular, sizePt: 11.6, color: pal.textMuted, opacity: alpha * 0.82, clipPx: clipPx)
+
+                    let btnRowY = cy + 48
+                    let btnVisualH: Float = 36
+                    let btnVisualY = btnRowY + (44 - btnVisualH) * 0.5
+                    let promoteW = min(width - 96, max(126, Float(atlas.measureWidth(text: promoteLabel, role: .medium, sizePt: 12.2)) + 24))
+                    let openW: Float = 68
+                    let pRect = UIPrimitives.drawQuietButton(
+                        ctx: ctx, label: promoteLabel,
+                        x: textX, y: btnVisualY, w: promoteW, h: btnVisualH,
+                        tone: .neutral, enabled: !busy, opacity: alpha, fontSizePt: 12.2, clipPx: clipPx
+                    )
+                    appendHit(
+                        CGRect(x: pRect.minX, y: CGFloat(btnRowY), width: pRect.width, height: 44),
+                        action: .workSurfaceAction(.promoteUnlinkedSession(sessionId: sess.sessionId, title: sess.title)),
+                        label: "Promote \(sess.title) to Work",
+                        isEnabled: !busy
+                    )
+                    let oRect = UIPrimitives.drawQuietButton(
+                        ctx: ctx, label: "Open",
+                        x: textX + promoteW + 10, y: btnVisualY, w: openW, h: btnVisualH,
+                        tone: .subtle, opacity: alpha, fontSizePt: 12.2, clipPx: clipPx
+                    )
+                    appendHit(
+                        CGRect(x: oRect.minX, y: CGFloat(btnRowY), width: oRect.width, height: 44),
+                        action: .selectSession(sess.sessionId),
+                        label: "Open \(sess.title)"
+                    )
+
+                    if let errMsg {
+                        let errInk = mixColor(SIMD4<Float>(0.98, 0.54, 0.56, 0.96), pal.badRose, pal.light)
+                        let fitErr = atlas.truncateSingleLine(text: errMsg, role: .medium, sizePt: 11.0, maxWidthPt: textMaxW)
+                        ctx.drawLine(fitErr, x: textX, y: cy + 94, role: .medium, sizePt: 11.0, color: errInk, opacity: alpha * 0.95, clipPx: clipPx)
+                    }
+                    cy += effRowH
+                    continue
+                }
+
+                let rowH: Float = 46
                 let effRowH: Float = (errMsg != nil) ? 62 : rowH
                 if cy + effRowH < viewportMinY || cy > viewportMaxY {
                     cy += effRowH
                     continue
                 }
-                let busy = state.workActionInFlightIds.contains(sess.sessionId)
-                let promoteLabel = busy ? "Promoting…" : "Promote to Work"
                 let promoteW = max(106, Float(atlas.measureWidth(text: promoteLabel, role: .medium, sizePt: 11.5)) + 18)
                 let openW: Float = 52
                 let actionsW = promoteW + 6 + openW

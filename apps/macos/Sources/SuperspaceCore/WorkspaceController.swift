@@ -491,6 +491,9 @@ public final class WorkspaceController {
                   !state.workQuickCaptureSubmitting else { return }
             setFocus(.none, preserveKeyboardFocus: fromKeyboard, keepFindBarOpen: true)
             state.workQuickCaptureFocused = true
+            if state.isCompactPhoneLayout || !state.supportsLocalDesktopPreviews {
+                revealQuickCaptureInViewport()
+            }
             hostDelegate?.makeWorkspaceFirstResponder()
         }
         state.keyboardFocusTarget = fromKeyboard ? .secondaryTextField(id) : nil
@@ -2254,6 +2257,10 @@ public final class WorkspaceController {
 
         case .focusSlot(let idx):
             pauseFollowIfUserNavigated(reason: "focusSlot")
+            if state.workQuickCaptureFocused {
+                state.workQuickCaptureFocused = false
+                state.markDirty()
+            }
             if idx >= 0 && idx < state.companionSlots.count {
                 state.activeFullscreenSlotIndex = idx
                 state.markDirty()
@@ -3499,7 +3506,10 @@ public final class WorkspaceController {
             handleWorkSurfaceAction(workAction)
 
         case .artifactArea:
-            break
+            if state.workQuickCaptureFocused {
+                state.workQuickCaptureFocused = false
+                state.markDirty()
+            }
         }
     }
 
@@ -3678,6 +3688,9 @@ public final class WorkspaceController {
             guard !state.workDetailLandingInFlight,
                   !isWorkMutationBlocked(targetId: workId),
                   state.workDetailFinishPreviewWorkId == workId,
+                  let boundSid = state.workDetailFinishPreviewSessionId,
+                  !boundSid.isEmpty,
+                  boundSid == sessionId,
                   let preview = state.workDetailFinishPreview,
                   preview.canFastForward,
                   let baseBranch = preview.baseBranch,
@@ -3696,7 +3709,7 @@ public final class WorkspaceController {
             state.markDirty()
             Task {
                 let res = await client.finishFastForward(
-                    sessionId: sessionId,
+                    sessionId: boundSid,
                     expectedBaseBranch: baseBranch,
                     expectedBaseOid: baseOid,
                     expectedSourceOid: sourceOid,
@@ -3716,14 +3729,18 @@ public final class WorkspaceController {
                         ctrl.state.workDetailFinishConfirmOpen = false
                         ctrl.state.workDetailFinishPreview = nil
                         ctrl.state.workDetailFinishPreviewWorkId = nil
+                        ctrl.state.workDetailFinishPreviewSessionId = nil
                         ctrl.state.composerStatusNote = res.message
                         ctrl.state.composerStatusExpiry = ctrl.state.elapsedTime + 3.0
                     } else if res.statusCode == 409 {
                         // Invalidate stale OID preview immediately so stale OIDs cannot be resubmitted, and re-fetch fresh preview!
                         ctrl.state.workDetailFinishPreview = nil
+                        ctrl.state.workDetailFinishPreviewSessionId = nil
                         ctrl.state.workErrorsById[workId] = res.message
                         if ctrl.state.activeWorkDetailId == workId {
-                            ctrl.requestFinishPreview(workId: workId, sessionId: sessionId, preserveError: true)
+                            let freshSid = ctrl.state.effectiveFlowSnapshot
+                                .flatMap { ctrl.state.findWorkItem(id: workId, in: $0)?.sessionId } ?? boundSid
+                            ctrl.requestFinishPreview(workId: workId, sessionId: freshSid, preserveError: true)
                         }
                     } else {
                         ctrl.state.workErrorsById[workId] = res.message
@@ -3737,6 +3754,7 @@ public final class WorkspaceController {
             state.workDetailFinishConfirmOpen = false
             state.workDetailFinishLoading = false
             state.workDetailFinishPreview = nil
+            state.workDetailFinishPreviewSessionId = nil
             state.markDirty()
 
         case .toggleDetailExecutionHistory:
@@ -3808,6 +3826,7 @@ public final class WorkspaceController {
             state.workErrorsById.removeValue(forKey: workId)
         }
         state.workDetailFinishPreviewWorkId = workId
+        state.workDetailFinishPreviewSessionId = sessionId
         state.workDetailFinishConfirmOpen = true
         state.workDetailFinishPreview = nil
         guard let client else {
@@ -3832,7 +3851,9 @@ public final class WorkspaceController {
                     return
                 }
                 ctrl.state.workDetailFinishLoading = false
-                if ctrl.state.activeWorkDetailId == workId && ctrl.state.workDetailFinishConfirmOpen {
+                if ctrl.state.activeWorkDetailId == workId,
+                   ctrl.state.workDetailFinishConfirmOpen,
+                   ctrl.state.workDetailFinishPreviewSessionId == sessionId {
                     ctrl.state.workDetailFinishPreview = preview
                     if preview == nil {
                         ctrl.state.workErrorsById[workId] = "Couldn’t inspect worktree branch state."
@@ -3864,6 +3885,7 @@ public final class WorkspaceController {
         state.workDetailFinishConfirmOpen = false
         state.workDetailFinishPreview = nil
         state.workDetailFinishPreviewWorkId = nil
+        state.workDetailFinishPreviewSessionId = nil
         state.workDetailFinishLoading = false
         state.flowScrollSpring.snap(to: 0)
         state.flowScrollY = 0
@@ -3877,11 +3899,167 @@ public final class WorkspaceController {
         state.workDetailFinishConfirmOpen = false
         state.workDetailFinishPreview = nil
         state.workDetailFinishPreviewWorkId = nil
+        state.workDetailFinishPreviewSessionId = nil
         state.workDetailFinishLoading = false
         let restoredScroll = max(0, state.workDetailSavedScrollY)
         state.flowScrollSpring.snap(to: restoredScroll)
         state.flowScrollY = restoredScroll
         state.markDirty()
+    }
+
+    /// Scrolls the Flow/Work viewport to keep the Quick Capture bar and its option pills visible above
+    /// the software keyboard, accounting for any expanded Catch-Up Brief above Quick Capture.
+    public func revealQuickCaptureInViewport() {
+        guard state.companionSlots.contains(.flow),
+              state.flowDisplayMode == .work,
+              state.activeWorkDetailId == nil,
+              state.workQuickCaptureFocused else { return }
+        let maxScroll = max(0.0, state.flowMaxScrollY)
+        guard let frame = state.workQuickCaptureFrameY else {
+            if state.flowScrollY > 24 {
+                state.flowScrollY = 0
+                state.flowScrollSpring.animate(to: 0)
+                state.markDirty()
+            }
+            return
+        }
+        let vpH = max(100.0, Double(state.workViewportHeightPt))
+        let topPad: Double = 10.0
+        let bottomPad: Double = 14.0
+        let minY = Double(frame.minY)
+        let maxY = Double(frame.maxY)
+        let curY = state.flowScrollY
+
+        var targetY = curY
+        if maxY - curY > vpH - bottomPad {
+            // Quick Capture extends below the visible area (e.g. keyboard lifted or Brief expanded above it):
+            // bring its top cleanly into view near the top of the viewport so both input + option pills fit.
+            targetY = max(0.0, minY - topPad)
+        } else if minY - curY < topPad {
+            targetY = max(0.0, minY - topPad)
+        }
+        if maxScroll > 0 {
+            targetY = min(maxScroll, targetY)
+        }
+        if abs(targetY - curY) > 1.0 {
+            state.flowScrollY = targetY
+            state.flowScrollSpring.animate(to: targetY)
+            state.markDirty()
+        }
+    }
+
+    /// Explicit touch/edge-swipe navigation unwind for iOS & compact layouts:
+    /// unwinds Flow-owned peeked Proof -> Land confirmation -> WorkDetailView -> Work list cleanly,
+    /// even when focus moved into `.diffs` / `.surface` / `.fileViewer` / `.orchestration` during inspection.
+    @discardableResult
+    public func unwindWorkOrProofNavigation() -> Bool {
+        guard state.companionSlots.contains(.flow) else { return false }
+        switch state.focusTarget {
+        case .diffs, .webPreview, .swiftuiPreview, .terminal, .documentReviewNote:
+            setFocus(.none)
+        default:
+            break
+        }
+        if let peeked = state.flowPeekedSlotKind,
+           peeked != .flow,
+           state.companionSlots.contains(peeked) {
+            let hadWeb = state.hasWebSlotOpen
+            let hadAppWindow = (peeked == .appWindow)
+            state.companionSlots.removeAll { $0 == peeked }
+            state.flowPeekedSlotKind = nil
+            if let flowIdx = state.companionSlots.firstIndex(of: .flow) {
+                state.activeFullscreenSlotIndex = flowIdx
+            } else {
+                state.activeFullscreenSlotIndex = 0
+            }
+            if state.flowDisplayMode == .work && state.activeWorkDetailId == nil {
+                if let savedId = state.flowPeekSavedWorkId {
+                    state.selectedWorkId = savedId
+                    state.selectedFlowItemId = savedId
+                }
+                if let savedY = state.flowPeekSavedScrollY {
+                    let clamped = max(0, min(state.flowMaxScrollY > 0 ? state.flowMaxScrollY : savedY, savedY))
+                    state.flowScrollSpring.snap(to: clamped)
+                    state.flowScrollY = clamped
+                }
+            }
+            state.flowPeekSavedWorkId = nil
+            state.flowPeekSavedScrollY = nil
+            if hadAppWindow {
+                state.selectedAppWindowID = nil
+                state.capturedAppWindow = nil
+                state.onStopAppWindowCapture?()
+            }
+            if hadWeb != state.hasWebSlotOpen {
+                state.onWebContentChanged?()
+            }
+            hostDelegate?.syncOSRLifecycle()
+            hostDelegate?.syncTerminalLifecycle()
+            state.markDirty()
+            return true
+        }
+        if state.workDetailFinishConfirmOpen {
+            state.workLandPreviewRequestGen &+= 1
+            state.workDetailFinishConfirmOpen = false
+            state.workDetailFinishLoading = false
+            state.workDetailFinishPreview = nil
+            state.workDetailFinishPreviewSessionId = nil
+            state.markDirty()
+            return true
+        }
+        if state.activeWorkDetailId != nil {
+            closeWorkDetail()
+            return true
+        }
+        return false
+    }
+
+    /// Re-validates any open Land-to-Branch preview against the freshly applied Flow snapshot,
+    /// using the refreshed `workItem.sessionId` so a reassigned item never shows a stale session's preview.
+    public func refreshOpenLandPreviewFromCurrentSnapshot() {
+        guard state.workDetailFinishConfirmOpen,
+              !state.workDetailLandingInFlight,
+              let wid = state.activeWorkDetailId,
+              state.workDetailFinishPreviewWorkId == wid,
+              let snap = state.effectiveFlowSnapshot else { return }
+        guard let freshItem = state.findWorkItem(id: wid, in: snap),
+              freshItem.hasUnlandedWorktree == true,
+              let freshSid = freshItem.sessionId, !freshSid.isEmpty else {
+            state.workLandPreviewRequestGen &+= 1
+            state.workDetailFinishConfirmOpen = false
+            state.workDetailFinishLoading = false
+            state.workDetailFinishPreview = nil
+            state.workDetailFinishPreviewSessionId = nil
+            state.markDirty()
+            return
+        }
+        requestFinishPreview(workId: wid, sessionId: freshSid, preserveError: true)
+    }
+
+    /// Refreshes Flow + Work snapshot (which automatically chains `/api/work?includeDone=1` when
+    /// `workShowDone` is on) and then re-validates any open Land-to-Branch preview using the
+    /// refreshed item's `sessionId` under `hostGen` and `workLandPreviewRequestGen` guards.
+    public func refreshFlowAndWorkSnapshot() {
+        guard let client else { return }
+        let pinnedHostGen = client.currentHostSwitchGen
+        let pinnedPreviewGen = state.workLandPreviewRequestGen
+        let openLandWorkId: String? = state.workDetailFinishConfirmOpen ? state.workDetailFinishPreviewWorkId : nil
+        let controllerBox = WeakControllerBox(self)
+        Task {
+            let freshSnap = await client.fetchFlowSnapshot()
+            guard freshSnap != nil, let wid = openLandWorkId else { return }
+            DispatchQueue.main.async {
+                guard let ctrl = controllerBox.controller,
+                      client.currentHostSwitchGen == pinnedHostGen,
+                      ctrl.state.activeWorkDetailId == wid,
+                      ctrl.state.workDetailFinishConfirmOpen,
+                      !ctrl.state.workDetailLandingInFlight else { return }
+                // Allow refresh if preview gen is unchanged OR was invalidated by applyFlowSnapshot due to session reassignment
+                let sessionInvalidated = (ctrl.state.workDetailFinishPreviewSessionId == nil && ctrl.state.workDetailFinishPreview == nil)
+                guard ctrl.state.workLandPreviewRequestGen == pinnedPreviewGen || sessionInvalidated else { return }
+                ctrl.refreshOpenLandPreviewFromCurrentSnapshot()
+            }
+        }
     }
 
     /// Computes or reuses a stable per-draft idempotency `operationId` for Quick Capture retries.
@@ -5164,6 +5342,18 @@ public final class WorkspaceController {
             }
             return
         }
+        // On iOS / remote-only shells without local Xcode/CoreSimulator/Chromium engines,
+        // never push a broken blank local preview slot — surface a calm remote status note instead.
+        if !state.supportsLocalDesktopPreviews {
+            let resolvedArtKind = proof.artifactKind ?? proof.artifactId.flatMap { state.resolvedSpaceArtifact(id: $0)?.kind }
+            if WorkDetailView.isMacOnlyLiveProof(rawKind: proof.kind.rawValue, artifactKind: resolvedArtKind, proofRef: proof) {
+                let label = proof.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                state.composerStatusNote = label.isEmpty ? "Live preview is available on Mac" : "\(label) — available on Mac"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+                return
+            }
+        }
         // Save Work list selection & scroll position on initial entry into Space Peek so Esc restores both cleanly.
         if state.companionSlots.contains(.flow),
            state.flowDisplayMode == .work,
@@ -5200,21 +5390,48 @@ public final class WorkspaceController {
                    let demoArt = state.resolvedSpaceArtifact(id: aid) {
                     state.spaceArtifacts.append(demoArt)
                 }
-                state.selectedArtifactId = aid
-                state.artifactScrollSpring.snap(to: 0)
-                state.artifactScrollY = 0
-                let kind = proof.artifactKind ?? state.resolvedSpaceArtifact(id: aid)?.kind
+                let kind = (proof.artifactKind ?? state.resolvedSpaceArtifact(id: aid)?.kind)?.lowercased()
                 if kind == "visual" || kind == "preview" {
+                    state.selectedArtifactId = aid
+                    state.artifactScrollSpring.snap(to: 0)
+                    state.artifactScrollY = 0
                     openProofSlotBesideFlow(.web)
                 } else if kind == "swiftui" {
                     state.selectedSwiftUIArtifactId = aid
                     state.swiftuiPreviewMode = .artifact
                     openProofSlotBesideFlow(.swiftui)
-                } else {
+                } else if kind == "diff" {
+                    if !proof.sessionId.isEmpty {
+                        if proof.sessionId != activeSessionId {
+                            selectSessionInternal(proof.sessionId, dismissStandalonePostures: false)
+                        }
+                        openProofSlotBesideFlow(.diffs)
+                        client?.fetchChanges(sessionId: proof.sessionId)
+                    }
+                } else if kind == "surface" || kind == "document" || kind == "decision" {
+                    // Verify the exact target artifact exists locally before pushing `.surface` so
+                    // `WorkspaceState.selectedArtifact` can NEVER fall back to an unrelated document or decision!
+                    guard let localArt = state.spaceArtifacts.first(where: { $0.id == aid }),
+                          ["surface", "document", "decision"].contains(localArt.kind.lowercased()) else {
+                        let label = proof.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        state.composerStatusNote = label.isEmpty ? "Artifact is not loaded in this space" : "\(label) — not loaded in this space"
+                        state.composerStatusExpiry = state.elapsedTime + 2.6
+                        state.markDirty()
+                        return
+                    }
+                    state.selectedArtifactId = aid
+                    state.artifactScrollSpring.snap(to: 0)
+                    state.artifactScrollY = 0
                     openProofSlotBesideFlow(.surface)
+                } else {
+                    // Never route `.file` or non-native artifacts into `.surface`, which would fall back to an unrelated artifact!
+                    let label = proof.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    state.composerStatusNote = label.isEmpty ? "Artifact cannot be previewed inline" : "\(label) — preview unavailable inline"
+                    state.composerStatusExpiry = state.elapsedTime + 2.6
                 }
             } else {
-                openProofSlotBesideFlow(.surface)
+                state.composerStatusNote = "Artifact reference unavailable"
+                state.composerStatusExpiry = state.elapsedTime + 2.4
             }
         case .swiftui:
             if let aid = proof.artifactId, !aid.isEmpty {
@@ -6034,6 +6251,7 @@ public final class WorkspaceController {
                 state.workDetailFinishConfirmOpen = false
                 state.workDetailFinishLoading = false
                 state.workDetailFinishPreview = nil
+                state.workDetailFinishPreviewSessionId = nil
                 state.markDirty()
             } else if state.activeWorkDetailId != nil {
                 closeWorkDetail()
@@ -6239,6 +6457,22 @@ public final class WorkspaceController {
                 artifactId: proof.artifactId,
                 artifactKind: proof.artifactKind,
                 port: proof.port
+            )
+        case "swiftui":
+            return FlowProofRefModel(
+                kind: .swiftui,
+                label: proof.label.isEmpty ? "SwiftUI preview" : proof.label,
+                sessionId: sid,
+                artifactId: proof.artifactId,
+                artifactKind: proof.artifactKind ?? "swiftui"
+            )
+        case "simulator":
+            return FlowProofRefModel(
+                kind: .simulator,
+                label: proof.label.isEmpty ? "Simulator" : proof.label,
+                sessionId: sid,
+                artifactId: proof.artifactId,
+                artifactKind: proof.artifactKind
             )
         default:
             return nil

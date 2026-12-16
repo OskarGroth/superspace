@@ -3147,11 +3147,14 @@ public final class WorkspaceState: @unchecked Sendable {
     public var flowPeekSavedScrollY: Double? = nil
     /// Rendered Work row content-space Y spans (`workId -> (minY, maxY)`) and visible viewport height for J/K auto-reveal scrolling.
     public var workRowFramesById: [String: (minY: Float, maxY: Float)] = [:]
+    /// Rendered Quick Capture content-space Y span (`minY`, `maxY`) inside `WorkSurfaceView` for accurate keyboard reveal scrolling.
+    public var workQuickCaptureFrameY: (minY: Float, maxY: Float)? = nil
     public var workViewportHeightPt: Float = 0
     /// Execution History section inside `WorkDetailView` (collapsed by default).
     public var workDetailExecutionExpanded: Bool = false
     /// Guarded fast-forward worktree landing state inside `WorkDetailView`.
     public var workDetailFinishPreviewWorkId: String? = nil
+    public var workDetailFinishPreviewSessionId: String? = nil
     public var workDetailFinishPreview: FinishPreviewModel? = nil
     public var workDetailFinishConfirmOpen: Bool = false
     public var workDetailFinishLoading: Bool = false
@@ -3211,7 +3214,9 @@ public final class WorkspaceState: @unchecked Sendable {
         workDetailExecutionExpanded = false
         workLandPreviewRequestGen &+= 1
         workDetailFinishPreviewWorkId = nil
+        workDetailFinishPreviewSessionId = nil
         workDetailFinishPreview = nil
+        workQuickCaptureFrameY = nil
         workDetailFinishConfirmOpen = false
         workDetailFinishLoading = false
         workDetailLandingInFlight = false
@@ -3709,6 +3714,15 @@ public final class WorkspaceState: @unchecked Sendable {
     public var compactDrawerSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.88, initial: 0.0)
     /// Set to `true` by the iOS host shell so Pair Host offers native camera QR scanning.
     public var supportsQRScanner: Bool = false
+    /// True when running on macOS with local Xcode/CoreSimulator/Chromium preview engines;
+    /// `false` on iOS / remote-only shells so macOS-only live proofs render an honest calm remote fallback.
+    public var supportsLocalDesktopPreviews: Bool = {
+        #if os(iOS)
+        return false
+        #else
+        return true
+        #endif
+    }()
 
     public func setCompactDrawerOpen(_ open: Bool, immediate: Bool = false) {
         compactDrawerOpen = open
@@ -4018,6 +4032,7 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Benchmarks and explicit power-save modes can set this true to test/force 0Hz idle suspension.
     public var allowLivingBackdropIdleSuspend: Bool = false
     public var onNeedsDisplay: (() -> Void)?
+    public var onFlowSnapshotApplied: (() -> Void)?
     public var onWebContentChanged: (() -> Void)?
     public var onArtifactPresented: ((SpaceArtifact) -> Void)?
 
@@ -6909,11 +6924,26 @@ public final class WorkspaceState: @unchecked Sendable {
         } else {
             selectedWorkId = nextWorkIds.first
         }
-        if let detailId = activeWorkDetailId, findWorkItem(id: detailId, in: next) == nil {
-            activeWorkDetailId = nil
-            workDetailFinishConfirmOpen = false
-            workDetailFinishPreview = nil
-            workDetailFinishPreviewWorkId = nil
+        if let detailId = activeWorkDetailId {
+            if let freshDetail = findWorkItem(id: detailId, in: next) {
+                // Invalidate any cached Land-to-Branch preview if the work item's bound session changed!
+                if workDetailFinishPreviewWorkId == detailId,
+                   let boundSid = workDetailFinishPreviewSessionId,
+                   freshDetail.sessionId != boundSid {
+                    workLandPreviewRequestGen &+= 1
+                    workDetailFinishPreview = nil
+                    workDetailFinishPreviewSessionId = nil
+                    workDetailFinishLoading = false
+                }
+            } else {
+                activeWorkDetailId = nil
+                workLandPreviewRequestGen &+= 1
+                workDetailFinishConfirmOpen = false
+                workDetailFinishPreview = nil
+                workDetailFinishPreviewWorkId = nil
+                workDetailFinishPreviewSessionId = nil
+                workDetailFinishLoading = false
+            }
         }
 
         let nextDecisionIds = Set(next.decisions.map(\.id))
@@ -6956,6 +6986,7 @@ public final class WorkspaceState: @unchecked Sendable {
         if let prev = prevSnap, !prev.decisions.isEmpty, next.decisions.isEmpty {
             triggerDecisionZeroPulse()
         }
+        onFlowSnapshotApplied?()
         markDirty()
     }
 }

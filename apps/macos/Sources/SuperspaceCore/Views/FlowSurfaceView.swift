@@ -54,14 +54,15 @@ public enum FlowSurfaceView {
         let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
         ctx.addCloudRegion(x: leftX - 10, y: fy + topOffset - 4, w: contentW + 20, h: max(84, fh - topOffset - 12), radius: 28, opacity: cloudOpacity)
 
-        // Fixed calm header (`Flow` + borderless segmented switch `Focus | Overview` + desktop circular `×`)
-        let headerH: Float = 36
+        // Fixed calm header (`Flow` + borderless segmented switch `Focus | Work` + desktop circular `×`)
+        let isTouchFirst = isCompactPhone || !state.supportsLocalDesktopPreviews
+        let headerH: Float = isTouchFirst ? 44 : 36
         let headerY = fy + topOffset
         let canHit = (alpha > 0.5)
 
         ctx.drawLine(
             "Flow",
-            x: leftX, y: headerY + 6,
+            x: leftX, y: headerY + (headerH - 20.4) * 0.5,
             role: .semibold, sizePt: 17,
             color: pal.textPrimary, opacity: alpha, clipPx: clip
         )
@@ -108,12 +109,12 @@ public enum FlowSurfaceView {
         )
 
         // Borderless Apple segmented switch `Focus | Work`
-        let segW: Float = min(144, max(116, contentW - 96))
+        let segW: Float = min(isTouchFirst ? 156 : 144, max(124, contentW - 96))
         let segX = isCompactPhone
             ? max(leftX + 52, leftX + contentW - segW)
             : max(leftX + 52, closeX - segW - 10)
-        let segY = headerY + 3
-        let segH: Float = isCompactPhone ? 30 : 28
+        let segH: Float = isTouchFirst ? 32 : 28
+        let segY = headerY + (headerH - segH) * 0.5
         let segIndex = (state.flowDisplayMode == .focus) ? 0 : 1
         let segRects = UIPrimitives.drawSegmentedControl(
             ctx: ctx,
@@ -124,9 +125,14 @@ public enum FlowSurfaceView {
             clipPx: clip
         )
         if canHit && segRects.count == 2 {
-            let hitPadY: CGFloat = isCompactPhone ? -7 : 0
-            ctx.hitRegions.append(HitRegion(rectPt: segRects[0].insetBy(dx: 0, dy: hitPadY), action: .setFlowDisplayMode(.focus), accessibilityLabel: "Flow Focus mode", region: .slot, semantics: .tab(selected: segIndex == 0, groupId: "flow-mode")))
-            ctx.hitRegions.append(HitRegion(rectPt: segRects[1].insetBy(dx: 0, dy: hitPadY), action: .setFlowDisplayMode(.work), accessibilityLabel: "Flow Work mode", region: .slot, semantics: .tab(selected: segIndex == 1, groupId: "flow-mode")))
+            let focusHit = isTouchFirst
+                ? CGRect(x: segRects[0].minX, y: CGFloat(headerY), width: segRects[0].width, height: CGFloat(headerH))
+                : segRects[0]
+            let workHit = isTouchFirst
+                ? CGRect(x: segRects[1].minX, y: CGFloat(headerY), width: segRects[1].width, height: CGFloat(headerH))
+                : segRects[1]
+            ctx.hitRegions.append(HitRegion(rectPt: focusHit, action: .setFlowDisplayMode(.focus), accessibilityLabel: "Flow Focus mode", region: .slot, semantics: .tab(selected: segIndex == 0, groupId: "flow-mode")))
+            ctx.hitRegions.append(HitRegion(rectPt: workHit, action: .setFlowDisplayMode(.work), accessibilityLabel: "Flow Work mode", region: .slot, semantics: .tab(selected: segIndex == 1, groupId: "flow-mode")))
         }
 
         // Quiet borderless monochrome `Follow` toggle pill — shown ONLY in `Focus` mode so `Work` stays ultra-calm!
@@ -139,12 +145,15 @@ public enum FlowSurfaceView {
             let followTextW = Float(atlas.measureWidth(text: followLabel, role: followRole, sizePt: 11.5))
             let followDotSpace: Float = followOn ? 10.0 : 0.0
             let followW: Float = followTextW + followDotSpace + 20.0
-            let followH: Float = 26
+            let followH: Float = isCompactPhone ? 30 : 26
             followX = segX - followW - 8
-            let followY = headerY + 4
+            let followY = headerY + (headerH - followH) * 0.5
             if followX >= leftX + 48 {
                 followRenderedInHeader = true
                 let followRect = CGRect(x: CGFloat(followX), y: CGFloat(followY), width: CGFloat(followW), height: CGFloat(followH))
+                let followHitRect = isCompactPhone
+                    ? CGRect(x: CGFloat(followX), y: CGFloat(headerY), width: CGFloat(max(44, followW)), height: CGFloat(headerH))
+                    : followRect
                 let isHoveringFollow = state.hoverPointPt.map { followRect.contains($0) } ?? false
                 let followFill: SIMD4<Float> = followOn
                     ? mixColor(SIMD4<Float>(1, 1, 1, isHoveringFollow ? 0.19 : 0.15), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringFollow ? 0.15 : 0.115), pal.light)
@@ -166,7 +175,7 @@ public enum FlowSurfaceView {
                 }
                 ctx.drawLine(
                     followLabel,
-                    x: tx, y: followY + 6.0,
+                    x: tx, y: followY + (followH - 13.8) * 0.5,
                     role: followRole, sizePt: 11.5,
                     color: followOn ? pal.textPrimary : pal.textMuted,
                     opacity: alpha * (followOn ? 0.96 : 0.84),
@@ -174,7 +183,7 @@ public enum FlowSurfaceView {
                 )
                 if canHit {
                     ctx.hitRegions.append(HitRegion(
-                        rectPt: followRect,
+                        rectPt: followHitRect,
                         action: .toggleFollowProof,
                         accessibilityLabel: followOn ? "Follow Living Proof On" : "Follow Living Proof",
                         region: .slot,
@@ -196,13 +205,16 @@ public enum FlowSurfaceView {
             let briefRole: FontRole = briefOpen ? .medium : .regular
             let briefTextW = Float(atlas.measureWidth(text: briefLabel, role: briefRole, sizePt: 11.5))
             let briefW: Float = briefTextW + 20.0
-            let briefH: Float = 26
+            let briefH: Float = isCompactPhone ? 30 : 26
             let briefAnchorX = followRenderedInHeader ? followX : segX
             let briefX = briefAnchorX - briefW - 8
-            let briefY = headerY + 4
+            let briefY = headerY + (headerH - briefH) * 0.5
             if briefX >= leftX + 46 {
                 briefRenderedInHeader = true
                 let briefRect = CGRect(x: CGFloat(briefX), y: CGFloat(briefY), width: CGFloat(briefW), height: CGFloat(briefH))
+                let briefHitRect = isCompactPhone
+                    ? CGRect(x: CGFloat(briefX), y: CGFloat(headerY), width: CGFloat(max(44, briefW)), height: CGFloat(headerH))
+                    : briefRect
                 let isHoveringBrief = state.hoverPointPt.map { briefRect.contains($0) } ?? false
                 let briefFill: SIMD4<Float> = briefOpen
                     ? mixColor(SIMD4<Float>(1, 1, 1, isHoveringBrief ? 0.19 : 0.15), SIMD4<Float>(0.07, 0.07, 0.08, isHoveringBrief ? 0.15 : 0.115), pal.light)
@@ -215,7 +227,7 @@ public enum FlowSurfaceView {
                 )
                 ctx.drawLine(
                     briefLabel,
-                    x: briefX + 10, y: briefY + 6.0,
+                    x: briefX + 10, y: briefY + (briefH - 13.8) * 0.5,
                     role: briefRole, sizePt: 11.5,
                     color: briefOpen ? pal.textPrimary : pal.textMuted,
                     opacity: alpha * (briefOpen ? 0.96 : 0.84),
@@ -223,7 +235,7 @@ public enum FlowSurfaceView {
                 )
                 if canHit {
                     ctx.hitRegions.append(HitRegion(
-                        rectPt: briefRect,
+                        rectPt: briefHitRect,
                         action: .toggleFlowCatchUp,
                         accessibilityLabel: briefOpen ? "Hide Catch-Up Brief" : "Show Catch-Up Brief",
                         region: .slot,
@@ -476,7 +488,7 @@ public enum FlowSurfaceView {
             }
 
         case .overview:
-            // Wave 2A-Mac: Proof-First WorkDetailView & Linear-clarity WorkSurfaceView
+            // Wave 2A/2B: Proof-First WorkDetailView & Linear-clarity WorkSurfaceView
             if let detailId = state.activeWorkDetailId,
                let detailItem = state.findWorkItem(id: detailId, in: snapshot) {
                 cursorY = WorkDetailView.render(
@@ -491,7 +503,8 @@ public enum FlowSurfaceView {
                     alpha: alpha,
                     clipPx: bodyClip,
                     hitClipRect: bodyViewportRect,
-                    canHit: canHit
+                    canHit: canHit,
+                    isCompactPhone: isCompactPhone
                 )
                 break
             }
@@ -509,7 +522,8 @@ public enum FlowSurfaceView {
                     alpha: alpha,
                     clipPx: bodyClip,
                     hitClipRect: bodyViewportRect,
-                    canHit: canHit
+                    canHit: canHit,
+                    isCompactPhone: isCompactPhone
                 )
                 break
             }
@@ -670,7 +684,8 @@ public enum FlowSurfaceView {
             }
         }
 
-        scrollVP.contentHeight = cursorY + 48
+        let bottomScrollPad: Float = isCompactPhone ? max(56, state.safeArea.bottom + 24) : 48
+        scrollVP.contentHeight = cursorY + bottomScrollPad
         if scrollVP.maxOffset > 2 {
             let sbAlpha = state.scrollbarAlpha(lastActivityTime: state.flowScrollActivityTime) * alpha
             UIPrimitives.drawOverlayScrollbar(

@@ -424,12 +424,12 @@ public enum UIPrimitives {
         maxW: Float,
         selected: Bool,
         amberAccent: Bool = false,
+        h: Float = 24,
         clipPx: SIMD4<Float> = .zero
     ) -> CGRect {
         let pal = ctx.pal
-        let h: Float = 24
-        let padX: Float = 10
-        let sizePt: CGFloat = 11.5
+        let padX: Float = h >= 30 ? 12 : 10
+        let sizePt: CGFloat = h >= 30 ? 12.2 : 11.5
         let role: FontRole = selected ? .semibold : .medium
 
         let maxLabelW = CGFloat(max(8, maxW - padX * 2))
@@ -477,7 +477,7 @@ public enum UIPrimitives {
 
         ctx.addSolidRect(
             x: x, y: y, w: chipW, h: h,
-            radius: 12,
+            radius: h * 0.5,
             fill: fill,
             border: .zero,
             borderWidth: 0,
