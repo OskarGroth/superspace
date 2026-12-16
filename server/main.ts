@@ -1719,16 +1719,20 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
 
 const goalPush = new GoalPushNotifier(push, db);
 
-async function workingTreeDiffDigest(sessionId: string): Promise<string> {
+async function workingTreeDiffDigest(sessionId: string): Promise<string | undefined> {
   const cwd = driver.meta(sessionId)?.cwd;
-  const changes = cwd ? await changesIn(cwd).catch(() => undefined) : undefined;
+  if (!cwd) return undefined;
+  const changes = await changesIn(cwd).catch(() => undefined);
+  // Fail closed whenever git inspection fails, reports an unstable/unreadable snapshot,
+  // or is not a verifiable git working tree — never return a bogus hash over empty input!
+  if (!changes || !changes.git || !changes.stateToken || changes.note) {
+    return undefined;
+  }
   const hasher = createHash('sha256');
   // Include the content-sensitive working-tree stateToken so edits to >500-line, binary, or
   // tiered files are never misclassified as unchanged when hunks are omitted for presentation.
-  if (changes?.stateToken) {
-    hasher.update(`state:${changes.stateToken}\n`);
-  }
-  if (changes?.files) {
+  hasher.update(`state:${changes.stateToken}\n`);
+  if (changes.files) {
     const sorted = [...changes.files].sort((a, b) => a.path.localeCompare(b.path));
     for (const f of sorted) {
       hasher.update(`${f.path}:${f.status}:${f.added}:${f.removed}\n`);
@@ -1793,7 +1797,7 @@ const goals = new GoalEngine({
   progressFingerprint: async (sessionId, checklist) => {
     const diffDigest = await workingTreeDiffDigest(sessionId);
     const hasher = createHash('sha256');
-    hasher.update(`diff:${diffDigest}\n--\n`);
+    hasher.update(`diff:${diffDigest ?? 'unavailable'}\n--\n`);
     if (checklist?.length) {
       for (const c of checklist) hasher.update(`${c.state}:${c.text}\n`);
     }

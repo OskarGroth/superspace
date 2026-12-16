@@ -221,16 +221,30 @@ function pendingItemSummary(req: PendingRequest, session: SessionSummary): strin
 }
 
 function latestSettledGoalAudit(g: GoalRecord): GoalAuditRecord | undefined {
-  for (let i = g.audits.length - 1; i >= 0; i--) {
-    const a = g.audits[i]!;
-    if (a.status === 'approved' || a.status === 'changes_required') return a;
-  }
-  return undefined;
+  // Inspect strictly the latest audit round; if it is superseded, errored, or still running,
+  // never reach back into an older superseded round's verdict.
+  const latest = g.audits[g.audits.length - 1];
+  if (!latest) return undefined;
+  return latest.status === 'approved' || latest.status === 'changes_required' ? latest : undefined;
 }
 
 function isGoalVerified(g: GoalRecord): boolean {
+  if (g.status !== 'met') return false;
+  const checkMatches = Boolean(g.lastCheck && (!g.checkCommand || g.lastCheck.command === g.checkCommand));
+  const checkPassed = Boolean(checkMatches && g.lastCheck?.passed === true);
+  if (g.checkCommand && !checkPassed) return false;
+
   const latestAudit = latestSettledGoalAudit(g);
-  return Boolean(g.lastCheck?.passed || latestAudit?.status === 'approved');
+  const auditApproved = Boolean(
+    latestAudit?.status === 'approved' &&
+      (!g.verifyBackend ||
+        (g.verifyBackend === 'auto'
+          ? !g.resolvedVerifyBackend || latestAudit.backend === g.resolvedVerifyBackend
+          : latestAudit.backend === g.verifyBackend)),
+  );
+  if (g.verifyBackend && !auditApproved) return false;
+
+  return checkPassed || auditApproved;
 }
 
 function formatGoalProgress(g: GoalRecord): string {

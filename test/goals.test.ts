@@ -1108,6 +1108,220 @@ describe('Track B & C: Host-owned Goal Contract, sealed cohorts, and opt-in blin
       cleanup();
     }
   });
+
+  it('locks Pass-2 audit invariants: addTurns during in-flight check, superseded audit immutability, pause->disable-auditor->resume settlement, newer terminal Goal blocking older reactivation, alternating failed-check+ordinary-turn stagnation, unavailable diffDigest fail-closed, and wall-clock guard inside assertBeforeSpawn', async () => {
+    const { db, cleanup } = tempDb();
+    try {
+      let liveDigest: string | undefined = 'p2-dig-1';
+      let checkPassed = true;
+      let clock = 20_000_000;
+      let checkCount = 0;
+      let releaseCheck: (() => void) | undefined;
+      let auditCount = 0;
+
+      const engine = new GoalEngine({
+        db,
+        now: () => clock,
+        sendToSession: async (_sessionId, _prompt, _cid, assertBeforeWrite) => {
+          assertBeforeWrite?.();
+        },
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        sessionChecklist: () => undefined,
+        progressFingerprint: async () => liveDigest ?? 'unavailable',
+        diffDigest: async () => liveDigest,
+        availableBackends: async () => ['claude', 'codex'],
+        quotaStatus: () => 'ok',
+        runCheckCommand: async (goal, opts) => {
+          opts?.assertBeforeSpawn?.();
+          checkCount++;
+          if (releaseCheck) {
+            await new Promise<void>((resolve) => {
+              const prev = releaseCheck!;
+              releaseCheck = () => {
+                prev();
+                resolve();
+              };
+            });
+          }
+          return {
+            command: goal.checkCommand!,
+            exitCode: checkPassed ? 0 : 1,
+            passed: checkPassed,
+            timedOut: false,
+            durationMs: 50,
+            diffDigest: liveDigest ?? '',
+            outputTail: checkPassed ? 'ok' : 'fail',
+            ranAt: clock,
+          };
+        },
+        launchBlindAudit: async ({ round, targetBackend, assertBeforeLaunch }) => {
+          assertBeforeLaunch?.();
+          auditCount++;
+          return { auditorSessionId: `aud-p2-${auditCount}-r${round}`, backend: targetBackend };
+        },
+      });
+
+      // 1. addTurns-only PATCH during an in-flight check must NOT invalidate or duplicate the check!
+      const gInFlight = await engine.createGoal(
+        's-p2',
+        'main',
+        { objective: 'In-flight addTurns', checkCommand: 'npm test', maxTurns: 1 },
+        'oskar',
+      );
+      checkPassed = true;
+      releaseCheck = () => {};
+      engine.handleGoalTool('s-p2', { action: 'complete', evidence: 'done' });
+      const idlePromise = engine.onSessionIdle('s-p2');
+      await new Promise((r) => setTimeout(r, 15));
+      expect(checkCount).toBe(1);
+      // Apply addTurns ONLY while check is running.
+      await engine.updateGoal(gInFlight.id, { addTurns: 2 }, 'oskar');
+      expect(checkCount).toBe(1);
+      // Finish in-flight check -> settles cleanly to 'met' without launching a duplicate check!
+      releaseCheck!();
+      releaseCheck = undefined;
+      await idlePromise;
+      expect(checkCount).toBe(1);
+      expect(engine.getGoal(gInFlight.id)?.status).toBe('met');
+      expect(engine.getGoal(gInFlight.id)?.maxTurns).toBe(3);
+
+      // 2. Late approval from a superseded auditor must NEVER flip goal_audits.status to 'approved'!
+      const gSup = await engine.createGoal(
+        's-p2',
+        'main',
+        { objective: 'Superseded audit guard', verifyBackend: 'codex', maxTurns: 3 },
+        'oskar',
+      );
+      engine.handleGoalTool('s-p2', { action: 'complete', evidence: 'v1' });
+      await engine.onSessionIdle('s-p2');
+      const supAuditId = engine.getGoal(gSup.id)!.activeAuditSessionId!;
+      await engine.updateGoal(gSup.id, { verifyBackend: 'antigravity' }, 'oskar');
+      // Old codex auditor finishes late with VERDICT: APPROVED -> must stay 'superseded'!
+      await engine.onAuditorTurnEnded(supAuditId, 'VERDICT: APPROVED');
+      const auditsAfterLate = engine.getGoal(gSup.id)!.audits;
+      expect(auditsAfterLate[0]?.auditorSessionId).toBe(supAuditId);
+      expect(auditsAfterLate[0]?.status).toBe('superseded');
+      await engine.stopGoal(gSup.id, 'oskar');
+
+      // 3. Pause after passing final-turn check -> disable auditor -> resumeGoal settles directly to 'met' (never strands in 'verifying')!
+      const gDis = await engine.createGoal(
+        's-p2',
+        'main',
+        { objective: 'Disable auditor while paused', checkCommand: 'npm test', verifyBackend: 'codex', maxTurns: 1 },
+        'oskar',
+      );
+      expect(gDis.turnsUsed).toBe(1);
+      engine.handleGoalTool('s-p2', { action: 'complete', evidence: 'final turn' });
+      await engine.onSessionIdle('s-p2');
+      expect(engine.getGoal(gDis.id)?.status).toBe('verifying');
+      expect(engine.getGoal(gDis.id)?.lastCheck?.passed).toBe(true);
+      engine.pauseGoal(gDis.id, 'oskar');
+      await engine.updateGoal(gDis.id, { verifyBackend: null }, 'oskar');
+      const resumedMet = await engine.resumeGoal(gDis.id, 'oskar');
+      expect(resumedMet.status).toBe('met');
+
+      // 4. Older exhausted Goal cannot be reactivated via addTurns or resumeGoal when ANY newer Goal (even terminal 'met') exists!
+      const gOlder = await engine.createGoal('s-p2', 'main', { objective: 'Older exhausted', maxTurns: 1 }, 'oskar');
+      await engine.onSessionIdle('s-p2');
+      expect(engine.getGoal(gOlder.id)?.status).toBe('exhausted');
+      clock += 1000;
+      const gNewerMet = await engine.createGoal('s-p2', 'main', { objective: 'Newer terminal met', maxTurns: 2 }, 'oskar');
+      engine.handleGoalTool('s-p2', { action: 'complete', evidence: 'done' });
+      expect(engine.getGoal(gNewerMet.id)?.status).toBe('met');
+      await expect(engine.updateGoal(gOlder.id, { addTurns: 2 }, 'oskar')).rejects.toMatchObject({ status: 409 });
+      await expect(engine.resumeGoal(gOlder.id, 'oskar')).rejects.toMatchObject({ status: 409 });
+
+      // 5. Alternating failed check + ordinary turn with unchanged worktree/checklist triggers 2-turn stagnation!
+      checkPassed = false;
+      liveDigest = 'p2-stagnant-fp';
+      const gAlt = await engine.createGoal(
+        's-p2',
+        'main',
+        { objective: 'Alternating stagnation', checkCommand: 'npm test', maxTurns: 6 },
+        'oskar',
+      );
+      // Turn 1: failed check sets last_progress_digest = 'p2-stagnant-fp', stagnant_turns = 0.
+      engine.handleGoalTool('s-p2', { action: 'complete', evidence: 'try 1' });
+      await engine.onSessionIdle('s-p2');
+      expect(engine.getGoal(gAlt.id)?.status).toBe('active');
+      expect(engine.getGoal(gAlt.id)?.stagnantTurns).toBe(0);
+      // Turn 2: ordinary idle turn with identical fingerprint -> stagnant_turns = 1.
+      await engine.onSessionIdle('s-p2');
+      expect(engine.getGoal(gAlt.id)?.status).toBe('active');
+      expect(engine.getGoal(gAlt.id)?.stagnantTurns).toBe(1);
+      // Turn 3: failed check again with identical fingerprint -> stagnant_turns = 2 -> pauses as needs_human!
+      engine.handleGoalTool('s-p2', { action: 'complete', evidence: 'try 2' });
+      await engine.onSessionIdle('s-p2');
+      expect(engine.getGoal(gAlt.id)?.status).toBe('needs_human');
+      await engine.stopGoal(gAlt.id, 'oskar');
+
+      // 6. Unavailable working-tree digest fails closed in runHostGoalCheckCommand!
+      const dir = mkdtempSync(join(tmpdir(), 'superspace-check-undef-'));
+      try {
+        const unavail = await runHostGoalCheckCommand({
+          command: 'echo ok',
+          cwd: dir,
+          computeDiffDigest: async () => undefined,
+        });
+        expect(unavail.passed).toBe(false);
+        expect(unavail.diffDigest).toBe('');
+        expect(unavail.outputTail).toContain('diff digest');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+
+      // 7. Wall-clock expiry inside assertBeforeSpawn transitions to 'exhausted' without spawning!
+      checkPassed = true;
+      liveDigest = 'p2-wall-dig';
+      const gWallSpawn = await engine.createGoal(
+        's-p2',
+        'main',
+        { objective: 'Wall expire before spawn', checkCommand: 'npm test', maxTurns: 3, maxWallMs: 5 * 60_000 },
+        'oskar',
+      );
+      engine.handleGoalTool('s-p2', { action: 'complete', evidence: 'done' });
+      // Wrap runCheckCommand to simulate clock ticking past maxWallMs between preDigest and assertBeforeSpawn.
+      let spawnedAfterExpiry = false;
+      const wallEngine = new GoalEngine({
+        db,
+        now: () => clock,
+        sendToSession: async () => {},
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        sessionChecklist: () => undefined,
+        progressFingerprint: async () => 'p2-wall-dig',
+        diffDigest: async () => 'p2-wall-dig',
+        quotaStatus: () => 'ok',
+        runCheckCommand: async (goal, opts) => {
+          // Advance clock past maxWallMs right before assertBeforeSpawn!
+          clock += 6 * 60_000;
+          opts?.assertBeforeSpawn?.();
+          spawnedAfterExpiry = true;
+          return {
+            command: goal.checkCommand!,
+            exitCode: 0,
+            passed: true,
+            timedOut: false,
+            durationMs: 10,
+            diffDigest: 'p2-wall-dig',
+            outputTail: 'ok',
+            ranAt: clock,
+          };
+        },
+        launchBlindAudit: async () => ({ auditorSessionId: 'unused', backend: 'codex' }),
+      });
+      await wallEngine.onSessionIdle('s-p2');
+      expect(spawnedAfterExpiry).toBe(false);
+      expect(wallEngine.getGoal(gWallSpawn.id)?.status).toBe('exhausted');
+    } finally {
+      cleanup();
+    }
+  });
 });
 
 describe('Antigravity parity: live pulse telemetry, non-swallowing narration, and CSS tokens', () => {

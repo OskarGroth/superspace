@@ -915,6 +915,58 @@ describe('deriveFlow pure host projection', () => {
     expect(snoozedBlocked.streams[0]?.state).toBe('idle');
     expect(snoozedBlocked.digest?.readyCount).toBe(0);
     expect(snoozedBlocked.digest?.spokenBrief).toContain('All clear');
+
+    // Pass-2 Finding #2: Non-'met' Goals and Goals whose latest audit was superseded NEVER report goalVerified: true!
+    const blockedWithPassingCheck = baseGoal({
+      id: 'g-blocked-stale-check',
+      sessionId: 's-blocked',
+      status: 'needs_human',
+      checkCommand: 'npm test',
+      lastCheck: {
+        command: 'npm test',
+        exitCode: 0,
+        passed: true,
+        timedOut: false,
+        durationMs: 500,
+        diffDigest: 'abc',
+        outputTail: 'ok',
+        ranAt: now - 5_000,
+      },
+      audits: [
+        {
+          id: 'a-old',
+          goalId: 'g-blocked-stale-check',
+          round: 1,
+          auditorSessionId: 'aud-old',
+          backend: 'codex',
+          status: 'approved',
+          createdAt: now - 4_000,
+          settledAt: now - 3_000,
+        },
+        {
+          id: 'a-new',
+          goalId: 'g-blocked-stale-check',
+          round: 2,
+          auditorSessionId: 'aud-new',
+          backend: 'codex',
+          status: 'superseded',
+          createdAt: now - 2_000,
+          settledAt: now - 1_000,
+        },
+      ],
+    });
+    const staleSnap = deriveFlow({
+      sessions: [sBlocked],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [blockedWithPassingCheck],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+    expect(staleSnap.decisions[0]?.goalVerified).toBe(false);
+    expect(staleSnap.decisions[0]?.goalAuditVerdict).toBeUndefined();
   });
 });
 

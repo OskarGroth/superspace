@@ -1295,7 +1295,7 @@ export interface GoalAuditRecord {
   round: number;
   auditorSessionId: string;
   backend: BackendId;
-  status: 'running' | 'approved' | 'changes_required' | 'failed';
+  status: 'running' | 'approved' | 'changes_required' | 'failed' | 'superseded';
   verdictExcerpt?: string;
   createdAt: number;
   settledAt?: number;
