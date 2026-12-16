@@ -330,15 +330,23 @@ export function canonicalToolSignature(toolName: string, input: unknown): string
 }
 
 function isExemptToolCall(toolName: string, input: unknown): boolean {
+  if (toolName === 'work') {
+    const action =
+      input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, unknown>).action
+        : undefined;
+    // Never carry blanket REPEATABLE_TOOLS exemption onto mutating work ops:
+    // ONLY read-only `list` / `get` are exempt so a looping agent can never spam `create_child`.
+    return action === 'list' || action === 'get';
+  }
   if (!REPEATABLE_TOOLS.has(toolName)) return false;
   if (toolName === 'mission_tasks') {
     const action =
       input && typeof input === 'object' && !Array.isArray(input)
         ? (input as Record<string, unknown>).action
         : undefined;
-    // Read-only list/get actions are exempt; mutating actions remain guarded.
-    if (action === 'create' || action === 'update' || action === 'delete') return false;
-    return true;
+    // Only read-only list/get actions are exempt; mutating or unknown actions remain guarded.
+    return action === 'list' || action === 'get';
   }
   if (toolName === 'goal') {
     const action =
@@ -1085,6 +1093,18 @@ export class MissionEngine {
     return row?.parent_session === cleanParent && Number(row?.settled_notified ?? 0) === 0;
   }
 
+  private syncSettledCohortWork(cohortId: string, parentSession: string, cohort: MissionCohort): void {
+    const touched = this.work.touchActivityForCohort(cohortId, parentSession);
+    for (const wid of touched) {
+      this.alerts.delete(`task_stalled:${wid}`);
+    }
+    for (const member of cohort.members) {
+      for (const wid of this.work.findWorkIdsForSession(member.childSession)) {
+        this.alerts.delete(`task_stalled:${wid}`);
+      }
+    }
+  }
+
   /**
    * Atomically transitions `settled_notified` from `0` to `1` when all expected surviving members
    * are registered and settled. Returns `true` ONLY on the exact settlement transition (never double-flushes).
@@ -1102,7 +1122,11 @@ export class MissionEngine {
       const res = this.db.sql
         .prepare('UPDATE mission_cohort_meta SET settled_notified = 1 WHERE cohort_id = ? AND settled_notified = 0')
         .run(cohortId);
-      return Number(res.changes) > 0;
+      if (Number(res.changes) > 0) {
+        this.syncSettledCohortWork(cohortId, parentSession, cohort);
+        return true;
+      }
+      return false;
     }
     this.db.sql
       .prepare(
@@ -1110,6 +1134,7 @@ export class MissionEngine {
          VALUES (?, ?, ?, 0, 1, ?)`,
       )
       .run(cohortId, parentSession, cohort.members.length, this.now());
+    this.syncSettledCohortWork(cohortId, parentSession, cohort);
     return true;
   }
 
@@ -1364,10 +1389,11 @@ export class MissionEngine {
 
     const detected = new Map<string, Omit<MissionAlert, 'alertCount' | 'dismissed'>>();
 
-    // 1. task_stalled: active work items whose delegate thread has no active physical session segment.
-    const inProgressTasks = this.listTasks().filter((t) => t.status === 'in_progress');
-    for (const task of inProgressTasks) {
-      const candidateIds = task.ownerSession ? this.resolveThreadSessionIds(task.ownerSession) : [];
+    // 1. task_stalled: active work items (strictly status = 'active', never 'review'!)
+    // whose delegate thread has no active physical session segment.
+    const activeWorkItems = this.work.listWorkItems({ status: 'active' });
+    for (const item of activeWorkItems) {
+      const candidateIds = item.delegateThread ? this.resolveThreadSessionIds(item.delegateThread) : [];
       const matchingOwners = candidateIds
         .map((sid) => sessionsById.get(sid))
         .filter((s): s is StallSessionSignal => s !== undefined);
@@ -1376,20 +1402,20 @@ export class MissionEngine {
 
       const owner = matchingOwners[0];
       const latestOwnerActivity = matchingOwners.reduce((max, s) => Math.max(max, s.lastActivity), 0);
-      const since = Math.max(task.updatedAt, latestOwnerActivity);
+      const since = Math.max(item.updatedAt, latestOwnerActivity);
       const elapsed = now - since;
       if (elapsed < this.stallThresholdMs) continue;
 
-      const id = `task_stalled:${task.id}`;
+      const id = `task_stalled:${item.id}`;
       const detail = owner
         ? `Owner “${owner.title}” is ${owner.status} while task remains in progress (${formatDurationMinutes(elapsed)}).`
         : `Marked in progress without an active owner session (${formatDurationMinutes(elapsed)}).`;
       detected.set(id, {
         id,
         kind: 'task_stalled',
-        ...(owner ? { sessionId: owner.id } : task.ownerSession ? { sessionId: task.ownerSession } : {}),
-        taskId: task.id,
-        title: `Task stalled: ${task.title}`,
+        ...(owner ? { sessionId: owner.id } : item.delegateThread ? { sessionId: item.delegateThread } : {}),
+        taskId: item.id,
+        title: `Task stalled: ${item.title}`,
         detail,
         since,
       });

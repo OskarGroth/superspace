@@ -38,6 +38,9 @@ import {
   sanitizeModelId,
   VISUAL_ASPECT_RATIOS,
   WIDGET_SCOPES,
+  WORK_AGENT_ACTIONS,
+  WORK_LINK_KINDS,
+  WORK_LINK_ROLES,
   type Artifact,
   type BackendId,
   type Effort,
@@ -53,6 +56,9 @@ import {
   type VisualAspectRatio,
   type VisualLintWarning,
   type WidgetScope,
+  type WorkItem,
+  type WorkLinkKind,
+  type WorkLinkRole,
   type WorkspaceMutationPatch,
   type WorkspaceSlot,
 } from '../shared/types.ts';
@@ -65,6 +71,8 @@ import { DriveError, type Driver } from './driver.ts';
 import { captureSystemStatus } from './flow.ts';
 import { sanitizeToolAnswerImages, stripToolAnswerImagesForStorage, type ToolAnswer } from './agentTools.ts';
 import { MAX_BATCHED_SUMMARY_CHARS, type BlockedMailSignal, type MissionEngine } from './missions.ts';
+import { DEFAULT_SPACE_ID } from './spaces.ts';
+import { resolveProjectKey } from './work.ts';
 import type { WidgetRegistry } from './widgets.ts';
 import type { ToolCall } from './streamState.ts';
 import { errorCode, oplog } from './oplog.ts';
@@ -666,6 +674,29 @@ export class Messaging extends EventEmitter {
         const cid = this.driver.meta(sid)?.clientId;
         if (cid) this.missions.backfillCohortAttemptKey(sid, cid);
       }
+      // Reap orphaned pre-launch work item reservations whose `start_session` never materialized a running session.
+      const activeReplayKeys = new Set<string>();
+      for (const [sid, call] of this.early) {
+        if (call.tool === 'start_session') activeReplayKeys.add(`${sid}:${call.id}`);
+      }
+      const reaped = this.missions.work.reapOrphanedReservations((attemptId, item) => {
+        if (activeReplayKeys.has(attemptId)) return true;
+        const materialized = this.driver.startedBy(attemptId);
+        if (materialized) {
+          try {
+            this.missions!.work.commitLaunchReservation(item.id, attemptId, materialized.id, {
+              worktreePath: materialized.worktree ? materialized.cwd : undefined,
+            });
+          } catch {
+            return false;
+          }
+          return true;
+        }
+        return false;
+      });
+      if (reaped.length > 0) {
+        oplog('work-reservations-reaped', { count: reaped.length, ids: reaped.join(',') });
+      }
     }
     // Calls replayed while sessions were still loading: track startup spawn replays so terminal-exit
     // observation cannot prematurely settle an attached child before its replay delivers the brief.
@@ -699,6 +730,16 @@ export class Messaging extends EventEmitter {
   private accountExpiredOrCancelledSpawn(caller: string, rawArgs: unknown, key: string, legacyId: string): void {
     const rawEarlier = this.driver.startedBy(key) ?? this.driver.startedBy(legacyId);
     const earlier = rawEarlier && rawEarlier.parent === caller && !rawEarlier.reviewOf ? rawEarlier : undefined;
+    if (!earlier && this.missions && rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      const rec = rawArgs as Record<string, unknown>;
+      const linkedWorkId =
+        (typeof rec.workId === 'string' && rec.workId.trim()) ||
+        (typeof rec.taskId === 'string' && rec.taskId.trim()) ||
+        undefined;
+      if (linkedWorkId) {
+        this.missions.work.releaseLaunchReservation(linkedWorkId, key);
+      }
+    }
     if (earlier) {
       // If spawn() is actively delivering the initial brief right now, let spawn()'s own success/catch path
       // own cohort accounting so expiration never prematurely settles an in-flight worker launch!
@@ -1152,6 +1193,8 @@ export class Messaging extends EventEmitter {
           return { text: (err as Error).message, error: true };
         }
       }
+      case 'work':
+        return this.handleWork(caller, args);
       case 'mission_tasks':
         return this.handleMissionTasks(caller, args);
       case 'propose_widget':
@@ -2024,72 +2067,580 @@ export class Messaging extends EventEmitter {
     }
   }
 
+  private callerAncestorThreads(sessionId: string): Set<string> {
+    const out = new Set<string>();
+    const visited = new Set<string>();
+    let cur: string | undefined = sessionId;
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      out.add(cur);
+      if (this.missions) out.add(this.missions.work.resolveThreadId(cur));
+      cur = this.driver.meta(cur)?.parent;
+    }
+    return out;
+  }
+
+  private callerRootSession(sessionId: string): string {
+    const visited = new Set<string>();
+    let cur = sessionId;
+    while (!visited.has(cur)) {
+      visited.add(cur);
+      const p = this.driver.meta(cur)?.parent;
+      if (!p || visited.has(p)) return cur;
+      cur = p;
+    }
+    return cur;
+  }
+
+  private callerLineageThreads(caller: string): Set<string> {
+    const out = this.callerAncestorThreads(caller);
+    const callerThread = this.missions ? this.missions.work.resolveThreadId(caller) : caller;
+    const queue = [caller, callerThread];
+    const seen = new Set<string>(queue);
+    const allIds = this.driver.ids();
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const sid of allIds) {
+        const meta = this.driver.meta(sid);
+        if (!meta?.parent) continue;
+        const parentThread = this.missions ? this.missions.work.resolveThreadId(meta.parent) : meta.parent;
+        if (meta.parent === cur || parentThread === cur) {
+          const childThread = this.missions ? this.missions.work.resolveThreadId(sid) : sid;
+          out.add(sid);
+          out.add(childThread);
+          if (!seen.has(sid)) {
+            seen.add(sid);
+            queue.push(sid);
+          }
+          if (!seen.has(childThread)) {
+            seen.add(childThread);
+            queue.push(childThread);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  private isCallerOrAncestorOf(caller: string, targetSessionOrThread: string): boolean {
+    const callerThread = this.missions ? this.missions.work.resolveThreadId(caller) : caller;
+    const targetThread = this.missions ? this.missions.work.resolveThreadId(targetSessionOrThread) : targetSessionOrThread;
+    if (caller === targetSessionOrThread || callerThread === targetThread) return true;
+    const targetAncestors = this.callerAncestorThreads(targetSessionOrThread);
+    if (targetAncestors.has(caller) || targetAncestors.has(callerThread)) return true;
+    // Also check any physical session belonging to `targetThread` (e.g., after multi-model thread switch).
+    for (const sid of this.driver.ids()) {
+      const sidThread = this.missions ? this.missions.work.resolveThreadId(sid) : sid;
+      if (sidThread === targetThread) {
+        const anc = this.callerAncestorThreads(sid);
+        if (anc.has(caller) || anc.has(callerThread)) return true;
+      }
+    }
+    return false;
+  }
+
+  private canCallerMutateWork(caller: string, item: WorkItem): boolean {
+    if (item.delegateThread) {
+      if (this.isCallerOrAncestorOf(caller, item.delegateThread)) return true;
+    } else if (item.creatorSession && item.creatorSession !== 'owner') {
+      if (this.isCallerOrAncestorOf(caller, item.creatorSession)) return true;
+    }
+    if (item.parentId && this.missions) {
+      const parentItem = this.missions.work.getWorkItem(item.parentId);
+      if (parentItem && parentItem.delegateThread && this.isCallerOrAncestorOf(caller, parentItem.delegateThread)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private callerWorkSpaceAndProject(caller: string): { spaceId: string; projectKey?: string } {
+    const meta = this.driver.meta(caller);
+    const projectKey = meta?.cwd ? resolveProjectKey(meta.cwd) : undefined;
+    // Check if caller already has a work item in a specific space; default to DEFAULT_SPACE_ID.
+    if (this.missions) {
+      const linkedIds = this.missions.work.findWorkIdsForSession(caller, { includeTerminal: true });
+      if (linkedIds.length > 0) {
+        const first = this.missions.work.getWorkItem(linkedIds[0]!);
+        if (first?.spaceId) return { spaceId: first.spaceId, projectKey };
+      }
+    }
+    return { spaceId: DEFAULT_SPACE_ID, projectKey };
+  }
+
+  private isWorkVisibleToCaller(
+    caller: string,
+    item: WorkItem,
+    callerSpaceId: string,
+    callerProjectKey: string | undefined,
+    lineage: Set<string>,
+  ): boolean {
+    if (item.spaceId !== callerSpaceId) return false;
+    if (item.delegateThread && lineage.has(item.delegateThread)) return true;
+    if (item.creatorSession && lineage.has(item.creatorSession)) return true;
+    if ((item.links ?? []).some((l) => l.kind === 'thread' && lineage.has(l.target))) return true;
+    if (callerProjectKey && item.projectKey && item.projectKey === callerProjectKey) return true;
+    if (!callerProjectKey && !item.projectKey) return true;
+    return false;
+  }
+
+  private formatWorkItemSummary(item: WorkItem): string {
+    const deps = item.dependsOn.length ? ` (depends on: ${item.dependsOn.join(', ')})` : '';
+    const parent = item.parentId ? ` · parent: ${item.parentId}` : '';
+    const owner = item.delegateThread ? ` · delegate: ${item.delegateThread}` : '';
+    const note = item.status === 'blocked' && item.blockedNote
+      ? ` — blocked: ${item.blockedNote}`
+      : item.outcomeNote
+        ? ` — ${item.outcomeNote}`
+        : '';
+    return `- [${item.status}] ${item.id} (rev ${item.revision}): ${item.title}${parent}${owner}${deps}${note}`;
+  }
+
+  /**
+   * Canonical scoped agent `work` tool handler:
+   * - Allowed ops ONLY: list, get, create_child, claim, report, attach, submit, release.
+   * - Hard-forbids delete, force bypass, arbitrary owner reassignment, and cross-space listing.
+   * - Enforces caller-lineage authority, mandatory expectedRevision + operationId, and strict review cap on submit.
+   */
+  private handleWork(caller: string, args: Record<string, unknown>): ToolAnswer {
+    if (!this.missions) return { text: 'Work Ledger is not enabled on this host.', error: true };
+    const action = typeof args.action === 'string' ? args.action : '';
+    if (!WORK_AGENT_ACTIONS.includes(action as (typeof WORK_AGENT_ACTIONS)[number])) {
+      return {
+        text: `Unsupported work action "${action || '(missing)'}". Allowed agent ops: ${WORK_AGENT_ACTIONS.join(', ')}.`,
+        error: true,
+      };
+    }
+    if ('force' in args && args.force !== undefined) {
+      return { text: 'Agents cannot pass force=true to bypass work dependencies.', error: true };
+    }
+    if ('ownerSession' in args || 'delegateThread' in args) {
+      return { text: 'Agents cannot arbitrarily reassign work item ownership; use work(action: "claim") or work(action: "release").', error: true };
+    }
+
+    const { spaceId: callerSpaceId, projectKey: callerProjectKey } = this.callerWorkSpaceAndProject(caller);
+    if (typeof args.space === 'string' && args.space.trim() && args.space.trim() !== callerSpaceId) {
+      return { text: `Cross-space work access is not allowed (your space is "${callerSpaceId}").`, error: true };
+    }
+    const callerThread = this.missions.work.resolveThreadId(caller);
+    const lineage = this.callerLineageThreads(caller);
+
+    try {
+      if (action === 'list') {
+        const includeDone = args.includeDone === true;
+        const all = this.missions.work.listWorkItems({
+          spaceId: callerSpaceId,
+          includeLinks: true,
+        });
+        const visible = all.filter((item) => {
+          if (!includeDone && (item.status === 'done' || item.status === 'canceled')) return false;
+          return this.isWorkVisibleToCaller(caller, item, callerSpaceId, callerProjectKey, lineage);
+        });
+        if (visible.length === 0) return { text: 'No work items in your current scope.' };
+        return { text: visible.map((item) => this.formatWorkItemSummary(item)).join('\n') };
+      }
+
+      if (action === 'get') {
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) return { text: 'Provide work item id for get.', error: true };
+        const item = this.missions.work.getWorkItem(id, { includeLinks: true });
+        if (!item || !this.isWorkVisibleToCaller(caller, item, callerSpaceId, callerProjectKey, lineage)) {
+          return { text: `Work item not found in your scope: ${id}`, error: true };
+        }
+        const children = this.missions.work.getChildren(item.id, { includeLinks: true });
+        return { text: JSON.stringify({ workItem: item, subItems: children }, null, 2) };
+      }
+
+      if (action === 'create_child') {
+        const parentId =
+          (typeof args.parentId === 'string' && args.parentId.trim()) ||
+          (typeof args.id === 'string' && args.id.trim()) ||
+          '';
+        if (!parentId) return { text: 'Provide parentId for create_child.', error: true };
+        const result = this.missions.work.agentCreateChild({
+          parentId,
+          title: typeof args.title === 'string' ? args.title : '',
+          description: typeof args.description === 'string' ? args.description : undefined,
+          dependsOn: Array.isArray(args.dependsOn) ? args.dependsOn.filter((d): d is string => typeof d === 'string') : undefined,
+          cwd: this.driver.meta(caller)?.cwd,
+          expectedRevision: args.expectedRevision as number,
+          operationId: args.operationId as string,
+          actor: callerThread,
+          creatorSession: caller,
+          assertAuthorized: (parent) => {
+            if (!this.isWorkVisibleToCaller(caller, parent, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Parent work item not found in your scope: ${parentId}`);
+            }
+            if (!this.canCallerMutateWork(caller, parent)) {
+              throw new DriveError(
+                403,
+                `Not authorized to add sub-items to ${parentId}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
+        });
+        if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
+        return {
+          text: JSON.stringify({ ok: true, replayed: result.replayed, workItem: result.data }, null, 2),
+        };
+      }
+
+      if (action === 'claim') {
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) return { text: 'Provide work item id for claim.', error: true };
+        const allowedExistingDelegates = this.callerAncestorThreads(caller);
+        const result = this.missions.work.agentClaim({
+          id,
+          expectedRevision: args.expectedRevision as number,
+          operationId: args.operationId as string,
+          actor: callerThread,
+          callerThread,
+          allowedExistingDelegates,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+          },
+        });
+        if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
+        return {
+          text: JSON.stringify({ ok: true, replayed: result.replayed, workItem: result.data }, null, 2),
+        };
+      }
+
+      if (action === 'report') {
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) return { text: 'Provide work item id for report.', error: true };
+        if (args.status !== undefined && args.status !== 'active' && args.status !== 'blocked') {
+          return {
+            text: 'work.report only accepts status "active" or "blocked". Use work(action: "submit") to move work to "review" — agents cannot mark work "done".',
+            error: true,
+          };
+        }
+        const result = this.missions.work.agentReport({
+          id,
+          status: args.status as 'active' | 'blocked' | undefined,
+          note: typeof args.note === 'string' ? args.note : undefined,
+          expectedRevision: args.expectedRevision as number,
+          operationId: args.operationId as string,
+          actor: callerThread,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+            if (!this.canCallerMutateWork(caller, existing)) {
+              throw new DriveError(
+                403,
+                `Not authorized to report on ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
+        });
+        if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
+        return {
+          text: JSON.stringify({ ok: true, replayed: result.replayed, workItem: result.data }, null, 2),
+        };
+      }
+
+      if (action === 'attach') {
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) return { text: 'Provide work item id for attach.', error: true };
+        const link = args.link && typeof args.link === 'object' && !Array.isArray(args.link)
+          ? (args.link as Record<string, unknown>)
+          : undefined;
+        if (!link) return { text: 'Provide link: { kind, target, role?, version? } for attach.', error: true };
+        const kind = typeof link.kind === 'string' && WORK_LINK_KINDS.includes(link.kind as WorkLinkKind)
+          ? (link.kind as WorkLinkKind)
+          : undefined;
+        if (!kind) return { text: 'Invalid link kind.', error: true };
+        const role =
+          link.role === undefined
+            ? undefined
+            : typeof link.role === 'string' && WORK_LINK_ROLES.includes(link.role as WorkLinkRole)
+              ? (link.role as WorkLinkRole)
+              : (() => {
+                  throw new DriveError(400, `Invalid link role: ${String(link.role)}`);
+                })();
+        const result = this.missions.work.agentAttach({
+          id,
+          kind,
+          target: typeof link.target === 'string' ? link.target : '',
+          role,
+          version: typeof link.version === 'string' ? link.version : undefined,
+          expectedRevision: args.expectedRevision as number,
+          operationId: args.operationId as string,
+          actor: callerThread,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+            if (!this.canCallerMutateWork(caller, existing)) {
+              throw new DriveError(
+                403,
+                `Not authorized to attach links to ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
+        });
+        if (!result.replayed) this.onMissionChange?.(result.data.workItem.spaceId);
+        return {
+          text: JSON.stringify({ ok: true, replayed: result.replayed, ...result.data }, null, 2),
+        };
+      }
+
+      if (action === 'submit') {
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) return { text: 'Provide work item id for submit.', error: true };
+        let inlineLink: { kind: WorkLinkKind; target: string; role?: WorkLinkRole; version?: string | null } | undefined;
+        if (args.link !== undefined) {
+          if (!args.link || typeof args.link !== 'object' || Array.isArray(args.link)) {
+            return { text: 'link must be an object with kind and target.', error: true };
+          }
+          const rec = args.link as Record<string, unknown>;
+          const kind = typeof rec.kind === 'string' && WORK_LINK_KINDS.includes(rec.kind as WorkLinkKind)
+            ? (rec.kind as WorkLinkKind)
+            : undefined;
+          if (!kind) return { text: 'Invalid proof link kind.', error: true };
+          const role =
+            rec.role === undefined
+              ? undefined
+              : typeof rec.role === 'string' && WORK_LINK_ROLES.includes(rec.role as WorkLinkRole)
+                ? (rec.role as WorkLinkRole)
+                : (() => {
+                    throw new DriveError(400, `Invalid proof link role: ${String(rec.role)}`);
+                  })();
+          inlineLink = {
+            kind,
+            target: typeof rec.target === 'string' ? rec.target : '',
+            role,
+            version: typeof rec.version === 'string' ? rec.version : undefined,
+          };
+        }
+        const result = this.missions.work.agentSubmit({
+          id,
+          note: typeof args.note === 'string' ? args.note : undefined,
+          link: inlineLink,
+          expectedRevision: args.expectedRevision as number,
+          operationId: args.operationId as string,
+          actor: callerThread,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+            if (!this.canCallerMutateWork(caller, existing)) {
+              throw new DriveError(
+                403,
+                `Not authorized to submit ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
+        });
+        if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              replayed: result.replayed,
+              workItem: result.data,
+              note: 'Submitted for human review (status capped at "review"; only human acceptance or host-verified landing marks work "done").',
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      if (action === 'release') {
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
+        if (!id) return { text: 'Provide work item id for release.', error: true };
+        // Check stored (actor, operationId) receipt inside withIdempotency BEFORE ownership check so
+        // an identical retry after a successful release replays cleanly instead of failing authorization.
+        const result = this.missions.work.agentRelease({
+          id,
+          note: typeof args.note === 'string' ? args.note : undefined,
+          expectedRevision: args.expectedRevision as number,
+          operationId: args.operationId as string,
+          actor: callerThread,
+          assertAuthorized: (existing) => {
+            if (!this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+              throw new DriveError(404, `Work item not found in your scope: ${id}`);
+            }
+            if (!this.canCallerMutateWork(caller, existing)) {
+              throw new DriveError(
+                403,
+                `Not authorized to release ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
+              );
+            }
+          },
+        });
+        if (!result.replayed) this.onMissionChange?.(result.data.spaceId);
+        return {
+          text: JSON.stringify({ ok: true, replayed: result.replayed, workItem: result.data }, null, 2),
+        };
+      }
+
+      return { text: `Unsupported work action: ${action}`, error: true };
+    } catch (err) {
+      return { text: (err as Error).message, error: true };
+    }
+  }
+
+  /**
+   * Backwards-compat alias for legacy `mission_tasks` callers routed strictly through the exact
+   * same scoped guardrails as `work`: no delete, no force bypass, no arbitrary owner reassignment,
+   * no cross-space listing, caller-lineage authority, and strict cap at `review` (never `done`).
+   */
   private handleMissionTasks(caller: string, args: Record<string, unknown>): ToolAnswer {
     if (!this.missions) return { text: 'Mission board is not enabled on this host.', error: true };
     const action = typeof args.action === 'string' ? args.action : '';
-    const spaceId = typeof args.space === 'string' && /^[\w-]{1,64}$/.test(args.space) ? args.space : undefined;
+    if (args.force === true) {
+      return { text: 'Agents cannot pass force=true to bypass work dependencies.', error: true };
+    }
+    const { spaceId: callerSpaceId, projectKey: callerProjectKey } = this.callerWorkSpaceAndProject(caller);
+    if (typeof args.space === 'string' && args.space.trim() && args.space.trim() !== callerSpaceId) {
+      return { text: `Cross-space listing or mutation is not allowed (your space is "${callerSpaceId}").`, error: true };
+    }
+    const callerThread = this.missions.work.resolveThreadId(caller);
+    const lineage = this.callerLineageThreads(caller);
+
     try {
+      if (action === 'delete') {
+        return {
+          text: 'Agents cannot delete work items. Use work(action: "release") or ask the user to cancel/archive it.',
+          error: true,
+        };
+      }
       if (action === 'list') {
-        const tasks = this.missions.listTasks(spaceId);
-        if (!tasks.length) return { text: 'Mission board is empty.' };
-        const lines = tasks.map((t) => {
-          const deps = t.dependsOn.length ? ` (depends on: ${t.dependsOn.join(', ')})` : '';
-          const owner = t.ownerSession ? ` · owner: ${t.ownerSession}` : '';
-          const cohort = t.cohortId ? ` · cohort: ${t.cohortId}` : '';
-          const note = t.outcomeNote ? ` — ${t.outcomeNote}` : '';
-          return `- [${t.status}] ${t.id}: ${t.title}${owner}${cohort}${deps}${note}`;
-        });
-        return { text: lines.join('\n') };
+        const items = this.missions.work
+          .listWorkItems({ spaceId: callerSpaceId, includeLinks: true })
+          .filter((item) => this.isWorkVisibleToCaller(caller, item, callerSpaceId, callerProjectKey, lineage));
+        if (!items.length) return { text: 'Work ledger is empty in your scope.' };
+        return { text: items.map((item) => this.formatWorkItemSummary(item)).join('\n') };
       }
       if (action === 'create') {
+        if (typeof args.ownerSession === 'string' && args.ownerSession.trim()) {
+          const requestedOwner = this.missions.work.resolveThreadId(args.ownerSession.trim());
+          if (requestedOwner !== callerThread) {
+            return {
+              text: 'Agents cannot assign a new work item to another owner; omit ownerSession or use start_session(workId).',
+              error: true,
+            };
+          }
+        }
         const title = typeof args.title === 'string' ? args.title : '';
         const description = typeof args.description === 'string' ? args.description : undefined;
-        const ownerSession = typeof args.ownerSession === 'string' ? args.ownerSession : caller;
         const cohortId = typeof args.cohortId === 'string' && args.cohortId.trim() ? args.cohortId.trim().slice(0, 64) : undefined;
         const dependsOn = Array.isArray(args.dependsOn) ? args.dependsOn.filter((d): d is string => typeof d === 'string') : undefined;
-        const outcomeArtifactId = typeof args.outcomeArtifactId === 'string' ? args.outcomeArtifactId : undefined;
-        const created = this.missions.createTask({
-          spaceId,
+        const outcomeArtifactId = typeof args.outcomeArtifactId === 'string' ? args.outcomeArtifactId.trim() || undefined : undefined;
+        const { data: created } = this.missions.work.createWorkItem({
+          spaceId: callerSpaceId,
+          projectKey: callerProjectKey,
           title,
           description,
-          ownerSession,
+          delegateThread: callerThread,
           creatorSession: caller,
           cohortId,
           dependsOn,
-          outcomeArtifactId,
+          actor: callerThread,
         });
+        if (outcomeArtifactId) {
+          this.missions.work.addLink({
+            workId: created.id,
+            kind: 'artifact',
+            target: outcomeArtifactId,
+            role: 'outcome',
+            createdBy: callerThread,
+            actor: callerThread,
+          });
+        }
         this.onMissionChange?.(created.spaceId);
-        return { text: `Created mission task ${created.id}: “${created.title}” [${created.status}].` };
+        return { text: `Created work item ${created.id} (rev ${created.revision}): “${created.title}” [${created.status}].` };
       }
       if (action === 'update') {
         const id = typeof args.id === 'string' ? args.id.trim() : '';
-        if (!id) return { text: 'Provide task id to update.', error: true };
-        const status =
+        if (!id) return { text: 'Provide work item id to update.', error: true };
+        const existing = this.missions.work.getWorkItem(id, { includeLinks: true });
+        if (!existing || !this.isWorkVisibleToCaller(caller, existing, callerSpaceId, callerProjectKey, lineage)) {
+          return { text: `Work item not found in your scope: ${id}`, error: true };
+        }
+        if (!this.canCallerMutateWork(caller, existing)) {
+          return {
+            text: `Not authorized to update ${id}: only the item’s delegate thread or its parent thread can mutate it.`,
+            error: true,
+          };
+        }
+        if (typeof args.ownerSession === 'string' && args.ownerSession.trim()) {
+          const requestedOwner = this.missions.work.resolveThreadId(args.ownerSession.trim());
+          if (requestedOwner !== existing.delegateThread && requestedOwner !== callerThread) {
+            return {
+              text: 'Agents cannot arbitrarily reassign work item ownership; use work(action: "release") or start_session(workId).',
+              error: true,
+            };
+          }
+        }
+        const rawStatus =
           typeof args.status === 'string' && MISSION_TASK_STATUSES.includes(args.status as MissionTaskStatus)
             ? (args.status as MissionTaskStatus)
             : undefined;
-        const updated = this.missions.updateTask(id, {
+        if (rawStatus === 'canceled') {
+          return { text: 'Agents cannot cancel work items; use work(action: "release") or report blocked.', error: true };
+        }
+        // Strict cap: legacy status='done' routes through work.submit -> 'review' (NEVER 'done'!).
+        const outcomeArtifactId = typeof args.outcomeArtifactId === 'string' ? args.outcomeArtifactId.trim() || undefined : undefined;
+        const outcomeNote = typeof args.outcomeNote === 'string' ? args.outcomeNote : undefined;
+        if (rawStatus === 'done') {
+          const { data: submitted } = this.missions.work.agentSubmit({
+            id,
+            note: outcomeNote,
+            ...(outcomeArtifactId ? { link: { kind: 'artifact', target: outcomeArtifactId, role: 'outcome' } } : {}),
+            expectedRevision: existing.revision,
+            operationId: `legacy-submit:${caller}:${id}:${existing.revision}:${Date.now()}`,
+            actor: callerThread,
+          });
+          this.onMissionChange?.(submitted.spaceId);
+          return {
+            text: `Submitted work item ${submitted.id} (rev ${submitted.revision}) for human review [${submitted.status}] (agents cannot mark work "done").`,
+          };
+        }
+
+        const nextWorkStatus =
+          rawStatus === 'in_progress'
+            ? 'active'
+            : rawStatus === 'failed' || rawStatus === 'blocked'
+              ? 'blocked'
+              : rawStatus === 'pending'
+                ? 'pending'
+                : undefined;
+
+        const { data: updated } = this.missions.work.updateWorkItem(id, {
           ...(typeof args.title === 'string' ? { title: args.title } : {}),
           ...(typeof args.description === 'string' ? { description: args.description } : {}),
-          ...(status ? { status } : {}),
-          ...(typeof args.ownerSession === 'string' ? { ownerSession: args.ownerSession } : {}),
+          ...(nextWorkStatus ? { status: nextWorkStatus } : {}),
           ...(typeof args.cohortId === 'string' ? { cohortId: args.cohortId } : {}),
           ...(Array.isArray(args.dependsOn) ? { dependsOn: args.dependsOn.filter((d): d is string => typeof d === 'string') } : {}),
-          ...(typeof args.outcomeArtifactId === 'string' ? { outcomeArtifactId: args.outcomeArtifactId } : {}),
-          ...(typeof args.outcomeNote === 'string' ? { outcomeNote: args.outcomeNote } : {}),
+          ...(outcomeNote !== undefined
+            ? nextWorkStatus === 'blocked'
+              ? { blockedNote: outcomeNote }
+              : { outcomeNote }
+            : {}),
+          expectedRevision: existing.revision,
+          force: false,
+          actor: callerThread,
         });
+        if (outcomeArtifactId) {
+          this.missions.work.addLink({
+            workId: id,
+            kind: 'artifact',
+            target: outcomeArtifactId,
+            role: 'outcome',
+            createdBy: callerThread,
+            actor: callerThread,
+          });
+        }
         this.onMissionChange?.(updated.spaceId);
-        return { text: `Updated mission task ${updated.id}: “${updated.title}” [${updated.status}].` };
+        return { text: `Updated work item ${updated.id} (rev ${updated.revision}): “${updated.title}” [${updated.status}].` };
       }
-      if (action === 'delete') {
-        const id = typeof args.id === 'string' ? args.id.trim() : '';
-        if (!id) return { text: 'Provide task id to delete.', error: true };
-        const ok = this.missions.deleteTask(id);
-        if (!ok) return { text: `Mission task ${id} not found.`, error: true };
-        this.onMissionChange?.(spaceId);
-        return { text: `Deleted mission task ${id}.` };
-      }
-      return { text: 'action must be "list", "create", "update", or "delete".', error: true };
+      return { text: 'action must be "list", "create", or "update" (prefer the canonical "work" tool).', error: true };
     } catch (err) {
       return { text: (err as Error).message, error: true };
     }
@@ -2809,7 +3360,9 @@ export class Messaging extends EventEmitter {
       return { text: `Started “${this.title(id)}” (${id}, ${m.backend ?? 'claude'}) in ${m.cwd}. It is working on your brief with the user’s approvals on; you’ll hear when it finishes a turn or needs the user.` };
     };
     const cohortId = typeof args.cohortId === 'string' && /^[\w-]{1,64}$/.test(args.cohortId.trim()) ? args.cohortId.trim() : undefined;
+    const explicitWorkId = typeof args.workId === 'string' && args.workId.trim() ? args.workId.trim() : undefined;
     const taskId = typeof args.taskId === 'string' && args.taskId.trim() ? args.taskId.trim() : undefined;
+    const linkedWorkId = explicitWorkId ?? taskId;
     const persistPendingCohortOp = (op: {
       opKey: string;
       kind: 'launch_failed' | 'release_child';
@@ -2895,12 +3448,56 @@ export class Messaging extends EventEmitter {
       this.onMissionChange?.();
       if (shouldPump) void this.pump(caller);
     };
+    let workReserved = false;
+    let workCommitted = false;
     const bindLinkedTask = (childId: string) => {
-      if (!taskId || !this.missions) return;
-      const bound = this.missions.bindOwnerAndStartIfReady(taskId, childId);
-      if (bound) this.onMissionChange?.(bound.task.spaceId);
+      if (!this.missions) return;
+      const childMeta = this.driver.meta(childId);
+      const wtPath = childMeta?.worktree ? childMeta.cwd : undefined;
+      if (linkedWorkId) {
+        const committed = this.missions.work.commitLaunchReservation(linkedWorkId, key, childId, {
+          worktreePath: wtPath,
+          cohortId,
+          actor: caller,
+        });
+        if (committed) {
+          workCommitted = true;
+          this.onMissionChange?.(committed.spaceId);
+        }
+        return;
+      }
+      // Zero-ceremony auto-creation: create/link a Work Ledger item ONLY for isolated worktrees
+      // or parallel cohort fan-out (>= 2 workers); casual single-thread chats stay unlinked.
+      let isParallelCohort = false;
+      if (cohortId) {
+        const metaRow = this.db.sql
+          .prepare('SELECT expected_count FROM mission_cohort_meta WHERE cohort_id = ?')
+          .get(cohortId) as { expected_count?: number } | undefined;
+        const memberCountRow = this.db.sql
+          .prepare('SELECT COUNT(*) AS n FROM mission_cohorts WHERE cohort_id = ?')
+          .get(cohortId) as { n?: number } | undefined;
+        isParallelCohort = Number(metaRow?.expected_count ?? 0) >= 2 || Number(memberCountRow?.n ?? 0) >= 2;
+      }
+      if (args.worktree === true || childMeta?.worktree === true || isParallelCohort) {
+        const rootId = this.callerRootSession(caller);
+        const rootMeta = this.driver.meta(rootId);
+        const ensured = this.missions.work.ensureAutoWorkForThread({
+          rootSessionId: rootId,
+          title: this.title(rootId),
+          cwd: rootMeta?.cwd ?? parent.cwd,
+          cohortId,
+          worktreePath: wtPath,
+          childSessionId: childId,
+          actor: caller,
+        });
+        this.onMissionChange?.(ensured.spaceId);
+      }
     };
     const refuseStart = (reason: string, text: string, oskar?: string): ToolAnswer => {
+      if (workReserved && !workCommitted && linkedWorkId && this.missions) {
+        this.missions.work.releaseLaunchReservation(linkedWorkId, key);
+        workReserved = false;
+      }
       accountCohortFailureAtomically();
       return this.refuse(caller, 'start_session', reason, text, oskar);
     };
@@ -2932,6 +3529,7 @@ export class Messaging extends EventEmitter {
       'model',
       'effort',
       'mode',
+      'workId',
       'taskId',
       'cohortId',
       'cohortSize',
@@ -2956,8 +3554,14 @@ export class Messaging extends EventEmitter {
     if (args.worktree !== undefined && typeof args.worktree !== 'boolean') {
       return refuseInvalidStart('bad arg', 'worktree must be a boolean.');
     }
+    if (args.workId !== undefined && typeof args.workId !== 'string') {
+      return refuseInvalidStart('bad arg', 'workId must be a string.');
+    }
     if (args.taskId !== undefined && typeof args.taskId !== 'string') {
       return refuseInvalidStart('bad arg', 'taskId must be a string.');
+    }
+    if (explicitWorkId && taskId && explicitWorkId !== taskId) {
+      return refuseInvalidStart('bad arg', 'Provide either workId or taskId (or matching values), not conflicting IDs.');
     }
     if (args.effort !== undefined && (typeof args.effort !== 'string' || !EFFORTS.includes(args.effort as Effort))) {
       return refuseInvalidStart('bad arg', `Unknown effort “${Messaging.safeArgLabel(args.effort)}”. Choose one of: ${EFFORTS.join(', ')}.`);
@@ -2989,7 +3593,13 @@ export class Messaging extends EventEmitter {
 
     // Started already (this call replayed, including legacy pre-namespaced clientId): verify exact caller ownership!
     if (earlier) {
+      const releaseReplayReservation = () => {
+        if (linkedWorkId && this.missions) {
+          this.missions.work.releaseLaunchReservation(linkedWorkId, key);
+        }
+      };
       if (this.hasPendingStop(earlier.id) || this.wasStoppedByParent(earlier.id)) {
+        releaseReplayReservation();
         // If a stop is still PENDING (not yet confirmed) and the child is in an active cohort without a delivered brief,
         // persist a deferred release_child op so if the pending stop later rolls back pre-write, the cohort is never stranded!
         if (this.hasPendingStop(earlier.id) && cohortId && this.missions) {
@@ -3023,6 +3633,7 @@ export class Messaging extends EventEmitter {
           .prepare('SELECT parent_session FROM mission_cohorts WHERE cohort_id = ? AND child_session = ?')
           .get(cohortId, earlier.id) as { parent_session: string } | undefined;
         if (alreadyMember && alreadyMember.parent_session !== caller) {
+          releaseReplayReservation();
           return this.refuse(caller, 'start_session', 'cohort-owner', `Cohort ${cohortId} belongs to another parent session.`);
         }
         if (!alreadyMember) {
@@ -3031,6 +3642,7 @@ export class Messaging extends EventEmitter {
             try {
               this.missions.sealCohort(cohortId, caller, validReplaySize);
             } catch (err) {
+              releaseReplayReservation();
               const why = err instanceof Error ? err.message : String(err);
               return this.refuse(caller, 'start_session', errorCode(err), `Superspace couldn’t seal cohort “${cohortId}”: ${why}`);
             }
@@ -3039,6 +3651,7 @@ export class Messaging extends EventEmitter {
         try {
           this.missions.registerCohortMember(cohortId, caller, earlier.id, key);
         } catch (err) {
+          releaseReplayReservation();
           const why = err instanceof Error ? err.message : String(err);
           return this.refuse(caller, 'start_session', errorCode(err), `Superspace couldn’t confirm cohort membership for “${this.title(earlier.id)}”: ${why}`);
         }
@@ -3047,8 +3660,9 @@ export class Messaging extends EventEmitter {
       const preBriefWatermark = this.driver.lastTurn(earlier.id).at;
       const delivKey = this.driver.delivery(earlier.id, key);
       const delivLeg = this.driver.delivery(earlier.id, legacyId);
-      // Explicit handling when the initial brief was lost before reaching the child: never report success or bind task!
+      // Explicit handling when the initial brief was lost before reaching the child: release reservation cleanly!
       if (delivKey === 'lost' || delivLeg === 'lost') {
+        releaseReplayReservation();
         releaseRegisteredChildOnFailure(earlier.id, 'Initial brief was lost before delivery');
         return this.refuse(
           caller,
@@ -3080,10 +3694,12 @@ export class Messaging extends EventEmitter {
       if (replayBrief.trim() && delivKey === 'unknown' && delivLeg === 'unknown') {
         deliveredPreBriefWatermark = preBriefWatermark;
         if (!this.driver.toolCallWaiting(caller, legacyId)) {
+          releaseReplayReservation();
           releaseRegisteredChildOnFailure(earlier.id, 'Cancelled before initial brief delivery');
           return { text: 'Stopped.', error: true };
         }
         if (cohortId && this.missions && this.missions.isInActiveCohort(earlier.id)?.cohortId !== cohortId) {
+          releaseReplayReservation();
           return this.refuse(
             caller,
             'start_session',
@@ -3099,6 +3715,7 @@ export class Messaging extends EventEmitter {
           ? Math.min(permissionModeRank(callerMode), permissionModeRank(requestedReplayMode))
           : permissionModeRank(callerMode);
         if (permissionModeRank(childMode) > maxReplayRank) {
+          releaseReplayReservation();
           releaseRegisteredChildOnFailure(
             earlier.id,
             `Child mode (${childMode}) exceeds allowed ceiling (${requestedReplayMode ?? callerMode})`,
@@ -3172,8 +3789,13 @@ export class Messaging extends EventEmitter {
           const why = err instanceof Error ? err.message : String(err);
           const uncertainPostWrite = err instanceof DriveError && err.beforeWrite === false;
           if (uncertainPostWrite) {
-            // Post-write socket reset/timeout: enqueue durable CID-pinned agent_mail retry (deduplicated by `cid = key`)
-            // so if the worker accepted the brief, reconcileDelivered resolves it; if not, pump() retries and wakes it!
+            // Post-write socket reset/timeout: worker may already be running this brief — commit ownership
+            // instead of releasing the reservation, and enqueue durable CID-pinned retry!
+            try {
+              bindLinkedTask(earlier.id);
+            } catch {
+              // Non-fatal.
+            }
             try {
               this.tx(() => {
                 this.db.sql
@@ -3188,6 +3810,7 @@ export class Messaging extends EventEmitter {
               // Non-fatal.
             }
           } else if (this.hasPendingStop(earlier.id)) {
+            releaseReplayReservation();
             // Persist deferred release op: runPendingCohortOp defers while stop is pending, and drains automatically if stop rolls back!
             if (cohortId && this.missions) {
               const summary = `Launch failed: ${oneLine(why, 160)}`;
@@ -3199,6 +3822,7 @@ export class Messaging extends EventEmitter {
               }
             }
           } else {
+            releaseReplayReservation();
             releaseRegisteredChildOnFailure(earlier.id, why);
           }
           return this.refuse(caller, 'start_session', errorCode(err), `Superspace couldn’t deliver the initial brief to “${this.title(earlier.id)}”: ${why}`);
@@ -3324,6 +3948,19 @@ export class Messaging extends EventEmitter {
       }
       targetMode = requestedMode;
     }
+    // Acquire durable pre-launch atomic reservation BEFORE `driver.start()` creates a worktree or runner,
+    // preventing two concurrent workers from ever claiming the same work item.
+    if (linkedWorkId && this.missions) {
+      try {
+        this.missions.work.reserveForLaunch(linkedWorkId, key, {
+          callerThread: this.missions.work.resolveThreadId(caller),
+        });
+        workReserved = true;
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        return refuseStart(errorCode(err), why);
+      }
+    }
     const envelope: Envelope = { kind: 'message', from: caller, title: this.title(caller), body: brief };
     let registeredChildId: string | undefined;
     let freshPreBriefWatermark: number | undefined;
@@ -3415,6 +4052,23 @@ export class Messaging extends EventEmitter {
       if (registeredChildId) this.pendingInitialBriefs.delete(registeredChildId);
       const why = err instanceof Error ? err.message : String(err);
       const uncertainPostWrite = err instanceof DriveError && err.beforeWrite === false;
+      const childMayBeRunning = Boolean(
+        registeredChildId &&
+          (uncertainPostWrite ||
+            (this.driver.has(registeredChildId) && this.driver.live(registeredChildId)?.phase === 'working')),
+      );
+      if (childMayBeRunning && registeredChildId) {
+        // Child session was materialized and may already be running: commit the reservation to it
+        // instead of releasing (releasing would allow a second worker to double-claim the work item!).
+        try {
+          bindLinkedTask(registeredChildId);
+        } catch (bindErr) {
+          oplog('agent-task-bind-failed', { session: registeredChildId, taskId: linkedWorkId, error: errorCode(bindErr) });
+        }
+      } else if (workReserved && !workCommitted && linkedWorkId && this.missions) {
+        this.missions.work.releaseLaunchReservation(linkedWorkId, key);
+        workReserved = false;
+      }
       if (cohortMemberRegistered && registeredChildId) {
         if (uncertainPostWrite) {
           // Uncertain post-write reset/timeout: enqueue durable CID-pinned brief retry (deduplicated by `cid = key`)
@@ -3474,7 +4128,12 @@ export class Messaging extends EventEmitter {
     try {
       bindLinkedTask(id);
     } catch (err) {
-      oplog('agent-task-bind-failed', { session: id, taskId, error: errorCode(err) });
+      oplog('agent-task-bind-failed', { session: id, taskId: linkedWorkId, error: errorCode(err) });
+    } finally {
+      if (workReserved && !workCommitted && linkedWorkId && this.missions) {
+        this.missions.work.releaseLaunchReservation(linkedWorkId, key);
+        workReserved = false;
+      }
     }
     this.observe(id);
     this.onOrchestrationEvent?.({
@@ -3486,7 +4145,7 @@ export class Messaging extends EventEmitter {
       summary: brief,
       stateHint: 'working',
     });
-    oplog('agent-started', { session: id, parent: caller, backend: targetBackend, ...(cohortId ? { cohortId } : {}), ...(taskId ? { taskId } : {}) });
+    oplog('agent-started', { session: id, parent: caller, backend: targetBackend, ...(cohortId ? { cohortId } : {}), ...(linkedWorkId ? { workId: linkedWorkId, taskId: linkedWorkId } : {}) });
     return done(id);
   }
 

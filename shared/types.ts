@@ -11,6 +11,7 @@ export const SUPERSPACE_TOOLS = [
   'send_message',
   'start_session',
   'present_artifact',
+  'work',
   'mission_tasks',
   'propose_widget',
   'get_workspace',
@@ -1054,6 +1055,18 @@ export type WorkLinkKind = (typeof WORK_LINK_KINDS)[number];
 export const WORK_LINK_ROLES = ['builder', 'reviewer', 'proof', 'outcome', 'linked'] as const;
 export type WorkLinkRole = (typeof WORK_LINK_ROLES)[number];
 
+export const WORK_AGENT_ACTIONS = [
+  'list',
+  'get',
+  'create_child',
+  'claim',
+  'report',
+  'attach',
+  'submit',
+  'release',
+] as const;
+export type WorkAgentAction = (typeof WORK_AGENT_ACTIONS)[number];
+
 export interface WorkLink {
   workId: string;
   kind: WorkLinkKind;
@@ -1083,6 +1096,9 @@ export interface WorkItem {
   shippedAt?: number;
   shippedBy?: string;
   archivedAt?: number;
+  /** Durable pre-launch reservation attempt key (cleared on commit, failure, or startup orphan reap). */
+  launchAttemptId?: string;
+  reservedAt?: number;
   createdAt: number;
   updatedAt: number;
   /** Attached links (`thread`, `worktree`, `goal`, `artifact`, `pr`), when hydrated. */
@@ -1403,6 +1419,8 @@ export interface CreateGoalRequest {
   /** Opt-in blind cross-model verification choice (default unset / Off, `'auto'`, or explicit BackendId). */
   verifyBackend?: GoalVerifyChoice;
   verifyProfile?: string;
+  /** Optional canonical Work Ledger item id to attach this Goal to (auto-creates one if omitted). */
+  workId?: string;
   clientId?: string;
 }
 
@@ -1525,6 +1543,8 @@ export interface FlowItem {
   requestId?: string;
   /** Set for structured `decision` artifacts. */
   artifactId?: string;
+  /** Canonical Work Ledger item id when this FlowItem belongs to a tracked work item (single-owner dedupe). */
+  workId?: string;
   /** Goal metadata (set when `kind === 'goal'`). */
   goalId?: string;
   goalRevision?: number;
@@ -1570,8 +1590,99 @@ export interface FlowStream {
   lastActivity: number;
   /** Root builder session's own last activity (excludes spawned auditor/worker activity). */
   sourceLastActivity?: number;
+  /** Canonical Work Ledger item id when this stream is tracked in the Work Ledger. */
+  workId?: string;
   /** True when this stream is a completed non-auditor workstream eligible for 1-click blind cross-model audit. */
   canBlindAudit?: boolean;
+}
+
+export type FlowWorkProofKind = 'uncommittedChanges' | 'commits' | 'pullRequest' | 'artifact' | 'preview';
+
+/** Typed proof output projected onto a FlowWorkItem (derived strictly from host runtime + links). */
+export interface FlowWorkProof {
+  kind: FlowWorkProofKind;
+  label: string;
+  sessionId?: string;
+  artifactId?: string;
+  artifactKind?: ArtifactKind;
+  port?: number;
+  target?: string;
+  version?: string;
+}
+
+/** Host-derived live state of a work item (never persisted on `work_items`). */
+export type FlowWorkDerivedState =
+  | 'needs_you'
+  | 'working'
+  | 'review'
+  | 'blocked'
+  | 'active'
+  | 'pending'
+  | 'done'
+  | 'canceled';
+
+/** Single-owner Work Ledger projection enriched with live runtime truth, Goal verification, and typed proofs. */
+export interface FlowWorkItem {
+  id: string;
+  spaceId: string;
+  projectKey?: string;
+  projectName: string;
+  parentId?: string;
+  title: string;
+  description?: string;
+  /** Persisted canonical status on `work_items`. */
+  status: WorkStatus;
+  /** Host-derived live state (never persisted on `work_items`). */
+  derivedState: FlowWorkDerivedState;
+  /** Host-derived Goal verification badge (`isGoalVerified`); never persisted on `work_items`. */
+  verified?: boolean;
+  /** Host-derived stall flag (active item with idle/missing delegate past threshold); never persisted. */
+  stale?: boolean;
+  /** Host-derived snooze expiry from `FlowSnoozeStore`; never persisted on `work_items`. */
+  snoozedUntil?: number;
+  /** Strictly host-owned runtime needs-you count for linked sessions (never from work item text). */
+  needsYouCount: number;
+  /** True when at least one linked session is actively working. */
+  working: boolean;
+  sessionId?: string;
+  delegateThread?: string;
+  backend?: BackendId;
+  goalId?: string;
+  goalRevision?: number;
+  goalStatus?: GoalStatus;
+  goalCheckPassed?: boolean;
+  goalCheckCommand?: string;
+  goalCheckOutput?: string;
+  goalAuditVerdict?: 'approved' | 'changes_required';
+  goalAuditBackend?: BackendId;
+  goalProgress?: string;
+  goalCanResume?: boolean;
+  hasUnlandedWorktree?: boolean;
+  worktreePath?: string;
+  proofs: FlowWorkProof[];
+  proof?: FlowProofRef;
+  dependsOn: string[];
+  outcomeNote?: string;
+  blockedNote?: string;
+  revision: number;
+  shippedAt?: number;
+  shippedBy?: string;
+  archivedAt?: number;
+  createdAt: number;
+  updatedAt: number;
+  subItems: FlowWorkItem[];
+  links: WorkLink[];
+}
+
+/** Casual active root session not linked to any Work Ledger item (eligible for 1-click Promote to Work). */
+export interface FlowUnlinkedSession {
+  sessionId: string;
+  title: string;
+  projectName: string;
+  backend?: BackendId;
+  status: SessionStatus;
+  lastActivity: number;
+  summary?: string;
 }
 
 export interface FlowSnoozeEntry {
@@ -1617,6 +1728,12 @@ export interface FlowSnapshot {
   openDecisionCount: number;
   /** Unsnoozed Goal review items awaiting Oskar (blocked, exhausted, paused, or recently met). */
   goalsWaitingCount?: number;
+  /** Canonical single-owner Work Ledger projection (top-level items with nested subItems, live state, and typed proofs). */
+  workItems?: FlowWorkItem[];
+  /** Casual active root sessions with no linked Work Ledger item (eligible for 1-click Promote to Work). */
+  unlinkedActiveSessions?: FlowUnlinkedSession[];
+  /** Count of active Work Ledger items currently running (for collapsed running band). */
+  runningWorkCount?: number;
   /** Host-computed calm "Since You Were Away" catch-up digest (zero LLM calls, strictly sanitized). */
   digest?: FlowDigest;
 }

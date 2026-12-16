@@ -33,6 +33,8 @@ import {
   SURFACE_TONES,
   VISUAL_ASPECT_RATIOS,
   WIDGET_SCOPES,
+  WORK_AGENT_ACTIONS,
+  WORK_LINK_ROLES,
   WORKSPACE_ENVIRONMENTS,
   WORKSPACE_MODES,
   WORKSPACE_SLOT_KINDS,
@@ -269,7 +271,8 @@ export const TOOL_SPECS: ToolSpec[] = [
         },
         cohortId: { type: 'string', description: 'Optional cohort id to group parallel children so you receive one batched wake when the cohort settles' },
         cohortSize: { type: 'integer', minimum: 1, maximum: 8, description: 'Optional expected member count for cohortId so fast children never settle prematurely' },
-        taskId: { type: 'string', description: 'Optional Mission Board task id to link this worker to as ownerSession' },
+        workId: { type: 'string', description: 'Optional Work Ledger item id to atomically reserve and claim for this worker before launch' },
+        taskId: { type: 'string', description: 'Legacy alias for workId (Mission Board task id)' },
       },
       required: ['brief'],
       additionalProperties: false,
@@ -538,21 +541,19 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'mission_tasks',
     description:
-      'List, create, update, or delete durable tasks in Superspace’s host-owned Mission Board (supports dependencies, owner sessions, cohorts, and outcome notes).',
+      'Legacy scoped alias for the canonical `work` tool. Prefer `work` for listing, claiming, reporting, attaching proofs, and submitting work items for human review.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'create', 'update', 'delete'], description: 'Operation to perform on the mission board' },
-        id: { type: 'string', description: 'Task id (required for update/delete)' },
-        space: { type: 'string', description: 'Optional Space id (defaults to main)' },
-        title: { type: 'string', description: 'Task title (required for create, max 160 chars)' },
-        description: { type: 'string', description: 'Optional task description (max 2000 chars)' },
-        status: { type: 'string', enum: [...MISSION_TASK_STATUSES], description: 'Task status for update' },
-        ownerSession: { type: 'string', description: 'Session id owning this task' },
+        action: { type: 'string', enum: ['list', 'create', 'update'], description: 'Operation to perform (delete is disabled for agents)' },
+        id: { type: 'string', description: 'Work item id (required for update)' },
+        title: { type: 'string', description: 'Title (required for create, max 160 chars)' },
+        description: { type: 'string', description: 'Optional description (max 2000 chars)' },
+        status: { type: 'string', enum: [...MISSION_TASK_STATUSES], description: 'Status update (agents are capped at review, never done)' },
         cohortId: { type: 'string', description: 'Optional cohort id grouping parallel subtasks' },
-        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Task ids that must complete before this task starts' },
+        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Work item ids that must complete before this item starts' },
         outcomeArtifactId: { type: 'string', description: 'Optional linked Space artifact id' },
-        outcomeNote: { type: 'string', description: 'Short outcome or failure summary (max 500 chars)' },
+        outcomeNote: { type: 'string', description: 'Short outcome or blocker summary (max 500 chars)' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -1198,6 +1199,58 @@ export const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'work',
+    description:
+      'Scoped interface to Superspace’s canonical Work Ledger for your current project/lineage. Allowed ops: list, get, create_child (max 1 level), claim, report (active|blocked), attach (proof/artifact/pr/worktree), submit (ALWAYS caps at "review" — never "done"), and release. Every mutating op requires expectedRevision (409 on conflict) and operationId (idempotency). Agents cannot delete work items, bypass dependencies, list other spaces, or mark work done.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [...WORK_AGENT_ACTIONS],
+          description: 'Operation: list, get, create_child, claim, report, attach, submit, or release',
+        },
+        id: { type: 'string', description: 'Work item id (required for get, claim, report, attach, submit, release)' },
+        parentId: { type: 'string', description: 'Parent work item id (required for create_child; max 1 level deep)' },
+        expectedRevision: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Mandatory optimistic concurrency revision on every mutating work call (409 on conflict)',
+        },
+        operationId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Mandatory idempotency key on every mutating work call',
+        },
+        title: { type: 'string', description: 'Sub-item title (required for create_child, max 160 chars)' },
+        description: { type: 'string', description: 'Optional sub-item description (max 2000 chars)' },
+        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Optional dependency work item ids (for create_child)' },
+        status: {
+          type: 'string',
+          enum: ['active', 'blocked'],
+          description: 'For report: "active" or "blocked" only (use submit to request review; agents never mark done)',
+        },
+        note: { type: 'string', description: 'Concise progress, blocker, or concrete outcome note (max 500 chars)' },
+        link: {
+          type: 'object',
+          description: 'Proof or resource link (required for attach; optional inline proof for submit)',
+          properties: {
+            kind: { type: 'string', enum: ['artifact', 'worktree', 'pr', 'thread'], description: 'Link kind (goal links are host/human-only)' },
+            target: { type: 'string', description: 'Target id, path, or PR reference' },
+            role: { type: 'string', enum: [...WORK_LINK_ROLES], description: 'Link role (builder, reviewer, proof, outcome, linked)' },
+            version: { type: 'string', description: 'Optional git OID, diff digest, or artifact revision' },
+          },
+          required: ['kind', 'target'],
+          additionalProperties: false,
+        },
+        includeDone: { type: 'boolean', description: 'For list: include recently completed work items in your scope' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /**
@@ -1291,7 +1344,8 @@ export function superspaceTools(
           permissionMode: z.unknown().optional().describe('Unsupported; use mode instead'),
         cohortId: z.string().optional().describe('Optional cohort id to group parallel children for a single batched settlement wake'),
         cohortSize: z.number().int().min(1).max(8).optional().describe('Optional expected member count for cohortId'),
-        taskId: z.string().optional().describe('Optional Mission Board task id to link this worker to as ownerSession'),
+        workId: z.string().optional().describe('Optional Work Ledger item id to atomically reserve and claim for this worker before launch'),
+        taskId: z.string().optional().describe('Legacy alias for workId (Mission Board task id)'),
       },
       async (args, extra) => run('start_session', args, extra),
     ),
@@ -1472,19 +1526,59 @@ export function superspaceTools(
         'mission_tasks',
         TOOL_SPECS[5].description,
         {
-          action: z.enum(['list', 'create', 'update', 'delete']).describe('Operation to perform on the mission board'),
-          id: z.string().optional().describe('Task id (required for update/delete)'),
-          space: z.string().optional().describe('Optional Space id (defaults to main)'),
-          title: z.string().optional().describe('Task title (required for create, max 160 chars)'),
-          description: z.string().optional().describe('Optional task description (max 2000 chars)'),
-          status: z.enum(MISSION_TASK_STATUSES).optional().describe('Task status for update'),
-          ownerSession: z.string().optional().describe('Session id owning this task'),
+          action: z.enum(['list', 'create', 'update']).describe('Scoped legacy alias operation (delete is disabled for agents)'),
+          id: z.string().optional().describe('Work item id (required for update)'),
+          title: z.string().optional().describe('Title (required for create, max 160 chars)'),
+          description: z.string().optional().describe('Optional description (max 2000 chars)'),
+          status: z.enum(MISSION_TASK_STATUSES).optional().describe('Status update (capped at review for agents)'),
           cohortId: z.string().optional().describe('Optional cohort id grouping parallel subtasks'),
-          dependsOn: z.array(z.string()).optional().describe('Task ids that must complete before this task starts'),
+          dependsOn: z.array(z.string()).optional().describe('Work item ids that must complete before this item starts'),
           outcomeArtifactId: z.string().optional().describe('Optional linked Space artifact id'),
-          outcomeNote: z.string().optional().describe('Short outcome or failure summary (max 500 chars)'),
+          outcomeNote: z.string().optional().describe('Short outcome or blocker summary (max 500 chars)'),
         },
         async (args, extra) => run('mission_tasks', args, extra),
+      ),
+      tool(
+        'work',
+        TOOL_SPECS.find((t) => t.name === 'work')!.description,
+        {
+          action: z
+            .enum(WORK_AGENT_ACTIONS)
+            .describe('Scoped Work Ledger op: list, get, create_child, claim, report, attach, submit, or release'),
+          id: z.string().optional().describe('Target work item id (required for get, claim, report, attach, submit, release)'),
+          parentId: z.string().optional().describe('Parent work item id (required for create_child; max 1 level deep)'),
+          expectedRevision: z
+            .number()
+            .int()
+            .min(1)
+            .optional()
+            .describe('Mandatory optimistic concurrency revision on every mutating work call (409 on conflict)'),
+          operationId: z
+            .string()
+            .min(1)
+            .max(128)
+            .optional()
+            .describe('Mandatory idempotency key on every mutating work call'),
+          title: z.string().optional().describe('Sub-item title (required for create_child, max 160 chars)'),
+          description: z.string().optional().describe('Optional sub-item description (max 2000 chars)'),
+          dependsOn: z.array(z.string()).optional().describe('Optional dependency work item ids for create_child'),
+          status: z
+            .enum(['active', 'blocked'])
+            .optional()
+            .describe('For report: "active" or "blocked" only (use submit to request review; agents never mark done)'),
+          note: z.string().optional().describe('Concise progress, blocker, or outcome note (max 500 chars)'),
+          link: z
+            .object({
+              kind: z.enum(['artifact', 'worktree', 'pr', 'thread']).describe('Link kind (goal links are host/human-only)'),
+              target: z.string().describe('Target id, path, or PR reference'),
+              role: z.enum(WORK_LINK_ROLES).optional().describe('Link role (builder, reviewer, proof, outcome, linked)'),
+              version: z.string().optional().describe('Optional git OID, diff digest, or artifact revision'),
+            })
+            .optional()
+            .describe('Proof or resource link (required for attach; optional inline proof for submit)'),
+          includeDone: z.boolean().optional().describe('For list: include recently completed work items in your scope'),
+        },
+        async (args, extra) => run('work', args, extra),
       ),
       tool(
         'propose_widget',

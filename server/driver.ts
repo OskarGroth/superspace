@@ -61,6 +61,8 @@ export async function resolveReviewReadOnlyDirs(cwd: string): Promise<string[]> 
 export interface SendOptions {
   /** Refuse with 409 if the session is working, starting, has open prompts, or has queued/in-flight work. */
   idleOnly?: boolean;
+  /** When true alongside `idleOnly`, permits sending Turn 1 to a brand-new `starting` session with zero prior turns (`sent.size === 0`). */
+  allowFreshStarting?: boolean;
   /** When false, refuse with 409 instead of restarting an exited/dead runner. Defaults to true. */
   allowResume?: boolean;
   /** Optional authority check re-evaluated right before writing to the runner (serialized with configure()). */
@@ -1160,9 +1162,10 @@ export class Driver extends EventEmitter {
 
       if (opts?.idleOnly) {
         const s = d.state;
+        const freshStarting = opts.allowFreshStarting === true && s.phase === 'starting' && s.sent.size === 0;
         if (
           s.phase === 'working' ||
-          s.phase === 'starting' ||
+          (s.phase === 'starting' && !freshStarting) ||
           s.pending.length > 0 ||
           this.hostApprovalCount(d.meta.id) > 0 ||
           s.unconfirmed.size > 0 ||

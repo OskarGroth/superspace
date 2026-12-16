@@ -802,6 +802,76 @@ final class GoalLauncherAndFlowCardsTests: XCTestCase {
         XCTAssertEqual(state.pendingPeekOffer?.artifactId, "art-bg")
     }
 
+    func testFlowSnapshotDecodesUnknownFutureProofKindGracefully() throws {
+        let json = """
+        {
+          "generatedAt": 1760000120000,
+          "decisions": [
+            {
+              "id": "goal:g1",
+              "kind": "goal",
+              "sessionId": "sess-1",
+              "sessionTitle": "Work",
+              "projectName": "superspace",
+              "revision": "1",
+              "title": "Ship feature",
+              "summary": "Ready",
+              "createdAt": 1760000110000,
+              "workId": "work-1",
+              "proof": {
+                "kind": "future_proof_v2",
+                "label": "Video walkthrough",
+                "sessionId": "sess-1"
+              }
+            }
+          ],
+          "snoozed": [],
+          "streams": [],
+          "outcomes": [],
+          "workingCount": 0,
+          "needsYouCount": 0,
+          "openDecisionCount": 0,
+          "goalsWaitingCount": 1,
+          "workItems": [
+            {
+              "id": "work-1",
+              "spaceId": "default",
+              "projectName": "superspace",
+              "title": "Ship feature",
+              "status": "review",
+              "derivedState": "review",
+              "needsYouCount": 0,
+              "working": false,
+              "proofs": [
+                { "kind": "future_work_proof", "label": "Benchmark" }
+              ],
+              "proof": {
+                "kind": "future_proof_v3",
+                "label": "Trace",
+                "sessionId": "sess-1"
+              },
+              "dependsOn": [],
+              "revision": 2,
+              "createdAt": 1760000100000,
+              "updatedAt": 1760000115000,
+              "subItems": [],
+              "links": []
+            }
+          ],
+          "unlinkedActiveSessions": [],
+          "runningWorkCount": 0
+        }
+        """
+        let data = try XCTUnwrap(json.data(using: .utf8))
+        let snap = try XCTUnwrap(SuperspaceClient.parseFlowSnapshot(data))
+        XCTAssertEqual(snap.decisions.count, 1)
+        XCTAssertEqual(snap.decisions[0].proof?.kind, .unknown("future_proof_v2"))
+        XCTAssertEqual(snap.decisions[0].proof?.kind.rawValue, "future_proof_v2")
+        XCTAssertEqual(snap.workItems.count, 1)
+        XCTAssertEqual(snap.workItems[0].proof?.kind, .unknown("future_proof_v3"))
+        XCTAssertEqual(snap.workItems[0].proofs.first?.kind, "future_work_proof")
+    }
+
     // MARK: - 4. Headless Retina (2x) GPU Screenshot Verification
 
     func testRenderGoalLauncherAndFlowGoalCardsRetinaScreenshots() throws {

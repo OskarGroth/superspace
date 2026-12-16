@@ -33,6 +33,16 @@ import { DriveError } from './driver.ts';
 import { oplog } from './oplog.ts';
 import { scrub } from './handoff.ts';
 import { DEFAULT_SPACE_ID } from './spaces.ts';
+import {
+  isLinkedGitWorktreeSync,
+  MAX_WORK_NOTE_CHARS,
+  MAX_WORK_TITLE_CHARS,
+  resolveProjectKey,
+  resolveWorktreeRootSync,
+  WorkLedger,
+} from './work.ts';
+
+const WORKTREE_PATH_RE = /\/(?:\.claude|\.superspace)\/worktrees\//;
 
 export const MIN_GOAL_TURNS = 1;
 export const MAX_GOAL_TURNS = 20;
@@ -378,7 +388,7 @@ export interface GoalRuntimeDeps {
     prompt: string,
     cid: string,
     assertBeforeWrite?: () => void,
-    opts?: { allowResume?: boolean },
+    opts?: { allowResume?: boolean; allowFreshStarting?: boolean },
   ) => Promise<void>;
   /** Optional delivery reconciliation check for crash recovery of `pending_dispatch_cid`. */
   deliveryState?: (sessionId: string, cid: string) => 'read' | 'unread' | 'lost' | 'unknown';
@@ -386,8 +396,10 @@ export interface GoalRuntimeDeps {
   isStopPending?: (sessionId: string) => boolean;
   /** Interrupts an in-flight turn when Oskar clicks Stop. */
   interruptSession?: (sessionId: string, by?: string) => Promise<void>;
-  /** Returns session metadata (backend, profile, cwd, reviewOf). */
-  sessionMeta: (sessionId: string) => { backend?: BackendId; profile?: string; cwd?: string; reviewOf?: string } | undefined;
+  /** Returns session metadata (backend, profile, cwd, reviewOf, optional worktree flags). */
+  sessionMeta: (sessionId: string) =>
+    | { backend?: BackendId; profile?: string; cwd?: string; reviewOf?: string; worktree?: boolean; origin?: string }
+    | undefined;
   /** Returns session live state. */
   sessionLive: (sessionId: string) => LiveState | undefined;
   /** Optional lookup of a session's last completed turn (for settling already-finished recovered auditors). */
@@ -470,6 +482,37 @@ export function wrapGoalAuditFindings(backend: BackendId, round: number, reply: 
   ].join('\n');
 }
 
+export function latestSettledGoalAudit(g: GoalRecord): GoalAuditRecord | undefined {
+  const latest = g.audits[g.audits.length - 1];
+  if (!latest) return undefined;
+  return latest.status === 'approved' || latest.status === 'changes_required' ? latest : undefined;
+}
+
+/**
+ * Canonical host verification predicate shared by GoalEngine and deriveFlow():
+ * True ONLY when status === 'met' AND every configured gate (checkCommand and/or blind verifyBackend)
+ * passed on the latest settled round (at least one gate must be configured and passed).
+ */
+export function isGoalVerified(g: GoalRecord): boolean {
+  if (g.status !== 'met') return false;
+  const checkPassed = Boolean(
+    g.checkCommand && g.lastCheck?.passed === true && g.lastCheck.command === g.checkCommand,
+  );
+  if (g.checkCommand && !checkPassed) return false;
+
+  const latestAudit = latestSettledGoalAudit(g);
+  const auditApproved = Boolean(
+    g.verifyBackend &&
+      latestAudit?.status === 'approved' &&
+      (g.verifyBackend === 'auto'
+        ? !g.resolvedVerifyBackend || latestAudit.backend === g.resolvedVerifyBackend
+        : latestAudit.backend === g.verifyBackend),
+  );
+  if (g.verifyBackend && !auditApproved) return false;
+
+  return checkPassed || auditApproved;
+}
+
 export function buildGoalContinuationPrompt(goal: GoalRecord): string {
   const remaining = Math.max(0, goal.maxTurns - goal.turnsUsed);
   const parts = [
@@ -488,6 +531,7 @@ export function buildGoalContinuationPrompt(goal: GoalRecord): string {
 export class GoalEngine {
   private readonly deps: GoalRuntimeDeps;
   private readonly now: () => number;
+  private readonly work: WorkLedger;
   /** Per-session lock preventing concurrent idle ticks from double-dispatching. */
   private readonly ticking = new Set<string>();
   /** Follow-up idle ticks queued while a session's `ticking` lock was held. */
@@ -498,6 +542,7 @@ export class GoalEngine {
   constructor(deps: GoalRuntimeDeps) {
     this.deps = deps;
     this.now = deps.now ?? (() => Date.now());
+    this.work = new WorkLedger(deps.db, { now: this.now });
   }
 
   private abortActiveCheck(goalId: string): void {
@@ -508,8 +553,93 @@ export class GoalEngine {
     }
   }
 
+  private syncWorkItemForGoalTransition(goal: GoalRecord): void {
+    if (!goal.workId) return;
+    try {
+      const workItem = this.work.getWorkItem(goal.workId, { includeLinks: true });
+      if (!workItem || workItem.archivedAt != null || workItem.status === 'canceled') return;
+      const ts = this.now();
+
+      if (goal.status === 'met') {
+        const verified = isGoalVerified(goal);
+        const meta = this.deps.sessionMeta(goal.sessionId);
+        const sessionInWorktree = Boolean(
+          meta?.worktree ||
+            (meta?.cwd && (WORKTREE_PATH_RE.test(meta.cwd) || isLinkedGitWorktreeSync(meta.cwd))),
+        );
+        const sessionWorktreeLanded =
+          sessionInWorktree && meta?.cwd ? this.work.isWorktreeLandedAtCurrentHead(goal.workId, meta.cwd) : false;
+        const hasUnlandedWorktree =
+          this.work.hasUnlandedWorktree(goal.workId) || (sessionInWorktree && !sessionWorktreeLanded);
+        const note = goal.summary ? goal.summary.replace(/\s+/g, ' ').trim().slice(0, MAX_WORK_NOTE_CHARS) : workItem.outcomeNote;
+
+        if (verified && !hasUnlandedWorktree) {
+          // Verified Goal with NO unlanded worktree -> done (shipped_by = 'verified_goal').
+          this.deps.db.sql
+            .prepare(
+              `UPDATE work_items
+               SET status = 'done', outcome_note = ?, blocked_note = NULL,
+                   shipped_at = COALESCE(shipped_at, ?), shipped_by = 'verified_goal',
+                   launch_attempt_id = NULL, reserved_at = NULL,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ? AND status NOT IN ('done', 'canceled')`,
+            )
+            .run(note ?? null, ts, ts, goal.workId);
+        } else if (workItem.status !== 'done') {
+          // Verified Goal WITH unlanded worktree OR unverified Goal -> 'review' (NEVER auto-mark 'done'!).
+          this.deps.db.sql
+            .prepare(
+              `UPDATE work_items
+               SET status = 'review', outcome_note = ?, blocked_note = NULL,
+                   launch_attempt_id = NULL, reserved_at = NULL,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ? AND status NOT IN ('done', 'canceled')`,
+            )
+            .run(note ?? null, ts, goal.workId);
+        }
+        return;
+      }
+
+      if (goal.status === 'needs_human' || goal.status === 'exhausted' || goal.status === 'paused') {
+        if (workItem.status === 'active' || workItem.status === 'pending') {
+          const reason = (goal.pauseReason || goal.summary || `Goal ${goal.status.replace(/_/g, ' ')}`)
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, MAX_WORK_NOTE_CHARS);
+          this.deps.db.sql
+            .prepare(
+              `UPDATE work_items
+               SET status = 'blocked', blocked_note = ?,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ? AND status IN ('active', 'pending')`,
+            )
+            .run(reason || null, ts, goal.workId);
+        }
+        return;
+      }
+
+      if (goal.status === 'active' || goal.status === 'verifying') {
+        if (workItem.status === 'blocked' || workItem.status === 'pending') {
+          this.deps.db.sql
+            .prepare(
+              `UPDATE work_items
+               SET status = 'active', blocked_note = NULL,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ? AND status IN ('blocked', 'pending')`,
+            )
+            .run(ts, goal.workId);
+        }
+      }
+    } catch {
+      // Never block Goal persistence/broadcast on secondary work sync.
+    }
+  }
+
   private emitChange(goal: GoalRecord | undefined, prevStatus?: GoalStatus): void {
     if (!goal) return;
+    if (prevStatus !== undefined && prevStatus !== goal.status) {
+      this.syncWorkItemForGoalTransition(goal);
+    }
     this.deps.onChange?.(goal.sessionId);
     if (prevStatus !== undefined && prevStatus !== goal.status) {
       this.deps.onGoalTransition?.(goal, prevStatus);
@@ -667,19 +797,23 @@ export class GoalEngine {
   }
 
   /**
-   * Human-only Goal creation (explicit approval under AGENTS.md for bounded autonomous runs).
-   * Enforces `clientId` idempotency and rejects conflicting reuse with 409.
+   * Pure pre-launch Goal parameter validator so callers (e.g. 1-step Goal-in-Worktree) can fail fast
+   * BEFORE reserving or spawning a worktree/session when objective, checkCommand, verifyBackend, or clientId is invalid.
    */
-  async createGoal(
-    sessionId: string,
-    spaceId: string,
+  validateCreateGoalRequest(
     req: CreateGoalRequest,
-    by: string,
-  ): Promise<GoalRecord> {
-    const meta = this.deps.sessionMeta(sessionId);
-    if (!meta) throw new DriveError(404, 'Session not found');
+    meta: { backend?: BackendId; reviewOf?: string },
+  ): {
+    objective: string;
+    verification: string;
+    constraints: string;
+    checkCommand?: string;
+    maxTurns: number;
+    maxWallMs: number;
+    verifyBackend?: GoalVerifyChoice;
+    verifyProfile?: string;
+  } {
     if (meta.reviewOf) throw new DriveError(409, 'Read-only second-opinion sessions cannot run Goals.');
-
     const objective = cap(req.objective, MAX_OBJECTIVE_CHARS);
     if (!objective) throw new DriveError(400, 'Write a goal objective');
     const verification = cap(req.verification, MAX_VERIFICATION_CHARS);
@@ -707,8 +841,56 @@ export class GoalEngine {
       req.verifyProfile.trim()
         ? req.verifyProfile.trim()
         : undefined;
+    return {
+      objective,
+      verification,
+      constraints,
+      checkCommand,
+      maxTurns,
+      maxWallMs,
+      verifyBackend,
+      verifyProfile,
+    };
+  }
+
+  /** Returns any open Goal (`active | verifying | paused | needs_human`) currently attached to `workId`. */
+  getOpenGoalForWork(workId: string): GoalRecord | undefined {
+    const clean = workId.trim();
+    if (!clean) return undefined;
+    const row = this.deps.db.sql
+      .prepare(
+        "SELECT * FROM goals WHERE work_id = ? AND status IN ('active', 'verifying', 'paused', 'needs_human') ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(clean) as GoalRow | undefined;
+    return this.hydrate(row);
+  }
+
+  /**
+   * Human-only Goal creation (explicit approval under AGENTS.md for bounded autonomous runs).
+   * Enforces `clientId` idempotency and rejects conflicting reuse with 409.
+   */
+  async createGoal(
+    sessionId: string,
+    spaceId: string,
+    req: CreateGoalRequest,
+    by: string,
+    opts?: { allowFreshStarting?: boolean },
+  ): Promise<GoalRecord> {
+    const meta = this.deps.sessionMeta(sessionId);
+    if (!meta) throw new DriveError(404, 'Session not found');
+    const {
+      objective,
+      verification,
+      constraints,
+      checkCommand,
+      maxTurns,
+      maxWallMs,
+      verifyBackend,
+      verifyProfile,
+    } = this.validateCreateGoalRequest(req, meta);
+    const requestedWorkId = typeof req.workId === 'string' && req.workId.trim() ? req.workId.trim() : undefined;
     const cleanClientId = typeof req.clientId === 'string' && /^[\w-]{8,64}$/.test(req.clientId) ? req.clientId : undefined;
-    // Preserve exact pre-PR idempotency signature when `checkCommand` is unset so legacy clientId replays succeed.
+    // Preserve exact pre-PR idempotency signature when `checkCommand` and `workId` are unset so legacy clientId replays succeed.
     const sigPayload: Record<string, unknown> = {
       sessionId,
       objective,
@@ -720,6 +902,7 @@ export class GoalEngine {
       verifyProfile: verifyProfile ?? null,
     };
     if (checkCommand !== undefined) sigPayload.checkCommand = checkCommand;
+    if (requestedWorkId !== undefined) sigPayload.workId = requestedWorkId;
     const sig = createHash('sha256').update(JSON.stringify(sigPayload)).digest('hex');
 
     if (this.ticking.has(sessionId)) {
@@ -751,22 +934,106 @@ export class GoalEngine {
 
         const id = randomUUID();
         const ts = this.now();
+        const effectiveSpace = spaceId || DEFAULT_SPACE_ID;
+        const threadId = this.work.resolveThreadId(sessionId);
+        const isWorktree = Boolean(
+          meta.worktree ||
+            (meta.cwd && (WORKTREE_PATH_RE.test(meta.cwd) || isLinkedGitWorktreeSync(meta.cwd))),
+        );
+        const projectKey = meta.cwd ? resolveProjectKey(meta.cwd) : undefined;
+
+        // Zero-ceremony commitment threshold: every Goal automatically links to an existing work item
+        // (supplied `workId` or open thread work item) or auto-creates one atomically in the same transaction.
+        let linkedWorkId: string;
+        if (requestedWorkId) {
+          const existingWork = this.work.getWorkItem(requestedWorkId);
+          if (!existingWork) throw new DriveError(404, `Work item not found: ${requestedWorkId}`);
+          if (existingWork.archivedAt != null) throw new DriveError(409, `Work item ${requestedWorkId} is archived.`);
+          if (existingWork.status === 'canceled') throw new DriveError(409, `Work item ${requestedWorkId} is canceled.`);
+          const openOnWork = this.deps.db.sql
+            .prepare("SELECT id FROM goals WHERE work_id = ? AND status IN ('active', 'verifying', 'paused', 'needs_human') LIMIT 1")
+            .get(existingWork.id) as { id?: string } | undefined;
+          if (openOnWork?.id) {
+            throw new DriveError(409, 'This work item already has an open Goal. Stop it before starting a new one.');
+          }
+          if (
+            existingWork.status === 'blocked' &&
+            existingWork.delegateThread &&
+            existingWork.delegateThread !== threadId
+          ) {
+            throw new DriveError(
+              409,
+              `Work item ${requestedWorkId} is blocked on thread ${existingWork.delegateThread}; release or reclaim it before launching a Goal on a different session.`,
+            );
+          }
+          linkedWorkId = existingWork.id;
+          this.deps.db.sql
+            .prepare(
+              `UPDATE work_items
+               SET status = CASE WHEN status IN ('pending', 'blocked', 'review') THEN 'active' ELSE status END,
+                   blocked_note = NULL,
+                   delegate_thread = COALESCE(delegate_thread, ?),
+                   project_key = COALESCE(project_key, ?),
+                   revision = revision + 1,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(threadId, projectKey ?? null, ts, linkedWorkId);
+        } else {
+          const existingIds = this.work.findWorkIdsForSession(sessionId, { includeTerminal: false });
+          if (existingIds.length > 0) {
+            const candidateWorkId = existingIds[0]!;
+            const openOnWork = this.deps.db.sql
+              .prepare("SELECT id FROM goals WHERE work_id = ? AND status IN ('active', 'verifying', 'paused', 'needs_human') LIMIT 1")
+              .get(candidateWorkId) as { id?: string } | undefined;
+            if (openOnWork?.id) {
+              throw new DriveError(409, 'This work item already has an open Goal. Stop it before starting a new one.');
+            }
+            linkedWorkId = candidateWorkId;
+            this.deps.db.sql
+              .prepare(
+                `UPDATE work_items
+                 SET status = CASE WHEN status IN ('pending', 'blocked', 'review') THEN 'active' ELSE status END,
+                     blocked_note = NULL,
+                     delegate_thread = COALESCE(delegate_thread, ?),
+                     project_key = COALESCE(project_key, ?),
+                     revision = revision + 1,
+                     updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(threadId, projectKey ?? null, ts, linkedWorkId);
+          } else {
+            const createdWork = this.work.createWorkItem({
+              spaceId: effectiveSpace,
+              projectKey,
+              title: objective.slice(0, MAX_WORK_TITLE_CHARS),
+              ...(verification ? { description: verification } : {}),
+              status: 'active',
+              creatorSession: by,
+              delegateThread: threadId,
+              actor: by,
+            });
+            linkedWorkId = createdWork.data.id;
+          }
+        }
+
         // Human-initiated Goal creation has explicit resume intent: notice-only mail must not stall Turn 1.
         const deferInitialTurn = this.deps.hasUnsettledWorkers(sessionId, { allowExitedResume: true });
         const dispatchCid = deferInitialTurn ? null : `goal-${id.slice(0, 8)}-1`;
         this.deps.db.sql
           .prepare(
             `INSERT INTO goals (
-               id, session_id, space_id, objective, verification, constraints, check_command, status,
+               id, session_id, space_id, work_id, objective, verification, constraints, check_command, status,
                max_turns, turns_used, max_wall_ms, verify_backend, verify_profile,
                verify_rounds_used, max_verify_rounds, stagnant_turns, pending_dispatch_cid,
                allow_exited_resume, revision, created_by, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, 1, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, 1, ?, ?, ?)`,
           )
           .run(
             id,
             sessionId,
-            spaceId || DEFAULT_SPACE_ID,
+            effectiveSpace,
+            linkedWorkId,
             objective,
             verification,
             constraints,
@@ -783,6 +1050,28 @@ export class GoalEngine {
             ts,
             ts,
           );
+
+        this.deps.db.sql
+          .prepare(
+            `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+             VALUES (?, 'goal', ?, 'linked', NULL, ?, ?)`,
+          )
+          .run(linkedWorkId, id, by, ts);
+        this.deps.db.sql
+          .prepare(
+            `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+             VALUES (?, 'thread', ?, 'builder', NULL, ?, ?)`,
+          )
+          .run(linkedWorkId, threadId, by, ts);
+        if (isWorktree && meta.cwd) {
+          this.deps.db.sql
+            .prepare(
+              `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+               VALUES (?, 'worktree', ?, 'builder', NULL, ?, ?)`,
+            )
+            .run(linkedWorkId, resolveWorktreeRootSync(meta.cwd), by, ts);
+        }
+
         if (cleanClientId) {
           this.deps.db.sql
             .prepare('INSERT INTO goal_requests (client_id, sig, goal_id, created_at) VALUES (?, ?, ?, ?)')
@@ -819,13 +1108,13 @@ export class GoalEngine {
           created.dispatchCid,
           () => {
             try {
-              this.assertDispatchReady(created.goal.id, created.goal.revision, true);
+              this.assertDispatchReady(created.goal.id, created.goal.revision, true, opts?.allowFreshStarting === true);
             } catch (err) {
               preWriteRejected = true;
               throw err;
             }
           },
-          { allowResume: true },
+          { allowResume: true, ...(opts?.allowFreshStarting ? { allowFreshStarting: true } : {}) },
         );
         this.deps.db.sql
           .prepare('UPDATE goals SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0 WHERE id = ? AND pending_dispatch_cid = ?')
@@ -874,7 +1163,11 @@ export class GoalEngine {
               .run(this.now(), created.goal.id, created.dispatchCid);
           }
         }
-        this.deps.onChange?.(sessionId);
+        if (Number(res.changes) > 0) {
+          this.emitChange(this.getGoal(created.goal.id), 'active');
+        } else {
+          this.deps.onChange?.(sessionId);
+        }
         throw err;
       }
       return this.getGoal(created.goal.id)!;
@@ -1194,7 +1487,12 @@ export class GoalEngine {
   }
 
   /** Synchronous pre-write check re-validating durable authority, readiness, deadline, and quota immediately before socket write. */
-  private assertDispatchReady(goalId: string, expectedRevision: number, expectedAllowResume = false): void {
+  private assertDispatchReady(
+    goalId: string,
+    expectedRevision: number,
+    expectedAllowResume = false,
+    allowFreshStarting = false,
+  ): void {
     const raw = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as GoalRow | undefined;
     const cur = this.hydrate(raw);
     if (!raw || !cur || cur.status !== 'active' || cur.revision !== expectedRevision) {
@@ -1213,7 +1511,7 @@ export class GoalEngine {
       throw new DriveError(409, 'Builder session has a pending stop request before turn dispatch');
     }
     const curLive = this.deps.sessionLive(cur.sessionId);
-    if (curLive && (curLive.phase === 'working' || curLive.phase === 'starting')) {
+    if (curLive && (curLive.phase === 'working' || (curLive.phase === 'starting' && !allowFreshStarting))) {
       throw new DriveError(409, 'Builder session became busy before turn dispatch');
     }
     if (!allowExitedResume && (!curLive || curLive.phase === 'exited')) {

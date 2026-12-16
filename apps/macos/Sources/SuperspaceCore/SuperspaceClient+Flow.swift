@@ -137,13 +137,49 @@ public enum FlowItemKind: Equatable, Sendable, Codable {
     }
 }
 
-public enum FlowProofKind: String, Equatable, Sendable, Codable {
+public enum FlowProofKind: Equatable, Sendable, Codable {
     case diffs
     case artifact
     case swiftui
     case simulator
     case preview
     case constellation
+    case unknown(String)
+
+    public var rawValue: String {
+        switch self {
+        case .diffs: return "diffs"
+        case .artifact: return "artifact"
+        case .swiftui: return "swiftui"
+        case .simulator: return "simulator"
+        case .preview: return "preview"
+        case .constellation: return "constellation"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "diffs": self = .diffs
+        case "artifact": self = .artifact
+        case "swiftui": self = .swiftui
+        case "simulator": self = .simulator
+        case "preview": self = .preview
+        case "constellation": self = .constellation
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(String.self)
+        self = FlowProofKind(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(self.rawValue)
+    }
 }
 
 public struct FlowProofRefModel: Equatable, Sendable, Codable {
@@ -185,6 +221,7 @@ public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
     public let defaultToNo: Bool?
     public let requestId: String?
     public let artifactId: String?
+    public let workId: String?
     public let goalId: String?
     public let goalRevision: Int?
     public let goalStatus: String?
@@ -213,6 +250,7 @@ public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
         defaultToNo: Bool? = nil,
         requestId: String? = nil,
         artifactId: String? = nil,
+        workId: String? = nil,
         goalId: String? = nil,
         goalRevision: Int? = nil,
         goalStatus: String? = nil,
@@ -240,6 +278,7 @@ public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
         self.defaultToNo = defaultToNo
         self.requestId = requestId
         self.artifactId = artifactId
+        self.workId = workId
         self.goalId = goalId
         self.goalRevision = goalRevision
         self.goalStatus = goalStatus
@@ -257,7 +296,7 @@ public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, sessionId, sessionTitle, projectName, backend, revision
-        case title, summary, createdAt, defaultToNo, requestId, artifactId
+        case title, summary, createdAt, defaultToNo, requestId, artifactId, workId
         case goalId, goalRevision, goalStatus, goalVerified, goalCheckPassed
         case goalCheckCommand, goalCheckOutput, goalAuditVerdict, goalAuditBackend
         case goalProgress, goalCanResume, proof, snoozedUntil
@@ -284,6 +323,7 @@ public struct FlowItemModel: Identifiable, Equatable, Sendable, Codable {
         self.defaultToNo = try c.decodeIfPresent(Bool.self, forKey: .defaultToNo)
         self.requestId = try c.decodeIfPresent(String.self, forKey: .requestId)
         self.artifactId = try c.decodeIfPresent(String.self, forKey: .artifactId)
+        self.workId = try c.decodeIfPresent(String.self, forKey: .workId)
         self.goalId = try c.decodeIfPresent(String.self, forKey: .goalId)
         self.goalRevision = try c.decodeIfPresent(Int.self, forKey: .goalRevision)
         self.goalStatus = try c.decodeIfPresent(String.self, forKey: .goalStatus)
@@ -324,6 +364,7 @@ public struct FlowStreamModel: Identifiable, Equatable, Sendable, Codable {
     public let goalProgress: String?
     public let proof: FlowProofRefModel?
     public let lastActivity: Double
+    public let workId: String?
     public let canBlindAudit: Bool
 
     public init(
@@ -342,6 +383,7 @@ public struct FlowStreamModel: Identifiable, Equatable, Sendable, Codable {
         goalProgress: String? = nil,
         proof: FlowProofRefModel? = nil,
         lastActivity: Double = 0,
+        workId: String? = nil,
         canBlindAudit: Bool = false
     ) {
         self.sessionId = sessionId
@@ -359,13 +401,14 @@ public struct FlowStreamModel: Identifiable, Equatable, Sendable, Codable {
         self.goalProgress = goalProgress
         self.proof = proof
         self.lastActivity = lastActivity
+        self.workId = workId
         self.canBlindAudit = canBlindAudit
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionId, title, projectName, backend, state, summary, ephemeralStep
         case workerCount, activeWorkers, needsYouCount, openDecisionCount
-        case goalObjective, goalProgress, proof, lastActivity, canBlindAudit
+        case goalObjective, goalProgress, proof, lastActivity, workId, canBlindAudit
     }
 
     public init(from decoder: Decoder) throws {
@@ -385,7 +428,335 @@ public struct FlowStreamModel: Identifiable, Equatable, Sendable, Codable {
         self.goalProgress = try c.decodeIfPresent(String.self, forKey: .goalProgress)
         self.proof = try c.decodeIfPresent(FlowProofRefModel.self, forKey: .proof)
         self.lastActivity = try c.decodeIfPresent(Double.self, forKey: .lastActivity) ?? 0
+        self.workId = try c.decodeIfPresent(String.self, forKey: .workId)
         self.canBlindAudit = try c.decodeIfPresent(Bool.self, forKey: .canBlindAudit) ?? false
+    }
+}
+
+// MARK: - Canonical Work Ledger Flow Projection Models (Matches shared/types.ts FlowWorkItem)
+
+public struct WorkLinkModel: Equatable, Sendable, Codable {
+    public let workId: String
+    public let kind: String
+    public let target: String
+    public let role: String
+    public let version: String?
+    public let createdBy: String
+    public let createdAt: Double
+
+    public init(
+        workId: String,
+        kind: String,
+        target: String,
+        role: String = "linked",
+        version: String? = nil,
+        createdBy: String = "owner",
+        createdAt: Double = 0
+    ) {
+        self.workId = workId
+        self.kind = kind
+        self.target = target
+        self.role = role
+        self.version = version
+        self.createdBy = createdBy
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case workId, kind, target, role, version, createdBy, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.workId = try c.decodeIfPresent(String.self, forKey: .workId) ?? ""
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "artifact"
+        self.target = try c.decodeIfPresent(String.self, forKey: .target) ?? ""
+        self.role = try c.decodeIfPresent(String.self, forKey: .role) ?? "linked"
+        self.version = try c.decodeIfPresent(String.self, forKey: .version)
+        self.createdBy = try c.decodeIfPresent(String.self, forKey: .createdBy) ?? "owner"
+        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+    }
+}
+
+public struct FlowWorkProofModel: Equatable, Sendable, Codable {
+    public let kind: String
+    public let label: String
+    public let sessionId: String?
+    public let artifactId: String?
+    public let artifactKind: String?
+    public let port: Int?
+    public let target: String?
+    public let version: String?
+
+    public init(
+        kind: String,
+        label: String,
+        sessionId: String? = nil,
+        artifactId: String? = nil,
+        artifactKind: String? = nil,
+        port: Int? = nil,
+        target: String? = nil,
+        version: String? = nil
+    ) {
+        self.kind = kind
+        self.label = label
+        self.sessionId = sessionId
+        self.artifactId = artifactId
+        self.artifactKind = artifactKind
+        self.port = port
+        self.target = target
+        self.version = version
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, label, sessionId, artifactId, artifactKind, port, target, version
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "artifact"
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.artifactId = try c.decodeIfPresent(String.self, forKey: .artifactId)
+        self.artifactKind = try c.decodeIfPresent(String.self, forKey: .artifactKind)
+        self.port = try c.decodeIfPresent(Int.self, forKey: .port)
+        self.target = try c.decodeIfPresent(String.self, forKey: .target)
+        self.version = try c.decodeIfPresent(String.self, forKey: .version)
+    }
+}
+
+public struct FlowWorkItemModel: Identifiable, Equatable, Sendable, Codable {
+    public let id: String
+    public let spaceId: String
+    public let projectKey: String?
+    public let projectName: String
+    public let parentId: String?
+    public let title: String
+    public let description: String?
+    public let status: String
+    public let derivedState: String
+    public let verified: Bool?
+    public let stale: Bool?
+    public let snoozedUntil: Double?
+    public let needsYouCount: Int
+    public let working: Bool
+    public let sessionId: String?
+    public let delegateThread: String?
+    public let backend: String?
+    public let goalId: String?
+    public let goalRevision: Int?
+    public let goalStatus: String?
+    public let goalCheckPassed: Bool?
+    public let goalCheckCommand: String?
+    public let goalCheckOutput: String?
+    public let goalAuditVerdict: String?
+    public let goalAuditBackend: String?
+    public let goalProgress: String?
+    public let goalCanResume: Bool?
+    public let hasUnlandedWorktree: Bool?
+    public let worktreePath: String?
+    public let proofs: [FlowWorkProofModel]
+    public let proof: FlowProofRefModel?
+    public let dependsOn: [String]
+    public let outcomeNote: String?
+    public let blockedNote: String?
+    public let revision: Int
+    public let shippedAt: Double?
+    public let shippedBy: String?
+    public let archivedAt: Double?
+    public let createdAt: Double
+    public let updatedAt: Double
+    public let subItems: [FlowWorkItemModel]
+    public let links: [WorkLinkModel]
+
+    public init(
+        id: String,
+        spaceId: String = "main",
+        projectKey: String? = nil,
+        projectName: String = "Workspace",
+        parentId: String? = nil,
+        title: String,
+        description: String? = nil,
+        status: String = "pending",
+        derivedState: String = "pending",
+        verified: Bool? = nil,
+        stale: Bool? = nil,
+        snoozedUntil: Double? = nil,
+        needsYouCount: Int = 0,
+        working: Bool = false,
+        sessionId: String? = nil,
+        delegateThread: String? = nil,
+        backend: String? = nil,
+        goalId: String? = nil,
+        goalRevision: Int? = nil,
+        goalStatus: String? = nil,
+        goalCheckPassed: Bool? = nil,
+        goalCheckCommand: String? = nil,
+        goalCheckOutput: String? = nil,
+        goalAuditVerdict: String? = nil,
+        goalAuditBackend: String? = nil,
+        goalProgress: String? = nil,
+        goalCanResume: Bool? = nil,
+        hasUnlandedWorktree: Bool? = nil,
+        worktreePath: String? = nil,
+        proofs: [FlowWorkProofModel] = [],
+        proof: FlowProofRefModel? = nil,
+        dependsOn: [String] = [],
+        outcomeNote: String? = nil,
+        blockedNote: String? = nil,
+        revision: Int = 1,
+        shippedAt: Double? = nil,
+        shippedBy: String? = nil,
+        archivedAt: Double? = nil,
+        createdAt: Double = 0,
+        updatedAt: Double = 0,
+        subItems: [FlowWorkItemModel] = [],
+        links: [WorkLinkModel] = []
+    ) {
+        self.id = id
+        self.spaceId = spaceId
+        self.projectKey = projectKey
+        self.projectName = projectName
+        self.parentId = parentId
+        self.title = title
+        self.description = description
+        self.status = status
+        self.derivedState = derivedState
+        self.verified = verified
+        self.stale = stale
+        self.snoozedUntil = snoozedUntil
+        self.needsYouCount = needsYouCount
+        self.working = working
+        self.sessionId = sessionId
+        self.delegateThread = delegateThread
+        self.backend = backend
+        self.goalId = goalId
+        self.goalRevision = goalRevision
+        self.goalStatus = goalStatus
+        self.goalCheckPassed = goalCheckPassed
+        self.goalCheckCommand = goalCheckCommand
+        self.goalCheckOutput = goalCheckOutput
+        self.goalAuditVerdict = goalAuditVerdict
+        self.goalAuditBackend = goalAuditBackend
+        self.goalProgress = goalProgress
+        self.goalCanResume = goalCanResume
+        self.hasUnlandedWorktree = hasUnlandedWorktree
+        self.worktreePath = worktreePath
+        self.proofs = proofs
+        self.proof = proof
+        self.dependsOn = dependsOn
+        self.outcomeNote = outcomeNote
+        self.blockedNote = blockedNote
+        self.revision = revision
+        self.shippedAt = shippedAt
+        self.shippedBy = shippedBy
+        self.archivedAt = archivedAt
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.subItems = subItems
+        self.links = links
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, spaceId, projectKey, projectName, parentId, title, description
+        case status, derivedState, verified, stale, snoozedUntil, needsYouCount, working
+        case sessionId, delegateThread, backend
+        case goalId, goalRevision, goalStatus, goalCheckPassed, goalCheckCommand
+        case goalCheckOutput, goalAuditVerdict, goalAuditBackend, goalProgress, goalCanResume
+        case hasUnlandedWorktree, worktreePath, proofs, proof, dependsOn
+        case outcomeNote, blockedNote, revision, shippedAt, shippedBy, archivedAt
+        case createdAt, updatedAt, subItems, links
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.spaceId = try c.decodeIfPresent(String.self, forKey: .spaceId) ?? "main"
+        self.projectKey = try c.decodeIfPresent(String.self, forKey: .projectKey)
+        self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? "Workspace"
+        self.parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.description = try c.decodeIfPresent(String.self, forKey: .description)
+        let decodedStatus = try c.decodeIfPresent(String.self, forKey: .status) ?? "pending"
+        self.status = decodedStatus
+        self.derivedState = try c.decodeIfPresent(String.self, forKey: .derivedState) ?? decodedStatus
+        self.verified = try c.decodeIfPresent(Bool.self, forKey: .verified)
+        self.stale = try c.decodeIfPresent(Bool.self, forKey: .stale)
+        self.snoozedUntil = try c.decodeIfPresent(Double.self, forKey: .snoozedUntil)
+        self.needsYouCount = try c.decodeIfPresent(Int.self, forKey: .needsYouCount) ?? 0
+        self.working = try c.decodeIfPresent(Bool.self, forKey: .working) ?? false
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.delegateThread = try c.decodeIfPresent(String.self, forKey: .delegateThread)
+        self.backend = try c.decodeIfPresent(String.self, forKey: .backend)
+        self.goalId = try c.decodeIfPresent(String.self, forKey: .goalId)
+        self.goalRevision = try c.decodeIfPresent(Int.self, forKey: .goalRevision)
+        self.goalStatus = try c.decodeIfPresent(String.self, forKey: .goalStatus)
+        self.goalCheckPassed = try c.decodeIfPresent(Bool.self, forKey: .goalCheckPassed)
+        self.goalCheckCommand = try c.decodeIfPresent(String.self, forKey: .goalCheckCommand)
+        self.goalCheckOutput = try c.decodeIfPresent(String.self, forKey: .goalCheckOutput)
+        self.goalAuditVerdict = try c.decodeIfPresent(String.self, forKey: .goalAuditVerdict)
+        self.goalAuditBackend = try c.decodeIfPresent(String.self, forKey: .goalAuditBackend)
+        self.goalProgress = try c.decodeIfPresent(String.self, forKey: .goalProgress)
+        self.goalCanResume = try c.decodeIfPresent(Bool.self, forKey: .goalCanResume)
+        self.hasUnlandedWorktree = try c.decodeIfPresent(Bool.self, forKey: .hasUnlandedWorktree)
+        self.worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
+        self.proofs = try c.decodeIfPresent([FlowWorkProofModel].self, forKey: .proofs) ?? []
+        self.proof = try c.decodeIfPresent(FlowProofRefModel.self, forKey: .proof)
+        self.dependsOn = try c.decodeIfPresent([String].self, forKey: .dependsOn) ?? []
+        self.outcomeNote = try c.decodeIfPresent(String.self, forKey: .outcomeNote)
+        self.blockedNote = try c.decodeIfPresent(String.self, forKey: .blockedNote)
+        self.revision = try c.decodeIfPresent(Int.self, forKey: .revision) ?? 1
+        self.shippedAt = try c.decodeIfPresent(Double.self, forKey: .shippedAt)
+        self.shippedBy = try c.decodeIfPresent(String.self, forKey: .shippedBy)
+        self.archivedAt = try c.decodeIfPresent(Double.self, forKey: .archivedAt)
+        self.createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        self.updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        self.subItems = try c.decodeIfPresent([FlowWorkItemModel].self, forKey: .subItems) ?? []
+        self.links = try c.decodeIfPresent([WorkLinkModel].self, forKey: .links) ?? []
+    }
+}
+
+public struct FlowUnlinkedSessionModel: Identifiable, Equatable, Sendable, Codable {
+    public var id: String { sessionId }
+    public let sessionId: String
+    public let title: String
+    public let projectName: String
+    public let backend: String?
+    public let status: String
+    public let lastActivity: Double
+    public let summary: String?
+
+    public init(
+        sessionId: String,
+        title: String,
+        projectName: String = "Workspace",
+        backend: String? = nil,
+        status: String = "idle",
+        lastActivity: Double = 0,
+        summary: String? = nil
+    ) {
+        self.sessionId = sessionId
+        self.title = title
+        self.projectName = projectName
+        self.backend = backend
+        self.status = status
+        self.lastActivity = lastActivity
+        self.summary = summary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId, title, projectName, backend, status, lastActivity, summary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.sessionId = try c.decode(String.self, forKey: .sessionId)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Session"
+        self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName) ?? "Workspace"
+        self.backend = try c.decodeIfPresent(String.self, forKey: .backend)
+        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "idle"
+        self.lastActivity = try c.decodeIfPresent(Double.self, forKey: .lastActivity) ?? 0
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary)
     }
 }
 
@@ -470,6 +841,9 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
     public let needsYouCount: Int
     public let openDecisionCount: Int
     public let goalsWaitingCount: Int
+    public let workItems: [FlowWorkItemModel]
+    public let unlinkedActiveSessions: [FlowUnlinkedSessionModel]
+    public let runningWorkCount: Int
     public let digest: FlowDigestModel?
 
     public init(
@@ -483,6 +857,9 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
         needsYouCount: Int = 0,
         openDecisionCount: Int = 0,
         goalsWaitingCount: Int = 0,
+        workItems: [FlowWorkItemModel] = [],
+        unlinkedActiveSessions: [FlowUnlinkedSessionModel] = [],
+        runningWorkCount: Int = 0,
         digest: FlowDigestModel? = nil
     ) {
         self.generatedAt = generatedAt
@@ -495,12 +872,16 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
         self.needsYouCount = needsYouCount
         self.openDecisionCount = openDecisionCount
         self.goalsWaitingCount = goalsWaitingCount
+        self.workItems = workItems
+        self.unlinkedActiveSessions = unlinkedActiveSessions
+        self.runningWorkCount = runningWorkCount
         self.digest = digest
     }
 
     private enum CodingKeys: String, CodingKey {
         case generatedAt, focus, decisions, snoozed, streams, outcomes
-        case workingCount, needsYouCount, openDecisionCount, goalsWaitingCount, digest
+        case workingCount, needsYouCount, openDecisionCount, goalsWaitingCount
+        case workItems, unlinkedActiveSessions, runningWorkCount, digest
     }
 
     public init(from decoder: Decoder) throws {
@@ -516,6 +897,9 @@ public struct FlowSnapshotModel: Equatable, Sendable, Codable {
         self.needsYouCount = try c.decodeIfPresent(Int.self, forKey: .needsYouCount) ?? 0
         self.openDecisionCount = try c.decodeIfPresent(Int.self, forKey: .openDecisionCount) ?? 0
         self.goalsWaitingCount = try c.decodeIfPresent(Int.self, forKey: .goalsWaitingCount) ?? decodedDecisions.filter { $0.kind == .goal }.count
+        self.workItems = try c.decodeIfPresent([FlowWorkItemModel].self, forKey: .workItems) ?? []
+        self.unlinkedActiveSessions = try c.decodeIfPresent([FlowUnlinkedSessionModel].self, forKey: .unlinkedActiveSessions) ?? []
+        self.runningWorkCount = try c.decodeIfPresent(Int.self, forKey: .runningWorkCount) ?? 0
         self.digest = try c.decodeIfPresent(FlowDigestModel.self, forKey: .digest)
     }
 }
