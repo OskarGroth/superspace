@@ -2217,7 +2217,8 @@ public final class SuperspaceClient: @unchecked Sendable {
                 s.startOptions = model
                 if let dm = defaultPermMode, !dm.isEmpty {
                     s.defaultPermissionMode = dm
-                    if let idx = s.newSessionSheet.modes.firstIndex(where: { $0.id == dm }) {
+                    if !s.newSessionSheet.isOpen,
+                       let idx = s.newSessionSheet.modes.firstIndex(where: { $0.id == dm }) {
                         s.newSessionSheet.selectedModeIndex = idx
                     }
                 }
@@ -2633,6 +2634,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Updates the host's default permission mode for all new sessions (`POST /api/settings/default-mode`).
     public func setDefaultPermissionMode(mode: String) {
         guard !offlineOnly else { return }
+        let expectedHostGen = currentHostSwitchGen
         Task { [weak self] in
             guard let self else { return }
             if self.verifiedSecret == nil {
@@ -2647,9 +2649,10 @@ public final class SuperspaceClient: @unchecked Sendable {
                     let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                     let persisted = (obj?["defaultPermissionMode"] as? String) ?? mode
                     DispatchQueue.main.async { [weak self] in
-                        guard let s = self?.state else { return }
+                        guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
                         s.defaultPermissionMode = persisted
-                        if let idx = s.newSessionSheet.modes.firstIndex(where: { $0.id == persisted }) {
+                        if !s.newSessionSheet.isOpen,
+                           let idx = s.newSessionSheet.modes.firstIndex(where: { $0.id == persisted }) {
                             s.newSessionSheet.selectedModeIndex = idx
                         }
                         s.markDirty()

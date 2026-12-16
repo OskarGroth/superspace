@@ -109,17 +109,33 @@ final class DesktopInterruptGuard: @unchecked Sendable {
 
     /// Synchronizes whether any Embodied Desktop grant (Guide, App, or Desktop) is currently active
     /// on this Mac so Double-Esc interception is strictly scoped and never hijacks Vim/Xcode when idle.
+    private var desktopPilotActive: Bool = false
+
     func setHasAnyActiveGrant(_ active: Bool) {
         lock.withLock {
             hasAnyActiveGrant = active
-            if !active {
+            if !active && !desktopPilotActive {
+                detector.reset()
+            }
+        }
+    }
+
+    /// Synchronizes Dedicated Desktop Pilot Mode into the global Double-Esc emergency-stop scope so
+    /// pressing Esc twice ALWAYS stops Pilot immediately even when listening or awaiting inference.
+    func setDesktopPilotActive(_ active: Bool) {
+        lock.withLock {
+            desktopPilotActive = active
+            if !active && !hasAnyActiveGrant {
                 detector.reset()
             }
         }
     }
 
     func isDesktopControlOrOverlayActive() -> Bool {
-        let anyGrant = lock.withLock { hasAnyActiveGrant }
+        let (anyGrant, pilotActive) = lock.withLock { (hasAnyActiveGrant, desktopPilotActive) }
+        if pilotActive {
+            return true
+        }
         guard let executor = actionExecutor else {
             return anyGrant
         }

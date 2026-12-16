@@ -184,7 +184,7 @@ public enum DesktopFastCandidateCatalog {
 
     private static let finalTierWords: Set<String> = [
         "delete", "trash", "remove", "erase", "destroy", "empty",
-        "send", "resend", "forward", "post", "publish", "submit",
+        "send", "resend", "forward", "post", "publish", "submit", "confirm",
         "pay", "buy", "purchase", "checkout", "transfer", "wire", "subscribe", "donate",
         "quit", "shutdown", "shut down", "restart", "logout", "log out", "sign out"
     ]
@@ -240,7 +240,7 @@ public enum DesktopFastCandidateCatalog {
         DesktopFastCandidate(id: "sys:undo", kind: .system, title: "Undo", detail: "cmd-z", tier: .change, shortcut: "cmd+z"),
         DesktopFastCandidate(id: "sys:redo", kind: .system, title: "Redo", detail: "shift-cmd-z", tier: .change, shortcut: "shift+cmd+z"),
         DesktopFastCandidate(id: "sys:save", kind: .system, title: "Save", detail: "cmd-s", tier: .change, shortcut: "cmd+s"),
-        DesktopFastCandidate(id: "sys:press_return", kind: .system, title: "Press Return or Enter", detail: "hit enter, confirm, submit", tier: .change, shortcut: "return"),
+        DesktopFastCandidate(id: "sys:press_return", kind: .system, title: "Press Return or Enter", detail: "hit enter key, return key", tier: .change, shortcut: "return"),
         DesktopFastCandidate(id: "sys:press_escape", kind: .system, title: "Press Escape", detail: "cancel, dismiss dialog", tier: .look, shortcut: "escape"),
         DesktopFastCandidate(id: "sys:press_tab", kind: .system, title: "Press Tab", detail: "next field", tier: .look, shortcut: "tab"),
         DesktopFastCandidate(id: "sys:backspace", kind: .system, title: "Press Backspace", detail: "delete previous character", tier: .change, shortcut: "delete")

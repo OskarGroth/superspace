@@ -154,10 +154,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private let desktopPilotVoice = DesktopPilotVoiceEngine()
     private var desktopPilotCommitTask: Task<Void, Never>? = nil
     private var desktopPilotSessionGen: UInt64 = 0
-    private let desktopLocalMotor = DesktopLocalMotorClient()
     private let desktopLocalMotorContextGate = DesktopLocalMotorContextGate()
-    private var desktopLocalMotorTask: Task<Void, Never>? = nil
-    private var desktopLocalMotorActiveContext: DesktopLocalMotorUtteranceContext? = nil
     private var desktopLocalMotorGen: UInt64 = 0
     private let desktopCalloutOverlay = DesktopCalloutOverlayWindow()
     private let desktopAriCursor = DesktopAriCursorWindow()
@@ -707,8 +704,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.desktopGrantSyncGeneration &+= 1
             self.state.clearDesktopGrantState()
             if self.state.desktopPilotActive {
-                self.exitDesktopPilotMode()
+                self.exitDesktopPilotMode(statusNote: "Emergency stop (Esc×2)")
             }
+            self.desktopInterruptGuard.setDesktopPilotActive(false)
             self.cancelLocalMotorTask()
             self.desktopInterruptGuard.setHasAnyActiveGrant(false)
             self.desktopBridgeClient?.executor.setHasActiveDesktopGrant(false)
@@ -2105,8 +2103,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.desktopPilotLiveText = ""
         state.desktopPilotLiveGuess = ""
         bridge.executor.clearStalePhysicalYieldFlag()
+        desktopInterruptGuard.setDesktopPilotActive(true)
         syncLocalMotorContextGate()
-        DesktopFastCUClient.logPilot("enter_pilot gen=\(desktopPilotSessionGen)")
+        DesktopFastCUClient.logPilot("enter_pilot gen=\(desktopPilotSessionGen)", containsTranscript: false)
 
         let started = desktopPilotVoice.start(vocabulary: buildPilotVoiceVocabulary())
         if started {
@@ -2148,6 +2147,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         } else {
             desktopPilotSessionGen &+= 1
             state.desktopPilotActive = false
+            desktopInterruptGuard.setDesktopPilotActive(false)
             syncLocalMotorContextGate()
             state.composerStatusNote = "On-device SpeechAnalyzer unavailable for Pilot"
             state.composerStatusExpiry = state.elapsedTime + 3.0
@@ -2157,7 +2157,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         requestRender()
     }
 
-    func exitDesktopPilotMode(statusNote: String = "Pilot stopped") {
+    /// Satisfies zero-argument `WorkspaceHostDelegate.exitDesktopPilotMode()` protocol requirement directly
+    /// (Swift does not dispatch protocol calls to methods with default parameters!).
+    func exitDesktopPilotMode() {
+        exitDesktopPilotMode(statusNote: "Pilot stopped")
+    }
+
+    func exitDesktopPilotMode(statusNote: String) {
         guard state.desktopPilotActive || desktopPilotVoice.isRunning else { return }
         desktopPilotSessionGen &+= 1
         desktopPilotVoice.stop()
@@ -2165,6 +2171,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         desktopPilotCommitTask = nil
         desktopFastCU.resetUtteranceCursor()
         state.desktopPilotActive = false
+        desktopInterruptGuard.setDesktopPilotActive(false)
         state.desktopPilotLiveText = ""
         state.desktopPilotLiveGuess = ""
         state.voiceRecording = false
@@ -2228,10 +2235,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if low.hasPrefix(wake) {
                 let prompt = String(trimmed.dropFirst(wake.count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !prompt.isEmpty {
-                    state.composerEditor.setText(prompt, selectEnd: true, recordUndo: true)
-                    _ = submitComposer(fromVoice: true)
-                    state.composerStatusNote = "Sent to Ari"
-                    state.composerStatusExpiry = state.elapsedTime + 2.0
+                    // Send directly without overwriting composer draft or submitting unrelated pending attachments!
+                    let sent = client.sendMessage(text: prompt, attachments: [], voicePrompt: true)
+                    state.composerStatusNote = sent ? "Sent to Ari" : "Could not send to Ari"
+                    state.composerStatusExpiry = state.elapsedTime + 2.2
                     state.markDirty()
                     requestRender()
                 }
@@ -2659,19 +2666,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             pilotSessionGeneration: desktopPilotSessionGen,
             pendingRequestCount: state.pendingRequests.count + state.livePendingCount
         )
-        if let activeCtx = desktopLocalMotorActiveContext,
-           !desktopLocalMotorContextGate.isCurrent(activeCtx) {
-            desktopLocalMotorTask?.cancel()
-            desktopLocalMotorTask = nil
-            desktopLocalMotorActiveContext = nil
-        }
     }
 
     private func cancelLocalMotorTask() {
         desktopLocalMotorGen &+= 1
-        desktopLocalMotorTask?.cancel()
-        desktopLocalMotorTask = nil
-        desktopLocalMotorActiveContext = nil
         desktopFastCU.resetUtteranceCursor()
         syncLocalMotorContextGate()
     }
@@ -4528,6 +4526,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         desktopPilotCommitTask = nil
         desktopFastCU.resetUtteranceCursor()
         state.desktopPilotActive = false
+        desktopInterruptGuard.setDesktopPilotActive(false)
         syncLocalMotorContextGate()
         realtimeVoice.shutdown()
         voiceOutput.stop(fadeMs: 0)

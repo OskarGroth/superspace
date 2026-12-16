@@ -65,6 +65,20 @@ async function main() {
   const token = crypto.randomBytes(32).toString('hex');
   fs.mkdirSync(STATE_DIR, { recursive: true });
 
+  let pyProc: ReturnType<typeof spawn> | undefined;
+  let valenProc: ReturnType<typeof spawn> | undefined;
+  let shuttingDown = false;
+  const cleanup = (code = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try { fs.unlinkSync(DISCOVERY_FILE); } catch {}
+    try { pyProc?.kill('SIGTERM'); } catch {}
+    try { valenProc?.kill('SIGTERM'); } catch {}
+    process.exit(code);
+  };
+  process.on('SIGINT', () => cleanup(0));
+  process.on('SIGTERM', () => cleanup(0));
+
   const hasVision = fs.existsSync(MMPROJ_PATH);
   const valenArgs = [
     '-m', GGUF_PATH,
@@ -76,13 +90,20 @@ async function main() {
     '--cache-ram', '0',
   ];
   console.log(`[fastcu-daemon] Launching Valen Metal llama-server on 127.0.0.1:${VALEN_PORT} (vision=${hasVision ? 'on' : 'off'})...`);
-  const valenProc = spawn(
+  valenProc = spawn(
     LLAMA_BIN,
     valenArgs,
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    { stdio: ['ignore', 'ignore', 'pipe'] },
   );
 
-  valenProc.stderr.on('data', (d) => {
+  valenProc.on('exit', (code) => {
+    if (!shuttingDown) {
+      console.error(`[fastcu-daemon] Valen exited (${code}); shutting down.`);
+      cleanup(1);
+    }
+  });
+
+  valenProc.stderr?.on('data', (d) => {
     const s = String(d).trim();
     if (s.includes('error') || s.includes('listening')) {
       console.log(`[valen] ${s.slice(0, 200)}`);
@@ -92,8 +113,7 @@ async function main() {
   const valenReady = await waitHealthy(`http://127.0.0.1:${VALEN_PORT}/health`, 30_000);
   if (!valenReady) {
     console.error('[fastcu-daemon] Valen llama-server failed to become healthy!');
-    valenProc.kill('SIGTERM');
-    process.exit(1);
+    cleanup(1);
   }
   console.log(`[fastcu-daemon] Valen Metal /v1/decisions ready on 127.0.0.1:${VALEN_PORT}`);
 
@@ -115,17 +135,22 @@ async function main() {
   }
 
   console.log(`[fastcu-daemon] Launching FastCU 3-Stage Service on 127.0.0.1:${PORT}...`);
-  const pyProc = spawn(PYTHON_BIN, pyArgs, {
+  pyProc = spawn(PYTHON_BIN, pyArgs, {
     stdio: ['ignore', 'inherit', 'inherit'],
     env: { ...process.env, SUPERSPACE_FASTCU_TOKEN: token },
+  });
+
+  pyProc.on('exit', (code) => {
+    if (!shuttingDown) {
+      console.error(`[fastcu-daemon] fastcu-service exited (${code}); shutting down.`);
+      cleanup(1);
+    }
   });
 
   const pyReady = await waitHealthy(`http://127.0.0.1:${PORT}/health`, 30_000);
   if (!pyReady) {
     console.error('[fastcu-daemon] fastcu-service.py failed to become healthy!');
-    pyProc.kill('SIGTERM');
-    valenProc.kill('SIGTERM');
-    process.exit(1);
+    cleanup(1);
   }
 
   const discovery = {
@@ -139,24 +164,6 @@ async function main() {
   fs.writeFileSync(DISCOVERY_FILE, JSON.stringify(discovery, null, 2) + '\n', { mode: 0o600 });
   fs.chmodSync(DISCOVERY_FILE, 0o600);
   console.log(`[fastcu-daemon] READY! Wrote 0600 discovery file: ${DISCOVERY_FILE}`);
-
-  const cleanup = () => {
-    try { fs.unlinkSync(DISCOVERY_FILE); } catch {}
-    try { pyProc.kill('SIGTERM'); } catch {}
-    try { valenProc.kill('SIGTERM'); } catch {}
-    process.exit(0);
-  };
-  process.on('SIGINT', cleanup);
-  process.on('SIGTERM', cleanup);
-
-  valenProc.on('exit', (code) => {
-    console.error(`[fastcu-daemon] Valen exited (${code}); shutting down.`);
-    cleanup();
-  });
-  pyProc.on('exit', (code) => {
-    console.error(`[fastcu-daemon] fastcu-service exited (${code}); shutting down.`);
-    cleanup();
-  });
 }
 
 main().catch((err) => {

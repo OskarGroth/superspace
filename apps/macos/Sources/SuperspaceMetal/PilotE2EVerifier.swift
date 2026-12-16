@@ -17,21 +17,20 @@ import SuperspaceCore
 ///   Scroll down, Minimize, Settings, .final Delete refusal, Denylist refusal, Double-Esc emergency stop).
 enum PilotE2EVerifier {
     static func runCLI(arguments: [String]) -> Int32 {
-        // Usage: --verify-pilot-e2e --host-url=<url> --host-key=<key> --test-server=<url> --wav=<path> --error-server=<url>
+        // Usage: SUPERSPACE_HOST_KEY=<key> superspace --verify-pilot-e2e --host-url=<url> --test-server=<url> [--wav=<path>] [--error-server=<url>]
         var hostURLStr = ""
-        var hostKey = ""
+        let hostKey = ProcessInfo.processInfo.environment["SUPERSPACE_HOST_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var testServerURL = ""
         var wavPath = ""
         var errorServerURL = ""
         for a in arguments {
             if a.hasPrefix("--host-url=") { hostURLStr = String(a.dropFirst("--host-url=".count)) }
-            else if a.hasPrefix("--host-key=") { hostKey = String(a.dropFirst("--host-key=".count)) }
             else if a.hasPrefix("--test-server=") { testServerURL = String(a.dropFirst("--test-server=".count)) }
             else if a.hasPrefix("--wav=") { wavPath = String(a.dropFirst("--wav=".count)) }
             else if a.hasPrefix("--error-server=") { errorServerURL = String(a.dropFirst("--error-server=".count)) }
         }
         guard let hostURL = URL(string: hostURLStr), !hostKey.isEmpty, !testServerURL.isEmpty else {
-            fputs("Usage: superspace --verify-pilot-e2e --host-url=<url> --host-key=<key> --test-server=<url> [--wav=<path>] [--error-server=<url>]\n", stderr)
+            fputs("Usage: SUPERSPACE_HOST_KEY=<key> superspace --verify-pilot-e2e --host-url=<url> --test-server=<url> [--wav=<path>] [--error-server=<url>]\n", stderr)
             return 2
         }
 
@@ -105,10 +104,12 @@ enum PilotE2EVerifier {
 
             // Assert ZERO duplicate commits (no consecutive identical utterances)
             var dupCount = 0
-            for i in 1..<commits.count {
-                let a = commits[i - 1].1.lowercased().trimmingCharacters(in: .punctuationCharacters)
-                let b = commits[i].1.lowercased().trimmingCharacters(in: .punctuationCharacters)
-                if a == b { dupCount += 1 }
+            if commits.count >= 2 {
+                for i in 1..<commits.count {
+                    let a = commits[i - 1].1.lowercased().trimmingCharacters(in: .punctuationCharacters)
+                    let b = commits[i].1.lowercased().trimmingCharacters(in: .punctuationCharacters)
+                    if a == b { dupCount += 1 }
+                }
             }
             check("A2. Zero duplicate commits from utterance rotation", dupCount == 0, "duplicates=\(dupCount)")
 
@@ -324,8 +325,10 @@ enum PilotE2EVerifier {
         let stopBlocked: Bool = { if case .executionFailed = rStopped { return true }; return false }()
         check("C15. Safety Double-Esc emergency stop blocks Pilot", stopBlocked, "outcome=\(rStopped)")
 
-        // Teardown temporary Safari window & Calculator
-        _ = runOsascript("tell application \"Safari\" to try\nclose front window\nend try")
+        // Teardown ONLY the exact temporary Safari window created by this verifier & Calculator
+        if !testWinId.isEmpty {
+            _ = runOsascript("tell application \"Safari\" to try\nclose window id \(testWinId)\nend try")
+        }
         await MainActor.run {
             NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.calculator" }?.terminate()
             _ = origFront?.activate(options: [])

@@ -86,6 +86,7 @@ struct DesktopFastCUScreenSnapshot: Sendable {
     let grantId: String
     let frameId: String?
     let pid: Int32
+    let windowId: UInt32?
     let appName: String
     let bundleId: String?
     let windowFramePt: CGRect?
@@ -141,7 +142,11 @@ final class DesktopFastCUClient: @unchecked Sendable {
     }
 
     private static let pilotLogLock = NSLock()
-    static func logPilot(_ message: String) {
+    /// Debug-only Pilot trace log (`SUPERSPACE_PILOT_DEBUG=1`). Never logs verbatim spoken transcripts in production.
+    static func logPilot(_ message: String, containsTranscript: Bool = true) {
+        if containsTranscript && ProcessInfo.processInfo.environment["SUPERSPACE_PILOT_DEBUG"] != "1" {
+            return
+        }
         let ts = ISO8601DateFormatter().string(from: Date())
         let line = "[\(ts)] \(message)\n"
         pilotLogLock.withLock {
@@ -406,7 +411,16 @@ final class DesktopFastCUClient: @unchecked Sendable {
     ) async {
         var currentText: String? = initialText
         while let text = currentText {
-            guard !Task.isCancelled else { break }
+            if Task.isCancelled {
+                lock.withLock {
+                    if var st = utteranceStreams[utteranceId] {
+                        st.pendingText = nil
+                        st.activeTask = nil
+                        utteranceStreams[utteranceId] = st
+                    }
+                }
+                return
+            }
             let streamExists = lock.withLock { utteranceStreams[utteranceId] != nil }
             if streamExists, isStillArmed(), !DesktopAXInspector.isSecureEventInputActive() {
                 await evaluateOneStreamingStep(
@@ -432,12 +446,6 @@ final class DesktopFastCUClient: @unchecked Sendable {
                 st.activeTask = nil
                 utteranceStreams[utteranceId] = st
                 return nil
-            }
-        }
-        lock.withLock {
-            if var st = utteranceStreams[utteranceId] {
-                st.activeTask = nil
-                utteranceStreams[utteranceId] = st
             }
         }
     }
@@ -532,7 +540,12 @@ final class DesktopFastCUClient: @unchecked Sendable {
             Self.logPilot("mid_app_mismatch words=\(remainingText) rejected=\(cand.id)")
             return
         }
-        guard isStillArmed(), !DesktopAXInspector.isSecureEventInputActive() else { return }
+        // Verify the transcript was NOT superseded while awaiting inference before executing mid-speech!
+        let stillLatestTranscript: Bool = lock.withLock {
+            guard let st = utteranceStreams[utteranceId] else { return false }
+            return st.prefixWords == allWords && st.pendingText == nil
+        }
+        guard stillLatestTranscript, isStillArmed(), !DesktopAXInspector.isSecureEventInputActive() else { return }
 
         let execResult = await executeCandidate(
             cand,
@@ -712,13 +725,21 @@ final class DesktopFastCUClient: @unchecked Sendable {
                     typedResult = .failed("blocked:\(error.localizedDescription)")
                 }
 
-                if case .executed(let summary) = typedResult {
+                switch typedResult {
+                case .executed(let summary):
                     let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                     invalidateScreenCache()
                     combinedSummaries.append(summary)
                     lock.withLock { lastCommittedExec = (normCommit, ProcessInfo.processInfo.systemUptime) }
                     Self.logPilot("commit_rule0_type app=\(front.appName) words=\(remainingText) -> OK(\(summary)) \(Int(elapsed))ms")
                     return .executed(summary: combinedSummaries.joined(separator: " → "), elapsedMs: elapsed, stage: "rule0_type")
+                case .requiresApproval(let reason):
+                    return .requiresApproval(reason: reason)
+                case .failed(let reason):
+                    // Never fall through to Valen after a typing attempt failed or was interrupted mid-dispatch
+                    // (prevents partial dictation from being replayed a second time!).
+                    Self.logPilot("commit_rule0_type_fail app=\(front.appName) reason=\(reason)", containsTranscript: false)
+                    return .executionFailed(reason: reason)
                 }
             }
         }
@@ -858,14 +879,15 @@ final class DesktopFastCUClient: @unchecked Sendable {
             return nil
         }
 
+        let winId = DesktopAXInspector.resolveAuthoritativeWindowID(pid: target.pid)
         let now = ProcessInfo.processInfo.systemUptime
         if let cached = lock.withLock({ cachedScreen }),
            cached.pid == target.pid,
-           (now - cached.capturedUptime) <= 2.5 {
+           cached.windowId == winId,
+           (now - cached.capturedUptime) <= 1.2 {
             return cached
         }
 
-        let winId = DesktopAXInspector.resolveAuthoritativeWindowID(pid: target.pid)
         let grantId = "fastcu-\(target.pid)"
         let elements: [DesktopElementInfo]
         let frameId: String?
@@ -915,6 +937,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
             grantId: grantId,
             frameId: frameId,
             pid: target.pid,
+            windowId: winId,
             appName: target.appName,
             bundleId: target.bundleId,
             windowFramePt: windowFramePt,
@@ -1239,6 +1262,9 @@ final class DesktopFastCUClient: @unchecked Sendable {
             if DesktopMenuBarInspector.pressMenuItem(pid: screen.pid, path: path) {
                 return .executed(path.last ?? cand.title)
             }
+            guard ctx.isStillPermitted(), !Task.isCancelled else {
+                return .failed("cancelled_before_shortcut")
+            }
             if let sc = cand.shortcut, postTaggedShortcut(sc, tag: syntheticTag) {
                 return .executed(path.last ?? cand.title)
             }
@@ -1271,15 +1297,12 @@ final class DesktopFastCUClient: @unchecked Sendable {
                 }
                 return .executed("Clicked \(cand.title)")
             }
-            // 3. Coordinate click fallback — re-read live AX rect and verify BOTH SelfImmunity AND topmost window PID!
-            guard let ref = cand.elementRef, let el = screen.elementsByRef[ref] else {
-                return .failed("element_not_found")
-            }
-            let liveRect: CGRect
-            if let frameId = screen.frameId, let r = inspector.liveRectForCachedElement(grantId: screen.grantId, frameId: frameId, ref: ref) {
-                liveRect = r
-            } else {
-                liveRect = CGRect(x: el.x, y: el.y, width: el.w, height: el.h)
+            // 3. Coordinate click fallback — REQUIRE live AX rect (never blindly click stale historical geometry!)
+            guard let ref = cand.elementRef,
+                  let frameId = screen.frameId,
+                  let liveRect = inspector.liveRectForCachedElement(grantId: screen.grantId, frameId: frameId, ref: ref),
+                  liveRect.width >= 4, liveRect.height >= 4 else {
+                return .failed("stale_element_rect")
             }
             let clickPt = CGPoint(x: liveRect.midX, y: liveRect.midY)
             guard !DesktopSelfImmunity.isPointBlockedBySuperspace(
@@ -1296,7 +1319,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
                 return .failed("point_occluded_by_other_window")
             }
             executor.interruptGuard?.recordSyntheticPointerLocation(clickPt)
-            let ok = await postTaggedClick(at: clickPt, tag: syntheticTag)
+            let ok = await postTaggedClick(at: clickPt, tag: syntheticTag, isStillPermitted: ctx.isStillPermitted)
             if ok, let cb = onTargetClicked {
                 await cb(liveRect, cand.title)
             }
@@ -1613,14 +1636,15 @@ final class DesktopFastCUClient: @unchecked Sendable {
             cfg.hidesOthers = false
             if (try? await NSWorkspace.shared.openApplication(at: appURL, configuration: cfg)) != nil {
                 let wantBid = info.bundleId.lowercased()
-                for _ in 0..<15 {
+                for _ in 0..<20 {
                     let frontBid: String? = await MainActor.run {
                         DesktopAXInspector.resolveFrontmostApplication()?.bundleId?.lowercased()
                     }
                     if frontBid == wantBid { return true }
-                    try? await Task.sleep(nanoseconds: 20_000_000)
+                    try? await Task.sleep(nanoseconds: 25_000_000)
                 }
-                return true
+                // Fail closed if the app did not actually come to foreground (prevents compound dictation into wrong app!)
+                return false
             }
         }
         return await MainActor.run {
@@ -1655,7 +1679,12 @@ final class DesktopFastCUClient: @unchecked Sendable {
         }
     }
 
-    private func postTaggedClick(at pt: CGPoint, tag: Int64) async -> Bool {
+    private func postTaggedClick(
+        at pt: CGPoint,
+        tag: Int64,
+        isStillPermitted: (@Sendable () -> Bool)? = nil
+    ) async -> Bool {
+        guard !Task.isCancelled, (isStillPermitted?() ?? true) else { return false }
         guard let source = CGEventSource(stateID: .privateState),
               let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left),
               let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
@@ -1666,6 +1695,8 @@ final class DesktopFastCUClient: @unchecked Sendable {
         for ev in [move, down, up] { ev.setIntegerValueField(.eventSourceUserData, value: tag) }
         move.post(tap: .cghidEventTap)
         try? await Task.sleep(nanoseconds: 20_000_000)
+        // Re-check permission & cancellation right before mouseDown so Esc/cancel during pre-click sleep aborts cleanly!
+        guard !Task.isCancelled, (isStillPermitted?() ?? true) else { return false }
         down.post(tap: .cghidEventTap)
         try? await Task.sleep(nanoseconds: 22_000_000)
         up.post(tap: .cghidEventTap)
@@ -1897,7 +1928,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
                     return .failed("point_occluded_by_other_window")
                 }
                 executor.interruptGuard?.recordSyntheticPointerLocation(pt)
-                let ok = await self.postTaggedClick(at: pt, tag: ctx.syntheticTag)
+                let ok = await self.postTaggedClick(at: pt, tag: ctx.syntheticTag, isStillPermitted: ctx.isStillPermitted)
                 if ok, let cb = self.onTargetClicked {
                     await cb(rect, label)
                 }

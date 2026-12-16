@@ -556,13 +556,31 @@ class FastCUState:
             rem.sort(key=lambda kv: kv[1], reverse=True)
             best_id, best_p = rem[0]
             raw_best_p = probs.get(best_id, 0.0)
-            # Handle equivalent-intent split-mass (e.g. menu:Safari > Settings + sys:app_settings splitting 0.50/0.46)
+            # Only allow split-mass resolution when the two actions are explicitly equivalent intents
+            # (e.g. menu:Safari > Settings + sys:app_settings, NEVER distinct actions like Cut vs Copy!).
             second_id, second_p = rem[1] if len(rem) > 1 else ("@none", 0.0)
+            def _are_equivalent_actions(a: str, b: str) -> bool:
+                pair = {a, b}
+                equiv_rules = [
+                    ("sys:app_settings", ("settings", "preferences")),
+                    ("sys:minimize", ("minimize",)),
+                    ("sys:close_window", ("close window", "close")),
+                    ("sys:fullscreen", ("full screen", "fullscreen")),
+                    ("sys:hide_app", ("hide ",)),
+                ]
+                for sys_id, needles in equiv_rules:
+                    if sys_id in pair:
+                        other = (pair - {sys_id}).pop().lower()
+                        if other.startswith("menu:") and any(n in other for n in needles):
+                            return True
+                return False
+
             split_action_ok = (
                 (not best_id.startswith("@"))
                 and (not second_id.startswith("@"))
                 and best_p >= 0.42
                 and (best_p + second_p) >= 0.80
+                and _are_equivalent_actions(best_id, second_id)
             )
             # Never inflate a tiny raw guess when Valen put >85% mass on @not_yet!
             if (not best_id.startswith("@")) and (
@@ -577,11 +595,12 @@ class FastCUState:
 
         total_ms = (time.perf_counter() - t_start) * 1000.0
         top1_s = f"{top3[0]['id']}:{top3[0]['p']:.2f}" if top3 else "-"
-        print(
-            f"[pilot-step] end={end_here} app={app_name!r} words={words!r} -> {action} "
-            f"(p={conf:.2f}, top1={top1_s}, bienc={stage2['bienc_ms']:.1f}ms, valen={valen_ms:.1f}ms)",
-            flush=True,
-        )
+        if os.environ.get("SUPERSPACE_FASTCU_DEBUG") == "1":
+            print(
+                f"[pilot-step] end={end_here} app={app_name!r} words={words!r} -> {action} "
+                f"(p={conf:.2f}, top1={top1_s}, bienc={stage2['bienc_ms']:.1f}ms, valen={valen_ms:.1f}ms)",
+                flush=True,
+            )
         return {
             "action": action,
             "candidate": cand_by_id.get(action),
@@ -668,11 +687,12 @@ class FastCUState:
         x = max(0.0, min(1.0, x))
         y = max(0.0, min(1.0, y))
         found = bool(conf > 0.0 and present_prob > 0.0)
-        print(
-            f"[pilot-vision] app={app_name!r} target={instruction!r} -> found={found} pt=({x:.3f},{y:.3f}) "
-            f"conf={conf:.2f} present={present_prob:.2f} valen={valen_ms:.1f}ms",
-            flush=True,
-        )
+        if os.environ.get("SUPERSPACE_FASTCU_DEBUG") == "1":
+            print(
+                f"[pilot-vision] app={app_name!r} target={instruction!r} -> found={found} pt=({x:.3f},{y:.3f}) "
+                f"conf={conf:.2f} present={present_prob:.2f} valen={valen_ms:.1f}ms",
+                flush=True,
+            )
         return {
             "ok": True,
             "found": found,
@@ -885,10 +905,10 @@ def main():
     ap.add_argument("--earlybird-dir", default=None, help="Optional Earlybird-29M directory for /v1/audio streaming STT")
     ap.add_argument("--valen-url", default="http://127.0.0.1:18497")
     ap.add_argument("--calibration", default=None, help="JSON file with calibrated theta/tau_margin/end_floor profiles")
-    ap.add_argument("--token", default=os.environ.get("SUPERSPACE_FASTCU_TOKEN", ""))
     ap.add_argument("--vision-ready", action="store_true", help="Valen llama-server loaded with --mmproj vision weights")
     ap.add_argument("--device", default="mps")
     args = ap.parse_args()
+    service_token = os.environ.get("SUPERSPACE_FASTCU_TOKEN", "").strip()
 
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("Refusing to bind FastCU service to non-loopback address!")
@@ -903,7 +923,7 @@ def main():
     if args.calibration and Path(args.calibration).exists():
         cal = json.loads(Path(args.calibration).read_text())
 
-    state = FastCUState(bienc, args.valen_url, cal, args.token, earlybird=earlybird, vision_ready=bool(args.vision_ready))
+    state = FastCUState(bienc, args.valen_url, cal, service_token, earlybird=earlybird, vision_ready=bool(args.vision_ready))
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     print(
         f"[fastcu-service] Listening on http://{args.host}:{args.port} "
