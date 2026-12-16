@@ -970,7 +970,7 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         state.companionSlots = [.diffs]
         client.fetchBranchDiff(sessionId: "sess-branch-lazy")
         XCTAssertEqual(state.sessionChangesSource, .branch)
-        state.sessionChanges = SessionChangesModel(
+        let loadedBranchChanges = SessionChangesModel(
             git: true,
             branch: "feat/work vs main",
             files: [
@@ -999,6 +999,15 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
             ],
             note: nil
         )
+        client.applyFetchedSessionChangesOnMain(
+            loadedBranchChanges,
+            sessionId: "sess-branch-lazy",
+            file: nil,
+            source: .branch,
+            requestGen: state.sessionChangesRequestGen,
+            hostGen: client.currentHostSwitchGen
+        )
+        XCTAssertEqual(state.sessionChangesLoadedSource, .branch)
         state.selectedDiffFilePath = "Sources/A.swift"
 
         // 1. Selecting an on-demand file with empty hunks routes to branch diff (`.branch`), NOT `.workingTree`.
@@ -1063,5 +1072,149 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         XCTAssertFalse(state.workQuickCaptureStartGoal)
         XCTAssertFalse(state.workQuickCaptureCreateWorktree)
         XCTAssertEqual(state.pendingQuickCaptureOperationId, "op-stable-retry-123")
+    }
+
+    // MARK: - Pass-3 P1 Audit Regressions
+
+    func testSwitchingDiffSourceClearsStaleChangesAndBlocksMismatchedSingleFileMerge() throws {
+        let base = URL(string: "http://127.0.0.1:4317")!
+        let state = WorkspaceState(hostURL: base)
+        let client = try SuperspaceClient(baseURL: base, stateDir: nil, state: state, offlineOnly: true)
+        state.activeSessionId = "sess-mix-1"
+
+        // 1. Load a full working-tree diff first.
+        client.fetchChanges(sessionId: "sess-mix-1")
+        let wtGen = state.sessionChangesRequestGen
+        let wtChanges = SessionChangesModel(
+            git: true,
+            branch: "main",
+            files: [
+                ChangedFileModel(path: "Sources/Dirty.swift", oldPath: nil, status: "M", hunks: [], added: 600, removed: 10, binary: false, tier: "on-demand")
+            ],
+            note: nil
+        )
+        client.applyFetchedSessionChangesOnMain(
+            wtChanges,
+            sessionId: "sess-mix-1",
+            file: nil,
+            source: .workingTree,
+            requestGen: wtGen,
+            hostGen: client.currentHostSwitchGen
+        )
+        XCTAssertEqual(state.sessionChangesLoadedSource, .workingTree)
+        XCTAssertEqual(state.selectedDiffFilePath, "Sources/Dirty.swift")
+        XCTAssertEqual(state.sessionChanges?.files.count, 1)
+
+        // 2. Switching to a full branch diff immediately clears stale working-tree changes & selection.
+        client.fetchBranchDiff(sessionId: "sess-mix-1")
+        let branchFullGen = state.sessionChangesRequestGen
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        XCTAssertNil(state.sessionChanges)
+        XCTAssertNil(state.sessionChangesLoadedSource)
+        XCTAssertNil(state.selectedDiffFilePath)
+
+        // 3. A single-file lazy fetch issued while the full branch fetch is still pending MUST NOT
+        // supersede the pending full fetch generation.
+        client.fetchBranchDiff(sessionId: "sess-mix-1", file: "Sources/Dirty.swift")
+        XCTAssertEqual(state.sessionChangesRequestGen, branchFullGen)
+
+        // 4. Even if working-tree changes were somehow still present, a single-file `.branch` response
+        // MUST NOT merge into `.workingTree` files.
+        state.sessionChanges = wtChanges
+        state.sessionChangesLoadedSource = .workingTree
+        let singleFileBranchPayload = SessionChangesModel(
+            git: true,
+            branch: "feat vs main",
+            files: [
+                ChangedFileModel(
+                    path: "Sources/Dirty.swift",
+                    oldPath: nil,
+                    status: "M",
+                    hunks: [DiffHunkModel(oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ["+branch line"])],
+                    added: 1,
+                    removed: 0,
+                    binary: false,
+                    tier: "inline"
+                )
+            ],
+            note: nil
+        )
+        client.applyFetchedSessionChangesOnMain(
+            singleFileBranchPayload,
+            sessionId: "sess-mix-1",
+            file: "Sources/Dirty.swift",
+            source: .branch,
+            requestGen: branchFullGen,
+            hostGen: client.currentHostSwitchGen
+        )
+        XCTAssertTrue(state.sessionChanges?.files.first?.hunks.isEmpty == true, "Single-file branch payload must never merge into working-tree files")
+    }
+
+    func testDirtyWorktreePrioritizesUncommittedChangesOverZeroCommitBranchProof() {
+        // Host emits `commits` for any linked worktree even with 0 commits ahead.
+        // When `uncommittedChanges` is also present, Space Peek MUST route to `.diffs` so uncommitted edits are visible!
+        let dirtyWorktreeItem = FlowWorkItemModel(
+            id: "w-dirty-wt",
+            projectName: "superspace",
+            title: "Dirty linked worktree (0 commits ahead)",
+            status: "active",
+            derivedState: "active",
+            sessionId: "sess-dirty-wt",
+            hasUnlandedWorktree: true,
+            proofs: [
+                FlowWorkProofModel(kind: "commits", label: "Worktree branch", sessionId: "sess-dirty-wt", target: "/tmp/wt-dirty"),
+                FlowWorkProofModel(kind: "uncommittedChanges", label: "Uncommitted changes", sessionId: "sess-dirty-wt")
+            ],
+            proof: FlowProofRefModel(kind: .diffs, label: "Changes", sessionId: "sess-dirty-wt")
+        )
+        let resolvedDirty = WorkspaceController.primaryProofRef(for: dirtyWorktreeItem)
+        XCTAssertEqual(resolvedDirty?.kind, .diffs)
+        XCTAssertEqual(resolvedDirty?.sessionId, "sess-dirty-wt")
+
+        // Once committed (clean working tree, no `uncommittedChanges`), Space Peek routes to `.branchDiffs`.
+        let cleanCommittedWorktreeItem = FlowWorkItemModel(
+            id: "w-clean-wt",
+            projectName: "superspace",
+            title: "Clean committed linked worktree",
+            status: "review",
+            derivedState: "review",
+            sessionId: "sess-clean-wt",
+            hasUnlandedWorktree: true,
+            proofs: [
+                FlowWorkProofModel(kind: "commits", label: "Worktree branch", sessionId: "sess-clean-wt", target: "/tmp/wt-clean")
+            ],
+            proof: FlowProofRefModel(kind: .diffs, label: "Changes", sessionId: "sess-clean-wt")
+        )
+        let resolvedClean = WorkspaceController.primaryProofRef(for: cleanCommittedWorktreeItem)
+        XCTAssertEqual(resolvedClean?.kind, .branchDiffs)
+        XCTAssertEqual(resolvedClean?.sessionId, "sess-clean-wt")
+    }
+
+    func testStaleCheckpointRevertDoesNotInvalidateNewSessionsActiveBranchDiff() throws {
+        let base = URL(string: "http://127.0.0.1:4317")!
+        let state = WorkspaceState(hostURL: base)
+        let client = try SuperspaceClient(baseURL: base, stateDir: nil, state: state, offlineOnly: true)
+        let initialHostGen = client.currentHostSwitchGen
+
+        // User switched to `sess-new` and opened a branch diff while `sess-old` revert was in flight.
+        state.activeSessionId = "sess-new"
+        client.fetchBranchDiff(sessionId: "sess-new")
+        let newSessionBranchGen = state.sessionChangesRequestGen
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+
+        // Stale revert completion for `sess-old` MUST NOT invalidate `sess-new`'s branch diff or reset its source.
+        client.refreshAfterCheckpointRevertOnMain(sessionId: "sess-old", expectedHostGen: initialHostGen)
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        XCTAssertEqual(state.sessionChangesRequestGen, newSessionBranchGen)
+
+        // Stale host generation MUST also be ignored even for the same session ID.
+        client.refreshAfterCheckpointRevertOnMain(sessionId: "sess-new", expectedHostGen: initialHostGen &+ 99)
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        XCTAssertEqual(state.sessionChangesRequestGen, newSessionBranchGen)
+
+        // Matching active session + host generation refreshes while preserving `.branch` source!
+        client.refreshAfterCheckpointRevertOnMain(sessionId: "sess-new", expectedHostGen: initialHostGen)
+        XCTAssertEqual(state.sessionChangesSource, .branch)
+        XCTAssertGreaterThan(state.sessionChangesRequestGen, newSessionBranchGen)
     }
 }

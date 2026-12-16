@@ -1024,6 +1024,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.questionDraftAnswers = [:]
             s.activePermissionMode = "default"
             s.sessionChanges = nil
+            s.sessionChangesLoadedSource = nil
             s.selectedDiffFilePath = nil
             s.reviewPinsBySession = [:]
             s.composerDraftBySession = [:]
@@ -1504,6 +1505,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.restoreOfflineFallbackEntries(for: sessionId)
         } else {
             s.sessionChanges = nil
+            s.sessionChangesLoadedSource = nil
             s.selectedDiffFilePath = nil
             s.activeDiffHunkIndex = 0
             s.pendingDiffSelectLastHunkPath = nil
@@ -2945,24 +2947,46 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     /// Atomically advances the monotonic diff request generation and active diff source under `stateLock`
     /// and mirrors both onto `WorkspaceState` so late responses from an older source or generation are dropped.
-    private func beginChangesFetch(source: WorkspaceState.SessionDiffSource) -> UInt64 {
+    /// - For full fetches (`isFullFetch == true`), immediately clears any stale `sessionChanges` from a different
+    ///   loaded source so working-tree files cannot linger while a branch diff is loading (or vice versa).
+    /// - For single-file lazy hunk fetches (`isFullFetch == false`), refuses to supersede an in-flight fetch or
+    ///   merge into a different loaded source (returns `nil`).
+    private func beginChangesFetch(source: WorkspaceState.SessionDiffSource, isFullFetch: Bool) -> UInt64? {
+        if !isFullFetch {
+            let sourceMatchesActive = stateLock.withLock { self.activeChangesSource == source }
+            guard sourceMatchesActive else { return nil }
+            if Thread.isMainThread, let s = self.state, !s.canMergeSingleFileChanges(source: source) {
+                return nil
+            }
+        }
         let gen: UInt64 = stateLock.withLock {
             changesFetchGen &+= 1
             activeChangesSource = source
             return changesFetchGen
         }
-        if Thread.isMainThread {
-            if let s = self.state {
-                s.sessionChangesSource = source
-                s.sessionChangesRequestGen = gen
+        let applyMain: () -> Void = { [weak self] in
+            guard let self, let s = self.state else { return }
+            s.sessionChangesSource = source
+            s.sessionChangesRequestGen = gen
+            if isFullFetch && s.sessionChangesLoadedSource != source {
+                s.sessionChanges = nil
+                s.sessionChangesLoadedSource = nil
+                s.selectedDiffFilePath = nil
+                s.activeDiffHunkIndex = 0
+                s.pendingDiffSelectLastHunkPath = nil
+                s.diffScrollSpring.snap(to: 0)
+                s.diffScrollY = 0
+                s.markDirty()
             }
+        }
+        if Thread.isMainThread {
+            applyMain()
         } else {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let stillLatest = self.stateLock.withLock { self.changesFetchGen == gen && self.activeChangesSource == source }
-                guard stillLatest, let s = self.state else { return }
-                s.sessionChangesSource = source
-                s.sessionChangesRequestGen = gen
+                guard stillLatest else { return }
+                applyMain()
             }
         }
         return gen
@@ -2971,7 +2995,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// Fetches uncommitted git diffs for a session (`GET /api/sessions/:id/changes` or `?file=...`).
     public func fetchChanges(sessionId: String, file: String? = nil) {
         guard !sessionId.hasPrefix("offline-") else { return }
-        let reqGen = beginChangesFetch(source: .workingTree)
+        let isFullFetch = (file == nil || file?.isEmpty == true)
+        guard let reqGen = beginChangesFetch(source: .workingTree, isFullFetch: isFullFetch) else { return }
         Task { [weak self] in
             await self?.performFetchChanges(sessionId: sessionId, file: file, requestGen: reqGen)
         }
@@ -2981,7 +3006,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     /// so committed worktree changes display cleanly even when the working tree is clean.
     public func fetchBranchDiff(sessionId: String, file: String? = nil) {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-") else { return }
-        let reqGen = beginChangesFetch(source: .branch)
+        let isFullFetch = (file == nil || file?.isEmpty == true)
+        guard let reqGen = beginChangesFetch(source: .branch, isFullFetch: isFullFetch) else { return }
         Task { [weak self] in
             await self?.performFetchBranchDiff(sessionId: sessionId, file: file, requestGen: reqGen)
         }
@@ -3376,6 +3402,67 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    internal func applyFetchedSessionChangesOnMain(
+        _ parsed: SessionChangesModel,
+        sessionId: String,
+        file: String?,
+        source: WorkspaceState.SessionDiffSource,
+        requestGen: UInt64,
+        hostGen: UInt64
+    ) {
+        let isLatest: Bool = self.stateLock.withLock {
+            self.hostSwitchGen == hostGen
+                && self.changesFetchGen == requestGen
+                && self.activeChangesSource == source
+        }
+        guard isLatest,
+              let s = self.state,
+              s.shouldApplySessionChangesResponse(sessionId: sessionId, source: source, requestGen: requestGen) else {
+            return
+        }
+        if let targetFile = file, !targetFile.isEmpty {
+            // Single-file lazy hunk responses MUST only merge into a loaded file list from the exact same diff source.
+            guard s.canMergeSingleFileChanges(source: source),
+                  let existing = s.sessionChanges else {
+                return
+            }
+            if let loaded = parsed.files.first(where: { $0.path == targetFile }) {
+                let mergedFiles = existing.files.map { $0.path == targetFile ? loaded : $0 }
+                s.sessionChanges = SessionChangesModel(
+                    git: parsed.git,
+                    branch: parsed.branch ?? existing.branch,
+                    files: mergedFiles,
+                    note: parsed.note ?? existing.note
+                )
+            }
+        } else {
+            s.sessionChanges = parsed
+            s.sessionChangesLoadedSource = source
+        }
+        let validFiles = s.sessionChanges?.files ?? []
+        if s.selectedDiffFilePath == nil || !validFiles.contains(where: { $0.path == s.selectedDiffFilePath }) {
+            s.selectedDiffFilePath = validFiles.first?.path
+            s.activeDiffHunkIndex = 0
+            s.pendingDiffSelectLastHunkPath = nil
+            s.diffScrollSpring.snap(to: 0)
+            s.diffScrollY = 0
+        } else if let pendingPath = s.pendingDiffSelectLastHunkPath,
+                  pendingPath == s.selectedDiffFilePath,
+                  let loaded = validFiles.first(where: { $0.path == pendingPath }),
+                  !loaded.hunks.isEmpty {
+            let lastIdx = loaded.hunks.count - 1
+            s.activeDiffHunkIndex = lastIdx
+            s.pendingDiffSelectLastHunkPath = nil
+            let offsetY = Double(DiffsView.hunkContentOffsetY(in: loaded, hunkIndex: lastIdx))
+            s.diffScrollSpring.snap(to: offsetY)
+            s.diffScrollY = offsetY
+        }
+        s.markDirty()
+        if let latestChanges = s.sessionChanges {
+            self.onSessionChangesUpdated?(sessionId, latestChanges)
+        }
+    }
+
     private func applyFetchedSessionChanges(
         _ parsed: SessionChangesModel,
         sessionId: String,
@@ -3385,53 +3472,14 @@ public final class SuperspaceClient: @unchecked Sendable {
         hostGen: UInt64
     ) {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let isLatest: Bool = self.stateLock.withLock {
-                self.hostSwitchGen == hostGen
-                    && self.changesFetchGen == requestGen
-                    && self.activeChangesSource == source
-            }
-            guard isLatest,
-                  let s = self.state,
-                  s.shouldApplySessionChangesResponse(sessionId: sessionId, source: source, requestGen: requestGen) else {
-                return
-            }
-            if let targetFile = file, let existing = s.sessionChanges {
-                if let loaded = parsed.files.first(where: { $0.path == targetFile }) {
-                    // Merge on-demand file hunks into existing file list
-                    let mergedFiles = existing.files.map { $0.path == targetFile ? loaded : $0 }
-                    s.sessionChanges = SessionChangesModel(
-                        git: parsed.git,
-                        branch: parsed.branch ?? existing.branch,
-                        files: mergedFiles,
-                        note: parsed.note ?? existing.note
-                    )
-                }
-            } else {
-                s.sessionChanges = parsed
-            }
-            let validFiles = s.sessionChanges?.files ?? []
-            if s.selectedDiffFilePath == nil || !validFiles.contains(where: { $0.path == s.selectedDiffFilePath }) {
-                s.selectedDiffFilePath = validFiles.first?.path
-                s.activeDiffHunkIndex = 0
-                s.pendingDiffSelectLastHunkPath = nil
-                s.diffScrollSpring.snap(to: 0)
-                s.diffScrollY = 0
-            } else if let pendingPath = s.pendingDiffSelectLastHunkPath,
-                      pendingPath == s.selectedDiffFilePath,
-                      let loaded = validFiles.first(where: { $0.path == pendingPath }),
-                      !loaded.hunks.isEmpty {
-                let lastIdx = loaded.hunks.count - 1
-                s.activeDiffHunkIndex = lastIdx
-                s.pendingDiffSelectLastHunkPath = nil
-                let offsetY = Double(DiffsView.hunkContentOffsetY(in: loaded, hunkIndex: lastIdx))
-                s.diffScrollSpring.snap(to: offsetY)
-                s.diffScrollY = offsetY
-            }
-            s.markDirty()
-            if let latestChanges = s.sessionChanges {
-                self.onSessionChangesUpdated?(sessionId, latestChanges)
-            }
+            self?.applyFetchedSessionChangesOnMain(
+                parsed,
+                sessionId: sessionId,
+                file: file,
+                source: source,
+                requestGen: requestGen,
+                hostGen: hostGen
+            )
         }
     }
 
@@ -3547,26 +3595,46 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Refreshes checkpoints and active diffs after a checkpoint revert ONLY if the reverted session
+    /// is still the active session on the same host, preserving the session's active diff source.
+    internal func refreshAfterCheckpointRevertOnMain(sessionId: String, expectedHostGen: UInt64) {
+        guard self.currentHostSwitchGen == expectedHostGen,
+              let s = self.state,
+              s.activeSessionId == sessionId else {
+            return
+        }
+        self.fetchCheckpoints(for: sessionId)
+        if s.sessionChangesSource == .branch {
+            self.fetchBranchDiff(sessionId: sessionId)
+        } else {
+            self.fetchChanges(sessionId: sessionId)
+        }
+    }
+
     /// Reverts the workspace to a prior per-turn checkpoint (`POST /api/sessions/:id/checkpoints/:turn/revert`).
     public func revertCheckpoint(sessionId: String, turn: Int) {
         guard !sessionId.isEmpty, !sessionId.hasPrefix("offline-"), turn > 0 else { return }
+        let captured = snapshotRequestContextWithHostGen()
+        let myHostGen = captured.hostGen
         Task { [weak self] in
             guard let self else { return }
             if self.verifiedSecret == nil {
                 await self.verifyPairingSecret()
             }
-            guard let encodedSid = Self.encodePathSegment(sessionId),
-                  let url = URL(string: "/api/sessions/\(encodedSid)/checkpoints/\(turn)/revert", relativeTo: self.baseURL) else {
+            guard self.currentHostSwitchGen == myHostGen,
+                  let encodedSid = Self.encodePathSegment(sessionId),
+                  let url = URL(string: "/api/sessions/\(encodedSid)/checkpoints/\(turn)/revert", relativeTo: captured.context.baseURL) else {
                 return
             }
             let req = self.makeAuthenticatedPost(url: url, body: [:])
             do {
-                let (data, resp) = try await self.session.data(for: req)
+                let (data, resp) = try await captured.context.session.data(for: req)
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if (200..<300).contains(status) {
                     self.setStatusNote("Reverted to turn \(turn)")
-                    self.fetchCheckpoints(for: sessionId)
-                    self.fetchChanges(sessionId: sessionId)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.refreshAfterCheckpointRevertOnMain(sessionId: sessionId, expectedHostGen: myHostGen)
+                    }
                 } else {
                     let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                     let errMsg = obj?["error"] as? String ?? "HTTP \(status)"

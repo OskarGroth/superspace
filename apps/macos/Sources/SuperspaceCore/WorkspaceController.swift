@@ -5639,18 +5639,24 @@ public final class WorkspaceController {
     }
 
     /// Resolves the primary live proof reference for a `FlowWorkItemModel` for 120Hz `Space` Proof Peek.
-    /// Prioritizes rich non-diff proofs and typed commit/branch proofs over generic fallback `.diffs`
-    /// so clean worktrees with committed changes open `.branchDiffs` (`/branch`) instead of an empty working-tree diff.
+    /// Priority:
+    /// 1. Rich non-diff `item.proof` (`.artifact`, `.swiftui`, `.preview`, `.constellation`, `.branchDiffs`, `.pullRequest`).
+    /// 2. Typed `uncommittedChanges` proof (so dirty worktrees with 0 commits ahead show uncommitted edits immediately).
+    /// 3. Typed `commits` proof or clean unlanded worktree (`hasUnlandedWorktree == true`) → `.branchDiffs` (`/branch`).
+    /// 4. Any remaining typed proof in `item.proofs`, then generic fallback `item.proof`.
     public static func primaryProofRef(for item: FlowWorkItemModel) -> FlowProofRefModel? {
         if let direct = item.proof, direct.kind != .diffs {
             return direct
+        }
+        if let uncommittedProof = item.proofs.first(where: { $0.kind == "uncommittedChanges" }),
+           let mapped = proofRef(from: uncommittedProof, fallbackSessionId: item.sessionId) {
+            return mapped
         }
         if let commitProof = item.proofs.first(where: { $0.kind == "commits" }),
            let mapped = proofRef(from: commitProof, fallbackSessionId: item.sessionId) {
             return mapped
         }
-        let hasUncommittedProof = item.proofs.contains(where: { $0.kind == "uncommittedChanges" })
-        if item.hasUnlandedWorktree == true && !hasUncommittedProof {
+        if item.hasUnlandedWorktree == true {
             let sid = (item.proof?.sessionId.isEmpty == false ? item.proof?.sessionId : nil) ?? item.sessionId
             if let sid, !sid.isEmpty {
                 return FlowProofRefModel(kind: .branchDiffs, label: "Branch diff", sessionId: sid)
@@ -5663,9 +5669,6 @@ public final class WorkspaceController {
         }
         if let direct = item.proof {
             return direct
-        }
-        if item.hasUnlandedWorktree == true, let sid = item.sessionId, !sid.isEmpty {
-            return FlowProofRefModel(kind: .branchDiffs, label: "Branch diff", sessionId: sid)
         }
         return nil
     }

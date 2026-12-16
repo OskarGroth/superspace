@@ -2914,7 +2914,11 @@ public final class WorkspaceState: @unchecked Sendable {
     }
 
     public var sessionChanges: SessionChangesModel? = nil
+    /// The diff source currently requested/active for `sessionChanges`.
     public var sessionChangesSource: SessionDiffSource = .workingTree
+    /// The diff source of the payload actually loaded in `sessionChanges` (nil while cleared/loading),
+    /// ensuring single-file lazy hunk responses never merge into files loaded from a different diff source.
+    public var sessionChangesLoadedSource: SessionDiffSource? = nil
     public var sessionChangesRequestGen: UInt64 = 0
 
     /// Returns `true` only when a diff HTTP response still matches the active session, requested diff source,
@@ -2928,6 +2932,12 @@ public final class WorkspaceState: @unchecked Sendable {
         guard sessionChangesSource == source else { return false }
         guard sessionChangesRequestGen == requestGen else { return false }
         return true
+    }
+
+    /// Returns `true` only when `sessionChanges` is already loaded from `source`, so a single-file
+    /// lazy hunk fetch can safely merge into `sessionChanges.files` without mixing diff sources.
+    public func canMergeSingleFileChanges(source: SessionDiffSource) -> Bool {
+        sessionChanges != nil && sessionChangesLoadedSource == source
     }
     public var selectedDiffFilePath: String? = nil
     public var diffFilesExpanded: Bool = false
@@ -3217,6 +3227,7 @@ public final class WorkspaceState: @unchecked Sendable {
         pendingQuickCaptureSignature = nil
         workQuickCaptureError = nil
         sessionChangesSource = .workingTree
+        sessionChangesLoadedSource = nil
         sessionChangesRequestGen &+= 1
     }
 
