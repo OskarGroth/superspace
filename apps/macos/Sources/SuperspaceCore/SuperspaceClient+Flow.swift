@@ -1292,8 +1292,12 @@ public extension SuperspaceClient {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, let s = self.state else { return }
-                let stillValid = self.stateLock.withLock {
-                    self.hostSwitchGen == myHostGen && self.flowFetchGen == myGen
+                let stillValid = self.stateLock.withLock { () -> Bool in
+                    guard self.hostSwitchGen == myHostGen, myGen > self.lastAppliedFlowFetchGen else {
+                        return false
+                    }
+                    self.lastAppliedFlowFetchGen = myGen
+                    return true
                 }
                 guard stillValid, self.originString == ctx.origin else { return }
                 s.applyFlowSnapshot(snap)

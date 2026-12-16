@@ -101,6 +101,30 @@ public enum WorkDetailView {
         return false
     }
 
+    /// Returns `true` when an artifact proof can actually be rendered inside `NativeSurfaceView`
+    /// (`surface`, `document`, `decision`), preventing `.file` or non-native proofs from opening an
+    /// unrelated artifact fallback in `.surface`.
+    public static func canRenderArtifactInNativeSurface(
+        rawKind: String,
+        artifactKind: String?,
+        proofRef: FlowProofRefModel?,
+        state: WorkspaceState
+    ) -> Bool {
+        let rk = rawKind.lowercased()
+        if rk == "file" { return false }
+        let resolvedKind = (artifactKind ?? proofRef?.artifactId.flatMap { state.resolvedSpaceArtifact(id: $0)?.kind })?.lowercased()
+        if let k = resolvedKind {
+            return k == "surface" || k == "document" || k == "decision"
+        }
+        // When `artifactKind` is unknown, require the target artifact to exist as a native surface/document/decision
+        if let aid = proofRef?.artifactId, !aid.isEmpty,
+           let art = state.resolvedSpaceArtifact(id: aid) {
+            let ak = art.kind.lowercased()
+            return ak == "surface" || ak == "document" || ak == "decision"
+        }
+        return false
+    }
+
     /// Renders full-canvas Proof-First `WorkDetailView` inside `FlowSurfaceView`'s scrollable body.
     @discardableResult
     public static func render(
@@ -295,6 +319,9 @@ public enum WorkDetailView {
                 let isWorkingDiffProof = (p.rawKind == "uncommittedChanges")
                 let macOnlyUnavailable = !state.supportsLocalDesktopPreviews
                     && isMacOnlyLiveProof(rawKind: p.rawKind, artifactKind: p.artifactKind, proofRef: p.proofRef)
+                let isArtifactProof = (p.rawKind == "artifact" || p.rawKind == "file")
+                let artifactActionable = !isArtifactProof
+                    || canRenderArtifactInNativeSurface(rawKind: p.rawKind, artifactKind: p.artifactKind, proofRef: p.proofRef, state: state)
 
                 let textX = x + 14
                 let titleFontPt: CGFloat = compact ? 13.4 : 12.6
@@ -353,12 +380,13 @@ public enum WorkDetailView {
                     var singleAction: (label: String, hitAction: HitAction, axLabel: String)? = nil
                     if isPRProof, let urlStr = prURL {
                         singleAction = ("Open PR", .openURL(urlStr), "Open pull request \(displayTitle)")
-                    } else if (isWorkingDiffProof || isCommitProof), let sid = p.sessionId, !sid.isEmpty {
-                        let diffAct: HitAction = isCommitProof
-                            ? .workSurfaceAction(.openWorkBranchDiffs(sessionId: sid))
-                            : .openFlowGoalDiffs(sessionId: sid)
-                        singleAction = ("Open Diffs", diffAct, "Open Diffs for \(item.title)")
-                    } else if let ref = p.proofRef {
+                    } else if isCommitProof, let sid = p.sessionId, !sid.isEmpty {
+                        singleAction = ("Open Diffs", .workSurfaceAction(.openWorkBranchDiffs(sessionId: sid)), "Open Diffs for \(item.title)")
+                    } else if isWorkingDiffProof, let sid = p.sessionId, !sid.isEmpty {
+                        // Route uncommitted-change proofs through Work proof peek so Flow + WorkDetail stay in the unwind stack!
+                        let diffRef = FlowProofRefModel(kind: .diffs, label: displayTitle, sessionId: sid)
+                        singleAction = ("Open Diffs", .workSurfaceAction(.peekWorkProof(workId: item.id, proof: diffRef)), "Open Diffs for \(item.title)")
+                    } else if artifactActionable, let ref = p.proofRef {
                         singleAction = ("View", .workSurfaceAction(.peekWorkProof(workId: item.id, proof: ref)), "View \(displayTitle)")
                     }
 
@@ -406,7 +434,7 @@ public enum WorkDetailView {
                 // Desktop / wide canvas proof row
                 let primaryBtnLabel: String? = isPRProof
                     ? (prURL != nil ? "Open PR" : nil)
-                    : (p.proofRef != nil ? "Peek" : nil)
+                    : ((artifactActionable && p.proofRef != nil) ? "Peek" : nil)
                 let primaryBtnW: Float = primaryBtnLabel.map {
                     max(62, Float(atlas.measureWidth(text: $0, role: .medium, sizePt: 11.6)) + 20)
                 } ?? 0
@@ -535,14 +563,18 @@ public enum WorkDetailView {
             cursorY += errH + 10
         }
 
-        // 1D. Guarded Land-to-Branch confirmation strip (when requested for an unlanded worktree)
-        if state.workDetailFinishConfirmOpen && state.workDetailFinishPreviewWorkId == item.id,
+        // 1D. Guarded Land-to-Branch confirmation strip (strictly bound to workId + sessionId!)
+        if state.workDetailFinishConfirmOpen,
+           state.workDetailFinishPreviewWorkId == item.id,
            let sid = item.sessionId, !sid.isEmpty {
+            let boundSid = state.workDetailFinishPreviewSessionId
+            let sessionMatches = (boundSid == nil || boundSid == sid)
             cursorY += renderLandConfirmationStrip(
                 ctx: ctx,
                 state: state,
                 workId: item.id,
-                sessionId: sid,
+                sessionId: boundSid ?? sid,
+                sessionMatches: sessionMatches,
                 isCompactPhone: compact,
                 x: x,
                 y: drawY(cursorY),
@@ -678,6 +710,7 @@ public enum WorkDetailView {
             switch ak {
             case "swiftui": return "SwiftUI preview"
             case "preview", "visual": return "Live preview"
+            case "file": return "File"
             default: break
             }
         }
@@ -686,6 +719,7 @@ public enum WorkDetailView {
         case "commits": return "Commits"
         case "pullRequest": return "Pull request"
         case "artifact": return "Artifact"
+        case "file": return "File"
         case "preview": return "Live preview"
         case "diffs": return "Diffs"
         case "swiftui": return "SwiftUI preview"
@@ -695,17 +729,26 @@ public enum WorkDetailView {
         }
     }
 
-    private static func formattedProofTitle(_ p: DisplayProof, kindTag: String) -> String {
-        let raw = p.label.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Formats a proof title cleanly: turns GitHub PR URLs into `PR #N · org/repo` and replaces raw
+    /// 36-char UUIDs with a compact `<Kind> · <short8>` label so raw UUIDs never clutter the proof card.
+    public static func formattedProofTitle(rawKind: String, rawLabel: String, kindTag: String) -> String {
+        let raw = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return kindTag }
-        if p.rawKind == "pullRequest", let url = URL(string: raw), let host = url.host {
+        if rawKind == "pullRequest", let url = URL(string: raw), let host = url.host {
             let comps = url.pathComponents.filter { $0 != "/" }
             if comps.count >= 4 && comps[2] == "pull" {
                 return "PR #\(comps[3]) · \(comps[0])/\(comps[1])"
             }
             return "\(host)\(url.path)"
         }
+        if UUID(uuidString: raw) != nil {
+            return "\(kindTag) · \(raw.prefix(8).lowercased())"
+        }
         return raw
+    }
+
+    private static func formattedProofTitle(_ p: DisplayProof, kindTag: String) -> String {
+        formattedProofTitle(rawKind: p.rawKind, rawLabel: p.label, kindTag: kindTag)
     }
 
     private static func formattedProofDetail(_ p: DisplayProof, displayTitle: String) -> String {
@@ -715,6 +758,9 @@ public enum WorkDetailView {
             if p.rawKind == "pullRequest", let url = URL(string: raw), let host = url.host {
                 return host
             }
+            return ""
+        }
+        if UUID(uuidString: raw) != nil {
             return ""
         }
         if p.rawKind == "commits" && raw.hasPrefix("/") {
@@ -973,6 +1019,7 @@ public enum WorkDetailView {
         state: WorkspaceState,
         workId: String,
         sessionId: String,
+        sessionMatches: Bool,
         isCompactPhone: Bool,
         x: Float,
         y: Float,
@@ -998,6 +1045,9 @@ public enum WorkDetailView {
         let canConfirm: Bool
         if state.workDetailFinishLoading {
             summary = "Inspecting worktree branch and target checkout…"
+            canConfirm = false
+        } else if !sessionMatches {
+            summary = "Worktree session changed — re-inspecting branch state…"
             canConfirm = false
         } else if let preview = state.workDetailFinishPreview {
             if preview.canFastForward {

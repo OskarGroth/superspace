@@ -1508,4 +1508,188 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
             XCTFail("Expected flowSlotRectPt to be present")
         }
     }
+
+    func testAstraAuditRegressionsForIOSWorkSurfaceAndDetail() throws {
+        // Visual Polish: raw UUID artifact titles format compactly, PR URLs format as `PR #N · org/repo`
+        XCTAssertEqual(
+            WorkDetailView.formattedProofTitle(rawKind: "artifact", rawLabel: "f0dc041b-6c86-4ef4-a016-7568a4891234", kindTag: "Artifact"),
+            "Artifact · f0dc041b"
+        )
+        XCTAssertEqual(
+            WorkDetailView.formattedProofTitle(rawKind: "pullRequest", rawLabel: "https://github.com/OskarGroth/superspace/pull/48", kindTag: "Pull request"),
+            "PR #48 · OskarGroth/superspace"
+        )
+
+        // P2 #8: Multiline paste preserves exact UTF-16 caret position (`a|bc` + paste `x\ny` -> `axy|bc`)
+        let paste1 = TextEditorState.sanitizeSingleLinePreservingRanges(
+            "ax\nybc",
+            stripNewlines: true,
+            selectionUTF16: NSRange(location: 4, length: 0)
+        )
+        XCTAssertEqual(paste1.text, "axybc")
+        XCTAssertEqual(paste1.selectionUTF16, NSRange(location: 3, length: 0))
+
+        let pasteCRLF = TextEditorState.sanitizeSingleLinePreservingRanges(
+            "a\r\nb\nc",
+            stripNewlines: true,
+            selectionUTF16: NSRange(location: 3, length: 2),
+            markedRangeUTF16: NSRange(location: 3, length: 3)
+        )
+        XCTAssertEqual(pasteCRLF.text, "abc")
+        XCTAssertEqual(pasteCRLF.selectionUTF16, NSRange(location: 1, length: 1))
+        XCTAssertEqual(pasteCRLF.markedRangeUTF16, NSRange(location: 1, length: 2))
+
+        // P2 #9: Live IME marked composition syncs into TextEditorState so Metal renders it visibly
+        var qcEditor = TextEditorState()
+        qcEditor.syncFromPlatformTextWithMarkedRange(
+            "Add にほんご",
+            selectedRangeUTF16: NSRange(location: 8, length: 0),
+            markedRangeUTF16: NSRange(location: 4, length: 4),
+            recordUndo: false
+        )
+        XCTAssertEqual(qcEditor.text, "Add にほんご")
+        XCTAssertEqual(qcEditor.markedRangeUTF16, 4..<8)
+        XCTAssertEqual(qcEditor.markedTextString, "にほんご")
+        qcEditor.syncFromPlatformTextWithMarkedRange(
+            "Add 日本語",
+            selectedRangeUTF16: NSRange(location: 7, length: 0),
+            markedRangeUTF16: nil,
+            recordUndo: true
+        )
+        XCTAssertNil(qcEditor.markedRangeUTF16)
+        XCTAssertEqual(qcEditor.text, "Add 日本語")
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.supportsLocalDesktopPreviews = false
+        state.isCompactPhoneLayout = true
+        let controller = WorkspaceController(state: state)
+
+        // P1 #1: Stale Land-to-Branch preview is invalidated when workItem.sessionId changes on refresh,
+        // and confirmLandWorktree strictly rejects mismatched sessionId!
+        let itemSessA = FlowWorkItemModel(
+            id: "w-land-1",
+            projectName: "superspace",
+            title: "Land test worktree",
+            status: "active",
+            derivedState: "review",
+            sessionId: "sess-A",
+            hasUnlandedWorktree: true,
+            proofs: [
+                FlowWorkProofModel(kind: "uncommittedChanges", label: "Working diff", sessionId: "sess-A"),
+                FlowWorkProofModel(kind: "artifact", label: "README.md", sessionId: "sess-A", artifactId: "art-file-1", artifactKind: "file"),
+                FlowWorkProofModel(kind: "file", label: "Sources/App.swift", sessionId: "sess-A", target: "Sources/App.swift")
+            ],
+            revision: 2
+        )
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+        state.applyFlowSnapshot(FlowSnapshotModel(generatedAt: 100, workItems: [itemSessA]))
+        controller.openWorkDetail(workId: "w-land-1")
+        state.workDetailFinishConfirmOpen = true
+        state.workDetailFinishPreviewWorkId = "w-land-1"
+        state.workDetailFinishPreviewSessionId = "sess-A"
+        state.workDetailFinishPreview = FinishPreviewModel(
+            canFastForward: true,
+            reason: nil,
+            baseBranch: "main",
+            baseOid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            sourceBranch: "wt-a",
+            sourceOid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ahead: 1,
+            behind: 0,
+            mainRoot: "/repo",
+            mainClean: true,
+            sourceClean: true,
+            commits: [],
+            canRemoveWorktree: true
+        )
+        let prevLandGen = state.workLandPreviewRequestGen
+
+        // Confirming with mismatched sessionId ("sess-B") must be rejected!
+        controller.handle(action: .workSurfaceAction(.confirmLandWorktree(workId: "w-land-1", sessionId: "sess-B")))
+        XCTAssertFalse(state.workDetailLandingInFlight, "Confirming Land with a mismatched sessionId must fail closed")
+
+        // Fresh snapshot reassigns w-land-1 to sess-B -> preview MUST invalidate immediately!
+        let itemSessB = FlowWorkItemModel(
+            id: "w-land-1",
+            projectName: "superspace",
+            title: "Land test worktree",
+            status: "active",
+            derivedState: "review",
+            sessionId: "sess-B",
+            hasUnlandedWorktree: true,
+            proofs: itemSessA.proofs,
+            revision: 3
+        )
+        state.applyFlowSnapshot(FlowSnapshotModel(generatedAt: 200, workItems: [itemSessB]))
+        XCTAssertNil(state.workDetailFinishPreview, "Reassigning work item's sessionId must invalidate cached Land preview")
+        XCTAssertNil(state.workDetailFinishPreviewSessionId)
+        XCTAssertGreaterThan(state.workLandPreviewRequestGen, prevLandGen)
+
+        // P1 #3: File proofs NEVER route into `.surface` and NEVER render a broken `View` button!
+        let fileProofRef = FlowProofRefModel(kind: .artifact, label: "README.md", sessionId: "sess-B", artifactId: "art-file-1", artifactKind: "file")
+        XCTAssertFalse(WorkDetailView.canRenderArtifactInNativeSurface(rawKind: "artifact", artifactKind: "file", proofRef: fileProofRef, state: state))
+        XCTAssertFalse(WorkDetailView.canRenderArtifactInNativeSurface(rawKind: "file", artifactKind: nil, proofRef: nil, state: state))
+        controller.handle(action: .workSurfaceAction(.peekWorkProof(workId: "w-land-1", proof: fileProofRef)))
+        XCTAssertFalse(state.companionSlots.contains(.surface), "File artifact proofs must NEVER open .surface showing an unrelated artifact")
+
+        // P2 #5 & P2 #4: Uncommitted-change proof preserves Flow + WorkDetail unwind stack, and
+        // `unwindWorkOrProofNavigation()` works cleanly even when keyboard focus moved to `.diffs`!
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+        state.workDetailFinishConfirmOpen = false
+        ctx.beginFrame(scale: 3.0, light: 0.0)
+        FlowSurfaceView.render(ctx: ctx, state: state, rectPt: CGRect(x: 0, y: 0, width: 390, height: 800), isFullscreenSlot: true, expClamped: 0, alpha: 1.0, isCompactPhone: true)
+
+        // File proof must NOT emit any View hit region
+        XCTAssertFalse(ctx.hitRegions.contains(where: {
+            if case .workSurfaceAction(.peekWorkProof(_, let p)) = $0.action {
+                return p.artifactId == "art-file-1"
+            }
+            return false
+        }), "File proof must not expose a View button that routes to .surface")
+
+        // Uncommitted changes proof must route through `peekWorkProof(.diffs)` (NOT `.openFlowGoalDiffs`!)
+        let workingDiffHit = try XCTUnwrap(ctx.hitRegions.first(where: {
+            if case .workSurfaceAction(.peekWorkProof(workId: "w-land-1", proof: let p)) = $0.action {
+                return p.kind == .diffs
+            }
+            return false
+        }))
+        controller.handle(action: workingDiffHit.action)
+        XCTAssertEqual(state.companionSlots, [.flow, .diffs], "Opening uncommitted changes from WorkDetail must keep .flow alive")
+        XCTAssertEqual(state.flowPeekedSlotKind, .diffs)
+        XCTAssertEqual(state.activeWorkDetailId, "w-land-1")
+
+        // Simulate user interacting with a diff file (sets focusTarget = .diffs)
+        state.focusTarget = .diffs
+        XCTAssertTrue(controller.unwindWorkOrProofNavigation(), "Edge-swipe unwind must work even when focusTarget == .diffs")
+        XCTAssertEqual(state.focusTarget, .none)
+        XCTAssertEqual(state.companionSlots, [.flow])
+        XCTAssertNil(state.flowPeekedSlotKind)
+        XCTAssertEqual(state.activeWorkDetailId, "w-land-1", "First unwind returns cleanly to WorkDetailView")
+
+        // Second unwind closes WorkDetailView -> Work list
+        XCTAssertTrue(controller.unwindWorkOrProofNavigation())
+        XCTAssertNil(state.activeWorkDetailId)
+
+        // P2 #7: Quick Capture reveal scrolls accurately when Brief is expanded above Quick Capture
+        state.workQuickCaptureFocused = true
+        state.workQuickCaptureFrameY = (minY: 260, maxY: 360)
+        state.workViewportHeightPt = 280
+        state.flowMaxScrollY = 520
+        state.flowScrollY = 0
+        controller.revealQuickCaptureInViewport()
+        XCTAssertGreaterThan(state.flowScrollY, 200, "Focusing Quick Capture below an expanded Brief must scroll it into view above the keyboard")
+        XCTAssertLessThanOrEqual(state.flowScrollY, 260)
+
+        // P1 #2 & P2 #10: Client tracks monotonic applied generations for Flow and Show Done fetches
+        let client = try SuperspaceClient(baseURL: URL(string: "http://127.0.0.1:4317")!, stateDir: nil, state: state, offlineOnly: true)
+        XCTAssertEqual(client.lastAppliedFlowFetchGen, 0)
+        XCTAssertEqual(client.lastAppliedWorkWithDoneFetchGen, 0)
+    }
 }

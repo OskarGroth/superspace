@@ -69,7 +69,7 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
         isSyncingFromCore = false
         let updated = hiddenTextView.text ?? ""
         let sel = hiddenTextView.selectedRange
-        writeCoreTextAndSelection(updated, selection: sel, for: activeTarget)
+        writeCoreTextAndSelection(updated, selection: sel, markedRange: nil, for: activeTarget)
         onDidChange?()
     }
 
@@ -87,8 +87,11 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
         }
     }
 
-    func syncFromCoreToTextView() {
+    func syncFromCoreToTextView(forceDuringMarkedText: Bool = false) {
         guard activeTarget != .none else { return }
+        if !forceDuringMarkedText && hiddenTextView.markedTextRange != nil {
+            return
+        }
         let (coreText, coreSelection) = readCoreTextAndSelection(for: activeTarget)
         isSyncingFromCore = true
         defer { isSyncingFromCore = false }
@@ -200,19 +203,32 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
         }
     }
 
+    private func markedNSRange(in textView: UITextView) -> NSRange? {
+        guard let mr = textView.markedTextRange else { return nil }
+        let loc = textView.offset(from: textView.beginningOfDocument, to: mr.start)
+        let len = textView.offset(from: mr.start, to: mr.end)
+        guard loc >= 0, len > 0 else { return nil }
+        return NSRange(location: loc, length: len)
+    }
+
     func textViewDidChange(_ textView: UITextView) {
         guard !isSyncingFromCore, activeTarget != .none else { return }
-        // Do not overwrite committed TextEditorState while IME marked composition is still in progress
-        guard textView.markedTextRange == nil else { return }
         let updated = textView.text ?? ""
         let sel = textView.selectedRange
-        writeCoreTextAndSelection(updated, selection: sel, for: activeTarget)
+        let marked = markedNSRange(in: textView)
+        writeCoreTextAndSelection(updated, selection: sel, markedRange: marked, for: activeTarget)
         onDidChange?()
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
         guard !isSyncingFromCore, activeTarget != .none else { return }
-        guard textView.markedTextRange == nil else { return }
+        if let marked = markedNSRange(in: textView) {
+            let updated = textView.text ?? ""
+            let sel = textView.selectedRange
+            writeCoreTextAndSelection(updated, selection: sel, markedRange: marked, for: activeTarget)
+            onDidChange?()
+            return
+        }
         let sel = textView.selectedRange
         writeCoreSelectionOnly(sel, for: activeTarget)
         onDidChange?()
@@ -259,17 +275,19 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
         }
     }
 
-    private func writeCoreTextAndSelection(_ text: String, selection: NSRange, for target: Target) {
+    private func writeCoreTextAndSelection(_ text: String, selection: NSRange, markedRange: NSRange?, for target: Target) {
         guard let state, let controller else { return }
-        let lo = max(0, selection.location)
-        let hi = max(lo, lo + max(0, selection.length))
 
         switch target {
         case .none:
             return
         case .composer:
-            state.composerEditor.setText(text, selectEnd: false, recordUndo: true)
-            state.composerEditor.setSelection(utf16Range: lo..<hi)
+            state.composerEditor.syncFromPlatformTextWithMarkedRange(
+                text,
+                selectedRangeUTF16: selection,
+                markedRangeUTF16: markedRange,
+                recordUndo: markedRange == nil
+            )
         case .secondary(let id):
             switch id {
             case .commandPaletteQuery:
@@ -277,51 +295,63 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
             case .commandPaletteSubAction:
                 controller.commandPalette.updateSubActionQuery(text)
             case .settingsSearch:
-                state.settingsSearchEditor.setText(TextEditorState.sanitizeSingleLine(text), selectEnd: false, recordUndo: true)
-                state.settingsSearchEditor.setSelection(utf16Range: lo..<hi)
+                let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: false, selectionUTF16: selection, markedRangeUTF16: markedRange)
+                state.settingsSearchEditor.syncFromPlatformTextWithMarkedRange(s.text, selectedRangeUTF16: s.selectionUTF16, markedRangeUTF16: s.markedRangeUTF16, recordUndo: s.markedRangeUTF16 == nil)
+                if markedRange == nil && s.text != text { syncFromCoreToTextView() }
             case .findInThread:
-                controller.selection.searchEditor.setText(TextEditorState.sanitizeSingleLine(text), selectEnd: false, recordUndo: true)
-                controller.selection.searchEditor.setSelection(utf16Range: lo..<hi)
+                let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: false, selectionUTF16: selection, markedRangeUTF16: markedRange)
+                controller.selection.searchEditor.syncFromPlatformTextWithMarkedRange(s.text, selectedRangeUTF16: s.selectionUTF16, markedRangeUTF16: s.markedRangeUTF16, recordUndo: s.markedRangeUTF16 == nil)
+                if markedRange == nil && s.text != text { syncFromCoreToTextView() }
             case .appWindowFilter:
-                state.appWindowFilterEditor.setText(TextEditorState.sanitizeSingleLine(text), selectEnd: false, recordUndo: true)
-                state.appWindowFilterEditor.setSelection(utf16Range: lo..<hi)
+                let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: false, selectionUTF16: selection, markedRangeUTF16: markedRange)
+                state.appWindowFilterEditor.syncFromPlatformTextWithMarkedRange(s.text, selectedRangeUTF16: s.selectionUTF16, markedRangeUTF16: s.markedRangeUTF16, recordUndo: s.markedRangeUTF16 == nil)
+                if markedRange == nil && s.text != text { syncFromCoreToTextView() }
             case .documentReviewNote:
-                state.documentReviewNoteEditor.setText(text, selectEnd: false, recordUndo: true)
-                state.documentReviewNoteEditor.setSelection(utf16Range: lo..<hi)
+                state.documentReviewNoteEditor.syncFromPlatformTextWithMarkedRange(text, selectedRangeUTF16: selection, markedRangeUTF16: markedRange, recordUndo: markedRange == nil)
             case .newSessionFolderSearch:
                 state.newSessionSheet.updateFolderSearch(text)
             case .newSessionPrompt:
-                state.newSessionSheet.promptEditor.setText(text, selectEnd: false, recordUndo: true)
-                state.newSessionSheet.promptEditor.setSelection(utf16Range: lo..<hi)
+                state.newSessionSheet.promptEditor.syncFromPlatformTextWithMarkedRange(text, selectedRangeUTF16: selection, markedRangeUTF16: markedRange, recordUndo: markedRange == nil)
                 state.newSessionSheet.errorMessage = nil
             case .pairHostURL:
+                guard markedRange == nil else { return }
                 state.pairHostSheet.applyHostURLValue(text)
                 if state.pairHostSheet.hostURLEditor.text != text {
                     syncFromCoreToTextView()
                 }
             case .pairHostCode:
+                guard markedRange == nil else { return }
                 state.pairHostSheet.codeDigits = text
                 if state.pairHostSheet.codeEditor.text != text {
                     syncFromCoreToTextView()
                 }
             case .goalObjective:
-                state.goalLauncherSheet.objectiveEditor.setText(text, selectEnd: false, recordUndo: true)
-                state.goalLauncherSheet.objectiveEditor.setSelection(utf16Range: lo..<hi)
+                state.goalLauncherSheet.objectiveEditor.syncFromPlatformTextWithMarkedRange(text, selectedRangeUTF16: selection, markedRangeUTF16: markedRange, recordUndo: markedRange == nil)
                 state.goalLauncherSheet.errorMessage = nil
             case .goalCheckCommand:
-                state.goalLauncherSheet.checkCommandEditor.setText(TextEditorState.sanitizeSingleLine(text), selectEnd: false, recordUndo: true)
-                state.goalLauncherSheet.checkCommandEditor.setSelection(utf16Range: lo..<hi)
+                let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: false, selectionUTF16: selection, markedRangeUTF16: markedRange)
+                state.goalLauncherSheet.checkCommandEditor.syncFromPlatformTextWithMarkedRange(s.text, selectedRangeUTF16: s.selectionUTF16, markedRangeUTF16: s.markedRangeUTF16, recordUndo: s.markedRangeUTF16 == nil)
                 state.goalLauncherSheet.errorMessage = nil
+                if markedRange == nil && s.text != text { syncFromCoreToTextView() }
             case .workQuickCapture:
                 guard !state.workQuickCaptureSubmitting else {
-                    syncFromCoreToTextView()
+                    syncFromCoreToTextView(forceDuringMarkedText: true)
                     return
                 }
                 let prev = state.workQuickCaptureEditor.text
-                let sanitized = TextEditorState.sanitizeSingleLine(text, stripNewlines: true)
-                state.workQuickCaptureEditor.setText(sanitized, selectEnd: false, recordUndo: true)
-                state.workQuickCaptureEditor.setSelection(utf16Range: lo..<hi)
-                if state.workQuickCaptureEditor.text != text {
+                let s = TextEditorState.sanitizeSingleLinePreservingRanges(
+                    text,
+                    stripNewlines: true,
+                    selectionUTF16: selection,
+                    markedRangeUTF16: markedRange
+                )
+                state.workQuickCaptureEditor.syncFromPlatformTextWithMarkedRange(
+                    s.text,
+                    selectedRangeUTF16: s.selectionUTF16,
+                    markedRangeUTF16: s.markedRangeUTF16,
+                    recordUndo: s.markedRangeUTF16 == nil
+                )
+                if markedRange == nil && s.text != text {
                     syncFromCoreToTextView()
                 }
                 if state.workQuickCaptureEditor.text != prev {

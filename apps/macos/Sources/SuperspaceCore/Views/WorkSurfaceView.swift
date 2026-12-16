@@ -237,7 +237,8 @@ public enum WorkSurfaceView {
         cursorY += toolbarH + (compact ? 10 : 12)
 
         // 2. Compact 1-line Quick Capture (`+ Add work…` + optional Goal/Worktree pills when typing)
-        cursorY += renderQuickCapture(
+        let qcStartY = cursorY
+        let qcH = renderQuickCapture(
             ctx: ctx,
             state: state,
             x: x,
@@ -249,7 +250,8 @@ public enum WorkSurfaceView {
             canHit: canHit,
             isCompactPhone: compact
         )
-        cursorY += 16
+        state.workQuickCaptureFrameY = (minY: qcStartY, maxY: qcStartY + qcH)
+        cursorY += qcH + 16
 
         // 3. Work Ledger projection groups
         let layout = state.buildWorkProjectionLayout(in: snapshot)

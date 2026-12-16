@@ -146,6 +146,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     private var edgeDrawerDragActive = false
     private var edgeBackSwipeActive = false
     private var lastForegroundRefreshWallTime: CFAbsoluteTime = 0
+    private var pendingLandPreviewRefreshOnNextFlow = false
 
     private let impactLight = UIImpactFeedbackGenerator(style: .light)
     private let impactMedium = UIImpactFeedbackGenerator(style: .medium)
@@ -380,6 +381,18 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         state.onNeedsDisplay = { [weak self] in
             self?.requestRender()
         }
+        state.onFlowSnapshotApplied = { [weak self] in
+            guard let self else { return }
+            self.applyInitialSurfaceIfRequested()
+            let shouldRefreshLand = self.pendingLandPreviewRefreshOnNextFlow
+                || (self.state.workDetailFinishConfirmOpen && self.state.workDetailFinishPreview == nil)
+            if shouldRefreshLand && self.state.workDetailFinishConfirmOpen && !self.state.workDetailFinishLoading {
+                self.pendingLandPreviewRefreshOnNextFlow = false
+                self.controller.refreshOpenLandPreviewFromCurrentSnapshot()
+            } else {
+                self.pendingLandPreviewRefreshOnNextFlow = false
+            }
+        }
 
         renderer.onFramePresented = { [weak self] intervalMs in
             self?.state.recordPresentedInterval(intervalMs)
@@ -414,14 +427,11 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             if let token = self.client.currentVerifiedSecret() {
                 self.keychainStore.saveCredentials(hostURL: self.client.baseURL, token: token)
             }
-            self.controller.refreshFlowAndWorkSnapshot()
-            Task { [weak self] in
-                _ = await self?.client.fetchFlowSnapshot()
-                DispatchQueue.main.async {
-                    self?.applyInitialSurfaceIfRequested()
-                    self?.state.markDirty()
-                    self?.requestRender()
-                }
+            // SuperspaceClient's SSE connect loop already fires a single authoritative `fetchFlowSnapshot()`
+            // (which triggers `state.onFlowSnapshotApplied` and chains `fetchWorkItems(includeDone: true)`).
+            // Avoid launching duplicate overlapping Flow fetches during reconnect!
+            if self.state.workDetailFinishConfirmOpen {
+                self.pendingLandPreviewRefreshOnNextFlow = true
             }
             self.applyInitialSurfaceIfRequested()
             self.state.markDirty()
@@ -458,14 +468,6 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     private func startClientConnection() {
         let initialSecret = launchOptions.demoToken ?? keychainStore.loadCredentials()?.token
         client.start(initialPairCode: initialSecret)
-        Task { [weak self] in
-            _ = await self?.client.fetchFlowSnapshot()
-            DispatchQueue.main.async {
-                self?.applyInitialSurfaceIfRequested()
-                self?.state.markDirty()
-                self?.requestRender()
-            }
-        }
     }
 
     private func applyInitialSurfaceIfRequested() {
@@ -586,6 +588,13 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             state.keyboardHeightPt = nextHeight
             state.markDirty()
             requestRender()
+            if state.workQuickCaptureFocused && nextHeight > 0 {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.state.workQuickCaptureFocused else { return }
+                    self.controller.revealQuickCaptureInViewport()
+                    self.requestRender()
+                }
+            }
         }
     }
 
@@ -852,15 +861,16 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             switch gesture.state {
             case .began:
                 edgeBackSwipeActive = true
+                momentumVelocityY = 0
+                momentumTarget = .none
                 textInputBridge.blur()
             case .ended:
                 edgeBackSwipeActive = false
+                momentumVelocityY = 0
+                momentumTarget = .none
                 if tx > 56 || vx > 320 {
-                    impactLight.impactOccurred()
-                    if canUnwindPeek {
-                        _ = controller.handleFlowKeyCommand(.escape)
-                    } else if canUnwindWorkDetail {
-                        controller.closeWorkDetail()
+                    if controller.unwindWorkOrProofNavigation() {
+                        impactLight.impactOccurred()
                     }
                     state.markDirty()
                     requestRender()

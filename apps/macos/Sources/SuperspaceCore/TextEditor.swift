@@ -1116,6 +1116,122 @@ public struct TextEditorState: Equatable, Sendable {
             .replacingOccurrences(of: "\n", with: rep)
     }
 
+    /// Sanitizes newlines (`\r\n`, `\r`, `\n`) for single-line text fields while remapping UTF-16
+    /// selection and optional IME marked ranges by the exact UTF-16 delta removed/replaced before each boundary.
+    public static func sanitizeSingleLinePreservingRanges(
+        _ string: String,
+        stripNewlines: Bool = false,
+        selectionUTF16: NSRange,
+        markedRangeUTF16: NSRange? = nil
+    ) -> (text: String, selectionUTF16: NSRange, markedRangeUTF16: NSRange?) {
+        let units = Array(string.utf16)
+        let totalIn = units.count
+        let selStart = max(0, min(totalIn, selectionUTF16.location == NSNotFound ? totalIn : selectionUTF16.location))
+        let selEnd = max(selStart, min(totalIn, selStart + max(0, selectionUTF16.length)))
+        let markStart: Int? = markedRangeUTF16.flatMap { mr in
+            guard mr.location != NSNotFound, mr.length > 0 else { return nil }
+            return max(0, min(totalIn, mr.location))
+        }
+        let markEnd: Int? = {
+            guard let ms = markStart, let mr = markedRangeUTF16 else { return nil }
+            return max(ms, min(totalIn, ms + max(0, mr.length)))
+        }()
+
+        var outUnits: [UInt16] = []
+        outUnits.reserveCapacity(totalIn)
+
+        var newSelStart = 0
+        var newSelEnd = 0
+        var hasSelStart = false
+        var hasSelEnd = false
+        var newMarkStart = 0
+        var newMarkEnd = 0
+        var hasMarkStart = false
+        var hasMarkEnd = false
+
+        func recordBoundaries(atIn inPos: Int, outPos: Int) {
+            if !hasSelStart && inPos >= selStart { newSelStart = outPos; hasSelStart = true }
+            if !hasSelEnd && inPos >= selEnd { newSelEnd = outPos; hasSelEnd = true }
+            if let ms = markStart, !hasMarkStart && inPos >= ms { newMarkStart = outPos; hasMarkStart = true }
+            if let me = markEnd, !hasMarkEnd && inPos >= me { newMarkEnd = outPos; hasMarkEnd = true }
+        }
+
+        var i = 0
+        while i < totalIn {
+            recordBoundaries(atIn: i, outPos: outUnits.count)
+            let u = units[i]
+            if u == 0x000D { // '\r'
+                let step = (i + 1 < totalIn && units[i + 1] == 0x000A) ? 2 : 1
+                if !stripNewlines {
+                    outUnits.append(0x0020) // ' '
+                }
+                i += step
+            } else if u == 0x000A { // '\n'
+                if !stripNewlines {
+                    outUnits.append(0x0020) // ' '
+                }
+                i += 1
+            } else {
+                outUnits.append(u)
+                i += 1
+            }
+        }
+        recordBoundaries(atIn: totalIn, outPos: outUnits.count)
+
+        let sanitized = String(utf16CodeUnits: outUnits, count: outUnits.count)
+        let outSel = NSRange(location: newSelStart, length: max(0, newSelEnd - newSelStart))
+        let outMark: NSRange? = (markStart != nil && newMarkEnd > newMarkStart)
+            ? NSRange(location: newMarkStart, length: newMarkEnd - newMarkStart)
+            : nil
+        return (sanitized, outSel, outMark)
+    }
+
+    /// Synchronizes full platform text, UTF-16 selection, and active IME marked range (e.g. from iOS
+    /// `UITextView`) so live CJK / dead-key / dictation compositions render visibly in Metal.
+    public mutating func syncFromPlatformTextWithMarkedRange(
+        _ nextText: String,
+        selectedRangeUTF16: NSRange,
+        markedRangeUTF16 nextMarked: NSRange?,
+        recordUndo: Bool = false
+    ) {
+        if recordUndo && nextMarked == nil && nextText != text {
+            pushUndoSnapshot(forceNewGroup: false)
+        }
+        text = nextText
+        let len = text.utf16.count
+        let rawLo = selectedRangeUTF16.location == NSNotFound ? len : max(0, min(len, selectedRangeUTF16.location))
+        let rawHi = max(rawLo, min(len, rawLo + max(0, selectedRangeUTF16.length)))
+        let lo = snappedUTF16(rawLo)
+        let hi = snappedUTF16(rawHi)
+        selectionUTF16 = lo..<max(lo, hi)
+        selectionAnchorUTF16 = lo
+
+        if let mr = nextMarked, mr.location != NSNotFound, mr.length > 0 {
+            let mLo = snappedUTF16(max(0, min(len, mr.location)))
+            let mHi = snappedUTF16(max(mLo, min(len, mr.location + mr.length)))
+            if mHi > mLo {
+                markedRangeUTF16 = mLo..<mHi
+                let relLo = max(0, min(mHi - mLo, lo - mLo))
+                let relHi = max(relLo, min(mHi - mLo, max(lo, hi) - mLo))
+                markedSelectedRangeUTF16 = relLo..<relHi
+                markedClauses = []
+            } else {
+                markedRangeUTF16 = nil
+                markedSelectedRangeUTF16 = 0..<0
+                markedClauses = []
+            }
+        } else {
+            markedRangeUTF16 = nil
+            markedSelectedRangeUTF16 = 0..<0
+            markedClauses = []
+            preCompositionText = nil
+            preCompositionRangeUTF16 = nil
+            pushedUndoForCurrentComposition = false
+        }
+        preferredCaretXPt = nil
+        lastEditWallTime = CFAbsoluteTimeGetCurrent()
+    }
+
     /// Inserts single-line text at the current selection or replacement range, sanitizing newlines
     /// and enforcing an optional character `maxLength` while keeping caret/selection grapheme-safe.
     public mutating func insertSingleLineText(
