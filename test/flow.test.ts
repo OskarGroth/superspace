@@ -2932,6 +2932,25 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
     expect(pMsA?.ephemeralStep).toBeUndefined();
     expect(pMsA?.working).toBe(false);
 
+    // Pass-4 P1: Space-filtered `deriveFlow` (Space A workItems ONLY + `foreignSessionIds` from Space B)
+    // MUST ALSO block Space B's `ephemeralStep` and `working` from leaking into Space A's milestone!
+    const spaceFilteredSnap = deriveFlow({
+      sessions,
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [msSpaceA], // Space B work item filtered out just like `GET /api/work?space=space-a`!
+      foreignSessionIds: new Set(['s-space-b']),
+    });
+    const pMsAFiltered = spaceFilteredSnap.workItems?.find((w) => w.id === 'ms-a');
+    expect(pMsAFiltered?.ephemeralStep).toBeUndefined();
+    expect(pMsAFiltered?.working).toBe(false);
+    expect(spaceFilteredSnap.unlinkedActiveSessions?.map((s) => s.sessionId)).not.toContain('s-space-b');
+
     // Pass-3 P2 #2: 500-char truncated host dependency note IS recognized as dependency-only!
     const pTrunc500 = snap.workItems?.find((w) => w.id === 't-trunc-500');
     expect(pTrunc500?.isDownstreamBlockedOnly).toBe(true);

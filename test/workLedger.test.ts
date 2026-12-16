@@ -871,6 +871,17 @@ describe('Wave 1A: P1/P2 audit invariants (concurrency, deps, proof revisions, l
           expectedRevision: spaceBTask.revision,
         }),
       ).toThrow(/same space/i);
+
+      // Pass-4 Bonus: Legacy `work_links` (`kind = 'goal'`) without `goals.work_id` also blocks conversion to milestone!
+      const legacyGoalTask = ledger.createWorkItem({ title: 'Legacy linked-goal task' }).data;
+      ledger.addLink({ workId: legacyGoalTask.id, kind: 'goal', target: 'goal-legacy-1', role: 'linked' });
+      const latestLegacyGoalTask = ledger.getWorkItem(legacyGoalTask.id)!;
+      expect(() =>
+        ledger.updateWorkItem(legacyGoalTask.id, {
+          kind: 'milestone',
+          expectedRevision: latestLegacyGoalTask.revision,
+        }),
+      ).toThrow(/Cannot convert a Goal-linked task into a milestone/i);
     } finally {
       db.close();
     }

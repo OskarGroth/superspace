@@ -2954,5 +2954,37 @@ describe('ADHD-Calm Tasks Redesign (`Now` · `Milestones`) & 1-Dot Color Budget'
     );
     expect(nowCanceledChild.entries.map((e) => e.id)).toEqual(['fi-canceled-child-appr']);
     expect(nowCanceledChild.entries.map((e) => e.id)).not.toContain('work:t-parent-canceled-child');
+
+    // Pass-4 P2: Stale in-flight `fetchWorkItems({ includeDone: true })` resolving AFTER `setWorkCompletedExpanded(false)`
+    // MUST NOT repopulate cleared `workStore.workItems`!
+    invalidateWorkHostContext();
+    setWorkCompletedExpanded(true);
+    let resolveStaleFetch!: (res: Response) => void;
+    const staleFetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveStaleFetch = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', staleFetchMock);
+    try {
+      const inFlight = fetchWorkItems({ includeDone: true });
+      // User collapses `Completed` while `includeDone=1` request is still in-flight!
+      setWorkCompletedExpanded(false);
+      expect(workStore.get().workItems).toBeNull();
+      // Now the stale pre-collapse response resolves -> MUST be discarded!
+      resolveStaleFetch(
+        new Response(JSON.stringify({ workItems: [doneMs] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await inFlight;
+      expect(workStore.get().workItems).toBeNull();
+      expect(workStore.get().loading).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateWorkHostContext();
+    }
   });
 });

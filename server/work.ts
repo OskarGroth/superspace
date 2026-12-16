@@ -1640,7 +1640,12 @@ export class WorkLedger {
           const linkedGoal = this.db.sql
             .prepare('SELECT id FROM goals WHERE work_id = ? LIMIT 1')
             .get(id) as { id?: string } | undefined;
-          if (linkedGoal?.id) {
+          const legacyGoalLink = linkedGoal?.id
+            ? undefined
+            : (this.db.sql
+                .prepare("SELECT 1 AS ok FROM work_links WHERE work_id = ? AND kind = 'goal' LIMIT 1")
+                .get(id) as { ok?: number } | undefined);
+          if (linkedGoal?.id || legacyGoalLink?.ok === 1) {
             throw new DriveError(
               400,
               'Cannot convert a Goal-linked task into a milestone — milestones are grouping containers and cannot own Goals.',

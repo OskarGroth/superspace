@@ -89,6 +89,8 @@ export interface DeriveFlowInputs {
   dirtySessionIds?: Set<string>;
   /** Optional lookup for resolving archived or filtered-out `dependsOn` work items by id without surfacing them as top-level items. */
   resolveWorkItemById?: (id: string) => WorkItem | undefined;
+  /** Optional set of session IDs owned by work items / goals in OTHER spaces when `workItems` is space-filtered (prevents cross-space presence/ephemeralStep leaks). */
+  foreignSessionIds?: ReadonlySet<string>;
 }
 
 function cleanText(raw: string | undefined | null, max = 280): string {
@@ -1184,6 +1186,9 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       const cur = bfsQueue.shift()!;
       for (const childSid of directChildrenBySession.get(cur) ?? []) {
         if (runtimeSessionIds.has(childSid)) continue;
+        if (inputs.foreignSessionIds?.has(childSid)) continue;
+        const childGoal = goalBySession.get(childSid);
+        if (childGoal && childGoal.spaceId !== w.spaceId) continue;
         const owners = explicitWorkOwnersBySession.get(childSid);
         if (owners && owners.size > 0) {
           let belongsToOtherWork = true;
@@ -1894,6 +1899,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
   const unlinkedActiveSessions: FlowUnlinkedSession[] = [];
   for (const root of rootSessions) {
     if (root.reviewOf) continue;
+    if (inputs.foreignSessionIds?.has(root.id)) continue;
     const workers = workersByRoot.get(root.id) ?? [];
     const anyLinked =
       linkedSessionIdsAnyWork.has(root.id) ||

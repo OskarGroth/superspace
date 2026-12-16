@@ -2134,6 +2134,10 @@ export function toggleWorkShowDone(): void {
 }
 
 export function setWorkCompletedExpanded(completedExpanded: boolean): void {
+  if (!completedExpanded) {
+    // Invalidate any in-flight `includeDone=1` fetch started before collapse so it can NEVER repopulate cleared cache.
+    fetchWorkSeq += 1;
+  }
   workStore.update((cur) => {
     // Clearing cached `workItems` on collapse ensures stale `includeDone=1` entries (e.g. a `done`
     // milestone archived while collapsed or on another device) can NEVER reappear before refetch.
@@ -2150,6 +2154,7 @@ export function setWorkCompletedExpanded(completedExpanded: boolean): void {
       completedExpanded,
       showDone: completedExpanded,
       workItems: nextWorkItems,
+      ...(!completedExpanded ? { loading: false } : {}),
     };
   });
 }
@@ -2808,9 +2813,10 @@ export async function archiveWorkItem(
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       operationId: opId,
     });
-    // Immediately evict the archived item from any cached `workItems` snapshot so re-expanding
-    // `Completed` can NEVER briefly resurrect an archived terminal task/milestone before refetch.
+    // Invalidate any pre-archive in-flight `fetchWorkItems` AND immediately evict the archived item from
+    // any cached `workItems` snapshot so a stale response can NEVER resurrect an archived task/milestone.
     if (gen === workHostGeneration) {
+      fetchWorkSeq += 1;
       workStore.update((cur) => {
         if (!cur.workItems) return cur;
         const nextItems = cur.workItems
