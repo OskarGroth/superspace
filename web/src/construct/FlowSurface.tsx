@@ -30,6 +30,7 @@ import {
   composeWebVoicePulse,
   decisionDraftKey,
   DEFAULT_FLOW_SNOOZE_MS,
+  describeFocusEmptyState,
   dismissWithdrawnBanner,
   flowStore,
   formatWorkBriefStatus,
@@ -185,6 +186,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const decisions = createMemo(() => snapshot()?.decisions ?? []);
   const snoozed = createMemo(() => snapshot()?.snoozed ?? []);
   const workingCount = createMemo(() => snapshot()?.workingCount ?? 0);
+  const focusEmptyState = createMemo(() => describeFocusEmptyState(snapshot(), workingCount(), props.now));
   const digest = createMemo(() => snapshot()?.digest);
   const digestHighlights = createMemo<FlowDigestHighlight[]>(() => (digest()?.highlights ?? []).slice(0, 3));
   const workBriefItems = createMemo<FlowWorkBriefItem[]>(() => getCatchUpWorkBriefItems(snapshot()));
@@ -964,16 +966,8 @@ export function FlowSurface(props: FlowSurfaceProps) {
                         }
                       >
                         <div class="flow-zero">
-                          <h2 class="flow-zero-title">
-                            {workingCount() > 0
-                              ? `All clear — ${workingCount()} ${workingCount() === 1 ? 'agent' : 'agents'} working quietly`
-                              : 'All clear'}
-                          </h2>
-                          <p class="flow-zero-sub">
-                            {workingCount() > 0
-                              ? 'Nothing needs your input right now.'
-                              : 'Nothing waiting for your review right now.'}
-                          </p>
+                          <h2 class="flow-zero-title">{focusEmptyState().title}</h2>
+                          <p class="flow-zero-sub">{focusEmptyState().subtitle}</p>
                           <div class="flow-zero-actions">
                             <Show when={snoozed().length > 0}>
                               <button
@@ -991,7 +985,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
                               class="flow-quiet-btn"
                               onClick={() => setFlowDisplayMode('work')}
                             >
-                              View work
+                              {focusEmptyState().workLinkLabel ?? 'View work'}
                             </button>
                           </div>
                           <Show when={ui().showSnoozed && snoozed().length > 0}>

@@ -62,6 +62,7 @@ public struct WorkActionResult: Equatable, Sendable {
     public let workItem: FlowWorkItemModel?
     public let goal: GoalRecordModel?
     public let sessionId: String?
+    public let snoozeVersion: Int?
     public let replayed: Bool
     public let statusCode: Int
     public let message: String
@@ -71,6 +72,7 @@ public struct WorkActionResult: Equatable, Sendable {
         workItem: FlowWorkItemModel? = nil,
         goal: GoalRecordModel? = nil,
         sessionId: String? = nil,
+        snoozeVersion: Int? = nil,
         replayed: Bool = false,
         statusCode: Int = 0,
         message: String = ""
@@ -79,6 +81,7 @@ public struct WorkActionResult: Equatable, Sendable {
         self.workItem = workItem
         self.goal = goal
         self.sessionId = sessionId
+        self.snoozeVersion = snoozeVersion
         self.replayed = replayed
         self.statusCode = statusCode
         self.message = message
@@ -215,6 +218,7 @@ private struct WorkMutationEnvelope: Decodable {
     let workItem: FlowWorkItemModel?
     let goal: GoalRecordModel?
     let sessionId: String?
+    let snoozeVersion: Int?
     let replayed: Bool?
     let error: String?
 }
@@ -289,6 +293,7 @@ public extension SuperspaceClient {
         title: String? = nil,
         description: String? = nil,
         snoozeUntil: Double? = nil,
+        expectedSnoozeVersion: Int? = nil,
         archived: Bool? = nil,
         expectedRevision: Int,
         operationId: String? = nil,
@@ -321,6 +326,9 @@ public extension SuperspaceClient {
                 let durationMs = max(60_000, Int((snoozeUntil - nowMs).rounded()))
                 body["snooze"] = ["durationMs": durationMs]
             }
+        }
+        if let expectedSnoozeVersion {
+            body["expectedSnoozeVersion"] = expectedSnoozeVersion
         }
         if let archived {
             body["archive"] = archived
@@ -543,6 +551,7 @@ public extension SuperspaceClient {
         title: String? = nil,
         description: String? = nil,
         snoozeUntil: Double? = nil,
+        expectedSnoozeVersion: Int? = nil,
         archived: Bool? = nil,
         expectedRevision: Int,
         operationId: String? = nil,
@@ -565,6 +574,7 @@ public extension SuperspaceClient {
             title: title,
             description: description,
             snoozeUntil: snoozeUntil,
+            expectedSnoozeVersion: expectedSnoozeVersion,
             archived: archived,
             expectedRevision: expectedRevision,
             operationId: operationId
@@ -579,6 +589,7 @@ public extension SuperspaceClient {
                 return WorkActionResult(
                     ok: true,
                     workItem: decoded?.workItem,
+                    snoozeVersion: decoded?.snoozeVersion,
                     replayed: decoded?.replayed ?? false,
                     statusCode: code,
                     message: "Work updated"

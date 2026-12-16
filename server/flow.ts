@@ -5,10 +5,10 @@
 // MUST NEVER promote into host runtime `AttentionKind` or `needsYouCount` or `FlowStream.state === 'needs_you'`.
 // Runtime needs-you items come strictly from host-owned `pendingBySession` and host holds/errors.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { statfsSync } from 'node:fs';
 import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os';
-import { basename } from 'node:path';
+import { basename, dirname } from 'node:path';
 import type {
   Artifact,
   BackendId,
@@ -1070,6 +1070,59 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     }
   }
 
+function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string, string> {
+  const keys = new Set<string>();
+  for (const w of items) {
+    const pk = w.projectKey?.trim();
+    if (pk) keys.add(pk);
+  }
+  const byBase = new Map<string, string[]>();
+  for (const pk of keys) {
+    const base = normalizeProjectName(basename(pk)).toLowerCase();
+    const list = byBase.get(base) ?? [];
+    list.push(pk);
+    byBase.set(base, list);
+  }
+  const collisions = new Map<string, string>();
+  for (const group of byBase.values()) {
+    if (group.length < 2) continue;
+    const segmentsFor = (pk: string, depth: number): string => {
+      const parts: string[] = [];
+      let cur = pk.replace(/\/+$/, '') || pk;
+      for (let i = 0; i < depth; i++) {
+        const b = basename(cur);
+        if (!b || b === cur) break;
+        parts.unshift(b);
+        const parent = dirname(cur);
+        if (!parent || parent === cur) break;
+        cur = parent;
+      }
+      return normalizeProjectName(parts.join('/') || basename(pk));
+    };
+    let depth = 2;
+    while (depth <= 4) {
+      const seen = new Set<string>();
+      let unique = true;
+      for (const pk of group) {
+        const lbl = segmentsFor(pk, depth).toLowerCase();
+        if (seen.has(lbl)) {
+          unique = false;
+          break;
+        }
+        seen.add(lbl);
+      }
+      if (unique) break;
+      depth += 1;
+    }
+    for (const pk of group) {
+      collisions.set(pk, segmentsFor(pk, Math.min(depth, 4)));
+    }
+  }
+  return collisions;
+}
+
+  const collidingProjectNames = disambiguatedProjectLabelsByKey(rawWorkItems);
+
   const projectWorkItem = (w: WorkItem, depth: number): FlowWorkItem => {
     const links = w.links ?? [];
     let linkedGoal = goalByWorkId.get(w.id);
@@ -1215,10 +1268,13 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const workSnooze = snoozeById.get(`work:${w.id}`);
     const goalSnooze = linkedGoal ? snoozeById.get(`goal:${linkedGoal.id}`) : undefined;
     let snoozedUntil: number | undefined;
+    let snoozeVersion: number | undefined;
     if (workSnooze && workSnooze.snoozedUntil > now && workSnooze.revision === String(w.revision)) {
       snoozedUntil = workSnooze.snoozedUntil;
+      snoozeVersion = workSnooze.snoozeVersion;
     } else if (goalSnooze && linkedGoal && goalSnooze.snoozedUntil > now && goalSnooze.revision === String(linkedGoal.revision)) {
       snoozedUntil = goalSnooze.snoozedUntil;
+      snoozeVersion = goalSnooze.snoozeVersion;
     }
 
     const stale =
@@ -1409,11 +1465,14 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       ? resolveProofForSessionIds(sessionIdList, primarySession.id)
       : undefined;
 
-    const projectName = primarySession
-      ? normalizeProjectName(primarySession.project.name)
-      : w.projectKey
-        ? normalizeProjectName(basename(w.projectKey))
-        : 'Workspace';
+    const disambiguatedProject = w.projectKey ? collidingProjectNames.get(w.projectKey.trim()) : undefined;
+    const projectName = disambiguatedProject
+      ? disambiguatedProject
+      : primarySession
+        ? normalizeProjectName(primarySession.project.name)
+        : w.projectKey
+          ? normalizeProjectName(basename(w.projectKey))
+          : 'Workspace';
 
     const subItems =
       depth === 0
@@ -1495,6 +1554,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       ...(verified !== undefined ? { verified } : {}),
       ...(stale ? { stale: true } : {}),
       ...(snoozedUntil !== undefined ? { snoozedUntil } : {}),
+      ...(snoozeVersion !== undefined ? { snoozeVersion } : {}),
       needsYouCount: itemNeedsYou,
       working,
       ...(ephemeralStep ? { ephemeralStep } : {}),
@@ -1599,6 +1659,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   let digestRunningWorkCount = 0;
   const blockedWorkIds = new Set<string>();
   const representedWorkIds = new Set<string>();
+  const countedDigestIds = new Set<string>();
 
   interface RankedWorkBriefCandidate {
     tier: number;
@@ -1608,10 +1669,65 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   }
   const workBriefCandidates: RankedWorkBriefCandidate[] = [];
 
+  // Roll nested child `needs_you` and `stuck` exceptions directly into Living Brief counts & items
+  // (preserving the exact child `workId` for navigation) so a blocked/waiting child under a pending,
+  // active, or snoozed parent never lets the Brief falsely announce "All clear".
+  const collectNestedExceptions = (subs: readonly FlowWorkItem[]): void => {
+    for (const sub of subs) {
+      if (sub.archivedAt != null || sub.status === 'canceled' || sub.status === 'done') continue;
+      const subSnoozed = sub.snoozedUntil !== undefined && sub.snoozedUntil > now;
+      if (!subSnoozed && !countedDigestIds.has(sub.id)) {
+        const subNeedsYou =
+          sub.derivedState === 'needs_you' ||
+          sub.needsYouCount > 0 ||
+          sub.goalStatus === 'needs_human';
+        const subStuckOrBlocked =
+          !subNeedsYou &&
+          (sub.stuck === true ||
+            sub.derivedState === 'blocked' ||
+            sub.status === 'blocked' ||
+            sub.goalStatus === 'exhausted' ||
+            sub.goalStatus === 'paused');
+        if (subNeedsYou) {
+          countedDigestIds.add(sub.id);
+          blockedWorkCount += 1;
+          needsYouWorkCount += 1;
+          blockedWorkIds.add(sub.id);
+          representedWorkIds.add(sub.id);
+          workBriefCandidates.push({
+            tier: 0,
+            hasUnlanded: Boolean(sub.hasUnlandedWorktree),
+            hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
+            work: sub,
+          });
+        } else if (subStuckOrBlocked) {
+          countedDigestIds.add(sub.id);
+          blockedWorkCount += 1;
+          stuckWorkCount += 1;
+          blockedWorkIds.add(sub.id);
+          representedWorkIds.add(sub.id);
+          workBriefCandidates.push({
+            tier: 1,
+            hasUnlanded: Boolean(sub.hasUnlandedWorktree),
+            hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
+            work: sub,
+          });
+        }
+      }
+      if (sub.subItems.length > 0) collectNestedExceptions(sub.subItems);
+    }
+  };
+
   for (const w of projectedWorkItems) {
-    if (w.archivedAt != null || w.status === 'canceled') continue;
+    if (w.archivedAt != null || w.status === 'canceled') {
+      if (w.subItems.length > 0) collectNestedExceptions(w.subItems);
+      continue;
+    }
     const isSnoozed = w.snoozedUntil !== undefined && w.snoozedUntil > now;
-    if (isSnoozed) continue;
+    if (isSnoozed) {
+      if (w.subItems.length > 0) collectNestedExceptions(w.subItems);
+      continue;
+    }
 
     const isNeedsYou =
       w.derivedState === 'needs_you' ||
@@ -1632,6 +1748,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       w.status === 'done' && w.shippedAt !== undefined && now - w.shippedAt <= GOAL_MET_WINDOW_MS;
 
     if (isNeedsYou) {
+      countedDigestIds.add(w.id);
       blockedWorkCount += 1;
       needsYouWorkCount += 1;
       blockedWorkIds.add(w.id);
@@ -1643,6 +1760,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (isStuckOrBlocked) {
+      countedDigestIds.add(w.id);
       blockedWorkCount += 1;
       stuckWorkCount += 1;
       blockedWorkIds.add(w.id);
@@ -1654,6 +1772,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (isReview) {
+      countedDigestIds.add(w.id);
       reviewWorkCount += 1;
       representedWorkIds.add(w.id);
       if (isVerifiedWin) verifiedWorkCount += 1;
@@ -1664,6 +1783,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (isRunning) {
+      countedDigestIds.add(w.id);
       digestRunningWorkCount += 1;
       workBriefCandidates.push({
         tier: 4,
@@ -1672,6 +1792,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (w.status === 'active' && !w.stale) {
+      countedDigestIds.add(w.id);
       workBriefCandidates.push({
         tier: 5,
         hasUnlanded: Boolean(w.hasUnlandedWorktree),
@@ -1679,6 +1800,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     } else if (isRecentShipped) {
+      countedDigestIds.add(w.id);
       workBriefCandidates.push({
         tier: 6,
         hasUnlanded: Boolean(w.hasUnlandedWorktree),
@@ -1686,6 +1808,8 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         work: w,
       });
     }
+
+    if (w.subItems.length > 0) collectNestedExceptions(w.subItems);
   }
 
   workBriefCandidates.sort((a, b) => {
@@ -2046,19 +2170,75 @@ export class FlowSnoozeStore {
     this.now = now;
   }
 
+  private tx<T>(fn: () => T): T {
+    if (this.db.sql.isTransaction) {
+      const sp = `sp_snooze_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      this.db.sql.exec(`SAVEPOINT ${sp}`);
+      try {
+        const res = fn();
+        this.db.sql.exec(`RELEASE SAVEPOINT ${sp}`);
+        return res;
+      } catch (err) {
+        try {
+          this.db.sql.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.sql.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // Keep original error.
+        }
+        throw err;
+      }
+    }
+    this.db.sql.exec('BEGIN IMMEDIATE');
+    try {
+      const res = fn();
+      this.db.sql.exec('COMMIT');
+      return res;
+    } catch (err) {
+      try {
+        this.db.sql.exec('ROLLBACK');
+      } catch {
+        // Keep original error.
+      }
+      throw err;
+    }
+  }
+
+  private parseExpectedVersion(raw: unknown): number | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+      throw new DriveError(400, 'expectedSnoozeVersion must be a non-negative integer.');
+    }
+    return raw;
+  }
+
+  getVersion(itemId: string): number {
+    const trimmed = itemId.trim();
+    if (!trimmed) return 0;
+    const row = this.db.sql
+      .prepare('SELECT version FROM flow_snoozes WHERE item_id = ?')
+      .get(trimmed) as { version?: number } | undefined;
+    return row ? Number(row.version ?? 1) : 0;
+  }
+
   listAll(): FlowSnoozeEntry[] {
     const rows = this.db.sql
-      .prepare('SELECT item_id, revision, snoozed_until, created_at FROM flow_snoozes ORDER BY snoozed_until ASC')
-      .all() as Array<{ item_id: string; revision: string; snoozed_until: number; created_at: number }>;
+      .prepare('SELECT item_id, revision, snoozed_until, created_at, version FROM flow_snoozes WHERE snoozed_until > 0 ORDER BY snoozed_until ASC')
+      .all() as Array<{ item_id: string; revision: string; snoozed_until: number; created_at: number; version?: number }>;
     return rows.map((r) => ({
       itemId: r.item_id,
       revision: r.revision,
       snoozedUntil: r.snoozed_until,
       createdAt: r.created_at,
+      snoozeVersion: Number(r.version ?? 1),
     }));
   }
 
-  snooze(input: { itemId: unknown; revision: unknown; durationMs?: unknown }): FlowSnoozeEntry {
+  snooze(input: {
+    itemId: unknown;
+    revision: unknown;
+    durationMs?: unknown;
+    expectedSnoozeVersion?: unknown;
+  }): FlowSnoozeEntry {
     if (typeof input.itemId !== 'string') {
       throw new DriveError(400, 'itemId must be a non-empty string.');
     }
@@ -2082,31 +2262,81 @@ export class FlowSnoozeStore {
       }
       durationMs = Math.max(MIN_SNOOZE_MS, Math.min(MAX_SNOOZE_MS, Math.round(input.durationMs)));
     }
+    const expectedSnoozeVersion = this.parseExpectedVersion(input.expectedSnoozeVersion);
 
     const now = this.now();
     const snoozedUntil = now + durationMs;
-    this.db.sql
-      .prepare(
-        `INSERT OR REPLACE INTO flow_snoozes (item_id, revision, snoozed_until, created_at)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(itemId, revision, snoozedUntil, now);
+    const snoozeVersion = this.tx(() => {
+      const existing = this.db.sql
+        .prepare('SELECT version FROM flow_snoozes WHERE item_id = ?')
+        .get(itemId) as { version?: number } | undefined;
+      const currentVersion = existing ? Number(existing.version ?? 1) : 0;
+      if (expectedSnoozeVersion !== undefined && currentVersion !== expectedSnoozeVersion) {
+        throw new DriveError(
+          409,
+          `Snooze version is stale for ${itemId}: expected ${expectedSnoozeVersion}, current is ${currentVersion}.`,
+        );
+      }
+      const nextVersion = currentVersion + 1;
+      this.db.sql
+        .prepare(
+          `INSERT INTO flow_snoozes (item_id, revision, snoozed_until, created_at, version)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(item_id) DO UPDATE SET
+             revision = excluded.revision,
+             snoozed_until = excluded.snoozed_until,
+             created_at = excluded.created_at,
+             version = excluded.version`,
+        )
+        .run(itemId, revision, snoozedUntil, now, nextVersion);
+      return nextVersion;
+    });
 
     return {
       itemId,
       revision,
       snoozedUntil,
       createdAt: now,
+      snoozeVersion,
     };
   }
 
-  unsnooze(itemId: string): boolean {
+  unsnoozeWithVersion(
+    itemId: string,
+    opts?: { expectedSnoozeVersion?: unknown },
+  ): { unsnoozed: boolean; snoozeVersion: number } {
     const trimmed = itemId.trim();
     if (!trimmed || trimmed.length > MAX_SNOOZE_ITEM_ID_CHARS) {
       throw new DriveError(400, `itemId must be 1..${MAX_SNOOZE_ITEM_ID_CHARS} characters.`);
     }
-    const res = this.db.sql.prepare('DELETE FROM flow_snoozes WHERE item_id = ?').run(trimmed);
-    return Number(res.changes) > 0;
+    const expectedSnoozeVersion = this.parseExpectedVersion(opts?.expectedSnoozeVersion);
+    return this.tx(() => {
+      const existing = this.db.sql
+        .prepare('SELECT version, snoozed_until FROM flow_snoozes WHERE item_id = ?')
+        .get(trimmed) as { version?: number; snoozed_until?: number } | undefined;
+      const currentVersion = existing ? Number(existing.version ?? 1) : 0;
+      if (expectedSnoozeVersion !== undefined && currentVersion !== expectedSnoozeVersion) {
+        throw new DriveError(
+          409,
+          `Snooze version is stale for ${trimmed}: expected ${expectedSnoozeVersion}, current is ${currentVersion}.`,
+        );
+      }
+      if (!existing) {
+        return { unsnoozed: false, snoozeVersion: 0 };
+      }
+      if (Number(existing.snoozed_until ?? 0) <= 0) {
+        return { unsnoozed: false, snoozeVersion: currentVersion };
+      }
+      const nextVersion = currentVersion + 1;
+      this.db.sql
+        .prepare('UPDATE flow_snoozes SET snoozed_until = 0, version = ? WHERE item_id = ?')
+        .run(nextVersion, trimmed);
+      return { unsnoozed: true, snoozeVersion: nextVersion };
+    });
+  }
+
+  unsnooze(itemId: string, opts?: { expectedSnoozeVersion?: unknown }): boolean {
+    return this.unsnoozeWithVersion(itemId, opts).unsnoozed;
   }
 }
 

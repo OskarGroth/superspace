@@ -558,10 +558,9 @@ export class GoalEngine {
     try {
       const workItem = this.work.getWorkItem(goal.workId, { includeLinks: true });
       if (!workItem || workItem.archivedAt != null || workItem.status === 'canceled') return;
-      const ts = this.now();
-
+      const verified = goal.status === 'met' ? isGoalVerified(goal) : false;
+      let hasUnlandedWorktree = false;
       if (goal.status === 'met') {
-        const verified = isGoalVerified(goal);
         const meta = this.deps.sessionMeta(goal.sessionId);
         const sessionInWorktree = Boolean(
           meta?.worktree ||
@@ -569,67 +568,18 @@ export class GoalEngine {
         );
         const sessionWorktreeLanded =
           sessionInWorktree && meta?.cwd ? this.work.isWorktreeLandedAtCurrentHead(goal.workId, meta.cwd) : false;
-        const hasUnlandedWorktree =
+        hasUnlandedWorktree =
           this.work.hasUnlandedWorktree(goal.workId) || (sessionInWorktree && !sessionWorktreeLanded);
-        const note = goal.summary ? goal.summary.replace(/\s+/g, ' ').trim().slice(0, MAX_WORK_NOTE_CHARS) : workItem.outcomeNote;
-
-        if (verified && !hasUnlandedWorktree) {
-          // Verified Goal with NO unlanded worktree -> done (shipped_by = 'verified_goal').
-          this.deps.db.sql
-            .prepare(
-              `UPDATE work_items
-               SET status = 'done', outcome_note = ?, blocked_note = NULL,
-                   shipped_at = COALESCE(shipped_at, ?), shipped_by = 'verified_goal',
-                   launch_attempt_id = NULL, reserved_at = NULL,
-                   revision = revision + 1, updated_at = ?
-               WHERE id = ? AND status NOT IN ('done', 'canceled')`,
-            )
-            .run(note ?? null, ts, ts, goal.workId);
-        } else if (workItem.status !== 'done') {
-          // Verified Goal WITH unlanded worktree OR unverified Goal -> 'review' (NEVER auto-mark 'done'!).
-          this.deps.db.sql
-            .prepare(
-              `UPDATE work_items
-               SET status = 'review', outcome_note = ?, blocked_note = NULL,
-                   launch_attempt_id = NULL, reserved_at = NULL,
-                   revision = revision + 1, updated_at = ?
-               WHERE id = ? AND status NOT IN ('done', 'canceled')`,
-            )
-            .run(note ?? null, ts, goal.workId);
-        }
-        return;
       }
-
-      if (goal.status === 'needs_human' || goal.status === 'exhausted' || goal.status === 'paused') {
-        if (workItem.status === 'active' || workItem.status === 'pending') {
-          const reason = (goal.pauseReason || goal.summary || `Goal ${goal.status.replace(/_/g, ' ')}`)
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, MAX_WORK_NOTE_CHARS);
-          this.deps.db.sql
-            .prepare(
-              `UPDATE work_items
-               SET status = 'blocked', blocked_note = ?,
-                   revision = revision + 1, updated_at = ?
-               WHERE id = ? AND status IN ('active', 'pending')`,
-            )
-            .run(reason || null, ts, goal.workId);
-        }
-        return;
-      }
-
-      if (goal.status === 'active' || goal.status === 'verifying') {
-        if (workItem.status === 'blocked' || workItem.status === 'pending') {
-          this.deps.db.sql
-            .prepare(
-              `UPDATE work_items
-               SET status = 'active', blocked_note = NULL,
-                   revision = revision + 1, updated_at = ?
-               WHERE id = ? AND status IN ('blocked', 'pending')`,
-            )
-            .run(ts, goal.workId);
-        }
-      }
+      this.work.syncWorkForGoalTransition({
+        workId: goal.workId,
+        goalStatus: goal.status,
+        verified,
+        hasUnlandedWorktree,
+        summary: goal.summary,
+        pauseReason: goal.pauseReason,
+        ts: this.now(),
+      });
     } catch {
       // Never block Goal persistence/broadcast on secondary work sync.
     }
@@ -956,29 +906,13 @@ export class GoalEngine {
           if (openOnWork?.id) {
             throw new DriveError(409, 'This work item already has an open Goal. Stop it before starting a new one.');
           }
-          if (
-            existingWork.status === 'blocked' &&
-            existingWork.delegateThread &&
-            existingWork.delegateThread !== threadId
-          ) {
-            throw new DriveError(
-              409,
-              `Work item ${requestedWorkId} is blocked on thread ${existingWork.delegateThread}; release or reclaim it before launching a Goal on a different session.`,
-            );
-          }
-          linkedWorkId = existingWork.id;
-          this.deps.db.sql
-            .prepare(
-              `UPDATE work_items
-               SET status = CASE WHEN status IN ('pending', 'blocked', 'review') THEN 'active' ELSE status END,
-                   blocked_note = NULL,
-                   delegate_thread = COALESCE(delegate_thread, ?),
-                   project_key = COALESCE(project_key, ?),
-                   revision = revision + 1,
-                   updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(threadId, projectKey ?? null, ts, linkedWorkId);
+          const attached = this.work.attachGoalToWorkItem({
+            workId: existingWork.id,
+            threadId,
+            projectKey,
+            ts,
+          });
+          linkedWorkId = attached.id;
         } else {
           const existingIds = this.work.findWorkIdsForSession(sessionId, { includeTerminal: false });
           if (existingIds.length > 0) {
@@ -989,19 +923,13 @@ export class GoalEngine {
             if (openOnWork?.id) {
               throw new DriveError(409, 'This work item already has an open Goal. Stop it before starting a new one.');
             }
-            linkedWorkId = candidateWorkId;
-            this.deps.db.sql
-              .prepare(
-                `UPDATE work_items
-                 SET status = CASE WHEN status IN ('pending', 'blocked', 'review') THEN 'active' ELSE status END,
-                     blocked_note = NULL,
-                     delegate_thread = COALESCE(delegate_thread, ?),
-                     project_key = COALESCE(project_key, ?),
-                     revision = revision + 1,
-                     updated_at = ?
-                 WHERE id = ?`,
-              )
-              .run(threadId, projectKey ?? null, ts, linkedWorkId);
+            const attached = this.work.attachGoalToWorkItem({
+              workId: candidateWorkId,
+              threadId,
+              projectKey,
+              ts,
+            });
+            linkedWorkId = attached.id;
           } else {
             const createdWork = this.work.createWorkItem({
               spaceId: effectiveSpace,
@@ -1304,6 +1232,9 @@ export class GoalEngine {
       let resumedFromExhausted = false;
 
       if (addTurns > 0 && row.status === 'exhausted' && nextMaxTurns > Number(row.turns_used)) {
+        if (row.work_id) {
+          this.work.assertDependenciesMetForGoal(row.work_id, 'resume');
+        }
         // Never reactivate an older exhausted Goal if ANY newer Goal exists or another open Goal owns this session!
         const latestForSession = this.deps.db.sql
           .prepare('SELECT id FROM goals WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
@@ -1523,6 +1454,9 @@ export class GoalEngine {
     if (this.deps.hasUnsettledWorkers(cur.sessionId, { allowExitedResume })) {
       throw new DriveError(409, 'Parallel workers are still running before turn dispatch');
     }
+    if (cur.workId) {
+      this.work.assertDependenciesMetForGoal(cur.workId, 'resume');
+    }
     const meta = this.deps.sessionMeta(cur.sessionId);
     const builderBackend: BackendId = meta?.backend ?? 'claude';
     if (this.deps.quotaStatus(builderBackend, meta?.profile) === 'limited') {
@@ -1547,6 +1481,9 @@ export class GoalEngine {
       }
       if (row.status === 'met' || row.status === 'stopped') {
         throw new DriveError(409, `Goal is already ${row.status}.`);
+      }
+      if (row.work_id) {
+        this.work.assertDependenciesMetForGoal(row.work_id, 'resume');
       }
       const latestForSession = this.deps.db.sql
         .prepare('SELECT id FROM goals WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')

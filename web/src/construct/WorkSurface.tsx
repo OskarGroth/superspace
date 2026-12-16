@@ -798,7 +798,9 @@ export function WorkSurface(props: WorkSurfaceProps) {
                 const altitude = createMemo(() => group().projectAltitude);
                 const isProjectCollapsed = createMemo(() => {
                   const alt = altitude();
-                  return alt ? Boolean(ui().collapsedProjects[alt.projectName]) : false;
+                  if (!alt) return false;
+                  const key = alt.projectKey ?? alt.projectName;
+                  return Boolean(ui().collapsedProjects[key] || ui().collapsedProjects[alt.projectName]);
                 });
                 const activeBackendsLabel = createMemo(() => {
                   const alt = altitude();
@@ -831,7 +833,7 @@ export function WorkSurface(props: WorkSurfaceProps) {
                           type="button"
                           class={['work-altitude-head', { 'is-collapsed': isProjectCollapsed() }]}
                           aria-expanded={isProjectCollapsed() ? 'false' : 'true'}
-                          onClick={() => toggleWorkProjectCollapsed(alt().projectName)}
+                          onClick={() => toggleWorkProjectCollapsed(alt().projectKey ?? alt().projectName)}
                         >
                           <span class="work-altitude-left">
                             <span

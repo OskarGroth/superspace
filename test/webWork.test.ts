@@ -1783,7 +1783,10 @@ describe('PR #52: Work Altitude, Live Presence, Stuck Clarity & Completed Milest
       expandedCompletedMilestones: workStore.get().expandedCompletedMilestones,
       subItemProgressById: byProject.subItemProgressById,
     });
-    expect(collapsedMilestoneIds).toEqual(['w-healthy', 'w-milestone-done', 'w-stuck-proj']);
+    // Running items stay INSIDE their own project in Project view (never evicted to a separate bottom band)
+    expect(byProject.runningItems).toEqual([]);
+    expect(byProject.runningCount).toBe(0);
+    expect(collapsedMilestoneIds).toEqual(['w-healthy', 'w-milestone-done', 'w-active-run', 'w-stuck-proj']);
     expect(collapsedMilestoneIds).not.toContain('sub-1');
 
     toggleWorkCompletedMilestoneExpanded('w-milestone-done');
@@ -1935,5 +1938,157 @@ describe('PR #52: Work Altitude, Live Presence, Stuck Clarity & Completed Milest
     const detailTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkDetail.tsx', import.meta.url)), 'utf8');
     expect(detailTsx).toContain("if (item.snoozedUntil !== undefined && item.snoozedUntil > now) return 'Snoozed';");
     expect(detailTsx).toContain("? 'Snoozed'");
+  });
+
+  it('PR 1: groups strictly by canonical projectKey with disambiguated labels, rolls child exceptions into Status buckets, gates Goal eligibility on unmet dependencies, and sends expectedSnoozeVersion on Undo', async () => {
+    const now = 100_000;
+
+    // 1. Canonical projectKey disambiguation + running items stay inside each project in Project view
+    const fooRunning = makeWork({
+      id: 'w-foo-run',
+      projectKey: '/Users/oskar/foo/app',
+      projectName: 'app',
+      status: 'active',
+      derivedState: 'working',
+      working: true,
+    });
+    const barPending = makeWork({
+      id: 'w-bar-pend',
+      projectKey: '/Users/oskar/bar/app',
+      projectName: 'app',
+      status: 'pending',
+      derivedState: 'pending',
+    });
+    const byProj = groupWorkItems([fooRunning, barPending], { groupBy: 'project', showDone: false, now });
+    expect(byProj.runningItems).toEqual([]);
+    expect(byProj.groups.map((g) => g.label)).toEqual(['bar/app', 'foo/app']);
+    expect(byProj.groups.map((g) => g.key)).toEqual([
+      'project:/Users/oskar/bar/app',
+      'project:/Users/oskar/foo/app',
+    ]);
+    expect(byProj.groups.find((g) => g.label === 'foo/app')?.items.map((w) => w.id)).toEqual(['w-foo-run']);
+
+    // Per-project collapse uses canonical projectKey so /foo/app and /bar/app collapse independently
+    toggleWorkProjectCollapsed('/Users/oskar/foo/app');
+    const afterCollapseFoo = flattenVisibleWorkIds(byProj.groups, byProj.runningItems, false, {
+      collapsedProjects: workStore.get().collapsedProjects,
+    });
+    expect(afterCollapseFoo).toEqual(['w-bar-pend']);
+    invalidateWorkHostContext();
+
+    // 2. Child stuck / needs_you under a pending parent rolls into Stuck / Needs you bucket in Status view
+    const pendingParentWithStuckChild = makeWork({
+      id: 'w-p-stuck-child',
+      status: 'pending',
+      derivedState: 'pending',
+      subItems: [
+        makeWork({
+          id: 'w-c-stuck',
+          parentId: 'w-p-stuck-child',
+          status: 'blocked',
+          derivedState: 'blocked',
+          stuck: true,
+          stuckReason: 'Check failed',
+        }),
+      ],
+    });
+    const pendingParentWithNeedsYouChild = makeWork({
+      id: 'w-p-ny-child',
+      status: 'pending',
+      derivedState: 'pending',
+      subItems: [
+        makeWork({
+          id: 'w-c-ny',
+          parentId: 'w-p-ny-child',
+          status: 'active',
+          derivedState: 'needs_you',
+          needsYouCount: 1,
+        }),
+      ],
+    });
+    const byStatus = groupWorkItems([pendingParentWithStuckChild, pendingParentWithNeedsYouChild], {
+      groupBy: 'status',
+      showDone: false,
+      now,
+    });
+    expect(byStatus.groups.find((g) => g.key === 'status:needs_you')?.items.map((w) => w.id)).toEqual([
+      'w-p-ny-child',
+    ]);
+    expect(byStatus.groups.find((g) => g.key === 'status:stuck')?.items.map((w) => w.id)).toEqual([
+      'w-p-stuck-child',
+    ]);
+
+    // 3. Shared Goal-launch eligibility excludes items with unmet blockingDependencies
+    const depBlocked = makeWork({
+      id: 'w-dep-blocked',
+      status: 'pending',
+      derivedState: 'pending',
+      stuck: true,
+      blockingDependencies: [{ id: 'w-upstream', title: 'Upstream API', status: 'active' }],
+    });
+    const depBlockedActs = getWorkDetailActions(depBlocked, now);
+    expect(depBlockedActs.canRunAsGoal).toBe(false);
+    expect(depBlockedActs.canRunAsGoalInWorktree).toBe(false);
+    expect(depBlockedActs.canStartGoalOnThread).toBe(false);
+    expect(depBlockedActs.goalLaunchMode).toBeNull();
+
+    const depBlockedPausedGoal = makeWork({
+      id: 'w-dep-blocked-goal',
+      status: 'blocked',
+      derivedState: 'blocked',
+      goalId: 'g-paused',
+      goalStatus: 'paused',
+      blockingDependencies: [{ id: 'w-upstream', title: 'Upstream API', status: 'active' }],
+    });
+    const depBlockedGoalActs = getWorkDetailActions(depBlockedPausedGoal, now);
+    expect(depBlockedGoalActs.canResumeGoal).toBe(false);
+    expect(depBlockedGoalActs.canContinueGoal5).toBe(false);
+
+    // 4. Versioned Snooze Undo passes expectedSnoozeVersion returned by the forward snooze PATCH
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.includes('/api/work/w-snz') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+        sentBodies.push(body);
+        if (body.snooze !== false) {
+          return new Response(
+            JSON.stringify({
+              workItem: { id: 'w-snz', revision: 1, status: 'pending' },
+              replayed: false,
+              snoozeVersion: 7,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            workItem: { id: 'w-snz', revision: 1, status: 'pending' },
+            replayed: false,
+            snoozeVersion: 8,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ generatedAt: now, decisions: [], snoozed: [], streams: [], outcomes: [], workingCount: 0, needsYouCount: 0, openDecisionCount: 0, workItems: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const target = makeWork({ id: 'w-snz', revision: 1, status: 'pending', derivedState: 'pending' });
+      await updateWorkItem('w-snz', { snooze: { durationMs: 900_000 }, expectedRevision: 1 }, { item: target });
+      expect(workStore.get().undoToast?.settledSnoozeVersion).toBe(7);
+
+      await undoLastWorkMutation();
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[1]?.snooze).toBe(false);
+      expect(sentBodies[1]?.expectedSnoozeVersion).toBe(7);
+    } finally {
+      globalThis.fetch = origFetch;
+      invalidateWorkHostContext();
+    }
   });
 });

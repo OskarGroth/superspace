@@ -1105,12 +1105,15 @@ export interface WorkItem {
   links?: WorkLink[];
 }
 
+export type WorkOperationStatus = 'pending' | 'completed' | 'failed';
+
 export interface WorkOperation {
   actor: string;
   operationId: string;
   requestHash: string;
   workId: string;
   resultJson: string;
+  status?: WorkOperationStatus;
   createdAt: number;
 }
 
@@ -1649,6 +1652,8 @@ export interface FlowWorkItem {
   stale?: boolean;
   /** Host-derived snooze expiry from `FlowSnoozeStore`; never persisted on `work_items`. */
   snoozedUntil?: number;
+  /** Host-derived monotonic snooze mutation version from `FlowSnoozeStore` (for cross-device Undo safety). */
+  snoozeVersion?: number;
   /** Strictly host-owned runtime needs-you count for linked sessions (never from work item text). */
   needsYouCount: number;
   /** True when at least one linked session is actively working. */
@@ -1711,6 +1716,8 @@ export interface FlowSnoozeEntry {
   revision: string;
   snoozedUntil: number;
   createdAt: number;
+  /** Monotonic per-item snooze mutation version (advances on every snooze & unsnooze for safe cross-device Undo). */
+  snoozeVersion?: number;
 }
 
 export type FlowDigestHighlightKind = 'needs_you' | 'decision' | 'ready' | 'working';

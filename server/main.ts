@@ -12,7 +12,7 @@ import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkStatus } from '../shared/types.ts';
+import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkItem, type WorkStatus } from '../shared/types.ts';
 import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
@@ -2307,6 +2307,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       itemId: body?.itemId,
       revision: body?.revision,
       durationMs: body?.durationMs,
+      expectedSnoozeVersion: body?.expectedSnoozeVersion,
     });
     scheduleNextSnoozeWake();
     scheduleFlowBroadcast();
@@ -2775,6 +2776,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       if (!existing) throw new DriveError(404, `Work item not found: ${workId}`);
       if (existing.archivedAt != null) throw new DriveError(409, 'Archived work items cannot launch Goals.');
       if (existing.status === 'canceled') throw new DriveError(409, 'Canceled work items cannot launch Goals.');
+      missions.work.assertDependenciesMetForGoal(existing, 'start');
 
       const createWt = goalBody?.createWorktree === true;
       const requestedSessionId = typeof goalBody?.sessionId === 'string' && goalBody.sessionId.trim() ? goalBody.sessionId.trim() : undefined;
@@ -2859,7 +2861,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         // Always mint a fresh launch attemptId for driver.start() so a caller's Goal `clientId` can
         // NEVER resolve to a pre-existing session and put it at risk during rollback.
         const attemptId = `work-goal-${randomUUID().slice(0, 12)}`;
-        missions.work.reserveForLaunch(workId, attemptId, { checkDependencies: false });
+        missions.work.reserveForLaunch(workId, attemptId);
         let committed = false;
         const preExistingSessions = new Set(driver.ids());
         try {
@@ -2984,66 +2986,103 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
             clientId: typeof mergedGoalBody.clientId === 'string' ? mergedGoalBody.clientId.trim() : null,
           },
         };
-        // Check idempotency across the ENTIRE work + startGoal payload BEFORE creating anything;
-        // do NOT record a receipt until `launchGoalForWorkItem` completes!
-        const opCheck = missions.work.checkIdempotentOperation<{
+        type QuickCaptureGoalReceipt = {
           workId: string;
           goalId?: string;
           sessionId?: string;
-        }>(by, operationId, fullOpPayload);
-        if (opCheck.replayed) {
-          const refreshed = missions.work.getWorkItem(opCheck.data.workId, { includeLinks: true });
-          const existingGoal =
-            (opCheck.data.goalId ? goals.getGoal(opCheck.data.goalId) : undefined) ??
-            goals.listGoals().find((g) => g.workId === opCheck.data.workId);
-          return json(res, {
-            workItem: refreshed,
-            ...(existingGoal
-              ? { goal: existingGoal, sessionId: existingGoal.sessionId }
-              : opCheck.data.sessionId
-                ? { sessionId: opCheck.data.sessionId }
-                : {}),
-            replayed: true,
-          });
-        }
-
-        const goalBackend = backendParamOf(mergedGoalBody) ?? 'claude';
-        const fallbackTitle = typeof body?.title === 'string' ? body.title : '';
-        const fallbackDesc = typeof body?.description === 'string' ? body.description : undefined;
-        buildAndValidateGoalReq(mergedGoalBody, fallbackTitle, fallbackDesc, undefined, { backend: goalBackend });
-        const goalCwd =
-          (typeof mergedGoalBody.cwd === 'string' && mergedGoalBody.cwd.trim()) ||
-          cwd ||
-          (typeof body?.projectKey === 'string' ? body.projectKey : '');
-        if (wantsWt && goalCwd && existsSync(goalCwd) && !inGitRepo(realpathSync(goalCwd))) {
-          throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
-        }
-
-        const { data: created } = missions.work.createWorkItem({
-          spaceId,
-          projectKey: typeof body?.projectKey === 'string' ? body.projectKey : undefined,
-          cwd,
-          parentId: typeof body?.parentId === 'string' ? body.parentId : undefined,
-          title: typeof body?.title === 'string' ? body.title : '',
-          description: typeof body?.description === 'string' ? body.description : undefined,
-          creatorSession: by,
+        };
+        // Atomically reserve `(by, operationId)` + create the work shell in ONE transaction before any
+        // `await` so overlapping identical requests coalesce onto a single work item + Goal launch, and
+        // partial launch failures (e.g. persisted paused Goal) reconcile against the exact same `workId`.
+        const opRes = await missions.work.runAsyncWorkOperation<QuickCaptureGoalReceipt>({
           actor: by,
+          operationId,
+          payload: fullOpPayload,
+          createShell: () => {
+            const goalBackend = backendParamOf(mergedGoalBody) ?? 'claude';
+            const fallbackTitle = typeof body?.title === 'string' ? body.title : '';
+            const fallbackDesc = typeof body?.description === 'string' ? body.description : undefined;
+            buildAndValidateGoalReq(mergedGoalBody, fallbackTitle, fallbackDesc, undefined, { backend: goalBackend });
+            const goalCwd =
+              (typeof mergedGoalBody.cwd === 'string' && mergedGoalBody.cwd.trim()) ||
+              cwd ||
+              (typeof body?.projectKey === 'string' ? body.projectKey : '');
+            if (wantsWt && goalCwd && existsSync(goalCwd) && !inGitRepo(realpathSync(goalCwd))) {
+              throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
+            }
+            const { data: created } = missions.work.createWorkItem({
+              spaceId,
+              projectKey: typeof body?.projectKey === 'string' ? body.projectKey : undefined,
+              cwd,
+              parentId: typeof body?.parentId === 'string' ? body.parentId : undefined,
+              title: typeof body?.title === 'string' ? body.title : '',
+              description: typeof body?.description === 'string' ? body.description : undefined,
+              creatorSession: by,
+              actor: by,
+            });
+            return { workId: created.id };
+          },
+          execute: async (workId, ctx) => {
+            if (ctx.isRetryReconcile) {
+              const existingGoal =
+                (ctx.previousResult?.goalId ? goals.getGoal(ctx.previousResult.goalId) : undefined) ??
+                goals.listGoals().find((g) => g.workId === workId);
+              if (existingGoal) {
+                const finalGoal =
+                  existingGoal.status === 'paused' ? await goals.resumeGoal(existingGoal.id, by) : existingGoal;
+                return {
+                  workId,
+                  data: {
+                    workId,
+                    goalId: finalGoal.id,
+                    sessionId: finalGoal.sessionId,
+                  },
+                };
+              }
+            }
+            const launched = await launchGoalForWorkItem(workId, mergedGoalBody);
+            return {
+              workId: launched.workItem.id,
+              data: {
+                workId: launched.workItem.id,
+                goalId: launched.goal.id,
+                sessionId: launched.sessionId,
+              },
+            };
+          },
+          onFailure: (workId) => {
+            const persistedGoal = goals.listGoals().find((g) => g.workId === workId);
+            if (persistedGoal) {
+              return {
+                keepReceipt: true,
+                data: {
+                  workId,
+                  goalId: persistedGoal.id,
+                  sessionId: persistedGoal.sessionId,
+                },
+              };
+            }
+            missions.work.rollbackUncommittedWorkShell(workId);
+            return { keepReceipt: false };
+          },
         });
-
-        try {
-          const launched = await launchGoalForWorkItem(created.id, mergedGoalBody);
-          missions.work.recordIdempotentOperation(by, operationId, opCheck.requestHash, launched.workItem.id, {
-            workId: launched.workItem.id,
-            goalId: launched.goal.id,
-            sessionId: launched.sessionId,
-          });
-          return json(res, { ...launched, replayed: false });
-        } catch (err) {
-          // If Goal creation failed before persisting any Goal, roll back the empty work shell
-          // (and never write a work_operations receipt) so retrying actually retries cleanly!
-          missions.work.rollbackUncommittedWorkShell(created.id);
-          throw err;
+        const refreshed = missions.work.getWorkItem(opRes.data.workId, { includeLinks: true });
+        if (!opRes.replayed && refreshed) {
+          scheduleMissionBroadcast(refreshed.spaceId);
+          scheduleList(0);
         }
+        const existingGoal =
+          (opRes.data.goalId ? goals.getGoal(opRes.data.goalId) : undefined) ??
+          goals.listGoals().find((g) => g.workId === opRes.data.workId);
+        return json(res, {
+          workItem: refreshed,
+          ...(existingGoal
+            ? { goal: existingGoal, sessionId: existingGoal.sessionId }
+            : opRes.data.sessionId
+              ? { sessionId: opRes.data.sessionId }
+              : {}),
+          replayed: opRes.replayed,
+        });
       }
 
       const { data: created, replayed } = missions.work.createWorkItem({
@@ -3965,7 +4004,16 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       } catch {
         return json(res, { error: 'Invalid itemId' }, 400);
       }
-      flowSnoozes.unsnooze(itemId);
+      const rawExpVer = url.searchParams.get('expectedSnoozeVersion');
+      let expectedSnoozeVersion: number | undefined;
+      if (rawExpVer !== null && rawExpVer.trim() !== '') {
+        const parsed = Number(rawExpVer);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          throw new DriveError(400, 'expectedSnoozeVersion must be a non-negative integer.');
+        }
+        expectedSnoozeVersion = parsed;
+      }
+      const { snoozeVersion } = flowSnoozes.unsnoozeWithVersion(itemId, { expectedSnoozeVersion });
       if (itemId.startsWith('goal:')) {
         const g = goals.getGoal(itemId.slice(5));
         if (g?.workId) flowSnoozes.unsnooze(`work:${g.workId}`);
@@ -3977,7 +4025,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       }
       scheduleNextSnoozeWake();
       scheduleFlowBroadcast();
-      return json(res, { ok: true });
+      return json(res, { ok: true, snoozeVersion });
     } catch (err) {
       if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
       throw err;
@@ -4019,17 +4067,30 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       const body = await readJson(req);
       const by = contextOf(req).by;
       const expectedRevision = typeof body?.expectedRevision === 'number' ? body.expectedRevision : undefined;
+      const expectedSnoozeVersion =
+        body?.expectedSnoozeVersion === undefined || body?.expectedSnoozeVersion === null
+          ? undefined
+          : typeof body.expectedSnoozeVersion === 'number' &&
+              Number.isInteger(body.expectedSnoozeVersion) &&
+              body.expectedSnoozeVersion >= 0
+            ? body.expectedSnoozeVersion
+            : (() => {
+                throw new DriveError(400, 'expectedSnoozeVersion must be a non-negative integer.');
+              })();
       const operationId = typeof body?.operationId === 'string' ? body.operationId : undefined;
 
       let workItem = missions.work.getWorkItem(workId, { includeLinks: true });
       if (!workItem) throw new DriveError(404, `Work item not found: ${workId}`);
       let replayed = false;
+      let snoozeVersion: number | undefined;
 
-      const applyWorkSnooze = (target: typeof workItem) => {
-        if (body?.snooze === undefined || !target) return;
+      const applyWorkSnooze = (target: typeof workItem): number | undefined => {
+        if (body?.snooze === undefined || !target) return undefined;
         const snoozeId = `work:${target.id}`;
+        let nextVer: number | undefined;
         if (body.snooze === null || body.snooze === false) {
-          flowSnoozes.unsnooze(snoozeId);
+          const resUnsnooze = flowSnoozes.unsnoozeWithVersion(snoozeId, { expectedSnoozeVersion });
+          nextVer = resUnsnooze.snoozeVersion;
           for (const g of goals.listGoals()) {
             if (g.workId === target.id) flowSnoozes.unsnooze(`goal:${g.id}`);
           }
@@ -4038,9 +4099,16 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
             typeof body.snooze === 'object' && body.snooze !== null && typeof body.snooze.durationMs === 'number'
               ? body.snooze.durationMs
               : undefined;
-          flowSnoozes.snooze({ itemId: snoozeId, revision: String(target.revision), durationMs });
+          const entry = flowSnoozes.snooze({
+            itemId: snoozeId,
+            revision: String(target.revision),
+            durationMs,
+            expectedSnoozeVersion,
+          });
+          nextVer = entry.snoozeVersion;
         }
         scheduleNextSnoozeWake();
+        return nextVer;
       };
 
       const hasFieldPatch =
@@ -4059,12 +4127,12 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         const resArch = missions.work.archiveWorkItem(workId, { expectedRevision, actor: by, operationId });
         workItem = resArch.data;
         replayed = resArch.replayed;
-        if (!replayed) applyWorkSnooze(workItem);
+        if (!replayed) snoozeVersion = applyWorkSnooze(workItem);
       } else if (body?.archive === false) {
         const resUnarch = missions.work.unarchiveWorkItem(workId, { expectedRevision, actor: by, operationId });
         workItem = resUnarch.data;
         replayed = resUnarch.replayed;
-        if (!replayed) applyWorkSnooze(workItem);
+        if (!replayed) snoozeVersion = applyWorkSnooze(workItem);
       } else if (hasFieldPatch) {
         const status =
           body.status === undefined
@@ -4093,9 +4161,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         });
         workItem = resUpd.data;
         replayed = resUpd.replayed;
-        if (!replayed) applyWorkSnooze(workItem);
+        if (!replayed) snoozeVersion = applyWorkSnooze(workItem);
       } else if (body?.snooze !== undefined) {
-        const resSnooze = missions.work.runWorkOperation({
+        const resSnooze = missions.work.runWorkOperation<{ workItem: WorkItem; snoozeVersion?: number }>({
           actor: by,
           operationId,
           payload: {
@@ -4103,6 +4171,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
             id: workId,
             snooze: body.snooze,
             expectedRevision: expectedRevision ?? null,
+            expectedSnoozeVersion: expectedSnoozeVersion ?? null,
           },
           run: () => {
             const cur = missions.work.getWorkItem(workId, { includeLinks: true });
@@ -4113,11 +4182,14 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
                 `Work item revision conflict for ${workId}: expected ${expectedRevision}, current is ${cur.revision}.`,
               );
             }
-            applyWorkSnooze(cur);
-            return { workId: cur.id, data: cur };
+            const nextVer = applyWorkSnooze(cur);
+            return { workId: cur.id, data: { workItem: cur, ...(nextVer !== undefined ? { snoozeVersion: nextVer } : {}) } };
           },
         });
-        workItem = resSnooze.data;
+        // Backward-compat if an older work_operations row stored the WorkItem directly.
+        const payload = resSnooze.data as { workItem?: WorkItem; snoozeVersion?: number } & Partial<WorkItem>;
+        workItem = payload.workItem ?? (payload as WorkItem);
+        snoozeVersion = payload.snoozeVersion;
         replayed = resSnooze.replayed;
       } else if (expectedRevision !== undefined && workItem.revision !== expectedRevision) {
         throw new DriveError(
@@ -4130,7 +4202,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         scheduleMissionBroadcast(workItem.spaceId);
         scheduleFlowBroadcast();
       }
-      return json(res, { workItem, replayed });
+      return json(res, {
+        workItem,
+        replayed,
+        ...(snoozeVersion !== undefined ? { snoozeVersion } : {}),
+      });
     } catch (err) {
       if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
       throw err;

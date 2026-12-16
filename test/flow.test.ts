@@ -2137,4 +2137,138 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
     expect(snap.digest?.spokenBrief).toBe('One is stuck. Review details on screen when ready.');
     expect(snap.digest?.spokenBrief).not.toMatch(/All clear|waiting on your input/i);
   });
+
+  it('PR 1 P2 #3: rolls stuck and needs_you nested sub-items under a pending parent directly into FlowDigest and never announces "All clear"', () => {
+    const now = 1_760_000_000_000;
+    const parent: WorkItem = {
+      id: 'w-parent-pending',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: '/Users/oskar/superspace',
+      title: 'Parent Epic (pending)',
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+    };
+    const stuckChild: WorkItem = {
+      id: 'w-child-stuck',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: '/Users/oskar/superspace',
+      parentId: 'w-parent-pending',
+      title: 'Child blocked on failing test',
+      status: 'blocked',
+      blockedNote: 'CI red',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 8_000,
+      updatedAt: now - 2_000,
+    };
+    const needsYouChild: WorkItem = {
+      id: 'w-child-needs-you',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: '/Users/oskar/superspace',
+      parentId: 'w-parent-pending',
+      title: 'Child awaiting approval',
+      status: 'active',
+      delegateThread: 'sess-child-ny',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 7_000,
+      updatedAt: now - 1_000,
+    };
+
+    const pendingBySession = new Map<string, PendingRequest[]>([
+      [
+        'sess-child-ny',
+        [
+          {
+            requestId: 'req-child-1',
+            kind: 'permission',
+            toolName: 'Bash',
+            title: 'Run deploy script',
+            description: 'Needs approval',
+            input: { command: 'deploy' },
+            since: now - 500,
+          },
+        ],
+      ],
+    ]);
+
+    const snap = deriveFlow({
+      sessions: [
+        {
+          id: 'sess-child-ny',
+          backend: 'claude',
+          project: { key: '/Users/oskar/superspace', name: 'superspace', path: '/Users/oskar/superspace' },
+          cwd: '/Users/oskar/superspace',
+          title: 'Child approval session',
+          lastActivity: now - 500,
+          size: 10,
+          status: 'idle',
+        },
+      ],
+      pendingBySession,
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [parent, stuckChild, needsYouChild],
+    });
+
+    expect(snap.digest?.needsYouWorkCount).toBe(1);
+    expect(snap.digest?.stuckWorkCount).toBe(1);
+    expect(snap.digest?.blockedWorkCount).toBe(2);
+    expect(snap.digest?.workBriefItems?.map((i) => i.workId)).toEqual(['w-child-needs-you', 'w-child-stuck']);
+    expect(snap.digest?.spokenBrief).not.toMatch(/All clear/i);
+    expect(snap.digest?.spokenBrief).toMatch(/one needs your input/i);
+    expect(snap.digest?.spokenBrief).toMatch(/one is stuck/i);
+  });
+
+  it('PR 1 P2 #5: disambiguates colliding repository basenames (/foo/app vs /bar/app) in host projectName while preserving canonical projectKey', () => {
+    const now = 1_760_000_000_000;
+    const workA: WorkItem = {
+      id: 'w-foo-app',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: '/Users/oskar/foo/app',
+      title: 'Fix auth in foo/app',
+      status: 'active',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 5_000,
+      updatedAt: now - 2_000,
+    };
+    const workB: WorkItem = {
+      id: 'w-bar-app',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: '/Users/oskar/bar/app',
+      title: 'Fix billing in bar/app',
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 4_000,
+      updatedAt: now - 1_000,
+    };
+
+    const snap = deriveFlow({
+      sessions: [],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [workA, workB],
+    });
+
+    const projA = snap.workItems?.find((w) => w.id === 'w-foo-app');
+    const projB = snap.workItems?.find((w) => w.id === 'w-bar-app');
+    expect(projA?.projectKey).toBe('/Users/oskar/foo/app');
+    expect(projB?.projectKey).toBe('/Users/oskar/bar/app');
+    expect(projA?.projectName).toBe('foo/app');
+    expect(projB?.projectName).toBe('bar/app');
+  });
 });
