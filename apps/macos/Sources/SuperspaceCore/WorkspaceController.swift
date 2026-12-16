@@ -3648,6 +3648,37 @@ public final class WorkspaceController {
             state.workUndoToastSpring.snap(to: 0.0)
             state.markDirty()
 
+        case .toggleProjectCollapsed(let projectName):
+            let key = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = key.isEmpty ? "Workspace" : key
+            if state.collapsedWorkProjectNames.contains(norm) {
+                state.collapsedWorkProjectNames.remove(norm)
+            } else {
+                state.collapsedWorkProjectNames.insert(norm)
+            }
+            if let snap = state.effectiveFlowSnapshot {
+                let ids = state.navigableWorkIds(in: snap)
+                if let cur = state.selectedWorkId, !ids.contains(cur) {
+                    state.selectedWorkId = ids.first
+                }
+            }
+            state.markDirty()
+
+        case .toggleCompletedSubItems(let workId):
+            guard !workId.isEmpty else { return }
+            if state.expandedCompletedMilestoneIds.contains(workId) {
+                state.expandedCompletedMilestoneIds.remove(workId)
+            } else {
+                state.expandedCompletedMilestoneIds.insert(workId)
+            }
+            if let snap = state.effectiveFlowSnapshot {
+                let ids = state.navigableWorkIds(in: snap)
+                if let cur = state.selectedWorkId, !ids.contains(cur) {
+                    state.selectedWorkId = ids.first
+                }
+            }
+            state.markDirty()
+
         case .markWorkDone(let workId, let expectedRevision):
             performWorkStatusPatch(workId: workId, status: "done", expectedRevision: expectedRevision, successNote: "Marked done")
 

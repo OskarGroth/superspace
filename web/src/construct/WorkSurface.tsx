@@ -34,7 +34,11 @@ import {
   fetchWorkItems,
   findWorkItemById,
   flattenVisibleWorkIds,
+  formatBackendDisplayName,
+  formatWorkLivePresence,
   groupWorkItems,
+  isNeedsYouWorkItem,
+  isStuckWorkItem,
   makeWorkOperationId,
   openWorkItemDetail,
   promoteSessionToWork,
@@ -42,6 +46,8 @@ import {
   selectWorkItem,
   setWorkGroupBy,
   stepWorkItemId,
+  toggleWorkCompletedMilestoneExpanded,
+  toggleWorkProjectCollapsed,
   toggleWorkRunningExpanded,
   toggleWorkShowDone,
   toggleWorkUnlinkedExpanded,
@@ -51,6 +57,7 @@ import {
   workErrorFor,
   workStaleNoticeFor,
   workStore,
+  type WorkSubItemProgress,
 } from '../state/work.ts';
 import { ChevronRightIcon, PlusIcon } from './icons.tsx';
 import { WorkDetail } from './WorkDetail.tsx';
@@ -71,6 +78,7 @@ interface WorkRowProps {
   nested: boolean;
   selected: boolean;
   showProjectTag: boolean;
+  subProgress?: WorkSubItemProgress;
   now: number;
   onSelect: (workId: string) => void;
   onRegisterEl: (workId: string, el: HTMLButtonElement | undefined) => void;
@@ -78,6 +86,20 @@ interface WorkRowProps {
 
 function WorkRow(props: WorkRowProps) {
   const signal = createMemo(() => trailingWorkSignal(props.item, props.now));
+  const glyphState = createMemo(() => {
+    if (isNeedsYouWorkItem(props.item)) return 'needs_you';
+    if (isStuckWorkItem(props.item, props.now)) return 'stuck';
+    return props.item.derivedState;
+  });
+  const presence = createMemo(() => formatWorkLivePresence(props.item));
+  const progressLabel = createMemo(() => {
+    const p = props.subProgress;
+    if (!p) return null;
+    return p.allDone ? `${p.done}/${p.total} ✓` : `${p.done}/${p.total}`;
+  });
+  const firstBlockingDep = createMemo(() => props.item.blockingDependencies?.[0]);
+  const extraBlockingCount = createMemo(() => Math.max(0, (props.item.blockingDependencies?.length ?? 0) - 1));
+
   let registeredId = '';
   let btnEl: HTMLButtonElement | undefined;
 
@@ -89,55 +111,154 @@ function WorkRow(props: WorkRowProps) {
   });
 
   return (
-    <button
-      ref={(el) => {
-        btnEl = el;
-        registeredId = props.item.id;
-        props.onRegisterEl(registeredId, el);
-      }}
-      type="button"
-      class={[
-        'work-row',
-        {
-          'is-sub': props.nested,
-          'is-selected': props.selected,
-          'is-done': props.item.status === 'done' || props.item.status === 'canceled',
-        },
-      ]}
-      data-work-id={props.item.id}
-      aria-current={props.selected ? 'true' : undefined}
-      onClick={() => props.onSelect(props.item.id)}
-    >
-      <span
-        class={['work-glyph', `is-${props.item.derivedState}`]}
-        aria-hidden="true"
-      />
-      <span class="work-row-main">
-        <span class="work-row-title" title={props.item.title}>
-          {props.item.title}
+    <div class={['work-row-wrap', { 'is-sub': props.nested }]}>
+      <button
+        ref={(el) => {
+          btnEl = el;
+          registeredId = props.item.id;
+          props.onRegisterEl(registeredId, el);
+        }}
+        type="button"
+        class={[
+          'work-row',
+          {
+            'is-sub': props.nested,
+            'is-selected': props.selected,
+            'is-done': props.item.status === 'done' || props.item.status === 'canceled',
+          },
+        ]}
+        data-work-id={props.item.id}
+        aria-current={props.selected ? 'true' : undefined}
+        onClick={() => props.onSelect(props.item.id)}
+      >
+        <span
+          class={['work-glyph', `is-${glyphState()}`]}
+          aria-hidden="true"
+        />
+        <span class="work-row-body">
+          <span class="work-row-main">
+            <span class="work-row-title" title={props.item.title}>
+              {props.item.title}
+            </span>
+            <Show when={progressLabel()}>
+              {(lbl) => <span class="work-row-rollup">{lbl()}</span>}
+            </Show>
+            <Show when={props.showProjectTag && Boolean(props.item.projectName)}>
+              <span class="work-row-project" title={props.item.projectName}>
+                {props.item.projectName}
+              </span>
+            </Show>
+          </span>
+          <Show when={presence()}>
+            {(p) => (
+              <span class="work-row-presence" title={p()}>
+                {p()}
+              </span>
+            )}
+          </Show>
         </span>
-        <Show when={props.showProjectTag && Boolean(props.item.projectName)}>
-          <span class="work-row-project" title={props.item.projectName}>
-            {props.item.projectName}
-          </span>
+        <Show when={signal()}>
+          {(sig) => (
+            <span
+              class={[
+                'work-row-signal',
+                {
+                  'is-amber': sig().tone === 'amber',
+                  'is-coral': sig().tone === 'coral',
+                  'is-verified': sig().tone === 'verified',
+                },
+              ]}
+              title={sig().label}
+            >
+              {sig().label}
+            </span>
+          )}
         </Show>
-      </span>
-      <Show when={signal()}>
-        {(sig) => (
-          <span
-            class={[
-              'work-row-signal',
-              {
-                'is-amber': sig().tone === 'amber',
-                'is-verified': sig().tone === 'verified',
-              },
-            ]}
+      </button>
+      <Show when={firstBlockingDep()}>
+        {(dep) => (
+          <button
+            type="button"
+            class={['work-dep-whisper', { 'is-sub': props.nested }]}
+            onClick={() => props.onSelect(dep().id)}
           >
-            {sig().label}
-          </span>
+            <span class="work-dep-whisper-text">
+              ↳ Waiting on: {dep().title}
+              {extraBlockingCount() > 0 ? ` +${extraBlockingCount()} more` : ''}
+            </span>
+          </button>
         )}
       </Show>
-    </button>
+    </div>
+  );
+}
+
+interface WorkItemTreeProps {
+  item: FlowWorkItem;
+  selectedWorkId: string | null;
+  showProjectTag: boolean;
+  subProgress?: WorkSubItemProgress;
+  milestoneExpanded: boolean;
+  now: number;
+  onSelect: (workId: string) => void;
+  onToggleCompletedMilestone: (workId: string) => void;
+  onRegisterEl: (workId: string, el: HTMLButtonElement | undefined) => void;
+}
+
+function WorkItemTree(props: WorkItemTreeProps) {
+  const autoCollapsedCompleted = createMemo(() => Boolean(props.subProgress?.allDone));
+  const visibleSubs = createMemo<FlowWorkItem[]>(() => {
+    const p = props.subProgress;
+    if (p?.allDone) {
+      return props.milestoneExpanded ? p.rawSubItems : [];
+    }
+    return props.item.subItems;
+  });
+
+  return (
+    <>
+      <WorkRow
+        item={props.item}
+        nested={false}
+        selected={props.selectedWorkId === props.item.id}
+        showProjectTag={props.showProjectTag}
+        subProgress={props.subProgress}
+        now={props.now}
+        onSelect={props.onSelect}
+        onRegisterEl={props.onRegisterEl}
+      />
+      <Show when={autoCollapsedCompleted()}>
+        <button
+          type="button"
+          class="work-milestone-whisper"
+          aria-expanded={props.milestoneExpanded ? 'true' : 'false'}
+          onClick={() => props.onToggleCompletedMilestone(props.item.id)}
+        >
+          <span
+            class={['work-milestone-chevron', { 'is-open': props.milestoneExpanded }]}
+            aria-hidden="true"
+          >
+            <ChevronRightIcon size={12} />
+          </span>
+          <span>
+            {props.subProgress?.done}/{props.subProgress?.total} done
+          </span>
+        </button>
+      </Show>
+      <For each={visibleSubs()} keyed={(sub) => sub.id}>
+        {(sub) => (
+          <WorkRow
+            item={sub()}
+            nested
+            selected={props.selectedWorkId === sub().id}
+            showProjectTag={props.showProjectTag}
+            now={props.now}
+            onSelect={props.onSelect}
+            onRegisterEl={props.onRegisterEl}
+          />
+        )}
+      </For>
+    </>
   );
 }
 
@@ -234,11 +355,16 @@ export function WorkSurface(props: WorkSurfaceProps) {
       groupBy: ui().groupBy,
       showDone: ui().showDone,
       collapseRunning: true,
+      now: props.now,
     }),
   );
 
   const visibleWorkIds = createMemo(() =>
-    flattenVisibleWorkIds(grouped().groups, grouped().runningItems, ui().runningExpanded),
+    flattenVisibleWorkIds(grouped().groups, grouped().runningItems, ui().runningExpanded, {
+      collapsedProjects: ui().collapsedProjects,
+      expandedCompletedMilestones: ui().expandedCompletedMilestones,
+      subItemProgressById: grouped().subItemProgressById,
+    }),
   );
 
   const activeDetailItem = createMemo<FlowWorkItem | undefined>(() => {
@@ -655,48 +781,99 @@ export function WorkSurface(props: WorkSurfaceProps) {
         >
           <div class="work-groups">
             <For each={grouped().groups} keyed={(g) => g.key}>
-              {(group) => (
-                <section class="work-group" aria-label={group().label}>
-                  <div class="work-group-head">
-                    <span
-                      class={[group().tone === 'amber' ? 'flow-runtime-dot' : 'flow-monochrome-dot']}
-                      aria-hidden="true"
-                    />
-                    <h2 class="work-group-title">{group().label}</h2>
-                    <span class="work-group-count">{group().items.length}</span>
-                  </div>
-                  <div class="work-group-list">
-                    <For each={group().items} keyed={(w) => w.id}>
-                      {(item) => (
-                        <>
-                          <WorkRow
-                            item={item()}
-                            nested={false}
-                            selected={ui().selectedWorkId === item().id}
-                            showProjectTag={ui().groupBy === 'status'}
-                            now={props.now}
-                            onSelect={(wid) => openWorkItemDetail(wid)}
-                            onRegisterEl={registerRowEl}
+              {(group) => {
+                const altitude = createMemo(() => group().projectAltitude);
+                const isProjectCollapsed = createMemo(() => {
+                  const alt = altitude();
+                  return alt ? Boolean(ui().collapsedProjects[alt.projectName]) : false;
+                });
+                const activeBackendsLabel = createMemo(() => {
+                  const alt = altitude();
+                  if (!alt || alt.activeBackends.length === 0) return '';
+                  return alt.activeBackends.map(formatBackendDisplayName).join(' · ');
+                });
+                return (
+                  <section class="work-group" aria-label={group().label}>
+                    <Show
+                      when={altitude()}
+                      fallback={
+                        <div class="work-group-head">
+                          <span
+                            class={[
+                              group().tone === 'amber'
+                                ? 'flow-runtime-dot'
+                                : group().tone === 'coral'
+                                  ? 'flow-stuck-dot'
+                                  : 'flow-monochrome-dot',
+                            ]}
+                            aria-hidden="true"
                           />
-                          <For each={item().subItems} keyed={(sub) => sub.id}>
-                            {(sub) => (
-                              <WorkRow
-                                item={sub()}
-                                nested
-                                selected={ui().selectedWorkId === sub().id}
-                                showProjectTag={ui().groupBy === 'status'}
-                                now={props.now}
-                                onSelect={(wid) => openWorkItemDetail(wid)}
-                                onRegisterEl={registerRowEl}
-                              />
-                            )}
-                          </For>
-                        </>
+                          <h2 class="work-group-title">{group().label}</h2>
+                          <span class="work-group-count">{group().items.length}</span>
+                        </div>
+                      }
+                    >
+                      {(alt) => (
+                        <button
+                          type="button"
+                          class={['work-altitude-head', { 'is-collapsed': isProjectCollapsed() }]}
+                          aria-expanded={isProjectCollapsed() ? 'false' : 'true'}
+                          onClick={() => toggleWorkProjectCollapsed(alt().projectName)}
+                        >
+                          <span class="work-altitude-left">
+                            <span
+                              class={['work-altitude-chevron', { 'is-open': !isProjectCollapsed() }]}
+                              aria-hidden="true"
+                            >
+                              <ChevronRightIcon size={13} />
+                            </span>
+                            <span class="work-altitude-name">{alt().projectName}</span>
+                            <Show when={alt().totalCount > 0}>
+                              <span class="work-altitude-rollup">
+                                {alt().doneCount}/{alt().totalCount}
+                              </span>
+                            </Show>
+                          </span>
+                          <span class="work-altitude-right">
+                            <Show when={activeBackendsLabel().length > 0}>
+                              <span class="work-altitude-backends">{activeBackendsLabel()}</span>
+                            </Show>
+                            <Show when={alt().needsYouCount > 0}>
+                              <span class="work-altitude-needs">
+                                {alt().needsYouCount} needs you
+                              </span>
+                            </Show>
+                            <Show when={alt().stuckCount > 0}>
+                              <span class="work-altitude-stuck">
+                                {alt().stuckCount} stuck
+                              </span>
+                            </Show>
+                          </span>
+                        </button>
                       )}
-                    </For>
-                  </div>
-                </section>
-              )}
+                    </Show>
+                    <Show when={!isProjectCollapsed()}>
+                      <div class="work-group-list">
+                        <For each={group().items} keyed={(w) => w.id}>
+                          {(item) => (
+                            <WorkItemTree
+                              item={item()}
+                              selectedWorkId={ui().selectedWorkId}
+                              showProjectTag={ui().groupBy === 'status'}
+                              subProgress={grouped().subItemProgressById[item().id]}
+                              milestoneExpanded={Boolean(ui().expandedCompletedMilestones[item().id])}
+                              now={props.now}
+                              onSelect={(wid) => openWorkItemDetail(wid)}
+                              onToggleCompletedMilestone={(wid) => toggleWorkCompletedMilestoneExpanded(wid)}
+                              onRegisterEl={registerRowEl}
+                            />
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </section>
+                );
+              }}
             </For>
           </div>
         </Show>
@@ -725,30 +902,17 @@ export function WorkSurface(props: WorkSurfaceProps) {
               <div class="work-group-list work-band-list">
                 <For each={grouped().runningItems} keyed={(w) => w.id}>
                   {(item) => (
-                    <>
-                      <WorkRow
-                        item={item()}
-                        nested={false}
-                        selected={ui().selectedWorkId === item().id}
-                        showProjectTag={ui().groupBy === 'status'}
-                        now={props.now}
-                        onSelect={(wid) => openWorkItemDetail(wid)}
-                        onRegisterEl={registerRowEl}
-                      />
-                      <For each={item().subItems} keyed={(sub) => sub.id}>
-                        {(sub) => (
-                          <WorkRow
-                            item={sub()}
-                            nested
-                            selected={ui().selectedWorkId === sub().id}
-                            showProjectTag={ui().groupBy === 'status'}
-                            now={props.now}
-                            onSelect={(wid) => openWorkItemDetail(wid)}
-                            onRegisterEl={registerRowEl}
-                          />
-                        )}
-                      </For>
-                    </>
+                    <WorkItemTree
+                      item={item()}
+                      selectedWorkId={ui().selectedWorkId}
+                      showProjectTag={ui().groupBy === 'status'}
+                      subProgress={grouped().subItemProgressById[item().id]}
+                      milestoneExpanded={Boolean(ui().expandedCompletedMilestones[item().id])}
+                      now={props.now}
+                      onSelect={(wid) => openWorkItemDetail(wid)}
+                      onToggleCompletedMilestone={(wid) => toggleWorkCompletedMilestoneExpanded(wid)}
+                      onRegisterEl={registerRowEl}
+                    />
                   )}
                 </For>
               </div>

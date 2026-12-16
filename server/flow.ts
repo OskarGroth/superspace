@@ -24,6 +24,7 @@ import type {
   FlowStream,
   FlowStreamState,
   FlowUnlinkedSession,
+  FlowWorkBlockingDependency,
   FlowWorkBriefItem,
   FlowWorkDerivedState,
   FlowWorkItem,
@@ -1124,12 +1125,71 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     let itemNeedsYou = 0;
     let working = false;
     let latestLinkedActivity = 0;
+    const workingSessions: SessionSummary[] = [];
+    const seenWorkingSessionIds = new Set<string>();
+    const addWorkingSession = (sess: SessionSummary | undefined) => {
+      if (!sess || sess.archived || sess.status !== 'working' || seenWorkingSessionIds.has(sess.id)) return;
+      seenWorkingSessionIds.add(sess.id);
+      workingSessions.push(sess);
+    };
+    if (primarySession && runtimeSessionIds.has(primarySession.id)) {
+      addWorkingSession(primarySession);
+    }
     for (const sid of runtimeSessionIds) {
       itemNeedsYou += runtimeNeedsYouBySession.get(sid) ?? 0;
       const sess = sessionById.get(sid);
       if (sess && !sess.archived) {
-        if (sess.status === 'working') working = true;
+        if (sess.status === 'working') {
+          working = true;
+          addWorkingSession(sess);
+        }
         if (sess.lastActivity > latestLinkedActivity) latestLinkedActivity = sess.lastActivity;
+      }
+    }
+
+    const isTerminalWork = w.status === 'done' || w.status === 'canceled' || w.archivedAt != null;
+
+    // Live presence (`ephemeralStep`, `activeBackends`, `activeWorkerCount`) strictly when actively working & non-terminal.
+    let ephemeralStep: string | undefined;
+    let activeBackends: BackendId[] | undefined;
+    let activeWorkerCount: number | undefined;
+    if (working && !isTerminalWork && workingSessions.length > 0) {
+      const seenBackends = new Set<BackendId>();
+      const backendList: BackendId[] = [];
+      for (const sess of workingSessions) {
+        const b: BackendId = sess.backend ?? 'claude';
+        if (!seenBackends.has(b)) {
+          seenBackends.add(b);
+          backendList.push(b);
+        }
+      }
+      if (backendList.length > 0) activeBackends = backendList;
+      if (workingSessions.length > 1) activeWorkerCount = workingSessions.length;
+
+      for (const sess of workingSessions) {
+        const live = liveBySession?.get(sess.id);
+        const rawFocus = live?.focus ? sanitizeBriefLabel(live.focus, 72) : '';
+        if (rawFocus) {
+          ephemeralStep = rawFocus;
+          break;
+        }
+        const activeTool = live?.activeTools?.[live.activeTools.length - 1];
+        const rawTool = activeTool ? sanitizeBriefLabel(activeTool.summary || activeTool.name, 72) : '';
+        if (rawTool) {
+          ephemeralStep = rawTool;
+          break;
+        }
+        const doing = sess.checklist?.find((item) => item.state === 'doing');
+        const rawDoing = doing?.text ? sanitizeBriefLabel(doing.text, 72) : '';
+        if (rawDoing) {
+          ephemeralStep = rawDoing;
+          break;
+        }
+        const rawGlance = sess.glance ? sanitizeBriefLabel(sess.glance, 72) : '';
+        if (rawGlance) {
+          ephemeralStep = rawGlance;
+          break;
+        }
       }
     }
 
@@ -1358,6 +1418,62 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     const cleanOutcome = w.outcomeNote ? cleanText(w.outcomeNote, 280) || undefined : undefined;
     const cleanBlocked = w.blockedNote ? cleanText(w.blockedNote, 280) || undefined : undefined;
 
+    // Resolve unfinished same-space `dependsOn` items (max 3, sanitized single-line titles <= 80 chars).
+    const blockingDependencies: FlowWorkBlockingDependency[] = [];
+    if (!isTerminalWork && Array.isArray(w.dependsOn) && w.dependsOn.length > 0) {
+      const seenDeps = new Set<string>();
+      for (const depId of w.dependsOn) {
+        if (!depId || depId === w.id || seenDeps.has(depId)) continue;
+        seenDeps.add(depId);
+        const dep = workById.get(depId);
+        if (!dep || dep.spaceId !== w.spaceId || dep.archivedAt != null) continue;
+        if (dep.status === 'done' || dep.status === 'canceled') continue;
+        blockingDependencies.push({
+          id: dep.id,
+          title: sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
+          status: dep.status,
+        });
+        if (blockingDependencies.length >= 3) break;
+      }
+    }
+
+    // Strictly distinguish Stuck (agent hit a wall) from Needs you (human approval/plan/question/needs_human).
+    const isSnoozed = snoozedUntil !== undefined && snoozedUntil > now;
+    const isNeedsYou =
+      itemNeedsYou > 0 || derivedState === 'needs_you' || linkedGoal?.status === 'needs_human';
+    const checkFailed = linkedGoal?.lastCheck?.passed === false;
+    const auditChangesRequired = latestAudit?.status === 'changes_required';
+    const budgetExhausted = linkedGoal?.status === 'exhausted';
+    const hasBlockingDeps = blockingDependencies.length > 0;
+    const isBlockedStatus = w.status === 'blocked' || derivedState === 'blocked';
+    const stuck =
+      !isTerminalWork &&
+      !isSnoozed &&
+      !isNeedsYou &&
+      (isBlockedStatus ||
+        stale ||
+        budgetExhausted ||
+        checkFailed ||
+        auditChangesRequired ||
+        hasBlockingDeps);
+
+    let stuckReason: string | undefined;
+    if (stuck) {
+      if (checkFailed) {
+        stuckReason = 'Check failed';
+      } else if (auditChangesRequired) {
+        stuckReason = 'Audit requested changes';
+      } else if (budgetExhausted) {
+        stuckReason = 'Turn budget exhausted';
+      } else if (hasBlockingDeps) {
+        stuckReason = 'Blocked by dependency';
+      } else if (stale) {
+        stuckReason = 'Session stalled';
+      } else {
+        stuckReason = sanitizeBriefLabel(w.blockedNote, 72) || 'Blocked';
+      }
+    }
+
     return {
       id: w.id,
       spaceId: w.spaceId,
@@ -1373,6 +1489,12 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       ...(snoozedUntil !== undefined ? { snoozedUntil } : {}),
       needsYouCount: itemNeedsYou,
       working,
+      ...(ephemeralStep ? { ephemeralStep } : {}),
+      ...(activeBackends ? { activeBackends } : {}),
+      ...(activeWorkerCount !== undefined ? { activeWorkerCount } : {}),
+      ...(stuck ? { stuck: true } : {}),
+      ...(stuckReason ? { stuckReason } : {}),
+      ...(blockingDependencies.length > 0 ? { blockingDependencies } : {}),
       ...(primarySession ? { sessionId: primarySession.id } : w.delegateThread ? { sessionId: w.delegateThread } : {}),
       ...(w.delegateThread ? { delegateThread: w.delegateThread } : {}),
       ...(primarySession?.backend ? { backend: primarySession.backend } : {}),

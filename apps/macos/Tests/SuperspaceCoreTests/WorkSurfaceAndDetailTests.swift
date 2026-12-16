@@ -1736,4 +1736,446 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         XCTAssertFalse(macState.companionSlots.contains(.surface), "Missing artifactId must NEVER open .surface falling back to an unrelated artifact")
         XCTAssertEqual(macState.selectedArtifactId, unrelatedArt.id)
     }
+
+    // MARK: - PR #52: Work Altitude, Live Presence, Stuck Clarity & Headless Retina Screenshots
+
+    private func makeWorkAltitudeSnapshot() -> FlowSnapshotModel {
+        let doneSub1 = FlowWorkItemModel(
+            id: "w-alt-sub-1",
+            projectName: "superspace",
+            parentId: "w-alt-ready",
+            title: "Verify Dark Obsidian Dual-Kawase passes",
+            status: "done",
+            derivedState: "done",
+            verified: true,
+            revision: 2,
+            updatedAt: 1_760_000_060_000
+        )
+        let doneSub2 = FlowWorkItemModel(
+            id: "w-alt-sub-2",
+            projectName: "superspace",
+            parentId: "w-alt-ready",
+            title: "Verify Light Opal contrast parity",
+            status: "done",
+            derivedState: "done",
+            verified: true,
+            revision: 2,
+            updatedAt: 1_760_000_070_000
+        )
+
+        let needsYou = FlowWorkItemModel(
+            id: "w-alt-needs",
+            projectName: "superspace",
+            title: "Approve production SQLite WAL migration",
+            status: "active",
+            derivedState: "needs_you",
+            needsYouCount: 1,
+            sessionId: "sess-alt-needs",
+            backend: "claude",
+            blockedNote: "Waiting on your confirmation before running migration on live store.",
+            revision: 3,
+            updatedAt: 1_760_000_120_000
+        )
+
+        let depTarget = FlowWorkItemModel(
+            id: "w-alt-dep-target",
+            projectName: "superspace",
+            title: "Calibrate OKLCH contrast tokens",
+            status: "review",
+            derivedState: "review",
+            verified: true,
+            sessionId: "sess-alt-dep",
+            proofs: [FlowWorkProofModel(kind: "commits", label: "Contrast PR", sessionId: "sess-alt-dep")],
+            revision: 4,
+            updatedAt: 1_760_000_110_000
+        )
+
+        let stuckDep = FlowWorkItemModel(
+            id: "w-alt-stuck-1",
+            projectName: "superspace",
+            title: "Fix Metal glyph atlas gamma drift",
+            status: "blocked",
+            derivedState: "blocked",
+            stuck: true,
+            stuckReason: "Check failed",
+            blockingDependencies: [
+                FlowWorkBlockingDependencyModel(id: "w-alt-dep-target", title: "Calibrate OKLCH contrast tokens", status: "review"),
+                FlowWorkBlockingDependencyModel(id: "w-alt-ios-stuck", title: "Audit iOS gesture edge-swipe recovery", status: "blocked")
+            ],
+            sessionId: "sess-alt-stuck",
+            backend: "codex",
+            goalId: "goal-alt-stuck",
+            goalRevision: 2,
+            goalStatus: "exhausted",
+            goalCheckPassed: false,
+            goalCheckCommand: "swift test -Xswiftc -warnings-as-errors",
+            dependsOn: ["w-alt-dep-target", "w-alt-ios-stuck"],
+            revision: 5,
+            updatedAt: 1_760_000_115_000
+        )
+
+        let readyCompletedMilestone = FlowWorkItemModel(
+            id: "w-alt-ready",
+            projectName: "superspace",
+            title: "Half-float shader precision & Light Opal parity",
+            status: "review",
+            derivedState: "review",
+            verified: true,
+            sessionId: "sess-alt-ready",
+            hasUnlandedWorktree: true,
+            proofs: [FlowWorkProofModel(kind: "uncommittedChanges", label: "Shader diff", sessionId: "sess-alt-ready")],
+            revision: 6,
+            updatedAt: 1_760_000_105_000,
+            subItems: [doneSub1, doneSub2]
+        )
+
+        let runningFleet = FlowWorkItemModel(
+            id: "w-alt-run-1",
+            projectName: "superspace",
+            title: "Cross-model verification sweep on Flow surface",
+            status: "active",
+            derivedState: "working",
+            working: true,
+            ephemeralStep: "Auditing PR #52 diff and Swift tests…",
+            activeBackends: ["claude", "codex"],
+            activeWorkerCount: 3,
+            sessionId: "sess-alt-run-1",
+            backend: "claude",
+            revision: 2,
+            updatedAt: 1_760_000_119_000
+        )
+
+        let iosStuck = FlowWorkItemModel(
+            id: "w-alt-ios-stuck",
+            projectName: "superspace-ios",
+            title: "Audit iOS gesture edge-swipe recovery",
+            status: "blocked",
+            derivedState: "blocked",
+            stuck: true,
+            stuckReason: "Audit requested changes",
+            sessionId: "sess-alt-ios-stuck",
+            backend: "codex",
+            revision: 3,
+            updatedAt: 1_760_000_108_000
+        )
+
+        let iosRunning = FlowWorkItemModel(
+            id: "w-alt-ios-run",
+            projectName: "superspace-ios",
+            title: "Dynamic Island safe-area touch calibration",
+            status: "active",
+            derivedState: "working",
+            working: true,
+            ephemeralStep: "Running iOS Simulator build verification…",
+            activeBackends: ["codex"],
+            activeWorkerCount: 1,
+            sessionId: "sess-alt-ios-run",
+            backend: "codex",
+            revision: 2,
+            updatedAt: 1_760_000_118_000
+        )
+
+        let healthyQuiet = FlowWorkItemModel(
+            id: "w-alt-quiet-1",
+            projectName: "docs-site",
+            title: "Document Tailscale Serve zero-relay setup",
+            status: "pending",
+            derivedState: "pending",
+            revision: 1,
+            updatedAt: 1_760_000_040_000
+        )
+
+        let healthyDone = FlowWorkItemModel(
+            id: "w-alt-quiet-done",
+            projectName: "docs-site",
+            title: "Publish Solid 2 migration notes",
+            status: "done",
+            derivedState: "done",
+            revision: 2,
+            shippedAt: 1_760_000_020_000,
+            updatedAt: 1_760_000_020_000
+        )
+
+        return FlowSnapshotModel(
+            generatedAt: 1_760_000_120_000,
+            workingCount: 2,
+            needsYouCount: 1,
+            workItems: [
+                needsYou,
+                stuckDep,
+                iosStuck,
+                readyCompletedMilestone,
+                depTarget,
+                runningFleet,
+                iosRunning,
+                healthyQuiet,
+                healthyDone
+            ],
+            runningWorkCount: 2
+        )
+    }
+
+    func testWorkAltitudeDecodingStuckGroupingPresenceCollapseAndDependencyJump() throws {
+        // 1. Additive Codable decoding (both rich new fields and legacy host payload omitting them)
+        let richJSON = Data("""
+        {
+          "id": "w-dec-1",
+          "title": "Run fleet checks",
+          "status": "active",
+          "derivedState": "working",
+          "working": true,
+          "ephemeralStep": "Running Swift tests",
+          "activeBackends": ["claude", "codex"],
+          "activeWorkerCount": 3,
+          "stuck": false,
+          "blockingDependencies": [
+            { "id": "w-dep-a", "title": "Core schema", "status": "active" }
+          ],
+          "revision": 4
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(FlowWorkItemModel.self, from: richJSON)
+        XCTAssertEqual(decoded.ephemeralStep, "Running Swift tests")
+        XCTAssertEqual(decoded.activeBackends, ["claude", "codex"])
+        XCTAssertEqual(decoded.activeWorkerCount, 3)
+        XCTAssertEqual(decoded.stuck, false)
+        XCTAssertEqual(decoded.blockingDependencies?.count, 1)
+        XCTAssertEqual(decoded.blockingDependencies?.first?.id, "w-dep-a")
+
+        let legacyJSON = Data("""
+        { "id": "w-legacy", "title": "Legacy host item", "status": "pending", "derivedState": "pending", "revision": 1 }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(FlowWorkItemModel.self, from: legacyJSON)
+        XCTAssertNil(decodedLegacy.ephemeralStep)
+        XCTAssertNil(decodedLegacy.activeBackends)
+        XCTAssertNil(decodedLegacy.activeWorkerCount)
+        XCTAssertNil(decodedLegacy.stuck)
+        XCTAssertNil(decodedLegacy.stuckReason)
+        XCTAssertNil(decodedLegacy.blockingDependencies)
+
+        // 2. Contrast check: muted coral Stuck accent holds >= 4.5:1 in BOTH Dark Obsidian and Light Opal
+        func contrastRatio(_ fg: SIMD4<Float>, over bg: SIMD3<Float>) -> Float {
+            func lin(_ c: Float) -> Float { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+            let a = max(0, min(1, fg.w))
+            let comp = SIMD3<Float>(fg.x * a + bg.x * (1 - a), fg.y * a + bg.y * (1 - a), fg.z * a + bg.z * (1 - a))
+            let l1 = 0.2126 * lin(comp.x) + 0.7152 * lin(comp.y) + 0.0722 * lin(comp.z)
+            let l2 = 0.2126 * lin(bg.x) + 0.7152 * lin(bg.y) + 0.0722 * lin(bg.z)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+        let darkCoral = WorkSurfaceView.stuckCoralColor(pal: ThemePalette.make(light: 0.0))
+        let lightCoral = WorkSurfaceView.stuckCoralColor(pal: ThemePalette.make(light: 1.0))
+        XCTAssertGreaterThanOrEqual(contrastRatio(darkCoral, over: SIMD3<Float>(0.055, 0.055, 0.062)), 4.5)
+        XCTAssertGreaterThanOrEqual(contrastRatio(lightCoral, over: SIMD3<Float>(0.955, 0.957, 0.965)), 4.5)
+
+        // 3. Live presence formatting (zero hardcoded model roles; vanishes when idle)
+        XCTAssertEqual(
+            WorkspaceState.formatWorkLivePresence(FlowWorkItemModel(
+                id: "p1", title: "T", working: true, ephemeralStep: "Running Swift tests…", activeBackends: ["codex"]
+            )),
+            "Codex · Running Swift tests…"
+        )
+        XCTAssertEqual(
+            WorkspaceState.formatWorkLivePresence(FlowWorkItemModel(
+                id: "p2", title: "T", working: true, ephemeralStep: "Auditing PR…", activeBackends: ["claude"], activeWorkerCount: 3
+            )),
+            "Claude + 2 workers · Auditing PR…"
+        )
+        XCTAssertNil(
+            WorkspaceState.formatWorkLivePresence(FlowWorkItemModel(
+                id: "p3", title: "T", working: false, ephemeralStep: "Must vanish", activeBackends: ["codex"]
+            ))
+        )
+
+        // 4. Status grouping order: Needs you -> Stuck -> Ready to review -> Up next (with Stuck coral distinct from Needs you amber)
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        let snap = makeWorkAltitudeSnapshot()
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+        state.applyFlowSnapshot(snap)
+
+        let statusLayout = state.buildWorkProjectionLayout(in: snap)
+        XCTAssertEqual(statusLayout.groups.map(\.title), ["Needs you", "Stuck", "Ready to review", "Up next"])
+        XCTAssertEqual(statusLayout.groups[0].tone, .amber)
+        XCTAssertEqual(statusLayout.groups[1].tone, .coral)
+
+        let needsGlyph = WorkSurfaceView.statusGlyph(for: snap.workItems[0])
+        XCTAssertTrue(needsGlyph.isAmber)
+        XCTAssertFalse(needsGlyph.isStuckCoral)
+
+        let stuckGlyph = WorkSurfaceView.statusGlyph(for: snap.workItems[1])
+        XCTAssertTrue(stuckGlyph.isStuckCoral)
+        XCTAssertFalse(stuckGlyph.isAmber)
+        XCTAssertEqual(WorkSurfaceView.trailingSignal(for: snap.workItems[1]), "Check failed")
+
+        // 5. Auto-collapsed completed milestone (`2/2 ✓`) hides done subs from J/K until expanded!
+        let navBeforeExpand = state.navigableWorkIds(in: snap)
+        XCTAssertTrue(navBeforeExpand.contains("w-alt-ready"))
+        XCTAssertFalse(navBeforeExpand.contains("w-alt-sub-1"), "Completed milestone sub-items must auto-collapse by default")
+        controller.handle(action: .workSurfaceAction(.toggleCompletedSubItems(workId: "w-alt-ready")))
+        let navAfterExpand = state.navigableWorkIds(in: snap)
+        XCTAssertTrue(navAfterExpand.contains("w-alt-sub-1"))
+        XCTAssertTrue(navAfterExpand.contains("w-alt-sub-2"))
+
+        // 6. Project Altitude Headers: rollups, active backends, exception counts, collapse/expand, and host-switch reset
+        controller.handle(action: .workSurfaceAction(.setGrouping(.project)))
+        let projectLayout = state.buildWorkProjectionLayout(in: snap)
+        let ssGroup = try XCTUnwrap(projectLayout.groups.first(where: { $0.title == "superspace" }))
+        let ssAlt = try XCTUnwrap(ssGroup.projectAltitude)
+        XCTAssertEqual(ssAlt.doneCount, 2)
+        XCTAssertEqual(ssAlt.totalCount, 6) // needsYou + stuckDep + 2 done subs + depTarget + runningFleet
+        XCTAssertEqual(ssAlt.activeBackends, ["claude", "codex"])
+        XCTAssertEqual(ssAlt.needsYouCount, 1)
+        XCTAssertEqual(ssAlt.stuckCount, 1)
+
+        let docsGroup = try XCTUnwrap(projectLayout.groups.first(where: { $0.title == "docs-site" }))
+        let docsAlt = try XCTUnwrap(docsGroup.projectAltitude)
+        XCTAssertEqual(docsAlt.doneCount, 1)
+        XCTAssertEqual(docsAlt.totalCount, 2)
+        XCTAssertTrue(docsAlt.activeBackends.isEmpty)
+        XCTAssertEqual(docsAlt.needsYouCount, 0)
+        XCTAssertEqual(docsAlt.stuckCount, 0)
+
+        controller.handle(action: .workSurfaceAction(.toggleProjectCollapsed("superspace")))
+        XCTAssertTrue(state.collapsedWorkProjectNames.contains("superspace"))
+        XCTAssertFalse(state.navigableWorkIds(in: snap).contains("w-alt-needs"))
+        XCTAssertTrue(state.navigableWorkIds(in: snap).contains("w-alt-quiet-1"))
+
+        state.resetWorkStateForHostSwitch()
+        XCTAssertTrue(state.collapsedWorkProjectNames.isEmpty)
+        XCTAssertTrue(state.expandedCompletedMilestoneIds.isEmpty)
+
+        // 7. Render WorkSurfaceView & WorkDetailView: verify clickable `↳ Waiting on:` whisper & `390pt` compact touch targets!
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        state.workGroupingMode = .status
+        state.applyFlowSnapshot(snap)
+
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 780, height: 900),
+            isFullscreenSlot: true,
+            expClamped: 0,
+            alpha: 1.0
+        )
+        let depJumpHit = try XCTUnwrap(ctx.hitRegions.first(where: {
+            $0.accessibilityLabel == "Waiting on Calibrate OKLCH contrast tokens"
+        }))
+        XCTAssertEqual(depJumpHit.action, .workSurfaceAction(.openWorkDetail("w-alt-dep-target")))
+        XCTAssertTrue(ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.toggleCompletedSubItems(workId: "w-alt-ready")) }))
+
+        // Clicking the dependency whisper jumps straight to WorkDetailView for the blocking item!
+        controller.handle(action: depJumpHit.action)
+        XCTAssertEqual(state.activeWorkDetailId, "w-alt-dep-target")
+
+        // Opening WorkDetailView for the stuck item renders clickable `Waiting on` links inside Blockers/Stuck section
+        controller.openWorkDetail(workId: "w-alt-stuck-1")
+        ctx.hitRegions.removeAll()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 780, height: 1200),
+            isFullscreenSlot: true,
+            expClamped: 0,
+            alpha: 1.0
+        )
+        let detailDepHit = try XCTUnwrap(ctx.hitRegions.first(where: {
+            $0.accessibilityLabel == "Open blocking work item Calibrate OKLCH contrast tokens"
+        }))
+        XCTAssertEqual(detailDepHit.action, .workSurfaceAction(.openWorkDetail("w-alt-dep-target")))
+
+        // 8. Compact 390pt iPhone parity: Project Altitude Header, dependency whisper, and completed milestone whisper all >= 44pt!
+        controller.closeWorkDetail()
+        state.workGroupingMode = .project
+        state.supportsLocalDesktopPreviews = false
+        state.isCompactPhoneLayout = true
+        ctx.hitRegions.removeAll()
+        ctx.beginFrame(scale: 3.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 390, height: 1200),
+            isFullscreenSlot: true,
+            expClamped: 0,
+            alpha: 1.0,
+            isCompactPhone: true
+        )
+        let projHeaderHit = try XCTUnwrap(ctx.hitRegions.first(where: {
+            $0.action == .workSurfaceAction(.toggleProjectCollapsed("superspace"))
+        }))
+        XCTAssertGreaterThanOrEqual(projHeaderHit.rectPt.height, 44.0)
+        let phoneDepHit = try XCTUnwrap(ctx.hitRegions.first(where: {
+            $0.accessibilityLabel == "Waiting on Calibrate OKLCH contrast tokens"
+        }))
+        XCTAssertGreaterThanOrEqual(phoneDepHit.rectPt.height, 44.0)
+        let phoneMilestoneHit = try XCTUnwrap(ctx.hitRegions.first(where: {
+            $0.action == .workSurfaceAction(.toggleCompletedSubItems(workId: "w-alt-ready"))
+        }))
+        XCTAssertGreaterThanOrEqual(phoneMilestoneHit.rectPt.height, 44.0)
+    }
+
+    func testWorkAltitudeHeadlessRetinaMetalScreenshots() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available for offscreen screenshot capture")
+        }
+        let renderer = try MetalRenderer(
+            device: device,
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider()
+        )
+        let desktopSize = CGSize(width: 1440, height: 900) // 2x -> 2880x1800 Retina!
+        let outDir = ProcessInfo.processInfo.environment["SUPERSPACE_WORK_ALTITUDE_SCREENSHOT_DIR"]
+        if let outDir {
+            try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        }
+
+        let snap = makeWorkAltitudeSnapshot()
+
+        func makeState(grouping: WorkGroupingMode, light: Bool) -> WorkspaceState {
+            let s = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: true)
+            s.connected = true
+            s.sessions = [
+                SessionItem(id: "sess-alt-needs", title: "Approve production SQLite WAL migration", projectName: "superspace", cwd: "/Users/oskar/superspace", backend: "claude", status: "waiting", attention: "approval", outcome: nil, glance: nil, lastActivity: 1_760_000_120_000, pendingCount: 1),
+                SessionItem(id: "sess-alt-run-1", title: "Cross-model verification sweep", projectName: "superspace", cwd: "/Users/oskar/superspace", backend: "claude", status: "working", attention: nil, outcome: nil, glance: "Auditing PR #52 diff and Swift tests…", lastActivity: 1_760_000_119_000, pendingCount: 0),
+                SessionItem(id: "sess-alt-ios-run", title: "Dynamic Island touch calibration", projectName: "superspace-ios", cwd: "/Users/oskar/superspace-ios", backend: "codex", status: "working", attention: nil, outcome: nil, glance: "Running iOS Simulator build verification…", lastActivity: 1_760_000_118_000, pendingCount: 0)
+            ]
+            s.activeSessionId = "sess-alt-needs"
+            s.setLightMode(light, immediate: true)
+            s.menuBarRevealSpring.snap(to: 0.0)
+            s.spaceSummonSpring.snap(to: 1.0)
+            s.ambientPillSpring.snap(to: 1.0)
+            s.elapsedTime = 4.2
+            s.caretBlinkVisible = true
+            s.companionSlots = [.flow]
+            s.flowDisplayMode = .work
+            s.workGroupingMode = grouping
+            s.collapseRunningWork = false
+            s.applyFlowSnapshot(snap)
+            s.selectedWorkId = "w-alt-stuck-1"
+            s.snapSpaceSlotTransitions()
+            return s
+        }
+
+        let captures: [(name: String, grouping: WorkGroupingMode, light: Bool)] = [
+            ("work-altitude-status-dark.png", .status, false),
+            ("work-altitude-status-light.png", .status, true),
+            ("work-altitude-project-dark.png", .project, false),
+            ("work-altitude-project-light.png", .project, true)
+        ]
+
+        for c in captures {
+            let s = makeState(grouping: c.grouping, light: c.light)
+            let path = outDir.map { "\($0)/\(c.name)" }
+            let tex = renderer.renderToTexture(state: s, sizePt: desktopSize, backingScale: 2.0, captureToPNGPath: path)
+            XCTAssertNotNil(tex)
+            XCTAssertEqual(tex?.width, 2880)
+            XCTAssertEqual(tex?.height, 1800)
+        }
+    }
 }

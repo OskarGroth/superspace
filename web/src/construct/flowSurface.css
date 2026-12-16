@@ -7,6 +7,7 @@
    - Literal backdrop-filter values only (never var(...)) */
 
 .flow-surface {
+  --work-stuck: #e06c65;
   position: relative;
   flex: 1;
   min-height: 0;
@@ -433,6 +434,15 @@
   flex-shrink: 0;
 }
 
+/* Muted coral dot strictly for Stuck (agent hit a wall; distinct from human needs-you) */
+.flow-stuck-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--work-stuck);
+  flex-shrink: 0;
+}
+
 .flow-monochrome-dot {
   width: 7px;
   height: 7px;
@@ -483,6 +493,11 @@
 .flow-pill.is-warn {
   background: color-mix(in srgb, var(--warn) 15%, transparent);
   color: color-mix(in srgb, var(--warn) 88%, var(--text));
+}
+
+.flow-pill.is-stuck {
+  background: color-mix(in srgb, var(--work-stuck) 16%, transparent);
+  color: var(--work-stuck);
 }
 
 .flow-meta-sep {
@@ -1359,12 +1374,123 @@
   color: var(--muted);
 }
 
+/* Borderless 1-line Project Altitude Header (open canvas + whisper bottom hairline) */
+
+.work-altitude-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 4px 8px;
+  border: 0;
+  border-bottom: 0.5px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: opacity 140ms ease;
+}
+
+.work-altitude-head:hover {
+  opacity: 0.88;
+}
+
+.work-altitude-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.work-altitude-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: transform 150ms ease;
+}
+
+.work-altitude-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.work-altitude-name {
+  font-size: 13.5px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-altitude-rollup {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.work-altitude-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  min-width: 0;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.work-altitude-backends {
+  color: var(--muted);
+  font-weight: 450;
+}
+
+.work-altitude-needs {
+  color: var(--needs-you);
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+}
+
+.work-altitude-stuck {
+  color: var(--work-stuck);
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+}
+
 .work-group-list {
   display: flex;
   flex-direction: column;
   border-radius: 14px;
   background: rgb(255 255 255 / 0.04);
   overflow: hidden;
+}
+
+.work-row-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.work-row-wrap + .work-row-wrap::before,
+.work-milestone-whisper + .work-row-wrap::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 0.5px;
+  background: var(--line);
+}
+
+.work-row-wrap.is-sub::before {
+  left: 34px;
 }
 
 .work-row {
@@ -1424,10 +1550,15 @@
   background: transparent;
 }
 
-.work-glyph.is-needs_you,
-.work-glyph.is-blocked {
+.work-glyph.is-needs_you {
   border-color: var(--needs-you);
   background: var(--needs-you);
+}
+
+.work-glyph.is-stuck,
+.work-glyph.is-blocked {
+  border-color: var(--work-stuck);
+  background: var(--work-stuck);
 }
 
 .work-glyph.is-working {
@@ -1458,6 +1589,14 @@
   opacity: 0.6;
 }
 
+.work-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
 .work-row-main {
   display: flex;
   align-items: baseline;
@@ -1467,7 +1606,7 @@
 }
 
 .work-row-title {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   font-size: 14px;
   font-weight: 500;
   line-height: 1.35;
@@ -1476,6 +1615,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+
+.work-row-rollup {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .work-row-project {
@@ -1488,7 +1635,19 @@
   flex-shrink: 1;
 }
 
+.work-row-presence {
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .work-row-signal {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 12px;
   font-weight: 500;
   color: var(--muted);
@@ -1500,8 +1659,81 @@
   color: var(--needs-you);
 }
 
+.work-row-signal.is-coral {
+  color: var(--work-stuck);
+}
+
 .work-row-signal.is-verified {
   color: var(--add-fg);
+}
+
+/* Whisper dependency link (`↳ Waiting on: <title>`) */
+
+.work-dep-whisper {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 28px;
+  padding: 2px 14px 8px 34px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.work-dep-whisper.is-sub {
+  padding-left: 54px;
+}
+
+.work-dep-whisper:hover {
+  color: var(--text-2);
+  background: rgb(255 255 255 / 0.03);
+}
+
+.work-dep-whisper-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Auto-collapsed completed milestone sub-item whisper (`▸ 4/4 done`) */
+
+.work-milestone-whisper {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  padding: 2px 14px 6px 34px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.work-milestone-whisper:hover {
+  color: var(--text-2);
+  background: rgb(255 255 255 / 0.03);
+}
+
+.work-milestone-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  transition: transform 150ms ease;
+}
+
+.work-milestone-chevron.is-open {
+  transform: rotate(90deg);
 }
 
 /* Collapsible Bands: Running in background (N) & Other active sessions (N) */
@@ -1677,6 +1909,13 @@
   color: var(--muted);
 }
 
+.work-detail-presence {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
 .work-detail-section {
   display: flex;
   flex-direction: column;
@@ -1818,6 +2057,50 @@
   overflow-wrap: anywhere;
 }
 
+.work-blocker-line.is-stuck-reason {
+  color: var(--work-stuck);
+  font-weight: 520;
+}
+
+.work-waiting-on {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.work-waiting-on-label {
+  font-size: 12px;
+  font-weight: 520;
+  color: var(--muted);
+}
+
+.work-waiting-on-links {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.work-waiting-on-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 0.05);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.work-waiting-on-link:hover {
+  background: rgb(255 255 255 / 0.09);
+  color: var(--text);
+}
+
 .work-history-details {
   border-radius: 12px;
   background: rgb(255 255 255 / 0.035);
@@ -1922,6 +2205,13 @@
   .work-capture-folder,
   .work-row,
   .work-band-toggle {
+    min-height: 44px;
+  }
+
+  .work-altitude-head,
+  .work-dep-whisper,
+  .work-milestone-whisper,
+  .work-waiting-on-link {
     min-height: 44px;
   }
 
@@ -2145,8 +2435,26 @@
   color: #ffffff;
 }
 
-:root[data-theme='light'] .work-row-signal.is-amber {
+:root[data-theme='light'] .flow-surface {
+  --work-stuck: #b83b36;
+}
+
+:root[data-theme='light'] .work-row-signal.is-amber,
+:root[data-theme='light'] .work-altitude-needs {
   color: #9a4b00;
+}
+
+:root[data-theme='light'] .work-dep-whisper:hover,
+:root[data-theme='light'] .work-milestone-whisper:hover {
+  background: rgb(0 0 0 / 0.032);
+}
+
+:root[data-theme='light'] .work-waiting-on-link {
+  background: rgb(0 0 0 / 0.048);
+}
+
+:root[data-theme='light'] .work-waiting-on-link:hover {
+  background: rgb(0 0 0 / 0.085);
 }
 
 :root[data-theme='light'] .flow-seg-btn.is-active,
@@ -2284,8 +2592,26 @@
     color: #ffffff;
   }
 
-  :root:not([data-theme='dark']) .work-row-signal.is-amber {
+  :root:not([data-theme='dark']) .flow-surface {
+    --work-stuck: #b83b36;
+  }
+
+  :root:not([data-theme='dark']) .work-row-signal.is-amber,
+  :root:not([data-theme='dark']) .work-altitude-needs {
     color: #9a4b00;
+  }
+
+  :root:not([data-theme='dark']) .work-dep-whisper:hover,
+  :root:not([data-theme='dark']) .work-milestone-whisper:hover {
+    background: rgb(0 0 0 / 0.032);
+  }
+
+  :root:not([data-theme='dark']) .work-waiting-on-link {
+    background: rgb(0 0 0 / 0.048);
+  }
+
+  :root:not([data-theme='dark']) .work-waiting-on-link:hover {
+    background: rgb(0 0 0 / 0.085);
   }
 
   :root:not([data-theme='dark']) .flow-seg-btn.is-active,
@@ -2415,6 +2741,12 @@
   .work-capture-line,
   .work-capture-submit,
   .work-row,
+  .work-altitude-head,
+  .work-altitude-chevron,
+  .work-dep-whisper,
+  .work-milestone-whisper,
+  .work-milestone-chevron,
+  .work-waiting-on-link,
   .work-band-toggle,
   .work-band-chevron,
   .work-back-btn,

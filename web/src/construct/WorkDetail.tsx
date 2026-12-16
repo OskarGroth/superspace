@@ -31,7 +31,10 @@ import { resolveConfiguredPermissionMode } from '../state/permissionPrefs.ts';
 import {
   archiveWorkItem,
   dismissWorkNotice,
+  formatWorkLivePresence,
   getWorkDetailActions,
+  isNeedsYouWorkItem,
+  isStuckWorkItem,
   launchGoalOnWorkItem,
   makeWorkOperationId,
   resolveUnlandedWorktreeTargets,
@@ -63,20 +66,22 @@ interface BoundLandPreview {
   preview: FinishPreview;
 }
 
-function statusPillLabel(item: FlowWorkItem): string {
+function statusPillLabel(item: FlowWorkItem, now: number): string {
+  if (isNeedsYouWorkItem(item)) return 'Needs you';
+  if (isStuckWorkItem(item, now)) return 'Stuck';
   switch (item.derivedState) {
     case 'needs_you':
       return 'Needs you';
     case 'working':
       return 'Running';
     case 'review':
-      return 'Ready for review';
+      return 'Ready to review';
     case 'blocked':
-      return 'Blocked';
+      return 'Stuck';
     case 'active':
       return 'In progress';
     case 'pending':
-      return 'Pending';
+      return 'Up next';
     case 'done':
       return 'Done';
     case 'canceled':
@@ -217,6 +222,10 @@ export function WorkDetail(props: WorkDetailProps) {
     () => Boolean(ui().busyByWorkId[props.item.id]) || landBusy() || goalActionBusy() || goalLaunchPending(),
   );
   const isSnoozed = createMemo(() => props.item.snoozedUntil !== undefined && props.item.snoozedUntil > props.now);
+  const itemIsNeedsYou = createMemo(() => isNeedsYouWorkItem(props.item));
+  const itemIsStuck = createMemo(() => isStuckWorkItem(props.item, props.now));
+  const livePresence = createMemo(() => formatWorkLivePresence(props.item));
+  const blockingDeps = createMemo(() => props.item.blockingDependencies ?? []);
 
   // Strictly scoped error & stale notice for THIS work item only (never bleeds from item A to item B).
   const scopedError = createMemo(() => workErrorFor(ui(), props.item.id));
@@ -586,13 +595,15 @@ export function WorkDetail(props: WorkDetailProps) {
         <div class="work-detail-meta">
           <span
             class={[
-              props.item.derivedState === 'needs_you' || props.item.derivedState === 'blocked'
+              itemIsNeedsYou()
                 ? 'flow-runtime-dot'
-                : props.item.verified
-                  ? 'flow-emerald-dot'
-                  : props.item.derivedState === 'working'
-                    ? 'flow-working-dot'
-                    : 'flow-monochrome-dot',
+                : itemIsStuck()
+                  ? 'flow-stuck-dot'
+                  : props.item.verified
+                    ? 'flow-emerald-dot'
+                    : props.item.derivedState === 'working'
+                      ? 'flow-working-dot'
+                      : 'flow-monochrome-dot',
             ]}
             aria-hidden="true"
           />
@@ -600,12 +611,13 @@ export function WorkDetail(props: WorkDetailProps) {
             class={[
               'flow-pill',
               {
-                'is-verified': props.item.verified === true,
-                'is-warn': props.item.derivedState === 'needs_you' || props.item.derivedState === 'blocked',
+                'is-verified': props.item.verified === true && !itemIsNeedsYou() && !itemIsStuck(),
+                'is-warn': itemIsNeedsYou(),
+                'is-stuck': itemIsStuck(),
               },
             ]}
           >
-            {statusPillLabel(props.item)}
+            {statusPillLabel(props.item, props.now)}
           </span>
           <Show when={props.item.verified}>
             <span class="flow-pill is-verified">Verified</span>
@@ -618,6 +630,10 @@ export function WorkDetail(props: WorkDetailProps) {
         </div>
 
         <h2 class="work-detail-title">{props.item.title}</h2>
+
+        <Show when={livePresence()}>
+          {(p) => <p class="work-detail-presence">{p()}</p>}
+        </Show>
 
         <Show when={props.item.description}>
           {(desc) => <p class="work-detail-desc">{desc()}</p>}
@@ -943,12 +959,15 @@ export function WorkDetail(props: WorkDetailProps) {
         </Show>
       </section>
 
-      {/* Section 2: Blockers / Decisions */}
+      {/* Section 2: Blockers / Decisions / Stuck */}
       <Show when={actions().showBlockersSection}>
-        <section class="work-detail-section" aria-label="Blockers and decisions">
+        <section class="work-detail-section" aria-label={itemIsStuck() ? 'Stuck details' : 'Blockers and decisions'}>
           <div class="work-section-head">
-            <span class="flow-runtime-dot" aria-hidden="true" />
-            <h3 class="work-section-title">Blockers & decisions</h3>
+            <span
+              class={[itemIsNeedsYou() ? 'flow-runtime-dot' : itemIsStuck() ? 'flow-stuck-dot' : 'flow-runtime-dot']}
+              aria-hidden="true"
+            />
+            <h3 class="work-section-title">{itemIsStuck() ? 'Stuck' : 'Blockers & decisions'}</h3>
           </div>
 
           <div class="work-blocker-card">
@@ -960,6 +979,10 @@ export function WorkDetail(props: WorkDetailProps) {
               </p>
             </Show>
 
+            <Show when={itemIsStuck() && props.item.stuckReason && props.item.stuckReason !== props.item.blockedNote}>
+              <p class="work-blocker-line is-stuck-reason">{props.item.stuckReason}</p>
+            </Show>
+
             <Show when={props.item.blockedNote}>
               {(note) => <p class="work-blocker-line">{note()}</p>}
             </Show>
@@ -967,6 +990,7 @@ export function WorkDetail(props: WorkDetailProps) {
             <Show
               when={
                 !props.item.blockedNote &&
+                !props.item.stuckReason &&
                 props.item.needsYouCount === 0 &&
                 (props.item.goalStatus === 'exhausted' || props.item.goalStatus === 'paused')
               }
@@ -976,6 +1000,25 @@ export function WorkDetail(props: WorkDetailProps) {
                   ? 'Goal reached its turn budget. Grant 5 more turns or inspect the thread.'
                   : 'Goal is paused and waiting to resume.'}
               </p>
+            </Show>
+
+            <Show when={blockingDeps().length > 0}>
+              <div class="work-waiting-on">
+                <span class="work-waiting-on-label">Waiting on</span>
+                <div class="work-waiting-on-links">
+                  <For each={blockingDeps()} keyed={(dep) => dep.id}>
+                    {(dep) => (
+                      <button
+                        type="button"
+                        class="work-waiting-on-link"
+                        onClick={() => props.onSelectWork(dep().id)}
+                      >
+                        ↳ {dep().title}
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </div>
             </Show>
 
             <Show when={goalActionError()}>
@@ -1032,6 +1075,11 @@ export function WorkDetail(props: WorkDetailProps) {
             <For each={props.item.subItems} keyed={(sub) => sub.id}>
               {(sub) => {
                 const signal = createMemo(() => trailingWorkSignal(sub(), props.now));
+                const subGlyph = createMemo(() => {
+                  if (isNeedsYouWorkItem(sub())) return 'needs_you';
+                  if (isStuckWorkItem(sub(), props.now)) return 'stuck';
+                  return sub().derivedState;
+                });
                 return (
                   <button
                     type="button"
@@ -1039,7 +1087,7 @@ export function WorkDetail(props: WorkDetailProps) {
                     onClick={() => props.onSelectWork(sub().id)}
                   >
                     <span
-                      class={['work-glyph', `is-${sub().derivedState}`]}
+                      class={['work-glyph', `is-${subGlyph()}`]}
                       aria-hidden="true"
                     />
                     <span class="work-row-title">{sub().title}</span>
@@ -1050,6 +1098,7 @@ export function WorkDetail(props: WorkDetailProps) {
                             'work-row-signal',
                             {
                               'is-amber': sig().tone === 'amber',
+                              'is-coral': sig().tone === 'coral',
                               'is-verified': sig().tone === 'verified',
                             },
                           ]}
