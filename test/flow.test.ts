@@ -2271,4 +2271,128 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
     expect(projA?.projectName).toBe('foo/app');
     expect(projB?.projectName).toBe('bar/app');
   });
+
+  it('Audit P2 #15, #17 & #19b: deduplicates inherited child approvals, rolls nested review-ready children into FlowDigest, and disambiguates >4-segment colliding projectKeys', () => {
+    const now = 1_760_000_000_000;
+
+    // P2 #15: Parent owns root session `s-parent`, child owns worker session `s-child` (parent = `s-parent`).
+    // One pending approval on `s-child` MUST count ONCE (`needsYouWorkCount === 1`), NOT twice!
+    const parentWork: WorkItem = {
+      id: 'w-parent-tree',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: '/Users/oskar/org-alpha/team/svc/pkg/app',
+      title: 'Parent Epic',
+      status: 'active',
+      delegateThread: 's-parent',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+    };
+    const childApproval: WorkItem = {
+      id: 'w-child-tree',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: '/Users/oskar/org-alpha/team/svc/pkg/app',
+      parentId: 'w-parent-tree',
+      title: 'Child worker needing approval',
+      status: 'active',
+      delegateThread: 's-child',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 8_000,
+      updatedAt: now - 2_000,
+    };
+
+    // P2 #17: Pending parent with a review-ready child MUST surface in reviewWorkCount & workBriefItems!
+    const pendingParent: WorkItem = {
+      id: 'w-pend-parent-rev',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: '/Users/oskar/org-beta/team/svc/pkg/app',
+      title: 'Pending parent with review child',
+      status: 'pending',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 9_000,
+      updatedAt: now - 4_000,
+    };
+    const reviewChild: WorkItem = {
+      id: 'w-child-review',
+      spaceId: DEFAULT_SPACE_ID,
+      projectKey: '/Users/oskar/org-beta/team/svc/pkg/app',
+      parentId: 'w-pend-parent-rev',
+      title: 'Child ready for review',
+      status: 'review',
+      dependsOn: [],
+      revision: 1,
+      createdAt: now - 6_000,
+      updatedAt: now - 1_000,
+    };
+
+    const snap = deriveFlow({
+      sessions: [
+        {
+          id: 's-parent',
+          backend: 'claude',
+          project: { key: '/Users/oskar/org-alpha/team/svc/pkg/app', name: 'app', path: '/Users/oskar/org-alpha/team/svc/pkg/app' },
+          cwd: '/Users/oskar/org-alpha/team/svc/pkg/app',
+          title: 'Parent session',
+          lastActivity: now - 2_000,
+          size: 10,
+          status: 'idle',
+        },
+        {
+          id: 's-child',
+          parent: 's-parent',
+          backend: 'codex',
+          project: { key: '/Users/oskar/org-alpha/team/svc/pkg/app', name: 'app', path: '/Users/oskar/org-alpha/team/svc/pkg/app' },
+          cwd: '/Users/oskar/org-alpha/team/svc/pkg/app',
+          title: 'Child worker',
+          lastActivity: now - 1_000,
+          size: 10,
+          status: 'idle',
+        },
+      ],
+      pendingBySession: new Map([
+        [
+          's-child',
+          [
+            {
+              requestId: 'req-dedupe-1',
+              kind: 'permission',
+              toolName: 'Bash',
+              title: 'Run migration',
+              input: { command: 'migrate' },
+              since: now - 1_000,
+            },
+          ],
+        ],
+      ]),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+      workItems: [parentWork, childApproval, pendingParent, reviewChild],
+    });
+
+    // P2 #15: Exactly ONE needs-you item (the child!), never doubled
+    expect(snap.digest?.needsYouWorkCount).toBe(1);
+    expect(snap.digest?.blockedWorkCount).toBe(1);
+    expect(snap.digest?.workBriefItems?.filter((i) => i.derivedState === 'needs_you').map((i) => i.workId)).toEqual([
+      'w-child-tree',
+    ]);
+
+    // P2 #17: Review-ready child surfaces in reviewWorkCount & workBriefItems (with exact child workId)
+    expect(snap.digest?.reviewWorkCount).toBe(1);
+    expect(snap.digest?.workBriefItems?.map((i) => i.workId)).toContain('w-child-review');
+    expect(snap.digest?.spokenBrief).not.toMatch(/All clear/i);
+
+    // P2 #19b: >4-segment colliding projectKeys disambiguate cleanly beyond 4 segments!
+    const pAlpha = snap.workItems?.find((w) => w.id === 'w-parent-tree');
+    const pBeta = snap.workItems?.find((w) => w.id === 'w-pend-parent-rev');
+    expect(pAlpha?.projectName).toBe('org-alpha/team/svc/pkg/app');
+    expect(pBeta?.projectName).toBe('org-beta/team/svc/pkg/app');
+    expect(pAlpha?.projectName).not.toBe(pBeta?.projectName);
+  });
 });

@@ -2027,6 +2027,99 @@ describe('Wave 1B Audit Fixes: P1 & P2 Regressions', () => {
     const devBUndoBody = (await devBUndo.json()) as { snoozeVersion?: number };
     expect(devBUndoBody.snoozeVersion).toBe(3);
 
+    // Audit P1 #5: POST /api/work + startGoal with same operationId but DIFFERENT permissionMode/model rejects 409!
+    const permConflict = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Concurrent Goal Capture',
+        cwd: repoDir,
+        createWorktree: true,
+        startGoal: {
+          objective: 'Launch exactly once under concurrency',
+          checkCommand: 'true',
+          maxTurns: 4,
+          permissionMode: 'plan',
+        },
+        operationId: 'op-concurrent-goal-1',
+      }),
+    });
+    expect(permConflict.status).toBe(409);
+
+    // Audit P1 #8: Combined field + snooze PATCH with stale expectedSnoozeVersion fails atomically (409) with ZERO title mutation!
+    const combinedStale = await fetch(`${origin}/api/work/${encodeURIComponent(blockerWork.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        title: 'Should NEVER persist on stale snooze version',
+        snooze: { durationMs: 600_000 },
+        expectedRevision: blockerWork.revision,
+        expectedSnoozeVersion: 1, // current is 3
+        operationId: 'op-combined-stale-1',
+      }),
+    });
+    expect(combinedStale.status).toBe(409);
+    const afterCombinedFail = (await (await fetch(`${origin}/api/work`)).json()) as {
+      workItems: Array<{ id: string; title: string; revision: number }>;
+    };
+    const untouchedBlocker = afterCombinedFail.workItems.find((w) => w.id === blockerWork.id);
+    expect(untouchedBlocker?.title).toBe('Upstream blocker');
+    expect(untouchedBlocker?.revision).toBe(blockerWork.revision);
+
+    // Audit P2 #11: Replaying a previously committed Goal clientId returns 200 even if a dependency later reopened!
+    const clientReplayRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title: 'Client replay work', cwd: repoDir }),
+    });
+    const clientReplayWork = ((await clientReplayRes.json()) as { workItem: { id: string; revision: number } }).workItem;
+    const doneDepRes = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title: 'Temp done dep', cwd: repoDir }),
+    });
+    const doneDep = ((await doneDepRes.json()) as { workItem: { id: string; revision: number } }).workItem;
+    await fetch(`${origin}/api/work/${encodeURIComponent(doneDep.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'done', expectedRevision: doneDep.revision }),
+    });
+    await fetch(`${origin}/api/work/${encodeURIComponent(clientReplayWork.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ dependsOn: [doneDep.id], expectedRevision: clientReplayWork.revision }),
+    });
+    const firstClientGoal = await fetch(`${origin}/api/work/${encodeURIComponent(clientReplayWork.id)}/goal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        createWorktree: true,
+        objective: 'Replayable Goal',
+        clientId: 'client-replay-after-dep-reopen-1',
+      }),
+    });
+    expect(firstClientGoal.status).toBe(200);
+    const firstClientGoalBody = (await firstClientGoal.json()) as { goal: { id: string } };
+    // Reopen upstream dependency!
+    await fetch(`${origin}/api/work/${encodeURIComponent(doneDep.id)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ status: 'active' }),
+    });
+    // Exact same clientId replay MUST succeed with 200 and return the original Goal (not 409)!
+    const replayedClientGoal = await fetch(`${origin}/api/work/${encodeURIComponent(clientReplayWork.id)}/goal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        createWorktree: true,
+        objective: 'Replayable Goal',
+        clientId: 'client-replay-after-dep-reopen-1',
+      }),
+    });
+    expect(replayedClientGoal.status).toBe(200);
+    const replayedClientGoalBody = (await replayedClientGoal.json()) as { goal: { id: string } };
+    expect(replayedClientGoalBody.goal.id).toBe(firstClientGoalBody.goal.id);
+
     // Re-sync session counter after concurrent Goal test before the next test assertion
     const afterConcurrentGoalSessions = await countSessions();
 
@@ -2626,6 +2719,161 @@ describe('PR 1 Work Truth & Consistency Regressions', () => {
       ledger.updateWorkItem(dep.id, { status: 'done', expectedRevision: depReopened.revision });
       const resumed = await engine.resumeGoal(paused.id, 'oskar');
       expect(resumed.status).toBe('active');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Audit P1 #1, #4, #6, #7, #9 & P2 #13, #14, #18: surviving worktree rollback guard, unbounded Goal lookup, mid-Goal dep reopen gating, landing dep guard, versioned goal snooze preservation, addTurns dep gate, continuation sync, and cross-space dep rejection', async () => {
+    const dir = makeTempDir();
+    const db = Db.in(dir);
+    try {
+      let now = 1_760_000_000_000;
+      const ledger = new WorkLedger(db, { now: () => now });
+      let checkRuns = 0;
+      let auditRuns = 0;
+      const engine = new GoalEngine({
+        db,
+        now: () => now,
+        sessionMeta: (sid) => ({ id: sid, backend: 'claude', cwd: dir }),
+        sessionLive: () => ({ phase: 'idle', pending: [] } as any),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        quotaStatus: () => 'ok',
+        sendToSession: async (_sid, _prompt, _cid, assertBeforeWrite) => {
+          assertBeforeWrite?.();
+        },
+        interruptSession: async () => {},
+        progressFingerprint: async () => `fp-${now}`,
+        sessionChecklist: () => [],
+        launchBlindAudit: async ({ assertBeforeLaunch }) => {
+          assertBeforeLaunch?.();
+          auditRuns += 1;
+          return { auditorSessionId: `aud-${auditRuns}`, backend: 'codex' };
+        },
+        runCheckCommand: async (_g, opts) => {
+          opts?.assertBeforeSpawn?.();
+          checkRuns += 1;
+          return {
+            command: 'true',
+            exitCode: 0,
+            passed: true,
+            timedOut: false,
+            durationMs: 5,
+            diffDigest: 'abc',
+            outputTail: 'ok',
+            ranAt: now,
+          };
+        },
+      });
+
+      // P1 #1: rollbackUncommittedWorkShell MUST NOT delete a work item that already has a committed delegateThread!
+      const survivingWork = ledger.createWorkItem({ title: 'Surviving session work', status: 'active', delegateThread: 'sess-surviving' }).data;
+      expect(ledger.rollbackUncommittedWorkShell(survivingWork.id)).toBe(false);
+      expect(ledger.getWorkItem(survivingWork.id)).toBeDefined();
+
+      // P2 #18: Cross-space dependsOn is rejected centrally at WorkLedger boundary
+      const foreignDep = ledger.createWorkItem({ spaceId: 'space-other', title: 'Foreign dep' }).data;
+      expect(() =>
+        ledger.createWorkItem({ spaceId: DEFAULT_SPACE_ID, title: 'Cross space child', dependsOn: [foreignDep.id] }),
+      ).toThrow(/different space/i);
+
+      // P1 #4: getLatestGoalForWork finds a Goal even when > 50 newer Goals exist
+      const oldWork = ledger.createWorkItem({ title: 'Older work item', status: 'pending' }).data;
+      const oldGoal = await engine.createGoal(
+        'sess-old',
+        DEFAULT_SPACE_ID,
+        { objective: 'Old Goal', workId: oldWork.id, maxTurns: 2 },
+        'oskar',
+      );
+      for (let i = 0; i < 55; i++) {
+        now += 100;
+        await engine.createGoal(`sess-fill-${i}`, DEFAULT_SPACE_ID, { objective: `Fill ${i}`, maxTurns: 2 }, 'oskar');
+      }
+      expect(engine.listGoals().some((g) => g.id === oldGoal.id)).toBe(false);
+      expect(engine.getLatestGoalForWork(oldWork.id)?.id).toBe(oldGoal.id);
+
+      // P1 #6 + P2 #13 + P2 #14: Mid-Goal dependency reopen blocks complete, check, audit, addTurns, AND syncs work on continuation pause!
+      const dep = ledger.createWorkItem({ title: 'Dep A', status: 'done' }).data;
+      const mainWork = ledger.createWorkItem({
+        title: 'Main Goal Work',
+        status: 'pending',
+        dependsOn: [dep.id],
+      }).data;
+      const g = await engine.createGoal(
+        'sess-main-dep',
+        DEFAULT_SPACE_ID,
+        { objective: 'Finish main', workId: mainWork.id, checkCommand: 'true', verifyBackend: 'codex', maxTurns: 4 },
+        'oskar',
+      );
+      // Reopen upstream dep while Goal is active!
+      const depCur = ledger.getWorkItem(dep.id)!;
+      ledger.updateWorkItem(dep.id, { status: 'active', expectedRevision: depCur.revision });
+
+      // (a) Agent calling `complete` while dep is unmet MUST pause to `needs_human` (NOT `met`, NOT `verifying`) and block work!
+      const compRes = engine.handleGoalTool('sess-main-dep', { action: 'complete', evidence: 'Tests passed' });
+      expect(compRes.text).toMatch(/dependencies are unfinished/i);
+      const afterCompGoal = engine.getGoal(g.id)!;
+      expect(afterCompGoal.status).toBe('needs_human');
+      expect(ledger.getWorkItem(mainWork.id)?.status).toBe('blocked');
+      expect(checkRuns).toBe(0);
+      expect(auditRuns).toBe(0);
+
+      // (b) P2 #13: addTurns on a dependency-blocked needs_human/paused Goal rejects 409 BEFORE incrementing maxTurns!
+      const prevMaxTurns = afterCompGoal.maxTurns;
+      await expect(engine.updateGoal(g.id, { addTurns: 5 }, 'oskar')).rejects.toThrow(
+        /cannot resume goal while waiting on unfinished dependencies/i,
+      );
+      expect(engine.getGoal(g.id)?.maxTurns).toBe(prevMaxTurns);
+
+      // (c) P2 #14: Continuation dispatch rejection syncs linked work item to `blocked` (never leaves `active`)!
+      const dep2 = ledger.createWorkItem({ title: 'Dep B', status: 'done' }).data;
+      const contWork = ledger.createWorkItem({ title: 'Cont work', status: 'pending', dependsOn: [dep2.id] }).data;
+      const contGoal = await engine.createGoal(
+        'sess-cont-dep',
+        DEFAULT_SPACE_ID,
+        { objective: 'Continue work', workId: contWork.id, maxTurns: 4 },
+        'oskar',
+      );
+      expect(ledger.getWorkItem(contWork.id)?.status).toBe('active');
+      const dep2Cur = ledger.getWorkItem(dep2.id)!;
+      ledger.updateWorkItem(dep2.id, { status: 'active', expectedRevision: dep2Cur.revision });
+      now += 1000;
+      await engine.onSessionIdle('sess-cont-dep');
+      expect(engine.getGoal(contGoal.id)?.status).toBe('paused');
+      expect(ledger.getWorkItem(contWork.id)?.status).toBe('blocked');
+
+      // P1 #7: recordLandingReceipt records landing link & outcome note but NEVER marks a dep-blocked work item `done`!
+      const dep3 = ledger.createWorkItem({ title: 'Dep C', status: 'active' }).data;
+      const landWork = ledger.createWorkItem({ title: 'Land blocked work', status: 'pending', dependsOn: [dep3.id] }).data;
+      ledger.addLink({ workId: landWork.id, kind: 'worktree', target: dir, role: 'builder', createdBy: 'oskar' });
+      const landed = ledger.recordLandingReceipt({
+        worktreePath: dir,
+        sourceBranch: 'feat/test',
+        baseBranch: 'main',
+        landedOid: '0123456789abcdef0123456789abcdef01234567',
+        commitsLanded: 2,
+        actor: 'oskar',
+      });
+      const landedItem = landed.find((w) => w.id === landWork.id)!;
+      expect(landedItem.status).toBe('blocked');
+      expect(landedItem.outcomeNote).toMatch(/landed 2 commits/i);
+      expect(landedItem.blockedNote).toMatch(/unfinished dependencies/i);
+      expect(landedItem.links?.some((l) => l.kind === 'worktree' && l.role === 'outcome')).toBe(true);
+
+      // P1 #9: FlowSnoozeStore.getEntry + versioned work snooze timestamp preserves a newer goal snooze
+      const snoozes = new FlowSnoozeStore(db, () => now);
+      now = 1_760_000_500_000;
+      const wSnz = snoozes.snooze({ itemId: `work:${oldWork.id}`, revision: '1', durationMs: 900_000 });
+      now = 1_760_000_510_000;
+      const gSnz = snoozes.snooze({ itemId: `goal:${oldGoal.id}`, revision: '1', durationMs: 3_600_000 });
+      expect(gSnz.createdAt).toBeGreaterThan(wSnz.createdAt);
+      const prevEntry = snoozes.getEntry(`work:${oldWork.id}`);
+      snoozes.unsnoozeWithVersion(`work:${oldWork.id}`, { expectedSnoozeVersion: wSnz.snoozeVersion });
+      const goalEntry = snoozes.getEntry(`goal:${oldGoal.id}`);
+      // Because goalEntry.createdAt > prevEntry.createdAt, versioned undo MUST NOT clear goalEntry!
+      expect(goalEntry && goalEntry.createdAt <= (prevEntry?.createdAt ?? 0)).toBe(false);
+      expect(snoozes.getEntry(`goal:${oldGoal.id}`)).toBeDefined();
     } finally {
       db.close();
     }

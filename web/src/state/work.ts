@@ -511,13 +511,20 @@ function filterWorkTree(items: readonly FlowWorkItem[], showDone: boolean): Flow
   return out;
 }
 
-/** True when a work item is quietly running in the background (working, zero runtime needs-you, not stuck, non-terminal, and no visible child needs attention). */
+function isWorkSnoozed(item: Pick<FlowWorkItem, 'snoozedUntil'>, now: number): boolean {
+  return item.snoozedUntil !== undefined && item.snoozedUntil > now;
+}
+
+/** True when a work item is quietly running in the background (working, zero runtime needs-you, not stuck, non-terminal, and no visible unsnoozed child needs attention). */
 export function isBackgroundRunningWork(item: FlowWorkItem, now = Date.now()): boolean {
   if (isTerminalWorkStatus(item) || item.archivedAt != null) return false;
-  if (isNeedsYouWorkItem(item) || isStuckWorkItem(item, now)) return false;
+  if ((!isWorkSnoozed(item, now) && isNeedsYouWorkItem(item)) || isStuckWorkItem(item, now)) return false;
   if (
     item.subItems.some(
-      (sub) => sub.archivedAt == null && (isNeedsYouWorkItem(sub) || isStuckWorkItem(sub, now)),
+      (sub) =>
+        sub.archivedAt == null &&
+        !isWorkSnoozed(sub, now) &&
+        (isNeedsYouWorkItem(sub) || isStuckWorkItem(sub, now)),
     )
   ) {
     return false;
@@ -561,8 +568,12 @@ const STATUS_GROUP_META: ReadonlyArray<{
 
 function bucketForWorkItem(item: FlowWorkItem, now: number): WorkStatusBucketKey {
   if (isTerminalWorkStatus(item)) return 'done';
-  const activeSubs = item.subItems.filter((sub) => sub.archivedAt == null && !isTerminalWorkStatus(sub));
-  if (isNeedsYouWorkItem(item) || activeSubs.some((sub) => isNeedsYouWorkItem(sub))) return 'needs_you';
+  const activeSubs = item.subItems.filter(
+    (sub) => sub.archivedAt == null && !isTerminalWorkStatus(sub) && !isWorkSnoozed(sub, now),
+  );
+  if ((!isWorkSnoozed(item, now) && isNeedsYouWorkItem(item)) || activeSubs.some((sub) => isNeedsYouWorkItem(sub))) {
+    return 'needs_you';
+  }
   if (isStuckWorkItem(item, now) || activeSubs.some((sub) => isStuckWorkItem(sub, now))) return 'stuck';
   if (
     item.derivedState === 'review' ||
@@ -625,8 +636,16 @@ function buildDisambiguatedProjectLabels(items: readonly FlowWorkItem[]): Map<st
       labels.set(k, entries.get(k)!.rawName);
       continue;
     }
+    const maxDepth = Math.max(
+      2,
+      ...groupKeys.map((k) => {
+        const pk = entries.get(k)?.projectKey;
+        return pk ? pk.replace(/\/+$/, '').split('/').filter(Boolean).length : 2;
+      }),
+    );
     let depth = 2;
-    while (depth <= 4) {
+    let resolvedUnique = false;
+    while (depth <= maxDepth) {
       const seen = new Set<string>();
       let unique = true;
       for (const k of groupKeys) {
@@ -639,13 +658,22 @@ function buildDisambiguatedProjectLabels(items: readonly FlowWorkItem[]): Map<st
         }
         seen.add(lower);
       }
-      if (unique) break;
+      if (unique) {
+        resolvedUnique = true;
+        break;
+      }
       depth += 1;
     }
-    const finalDepth = Math.min(depth, 4);
     for (const k of groupKeys) {
       const info = entries.get(k)!;
-      labels.set(k, info.projectKey ? disambiguateProjectPath(info.projectKey, finalDepth) : info.rawName);
+      labels.set(
+        k,
+        info.projectKey
+          ? resolvedUnique
+            ? disambiguateProjectPath(info.projectKey, depth)
+            : info.projectKey
+          : info.rawName,
+      );
     }
   }
   return labels;
@@ -708,7 +736,7 @@ function buildProjectAltitudeMap(
     }
     if (!entry.countedExceptionIds.has(w.id)) {
       entry.countedExceptionIds.add(w.id);
-      if (isNeedsYouWorkItem(w)) {
+      if (!isWorkSnoozed(w, now) && isNeedsYouWorkItem(w)) {
         entry.needsYouCount += 1;
       } else if (isStuckWorkItem(w, now)) {
         entry.stuckCount += 1;
@@ -737,12 +765,11 @@ function buildProjectAltitudeMap(
 
     if (validSubs.length > 0) {
       for (const sub of validSubs) {
-        const subEntry = ensure(sub.projectKey || item.projectKey, sub.projectName || item.projectName);
-        recordPresenceAndExceptions(subEntry, sub);
-        if (!subEntry.countedLeafIds.has(sub.id)) {
-          subEntry.countedLeafIds.add(sub.id);
-          subEntry.totalCount += 1;
-          if (sub.status === 'done') subEntry.doneCount += 1;
+        recordPresenceAndExceptions(entry, sub);
+        if (!entry.countedLeafIds.has(sub.id)) {
+          entry.countedLeafIds.add(sub.id);
+          entry.totalCount += 1;
+          if (sub.status === 'done') entry.doneCount += 1;
         }
       }
     } else if (!entry.countedLeafIds.has(item.id)) {

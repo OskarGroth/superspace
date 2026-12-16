@@ -746,6 +746,54 @@ export class GoalEngine {
     return rows.map((r) => this.hydrate(r)!);
   }
 
+  /** Returns all Goals linked to `workId` (newest first, unbounded — never capped at 50 rows). */
+  listGoalsForWork(workId: string): GoalRecord[] {
+    const clean = workId.trim();
+    if (!clean) return [];
+    const rows = this.deps.db.sql
+      .prepare('SELECT * FROM goals WHERE work_id = ? ORDER BY created_at DESC, rowid DESC')
+      .all(clean) as unknown as GoalRow[];
+    return rows.map((r) => this.hydrate(r)!);
+  }
+
+  /** Returns the most recent Goal linked to `workId` (unbounded lookup). */
+  getLatestGoalForWork(workId: string): GoalRecord | undefined {
+    const clean = workId.trim();
+    if (!clean) return undefined;
+    const row = this.deps.db.sql
+      .prepare('SELECT * FROM goals WHERE work_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+      .get(clean) as GoalRow | undefined;
+    return this.hydrate(row);
+  }
+
+  /** Returns the most recent Goal linked to `sessionId` (unbounded lookup). */
+  getLatestGoalForSession(sessionId: string): GoalRecord | undefined {
+    const clean = sessionId.trim();
+    if (!clean) return undefined;
+    const row = this.deps.db.sql
+      .prepare('SELECT * FROM goals WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+      .get(clean) as GoalRow | undefined;
+    return this.hydrate(row);
+  }
+
+  /** Looks up an existing idempotent Goal receipt by `clientId` (for replay checks prior to new-launch gates). */
+  findGoalByClientId(clientId: string): GoalRecord | undefined {
+    const clean = clientId.trim();
+    if (!clean) return undefined;
+    const row = this.deps.db.sql
+      .prepare('SELECT goal_id FROM goal_requests WHERE client_id = ?')
+      .get(clean) as { goal_id: string } | undefined;
+    return row?.goal_id ? this.getGoal(row.goal_id) : undefined;
+  }
+
+  private unmetDependencyReason(workId: string | null | undefined): string | undefined {
+    if (!workId) return undefined;
+    const unmet = this.work.getUnmetDependencies(workId);
+    if (unmet.length === 0) return undefined;
+    const labels = unmet.map((u) => (u.title && u.title !== u.id ? `${u.title} (${u.id})` : u.id));
+    return `Waiting on unfinished dependencies: ${labels.join(', ')}.`;
+  }
+
   /**
    * Pure pre-launch Goal parameter validator so callers (e.g. 1-step Goal-in-Worktree) can fail fast
    * BEFORE reserving or spawning a worktree/session when objective, checkCommand, verifyBackend, or clientId is invalid.
@@ -1231,10 +1279,11 @@ export class GoalEngine {
       let nextSummary = row.summary;
       let resumedFromExhausted = false;
 
+      if (addTurns > 0 && row.work_id && (row.status === 'exhausted' || row.status === 'paused' || row.status === 'needs_human')) {
+        this.work.assertDependenciesMetForGoal(row.work_id, 'resume');
+      }
+
       if (addTurns > 0 && row.status === 'exhausted' && nextMaxTurns > Number(row.turns_used)) {
-        if (row.work_id) {
-          this.work.assertDependenciesMetForGoal(row.work_id, 'resume');
-        }
         // Never reactivate an older exhausted Goal if ANY newer Goal exists or another open Goal owns this session!
         const latestForSession = this.deps.db.sql
           .prepare('SELECT id FROM goals WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
@@ -1279,8 +1328,13 @@ export class GoalEngine {
         // Disabling blind audit while in 'verifying' must never strand the Goal.
         const parsedCheck = this.parseLastCheck(lastCheckJson);
         const deadlineExceeded = ts - Number(row.created_at) >= nextMaxWallMs;
+        const depReason = this.unmetDependencyReason(row.work_id);
         if (!checkCommand) {
-          if (deadlineExceeded) {
+          if (depReason) {
+            nextStatus = 'needs_human';
+            nextPauseReason = depReason;
+            nextCompletedAt = null;
+          } else if (deadlineExceeded) {
             nextStatus = 'exhausted';
             nextPauseReason = 'Goal reached its time budget before completion.';
             nextCompletedAt = ts;
@@ -1293,7 +1347,11 @@ export class GoalEngine {
           const digestOk =
             !this.deps.diffDigest ||
             (Boolean(parsedCheck.diffDigest) && Boolean(currentDigest) && currentDigest === parsedCheck.diffDigest);
-          if (!digestOk) {
+          if (depReason) {
+            nextStatus = 'needs_human';
+            nextPauseReason = depReason;
+            nextCompletedAt = null;
+          } else if (!digestOk) {
             // Worktree mutated since lastCheck passed: clear receipt so onSessionIdle re-runs checkCommand.
             lastCheckJson = null;
             checkInFlightAt = null;
@@ -1875,6 +1933,27 @@ export class GoalEngine {
         return { text: 'Provide concrete `evidence` (tests, build, files changed, or proof) before marking the Goal complete.', error: true };
       }
       const ts = this.now();
+      const depReason = this.unmetDependencyReason(goal.workId);
+      if (depReason) {
+        const updated = this.tx(() => {
+          this.deps.db.sql
+            .prepare("UPDATE goal_audits SET status = 'superseded', verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded while waiting on unfinished dependencies.'), settled_at = ? WHERE goal_id = ? AND status = 'running'")
+            .run(ts, goal.id);
+          this.deps.db.sql
+            .prepare(
+              `UPDATE goals
+               SET status = 'needs_human', summary = ?, pause_reason = ?, pending_dispatch_cid = NULL,
+                   check_in_flight_at = NULL, active_audit_session_id = NULL, allow_exited_resume = 0,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ? AND status = 'active'`,
+            )
+            .run(evidence, depReason, ts, goal.id);
+          return this.getGoal(goal.id);
+        });
+        oplog('goal-blocked', { goalId: goal.id, sessionId: callerSessionId, reason: 'unmet-dependencies' });
+        this.emitChange(updated, 'active');
+        return { text: `Goal paused because dependencies are unfinished: ${depReason}` };
+      }
       // If a human-authored host check command is configured, ALWAYS gate completion on running it after this turn settles!
       if (goal.checkCommand) {
         this.tx(() => {
@@ -2120,10 +2199,11 @@ export class GoalEngine {
           this.activeCheckControllers.set(verifyingGoal.id, ac);
           const assertCheckStillAuthorized = () => {
             const cur = this.deps.db.sql
-              .prepare('SELECT status, check_in_flight_at, check_command, created_at, max_wall_ms FROM goals WHERE id = ?')
+              .prepare('SELECT status, work_id, check_in_flight_at, check_command, created_at, max_wall_ms FROM goals WHERE id = ?')
               .get(verifyingGoal.id) as
               | {
                   status: string;
+                  work_id?: string | null;
                   check_in_flight_at?: number | null;
                   check_command?: string | null;
                   created_at: number;
@@ -2138,6 +2218,26 @@ export class GoalEngine {
               cur.check_command !== verifyingGoal.checkCommand
             ) {
               throw new DriveError(409, 'Goal was paused, stopped, or updated before verification check launch');
+            }
+            const depReason = this.unmetDependencyReason(cur.work_id);
+            if (depReason) {
+              const nowTs = this.now();
+              const paused = this.tx(() => {
+                const res = this.deps.db.sql
+                  .prepare(
+                    `UPDATE goals
+                     SET status = 'needs_human', check_in_flight_at = NULL, active_audit_session_id = NULL,
+                         pause_reason = ?, allow_exited_resume = 0, revision = revision + 1, updated_at = ?
+                     WHERE id = ? AND status = 'verifying' AND check_in_flight_at = ?`,
+                  )
+                  .run(depReason, nowTs, verifyingGoal.id, checkNow);
+                return Number(res.changes) > 0 ? this.getGoal(verifyingGoal.id) : undefined;
+              });
+              if (paused) {
+                oplog('goal-blocked', { goalId: verifyingGoal.id, sessionId, reason: 'unmet-dependencies-before-check' });
+                this.emitChange(paused, 'verifying');
+              }
+              throw new DriveError(409, depReason);
             }
             const nowTs = this.now();
             if (nowTs - Number(cur.created_at) >= Number(cur.max_wall_ms)) {
@@ -2232,6 +2332,19 @@ export class GoalEngine {
             }
 
             if (checkResult.passed) {
+              const depReason = this.unmetDependencyReason(row.work_id);
+              if (depReason) {
+                this.deps.db.sql
+                  .prepare(
+                    `UPDATE goals
+                     SET status = 'needs_human', last_check_json = ?, check_in_flight_at = NULL,
+                         active_audit_session_id = NULL, pause_reason = ?, allow_exited_resume = 0,
+                         revision = revision + 1, updated_at = ?
+                     WHERE id = ? AND status = 'verifying' AND check_in_flight_at = ?`,
+                  )
+                  .run(checkJson, depReason, settleTs, verifyingGoal.id, checkNow);
+                return { kind: 'needs_human' as const, goal: this.getGoal(verifyingGoal.id)! };
+              }
               if (settleTs - Number(row.created_at) >= Number(row.max_wall_ms)) {
                 this.deps.db.sql
                   .prepare(
@@ -2556,6 +2669,23 @@ export class GoalEngine {
             }
           }
 
+          const depReason = this.unmetDependencyReason(verifyingGoal.workId);
+          if (depReason) {
+            const updated = this.tx(() => {
+              const res = this.deps.db.sql
+                .prepare(
+                  `UPDATE goals
+                   SET status = 'needs_human', pause_reason = ?, check_in_flight_at = NULL, active_audit_session_id = NULL,
+                       allow_exited_resume = 0, revision = revision + 1, updated_at = ?
+                   WHERE id = ? AND status = 'verifying' AND revision = ?`,
+                )
+                .run(depReason, settleNow, verifyingGoal.id, verifyingGoal.revision);
+              return Number(res.changes) > 0 ? this.getGoal(verifyingGoal.id) : undefined;
+            });
+            if (updated) this.emitChange(updated, 'verifying');
+            return;
+          }
+
           const updated = this.tx(() => {
             const res = this.deps.db.sql
               .prepare(
@@ -2733,6 +2863,10 @@ export class GoalEngine {
           const curQ = this.deps.quotaStatus(targetBackend, targetProfile);
           if (curQ === 'warning' || curQ === 'limited') {
             throw new DriveError(409, `${targetBackend} quota became ${curQ} before blind audit launch`);
+          }
+          const depReason = this.unmetDependencyReason(cur.workId);
+          if (depReason) {
+            throw new DriveError(409, depReason);
           }
         };
 
@@ -3083,7 +3217,11 @@ export class GoalEngine {
               .run(this.now(), fresh.id, reserved.cid);
           }
         }
-        this.deps.onChange?.(sessionId);
+        if (Number(res.changes) > 0) {
+          this.emitChange(this.getGoal(fresh.id), 'active');
+        } else {
+          this.deps.onChange?.(sessionId);
+        }
       }
     } finally {
       this.releaseTicking(sessionId);
@@ -3271,6 +3409,18 @@ export class GoalEngine {
       if (Number(auditRes.changes) !== 1) return undefined;
 
       if (verdict === 'approved') {
+        const depReason = this.unmetDependencyReason(goalRow.work_id);
+        if (depReason) {
+          this.deps.db.sql
+            .prepare(
+              `UPDATE goals
+               SET status = 'needs_human', active_audit_session_id = NULL, pause_reason = ?,
+                   allow_exited_resume = 0, revision = revision + 1, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(depReason, ts, goalRow.id);
+          return { kind: 'needs_human' as const, goal: this.getGoal(goalRow.id)! };
+        }
         this.deps.db.sql
           .prepare(
             `UPDATE goals

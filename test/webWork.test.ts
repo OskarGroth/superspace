@@ -2090,5 +2090,75 @@ describe('PR #52: Work Altitude, Live Presence, Stuck Clarity & Completed Milest
       globalThis.fetch = origFetch;
       invalidateWorkHostContext();
     }
+
+    // Audit P2 #16: Snoozed needs_human child MUST NOT promote parent into `Needs you` in Status view!
+    const parentWithSnoozedNeedsHumanChild = makeWork({
+      id: 'w-parent-calm',
+      status: 'pending',
+      derivedState: 'pending',
+      subItems: [
+        makeWork({
+          id: 'w-child-snoozed-nh',
+          parentId: 'w-parent-calm',
+          status: 'blocked',
+          derivedState: 'needs_you',
+          goalStatus: 'needs_human',
+          snoozedUntil: now + 600_000,
+        }),
+      ],
+    });
+    const statusWithSnoozedChild = groupWorkItems([parentWithSnoozedNeedsHumanChild], {
+      groupBy: 'status',
+      showDone: false,
+      now,
+    });
+    expect(statusWithSnoozedChild.groups.find((g) => g.key === 'status:needs_you')).toBeUndefined();
+    expect(statusWithSnoozedChild.groups.find((g) => g.key === 'status:pending')?.items.map((w) => w.id)).toEqual([
+      'w-parent-calm',
+    ]);
+
+    // Audit P2 #19a: Parent with cross-project child rolls child progress into parent's project (never 0/0 header)
+    const crossProjParent = makeWork({
+      id: 'w-cross-parent',
+      projectKey: '/Users/oskar/alpha',
+      projectName: 'alpha',
+      status: 'active',
+      derivedState: 'active',
+      subItems: [
+        makeWork({
+          id: 'w-cross-child',
+          parentId: 'w-cross-parent',
+          projectKey: '/Users/oskar/beta',
+          projectName: 'beta',
+          status: 'done',
+          derivedState: 'done',
+        }),
+      ],
+    });
+    const crossProjGrouped = groupWorkItems([crossProjParent], { groupBy: 'project', showDone: false, now });
+    expect(crossProjGrouped.groups).toHaveLength(1);
+    expect(crossProjGrouped.groups[0]?.projectAltitude?.totalCount).toBe(1);
+    expect(crossProjGrouped.groups[0]?.projectAltitude?.doneCount).toBe(1);
+
+    // Audit P2 #19b: >4-segment colliding projectKeys disambiguate cleanly in Web Project grouping
+    const deepA = makeWork({
+      id: 'w-deep-a',
+      projectKey: '/Users/oskar/org-a/team/svc/pkg/app',
+      projectName: 'app',
+      status: 'pending',
+      derivedState: 'pending',
+    });
+    const deepB = makeWork({
+      id: 'w-deep-b',
+      projectKey: '/Users/oskar/org-b/team/svc/pkg/app',
+      projectName: 'app',
+      status: 'pending',
+      derivedState: 'pending',
+    });
+    const deepGrouped = groupWorkItems([deepA, deepB], { groupBy: 'project', showDone: false, now });
+    expect(deepGrouped.groups.map((g) => g.label)).toEqual([
+      'org-a/team/svc/pkg/app',
+      'org-b/team/svc/pkg/app',
+    ]);
   });
 });

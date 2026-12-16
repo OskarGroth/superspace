@@ -795,6 +795,11 @@ export class WorkLedger {
     return this.resolveThreadIdFn(clean);
   }
 
+  /** Runs `fn` atomically inside a SQLite `BEGIN IMMEDIATE` transaction (or nested SAVEPOINT). */
+  runInTransaction<T>(fn: () => T): T {
+    return this.tx(fn);
+  }
+
   private tx<T>(fn: () => T): T {
     if (this.db.sql.isTransaction) {
       const sp = `sp_work_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -1300,7 +1305,7 @@ export class WorkLedger {
 
   /**
    * Host-only rollback for a brand-new work shell created inside a 1-step `POST /api/work` + `startGoal`
-   * request that failed BEFORE any Goal was persisted. Never exposed to agents.
+   * request that failed BEFORE any Goal, delegate thread, or builder worktree was persisted. Never exposed to agents.
    */
   rollbackUncommittedWorkShell(workId: string): boolean {
     const cleanId = optionalTrimmed(workId);
@@ -1310,6 +1315,13 @@ export class WorkLedger {
         | { ok?: number }
         | undefined;
       if (hasGoal?.ok === 1) return false;
+      const item = this.getWorkItem(cleanId);
+      if (!item) return false;
+      if (item.delegateThread) return false;
+      const hasBuilderLink = this.db.sql
+        .prepare("SELECT 1 AS ok FROM work_links WHERE work_id = ? AND kind IN ('thread', 'worktree', 'goal') LIMIT 1")
+        .get(cleanId) as { ok?: number } | undefined;
+      if (hasBuilderLink?.ok === 1) return false;
       const res = this.db.sql.prepare('DELETE FROM work_items WHERE id = ?').run(cleanId);
       return Number(res.changes) > 0;
     });
@@ -1377,11 +1389,7 @@ export class WorkLedger {
   isWorkReady(id: string): boolean {
     const item = this.getWorkItem(id);
     if (!item) return false;
-    for (const depId of item.dependsOn) {
-      const dep = this.getWorkItem(depId);
-      if (!dep || dep.status !== 'done') return false;
-    }
-    return true;
+    return this.getUnmetDependencies(item).length === 0;
   }
 
   // ---- Mutations ------------------------------------------------------------------------
@@ -1457,9 +1465,9 @@ export class WorkLedger {
           this.assertValidParent(id, parentId);
         }
         if (dependsOn.length > 0) {
-          this.assertDependenciesValid(id, dependsOn);
+          this.assertDependenciesValid(id, dependsOn, spaceId);
           if (input.force !== true) {
-            this.assertDependenciesReady(title, status, dependsOn);
+            this.assertDependenciesReady(title, status, dependsOn, spaceId);
           }
         }
         const shippedAt = status === 'done' ? ts : null;
@@ -1655,11 +1663,11 @@ export class WorkLedger {
         let nextDependsOn = existing.dependsOn;
         if (patch.dependsOn !== undefined) {
           nextDependsOn = normalizeIdList(patch.dependsOn);
-          this.assertDependenciesValid(id, nextDependsOn);
+          this.assertDependenciesValid(id, nextDependsOn, existing.spaceId);
         }
 
         if ((patch.status !== undefined || patch.dependsOn !== undefined) && patch.force !== true) {
-          this.assertDependenciesReady(nextTitle, nextStatus, nextDependsOn);
+          this.assertDependenciesReady(nextTitle, nextStatus, nextDependsOn, existing.spaceId);
         }
 
         const ts = this.now();
@@ -1822,19 +1830,27 @@ export class WorkLedger {
 
   // ---- Pre-Launch Atomic Reservation & Unified Goal Lifecycle Policy --------------------
 
-  /** Resolves all unfinished (`status !== 'done'`) dependencies for a work item or dependency ID list. */
+  /** Resolves all unfinished (`status !== 'done'`) same-space dependencies for a work item or dependency ID list. */
   getUnmetDependencies(
-    workOrDependsOn: string | Pick<WorkItem, 'dependsOn'> | readonly string[],
+    workOrDependsOn: string | Pick<WorkItem, 'dependsOn' | 'spaceId'> | readonly string[],
+    spaceId?: string,
   ): Array<{ id: string; title: string; status: WorkStatus; archived: boolean }> {
-    const depIds: readonly string[] =
-      typeof workOrDependsOn === 'string'
-        ? (this.getWorkItem(workOrDependsOn)?.dependsOn ?? [])
-        : 'dependsOn' in workOrDependsOn
-          ? workOrDependsOn.dependsOn
-          : workOrDependsOn;
+    let depIds: readonly string[];
+    let effectiveSpaceId = spaceId;
+    if (typeof workOrDependsOn === 'string') {
+      const item = this.getWorkItem(workOrDependsOn);
+      depIds = item?.dependsOn ?? [];
+      effectiveSpaceId = effectiveSpaceId ?? item?.spaceId;
+    } else if ('dependsOn' in workOrDependsOn) {
+      depIds = workOrDependsOn.dependsOn;
+      effectiveSpaceId = effectiveSpaceId ?? workOrDependsOn.spaceId;
+    } else {
+      depIds = workOrDependsOn;
+    }
     const unmet: Array<{ id: string; title: string; status: WorkStatus; archived: boolean }> = [];
     for (const depId of depIds) {
       const dep = this.getWorkItem(depId);
+      if (dep && effectiveSpaceId && dep.spaceId !== effectiveSpaceId) continue;
       if (!dep || dep.status !== 'done') {
         unmet.push({
           id: depId,
@@ -1852,12 +1868,12 @@ export class WorkLedger {
    * Rejects with HTTP 409 whenever any `dependsOn` work item is not `'done'`.
    */
   assertDependenciesMetForGoal(
-    workOrId: string | Pick<WorkItem, 'id' | 'title' | 'dependsOn'>,
+    workOrId: string | Pick<WorkItem, 'id' | 'title' | 'dependsOn' | 'spaceId'>,
     action: 'start' | 'resume' | 'complete' = 'start',
   ): void {
     const item = typeof workOrId === 'string' ? this.getWorkItem(workOrId) : workOrId;
     if (!item || item.dependsOn.length === 0) return;
-    const unmet = this.getUnmetDependencies(item.dependsOn);
+    const unmet = this.getUnmetDependencies(item);
     if (unmet.length === 0) return;
     const labels = unmet.map((u) => (u.title && u.title !== u.id ? `${u.title} (${u.id})` : u.id));
     const verb = action === 'resume' ? 'resume' : action === 'complete' ? 'complete' : 'start';
@@ -1930,7 +1946,7 @@ export class WorkLedger {
     const workItem = this.getWorkItem(opts.workId, { includeLinks: true });
     if (!workItem || workItem.archivedAt != null || workItem.status === 'canceled') return;
     const ts = opts.ts ?? this.now();
-    const unmet = this.getUnmetDependencies(workItem.dependsOn);
+    const unmet = this.getUnmetDependencies(workItem);
 
     if (opts.goalStatus === 'met') {
       const note = opts.summary
@@ -2348,7 +2364,25 @@ export class WorkLedger {
           : note;
 
         const stillUnlanded = this.hasUnlandedWorktree(wid);
-        if (!stillUnlanded) {
+        const unmet = this.getUnmetDependencies(item);
+        if (unmet.length > 0) {
+          // Commits landed in git and the outcome receipt is recorded, but unfinished dependencies
+          // forbid advancing the work item to `done` or `review` — keep it `blocked`!
+          const blockedReason = capText(
+            `Landed commits, but waiting on unfinished dependencies: ${unmet.map((u) => u.title).join(', ')}`,
+            MAX_WORK_NOTE_CHARS,
+          );
+          this.db.sql
+            .prepare(
+              `UPDATE work_items
+               SET status = 'blocked', outcome_note = ?, blocked_note = ?,
+                   shipped_at = NULL, shipped_by = NULL,
+                   launch_attempt_id = NULL, reserved_at = NULL,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(mergedNote, blockedReason, ts, wid);
+        } else if (!stillUnlanded) {
           this.db.sql
             .prepare(
               `UPDATE work_items
@@ -2462,7 +2496,7 @@ export class WorkLedger {
         const id = `work:${randomUUID().slice(0, 10)}`;
         this.assertValidParent(id, parentId);
         if (dependsOn.length > 0) {
-          this.assertDependenciesValid(id, dependsOn);
+          this.assertDependenciesValid(id, dependsOn, parent.spaceId);
         }
         const projectKey = parent.projectKey ?? (input.cwd ? resolveProjectKey(input.cwd) : undefined);
         const ts = this.now();
@@ -2547,7 +2581,7 @@ export class WorkLedger {
           throw new DriveError(403, `Work item ${id} is already owned by another thread (${existing.delegateThread}).`);
         }
         if (existing.dependsOn.length > 0) {
-          this.assertDependenciesReady(existing.title, 'active', existing.dependsOn);
+          this.assertDependenciesReady(existing.title, 'active', existing.dependsOn, existing.spaceId);
         }
 
         const ts = this.now();
@@ -2615,7 +2649,7 @@ export class WorkLedger {
         }
         const nextStatus = input.status ?? existing.status;
         if (nextStatus === 'active' && existing.dependsOn.length > 0) {
-          this.assertDependenciesReady(existing.title, 'active', existing.dependsOn);
+          this.assertDependenciesReady(existing.title, 'active', existing.dependsOn, existing.spaceId);
         }
         const nextBlockedNote =
           nextStatus === 'blocked'
@@ -2792,7 +2826,7 @@ export class WorkLedger {
           );
         }
         if (existing.dependsOn.length > 0) {
-          this.assertDependenciesReady(existing.title, 'review', existing.dependsOn);
+          this.assertDependenciesReady(existing.title, 'review', existing.dependsOn, existing.spaceId);
         }
 
         const nextOutcomeNote = note ?? existing.outcomeNote;
@@ -3052,13 +3086,9 @@ export class WorkLedger {
 
   // ---- Internal validation --------------------------------------------------------------
 
-  private assertDependenciesReady(title: string, status: WorkStatus, dependsOn: string[]): void {
+  private assertDependenciesReady(title: string, status: WorkStatus, dependsOn: string[], spaceId?: string): void {
     if (status !== 'active' && status !== 'review' && status !== 'done') return;
-    const unmet: string[] = [];
-    for (const depId of dependsOn) {
-      const dep = this.getWorkItem(depId);
-      if (!dep || dep.status !== 'done') unmet.push(depId);
-    }
+    const unmet = this.getUnmetDependencies(dependsOn, spaceId).map((u) => u.id);
     if (unmet.length > 0) {
       throw new DriveError(
         409,
@@ -3097,14 +3127,17 @@ export class WorkLedger {
     }
   }
 
-  private assertDependenciesValid(itemId: string, dependsOn: string[]): void {
-    const allRows = this.db.sql.prepare('SELECT id, depends_on_json FROM work_items').all() as Array<{
+  private assertDependenciesValid(itemId: string, dependsOn: string[], spaceId?: string): void {
+    const allRows = this.db.sql.prepare('SELECT id, space_id, depends_on_json FROM work_items').all() as Array<{
       id: string;
+      space_id: string;
       depends_on_json: string;
     }>;
     const graph = new Map<string, string[]>();
+    const spaceById = new Map<string, string>();
     for (const row of allRows) {
       graph.set(row.id, parseDependsOn(row.depends_on_json));
+      spaceById.set(row.id, row.space_id);
     }
 
     for (const depId of dependsOn) {
@@ -3113,6 +3146,9 @@ export class WorkLedger {
       }
       if (!graph.has(depId)) {
         throw new DriveError(400, `Dependency work item not found: ${depId}`);
+      }
+      if (spaceId && spaceById.get(depId) !== spaceId) {
+        throw new DriveError(400, `Dependency work item ${depId} belongs to a different space.`);
       }
     }
 

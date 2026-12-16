@@ -1099,8 +1099,13 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       }
       return normalizeProjectName(parts.join('/') || basename(pk));
     };
+    const maxDepth = Math.max(
+      2,
+      ...group.map((pk) => pk.replace(/\/+$/, '').split('/').filter(Boolean).length),
+    );
     let depth = 2;
-    while (depth <= 4) {
+    let resolvedUnique = false;
+    while (depth <= maxDepth) {
       const seen = new Set<string>();
       let unique = true;
       for (const pk of group) {
@@ -1111,17 +1116,21 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         }
         seen.add(lbl);
       }
-      if (unique) break;
+      if (unique) {
+        resolvedUnique = true;
+        break;
+      }
       depth += 1;
     }
     for (const pk of group) {
-      collisions.set(pk, segmentsFor(pk, Math.min(depth, 4)));
+      collisions.set(pk, resolvedUnique ? segmentsFor(pk, depth) : normalizeProjectName(pk));
     }
   }
   return collisions;
 }
 
   const collidingProjectNames = disambiguatedProjectLabelsByKey(rawWorkItems);
+  const hasOwnNeedsYouByWorkId = new Map<string, boolean>();
 
   const projectWorkItem = (w: WorkItem, depth: number): FlowWorkItem => {
     const links = w.links ?? [];
@@ -1182,6 +1191,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
     }
 
     let itemNeedsYou = 0;
+    let ownNeedsYou = 0;
     let working = false;
     let latestLinkedActivity = 0;
     const workingSessions: SessionSummary[] = [];
@@ -1195,7 +1205,22 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       addWorkingSession(primarySession);
     }
     for (const sid of runtimeSessionIds) {
-      itemNeedsYou += runtimeNeedsYouBySession.get(sid) ?? 0;
+      const sidNeedsYou = runtimeNeedsYouBySession.get(sid) ?? 0;
+      itemNeedsYou += sidNeedsYou;
+      if (sidNeedsYou > 0) {
+        const owners = explicitWorkOwnersBySession.get(sid);
+        const ownedByChildOnly =
+          !directSessionIds.has(sid) &&
+          Boolean(
+            owners &&
+              owners.size > 0 &&
+              !owners.has(w.id) &&
+              Array.from(owners).some((oid) => workById.get(oid)?.parentId === w.id),
+          );
+        if (!ownedByChildOnly) {
+          ownNeedsYou += sidNeedsYou;
+        }
+      }
       const sess = sessionById.get(sid);
       if (sess && !sess.archived) {
         if (sess.status === 'working') {
@@ -1205,6 +1230,10 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         if (sess.lastActivity > latestLinkedActivity) latestLinkedActivity = sess.lastActivity;
       }
     }
+    hasOwnNeedsYouByWorkId.set(
+      w.id,
+      ownNeedsYou > 0 || (w.status !== 'done' && w.status !== 'canceled' && linkedGoal?.status === 'needs_human'),
+    );
 
     const isTerminalWork = w.status === 'done' || w.status === 'canceled' || w.archivedAt != null;
 
@@ -1492,7 +1521,19 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         if (!depId || depId === w.id || seenDeps.has(depId)) continue;
         seenDeps.add(depId);
         const dep = workById.get(depId) ?? inputs.resolveWorkItemById?.(depId);
-        if (!dep || dep.spaceId !== w.spaceId) continue;
+        if (!dep) {
+          if (inputs.resolveWorkItemById) {
+            blockingDependencies.push({
+              id: depId,
+              title: sanitizeBriefLabel(depId, 80) || 'Missing dependency',
+              status: 'pending',
+              archived: true,
+            });
+            if (blockingDependencies.length >= 3) break;
+          }
+          continue;
+        }
+        if (dep.spaceId !== w.spaceId) continue;
         if (dep.status === 'done') continue;
         blockingDependencies.push({
           id: dep.id,
@@ -1669,10 +1710,16 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
   }
   const workBriefCandidates: RankedWorkBriefCandidate[] = [];
 
-  // Roll nested child `needs_you` and `stuck` exceptions directly into Living Brief counts & items
-  // (preserving the exact child `workId` for navigation) so a blocked/waiting child under a pending,
-  // active, or snoozed parent never lets the Brief falsely announce "All clear".
-  const collectNestedExceptions = (subs: readonly FlowWorkItem[]): void => {
+  // Roll nested child `needs_you`, `stuck`, and `review` signals directly into Living Brief counts & items
+  // (preserving the exact child `workId` for navigation) so a blocked, waiting, or review-ready child
+  // under a pending, active, or snoozed parent never lets the Brief or Focus falsely announce "All clear".
+  const isChildNeedsYouUnsnoozed = (sub: FlowWorkItem): boolean => {
+    if (sub.archivedAt != null || sub.status === 'canceled' || sub.status === 'done') return false;
+    if (sub.snoozedUntil !== undefined && sub.snoozedUntil > now) return false;
+    return sub.derivedState === 'needs_you' || sub.needsYouCount > 0 || sub.goalStatus === 'needs_human';
+  };
+
+  const collectNestedWorkSignals = (subs: readonly FlowWorkItem[]): void => {
     for (const sub of subs) {
       if (sub.archivedAt != null || sub.status === 'canceled' || sub.status === 'done') continue;
       const subSnoozed = sub.snoozedUntil !== undefined && sub.snoozedUntil > now;
@@ -1688,6 +1735,11 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
             sub.status === 'blocked' ||
             sub.goalStatus === 'exhausted' ||
             sub.goalStatus === 'paused');
+        const subReview =
+          !subNeedsYou &&
+          !subStuckOrBlocked &&
+          !sub.working &&
+          (sub.derivedState === 'review' || sub.status === 'review');
         if (subNeedsYou) {
           countedDigestIds.add(sub.id);
           blockedWorkCount += 1;
@@ -1712,27 +1764,46 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
             hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
             work: sub,
           });
+        } else if (subReview) {
+          countedDigestIds.add(sub.id);
+          reviewWorkCount += 1;
+          representedWorkIds.add(sub.id);
+          if (sub.verified === true) verifiedWorkCount += 1;
+          workBriefCandidates.push({
+            tier: sub.verified === true ? 2 : 3,
+            hasUnlanded: Boolean(sub.hasUnlandedWorktree),
+            hasProof: sub.proofs.length > 0 || Boolean(sub.proof),
+            work: sub,
+          });
         }
       }
-      if (sub.subItems.length > 0) collectNestedExceptions(sub.subItems);
+      if (sub.subItems.length > 0) collectNestedWorkSignals(sub.subItems);
     }
   };
 
   for (const w of projectedWorkItems) {
     if (w.archivedAt != null || w.status === 'canceled') {
-      if (w.subItems.length > 0) collectNestedExceptions(w.subItems);
+      if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems);
       continue;
     }
     const isSnoozed = w.snoozedUntil !== undefined && w.snoozedUntil > now;
     if (isSnoozed) {
-      if (w.subItems.length > 0) collectNestedExceptions(w.subItems);
+      if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems);
       continue;
     }
 
-    const isNeedsYou =
+    const rawNeedsYou =
       w.derivedState === 'needs_you' ||
       w.needsYouCount > 0 ||
       (w.status !== 'done' && w.goalStatus === 'needs_human');
+    // Avoid double-counting a child approval inherited up the parent's runtime session tree:
+    // when the parent has no direct needs-you of its own and an unsnoozed child owns the approval,
+    // let the exact child own the `needs_you` count and brief item (preserving child workId!).
+    const inheritedChildNeedsYouOnly =
+      rawNeedsYou &&
+      !hasOwnNeedsYouByWorkId.get(w.id) &&
+      w.subItems.some((sub) => isChildNeedsYouUnsnoozed(sub));
+    const isNeedsYou = rawNeedsYou && !inheritedChildNeedsYouOnly;
     const isStuckOrBlocked =
       w.status !== 'done' &&
       (w.stuck === true ||
@@ -1759,6 +1830,9 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
         hasProof: w.proofs.length > 0 || Boolean(w.proof),
         work: w,
       });
+    } else if (inheritedChildNeedsYouOnly) {
+      representedWorkIds.add(w.id);
+      blockedWorkIds.add(w.id);
     } else if (isStuckOrBlocked) {
       countedDigestIds.add(w.id);
       blockedWorkCount += 1;
@@ -1809,7 +1883,7 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
       });
     }
 
-    if (w.subItems.length > 0) collectNestedExceptions(w.subItems);
+    if (w.subItems.length > 0) collectNestedWorkSignals(w.subItems);
   }
 
   workBriefCandidates.sort((a, b) => {
@@ -2218,6 +2292,39 @@ export class FlowSnoozeStore {
       .prepare('SELECT version FROM flow_snoozes WHERE item_id = ?')
       .get(trimmed) as { version?: number } | undefined;
     return row ? Number(row.version ?? 1) : 0;
+  }
+
+  /** Returns the current active snooze entry (`snoozedUntil > 0`) for `itemId`, if any. */
+  getEntry(itemId: string): FlowSnoozeEntry | undefined {
+    const trimmed = itemId.trim();
+    if (!trimmed) return undefined;
+    const row = this.db.sql
+      .prepare('SELECT item_id, revision, snoozed_until, created_at, version FROM flow_snoozes WHERE item_id = ? AND snoozed_until > 0')
+      .get(trimmed) as
+      | { item_id: string; revision: string; snoozed_until: number; created_at: number; version?: number }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      itemId: row.item_id,
+      revision: row.revision,
+      snoozedUntil: row.snoozed_until,
+      createdAt: row.created_at,
+      snoozeVersion: Number(row.version ?? 1),
+    };
+  }
+
+  /** Validates `expectedSnoozeVersion` before mutating a combined work + snooze PATCH. */
+  assertExpectedVersion(itemId: string, expectedSnoozeVersion: unknown): void {
+    const expected = this.parseExpectedVersion(expectedSnoozeVersion);
+    if (expected === undefined) return;
+    const trimmed = itemId.trim();
+    const currentVersion = this.getVersion(trimmed);
+    if (currentVersion !== expected) {
+      throw new DriveError(
+        409,
+        `Snooze version is stale for ${trimmed}: expected ${expected}, current is ${currentVersion}.`,
+      );
+    }
   }
 
   listAll(): FlowSnoozeEntry[] {
