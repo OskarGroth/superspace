@@ -1866,6 +1866,71 @@ export function computeAxDiffSummary(
   return scrubDesktopText(raw, MAX_AX_DIFF_SUMMARY_CHARS);
 }
 
+/**
+ * Distinguishes a genuine AX element list (including a genuinely empty window with `axRevision >= 1`)
+ * from an unavailable/failed/skipped AX observation (`axRevision <= 0` or `ax_*` omittedReason).
+ */
+export function isDesktopAxObservationAvailable(opts: {
+  includeElements?: boolean;
+  fence?: DesktopFrameFence;
+  elements?: readonly DesktopElementRef[];
+  omittedReason?: string;
+}): boolean {
+  if (opts.includeElements === false) return false;
+  if (!opts.elements) return false;
+  if (opts.elements.length > 0) return true;
+  if (opts.fence && opts.fence.axRevision <= 0) return false;
+  if (opts.omittedReason && /\bax_(?:unavailable|observe_failed|failed|denied|timeout|error)\b/i.test(opts.omittedReason)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Builds a concise 1-line `now` state summary for model tool results (Jarhead-style),
+ * eliminating redundant follow-up verification turns without losing element detail.
+ */
+export function buildDesktopNowSummary(
+  appName: string,
+  elements: readonly DesktopElementRef[] | undefined,
+  axDiffSummary?: string,
+  opts?: { axUnavailable?: boolean },
+): string {
+  const safeApp = scrubDesktopText(appName || 'Desktop', 64) || 'Desktop';
+  if (!elements) {
+    const base = opts?.axUnavailable ? `${safeApp} (AX unavailable)` : safeApp;
+    return axDiffSummary ? `${base} | ${axDiffSummary}` : base;
+  }
+  const focused = elements.find((e) => e.focused === true);
+  const focusedPart = focused
+    ? `, focused: #${focused.n} ${scrubDesktopText(focused.name || focused.role, 40)}`
+    : '';
+  const base = `${safeApp} (${elements.length} controls${focusedPart})`;
+  return axDiffSummary ? `${base} | ${axDiffSummary}` : base;
+}
+
+/**
+ * Formats an AX element list as compact single-line records (`<n> <Role> "<name>" at <cx>,<cy>`),
+ * useful for low-latency local models and compact observation budgets.
+ */
+export function formatCompactElementLines(
+  elements: readonly DesktopElementRef[],
+  maxItems = 150,
+): string[] {
+  const cap = Math.max(0, Math.min(elements.length, maxItems));
+  const out: string[] = [];
+  for (let i = 0; i < cap; i++) {
+    const el = elements[i]!;
+    const role = el.role.startsWith('AX') ? el.role.slice(2) : el.role;
+    const name = scrubDesktopText(el.name || '', 60).replace(/"/g, "'");
+    const cx = Math.round(el.x + el.w * 0.5);
+    const cy = Math.round(el.y + el.h * 0.5);
+    const flags = `${el.focused === true ? ' [focused]' : ''}${el.enabled === false ? ' [disabled]' : ''}`;
+    out.push(`${el.n} ${role} "${name}" at ${cx},${cy}${flags}`);
+  }
+  return out;
+}
+
 export type DesktopStoryboardRecordInput = Omit<DesktopStoryboardEntry, 'id'> & { id?: string };
 
 /**
@@ -3368,9 +3433,15 @@ export class DesktopAgentController {
 
     const elements = parseElements(res.elements);
     const includeElements = input.includeElements !== false;
-    const prevElements = includeElements ? this.previousElementsByGrant.get(this.cacheKey(sessionId, scope.id))?.elements : undefined;
-    const axDiffSummary = includeElements ? computeAxDiffSummary(prevElements, elements) : undefined;
-    if (includeElements) {
+    const axAvailable = isDesktopAxObservationAvailable({
+      includeElements,
+      fence: res.fence,
+      elements,
+      omittedReason: res.omittedReason,
+    });
+    const prevElements = axAvailable ? this.previousElementsByGrant.get(this.cacheKey(sessionId, scope.id))?.elements : undefined;
+    const axDiffSummary = axAvailable ? computeAxDiffSummary(prevElements, elements) : undefined;
+    if (axAvailable) {
       this.rememberElementsForDiff(sessionId, scope.id, elements);
     }
     const windowFrame = parseWindowFrame(res.windowFrame);
@@ -3403,20 +3474,32 @@ export class DesktopAgentController {
       posture: scope.posture,
       actionType: 'observe',
       executedCount: 0,
-      elementCount: elements.length,
+      ...(axAvailable ? { elementCount: elements.length } : {}),
       hasScreenshot: images.length > 0,
       imageBytes,
-      summary: `Observed ${scope.appName} (${elements.length} elements)`,
+      summary: axAvailable
+        ? `Observed ${scope.appName} (${elements.length} elements)`
+        : includeElements
+          ? `Observed ${scope.appName} (AX unavailable)`
+          : `Observed ${scope.appName} (screenshot only)`,
       frameId: res.fence.frameId,
       ...(axDiffSummary ? { axDiffSummary } : {}),
       ok: true,
     });
+    const nowSummary = buildDesktopNowSummary(
+      scope.appName,
+      axAvailable ? elements : undefined,
+      axDiffSummary,
+      { axUnavailable: includeElements && !axAvailable },
+    );
     const payload: Record<string, unknown> = {
       ...(!scope.readOnly ? { grantId: scope.id } : { readOnly: true }),
       deviceId: scope.deviceId,
       posture: scope.posture,
       appName: scope.appName,
       ...(scope.delegatedFromSessionId ? { delegatedFromSessionId: scope.delegatedFromSessionId } : {}),
+      now: nowSummary,
+      ...(axDiffSummary ? { axDiffSummary } : {}),
       fence: res.fence,
       ...(windowFrame ? { windowFrame } : {}),
       ...(capturedWidth !== undefined ? { capturedWidth } : {}),
@@ -3428,7 +3511,7 @@ export class DesktopAgentController {
       ...yieldFields,
     };
     return {
-      text: JSON.stringify(payload, null, 2),
+      text: JSON.stringify(payload),
       ...(images.length > 0 ? { images } : {}),
     };
   }
@@ -3539,6 +3622,7 @@ export class DesktopAgentController {
       };
     };
 
+    let lastStepAxDiff: string | undefined;
     // Execute step-by-step with strict per-step cancellation + grant + pointer-lease + acknowledgement checks!
     for (let i = 0; i < actions.length; i++) {
       const step = actions[i]!;
@@ -3856,20 +3940,30 @@ export class DesktopAgentController {
             failureFence = stepResult.fence;
           }
           failureElements = stepResult?.elements ? parseElements(stepResult.elements) : undefined;
-          if (failureElements) {
+          const failureAxAvailable = isDesktopAxObservationAvailable({
+            includeElements: failureElements !== undefined,
+            fence: failureFence,
+            elements: failureElements,
+          });
+          if (failureElements && failureAxAvailable) {
             failureAxDiff = computeAxDiffSummary(
               this.previousElementsByGrant.get(this.cacheKey(sessionId, grant.id))?.elements,
               failureElements,
             );
             this.rememberElementsForDiff(sessionId, grant.id, failureElements);
           }
-          if (failureFence && failureElements) {
-            this.cacheObservedElements(sessionId, grant.id, failureFence.frameId, failureElements);
+          if (failureFence) {
+            this.cacheObservedElements(sessionId, grant.id, failureFence.frameId, failureElements ?? []);
           }
           const imgs = stepResult?.image ? sanitizeToolAnswerImages([stepResult.image]) : [];
           if (imgs.length > 0) failureImages = imgs;
         }
 
+        const failureAxAvailableForStoryboard = isDesktopAxObservationAvailable({
+          includeElements: failureElements !== undefined,
+          fence: failureFence,
+          elements: failureElements,
+        });
         this.storyboard.record({
           sessionId,
           grantId: grant.id,
@@ -3883,7 +3977,7 @@ export class DesktopAgentController {
           actionType: step.type,
           ...(stepMeta.operation ? { operation: stepMeta.operation } : {}),
           executedCount: 0,
-          ...(failureElements ? { elementCount: failureElements.length } : {}),
+          ...(failureElements && failureAxAvailableForStoryboard ? { elementCount: failureElements.length } : {}),
           hasScreenshot: Boolean(failureImages && failureImages.length > 0),
           imageBytes: approxImageBytes(failureImages?.[0]),
           summary: storyboardSummaryForAction(step),
@@ -3932,12 +4026,20 @@ export class DesktopAgentController {
         }
         if (stepResult.elements) {
           const parsedStepElements = parseElements(stepResult.elements);
-          stepElementCount = parsedStepElements.length;
-          stepAxDiff = computeAxDiffSummary(
-            this.previousElementsByGrant.get(this.cacheKey(sessionId, grant.id))?.elements,
-            parsedStepElements,
-          );
-          this.rememberElementsForDiff(sessionId, grant.id, parsedStepElements);
+          const stepAxAvailable = isDesktopAxObservationAvailable({
+            includeElements: true,
+            fence: stepResult.fence,
+            elements: parsedStepElements,
+          });
+          if (stepAxAvailable) {
+            stepElementCount = parsedStepElements.length;
+            stepAxDiff = computeAxDiffSummary(
+              this.previousElementsByGrant.get(this.cacheKey(sessionId, grant.id))?.elements,
+              parsedStepElements,
+            );
+            if (stepAxDiff) lastStepAxDiff = stepAxDiff;
+            this.rememberElementsForDiff(sessionId, grant.id, parsedStepElements);
+          }
         }
         if (stepResult.image) {
           const imgs = sanitizeToolAnswerImages([stepResult.image]);
@@ -3996,8 +4098,11 @@ export class DesktopAgentController {
     }
 
     const elements = lastResult?.elements ? parseElements(lastResult.elements) : undefined;
-    if (lastResult?.fence && elements) {
-      this.cacheObservedElements(sessionId, grant.id, lastResult.fence.frameId, elements);
+    // Always advance the current valid frame cache when a fresh post-action fence arrives (including
+    // screenshot-only fallback frames where `elements` was omitted), keeping the historical AX diff
+    // baseline (`previousElementsByGrant`) strictly separate from current frame validity!
+    if (lastResult?.fence) {
+      this.cacheObservedElements(sessionId, grant.id, lastResult.fence.frameId, elements ?? []);
     }
     if (lastResult?.fence) {
       const postNow = this.nowFn();
@@ -4011,6 +4116,24 @@ export class DesktopAgentController {
     const images = lastResult?.image ? sanitizeToolAnswerImages([lastResult.image]) : [];
     const stoppedEarlyByYield =
       lastYieldFields.physicalYielded === true && completedSummaries.length < actions.length;
+    const postAxAvailable = isDesktopAxObservationAvailable({
+      includeElements: elements !== undefined,
+      fence: lastResult?.fence,
+      elements,
+    });
+    // Native screenshot-only fallback (`DesktopActionExecutor`) emits a fence with `axRevision: 0`
+    // and omits `elements` (or supplies `elements: []`). Surface `(AX unavailable)` consistently
+    // for BOTH native fallback shapes, while keeping genuine empty AX (`axRevision >= 1, elements: []`)
+    // as `(0 controls)`.
+    const postAxUnavailable =
+      !postAxAvailable &&
+      (elements !== undefined || (lastResult?.fence !== undefined && lastResult.fence.axRevision <= 0));
+    const postNowSummary = buildDesktopNowSummary(
+      grant.appName,
+      postAxAvailable ? elements : undefined,
+      postAxAvailable ? lastStepAxDiff : undefined,
+      { axUnavailable: postAxUnavailable },
+    );
     const payload: Record<string, unknown> = {
       ok: !stoppedEarlyByYield,
       grantId: grant.id,
@@ -4018,6 +4141,8 @@ export class DesktopAgentController {
       posture: effectivePosture,
       appName: grant.appName,
       ...(grant.delegatedFromSessionId ? { delegatedFromSessionId: grant.delegatedFromSessionId } : {}),
+      now: postNowSummary,
+      ...(lastStepAxDiff ? { axDiffSummary: lastStepAxDiff } : {}),
       executedCount: completedSummaries.length,
       completedSummaries,
       summaries: completedSummaries,
@@ -4039,7 +4164,7 @@ export class DesktopAgentController {
       ...lastYieldFields,
     };
     return {
-      text: JSON.stringify(payload, null, 2),
+      text: JSON.stringify(payload),
       ...(stoppedEarlyByYield ? { error: true } : {}),
       ...(images.length > 0 ? { images } : {}),
     };

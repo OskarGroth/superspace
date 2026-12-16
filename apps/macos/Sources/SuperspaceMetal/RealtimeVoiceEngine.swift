@@ -64,7 +64,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         set { withLock { _onWakeTriggered = newValue } }
     }
 
-    var onCommitTranscript: ((String, Bool) -> Void)? {
+    var onCommitTranscript: ((String, Bool, Bool) -> Void)? {
         get { withLock { _onCommitTranscript } }
         set { withLock { _onCommitTranscript = newValue } }
     }
@@ -181,7 +181,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
     private var _onLiveTranscript: ((String, String) -> Void)?
     private var _onStatusChange: ((String?) -> Void)?
     private var _onWakeTriggered: ((String) -> Void)?
-    private var _onCommitTranscript: ((String, Bool) -> Void)?
+    private var _onCommitTranscript: ((String, Bool, Bool) -> Void)?
     private var _onVoiceBargeIn: (() -> Void)?
     private var _onAcousticSoftDuckChanged: ((Bool) -> Void)?
     private var _onCaptureReady: (() -> Void)?
@@ -606,7 +606,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         emitLiveTranscript("", "")
         guard !text.isEmpty else { return }
         let isCancel = WakePhraseMatcher.isCancelPhrase(text)
-        emitCommitTranscript(text, autoSendEligible: !isCancel)
+        emitCommitTranscript(text, autoSendEligible: !isCancel, originatedInVoiceMode: true)
     }
 
     /// Finalizes active streaming with a 0.6s safety timeout, plays `.stop` chime, restores output
@@ -673,6 +673,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             struct FinalizedCommit {
                 let text: String
                 let autoSendEligible: Bool
+                let originatedInVoiceMode: Bool
                 let shouldResumeStandby: Bool
                 let phrase: String
                 let vocab: [String]
@@ -715,9 +716,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                 self._transcriberRecoveryAttemptedForSession = false
                 self.resetTranscriptTrackingLocked()
 
+                let wasVoiceMode = self._continuousMode
                 return FinalizedCommit(
                     text: combined,
                     autoSendEligible: !isCancel,
+                    originatedInVoiceMode: wasVoiceMode,
                     shouldResumeStandby: resume,
                     phrase: self._standbyPhrase,
                     vocab: self._standbyVocabulary,
@@ -731,7 +734,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
 
             self.emitLiveTranscript("", "")
             self.emitModeChange(.idle)
-            self.emitCommitTranscript(result.text, autoSendEligible: result.autoSendEligible)
+            self.emitCommitTranscript(
+                result.text,
+                autoSendEligible: result.autoSendEligible,
+                originatedInVoiceMode: result.originatedInVoiceMode
+            )
 
             if let restart = result.pendingRestart {
                 _ = self.startStreaming(
@@ -1479,7 +1486,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
             emitLiveTranscript("", "")
             if !pendingText.isEmpty {
                 let isCancel = WakePhraseMatcher.isCancelPhrase(pendingText)
-                emitCommitTranscript(pendingText, autoSendEligible: !isCancel)
+                emitCommitTranscript(pendingText, autoSendEligible: !isCancel, originatedInVoiceMode: continuous)
             }
             emitStatusChange("Connecting…")
             launchSession(
@@ -2423,7 +2430,7 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
                     self.emitLiveTranscript("", "")
                     if !pendingText.isEmpty {
                         let isCancel = WakePhraseMatcher.isCancelPhrase(pendingText)
-                        self.emitCommitTranscript(pendingText, autoSendEligible: !isCancel)
+                        self.emitCommitTranscript(pendingText, autoSendEligible: !isCancel, originatedInVoiceMode: true)
                     }
                     self.emitStatusChange("Connecting…")
                     self.launchSession(
@@ -2802,11 +2809,11 @@ final class RealtimeVoiceEngine: @unchecked Sendable {
         }
     }
 
-    private func emitCommitTranscript(_ text: String, autoSendEligible: Bool) {
+    private func emitCommitTranscript(_ text: String, autoSendEligible: Bool, originatedInVoiceMode: Bool) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let cb = self.withLock { self._onCommitTranscript }
-            cb?(text, autoSendEligible)
+            cb?(text, autoSendEligible, originatedInVoiceMode)
         }
     }
 

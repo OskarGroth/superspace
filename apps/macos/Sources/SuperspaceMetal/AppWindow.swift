@@ -126,6 +126,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var voiceModePendingSend: (gen: UInt64, sessionId: String, text: String)? = nil
     private var voiceModeUtteranceSessionId: String? = nil
     private var legacyVoiceCaptureSessionId: String? = nil
+    private var legacyVoiceCaptureWasVoiceMode: Bool = false
     private var legacyVoiceTranscribing: Bool = false
     private var voiceModeTurnInterrupted: Bool = false
     private var voiceModeLastPromptWasShowcase: Bool = false
@@ -149,6 +150,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private let spaceSurfaceController = SpaceSurfaceController()
     private let multitouchGesture = MultitouchSpaceGestureController()
     private let desktopInterruptGuard = DesktopInterruptGuard()
+    private let desktopLocalMotor = DesktopLocalMotorClient()
+    private let desktopLocalMotorContextGate = DesktopLocalMotorContextGate()
+    private var desktopLocalMotorTask: Task<Void, Never>? = nil
+    private var desktopLocalMotorActiveContext: DesktopLocalMotorUtteranceContext? = nil
+    private var desktopLocalMotorGen: UInt64 = 0
     private let desktopCalloutOverlay = DesktopCalloutOverlayWindow()
     private let desktopAriCursor = DesktopAriCursorWindow()
     private let desktopInkOverlay = DesktopInkOverlayWindow()
@@ -687,6 +693,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.desktopGrantEmergencyEpoch &+= 1
             self.desktopGrantSyncGeneration &+= 1
             self.state.clearDesktopGrantState()
+            self.cancelLocalMotorTask()
             self.desktopInterruptGuard.setHasAnyActiveGrant(false)
             self.desktopBridgeClient?.executor.setHasActiveDesktopGrant(false)
             self.syncDesktopGrantStatusTimer()
@@ -717,6 +724,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.desktopGrantEmergencyEpoch &+= 1
             self.desktopGrantSyncGeneration &+= 1
             self.state.clearDesktopGrantState()
+            self.cancelLocalMotorTask()
             self.desktopInterruptGuard.setHasAnyActiveGrant(false)
             self.desktopBridgeClient?.executor.setHasActiveDesktopGrant(false)
             self.lastSyncedDesktopGrantSessionId = nil
@@ -1246,6 +1254,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     self.desktopInterruptGuard.triggerEmergencyStop(reason: "voice_reflex_stop")
                     self.state.composerStatusNote = "Desktop control stopped"
                     self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
+                } else if self.state.voiceModeActive,
+                          self.state.desktopControlActive,
+                          !combined.isEmpty,
+                          self.desktopLocalMotor.isEnabled,
+                          let bridge = self.desktopBridgeClient {
+                    // Stardive-style idle speculative `Glance`: pre-warm frontmost AX tree on first partial word (Voice Mode only).
+                    self.desktopLocalMotor.triggerSpeculativeGlanceIfIdle(
+                        inspector: bridge.inspector,
+                        deviceId: bridge.deviceId
+                    )
                 }
             }
             self.state.markDirty()
@@ -1295,9 +1313,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
-        realtimeVoice.onCommitTranscript = { [weak self] text, autoSendEligible in
+        realtimeVoice.onCommitTranscript = { [weak self] text, autoSendEligible, originatedInVoiceMode in
             guard let self else { return }
-            self.handleRealtimeVoiceCommit(text: text, autoSendEligible: autoSendEligible)
+            self.handleRealtimeVoiceCommit(
+                text: text,
+                autoSendEligible: autoSendEligible,
+                originatedInVoiceMode: originatedInVoiceMode
+            )
         }
         realtimeVoice.onVoiceBargeIn = { [weak self] in
             guard let self else { return }
@@ -2176,6 +2198,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         voiceModeAutoResumeWorkItem = nil
         voiceModeFallbackSpeakWorkItem?.cancel()
         voiceModeFallbackSpeakWorkItem = nil
+        cancelLocalMotorTask()
         voiceModeUtteranceSessionId = state.activeSessionId
         voiceModeDecisionTargetAtSpeechStart = state.lastVoiceModeVisibleDecisionTarget
         if let sid = state.activeSessionId, let pending = state.pendingRequests.first {
@@ -2248,7 +2271,33 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
     }
 
+    private func syncLocalMotorContextGate() {
+        desktopLocalMotorContextGate.update(
+            generation: desktopLocalMotorGen,
+            activeSessionId: state.activeSessionId,
+            voiceModeActive: state.voiceModeActive,
+            voiceModeActionGen: voiceModeActionGen,
+            desktopControlActive: state.desktopControlActive,
+            pendingRequestCount: state.pendingRequests.count + state.livePendingCount
+        )
+        if let activeCtx = desktopLocalMotorActiveContext,
+           !desktopLocalMotorContextGate.isCurrent(activeCtx) {
+            desktopLocalMotorTask?.cancel()
+            desktopLocalMotorTask = nil
+            desktopLocalMotorActiveContext = nil
+        }
+    }
+
+    private func cancelLocalMotorTask() {
+        desktopLocalMotorGen &+= 1
+        desktopLocalMotorTask?.cancel()
+        desktopLocalMotorTask = nil
+        desktopLocalMotorActiveContext = nil
+        syncLocalMotorContextGate()
+    }
+
     private func cancelVoiceModeTimers() {
+        cancelLocalMotorTask()
         voiceModeAutoResumeWorkItem?.cancel()
         voiceModeAutoResumeWorkItem = nil
         voiceModeFallbackSpeakWorkItem?.cancel()
@@ -4446,6 +4495,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     func requestRender() {
         let wake = { [weak self] in
             guard let self else { return }
+            self.syncLocalMotorContextGate()
             guard let link = self.displayLink else {
                 if self.window != nil {
                     self.startDisplayLink()
@@ -6790,7 +6840,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return true
 
         case .scroll(let deltaY):
-            guard state.desktopControlActive else { return false }
+            // Non-emergency reflexes run ONLY in dedicated Voice Mode so ordinary composer dictation
+            // ("um scroll down") is never hijacked from the text composer!
+            guard state.voiceModeActive && state.desktopControlActive else { return false }
             guard !DesktopAXInspector.isSecureEventInputActive() else { return false }
             guard let cursorPt = CGEvent(source: nil)?.location else { return false }
             let imm = currentDesktopSelfImmunitySnapshot()
@@ -6830,7 +6882,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return true
 
         case .openApp(let name):
-            guard state.desktopControlActive else { return false }
+            // Non-emergency reflexes run ONLY in dedicated Voice Mode so ordinary composer dictation is preserved.
+            guard state.voiceModeActive && state.desktopControlActive else { return false }
             guard !DesktopAXInspector.isSecureEventInputActive() else { return false }
             guard !DesktopTargetDenylist.isDenied(bundleId: nil, appName: name) else {
                 return false
@@ -6882,10 +6935,33 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
     }
 
-    private func handleRealtimeVoiceCommit(text: String, autoSendEligible: Bool) {
+    private func retireQueuedVoiceModeFrontierSend() {
+        voiceModeActionGen &+= 1
+        voiceModeFallbackSpeakWorkItem?.cancel()
+        voiceModeFallbackSpeakWorkItem = nil
+        voiceModePendingSendWorkItem?.cancel()
+        voiceModePendingSendWorkItem = nil
+        voiceModePendingSend = nil
+        state.voiceModePendingPromptCaption = nil
+        voiceOutput.stop(fadeMs: 20)
+        state.voiceModeLastSpokenText = nil
+        voiceModeMinBriefCreatedAtMs = Date().timeIntervalSince1970 * 1000.0
+        syncLocalMotorContextGate()
+    }
+
+    private func handleRealtimeVoiceCommit(text: String, autoSendEligible: Bool, originatedInVoiceMode: Bool) {
         state.voiceLiveFinalText = ""
         state.voiceLiveVolatileText = ""
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strict capture-origin isolation: a realtime or legacy composer dictation that started
+        // outside Voice Mode MUST NEVER cross into Voice Mode / desktop routing if Voice Mode was
+        // entered mid-commit, and vice versa!
+        if originatedInVoiceMode != state.voiceModeActive {
+            state.markDirty()
+            requestRender()
+            return
+        }
 
         if trimmed.isEmpty {
             if state.voiceModeActive {
@@ -6903,10 +6979,17 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return
         }
 
-        // Phase 3 <30ms local Swift desktop reflexes (zero LLM round-trip)
+        // Phase 3 <30ms local Swift desktop reflexes (zero LLM round-trip).
+        // When handled in Voice Mode, immediately retire any older queued frontier prompt so a
+        // replacement local reflex (`scroll down` / `open Safari` / `stop`) never lets the old
+        // prompt flush when the previous turn settles!
         if handleDesktopLocalReflexIfMatched(trimmed) {
-            if state.voiceModeActive && !state.voiceModeMuted && realtimeVoice.mode != .streaming {
-                scheduleVoiceModeAutoResume(delay: 0.25)
+            if state.voiceModeActive {
+                retireQueuedVoiceModeFrontierSend()
+                cancelLocalMotorTask()
+                if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
+                    scheduleVoiceModeAutoResume(delay: 0.25)
+                }
             }
             state.markDirty()
             requestRender()
@@ -7060,6 +7143,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         if WakePhraseMatcher.isCancelPhrase(trimmed) {
+            cancelLocalMotorTask()
             state.composerStatusNote = "Cancelled"
             state.composerStatusExpiry = state.elapsedTime + 2.5
             if state.voiceModeActive {
@@ -7083,6 +7167,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         // Dedicated Voice Mode path: never silently dump speech into the hidden chat composer!
+        // Ordinary push-to-talk composer dictation (`!state.voiceModeActive`) bypasses the
+        // local desktop motor completely and continues straight to the composer contract below.
         if state.voiceModeActive {
             guard state.pendingRequests.isEmpty && state.livePendingCount == 0 else {
                 state.composerStatusNote = "Resolve the pending request first"
@@ -7109,67 +7195,94 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
             }
 
-            voiceModeActionGen &+= 1
-            let sendGen = voiceModeActionGen
-            voiceModeFallbackSpeakWorkItem?.cancel()
-            voiceModeFallbackSpeakWorkItem = nil
-            voiceModePendingSendWorkItem?.cancel()
-            voiceModePendingSendWorkItem = nil
-            voiceOutput.stop(fadeMs: 20)
-            state.voiceModeLastSpokenText = nil
-            voiceModeMinBriefCreatedAtMs = Date().timeIntervalSince1970 * 1000.0
+            // Establish replacement ownership immediately at Voice Mode utterance commit so ANY
+            // older queued frontier prompt (`voiceModePendingSend`) is retired even if the local
+            // fast motor handles this utterance without ever reaching the frontier!
+            retireQueuedVoiceModeFrontierSend()
 
-            let needsInterrupt = (
-                state.livePhase == "working"
-                    || state.livePhase == "starting"
-                    || voiceModeInterruptSessionId == targetSid
-                    || voiceModeInterruptPendingSettlementSessionId == targetSid
-            )
-            if needsInterrupt {
-                voiceModePendingSend = (gen: sendGen, sessionId: targetSid, text: trimmed)
-                state.voiceModePendingPromptCaption = trimmed
-                if state.presentationMode == .osPlane && !state.isSummonedTarget {
-                    state.ambientDialogueOpen = true
-                    state.skyCardsVisible = true
-                    state.skyCardsSpring.animate(to: 1.0)
-                    state.syncAmbientPillSpring()
-                }
-                interruptOngoingVoiceModeTurn(sessionId: targetSid) { [weak self] ok in
-                    guard let self,
-                          self.voiceModeActionGen == sendGen,
-                          self.voiceModePendingSend?.gen == sendGen else { return }
-                    guard ok else {
-                        self.voiceModePendingSend = nil
-                        self.state.voiceModePendingPromptCaption = nil
-                        self.state.composerStatusNote = "Could not interrupt previous turn"
-                        self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
-                        self.state.markDirty()
-                        self.requestRender()
-                        return
-                    }
-                    // If host already settled to idle before this callback, flush immediately;
-                    // otherwise wait briefly for SSE idle settlement (with a 0.45s safety cap).
-                    if self.state.livePhase == "idle" {
-                        self.flushPendingVoiceModeSendIfMatching(expectedGen: sendGen)
-                    } else {
-                        let fallbackWork = DispatchWorkItem { [weak self] in
-                            self?.flushPendingVoiceModeSendIfMatching(expectedGen: sendGen)
+            if state.desktopControlActive,
+               desktopLocalMotor.isEnabled,
+               let bridge = desktopBridgeClient {
+                cancelLocalMotorTask()
+                let utteranceCtx = DesktopLocalMotorUtteranceContext(
+                    generation: desktopLocalMotorGen,
+                    sessionId: targetSid,
+                    voiceModeActive: true,
+                    voiceModeActionGen: voiceModeActionGen,
+                    desktopControlActive: state.desktopControlActive,
+                    utterance: trimmed
+                )
+                desktopLocalMotorActiveContext = utteranceCtx
+                syncLocalMotorContextGate()
+                let contextGate = desktopLocalMotorContextGate
+                let imm = currentDesktopSelfImmunitySnapshot()
+                let inspector = bridge.inspector
+                let executor = bridge.executor
+                let deviceId = bridge.deviceId
+                let motor = desktopLocalMotor
+                desktopLocalMotorTask = Task { [weak self] in
+                    let outcome = await motor.routeAndExecute(
+                        utterance: trimmed,
+                        inspector: inspector,
+                        executor: executor,
+                        deviceId: deviceId,
+                        selfImmunity: imm,
+                        isContextStillCurrent: {
+                            contextGate.isCurrent(utteranceCtx)
                         }
-                        self.voiceModePendingSendWorkItem = fallbackWork
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: fallbackWork)
+                    )
+                    guard !Task.isCancelled else { return }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.syncLocalMotorContextGate()
+                        guard utteranceCtx.isStillCurrent(
+                            currentGeneration: self.desktopLocalMotorGen,
+                            currentSessionId: self.state.activeSessionId,
+                            currentVoiceModeActive: self.state.voiceModeActive,
+                            currentVoiceModeActionGen: self.voiceModeActionGen,
+                            currentDesktopControlActive: self.state.desktopControlActive,
+                            pendingRequestCount: self.state.pendingRequests.count + self.state.livePendingCount
+                        ) else {
+                            return
+                        }
+                        self.desktopLocalMotorTask = nil
+                        self.desktopLocalMotorActiveContext = nil
+                        switch outcome {
+                        case .executed(let summary, let elapsedMs):
+                            self.state.composerStatusNote = "\(summary) (\(Int(elapsedMs.rounded())) ms)"
+                            self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
+                            if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
+                                self.scheduleVoiceModeAutoResume(delay: 0.25)
+                            }
+                            self.state.markDirty()
+                            self.requestRender()
+                        case .partialExecuted(let summary, let remainingNote, let elapsedMs):
+                            self.state.composerStatusNote = "Partial: \(summary) — \(remainingNote) (\(Int(elapsedMs.rounded())) ms)"
+                            self.state.composerStatusExpiry = self.state.elapsedTime + 3.4
+                            if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
+                                self.scheduleVoiceModeAutoResume(delay: 0.25)
+                            }
+                            self.state.markDirty()
+                            self.requestRender()
+                        case .abstainedNone:
+                            if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
+                                self.scheduleVoiceModeAutoResume(delay: 0.20)
+                            }
+                            self.state.markDirty()
+                            self.requestRender()
+                        case .requiresApproval(let reason):
+                            self.state.composerStatusNote = "Confirm required: \(reason)"
+                            self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
+                            self.dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: utteranceCtx.sessionId)
+                        case .handoffToFrontier:
+                            self.dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: utteranceCtx.sessionId)
+                        }
                     }
                 }
-            } else {
-                voiceModePendingSend = nil
-                state.voiceModePendingPromptCaption = nil
-                submitVoiceModePrompt(trimmed, targetSessionId: targetSid)
+                return
             }
 
-            if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
-                scheduleVoiceModeAutoResume(delay: 0.20)
-            }
-            state.markDirty()
-            requestRender()
+            dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: targetSid)
             return
         }
 
@@ -7218,6 +7331,68 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
     }
 
+    private func dispatchVoiceModeFrontierUtterance(_ trimmed: String, targetSessionId targetSid: String) {
+        voiceModeActionGen &+= 1
+        let sendGen = voiceModeActionGen
+        voiceModeFallbackSpeakWorkItem?.cancel()
+        voiceModeFallbackSpeakWorkItem = nil
+        voiceModePendingSendWorkItem?.cancel()
+        voiceModePendingSendWorkItem = nil
+        voiceOutput.stop(fadeMs: 20)
+        state.voiceModeLastSpokenText = nil
+        voiceModeMinBriefCreatedAtMs = Date().timeIntervalSince1970 * 1000.0
+
+        let needsInterrupt = (
+            state.livePhase == "working"
+                || state.livePhase == "starting"
+                || voiceModeInterruptSessionId == targetSid
+                || voiceModeInterruptPendingSettlementSessionId == targetSid
+        )
+        if needsInterrupt {
+            voiceModePendingSend = (gen: sendGen, sessionId: targetSid, text: trimmed)
+            state.voiceModePendingPromptCaption = trimmed
+            if state.presentationMode == .osPlane && !state.isSummonedTarget {
+                state.ambientDialogueOpen = true
+                state.skyCardsVisible = true
+                state.skyCardsSpring.animate(to: 1.0)
+                state.syncAmbientPillSpring()
+            }
+            interruptOngoingVoiceModeTurn(sessionId: targetSid) { [weak self] ok in
+                guard let self,
+                      self.voiceModeActionGen == sendGen,
+                      self.voiceModePendingSend?.gen == sendGen else { return }
+                guard ok else {
+                    self.voiceModePendingSend = nil
+                    self.state.voiceModePendingPromptCaption = nil
+                    self.state.composerStatusNote = "Could not interrupt previous turn"
+                    self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
+                    self.state.markDirty()
+                    self.requestRender()
+                    return
+                }
+                if self.state.livePhase == "idle" {
+                    self.flushPendingVoiceModeSendIfMatching(expectedGen: sendGen)
+                } else {
+                    let fallbackWork = DispatchWorkItem { [weak self] in
+                        self?.flushPendingVoiceModeSendIfMatching(expectedGen: sendGen)
+                    }
+                    self.voiceModePendingSendWorkItem = fallbackWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: fallbackWork)
+                }
+            }
+        } else {
+            voiceModePendingSend = nil
+            state.voiceModePendingPromptCaption = nil
+            submitVoiceModePrompt(trimmed, targetSessionId: targetSid)
+        }
+
+        if !state.voiceModeMuted && realtimeVoice.mode != .streaming {
+            scheduleVoiceModeAutoResume(delay: 0.20)
+        }
+        state.markDirty()
+        requestRender()
+    }
+
     private func toggleVoiceDictation() {
         if realtimeVoice.mode == .streaming {
             realtimeVoice.stopAndCommit()
@@ -7245,11 +7420,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let hint = state.activeSession?.title
         let wasRecording = voiceRecorder.isRecording
         if !wasRecording {
-            // Starting a fresh legacy capture: bind session & approval card identity now so mid-upload switches never misroute!
+            // Starting a fresh legacy capture: bind session, capture mode & approval card identity now so
+            // mid-upload switches never misroute a composer recording into Voice Mode!
             if state.voiceModeActive && voiceOutput.isSpeaking {
                 return
             }
             legacyVoiceCaptureSessionId = state.activeSessionId
+            legacyVoiceCaptureWasVoiceMode = state.voiceModeActive
             if state.voiceModeActive, let sid = state.activeSessionId, let pending = state.pendingRequests.first {
                 voiceModeApprovalTarget = (sessionId: sid, requestId: pending.requestId, revision: pending.revision)
             } else {
@@ -7259,6 +7436,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             legacyVoiceTranscribing = true
         }
         let capturedSessionId = legacyVoiceCaptureSessionId
+        let capturedWasVoiceMode = legacyVoiceCaptureWasVoiceMode
         voiceRecorder.toggleRecording(
             baseURL: apiClient.baseURL,
             keyProvider: { [weak apiClient] in apiClient?.currentVerifiedSecret() },
@@ -7270,7 +7448,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 switch result {
                 case .success(let text):
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if self.state.voiceModeActive {
+                    if capturedWasVoiceMode {
+                        guard self.state.voiceModeActive else { return }
                         if let captured = capturedSessionId,
                            let current = self.state.activeSessionId,
                            captured != current {
@@ -7280,9 +7459,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                             return
                         }
                         self.voiceModeUtteranceSessionId = capturedSessionId ?? self.state.activeSessionId
-                        self.handleRealtimeVoiceCommit(text: trimmed, autoSendEligible: true)
+                        self.handleRealtimeVoiceCommit(text: trimmed, autoSendEligible: true, originatedInVoiceMode: true)
                         return
                     }
+                    // Recording originated in ordinary composer dictation mode — never reinterpret as Voice Mode!
+                    guard !self.state.voiceModeActive else { return }
                     guard !trimmed.isEmpty else {
                         self.state.composerStatusNote = "No speech detected"
                         self.state.composerStatusExpiry = self.state.elapsedTime + 3.0

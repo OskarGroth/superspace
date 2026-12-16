@@ -1082,6 +1082,24 @@ public enum DesktopPeriodSubstitutionGuard {
                 currentUTF16 = 0
             }
 
+            if chUTF16 > maxChunkUTF16Units {
+                // Single oversized extended grapheme cluster (e.g. long combining-mark sequence):
+                // split along atomic Unicode.Scalar boundaries so every chunk stays <= 16 UTF-16
+                // units and NEVER splits a UTF-16 surrogate pair!
+                for scalar in ch.unicodeScalars {
+                    let scalarUTF16 = scalar.utf16.count
+                    if currentUTF16 > 0 && currentUTF16 + scalarUTF16 > maxChunkUTF16Units {
+                        chunks.append(current)
+                        current = ""
+                        currentUTF16 = 0
+                    }
+                    current.unicodeScalars.append(scalar)
+                    currentUTF16 += scalarUTF16
+                }
+                previousWasSpace = false
+                continue
+            }
+
             current.append(ch)
             currentUTF16 += chUTF16
             previousWasSpace = isSpace

@@ -844,15 +844,24 @@ public enum DesktopLocalReflexMatcher {
 
         let words = stripped.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard !words.isEmpty else { return nil }
-        let normalized = words.map { $0.lowercased() }.joined(separator: " ")
+        let rawNormalized = words.map { $0.lowercased() }.joined(separator: " ")
 
-        if emergencyStopPhrases.contains(normalized) {
+        // Stardive-style filler + immediate-stutter normalization for unambiguous stop/scroll reflexes
+        // ("please stop", "stop stop stop", "um scroll down") without altering app names!
+        let fillerWords: Set<String> = ["please", "ok", "okay", "now", "just", "um", "uh"]
+        var dedupedWords: [String] = []
+        for w in words.map({ $0.lowercased() }) where !fillerWords.contains(w) && w != dedupedWords.last {
+            dedupedWords.append(w)
+        }
+        let cleanedNormalized = dedupedWords.joined(separator: " ")
+
+        if emergencyStopPhrases.contains(rawNormalized) || emergencyStopPhrases.contains(cleanedNormalized) {
             return .emergencyStop
         }
-        if scrollDownPhrases.contains(normalized) {
+        if scrollDownPhrases.contains(rawNormalized) || scrollDownPhrases.contains(cleanedNormalized) {
             return .scroll(deltaY: -defaultScrollDeltaY)
         }
-        if scrollUpPhrases.contains(normalized) {
+        if scrollUpPhrases.contains(rawNormalized) || scrollUpPhrases.contains(cleanedNormalized) {
             return .scroll(deltaY: defaultScrollDeltaY)
         }
 
