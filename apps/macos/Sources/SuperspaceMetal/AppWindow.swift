@@ -2156,8 +2156,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let pilotTerms = [
             "Safari", "Finder", "Chrome", "Google Chrome", "Calculator", "Activity Monitor",
             "Terminal", "Notes", "Mail", "Calendar", "Slack", "Spotify", "Linear", "Cursor", "Ghostty",
+            "Backdrop", "Signal", "Library",
             "First tab", "Second tab", "Third tab", "Fourth tab", "Fifth tab", "Last tab",
             "Next tab", "Previous tab", "New tab", "Close tab", "Reload page",
+            "First item", "Second item", "Third item", "Select",
+            "Type", "Write", "Enter", "Return", "Press enter", "Escape", "Tab", "Backspace",
             "Cursor to center", "Center cursor", "Volume up", "Volume down", "Mute",
             "Brightness up", "Brightness down", "Scroll down", "Scroll up", "Zoom in", "Zoom out",
             "Settings", "Preferences", "Minimize", "Hide", "Full screen", "Close window", "New window",

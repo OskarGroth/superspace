@@ -219,6 +219,7 @@ public enum DesktopElementOrdering {
         "AXRow",
         "AXCell",
         "AXOutlineRow",
+        "AXLayoutItem",
         "AXToolbarButton",
         "AXColorWell",
         "AXDateField",

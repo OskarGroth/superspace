@@ -522,6 +522,10 @@ final class DesktopFastCUClient: @unchecked Sendable {
 
         guard !cand.takesFreeText else { return }
         guard cand.tier != .final else { return }
+        if cand.kind == .app && !DesktopAppFastPath.utteranceMentionsApp(utterance: remainingText, appName: cand.title) {
+            Self.logPilot("mid_app_mismatch words=\(remainingText) rejected=\(cand.id)")
+            return
+        }
         guard isStillArmed(), !DesktopAXInspector.isSecureEventInputActive() else { return }
 
         let execResult = await executeCandidate(
@@ -668,6 +672,50 @@ final class DesktopFastCUClient: @unchecked Sendable {
             return .abstainedNone
         }
 
+        // Rule 0.5 (0 ms at commit): Direct explicit dictation ("Type, why don't you love me?" / "Write, ...")
+        // Bypasses Valen ambiguity on question marks/clauses while enforcing all executor keyboard safety checks!
+        if let directText = DesktopRouteSlotExtractor.extractDirectDictation(utterance: remainingText) {
+            if let front = await MainActor.run(body: { DesktopAXInspector.resolveFrontmostApplication() }),
+               !DesktopTargetDenylist.isDenied(bundleId: front.bundleId, appName: front.appName),
+               front.pid != ProcessInfo.processInfo.processIdentifier {
+                executor.clearStalePhysicalYieldFlag()
+                let typedResult: ExecResult
+                do {
+                    typedResult = try await executor.runSerializedLocalMotor(
+                        requireAllowDesktopMode: false,
+                        isStillCurrent: isContextStillCurrent
+                    ) { ctx in
+                        do {
+                            try await executor.assertLocalMotorTargetSafe(expectedPid: front.pid, forKeyboard: true)
+                        } catch {
+                            return .failed("target_unsafe:\(error.localizedDescription)")
+                        }
+                        let typed = await executor.postTaggedTypingSequenceForLocalMotor(
+                            directText,
+                            expectedPid: front.pid,
+                            magicTag: ctx.syntheticTag,
+                            isStillPermitted: ctx.isStillPermitted
+                        )
+                        if case .completed = typed {
+                            return .executed("Typed \"\(directText.prefix(32))\"")
+                        }
+                        return .failed("type_failed")
+                    }
+                } catch {
+                    typedResult = .failed("blocked:\(error.localizedDescription)")
+                }
+
+                if case .executed(let summary) = typedResult {
+                    let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                    invalidateScreenCache()
+                    combinedSummaries.append(summary)
+                    lock.withLock { lastCommittedExec = (normCommit, ProcessInfo.processInfo.systemUptime) }
+                    Self.logPilot("commit_rule0_type app=\(front.appName) words=\(remainingText) -> OK(\(summary)) \(Int(elapsed))ms")
+                    return .executed(summary: combinedSummaries.joined(separator: " → "), elapsedMs: elapsed, stage: "rule0_type")
+                }
+            }
+        }
+
         let backend: FastCUBackend
         switch resolvedBackend(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) {
         case .success(let b): backend = b
@@ -714,6 +762,13 @@ final class DesktopFastCUClient: @unchecked Sendable {
         }
         guard let cand = screen.candidatesById[actionId] else {
             return .handoffToFrontier(remainder: remainingText, reason: "unknown_candidate")
+        }
+
+        // Prevent semantic-synonym app misfires (e.g. "Send." -> app:Transmit!) by requiring lexical
+        // overlap with the app name whenever Valen proposes launching an app.
+        if cand.kind == .app && !DesktopAppFastPath.utteranceMentionsApp(utterance: remainingText, appName: cand.title) {
+            Self.logPilot("commit_app_mismatch app=\(screen.appName) words=\(remainingText) rejected=\(cand.id) p=\(String(format: "%.2f", resp.confidence))")
+            return .handoffToFrontier(remainder: remainingText, reason: "app_name_mismatch")
         }
 
         // HARD LIMIT (`AGENTS.md`): `.final` tier destructive/outbound actions ALWAYS pause for explicit confirmation!
@@ -1168,8 +1223,9 @@ final class DesktopFastCUClient: @unchecked Sendable {
                inspector.pressCachedElement(grantId: screen.grantId, frameId: frameId, ref: ref) {
                 return .executed("Clicked \(cand.title)")
             }
-            // 2. Fallback direct AXPress by title/role
-            if DesktopMenuBarInspector.pressElementDirectly(pid: screen.pid, title: cand.title, role: cand.role) {
+            // 2. Fallback direct AXPress by title/role (skip for non-pressable AXStaticText / AXImage tiles)
+            if cand.role != "AXStaticText" && cand.role != "AXImage",
+               DesktopMenuBarInspector.pressElementDirectly(pid: screen.pid, title: cand.title, role: cand.role) {
                 return .executed("Clicked \(cand.title)")
             }
             // 3. Coordinate click fallback — re-read live AX rect and verify BOTH SelfImmunity AND topmost window PID!

@@ -572,7 +572,15 @@ final class DesktopAXInspector: @unchecked Sendable {
                 ) {
                     let isActionable = DesktopElementOrdering.isActionableRole(role)
                     let hasLabel = !snap.name.isEmpty
-                    if isActionable {
+                    let isClickableGroup: Bool = {
+                        guard role == "AXGroup", hasLabel, snap.rect.width >= 20, snap.rect.height >= 20 else { return false }
+                        if let wf = windowFramePt, wf.width > 100, wf.height > 100,
+                           snap.rect.width >= wf.width * 0.85 && snap.rect.height >= wf.height * 0.85 {
+                            return false
+                        }
+                        return Self.supportsPressAction(current.element)
+                    }()
+                    if isActionable || isClickableGroup {
                         collected.append((current.element, snap))
                         actionableCollected += 1
                     } else if nonActionableCollected < maxNonActionableCandidates && ((Self.staticTextRoles.contains(role) && hasLabel) || (role == "AXImage" && hasLabel)) {
@@ -1191,6 +1199,15 @@ final class DesktopAXInspector: @unchecked Sendable {
             }
         }
         return ""
+    }
+
+    private static func supportsPressAction(_ element: AXUIElement) -> Bool {
+        var namesRef: CFArray?
+        guard AXUIElementCopyActionNames(element, &namesRef) == .success,
+              let names = namesRef as? [String] else {
+            return false
+        }
+        return names.contains(kAXPressAction) || names.contains("AXConfirm")
     }
 
     private static func sanitizeLabel(_ raw: String) -> String {

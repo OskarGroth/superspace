@@ -192,4 +192,61 @@ final class DesktopFastCUEngineTests: XCTestCase {
         XCTAssertFalse(VoicePilotEndpointingPolicy.shouldExitPilot(transcript: "Stop music", isFinalCommit: true))
         XCTAssertTrue(VoicePilotEndpointingPolicy.shouldExitPilot(transcript: "Stop.", isFinalCommit: true))
     }
+
+    func testAntiSynonymAppGuardKeyboardPrimitivesDictationCommaAndSwiftUICards() {
+        // 1. Anti-synonym app launch guard: "Send." MUST NEVER match Transmit!
+        XCTAssertFalse(DesktopAppFastPath.utteranceMentionsApp(utterance: "Send.", appName: "Transmit"))
+        XCTAssertFalse(DesktopAppFastPath.utteranceMentionsApp(utterance: "Enter.", appName: "Terminal"))
+        XCTAssertTrue(DesktopAppFastPath.utteranceMentionsApp(utterance: "Open Transmit", appName: "Transmit"))
+        XCTAssertTrue(DesktopAppFastPath.utteranceMentionsApp(utterance: "Switch to chrome", appName: "Google Chrome"))
+        XCTAssertTrue(DesktopAppFastPath.utteranceMentionsApp(utterance: "Open Safary", appName: "Safari"))
+
+        // 2. Keyboard primitives exist in systemCandidates & bare "Enter." is NOT misclassified as dictation!
+        XCTAssertTrue(DesktopFastCandidateCatalog.systemCandidates.contains(where: { $0.id == "sys:press_return" }))
+        XCTAssertTrue(DesktopFastCandidateCatalog.systemCandidates.contains(where: { $0.id == "sys:press_escape" }))
+        XCTAssertTrue(DesktopFastCandidateCatalog.systemCandidates.contains(where: { $0.id == "sys:press_tab" }))
+        XCTAssertTrue(DesktopFastCandidateCatalog.systemCandidates.contains(where: { $0.id == "sys:backspace" }))
+        XCTAssertNil(DesktopRouteSlotExtractor.extractQuery(forRoute: "route:type", utterance: "Enter."))
+        XCTAssertNil(DesktopRouteSlotExtractor.extractDirectDictation(utterance: "Enter."))
+
+        // 3. Dictation handles commas after verb ("Type, ...") & skips homophone/coding prompts
+        XCTAssertEqual(
+            DesktopRouteSlotExtractor.extractDirectDictation(utterance: "Type, why don't you love me?"),
+            "why don't you love me?"
+        )
+        XCTAssertEqual(
+            DesktopRouteSlotExtractor.extractDirectDictation(utterance: "Please, write: hello world"),
+            "hello world"
+        )
+        XCTAssertNil(DesktopRouteSlotExtractor.extractDirectDictation(utterance: "Right, why don't you love me?"))
+        XCTAssertNil(DesktopRouteSlotExtractor.extractDirectDictation(utterance: "Write a function to sort numbers"))
+
+        // 4. Backdrop / SwiftUI grid cards: labeled AXImage & short AXStaticText included with `(item 1..)`
+        let backdropElements = [
+            DesktopElementInfo(n: 1, role: "AXButton", name: "Library", x: 10, y: 10, w: 90, h: 28, focused: false),
+            DesktopElementInfo(n: 2, role: "AXImage", name: "Watercolor", x: 20, y: 80, w: 180, h: 120, focused: false),
+            DesktopElementInfo(n: 3, role: "AXStaticText", name: "Aurora", x: 220, y: 80, w: 120, h: 24, focused: false),
+            DesktopElementInfo(n: 4, role: "AXStaticText", name: "Library", x: 10, y: 10, w: 90, h: 28, focused: false),
+            DesktopElementInfo(n: 5, role: "AXStaticText", name: "This is a long explanatory paragraph that should never become a clickable button.", x: 20, y: 300, w: 400, h: 60, focused: false)
+        ]
+        let cands = DesktopFastCandidateCatalog.buildCandidates(
+            appName: "Backdrop",
+            bundleId: "com.cindori.Backdrop",
+            elements: backdropElements,
+            menus: [],
+            installedApps: []
+        )
+        let watercolor = cands.first(where: { $0.id == "el:2" })
+        XCTAssertEqual(watercolor?.title, "Watercolor")
+        XCTAssertEqual(watercolor?.detail, "first item")
+        XCTAssertEqual(watercolor?.render(), "Item: Watercolor (first item)")
+
+        let aurora = cands.first(where: { $0.id == "el:3" })
+        XCTAssertEqual(aurora?.title, "Aurora")
+        XCTAssertEqual(aurora?.detail, "second item")
+
+        // Duplicate "Library" AXStaticText and long paragraph excluded!
+        XCTAssertFalse(cands.contains(where: { $0.id == "el:4" }))
+        XCTAssertFalse(cands.contains(where: { $0.id == "el:5" }))
+    }
 }

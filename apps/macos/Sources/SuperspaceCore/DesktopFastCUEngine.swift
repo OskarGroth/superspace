@@ -122,7 +122,12 @@ public struct DesktopFastCandidate: Codable, Equatable, Sendable {
         case .element:
             let roleShort: String
             if let role, !role.isEmpty {
-                roleShort = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+                switch role {
+                case "AXImage", "AXStaticText", "AXGroup", "AXLayoutItem":
+                    roleShort = "Item"
+                default:
+                    roleShort = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+                }
             } else {
                 roleShort = "Control"
             }
@@ -234,7 +239,11 @@ public enum DesktopFastCandidateCatalog {
         DesktopFastCandidate(id: "sys:select_all", kind: .system, title: "Select all", detail: "cmd-a", tier: .look, shortcut: "cmd+a"),
         DesktopFastCandidate(id: "sys:undo", kind: .system, title: "Undo", detail: "cmd-z", tier: .change, shortcut: "cmd+z"),
         DesktopFastCandidate(id: "sys:redo", kind: .system, title: "Redo", detail: "shift-cmd-z", tier: .change, shortcut: "shift+cmd+z"),
-        DesktopFastCandidate(id: "sys:save", kind: .system, title: "Save", detail: "cmd-s", tier: .change, shortcut: "cmd+s")
+        DesktopFastCandidate(id: "sys:save", kind: .system, title: "Save", detail: "cmd-s", tier: .change, shortcut: "cmd+s"),
+        DesktopFastCandidate(id: "sys:press_return", kind: .system, title: "Press Return or Enter", detail: "hit enter, confirm, submit", tier: .change, shortcut: "return"),
+        DesktopFastCandidate(id: "sys:press_escape", kind: .system, title: "Press Escape", detail: "cancel, dismiss dialog", tier: .look, shortcut: "escape"),
+        DesktopFastCandidate(id: "sys:press_tab", kind: .system, title: "Press Tab", detail: "next field", tier: .look, shortcut: "tab"),
+        DesktopFastCandidate(id: "sys:backspace", kind: .system, title: "Press Backspace", detail: "delete previous character", tier: .change, shortcut: "delete")
     ]
 
     public static let browserTabCandidates: [DesktopFastCandidate] = [
@@ -260,8 +269,23 @@ public enum DesktopFastCandidateCatalog {
     ]
 
     private static let containerRoles: Set<String> = [
-        "AXApplication", "AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXWebArea"
+        "AXApplication", "AXWindow", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXWebArea"
     ]
+
+    private static let positionalItemRoles: Set<String> = [
+        "AXCell", "AXRow", "AXOutlineRow", "AXLayoutItem", "AXGroup"
+    ]
+
+    private static func ordinalItemLabel(_ index: Int) -> String {
+        switch index {
+        case 1: return "first item"
+        case 2: return "second item"
+        case 3: return "third item"
+        case 4: return "fourth item"
+        case 5: return "fifth item"
+        default: return "item \(index)"
+        }
+    }
 
     /// Builds a deduplicated, safety-filtered unified candidate list for the live screen.
     public static func buildCandidates(
@@ -277,37 +301,94 @@ public enum DesktopFastCandidateCatalog {
         out.reserveCapacity(min(elements.count, maxElements) + min(menus.count, maxMenus) + installedApps.count + 40)
 
         // 1. Live on-screen AX controls (excluding containers, secure fields, window traffic-light chrome
-        //    covered by systemCandidates, denylisted security extensions like 1Password, and prompt injections)
+        //    covered by systemCandidates, denylisted security extensions like 1Password, and prompt injections).
+        //    Also includes clickable SwiftUI/AppKit grid cards (labeled AXGroup, AXLayoutItem, AXImage, and
+        //    short clickable-sized AXStaticText labels) so apps like Backdrop expose selectable items!
         let trafficLightLabels: Set<String> = [
             "minimize", "zoom", "full screen", "close",
             "this button also has an action to zoom the window"
         ]
         var seenEl = Set<String>()
+        var seenPrimaryTitles = Set<String>()
         var elCount = 0
+        var secondaryItemCount = 0
+        let maxSecondaryItems = 50
+        var positionalItemIndex = 0
+        let maxPositionalItems = 12
+
+        // First pass: primary interactive controls (buttons, links, cells, rows, layout items, clickable groups)
         for el in elements {
             if elCount >= maxElements { break }
             if containerRoles.contains(el.role) || el.role == "AXSecureTextField" { continue }
             if el.role == "AXStaticText" || el.role == "AXImage" { continue }
             guard el.w >= 4, el.h >= 4 else { continue }
+            if el.role == "AXGroup" && (el.w < 16 || el.h < 16 || el.w > 700 || el.h > 600) { continue }
             let cleanName = DesktopAXShortlister.sanitizeLabel(el.name, maxChars: 64)
             guard !cleanName.isEmpty else { continue }
             if el.role == "AXButton" && trafficLightLabels.contains(cleanName.lowercased()) { continue }
             if DesktopTargetDenylist.isDenied(bundleId: nil, appName: cleanName) { continue }
             if DesktopLocalRiskGate.looksLikePromptInjection(cleanName) { continue }
-            let sig = "\(el.role)|\(cleanName.lowercased())"
+            let lowName = cleanName.lowercased()
+            let sig = "\(el.role)|\(lowName)"
             guard seenEl.insert(sig).inserted else { continue }
+            seenPrimaryTitles.insert(lowName)
             let tier = classifyTier(label: cleanName, defaultTier: .change)
-            let focusDetail = (el.focused == true) ? "focused" : ""
+            var detailParts: [String] = []
+            if el.focused == true { detailParts.append("focused") }
+            if positionalItemRoles.contains(el.role), positionalItemIndex < maxPositionalItems {
+                positionalItemIndex += 1
+                detailParts.append(ordinalItemLabel(positionalItemIndex))
+            }
             out.append(DesktopFastCandidate(
                 id: "el:\(el.n)",
                 kind: .element,
                 title: cleanName,
-                detail: focusDetail,
+                detail: detailParts.joined(separator: ", "),
                 role: el.role,
                 tier: tier,
                 elementRef: el.n
             ))
             elCount += 1
+        }
+
+        // Second pass: selectable SwiftUI/AppKit cards & labels (AXImage tiles and short AXStaticText labels)
+        // that didn't already appear as a button/link/cell, with reading-order `(item 1..12)` tagging for cards.
+        for el in elements {
+            if elCount >= maxElements || secondaryItemCount >= maxSecondaryItems { break }
+            guard el.role == "AXImage" || el.role == "AXStaticText" else { continue }
+            guard el.w >= 16, el.h >= 12, el.w <= 620, el.h <= 520 else { continue }
+            let cleanName = DesktopAXShortlister.sanitizeLabel(el.name, maxChars: 48)
+            guard cleanName.count >= 2 else { continue }
+            // Skip sentence-like paragraphs or numeric-only labels for AXStaticText
+            if el.role == "AXStaticText" {
+                let wordCount = cleanName.split(whereSeparator: { $0.isWhitespace }).count
+                if wordCount > 6 || cleanName.rangeOfCharacter(from: .letters) == nil { continue }
+            }
+            if DesktopTargetDenylist.isDenied(bundleId: nil, appName: cleanName) { continue }
+            if DesktopLocalRiskGate.looksLikePromptInjection(cleanName) { continue }
+            let lowName = cleanName.lowercased()
+            if seenPrimaryTitles.contains(lowName) { continue }
+            let sig = "item|\(lowName)"
+            guard seenEl.insert(sig).inserted else { continue }
+            let tier = classifyTier(label: cleanName, defaultTier: .change)
+            var detail = ""
+            if (el.role == "AXImage" && el.w >= 48 && el.h >= 48) || (el.role == "AXStaticText" && el.w >= 40) {
+                if positionalItemIndex < maxPositionalItems {
+                    positionalItemIndex += 1
+                    detail = ordinalItemLabel(positionalItemIndex)
+                }
+            }
+            out.append(DesktopFastCandidate(
+                id: "el:\(el.n)",
+                kind: .element,
+                title: cleanName,
+                detail: detail,
+                role: el.role,
+                tier: tier,
+                elementRef: el.n
+            ))
+            elCount += 1
+            secondaryItemCount += 1
         }
 
         // 2. Live macOS AXMenuBar items for the active app (keep raw untruncated menuPath for exact AXPress!)
@@ -404,6 +485,55 @@ public enum DesktopAppFastPath {
         "calculator": ["calculator"],
         "activity monitor": ["activity monitor"]
     ]
+
+    /// Returns `true` ONLY when `utterance` lexically mentions `appName` (or one of its known aliases,
+    /// allowing 1-character STT typos on tokens >= 5 chars). Prevents semantic-synonym misfires such as
+    /// `"Send."` launching `app:Transmit`!
+    public static func utteranceMentionsApp(utterance: String, appName: String) -> Bool {
+        let stopWords: Set<String> = ["app", "the", "pro", "mac", "for", "desktop", "beta", "prototype"]
+        let uttTokens = DesktopAXShortlister.tokenize(utterance.lowercased())
+        guard !uttTokens.isEmpty else { return false }
+
+        let lowApp = appName.lowercased()
+        var targetTokenSets: [[String]] = [DesktopAXShortlister.tokenize(lowApp)]
+        for (alias, targets) in appAliases {
+            if targets.contains(where: { $0 == lowApp || lowApp.contains($0) }) {
+                targetTokenSets.append(DesktopAXShortlister.tokenize(alias))
+            }
+        }
+
+        for tokens in targetTokenSets {
+            let meaningful = tokens.filter { ($0.count >= 3 || tokens.count == 1) && !stopWords.contains($0) }
+            for appTok in meaningful {
+                for uttTok in uttTokens {
+                    if uttTok == appTok { return true }
+                    if appTok.count >= 5 && uttTok.count >= 4 && editDistanceAtMostOne(appTok, uttTok) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func editDistanceAtMostOne(_ a: String, _ b: String) -> Bool {
+        let ac = Array(a), bc = Array(b)
+        if abs(ac.count - bc.count) > 1 { return false }
+        var i = 0, j = 0, edits = 0
+        while i < ac.count && j < bc.count {
+            if ac[i] == bc[j] {
+                i += 1; j += 1
+            } else {
+                edits += 1
+                if edits > 1 { return false }
+                if ac.count > bc.count { i += 1 }
+                else if bc.count > ac.count { j += 1 }
+                else { i += 1; j += 1 }
+            }
+        }
+        if i < ac.count || j < bc.count { edits += 1 }
+        return edits <= 1
+    }
 
     /// Matches `[and|then] (open|launch|switch to|go to) <installed safe app>` in `<0.05 ms`
     /// so app switches fire mid-speech the exact millisecond the app name arrives!
@@ -526,6 +656,59 @@ public enum DesktopAppFastPath {
 // MARK: - Free-Text Route Slot Extractor (`DesktopRouteSlotExtractor`)
 
 public enum DesktopRouteSlotExtractor {
+    /// Zero-latency commit-time dictation extractor for explicit `"Type, ..."` / `"Write, ..."` / `"Dictate ..."`.
+    /// Handles punctuation after the verb (Apple STT often inserts `"Type, ..."`), refuses bare `"Enter."`,
+    /// and skips obvious coding/essay prompts (`"write a function..."`) so Ari can still handle them if asked.
+    public static func extractDirectDictation(utterance: String) -> String? {
+        extractDictationPayload(from: utterance, allowBareWriteCoding: false)
+    }
+
+    private static func extractDictationPayload(from raw: String, allowBareWriteCoding: Bool) -> String? {
+        var work = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !work.isEmpty else { return nil }
+        let sepChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",:"))
+        let politePrefixes = ["uh", "um", "please", "can you", "could you", "just"]
+        var strippedPolite = true
+        while strippedPolite {
+            strippedPolite = false
+            let low = work.lowercased()
+            for p in politePrefixes {
+                if low.hasPrefix(p) {
+                    let afterIdx = work.index(work.startIndex, offsetBy: p.count)
+                    if afterIdx < work.endIndex,
+                       let sc = work[afterIdx].unicodeScalars.first,
+                       sepChars.contains(sc) {
+                        work = String(work[afterIdx...]).trimmingCharacters(in: sepChars)
+                        strippedPolite = true
+                        break
+                    }
+                }
+            }
+        }
+        let workLow = work.lowercased()
+        let verbs = ["type", "write", "dictate", "input"]
+        for verb in verbs {
+            guard workLow.hasPrefix(verb) else { continue }
+            let afterIdx = work.index(work.startIndex, offsetBy: verb.count)
+            guard afterIdx < work.endIndex else { return nil }
+            guard let sc = work[afterIdx].unicodeScalars.first, sepChars.contains(sc) else { continue }
+            let tail = String(work[afterIdx...]).trimmingCharacters(in: sepChars)
+            guard !tail.isEmpty else { return nil }
+            let tailLow = tail.lowercased()
+            if verb == "type" && (tailLow.hasPrefix("of ") || tailLow.hasPrefix("is ") || tailLow.hasPrefix("are ")) {
+                return nil
+            }
+            if !allowBareWriteCoding && verb == "write" {
+                let codingStarts = ["a function", "a script", "a test", "a unit test", "some code", "code ", "an essay", "a python", "a swift"]
+                if codingStarts.contains(where: { tailLow.hasPrefix($0) }) {
+                    return nil
+                }
+            }
+            return tail
+        }
+        return nil
+    }
+
     public static func extractQuery(forRoute routeId: String, utterance: String) -> String? {
         let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -533,22 +716,7 @@ public enum DesktopRouteSlotExtractor {
 
         switch routeId {
         case "route:type":
-            var work = trimmed
-            var workLow = lower
-            for polite in ["uh ", "um ", "please ", "can you ", "could you ", "just "] {
-                if workLow.hasPrefix(polite) {
-                    work = String(work.dropFirst(polite.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    workLow = work.lowercased()
-                }
-            }
-            for prefix in ["type ", "write ", "enter ", "dictate ", "input "] {
-                if workLow.hasPrefix(prefix) {
-                    let tail = String(work.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    return tail.isEmpty ? nil : tail
-                }
-            }
-            // Require explicit dictation verb so garbled speech NEVER gets typed blindly into an app!
-            return nil
+            return extractDictationPayload(from: trimmed, allowBareWriteCoding: true)
 
         case "route:page.search", "route:web.search":
             let patterns = [
