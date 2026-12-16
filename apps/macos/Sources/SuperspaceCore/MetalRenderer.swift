@@ -394,7 +394,8 @@ public final class MetalRenderer {
         scale: Float,
         useNativeOverlayComposer: Bool = false,
         appWindowProvider: AppWindowTextureProvider? = nil,
-        selectionDragUpdatePt: CGPoint? = nil
+        selectionDragUpdatePt: CGPoint? = nil,
+        publishScene: Bool = true
     ) -> RenderScene {
         // Proactively reset glyph atlas BEFORE frame geometry if nearly full (>80%)
         atlas.resetIfNearlyFull()
@@ -447,10 +448,17 @@ public final class MetalRenderer {
             )
         }
 
+        if publishScene {
+            commitPresentedScene(scene)
+        }
+        return scene
+    }
+
+    /// Publishes `scene` as the active hit-testing snapshot strictly after GPU presentation succeeds.
+    public func commitPresentedScene(_ scene: RenderScene) {
         self.lastScene = scene
         self.lastCommandPaletteRectPt = scene.commandPaletteRectPt
         self.lastSettingsSheetRectPt = scene.settingsSheetRectPt
-        return scene
     }
 
     // MARK: - Phase 2: Strictly Read-Only GPU Command Encoding
@@ -504,6 +512,7 @@ public final class MetalRenderer {
         }
 
         let presentedCb = self.onFramePresented
+        #if !targetEnvironment(simulator)
         drawable.addPresentedHandler { [weak self] presentedDrawable in
             let t = presentedDrawable.presentedTime
             guard t > 0 else { return }
@@ -516,6 +525,16 @@ public final class MetalRenderer {
                 }
             }
         }
+        #else
+        if let presentedCb {
+            let now = CACurrentMediaTime()
+            let prev = self.lastPresentedHostTime
+            self.lastPresentedHostTime = now
+            if prev > 0 && now > prev {
+                presentedCb((now - prev) * 1000.0)
+            }
+        }
+        #endif
 
         let sem = inflightSemaphore
         let gpuCb = self.onGpuCompleted

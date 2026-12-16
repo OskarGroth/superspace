@@ -22,7 +22,8 @@ public enum FlowSurfaceView {
         isFullscreenSlot: Bool,
         expClamped: Float,
         safeTopInset: Float = 0,
-        alpha: Float
+        alpha: Float,
+        isCompactPhone: Bool = false
     ) -> Double {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -45,14 +46,15 @@ public enum FlowSurfaceView {
             ctx.addSolidRect(x: fx, y: fy, w: fw, h: fh, radius: 0, fill: washBg, opacity: washAlpha)
         }
 
+        let isNarrowSlot = fw < 500
         let maxStageW: Float = (state.flowDisplayMode == .overview) ? 840 : 700
-        let contentW = min(max(200, fw - 44), maxStageW)
+        let contentW = min(max(200, fw - (isNarrowSlot ? 28 : 44)), maxStageW)
         let leftX = fx + (fw - contentW) * 0.5
-        let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : 12
+        let topOffset: Float = (isFullscreenSlot && expClamped > 0.4) ? (16 + safeTopInset) : (isCompactPhone ? 6 : 12)
         let cloudOpacity = alpha * (1.0 - smoothstep(0.35, 0.75, isFullscreenSlot ? expClamped : 0))
         ctx.addCloudRegion(x: leftX - 10, y: fy + topOffset - 4, w: contentW + 20, h: max(84, fh - topOffset - 12), radius: 28, opacity: cloudOpacity)
 
-        // Fixed calm header (`Flow` + borderless segmented switch `Focus | Overview` + circular `×`)
+        // Fixed calm header (`Flow` + borderless segmented switch `Focus | Overview` + desktop circular `×`)
         let headerH: Float = 36
         let headerY = fy + topOffset
         let canHit = (alpha > 0.5)
@@ -64,36 +66,38 @@ public enum FlowSurfaceView {
             color: pal.textPrimary, opacity: alpha, clipPx: clip
         )
 
-        // Borderless circular `×` close button (`24×24`)
+        // Borderless circular `×` close button (`24×24`, omitted on compact phone where top bar owns posture switching)
         let closeSize: Float = 24
         let closeX = leftX + contentW - closeSize
-        let closeY = headerY + 5
-        let closeFill = mixColor(
-            SIMD4<Float>(1, 1, 1, 0.075),
-            SIMD4<Float>(0.07, 0.07, 0.08, 0.060),
-            pal.light
-        )
-        ctx.addSolidRect(
-            x: closeX, y: closeY, w: closeSize, h: closeSize,
-            radius: 12, fill: closeFill, border: .zero, borderWidth: 0,
-            opacity: alpha, clipPx: clip
-        )
-        let closeGlyph = "×"
-        let closeGlyphW = Float(atlas.measureWidth(text: closeGlyph, role: .medium, sizePt: 14))
-        ctx.drawLine(
-            closeGlyph,
-            x: closeX + (closeSize - closeGlyphW) * 0.5,
-            y: closeY + (closeSize - 16.8) * 0.5,
-            role: .medium, sizePt: 14,
-            color: pal.textMuted, opacity: alpha * 0.90, clipPx: clip
-        )
-        if canHit {
-            ctx.hitRegions.append(HitRegion(
-                rectPt: CGRect(x: CGFloat(closeX), y: CGFloat(closeY), width: CGFloat(closeSize), height: CGFloat(closeSize)),
-                action: .closeFlowSlot,
-                accessibilityLabel: "Close Flow",
-                region: .slot
-            ))
+        if !isCompactPhone {
+            let closeY = headerY + 5
+            let closeFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.075),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.060),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: closeX, y: closeY, w: closeSize, h: closeSize,
+                radius: 12, fill: closeFill, border: .zero, borderWidth: 0,
+                opacity: alpha, clipPx: clip
+            )
+            let closeGlyph = "×"
+            let closeGlyphW = Float(atlas.measureWidth(text: closeGlyph, role: .medium, sizePt: 14))
+            ctx.drawLine(
+                closeGlyph,
+                x: closeX + (closeSize - closeGlyphW) * 0.5,
+                y: closeY + (closeSize - 16.8) * 0.5,
+                role: .medium, sizePt: 14,
+                color: pal.textMuted, opacity: alpha * 0.90, clipPx: clip
+            )
+            if canHit {
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: CGRect(x: CGFloat(closeX), y: CGFloat(closeY), width: CGFloat(closeSize), height: CGFloat(closeSize)),
+                    action: .closeFlowSlot,
+                    accessibilityLabel: "Close Flow",
+                    region: .slot
+                ))
+            }
         }
         ctx.addAXStaticText(
             id: "flow:heading",
@@ -105,20 +109,24 @@ public enum FlowSurfaceView {
 
         // Borderless Apple segmented switch `Focus | Overview`
         let segW: Float = min(158, max(124, contentW - 96))
-        let segX = max(leftX + 52, closeX - segW - 10)
+        let segX = isCompactPhone
+            ? max(leftX + 52, leftX + contentW - segW)
+            : max(leftX + 52, closeX - segW - 10)
         let segY = headerY + 3
+        let segH: Float = isCompactPhone ? 30 : 28
         let segIndex = (state.flowDisplayMode == .focus) ? 0 : 1
         let segRects = UIPrimitives.drawSegmentedControl(
             ctx: ctx,
             labels: ["Focus", "Overview"],
             selectedIndex: segIndex,
             amberIndex: nil,
-            x: segX, y: segY, w: segW, h: 28,
+            x: segX, y: segY, w: segW, h: segH,
             clipPx: clip
         )
         if canHit && segRects.count == 2 {
-            ctx.hitRegions.append(HitRegion(rectPt: segRects[0], action: .setFlowDisplayMode(.focus), accessibilityLabel: "Flow Focus mode", region: .slot, semantics: .tab(selected: segIndex == 0, groupId: "flow-mode")))
-            ctx.hitRegions.append(HitRegion(rectPt: segRects[1], action: .setFlowDisplayMode(.overview), accessibilityLabel: "Flow Overview mode", region: .slot, semantics: .tab(selected: segIndex == 1, groupId: "flow-mode")))
+            let hitPadY: CGFloat = isCompactPhone ? -7 : 0
+            ctx.hitRegions.append(HitRegion(rectPt: segRects[0].insetBy(dx: 0, dy: hitPadY), action: .setFlowDisplayMode(.focus), accessibilityLabel: "Flow Focus mode", region: .slot, semantics: .tab(selected: segIndex == 0, groupId: "flow-mode")))
+            ctx.hitRegions.append(HitRegion(rectPt: segRects[1].insetBy(dx: 0, dy: hitPadY), action: .setFlowDisplayMode(.overview), accessibilityLabel: "Flow Overview mode", region: .slot, semantics: .tab(selected: segIndex == 1, groupId: "flow-mode")))
         }
 
         // Quiet borderless monochrome `Follow` toggle pill (`borderWidth: 0`, elevated neutral fill when ON, never amber)

@@ -16762,4 +16762,127 @@ final class SuperspaceCoreTests: XCTestCase {
         XCTAssertFalse(pulse.contains("All clear"))
         XCTAssertTrue(pulse.contains("One goal is waiting for your review."))
     }
+
+    func testIOSAuditInvariantsSecretPersistenceBiometricDefaultToNoScanQRZOrderAndFlowClose() throws {
+        // 1. Keychain-only secret persistence (`persistSecretsToDisk = false`): NEVER creates plaintext hosts.json
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ss-secret-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        let client = try SuperspaceClient(baseURL: state.hostURL, stateDir: tmpDir.path, state: state, offlineOnly: false)
+        var inMemoryKeychain: [String: String] = [:]
+        client.persistSecretsToDisk = false
+        client.secretStoreSave = { origin, key in inMemoryKeychain[origin] = key }
+        client.secretStoreLoad = { origin in inMemoryKeychain[origin] }
+
+        let testOrigin = "https://mac.tail1234.ts.net"
+        client.persistSecretForTesting("deadbeef0123456789", forOrigin: testOrigin)
+        XCTAssertEqual(client.readStoredSecretForTesting(forOrigin: testOrigin), "deadbeef0123456789")
+        let hostsJSON = SuperspaceClient.hostsStoreURL(stateDir: tmpDir.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: hostsJSON.path), "persistSecretsToDisk == false must never write plaintext hosts.json")
+
+        // 2. `defaultToNo == true` MUST trigger biometric gate even when `requiresBiometric == false` and fail closed!
+        final class MockBioDelegate: WorkspaceHostDelegate {
+            var bioCalls = 0
+            var allowResult = false
+            func focusComposer() {}
+            func blurComposer() {}
+            func copyToClipboard(_ text: String) {}
+            func openExternalURL(_ url: URL) {}
+            func toggleVoiceRecording() {}
+            func syncOSRLifecycle() {}
+            func shutdownOSR() {}
+            func selectPreviewURL(_ url: URL) {}
+            func notifyWebSlotResized(_ size: CGSize) {}
+            func notifyTerminalGridResized(cols: Int, rows: Int) {}
+            func resetTerminalSession() {}
+            func openPairingSheet() {}
+            func openNewSessionSheet() {}
+            func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void) {
+                bioCalls += 1
+                completion(allowResult)
+            }
+        }
+        state.sessions = [
+            SessionItem(id: "s-bio", title: "Bio Test", projectName: "ss", cwd: "/tmp", backend: "claude", status: "idle", attention: "needs_you", outcome: nil, glance: nil, lastActivity: 1, pendingCount: 1)
+        ]
+        state.activeSessionId = "s-bio"
+        state.pendingRequests = [
+            PendingRequestModel(
+                requestId: "req-dtn",
+                kind: "permission",
+                toolName: "Bash",
+                description: "Run destructive command",
+                defaultToNo: true,
+                ended: false,
+                revision: "rev-1",
+                inputSummary: "rm -rf build",
+                requiresBiometric: false
+            )
+        ]
+        let bioDelegate = MockBioDelegate()
+        let controller = WorkspaceController(state: state, client: nil, hostDelegate: bioDelegate)
+        controller.handle(action: .approveRequest(requestId: "req-dtn", remember: nil, mode: nil, revision: "rev-1", ended: false))
+        XCTAssertEqual(bioDelegate.bioCalls, 1, "defaultToNo approval must invoke biometric gate independently of requiresBiometric")
+        XCTAssertEqual(state.composerStatusNote, "Biometric confirmation cancelled")
+
+        // 3. Scan QR hit-region z-order in Pair Host modal + narrow desktop Flow close button + wide keyboard avoidance
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU device available in test environment")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+
+        state.supportsQRScanner = true
+        state.pairHostSheet.reset(hostURL: "https://mac.tail1234.ts.net")
+        state.pairHostSheet.isOpen = true
+        let pairCtx = RenderContext(atlas: atlas, selection: sel)
+        let pairScene = SceneBuilder.build(
+            ctx: pairCtx, state: state, chatVirtualizer: ChatVirtualizer(),
+            commandPalette: CommandPaletteController(), webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(), imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false, remoteTerminalStatusLabel: nil,
+            windowW: 402, windowH: 874, scale: 3.0, useNativeOverlayComposer: false, onRequestSessionImage: nil
+        )
+        let qrHit = try XCTUnwrap(pairScene.hitRegions.first { $0.action == .openQRScanner })
+        let qrMid = CGPoint(x: qrHit.rectPt.midX, y: qrHit.rectPt.midY)
+        let topHitAtQR = pairScene.hitRegions.last { $0.rectPt.contains(qrMid) && $0.isEnabled }
+        XCTAssertEqual(topHitAtQR?.action, .openQRScanner, "Scan QR button must sit above modal scrim and sheetBounds in reverse z-order")
+        state.pairHostSheet.isOpen = false
+
+        // 4. Narrow desktop Flow slot (windowW >= 680, Flow slot width < 500) MUST preserve `.closeFlowSlot` button
+        state.companionSlots = [.flow, .diffs]
+        state.snapSpaceSlotTransitions()
+        let desktopFlowCtx = RenderContext(atlas: atlas, selection: sel)
+        let desktopFlowScene = SceneBuilder.build(
+            ctx: desktopFlowCtx, state: state, chatVirtualizer: ChatVirtualizer(),
+            commandPalette: CommandPaletteController(), webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(), imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false, remoteTerminalStatusLabel: nil,
+            windowW: 1120, windowH: 760, scale: 2.0, useNativeOverlayComposer: false, onRequestSessionImage: nil
+        )
+        XCTAssertTrue(desktopFlowScene.hitRegions.contains { $0.action == .closeFlowSlot }, "Narrow desktop Flow slot must retain its × close button")
+
+        // 5. Keyboard avoidance applies at wide (>= 680pt) iPad / landscape viewports too
+        state.companionSlots = []
+        state.snapSpaceSlotTransitions()
+        state.keyboardHeightPt = 0
+        let ipadNoKbScene = SceneBuilder.build(
+            ctx: RenderContext(atlas: atlas, selection: sel), state: state, chatVirtualizer: ChatVirtualizer(),
+            commandPalette: CommandPaletteController(), webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(), imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false, remoteTerminalStatusLabel: nil,
+            windowW: 1024, windowH: 768, scale: 2.0, useNativeOverlayComposer: false, onRequestSessionImage: nil
+        )
+        state.keyboardHeightPt = 310
+        let ipadWithKbScene = SceneBuilder.build(
+            ctx: RenderContext(atlas: atlas, selection: sel), state: state, chatVirtualizer: ChatVirtualizer(),
+            commandPalette: CommandPaletteController(), webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(), imageCache: ChatImageTextureCache(device: device),
+            isRemoteTerminalConnected: false, remoteTerminalStatusLabel: nil,
+            windowW: 1024, windowH: 768, scale: 2.0, useNativeOverlayComposer: false, onRequestSessionImage: nil
+        )
+        XCTAssertLessThan(ipadWithKbScene.capsuleRectPt.maxY, ipadNoKbScene.capsuleRectPt.maxY - 250, "Sky Capsule must lift above software keyboard on wide iPad/landscape viewports")
+    }
 }

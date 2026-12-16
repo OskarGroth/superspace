@@ -514,6 +514,8 @@ public enum UIPrimitives {
         sheetW: Float,
         sheetH: Float,
         sheetY: Float? = nil,
+        safeTopInset: Float = 0,
+        bottomKeyboardInset: Float = 0,
         title: String,
         subtitle: String? = nil
     ) -> (sheetX: Float, sheetY: Float, sheetClip: SIMD4<Float>, closeRect: CGRect) {
@@ -521,17 +523,29 @@ public enum UIPrimitives {
         let scale = ctx.scale
         ctx.activeLayer = .skyTop
 
-        // 1. Serene achromatic full-window dimming scrim
+        // 1. Serene achromatic full-window dimming scrim (richer contrast on compact phones so underlying chat never competes)
+        let isCompactPhone = windowW < 680
         let scrimCol = mixColor(
-            SIMD4<Float>(0.02, 0.02, 0.024, 0.42),
-            SIMD4<Float>(0.05, 0.05, 0.06, 0.16),
+            SIMD4<Float>(0.016, 0.018, 0.022, isCompactPhone ? 0.62 : 0.42),
+            SIMD4<Float>(0.05, 0.05, 0.06, isCompactPhone ? 0.26 : 0.16),
             pal.light
         )
         ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
 
-        // 2. Centered sheet geometry
+        // 2. Centered sheet geometry (honors hardware safe top & live iOS keyboard bottom clearance when provided)
         let sx = (windowW - sheetW) * 0.5
-        let sy = sheetY ?? max(44, min(windowH - sheetH - 28, (windowH - sheetH) * 0.44))
+        let sy: Float
+        if let explicitY = sheetY {
+            sy = explicitY
+        } else if safeTopInset > 0 || bottomKeyboardInset > 0 {
+            let minY = max(16, safeTopInset + 10)
+            let availBottom = max(minY + 120, windowH - max(18, bottomKeyboardInset + 12))
+            let availH = availBottom - minY
+            let centered = minY + (availH - sheetH) * 0.44
+            sy = max(minY, min(availBottom - sheetH, centered))
+        } else {
+            sy = max(44, min(windowH - sheetH - 28, (windowH - sheetH) * 0.44))
+        }
         let sheetClip = SIMD4<Float>(sx * scale, sy * scale, sheetW * scale, sheetH * scale)
 
         // 3. Continuous ambient lift shadow + Apple Liquid Glass card (curved optical lensing + directional catchlight rim)
@@ -548,8 +562,23 @@ public enum UIPrimitives {
             border: pal.glassBorder,
             borderWidth: 1.0,
             opacity: 1.0,
-            glassStrength: 1.0
+            glassStrength: isCompactPhone ? 0.55 : 1.0
         )
+        if isCompactPhone {
+            let frostedInterior = mixColor(
+                SIMD4<Float>(0.074, 0.078, 0.088, 0.84),
+                SIMD4<Float>(0.972, 0.975, 0.984, 0.86),
+                pal.light
+            )
+            ctx.addSolidRect(
+                x: sx + 1, y: sy + 1, w: max(0, sheetW - 2), h: max(0, sheetH - 2),
+                radius: 19,
+                fill: frostedInterior,
+                border: .zero,
+                borderWidth: 0,
+                opacity: 1.0
+            )
+        }
 
         // 4. Borderless circular × close button (24×24)
         let padX: Float = 22

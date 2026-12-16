@@ -29,13 +29,14 @@ public enum CommandPaletteView {
         )
         ctx.addSolidRect(x: 0, y: 0, w: windowW, h: windowH, radius: 0, fill: scrimCol, opacity: 1.0)
 
-        let palW: Float = min(560, max(320, windowW - 80))
+        let isCompactPhone = windowW < 680
+        let palW: Float = isCompactPhone ? max(280, min(560, windowW - 24)) : min(560, max(320, windowW - 80))
         let palX: Float = (windowW - palW) * 0.5
-        let palY: Float = 92
+        let palY: Float = isCompactPhone ? max(56, state.safeArea.top + 14) : 92
         let isActionPanel = palette.isInActionPanel
         let breadcrumbH: Float = isActionPanel ? 36 : 0
         let searchBarH: Float = 48
-        let rowH: Float = 42
+        let rowH: Float = isCompactPhone ? 46 : 42
 
         let items = isActionPanel
             ? Array(palette.filteredSubActions.prefix(10))
@@ -43,7 +44,8 @@ public enum CommandPaletteView {
         let activeSelectedIndex = isActionPanel ? palette.subActionSelectedIndex : palette.selectedIndex
         let activeQuery = isActionPanel ? palette.subActionQuery : palette.query
 
-        let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - 36)
+        let bottomReserve = isCompactPhone ? max(state.safeArea.bottom, state.keyboardHeightPt) + 16 : 36
+        let maxListH = max(rowH + 16, windowH - palY - breadcrumbH - searchBarH - bottomReserve)
         let rawListH: Float = items.isEmpty ? 52 : Float(items.count) * rowH + 16
         let listH = min(rawListH, maxListH)
         let palH = breadcrumbH + searchBarH + listH

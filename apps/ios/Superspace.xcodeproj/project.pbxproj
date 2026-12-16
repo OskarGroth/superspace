@@ -1,0 +1,306 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AA1000012B00000100000001 /* IOSAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000012B00000100000001 /* IOSAppDelegate.swift */; };
+		AA1000022B00000100000001 /* IOSSceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000022B00000100000001 /* IOSSceneDelegate.swift */; };
+		AA1000032B00000100000001 /* IOSMetalCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000032B00000100000001 /* IOSMetalCanvasView.swift */; };
+		AA1000042B00000100000001 /* IOSMetalCanvasViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000042B00000100000001 /* IOSMetalCanvasViewController.swift */; };
+		AA1000052B00000100000001 /* IOSTextInputBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000052B00000100000001 /* IOSTextInputBridge.swift */; };
+		AA1000062B00000100000001 /* IOSKeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000062B00000100000001 /* IOSKeychainStore.swift */; };
+		AA1000072B00000100000001 /* IOSBiometricGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000072B00000100000001 /* IOSBiometricGate.swift */; };
+		AA1000082B00000100000001 /* IOSQRScannerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000082B00000100000001 /* IOSQRScannerViewController.swift */; };
+		AA1000092B00000100000001 /* IOSVoiceEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA2000092B00000100000001 /* IOSVoiceEngine.swift */; };
+		AA1000102B00000100000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA2000102B00000100000001 /* Assets.xcassets */; };
+		AA1000112B00000100000001 /* SuperspaceCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA6000012B00000100000001 /* SuperspaceCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		AA2000002B00000100000001 /* Superspace.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Superspace.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA2000012B00000100000001 /* IOSAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSAppDelegate.swift; sourceTree = "<group>"; };
+		AA2000022B00000100000001 /* IOSSceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSSceneDelegate.swift; sourceTree = "<group>"; };
+		AA2000032B00000100000001 /* IOSMetalCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSMetalCanvasView.swift; sourceTree = "<group>"; };
+		AA2000042B00000100000001 /* IOSMetalCanvasViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSMetalCanvasViewController.swift; sourceTree = "<group>"; };
+		AA2000052B00000100000001 /* IOSTextInputBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSTextInputBridge.swift; sourceTree = "<group>"; };
+		AA2000062B00000100000001 /* IOSKeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSKeychainStore.swift; sourceTree = "<group>"; };
+		AA2000072B00000100000001 /* IOSBiometricGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSBiometricGate.swift; sourceTree = "<group>"; };
+		AA2000082B00000100000001 /* IOSQRScannerViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSQRScannerViewController.swift; sourceTree = "<group>"; };
+		AA2000092B00000100000001 /* IOSVoiceEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSVoiceEngine.swift; sourceTree = "<group>"; };
+		AA2000102B00000100000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		AA2000112B00000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AA3000012B00000100000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1000112B00000100000001 /* SuperspaceCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AA4000012B00000100000001 = {
+			isa = PBXGroup;
+			children = (
+				AA4000022B00000100000001 /* Sources */,
+				AA2000102B00000100000001 /* Assets.xcassets */,
+				AA2000112B00000100000001 /* Info.plist */,
+				AA4000032B00000100000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AA4000022B00000100000001 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000012B00000100000001 /* IOSAppDelegate.swift */,
+				AA2000022B00000100000001 /* IOSSceneDelegate.swift */,
+				AA2000032B00000100000001 /* IOSMetalCanvasView.swift */,
+				AA2000042B00000100000001 /* IOSMetalCanvasViewController.swift */,
+				AA2000052B00000100000001 /* IOSTextInputBridge.swift */,
+				AA2000062B00000100000001 /* IOSKeychainStore.swift */,
+				AA2000072B00000100000001 /* IOSBiometricGate.swift */,
+				AA2000082B00000100000001 /* IOSQRScannerViewController.swift */,
+				AA2000092B00000100000001 /* IOSVoiceEngine.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		AA4000032B00000100000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AA2000002B00000100000001 /* Superspace.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AA5000012B00000100000001 /* Superspace */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA7000022B00000100000001 /* Build configuration list for PBXNativeTarget "Superspace" */;
+			buildPhases = (
+				AA3000022B00000100000001 /* Sources */,
+				AA3000012B00000100000001 /* Frameworks */,
+				AA3000032B00000100000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Superspace;
+			packageProductDependencies = (
+				AA6000012B00000100000001 /* SuperspaceCore */,
+			);
+			productName = Superspace;
+			productReference = AA2000002B00000100000001 /* Superspace.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA5000002B00000100000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					AA5000012B00000100000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = AA7000012B00000100000001 /* Build configuration list for PBXProject "Superspace" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = AA4000012B00000100000001;
+			packageReferences = (
+				AA6000022B00000100000001 /* XCLocalSwiftPackageReference "../macos" */,
+			);
+			productRefGroup = AA4000032B00000100000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA5000012B00000100000001 /* Superspace */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AA3000032B00000100000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1000102B00000100000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AA3000022B00000100000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1000012B00000100000001 /* IOSAppDelegate.swift in Sources */,
+				AA1000022B00000100000001 /* IOSSceneDelegate.swift in Sources */,
+				AA1000032B00000100000001 /* IOSMetalCanvasView.swift in Sources */,
+				AA1000042B00000100000001 /* IOSMetalCanvasViewController.swift in Sources */,
+				AA1000052B00000100000001 /* IOSTextInputBridge.swift in Sources */,
+				AA1000062B00000100000001 /* IOSKeychainStore.swift in Sources */,
+				AA1000072B00000100000001 /* IOSBiometricGate.swift in Sources */,
+				AA1000082B00000100000001 /* IOSQRScannerViewController.swift in Sources */,
+				AA1000092B00000100000001 /* IOSVoiceEngine.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		AA8000012B00000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		AA8000022B00000100000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		AA8000032B00000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = sh.superspace.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AA8000042B00000100000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = sh.superspace.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA7000012B00000100000001 /* Build configuration list for PBXProject "Superspace" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA8000012B00000100000001 /* Debug */,
+				AA8000022B00000100000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AA7000022B00000100000001 /* Build configuration list for PBXNativeTarget "Superspace" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA8000032B00000100000001 /* Debug */,
+				AA8000042B00000100000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AA6000022B00000100000001 /* XCLocalSwiftPackageReference "../macos" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../macos;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AA6000012B00000100000001 /* SuperspaceCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA6000022B00000100000001 /* XCLocalSwiftPackageReference "../macos" */;
+			productName = SuperspaceCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = AA5000002B00000100000001 /* Project object */;
+}

@@ -227,8 +227,10 @@ public enum SidebarView {
         sidebarRect: CGRect,
         windowH: Float,
         topInset: Float = 0,
+        bottomInset: Float = 12,
         expClamped: Float,
-        splitChromeAlpha: Float
+        splitChromeAlpha: Float,
+        isSlideOverDrawer: Bool = false
     ) -> Double {
         guard splitChromeAlpha > 0.01 else { return state.sidebarMaxScrollY }
 
@@ -236,14 +238,18 @@ public enum SidebarView {
         let atlas = ctx.atlas
         let scale = ctx.scale
         let sW = Float(sidebarRect.width)
-        let sideShift = -56.0 * expClamped
-        let sideClip = SIMD4<Float>(0, 0, sW * scale, windowH * scale)
+        let originX = Float(sidebarRect.minX)
+        let sideShift = originX + (isSlideOverDrawer ? 0.0 : (-56.0 * expClamped))
+        let clipX = max(0, originX)
+        let clipW = max(1, (originX + sW) - clipX)
+        let sideClip = SIMD4<Float>(clipX * scale, 0, clipW * scale, windowH * scale)
 
-        ctx.activeLayer = .base
+        ctx.activeLayer = isSlideOverDrawer ? .skyTop : .base
 
-        // In borderless OS Space there are no top-left traffic lights, so align cleanly right below the notch (`14 + topInset`)
-        let headerBaseY: Float = (state.presentationMode == .osPlane) ? (14 + topInset) : (46 + topInset)
-        let listTopY: Float = headerBaseY + 26
+        // In borderless OS Space or iOS slide-over drawer there are no macOS traffic lights, so align cleanly below safe top
+        let headerBaseY: Float = (isSlideOverDrawer || state.presentationMode == .osPlane) ? (14 + topInset) : (46 + topInset)
+        let listTopY: Float = headerBaseY + (isSlideOverDrawer ? 38 : 26)
+        let footerReserveH: Float = isSlideOverDrawer ? (46 + bottomInset) : bottomInset
 
         let lineageRows = orderedLineageRows(from: state.sessions, collapsedRootIds: state.collapsedSidebarRootIds)
         let hasArtifacts = !state.spaceArtifacts.isEmpty
@@ -252,7 +258,7 @@ public enum SidebarView {
             : Array(state.spaceArtifacts.prefix(collapsedArtifactsLimit))
         let hiddenArtifactCount = max(0, state.spaceArtifacts.count - collapsedArtifactsLimit)
 
-        let viewportBottomY: Float = windowH - 12
+        let viewportBottomY: Float = windowH - footerReserveH
         let viewportH = max(48, viewportBottomY - listTopY)
         let sidebarViewportRect = CGRect(
             x: CGFloat(max(0, sideShift)),
@@ -281,12 +287,12 @@ public enum SidebarView {
         }
 
         // Compute exact scrollable height across ALL lineage rows + expandable Artifacts section (zero silent caps!)
-        let rootRowH: Float = 44
-        let rootRowStep: Float = 48
-        let childRowH: Float = 38
-        let childRowStep: Float = 40
-        let childWhisperRowH: Float = 52
-        let childWhisperRowStep: Float = 54
+        let rootRowH: Float = isSlideOverDrawer ? 48 : 44
+        let rootRowStep: Float = isSlideOverDrawer ? 52 : 48
+        let childRowH: Float = isSlideOverDrawer ? 42 : 38
+        let childRowStep: Float = isSlideOverDrawer ? 45 : 40
+        let childWhisperRowH: Float = 54
+        let childWhisperRowStep: Float = 56
 
         func rowMetrics(for row: SidebarSessionRow) -> (height: Float, step: Float, whisper: String?) {
             if row.depth == 0 {
@@ -313,28 +319,34 @@ public enum SidebarView {
         let maxScrollY = Double(max(0, totalContentH - viewportH + 8))
         let scrollY = Float(max(0, min(maxScrollY, state.sidebarScrollY)))
 
-        // Unified content-column mist region (uniform sidebar column width, tight vertically to actual items)
-        let cloudTopY = headerBaseY - 10
-        let cloudH = min(max(44, windowH - cloudTopY - 8), max(44, (listTopY - cloudTopY) + totalContentH + 12))
-        ctx.addCloudRegion(
-            x: 8 + sideShift, y: cloudTopY, w: max(48, sW - 16), h: cloudH,
-            radius: 28, opacity: splitChromeAlpha
-        )
+        // Unified content-column mist region (desktop open-canvas only; slide-over drawer already sits on Liquid Glass)
+        if !isSlideOverDrawer {
+            let cloudTopY = headerBaseY - 10
+            let cloudH = min(max(44, windowH - cloudTopY - 8), max(44, (listTopY - cloudTopY) + totalContentH + 12))
+            ctx.addCloudRegion(
+                x: 8 + sideShift, y: cloudTopY, w: max(48, sW - 16), h: cloudH,
+                radius: 28, opacity: splitChromeAlpha
+            )
+        }
 
         let softFrostedRowFill = mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.065), pal.light)
         let childWhisperColor = mixColor(SIMD4<Float>(1, 1, 1, 0.62), SIMD4<Float>(0.10, 0.11, 0.14, 0.62), pal.light)
 
-        // Sessions header row with quiet borderless `+ New` button on the right
-        let newBtnW: Float = 54
-        let newBtnH: Float = 24
-        let newBtnX = sW - newBtnW - 10 + sideShift
-        let newBtnY: Float = headerBaseY - 5
+        // Sessions header row with quiet borderless `+ New` (and `Goal` in phone drawer) buttons on the right
+        let newBtnW: Float = isSlideOverDrawer ? 60 : 54
+        let newBtnH: Float = isSlideOverDrawer ? 30 : 24
+        let newBtnX = sW - newBtnW - 12 + sideShift
+        let newBtnY: Float = isSlideOverDrawer ? (headerBaseY - 4) : (headerBaseY - 5)
         ctx.drawLine(
             "Sessions",
-            x: 16 + sideShift, y: headerBaseY,
-            role: .medium, sizePt: 11.5,
-            color: pal.textMuted, opacity: splitChromeAlpha * 0.88, clipPx: sideClip
+            x: 16 + sideShift, y: isSlideOverDrawer ? (headerBaseY + 2) : headerBaseY,
+            role: isSlideOverDrawer ? .semibold : .medium,
+            sizePt: isSlideOverDrawer ? 15.0 : 11.5,
+            color: isSlideOverDrawer ? pal.skyTextPrimary : pal.textMuted,
+            opacity: splitChromeAlpha * (isSlideOverDrawer ? 0.96 : 0.88),
+            clipPx: sideClip
         )
+        let drawerClipRect = CGRect(x: CGFloat(clipX), y: 0, width: CGFloat(clipW), height: CGFloat(windowH))
         if splitChromeAlpha > 0.25 {
             let newPillRect = UIPrimitives.drawQuietButton(
                 ctx: ctx,
@@ -344,18 +356,42 @@ public enum SidebarView {
                 w: newBtnW,
                 h: newBtnH,
                 tone: .neutral,
+                opacity: splitChromeAlpha,
+                fontSizePt: isSlideOverDrawer ? 12.0 : 11.5,
                 clipPx: sideClip
             )
             appendClippedHit(
-                newPillRect,
-                clipTo: CGRect(x: 0, y: 0, width: CGFloat(sW), height: CGFloat(windowH)),
+                isSlideOverDrawer ? newPillRect.insetBy(dx: -2, dy: -7) : newPillRect,
+                clipTo: drawerClipRect,
                 action: .promptNewSession,
                 label: "New Session"
             )
+            if isSlideOverDrawer {
+                let goalBtnW: Float = 54
+                let goalBtnX = newBtnX - goalBtnW - 6
+                let goalPillRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: "Goal",
+                    x: goalBtnX,
+                    y: newBtnY,
+                    w: goalBtnW,
+                    h: newBtnH,
+                    tone: .neutral,
+                    opacity: splitChromeAlpha,
+                    fontSizePt: 12.0,
+                    clipPx: sideClip
+                )
+                appendClippedHit(
+                    goalPillRect.insetBy(dx: -2, dy: -7),
+                    clipTo: drawerClipRect,
+                    action: .executePaletteItem(.openGoalLauncher),
+                    label: "Start Goal"
+                )
+            }
         }
 
         // Scrollable, cleanly clipped lineage session list + Artifacts
-        let listClipPx = SIMD4<Float>(0, listTopY * scale, sW * scale, viewportH * scale)
+        let listClipPx = SIMD4<Float>(clipX * scale, listTopY * scale, clipW * scale, viewportH * scale)
         var cursorY: Float = listTopY - scrollY
 
         for row in lineageRows {
@@ -610,6 +646,48 @@ public enum SidebarView {
                 scrollFraction: frac,
                 activityAlpha: sbAlpha,
                 clipPx: listClipPx
+            )
+        }
+
+        // Quiet drawer footer: host connection dot + name + Pair Host button
+        if isSlideOverDrawer {
+            let footerY = viewportBottomY + 6
+            ctx.addSolidRect(
+                x: sideShift + 14, y: footerY - 6, w: max(20, sW - 28), h: 0.5,
+                radius: 0, fill: pal.hairlineColor, opacity: splitChromeAlpha * 0.85, clipPx: sideClip
+            )
+            let dotCol = state.connected ? pal.goodGreen : pal.warnAmber
+            ctx.addSolidRect(
+                x: sideShift + 16, y: footerY + 13, w: 6, h: 6,
+                radius: 3, fill: dotCol, opacity: splitChromeAlpha * 0.92, clipPx: sideClip
+            )
+            let hostRaw = state.hostURL.host ?? "localhost"
+            let pairBtnW: Float = 58
+            let hostMaxW = CGFloat(max(40, sW - 28 - pairBtnW - 22))
+            let fittedHost = atlas.truncateSingleLine(text: hostRaw, role: .medium, sizePt: 12.0, maxWidthPt: hostMaxW)
+            ctx.drawLine(
+                fittedHost,
+                x: sideShift + 28, y: footerY + 8,
+                role: .medium, sizePt: 12.0,
+                color: pal.skyTextMuted, opacity: splitChromeAlpha * 0.90, clipPx: sideClip
+            )
+            let pairRect = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: "Pair",
+                x: sideShift + sW - pairBtnW - 12,
+                y: footerY + 1,
+                w: pairBtnW,
+                h: 30,
+                tone: state.connected ? .neutral : .amber,
+                opacity: splitChromeAlpha,
+                fontSizePt: 12.0,
+                clipPx: sideClip
+            )
+            appendClippedHit(
+                pairRect.insetBy(dx: -4, dy: -7),
+                clipTo: drawerClipRect,
+                action: .promptPairing,
+                label: "Pair Host"
             )
         }
 

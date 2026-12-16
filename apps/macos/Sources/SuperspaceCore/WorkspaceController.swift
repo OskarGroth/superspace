@@ -56,6 +56,7 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func toggleDesktopInk()
     func grantFrontmostExternalApp()
     func confirmBiometricApproval(reason: String, completion: @escaping (Bool) -> Void)
+    func openQRScanner()
 }
 
 public extension WorkspaceHostDelegate {
@@ -99,6 +100,7 @@ public extension WorkspaceHostDelegate {
         // Fail closed by default if a host shell does not implement biometric confirmation.
         completion(false)
     }
+    func openQRScanner() {}
 }
 
 /// Keyboard navigation commands routed to the Adaptive Flow Surface when open and no text input is focused.
@@ -1361,6 +1363,9 @@ public final class WorkspaceController {
     public func handle(action: HitAction) {
         switch action {
         case .selectSession(let sid):
+            if state.compactDrawerOpen {
+                state.setCompactDrawerOpen(false)
+            }
             selectSessionInternal(sid, dismissStandalonePostures: true)
 
         case .carryOverActiveThread(let sourceSid, let targetBackend, let profile):
@@ -1399,6 +1404,9 @@ public final class WorkspaceController {
             }
 
         case .selectArtifact(let aid):
+            if state.compactDrawerOpen {
+                state.setCompactDrawerOpen(false)
+            }
             if aid != state.selectedArtifactId {
                 pauseFollowIfUserNavigated(reason: "selectArtifact")
             }
@@ -1448,6 +1456,9 @@ public final class WorkspaceController {
             state.toggleSkyCards()
 
         case .promptPairing:
+            if state.compactDrawerOpen {
+                state.setCompactDrawerOpen(false)
+            }
             openPairHostSheet()
 
         case .sendPrompt:
@@ -1562,8 +1573,8 @@ public final class WorkspaceController {
                     ended: ended
                 )
             }
-            if liveReq?.requiresBiometric == true {
-                // Fail closed if no biometric confirmation delegate is wired — NEVER silently bypass Touch ID!
+            if liveReq?.requiresBiometric == true || liveReq?.defaultToNo == true {
+                // Fail closed if no biometric confirmation delegate is wired — NEVER silently bypass Touch ID / Face ID!
                 guard let delegate = hostDelegate else {
                     state.composerStatusNote = "Biometric confirmation unavailable — approval blocked"
                     state.composerStatusExpiry = state.elapsedTime + 3.0
@@ -1718,6 +1729,9 @@ public final class WorkspaceController {
             }
 
         case .promptNewSession:
+            if state.compactDrawerOpen {
+                state.setCompactDrawerOpen(false)
+            }
             openNewSessionSheet()
 
         case .archiveActiveSession:
@@ -1851,6 +1865,9 @@ public final class WorkspaceController {
             hostDelegate?.toggleVoiceRecording()
 
         case .enterVoiceMode:
+            if state.compactDrawerOpen {
+                state.setCompactDrawerOpen(false)
+            }
             pushFocusRestorationPoint()
             state.showOrbQuickMenu = false
             state.voiceModeActive = true
@@ -1951,6 +1968,9 @@ public final class WorkspaceController {
             state.markDirty()
 
         case .toggleSettings:
+            if state.compactDrawerOpen {
+                state.setCompactDrawerOpen(false)
+            }
             toggleSettingsSheet()
 
         case .closeSettings:
@@ -3352,6 +3372,50 @@ public final class WorkspaceController {
             state.currentPreferences.save(to: preferencesURL)
             hostDelegate?.syncAutoCheckUpdatesPreference()
             state.markDirty()
+
+        case .toggleCompactDrawer:
+            if !state.compactDrawerOpen {
+                setFocus(.none)
+            }
+            state.toggleCompactDrawer()
+
+        case .closeCompactDrawer:
+            if state.compactDrawerOpen || state.compactDrawerSpring.target > 0.05 {
+                state.setCompactDrawerOpen(false)
+            }
+
+        case .selectCompactPosture(let posture):
+            if state.compactDrawerOpen {
+                state.setCompactDrawerOpen(false)
+            }
+            state.showOrbQuickMenu = false
+            setFocus(.none)
+            switch posture {
+            case .chat:
+                let hadWeb = state.hasWebSlotOpen
+                state.companionSlots = []
+                state.activeFullscreenSlotIndex = 0
+                if hadWeb { hostDelegate?.syncOSRLifecycle() }
+                state.markDirty()
+            case .flow:
+                state.setPrimarySlot(.flow)
+                if let client {
+                    Task { _ = await client.fetchFlowSnapshot() }
+                }
+            case .diffs:
+                state.setPrimarySlot(.diffs)
+                if let sid = activeSessionId {
+                    client?.fetchChanges(sessionId: sid)
+                }
+            case .orbit:
+                state.setPrimarySlot(.orchestration)
+                if let sid = activeSessionId {
+                    client?.fetchOrchestration(sessionId: sid)
+                }
+            }
+
+        case .openQRScanner:
+            hostDelegate?.openQRScanner()
 
         case .artifactArea:
             break

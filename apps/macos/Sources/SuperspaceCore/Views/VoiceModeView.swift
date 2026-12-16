@@ -223,37 +223,13 @@ public enum VoiceModeView {
         ctx.activeLayer = .skyFront
 
         // 1. Whisper-quiet top chrome (zero enclosing bar or borders)
-        let topY = max(18, safeTopPt + 14)
-        let leftX: Float = 28
+        let isCompactPhone = windowW < 680
+        let topY = max(18, safeTopPt + (isCompactPhone ? 10 : 14))
+        let leftX: Float = isCompactPhone ? 18 : 28
 
-        let sessionTitle = state.activeSession?.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let titleText = (sessionTitle?.isEmpty == false) ? sessionTitle! : "Voice"
-        let backendRaw = state.activeSession?.backend ?? "claude"
-        let backendLabel = displayBackendName(backendRaw)
-        let maxHeaderW = max(120, windowW - 260)
-        let clippedTitle = truncateText(titleText, maxWidth: maxHeaderW - 80, role: .medium, sizePt: 12.5, atlas: atlas)
-        ctx.drawLine(
-            clippedTitle,
-            x: leftX,
-            y: topY + 5,
-            role: .medium,
-            sizePt: 12.5,
-            color: pal.textSecondary,
-            opacity: 0.86 * alpha
-        )
-        let titleW = Float(atlas.measureWidth(text: clippedTitle, role: .medium, sizePt: 12.5))
-        ctx.drawLine(
-            "· \(backendLabel)",
-            x: leftX + titleW + 6,
-            y: topY + 5.5,
-            role: .regular,
-            sizePt: 12.0,
-            color: pal.textMuted,
-            opacity: 0.72 * alpha
-        )
-
-        // Top-right borderless controls: Captions toggle + Voice persona selector
-        var rightX = windowW - 28
+        // Top-right borderless controls: Captions toggle + Voice persona selector (+ Pulse & Stage on wide displays)
+        var rightX = windowW - (isCompactPhone ? 18 : 28)
+        let hitPadY: CGFloat = isCompactPhone ? -9 : 0
 
         let capLabel = state.voiceModeShowCaptions ? "Captions" : "Captions off"
         let capTextW = Float(atlas.measureWidth(text: capLabel, role: .medium, sizePt: 11.5))
@@ -277,7 +253,7 @@ public enum VoiceModeView {
             opacity: (state.voiceModeShowCaptions ? 0.90 : 0.74) * alpha
         )
         if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: capRect, action: .voiceModeToggleCaptions, region: .voiceMode, semantics: .switchToggle(isOn: state.voiceModeShowCaptions)))
+            ctx.hitRegions.append(HitRegion(rectPt: capRect.insetBy(dx: -2, dy: hitPadY), action: .voiceModeToggleCaptions, region: .voiceMode, semantics: .switchToggle(isOn: state.voiceModeShowCaptions)))
         }
         rightX -= (capW + 8)
 
@@ -300,7 +276,7 @@ public enum VoiceModeView {
             opacity: 0.88 * alpha
         )
         if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: personaRect, action: .voiceModeCyclePersona, accessibilityLabel: "Voice persona: \(personaLabel)", region: .voiceMode))
+            ctx.hitRegions.append(HitRegion(rectPt: personaRect.insetBy(dx: -2, dy: hitPadY), action: .voiceModeCyclePersona, accessibilityLabel: "Voice persona: \(personaLabel)", region: .voiceMode))
         }
         rightX -= (personaW + 8)
 
@@ -308,29 +284,31 @@ public enum VoiceModeView {
         let pulseLabel = "Pulse"
         let pulseTextW = Float(atlas.measureWidth(text: pulseLabel, role: .medium, sizePt: 11.5))
         let pulseW = pulseTextW + 20
-        let pulseRect = CGRect(x: CGFloat(rightX - pulseW), y: CGFloat(topY), width: CGFloat(pulseW), height: 26)
-        ctx.addSolidRect(
-            x: Float(pulseRect.minX), y: Float(pulseRect.minY), w: pulseW, h: 26,
-            radius: 13, fill: pal.activePillFill, border: .zero, borderWidth: 0,
-            opacity: 0.76 * alpha
-        )
-        ctx.drawLine(
-            pulseLabel,
-            x: Float(pulseRect.minX) + 10,
-            y: Float(pulseRect.minY) + 6,
-            role: .medium,
-            sizePt: 11.5,
-            color: pal.textPrimary,
-            opacity: 0.90 * alpha
-        )
-        if interactive {
-            ctx.hitRegions.append(HitRegion(rectPt: pulseRect, action: .triggerVoicePulse, accessibilityLabel: "Voice Pulse brief", region: .voiceMode))
+        if !isCompactPhone || (rightX - pulseW - leftX >= 96) {
+            let pulseRect = CGRect(x: CGFloat(rightX - pulseW), y: CGFloat(topY), width: CGFloat(pulseW), height: 26)
+            ctx.addSolidRect(
+                x: Float(pulseRect.minX), y: Float(pulseRect.minY), w: pulseW, h: 26,
+                radius: 13, fill: pal.activePillFill, border: .zero, borderWidth: 0,
+                opacity: 0.76 * alpha
+            )
+            ctx.drawLine(
+                pulseLabel,
+                x: Float(pulseRect.minX) + 10,
+                y: Float(pulseRect.minY) + 6,
+                role: .medium,
+                sizePt: 11.5,
+                color: pal.textPrimary,
+                opacity: 0.90 * alpha
+            )
+            if interactive {
+                ctx.hitRegions.append(HitRegion(rectPt: pulseRect.insetBy(dx: -2, dy: hitPadY), action: .triggerVoicePulse, accessibilityLabel: "Voice Pulse brief", region: .voiceMode))
+            }
+            rightX -= (pulseW + 8)
         }
-        rightX -= (pulseW + 8)
 
-        // Quiet borderless "Stage" / "Stage · Peek" / "Hide stage" visual peek toggle
+        // Quiet borderless "Stage" / "Stage · Peek" / "Hide stage" visual peek toggle (wide displays only)
         let hasPendingOffer = (state.pendingPeekOffer != nil)
-        if state.hasPeekableCompanionSlot || hasPendingOffer {
+        if !isCompactPhone && (state.hasPeekableCompanionSlot || hasPendingOffer) {
             let showPeekCue = hasPendingOffer && !state.voiceModePeekVisible
             let peekLabel = state.voiceModePeekVisible ? "Hide stage" : (showPeekCue ? "Stage · Peek" : "Stage")
             let peekTextW = Float(atlas.measureWidth(text: peekLabel, role: .medium, sizePt: 11.5))
@@ -366,6 +344,40 @@ public enum VoiceModeView {
             if interactive {
                 ctx.hitRegions.append(HitRegion(rectPt: peekRect, action: .voiceModeTogglePeek, accessibilityLabel: peekLabel, region: .voiceMode, semantics: .switchToggle(isOn: state.voiceModePeekVisible)))
             }
+            rightX -= (peekW + 8)
+        }
+
+        // Left-aligned session title bounded strictly by `rightX` so phone widths never collide
+        let sessionTitle = state.activeSession?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleText = (sessionTitle?.isEmpty == false) ? sessionTitle! : "Voice"
+        let backendRaw = state.activeSession?.backend ?? "claude"
+        let backendLabel = displayBackendName(backendRaw)
+        let availLeftW = max(56, rightX - leftX - 8)
+        let backendSuffix = "· \(backendLabel)"
+        let backendW = Float(atlas.measureWidth(text: backendSuffix, role: .regular, sizePt: 12.0))
+        let showBackend = !isCompactPhone || (availLeftW > backendW + 72)
+        let titleBudget = showBackend ? max(40, availLeftW - backendW - 8) : availLeftW
+        let clippedTitle = truncateText(titleText, maxWidth: titleBudget, role: .medium, sizePt: 12.5, atlas: atlas)
+        ctx.drawLine(
+            clippedTitle,
+            x: leftX,
+            y: topY + 5,
+            role: .medium,
+            sizePt: 12.5,
+            color: pal.textSecondary,
+            opacity: 0.86 * alpha
+        )
+        if showBackend {
+            let titleW = Float(atlas.measureWidth(text: clippedTitle, role: .medium, sizePt: 12.5))
+            ctx.drawLine(
+                backendSuffix,
+                x: leftX + titleW + 6,
+                y: topY + 5.5,
+                role: .regular,
+                sizePt: 12.0,
+                color: pal.textMuted,
+                opacity: 0.72 * alpha
+            )
         }
 
         // Whisper hairline separating left Voice Companion column from right live Stage Peek
@@ -406,7 +418,9 @@ public enum VoiceModeView {
         let clampedOrbH = max(44, orbAvailableH)
         let baseOrbSize: Float = hasApprovalCard
             ? min(184, max(44, min(stageW * 0.46, clampedOrbH * 0.86)))
-            : min(244, max(148, min(stageW * (peekT > 0.2 ? 0.50 : 0.30), clampedOrbH * 0.44)))
+            : (isCompactPhone
+                ? min(224, max(152, min(stageW * 0.56, clampedOrbH * 0.44)))
+                : min(244, max(148, min(stageW * (peekT > 0.2 ? 0.50 : 0.30), clampedOrbH * 0.44))))
         let entranceScale: Float = 0.86 + 0.14 * smoothstep(0.25, 1.0, voiceT)
         let effectiveAudio = state.effectiveAudioLevelForDisplayedOrb()
         // Subtle organic breath swell when speaking or listening live (kept calm during connecting/error/showcase beats)

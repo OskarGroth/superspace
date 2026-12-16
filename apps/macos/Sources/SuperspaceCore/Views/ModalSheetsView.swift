@@ -1532,7 +1532,9 @@ public enum ModalSheetsView {
         windowH: Float,
         caretBlinkVisible: Bool = true,
         promptFocused: Bool? = nil,
-        folderSearchFocused: Bool? = nil
+        folderSearchFocused: Bool? = nil,
+        safeTopInset: Float = 0,
+        bottomKeyboardInset: Float = 0
     ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?, folderListViewportH: Float) {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -1542,8 +1544,9 @@ public enum ModalSheetsView {
         hits.reserveCapacity(24)
 
         // 1. Sheet geometry — measure exact wrapped profile rows first, then size dynamically to windowH.
-        let sheetW: Float = min(540, max(364, windowW - 72))
-        let padX: Float = 22
+        let isCompactPhone = windowW < 680
+        let sheetW: Float = isCompactPhone ? max(280, min(540, windowW - 24)) : min(540, max(364, windowW - 72))
+        let padX: Float = isCompactPhone ? 18 : 22
         let innerW = sheetW - padX * 2
         let hasError = !(sheet.errorMessage ?? "").isEmpty
         let subtitle: String? = hostLabel.isEmpty ? nil : hostLabel
@@ -1594,7 +1597,8 @@ public enum ModalSheetsView {
         let spaciousProfileLayout = layoutProfileChips(rowStep: 28, chipH: 24)
 
         // Compute spacious height first; switch to compact / tight-compact layout whenever height exceeds available window height.
-        let maxSheetH: Float = max(320, windowH - 24)
+        let effectiveWindowH: Float = max(320, windowH - safeTopInset - bottomKeyboardInset)
+        let maxSheetH: Float = max(320, effectiveWindowH - 24)
         let spaciousHeaderH: Float = subtitle != nil ? 62 : 52
         let spaciousFolderBlockH: Float = 20 + 34 + (sheet.folderBrowserOpen ? (8 + 196) : (sheet.folders.count > 1 ? 32 : 0))
         let spaciousReadinessH: Float = (readinessBlocker != nil) ? ((readinessBlocker?.loginCommand != nil) ? 54 : 28) : 0
@@ -1686,8 +1690,11 @@ public enum ModalSheetsView {
             + errorBlockH
             + footerH
 
-        // Explicitly clamp sheetY inside windowH so tight 540pt windows never push the footer off-screen.
-        let explicitSheetY: Float = max(12, min(windowH - sheetH - 12, (windowH - sheetH) * 0.44))
+        // Explicitly clamp sheetY inside visible window height above any software keyboard and below Dynamic Island.
+        let minSheetY: Float = safeTopInset > 0 ? max(16, safeTopInset + 10) : 12
+        let maxBottomY: Float = windowH - max(12, bottomKeyboardInset + 12)
+        let availH = max(sheetH, maxBottomY - minSheetY)
+        let explicitSheetY: Float = max(minSheetY, min(maxBottomY - sheetH, minSheetY + (availH - sheetH) * 0.44))
 
         // 2. Canonical Liquid Glass modal chrome (zero [⌘N] badge, zero bright host pill)
         let chrome = UIPrimitives.drawModalChrome(
@@ -2371,8 +2378,11 @@ public enum ModalSheetsView {
         windowW: Float,
         windowH: Float,
         caretBlinkVisible: Bool = true,
-        textFieldFocused: Bool = true
-    ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?) {
+        textFieldFocused: Bool = true,
+        safeTopInset: Float = 0,
+        bottomKeyboardInset: Float = 0,
+        showScanQRButton: Bool = false
+    ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?, scanQRButtonRectPt: CGRect?) {
         let pal = ctx.pal
         let atlas = ctx.atlas
 
@@ -2380,8 +2390,9 @@ public enum ModalSheetsView {
         hits.reserveCapacity(14)
 
         // 1. Sheet geometry
+        let isCompactPhone = windowW < 680
         let hasStatus = !(sheet.statusMessage ?? "").isEmpty
-        let sheetW: Float = min(476, max(356, windowW - 72))
+        let sheetW: Float = isCompactPhone ? max(280, min(476, windowW - 24)) : min(476, max(356, windowW - 72))
         let headerH: Float = 52
         let bodyPadTop: Float = 16
         let hostWellH: Float = 36
@@ -2409,6 +2420,8 @@ public enum ModalSheetsView {
             windowH: windowH,
             sheetW: sheetW,
             sheetH: sheetH,
+            safeTopInset: safeTopInset,
+            bottomKeyboardInset: bottomKeyboardInset,
             title: "Pair Host",
             subtitle: nil
         )
@@ -2810,6 +2823,21 @@ public enum ModalSheetsView {
         let ctaX = innerX + innerW - ctaW
         let cancelX = ctaX - cancelW - 8
 
+        var scanQRHitRect: CGRect? = nil
+        if showScanQRButton {
+            let qrW: Float = 76
+            if innerX + qrW + 8 <= cancelX {
+                let qrRect = UIPrimitives.drawQuietButton(
+                    ctx: ctx,
+                    label: "Scan QR",
+                    x: innerX, y: btnY, w: qrW, h: btnH,
+                    tone: .neutral,
+                    clipPx: sheetClip
+                )
+                scanQRHitRect = qrRect.insetBy(dx: -2, dy: -6)
+            }
+        }
+
         let cancelRect = UIPrimitives.drawQuietButton(
             ctx: ctx,
             label: "Cancel",
@@ -2842,7 +2870,7 @@ public enum ModalSheetsView {
         ))
 
         let activeRect = sheet.focusedField == .hostURL ? hostWellRect : codeSectionRect
-        return (hitRegions: hits, promptFieldRectPt: activeRect)
+        return (hitRegions: hits, promptFieldRectPt: activeRect, scanQRButtonRectPt: scanQRHitRect)
     }
 
     /// Renders the centered Floating Liquid Glass "Start Goal" launcher sheet (`⌘G`)
@@ -2855,7 +2883,9 @@ public enum ModalSheetsView {
         windowH: Float,
         caretBlinkVisible: Bool = true,
         objectiveFocused: Bool? = nil,
-        checkCommandFocused: Bool? = nil
+        checkCommandFocused: Bool? = nil,
+        safeTopInset: Float = 0,
+        bottomKeyboardInset: Float = 0
     ) -> (hitRegions: [ModalSheetHitRegion], promptFieldRectPt: CGRect?) {
         let pal = ctx.pal
         let atlas = ctx.atlas
@@ -2863,8 +2893,9 @@ public enum ModalSheetsView {
         var hits: [ModalSheetHitRegion] = []
         hits.reserveCapacity(20)
 
-        let sheetW: Float = min(520, max(368, windowW - 72))
-        let padX: Float = 22
+        let isCompactPhone = windowW < 680
+        let sheetW: Float = isCompactPhone ? max(280, min(520, windowW - 24)) : min(520, max(368, windowW - 72))
+        let padX: Float = isCompactPhone ? 18 : 22
         let innerW = sheetW - padX * 2
 
         let statusText: String? = {
@@ -2880,7 +2911,8 @@ public enum ModalSheetsView {
             || sheet.checkCommandExceedsLimit
         let hasStatus = (statusText != nil)
 
-        let maxSheetH: Float = max(360, windowH - 28)
+        let effectiveWindowH: Float = max(340, windowH - safeTopInset - bottomKeyboardInset)
+        let maxSheetH: Float = max(340, effectiveWindowH - 24)
         let spaciousH: Float = 62 + 16 + (20 + 78) + 14 + (20 + 36) + 14 + (20 + 32) + 14 + (20 + 32) + (hasStatus ? 26 : 0) + 16 + 54
         let compact = spaciousH > maxSheetH
 
@@ -2911,6 +2943,8 @@ public enum ModalSheetsView {
             windowH: windowH,
             sheetW: sheetW,
             sheetH: sheetH,
+            safeTopInset: safeTopInset,
+            bottomKeyboardInset: bottomKeyboardInset,
             title: "Start Goal",
             subtitle: sheet.targetSubtitle
         )

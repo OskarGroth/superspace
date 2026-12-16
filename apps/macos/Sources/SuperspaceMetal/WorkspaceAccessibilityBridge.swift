@@ -1323,6 +1323,14 @@ final class WorkspaceAccessibilityBridge {
             return ButtonDescriptor(key: "update-notes", title: explicit ?? "Release Notes", approvalSnapshot: nil)
         case .toggleAutoCheckUpdates:
             return ButtonDescriptor(key: "update-auto-check", title: explicit ?? "Check for Updates Automatically", approvalSnapshot: nil)
+        case .toggleCompactDrawer:
+            return ButtonDescriptor(key: "compact-drawer-toggle", title: explicit ?? "Threads", approvalSnapshot: nil)
+        case .closeCompactDrawer:
+            return ButtonDescriptor(key: "compact-drawer-close", title: explicit ?? "Close Threads", approvalSnapshot: nil)
+        case .selectCompactPosture(let posture):
+            return ButtonDescriptor(key: "compact-posture:\(posture.rawValue)", title: explicit ?? posture.label, approvalSnapshot: nil)
+        case .openQRScanner:
+            return ButtonDescriptor(key: "pair-open-qr-scanner", title: explicit ?? "Scan QR", approvalSnapshot: nil)
         }
     }
 

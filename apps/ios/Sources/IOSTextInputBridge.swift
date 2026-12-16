@@ -1,0 +1,339 @@
+import UIKit
+import SuperspaceCore
+
+/// Bidirectional bridge between a hidden native `UITextView` responder and `SuperspaceCore.TextEditorState`.
+/// Delivers full iOS software keyboard, autocorrect, swipe typing, emoji, paste, and Return-to-submit
+/// across the Sky Capsule composer and all Metal modal/search text fields without showing any UIKit chrome.
+final class IOSTextInputBridge: NSObject, UITextViewDelegate {
+    enum Target: Equatable {
+        case none
+        case composer
+        case secondary(SecondaryTextFieldID)
+    }
+
+    let hiddenTextView: UITextView = {
+        let tv = UITextView(frame: CGRect(x: -4000, y: -4000, width: 320, height: 44))
+        tv.alpha = 0.01
+        tv.autocorrectionType = .default
+        tv.autocapitalizationType = .sentences
+        tv.spellCheckingType = .default
+        tv.smartQuotesType = .no
+        tv.smartDashesType = .no
+        tv.returnKeyType = .send
+        return tv
+    }()
+
+    private weak var state: WorkspaceState?
+    private weak var controller: WorkspaceController?
+    private(set) var activeTarget: Target = .none
+    private var isSyncingFromCore = false
+
+    var onSubmitComposer: (() -> Void)?
+    var onSubmitSecondaryField: ((SecondaryTextFieldID) -> Void)?
+    var onDidChange: (() -> Void)?
+
+    init(state: WorkspaceState, controller: WorkspaceController) {
+        self.state = state
+        self.controller = controller
+        super.init()
+        hiddenTextView.delegate = self
+    }
+
+    func attach(to hostView: UIView) {
+        if hiddenTextView.superview !== hostView {
+            hostView.addSubview(hiddenTextView)
+        }
+    }
+
+    func focus(target: Target) {
+        activeTarget = target
+        guard target != .none else {
+            blur()
+            return
+        }
+        configureKeyboardTraits(for: target)
+        syncFromCoreToTextView()
+        if !hiddenTextView.isFirstResponder {
+            hiddenTextView.becomeFirstResponder()
+        } else {
+            hiddenTextView.reloadInputViews()
+        }
+    }
+
+    /// Commits any in-progress IME marked text (e.g. CJK / kana / accent dead-key) and immediately
+    /// flushes `hiddenTextView.text` into the active `TextEditorState` so Send/Submit never loses text.
+    func commitMarkedTextIfNeeded() {
+        guard activeTarget != .none, hiddenTextView.markedTextRange != nil else { return }
+        isSyncingFromCore = true
+        hiddenTextView.unmarkText()
+        isSyncingFromCore = false
+        let updated = hiddenTextView.text ?? ""
+        let sel = hiddenTextView.selectedRange
+        writeCoreTextAndSelection(updated, selection: sel, for: activeTarget)
+        onDidChange?()
+    }
+
+    func blur() {
+        commitMarkedTextIfNeeded()
+        if hiddenTextView.isFirstResponder {
+            hiddenTextView.resignFirstResponder()
+        }
+        activeTarget = .none
+    }
+
+    func syncFromCoreToTextView() {
+        guard activeTarget != .none else { return }
+        let (coreText, coreSelection) = readCoreTextAndSelection(for: activeTarget)
+        isSyncingFromCore = true
+        defer { isSyncingFromCore = false }
+
+        if hiddenTextView.text != coreText {
+            hiddenTextView.text = coreText
+        }
+        let maxLen = (coreText as NSString).length
+        let clampedLoc = max(0, min(maxLen, coreSelection.location))
+        let clampedLen = max(0, min(maxLen - clampedLoc, coreSelection.length))
+        let targetRange = NSRange(location: clampedLoc, length: clampedLen)
+        if hiddenTextView.selectedRange != targetRange {
+            hiddenTextView.selectedRange = targetRange
+        }
+    }
+
+    func updateThemeAppearance(isLightMode: Bool) {
+        let appearance: UIKeyboardAppearance = isLightMode ? .light : .dark
+        if hiddenTextView.keyboardAppearance != appearance {
+            hiddenTextView.keyboardAppearance = appearance
+            if hiddenTextView.isFirstResponder {
+                hiddenTextView.reloadInputViews()
+            }
+        }
+    }
+
+    // MARK: - Keyboard Traits
+
+    private func configureKeyboardTraits(for target: Target) {
+        let isLight = state?.lightModeTarget ?? false
+        hiddenTextView.keyboardAppearance = isLight ? .light : .dark
+
+        switch target {
+        case .none:
+            break
+        case .composer:
+            hiddenTextView.keyboardType = .default
+            hiddenTextView.autocorrectionType = .default
+            hiddenTextView.autocapitalizationType = .sentences
+            hiddenTextView.isSecureTextEntry = false
+            hiddenTextView.returnKeyType = .send
+        case .secondary(let id):
+            switch id {
+            case .pairHostURL:
+                hiddenTextView.keyboardType = .URL
+                hiddenTextView.autocorrectionType = .no
+                hiddenTextView.autocapitalizationType = .none
+                hiddenTextView.isSecureTextEntry = false
+                hiddenTextView.returnKeyType = .next
+            case .pairHostCode:
+                hiddenTextView.keyboardType = .asciiCapable
+                hiddenTextView.autocorrectionType = .no
+                hiddenTextView.autocapitalizationType = .none
+                hiddenTextView.isSecureTextEntry = false
+                hiddenTextView.returnKeyType = .go
+            case .goalCheckCommand:
+                hiddenTextView.keyboardType = .asciiCapable
+                hiddenTextView.autocorrectionType = .no
+                hiddenTextView.autocapitalizationType = .none
+                hiddenTextView.isSecureTextEntry = false
+                hiddenTextView.returnKeyType = .go
+            case .commandPaletteQuery, .commandPaletteSubAction, .settingsSearch, .findInThread, .newSessionFolderSearch, .appWindowFilter:
+                hiddenTextView.keyboardType = .default
+                hiddenTextView.autocorrectionType = .no
+                hiddenTextView.autocapitalizationType = .none
+                hiddenTextView.isSecureTextEntry = false
+                hiddenTextView.returnKeyType = .search
+            case .newSessionPrompt, .goalObjective, .documentReviewNote:
+                hiddenTextView.keyboardType = .default
+                hiddenTextView.autocorrectionType = .default
+                hiddenTextView.autocapitalizationType = .sentences
+                hiddenTextView.isSecureTextEntry = false
+                hiddenTextView.returnKeyType = .send
+            }
+        }
+    }
+
+    // MARK: - UITextViewDelegate
+
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        guard !isSyncingFromCore, activeTarget != .none else { return true }
+        // Never treat Return as submit while an IME composition (e.g. CJK / kana / accent dead-key) is active!
+        if text == "\n" && textView.markedTextRange == nil {
+            switch activeTarget {
+            case .none:
+                break
+            case .composer:
+                onSubmitComposer?()
+                return false
+            case .secondary(let id):
+                onSubmitSecondaryField?(id)
+                return false
+            }
+        }
+        return true
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        guard !isSyncingFromCore, activeTarget != .none else { return }
+        // Do not overwrite committed TextEditorState while IME marked composition is still in progress
+        guard textView.markedTextRange == nil else { return }
+        let updated = textView.text ?? ""
+        let sel = textView.selectedRange
+        writeCoreTextAndSelection(updated, selection: sel, for: activeTarget)
+        onDidChange?()
+    }
+
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        guard !isSyncingFromCore, activeTarget != .none else { return }
+        guard textView.markedTextRange == nil else { return }
+        let sel = textView.selectedRange
+        writeCoreSelectionOnly(sel, for: activeTarget)
+        onDidChange?()
+    }
+
+    // MARK: - Core State Accessors
+
+    private func readCoreTextAndSelection(for target: Target) -> (String, NSRange) {
+        guard let state, let controller else { return ("", NSRange(location: 0, length: 0)) }
+        switch target {
+        case .none:
+            return ("", NSRange(location: 0, length: 0))
+        case .composer:
+            return (state.composerEditor.text, state.composerEditor.selectedNSRange)
+        case .secondary(let id):
+            switch id {
+            case .commandPaletteQuery:
+                return (controller.commandPalette.queryEditor.text, controller.commandPalette.queryEditor.selectedNSRange)
+            case .commandPaletteSubAction:
+                return (controller.commandPalette.subActionQueryEditor.text, controller.commandPalette.subActionQueryEditor.selectedNSRange)
+            case .settingsSearch:
+                return (state.settingsSearchEditor.text, state.settingsSearchEditor.selectedNSRange)
+            case .findInThread:
+                return (controller.selection.searchEditor.text, controller.selection.searchEditor.selectedNSRange)
+            case .appWindowFilter:
+                return (state.appWindowFilterEditor.text, state.appWindowFilterEditor.selectedNSRange)
+            case .documentReviewNote:
+                return (state.documentReviewNoteEditor.text, state.documentReviewNoteEditor.selectedNSRange)
+            case .newSessionFolderSearch:
+                return (state.newSessionSheet.folderSearchEditor.text, state.newSessionSheet.folderSearchEditor.selectedNSRange)
+            case .newSessionPrompt:
+                return (state.newSessionSheet.promptEditor.text, state.newSessionSheet.promptEditor.selectedNSRange)
+            case .pairHostURL:
+                return (state.pairHostSheet.hostURLEditor.text, state.pairHostSheet.hostURLEditor.selectedNSRange)
+            case .pairHostCode:
+                return (state.pairHostSheet.codeEditor.text, state.pairHostSheet.codeEditor.selectedNSRange)
+            case .goalObjective:
+                return (state.goalLauncherSheet.objectiveEditor.text, state.goalLauncherSheet.objectiveEditor.selectedNSRange)
+            case .goalCheckCommand:
+                return (state.goalLauncherSheet.checkCommandEditor.text, state.goalLauncherSheet.checkCommandEditor.selectedNSRange)
+            }
+        }
+    }
+
+    private func writeCoreTextAndSelection(_ text: String, selection: NSRange, for target: Target) {
+        guard let state, let controller else { return }
+        let lo = max(0, selection.location)
+        let hi = max(lo, lo + max(0, selection.length))
+
+        switch target {
+        case .none:
+            return
+        case .composer:
+            state.composerEditor.setText(text, selectEnd: false, recordUndo: true)
+            state.composerEditor.setSelection(utf16Range: lo..<hi)
+        case .secondary(let id):
+            switch id {
+            case .commandPaletteQuery:
+                controller.commandPalette.updateQuery(text, state: state)
+            case .commandPaletteSubAction:
+                controller.commandPalette.updateSubActionQuery(text)
+            case .settingsSearch:
+                state.settingsSearchEditor.setText(TextEditorState.sanitizeSingleLine(text), selectEnd: false, recordUndo: true)
+                state.settingsSearchEditor.setSelection(utf16Range: lo..<hi)
+            case .findInThread:
+                controller.selection.searchEditor.setText(TextEditorState.sanitizeSingleLine(text), selectEnd: false, recordUndo: true)
+                controller.selection.searchEditor.setSelection(utf16Range: lo..<hi)
+            case .appWindowFilter:
+                state.appWindowFilterEditor.setText(TextEditorState.sanitizeSingleLine(text), selectEnd: false, recordUndo: true)
+                state.appWindowFilterEditor.setSelection(utf16Range: lo..<hi)
+            case .documentReviewNote:
+                state.documentReviewNoteEditor.setText(text, selectEnd: false, recordUndo: true)
+                state.documentReviewNoteEditor.setSelection(utf16Range: lo..<hi)
+            case .newSessionFolderSearch:
+                state.newSessionSheet.updateFolderSearch(text)
+            case .newSessionPrompt:
+                state.newSessionSheet.promptEditor.setText(text, selectEnd: false, recordUndo: true)
+                state.newSessionSheet.promptEditor.setSelection(utf16Range: lo..<hi)
+                state.newSessionSheet.errorMessage = nil
+            case .pairHostURL:
+                state.pairHostSheet.applyHostURLValue(text)
+                if state.pairHostSheet.hostURLEditor.text != text {
+                    syncFromCoreToTextView()
+                }
+            case .pairHostCode:
+                state.pairHostSheet.codeDigits = text
+                if state.pairHostSheet.codeEditor.text != text {
+                    syncFromCoreToTextView()
+                }
+            case .goalObjective:
+                state.goalLauncherSheet.objectiveEditor.setText(text, selectEnd: false, recordUndo: true)
+                state.goalLauncherSheet.objectiveEditor.setSelection(utf16Range: lo..<hi)
+                state.goalLauncherSheet.errorMessage = nil
+            case .goalCheckCommand:
+                state.goalLauncherSheet.checkCommandEditor.setText(TextEditorState.sanitizeSingleLine(text), selectEnd: false, recordUndo: true)
+                state.goalLauncherSheet.checkCommandEditor.setSelection(utf16Range: lo..<hi)
+                state.goalLauncherSheet.errorMessage = nil
+            }
+        }
+        state.caretBlinkVisible = true
+        state.markDirty()
+    }
+
+    private func writeCoreSelectionOnly(_ selection: NSRange, for target: Target) {
+        guard let state, let controller else { return }
+        let lo = max(0, selection.location)
+        let hi = max(lo, lo + max(0, selection.length))
+
+        switch target {
+        case .none:
+            return
+        case .composer:
+            state.composerEditor.setSelection(utf16Range: lo..<hi)
+        case .secondary(let id):
+            switch id {
+            case .commandPaletteQuery:
+                controller.commandPalette.queryEditor.setSelection(utf16Range: lo..<hi)
+            case .commandPaletteSubAction:
+                controller.commandPalette.subActionQueryEditor.setSelection(utf16Range: lo..<hi)
+            case .settingsSearch:
+                state.settingsSearchEditor.setSelection(utf16Range: lo..<hi)
+            case .findInThread:
+                controller.selection.searchEditor.setSelection(utf16Range: lo..<hi)
+            case .appWindowFilter:
+                state.appWindowFilterEditor.setSelection(utf16Range: lo..<hi)
+            case .documentReviewNote:
+                state.documentReviewNoteEditor.setSelection(utf16Range: lo..<hi)
+            case .newSessionFolderSearch:
+                state.newSessionSheet.folderSearchEditor.setSelection(utf16Range: lo..<hi)
+            case .newSessionPrompt:
+                state.newSessionSheet.promptEditor.setSelection(utf16Range: lo..<hi)
+            case .pairHostURL:
+                state.pairHostSheet.hostURLEditor.setSelection(utf16Range: lo..<hi)
+            case .pairHostCode:
+                state.pairHostSheet.codeEditor.setSelection(utf16Range: lo..<hi)
+            case .goalObjective:
+                state.goalLauncherSheet.objectiveEditor.setSelection(utf16Range: lo..<hi)
+            case .goalCheckCommand:
+                state.goalLauncherSheet.checkCommandEditor.setSelection(utf16Range: lo..<hi)
+            }
+        }
+        state.markDirty()
+    }
+}
