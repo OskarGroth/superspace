@@ -1533,13 +1533,15 @@ function disambiguatedProjectLabelsByKey(items: readonly WorkItem[]): Map<string
           }
           continue;
         }
-        if (dep.spaceId !== w.spaceId) continue;
         if (dep.status === 'done') continue;
+        const isForeignSpace = dep.spaceId !== w.spaceId;
         blockingDependencies.push({
           id: dep.id,
-          title: sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
+          title: isForeignSpace
+            ? 'Dependency in another space'
+            : sanitizeBriefLabel(dep.title, 80) || 'Untitled work',
           status: dep.status,
-          ...(dep.archivedAt != null ? { archived: true } : {}),
+          ...(dep.archivedAt != null || isForeignSpace ? { archived: true } : {}),
         });
         if (blockingDependencies.length >= 3) break;
       }

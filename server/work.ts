@@ -1830,27 +1830,23 @@ export class WorkLedger {
 
   // ---- Pre-Launch Atomic Reservation & Unified Goal Lifecycle Policy --------------------
 
-  /** Resolves all unfinished (`status !== 'done'`) same-space dependencies for a work item or dependency ID list. */
+  /** Resolves all unfinished (`status !== 'done'`) persisted dependencies for a work item or dependency ID list (including legacy cross-space rows). */
   getUnmetDependencies(
     workOrDependsOn: string | Pick<WorkItem, 'dependsOn' | 'spaceId'> | readonly string[],
-    spaceId?: string,
+    _spaceId?: string,
   ): Array<{ id: string; title: string; status: WorkStatus; archived: boolean }> {
     let depIds: readonly string[];
-    let effectiveSpaceId = spaceId;
     if (typeof workOrDependsOn === 'string') {
       const item = this.getWorkItem(workOrDependsOn);
       depIds = item?.dependsOn ?? [];
-      effectiveSpaceId = effectiveSpaceId ?? item?.spaceId;
     } else if ('dependsOn' in workOrDependsOn) {
       depIds = workOrDependsOn.dependsOn;
-      effectiveSpaceId = effectiveSpaceId ?? workOrDependsOn.spaceId;
     } else {
       depIds = workOrDependsOn;
     }
     const unmet: Array<{ id: string; title: string; status: WorkStatus; archived: boolean }> = [];
     for (const depId of depIds) {
       const dep = this.getWorkItem(depId);
-      if (dep && effectiveSpaceId && dep.spaceId !== effectiveSpaceId) continue;
       if (!dep || dep.status !== 'done') {
         unmet.push({
           id: depId,

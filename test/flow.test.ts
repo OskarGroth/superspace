@@ -2069,12 +2069,13 @@ describe('PR #52: Work Altitude, Live Presence, Stuck vs Needs-You Clarity & Blo
 
     expect(byId('w-dep')?.stuck).toBe(true);
     expect(byId('w-dep')?.stuckReason).toBe('Blocked by dependency');
-    // Strictly matches server/work.ts:2663: ANY same-space non-done dependency (including canceled & archived non-done)
-    // remains blocking, bounded to max 3, with `archived: true` on archived blockers; done & other-space deps excluded!
+    // Strictly matches server/work.ts: ANY persisted non-done dependency (including canceled, archived,
+    // and legacy cross-space non-done blockers) remains blocking, bounded to max 3, with foreign-space
+    // titles redacted and marked non-navigable (`archived: true`).
     expect(byId('w-dep')?.blockingDependencies).toEqual([
       { id: 'dep-canceled', title: 'Canceled dep', status: 'canceled' },
       { id: 'dep-arch', title: 'Archived dep', status: 'active', archived: true },
-      { id: 'dep-1', title: 'Unfinished schema migration line2', status: 'active' },
+      { id: 'dep-other', title: 'Dependency in another space', status: 'active', archived: true },
     ]);
 
     expect(byId('w-stale')?.stale).toBe(true);

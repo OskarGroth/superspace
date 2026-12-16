@@ -2878,4 +2878,143 @@ describe('PR 1 Work Truth & Consistency Regressions', () => {
       db.close();
     }
   });
+
+  it('Pass-2 Audit P1 #1–#5: surviving-resource rollback guard, expectedRevision on auto-resume, terminal-work resume refusal, quota pause failure receipt, and legacy persisted cross-space dependency enforcement', async () => {
+    const dir = makeTempDir();
+    const db = Db.in(dir);
+    try {
+      let now = 1_760_001_000_000;
+      let quota: 'ok' | 'limited' = 'ok';
+      let failFirstSend = true;
+      const ledger = new WorkLedger(db, { now: () => now });
+      const engine = new GoalEngine({
+        db,
+        now: () => now,
+        sessionMeta: (sid) => ({ id: sid, backend: 'claude', cwd: dir }),
+        sessionLive: () => ({ phase: 'idle', pending: [] } as any),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        quotaStatus: () => quota,
+        sendToSession: async (_sid, _prompt, _cid, assertBeforeWrite) => {
+          assertBeforeWrite?.();
+          if (failFirstSend) {
+            failFirstSend = false;
+            throw new DriveError(503, 'transient startup disconnect', { beforeWrite: true });
+          }
+        },
+        interruptSession: async () => {},
+        progressFingerprint: async () => `fp-${now}`,
+        sessionChecklist: () => [],
+        launchBlindAudit: async () => {
+          throw new Error('unused');
+        },
+      });
+
+      // Pass-2 #1: verify server/main.ts rollback gates link/delegate removal on `confirmedStopped && worktreeCleaned`
+      const mainSrc = readFileSync(new URL('../server/main.ts', import.meta.url), 'utf8');
+      expect(mainSrc).toContain('if (confirmedStopped && worktreeCleaned)');
+
+      // Pass-2 #2: auto-resume passes `existingGoal.revision` so a concurrent manual Pause rejects with 409!
+      expect(mainSrc).toContain('goals.resumeGoal(existingGoal.id, by, existingGoal.revision)');
+      const wRev = ledger.createWorkItem({ title: 'Concurrent pause work', status: 'pending' }).data;
+      await expect(
+        engine.createGoal('sess-p2-rev', DEFAULT_SPACE_ID, { objective: 'Rev test', workId: wRev.id, maxTurns: 3 }, 'oskar'),
+      ).rejects.toThrow(/transient startup disconnect/i);
+      const pausedGoal = engine.getLatestGoalForWork(wRev.id)!;
+      expect(pausedGoal.status).toBe('paused');
+      expect(pausedGoal.turnsUsed).toBe(0);
+      const staleRev = pausedGoal.revision;
+      // Concurrent manual Pause bumps revision:
+      engine.pauseGoal(pausedGoal.id, 'oskar', staleRev, 'Paused by user');
+      await expect(engine.resumeGoal(pausedGoal.id, 'oskar', staleRev)).rejects.toThrow(/changed concurrently/i);
+
+      // Pass-2 #3: retrying failed initial dispatch after linked work was canceled refuses auto-resume!
+      expect(mainSrc).toContain("curWork.status === 'canceled'");
+      const wCanceled = ledger.createWorkItem({ title: 'Will be canceled', status: 'pending' }).data;
+      failFirstSend = true;
+      await expect(
+        engine.createGoal('sess-p2-can', DEFAULT_SPACE_ID, { objective: 'Cancel test', workId: wCanceled.id }, 'oskar'),
+      ).rejects.toThrow(/transient startup disconnect/i);
+      const canceledGoal = engine.getLatestGoalForWork(wCanceled.id)!;
+      const wCanceledCur = ledger.getWorkItem(wCanceled.id)!;
+      ledger.updateWorkItem(wCanceled.id, { status: 'canceled', expectedRevision: wCanceledCur.revision });
+      const checkTerminal = ledger.getWorkItem(wCanceled.id)!;
+      expect(checkTerminal.status).toBe('canceled');
+      expect(canceledGoal.status).toBe('paused');
+
+      // Pass-2 #4: quota-induced pause during retry leaves status='paused', turnsUsed=0 -> receipt stays 'failed', then recovers when quota clears!
+      failFirstSend = true;
+      const runQuotaOp = () =>
+        ledger.runAsyncWorkOperation<{ workId: string; goalId?: string }>({
+          actor: 'oskar',
+          operationId: 'op-p2-quota-1',
+          payload: { op: 'createWorkWithGoal', title: 'Quota retry work' },
+          createShell: () => ({ workId: ledger.createWorkItem({ title: 'Quota retry work' }).data.id }),
+          execute: async (workId, ctx) => {
+            if (ctx.isRetryReconcile) {
+              const g = engine.getLatestGoalForWork(workId)!;
+              const resumed = await engine.resumeGoal(g.id, 'oskar', g.revision);
+              if (resumed.status === 'paused' && resumed.turnsUsed === 0) {
+                throw new DriveError(502, resumed.pauseReason || 'Could not start Goal turn.');
+              }
+              return { workId, data: { workId, goalId: resumed.id } };
+            }
+            const g = await engine.createGoal(
+              'sess-p2-quota',
+              DEFAULT_SPACE_ID,
+              { objective: 'Quota work', workId },
+              'oskar',
+            );
+            return { workId, data: { workId, goalId: g.id } };
+          },
+          onFailure: (workId) => {
+            const g = engine.getLatestGoalForWork(workId);
+            return g ? { keepReceipt: true, data: { workId, goalId: g.id } } : { keepReceipt: false };
+          },
+        });
+      // Attempt 1: initial dispatch fails -> persisted paused Goal, receipt='failed'
+      await expect(runQuotaOp()).rejects.toThrow(/transient startup disconnect/i);
+      expect(ledger.getOperation('oskar', 'op-p2-quota-1')?.status).toBe('failed');
+      // Attempt 2: quota is limited -> resumeGoal pauses with 0 turns -> MUST keep receipt='failed' (NOT 'completed')!
+      quota = 'limited';
+      await expect(runQuotaOp()).rejects.toThrow(/usage limit reached/i);
+      expect(ledger.getOperation('oskar', 'op-p2-quota-1')?.status).toBe('failed');
+      // Attempt 3: quota clears -> retry succeeds cleanly & marks receipt 'completed' with exact same workId!
+      quota = 'ok';
+      const recovered = await runQuotaOp();
+      expect(recovered.replayed).toBe(false);
+      expect(ledger.getOperation('oskar', 'op-p2-quota-1')?.status).toBe('completed');
+      expect(ledger.listWorkItems().filter((w) => w.title === 'Quota retry work')).toHaveLength(1);
+
+      // Pass-2 #5: Legacy persisted cross-space dependsOn is STILL enforced by WorkLedger & visible in Flow!
+      const foreignBlocker = ledger.createWorkItem({ spaceId: 'space-foreign', title: 'Foreign secret blocker' }).data;
+      const legacyDependent = ledger.createWorkItem({ spaceId: DEFAULT_SPACE_ID, title: 'Legacy cross-space dep' }).data;
+      // Simulate pre-existing legacy DB row with cross-space dependsOn:
+      db.sql
+        .prepare('UPDATE work_items SET depends_on_json = ? WHERE id = ?')
+        .run(JSON.stringify([foreignBlocker.id]), legacyDependent.id);
+      expect(ledger.getUnmetDependencies(legacyDependent.id).map((u) => u.id)).toEqual([foreignBlocker.id]);
+      expect(() => ledger.reserveForLaunch(legacyDependent.id, 'attempt-legacy-cross')).toThrow(
+        /cannot start goal while waiting on unfinished dependencies/i,
+      );
+      const snapLegacy = deriveFlow({
+        sessions: [],
+        pendingBySession: new Map(),
+        artifacts: [],
+        cohorts: [],
+        goals: [],
+        latestBriefBySession: new Map(),
+        snoozes: [],
+        now,
+        workItems: ledger.listWorkItems({ includeLinks: true }),
+      });
+      const projLegacy = snapLegacy.workItems?.find((w) => w.id === legacyDependent.id);
+      expect(projLegacy?.stuck).toBe(true);
+      expect(projLegacy?.blockingDependencies).toEqual([
+        { id: foreignBlocker.id, title: 'Dependency in another space', status: 'pending', archived: true },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -2934,24 +2934,38 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           (freshlySpawnedSessionId !== undefined ? goals.getLatestGoalForSession(freshlySpawnedSessionId) : undefined);
         if (!persistedGoal && freshlySpawnedSessionId) {
           const confirmedStopped = await driver.stop(freshlySpawnedSessionId, by).catch(() => false);
+          let worktreeCleaned = !freshlySpawnedWorktreePath;
           // Only remove the freshly created worktree when stop explicitly confirmed exit!
           if (confirmedStopped && freshlySpawnedWorktreePath) {
-            await removeWorktree(freshlySpawnedWorktreePath, { activeWorktreePaths: new Set(), force: true }).catch(() => {});
-          }
-          try {
-            missions.work.removeLink(existing.id, 'thread', freshlySpawnedSessionId, { role: 'builder', actor: by });
-            if (freshlySpawnedWorktreePath) {
-              missions.work.removeLink(existing.id, 'worktree', freshlySpawnedWorktreePath, { role: 'builder', actor: by });
-            }
-            missions.work.updateWorkItem(existing.id, {
-              delegateThread: previousDelegate ?? null,
-              status: previousStatus,
-              blockedNote: previousBlockedNote ?? null,
+            worktreeCleaned = await removeWorktree(freshlySpawnedWorktreePath, {
+              activeWorktreePaths: new Set(),
               force: true,
-              actor: by,
-            });
-          } catch {
-            // Best-effort rollback on pre-persistence createGoal error.
+            })
+              .then(() => true)
+              .catch(() => false);
+          }
+          // Only clear builder links & restore previous delegateThread when BOTH session stop AND
+          // worktree cleanup succeeded. If either survived, keep links & delegate intact so retry
+          // reconciles cleanly onto the surviving resource instead of orphaning it!
+          if (confirmedStopped && worktreeCleaned) {
+            try {
+              missions.work.removeLink(existing.id, 'thread', freshlySpawnedSessionId, { role: 'builder', actor: by });
+              if (freshlySpawnedWorktreePath) {
+                missions.work.removeLink(existing.id, 'worktree', freshlySpawnedWorktreePath, {
+                  role: 'builder',
+                  actor: by,
+                });
+              }
+              missions.work.updateWorkItem(existing.id, {
+                delegateThread: previousDelegate ?? null,
+                status: previousStatus,
+                blockedNote: previousBlockedNote ?? null,
+                force: true,
+                actor: by,
+              });
+            } catch {
+              // Best-effort rollback on pre-persistence createGoal error.
+            }
           }
         }
         throw err;
@@ -3014,11 +3028,11 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
             clientId: typeof mergedGoalBody.clientId === 'string' ? mergedGoalBody.clientId.trim() : null,
           },
         };
-        const isInitialDispatchFailurePause = (g: { status: string; turnsUsed: number; pauseReason?: string }): boolean =>
+        const isRecoverableInitialPause = (g: { status: string; turnsUsed: number; pauseReason?: string }): boolean =>
           g.status === 'paused' &&
           g.turnsUsed === 0 &&
           typeof g.pauseReason === 'string' &&
-          /^Could not (?:start|dispatch next) Goal turn:/i.test(g.pauseReason);
+          /^(?:Could not (?:start|dispatch next) Goal turn:|.+ usage limit reached\.)/i.test(g.pauseReason);
         type QuickCaptureGoalReceipt = {
           workId: string;
           goalId?: string;
@@ -3062,11 +3076,26 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
                 (ctx.previousResult?.goalId ? goals.getGoal(ctx.previousResult.goalId) : undefined) ??
                 goals.getLatestGoalForWork(workId);
               if (existingGoal) {
-                // P1 #2 + #3: ONLY auto-resume a Goal that failed its initial Turn-1 dispatch (turnsUsed === 0
-                // & dispatch-failure pauseReason). NEVER resume a manually paused Goal or a Goal that already ran!
-                if (isInitialDispatchFailurePause(existingGoal)) {
-                  const resumed = await goals.resumeGoal(existingGoal.id, by);
-                  if (isInitialDispatchFailurePause(resumed)) {
+                // P1 #2 + #3 + Pass-2 #2/#3/#4:
+                // - ONLY auto-resume a Goal that failed its initial Turn-1 dispatch (turnsUsed === 0 & recoverable pause).
+                // - Refuse auto-resume if linked work item is now terminal/archived.
+                // - Pass `existingGoal.revision` so a concurrent manual Pause is never overwritten.
+                // - If resumed Goal is still paused with 0 turns dispatched (including quota pause), keep receipt 'failed'!
+                if (isRecoverableInitialPause(existingGoal)) {
+                  const curWork = missions.work.getWorkItem(workId);
+                  if (
+                    !curWork ||
+                    curWork.archivedAt != null ||
+                    curWork.status === 'canceled' ||
+                    curWork.status === 'done'
+                  ) {
+                    throw new DriveError(
+                      409,
+                      `Cannot resume Goal because work item ${workId} is ${curWork?.archivedAt != null ? 'archived' : (curWork?.status ?? 'missing')}.`,
+                    );
+                  }
+                  const resumed = await goals.resumeGoal(existingGoal.id, by, existingGoal.revision);
+                  if (resumed.status === 'paused' && resumed.turnsUsed === 0) {
                     throw new DriveError(502, resumed.pauseReason || 'Could not start Goal turn.');
                   }
                   return {
