@@ -667,29 +667,40 @@ export function resolveUnlandedWorktreeTargets(
     }
   }
 
-  // 3. Fallback when `sessions` wasn't supplied or worktree session metadata isn't hydrated yet.
-  //    NEVER fall back to a session that is confirmed to be in the main checkout (`cwd === project.path`).
+  // 3. Fallback when `sessions` wasn't supplied, or when the primary session exists, is NOT archived,
+  //    and is not confirmed to be in the main checkout (`cwd === project.path`).
+  //    NEVER synthesize a target for a missing or archived session when `sessions` is provided!
   if (combined.length === 0 && item.sessionId) {
-    const primary = sessions?.get(item.sessionId);
-    const primaryIsConfirmedMainCheckout = Boolean(
-      primary &&
-        isMainCheckoutSession(primary) &&
-        !builderWorktrees.some((wt) => pathMatchesWorktree(primary.cwd, wt)),
-    );
-    const primaryIsExplicitlyNonWorktree = Boolean(
-      primary &&
-        (primaryIsConfirmedMainCheckout ||
-          (builderWorktrees.length > 0 &&
-            !builderWorktrees.some((wt) => pathMatchesWorktree(primary.cwd, wt)) &&
-            !normalizePath(primary.cwd).includes(WORKTREE_PATH_MARKER))),
-    );
-    if (!primaryIsExplicitlyNonWorktree) {
-      const wtPath = builderWorktrees[0] ?? item.worktreePath ?? primary?.cwd ?? '';
+    if (sessions !== undefined) {
+      const primary = sessions.get(item.sessionId);
+      if (primary && !primary.archived) {
+        const primaryIsConfirmedMainCheckout = Boolean(
+          isMainCheckoutSession(primary) &&
+            !builderWorktrees.some((wt) => pathMatchesWorktree(primary.cwd, wt)),
+        );
+        const primaryIsExplicitlyNonWorktree = Boolean(
+          primaryIsConfirmedMainCheckout ||
+            (builderWorktrees.length > 0 &&
+              !builderWorktrees.some((wt) => pathMatchesWorktree(primary.cwd, wt)) &&
+              !normalizePath(primary.cwd).includes(WORKTREE_PATH_MARKER)),
+        );
+        if (!primaryIsExplicitlyNonWorktree) {
+          const wtPath = builderWorktrees[0] ?? item.worktreePath ?? primary.cwd;
+          combined.push({
+            sessionId: item.sessionId,
+            worktreePath: wtPath,
+            label: worktreeShortLabel(wtPath, primary.title),
+            working: primary.status === 'working',
+          });
+        }
+      }
+    } else {
+      const wtPath = builderWorktrees[0] ?? item.worktreePath ?? '';
       combined.push({
         sessionId: item.sessionId,
         worktreePath: wtPath,
-        label: worktreeShortLabel(wtPath, primary?.title),
-        working: primary ? primary.status === 'working' : item.working,
+        label: worktreeShortLabel(wtPath),
+        working: item.working,
       });
     }
   }

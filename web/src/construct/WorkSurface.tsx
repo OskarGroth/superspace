@@ -249,15 +249,16 @@ export function WorkSurface(props: WorkSurfaceProps) {
     setCaptureError(null);
     const wantsGoal = runAsGoalInWorktree();
     const cwd = effectiveCaptureCwd();
-    const permissionMode = wantsGoal ? await resolveConfiguredPermissionMode() : undefined;
+    // Key idempotency strictly on user intent (NEVER on transient permissionMode hydration) so
+    // retries after a dropped POST response always reuse the exact same operationId!
     const payloadKey = {
       spaceId: props.spaceId,
       title,
       wantsGoal,
       cwd: cwd ?? null,
-      permissionMode: wantsGoal ? (permissionMode ?? null) : null,
     };
     const operationId = captureIdFor(payloadKey);
+    const permissionMode = wantsGoal ? await resolveConfiguredPermissionMode() : undefined;
     try {
       await createWorkItem({
         title,

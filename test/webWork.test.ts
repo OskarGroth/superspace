@@ -1088,6 +1088,79 @@ describe('Pass-2 Blind Codex Astra P1 edge cases (#1–#5)', () => {
     expect(readBound()).toBeUndefined();
     dispose();
   });
+
+  it('Pass-3 #1: resolveConfiguredPermissionMode always fetches fresh /api/options (never serves stale cached super after cross-device change to plan)', async () => {
+    resetDefaultPermissionModeHydration();
+    let hostMode: 'super' | 'plan' = 'super';
+    let optionsCalls = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        expect(String(input)).toBe('/api/options');
+        optionsCalls += 1;
+        return new Response(JSON.stringify({ defaultPermissionMode: hostMode }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    expect(await resolveConfiguredPermissionMode()).toBe('super');
+    expect(optionsCalls).toBe(1);
+
+    // Another device updates host default to 'plan' -> next resolve MUST fetch fresh 'plan'!
+    hostMode = 'plan';
+    expect(await resolveConfiguredPermissionMode()).toBe('plan');
+    expect(optionsCalls).toBe(2);
+    expect(getHydratedDefaultPermissionMode()).toBe('plan');
+
+    // If /api/options fails on a subsequent launch, returns undefined (never stale cached value).
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 503 })));
+    expect(await resolveConfiguredPermissionMode()).toBeUndefined();
+  });
+
+  it('Pass-3 #2: Quick Capture idempotency key excludes permissionMode so retries reuse the exact same operationId', () => {
+    const workSurfaceTsx = readFileSync(
+      fileURLToPath(new URL('../web/src/construct/WorkSurface.tsx', import.meta.url)),
+      'utf8',
+    );
+    const keyBlock = workSurfaceTsx.match(/const payloadKey\s*=\s*\{[\s\S]*?\};/);
+    expect(keyBlock).not.toBeNull();
+    expect(keyBlock![0]).not.toContain('permissionMode');
+    expect(keyBlock![0]).toContain('title');
+    expect(keyBlock![0]).toContain('wantsGoal');
+  });
+
+  it('Pass-3 #3: resolveUnlandedWorktreeTargets never synthesizes a fallback target for a missing or archived primary session', () => {
+    const work = makeWork({
+      id: 'w-missing-sess',
+      status: 'review',
+      derivedState: 'review',
+      hasUnlandedWorktree: true,
+      sessionId: 'sess-gone',
+      worktreePath: '/repo/.superspace/worktrees/wt-gone',
+    });
+
+    // Missing from sessions map -> MUST return [] (never reintroduce as ready target!)
+    const emptySessions = new Map<string, SessionSummary>();
+    expect(resolveUnlandedWorktreeTargets(work, emptySessions, [work])).toEqual([]);
+    expect(getWorkDetailActions(work, 5000, emptySessions, [work]).canLandToBranch).toBe(false);
+
+    // Archived primary session -> MUST return [] (never reintroduce as ready target!)
+    const archivedSessions = new Map<string, SessionSummary>([
+      ['sess-gone', { ...mkSess('sess-gone', '/repo/.superspace/worktrees/wt-gone'), archived: true }],
+    ]);
+    expect(resolveUnlandedWorktreeTargets(work, archivedSessions, [work])).toEqual([]);
+    expect(getWorkDetailActions(work, 5000, archivedSessions, [work]).canLandToBranch).toBe(false);
+
+    // Active non-archived worktree session -> valid target!
+    const liveSessions = new Map<string, SessionSummary>([
+      ['sess-gone', mkSess('sess-gone', '/repo/.superspace/worktrees/wt-gone')],
+    ]);
+    expect(resolveUnlandedWorktreeTargets(work, liveSessions, [work]).map((t) => t.sessionId)).toEqual(['sess-gone']);
+    expect(getWorkDetailActions(work, 5000, liveSessions, [work]).canLandToBranch).toBe(true);
+  });
 });
 
 describe('Legacy mission layout migration & MissionBoard / GoalStrip subtraction', () => {

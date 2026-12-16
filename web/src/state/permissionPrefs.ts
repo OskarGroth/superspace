@@ -84,12 +84,12 @@ export function hydrateDefaultPermissionMode(mode: unknown, expectedVersion?: nu
 }
 
 /**
- * Ensures the host's configured default permission mode is hydrated from `/api/options` before
- * launching a fresh session/worktree Goal. Returns `undefined` if `/api/options` is unavailable
- * so the caller omits `permissionMode` rather than silently escalating to `'super'`.
+ * Fetches the host's fresh authoritative `defaultPermissionMode` from `/api/options` (`cache: 'no-store'`)
+ * before launching a fresh session/worktree Goal so cross-device changes (e.g. `super` -> `plan`)
+ * are never masked by a stale cached value. Returns `undefined` if `/api/options` fails so the caller
+ * omits `permissionMode` rather than silently sending a stale default.
  */
 export async function resolveConfiguredPermissionMode(): Promise<PrimaryPermissionMode | undefined> {
-  if (hostHydrated) return defaultPermissionModeStore.get();
   if (inFlightHydration) return inFlightHydration;
   const startGen = hostContextGen;
   const startVer = modeVersion;
@@ -102,8 +102,13 @@ export async function resolveConfiguredPermissionMode(): Promise<PrimaryPermissi
       if (startGen !== hostContextGen) return undefined;
       if (data?.defaultPermissionMode) {
         hydrateDefaultPermissionMode(data.defaultPermissionMode, startVer);
+        return modeVersion === startVer
+          ? (PRIMARY_PERMISSION_MODES.includes(data.defaultPermissionMode as PrimaryPermissionMode)
+              ? (data.defaultPermissionMode as PrimaryPermissionMode)
+              : undefined)
+          : defaultPermissionModeStore.get();
       }
-      return hostHydrated ? defaultPermissionModeStore.get() : undefined;
+      return undefined;
     } catch {
       return undefined;
     } finally {
