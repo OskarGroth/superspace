@@ -220,12 +220,6 @@ function pendingItemSummary(req: PendingRequest, session: SessionSummary): strin
   );
 }
 
-function goalPriority(g: GoalRecord): number {
-  if (g.status === 'active' || g.status === 'verifying') return 0;
-  if (g.status === 'needs_human' || g.status === 'exhausted' || g.status === 'paused') return 1;
-  return 2;
-}
-
 function latestSettledGoalAudit(g: GoalRecord): GoalAuditRecord | undefined {
   for (let i = g.audits.length - 1; i >= 0; i--) {
     const a = g.audits[i]!;
@@ -387,16 +381,17 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     }
   }
 
+  // Pick the most recent Goal per session (`createdAt` descending, then `updatedAt`, then `id`)
+  // so an older exhausted Goal can NEVER shadow a newer completed or active Goal.
   const goalBySession = new Map<string, GoalRecord>();
   for (const g of goals) {
     const prev = goalBySession.get(g.sessionId);
-    if (!prev) {
-      goalBySession.set(g.sessionId, g);
-      continue;
-    }
-    const pg = goalPriority(g);
-    const pp = goalPriority(prev);
-    if (pg < pp || (pg === pp && g.updatedAt > prev.updatedAt)) {
+    if (
+      !prev ||
+      g.createdAt > prev.createdAt ||
+      (g.createdAt === prev.createdAt && g.updatedAt > prev.updatedAt) ||
+      (g.createdAt === prev.createdAt && g.updatedAt === prev.updatedAt && g.id > prev.id)
+    ) {
       goalBySession.set(g.sessionId, g);
     }
   }
@@ -579,10 +574,13 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   let needsYouCount = 0;
   let openDecisionCount = 0;
   let goalsWaitingCount = 0;
+  const unsnoozedGoalSessions = new Set<string>();
   for (const item of decisions) {
     if (isRuntimeNeedsYouKind(item.kind)) needsYouCount += 1;
-    else if (item.kind === 'goal') goalsWaitingCount += 1;
-    else if (item.kind === 'decision') openDecisionCount += 1;
+    else if (item.kind === 'goal') {
+      goalsWaitingCount += 1;
+      if (item.sessionId) unsnoozedGoalSessions.add(item.sessionId);
+    } else if (item.kind === 'decision') openDecisionCount += 1;
   }
 
   // 3. Completed recent outcomes (non-archived idle sessions with committed TurnBrief or outcome within 12h).
@@ -723,10 +721,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     } else if (
       streamOpenDecisions > 0 ||
       recentOutcomeSessions.has(root.id) ||
-      goal?.status === 'met' ||
-      goal?.status === 'needs_human' ||
-      goal?.status === 'exhausted' ||
-      goal?.status === 'paused'
+      unsnoozedGoalSessions.has(root.id)
     ) {
       state = 'ready';
     } else {

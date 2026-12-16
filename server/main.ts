@@ -1799,25 +1799,29 @@ const goals = new GoalEngine({
     }
     return hasher.digest('hex').slice(0, 24);
   },
+  diffDigest: (sessionId) => workingTreeDiffDigest(sessionId),
   quotaStatus: (backend, profile) => {
     const snap = quotaTracker.snapshot();
     const normProfile = normalizeProfile(backend, profile);
     const match = snap.providers.find((p) => p.backend === backend && (p.profile ?? undefined) === normProfile);
     return match?.status ?? 'unknown';
   },
-  availableBackends: async () => {
+  availableBackends: async (opts) => {
     const [profiles, codexAuth, agyAuth] = await Promise.all([
       profileAuth.options().catch(() => []),
       codexAuthStatus().catch(() => ({ ok: false })),
       agyAuthStatus().catch(() => ({ ok: false })),
     ]);
     const out: BackendId[] = [];
-    if (profiles.some((p) => p.ready)) out.push('claude');
+    // Verify readiness specifically for the Claude profile that will be launched (defaulting to MAIN),
+    // never letting an authenticated secondary profile trigger a logged-out Main profile launch!
+    const targetClaudeProfile = opts?.claudeProfile || MAIN;
+    if (profiles.some((p) => p.name === targetClaudeProfile && p.ready)) out.push('claude');
     if (codexAuth.ok) out.push('codex');
     if (agyAuth.ok) out.push('antigravity');
     return out;
   },
-  runCheckCommand: async (goal) => {
+  runCheckCommand: async (goal, opts) => {
     const cwd = driver.meta(goal.sessionId)?.cwd;
     if (!cwd || !existsSync(cwd)) {
       throw new Error('Session working directory is unavailable for verification check.');
@@ -1828,6 +1832,8 @@ const goals = new GoalEngine({
       computeDiffDigest: () => workingTreeDiffDigest(goal.sessionId),
       guardedPaths: GUARDED,
       guardedFiles: GUARDED_FILES,
+      signal: opts?.signal,
+      assertBeforeSpawn: opts?.assertBeforeSpawn,
     });
   },
   launchBlindAudit: async ({ goal, round, targetBackend, targetProfile, assertBeforeLaunch }) => {
@@ -1836,7 +1842,7 @@ const goals = new GoalEngine({
       sourceId: goal.sessionId,
       targetBackend,
       profile: targetProfile,
-      clientId: `goal-audit-${goal.id.slice(0, 12)}-r${round}-${targetBackend}`,
+      clientId: `goal-audit-${goal.id.slice(0, 12)}-r${round}`,
       by: 'superspace',
       titlePrefix: `Goal audit #${round}`,
       assertBeforeStart: assertBeforeLaunch,

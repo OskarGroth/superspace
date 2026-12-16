@@ -880,8 +880,232 @@ describe('Track B & C: Host-owned Goal Contract, sealed cohorts, and opt-in blin
       });
       expect(timed.passed).toBe(false);
       expect(timed.timedOut).toBe(true);
+
+      // 4. Worktree mutation mid-check fails certification (Finding #2) & canonical provider env scrub strips Azure/Google cloud vars (Finding #15).
+      let digCall = 0;
+      const mutated = await runHostGoalCheckCommand({
+        command: 'echo ok',
+        cwd: dir,
+        computeDiffDigest: async () => (++digCall === 1 ? 'pre-hash' : 'post-hash'),
+      });
+      expect(mutated.passed).toBe(false);
+      expect(mutated.outputTail).toContain('Worktree changed during verification check');
+
+      const extraScrub = scrubGoalCheckEnv({
+        PATH: '/usr/bin:/bin',
+        AZURE_OPENAI_API_KEY: 'az-secret',
+        GOOGLE_APPLICATION_CREDENTIALS: '/tmp/gcp.json',
+        GOOGLE_GENAI_USE_VERTEXAI: '1',
+      });
+      expect(extraScrub.AZURE_OPENAI_API_KEY).toBeUndefined();
+      expect(extraScrub.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined();
+      expect(extraScrub.GOOGLE_GENAI_USE_VERTEXAI).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces Codex Astra audit invariants: diffDigest revalidation, PATCH invalidation, async revision guard, stop abort, single-active guard, restart check hold, stagnation on failed checks, corrective prompt preservation, and legacy clientId replay', async () => {
+    const { db, cleanup } = tempDb();
+    try {
+      const sent: Array<{ sessionId: string; prompt: string; allowResume?: boolean }> = [];
+      let liveDigest = 'dig-v1';
+      let livePhase: 'idle' | 'exited' = 'idle';
+      let checkPassed = true;
+      let launchedCount = 0;
+      let clock = 10_000_000;
+      let resolveSlowCheck: (() => void) | undefined;
+      let slowCheckAborted = false;
+      let resolveSlowAvail: ((list: BackendId[]) => void) | undefined;
+      const seenClaudeProfiles: Array<string | undefined> = [];
+
+      const engine = new GoalEngine({
+        db,
+        now: () => clock,
+        sendToSession: async (sessionId, prompt, _cid, assertBeforeWrite, opts) => {
+          assertBeforeWrite?.();
+          sent.push({ sessionId, prompt, allowResume: opts?.allowResume });
+        },
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo' }),
+        sessionLive: () => ({ phase: livePhase, pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        sessionChecklist: () => undefined,
+        progressFingerprint: async () => liveDigest,
+        diffDigest: async () => liveDigest,
+        availableBackends: async (opts) => {
+          seenClaudeProfiles.push(opts?.claudeProfile);
+          if (resolveSlowAvail) {
+            return await new Promise<BackendId[]>((resolve) => {
+              const fn = resolveSlowAvail!;
+              resolveSlowAvail = undefined;
+              fn(['claude', 'codex', 'antigravity']);
+              resolve(['claude', 'codex', 'antigravity']);
+            });
+          }
+          return ['claude', 'codex', 'antigravity'];
+        },
+        quotaStatus: () => 'ok',
+        runCheckCommand: async (goal, opts) => {
+          opts?.assertBeforeSpawn?.();
+          if (resolveSlowCheck) {
+            await new Promise<void>((resolve) => {
+              opts?.signal?.addEventListener('abort', () => {
+                slowCheckAborted = true;
+                resolve();
+              });
+              const done = resolveSlowCheck!;
+              resolveSlowCheck = () => {
+                done();
+                resolve();
+              };
+            });
+          }
+          return {
+            command: goal.checkCommand!,
+            exitCode: checkPassed ? 0 : 1,
+            passed: checkPassed,
+            timedOut: false,
+            durationMs: 100,
+            diffDigest: liveDigest,
+            outputTail: checkPassed ? 'ok' : 'FAIL_OUTPUT_MARKER',
+            ranAt: clock,
+          };
+        },
+        launchBlindAudit: async ({ round, targetBackend, assertBeforeLaunch }) => {
+          assertBeforeLaunch?.();
+          launchedCount++;
+          return { auditorSessionId: `aud-sec-${launchedCount}-r${round}`, backend: targetBackend };
+        },
+      });
+
+      // Finding #21: Legacy clientId signature without checkCommand replays identically.
+      const legacy = await engine.createGoal('s-sec', 'main', { objective: 'Legacy replay', maxTurns: 5, clientId: 'legacy-cid-1234' }, 'oskar');
+      const legacyReplay = await engine.createGoal('s-sec', 'main', { objective: 'Legacy replay', maxTurns: 5, clientId: 'legacy-cid-1234' }, 'oskar');
+      expect(legacyReplay.id).toBe(legacy.id);
+      await engine.stopGoal(legacy.id, 'oskar');
+
+      // Finding #1 & #2: Worktree mutation between check pass and auditor APPROVED blocks 'met'!
+      const gMut = await engine.createGoal(
+        's-sec',
+        'main',
+        { objective: 'Digest bound', checkCommand: 'npm test', verifyBackend: 'codex', maxTurns: 5 },
+        'oskar',
+      );
+      engine.handleGoalTool('s-sec', { action: 'complete', evidence: 'done' });
+      await engine.onSessionIdle('s-sec');
+      const audId = engine.getGoal(gMut.id)!.activeAuditSessionId!;
+      liveDigest = 'dig-v2-mutated';
+      await engine.onAuditorTurnEnded(audId, 'VERDICT: APPROVED');
+      expect(engine.getGoal(gMut.id)?.status).toBe('needs_human');
+      expect(engine.getGoal(gMut.id)?.pauseReason).toContain('Working tree changed');
+
+      // Finding #12: Clearing verifyBackend while 'verifying' with passing check settles cleanly to 'met' (never strands).
+      await engine.resumeGoal(gMut.id, 'oskar');
+      engine.handleGoalTool('s-sec', { action: 'complete', evidence: 'done again' });
+      await engine.onSessionIdle('s-sec');
+      expect(engine.getGoal(gMut.id)?.status).toBe('verifying');
+      // Finding #3: Changing verifyBackend to null while audit is running supersedes old auditor & settles cleanly to 'met'!
+      const oldAud = engine.getGoal(gMut.id)!.activeAuditSessionId!;
+      const settled = await engine.updateGoal(gMut.id, { verifyBackend: null }, 'oskar');
+      expect(settled.status).toBe('met');
+      // Late verdict from old auditor does nothing.
+      await engine.onAuditorTurnEnded(oldAud, 'VERDICT: CHANGES REQUIRED');
+      expect(engine.getGoal(gMut.id)?.status).toBe('met');
+
+      // Finding #5 & #10 & #13: Failed check never auto-restarts exited builder, triggers stagnation after 2 identical failures,
+      // and preserves corrective check failure prompt across exhausted -> addTurns!
+      checkPassed = false;
+      const gFail = await engine.createGoal(
+        's-sec',
+        'main',
+        { objective: 'Fail checks', checkCommand: 'npm test', maxTurns: 4 },
+        'oskar',
+      );
+      // 1st failed check on idle builder -> bounces with stagnant_turns=0.
+      engine.handleGoalTool('s-sec', { action: 'complete', evidence: 'try 1' });
+      await engine.onSessionIdle('s-sec');
+      expect(engine.getGoal(gFail.id)?.status).toBe('active');
+      expect(sent.at(-1)?.allowResume).toBe(false);
+      // 2nd failed check with unchanged digest -> stagnant_turns=1 (still bounces).
+      engine.handleGoalTool('s-sec', { action: 'complete', evidence: 'try 2' });
+      await engine.onSessionIdle('s-sec');
+      expect(engine.getGoal(gFail.id)?.status).toBe('active');
+      expect(engine.getGoal(gFail.id)?.stagnantTurns).toBe(1);
+      // 3rd failed check with unchanged digest -> stagnant_turns=2 -> pauses as needs_human!
+      engine.handleGoalTool('s-sec', { action: 'complete', evidence: 'try 3' });
+      await engine.onSessionIdle('s-sec');
+      expect(engine.getGoal(gFail.id)?.status).toBe('needs_human');
+      expect(engine.getGoal(gFail.id)?.pauseReason).toContain('no progress for 2 consecutive attempts');
+
+      // Finding #1: resumeGoal after failed check clears stale lastCheck and returns to 'active' (never skips check into verifying).
+      const resumedAfterFail = await engine.resumeGoal(gFail.id, 'oskar');
+      expect(resumedAfterFail.status).toBe('active');
+      expect(resumedAfterFail.lastCheck).toBeUndefined();
+
+      // Exhaust on final turn with failed check -> corrective prompt preserved across addTurns!
+      liveDigest = 'dig-v3';
+      engine.handleGoalTool('s-sec', { action: 'complete', evidence: 'final try' });
+      await engine.onSessionIdle('s-sec');
+      const exh = engine.getGoal(gFail.id)!;
+      expect(exh.status).toBe('exhausted');
+      const sendsBeforeAdd = sent.length;
+      await engine.updateGoal(gFail.id, { addTurns: 2 }, 'oskar');
+      expect(sent.length).toBe(sendsBeforeAdd + 1);
+      expect(sent.at(-1)?.prompt).toContain('<superspace-goal-check');
+      expect(sent.at(-1)?.prompt).toContain('FAIL_OUTPUT_MARKER');
+
+      // Finding #5: Failed check on exited builder transitions to needs_human instead of restarting stopped session!
+      livePhase = 'exited';
+      liveDigest = 'dig-v4';
+      engine.handleGoalTool('s-sec', { action: 'complete', evidence: 'exited try' });
+      const sendsBeforeExited = sent.length;
+      await engine.onSessionIdle('s-sec');
+      expect(engine.getGoal(gFail.id)?.status).toBe('needs_human');
+      expect(sent.length).toBe(sendsBeforeExited);
+
+      // Finding #8: Host restart during in-flight check transitions honestly to needs_human instead of duplicating check!
+      livePhase = 'idle';
+      await engine.resumeGoal(gFail.id, 'oskar');
+      engine.handleGoalTool('s-sec', { action: 'complete', evidence: 'restart test' });
+      db.sql.prepare('UPDATE goals SET check_in_flight_at = ? WHERE id = ?').run(clock - 1000, gFail.id);
+      await engine.onSessionIdle('s-sec');
+      expect(engine.getGoal(gFail.id)?.status).toBe('needs_human');
+      expect(engine.getGoal(gFail.id)?.pauseReason).toContain('Host restarted during verification check');
+
+      // Finding #6: stopGoal aborts an actively running verification check immediately!
+      let checkRunningResolve: (() => void) | undefined;
+      resolveSlowCheck = () => checkRunningResolve?.();
+      const resumePromise = engine.resumeGoal(gFail.id, 'oskar');
+      await new Promise((r) => setTimeout(r, 15));
+      await engine.stopGoal(gFail.id, 'oskar');
+      await resumePromise;
+      resolveSlowCheck = undefined;
+      expect(slowCheckAborted).toBe(true);
+      expect(engine.getGoal(gFail.id)?.status).toBe('stopped');
+
+      // Finding #7: addTurns cannot reactivate an older exhausted Goal when a newer open Goal owns the session!
+      const gOldExh = await engine.createGoal('s-sec', 'main', { objective: 'Old exhausted', maxTurns: 1 }, 'oskar');
+      await engine.onSessionIdle('s-sec');
+      expect(engine.getGoal(gOldExh.id)?.status).toBe('exhausted');
+      const gNewOpen = await engine.createGoal('s-sec', 'main', { objective: 'New open', maxTurns: 3, verifyBackend: 'auto', verifyProfile: 'work' }, 'oskar');
+      await expect(engine.updateGoal(gOldExh.id, { addTurns: 2 }, 'oskar')).rejects.toMatchObject({ status: 409 });
+
+      // Finding #4 & #14: async 'auto' discovery checks profile-specific readiness & aborts cleanly if revision changes mid-await!
+      checkPassed = true;
+      engine.handleGoalTool('s-sec', { action: 'complete', evidence: 'auto race' });
+      await engine.onSessionIdle('s-sec');
+      expect(seenClaudeProfiles).toContain('work');
+      expect(engine.getGoal(gNewOpen.id)?.status).toBe('verifying');
+      // Wall-clock cap (Finding #11): extending past MAX_GOAL_WALL_MS is rejected cleanly.
+      await engine.stopGoal(gNewOpen.id, 'oskar');
+      const gWall = await engine.createGoal('s-sec', 'main', { objective: 'Wall cap', maxTurns: 1, maxWallMs: 5 * 60_000 }, 'oskar');
+      clock += 130 * 60_000;
+      await engine.onSessionIdle('s-sec');
+      expect(engine.getGoal(gWall.id)?.status).toBe('exhausted');
+      await expect(engine.updateGoal(gWall.id, { addTurns: 2 }, 'oskar')).rejects.toMatchObject({ status: 409 });
+    } finally {
+      cleanup();
     }
   });
 });

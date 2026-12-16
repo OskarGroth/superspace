@@ -292,6 +292,45 @@ describe('zero-content Web Push (RFC 8291 aes128gcm + RFC 8292 VAPID + SSRF guar
       expect(swSrc).toContain('A goal needs your attention');
       expect(swSrc).toContain('A goal finished');
 
+      // Finding #20: Transient delivery failure (HTTP 500 -> sent: 0) does NOT mark goal_push_sent so retry succeeds!
+      let shouldFail = true;
+      const retryBodies: Buffer[] = [];
+      const retryMgr = new PushManager(join(dir, 'push-retry'), {
+        cooldownMs: 60,
+        fetchImpl: async (_input, init) => {
+          if (shouldFail) return new Response(null, { status: 500 });
+          retryBodies.push(Buffer.from(init?.body as Uint8Array));
+          return new Response(null, { status: 201 });
+        },
+      });
+      retryMgr.subscribe({
+        endpoint: 'https://web.push.apple.com/QRETRY',
+        keys: { p256dh: b64urlEncode(ua.getPublicKey()), auth: b64urlEncode(authSecret) },
+      });
+      const retryNotifier = new GoalPushNotifier(retryMgr, db);
+      const failAttempt = await retryNotifier.notify({ id: 'g-retry', revision: 1, status: 'met' });
+      expect(failAttempt.sent).toBe(false);
+      shouldFail = false;
+      await new Promise((r) => setTimeout(r, 80));
+      const okAttempt = await retryNotifier.notify({ id: 'g-retry', revision: 1, status: 'met' });
+      expect(okAttempt.sent).toBe(true);
+      expect(retryBodies).toHaveLength(1);
+
+      // Finding #19: Runtime blocker takes precedence over Goal push during cooldown (never overwritten!).
+      const q1 = await retryMgr.sendPing({ n: 2 }); // queued during cooldown
+      const q2 = await retryMgr.sendPing({ goal: 'finished' }); // also queued during cooldown
+      expect(q1.queued).toBe(true);
+      expect(q2.queued).toBe(true);
+      await new Promise((r) => setTimeout(r, 90));
+      // First flushed push MUST be the runtime blocker `{ n: 2 }`, NOT `{ goal: 'finished' }`!
+      const flushedFirst = JSON.parse(decryptWebPushPayload(retryBodies[1]!, ua, authSecret).toString('utf8'));
+      expect(flushedFirst).toEqual({ n: 2 });
+      // Goal ping follows on the next cooldown window without being lost!
+      await new Promise((r) => setTimeout(r, 90));
+      const flushedSecond = JSON.parse(decryptWebPushPayload(retryBodies[2]!, ua, authSecret).toString('utf8'));
+      expect(flushedSecond).toEqual({ goal: 'finished' });
+      retryMgr.dispose();
+
       mgr.dispose();
       db.close();
     } finally {

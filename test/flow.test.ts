@@ -880,6 +880,41 @@ describe('deriveFlow pure host projection', () => {
       now,
     });
     expect(resurfacedBlocked.focus?.id).toBe('goal:g-blocked');
+
+    // Finding #16: Newer completed Goal is NEVER shadowed by an older exhausted Goal on the same session!
+    const olderExhausted = baseGoal({
+      id: 'g-older-exh',
+      sessionId: 's-met',
+      status: 'exhausted',
+      createdAt: now - 500_000,
+      updatedAt: now - 400_000,
+    });
+    const newerMet = baseGoal({
+      id: 'g-newer-met',
+      sessionId: 's-met',
+      objective: 'Newer shipped goal',
+      status: 'met',
+      createdAt: now - 60_000,
+      updatedAt: now - 5_000,
+      completedAt: now - 5_000,
+    });
+    const newestWins = deriveFlow({
+      sessions: [sMet],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [olderExhausted, newerMet],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+    expect(newestWins.focus?.id).toBe('goal:g-newer-met');
+    expect(newestWins.streams[0]?.goalObjective).toBe('Newer shipped goal');
+
+    // Finding #17: Snoozed Goal does NOT force FlowStream.state='ready' or generate review prompts in spokenBrief!
+    expect(snoozedBlocked.streams[0]?.state).toBe('idle');
+    expect(snoozedBlocked.digest?.readyCount).toBe(0);
+    expect(snoozedBlocked.digest?.spokenBrief).toContain('All clear');
   });
 });
 

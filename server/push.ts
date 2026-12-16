@@ -245,6 +245,7 @@ export class PushManager {
   private lastPingAt = 0;
   private pendingCount: number | undefined;
   private pendingGoal: GoalPushKind | undefined;
+  private pendingGoalCallbacks: Array<(delivered: number) => void> = [];
   private trailingTimer: NodeJS.Timeout | undefined;
   private readonly cooldownMs: number;
   private readonly fetchImpl: typeof fetch;
@@ -338,10 +339,60 @@ export class PushManager {
     }
     this.pendingCount = undefined;
     this.pendingGoal = undefined;
+    for (const cb of this.pendingGoalCallbacks.splice(0)) {
+      try {
+        cb(0);
+      } catch {
+        // Ignore callback error on dispose.
+      }
+    }
+  }
+
+  private scheduleTrailingFlush(delayMs: number): void {
+    if (this.trailingTimer) return;
+    this.trailingTimer = setTimeout(() => {
+      this.trailingTimer = undefined;
+      if (this.subs.length === 0) {
+        this.pendingCount = undefined;
+        this.pendingGoal = undefined;
+        for (const cb of this.pendingGoalCallbacks.splice(0)) cb(0);
+        return;
+      }
+      // Runtime blockers ALWAYS take precedence over Goal pings; if both arrived during cooldown,
+      // deliver the runtime blocker first and keep the Goal ping queued for the next cooldown window!
+      if (this.pendingCount !== undefined) {
+        const count = this.pendingCount;
+        this.pendingCount = undefined;
+        void this.sendPing({ n: count }, { force: false })
+          .catch(() => {})
+          .finally(() => {
+            if (this.pendingGoal !== undefined && this.subs.length > 0) {
+              this.scheduleTrailingFlush(Math.max(1, this.cooldownMs));
+            }
+          });
+        return;
+      }
+      if (this.pendingGoal !== undefined) {
+        const goalKind = this.pendingGoal;
+        const callbacks = this.pendingGoalCallbacks.splice(0);
+        this.pendingGoal = undefined;
+        void this.sendPing({ goal: goalKind }, { force: false })
+          .then((res) => {
+            for (const cb of callbacks) cb(res.sent);
+          })
+          .catch(() => {
+            for (const cb of callbacks) cb(0);
+          });
+      }
+    }, Math.max(1, delayMs));
+    this.trailingTimer.unref();
   }
 
   /** Sends a strictly zero-content ping (`{ n }`, `{ goal }`, or `{ test: true }`) to subscribed devices (pruning 404/410s). */
-  async sendPing(payload: ZeroContentPushPayload, opts: { force?: boolean; targetEndpoint?: string } = {}): Promise<{ sent: number; failed: number; pruned: number; queued?: boolean }> {
+  async sendPing(
+    payload: ZeroContentPushPayload,
+    opts: { force?: boolean; targetEndpoint?: string; onDelivered?: (sent: number) => void } = {},
+  ): Promise<{ sent: number; failed: number; pruned: number; queued?: boolean }> {
     const targets = opts.targetEndpoint
       ? this.subs.filter((s) => s.endpoint === opts.targetEndpoint)
       : this.subs;
@@ -350,41 +401,23 @@ export class PushManager {
     const now = Date.now();
     const waitMs = this.cooldownMs - (now - this.lastPingAt);
     if (!opts.force && waitMs > 0) {
-      // Trailing-edge coalescing: never drop a new blocker/goal alert during cooldown — send it once cooldown expires.
+      // Trailing-edge coalescing: runtime blockers ALWAYS keep priority; Goal pings never overwrite `pendingCount`.
       if (payload.goal === 'attention' || payload.goal === 'finished') {
-        // Attention beats finished if both happen within a single cooldown window.
         if (this.pendingGoal !== 'attention') this.pendingGoal = payload.goal;
+        if (opts.onDelivered) this.pendingGoalCallbacks.push(opts.onDelivered);
       } else {
         const count = Math.max(1, Math.floor(payload.n ?? 1));
         this.pendingCount = count;
       }
-      if (!this.trailingTimer) {
-        this.trailingTimer = setTimeout(() => {
-          this.trailingTimer = undefined;
-          const queuedGoal = this.pendingGoal;
-          const queuedCount = this.pendingCount;
-          this.pendingGoal = undefined;
-          this.pendingCount = undefined;
-          if (this.subs.length > 0) {
-            const nextPayload: ZeroContentPushPayload | undefined = queuedGoal
-              ? { goal: queuedGoal }
-              : queuedCount !== undefined
-                ? { n: queuedCount }
-                : undefined;
-            if (nextPayload) void this.sendPing(nextPayload, { force: false }).catch(() => {});
-          }
-        }, waitMs);
-        this.trailingTimer.unref();
-      }
+      this.scheduleTrailingFlush(waitMs);
       return { sent: 0, failed: 0, pruned: 0, queued: true };
     }
     if (!opts.force) {
       this.lastPingAt = now;
-      if (this.trailingTimer) {
-        clearTimeout(this.trailingTimer);
-        this.trailingTimer = undefined;
-        this.pendingCount = undefined;
+      if (payload.goal) {
         this.pendingGoal = undefined;
+      } else if (!payload.test) {
+        this.pendingCount = undefined;
       }
     }
 
@@ -451,12 +484,14 @@ export class PushManager {
 
 /**
  * Durable `(goal.id, goal.revision)` deduplicated zero-content Goal transition notifier.
- * Persists sent revisions in SQLite so host restarts never spam duplicate notifications.
+ * Only commits the dedupe row AFTER transport confirms `sent > 0`, so transient failures can retry
+ * while delivered notifications never spam across host restarts.
  */
 export class GoalPushNotifier {
   private readonly push: PushManager;
   private readonly db: Db;
   private readonly now: () => number;
+  private readonly inFlight = new Set<string>();
 
   constructor(push: PushManager, db: Db, now: () => number = () => Date.now()) {
     this.push = push;
@@ -472,21 +507,55 @@ export class GoalPushNotifier {
     `);
   }
 
+  private recordSent(goalId: string, revision: number): void {
+    try {
+      this.db.sql
+        .prepare('INSERT OR IGNORE INTO goal_push_sent (goal_id, revision, sent_at) VALUES (?, ?, ?)')
+        .run(goalId, revision, this.now());
+    } catch {
+      // Ignore if DB was closed during shutdown.
+    }
+  }
+
   async notify(
     goal: Pick<GoalRecord, 'id' | 'revision' | 'status'>,
-  ): Promise<{ sent: boolean; deduped?: boolean; payload?: ZeroContentPushPayload }> {
+  ): Promise<{ sent: boolean; deduped?: boolean; queued?: boolean; payload?: ZeroContentPushPayload }> {
     const payload = goalPushPayloadForStatus(goal.status);
     if (!payload) return { sent: false };
-    const inserted = this.db.sql
-      .prepare('INSERT OR IGNORE INTO goal_push_sent (goal_id, revision, sent_at) VALUES (?, ?, ?)')
-      .run(goal.id, goal.revision, this.now());
-    if (Number(inserted.changes) === 0) {
+    const existing = this.db.sql
+      .prepare('SELECT 1 FROM goal_push_sent WHERE goal_id = ? AND revision = ?')
+      .get(goal.id, goal.revision);
+    if (existing) {
+      return { sent: false, deduped: true, payload };
+    }
+    const key = `${goal.id}:${goal.revision}`;
+    if (this.inFlight.has(key)) {
       return { sent: false, deduped: true, payload };
     }
     if (this.push.subscriptionCount() === 0) {
       return { sent: false, payload };
     }
-    await this.push.sendPing(payload);
-    return { sent: true, payload };
+
+    this.inFlight.add(key);
+    try {
+      const res = await this.push.sendPing(payload, {
+        onDelivered: (delivered) => {
+          this.inFlight.delete(key);
+          if (delivered > 0) this.recordSent(goal.id, goal.revision);
+        },
+      });
+      if (res.queued) {
+        return { sent: false, queued: true, payload };
+      }
+      this.inFlight.delete(key);
+      if (res.sent > 0) {
+        this.recordSent(goal.id, goal.revision);
+        return { sent: true, payload };
+      }
+      return { sent: false, payload };
+    } catch {
+      this.inFlight.delete(key);
+      return { sent: false, payload };
+    }
   }
 }

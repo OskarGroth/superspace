@@ -433,6 +433,15 @@ export function applyOptimisticSnooze(
     snoozed: nextSnoozed,
     needsYouCount: Math.max(0, snap.needsYouCount - (isRuntimeNeedsYouItem(target) ? 1 : 0)),
     openDecisionCount: Math.max(0, snap.openDecisionCount - (target.kind === 'decision' ? 1 : 0)),
+    ...(snap.goalsWaitingCount !== undefined || target.kind === 'goal'
+      ? {
+          goalsWaitingCount: Math.max(
+            0,
+            (snap.goalsWaitingCount ?? snap.decisions.filter((i) => i.kind === 'goal').length) -
+              (target.kind === 'goal' ? 1 : 0),
+          ),
+        }
+      : {}),
   };
 
   return {
@@ -461,6 +470,13 @@ export function applyOptimisticUnsnooze(prev: FlowState, itemId: string): FlowSt
     snoozed: nextSnoozed,
     needsYouCount: snap.needsYouCount + (isRuntimeNeedsYouItem(restored) ? 1 : 0),
     openDecisionCount: snap.openDecisionCount + (restored.kind === 'decision' ? 1 : 0),
+    ...(snap.goalsWaitingCount !== undefined || restored.kind === 'goal'
+      ? {
+          goalsWaitingCount:
+            (snap.goalsWaitingCount ?? snap.decisions.filter((i) => i.kind === 'goal').length) +
+            (restored.kind === 'goal' ? 1 : 0),
+        }
+      : {}),
   };
 
   return {
@@ -558,6 +574,10 @@ const INSTRUCTION_IMPERSONATION_RE =
  */
 export function composeWebVoicePulse(snapshot: FlowSnapshot): string {
   const approvals = Math.max(0, snapshot.needsYouCount);
+  const goalsWaiting = Math.max(
+    0,
+    snapshot.goalsWaitingCount ?? snapshot.decisions.filter((item) => item.kind === 'goal').length,
+  );
   const openDecisions = Math.max(0, snapshot.openDecisionCount);
   const working = Math.max(0, snapshot.workingCount);
   const readyCount = snapshot.streams.filter((s) => s.state === 'ready').length;
@@ -565,19 +585,30 @@ export function composeWebVoicePulse(snapshot: FlowSnapshot): string {
 
   const parts: string[] = [];
 
-  if (approvals > 0 || openDecisions > 0) {
-    if (approvals > 0 && openDecisions > 0) {
-      const appNoun = approvals === 1 ? 'approval' : 'approvals';
-      const decNoun = openDecisions === 1 ? 'decision' : 'decisions';
-      parts.push(
-        `${spokenNumber(approvals, true)} ${appNoun} and ${spokenNumber(openDecisions)} ${decNoun} are waiting for you.`,
-      );
-    } else if (approvals > 0) {
-      const appPhrase = approvals === 1 ? 'approval is' : 'approvals are';
-      parts.push(`${spokenNumber(approvals, true)} ${appPhrase} waiting for your review.`);
+  if (approvals > 0 || goalsWaiting > 0 || openDecisions > 0) {
+    const nounParts: string[] = [];
+    if (approvals > 0) {
+      nounParts.push(`${spokenNumber(approvals, nounParts.length === 0)} ${approvals === 1 ? 'approval' : 'approvals'}`);
+    }
+    if (goalsWaiting > 0) {
+      nounParts.push(`${spokenNumber(goalsWaiting, nounParts.length === 0)} ${goalsWaiting === 1 ? 'goal' : 'goals'}`);
+    }
+    if (openDecisions > 0) {
+      nounParts.push(`${spokenNumber(openDecisions, nounParts.length === 0)} ${openDecisions === 1 ? 'decision' : 'decisions'}`);
+    }
+
+    if (nounParts.length === 1) {
+      if (approvals > 0) {
+        parts.push(`${spokenNumber(approvals, true)} ${approvals === 1 ? 'approval is' : 'approvals are'} waiting for your review.`);
+      } else if (goalsWaiting > 0) {
+        parts.push(`${spokenNumber(goalsWaiting, true)} ${goalsWaiting === 1 ? 'goal is' : 'goals are'} waiting for your review.`);
+      } else {
+        parts.push(`${spokenNumber(openDecisions, true)} ${openDecisions === 1 ? 'decision is' : 'decisions are'} waiting for your call.`);
+      }
+    } else if (nounParts.length === 2) {
+      parts.push(`${nounParts[0]} and ${nounParts[1]} are waiting for you.`);
     } else {
-      const decPhrase = openDecisions === 1 ? 'decision is' : 'decisions are';
-      parts.push(`${spokenNumber(openDecisions, true)} ${decPhrase} waiting for your call.`);
+      parts.push(`${nounParts[0]}, ${nounParts[1]}, and ${nounParts[2]} are waiting for you.`);
     }
 
     if (working > 0) {

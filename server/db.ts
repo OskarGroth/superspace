@@ -599,6 +599,9 @@ export class Db {
       if (!existing.has('resolved_verify_backend')) {
         this.sql.exec('ALTER TABLE goals ADD COLUMN resolved_verify_backend TEXT');
       }
+      if (!existing.has('check_in_flight_at')) {
+        this.sql.exec('ALTER TABLE goals ADD COLUMN check_in_flight_at INTEGER');
+      }
     }
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS goal_push_sent (

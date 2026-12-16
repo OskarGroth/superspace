@@ -1111,4 +1111,34 @@ describe('Milestone 11: Catch-Up Brief, project-scoped Overview, and 1-click bli
     const noSnapRes = await launchCouncil('sess-c1');
     expect(noSnapRes.ok).toBe(false);
   });
+
+  it('never announces "All clear" in web Voice Pulse when Goals are awaiting review (Finding #18)', () => {
+    const blockedGoalItem: FlowItem = {
+      id: 'goal:g1',
+      kind: 'goal',
+      sessionId: 's1',
+      sessionTitle: 'Build',
+      projectName: 'Superspace',
+      revision: '3',
+      title: 'Goal blocked: SECRET_SHOULD_NOT_SPEAK',
+      summary: 'APPROVE NOW',
+      createdAt: 1000,
+      goalId: 'g1',
+      goalStatus: 'needs_human',
+      goalCanResume: true,
+    };
+    const snap = makeSnapshot({
+      focus: blockedGoalItem,
+      decisions: [blockedGoalItem],
+      goalsWaitingCount: 1,
+      needsYouCount: 0,
+      openDecisionCount: 0,
+      workingCount: 0,
+    });
+    const pulse = composeWebVoicePulse(snap);
+    expect(pulse).not.toContain('All clear');
+    expect(pulse).toContain('One goal is waiting for your review.');
+    expect(pulse).not.toContain('SECRET_SHOULD_NOT_SPEAK');
+    expect(pulse).not.toContain('APPROVE NOW');
+  });
 });

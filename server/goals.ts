@@ -27,7 +27,7 @@ import {
   type LiveState,
   type UpdateGoalRequest,
 } from '../shared/types.ts';
-import { acpSeatbeltProfile } from './acp.ts';
+import { acpEnv, acpSeatbeltProfile } from './acp.ts';
 import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
 import { oplog } from './oplog.ts';
@@ -53,30 +53,28 @@ const MAX_CONSTRAINTS_CHARS = 800;
 const MAX_SUMMARY_CHARS = 1200;
 const MAX_PAUSE_REASON_CHARS = 400;
 
-const CHECK_SCRUB_EXACT = new Set([
-  'ANTHROPIC_API_KEY',
+const CHECK_EXTRA_SCRUB_EXACT = new Set([
+  'OPENAI_ORG_ID',
+  'OPENAI_PROJECT_ID',
   'ANTHROPIC_AUTH_TOKEN',
-  'ANTHROPIC_BASE_URL',
-  'OPENAI_API_KEY',
-  'OPENAI_BASE_URL',
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'CODEX_API_KEY',
-  'CLAUDECODE',
   'CLAUDE_CODE_ENTRYPOINT',
   'SUPERSPACE_PAIRING_KEY',
   'SUPERSPACE_TOKEN',
   'SUPERSPACE_SERVE_SOCKET',
 ]);
 
-const CHECK_SCRUB_PREFIXES = ['ANTHROPIC_', 'CLAUDE_CODE_', 'CLAUDE_AGENT_SDK_', 'SUPERSPACE_'];
+const CHECK_EXTRA_SCRUB_PREFIXES = ['SUPERSPACE_', 'CLAUDE_CODE_', 'CLAUDE_AGENT_SDK_'];
 
-/** Scrubs provider API keys, billing overrides, and Superspace host secrets from host check subprocesses. */
+/**
+ * Scrubs provider API keys, billing/endpoint overrides, cloud credentials, and Superspace host secrets
+ * from host check subprocesses by building on the canonical provider env scrubber (`acpEnv`).
+ */
 export function scrubGoalCheckEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const cleaned = acpEnv(baseEnv);
   const out: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(baseEnv)) {
+  for (const [k, v] of Object.entries(cleaned)) {
     if (v === undefined) continue;
-    if (CHECK_SCRUB_EXACT.has(k) || CHECK_SCRUB_PREFIXES.some((prefix) => k.startsWith(prefix))) continue;
+    if (CHECK_EXTRA_SCRUB_EXACT.has(k) || CHECK_EXTRA_SCRUB_PREFIXES.some((prefix) => k.startsWith(prefix))) continue;
     out[k] = v;
   }
   return out;
@@ -117,12 +115,28 @@ export async function runHostGoalCheckCommand(input: {
   guardedPaths?: string[];
   guardedFiles?: string[];
   baseEnv?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  assertBeforeSpawn?: () => void;
   now?: () => number;
 }): Promise<GoalCheckRecord> {
   const nowFn = input.now ?? (() => Date.now());
   const timeoutMs = Math.max(100, Math.min(GOAL_CHECK_TIMEOUT_MS, Math.floor(input.timeoutMs ?? GOAL_CHECK_TIMEOUT_MS)));
   const preDigest = (await input.computeDiffDigest?.().catch(() => '')) ?? '';
   const startedAt = nowFn();
+
+  if (input.signal?.aborted) {
+    return {
+      command: input.command,
+      exitCode: null,
+      passed: false,
+      timedOut: false,
+      durationMs: 0,
+      diffDigest: preDigest,
+      outputTail: 'Verification check cancelled before launch.',
+      ranAt: startedAt,
+    };
+  }
+  input.assertBeforeSpawn?.();
 
   const env = scrubGoalCheckEnv(input.baseEnv ?? process.env);
   const seatbelt =
@@ -147,6 +161,7 @@ export async function runHostGoalCheckCommand(input: {
 
   let exitCode: number | null = null;
   let timedOut = false;
+  let aborted = false;
 
   await new Promise<void>((resolve) => {
     let settled = false;
@@ -156,6 +171,7 @@ export async function runHostGoalCheckCommand(input: {
       settled = true;
       clearTimeout(timeoutTimer);
       if (killGraceTimer) clearTimeout(killGraceTimer);
+      input.signal?.removeEventListener('abort', onAbort);
       resolve();
     };
 
@@ -182,13 +198,29 @@ export async function runHostGoalCheckCommand(input: {
       }
     };
 
+    const terminateWithGrace = () => {
+      killGroup('SIGTERM');
+      if (!killGraceTimer) {
+        killGraceTimer = setTimeout(() => {
+          killGroup('SIGKILL');
+        }, 2000);
+        killGraceTimer.unref();
+      }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      terminateWithGrace();
+    };
+    if (input.signal?.aborted) {
+      onAbort();
+    } else {
+      input.signal?.addEventListener('abort', onAbort, { once: true });
+    }
+
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
-      killGroup('SIGTERM');
-      killGraceTimer = setTimeout(() => {
-        killGroup('SIGKILL');
-      }, 2000);
-      killGraceTimer.unref();
+      terminateWithGrace();
     }, timeoutMs);
     timeoutTimer.unref();
 
@@ -207,8 +239,16 @@ export async function runHostGoalCheckCommand(input: {
 
   const finishedAt = nowFn();
   const postDigest = (await input.computeDiffDigest?.().catch(() => '')) ?? '';
+  const mutatedDuringCheck = Boolean(preDigest && postDigest && preDigest !== postDigest);
   const diffDigest = postDigest || preDigest;
-  const cleanedTail = stripAnsi(tail).trim();
+  let cleanedTail = stripAnsi(tail).trim();
+  if (aborted) {
+    cleanedTail = cleanedTail ? `Verification check cancelled.\n${cleanedTail}` : 'Verification check cancelled.';
+  } else if (mutatedDuringCheck) {
+    cleanedTail = cleanedTail
+      ? `Worktree changed during verification check.\n${cleanedTail}`
+      : 'Worktree changed during verification check.';
+  }
   const outputTail =
     cleanedTail.length > MAX_CHECK_OUTPUT_TAIL_CHARS
       ? cleanedTail.slice(cleanedTail.length - MAX_CHECK_OUTPUT_TAIL_CHARS)
@@ -217,7 +257,7 @@ export async function runHostGoalCheckCommand(input: {
   return {
     command: input.command,
     exitCode,
-    passed: !timedOut && exitCode === 0,
+    passed: !aborted && !timedOut && !mutatedDuringCheck && exitCode === 0,
     timedOut,
     durationMs: Math.max(0, finishedAt - startedAt),
     diffDigest,
@@ -257,6 +297,7 @@ interface GoalRow {
   constraints: string;
   check_command?: string | null;
   last_check_json?: string | null;
+  check_in_flight_at?: number | null;
   status: string;
   max_turns: number;
   turns_used: number;
@@ -323,14 +364,19 @@ export interface GoalRuntimeDeps {
   reconcileAbandonedCohorts?: (sessionId: string) => void;
   /** Returns deterministic working-tree + checklist progress fingerprint for a session. */
   progressFingerprint: (sessionId: string, checklist?: ChecklistItem[]) => Promise<string>;
+  /** Optional working-tree diff digest for strict check-to-certify binding (wired in `server/main.ts`). */
+  diffDigest?: (sessionId: string) => Promise<string>;
   /** Returns latest checklist for a session. */
   sessionChecklist: (sessionId: string) => ChecklistItem[] | undefined;
   /** Returns quota status ('ok' | 'warning' | 'limited' | 'unknown') for a backend/profile. */
   quotaStatus: (backend: BackendId, profile?: string) => 'ok' | 'warning' | 'limited' | 'unknown';
-  /** Optional list of authenticated/ready backends on the host (used for fluid `verifyBackend: 'auto'`). */
-  availableBackends?: () => BackendId[] | Promise<BackendId[]>;
+  /** Optional list of authenticated/ready backends on the host for the exact profile to be launched. */
+  availableBackends?: (opts?: { claudeProfile?: string }) => BackendId[] | Promise<BackendId[]>;
   /** Optional host verification check command runner (default wired in `server/main.ts`). */
-  runCheckCommand?: (goal: GoalRecord) => Promise<GoalCheckRecord>;
+  runCheckCommand?: (
+    goal: GoalRecord,
+    opts?: { signal?: AbortSignal; assertBeforeSpawn?: () => void },
+  ) => Promise<GoalCheckRecord>;
   /** Launches a host-assembled blind read-only auditor session against a completed builder checkpoint. */
   launchBlindAudit: (input: {
     goal: GoalRecord;
@@ -410,11 +456,21 @@ export class GoalEngine {
   private readonly ticking = new Set<string>();
   /** Follow-up idle ticks queued while a session's `ticking` lock was held. */
   private readonly pendingRetick = new Set<string>();
+  /** Active host verification check AbortControllers keyed by goalId (cancelled on stop/pause/update). */
+  private readonly activeCheckControllers = new Map<string, AbortController>();
 
   constructor(deps: GoalRuntimeDeps) {
     this.deps = deps;
     this.now = deps.now ?? (() => Date.now());
     this.ensureSchemaColumns();
+  }
+
+  private abortActiveCheck(goalId: string): void {
+    const ac = this.activeCheckControllers.get(goalId);
+    if (ac) {
+      this.activeCheckControllers.delete(goalId);
+      ac.abort();
+    }
   }
 
   private ensureSchemaColumns(): void {
@@ -428,6 +484,9 @@ export class GoalEngine {
     }
     if (!existing.has('resolved_verify_backend')) {
       this.deps.db.sql.exec('ALTER TABLE goals ADD COLUMN resolved_verify_backend TEXT');
+    }
+    if (!existing.has('check_in_flight_at')) {
+      this.deps.db.sql.exec('ALTER TABLE goals ADD COLUMN check_in_flight_at INTEGER');
     }
   }
 
@@ -630,21 +689,19 @@ export class GoalEngine {
         ? req.verifyProfile.trim()
         : undefined;
     const cleanClientId = typeof req.clientId === 'string' && /^[\w-]{8,64}$/.test(req.clientId) ? req.clientId : undefined;
-    const sig = createHash('sha256')
-      .update(
-        JSON.stringify({
-          sessionId,
-          objective,
-          verification,
-          constraints,
-          checkCommand: checkCommand ?? null,
-          maxTurns,
-          maxWallMs,
-          verifyBackend: verifyBackend ?? null,
-          verifyProfile: verifyProfile ?? null,
-        }),
-      )
-      .digest('hex');
+    // Preserve exact pre-PR idempotency signature when `checkCommand` is unset so legacy clientId replays succeed.
+    const sigPayload: Record<string, unknown> = {
+      sessionId,
+      objective,
+      verification,
+      constraints,
+      maxTurns,
+      maxWallMs,
+      verifyBackend: verifyBackend ?? null,
+      verifyProfile: verifyProfile ?? null,
+    };
+    if (checkCommand !== undefined) sigPayload.checkCommand = checkCommand;
+    const sig = createHash('sha256').update(JSON.stringify(sigPayload)).digest('hex');
 
     if (this.ticking.has(sessionId)) {
       throw new DriveError(409, 'A Goal transition is already in progress for this thread; try again in a moment.');
@@ -836,6 +893,19 @@ export class GoalEngine {
         : (sanitizeCheckCommand(req.checkCommand) ?? null)
       : undefined;
 
+    // Pre-fetch current diff digest if `diffDigest` is available and we may settle to 'met' when disabling verifyBackend.
+    const preRow = this.deps.db.sql.prepare('SELECT session_id, status, check_command, last_check_json FROM goals WHERE id = ?').get(goalId) as
+      | { session_id: string; status: string; check_command?: string | null; last_check_json?: string | null }
+      | undefined;
+    const currentDigest =
+      preRow &&
+      hasVerifyBackend &&
+      req.verifyBackend === null &&
+      preRow.status === 'verifying' &&
+      this.deps.diffDigest
+        ? await this.deps.diffDigest(preRow.session_id).catch(() => '')
+        : undefined;
+
     const result = this.tx(() => {
       const row = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(goalId) as GoalRow | undefined;
       if (!row) throw new DriveError(404, 'Goal not found');
@@ -883,11 +953,23 @@ export class GoalEngine {
         verifyProfile = null;
       }
 
+      const verifyContractChanged =
+        verifyBackend !== row.verify_backend || verifyProfile !== row.verify_profile;
       const checkCommand: string | null = nextCheckCommand !== undefined ? nextCheckCommand : (row.check_command ?? null);
       const checkCommandChanged = nextCheckCommand !== undefined && nextCheckCommand !== (row.check_command ?? null);
-      const lastCheckJson: string | null = checkCommandChanged ? null : (row.last_check_json ?? null);
+      let lastCheckJson: string | null = checkCommandChanged ? null : (row.last_check_json ?? null);
+      let checkInFlightAt: number | null = checkCommandChanged ? null : (row.check_in_flight_at ?? null);
+      let activeAuditId: string | null = row.active_audit_session_id;
 
       const ts = this.now();
+      if (verifyContractChanged || checkCommandChanged) {
+        resolvedVerifyBackend = null;
+        activeAuditId = null;
+        this.deps.db.sql
+          .prepare("UPDATE goal_audits SET status = 'superseded', verdict_excerpt = COALESCE(verdict_excerpt, 'Superseded by Goal contract update.'), settled_at = ? WHERE goal_id = ? AND status = 'running'")
+          .run(ts, goalId);
+      }
+
       const prevMaxTurns = Number(row.max_turns);
       const nextMaxTurns = addTurns > 0 ? Math.min(MAX_EXTENDED_GOAL_TURNS, prevMaxTurns + addTurns) : prevMaxTurns;
       if (addTurns > 0 && nextMaxTurns <= prevMaxTurns) {
@@ -900,25 +982,91 @@ export class GoalEngine {
       let nextAllowExitedResume = Number(row.allow_exited_resume ?? 0);
       let nextStagnant = Number(row.stagnant_turns);
       let nextMaxWallMs = Number(row.max_wall_ms);
+      let nextSummary = row.summary;
       let resumedFromExhausted = false;
 
       if (addTurns > 0 && row.status === 'exhausted' && nextMaxTurns > Number(row.turns_used)) {
+        // Never reactivate an exhausted Goal if another open Goal already owns this session!
+        const otherOpen = this.deps.db.sql
+          .prepare("SELECT id FROM goals WHERE session_id = ? AND id != ? AND status IN ('active', 'verifying', 'paused', 'needs_human') LIMIT 1")
+          .get(row.session_id, row.id) as { id?: string } | undefined;
+        if (otherOpen?.id) {
+          throw new DriveError(409, 'This thread already has another open Goal. Stop it before extending this one.');
+        }
+        const elapsed = ts - Number(row.created_at);
+        if (elapsed >= MAX_GOAL_WALL_MS) {
+          throw new DriveError(409, 'Goal reached the maximum wall-clock budget. Start a fresh Goal to continue.');
+        }
+        if (elapsed >= nextMaxWallMs) {
+          nextMaxWallMs = Math.min(MAX_GOAL_WALL_MS, Math.max(nextMaxWallMs, elapsed + Math.min(DEFAULT_GOAL_WALL_MS, Number(row.max_wall_ms))));
+        }
         nextStatus = 'active';
         nextPauseReason = null;
         nextCompletedAt = null;
         nextAllowExitedResume = 1;
         nextStagnant = 0;
-        if (ts - Number(row.created_at) >= nextMaxWallMs) {
-          nextMaxWallMs = Math.max(nextMaxWallMs, ts - Number(row.created_at) + Math.min(DEFAULT_GOAL_WALL_MS, Number(row.max_wall_ms)));
+        nextSummary = null;
+        // Clear stale failed check receipt so re-verification is required on next completion,
+        // while preserving `pending_dispatch_prompt` so corrective check failure evidence is delivered!
+        const parsedPrev = this.parseLastCheck(lastCheckJson);
+        if (parsedPrev && !parsedPrev.passed) {
+          lastCheckJson = null;
+          checkInFlightAt = null;
         }
         resumedFromExhausted = true;
+      } else if (nextStatus === 'verifying' && !verifyBackend) {
+        // Disabling blind audit while in 'verifying' must never strand the Goal.
+        const parsedCheck = this.parseLastCheck(lastCheckJson);
+        const deadlineExceeded = ts - Number(row.created_at) >= nextMaxWallMs;
+        if (!checkCommand) {
+          if (deadlineExceeded) {
+            nextStatus = 'exhausted';
+            nextPauseReason = 'Goal reached its time budget before completion.';
+            nextCompletedAt = ts;
+          } else {
+            nextStatus = 'met';
+            nextPauseReason = null;
+            nextCompletedAt = ts;
+          }
+        } else if (parsedCheck?.passed === true && parsedCheck.command === checkCommand) {
+          const digestOk =
+            !this.deps.diffDigest ||
+            (Boolean(parsedCheck.diffDigest) && Boolean(currentDigest) && currentDigest === parsedCheck.diffDigest);
+          if (!digestOk) {
+            // Worktree mutated since lastCheck passed: clear receipt so onSessionIdle re-runs checkCommand.
+            lastCheckJson = null;
+            checkInFlightAt = null;
+          } else if (deadlineExceeded) {
+            nextStatus = 'exhausted';
+            nextPauseReason = 'Goal reached its time budget before completion.';
+            nextCompletedAt = ts;
+          } else {
+            nextStatus = 'met';
+            nextPauseReason = null;
+            nextCompletedAt = ts;
+          }
+        } else if (parsedCheck && !parsedCheck.passed) {
+          lastCheckJson = null;
+          checkInFlightAt = null;
+          nextSummary = null;
+          if (Number(row.turns_used) >= nextMaxTurns || deadlineExceeded) {
+            nextStatus = 'exhausted';
+            nextPauseReason = 'Verification check failed and turn/time budget reached';
+            nextCompletedAt = ts;
+          } else {
+            nextStatus = 'active';
+            nextPauseReason = null;
+          }
+        }
+        // Else: checkCommand is set and !parsedCheck -> remain in 'verifying' so onSessionIdle runs checkCommand.
       }
 
       this.deps.db.sql
         .prepare(
           `UPDATE goals
            SET verify_backend = ?, resolved_verify_backend = ?, verify_profile = ?,
-               check_command = ?, last_check_json = ?,
+               check_command = ?, last_check_json = ?, check_in_flight_at = ?,
+               active_audit_session_id = ?, summary = ?,
                max_turns = ?, max_wall_ms = ?, status = ?, pause_reason = ?, completed_at = ?,
                allow_exited_resume = ?, stagnant_turns = ?,
                revision = revision + 1, updated_at = ?
@@ -930,6 +1078,9 @@ export class GoalEngine {
           verifyProfile,
           checkCommand,
           lastCheckJson,
+          checkInFlightAt,
+          activeAuditId,
+          nextSummary,
           nextMaxTurns,
           nextMaxWallMs,
           nextStatus,
@@ -945,8 +1096,13 @@ export class GoalEngine {
         goal: this.getGoal(goalId)!,
         prevStatus: row.status as GoalStatus,
         resumedFromExhausted,
+        checkCommandChanged,
       };
     });
+
+    if (result.checkCommandChanged) {
+      this.abortActiveCheck(goalId);
+    }
 
     oplog('goal-updated', {
       goalId,
@@ -984,12 +1140,13 @@ export class GoalEngine {
           `UPDATE goals
            SET status = 'paused', pause_reason = ?,
                pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
-               revision = revision + 1, updated_at = ?
+               check_in_flight_at = NULL, revision = revision + 1, updated_at = ?
            WHERE id = ?`,
         )
         .run(cap(reason, MAX_PAUSE_REASON_CHARS) || 'Paused by user', ts, goalId);
       return this.getGoal(goalId)!;
     });
+    this.abortActiveCheck(goalId);
     oplog('goal-paused', { goalId, sessionId: updated.sessionId, by });
     this.deps.onChange?.(updated.sessionId);
     return updated;
@@ -1044,7 +1201,15 @@ export class GoalEngine {
       if (row.status === 'met' || row.status === 'stopped') {
         throw new DriveError(409, `Goal is already ${row.status}.`);
       }
+      const otherOpen = this.deps.db.sql
+        .prepare("SELECT id FROM goals WHERE session_id = ? AND id != ? AND status IN ('active', 'verifying', 'paused', 'needs_human') LIMIT 1")
+        .get(row.session_id, row.id) as { id?: string } | undefined;
+      if (otherOpen?.id) {
+        throw new DriveError(409, 'This thread already has another open Goal. Stop it before resuming this one.');
+      }
       const ts = this.now();
+      const parsedLastCheck = this.parseLastCheck(row.last_check_json);
+      const lastCheckFailed = Boolean(row.check_command && parsedLastCheck && !parsedLastCheck.passed);
       // Preserve an actively running audit in `verifying` so an old auditor can NEVER certify a newer
       // builder checkpoint. Any interrupted `launching:` sentinel rolls back its reserved round so
       // `onSessionIdle` re-enters `launchBlindAudit` (`reviews.startReview`) for full idempotent recovery.
@@ -1059,7 +1224,7 @@ export class GoalEngine {
         const stillRunning = Boolean(
           auditRow?.status === 'running' && auditLive && auditLive.phase !== 'exited' && auditLive.phase !== 'idle',
         );
-        if (stillRunning) {
+        if (stillRunning && !lastCheckFailed) {
           resumeAsVerifying = true;
         } else {
           keepAuditId = null;
@@ -1067,7 +1232,7 @@ export class GoalEngine {
       } else if (keepAuditId?.startsWith('launching:')) {
         keepAuditId = null;
         rollbackInterruptedRound = true;
-        if (row.verify_backend && row.summary) resumeAsVerifying = true;
+        if (row.verify_backend && row.summary && !lastCheckFailed) resumeAsVerifying = true;
       } else {
         keepAuditId = null;
       }
@@ -1084,15 +1249,17 @@ export class GoalEngine {
           keepPendingPrompt = null;
         }
       }
-      // If builder already submitted completion evidence on its final turn (e.g. maxTurns: 1) and verification
-      // was paused/held before launching — AND there is no unconfirmed pending corrective turn — resume into `verifying`.
+      // If builder already submitted completion evidence and verification was paused/held before running
+      // (and last check did NOT fail, and no pending corrective turn exists), resume into `verifying`.
+      const wasCheckRestartHold = Boolean(row.check_command && row.summary && !parsedLastCheck && !keepPendingCid);
       if (
         !resumeAsVerifying &&
         !keepPendingCid &&
+        !lastCheckFailed &&
         (row.verify_backend || row.check_command) &&
         row.summary &&
         (!row.verify_backend || nextVerifyRounds < Number(row.max_verify_rounds)) &&
-        Number(row.turns_used) >= Number(row.max_turns)
+        (Number(row.turns_used) >= Number(row.max_turns) || wasCheckRestartHold)
       ) {
         resumeAsVerifying = true;
       }
@@ -1107,10 +1274,14 @@ export class GoalEngine {
           .run(ts, goalId);
       }
 
+      const nextLastCheckJson = lastCheckFailed ? null : (row.last_check_json ?? null);
+      const nextSummary = lastCheckFailed ? null : row.summary;
+
       this.deps.db.sql
         .prepare(
           `UPDATE goals
            SET status = ?, pause_reason = NULL, stagnant_turns = 0,
+               last_check_json = ?, check_in_flight_at = NULL, summary = ?,
                pending_dispatch_cid = CASE WHEN ? = 'verifying' THEN NULL ELSE ? END,
                pending_dispatch_prompt = CASE WHEN ? = 'verifying' THEN NULL ELSE ? END,
                allow_exited_resume = CASE WHEN ? = 'active' THEN 1 ELSE 0 END,
@@ -1119,6 +1290,8 @@ export class GoalEngine {
         )
         .run(
           resumeAsVerifying ? 'verifying' : 'active',
+          nextLastCheckJson,
+          nextSummary,
           resumeAsVerifying ? 'verifying' : 'active',
           keepPendingCid,
           resumeAsVerifying ? 'verifying' : 'active',
@@ -1159,12 +1332,13 @@ export class GoalEngine {
           `UPDATE goals
            SET status = 'stopped', pause_reason = 'Stopped by user',
                pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
-               active_audit_session_id = NULL, revision = revision + 1, updated_at = ?, completed_at = ?
+               active_audit_session_id = NULL, check_in_flight_at = NULL, revision = revision + 1, updated_at = ?, completed_at = ?
            WHERE id = ?`,
         )
         .run(ts, ts, goalId);
       return this.getGoal(goalId)!;
     });
+    this.abortActiveCheck(goalId);
     oplog('goal-stopped', { goalId, sessionId: updated.sessionId, by });
     this.deps.onChange?.(updated.sessionId);
     await this.deps.interruptSession?.(updated.sessionId, by).catch(() => {});
@@ -1181,9 +1355,21 @@ export class GoalEngine {
   private async resolveVerifyBackend(
     goal: GoalRecord,
     builderBackend: BackendId,
+    recoveredBackend?: BackendId,
   ): Promise<{ ok: true; backend: BackendId; profile?: string } | { ok: false; reason: string }> {
     const choice = goal.verifyBackend;
     if (!choice) return { ok: false, reason: 'Blind verification is disabled for this Goal.' };
+
+    // On crash recovery of an interrupted `launching:` sentinel, reuse the persisted backend so
+    // `reviews.startReview` recovers the exact same `(goal.id, round)` audit idempotently instead of launching a duplicate!
+    if (choice === 'auto' && recoveredBackend && recoveredBackend !== builderBackend) {
+      const profile = recoveredBackend === 'claude' ? goal.verifyProfile : undefined;
+      const qStatus = this.deps.quotaStatus(recoveredBackend, profile);
+      if (qStatus === 'warning' || qStatus === 'limited') {
+        return { ok: false, reason: `${recoveredBackend} quota is ${qStatus} — review manually or resume when quota resets.` };
+      }
+      return { ok: true, backend: recoveredBackend, profile };
+    }
 
     if (choice !== 'auto') {
       if (choice === builderBackend) {
@@ -1197,7 +1383,9 @@ export class GoalEngine {
       return { ok: true, backend: choice, profile };
     }
 
-    const rawAvailable = this.deps.availableBackends ? await this.deps.availableBackends() : [...BACKENDS];
+    const rawAvailable = this.deps.availableBackends
+      ? await this.deps.availableBackends({ claudeProfile: goal.verifyProfile })
+      : [...BACKENDS];
     const available = Array.from(new Set(rawAvailable)).filter((b): b is BackendId => BACKENDS.includes(b));
     const others = available.filter((b) => b !== builderBackend);
     if (others.length === 0) {
@@ -1447,15 +1635,48 @@ export class GoalEngine {
       if (fresh.status === 'verifying') {
         let verifyingGoal = fresh;
 
-        // Step 1A: If a human-authored `checkCommand` is set and hasn't run for this completion checkpoint yet, run it on the host.
-        if (verifyingGoal.checkCommand && !verifyingGoal.lastCheck && !verifyingGoal.activeAuditSessionId) {
-          const checkStartRev = verifyingGoal.revision;
+        // Step 1A: If a human-authored `checkCommand` is set and has not passed for this exact command, run it on the host.
+        const needsHostCheck = Boolean(
+          verifyingGoal.checkCommand &&
+            !verifyingGoal.activeAuditSessionId &&
+            (!verifyingGoal.lastCheck ||
+              !verifyingGoal.lastCheck.passed ||
+              verifyingGoal.lastCheck.command !== verifyingGoal.checkCommand),
+        );
+        if (needsHostCheck) {
+          const checkRowPre = this.deps.db.sql
+            .prepare('SELECT revision, check_in_flight_at FROM goals WHERE id = ?')
+            .get(verifyingGoal.id) as { revision: number; check_in_flight_at?: number | null } | undefined;
+          if (!checkRowPre) return;
+
+          // Durable host-restart guard: `ticking` proves no in-process check is running, so a persisted
+          // `check_in_flight_at` means the host restarted mid-check — pause honestly instead of duplicating execution!
+          if (checkRowPre.check_in_flight_at != null) {
+            const restartTs = this.now();
+            const updated = this.tx(() => {
+              this.deps.db.sql
+                .prepare(
+                  `UPDATE goals
+                   SET status = 'needs_human', check_in_flight_at = NULL,
+                       pause_reason = 'Host restarted during verification check — resume to rerun',
+                       revision = revision + 1, updated_at = ?
+                   WHERE id = ? AND status = 'verifying' AND check_in_flight_at IS NOT NULL`,
+                )
+                .run(restartTs, verifyingGoal.id);
+              return this.getGoal(verifyingGoal.id);
+            });
+            oplog('goal-check-restart-hold', { goalId: verifyingGoal.id, sessionId });
+            this.emitChange(updated, 'verifying');
+            return;
+          }
+
+          const checkStartRev = Number(checkRowPre.revision);
           const checkNow = this.now();
           if (checkNow - verifyingGoal.createdAt >= verifyingGoal.maxWallMs) {
             const updated = this.tx(() => {
               this.deps.db.sql
                 .prepare(
-                  `UPDATE goals SET status = 'exhausted', pause_reason = 'Goal reached its time budget before verification check.', revision = revision + 1, updated_at = ?, completed_at = ? WHERE id = ? AND status = 'verifying'`,
+                  `UPDATE goals SET status = 'exhausted', check_in_flight_at = NULL, pause_reason = 'Goal reached its time budget before verification check.', revision = revision + 1, updated_at = ?, completed_at = ? WHERE id = ? AND status = 'verifying'`,
                 )
                 .run(checkNow, checkNow, verifyingGoal.id);
               return this.getGoal(verifyingGoal.id);
@@ -1469,7 +1690,7 @@ export class GoalEngine {
             const updated = this.tx(() => {
               this.deps.db.sql
                 .prepare(
-                  `UPDATE goals SET status = 'needs_human', pause_reason = 'Host verification check runner is not configured.', revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'verifying'`,
+                  `UPDATE goals SET status = 'needs_human', check_in_flight_at = NULL, pause_reason = 'Host verification check runner is not configured.', revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'verifying'`,
                 )
                 .run(checkNow, verifyingGoal.id);
               return this.getGoal(verifyingGoal.id);
@@ -1478,14 +1699,46 @@ export class GoalEngine {
             return;
           }
 
+          // Atomically mark the check as in-flight in SQLite BEFORE spawning.
+          const armed = this.tx(() => {
+            const res = this.deps.db.sql
+              .prepare(
+                `UPDATE goals SET check_in_flight_at = ? WHERE id = ? AND status = 'verifying' AND revision = ? AND check_in_flight_at IS NULL`,
+              )
+              .run(checkNow, verifyingGoal.id, checkStartRev);
+            return Number(res.changes) > 0;
+          });
+          if (!armed) return;
+
+          const ac = new AbortController();
+          this.activeCheckControllers.set(verifyingGoal.id, ac);
+          const assertCheckStillAuthorized = () => {
+            const cur = this.deps.db.sql
+              .prepare('SELECT status, revision, check_command FROM goals WHERE id = ?')
+              .get(verifyingGoal.id) as { status: string; revision: number; check_command?: string | null } | undefined;
+            if (
+              ac.signal.aborted ||
+              !cur ||
+              cur.status !== 'verifying' ||
+              Number(cur.revision) !== checkStartRev ||
+              cur.check_command !== verifyingGoal.checkCommand
+            ) {
+              throw new DriveError(409, 'Goal was paused, stopped, or updated before verification check launch');
+            }
+          };
+
           let checkResult: GoalCheckRecord;
           try {
-            checkResult = await this.deps.runCheckCommand(verifyingGoal);
+            assertCheckStillAuthorized();
+            checkResult = await this.deps.runCheckCommand(verifyingGoal, {
+              signal: ac.signal,
+              assertBeforeSpawn: assertCheckStillAuthorized,
+            });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             const failNow = this.now();
             checkResult = {
-              command: verifyingGoal.checkCommand,
+              command: verifyingGoal.checkCommand!,
               exitCode: null,
               passed: false,
               timedOut: false,
@@ -1494,7 +1747,33 @@ export class GoalEngine {
               outputTail: msg.slice(0, MAX_CHECK_OUTPUT_TAIL_CHARS),
               ranAt: failNow,
             };
+          } finally {
+            if (this.activeCheckControllers.get(verifyingGoal.id) === ac) {
+              this.activeCheckControllers.delete(verifyingGoal.id);
+            }
           }
+
+          // Revalidate diffDigest against live working tree when `diffDigest` dep is wired (Finding #2).
+          if (checkResult.passed && this.deps.diffDigest) {
+            const postVerifyDigest = await this.deps.diffDigest(sessionId).catch(() => '');
+            if (!checkResult.diffDigest || (postVerifyDigest && postVerifyDigest !== checkResult.diffDigest)) {
+              checkResult = {
+                ...checkResult,
+                passed: false,
+                diffDigest: postVerifyDigest || checkResult.diffDigest,
+                outputTail: checkResult.outputTail
+                  ? `Worktree changed during verification check.\n${checkResult.outputTail}`.slice(0, MAX_CHECK_OUTPUT_TAIL_CHARS)
+                  : 'Worktree changed during verification check.',
+              };
+            }
+          }
+
+          const checkFp = !checkResult.passed
+            ? await this.deps.progressFingerprint(sessionId, this.deps.sessionChecklist(sessionId)).catch(() => '')
+            : '';
+          const combinedFailFp = !checkResult.passed
+            ? `${checkFp || checkResult.diffDigest}|chk:${checkResult.exitCode ?? (checkResult.timedOut ? 'timeout' : 'err')}`
+            : '';
 
           const checkJson = JSON.stringify(checkResult);
           const settleTs = this.now();
@@ -1502,15 +1781,30 @@ export class GoalEngine {
           const checkDecision = this.tx(() => {
             const row = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(verifyingGoal.id) as GoalRow | undefined;
             if (!row || row.status !== 'verifying' || Number(row.revision) !== checkStartRev || row.check_command !== verifyingGoal.checkCommand) {
+              if (row && row.check_in_flight_at != null) {
+                this.deps.db.sql.prepare('UPDATE goals SET check_in_flight_at = NULL WHERE id = ?').run(verifyingGoal.id);
+              }
               return { kind: 'stale' as const };
             }
 
             if (checkResult.passed) {
+              if (settleTs - Number(row.created_at) >= Number(row.max_wall_ms)) {
+                this.deps.db.sql
+                  .prepare(
+                    `UPDATE goals
+                     SET status = 'exhausted', last_check_json = ?, check_in_flight_at = NULL,
+                         pause_reason = 'Goal reached its time budget during verification check.',
+                         revision = revision + 1, updated_at = ?, completed_at = ?
+                     WHERE id = ? AND status = 'verifying' AND revision = ?`,
+                  )
+                  .run(checkJson, settleTs, settleTs, verifyingGoal.id, checkStartRev);
+                return { kind: 'exhausted' as const, goal: this.getGoal(verifyingGoal.id)! };
+              }
               if (!row.verify_backend) {
                 this.deps.db.sql
                   .prepare(
                     `UPDATE goals
-                     SET status = 'met', last_check_json = ?, pause_reason = NULL,
+                     SET status = 'met', last_check_json = ?, check_in_flight_at = NULL, pause_reason = NULL,
                          revision = revision + 1, updated_at = ?, completed_at = ?
                      WHERE id = ? AND status = 'verifying' AND revision = ?`,
                   )
@@ -1520,28 +1814,47 @@ export class GoalEngine {
               this.deps.db.sql
                 .prepare(
                   `UPDATE goals
-                   SET last_check_json = ?, revision = revision + 1, updated_at = ?
+                   SET last_check_json = ?, check_in_flight_at = NULL, revision = revision + 1, updated_at = ?
                    WHERE id = ? AND status = 'verifying' AND revision = ?`,
                 )
                 .run(checkJson, settleTs, verifyingGoal.id, checkStartRev);
               return { kind: 'proceed_audit' as const, goal: this.getGoal(verifyingGoal.id)! };
             }
 
-            // Host check FAILED: check budget & builder readiness.
+            // Host check FAILED: preserve corrective failure prompt across exhausted/needs_human transitions!
+            const retryPrompt = wrapGoalCheckFailure(checkResult);
             const deadlineExceeded = settleTs - Number(row.created_at) >= Number(row.max_wall_ms);
             const turnCapReached = Number(row.turns_used) >= Number(row.max_turns);
             if (deadlineExceeded || turnCapReached) {
               this.deps.db.sql
                 .prepare(
                   `UPDATE goals
-                   SET status = 'exhausted', last_check_json = ?,
+                   SET status = 'exhausted', last_check_json = ?, check_in_flight_at = NULL,
                        pause_reason = 'Verification check failed and turn/time budget reached',
-                       pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
+                       pending_dispatch_cid = NULL, pending_dispatch_prompt = ?, allow_exited_resume = 0,
                        revision = revision + 1, updated_at = ?, completed_at = ?
                    WHERE id = ? AND status = 'verifying' AND revision = ?`,
                 )
-                .run(checkJson, settleTs, settleTs, verifyingGoal.id, checkStartRev);
+                .run(checkJson, retryPrompt, settleTs, settleTs, verifyingGoal.id, checkStartRev);
               return { kind: 'exhausted' as const, goal: this.getGoal(verifyingGoal.id)! };
+            }
+
+            // No-progress guard on repeated identical check failures (Finding #10).
+            const sameDigest = Boolean(combinedFailFp && row.last_progress_digest && combinedFailFp === row.last_progress_digest);
+            const nextStagnant = sameDigest ? Number(row.stagnant_turns) + 1 : 0;
+            if (nextStagnant >= STAGNANT_TURN_LIMIT) {
+              this.deps.db.sql
+                .prepare(
+                  `UPDATE goals
+                   SET status = 'needs_human', last_check_json = ?, check_in_flight_at = NULL,
+                       pause_reason = 'Verification check failed with no progress for 2 consecutive attempts — review before continuing.',
+                       stagnant_turns = ?, last_progress_digest = ?,
+                       pending_dispatch_cid = NULL, pending_dispatch_prompt = ?, allow_exited_resume = 0,
+                       revision = revision + 1, updated_at = ?
+                   WHERE id = ? AND status = 'verifying' AND revision = ?`,
+                )
+                .run(checkJson, nextStagnant, combinedFailFp, retryPrompt, settleTs, verifyingGoal.id, checkStartRev);
+              return { kind: 'needs_human' as const, goal: this.getGoal(verifyingGoal.id)! };
             }
 
             const builderMeta = this.deps.sessionMeta(row.session_id);
@@ -1551,37 +1864,42 @@ export class GoalEngine {
             const needsHuman = this.deps.sessionNeedsHuman(builderLive);
             const stopPending = Boolean(this.deps.isStopPending?.(row.session_id));
             const builderBusy = Boolean(builderLive && (builderLive.phase === 'working' || builderLive.phase === 'starting'));
-            const waitingWorkers = this.deps.hasUnsettledWorkers(row.session_id, { allowExitedResume: builderLive?.phase === 'exited' });
+            // Never auto-restart an exited/stopped builder on failed check bounce (Finding #5).
+            const builderExited = !builderLive || builderLive.phase === 'exited';
+            const waitingWorkers = this.deps.hasUnsettledWorkers(row.session_id, { allowExitedResume: false });
 
-            if (quotaLimited || needsHuman || stopPending || builderBusy || waitingWorkers) {
+            if (quotaLimited || needsHuman || stopPending || builderBusy || builderExited || waitingWorkers) {
               const why = quotaLimited
                 ? `Verification check failed, and ${builderBackend} usage limit was reached.`
                 : needsHuman
                   ? 'Verification check failed while the builder session needs user input.'
-                  : 'Verification check failed while builder work could not be resumed automatically.';
+                  : builderExited || stopPending
+                    ? 'Verification check failed after builder session stopped — resume to continue.'
+                    : 'Verification check failed while builder work could not be resumed automatically.';
               this.deps.db.sql
                 .prepare(
                   `UPDATE goals
-                   SET status = 'needs_human', last_check_json = ?, pause_reason = ?,
-                       pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
+                   SET status = 'needs_human', last_check_json = ?, check_in_flight_at = NULL, pause_reason = ?,
+                       stagnant_turns = ?, last_progress_digest = ?,
+                       pending_dispatch_cid = NULL, pending_dispatch_prompt = ?, allow_exited_resume = 0,
                        revision = revision + 1, updated_at = ?
                    WHERE id = ? AND status = 'verifying' AND revision = ?`,
                 )
-                .run(checkJson, why, settleTs, verifyingGoal.id, checkStartRev);
+                .run(checkJson, why, nextStagnant, combinedFailFp || row.last_progress_digest, retryPrompt, settleTs, verifyingGoal.id, checkStartRev);
               return { kind: 'needs_human' as const, goal: this.getGoal(verifyingGoal.id)! };
             }
 
             const nextTurn = Number(row.turns_used) + 1;
             const cid = `goal-chk-${row.id.slice(0, 8)}-${nextTurn}-${randomUUID().slice(0, 6)}`;
             const expectedRevision = Number(row.revision) + 1;
-            const retryPrompt = wrapGoalCheckFailure(checkResult);
-            const allowResume = !builderLive || builderLive.phase === 'exited';
             this.deps.db.sql
               .prepare(
                 `UPDATE goals
                  SET status = 'active', turns_used = ?, summary = NULL, pause_reason = NULL,
-                     last_check_json = ?, pending_dispatch_cid = ?, pending_dispatch_prompt = ?,
-                     allow_exited_resume = ?, stagnant_turns = 0, revision = ?, updated_at = ?
+                     last_check_json = ?, check_in_flight_at = NULL,
+                     pending_dispatch_cid = ?, pending_dispatch_prompt = ?,
+                     allow_exited_resume = 0, stagnant_turns = ?, last_progress_digest = ?,
+                     revision = ?, updated_at = ?
                  WHERE id = ? AND status = 'verifying' AND revision = ?`,
               )
               .run(
@@ -1589,7 +1907,8 @@ export class GoalEngine {
                 checkJson,
                 cid,
                 retryPrompt,
-                allowResume ? 1 : 0,
+                nextStagnant,
+                combinedFailFp || row.last_progress_digest,
                 expectedRevision,
                 settleTs,
                 verifyingGoal.id,
@@ -1601,7 +1920,7 @@ export class GoalEngine {
               cid,
               retryPrompt,
               expectedRevision,
-              allowResume,
+              allowResume: false,
             };
           });
 
@@ -1654,13 +1973,13 @@ export class GoalEngine {
                 checkDecision.cid,
                 () => {
                   try {
-                    this.assertDispatchReady(verifyingGoal.id, checkDecision.expectedRevision, checkDecision.allowResume);
+                    this.assertDispatchReady(verifyingGoal.id, checkDecision.expectedRevision, false);
                   } catch (err) {
                     preWriteRejected = true;
                     throw err;
                   }
                 },
-                { allowResume: checkDecision.allowResume },
+                { allowResume: false },
               );
               this.deps.db.sql
                 .prepare('UPDATE goals SET pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0 WHERE id = ? AND pending_dispatch_cid = ?')
@@ -1721,12 +2040,41 @@ export class GoalEngine {
 
         // Step 1B: Launch blind cross-model verification audit when configured.
         if (!verifyingGoal.verifyBackend) return;
+        // Never proceed to blind audit if `checkCommand` is configured without a valid passing `lastCheck`!
+        if (verifyingGoal.checkCommand) {
+          const checkOk = Boolean(
+            verifyingGoal.lastCheck?.passed === true && verifyingGoal.lastCheck.command === verifyingGoal.checkCommand,
+          );
+          if (!checkOk) return;
+          if (this.deps.diffDigest) {
+            const curDigest = await this.deps.diffDigest(sessionId).catch(() => '');
+            if (!verifyingGoal.lastCheck?.diffDigest || (curDigest && curDigest !== verifyingGoal.lastCheck.diffDigest)) {
+              const updated = this.tx(() => {
+                this.deps.db.sql
+                  .prepare(
+                    `UPDATE goals
+                     SET status = 'needs_human', last_check_json = NULL,
+                         pause_reason = 'Working tree changed since verification check passed — resume to re-verify.',
+                         revision = revision + 1, updated_at = ?
+                     WHERE id = ? AND status = 'verifying' AND revision = ?`,
+                  )
+                  .run(this.now(), verifyingGoal.id, verifyingGoal.revision);
+                return this.getGoal(verifyingGoal.id);
+              });
+              this.emitChange(updated, 'verifying');
+              return;
+            }
+          }
+        }
+
         const now = this.now();
         // Crash recovery for an interrupted `launching:` sentinel (ticking guarantees no in-process launch is running).
-        // Always release the interrupted sentinel & roll back the reserved round so deadline/quota checks and
-        // `launchBlindAudit` (`reviews.startReview` idempotent recovery) handle brief delivery cleanly.
+        // Preserve `resolvedVerifyBackend` so recovery re-enters `reviews.startReview` with the EXACT same
+        // `(goal.id, round, targetBackend)` and never launches a second paid audit!
+        let recoveredBackend: BackendId | undefined;
         if (verifyingGoal.activeAuditSessionId?.startsWith('launching:')) {
           const staleSentinel = verifyingGoal.activeAuditSessionId;
+          recoveredBackend = verifyingGoal.resolvedVerifyBackend;
           this.tx(() => {
             this.deps.db.sql
               .prepare(
@@ -1769,18 +2117,25 @@ export class GoalEngine {
           return;
         }
 
+        // Capture expected revision BEFORE async backend/quota discovery so concurrent PATCH/pause/stop aborts cleanly (Finding #4).
+        const auditStartRev = verifyingGoal.revision;
         const builderMeta = this.deps.sessionMeta(sessionId);
         const builderBackend: BackendId = builderMeta?.backend ?? 'claude';
-        const resolved = await this.resolveVerifyBackend(verifyingGoal, builderBackend);
+        const resolved = await this.resolveVerifyBackend(verifyingGoal, builderBackend, recoveredBackend);
         if (!resolved.ok) {
           const updated = this.tx(() => {
+            const cur = this.deps.db.sql.prepare('SELECT status, revision FROM goals WHERE id = ?').get(verifyingGoal.id) as
+              | { status: string; revision: number }
+              | undefined;
+            if (!cur || cur.status !== 'verifying' || Number(cur.revision) !== auditStartRev) return undefined;
             this.deps.db.sql
               .prepare(
-                `UPDATE goals SET status = 'needs_human', pause_reason = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'verifying'`,
+                `UPDATE goals SET status = 'needs_human', pause_reason = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'verifying' AND revision = ?`,
               )
-              .run(resolved.reason, this.now(), verifyingGoal.id);
+              .run(resolved.reason, this.now(), verifyingGoal.id, auditStartRev);
             return this.getGoal(verifyingGoal.id);
           });
+          if (!updated) return;
           oplog('goal-audit-quota-hold', { goalId: verifyingGoal.id, verifyBackend: verifyingGoal.verifyBackend, reason: resolved.reason });
           this.emitChange(updated, 'verifying');
           return;
@@ -1789,12 +2144,21 @@ export class GoalEngine {
         const targetBackend = resolved.backend;
         const targetProfile = resolved.profile;
 
-        // Atomically reserve the audit round, resolved backend & lock sentinel in SQLite BEFORE launching the auditor.
+        // Atomically reserve the audit round, resolved backend & lock sentinel in SQLite BEFORE launching the auditor,
+        // verifying revision stayed at `auditStartRev` across the async discovery await.
         const launchSentinel = `launching:${randomUUID()}`;
         const reserveNow = this.now();
         const reservedAudit = this.tx(() => {
           const row = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(verifyingGoal.id) as GoalRow | undefined;
-          if (!row || row.status !== 'verifying' || row.active_audit_session_id || !row.verify_backend) return undefined;
+          if (
+            !row ||
+            row.status !== 'verifying' ||
+            Number(row.revision) !== auditStartRev ||
+            row.active_audit_session_id ||
+            !row.verify_backend
+          ) {
+            return undefined;
+          }
           if (Number(row.verify_rounds_used) >= Number(row.max_verify_rounds)) return undefined;
           const round = Number(row.verify_rounds_used) + 1;
           const expectedRevision = Number(row.revision) + 1;
@@ -1804,7 +2168,7 @@ export class GoalEngine {
                SET active_audit_session_id = ?, resolved_verify_backend = ?, verify_rounds_used = ?, revision = ?, updated_at = ?
                WHERE id = ? AND status = 'verifying' AND active_audit_session_id IS NULL AND revision = ?`,
             )
-            .run(launchSentinel, targetBackend, round, expectedRevision, reserveNow, verifyingGoal.id, row.revision);
+            .run(launchSentinel, targetBackend, round, expectedRevision, reserveNow, verifyingGoal.id, auditStartRev);
           return { round, expectedRevision, goal: this.getGoal(verifyingGoal.id)! };
         });
         if (!reservedAudit) return;
@@ -2238,6 +2602,16 @@ export class GoalEngine {
 
     const verdict = parseAuditVerdict(reply);
     const excerpt = cap(reply, 500) || '(Auditor returned an empty reply.)';
+
+    // Revalidate live diffDigest before opening the SQLite transaction when an APPROVED verdict may certify 'met'.
+    const preGoalRow = this.deps.db.sql
+      .prepare('SELECT session_id, check_command FROM goals WHERE id = ?')
+      .get(auditRow.goal_id) as { session_id: string; check_command?: string | null } | undefined;
+    const currentDigest =
+      verdict === 'approved' && preGoalRow?.check_command && this.deps.diffDigest
+        ? await this.deps.diffDigest(preGoalRow.session_id).catch(() => '')
+        : undefined;
+
     const ts = this.now();
 
     const outcome = this.tx(() => {
@@ -2247,8 +2621,18 @@ export class GoalEngine {
         .run(verdict, excerpt, ts, auditRow.id);
       if (!goalRow) return undefined;
 
-      // Always clear active_audit_session_id if it pointed at this auditor AND bump revision so UI reflects updated audit records.
-      if (goalRow.status !== 'verifying' || goalRow.active_audit_session_id !== auditorSessionId) {
+      const expectedBackend =
+        goalRow.verify_backend === 'auto'
+          ? (goalRow.resolved_verify_backend ?? auditRow.backend)
+          : goalRow.verify_backend;
+      const backendMatchesContract = Boolean(goalRow.verify_backend && expectedBackend === auditRow.backend);
+
+      // Reject stale/superseded/contract-mismatched auditors from ever certifying or modifying the Goal!
+      if (
+        goalRow.status !== 'verifying' ||
+        goalRow.active_audit_session_id !== auditorSessionId ||
+        !backendMatchesContract
+      ) {
         if (goalRow.active_audit_session_id === auditorSessionId) {
           this.deps.db.sql
             .prepare('UPDATE goals SET active_audit_session_id = NULL, revision = revision + 1, updated_at = ? WHERE id = ?')
@@ -2262,6 +2646,39 @@ export class GoalEngine {
       }
 
       if (verdict === 'approved') {
+        if (ts - Number(goalRow.created_at) >= Number(goalRow.max_wall_ms)) {
+          this.deps.db.sql
+            .prepare(
+              `UPDATE goals
+               SET status = 'exhausted', active_audit_session_id = NULL,
+                   pause_reason = 'Goal reached its time budget during blind audit.',
+                   revision = revision + 1, updated_at = ?, completed_at = ?
+               WHERE id = ?`,
+            )
+            .run(ts, ts, goalRow.id);
+          return { kind: 'exhausted' as const, goal: this.getGoal(goalRow.id)! };
+        }
+        if (goalRow.check_command) {
+          const parsedCheck = this.parseLastCheck(goalRow.last_check_json);
+          const checkValid = Boolean(
+            parsedCheck?.passed === true && parsedCheck.command === goalRow.check_command,
+          );
+          const digestValid =
+            !this.deps.diffDigest ||
+            (Boolean(parsedCheck?.diffDigest) && Boolean(currentDigest) && currentDigest === parsedCheck?.diffDigest);
+          if (!checkValid || !digestValid) {
+            this.deps.db.sql
+              .prepare(
+                `UPDATE goals
+                 SET status = 'needs_human', active_audit_session_id = NULL, last_check_json = NULL,
+                     pause_reason = 'Working tree changed since verification check passed — re-verify before marking met.',
+                     revision = revision + 1, updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(ts, goalRow.id);
+            return { kind: 'needs_human' as const, goal: this.getGoal(goalRow.id)! };
+          }
+        }
         this.deps.db.sql
           .prepare(
             `UPDATE goals
@@ -2333,7 +2750,7 @@ export class GoalEngine {
 
     if (!outcome) return;
     oplog('goal-audit-settled', { goalId: outcome.goal.id, verdict, outcome: outcome.kind, backend: auditRow.backend });
-    if (outcome.kind === 'approved' || outcome.kind === 'needs_human') {
+    if (outcome.kind === 'approved' || outcome.kind === 'needs_human' || outcome.kind === 'exhausted') {
       this.emitChange(outcome.goal, 'verifying');
     } else {
       this.deps.onChange?.(outcome.goal.sessionId);
