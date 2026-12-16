@@ -5,7 +5,8 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Db } from '../server/db.ts';
+import { Db, isSqliteCorruptionError } from '../server/db.ts';
+import { DatabaseSync } from 'node:sqlite';
 import { Archive } from '../server/archive.ts';
 import { TranscriptIndex } from '../server/sessions.ts';
 import { Conversation, jsonl, slugOf } from '../tools/fixtures.ts';
@@ -42,15 +43,104 @@ describe('database', () => {
     expect(new Archive(db, state).has('old')).toBe(false);
   });
 
-  it('moves a damaged database aside and starts a new one, instead of stopping', () => {
+  it('moves a damaged database aside (with wal/shm), records recoveredFromCorruption, and starts a new one', () => {
     const state = join(root, 'corrupt');
     mkdirSync(state);
     writeFileSync(join(state, 'superspace.db'), 'not a database at all, just text that is long enough to be read');
+    writeFileSync(join(state, 'superspace.db-wal'), 'stale wal bytes');
     const said: string[] = [];
     const db = Db.in(state, (m) => said.push(m));
-    expect(db.sql.prepare('SELECT count(*) AS n FROM archived').get()).toEqual({ n: 0 });
-    expect(said[0]).toMatch(/moved it to .*superspace\.db\.corrupt-/);
-    expect(readdirSync(state).some((f) => f.startsWith('superspace.db.corrupt-'))).toBe(true);
+    try {
+      expect(db.sql.prepare('SELECT count(*) AS n FROM archived').get()).toEqual({ n: 0 });
+      expect(said[0]).toMatch(/moved it to .*superspace\.db\.corrupt-/);
+      expect(db.recoveredFromCorruption).not.toBeNull();
+      expect(db.recoveredFromCorruption?.backupPath).toMatch(/superspace\.db\.corrupt-\d+$/);
+      expect(db.recoveredFromCorruption?.reason).toMatch(/not a database/i);
+      expect(existsSync(db.recoveredFromCorruption!.backupPath)).toBe(true);
+      expect(existsSync(`${db.recoveredFromCorruption!.backupPath}-wal`)).toBe(true);
+      expect(readdirSync(state).some((f) => f.startsWith('superspace.db.corrupt-'))).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('refuses to quarantine or wipe the database on SQLITE_BUSY / transient lock errors', () => {
+    const state = join(root, 'busy-lock');
+    mkdirSync(state);
+    const seed = Db.in(state);
+    seed.sql.prepare('INSERT INTO archived (session_id, at, by) VALUES (?, ?, ?)').run('precious-session', 42, 'oskar');
+    seed.close();
+
+    // Hold an exclusive lock on superspace.db from another connection (triggering real SQLITE_BUSY).
+    const blocker = new DatabaseSync(join(state, 'superspace.db'));
+    blocker.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; INSERT INTO archived (session_id, at, by) VALUES ('tmp-lock', 43, 'test');");
+    try {
+      const said: string[] = [];
+      expect(() => Db.in(state, (m) => said.push(m), { timeout: 30 })).toThrow(/locked|busy/i);
+      expect(said).toEqual([]);
+      expect(readdirSync(state).some((f) => f.includes('.corrupt-'))).toBe(false);
+    } finally {
+      blocker.exec('ROLLBACK');
+      blocker.close();
+    }
+
+    // After the transient lock clears, the original database and all rows are completely intact.
+    const reopened = Db.in(state);
+    try {
+      expect(reopened.recoveredFromCorruption).toBeNull();
+      expect(reopened.sql.prepare('SELECT session_id FROM archived').all()).toEqual([{ session_id: 'precious-session' }]);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it('classifies only genuine SQLite corruption errors as corrupt', () => {
+    expect(isSqliteCorruptionError({ errcode: 11, message: 'database disk image is malformed' })).toBe(true);
+    expect(isSqliteCorruptionError({ errcode: 26, message: 'file is not a database' })).toBe(true);
+    expect(isSqliteCorruptionError({ errcode: 267, message: 'SQLITE_CORRUPT_VTAB' })).toBe(true);
+    expect(isSqliteCorruptionError(new Error('SQLITE_CORRUPT: malformed'))).toBe(true);
+    expect(isSqliteCorruptionError({ errcode: 5, message: 'database is locked' })).toBe(false);
+    expect(isSqliteCorruptionError({ errcode: 6, message: 'database table is locked' })).toBe(false);
+    expect(isSqliteCorruptionError({ errcode: 10, message: 'disk I/O error' })).toBe(false);
+    expect(isSqliteCorruptionError({ errcode: 14, message: 'unable to open database file' })).toBe(false);
+    expect(isSqliteCorruptionError(new Error('EACCES: permission denied'))).toBe(false);
+  });
+
+  it('creates standalone WAL-safe backups via createBackup and keeps at most 2 pre-migration backups', () => {
+    const state = join(root, 'backups');
+    mkdirSync(state);
+    const db = Db.in(state);
+    db.sql.prepare('INSERT INTO archived (session_id, at, by) VALUES (?, ?, ?)').run('keep-me', 99, 'oskar');
+    const explicitBackup = join(state, 'manual.bak');
+    db.createBackup(explicitBackup);
+    db.close();
+
+    const inspect = new DatabaseSync(explicitBackup);
+    try {
+      expect(inspect.prepare('SELECT session_id FROM archived').all()).toEqual([{ session_id: 'keep-me' }]);
+    } finally {
+      inspect.close();
+    }
+
+    // Plant 2 older pre-migration backups and wind back user_version by 1 so opening triggers a pre-migration backup + prune.
+    writeFileSync(join(state, 'superspace.db.pre-v10.bak'), 'old-10');
+    writeFileSync(join(state, 'superspace.db.pre-v15.bak'), 'old-15');
+    const raw = new DatabaseSync(join(state, 'superspace.db'));
+    const currentVer = Number((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+    raw.exec(`PRAGMA user_version = ${currentVer - 1}`);
+    raw.exec('DROP TABLE work_links; DROP TABLE work_operations; DROP TABLE work_items;');
+    raw.close();
+
+    const migrated = Db.in(state);
+    migrated.close();
+
+    const preBaks = readdirSync(state)
+      .filter((f) => f.startsWith('superspace.db.pre-v') && f.endsWith('.bak'))
+      .sort();
+    expect(preBaks.length).toBe(2);
+    expect(preBaks).toContain(`superspace.db.pre-v${currentVer}.bak`);
+    expect(preBaks).toContain('superspace.db.pre-v15.bak');
+    expect(preBaks).not.toContain('superspace.db.pre-v10.bak');
   });
 
   it('rebuilds the index, never the data, when the index changes version', () => {

@@ -333,6 +333,7 @@ interface GoalRow {
   check_command?: string | null;
   last_check_json?: string | null;
   check_in_flight_at?: number | null;
+  work_id?: string | null;
   status: string;
   max_turns: number;
   turns_used: number;
@@ -497,7 +498,6 @@ export class GoalEngine {
   constructor(deps: GoalRuntimeDeps) {
     this.deps = deps;
     this.now = deps.now ?? (() => Date.now());
-    this.ensureSchemaColumns();
   }
 
   private abortActiveCheck(goalId: string): void {
@@ -505,23 +505,6 @@ export class GoalEngine {
     if (ac) {
       this.activeCheckControllers.delete(goalId);
       ac.abort();
-    }
-  }
-
-  private ensureSchemaColumns(): void {
-    const cols = this.deps.db.sql.prepare('PRAGMA table_info(goals)').all() as Array<{ name: string }>;
-    const existing = new Set(cols.map((c) => c.name));
-    if (!existing.has('check_command')) {
-      this.deps.db.sql.exec('ALTER TABLE goals ADD COLUMN check_command TEXT');
-    }
-    if (!existing.has('last_check_json')) {
-      this.deps.db.sql.exec('ALTER TABLE goals ADD COLUMN last_check_json TEXT');
-    }
-    if (!existing.has('resolved_verify_backend')) {
-      this.deps.db.sql.exec('ALTER TABLE goals ADD COLUMN resolved_verify_backend TEXT');
-    }
-    if (!existing.has('check_in_flight_at')) {
-      this.deps.db.sql.exec('ALTER TABLE goals ADD COLUMN check_in_flight_at INTEGER');
     }
   }
 
@@ -610,6 +593,7 @@ export class GoalEngine {
       id: row.id,
       sessionId: row.session_id,
       spaceId: row.space_id,
+      ...(row.work_id ? { workId: row.work_id } : {}),
       objective: row.objective,
       verification: row.verification,
       constraints: row.constraints,

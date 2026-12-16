@@ -1,7 +1,8 @@
 // Host-owned Mission Reliability Engine (SQLite-backed).
 //
 // Provides four deterministic, zero-token reliability primitives owned by the Superspace host:
-// 1. Durable mission task workboard (`mission_tasks`) with dependency graph & cycle prevention.
+// 1. Durable workboard backed by the canonical Work Ledger (`work_items` / `work_links` / `work_operations`)
+//    with dependency graph & cycle prevention (mapping legacy `MissionTask` calls smoothly).
 // 2. Parallel child cohort settlement (`mission_cohorts`) so fan-out workers wake parents ONCE,
 //    while immediately releasing any child that hits a blocker (`needs-you` / approval / error).
 // 3. Deterministic host stall watchdog (`evaluateStalls`) with anti-spam cap & auto-dormancy.
@@ -19,10 +20,12 @@ import {
   type MissionTask,
   type MissionTaskStatus,
   type SessionStatus,
+  type WorkStatus,
 } from '../shared/types.ts';
 import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
 import { DEFAULT_SPACE_ID } from './spaces.ts';
+import { WorkLedger } from './work.ts';
 
 export const MAX_TASK_TITLE_CHARS = 160;
 export const MAX_TASK_DESCRIPTION_CHARS = 2000;
@@ -129,18 +132,18 @@ export type ToolLoopDecision =
   | { action: 'warn'; count: number; toolName: string; message: string }
   | { action: 'interrupt'; count: number; toolName: string; alert: MissionAlert };
 
-interface TaskRow {
+interface WorkTaskRow {
   id: string;
   space_id: string;
   title: string;
   description: string | null;
   status: string;
-  owner_session: string | null;
+  delegate_thread: string | null;
   creator_session: string | null;
   cohort_id: string | null;
   depends_on_json: string;
-  outcome_artifact_id: string | null;
   outcome_note: string | null;
+  blocked_note: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -199,22 +202,32 @@ function parseDependsOn(json: string): string[] {
   }
 }
 
-function rowToTask(row: TaskRow): MissionTask {
-  const status = MISSION_TASK_STATUSES.includes(row.status as MissionTaskStatus)
-    ? (row.status as MissionTaskStatus)
-    : 'pending';
+function workStatusToLegacyTaskStatus(status: string): MissionTaskStatus {
+  if (status === 'active' || status === 'review') return 'in_progress';
+  return MISSION_TASK_STATUSES.includes(status as MissionTaskStatus) ? (status as MissionTaskStatus) : 'pending';
+}
+
+function legacyTaskStatusToWorkStatus(status: MissionTaskStatus): WorkStatus {
+  if (status === 'in_progress') return 'active';
+  if (status === 'failed') return 'blocked';
+  return status;
+}
+
+function rowToTask(row: WorkTaskRow, outcomeArtifactId?: string): MissionTask {
+  const status = workStatusToLegacyTaskStatus(row.status);
+  const note = row.outcome_note ?? (row.status === 'blocked' ? row.blocked_note : null);
   return {
     id: row.id,
     spaceId: row.space_id,
     title: row.title,
     ...(row.description ? { description: row.description } : {}),
     status,
-    ...(row.owner_session ? { ownerSession: row.owner_session } : {}),
+    ...(row.delegate_thread ? { ownerSession: row.delegate_thread } : {}),
     ...(row.creator_session ? { creatorSession: row.creator_session } : {}),
     ...(row.cohort_id ? { cohortId: row.cohort_id } : {}),
     dependsOn: parseDependsOn(row.depends_on_json),
-    ...(row.outcome_artifact_id ? { outcomeArtifactId: row.outcome_artifact_id } : {}),
-    ...(row.outcome_note ? { outcomeNote: row.outcome_note } : {}),
+    ...(outcomeArtifactId ? { outcomeArtifactId } : {}),
+    ...(note ? { outcomeNote: note } : {}),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -347,6 +360,7 @@ function formatBatchedCohortSummary(cohort: MissionCohort): string {
 
 export class MissionEngine {
   private db: Db;
+  readonly work: WorkLedger;
   private now: () => number;
   private stallThresholdMs: number;
   private waitingThresholdMs: number;
@@ -361,6 +375,7 @@ export class MissionEngine {
   constructor(db: Db, opts: MissionEngineOptions = {}) {
     this.db = db;
     this.now = opts.now ?? (() => Date.now());
+    this.work = new WorkLedger(db, { now: this.now });
     this.stallThresholdMs = opts.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS;
     this.waitingThresholdMs = opts.waitingThresholdMs ?? DEFAULT_WAITING_THRESHOLD_MS;
     this.mailThresholdMs = opts.mailThresholdMs ?? DEFAULT_MAIL_THRESHOLD_MS;
@@ -402,23 +417,48 @@ export class MissionEngine {
     }
   }
 
-  // ---- SQLite mission_tasks CRUD & dependency graph -------------------------------------
+  // ---- SQLite work_items CRUD & dependency graph (legacy MissionTask adapter) -----------
+
+  private outcomeArtifactsFor(workIds: string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (workIds.length === 0) return out;
+    const rows = this.db.sql
+      .prepare(
+        `SELECT work_id, target FROM work_links
+         WHERE kind = 'artifact' AND role = 'outcome' AND work_id IN (${workIds.map(() => '?').join(', ')})
+         ORDER BY created_at DESC`,
+      )
+      .all(...workIds) as Array<{ work_id: string; target: string }>;
+    for (const r of rows) {
+      if (!out.has(r.work_id)) out.set(r.work_id, r.target);
+    }
+    return out;
+  }
 
   listTasks(spaceId?: string): MissionTask[] {
     const cleanSpace = optionalTrimmed(spaceId);
     const rows = (
       cleanSpace
         ? this.db.sql
-            .prepare('SELECT * FROM mission_tasks WHERE space_id = ? ORDER BY created_at ASC, id ASC')
+            .prepare(
+              'SELECT * FROM work_items WHERE archived_at IS NULL AND space_id = ? ORDER BY created_at ASC, id ASC',
+            )
             .all(cleanSpace)
-        : this.db.sql.prepare('SELECT * FROM mission_tasks ORDER BY created_at ASC, id ASC').all()
-    ) as unknown as TaskRow[];
-    return rows.map(rowToTask);
+        : this.db.sql
+            .prepare('SELECT * FROM work_items WHERE archived_at IS NULL ORDER BY created_at ASC, id ASC')
+            .all()
+    ) as unknown as WorkTaskRow[];
+    const artifacts = this.outcomeArtifactsFor(rows.map((r) => r.id));
+    return rows.map((r) => rowToTask(r, artifacts.get(r.id)));
   }
 
   getTask(id: string): MissionTask | undefined {
-    const row = this.db.sql.prepare('SELECT * FROM mission_tasks WHERE id = ?').get(id) as unknown as TaskRow | undefined;
-    return row ? rowToTask(row) : undefined;
+    const row = this.db.sql.prepare('SELECT * FROM work_items WHERE id = ?').get(id) as unknown as WorkTaskRow | undefined;
+    if (!row) return undefined;
+    const link = this.db.sql
+      .prepare("SELECT target FROM work_links WHERE work_id = ? AND kind = 'artifact' AND role = 'outcome' ORDER BY created_at DESC LIMIT 1")
+      .get(id) as { target: string } | undefined;
+    return rowToTask(row, link?.target);
   }
 
   createTask(input: CreateMissionTaskInput): MissionTask {
@@ -446,7 +486,8 @@ export class MissionEngine {
     }
 
     const spaceId = optionalTrimmed(input.spaceId) ?? DEFAULT_SPACE_ID;
-    const ownerSession = optionalTrimmed(input.ownerSession);
+    const rawOwner = optionalTrimmed(input.ownerSession);
+    const delegateThread = rawOwner ? this.work.resolveThreadId(rawOwner) : undefined;
     const creatorSession = optionalTrimmed(input.creatorSession);
     const cohortId = optionalTrimmed(input.cohortId);
     const outcomeArtifactId = optionalTrimmed(input.outcomeArtifactId);
@@ -454,6 +495,7 @@ export class MissionEngine {
 
     const id = `task:${randomUUID().slice(0, 10)}`;
     const ts = this.now();
+    const actor = creatorSession ?? 'owner';
 
     return this.tx(() => {
       if (dependsOn.length > 0) {
@@ -461,24 +503,41 @@ export class MissionEngine {
       }
       this.db.sql
         .prepare(
-          `INSERT INTO mission_tasks (
-             id, space_id, title, description, status, owner_session, creator_session,
-             cohort_id, depends_on_json, outcome_artifact_id, outcome_note, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, NULL, ?, ?)`,
+          `INSERT INTO work_items (
+             id, space_id, project_key, parent_id, title, description, status,
+             creator_session, delegate_thread, cohort_id, depends_on_json,
+             outcome_note, blocked_note, revision, shipped_at, shipped_by, archived_at,
+             created_at, updated_at
+           ) VALUES (?, ?, NULL, NULL, ?, ?, 'pending', ?, ?, ?, ?, NULL, NULL, 1, NULL, NULL, NULL, ?, ?)`,
         )
         .run(
           id,
           spaceId,
           title,
           description ?? null,
-          ownerSession ?? null,
           creatorSession ?? null,
+          delegateThread ?? null,
           cohortId ?? null,
           JSON.stringify(dependsOn),
-          outcomeArtifactId ?? null,
           ts,
           ts,
         );
+      if (delegateThread) {
+        this.db.sql
+          .prepare(
+            `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+             VALUES (?, 'thread', ?, 'builder', NULL, ?, ?)`,
+          )
+          .run(id, delegateThread, actor, ts);
+      }
+      if (outcomeArtifactId) {
+        this.db.sql
+          .prepare(
+            `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+             VALUES (?, 'artifact', ?, 'outcome', NULL, ?, ?)`,
+          )
+          .run(id, outcomeArtifactId, actor, ts);
+      }
       return this.getTask(id)!;
     });
   }
@@ -487,10 +546,11 @@ export class MissionEngine {
     const force = patch.force === true || opts?.force === true;
 
     return this.tx(() => {
-      const existing = this.getTask(id);
-      if (!existing) {
+      const existingRow = this.db.sql.prepare('SELECT * FROM work_items WHERE id = ?').get(id) as unknown as WorkTaskRow | undefined;
+      if (!existingRow) {
         throw new DriveError(404, `Mission task not found: ${id}`);
       }
+      const existing = this.getTask(id)!;
 
       let nextTitle = existing.title;
       if (patch.title !== undefined) {
@@ -523,17 +583,20 @@ export class MissionEngine {
         }
       }
 
-      let nextStatus = existing.status;
+      let nextWorkStatus: WorkStatus = existingRow.status as WorkStatus;
+      let requestedLegacyStatus: MissionTaskStatus | undefined;
       if (patch.status !== undefined) {
         if (!MISSION_TASK_STATUSES.includes(patch.status)) {
           throw new DriveError(400, `Invalid mission task status: ${String(patch.status)}`);
         }
-        nextStatus = patch.status;
+        requestedLegacyStatus = patch.status;
+        nextWorkStatus = legacyTaskStatusToWorkStatus(patch.status);
       }
 
       let nextOwner = existing.ownerSession;
       if (patch.ownerSession !== undefined) {
-        nextOwner = patch.ownerSession === null ? undefined : optionalTrimmed(patch.ownerSession);
+        const clean = patch.ownerSession === null ? undefined : optionalTrimmed(patch.ownerSession);
+        nextOwner = clean ? this.work.resolveThreadId(clean) : undefined;
       }
 
       let nextCohort = existing.cohortId;
@@ -541,12 +604,7 @@ export class MissionEngine {
         nextCohort = patch.cohortId === null ? undefined : optionalTrimmed(patch.cohortId);
       }
 
-      let nextOutcomeArtifact = existing.outcomeArtifactId;
-      if (patch.outcomeArtifactId !== undefined) {
-        nextOutcomeArtifact = patch.outcomeArtifactId === null ? undefined : optionalTrimmed(patch.outcomeArtifactId);
-      }
-
-      let nextOutcomeNote = existing.outcomeNote;
+      let nextOutcomeNote = existingRow.outcome_note ?? undefined;
       if (patch.outcomeNote !== undefined) {
         if (patch.outcomeNote === null) {
           nextOutcomeNote = undefined;
@@ -559,13 +617,20 @@ export class MissionEngine {
         }
       }
 
+      let nextBlockedNote = existingRow.blocked_note ?? undefined;
+      if (requestedLegacyStatus === 'failed' || requestedLegacyStatus === 'blocked') {
+        if (nextOutcomeNote) nextBlockedNote = nextOutcomeNote;
+      } else if (patch.status !== undefined) {
+        nextBlockedNote = undefined;
+      }
+
       let nextDependsOn = existing.dependsOn;
       if (patch.dependsOn !== undefined) {
         nextDependsOn = normalizeIdList(patch.dependsOn);
         this.assertDependenciesValid(id, nextDependsOn);
       }
 
-      if (patch.status !== undefined && (nextStatus === 'in_progress' || nextStatus === 'done') && !force) {
+      if (patch.status !== undefined && (nextWorkStatus === 'active' || nextWorkStatus === 'done') && !force) {
         const unmet: string[] = [];
         for (const depId of nextDependsOn) {
           const dep = this.getTask(depId);
@@ -576,31 +641,62 @@ export class MissionEngine {
         if (unmet.length > 0) {
           throw new DriveError(
             409,
-            `Cannot mark task "${nextTitle}" as ${nextStatus}: unmet dependencies (${unmet.join(', ')}).`,
+            `Cannot mark task "${nextTitle}" as ${patch.status}: unmet dependencies (${unmet.join(', ')}).`,
           );
         }
       }
 
       const ts = this.now();
+      const shippedAt = nextWorkStatus === 'done' ? ts : null;
       this.db.sql
         .prepare(
-          `UPDATE mission_tasks
-           SET title = ?, description = ?, status = ?, owner_session = ?, cohort_id = ?,
-               depends_on_json = ?, outcome_artifact_id = ?, outcome_note = ?, updated_at = ?
+          `UPDATE work_items
+           SET title = ?, description = ?, status = ?, delegate_thread = ?, cohort_id = ?,
+               depends_on_json = ?, outcome_note = ?, blocked_note = ?,
+               shipped_at = CASE WHEN ? = 'done' THEN COALESCE(shipped_at, ?) ELSE NULL END,
+               revision = revision + 1, updated_at = ?
            WHERE id = ?`,
         )
         .run(
           nextTitle,
           nextDescription ?? null,
-          nextStatus,
+          nextWorkStatus,
           nextOwner ?? null,
           nextCohort ?? null,
           JSON.stringify(nextDependsOn),
-          nextOutcomeArtifact ?? null,
           nextOutcomeNote ?? null,
+          nextBlockedNote ?? null,
+          nextWorkStatus,
+          shippedAt,
           ts,
           id,
         );
+
+      if (patch.ownerSession !== undefined && nextOwner) {
+        this.db.sql
+          .prepare(
+            `INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+             VALUES (?, 'thread', ?, 'builder', NULL, 'owner', ?)
+             ON CONFLICT(work_id, kind, target) DO UPDATE SET role = 'builder'`,
+          )
+          .run(id, nextOwner, ts);
+      }
+
+      if (patch.outcomeArtifactId !== undefined) {
+        const nextArtifact = patch.outcomeArtifactId === null ? undefined : optionalTrimmed(patch.outcomeArtifactId);
+        this.db.sql
+          .prepare("DELETE FROM work_links WHERE work_id = ? AND kind = 'artifact' AND role = 'outcome'")
+          .run(id);
+        if (nextArtifact) {
+          this.db.sql
+            .prepare(
+              `INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+               VALUES (?, 'artifact', ?, 'outcome', NULL, 'owner', ?)
+               ON CONFLICT(work_id, kind, target) DO UPDATE SET role = 'outcome'`,
+            )
+            .run(id, nextArtifact, ts);
+        }
+      }
 
       return this.getTask(id)!;
     });
@@ -608,7 +704,7 @@ export class MissionEngine {
 
   /**
    * Atomically binds `ownerSession` to a mission task and transitions it from `pending` to
-   * `in_progress` if and only if all declared dependencies are already `done`.
+   * `active` (`in_progress` in legacy API) if and only if all declared dependencies are already `done`.
    * Real SQLite errors propagate and roll back both updates together.
    */
   bindOwnerAndStartIfReady(
@@ -618,76 +714,58 @@ export class MissionEngine {
     const cleanTask = optionalTrimmed(taskId);
     const cleanOwner = optionalTrimmed(ownerSession);
     if (!cleanTask || !cleanOwner) return undefined;
+    const delegateThread = this.work.resolveThreadId(cleanOwner);
 
     return this.tx(() => {
-      const existing = this.getTask(cleanTask);
-      if (!existing) return undefined;
+      const existingRow = this.db.sql.prepare('SELECT * FROM work_items WHERE id = ?').get(cleanTask) as unknown as WorkTaskRow | undefined;
+      if (!existingRow) return undefined;
+      const existing = this.getTask(cleanTask)!;
 
-      let nextStatus = existing.status;
+      let nextWorkStatus = existingRow.status;
       let started = false;
-      if (existing.status === 'pending') {
+      if (existingRow.status === 'pending') {
         const ready = existing.dependsOn.every((depId) => {
           const dep = this.getTask(depId);
           return dep?.status === 'done';
         });
         if (ready) {
-          nextStatus = 'in_progress';
+          nextWorkStatus = 'active';
           started = true;
         }
       }
 
       const ts = this.now();
       this.db.sql
-        .prepare('UPDATE mission_tasks SET owner_session = ?, status = ?, updated_at = ? WHERE id = ?')
-        .run(cleanOwner, nextStatus, ts, cleanTask);
+        .prepare(
+          'UPDATE work_items SET delegate_thread = ?, status = ?, revision = revision + 1, updated_at = ? WHERE id = ?',
+        )
+        .run(delegateThread, nextWorkStatus, ts, cleanTask);
+      this.db.sql
+        .prepare(
+          `INSERT INTO work_links (work_id, kind, target, role, version, created_by, created_at)
+           VALUES (?, 'thread', ?, 'builder', NULL, 'owner', ?)
+           ON CONFLICT(work_id, kind, target) DO UPDATE SET role = 'builder'`,
+        )
+        .run(cleanTask, delegateThread, ts);
 
       return { task: this.getTask(cleanTask)!, started };
     });
   }
 
   deleteTask(id: string): boolean {
-    const deleted = this.tx(() => {
-      const existing = this.db.sql.prepare('SELECT id FROM mission_tasks WHERE id = ?').get(id) as
-        | { id: string }
-        | undefined;
-      if (!existing) return false;
-
-      this.db.sql.prepare('DELETE FROM mission_tasks WHERE id = ?').run(id);
-
-      const others = this.db.sql
-        .prepare("SELECT id, depends_on_json FROM mission_tasks WHERE depends_on_json != '[]'")
-        .all() as { id: string; depends_on_json: string }[];
-      const ts = this.now();
-      const updateStmt = this.db.sql.prepare(
-        'UPDATE mission_tasks SET depends_on_json = ?, updated_at = ? WHERE id = ?',
-      );
-      for (const row of others) {
-        const deps = parseDependsOn(row.depends_on_json);
-        if (!deps.includes(id)) continue;
-        const cleaned = deps.filter((depId) => depId !== id);
-        updateStmt.run(JSON.stringify(cleaned), ts, row.id);
-      }
-      return true;
-    });
-
-    if (deleted) {
+    const { data } = this.work.deleteWorkItem(id);
+    if (data.deleted) {
       this.alerts.delete(`task_stalled:${id}`);
     }
-    return deleted;
+    return data.deleted;
   }
 
   isTaskReady(id: string): boolean {
-    const task = this.getTask(id);
-    if (!task) return false;
-    for (const depId of task.dependsOn) {
-      const dep = this.getTask(depId);
-      if (!dep || dep.status !== 'done') return false;
-    }
-    return true;
+    return this.work.isWorkReady(id);
   }
 
   private assertDependenciesValid(taskId: string, dependsOn: string[]): void {
-    const allRows = this.db.sql.prepare('SELECT id, depends_on_json FROM mission_tasks').all() as {
+    const allRows = this.db.sql.prepare('SELECT id, depends_on_json FROM work_items').all() as {
       id: string;
       depends_on_json: string;
     }[];

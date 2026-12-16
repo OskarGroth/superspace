@@ -21,6 +21,7 @@ import { authoritativePermissionMode, HandoffCoordinator } from './handoff.ts';
 import { Messaging } from './messaging.ts';
 import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
+import { backfillWorkProjectKeys } from './work.ts';
 import { OrchestrationStore, buildOrchestrationSnapshot, resolveRootSessionId } from './orchestration.ts';
 import { listSimulators, performSimulatorAction, readSwiftUIPreviewSource, scanSwiftUIPreviews, shutdownSimulator } from './swiftui.ts';
 import { SwiftUIHostPreviewManager, type SwiftUIHostInputEvent } from './swiftuiHost.ts';
@@ -4411,6 +4412,11 @@ async function health() {
     agyAuthStatus(),
   ]);
   const problems: string[] = [];
+  if (db.recoveredFromCorruption) {
+    problems.push(
+      `Superspace recovered from a corrupted database (${db.recoveredFromCorruption.reason}); previous file preserved at ${db.recoveredFromCorruption.backupPath}`,
+    );
+  }
   if (!claudeVersionNow) problems.push('claude can’t be run');
   if (sessionsLoadFailed) problems.push('Superspace couldn’t load its own sessions at start, so some may be missing (host.log has the error)');
   if (messaging.persistError()) problems.push(`Superspace couldn’t save agent mailbox state (${messaging.persistError()})`);
@@ -4460,6 +4466,7 @@ attached = new Promise((r) => setTimeout(r, initDelay))
       messaging.start();
       hostStartupReady = true;
       for (const sid of driver.ids()) liveChanged(sid);
+      void backfillWorkProjectKeys(db, (sid) => driver.meta(sid)?.cwd).catch(() => {});
     }
   });
 // Until then the list waits (the page says "Loading…"), rather than showing none of them.
