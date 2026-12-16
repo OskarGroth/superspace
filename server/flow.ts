@@ -6,9 +6,9 @@
 // Runtime needs-you items come strictly from host-owned `pendingBySession` and host holds/errors.
 
 import { createHash } from 'node:crypto';
-import { realpathSync, statfsSync } from 'node:fs';
+import { statfsSync } from 'node:fs';
 import { cpus, freemem, homedir, loadavg, totalmem } from 'node:os';
-import { basename, resolve } from 'node:path';
+import { basename } from 'node:path';
 import type {
   Artifact,
   BackendId,
@@ -39,7 +39,12 @@ import type { TurnBrief } from './briefs.ts';
 import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
 import { isGoalVerified, latestSettledGoalAudit } from './goals.ts';
-import { isLinkedGitWorktreeSync, readGitHeadOidSync } from './work.ts';
+import {
+  isHostLandingReceiptLink,
+  isLinkedGitWorktreeSync,
+  readGitHeadOidSync,
+  resolveWorktreeRootSync,
+} from './work.ts';
 
 export const OUTCOME_WINDOW_MS = 12 * 60 * 60 * 1000;
 export const GOAL_MET_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -993,14 +998,6 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
     }
   }
 
-  const canonWorktreePath = (p: string): string => {
-    try {
-      return realpathSync(p);
-    } catch {
-      return resolve(p);
-    }
-  };
-
   const projectWorkItem = (w: WorkItem, depth: number): FlowWorkItem => {
     const links = w.links ?? [];
     let linkedGoal = goalByWorkId.get(w.id);
@@ -1127,22 +1124,20 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       proofs.push(p);
     };
 
-    const landedOidByTarget = new Map<string, string | undefined>();
+    const landedOidByTarget = new Map<string, string>();
     for (const l of links) {
-      if (l.kind === 'worktree' && l.role === 'outcome' && l.target) {
-        const canon = canonWorktreePath(l.target);
-        if (!landedOidByTarget.has(canon) || l.version) {
-          landedOidByTarget.set(canon, l.version);
-        }
+      if (isHostLandingReceiptLink(l) && l.target) {
+        const canon = resolveWorktreeRootSync(l.target);
+        landedOidByTarget.set(canon, l.version!.trim().toLowerCase());
       }
     }
     const isTargetUnlanded = (target: string): boolean => {
-      const canon = canonWorktreePath(target);
-      if (!landedOidByTarget.has(canon)) return true;
-      const currentHead = readGitHeadOidSync(canon);
-      if (!currentHead) return false;
+      const canon = resolveWorktreeRootSync(target);
       const landedOid = landedOidByTarget.get(canon);
-      return !landedOid || landedOid !== currentHead;
+      if (!landedOid) return true;
+      const currentHead = readGitHeadOidSync(canon);
+      if (!currentHead) return true;
+      return landedOid !== currentHead.toLowerCase();
     };
     let worktreePath: string | undefined;
     let hasUnlandedWorktree = false;

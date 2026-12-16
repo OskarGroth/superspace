@@ -43,6 +43,7 @@ import {
   WorkLedger,
   isLinkedGitWorktreeSync,
   readGitHeadOidSync,
+  resolveWorktreeRootSync,
 } from '../server/work.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -722,8 +723,12 @@ describe('Wave 1B: Zero-ceremony auto-creation, Verified Goal review-vs-done, la
   it('auto-creates linked work on Goal, stops Verified Goal with unlanded worktree at review, lands to done, and auto-ships non-worktree Verified Goal', async () => {
     const dir = makeTempDir();
     const repo = join(dir, 'repo');
+    initGitRepoWithCommit(repo);
     const wtPath = join(repo, '.superspace', 'worktrees', 'wt-goal-1');
-    mkdirSync(wtPath, { recursive: true });
+    mkdirSync(join(repo, '.superspace', 'worktrees'), { recursive: true });
+    execFileSync('git', ['worktree', 'add', '-b', 'superspace/wt-goal-1', wtPath], { cwd: repo, stdio: 'ignore' });
+    const wtHeadOid = readGitHeadOidSync(wtPath)!;
+    expect(wtHeadOid).toMatch(/^[0-9a-f]{40}$/);
     let clock = 1_700_000_000_000;
     const db = Db.in(dir);
 
@@ -795,7 +800,7 @@ describe('Wave 1B: Zero-ceremony auto-creation, Verified Goal review-vs-done, la
         worktreePath: wtPath,
         sourceBranch: 'superspace/wt-goal-1',
         baseBranch: 'main',
-        landedOid: 'abcdef1234567890abcdef1234567890abcdef12',
+        landedOid: wtHeadOid,
         commitsLanded: 2,
         actor: 'oskar',
       });
@@ -803,7 +808,7 @@ describe('Wave 1B: Zero-ceremony auto-creation, Verified Goal review-vs-done, la
       expect(landed[0]!.status).toBe('done');
       expect(landed[0]!.shippedBy).toBe('human_land');
       expect(landed[0]!.shippedAt).toBe(clock);
-      expect(landed[0]!.links?.some((l) => l.kind === 'worktree' && l.role === 'outcome' && l.version === 'abcdef1234567890abcdef1234567890abcdef12')).toBe(true);
+      expect(landed[0]!.links?.some((l) => l.kind === 'worktree' && l.role === 'outcome' && l.version === wtHeadOid)).toBe(true);
 
       // 2. Verified Goal with NO unlanded worktree transitions directly to 'done' (`shippedBy = 'verified_goal'`)!
       const directGoal = await engine.createGoal(
@@ -1931,5 +1936,284 @@ describe('Wave 1B Audit Fixes: P1 & P2 Regressions', () => {
     const surfacedChild = openWorkList.workItems.find((w) => w.id === childWork.id);
     expect(surfacedChild).toBeDefined();
     expect(surfacedChild!.parentId).toBe(plainWork.id);
-  }, 45_000);
+
+    // ---- Pass-2 Audit Fixes (#1 P0, #3, #4) via live HTTP E2E ----
+
+    // #3: Reusing `op-1step-goal-1` with a DIFFERENT `startGoal.objective` MUST return 409 (not silently replay)!
+    const sgConflict = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Idempotent Goal Work',
+        cwd: repoDir,
+        createWorktree: true,
+        startGoal: { objective: 'DIFFERENT objective', checkCommand: 'true', maxTurns: 4 },
+        operationId: 'op-1step-goal-1',
+      }),
+    });
+    expect(sgConflict.status).toBe(409);
+
+    // #3: Failed 1-step POST /api/work + startGoal MUST NOT record a reusable work_operations receipt,
+    // so retrying with the same operationId after fixing the condition actually retries!
+    const fail1Step = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Retry after failed launch',
+        cwd: realRepoDir,
+        startGoal: { objective: 'Need valid session', sessionId: '00000000-0000-4000-8000-000000000000' },
+        operationId: 'op-retry-after-fail-1',
+      }),
+    });
+    expect(fail1Step.status).toBe(404);
+    // No orphan work item left behind from failed 1-step launch!
+    const listAfterFail = (await (await fetch(`${origin}/api/work`)).json()) as { workItems: Array<{ title: string }> };
+    expect(listAfterFail.workItems.some((w) => w.title === 'Retry after failed launch')).toBe(false);
+    // Retry with same operationId and valid worktree target now succeeds!
+    const retry1Step = await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: 'Retry after failed launch',
+        cwd: realRepoDir,
+        createWorktree: true,
+        startGoal: { objective: 'Now succeeds cleanly', checkCommand: 'true', maxTurns: 3 },
+        operationId: 'op-retry-after-fail-1',
+      }),
+    });
+    expect(retry1Step.status).toBe(200);
+    const retry1Body = (await retry1Step.json()) as { goal: { id: string }; replayed: boolean };
+    expect(retry1Body.replayed).toBe(false);
+    expect(retry1Body.goal.id).toBeDefined();
+
+    // #4: Duplicate open Goal on the same work item via a DIFFERENT explicit sessionId MUST fail with 409!
+    const dupGoalRes = await fetch(`${origin}/api/work/${encodeURIComponent(sg1Body.workItem.id)}/goal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ sessionId: seedSess.id, objective: 'Duplicate Goal on same work' }),
+    });
+    expect(dupGoalRes.status).toBe(409);
+
+    // #1 (P0): Passing a pre-existing session's `clientId` into `POST /api/work/:id/goal` with `createWorktree: true`
+    // MUST NOT destroy or stop that pre-existing session even if Goal creation fails!
+    const preexistingClientId = 'preexisting-sess-client-01';
+    const preSessRes = await fetch(`${origin}/api/sessions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ cwd: realRepoDir, prompt: 'Pre-existing valuable session', clientId: preexistingClientId }),
+    });
+    expect(preSessRes.status).toBe(200);
+    const preSess = (await preSessRes.json()) as { id: string };
+
+    const rollbackWork = ((await (await fetch(`${origin}/api/work`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ title: 'Rollback safety test', cwd: realRepoDir }),
+    })).json()) as { workItem: { id: string } }).workItem;
+    const conflictingClientGoal = await fetch(`${origin}/api/work/${encodeURIComponent(rollbackWork.id)}/goal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        createWorktree: true,
+        cwd: realRepoDir,
+        clientId: preexistingClientId,
+        objective: 'Should launch fresh session, never hijack preexistingClientId',
+        checkCommand: 'true',
+      }),
+    });
+    expect(conflictingClientGoal.status).toBe(200);
+    const cgBody = (await conflictingClientGoal.json()) as { sessionId: string };
+    // Must have minted a brand-new session (never hijacking preSess.id)!
+    expect(cgBody.sessionId).not.toBe(preSess.id);
+    // Pre-existing session MUST still be intact and present in `/api/sessions`!
+    const sessionsAfter = (await (await fetch(`${origin}/api/sessions`)).json()) as Array<{ id: string }>;
+    expect(sessionsAfter.some((s) => s.id === preSess.id)).toBe(true);
+  }, 60_000);
+
+  it('Pass-2 #4 + #5 + #6 + #7: rejects duplicate open Goals per work_id, forbids agent worktree outcome receipts, canonicalizes subdir worktree links to checkout root, and fails closed on unreadable HEAD', async () => {
+    const dir = makeTempDir();
+    const repo = join(dir, 'repo');
+    initGitRepoWithCommit(repo);
+
+    // #6: External linked worktree + nested subdirectory inside it
+    const extWt = join(dir, 'ext-wt-sub');
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/subdir', extWt], { cwd: repo, stdio: 'ignore' });
+    const subDir = join(extWt, 'packages', 'app');
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(subDir, 'index.ts'), 'export const x = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: extWt, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'subdir commit'], { cwd: extWt, stdio: 'ignore' });
+    const subOid = readGitHeadOidSync(subDir)!;
+    const extWtReal = realpathSync(extWt);
+    expect(resolveWorktreeRootSync(subDir)).toBe(extWtReal);
+    expect(subOid).toMatch(/^[0-9a-f]{40}$/);
+
+    const db = Db.in(dir);
+    try {
+      const ledger = new WorkLedger(db);
+      const metas: Record<string, { backend: BackendId; cwd: string; worktree?: boolean }> = {
+        'sess-sub': { backend: 'claude', cwd: subDir, worktree: false },
+        'sess-other': { backend: 'claude', cwd: repo, worktree: false },
+      };
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async () => {},
+        sessionMeta: (sid) => metas[sid],
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => 'fp',
+        diffDigest: async () => 'dig',
+        sessionChecklist: () => [],
+        quotaStatus: () => 'ok',
+        runCheckCommand: async (g) => ({
+          command: g.checkCommand!,
+          exitCode: 0,
+          passed: true,
+          timedOut: false,
+          durationMs: 10,
+          diffDigest: 'dig',
+          outputTail: 'ok',
+          ranAt: Date.now(),
+        }),
+        launchBlindAudit: async () => ({ auditorSessionId: 'aud', backend: 'codex' }),
+      });
+
+      // #6: Goal started from `subDir` inside external worktree stores canonical checkout root `extWtReal`!
+      const gSub = await engine.createGoal(
+        'sess-sub',
+        DEFAULT_SPACE_ID,
+        { objective: 'Work from subdir', checkCommand: 'true', maxTurns: 3 },
+        'oskar',
+      );
+      const workSub = ledger.getWorkItem(gSub.workId!, { includeLinks: true })!;
+      const wtLink = workSub.links?.find((l) => l.kind === 'worktree' && l.role === 'builder');
+      expect(wtLink?.target).toBe(extWtReal);
+
+      // #4: Attempting a SECOND open Goal on the SAME workId via a different sessionId throws 409!
+      await expect(
+        engine.createGoal(
+          'sess-other',
+          DEFAULT_SPACE_ID,
+          { objective: 'Duplicate Goal on same work', workId: workSub.id },
+          'oskar',
+        ),
+      ).rejects.toThrow(/already has an open goal/i);
+
+      // #4: Blocked work item delegated to `sess-sub` rejects Goal launch on a DIFFERENT session (`sess-other`)!
+      const blockedWork = ledger.createWorkItem({
+        title: 'Blocked on sess-sub',
+        status: 'blocked',
+        delegateThread: 'sess-sub',
+        blockedNote: 'waiting',
+      }).data;
+      await expect(
+        engine.createGoal(
+          'sess-other',
+          DEFAULT_SPACE_ID,
+          { objective: 'Hijack blocked work', workId: blockedWork.id },
+          'oskar',
+        ),
+      ).rejects.toThrow(/blocked on thread/i);
+
+      // #5: Agents are FORBIDDEN from attaching or submitting `kind='worktree', role='outcome'`!
+      expect(() =>
+        ledger.agentAttach({
+          id: workSub.id,
+          kind: 'worktree',
+          target: extWtReal,
+          role: 'outcome',
+          version: subOid,
+          expectedRevision: workSub.revision,
+          operationId: 'op-forge-attach',
+          actor: 'sess-sub',
+        }),
+      ).toThrow(/only host landing receipts/i);
+      expect(() =>
+        ledger.agentSubmit({
+          id: workSub.id,
+          note: 'Fake land',
+          link: { kind: 'worktree', target: extWtReal, role: 'outcome', version: subOid },
+          expectedRevision: workSub.revision,
+          operationId: 'op-forge-submit',
+          actor: 'sess-sub',
+        }),
+      ).toThrow(/only host landing receipts/i);
+
+      // #5: Even a non-host outcome row in SQLite (created_by='sess-sub') is REJECTED by `isWorktreeLandedAtCurrentHead`,
+      // `hasUnlandedWorktree`, and `deriveFlow`!
+      ledger.addLink({
+        workId: workSub.id,
+        kind: 'worktree',
+        target: extWtReal,
+        role: 'outcome',
+        version: subOid,
+        createdBy: 'sess-sub',
+      });
+      expect(ledger.isWorktreeLandedAtCurrentHead(workSub.id, subDir)).toBe(false);
+      expect(ledger.hasUnlandedWorktree(workSub.id)).toBe(true);
+
+      const flowForged = deriveFlow({
+        sessions: [],
+        pendingBySession: new Map(),
+        artifacts: [],
+        cohorts: [],
+        goals: [],
+        workItems: ledger.listWorkItems({ includeLinks: true }),
+        latestBriefBySession: new Map(),
+        snoozes: [],
+        now: Date.now(),
+      });
+      expect(flowForged.workItems?.find((w) => w.id === workSub.id)?.hasUnlandedWorktree).toBe(true);
+
+      // #6: Host `recordLandingReceipt` using `extWtReal` matches the subdir-created worktree link and lands to 'done'!
+      const landed = ledger.recordLandingReceipt({
+        worktreePath: extWtReal,
+        sourceBranch: 'feat/subdir',
+        baseBranch: 'main',
+        landedOid: subOid,
+        commitsLanded: 1,
+        actor: 'oskar',
+      });
+      expect(landed.length).toBe(1);
+      expect(landed[0]!.status).toBe('done');
+      expect(ledger.isWorktreeLandedAtCurrentHead(workSub.id, subDir)).toBe(true);
+      expect(ledger.hasUnlandedWorktree(workSub.id)).toBe(false);
+
+      // #7: Fail CLOSED when `readGitHeadOidSync` cannot read HEAD (e.g. missing/deleted/unreadable worktree)!
+      const missingWt = join(dir, 'deleted-wt-path');
+      const unreadableWork = ledger.createWorkItem({
+        title: 'Deleted worktree item',
+        status: 'review',
+      }).data;
+      ledger.addLink({ workId: unreadableWork.id, kind: 'worktree', target: missingWt, role: 'builder', createdBy: 'oskar' });
+      ledger.recordLandingReceipt({
+        worktreePath: missingWt,
+        sourceBranch: 'feat/deleted',
+        baseBranch: 'main',
+        landedOid: subOid,
+        commitsLanded: 1,
+        actor: 'oskar',
+      });
+      // Because HEAD cannot be read at `missingWt`, MUST FAIL CLOSED (unlanded = true, status stays 'review'!)
+      expect(ledger.isWorktreeLandedAtCurrentHead(unreadableWork.id, missingWt)).toBe(false);
+      expect(ledger.hasUnlandedWorktree(unreadableWork.id)).toBe(true);
+      expect(ledger.getWorkItem(unreadableWork.id)?.status).toBe('review');
+
+      const flowUnreadable = deriveFlow({
+        sessions: [],
+        pendingBySession: new Map(),
+        artifacts: [],
+        cohorts: [],
+        goals: [],
+        workItems: ledger.listWorkItems({ includeLinks: true }),
+        latestBriefBySession: new Map(),
+        snoozes: [],
+        now: Date.now(),
+      });
+      expect(flowUnreadable.workItems?.find((w) => w.id === unreadableWork.id)?.hasUnlandedWorktree).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
 });

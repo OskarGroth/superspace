@@ -21,7 +21,13 @@ import { authoritativePermissionMode, HandoffCoordinator } from './handoff.ts';
 import { Messaging } from './messaging.ts';
 import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
-import { backfillWorkProjectKeys, DEFAULT_WORK_AUTO_ARCHIVE_MS, isLinkedGitWorktreeSync, resolveProjectKey } from './work.ts';
+import {
+  backfillWorkProjectKeys,
+  DEFAULT_WORK_AUTO_ARCHIVE_MS,
+  isLinkedGitWorktreeSync,
+  resolveProjectKey,
+  resolveWorktreeRootSync,
+} from './work.ts';
 import { OrchestrationStore, buildOrchestrationSnapshot, resolveRootSessionId } from './orchestration.ts';
 import { listSimulators, performSimulatorAction, readSwiftUIPreviewSource, scanSwiftUIPreviews, shutdownSimulator } from './swiftui.ts';
 import { SwiftUIHostPreviewManager, type SwiftUIHostInputEvent } from './swiftuiHost.ts';
@@ -2534,7 +2540,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         rootSessionId: id,
         title: wtTitle,
         cwd: startedMeta?.cwd ?? cwd,
-        worktreePath: startedMeta?.cwd ?? cwd,
+        worktreePath: resolveWorktreeRootSync(startedMeta?.cwd ?? cwd),
         actor: by,
       });
       scheduleMissionBroadcast(autoWork.spaceId);
@@ -2778,6 +2784,17 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         if (!SESSION_ID.test(requestedSessionId) || !driver.has(requestedSessionId)) {
           throw new DriveError(404, 'Session not found');
         }
+        const requestedThreadId = missions.work.resolveThreadId(requestedSessionId);
+        if (
+          existing.status === 'blocked' &&
+          existing.delegateThread &&
+          existing.delegateThread !== requestedThreadId
+        ) {
+          throw new DriveError(
+            409,
+            `Work item ${existing.id} is blocked on thread ${existing.delegateThread}; release or reclaim it before launching a Goal on a different session.`,
+          );
+        }
         sessionId = requestedSessionId;
       } else if (!createWt && existing.delegateThread) {
         const activeSeg = threadSwitch.getState(existing.delegateThread)?.activeSessionId ?? existing.delegateThread;
@@ -2798,8 +2815,16 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         },
       );
 
-      let spawnedSessionId: string | undefined;
-      let spawnedWorktreePath: string | undefined;
+      // Fail-fast: reject duplicate open Goals on the same work item BEFORE spawning any session/worktree!
+      const openGoalOnWork = goals.getOpenGoalForWork(existing.id);
+      if (openGoalOnWork) {
+        if (!goalReq.clientId || !sessionId || openGoalOnWork.sessionId !== sessionId) {
+          throw new DriveError(409, 'This work item already has an open Goal. Stop it before starting a new one.');
+        }
+      }
+
+      let freshlySpawnedSessionId: string | undefined;
+      let freshlySpawnedWorktreePath: string | undefined;
       const previousStatus = existing.status;
       const previousDelegate = existing.delegateThread;
       const previousBlockedNote = existing.blockedNote;
@@ -2831,9 +2856,12 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
         }
         const profile = requestedBackend && requestedBackend !== 'claude' ? undefined : profileOf(goalBody ?? {});
-        const attemptId = clientIdOf(goalBody ?? {}) ?? `work-goal-${randomUUID().slice(0, 12)}`;
+        // Always mint a fresh launch attemptId for driver.start() so a caller's Goal `clientId` can
+        // NEVER resolve to a pre-existing session and put it at risk during rollback.
+        const attemptId = `work-goal-${randomUUID().slice(0, 12)}`;
         missions.work.reserveForLaunch(workId, attemptId, { checkDependencies: false });
         let committed = false;
+        const preExistingSessions = new Set(driver.ids());
         try {
           sessionId = await driver.start({
             cwd: realCandidate,
@@ -2845,13 +2873,14 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
             profile,
             clientId: attemptId,
           });
-          spawnedSessionId = sessionId;
+          const isFreshSession = !preExistingSessions.has(sessionId);
+          freshlySpawnedSessionId = isFreshSession ? sessionId : undefined;
           const startedMeta = driver.meta(sessionId);
           const wtPath =
             startedMeta?.cwd && (startedMeta.worktree || isLinkedGitWorktreeSync(startedMeta.cwd))
-              ? startedMeta.cwd
+              ? resolveWorktreeRootSync(startedMeta.cwd)
               : undefined;
-          spawnedWorktreePath = wtPath;
+          freshlySpawnedWorktreePath = isFreshSession && createWt && startedMeta?.worktree && wtPath ? wtPath : undefined;
           missions.work.commitLaunchReservation(workId, attemptId, sessionId, {
             worktreePath: wtPath,
             actor: by,
@@ -2864,16 +2893,30 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         }
       }
 
+      const priorGoalIds = new Set(
+        goals
+          .listGoals()
+          .filter((g) => g.workId === existing.id)
+          .map((g) => g.id),
+      );
       let goal;
       try {
         goal = await goals.createGoal(sessionId, existing.spaceId, goalReq, by, {
-          allowFreshStarting: Boolean(spawnedSessionId),
+          allowFreshStarting: Boolean(freshlySpawnedSessionId),
         });
       } catch (err) {
-        if (spawnedSessionId) {
-          await driver.stop(spawnedSessionId, by).catch(() => {});
-          if (createWt && spawnedWorktreePath) {
-            await removeWorktree(spawnedWorktreePath, { activeWorktreePaths: new Set(), force: true }).catch(() => {});
+        // If `createGoal` already persisted a Goal (e.g. paused it & synced work to 'blocked' on
+        // Turn-1 dispatch failure), NEVER destroy the session/worktree or overwrite GoalEngine's state!
+        const persistedGoal = goals.listGoals().find(
+          (g) =>
+            (g.workId === existing.id && !priorGoalIds.has(g.id)) ||
+            (freshlySpawnedSessionId !== undefined && g.sessionId === freshlySpawnedSessionId),
+        );
+        if (!persistedGoal && freshlySpawnedSessionId) {
+          const confirmedStopped = await driver.stop(freshlySpawnedSessionId, by).catch(() => false);
+          // Only remove the freshly created worktree when stop explicitly confirmed exit!
+          if (confirmedStopped && freshlySpawnedWorktreePath) {
+            await removeWorktree(freshlySpawnedWorktreePath, { activeWorktreePaths: new Set(), force: true }).catch(() => {});
           }
           try {
             missions.work.updateWorkItem(existing.id, {
@@ -2884,7 +2927,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
               actor: by,
             });
           } catch {
-            // Best-effort rollback on createGoal error.
+            // Best-effort rollback on pre-persistence createGoal error.
           }
         }
         throw err;
@@ -2902,6 +2945,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       if (cwd && !existsSync(cwd)) {
         throw new DriveError(400, `Folder not found: ${cwd}`);
       }
+      const operationId = typeof body?.operationId === 'string' ? body.operationId : undefined;
       const sg =
         body?.startGoal && typeof body.startGoal === 'object' && body.startGoal !== null
           ? body.startGoal
@@ -2909,16 +2953,99 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
             ? {}
             : undefined;
       if (sg !== undefined) {
-        const goalBackend = backendParamOf(sg) ?? 'claude';
+        const wantsWt = sg.createWorktree === true || (body.createWorktree === true && sg.createWorktree === undefined);
+        const mergedGoalBody = {
+          ...sg,
+          ...(wantsWt ? { createWorktree: true } : {}),
+          ...(cwd && sg.cwd === undefined ? { cwd } : {}),
+        };
+        const fullOpPayload = {
+          op: 'createWorkWithGoal',
+          spaceId,
+          projectKey: typeof body?.projectKey === 'string' ? body.projectKey.trim() : null,
+          cwd: cwd ?? null,
+          parentId: typeof body?.parentId === 'string' ? body.parentId.trim() : null,
+          title: typeof body?.title === 'string' ? body.title.trim() : '',
+          description: typeof body?.description === 'string' ? body.description.trim() : null,
+          createWorktree: wantsWt,
+          startGoal: {
+            objective: typeof mergedGoalBody.objective === 'string' ? mergedGoalBody.objective.trim() : null,
+            verification: typeof mergedGoalBody.verification === 'string' ? mergedGoalBody.verification.trim() : null,
+            constraints: typeof mergedGoalBody.constraints === 'string' ? mergedGoalBody.constraints.trim() : null,
+            checkCommand: typeof mergedGoalBody.checkCommand === 'string' ? mergedGoalBody.checkCommand.trim() : null,
+            maxTurns: typeof mergedGoalBody.maxTurns === 'number' ? mergedGoalBody.maxTurns : null,
+            maxWallMs: typeof mergedGoalBody.maxWallMs === 'number' ? mergedGoalBody.maxWallMs : null,
+            verifyBackend: mergedGoalBody.verifyBackend ?? null,
+            verifyProfile: mergedGoalBody.verifyProfile ?? null,
+            backend: mergedGoalBody.backend ?? null,
+            cwd: typeof mergedGoalBody.cwd === 'string' ? mergedGoalBody.cwd.trim() : null,
+            createWorktree: mergedGoalBody.createWorktree === true,
+            sessionId: typeof mergedGoalBody.sessionId === 'string' ? mergedGoalBody.sessionId.trim() : null,
+            clientId: typeof mergedGoalBody.clientId === 'string' ? mergedGoalBody.clientId.trim() : null,
+          },
+        };
+        // Check idempotency across the ENTIRE work + startGoal payload BEFORE creating anything;
+        // do NOT record a receipt until `launchGoalForWorkItem` completes!
+        const opCheck = missions.work.checkIdempotentOperation<{
+          workId: string;
+          goalId?: string;
+          sessionId?: string;
+        }>(by, operationId, fullOpPayload);
+        if (opCheck.replayed) {
+          const refreshed = missions.work.getWorkItem(opCheck.data.workId, { includeLinks: true });
+          const existingGoal =
+            (opCheck.data.goalId ? goals.getGoal(opCheck.data.goalId) : undefined) ??
+            goals.listGoals().find((g) => g.workId === opCheck.data.workId);
+          return json(res, {
+            workItem: refreshed,
+            ...(existingGoal
+              ? { goal: existingGoal, sessionId: existingGoal.sessionId }
+              : opCheck.data.sessionId
+                ? { sessionId: opCheck.data.sessionId }
+                : {}),
+            replayed: true,
+          });
+        }
+
+        const goalBackend = backendParamOf(mergedGoalBody) ?? 'claude';
         const fallbackTitle = typeof body?.title === 'string' ? body.title : '';
         const fallbackDesc = typeof body?.description === 'string' ? body.description : undefined;
-        buildAndValidateGoalReq(sg, fallbackTitle, fallbackDesc, undefined, { backend: goalBackend });
-        const wantsWt = sg.createWorktree === true || (body.createWorktree === true && sg.createWorktree === undefined);
-        const goalCwd = (typeof sg.cwd === 'string' && sg.cwd.trim()) || cwd || (typeof body?.projectKey === 'string' ? body.projectKey : '');
+        buildAndValidateGoalReq(mergedGoalBody, fallbackTitle, fallbackDesc, undefined, { backend: goalBackend });
+        const goalCwd =
+          (typeof mergedGoalBody.cwd === 'string' && mergedGoalBody.cwd.trim()) ||
+          cwd ||
+          (typeof body?.projectKey === 'string' ? body.projectKey : '');
         if (wantsWt && goalCwd && existsSync(goalCwd) && !inGitRepo(realpathSync(goalCwd))) {
           throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
         }
+
+        const { data: created } = missions.work.createWorkItem({
+          spaceId,
+          projectKey: typeof body?.projectKey === 'string' ? body.projectKey : undefined,
+          cwd,
+          parentId: typeof body?.parentId === 'string' ? body.parentId : undefined,
+          title: typeof body?.title === 'string' ? body.title : '',
+          description: typeof body?.description === 'string' ? body.description : undefined,
+          creatorSession: by,
+          actor: by,
+        });
+
+        try {
+          const launched = await launchGoalForWorkItem(created.id, mergedGoalBody);
+          missions.work.recordIdempotentOperation(by, operationId, opCheck.requestHash, launched.workItem.id, {
+            workId: launched.workItem.id,
+            goalId: launched.goal.id,
+            sessionId: launched.sessionId,
+          });
+          return json(res, { ...launched, replayed: false });
+        } catch (err) {
+          // If Goal creation failed before persisting any Goal, roll back the empty work shell
+          // (and never write a work_operations receipt) so retrying actually retries cleanly!
+          missions.work.rollbackUncommittedWorkShell(created.id);
+          throw err;
+        }
       }
+
       const { data: created, replayed } = missions.work.createWorkItem({
         spaceId,
         projectKey: typeof body?.projectKey === 'string' ? body.projectKey : undefined,
@@ -2928,31 +3055,9 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
         description: typeof body?.description === 'string' ? body.description : undefined,
         creatorSession: by,
         actor: by,
-        operationId: typeof body?.operationId === 'string' ? body.operationId : undefined,
+        operationId,
       });
       if (!replayed) scheduleMissionBroadcast(created.spaceId);
-      if (sg !== undefined) {
-        // Strictly idempotent on `operationId` replay: NEVER launch a second worktree/session/Goal!
-        if (replayed) {
-          const refreshed = missions.work.getWorkItem(created.id, { includeLinks: true }) ?? created;
-          const existingGoal = goals.listGoals().find((g) => g.workId === created.id);
-          return json(res, {
-            workItem: refreshed,
-            ...(existingGoal
-              ? { goal: existingGoal, sessionId: existingGoal.sessionId }
-              : refreshed.delegateThread
-                ? { sessionId: refreshed.delegateThread }
-                : {}),
-            replayed: true,
-          });
-        }
-        const launched = await launchGoalForWorkItem(created.id, {
-          ...sg,
-          ...(body.createWorktree === true && sg.createWorktree === undefined ? { createWorktree: true } : {}),
-          ...(cwd && sg.cwd === undefined ? { cwd } : {}),
-        });
-        return json(res, { ...launched, replayed: false });
-      }
       return json(res, { workItem: created, replayed });
     }
 
@@ -3027,7 +3132,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
                 missions.work.addLink({
                   workId: updated.id,
                   kind: 'worktree',
-                  target: meta.cwd,
+                  target: resolveWorktreeRootSync(meta.cwd),
                   role: 'builder',
                   createdBy: by,
                   actor: by,
@@ -3066,7 +3171,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
               missions.work.addLink({
                 workId: created.id,
                 kind: 'worktree',
-                target: meta.cwd,
+                target: resolveWorktreeRootSync(meta.cwd),
                 role: 'builder',
                 createdBy: by,
                 actor: by,

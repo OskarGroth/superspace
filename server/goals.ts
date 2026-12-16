@@ -38,6 +38,7 @@ import {
   MAX_WORK_NOTE_CHARS,
   MAX_WORK_TITLE_CHARS,
   resolveProjectKey,
+  resolveWorktreeRootSync,
   WorkLedger,
 } from './work.ts';
 
@@ -852,6 +853,18 @@ export class GoalEngine {
     };
   }
 
+  /** Returns any open Goal (`active | verifying | paused | needs_human`) currently attached to `workId`. */
+  getOpenGoalForWork(workId: string): GoalRecord | undefined {
+    const clean = workId.trim();
+    if (!clean) return undefined;
+    const row = this.deps.db.sql
+      .prepare(
+        "SELECT * FROM goals WHERE work_id = ? AND status IN ('active', 'verifying', 'paused', 'needs_human') ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(clean) as GoalRow | undefined;
+    return this.hydrate(row);
+  }
+
   /**
    * Human-only Goal creation (explicit approval under AGENTS.md for bounded autonomous runs).
    * Enforces `clientId` idempotency and rejects conflicting reuse with 409.
@@ -937,6 +950,22 @@ export class GoalEngine {
           if (!existingWork) throw new DriveError(404, `Work item not found: ${requestedWorkId}`);
           if (existingWork.archivedAt != null) throw new DriveError(409, `Work item ${requestedWorkId} is archived.`);
           if (existingWork.status === 'canceled') throw new DriveError(409, `Work item ${requestedWorkId} is canceled.`);
+          const openOnWork = this.deps.db.sql
+            .prepare("SELECT id FROM goals WHERE work_id = ? AND status IN ('active', 'verifying', 'paused', 'needs_human') LIMIT 1")
+            .get(existingWork.id) as { id?: string } | undefined;
+          if (openOnWork?.id) {
+            throw new DriveError(409, 'This work item already has an open Goal. Stop it before starting a new one.');
+          }
+          if (
+            existingWork.status === 'blocked' &&
+            existingWork.delegateThread &&
+            existingWork.delegateThread !== threadId
+          ) {
+            throw new DriveError(
+              409,
+              `Work item ${requestedWorkId} is blocked on thread ${existingWork.delegateThread}; release or reclaim it before launching a Goal on a different session.`,
+            );
+          }
           linkedWorkId = existingWork.id;
           this.deps.db.sql
             .prepare(
@@ -953,7 +982,14 @@ export class GoalEngine {
         } else {
           const existingIds = this.work.findWorkIdsForSession(sessionId, { includeTerminal: false });
           if (existingIds.length > 0) {
-            linkedWorkId = existingIds[0]!;
+            const candidateWorkId = existingIds[0]!;
+            const openOnWork = this.deps.db.sql
+              .prepare("SELECT id FROM goals WHERE work_id = ? AND status IN ('active', 'verifying', 'paused', 'needs_human') LIMIT 1")
+              .get(candidateWorkId) as { id?: string } | undefined;
+            if (openOnWork?.id) {
+              throw new DriveError(409, 'This work item already has an open Goal. Stop it before starting a new one.');
+            }
+            linkedWorkId = candidateWorkId;
             this.deps.db.sql
               .prepare(
                 `UPDATE work_items
@@ -1033,7 +1069,7 @@ export class GoalEngine {
               `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
                VALUES (?, 'worktree', ?, 'builder', NULL, ?, ?)`,
             )
-            .run(linkedWorkId, meta.cwd, by, ts);
+            .run(linkedWorkId, resolveWorktreeRootSync(meta.cwd), by, ts);
         }
 
         if (cleanClientId) {

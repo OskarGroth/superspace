@@ -152,6 +152,33 @@ export function isLinkedGitWorktreeSync(cwd: string): boolean {
   return inspectGitRepoMetaSync(cwd)?.isLinkedWorktree === true;
 }
 
+/**
+ * Resolves `cwd` (including any subdirectory inside a managed or external linked worktree) to
+ * the canonical checkout root directory containing `.git`. Falls back to `safeRealpathSync(cwd)`.
+ */
+export function resolveWorktreeRootSync(cwd: string): string {
+  const raw = cwd.trim();
+  if (!raw) return '';
+  const meta = inspectGitRepoMetaSync(raw);
+  if (meta?.rootDir) return meta.rootDir;
+  return safeRealpathSync(raw);
+}
+
+/** Authoritative `created_by` prefix stamped exclusively by host `recordLandingReceipt()`. */
+export const HOST_LANDING_RECEIPT_PREFIX = 'host:land';
+
+/** True iff `link` is a host-authoritative worktree landing outcome receipt with a commit OID version. */
+export function isHostLandingReceiptLink(
+  link: Pick<WorkLink, 'kind' | 'role' | 'version' | 'createdBy'>,
+): boolean {
+  if (link.kind !== 'worktree' || link.role !== 'outcome') return false;
+  if (!optionalTrimmed(link.version)) return false;
+  const creator = optionalTrimmed(link.createdBy);
+  return Boolean(
+    creator && (creator === HOST_LANDING_RECEIPT_PREFIX || creator.startsWith(`${HOST_LANDING_RECEIPT_PREFIX}:`)),
+  );
+}
+
 const HEX_OID_RE = /^[0-9a-f]{40,64}$/i;
 
 /**
@@ -933,61 +960,74 @@ export class WorkLedger {
     return [...ids];
   }
 
-  /** Finds non-archived work item IDs linked to a specific worktree path. */
+  /** Finds non-archived work item IDs linked to a specific worktree path (canonicalizing subdirectories to checkout root). */
   findWorkIdsForWorktree(worktreePath: string, opts?: { includeTerminal?: boolean }): string[] {
     const clean = optionalTrimmed(worktreePath);
     if (!clean) return [];
+    const wtRoot = resolveWorktreeRootSync(clean);
     const real = safeRealpathSync(clean);
     const trimmed = trimTrailingSlash(clean);
     const statusClause = opts?.includeTerminal ? '' : " AND w.status NOT IN ('done', 'canceled')";
     const rows = this.db.sql
       .prepare(
-        `SELECT DISTINCT w.id FROM work_items w
+        `SELECT DISTINCT w.id, l.target FROM work_items w
          INNER JOIN work_links l ON l.work_id = w.id
-         WHERE w.archived_at IS NULL AND l.kind = 'worktree' AND l.target IN (?, ?)${statusClause}
+         WHERE w.archived_at IS NULL AND l.kind = 'worktree'${statusClause}
          ORDER BY w.updated_at DESC`,
       )
-      .all(real, trimmed) as Array<{ id: string }>;
-    return rows.map((r) => r.id);
+      .all() as Array<{ id: string; target: string }>;
+    const ids = new Set<string>();
+    for (const r of rows) {
+      if (
+        r.target === wtRoot ||
+        r.target === real ||
+        r.target === trimmed ||
+        resolveWorktreeRootSync(r.target) === wtRoot
+      ) {
+        ids.add(r.id);
+      }
+    }
+    return [...ids];
   }
 
   /**
    * True when `workId` has ANY builder/linked worktree that has NOT yet been landed at its current
-   * commit HEAD OID (`role = 'outcome'` with matching `version = currentHeadOid`).
-   * Rejects stale historical landing receipts when new commits exist in a reopened worktree!
+   * commit HEAD OID via a host-authoritative landing receipt (`isHostLandingReceiptLink`).
+   * Fails closed (returns `true`) if HEAD cannot be read or if the receipt OID is missing/stale!
    */
   hasUnlandedWorktree(workId: string): boolean {
     const links = this.listLinks(workId).filter((l) => l.kind === 'worktree');
     if (links.length === 0) return false;
-    const landedOidByTarget = new Map<string, string | undefined>();
+    const landedOidByTarget = new Map<string, string>();
     for (const l of links) {
-      if (l.role === 'outcome') {
-        landedOidByTarget.set(safeRealpathSync(l.target), optionalTrimmed(l.version)?.toLowerCase());
+      if (isHostLandingReceiptLink(l)) {
+        landedOidByTarget.set(resolveWorktreeRootSync(l.target), optionalTrimmed(l.version)!.toLowerCase());
       }
     }
     const builderLinks = links.filter((l) => l.role !== 'outcome');
     if (builderLinks.length === 0) return false;
     for (const l of builderLinks) {
-      const canonTarget = safeRealpathSync(l.target);
-      if (!landedOidByTarget.has(canonTarget)) return true;
+      const canonTarget = resolveWorktreeRootSync(l.target);
       const landedOid = landedOidByTarget.get(canonTarget);
       if (!landedOid) return true;
       const currentHead = readGitHeadOidSync(canonTarget);
-      if (currentHead && currentHead.toLowerCase() !== landedOid) return true;
+      if (!currentHead || currentHead.toLowerCase() !== landedOid) return true;
     }
     return false;
   }
 
   /**
-   * Checks whether a specific worktree path for `workId` has a landing receipt matching its current HEAD OID.
+   * Checks whether a specific worktree path for `workId` has a host-authoritative landing receipt
+   * matching its current HEAD OID. Fails closed (returns `false`) if HEAD cannot be read!
    */
   isWorktreeLandedAtCurrentHead(workId: string, worktreePath: string): boolean {
-    const canonTarget = safeRealpathSync(worktreePath);
-    const links = this.listLinks(workId).filter((l) => l.kind === 'worktree' && l.role === 'outcome');
-    const match = links.find((l) => safeRealpathSync(l.target) === canonTarget);
+    const canonTarget = resolveWorktreeRootSync(worktreePath);
+    const match = this.listLinks(workId).find(
+      (l) => isHostLandingReceiptLink(l) && resolveWorktreeRootSync(l.target) === canonTarget,
+    );
     if (!match?.version) return false;
     const currentHead = readGitHeadOidSync(canonTarget);
-    if (!currentHead) return true;
+    if (!currentHead) return false;
     return currentHead.toLowerCase() === match.version.trim().toLowerCase();
   }
 
@@ -999,6 +1039,74 @@ export class WorkLedger {
     run: () => { workId: string; data: T };
   }): WorkMutationResult<T> {
     return this.withIdempotency(opts);
+  }
+
+  /**
+   * Pre-check for async multi-step idempotent operations (e.g. 1-step `POST /api/work` + `startGoal`).
+   * Throws 409 if `operationId` was already used with a different payload; returns `{ replayed: true, data }`
+   * if a completed receipt exists; otherwise returns `{ replayed: false, requestHash }` without writing yet.
+   */
+  checkIdempotentOperation<T>(
+    actor: string | undefined,
+    operationId: string | undefined,
+    payload: unknown,
+  ): { replayed: true; data: T } | { replayed: false; requestHash?: string } {
+    const cleanOpId = optionalTrimmed(operationId);
+    if (!cleanOpId) return { replayed: false };
+    if (cleanOpId.length > MAX_OPERATION_ID_CHARS) {
+      throw new DriveError(400, `operationId must be ${MAX_OPERATION_ID_CHARS} characters or fewer.`);
+    }
+    const cleanActor = optionalTrimmed(actor) ?? 'owner';
+    const requestHash = hashRequestPayload(payload);
+    const existing = this.db.sql
+      .prepare('SELECT request_hash, result_json FROM work_operations WHERE actor = ? AND operation_id = ?')
+      .get(cleanActor, cleanOpId) as { request_hash: string; result_json: string } | undefined;
+    if (existing) {
+      if (existing.request_hash !== requestHash) {
+        throw new DriveError(
+          409,
+          `Idempotency conflict: operationId "${cleanOpId}" was already used with a different request payload.`,
+        );
+      }
+      return { replayed: true, data: JSON.parse(existing.result_json) as T };
+    }
+    return { replayed: false, requestHash };
+  }
+
+  /** Records the receipt for a completed async multi-step idempotent operation. */
+  recordIdempotentOperation(
+    actor: string | undefined,
+    operationId: string | undefined,
+    requestHash: string | undefined,
+    workId: string,
+    data: unknown,
+  ): void {
+    const cleanOpId = optionalTrimmed(operationId);
+    if (!cleanOpId || !requestHash) return;
+    const cleanActor = optionalTrimmed(actor) ?? 'owner';
+    this.db.sql
+      .prepare(
+        `INSERT OR IGNORE INTO work_operations (actor, operation_id, request_hash, work_id, result_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(cleanActor, cleanOpId, requestHash, workId, JSON.stringify(data), this.now());
+  }
+
+  /**
+   * Host-only rollback for a brand-new work shell created inside a 1-step `POST /api/work` + `startGoal`
+   * request that failed BEFORE any Goal was persisted. Never exposed to agents.
+   */
+  rollbackUncommittedWorkShell(workId: string): boolean {
+    const cleanId = optionalTrimmed(workId);
+    if (!cleanId) return false;
+    return this.tx(() => {
+      const hasGoal = this.db.sql.prepare('SELECT 1 AS ok FROM goals WHERE work_id = ? LIMIT 1').get(cleanId) as
+        | { ok?: number }
+        | undefined;
+      if (hasGoal?.ok === 1) return false;
+      const res = this.db.sql.prepare('DELETE FROM work_items WHERE id = ?').run(cleanId);
+      return Number(res.changes) > 0;
+    });
   }
 
   listWorkItems(filter: WorkItemFilter = {}): WorkItem[] {
@@ -1635,7 +1743,7 @@ export class WorkLedger {
             `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
              VALUES (?, 'worktree', ?, 'builder', NULL, ?, ?)`,
           )
-          .run(cleanWorkId, safeRealpathSync(cleanWt), actor, ts);
+          .run(cleanWorkId, resolveWorktreeRootSync(cleanWt), actor, ts);
       }
 
       return this.getWorkItem(cleanWorkId, { includeLinks: true })!;
@@ -1782,7 +1890,7 @@ export class WorkLedger {
             `INSERT OR IGNORE INTO work_links (work_id, kind, target, role, version, created_by, created_at)
              VALUES (?, 'worktree', ?, 'builder', NULL, ?, ?)`,
           )
-          .run(workItem.id, safeRealpathSync(input.worktreePath), actor, ts);
+          .run(workItem.id, resolveWorktreeRootSync(input.worktreePath), actor, ts);
       }
 
       return this.getWorkItem(workItem.id, { includeLinks: true })!;
@@ -1804,8 +1912,9 @@ export class WorkLedger {
     commitsLanded: number;
     actor?: string;
   }): WorkItem[] {
-    const actor = optionalTrimmed(input.actor) ?? 'human_land';
-    const wtReal = safeRealpathSync(input.worktreePath);
+    const rawActor = optionalTrimmed(input.actor);
+    const receiptCreator = rawActor ? `${HOST_LANDING_RECEIPT_PREFIX}:${rawActor}` : HOST_LANDING_RECEIPT_PREFIX;
+    const wtRoot = resolveWorktreeRootSync(input.worktreePath);
     const shortOid = input.landedOid.slice(0, 12);
     const note = capText(
       `Landed ${input.commitsLanded} commit${input.commitsLanded === 1 ? '' : 's'} from ${input.sourceBranch} onto ${input.baseBranch} (${shortOid}).`,
@@ -1835,7 +1944,7 @@ export class WorkLedger {
                created_by = excluded.created_by,
                created_at = excluded.created_at`,
           )
-          .run(wid, wtReal, input.landedOid, actor, ts);
+          .run(wid, wtRoot, input.landedOid, receiptCreator, ts);
 
         const mergedNote = item.outcomeNote && !item.outcomeNote.includes(shortOid)
           ? capText(`${item.outcomeNote} · ${note}`, MAX_WORK_NOTE_CHARS)
@@ -2160,6 +2269,9 @@ export class WorkLedger {
     if (!WORK_LINK_ROLES.includes(role)) {
       throw new DriveError(400, `Invalid work link role: ${String(input.role)}`);
     }
+    if (input.kind === 'worktree' && role === 'outcome') {
+      throw new DriveError(403, 'Only host landing receipts may record worktree outcome links.');
+    }
     const version = input.version === null ? null : optionalTrimmed(input.version) ?? null;
     const actor = optionalTrimmed(input.actor) ?? 'agent';
 
@@ -2185,7 +2297,7 @@ export class WorkLedger {
           input.kind === 'thread'
             ? this.resolveThreadId(rawTarget)
             : input.kind === 'worktree'
-              ? safeRealpathSync(rawTarget)
+              ? resolveWorktreeRootSync(rawTarget)
               : rawTarget;
         const ts = this.now();
         const res = this.db.sql
@@ -2245,6 +2357,9 @@ export class WorkLedger {
       if (input.link.role !== undefined && !WORK_LINK_ROLES.includes(input.link.role)) {
         throw new DriveError(400, `Invalid work link role: ${String(input.link.role)}`);
       }
+      if (input.link.kind === 'worktree' && input.link.role === 'outcome') {
+        throw new DriveError(403, 'Only host landing receipts may record worktree outcome links.');
+      }
     }
     const actor = optionalTrimmed(input.actor) ?? 'agent';
 
@@ -2298,7 +2413,7 @@ export class WorkLedger {
             input.link.kind === 'thread'
               ? this.resolveThreadId(rawTarget)
               : input.link.kind === 'worktree'
-                ? safeRealpathSync(rawTarget)
+                ? resolveWorktreeRootSync(rawTarget)
                 : rawTarget;
           const role: WorkLinkRole = input.link.role ?? 'proof';
           const version = input.link.version === null ? null : optionalTrimmed(input.link.version) ?? null;
@@ -2476,7 +2591,7 @@ export class WorkLedger {
           input.kind === 'thread'
             ? this.resolveThreadId(rawTarget)
             : input.kind === 'worktree'
-              ? safeRealpathSync(rawTarget)
+              ? resolveWorktreeRootSync(rawTarget)
               : rawTarget;
         const exists = this.db.sql.prepare('SELECT id FROM work_items WHERE id = ?').get(workId) as
           | { id: string }
