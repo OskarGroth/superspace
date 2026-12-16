@@ -3629,7 +3629,7 @@ public final class WorkspaceController {
 
         case .dismissWorkUndoToast:
             state.activeWorkUndoToast = nil
-            state.workUndoToastSpring.animate(to: 0.0)
+            state.workUndoToastSpring.snap(to: 0.0)
             state.markDirty()
 
         case .markWorkDone(let workId, let expectedRevision):
@@ -3837,6 +3837,17 @@ public final class WorkspaceController {
 
     public func openWorkDetail(workId: String) {
         guard !workId.isEmpty else { return }
+        if let snap = state.effectiveFlowSnapshot, state.findWorkItem(id: workId, in: snap) == nil {
+            state.activeWorkDetailId = nil
+            let validIds = state.navigableWorkIds(in: snap)
+            if let cur = state.selectedWorkId, !validIds.contains(cur) {
+                state.selectedWorkId = validIds.first
+            }
+            state.composerStatusNote = "Work item is no longer available"
+            state.composerStatusExpiry = state.elapsedTime + 2.4
+            state.markDirty()
+            return
+        }
         if state.focusTarget == .composer || state.composerFocused {
             setFocus(.none)
         }
@@ -4184,16 +4195,17 @@ public final class WorkspaceController {
         return seq
     }
 
-    private func rollbackOptimisticWorkOverride(workId: String, seq: UInt64, toastId: UInt64?) {
-        if state.optimisticWorkOverridesById[workId]?.seq == seq {
-            state.optimisticWorkOverridesById.removeValue(forKey: workId)
-        }
+    private func rollbackOptimisticWorkOverride(workId: String, toastId: UInt64?) {
+        // Unconditionally clear ALL optimistic overrides for `workId` and cancel any queued Undo
+        // targeting this item/toast so a failed forward mutation can NEVER leave a stale Undo override behind!
+        state.optimisticWorkOverridesById.removeValue(forKey: workId)
         if let tid = toastId {
             state.pendingWorkUndosByToastId.removeValue(forKey: tid)
-            if state.activeWorkUndoToast?.id == tid {
-                state.activeWorkUndoToast = nil
-                state.workUndoToastSpring.animate(to: 0.0)
-            }
+        }
+        state.pendingWorkUndosByToastId = state.pendingWorkUndosByToastId.filter { $0.value.workId != workId }
+        if let activeToast = state.activeWorkUndoToast, activeToast.id == toastId || activeToast.workId == workId {
+            state.activeWorkUndoToast = nil
+            state.workUndoToastSpring.snap(to: 0.0)
         }
     }
 
@@ -4208,6 +4220,7 @@ public final class WorkspaceController {
     ) -> UInt64 {
         state.workUndoToastSeq &+= 1
         let tid = state.workUndoToastSeq
+        let wasHidden = (state.activeWorkUndoToast == nil)
         state.activeWorkUndoToast = WorkspaceState.WorkUndoToast(
             id: tid,
             workId: workId,
@@ -4219,13 +4232,24 @@ public final class WorkspaceController {
             forwardInFlight: forwardInFlight,
             expiresAt: state.elapsedTime + Self.workUndoToastDurationSeconds
         )
-        if state.workUndoToastSpring.position < 0.05 {
-            state.workUndoToastSpring.snap(to: 0.05)
+        if wasHidden && state.workUndoToastSpring.position < 0.01 {
+            state.workUndoToastSpring.snap(to: 0.0)
         }
         state.workUndoToastSpring.animate(to: 1.0)
         state.composerStatusNote = label
         state.composerStatusExpiry = state.elapsedTime + 2.4
         return tid
+    }
+
+    /// True when reopening `item` would clear recorded completion provenance (`shippedAt` / `shippedBy`)
+    /// that a subsequent `status: "done"` Undo could not faithfully restore.
+    private static func hasLossyReopenProvenance(_ item: FlowWorkItemModel?) -> Bool {
+        guard let item else { return false }
+        if item.shippedAt != nil { return true }
+        if let by = item.shippedBy?.trimmingCharacters(in: .whitespacesAndNewlines), !by.isEmpty {
+            return true
+        }
+        return false
     }
 
     private func performWorkStatusPatch(workId: String, status: String, expectedRevision: Int, successNote: String) {
@@ -4234,20 +4258,29 @@ public final class WorkspaceController {
         let prevStatus = baselineItem?.status ?? (status == "done" ? "active" : "done")
         let prevDerived = baselineItem?.derivedState ?? prevStatus
         let itemTitle = baselineItem?.title ?? "Work item"
+        let isReopeningWithProvenance = (status != "done" && status != "canceled") && Self.hasLossyReopenProvenance(baselineItem)
 
         state.workErrorsById.removeValue(forKey: workId)
         let overrideSeq = applyOptimisticWorkOverride(workId: workId, baseRevision: expectedRevision) { ov in
             ov.status = status
             ov.derivedState = status
         }
-        let toastId = showWorkUndoToast(
-            workId: workId,
-            title: itemTitle,
-            label: successNote,
-            kind: .status(previousStatus: prevStatus, previousDerivedState: prevDerived, appliedStatus: status),
-            baseRevision: expectedRevision,
-            forwardInFlight: client != nil
-        )
+        let toastId: UInt64?
+        if isReopeningWithProvenance {
+            // Reopening clears host shippedAt/shippedBy provenance; keep Undo strictly lossless by omitting toast.
+            toastId = nil
+            state.composerStatusNote = successNote
+            state.composerStatusExpiry = state.elapsedTime + 2.4
+        } else {
+            toastId = showWorkUndoToast(
+                workId: workId,
+                title: itemTitle,
+                label: successNote,
+                kind: .status(previousStatus: prevStatus, previousDerivedState: prevDerived, appliedStatus: status),
+                baseRevision: expectedRevision,
+                forwardInFlight: client != nil
+            )
+        }
         armWorkMutationCooldown(targetId: workId)
 
         guard let client else {
@@ -4276,20 +4309,20 @@ public final class WorkspaceController {
                 if res.ok {
                     ctrl.state.workErrorsById.removeValue(forKey: workId)
                     let settledRev = res.workItem?.revision ?? (expectedRevision + 1)
-                    if let queuedUndo = ctrl.state.pendingWorkUndosByToastId.removeValue(forKey: toastId) {
+                    if let tid = toastId, let queuedUndo = ctrl.state.pendingWorkUndosByToastId.removeValue(forKey: tid) {
                         ctrl.dispatchReverseWorkMutation(toast: queuedUndo, expectedRevision: settledRev)
                     } else {
                         if ctrl.state.optimisticWorkOverridesById[workId]?.seq == overrideSeq {
                             ctrl.state.optimisticWorkOverridesById.removeValue(forKey: workId)
                         }
-                        if var toast = ctrl.state.activeWorkUndoToast, toast.id == toastId {
+                        if let tid = toastId, var toast = ctrl.state.activeWorkUndoToast, toast.id == tid {
                             toast.settledRevision = settledRev
                             toast.forwardInFlight = false
                             ctrl.state.activeWorkUndoToast = toast
                         }
                     }
                 } else {
-                    ctrl.rollbackOptimisticWorkOverride(workId: workId, seq: overrideSeq, toastId: toastId)
+                    ctrl.rollbackOptimisticWorkOverride(workId: workId, toastId: toastId)
                     ctrl.state.workErrorsById[workId] = res.message
                     if res.statusCode != 409 {
                         ctrl.refreshFlowAndWorkSnapshot()
@@ -4361,7 +4394,7 @@ public final class WorkspaceController {
                         }
                     }
                 } else {
-                    ctrl.rollbackOptimisticWorkOverride(workId: workId, seq: overrideSeq, toastId: toastId)
+                    ctrl.rollbackOptimisticWorkOverride(workId: workId, toastId: toastId)
                     ctrl.state.workErrorsById[workId] = res.message
                     if res.statusCode != 409 {
                         ctrl.refreshFlowAndWorkSnapshot()
@@ -4376,6 +4409,7 @@ public final class WorkspaceController {
         guard !isWorkMutationBlocked(targetId: workId) else { return }
         let baselineItem = state.effectiveFlowSnapshot.flatMap { state.findWorkItem(id: workId, in: $0) }
         let itemTitle = baselineItem?.title ?? "Work item"
+        let prevSnoozedUntil = baselineItem?.snoozedUntil
 
         state.workErrorsById.removeValue(forKey: workId)
         let overrideSeq = applyOptimisticWorkOverride(workId: workId, baseRevision: expectedRevision) { ov in
@@ -4388,7 +4422,7 @@ public final class WorkspaceController {
             workId: workId,
             title: itemTitle,
             label: "Archived",
-            kind: .archive,
+            kind: .archive(previousSnoozedUntil: prevSnoozedUntil),
             baseRevision: expectedRevision,
             forwardInFlight: client != nil
         )
@@ -4432,7 +4466,7 @@ public final class WorkspaceController {
                         }
                     }
                 } else {
-                    ctrl.rollbackOptimisticWorkOverride(workId: workId, seq: overrideSeq, toastId: toastId)
+                    ctrl.rollbackOptimisticWorkOverride(workId: workId, toastId: toastId)
                     ctrl.state.workErrorsById[workId] = res.message
                     if res.statusCode != 409 {
                         ctrl.refreshFlowAndWorkSnapshot()
@@ -4447,7 +4481,7 @@ public final class WorkspaceController {
         guard let toast = state.activeWorkUndoToast else { return }
         let workId = toast.workId
         state.activeWorkUndoToast = nil
-        state.workUndoToastSpring.animate(to: 0.0)
+        state.workUndoToastSpring.snap(to: 0.0)
         state.workErrorsById.removeValue(forKey: workId)
         // Explicit user Undo bypasses cooldown from the forward action it is reversing.
         state.workActionCooldownUntilById.removeValue(forKey: workId)
@@ -4471,8 +4505,15 @@ public final class WorkspaceController {
                     ov.snoozeUntilMs = prevSnoozedUntil ?? 0
                 }
             }
-        case .archive:
-            state.optimisticWorkOverridesById.removeValue(forKey: workId)
+        case .archive(let prevSnoozedUntil):
+            if let snoozeMs = prevSnoozedUntil, snoozeMs > Date().timeIntervalSince1970 * 1000.0, client != nil {
+                _ = applyOptimisticWorkOverride(workId: workId, baseRevision: toast.settledRevision ?? toast.baseRevision) { ov in
+                    ov.archived = false
+                    ov.snoozeUntilMs = snoozeMs
+                }
+            } else {
+                state.optimisticWorkOverridesById.removeValue(forKey: workId)
+            }
         }
 
         guard client != nil else {
@@ -4497,6 +4538,7 @@ public final class WorkspaceController {
         let workId = toast.workId
         let pinnedHostGen = client.currentHostSwitchGen
         let controllerBox = WeakControllerBox(self)
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
 
         let reverseSeq: UInt64? = {
             switch toast.kind {
@@ -4509,7 +4551,13 @@ public final class WorkspaceController {
                 return applyOptimisticWorkOverride(workId: workId, baseRevision: expectedRevision) { ov in
                     ov.snoozeUntilMs = prevSnoozedUntil ?? 0
                 }
-            case .archive:
+            case .archive(let prevSnoozedUntil):
+                if let snoozeMs = prevSnoozedUntil, snoozeMs > nowMs {
+                    return applyOptimisticWorkOverride(workId: workId, baseRevision: expectedRevision) { ov in
+                        ov.archived = false
+                        ov.snoozeUntilMs = snoozeMs
+                    }
+                }
                 state.optimisticWorkOverridesById.removeValue(forKey: workId)
                 return nil
             }
@@ -4534,9 +4582,11 @@ public final class WorkspaceController {
                     expectedRevision: expectedRevision,
                     expectedHostGen: pinnedHostGen
                 )
-            case .archive:
+            case .archive(let prevSnoozedUntil):
+                let restoredSnooze: Double? = (prevSnoozedUntil != nil && prevSnoozedUntil! > nowMs) ? prevSnoozedUntil : nil
                 res = await client.updateWorkItem(
                     workId: workId,
+                    snoozeUntil: restoredSnooze,
                     archived: false,
                     expectedRevision: expectedRevision,
                     expectedHostGen: pinnedHostGen
@@ -4556,9 +4606,7 @@ public final class WorkspaceController {
                         ctrl.state.optimisticWorkOverridesById.removeValue(forKey: workId)
                     }
                 } else {
-                    if let rSeq = reverseSeq {
-                        ctrl.rollbackOptimisticWorkOverride(workId: workId, seq: rSeq, toastId: nil)
-                    }
+                    ctrl.rollbackOptimisticWorkOverride(workId: workId, toastId: nil)
                     ctrl.state.workErrorsById[workId] = res.message
                     if res.statusCode != 409 {
                         ctrl.refreshFlowAndWorkSnapshot()
@@ -5084,31 +5132,19 @@ public final class WorkspaceController {
             handle(action: .revokeDesktopControl)
 
         case .openFlowWork:
-            if !state.companionSlots.contains(.flow) {
-                handle(action: .toggleSlot(.flow))
-            } else if let idx = state.companionSlots.firstIndex(of: .flow) {
-                state.activeFullscreenSlotIndex = idx
-            }
-            state.flowDisplayMode = .work
+            ensureFlowOpenInWorkMode()
             state.activeWorkDetailId = nil
             state.markDirty()
 
         case .openWorkItem(let wid):
-            if !state.companionSlots.contains(.flow) {
-                handle(action: .toggleSlot(.flow))
-            } else if let idx = state.companionSlots.firstIndex(of: .flow) {
-                state.activeFullscreenSlotIndex = idx
-            }
+            ensureFlowOpenInWorkMode()
             openWorkDetail(workId: wid)
 
         case .peekWorkItemProof(let wid):
             if let snap = state.effectiveFlowSnapshot,
                let item = state.findWorkItem(id: wid, in: snap),
                let proof = Self.primaryProofRef(for: item) {
-                if !state.companionSlots.contains(.flow) {
-                    handle(action: .toggleSlot(.flow))
-                }
-                state.flowDisplayMode = .work
+                ensureFlowOpenInWorkMode()
                 handle(action: .workSurfaceAction(.peekWorkProof(workId: wid, proof: proof)))
             }
 
@@ -5116,26 +5152,29 @@ public final class WorkspaceController {
             handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: wid, createWorktree: true)))
 
         case .toggleWorkItemDone(let wid, let markDone, let rev):
-            if !state.companionSlots.contains(.flow) {
-                handle(action: .toggleSlot(.flow))
-            }
-            state.flowDisplayMode = .work
+            ensureFlowOpenInWorkMode()
             handle(action: .workSurfaceAction(markDone ? .markWorkDone(workId: wid, expectedRevision: rev) : .reopenWorkItem(workId: wid, expectedRevision: rev)))
 
         case .toggleWorkItemSnooze(let wid, let snooze, let rev):
-            if !state.companionSlots.contains(.flow) {
-                handle(action: .toggleSlot(.flow))
-            }
-            state.flowDisplayMode = .work
+            ensureFlowOpenInWorkMode()
             handle(action: .workSurfaceAction(snooze ? .snoozeWorkItem(workId: wid, expectedRevision: rev, durationMs: 900_000) : .unsnoozeWorkItem(workId: wid, expectedRevision: rev)))
 
         case .archiveWorkItemFromPalette(let wid, let rev):
-            if !state.companionSlots.contains(.flow) {
-                handle(action: .toggleSlot(.flow))
-            }
-            state.flowDisplayMode = .work
+            ensureFlowOpenInWorkMode()
             handle(action: .workSurfaceAction(.archiveWorkItem(workId: wid, expectedRevision: rev)))
         }
+    }
+
+    /// Ensures the `.flow` slot is open, focused as the active fullscreen slot when in Fullscreen Sky,
+    /// and switched to `.work` so Work rows and floating Undo toasts are always visible.
+    private func ensureFlowOpenInWorkMode() {
+        if !state.companionSlots.contains(.flow) {
+            handle(action: .toggleSlot(.flow))
+        }
+        if let idx = state.companionSlots.firstIndex(of: .flow) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        state.flowDisplayMode = .work
     }
 
     private func openWorkspaceFileImpl(path: String, jumpToLine: Int?) {

@@ -1470,4 +1470,166 @@ describe('0ms optimistic Work mutations, rollback on 409/error, and 1-click Undo
     expect(workStore.get().optimisticOverrides).toEqual({});
     expect(workStore.get().undoToast).toBeNull();
   });
+
+  it('Codex Astra #2 & #3: in-flight Undo clears all overrides on forward 409 AND holds busyByWorkId while queued Undo runs', async () => {
+    installPairingKey();
+    const item = makeWork({ id: 'w-inflight', status: 'active', derivedState: 'active', revision: 2 });
+
+    // Part A (#2): Undo while forward PATCH is in-flight, then forward fails with 409 -> MUST clear ALL overrides & cancel queued Undo!
+    let resolveForward409!: (r: Response) => void;
+    let patchCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        if (method === 'PATCH') {
+          patchCount += 1;
+          return new Promise<Response>((resolve) => {
+            resolveForward409 = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFlowSnap([item])), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }),
+    );
+
+    const p409 = updateWorkItem('w-inflight', { status: 'done', expectedRevision: 2, operationId: 'op-f409' }, { item });
+    // Trigger Undo while forward is still in-flight (creates a new optimistic override seq!)
+    await undoLastWorkMutation();
+    expect(workStore.get().optimisticOverrides['w-inflight']).toBeDefined();
+
+    resolveForward409(
+      new Response(JSON.stringify({ error: 'Work item revision conflict' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await expect(p409).rejects.toThrow();
+    expect(workStore.get().optimisticOverrides['w-inflight']).toBeUndefined();
+    expect(workStore.get().undoToast).toBeNull();
+    expect(patchCount).toBe(1);
+
+    // Part B (#3): Queued Undo after forward succeeds MUST keep busyByWorkId[workId] === true until Undo settles!
+    let resolveForwardOk!: (r: Response) => void;
+    let resolveUndoOk!: (r: Response) => void;
+    let callIdx = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        if (method === 'PATCH') {
+          callIdx += 1;
+          if (callIdx === 1) {
+            return new Promise<Response>((resolve) => {
+              resolveForwardOk = resolve;
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveUndoOk = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(makeFlowSnap([item])), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }),
+    );
+
+    const pForward = updateWorkItem('w-inflight', { status: 'done', expectedRevision: 2, operationId: 'op-fok' }, { item });
+    await undoLastWorkMutation();
+    resolveForwardOk(
+      new Response(JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-inflight', status: 'done', revision: 3 }) }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await pForward;
+
+    // Forward settled & queued Undo is now in-flight -> busyByWorkId MUST STILL BE TRUE!
+    expect(workStore.get().busyByWorkId['w-inflight']).toBe(true);
+
+    resolveUndoOk(
+      new Response(JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-inflight', status: 'active', revision: 4 }) }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(workStore.get().busyByWorkId['w-inflight']).toBeUndefined();
+  });
+
+  it('Codex Astra #4, #5, #6, #7, #8: Archive preserves snooze, Reopen omits lossy Undo, Archive promotes children, H guards busy, unlisted unarchive errors visible', async () => {
+    installPairingKey();
+
+    // #7: Optimistic Archive promotes non-archived unfinished children to top-level visibility
+    const openChild = makeWork({ id: 'w-sub-open', parentId: 'w-par', status: 'active', derivedState: 'active', revision: 1 });
+    const parent = makeWork({ id: 'w-par', status: 'active', derivedState: 'active', revision: 2, subItems: [openChild] });
+    const promoted = applyOptimisticWorkOverrides([parent], {
+      'w-par': { archived: true, baseRevision: 2, seq: 1 },
+    });
+    expect(promoted.map((w) => w.id)).toEqual(['w-sub-open']);
+
+    // #6: Reopening an item with shippedAt/shippedBy provenance applies optimistic state WITHOUT showing a lossy Undo toast
+    const shippedItem = makeWork({
+      id: 'w-shipped',
+      status: 'done',
+      derivedState: 'done',
+      revision: 5,
+      shippedAt: 1_760_000_000_000,
+      shippedBy: 'human_land',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'PATCH') {
+          return new Response(JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-shipped', status: 'active', revision: 6 }) }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(makeFlowSnap([])), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }),
+    );
+    await updateWorkItem('w-shipped', { status: 'active', expectedRevision: 5, operationId: 'op-reopen-shipped' }, { item: shippedItem });
+    expect(workStore.get().undoToast).toBeNull();
+
+    // #5: Archiving a snoozed item and undoing Archive restores BOTH `archive: false` AND `snooze.durationMs`
+    const futureSnooze = Date.now() + 900_000;
+    const snoozedItem = makeWork({ id: 'w-snoozed', status: 'active', derivedState: 'active', snoozedUntil: futureSnooze, revision: 4 });
+    const patchBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'PATCH') {
+          patchBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+          return new Response(JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-snoozed', revision: 6 }) }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (init?.method === 'POST') {
+          return new Response(JSON.stringify({ workItem: makeRawWorkItem({ id: 'w-snoozed', revision: 5 }) }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(makeFlowSnap([])), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }),
+    );
+    await archiveWorkItem('w-snoozed', 4, 'op-arch-sn', { item: snoozedItem });
+    await undoLastWorkMutation();
+    expect(patchBodies[0]?.archive).toBe(false);
+    expect((patchBodies[0]?.snooze as { durationMs?: number })?.durationMs).toBeGreaterThan(60_000);
+
+    // #4 & #8: Static guardrails in WorkSurface.tsx (H guards busyByWorkId, listError surfaces unlisted unarchive failures)
+    const workSurfaceTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/WorkSurface.tsx', import.meta.url)), 'utf8');
+    expect(workSurfaceTsx).toContain('workStore.get().busyByWorkId[curItem.id]');
+    expect(workSurfaceTsx).toContain('!findWorkItemById(sourceWorkItems(), st.error.workId)');
+  });
 });

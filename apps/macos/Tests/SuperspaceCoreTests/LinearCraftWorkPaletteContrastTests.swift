@@ -398,7 +398,7 @@ final class LinearCraftWorkPaletteContrastTests: XCTestCase {
         state.optimisticWorkOverridesById["w-x"] = WorkspaceState.OptimisticWorkOverride(status: "done", derivedState: "done", baseRevision: 1, seq: 99)
         state.activeWorkUndoToast = WorkspaceState.WorkUndoToast(
             id: 99, workId: "w-x", title: "X", label: "Marked done",
-            kind: .archive, baseRevision: 1, expiresAt: state.elapsedTime + 5.0
+            kind: .archive(previousSnoozedUntil: nil), baseRevision: 1, expiresAt: state.elapsedTime + 5.0
         )
         state.resetWorkStateForHostSwitch()
         XCTAssertTrue(state.optimisticWorkOverridesById.isEmpty)
@@ -435,7 +435,8 @@ final class LinearCraftWorkPaletteContrastTests: XCTestCase {
         XCTAssertEqual(readyRow.category, "Work")
         XCTAssertTrue(palette.supportsActionPanel(for: readyRow))
 
-        // 3. Stage-2 Action Panel for item WITH proof (w-wait-001)
+        // 3. Stage-2 Action Panel for item WITH proof & claimed session (w-wait-001)
+        // Must include Peek Proof and OMIT Start Goal in Worktree because sessionId is already claimed (#9).
         palette.updateQuery("Approve production migration", state: state)
         XCTAssertEqual(palette.selectedItem()?.action, .openWorkItem("w-wait-001"))
         XCTAssertTrue(palette.enterActionPanel())
@@ -443,7 +444,7 @@ final class LinearCraftWorkPaletteContrastTests: XCTestCase {
         let waitSubTitles = palette.filteredSubActions.map(\.title)
         XCTAssertTrue(waitSubTitles.contains("Open Detail"))
         XCTAssertTrue(waitSubTitles.contains("Peek Proof"))
-        XCTAssertTrue(waitSubTitles.contains("Start Goal in Worktree"))
+        XCTAssertFalse(waitSubTitles.contains("Start Goal in Worktree"), "Claimed work items with sessionId/delegateThread must not offer worktree Goal launch")
         XCTAssertTrue(waitSubTitles.contains("Mark Done"))
         XCTAssertTrue(waitSubTitles.contains("Snooze"))
         XCTAssertTrue(waitSubTitles.contains("Archive"))
@@ -575,5 +576,191 @@ final class LinearCraftWorkPaletteContrastTests: XCTestCase {
         let legacyDecoded = try JSONDecoder().decode(AppPreferences.self, from: Data("{\"lightMode\":true}".utf8))
         XCTAssertEqual(legacyDecoded.paletteContrast, .standard)
         XCTAssertEqual(legacyDecoded.lightMode, true)
+    }
+
+    // MARK: - Blind Codex Astra Audit Regressions (#1, #2, #5, #6, #7, #9, #10, #11, #12)
+
+    func testCodexAstraRegressionsRepeatReturnStalePaletteFullscreenAndToastFade() throws {
+        let state = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.applyFlowSnapshot(makeSampleSnapshot())
+
+        // #1 (P1): Key-repeat Return MUST NOT trigger CommandPalette selection or auto-submit GoalLauncherSheet!
+        controller.commandPalette.open(state: state)
+        controller.commandPalette.updateQuery("Draft onboarding polish", state: state)
+        let repeatReturn = KeyEvent(keyCode: 36, characters: "\r", charactersIgnoringModifiers: "\r", isRepeat: true)
+        let palRepeatRes = KeyEventRouter.route(event: repeatReturn, controller: controller, scene: nil)
+        XCTAssertEqual(palRepeatRes, .handled(resetCaret: false), "Held repeat Return in CommandPalette must not execute selection")
+        XCTAssertTrue(controller.commandPalette.isOpen)
+
+        controller.commandPalette.close()
+        controller.handle(action: .workSurfaceAction(.openGoalLauncherForWork(workId: "w-pend-003", createWorktree: true)))
+        XCTAssertTrue(state.goalLauncherSheet.isOpen)
+        let goalRepeatRes = KeyEventRouter.route(event: repeatReturn, controller: controller, scene: nil)
+        XCTAssertEqual(goalRepeatRes, .handled(resetCaret: false), "Held repeat Return in GoalLauncherSheet must not auto-submit")
+        let freshReturn = KeyEvent(keyCode: 36, characters: "\r", charactersIgnoringModifiers: "\r", isRepeat: false)
+        let goalFreshRes = KeyEventRouter.route(event: freshReturn, controller: controller, scene: nil)
+        XCTAssertEqual(goalFreshRes, .submitGoalLauncherSheet)
+        controller.dismissActiveOverlay()
+
+        // #6 (P2): Reopening a completed item with shippedAt/shippedBy provenance applies 0ms optimistic state WITHOUT a lossy Undo toast
+        let shippedDone = FlowWorkItemModel(
+            id: "w-shipped-1",
+            projectName: "superspace",
+            title: "Shipped via PR",
+            status: "done",
+            derivedState: "done",
+            revision: 9,
+            shippedAt: 1_760_000_000_000,
+            shippedBy: "human_land"
+        )
+        let openChild = FlowWorkItemModel(
+            id: "w-child-open",
+            projectName: "superspace",
+            parentId: "w-parent-arch",
+            title: "Unfinished child task",
+            status: "active",
+            derivedState: "active",
+            revision: 2
+        )
+        let parentWithChild = FlowWorkItemModel(
+            id: "w-parent-arch",
+            projectName: "superspace",
+            title: "Parent task",
+            status: "active",
+            derivedState: "active",
+            revision: 4,
+            subItems: [openChild]
+        )
+        state.workShowDone = true
+        state.applyFlowSnapshot(FlowSnapshotModel(generatedAt: 50_000, workItems: [shippedDone, parentWithChild]))
+
+        controller.handle(action: .workSurfaceAction(.reopenWorkItem(workId: "w-shipped-1", expectedRevision: 9)))
+        XCTAssertEqual(state.optimisticWorkOverridesById["w-shipped-1"]?.status, "active")
+        XCTAssertNil(state.activeWorkUndoToast, "Reopening an item with shippedAt/shippedBy provenance must NOT offer lossy Undo toast")
+
+        // #7 (P2): Optimistically archiving a parent promotes its non-archived unfinished children to top-level visibility
+        state.elapsedTime += 2.0
+        controller.handle(action: .workSurfaceAction(.archiveWorkItem(workId: "w-parent-arch", expectedRevision: 4)))
+        let effItems = state.effectiveWorkItems(in: state.effectiveFlowSnapshot!)
+        XCTAssertFalse(effItems.contains(where: { $0.id == "w-parent-arch" }))
+        XCTAssertTrue(effItems.contains(where: { $0.id == "w-child-open" }), "Unfinished child must be promoted when parent is optimistically archived")
+
+        // #10 (P2): Stale palette openWorkItem for a gone workId must NOT wedge activeWorkDetailId or J/K navigation
+        controller.executePaletteCommand(.openWorkItem("w-nonexistent-stale"))
+        XCTAssertNil(state.activeWorkDetailId, "Stale workId must not leave activeWorkDetailId wedged")
+        XCTAssertTrue(controller.handleFlowKeyCommand(.nextItem))
+
+        // #11 (P2): Fullscreen palette Work action activates `.flow`'s fullscreen slot index so Work & toast stay visible
+        state.companionSlots = [.diffs, .flow]
+        state.activeFullscreenSlotIndex = 0 // Currently viewing `.diffs` in Fullscreen Sky
+        state.setFullscreen(true, immediate: true)
+        controller.executePaletteCommand(.toggleWorkItemSnooze(workId: "w-child-open", snooze: true, expectedRevision: 2))
+        XCTAssertEqual(state.activeFullscreenSlotIndex, 1, "Palette Work action must switch activeFullscreenSlotIndex to .flow")
+        XCTAssertEqual(state.flowDisplayMode, .work)
+
+        // #12 (P2): Decaying toast spring (`position <= 0.005`) must NOT flash back to full opacity during dismissal!
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        state.workUndoToastSpring.snap(to: 0.004)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 780, height: 640),
+            isFullscreenSlot: true,
+            expClamped: 1.0,
+            alpha: 1.0
+        )
+        XCTAssertFalse(
+            ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.undoWorkMutation) }),
+            "Toast at spring position 0.004 must stay faded out (never flash back to opacity 1.0)"
+        )
+    }
+
+    func testCodexAstraRegressionsInFlightUndo409CleanupAndArchiveSnoozePreservation() throws {
+        let server = try LoopbackHTTPStubServer()
+        defer { server.stop() }
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ss-astra-http-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let state = WorkspaceState(hostURL: baseURL, demoMode: false)
+        let client = try SuperspaceClient(baseURL: baseURL, stateDir: tmpDir.path, state: state, offlineOnly: false)
+        let controller = WorkspaceController(state: state, client: client)
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+
+        // #2 (P1): Clicking Undo while forward mutation is in-flight, followed by forward 409, MUST clear ALL overrides and cancel queued Undo!
+        let gate = DispatchSemaphore(value: 0)
+        server.setHandler { method, path, _ in
+            if method == "PATCH" && path.contains("/api/work/w-pend-003") {
+                _ = gate.wait(timeout: .now() + 2.0)
+                return (409, Data("{\"error\":\"Revision mismatch\"}".utf8))
+            }
+            return (200, Data("{\"generatedAt\":60000,\"workItems\":[]}".utf8))
+        }
+        state.applyFlowSnapshot(makeSampleSnapshot())
+        controller.handle(action: .workSurfaceAction(.markWorkDone(workId: "w-pend-003", expectedRevision: 2)))
+        XCTAssertEqual(state.activeWorkUndoToast?.forwardInFlight, true)
+
+        // User clicks Undo BEFORE forward PATCH responds -> queues pending Undo + writes reverse optimistic override
+        controller.handle(action: .workSurfaceAction(.undoWorkMutation))
+        XCTAssertFalse(state.pendingWorkUndosByToastId.isEmpty)
+        XCTAssertNotNil(state.optimisticWorkOverridesById["w-pend-003"])
+
+        // Release forward 409 response -> must cancel queued Undo AND clear the Undo's optimistic override too!
+        gate.signal()
+        let expFail = expectation(description: "in-flight undo cancelled on 409")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { expFail.fulfill() }
+        wait(for: [expFail], timeout: 2.0)
+
+        XCTAssertNil(state.optimisticWorkOverridesById["w-pend-003"], "Failed forward call must clear ALL overrides for workId, including Undo override")
+        XCTAssertTrue(state.pendingWorkUndosByToastId.isEmpty, "Failed forward call must cancel queued pending Undo")
+        XCTAssertNil(state.activeWorkUndoToast)
+
+        // #5 (P2): Archiving a snoozed work item and undoing Archive restores BOTH `archive: false` AND `snooze`!
+        state.elapsedTime += 2.0
+        let futureSnoozeMs = Date().timeIntervalSince1970 * 1000.0 + 1_200_000.0
+        let snoozedItem = FlowWorkItemModel(
+            id: "w-snoozed-arch",
+            projectName: "superspace",
+            title: "Snoozed item",
+            status: "active",
+            derivedState: "active",
+            snoozedUntil: futureSnoozeMs,
+            revision: 3
+        )
+        state.applyFlowSnapshot(FlowSnapshotModel(generatedAt: 70_000, workItems: [snoozedItem]))
+        server.setHandler { method, path, _ in
+            if method == "POST" && path.contains("/archive") {
+                return (200, Data("{\"workItem\":{\"id\":\"w-snoozed-arch\",\"title\":\"Snoozed item\",\"revision\":4}}".utf8))
+            }
+            if method == "PATCH" && path.contains("/api/work/w-snoozed-arch") {
+                return (200, Data("{\"workItem\":{\"id\":\"w-snoozed-arch\",\"title\":\"Snoozed item\",\"revision\":5}}".utf8))
+            }
+            return (200, Data("{\"generatedAt\":71000,\"workItems\":[]}".utf8))
+        }
+
+        controller.handle(action: .workSurfaceAction(.archiveWorkItem(workId: "w-snoozed-arch", expectedRevision: 3)))
+        let expArch = expectation(description: "archive snoozed item settles")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { expArch.fulfill() }
+        wait(for: [expArch], timeout: 2.0)
+
+        controller.handle(action: .workSurfaceAction(.undoWorkMutation))
+        let expUnarch = expectation(description: "unarchive restores snooze")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { expUnarch.fulfill() }
+        wait(for: [expUnarch], timeout: 2.0)
+
+        let patchReq = server.recordedRequests().first(where: { $0.method == "PATCH" && $0.path.contains("/api/work/w-snoozed-arch") })
+        XCTAssertEqual(patchReq?.body["archive"] as? Bool, false)
+        let snoozeObj = patchReq?.body["snooze"] as? [String: Any]
+        let durationMs = snoozeObj?["durationMs"] as? Int ?? 0
+        XCTAssertGreaterThan(durationMs, 60_000, "Undo Archive must restore the item's active snooze duration")
     }
 }

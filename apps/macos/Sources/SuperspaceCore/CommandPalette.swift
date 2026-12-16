@@ -401,7 +401,9 @@ public final class CommandPaletteController {
                 guard let w = workItem, !isTerminal else { return false }
                 let gs = w.goalStatus?.lowercased() ?? ""
                 let hasActiveGoal = (w.goalId?.isEmpty == false) && (gs == "active" || gs == "verifying" || gs == "paused" || gs == "needs_human")
-                return !hasActiveGoal && (w.status.lowercased() == "pending" || w.goalId == nil)
+                let hasClaimedDelegate = (w.delegateThread?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    || (w.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                return !hasActiveGoal && !hasClaimedDelegate
             }()
 
             var actions: [PaletteItem] = [

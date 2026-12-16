@@ -705,8 +705,8 @@ public enum FlowSurfaceView {
         if state.flowDisplayMode == .work,
            let toast = state.activeWorkUndoToast {
             let toastSpringT = Float(clamp01(state.workUndoToastSpring.position))
-            let toastAlpha = alpha * max(0.0, min(1.0, toastSpringT > 0.01 ? toastSpringT : 1.0))
-            if toastAlpha > 0.02 {
+            let toastAlpha = alpha * toastSpringT
+            if toastAlpha > 0.005 {
                 let pillH: Float = isCompactPhone ? 40 : 34
                 let labelFontPt: CGFloat = isCompactPhone ? 12.8 : 12.2
                 let undoLabel = "Undo"

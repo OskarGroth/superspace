@@ -130,6 +130,7 @@ export type WorkUndoKind =
     }
   | {
       type: 'archive';
+      previousSnoozedUntil: number | undefined;
     };
 
 export interface WorkUndoToast {
@@ -211,7 +212,8 @@ export function workStaleNoticeFor(state: WorkState, workId: string | null): str
 
 /**
  * Layers 0ms optimistic display overrides onto a `FlowWorkItem[]` tree without ever mutating
- * server-owned `revision`s. Optimistically archived items are hidden immediately; status and
+ * server-owned `revision`s. Optimistically archived items are hidden immediately while promoting
+ * their non-archived sub-items to top-level visibility (matching `server/flow.ts`); status and
  * snooze overlays apply recursively across top-level items and nested 1-level `subItems`.
  */
 export function applyOptimisticWorkOverrides(
@@ -221,51 +223,53 @@ export function applyOptimisticWorkOverrides(
   const keys = Object.keys(overrides);
   if (keys.length === 0) return items as FlowWorkItem[];
 
-  const mapItem = (item: FlowWorkItem): FlowWorkItem | null => {
-    const ov = overrides[item.id];
-    if (ov?.archived) return null;
+  const mapItems = (list: readonly FlowWorkItem[]): FlowWorkItem[] => {
+    const out: FlowWorkItem[] = [];
+    for (const item of list) {
+      const ov = overrides[item.id];
+      const mappedSubs = item.subItems.length > 0 ? mapItems(item.subItems) : item.subItems;
 
-    let subChanged = false;
-    const mappedSubs: FlowWorkItem[] = [];
-    for (const sub of item.subItems) {
-      const nextSub = mapItem(sub);
-      if (nextSub === null) {
-        subChanged = true;
+      if (ov?.archived) {
+        // Promote non-archived children to top-level visibility (matching `server/flow.ts` & terminal parent promotion).
+        for (const sub of mappedSubs) {
+          out.push(sub);
+        }
         continue;
       }
-      if (nextSub !== sub) subChanged = true;
-      mappedSubs.push(nextSub);
+
+      const subChanged =
+        mappedSubs.length !== item.subItems.length ||
+        mappedSubs.some((sub, idx) => sub !== item.subItems[idx]);
+
+      if (!ov && !subChanged) {
+        out.push(item);
+        continue;
+      }
+
+      const nextStatus = ov?.status ?? item.status;
+      const nextDerived = ov?.derivedState ?? item.derivedState;
+      const nextWorking =
+        nextStatus === 'done' || nextStatus === 'canceled' ? false : item.working;
+      const nextSnoozedUntil =
+        ov?.snoozedUntil !== undefined
+          ? ov.snoozedUntil > 0
+            ? ov.snoozedUntil
+            : undefined
+          : item.snoozedUntil;
+
+      out.push({
+        ...item,
+        status: nextStatus,
+        derivedState: nextDerived,
+        working: nextWorking,
+        snoozedUntil: nextSnoozedUntil,
+        subItems: subChanged ? mappedSubs : item.subItems,
+      });
     }
-
-    if (!ov && !subChanged) return item;
-
-    const nextStatus = ov?.status ?? item.status;
-    const nextDerived = ov?.derivedState ?? item.derivedState;
-    const nextWorking =
-      nextStatus === 'done' || nextStatus === 'canceled' ? false : item.working;
-    const nextSnoozedUntil =
-      ov?.snoozedUntil !== undefined
-        ? ov.snoozedUntil > 0
-          ? ov.snoozedUntil
-          : undefined
-        : item.snoozedUntil;
-
-    return {
-      ...item,
-      status: nextStatus,
-      derivedState: nextDerived,
-      working: nextWorking,
-      snoozedUntil: nextSnoozedUntil,
-      subItems: subChanged ? mappedSubs : item.subItems,
-    };
+    return out;
   };
 
-  const out: FlowWorkItem[] = [];
-  for (const item of items) {
-    const mapped = mapItem(item);
-    if (mapped) out.push(mapped);
-  }
-  return out;
+  return mapItems(items);
 }
 
 // ---- Pure Grouping, Filtering, Selection & Action Helpers ------------------------------
@@ -890,11 +894,14 @@ let workHostGeneration = 0;
 let fetchWorkSeq = 0;
 let optimisticOverrideSeq = 0;
 let workUndoToastSeq = 0;
+let busyTokenSeq = 0;
+const busyTokenByWorkId = new Map<string, number>();
 const pendingWorkUndosByToastId = new Map<number, WorkUndoToast>();
 
 export function invalidateWorkHostContext(): void {
   workHostGeneration += 1;
   fetchWorkSeq += 1;
+  busyTokenByWorkId.clear();
   pendingWorkUndosByToastId.clear();
   workStore.set(initialWorkState());
 }
@@ -992,11 +999,23 @@ function clearMessagesForWork(workId: string | null): void {
   });
 }
 
-function setWorkBusy(workId: string, busy: boolean): void {
+function acquireWorkBusy(workId: string): number {
+  const token = ++busyTokenSeq;
+  busyTokenByWorkId.set(workId, token);
   workStore.update((cur) => {
+    if (cur.busyByWorkId[workId]) return cur;
+    return { ...cur, busyByWorkId: { ...cur.busyByWorkId, [workId]: true } };
+  });
+  return token;
+}
+
+function releaseWorkBusy(workId: string, token: number): void {
+  if (busyTokenByWorkId.get(workId) !== token) return;
+  busyTokenByWorkId.delete(workId);
+  workStore.update((cur) => {
+    if (!cur.busyByWorkId[workId]) return cur;
     const next = { ...cur.busyByWorkId };
-    if (busy) next[workId] = true;
-    else delete next[workId];
+    delete next[workId];
     return { ...cur, busyByWorkId: next };
   });
 }
@@ -1050,13 +1069,21 @@ export function dismissWorkUndoToast(toastId?: number): void {
   });
 }
 
-function rollbackOptimisticMutation(workId: string, seq: number | null, toastId: number | null): void {
-  if (seq !== null) {
-    clearOptimisticOverride(workId, seq);
-  }
+function rollbackOptimisticMutation(workId: string, toastId: number | null): void {
+  // Unconditionally clear ALL optimistic overrides for `workId` and cancel any queued Undo
+  // targeting this toast or workId so a failed forward call can never leave a stale Undo override stuck!
+  clearOptimisticOverride(workId);
   if (toastId !== null) {
     pendingWorkUndosByToastId.delete(toastId);
-    dismissWorkUndoToast(toastId);
+  }
+  for (const [tid, pending] of pendingWorkUndosByToastId.entries()) {
+    if (pending.workId === workId) {
+      pendingWorkUndosByToastId.delete(tid);
+    }
+  }
+  const activeToast = workStore.get().undoToast;
+  if (activeToast && (activeToast.id === toastId || activeToast.workId === workId)) {
+    dismissWorkUndoToast(activeToast.id);
   }
 }
 
@@ -1196,6 +1223,11 @@ function defaultSnoozeDurationMs(snooze: UpdateWorkItemPatch['snooze']): number 
   return 15 * 60 * 1000;
 }
 
+function hasLossyReopenProvenance(item?: FlowWorkItem): boolean {
+  if (!item) return false;
+  return item.shippedAt !== undefined || Boolean(item.shippedBy?.trim());
+}
+
 async function dispatchReverseUndoPatch(
   toast: WorkUndoToast,
   expectedRevision: number,
@@ -1229,9 +1261,19 @@ async function dispatchReverseUndoPatch(
     );
     return;
   }
+  const now = Date.now();
+  const restoredSnoozeMs =
+    kind.previousSnoozedUntil !== undefined && kind.previousSnoozedUntil > now
+      ? Math.max(60_000, Math.round(kind.previousSnoozedUntil - now))
+      : null;
   await updateWorkItem(
     workId,
-    { archive: false, expectedRevision, operationId: opId },
+    {
+      archive: false,
+      ...(restoredSnoozeMs !== null ? { snooze: { durationMs: restoredSnoozeMs } } : {}),
+      expectedRevision,
+      operationId: opId,
+    },
     { skipUndoToast: true },
   );
 }
@@ -1246,10 +1288,12 @@ export async function undoLastWorkMutation(): Promise<void> {
 
   // Immediately revert the optimistic overlay at 0ms.
   if (toast.kind.type === 'status') {
+    const prevStatus = toast.kind.previousStatus;
+    const prevDerived = toast.kind.previousDerivedState;
     setOptimisticOverride(toast.workId, toast.settledRevision ?? toast.baseRevision, (ov) => ({
       ...ov,
-      status: toast.kind.type === 'status' ? toast.kind.previousStatus : ov.status,
-      derivedState: toast.kind.type === 'status' ? toast.kind.previousDerivedState : ov.derivedState,
+      status: prevStatus,
+      derivedState: prevDerived,
     }));
   } else if (toast.kind.type === 'snooze') {
     const prevSnooze = toast.kind.previousSnoozedUntil ?? 0;
@@ -1258,7 +1302,16 @@ export async function undoLastWorkMutation(): Promise<void> {
       snoozedUntil: prevSnooze,
     }));
   } else {
-    clearOptimisticOverride(toast.workId);
+    const prevSnooze = toast.kind.previousSnoozedUntil;
+    if (prevSnooze !== undefined && prevSnooze > Date.now()) {
+      setOptimisticOverride(toast.workId, toast.settledRevision ?? toast.baseRevision, (ov) => ({
+        ...ov,
+        archived: false,
+        snoozedUntil: prevSnooze,
+      }));
+    } else {
+      clearOptimisticOverride(toast.workId);
+    }
   }
 
   if (toast.forwardInFlight) {
@@ -1291,7 +1344,9 @@ export async function updateWorkItem(
       status: nextStatus,
       derivedState: nextStatus,
     }));
-    if (!opts?.skipUndoToast) {
+    const isLossyReopen =
+      nextStatus !== 'done' && nextStatus !== 'canceled' && hasLossyReopenProvenance(opts?.item);
+    if (!opts?.skipUndoToast && !isLossyReopen) {
       const prevStatus = opts?.item?.status ?? (nextStatus === 'done' ? 'active' : 'done');
       const prevDerived = opts?.item?.derivedState ?? prevStatus;
       toastId = showWorkUndoToast({
@@ -1302,6 +1357,16 @@ export async function updateWorkItem(
         forwardInFlight: true,
       });
     }
+  } else if (patch.archive !== undefined) {
+    const restoredSnooze =
+      patch.snooze !== undefined && patch.snooze !== false && patch.snooze !== null
+        ? Date.now() + defaultSnoozeDurationMs(patch.snooze)
+        : undefined;
+    overrideSeq = setOptimisticOverride(workId, baseRevision, (ov) => ({
+      ...ov,
+      archived: patch.archive === true,
+      ...(restoredSnooze !== undefined ? { snoozedUntil: restoredSnooze } : {}),
+    }));
   } else if (patch.snooze !== undefined) {
     const isUnsnooze = patch.snooze === false || patch.snooze === null;
     const snoozeUntil = isUnsnooze ? 0 : Date.now() + defaultSnoozeDurationMs(patch.snooze);
@@ -1318,14 +1383,9 @@ export async function updateWorkItem(
         forwardInFlight: true,
       });
     }
-  } else if (patch.archive !== undefined) {
-    overrideSeq = setOptimisticOverride(workId, baseRevision, (ov) => ({
-      ...ov,
-      archived: patch.archive === true,
-    }));
   }
 
-  setWorkBusy(workId, true);
+  const busyToken = acquireWorkBusy(workId);
   clearMessagesForWork(workId);
   try {
     const res = await patchWorkItem(workId, { ...patch, operationId });
@@ -1335,7 +1395,8 @@ export async function updateWorkItem(
       const queuedUndo = toastId !== null ? pendingWorkUndosByToastId.get(toastId) : undefined;
       if (queuedUndo && toastId !== null) {
         pendingWorkUndosByToastId.delete(toastId);
-        setWorkBusy(workId, false);
+        // Start reverse PATCH synchronously BEFORE `finally` runs so the reverse call acquires its own
+        // busy token and `releaseWorkBusy(workId, busyToken)` never clears busy while Undo is in flight!
         void dispatchReverseUndoPatch(queuedUndo, settledRev, gen).catch(() => {});
         return res;
       }
@@ -1355,11 +1416,11 @@ export async function updateWorkItem(
     return res;
   } catch (err) {
     if (gen === workHostGeneration) {
-      rollbackOptimisticMutation(workId, overrideSeq, toastId);
+      rollbackOptimisticMutation(workId, toastId);
     }
     return handleWorkMutationError(err, gen, workId);
   } finally {
-    if (gen === workHostGeneration) setWorkBusy(workId, false);
+    if (gen === workHostGeneration) releaseWorkBusy(workId, busyToken);
   }
 }
 
@@ -1371,7 +1432,7 @@ export async function promoteSessionToWork(
 ): Promise<WorkItemMutationResponse> {
   const gen = workHostGeneration;
   const operationId = opts.operationId ?? makeWorkOperationId('work-promote');
-  setWorkBusy(sessionId, true);
+  const busyToken = acquireWorkBusy(sessionId);
   clearMessagesForWork(null);
   try {
     const res = await postPromoteSessionToWork(sessionId, {
@@ -1387,7 +1448,7 @@ export async function promoteSessionToWork(
   } catch (err) {
     return handleWorkMutationError(err, gen, null);
   } finally {
-    if (gen === workHostGeneration) setWorkBusy(sessionId, false);
+    if (gen === workHostGeneration) releaseWorkBusy(sessionId, busyToken);
   }
 }
 
@@ -1399,7 +1460,7 @@ export async function launchGoalOnWorkItem(
   const gen = workHostGeneration;
   const clientId = req.clientId ?? makeWorkOperationId('work-goal');
   const effectivePermissionMode = req.permissionMode ?? getHydratedDefaultPermissionMode();
-  setWorkBusy(workId, true);
+  const busyToken = acquireWorkBusy(workId);
   clearMessagesForWork(workId);
   try {
     const res = await postWorkItemGoal(workId, {
@@ -1412,7 +1473,7 @@ export async function launchGoalOnWorkItem(
   } catch (err) {
     return handleWorkMutationError(err, gen, workId);
   } finally {
-    if (gen === workHostGeneration) setWorkBusy(workId, false);
+    if (gen === workHostGeneration) releaseWorkBusy(workId, busyToken);
   }
 }
 
@@ -1436,13 +1497,13 @@ export async function archiveWorkItem(
     : showWorkUndoToast({
         workId,
         label: opts?.label ?? 'Archived',
-        kind: { type: 'archive' },
+        kind: { type: 'archive', previousSnoozedUntil: opts?.item?.snoozedUntil },
         baseRevision,
         forwardInFlight: true,
       });
 
   workStore.update((cur) => (cur.openWorkId === workId ? { ...cur, openWorkId: null } : cur));
-  setWorkBusy(workId, true);
+  const busyToken = acquireWorkBusy(workId);
   clearMessagesForWork(workId);
   try {
     const res = await postArchiveWorkItem(workId, {
@@ -1455,7 +1516,7 @@ export async function archiveWorkItem(
       const queuedUndo = toastId !== null ? pendingWorkUndosByToastId.get(toastId) : undefined;
       if (queuedUndo && toastId !== null) {
         pendingWorkUndosByToastId.delete(toastId);
-        setWorkBusy(workId, false);
+        // Start unarchive synchronously BEFORE `finally` so busy token stays held while Undo runs!
         void dispatchReverseUndoPatch(queuedUndo, settledRev, gen).catch(() => {});
         return res;
       }
@@ -1473,10 +1534,10 @@ export async function archiveWorkItem(
     return res;
   } catch (err) {
     if (gen === workHostGeneration) {
-      rollbackOptimisticMutation(workId, overrideSeq, toastId);
+      rollbackOptimisticMutation(workId, toastId);
     }
     return handleWorkMutationError(err, gen, workId);
   } finally {
-    if (gen === workHostGeneration) setWorkBusy(workId, false);
+    if (gen === workHostGeneration) releaseWorkBusy(workId, busyToken);
   }
 }

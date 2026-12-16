@@ -3210,7 +3210,7 @@ public final class WorkspaceState: @unchecked Sendable {
         public enum Kind: Equatable, Sendable {
             case status(previousStatus: String, previousDerivedState: String, appliedStatus: String)
             case snooze(previousSnoozedUntil: Double?, appliedDurationMs: Int?)
-            case archive
+            case archive(previousSnoozedUntil: Double?)
         }
 
         public let id: UInt64
@@ -6837,10 +6837,14 @@ public final class WorkspaceState: @unchecked Sendable {
         var out: [FlowWorkItemModel] = []
         out.reserveCapacity(items.count)
         for item in items {
+            let mappedSubs = item.subItems.isEmpty ? item.subItems : applyingOptimisticOverrides(to: item.subItems)
             if let ov = optimisticWorkOverridesById[item.id], ov.archived {
+                // Promote non-archived children to top-level visibility (matching `server/flow.ts` & terminal parent promotion).
+                for sub in mappedSubs where !Self.isTerminalWorkItem(sub) || workShowDone {
+                    out.append(sub)
+                }
                 continue
             }
-            let mappedSubs = item.subItems.isEmpty ? item.subItems : applyingOptimisticOverrides(to: item.subItems)
             if let ov = optimisticWorkOverridesById[item.id] {
                 let nextStatus = ov.status ?? item.status
                 let nextDerived = ov.derivedState ?? item.derivedState

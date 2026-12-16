@@ -352,6 +352,9 @@ public enum KeyEventRouter {
             // Return on a push button presses that button.
             if (event.keyCode == keySpace || event.keyCode == keyReturn || event.keyCode == keyKeypadEnter) && event.noMeaningfulMods {
                 let isReturn = (event.keyCode == keyReturn || event.keyCode == keyKeypadEnter)
+                if isReturn && event.isRepeat && (activeScope == .commandPalette || activeScope == .goalLauncher) {
+                    return .handled(resetCaret: false)
+                }
                 if isReturn && (activeScope == .newSession || activeScope == .pairHost || activeScope == .goalLauncher) {
                     let items = KeyboardFocusNavigator.focusableItems(in: scene, state: state, commandPalette: palette)
                     if let focusedItem = items.first(where: { $0.target == .control(focusedKey) }) {
@@ -567,6 +570,9 @@ public enum KeyEventRouter {
                         state.markDirty()
                         return .handled(resetCaret: true)
                     }
+                    if event.isRepeat {
+                        return .handled(resetCaret: false)
+                    }
                     return .submitGoalLauncherSheet
                 }
             }
@@ -617,6 +623,9 @@ public enum KeyEventRouter {
                     return .handled(resetCaret: false)
                 }
                 if event.keyCode == keyReturn || event.keyCode == keyKeypadEnter {
+                    if event.isRepeat {
+                        return .handled(resetCaret: false)
+                    }
                     if let item = palette.selectedItem() {
                         return .executePaletteSelection(item.action)
                     }

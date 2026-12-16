@@ -247,8 +247,8 @@ export function WorkSurface(props: WorkSurfaceProps) {
     return findWorkItemById(sourceWorkItems(), openId);
   });
 
-  // List-view errors/notices are strictly scoped to list-level (`null`), selected visible item,
-  // or a rollback error for a recently dismissed detail item.
+  // List-view errors/notices surface list-level (`null`), selected/visible item errors,
+  // or failures targeting an unlisted item (e.g. failed unarchive after detail closed) so errors are never silent.
   const listError = createMemo<string | null>(() => {
     const st = ui();
     const listLevel = workErrorFor(st, null);
@@ -258,8 +258,10 @@ export function WorkSurface(props: WorkSurfaceProps) {
       const selErr = workErrorFor(st, sel);
       if (selErr) return selErr;
     }
-    if (st.error?.workId && visibleWorkIds().includes(st.error.workId)) {
-      return st.error.message;
+    if (st.error?.workId) {
+      if (visibleWorkIds().includes(st.error.workId) || !findWorkItemById(sourceWorkItems(), st.error.workId)) {
+        return st.error.message;
+      }
     }
     return null;
   });
@@ -269,7 +271,13 @@ export function WorkSurface(props: WorkSurfaceProps) {
     const listLevel = workStaleNoticeFor(st, null);
     if (listLevel) return listLevel;
     const sel = st.selectedWorkId;
-    if (sel && visibleWorkIds().includes(sel)) return workStaleNoticeFor(st, sel);
+    if (sel && visibleWorkIds().includes(sel)) {
+      const selNotice = workStaleNoticeFor(st, sel);
+      if (selNotice) return selNotice;
+    }
+    if (st.staleNotice?.workId && !findWorkItemById(sourceWorkItems(), st.staleNotice.workId)) {
+      return st.staleNotice.message;
+    }
     return null;
   });
 
@@ -415,7 +423,14 @@ export function WorkSurface(props: WorkSurfaceProps) {
 
       if (key === 'h') {
         if (e.repeat) return;
-        if (!props.connected || curItem.status === 'done' || curItem.status === 'canceled') return;
+        if (
+          !props.connected ||
+          workStore.get().busyByWorkId[curItem.id] ||
+          curItem.status === 'done' ||
+          curItem.status === 'canceled'
+        ) {
+          return;
+        }
         e.preventDefault();
         const isCurrentlySnoozed = curItem.snoozedUntil !== undefined && curItem.snoozedUntil > props.now;
         void updateWorkItem(
