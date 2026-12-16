@@ -75,10 +75,16 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
 
     func blur() {
         commitMarkedTextIfNeeded()
+        let prev = activeTarget
         if hiddenTextView.isFirstResponder {
             hiddenTextView.resignFirstResponder()
         }
         activeTarget = .none
+        if prev == .secondary(.workQuickCapture), let state, state.workQuickCaptureFocused {
+            state.workQuickCaptureFocused = false
+            state.markDirty()
+            onDidChange?()
+        }
     }
 
     func syncFromCoreToTextView() {
@@ -164,6 +170,9 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
         guard !isSyncingFromCore, activeTarget != .none else { return true }
+        if activeTarget == .secondary(.workQuickCapture), state?.workQuickCaptureSubmitting == true {
+            return false
+        }
         // Never treat Return as submit while an IME composition (e.g. CJK / kana / accent dead-key) is active!
         if text == "\n" && textView.markedTextRange == nil {
             switch activeTarget {
@@ -178,6 +187,17 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
             }
         }
         return true
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        guard !isSyncingFromCore else { return }
+        let prev = activeTarget
+        activeTarget = .none
+        if prev == .secondary(.workQuickCapture), let state, state.workQuickCaptureFocused {
+            state.workQuickCaptureFocused = false
+            state.markDirty()
+            onDidChange?()
+        }
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -301,6 +321,9 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 let sanitized = TextEditorState.sanitizeSingleLine(text, stripNewlines: true)
                 state.workQuickCaptureEditor.setText(sanitized, selectEnd: false, recordUndo: true)
                 state.workQuickCaptureEditor.setSelection(utf16Range: lo..<hi)
+                if state.workQuickCaptureEditor.text != text {
+                    syncFromCoreToTextView()
+                }
                 if state.workQuickCaptureEditor.text != prev {
                     state.invalidateQuickCaptureOperation()
                 }

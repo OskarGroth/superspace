@@ -491,6 +491,10 @@ public final class WorkspaceController {
                   !state.workQuickCaptureSubmitting else { return }
             setFocus(.none, preserveKeyboardFocus: fromKeyboard, keepFindBarOpen: true)
             state.workQuickCaptureFocused = true
+            if state.isCompactPhoneLayout && state.flowScrollY > 24 {
+                state.flowScrollY = 0
+                state.flowScrollSpring.animate(to: 0)
+            }
             hostDelegate?.makeWorkspaceFirstResponder()
         }
         state.keyboardFocusTarget = fromKeyboard ? .secondaryTextField(id) : nil
@@ -2254,6 +2258,10 @@ public final class WorkspaceController {
 
         case .focusSlot(let idx):
             pauseFollowIfUserNavigated(reason: "focusSlot")
+            if state.workQuickCaptureFocused {
+                state.workQuickCaptureFocused = false
+                state.markDirty()
+            }
             if idx >= 0 && idx < state.companionSlots.count {
                 state.activeFullscreenSlotIndex = idx
                 state.markDirty()
@@ -3496,7 +3504,10 @@ public final class WorkspaceController {
             handleWorkSurfaceAction(workAction)
 
         case .artifactArea:
-            break
+            if state.workQuickCaptureFocused {
+                state.workQuickCaptureFocused = false
+                state.markDirty()
+            }
         }
     }
 
@@ -3875,6 +3886,37 @@ public final class WorkspaceController {
         state.flowScrollSpring.snap(to: restoredScroll)
         state.flowScrollY = restoredScroll
         state.markDirty()
+    }
+
+    /// Refreshes Flow + Work snapshot (including `/api/work?includeDone=1` when `workShowDone` is on
+    /// and any open Land-to-Branch preview) to prevent stale `revision` conflicts after foreground
+    /// return or SSE reconnect.
+    public func refreshFlowAndWorkSnapshot() {
+        guard let client else { return }
+        let shouldIncludeDone = state.workShowDone
+        let openLandWorkId: String? = state.workDetailFinishConfirmOpen ? state.workDetailFinishPreviewWorkId : nil
+        let openLandSessionId: String? = {
+            guard let wid = openLandWorkId,
+                  let snap = state.effectiveFlowSnapshot,
+                  let item = state.findWorkItem(id: wid, in: snap) else { return nil }
+            return item.sessionId
+        }()
+        let controllerBox = WeakControllerBox(self)
+        Task {
+            _ = await client.fetchFlowSnapshot()
+            if shouldIncludeDone {
+                _ = await client.fetchWorkItems(includeDone: true)
+            }
+            if let wid = openLandWorkId, let sid = openLandSessionId, !sid.isEmpty {
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller,
+                          ctrl.state.activeWorkDetailId == wid,
+                          ctrl.state.workDetailFinishConfirmOpen,
+                          !ctrl.state.workDetailLandingInFlight else { return }
+                    ctrl.requestFinishPreview(workId: wid, sessionId: sid, preserveError: true)
+                }
+            }
+        }
     }
 
     /// Computes or reuses a stable per-draft idempotency `operationId` for Quick Capture retries.
@@ -5145,6 +5187,18 @@ public final class WorkspaceController {
             }
             return
         }
+        // On iOS / remote-only shells without local Xcode/CoreSimulator/Chromium engines,
+        // never push a broken blank local preview slot — surface a calm remote status note instead.
+        if !state.supportsLocalDesktopPreviews {
+            let resolvedArtKind = proof.artifactKind ?? proof.artifactId.flatMap { state.resolvedSpaceArtifact(id: $0)?.kind }
+            if WorkDetailView.isMacOnlyLiveProof(rawKind: proof.kind.rawValue, artifactKind: resolvedArtKind, proofRef: proof) {
+                let label = proof.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                state.composerStatusNote = label.isEmpty ? "Live preview is available on Mac" : "\(label) — available on Mac"
+                state.composerStatusExpiry = state.elapsedTime + 2.8
+                state.markDirty()
+                return
+            }
+        }
         // Save Work list selection & scroll position on initial entry into Space Peek so Esc restores both cleanly.
         if state.companionSlots.contains(.flow),
            state.flowDisplayMode == .work,
@@ -5716,6 +5770,22 @@ public final class WorkspaceController {
                 artifactId: proof.artifactId,
                 artifactKind: proof.artifactKind,
                 port: proof.port
+            )
+        case "swiftui":
+            return FlowProofRefModel(
+                kind: .swiftui,
+                label: proof.label.isEmpty ? "SwiftUI preview" : proof.label,
+                sessionId: sid,
+                artifactId: proof.artifactId,
+                artifactKind: proof.artifactKind ?? "swiftui"
+            )
+        case "simulator":
+            return FlowProofRefModel(
+                kind: .simulator,
+                label: proof.label.isEmpty ? "Simulator" : proof.label,
+                sessionId: sid,
+                artifactId: proof.artifactId,
+                artifactKind: proof.artifactKind
             )
         default:
             return nil

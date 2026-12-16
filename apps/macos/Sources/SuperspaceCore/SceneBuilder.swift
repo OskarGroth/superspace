@@ -232,9 +232,10 @@ public enum SceneBuilder {
         var displaySlotRectsPt: [CGRect] = []
         displaySlotRectsPt.reserveCapacity(displayCount)
         let fullWindowRect = CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(H))
+        let isCompactQuickCaptureEditing = isCompactPhone && compactActiveSlotKind == .flow && state.workQuickCaptureFocused
         let compactSlotBottomClearance: Float = (compactActiveSlotKind == .settings)
             ? (14 + safeBottomPt)
-            : (composerH + bottomLiftPt + 18)
+            : (isCompactQuickCaptureEditing ? (12 + bottomLiftPt) : (composerH + bottomLiftPt + 18))
         let compactStageSlotRect = CGRect(
             x: CGFloat(safeLeftPt),
             y: CGFloat(compactStageTopPt),
@@ -793,7 +794,7 @@ public enum SceneBuilder {
 
         // 5. Top Chrome, Stage Bar, Port/Shader Pills, Search Bar, Morphing Sky Capsule & HUD (`.skyTop`)
         let drawerT: Float = isCompactPhone ? Float(clamp01(state.compactDrawerSpring.position)) : 0.0
-        let hideCompactSettingsCapsule = isCompactPhone ? (compactActiveSlotKind == .settings || drawerT > 0.25) : isSettingsSolePosture
+        let hideCompactSettingsCapsule = isCompactPhone ? (compactActiveSlotKind == .settings || isCompactQuickCaptureEditing || drawerT > 0.25) : isSettingsSolePosture
         let composerOut: SkyOverlayView.ComposerRenderOutput
         if voiceWorkspaceReveal > 0.02 {
             composerOut = SkyOverlayView.renderTopChromeAndCapsule(

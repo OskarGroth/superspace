@@ -55,12 +55,13 @@ private final class WeakIOSDisplayLinkProxy: NSObject {
     }
 }
 
-/// Parsed launch configuration supporting Simulator QA flags (`--demo-host`, `--demo-token`, `--light-mode`, `--surface`).
+/// Parsed launch configuration supporting Simulator QA flags (`--demo-host`, `--demo-token`, `--light-mode`, `--surface`, `--work-id`).
 struct IOSLaunchOptions {
     var demoHostURL: URL?
     var demoToken: String?
     var forceLightMode: Bool = false
     var initialSurface: String?
+    var initialWorkId: String?
 
     static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> IOSLaunchOptions {
         var opts = IOSLaunchOptions()
@@ -83,6 +84,11 @@ struct IOSLaunchOptions {
             case "--surface":
                 if i + 1 < arguments.count {
                     opts.initialSurface = arguments[i + 1].lowercased()
+                    i += 1
+                }
+            case "--work-id":
+                if i + 1 < arguments.count {
+                    opts.initialWorkId = arguments[i + 1]
                     i += 1
                 }
             default:
@@ -136,8 +142,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     private var momentumVelocityY: Double = 0
     private var lastPanTranslationY: CGFloat = 0
 
-    // Interactive left-edge drawer swipe state
+    // Interactive left-edge drawer / WorkDetail unwind swipe state
     private var edgeDrawerDragActive = false
+    private var edgeBackSwipeActive = false
+    private var lastForegroundRefreshWallTime: CFAbsoluteTime = 0
 
     private let impactLight = UIImpactFeedbackGenerator(style: .light)
     private let impactMedium = UIImpactFeedbackGenerator(style: .medium)
@@ -164,6 +172,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
         self.state = WorkspaceState(hostURL: initialURL, demoMode: false)
         self.state.supportsQRScanner = true
+        self.state.supportsLocalDesktopPreviews = false
         self.state.presentationMode = .window
 
         // Load persisted preferences and honor Simulator QA `--light-mode` override
@@ -298,12 +307,27 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         }
     }
 
-    func resumeMetalLoop() {
+    func resumeMetalLoop(refreshData: Bool = false) {
+        let wasSuspended = isBackgroundSuspended
         isBackgroundSuspended = false
         lastFrameTimestamp = 0
         syncSafeAreaInsets()
+        if refreshData || wasSuspended {
+            refreshFlowAndWorkOnForeground()
+        }
         state.markDirty()
         requestRender()
+    }
+
+    func handleWillEnterForeground() {
+        resumeMetalLoop(refreshData: true)
+    }
+
+    private func refreshFlowAndWorkOnForeground() {
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastForegroundRefreshWallTime >= 0.5 else { return }
+        lastForegroundRefreshWallTime = now
+        controller.refreshFlowAndWorkSnapshot()
     }
 
     // MARK: - Deep-Link Pairing (`superspace://pair?...`)
@@ -390,8 +414,14 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             if let token = self.client.currentVerifiedSecret() {
                 self.keychainStore.saveCredentials(hostURL: self.client.baseURL, token: token)
             }
-            Task {
-                _ = await self.client.fetchFlowSnapshot()
+            self.controller.refreshFlowAndWorkSnapshot()
+            Task { [weak self] in
+                _ = await self?.client.fetchFlowSnapshot()
+                DispatchQueue.main.async {
+                    self?.applyInitialSurfaceIfRequested()
+                    self?.state.markDirty()
+                    self?.requestRender()
+                }
             }
             self.applyInitialSurfaceIfRequested()
             self.state.markDirty()
@@ -430,6 +460,11 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         client.start(initialPairCode: initialSecret)
         Task { [weak self] in
             _ = await self?.client.fetchFlowSnapshot()
+            DispatchQueue.main.async {
+                self?.applyInitialSurfaceIfRequested()
+                self?.state.markDirty()
+                self?.requestRender()
+            }
         }
     }
 
@@ -441,6 +476,33 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             state.setPrimarySlot(.flow)
             state.snapSpaceSlotTransitions()
             Task { _ = await client.fetchFlowSnapshot() }
+        case "work":
+            state.setPrimarySlot(.flow)
+            state.flowDisplayMode = .work
+            state.activeWorkDetailId = nil
+            state.snapSpaceSlotTransitions()
+            controller.refreshFlowAndWorkSnapshot()
+        case "work-detail", "workdetail":
+            state.setPrimarySlot(.flow)
+            state.flowDisplayMode = .work
+            state.snapSpaceSlotTransitions()
+            guard let snap = state.effectiveFlowSnapshot, !snap.workItems.isEmpty else {
+                didApplyInitialSurface = false
+                return
+            }
+            let targetId: String? = {
+                if let explicit = launchOptions.initialWorkId, !explicit.isEmpty,
+                   state.findWorkItem(id: explicit, in: snap) != nil {
+                    return explicit
+                }
+                if let verifiedReady = snap.workItems.first(where: { $0.verified == true || $0.hasUnlandedWorktree == true || !$0.proofs.isEmpty }) {
+                    return verifiedReady.id
+                }
+                return snap.workItems.first?.id
+            }()
+            if let wid = targetId {
+                controller.openWorkDetail(workId: wid)
+            }
         case "chat":
             state.companionSlots = []
             state.activeFullscreenSlotIndex = 0
@@ -697,6 +759,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
             if hit.action == .sendPrompt {
                 textInputBridge.commitMarkedTextIfNeeded()
+            } else if hit.action == .workSurfaceAction(.submitQuickCapture) {
+                textInputBridge.commitMarkedTextIfNeeded()
             } else if case .modalSheetAction(let modalAction) = hit.action {
                 switch modalAction {
                 case .submitNewSession, .submitPairCode, .submitGoalLauncher:
@@ -744,6 +808,11 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             return true
         case .settingsSurfaceAction(.focusSettingsSearch):
             return true
+        case .workSurfaceAction(.focusQuickCapture),
+             .workSurfaceAction(.toggleQuickCaptureStartGoal),
+             .workSurfaceAction(.toggleQuickCaptureWorktree),
+             .workSurfaceAction(.submitQuickCapture):
+            return true
         case .modalSheetAction(let m):
             switch m {
             case .focusNewSessionPrompt, .focusNewSessionFolderSearch, .focusPairHostURL, .focusPairCode,
@@ -766,9 +835,45 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
               !renderer.commandPalette.isOpen else {
             return
         }
-        let drawerW = CGFloat(min(320, max(264, Float(canvasView.bounds.width) * 0.84)))
         let tx = gesture.translation(in: canvasView).x
         let vx = gesture.velocity(in: canvasView).x
+
+        // Native iOS edge-swipe-back unwinds WorkDetailView -> Work list (or peeked Proof -> Flow)
+        // when the compact drawer is closed, instead of opening the Sessions drawer over Detail.
+        let canUnwindPeek = !state.compactDrawerOpen
+            && state.companionSlots.contains(.flow)
+            && state.flowPeekedSlotKind != nil
+        let canUnwindWorkDetail = !state.compactDrawerOpen
+            && state.companionSlots.contains(.flow)
+            && state.flowDisplayMode == .work
+            && state.activeWorkDetailId != nil
+
+        if edgeBackSwipeActive || (gesture.state == .began && (canUnwindPeek || canUnwindWorkDetail)) {
+            switch gesture.state {
+            case .began:
+                edgeBackSwipeActive = true
+                textInputBridge.blur()
+            case .ended:
+                edgeBackSwipeActive = false
+                if tx > 56 || vx > 320 {
+                    impactLight.impactOccurred()
+                    if canUnwindPeek {
+                        _ = controller.handleFlowKeyCommand(.escape)
+                    } else if canUnwindWorkDetail {
+                        controller.closeWorkDetail()
+                    }
+                    state.markDirty()
+                    requestRender()
+                }
+            case .cancelled, .failed:
+                edgeBackSwipeActive = false
+            default:
+                break
+            }
+            return
+        }
+
+        let drawerW = CGFloat(min(320, max(264, Float(canvasView.bounds.width) * 0.84)))
 
         switch gesture.state {
         case .began:
@@ -944,7 +1049,15 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case .openDocumentReviewFeedback, .focusDocumentReviewNote:
             textInputBridge.focus(target: .secondary(.documentReviewNote))
         case .workSurfaceAction(.focusQuickCapture):
-            textInputBridge.focus(target: .secondary(.workQuickCapture))
+            if !state.workQuickCaptureSubmitting {
+                textInputBridge.focus(target: .secondary(.workQuickCapture))
+            }
+        case .workSurfaceAction(.submitQuickCapture):
+            if !state.workQuickCaptureExceedsUTF16Limit {
+                textInputBridge.blur()
+            } else {
+                textInputBridge.syncFromCoreToTextView()
+            }
         default:
             break
         }
@@ -977,8 +1090,11 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case .settingsSearch, .findInThread, .appWindowFilter, .documentReviewNote:
             textInputBridge.blur()
         case .workQuickCapture:
+            textInputBridge.commitMarkedTextIfNeeded()
             controller.handle(action: .workSurfaceAction(.submitQuickCapture))
-            textInputBridge.blur()
+            if !state.workQuickCaptureExceedsUTF16Limit {
+                textInputBridge.blur()
+            }
         }
         requestRender()
     }
@@ -1002,7 +1118,15 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     }
 
     func openExternalURL(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return
+        }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+
+    func discardIMEIfNeeded() {
+        textInputBridge.commitMarkedTextIfNeeded()
     }
 
     func toggleVoiceRecording() {

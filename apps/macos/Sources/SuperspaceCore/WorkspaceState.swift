@@ -3709,6 +3709,15 @@ public final class WorkspaceState: @unchecked Sendable {
     public var compactDrawerSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.88, initial: 0.0)
     /// Set to `true` by the iOS host shell so Pair Host offers native camera QR scanning.
     public var supportsQRScanner: Bool = false
+    /// True when running on macOS with local Xcode/CoreSimulator/Chromium preview engines;
+    /// `false` on iOS / remote-only shells so macOS-only live proofs render an honest calm remote fallback.
+    public var supportsLocalDesktopPreviews: Bool = {
+        #if os(iOS)
+        return false
+        #else
+        return true
+        #endif
+    }()
 
     public func setCompactDrawerOpen(_ open: Bool, immediate: Bool = false) {
         compactDrawerOpen = open

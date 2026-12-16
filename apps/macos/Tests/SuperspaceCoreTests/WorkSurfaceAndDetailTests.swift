@@ -1217,4 +1217,295 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         XCTAssertEqual(state.sessionChangesSource, .branch)
         XCTAssertGreaterThan(state.sessionChangesRequestGen, newSessionBranchGen)
     }
+
+    // MARK: - 6. Wave 2B Touch-First Compact Phone (iOS) Work Surface & Remote Proof Fallbacks
+
+    func testCompactPhoneWorkListTouchTargetsZeroTrailingButtonsAndNoKeycaps() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.supportsLocalDesktopPreviews = false
+        state.isCompactPhoneLayout = true
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+        state.workQuickCaptureFocused = true
+        state.workQuickCaptureText = "Ship iOS Work polish"
+
+        let snap = makeRichWorkSnapshot()
+        state.applyFlowSnapshot(snap)
+
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+
+        // Portrait 390pt compact iPhone layout
+        let portraitRect = CGRect(x: 0, y: 0, width: 390, height: 760)
+        ctx.beginFrame(scale: 3.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: portraitRect,
+            isFullscreenSlot: true,
+            expClamped: 0,
+            alpha: 1.0,
+            isCompactPhone: true
+        )
+
+        // 1. Segmented `Focus | Work` header hit targets >= 44pt & non-overlapping
+        let focusTab = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .setFlowDisplayMode(.focus) }))
+        let workTab = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .setFlowDisplayMode(.work) }))
+        XCTAssertGreaterThanOrEqual(focusTab.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(workTab.rectPt.height, 44.0)
+        XCTAssertFalse(focusTab.rectPt.intersects(workTab.rectPt))
+        XCTAssertLessThanOrEqual(workTab.rectPt.maxX, 390.0)
+
+        // 2. `Status | Project` + `Show done` toolbar hit targets >= 44pt & non-overlapping
+        let statusTab = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.setGrouping(.status)) }))
+        let projectTab = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.setGrouping(.project)) }))
+        let showDoneToggle = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleShowDone) }))
+        XCTAssertGreaterThanOrEqual(statusTab.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(projectTab.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(showDoneToggle.rectPt.height, 44.0)
+        XCTAssertFalse(projectTab.rectPt.intersects(showDoneToggle.rectPt))
+        XCTAssertLessThanOrEqual(showDoneToggle.rectPt.maxX, 390.0)
+
+        // 3. Quick Capture well + Add + `Run as Goal` + `Worktree` pills >= 44pt touch targets
+        let qcWell = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.focusQuickCapture) }))
+        let qcAdd = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.submitQuickCapture) }))
+        let qcGoal = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleQuickCaptureStartGoal) }))
+        let qcWt = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleQuickCaptureWorktree) }))
+        XCTAssertGreaterThanOrEqual(qcWell.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(qcAdd.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(qcGoal.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(qcWt.rectPt.height, 44.0)
+        XCTAssertFalse(qcGoal.rectPt.intersects(qcWt.rectPt))
+        XCTAssertLessThanOrEqual(qcWt.rectPt.maxX, 390.0)
+
+        // 4. Compact Work rows >= 52pt tall, ZERO trailing mutating buttons, ZERO overlapping trailing Peek targets!
+        let rowHits = ctx.hitRegions.filter {
+            if case .workSurfaceAction(.openWorkDetail) = $0.action { return true }
+            return false
+        }
+        XCTAssertGreaterThanOrEqual(rowHits.count, 3)
+        for rowHit in rowHits {
+            XCTAssertGreaterThanOrEqual(rowHit.rectPt.height, 52.0, "Every compact iOS Work row must be >= 52pt tall")
+            XCTAssertLessThanOrEqual(rowHit.rectPt.maxX, 390.0)
+        }
+        for hit in ctx.hitRegions {
+            if case .peekFlowProof = hit.action {
+                XCTFail("Compact iOS Work rows must NOT register competing trailing Peek hit regions over 390pt rows")
+            }
+            if case .workSurfaceAction(let wAct) = hit.action {
+                switch wAct {
+                case .markWorkDone, .archiveWorkItem, .requestLandWorktree, .confirmLandWorktree, .snoozeWorkItem:
+                    XCTFail("Compact iOS Work rows must NEVER render trailing mutating button clusters: \(wAct)")
+                default:
+                    break
+                }
+            }
+        }
+
+        // 5. Running in background & Other active sessions bands >= 44pt
+        let runningBand = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleCollapseRunning) }))
+        XCTAssertGreaterThanOrEqual(runningBand.rectPt.height, 44.0)
+
+        // 6. Zero desktop shortcut keycap hints on compact iOS
+        let forbiddenKeycaps = ["⌘", "[J]", "[K]", "[Space]", "↵", "⎋"]
+        for ax in ctx.axStaticTexts {
+            for keycap in forbiddenKeycaps {
+                XCTAssertFalse(ax.text.contains(keycap), "Compact iOS must never show desktop keycap hint \(keycap) in \(ax.text)")
+            }
+        }
+
+        // 7. Landscape iPhone (W=844, H=390, supportsLocalDesktopPreviews=false) retains >= 44pt touch targets
+        state.isCompactPhoneLayout = false
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 3.0, light: 1.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 640, height: 390),
+            isFullscreenSlot: true,
+            expClamped: 0,
+            alpha: 1.0,
+            isCompactPhone: false
+        )
+        let landscapeFocus = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .setFlowDisplayMode(.focus) }))
+        let landscapeStatus = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.setGrouping(.status)) }))
+        XCTAssertGreaterThanOrEqual(landscapeFocus.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(landscapeStatus.rectPt.height, 44.0)
+
+        // 8. Relative time helper sanity
+        XCTAssertEqual(WorkSurfaceView.formatCompactRelativeTime(updatedAtMs: 1_760_000_110_000, referenceNowMs: 1_760_000_120_000), "now")
+        XCTAssertEqual(WorkSurfaceView.formatCompactRelativeTime(updatedAtMs: 1_760_000_000_000, referenceNowMs: 1_760_000_120_000), "2m")
+        XCTAssertEqual(WorkSurfaceView.formatCompactRelativeTime(updatedAtMs: 1_760_000_000_000, referenceNowMs: 1_760_007_200_000), "2h")
+        XCTAssertEqual(WorkSurfaceView.formatCompactRelativeTime(updatedAtMs: 1_760_000_000_000, referenceNowMs: 1_760_259_200_000), "3d")
+    }
+
+    func testCompactPhoneWorkDetailTouchTargetsRemoteProofFallbacksAndZeroKeycaps() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        let state = WorkspaceState(hostURL: URL(string: "http://127.0.0.1:4317")!, demoMode: false)
+        state.supportsLocalDesktopPreviews = false
+        state.isCompactPhoneLayout = true
+        let controller = WorkspaceController(state: state)
+
+        let sub1 = FlowWorkItemModel(
+            id: "w-ios-sub-1",
+            projectName: "superspace",
+            parentId: "w-ios-detail",
+            title: "Verify remote PR link scheme guard",
+            status: "done",
+            derivedState: "done",
+            verified: true,
+            revision: 2
+        )
+        let detailItem = FlowWorkItemModel(
+            id: "w-ios-detail",
+            projectName: "superspace",
+            title: "Ship Pure-Metal iOS Work surface with remote-friendly proofs",
+            description: "Ensure Mac-only live previews show a calm Available on Mac state while diffs, PRs, and artifacts stay actionable.",
+            status: "blocked",
+            derivedState: "needs_you",
+            verified: true,
+            needsYouCount: 1,
+            sessionId: "sess-ios-detail",
+            backend: "codex",
+            goalId: "goal-ios-detail",
+            goalRevision: 3,
+            goalStatus: "needs_human",
+            goalCheckPassed: true,
+            goalCheckCommand: "swift test -Xswiftc -warnings-as-errors",
+            goalCheckOutput: "Executed 420 tests, 0 failures",
+            goalAuditVerdict: "approved",
+            goalAuditBackend: "claude",
+            goalProgress: "Turn 3/8 · waiting",
+            goalCanResume: true,
+            hasUnlandedWorktree: true,
+            worktreePath: "/Users/oskar/superspace/.superspace/worktrees/ios-work",
+            proofs: [
+                FlowWorkProofModel(kind: "commits", label: "Worktree branch diff", sessionId: "sess-ios-detail", target: "3 commits · +214 -48"),
+                FlowWorkProofModel(kind: "pullRequest", label: "PR #47 — iOS Work surface", sessionId: "sess-ios-detail", target: "https://github.com/OskarGroth/superspace/pull/47"),
+                FlowWorkProofModel(kind: "artifact", label: "Architecture checklist", sessionId: "sess-ios-detail", artifactId: SuperspaceClient.demoComparisonArtifactId, artifactKind: "surface"),
+                FlowWorkProofModel(kind: "swiftui", label: "WorkRow #Preview", sessionId: "sess-ios-detail", target: "WorkRowPreview.swift"),
+                FlowWorkProofModel(kind: "simulator", label: "iPhone 18 Pro CoreSimulator", sessionId: "sess-ios-detail", target: "Booted"),
+                FlowWorkProofModel(kind: "preview", label: "Local Vite dev server", sessionId: "sess-ios-detail", port: 5173, target: "localhost:5173")
+            ],
+            blockedNote: "Ready for your final review before fast-forwarding to main.",
+            revision: 6,
+            subItems: [sub1]
+        )
+
+        let snap = FlowSnapshotModel(generatedAt: 1_760_000_120_000, workItems: [detailItem])
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .work
+        state.applyFlowSnapshot(snap)
+        controller.openWorkDetail(workId: detailItem.id)
+
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+
+        // Render tall viewport so all Detail sections (Proof, Actions, Blockers, Sub-items, Execution History) are visible
+        ctx.beginFrame(scale: 3.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 390, height: 1400),
+            isFullscreenSlot: true,
+            expClamped: 0,
+            alpha: 1.0,
+            isCompactPhone: true
+        )
+
+        // 1. `← Work` back button >= 44pt height
+        let backHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.closeWorkDetail) }))
+        XCTAssertGreaterThanOrEqual(backHit.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(backHit.rectPt.width, 84.0)
+
+        // 2. Remote-friendly proofs remain actionable (`Open Diffs`, `Open PR`, `View` surface artifact)
+        XCTAssertTrue(ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.openWorkBranchDiffs(sessionId: "sess-ios-detail")) }))
+        XCTAssertTrue(ctx.hitRegions.contains(where: { $0.action == .openURL("https://github.com/OskarGroth/superspace/pull/47") }))
+        XCTAssertTrue(ctx.hitRegions.contains(where: {
+            if case .workSurfaceAction(.peekWorkProof(workId: "w-ios-detail", proof: let p)) = $0.action {
+                return p.kind == .artifact
+            }
+            return false
+        }))
+
+        // 3. Mac-only live proofs (`swiftui`, `simulator`, `preview`) emit calm "Available on Mac" state & ZERO dead Peek hit regions!
+        let macOnlyAX = ctx.axStaticTexts.filter { $0.id.hasPrefix("work-detail:proof-mac-only:") }
+        XCTAssertEqual(macOnlyAX.count, 3, "All 3 Mac-only live proofs must render an honest Available on Mac state")
+        for ax in macOnlyAX {
+            XCTAssertTrue(ax.text.contains("Available on Mac"))
+        }
+        for hit in ctx.hitRegions {
+            if case .workSurfaceAction(.peekWorkProof(_, let proof)) = hit.action {
+                XCTAssertFalse(
+                    WorkDetailView.isMacOnlyLiveProof(rawKind: proof.kind.rawValue, artifactKind: proof.artifactKind, proofRef: proof),
+                    "Mac-only proof \(proof.kind) must NEVER emit a dead Peek button on iOS"
+                )
+            }
+        }
+
+        // 4. Direct controller guard: peeking a Mac-only proof on iOS does NOT open a blank `.swiftui` or `.web` slot
+        let swiftUIRef = FlowProofRefModel(kind: .swiftui, label: "WorkRow #Preview", sessionId: "sess-ios-detail")
+        controller.handle(action: .workSurfaceAction(.peekWorkProof(workId: detailItem.id, proof: swiftUIRef)))
+        XCTAssertFalse(state.companionSlots.contains(.swiftui), "iOS must never push a dead blank SwiftUI preview slot")
+        XCTAssertTrue(state.composerStatusNote?.lowercased().contains("available on mac") == true)
+
+        let simRef = FlowProofRefModel(kind: .simulator, label: "CoreSimulator", sessionId: "sess-ios-detail")
+        controller.handle(action: .workSurfaceAction(.peekWorkProof(workId: detailItem.id, proof: simRef)))
+        XCTAssertFalse(state.companionSlots.contains(.swiftui))
+
+        let webRef = FlowProofRefModel(kind: .preview, label: "Local preview", sessionId: "sess-ios-detail", port: 5173)
+        controller.handle(action: .workSurfaceAction(.peekWorkProof(workId: detailItem.id, proof: webRef)))
+        XCTAssertFalse(state.companionSlots.contains(.web), "iOS must never push a dead blank Chromium OSR web slot")
+
+        // 5. Action bar, blocker actions, sub-items (>= 52pt), and Execution History band (>= 44pt) all meet touch sizes
+        let landHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.requestLandWorktree(workId: detailItem.id, sessionId: "sess-ios-detail")) }))
+        let doneHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.markWorkDone(workId: detailItem.id, expectedRevision: 6)) }))
+        let subHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.openWorkDetail("w-ios-sub-1")) }))
+        let execHit = try XCTUnwrap(ctx.hitRegions.first(where: { $0.action == .workSurfaceAction(.toggleDetailExecutionHistory) }))
+        XCTAssertGreaterThanOrEqual(landHit.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(doneHit.rectPt.height, 44.0)
+        XCTAssertGreaterThanOrEqual(subHit.rectPt.height, 52.0)
+        XCTAssertGreaterThanOrEqual(execHit.rectPt.height, 44.0)
+
+        // 6. SceneBuilder hides the Sky Capsule while Quick Capture is focused on 390pt compact phone so keyboard clearance stays clean
+        controller.closeWorkDetail()
+        state.workQuickCaptureFocused = true
+        state.keyboardHeightPt = 302
+        state.safeArea = SafeAreaInsets(top: 59, left: 0, bottom: 34, right: 0)
+        let webStub = StubWebProvider()
+        let termStub = StubTerminalProvider()
+        let imgCache = ChatImageTextureCache(device: device)
+        let scene = SceneBuilder.build(
+            ctx: ctx,
+            state: state,
+            chatVirtualizer: ChatVirtualizer(),
+            commandPalette: CommandPaletteController(),
+            webProvider: webStub,
+            terminalProvider: termStub,
+            imageCache: imgCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 390,
+            windowH: 844,
+            scale: 3.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        XCTAssertFalse(
+            scene.hitRegions.contains(where: { $0.action == .focusComposer }),
+            "Compact phone should hide Sky Capsule composer while Quick Capture is actively focused above the software keyboard"
+        )
+        if let flowRect = scene.flowSlotRectPt {
+            XCTAssertLessThanOrEqual(flowRect.maxY, CGFloat(844 - 302), "Flow/Work viewport must clear software keyboard completely")
+        } else {
+            XCTFail("Expected flowSlotRectPt to be present")
+        }
+    }
 }
