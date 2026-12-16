@@ -15,6 +15,7 @@ import {
 } from '../../../shared/types.ts';
 import { patch, post, sessionPath } from '../api.ts';
 import { backendLabel } from '../format.ts';
+import { goalAlertFingerprint } from './notify.ts';
 import { Store } from './store.ts';
 
 export type GoalVerifyBackend = GoalVerifyChoice;
@@ -122,9 +123,17 @@ export function formatGoalAuditSummary(audit: GoalAuditRecord): GoalAuditSummary
 
 export interface GoalsState {
   bySession: Record<string, GoalRecord | null>;
+  /** True once at least one initial Goal/Flow hydration has completed (gates `goalWatcher` baseline). */
+  hydrated: boolean;
+  /** Fingerprints of Goals loaded via passive HTTP hydration so historical Goals never trigger false alerts. */
+  hydratedFingerprints: Record<string, string>;
 }
 
-export const goalsStore = new Store<GoalsState>({ bySession: {} });
+export function initialGoalsState(): GoalsState {
+  return { bySession: {}, hydrated: false, hydratedFingerprints: {} };
+}
+
+export const goalsStore = new Store<GoalsState>(initialGoalsState());
 
 // Per-session monotonic epoch incremented on every SSE event, mutation, or fetch start.
 // Prevents a slow earlier GET (including `{ goal: null }`) from erasing a newer SSE/mutation update.
@@ -135,14 +144,20 @@ const nextEpoch = (sid: string): number => {
   return n;
 };
 
+/** Marks Goal state as hydrated after initial host Flow/Goal load without firing historical alerts. */
+export function markGoalsHydrated(): void {
+  goalsStore.update((cur) => (cur.hydrated ? cur : { ...cur, hydrated: true }));
+}
+
 /** Applies a live SSE or HTTP `goal` update with monotonic revision + epoch ordering. */
 export function applyGoalEvent(
   ev: { sessionId?: string; goal?: GoalRecord | null },
-  opts?: { fetchEpoch?: number },
+  opts?: { fetchEpoch?: number; source?: 'hydrate' | 'sse' | 'mutation' },
 ): void {
   if (!ev?.sessionId) return;
   const sid = ev.sessionId;
   const next = ev.goal ?? null;
+  const isHydrate = opts?.source === 'hydrate' || opts?.fetchEpoch !== undefined;
   if (opts?.fetchEpoch !== undefined) {
     // Discard stale HTTP hydration responses if any newer SSE event, mutation, or fetch started since.
     if ((sessionEpoch.get(sid) ?? 0) > opts.fetchEpoch) return;
@@ -152,16 +167,26 @@ export function applyGoalEvent(
   goalsStore.update((cur) => {
     const existing = cur.bySession[sid];
     if (existing && next && existing.id === next.id && next.revision < existing.revision) {
-      return cur;
+      return isHydrate && !cur.hydrated ? { ...cur, hydrated: true } : cur;
     }
     if (existing && next && next.createdAt < existing.createdAt) {
-      return cur;
+      return isHydrate && !cur.hydrated ? { ...cur, hydrated: true } : cur;
     }
     if (existing && !next && opts?.fetchEpoch !== undefined && (sessionEpoch.get(sid) ?? 0) > opts.fetchEpoch) {
       return cur;
     }
+    const nextFingerprints = { ...cur.hydratedFingerprints };
+    if (next) {
+      if (isHydrate) {
+        nextFingerprints[next.id] = goalAlertFingerprint(next);
+      } else {
+        delete nextFingerprints[next.id];
+      }
+    }
     return {
       bySession: { ...cur.bySession, [sid]: next },
+      hydrated: cur.hydrated || isHydrate,
+      hydratedFingerprints: nextFingerprints,
     };
   });
 }
@@ -173,7 +198,7 @@ export async function fetchSessionGoal(sessionId: string): Promise<GoalRecord | 
   if (!res.ok) return null;
   const data = (await res.json()) as { goal?: GoalRecord | null };
   const goal = data.goal ?? null;
-  applyGoalEvent({ sessionId, goal }, { fetchEpoch: epoch });
+  applyGoalEvent({ sessionId, goal }, { fetchEpoch: epoch, source: 'hydrate' });
   return goalsStore.get().bySession[sessionId] ?? null;
 }
 
@@ -181,14 +206,14 @@ export async function fetchSessionGoal(sessionId: string): Promise<GoalRecord | 
 export async function startSessionGoal(sessionId: string, req: CreateGoalRequest): Promise<GoalRecord> {
   const clientId = req.clientId ?? crypto.randomUUID();
   const data = await post<{ goal: GoalRecord }>(sessionPath(sessionId, 'goal'), { ...req, clientId });
-  applyGoalEvent({ sessionId, goal: data.goal });
+  applyGoalEvent({ sessionId, goal: data.goal }, { source: 'mutation' });
   return data.goal;
 }
 
 /** Patches a Goal live via `PATCH /api/goals/:id` (blind reviewer swap, check command update, or `+addTurns`). */
 export async function updateGoal(goalId: string, req: UpdateGoalRequest): Promise<GoalRecord> {
   const data = await patch<{ goal: GoalRecord }>(`/api/goals/${encodeURIComponent(goalId)}`, req);
-  applyGoalEvent({ sessionId: data.goal.sessionId, goal: data.goal });
+  applyGoalEvent({ sessionId: data.goal.sessionId, goal: data.goal }, { source: 'mutation' });
   return data.goal;
 }
 
@@ -196,7 +221,7 @@ export async function pauseSessionGoal(goal: GoalRecord): Promise<GoalRecord> {
   const data = await post<{ goal: GoalRecord }>(`/api/goals/${encodeURIComponent(goal.id)}/pause`, {
     revision: goal.revision,
   });
-  applyGoalEvent({ sessionId: goal.sessionId, goal: data.goal });
+  applyGoalEvent({ sessionId: goal.sessionId, goal: data.goal }, { source: 'mutation' });
   return data.goal;
 }
 
@@ -205,7 +230,7 @@ export async function resumeGoalById(goalId: string, revision?: number): Promise
     `/api/goals/${encodeURIComponent(goalId)}/resume`,
     revision !== undefined ? { revision } : {},
   );
-  applyGoalEvent({ sessionId: data.goal.sessionId, goal: data.goal });
+  applyGoalEvent({ sessionId: data.goal.sessionId, goal: data.goal }, { source: 'mutation' });
   return data.goal;
 }
 
@@ -218,7 +243,7 @@ export async function stopGoalById(goalId: string, revision?: number): Promise<G
     `/api/goals/${encodeURIComponent(goalId)}/stop`,
     revision !== undefined ? { revision } : {},
   );
-  applyGoalEvent({ sessionId: data.goal.sessionId, goal: data.goal });
+  applyGoalEvent({ sessionId: data.goal.sessionId, goal: data.goal }, { source: 'mutation' });
   return data.goal;
 }
 

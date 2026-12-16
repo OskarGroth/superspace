@@ -133,25 +133,55 @@ export function watcher(openTriageQueue: () => void, options: NotifyOptions = {}
 }
 
 /**
+ * Stable in-memory deduplication fingerprint for Goal transitions (NEVER exposed in notifications).
+ * Strictly keyed by status (+ pauseReason for `needs_human`) — NEVER by `revision`, so live edits
+ * to a `needs_human` Goal (reviewer swap, check command update, `+5 turns`) never fire duplicate alerts.
+ */
+export function goalAlertFingerprint(goal: Pick<GoalRecord, 'status' | 'pauseReason'>): string {
+  if (goal.status === 'needs_human') {
+    return `needs_human::${goal.pauseReason ?? ''}`;
+  }
+  return goal.status;
+}
+
+export interface GoalNotifyMeta {
+  /** Must be true before `goalWatcher` seeds its initial baseline (prevents false alerts from empty startup store). */
+  hydrated?: boolean;
+  /** Passively hydrated Goal fingerprints (`goalId -> fingerprint`) that should seed silently without alerting. */
+  seededKeys?: Readonly<Record<string, string>>;
+}
+
+/**
  * Watches Goal updates per session and fires a strictly zero-content browser notification
  * when a Goal transitions into `needs_human`, `exhausted`, or `met` while not focused in front.
- * Deduplicates by `(goal.id, goal.revision)` and never exposes objective, check output, or session title.
+ * Seeds its baseline from the first hydrated snapshot, deduplicates by `(goal.id, status)` (never revision),
+ * and never exposes objective, check output, pause reason, or session title.
  */
 export function goalWatcher(openFlowSurface: () => void, options: NotifyOptions = {}) {
   const seen = new Map<string, string>();
   let first = true;
 
-  return (bySession: Record<string, GoalRecord | null>, current: string | undefined) => {
+  return (
+    bySession: Record<string, GoalRecord | null>,
+    current: string | undefined,
+    meta?: GoalNotifyMeta,
+  ) => {
+    if (meta?.hydrated === false) return;
+
     const focused = typeof document !== 'undefined' && document.visibilityState === 'visible' && document.hasFocus();
     const triageInFront = Boolean(focused && options.isTriageOpen?.());
     let pendingPayload: { title: string; body: string; tag: string } | undefined;
 
     for (const goal of Object.values(bySession)) {
       if (!goal) continue;
-      const token = `${goal.id}:${goal.revision}:${goal.status}`;
+      const fp = goalAlertFingerprint(goal);
       const prev = seen.get(goal.id);
-      seen.set(goal.id, token);
-      if (first || prev === token) continue;
+      seen.set(goal.id, fp);
+
+      if (first) continue;
+      if (prev === fp) continue;
+      // Passive HTTP hydration of a previously unseen historical Goal seeds silently without firing.
+      if (prev === undefined && meta?.seededKeys?.[goal.id] === fp) continue;
 
       const payload = buildZeroContentGoalNotification(goal.status);
       if (!payload) continue;

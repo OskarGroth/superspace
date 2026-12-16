@@ -1579,8 +1579,28 @@
   white-space: nowrap;
 }
 .goal-receipt-link {
+  display: inline-flex;
+  align-items: center;
   font-size: 12px;
   white-space: nowrap;
+}
+.goal-check-editor {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding-top: 2px;
+}
+.goal-check-editor-input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.goal-check-editor-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .council-bar {
   display: flex;
@@ -1722,6 +1742,10 @@
   justify-content: space-between;
   gap: 8px;
 }
+.goal-sheet-head .link {
+  display: inline-flex;
+  align-items: center;
+}
 .goal-sheet-title {
   font-size: 13px;
   font-weight: 580;
@@ -1795,6 +1819,17 @@
 @media (pointer: coarse) {
   .goal-btn,
   .goal-reviewer-select,
+  .goal-receipt-link,
+  .goal-sheet .btn,
+  .goal-sheet .link,
+  .goal-sheet select.setting,
+  .goal-sheet-input,
+  .goal-sheet-field,
+  .goal-check-editor-input {
+    min-height: 44px;
+    padding-left: 12px;
+    padding-right: 12px;
+  }
   .council-chip,
   .composer-host-chip,
   .composer-footer-row .settings .popover-button {

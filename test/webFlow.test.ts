@@ -48,9 +48,11 @@ import {
   BLIND_REVIEWER_OPTIONS,
   canEditGoalContract,
   canExtendGoalTurns,
+  fetchSessionGoal,
   formatGoalAuditSummary,
   formatGoalCheckReceipt,
   goalsStore,
+  initialGoalsState,
   latestGoalAudit,
   parseBlindReviewerChoice,
   resumeGoalById,
@@ -1161,7 +1163,7 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
-    goalsStore.set({ bySession: {} });
+    goalsStore.set(initialGoalsState());
   });
 
   it('classifies all 5 Goal Flow card variants with distinct tones and strictly non-approval actions', () => {
@@ -1232,6 +1234,7 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
       actions: ['resume', 'continue_5', 'stop', 'open_thread'],
     });
 
+    // Exhausted Goals are already halted: NEVER offer `stop` (which could interrupt a newer manual turn).
     const exhausted = classifyGoalFlowItem(
       makeItem({
         id: 'goal:g-exh',
@@ -1244,8 +1247,9 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
       variant: 'exhausted',
       badgeLabel: 'Budget reached',
       indicatorTone: 'amber',
-      actions: ['continue_5', 'stop', 'open_thread'],
+      actions: ['continue_5', 'open_thread'],
     });
+    expect(exhausted.actions).not.toContain('stop');
 
     // Goal items are never conflated with runtime approval cards.
     expect(isRuntimeNeedsYouItem(makeItem({ id: 'goal:g-blk', kind: 'goal', goalStatus: 'needs_human' }))).toBe(false);
@@ -1389,9 +1393,17 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
             status: 'active',
             maxTurns: sampleGoal.maxTurns + (body?.addTurns ?? 0),
             verifyBackend: body?.verifyBackend === null ? undefined : (body?.verifyBackend ?? sampleGoal.verifyBackend),
+            checkCommand:
+              body?.checkCommand === null ? undefined : (body?.checkCommand ?? sampleGoal.checkCommand),
             revision: sampleGoal.revision + 1,
           };
           return new Response(JSON.stringify({ goal: updated }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (method === 'GET' && url.includes('/goal')) {
+          return new Response(JSON.stringify({ goal: sampleGoal }), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
           });
@@ -1404,6 +1416,11 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
       }),
     );
 
+    // Passive hydration via fetchSessionGoal marks hydrated=true and seeds hydratedFingerprints.
+    await fetchSessionGoal('sess-g1');
+    expect(goalsStore.get().hydrated).toBe(true);
+    expect(goalsStore.get().hydratedFingerprints['goal-live-1']).toBe('exhausted');
+
     const patched = await updateGoal('goal-live-1', {
       addTurns: 5,
       verifyBackend: 'antigravity',
@@ -1412,15 +1429,41 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
     expect(patched.maxTurns).toBe(10);
     expect(patched.verifyBackend).toBe('antigravity');
     expect(goalsStore.get().bySession['sess-g1']?.revision).toBe(5);
-    expect(requests[0]).toEqual({
+    expect(goalsStore.get().hydratedFingerprints['goal-live-1']).toBeUndefined();
+    expect(requests[1]).toEqual({
       url: '/api/goals/goal-live-1',
       method: 'PATCH',
       body: { addTurns: 5, verifyBackend: 'antigravity', expectedRevision: 4 },
       keyHeader: fakeKey,
     });
 
+    // Live checkCommand edit & explicit clear (`checkCommand: null`) via PATCH /api/goals/:id.
+    const editedCheck = await updateGoal('goal-live-1', {
+      checkCommand: 'npm run typecheck',
+      expectedRevision: 5,
+    });
+    expect(editedCheck.checkCommand).toBe('npm run typecheck');
+    expect(requests[2]).toEqual({
+      url: '/api/goals/goal-live-1',
+      method: 'PATCH',
+      body: { checkCommand: 'npm run typecheck', expectedRevision: 5 },
+      keyHeader: fakeKey,
+    });
+
+    const clearedCheck = await updateGoal('goal-live-1', {
+      checkCommand: null,
+      expectedRevision: 5,
+    });
+    expect(clearedCheck.checkCommand).toBeUndefined();
+    expect(requests[3]).toEqual({
+      url: '/api/goals/goal-live-1',
+      method: 'PATCH',
+      body: { checkCommand: null, expectedRevision: 5 },
+      keyHeader: fakeKey,
+    });
+
     await resumeGoalById('goal-live-1', 5);
-    expect(requests[1]).toEqual({
+    expect(requests[4]).toEqual({
       url: '/api/goals/goal-live-1/resume',
       method: 'POST',
       body: { revision: 5 },
@@ -1428,7 +1471,7 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
     });
 
     await stopGoalById('goal-live-1', 6);
-    expect(requests[2]).toEqual({
+    expect(requests[5]).toEqual({
       url: '/api/goals/goal-live-1/stop',
       method: 'POST',
       body: { revision: 6 },
@@ -1436,9 +1479,13 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
     });
   });
 
-  it('verifies GoalStrip and FlowSurface render fluid Goal controls with zero ALL-CAPS and distinct Goal actions', () => {
+  it('verifies GoalStrip, Live, and FlowSurface enforce Astra audit guardrails (no exhausted Stop, Cancel reset, scoped Goal error, live check edit, 44px touch targets, narrow wrapping)', () => {
     const goalStripTsx = readFileSync(
       fileURLToPath(new URL('../web/src/GoalStrip.tsx', import.meta.url)),
+      'utf8',
+    );
+    const liveTsx = readFileSync(
+      fileURLToPath(new URL('../web/src/Live.tsx', import.meta.url)),
       'utf8',
     );
     const flowTsx = readFileSync(
@@ -1449,15 +1496,37 @@ describe('Wave 2B: Flow Goal Verdict Cards & Goal Contract live controls', () =>
       fileURLToPath(new URL('../web/src/styles/live.css', import.meta.url)),
       'utf8',
     );
+    const flowCss = readFileSync(
+      fileURLToPath(new URL('../web/src/construct/flowSurface.css', import.meta.url)),
+      'utf8',
+    );
 
     expect(goalStripTsx).toContain('BLIND_REVIEWER_OPTIONS');
     expect(goalStripTsx).toContain('goal-check-command');
     expect(goalStripTsx).toContain('Continue +5');
+    expect(goalStripTsx).toContain('+5 turns');
+    expect(goalStripTsx).toContain('Edit check');
+    expect(goalStripTsx).toContain('saveCheckCommand');
     expect(goalStripTsx).toContain('updateGoal');
+    // Exhausted Goals never render Stop in GoalStrip.
+    expect(goalStripTsx).not.toMatch(/g\(\)\.status === 'exhausted'[\s\S]{0,120}>[\s\n]*Stop[\s\n]*<\/button>/);
+
+    // Cancel resets Goal creation fields in Live.tsx.
+    expect(liveTsx).toContain('closeGoalSheet');
+    expect(liveTsx).toContain('onCancel={() => closeGoalSheet()}');
+
+    // FlowSurface scopes Goal errors per goalId and keeps footer diff proof for non-open_diff Goals.
     expect(flowTsx).toContain('classifyGoalFlowItem');
     expect(flowTsx).toContain('Open Diff');
     expect(flowTsx).toContain('Open Thread');
     expect(flowTsx).toContain('Continue +5');
+    expect(flowTsx).toContain('+5 turns');
+    expect(flowTsx).toContain('goalError()!.goalId === item().goalId');
+    expect(flowTsx).toContain("actions.includes('open_diff')");
+
+    // CSS hygiene: no ALL-CAPS title, 44px coarse targets for Goal controls, narrow wrapping in Flow cards.
     expect(liveCss).not.toMatch(/\.goal-sheet-title\s*\{[^}]*text-transform\s*:\s*uppercase/i);
+    expect(liveCss).toMatch(/@media\s*\(pointer:\s*coarse\)[\s\S]*\.goal-btn[\s\S]*\.goal-sheet\s+\.btn[\s\S]*min-height:\s*44px/);
+    expect(flowCss).toMatch(/\.flow-card-session\s*\{[^}]*overflow-wrap:\s*anywhere/i);
   });
 });

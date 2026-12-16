@@ -1035,6 +1035,23 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
   const [hostActionBusy, setHostActionBusy] = createSignal(false);
   const [hostActionError, setHostActionError] = createSignal<string>();
 
+  const closeGoalSheet = () => {
+    setGoalOpen(false);
+    setGoalObjective('');
+    setGoalVerification('');
+    setGoalCheckCommand('');
+    setGoalVerifyChoice('');
+    setHostActionError(undefined);
+  };
+
+  createEffect(
+    () => props.session.id,
+    () => {
+      closeGoalSheet();
+    },
+    { defer: true },
+  );
+
   const openGoalSheet = (prefill?: string) => {
     setHostActionError(undefined);
     const seed = (prefill ?? field?.value ?? '').trim();
@@ -1060,11 +1077,7 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
         maxTurns: goalMaxTurns(),
         verifyBackend,
       });
-      setGoalOpen(false);
-      setGoalObjective('');
-      setGoalVerification('');
-      setGoalCheckCommand('');
-      setGoalVerifyChoice('');
+      closeGoalSheet();
       if (field && field.value.trim()) {
         clearFieldAndDraft();
       }
@@ -1283,7 +1296,7 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
           onMaxTurns={setGoalMaxTurns}
           onVerifyChoice={setGoalVerifyChoice}
           onSubmit={() => void submitGoal()}
-          onCancel={() => setGoalOpen(false)}
+          onCancel={() => closeGoalSheet()}
         />
       </Show>
       <Show when={hostActionError()}>
@@ -1388,7 +1401,7 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
               class={['composer-host-chip', { active: goalOpen() }]}
               disabled={hostActionBusy()}
               title="Start a bounded autonomous Goal Contract (/ss goal)"
-              onClick={() => (goalOpen() ? setGoalOpen(false) : openGoalSheet())}
+              onClick={() => (goalOpen() ? closeGoalSheet() : openGoalSheet())}
             >
               Goal
             </button>

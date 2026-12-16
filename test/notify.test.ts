@@ -7,6 +7,7 @@ import type { GoalRecord, SessionSummary } from '../shared/types.ts';
 import {
   buildZeroContentGoalNotification,
   buildZeroContentNotification,
+  goalAlertFingerprint,
   goalWatcher,
   watcher,
 } from '../web/src/state/notify.ts';
@@ -181,29 +182,62 @@ describe('zero-content Goal notifications', () => {
     const openFlow = vi.fn();
     const watchGoals = goalWatcher(openFlow);
 
-    // First hydration baseline does not fire.
-    watchGoals({ 'sess-1': makeGoal({ status: 'active', revision: 1 }) }, 'other-sess');
+    // Unhydrated initial empty store must NOT burn the baseline flag.
+    watchGoals({}, 'other-sess', { hydrated: false });
     expect(shown).toEqual([]);
 
-    // Transition to needs_human while focused on another session fires zero-content Goal attention alert.
-    watchGoals({ 'sess-1': makeGoal({ status: 'needs_human', revision: 2 }) }, 'other-sess');
+    // First hydrated snapshot containing an already-met historical Goal seeds baseline silently (zero false alerts).
+    const historicalMet = makeGoal({ id: 'goal-old', sessionId: 'sess-old', status: 'met', revision: 9 });
+    watchGoals(
+      { 'sess-old': historicalMet, 'sess-1': makeGoal({ status: 'active', revision: 1 }) },
+      'other-sess',
+      { hydrated: true },
+    );
+    expect(shown).toEqual([]);
+
+    // Lazily hydrating another old thread's historical Goal via HTTP (seededKeys) must also stay silent.
+    const lazyHistorical = makeGoal({ id: 'goal-lazy', sessionId: 'sess-lazy', status: 'needs_human', revision: 4 });
+    watchGoals(
+      {
+        'sess-old': historicalMet,
+        'sess-lazy': lazyHistorical,
+        'sess-1': makeGoal({ status: 'active', revision: 1 }),
+      },
+      'other-sess',
+      {
+        hydrated: true,
+        seededKeys: { [lazyHistorical.id]: goalAlertFingerprint(lazyHistorical) },
+      },
+    );
+    expect(shown).toEqual([]);
+
+    // Live transition to needs_human while focused on another session fires zero-content Goal attention alert.
+    watchGoals({ 'sess-1': makeGoal({ status: 'needs_human', revision: 2 }) }, 'other-sess', { hydrated: true });
     expect(shown).toEqual([
       { title: 'Superspace', body: 'Goal needs your attention', tag: 'superspace-goal' },
     ]);
     expect(JSON.stringify(shown)).not.toContain('SECRET_');
 
-    // Identical revision does not re-fire.
-    watchGoals({ 'sess-1': makeGoal({ status: 'needs_human', revision: 2 }) }, 'other-sess');
+    // Revision-only edits on a needs_human Goal (e.g. reviewer swap, +5 turns, checkCommand edit) must NOT re-fire!
+    watchGoals({ 'sess-1': makeGoal({ status: 'needs_human', revision: 3 }) }, 'other-sess', { hydrated: true });
+    watchGoals({ 'sess-1': makeGoal({ status: 'needs_human', revision: 4 }) }, 'other-sess', { hydrated: true });
     expect(shown).toHaveLength(1);
 
-    // Transition to met while focused on the Goal's own session is suppressed.
-    watchGoals({ 'sess-1': makeGoal({ status: 'met', revision: 3 }) }, 'sess-1');
-    expect(shown).toHaveLength(1);
-
-    // Transition to met while hidden fires zero-content Goal finished alert.
-    visible = false;
-    watchGoals({ 'sess-1': makeGoal({ status: 'met', revision: 4 }) }, 'sess-1');
+    // Transitioning out to active and back to needs_human DOES fire again.
+    watchGoals({ 'sess-1': makeGoal({ status: 'active', revision: 5 }) }, 'other-sess', { hydrated: true });
+    watchGoals({ 'sess-1': makeGoal({ status: 'needs_human', revision: 6 }) }, 'other-sess', { hydrated: true });
     expect(shown).toHaveLength(2);
+
+    // Transition to met while focused on the Goal's own active visible session is suppressed.
+    watchGoals({ 'sess-1': makeGoal({ status: 'met', revision: 7 }) }, 'sess-1', { hydrated: true });
+    expect(shown).toHaveLength(2);
+
+    // Transition on a new Goal to met while hidden fires zero-content Goal finished alert.
+    visible = false;
+    watchGoals({ 'sess-2': makeGoal({ id: 'goal-2', sessionId: 'sess-2', status: 'met', revision: 1 }) }, 'sess-2', {
+      hydrated: true,
+    });
+    expect(shown).toHaveLength(3);
     expect(shown.at(-1)).toEqual({
       title: 'Superspace',
       body: 'Goal finished',

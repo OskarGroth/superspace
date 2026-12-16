@@ -7,7 +7,7 @@
 // 4. Unified Steps list (separate sources of truth: host mission_tasks if created for this thread,
 //    otherwise the backend's unified `session.checklist` across Claude, Codex, and Antigravity).
 
-import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import type {
   BackendId,
   BackendOption,
@@ -217,11 +217,32 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
   const missionTick = fromStore(missionUpdates);
 
   const [busy, setBusy] = createSignal(false);
+  const [extendCooldown, setExtendCooldown] = createSignal(false);
   const [error, setError] = createSignal<string>();
   const [threadTasks, setThreadTasks] = createSignal<MissionTask[]>([]);
+  const [checkEditOpen, setCheckEditOpen] = createSignal(false);
+  const [checkDraft, setCheckDraft] = createSignal('');
+  let actionInFlight = false;
+  let extendLatchTimer: ReturnType<typeof setTimeout> | undefined;
+
+  onSettled(() => () => {
+    if (extendLatchTimer !== undefined) {
+      clearTimeout(extendLatchTimer);
+      extendLatchTimer = undefined;
+    }
+  });
 
   const goal = createMemo<GoalRecord | undefined>(() => goals().bySession[props.session.id] ?? undefined);
   const builderBackend = createMemo<BackendId>(() => props.session.backend ?? 'claude');
+
+  // Reset inline check command editor when switching sessions or active Goals.
+  createEffect(
+    () => `${props.session.id}:${goal()?.id ?? ''}`,
+    () => {
+      setCheckEditOpen(false);
+      setCheckDraft('');
+    },
+  );
 
   // Hydrate latest Goal on session switch AND on every SSE reconnect (`snapshotSeq`).
   createEffect(
@@ -303,17 +324,53 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
     return `${active[0].content} (+${active.length - 1} in parallel)`;
   });
 
-  const runAction = async (fn: () => Promise<unknown>) => {
-    if (busy()) return;
+  const runAction = async (fn: () => Promise<unknown>, opts?: { extendLatch?: boolean }) => {
+    if (actionInFlight || busy()) return false;
+    if (opts?.extendLatch && extendCooldown()) return false;
+    actionInFlight = true;
     setBusy(true);
     setError(undefined);
+    let succeeded = false;
     try {
       await fn();
+      succeeded = true;
+      return true;
     } catch (err) {
       setError((err as Error).message || 'Action failed');
+      return false;
     } finally {
+      actionInFlight = false;
       setBusy(false);
+      if (opts?.extendLatch && succeeded) {
+        setExtendCooldown(true);
+        if (extendLatchTimer !== undefined) clearTimeout(extendLatchTimer);
+        extendLatchTimer = setTimeout(() => {
+          extendLatchTimer = undefined;
+          setExtendCooldown(false);
+        }, 650);
+      }
     }
+  };
+
+  const openCheckEditor = (currentCmd?: string) => {
+    setCheckDraft(currentCmd ?? '');
+    setCheckEditOpen(true);
+  };
+
+  const closeCheckEditor = () => {
+    setCheckEditOpen(false);
+    setCheckDraft('');
+  };
+
+  const saveCheckCommand = async (g: GoalRecord, nextValue: string | null) => {
+    const trimmed = typeof nextValue === 'string' ? nextValue.trim() : '';
+    const ok = await runAction(() =>
+      updateGoal(g.id, {
+        checkCommand: trimmed || null,
+        expectedRevision: g.revision,
+      }),
+    );
+    if (ok) closeCheckEditor();
   };
 
   const openSession = (id: string) => {
@@ -426,15 +483,20 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
                   <button
                     type="button"
                     class={['goal-btn', { primary: g().status === 'exhausted' }]}
-                    disabled={busy()}
-                    title="Grant 5 additional turns to this Goal"
+                    disabled={busy() || extendCooldown()}
+                    title={
+                      g().status === 'exhausted'
+                        ? 'Grant 5 more turns and resume this Goal'
+                        : 'Extend this Goal turn budget by 5 turns'
+                    }
                     onClick={() =>
-                      void runAction(() =>
-                        updateGoal(g().id, { addTurns: 5, expectedRevision: g().revision }),
+                      void runAction(
+                        () => updateGoal(g().id, { addTurns: 5, expectedRevision: g().revision }),
+                        { extendLatch: true },
                       )
                     }
                   >
-                    Continue +5
+                    {g().status === 'exhausted' ? 'Continue +5' : '+5 turns'}
                   </button>
                 </Show>
                 <Show
@@ -442,12 +504,21 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
                     g().status === 'active' ||
                     g().status === 'verifying' ||
                     g().status === 'paused' ||
-                    g().status === 'needs_human' ||
-                    g().status === 'exhausted'
+                    g().status === 'needs_human'
                   }
                 >
                   <button type="button" class="goal-btn danger" disabled={busy()} onClick={() => void runAction(() => stopSessionGoal(g()))}>
                     Stop
+                  </button>
+                </Show>
+                <Show when={canEditGoalContract(g().status)}>
+                  <button
+                    type="button"
+                    class="goal-btn"
+                    disabled={busy()}
+                    onClick={() => (checkEditOpen() ? closeCheckEditor() : openCheckEditor(g().checkCommand))}
+                  >
+                    {checkEditOpen() ? 'Close check' : g().checkCommand ? 'Edit check' : 'Add check'}
                   </button>
                 </Show>
                 <Show when={g().status === 'met'}>
@@ -462,6 +533,53 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
                   </button>
                 </Show>
               </div>
+              <Show when={checkEditOpen() && canEditGoalContract(g().status)}>
+                <div class="goal-check-editor">
+                  <input
+                    type="text"
+                    class="goal-sheet-field goal-sheet-mono goal-check-editor-input"
+                    aria-label="Goal check command"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="Check command (e.g. npm test — blank to clear)"
+                    value={checkDraft()}
+                    disabled={busy()}
+                    onInput={(e) => setCheckDraft(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.isComposing) {
+                        e.preventDefault();
+                        void saveCheckCommand(g(), checkDraft());
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        closeCheckEditor();
+                      }
+                    }}
+                  />
+                  <div class="goal-check-editor-actions">
+                    <button
+                      type="button"
+                      class="goal-btn primary"
+                      disabled={busy()}
+                      onClick={() => void saveCheckCommand(g(), checkDraft())}
+                    >
+                      Save
+                    </button>
+                    <Show when={Boolean(g().checkCommand || checkDraft().trim())}>
+                      <button
+                        type="button"
+                        class="goal-btn danger"
+                        disabled={busy()}
+                        onClick={() => void saveCheckCommand(g(), null)}
+                      >
+                        Clear
+                      </button>
+                    </Show>
+                    <button type="button" class="goal-btn" disabled={busy()} onClick={() => closeCheckEditor()}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </Show>
               <Show when={checkReceipt() || g().checkCommand || auditSummary()}>
                 <div class="goal-receipts">
                   <Show

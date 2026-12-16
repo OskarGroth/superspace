@@ -45,6 +45,8 @@ export function App() {
     const r = selected();
     return r && r !== CONSTRUCT && r !== IMPORT && r !== TRIAGE ? r : undefined;
   });
+  const [activeVisibleSessionId, setActiveVisibleSessionId] = createSignal<string | undefined>(undefined);
+  const visibleSessionId = createMemo(() => activeVisibleSessionId() ?? selectedSessionId());
   const importOpen = createMemo(() => selected() === IMPORT);
 
   const triageState = fromStore(triageStore);
@@ -83,13 +85,13 @@ export function App() {
   );
   createEffect(
     () => sessions(),
-    (list) => list && notify(list, selectedSessionId() ?? ''),
+    (list) => list && notify(list, visibleSessionId() ?? ''),
   );
   createEffect(
-    () => goalsFeed().bySession,
-    (bySession) => notifyGoal(bySession, selectedSessionId() ?? ''),
+    () => goalsFeed(),
+    (g) => notifyGoal(g.bySession, visibleSessionId() ?? '', { hydrated: g.hydrated, seededKeys: g.hydratedFingerprints }),
   );
-  const current = createMemo(() => sessions()?.find((s) => s.id === selectedSessionId()));
+  const current = createMemo(() => sessions()?.find((s) => s.id === visibleSessionId()));
   createEffect(
     () => [current()?.title, needsYou().length] as const,
     ([title, waiting]) => {
@@ -119,6 +121,7 @@ export function App() {
       device={device()}
       owner={owner()}
       selectedSessionId={selectedSessionId()}
+      onActiveSessionChange={setActiveVisibleSessionId}
       importOpen={importOpen()}
       onCloseImport={() => select(CONSTRUCT)}
     />

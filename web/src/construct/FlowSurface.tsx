@@ -147,7 +147,10 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const [decRetry, setDecRetry] = createSignal<PendingDecisionRetry | undefined>(undefined);
 
   const [goalBusy, setGoalBusy] = createSignal(false);
-  const [goalError, setGoalError] = createSignal<string | undefined>(undefined);
+  const [goalExtendCooldown, setGoalExtendCooldown] = createSignal(false);
+  const [goalError, setGoalError] = createSignal<{ goalId: string; message: string } | null>(null);
+  let goalActionInFlight = false;
+  let goalExtendLatchTimer: ReturnType<typeof setTimeout> | undefined;
 
   const [pulseSpeaking, setPulseSpeaking] = createSignal(false);
   const [pulseCaption, setPulseCaption] = createSignal<string | undefined>(undefined);
@@ -180,6 +183,10 @@ export function FlowSurface(props: FlowSurfaceProps) {
       document.removeEventListener('visibilitychange', onVis);
       briefSpeechSeq++;
       stopWebVoicePulse();
+      if (goalExtendLatchTimer !== undefined) {
+        clearTimeout(goalExtendLatchTimer);
+        goalExtendLatchTimer = undefined;
+      }
     };
   });
 
@@ -229,7 +236,7 @@ export function FlowSurface(props: FlowSurfaceProps) {
     },
     () => {
       setDecError(undefined);
-      setGoalError(undefined);
+      setGoalError(null);
       setSwipeX(0);
       setSwiping(false);
     },
@@ -506,17 +513,38 @@ export function FlowSurface(props: FlowSurfaceProps) {
     });
   };
 
-  const runGoalCardAction = async (item: FlowItem, fn: () => Promise<unknown>) => {
-    if (!props.connected || goalBusy() || !item.goalId) return;
+  const runGoalCardAction = async (
+    item: FlowItem,
+    fn: () => Promise<unknown>,
+    opts?: { extendLatch?: boolean },
+  ) => {
+    const targetGoalId = item.goalId;
+    if (!props.connected || goalActionInFlight || goalBusy() || !targetGoalId) return;
+    if (opts?.extendLatch && goalExtendCooldown()) return;
+    goalActionInFlight = true;
     setGoalBusy(true);
-    setGoalError(undefined);
+    setGoalError((cur) => (cur?.goalId === targetGoalId ? null : cur));
+    let succeeded = false;
     try {
       await fn();
+      succeeded = true;
       await refreshFlow(props.artifacts);
     } catch (err) {
-      setGoalError((err as Error).message || 'Could not update Goal');
+      setGoalError({
+        goalId: targetGoalId,
+        message: (err as Error).message || 'Could not update Goal',
+      });
     } finally {
+      goalActionInFlight = false;
       setGoalBusy(false);
+      if (opts?.extendLatch && succeeded) {
+        setGoalExtendCooldown(true);
+        if (goalExtendLatchTimer !== undefined) clearTimeout(goalExtendLatchTimer);
+        goalExtendLatchTimer = setTimeout(() => {
+          goalExtendLatchTimer = undefined;
+          setGoalExtendCooldown(false);
+        }, 650);
+      }
     }
   };
 
@@ -1674,20 +1702,32 @@ export function FlowSurface(props: FlowSurfaceProps) {
                                                         ? 'flow-primary-btn'
                                                         : 'flow-goal-btn',
                                                     ]}
-                                                    disabled={goalBusy() || !props.connected || !item().goalId}
+                                                    disabled={
+                                                      goalBusy() ||
+                                                      goalExtendCooldown() ||
+                                                      !props.connected ||
+                                                      !item().goalId
+                                                    }
                                                     onClick={() => {
                                                       const cur = item();
-                                                      void runGoalCardAction(cur, () =>
-                                                        updateGoal(cur.goalId!, {
-                                                          addTurns: 5,
-                                                          ...(cur.goalRevision !== undefined
-                                                            ? { expectedRevision: cur.goalRevision }
-                                                            : {}),
-                                                        }),
+                                                      void runGoalCardAction(
+                                                        cur,
+                                                        () =>
+                                                          updateGoal(cur.goalId!, {
+                                                            addTurns: 5,
+                                                            ...(cur.goalRevision !== undefined
+                                                              ? { expectedRevision: cur.goalRevision }
+                                                              : {}),
+                                                          }),
+                                                        { extendLatch: true },
                                                       );
                                                     }}
                                                   >
-                                                    {goalBusy() ? 'Updating…' : 'Continue +5'}
+                                                    {goalBusy()
+                                                      ? 'Updating…'
+                                                      : goalPres()?.variant === 'exhausted'
+                                                        ? 'Continue +5'
+                                                        : '+5 turns'}
                                                   </button>
                                                 </Show>
                                               }
@@ -1727,7 +1767,13 @@ export function FlowSurface(props: FlowSurfaceProps) {
                                     </For>
                                   </div>
 
-                                  <Show when={goalError()}>
+                                  <Show
+                                    when={
+                                      goalError() && goalError()!.goalId === item().goalId
+                                        ? goalError()!.message
+                                        : undefined
+                                    }
+                                  >
                                     {(msg) => (
                                       <div class="flow-banner is-error" role="alert">
                                         <span>{msg()}</span>
@@ -1789,39 +1835,50 @@ export function FlowSurface(props: FlowSurfaceProps) {
 
       {/* Calm Thumb-Zone Footer in Focus Mode */}
       <Show when={displayMode() === 'focus' && !anchoredOutcome() ? selectedItem() : undefined}>
-        {(item) => (
-          <footer class="flow-footer">
-            <div class="flow-footer-inner">
-              <Show when={item().proof && !(item().kind === 'goal' && item().proof?.kind === 'diffs') ? item().proof : undefined}>
-                {(proof) => (
-                  <button
-                    type="button"
-                    class="flow-footer-btn"
-                    onClick={() => props.onPeekProof(proof())}
-                  >
-                    Peek proof
-                  </button>
-                )}
-              </Show>
-              <button
-                type="button"
-                class="flow-footer-btn"
-                onClick={() => void snoozeFlow(item(), DEFAULT_FLOW_SNOOZE_MS, props.artifacts)}
-              >
-                Snooze 15m
-              </button>
-              <Show when={item().sessionId && item().kind !== 'goal'}>
+        {(item) => {
+          const cardHasExplicitDiff = createMemo(
+            () => item().kind === 'goal' && classifyGoalFlowItem(item()).actions.includes('open_diff'),
+          );
+          return (
+            <footer class="flow-footer">
+              <div class="flow-footer-inner">
+                <Show
+                  when={
+                    item().proof && !(cardHasExplicitDiff() && item().proof?.kind === 'diffs')
+                      ? item().proof
+                      : undefined
+                  }
+                >
+                  {(proof) => (
+                    <button
+                      type="button"
+                      class="flow-footer-btn"
+                      onClick={() => props.onPeekProof(proof())}
+                    >
+                      Peek proof
+                    </button>
+                  )}
+                </Show>
                 <button
                   type="button"
                   class="flow-footer-btn"
-                  onClick={() => props.onOpenThread(item().sessionId)}
+                  onClick={() => void snoozeFlow(item(), DEFAULT_FLOW_SNOOZE_MS, props.artifacts)}
                 >
-                  Open thread
+                  Snooze 15m
                 </button>
-              </Show>
-            </div>
-          </footer>
-        )}
+                <Show when={item().sessionId && item().kind !== 'goal'}>
+                  <button
+                    type="button"
+                    class="flow-footer-btn"
+                    onClick={() => props.onOpenThread(item().sessionId)}
+                  >
+                    Open thread
+                  </button>
+                </Show>
+              </div>
+            </footer>
+          );
+        }}
       </Show>
     </section>
   );

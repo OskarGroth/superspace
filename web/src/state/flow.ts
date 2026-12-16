@@ -10,6 +10,7 @@
 
 import type { Artifact, BackendId, DecisionPayload, FlowItem, FlowSnapshot, FlowStream } from '../../../shared/types.ts';
 import { fetchFlow, post, postHeaders, sessionPath, snoozeFlowItem, unsnoozeFlowItem } from '../api.ts';
+import { markGoalsHydrated } from './goals.ts';
 import { pairingGeneration, unpaired } from './key.ts';
 import { Store } from './store.ts';
 
@@ -143,7 +144,7 @@ export function classifyGoalFlowItem(item: FlowItem): GoalFlowPresentation {
       variant: 'exhausted',
       badgeLabel: 'Budget reached',
       indicatorTone: 'amber',
-      actions: ['continue_5', 'stop', 'open_thread'],
+      actions: ['continue_5', 'open_thread'],
     };
   }
   if (item.goalVerified === true) {
@@ -856,6 +857,7 @@ export async function refreshFlow(
             return null;
           }
           flowStore.update((cur) => reconcileFlowSnapshot(cur, snapshot, latestArtifactsForRefresh));
+          markGoalsHydrated();
           lastSnapshot = snapshot;
         } catch (err) {
           if (flowAuditGeneration !== iterGen || flowAuditGeneration !== startGen) {
