@@ -1891,6 +1891,19 @@ public enum WorkSurfaceHitAction: Equatable, Sendable {
             return false
         }
     }
+
+    /// Namespaced helper tokens carried over `.toggleProjectCollapsed` so `KeyboardFocusNavigation`
+    /// gets unique focus keys without introducing new top-level `HitAction` cases.
+    public static let quickCaptureCycleRepoToken: String = "__ss_quick_capture_cycle_repo__"
+    public static let projectRunningTogglePrefix: String = "__ss_project_running__:"
+
+    public static var cycleQuickCaptureRepo: WorkSurfaceHitAction {
+        .toggleProjectCollapsed(quickCaptureCycleRepoToken)
+    }
+
+    public static func toggleProjectRunning(_ projectKey: String) -> WorkSurfaceHitAction {
+        .toggleProjectCollapsed(projectRunningTogglePrefix + projectKey)
+    }
 }
 
 /// Primary single-surface postures shown in the compact phone header switcher (`W < 680pt`).
@@ -3182,14 +3195,18 @@ public final class WorkspaceState: @unchecked Sendable {
     public var collapseRunningWork: Bool = true
     /// Quiet bottom band for unlinked active sessions (collapsed by default).
     public var workUnlinkedSessionsExpanded: Bool = false
-    /// Per-project collapse state in Project altitude grouping (reset on host switch).
+    /// Per-project collapse state in Project altitude grouping (keyed by canonical `projectKey`, reset on host switch).
     public var collapsedWorkProjectNames: Set<String> = []
+    /// Per-project running sub-band expansion overrides in Project grouping (`projectKey -> expanded`, reset on host switch).
+    public var projectRunningExpandedOverrides: [String: Bool] = [:]
     /// Per-parent expanded state for auto-collapsed completed milestone sub-items (reset on host switch).
     public var expandedCompletedMilestoneIds: Set<String> = []
     /// Selected stable `workId` in `WorkSurfaceView` (navigated by J/K/↑/↓, peeked by Space, opened by Return).
     public var selectedWorkId: String? = nil
     /// Non-nil when full-canvas Proof-First `WorkDetailView` is open for a specific `workId`.
     public var activeWorkDetailId: String? = nil
+    /// Navigation back-stack when drilling into blocking dependencies or sub-items inside `WorkDetailView` (reset on host switch or returning to list).
+    public var workDetailBackStack: [String] = []
     /// Saved list scroll offset restored cleanly when returning from `WorkDetailView` (`Esc` or `← Work`).
     public var workDetailSavedScrollY: Double = 0
     /// Saved Work list selection & scroll offset captured when entering Space Proof Peek and restored on `Esc`.
@@ -3304,6 +3321,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var workQuickCaptureFocused: Bool = false
     public var workQuickCaptureStartGoal: Bool = false
     public var workQuickCaptureCreateWorktree: Bool = false
+    /// Explicitly chosen target repository path (`cwd` / `projectKey`) for Quick Capture (defaults to active session's repo when nil).
+    public var workQuickCaptureRepoPath: String? = nil
     public var workQuickCaptureSubmitting: Bool = false
     /// Stable per-draft idempotency key (`operationId`) reused on network retry until draft succeeds or changes.
     public var pendingQuickCaptureOperationId: String? = nil
@@ -3338,9 +3357,11 @@ public final class WorkspaceState: @unchecked Sendable {
         collapseRunningWork = true
         workUnlinkedSessionsExpanded = false
         collapsedWorkProjectNames.removeAll()
+        projectRunningExpandedOverrides.removeAll()
         expandedCompletedMilestoneIds.removeAll()
         selectedWorkId = nil
         activeWorkDetailId = nil
+        workDetailBackStack.removeAll()
         workDetailSavedScrollY = 0
         flowPeekSavedWorkId = nil
         flowPeekSavedScrollY = nil
@@ -3365,6 +3386,7 @@ public final class WorkspaceState: @unchecked Sendable {
         workQuickCaptureFocused = false
         workQuickCaptureStartGoal = false
         workQuickCaptureCreateWorktree = false
+        workQuickCaptureRepoPath = nil
         workQuickCaptureSubmitting = false
         pendingQuickCaptureOperationId = nil
         pendingQuickCaptureSignature = nil
@@ -3823,7 +3845,30 @@ public final class WorkspaceState: @unchecked Sendable {
         }
     }
     public var composerHeightPt: CGFloat = 44
-    public var composerStatusNote: String? = nil
+    private var _composerStatusNote: String? = nil
+    /// Transient composer whisper note. Suppresses debug-sounding `"Paired with <ip>"` / `"Connected to <ip>"`
+    /// strings on compact phone / iOS when paired & idle so the floating Sky Capsule stays calmly `"Ask Ari…"`.
+    public var composerStatusNote: String? {
+        get {
+            if let note = _composerStatusNote,
+               (paired || connected),
+               (isCompactPhoneLayout || !supportsLocalDesktopPreviews),
+               (note.hasPrefix("Paired with ") || note.hasPrefix("Connected to ")) {
+                return nil
+            }
+            return _composerStatusNote
+        }
+        set {
+            if let note = newValue,
+               (paired || connected),
+               (isCompactPhoneLayout || !supportsLocalDesktopPreviews),
+               (note.hasPrefix("Paired with ") || note.hasPrefix("Connected to ")) {
+                _composerStatusNote = nil
+                return
+            }
+            _composerStatusNote = newValue
+        }
+    }
     public var composerStatusExpiry: Double = 0
     public var currentCapsuleRectPt: CGRect = .zero
     public var currentComposerInputRectPt: CGRect = .zero
@@ -6822,6 +6867,7 @@ public final class WorkspaceState: @unchecked Sendable {
     // MARK: - Work Ledger Projection & Stable-ID Navigation Helpers
 
     public struct WorkProjectAltitudeSummary: Equatable, Sendable {
+        public let projectKey: String
         public let projectName: String
         public let doneCount: Int
         public let totalCount: Int
@@ -6830,6 +6876,7 @@ public final class WorkspaceState: @unchecked Sendable {
         public let stuckCount: Int
 
         public init(
+            projectKey: String? = nil,
             projectName: String,
             doneCount: Int,
             totalCount: Int,
@@ -6837,12 +6884,25 @@ public final class WorkspaceState: @unchecked Sendable {
             needsYouCount: Int = 0,
             stuckCount: Int = 0
         ) {
+            self.projectKey = (projectKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? projectKey!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : projectName
             self.projectName = projectName
             self.doneCount = doneCount
             self.totalCount = totalCount
             self.activeBackends = activeBackends
             self.needsYouCount = needsYouCount
             self.stuckCount = stuckCount
+        }
+    }
+
+    public struct QuickCaptureRepoOption: Equatable, Sendable {
+        public let path: String
+        public let label: String
+
+        public init(path: String, label: String) {
+            self.path = path
+            self.label = label
         }
     }
 
@@ -6867,6 +6927,7 @@ public final class WorkspaceState: @unchecked Sendable {
         public let id: String
         public let title: String
         public let items: [FlowWorkItemModel]
+        public let runningItems: [FlowWorkItemModel]
         public let tone: Tone
         public let projectAltitude: WorkProjectAltitudeSummary?
 
@@ -6874,12 +6935,14 @@ public final class WorkspaceState: @unchecked Sendable {
             id: String,
             title: String,
             items: [FlowWorkItemModel],
+            runningItems: [FlowWorkItemModel] = [],
             tone: Tone = .neutral,
             projectAltitude: WorkProjectAltitudeSummary? = nil
         ) {
             self.id = id
             self.title = title
             self.items = items
+            self.runningItems = runningItems
             self.tone = tone
             self.projectAltitude = projectAltitude
         }
@@ -7007,16 +7070,206 @@ public final class WorkspaceState: @unchecked Sendable {
         return ds == "done" || ds == "canceled" || st == "done" || st == "canceled"
     }
 
+    public static func hasChildNeedsYou(_ item: FlowWorkItemModel) -> Bool {
+        item.subItems.contains(where: { $0.archivedAt == nil && isNeedsYouWorkItem($0) })
+    }
+
+    public static func hasChildStuck(_ item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> Bool {
+        item.subItems.contains(where: { $0.archivedAt == nil && isStuckWorkItem($0, referenceNowMs: referenceNowMs) })
+    }
+
+    /// Parent urgency including active child `needs_you` escalation (identical across Status & Project views).
+    public static func effectiveIsNeedsYou(_ item: FlowWorkItemModel) -> Bool {
+        isNeedsYouWorkItem(item) || (!isTerminalWorkItem(item) && hasChildNeedsYou(item))
+    }
+
+    /// Parent urgency including active child `stuck` escalation (strictly distinct from `needs_you`).
+    public static func effectiveIsStuck(_ item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> Bool {
+        if effectiveIsNeedsYou(item) { return false }
+        return isStuckWorkItem(item, referenceNowMs: referenceNowMs) || (!isTerminalWorkItem(item) && hasChildStuck(item, referenceNowMs: referenceNowMs))
+    }
+
     public static func workUrgencyRank(_ item: FlowWorkItemModel, referenceNowMs: Double? = nil) -> Int {
         let ds = item.derivedState.lowercased()
         let st = item.status.lowercased()
-        if isNeedsYouWorkItem(item) { return 0 }
-        if isStuckWorkItem(item, referenceNowMs: referenceNowMs) { return 1 }
-        if ds == "review" || item.hasUnlandedWorktree == true || (item.verified == true && !isTerminalWorkItem(item) && !item.working) { return 2 }
-        if ds == "active" || (st == "active" && !item.working) { return 3 }
+        if effectiveIsNeedsYou(item) { return 0 }
+        if effectiveIsStuck(item, referenceNowMs: referenceNowMs) { return 1 }
+        if (ds == "working" || item.working) && isBackgroundRunningWorkItem(item, referenceNowMs: referenceNowMs) { return 5 }
+        if ds == "review" || (item.hasUnlandedWorktree == true && !item.working && ds != "working") || (item.verified == true && !isTerminalWorkItem(item) && !item.working && ds != "working") { return 2 }
+        if ds == "working" || item.working || ds == "active" || st == "active" { return 3 }
         if ds == "pending" || st == "pending" { return 4 }
-        if isBackgroundRunningWorkItem(item, referenceNowMs: referenceNowMs) { return 5 }
         return 6
+    }
+
+    /// Deterministic comparator shared identically by both `Status` and `Project` Work projections.
+    public static func compareWorkItems(_ a: FlowWorkItemModel, _ b: FlowWorkItemModel, referenceNowMs: Double? = nil) -> Bool {
+        let ra = workUrgencyRank(a, referenceNowMs: referenceNowMs)
+        let rb = workUrgencyRank(b, referenceNowMs: referenceNowMs)
+        if ra != rb { return ra < rb }
+        if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+        if a.createdAt != b.createdAt { return a.createdAt > b.createdAt }
+        let titleCmp = a.title.localizedStandardCompare(b.title)
+        if titleCmp != .orderedSame { return titleCmp == .orderedAscending }
+        let idCmp = a.id.localizedStandardCompare(b.id)
+        if idCmp != .orderedSame { return idCmp == .orderedAscending }
+        return a.id < b.id
+    }
+
+    /// Normalizes a filesystem path or canonical project key (strips trailing slashes except `/`).
+    public static func normalizedCanonicalPath(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+
+    /// Canonical project identity (`projectKey ?? projectName`) for grouping & disambiguation.
+    public static func canonicalWorkProjectKey(for item: FlowWorkItemModel, fallback: FlowWorkItemModel? = nil) -> String {
+        if let pk = item.projectKey {
+            let norm = normalizedCanonicalPath(pk)
+            if !norm.isEmpty { return norm }
+        }
+        let pn = item.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pn.isEmpty { return pn }
+        if let fb = fallback {
+            return canonicalWorkProjectKey(for: fb)
+        }
+        return "Workspace"
+    }
+
+    /// Base display label for a project before duplicate-basename disambiguation.
+    public static func workProjectBaseName(for item: FlowWorkItemModel, fallback: FlowWorkItemModel? = nil) -> String {
+        let pn = item.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pn.isEmpty { return pn }
+        if let pk = item.projectKey {
+            let norm = normalizedCanonicalPath(pk)
+            if !norm.isEmpty {
+                let last = (norm as NSString).lastPathComponent
+                return last.isEmpty ? norm : last
+            }
+        }
+        if let fb = fallback {
+            return workProjectBaseName(for: fb)
+        }
+        return "Workspace"
+    }
+
+    /// Disambiguates distinct canonical `projectKey`s that share the same basename
+    /// (e.g. `/foo/app` and `/bar/app` become `"foo/app"` and `"bar/app"`).
+    public static func disambiguatedProjectLabels(keysAndBaseNames: [(key: String, baseName: String)]) -> [String: String] {
+        var baseNameByKey: [String: String] = [:]
+        var keysByBase: [String: [String]] = [:]
+        for entry in keysAndBaseNames {
+            if baseNameByKey[entry.key] != nil { continue }
+            baseNameByKey[entry.key] = entry.baseName
+            keysByBase[entry.baseName.lowercased(), default: []].append(entry.key)
+        }
+
+        var result: [String: String] = [:]
+        for (_, collidingKeys) in keysByBase {
+            if collidingKeys.count <= 1 {
+                if let k = collidingKeys.first {
+                    result[k] = baseNameByKey[k] ?? k
+                }
+                continue
+            }
+            // Start with 2 path segments (`parent/base`) and widen until every colliding key is unique.
+            var depth = 2
+            var resolved: [String: String] = [:]
+            while depth <= 8 {
+                var seen = Set<String>()
+                var allUnique = true
+                resolved.removeAll(keepingCapacity: true)
+                for key in collidingKeys {
+                    let comps = key.split(separator: "/").map(String.init)
+                    let label: String
+                    if comps.count >= 2 {
+                        let tail = comps.suffix(min(depth, comps.count))
+                        label = tail.joined(separator: "/")
+                    } else {
+                        label = key
+                    }
+                    resolved[key] = label
+                    if !seen.insert(label.lowercased()).inserted {
+                        allUnique = false
+                    }
+                }
+                if allUnique { break }
+                depth += 1
+            }
+            for (k, v) in resolved {
+                result[k] = v
+            }
+        }
+        return result
+    }
+
+    /// True when the given Project Altitude section is collapsed by the user.
+    public func isWorkProjectCollapsed(_ summary: WorkProjectAltitudeSummary) -> Bool {
+        collapsedWorkProjectNames.contains(summary.projectKey) || collapsedWorkProjectNames.contains(summary.projectName)
+    }
+
+    /// True when the per-project `▸ N running` sub-band inside Project grouping is expanded.
+    public func isProjectRunningExpanded(for projectKey: String) -> Bool {
+        projectRunningExpandedOverrides[projectKey] ?? !collapseRunningWork
+    }
+
+    /// Known workspace repositories available for the Quick Capture repo selector pill,
+    /// prioritized by active session repo, host start options, session repos, and Work item paths.
+    public func quickCaptureRepoOptions(in snapshot: FlowSnapshotModel? = nil) -> [QuickCaptureRepoOption] {
+        var orderedPaths: [String] = []
+        var seen = Set<String>()
+        func addPath(_ raw: String?) {
+            guard let raw else { return }
+            let norm = Self.normalizedCanonicalPath(raw)
+            guard !norm.isEmpty, (norm.hasPrefix("/") || norm.hasPrefix("~")) else { return }
+            if seen.insert(norm).inserted {
+                orderedPaths.append(norm)
+            }
+        }
+
+        addPath(activeSession?.cwd)
+        for f in startOptions.folders { addPath(f) }
+        for f in newSessionSheet.folders { addPath(f) }
+        for s in sessions { addPath(s.cwd) }
+        if let snap = snapshot ?? effectiveFlowSnapshot {
+            for item in snap.workItems {
+                addPath(item.projectKey)
+                for sub in item.subItems {
+                    addPath(sub.projectKey)
+                }
+            }
+        }
+
+        guard !orderedPaths.isEmpty else { return [] }
+        let pairs = orderedPaths.map { p -> (key: String, baseName: String) in
+            let last = (p as NSString).lastPathComponent
+            return (key: p, baseName: last.isEmpty ? p : last)
+        }
+        let labels = Self.disambiguatedProjectLabels(keysAndBaseNames: pairs)
+        return orderedPaths.map { path in
+            QuickCaptureRepoOption(path: path, label: labels[path] ?? (path as NSString).lastPathComponent)
+        }
+    }
+
+    /// Resolves the active Quick Capture target repository (explicit user choice, else active session repo, else first known repo).
+    public func resolvedQuickCaptureRepo(in snapshot: FlowSnapshotModel? = nil) -> QuickCaptureRepoOption? {
+        let options = quickCaptureRepoOptions(in: snapshot)
+        if let explicit = workQuickCaptureRepoPath.map(Self.normalizedCanonicalPath), !explicit.isEmpty {
+            if let match = options.first(where: { $0.path == explicit }) {
+                return match
+            }
+            let last = (explicit as NSString).lastPathComponent
+            return QuickCaptureRepoOption(path: explicit, label: last.isEmpty ? explicit : last)
+        }
+        if let rawCwd = activeSession?.cwd {
+            let activeCwd = Self.normalizedCanonicalPath(rawCwd)
+            if !activeCwd.isEmpty, let match = options.first(where: { $0.path == activeCwd }) {
+                return match
+            }
+        }
+        return options.first
     }
 
     /// Applies 0ms optimistic display overrides onto a Work Ledger item tree WITHOUT ever mutating server `revision`s.
@@ -7291,26 +7544,33 @@ public final class WorkspaceState: @unchecked Sendable {
         var groups: [WorkDisplayGroup] = []
         switch workGroupingMode {
         case .status:
-            let needsYou = foregroundItems.filter { Self.isNeedsYouWorkItem($0) }
+            let needsYou = foregroundItems
+                .filter { Self.effectiveIsNeedsYou($0) }
+                .sorted { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
             let needsYouIds = Set(needsYou.map(\.id))
-            let stuck = foregroundItems.filter { !needsYouIds.contains($0.id) && Self.isStuckWorkItem($0, referenceNowMs: refNowMs) }
+            let stuck = foregroundItems
+                .filter { !needsYouIds.contains($0.id) && Self.effectiveIsStuck($0, referenceNowMs: refNowMs) }
+                .sorted { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
             let stuckIds = Set(stuck.map(\.id))
             let ready = foregroundItems.filter {
-                !needsYouIds.contains($0.id) && !stuckIds.contains($0.id) && (
+                !needsYouIds.contains($0.id) && !stuckIds.contains($0.id) && !$0.working && $0.derivedState.lowercased() != "working" && (
                     $0.derivedState.lowercased() == "review" ||
                     $0.hasUnlandedWorktree == true ||
-                    ($0.verified == true && !$0.working)
+                    $0.verified == true
                 )
-            }
+            }.sorted { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
             let readyIds = Set(ready.map(\.id))
             let active = foregroundItems.filter {
                 !needsYouIds.contains($0.id) && !stuckIds.contains($0.id) && !readyIds.contains($0.id) &&
                 ($0.derivedState.lowercased() == "working" || $0.working || $0.derivedState.lowercased() == "active" || $0.status.lowercased() == "active")
-            }
+            }.sorted { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
             let activeIds = Set(active.map(\.id))
             let pending = foregroundItems.filter {
                 !needsYouIds.contains($0.id) && !stuckIds.contains($0.id) && !readyIds.contains($0.id) && !activeIds.contains($0.id)
-            }
+            }.sorted { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
+
+            runningItems.sort { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
+            doneItems.sort { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
 
             if !needsYou.isEmpty { groups.append(WorkDisplayGroup(id: "status:needs_you", title: "Needs you", items: needsYou, tone: .amber)) }
             if !stuck.isEmpty { groups.append(WorkDisplayGroup(id: "status:stuck", title: "Stuck", items: stuck, tone: .coral)) }
@@ -7351,76 +7611,93 @@ public final class WorkspaceState: @unchecked Sendable {
                 }
             }
 
-            var altitudeByProject: [String: ProjectRollupBuilder] = [:]
-            func normalizedProjectKey(_ primary: String, fallback: String = "") -> String {
-                let raw = primary.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !raw.isEmpty { return raw }
-                let fb = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
-                return fb.isEmpty ? "Workspace" : fb
+            // Collect canonical `(projectKey, baseName)` pairs across all items & sub-items for duplicate basename disambiguation
+            var keyBasePairs: [(key: String, baseName: String)] = []
+            for item in allItems {
+                keyBasePairs.append((
+                    key: Self.canonicalWorkProjectKey(for: item),
+                    baseName: Self.workProjectBaseName(for: item)
+                ))
+                for sub in item.subItems {
+                    keyBasePairs.append((
+                        key: Self.canonicalWorkProjectKey(for: sub, fallback: item),
+                        baseName: Self.workProjectBaseName(for: sub, fallback: item)
+                    ))
+                }
             }
+            let displayNameByKey = Self.disambiguatedProjectLabels(keysAndBaseNames: keyBasePairs)
+
+            var altitudeByProjectKey: [String: ProjectRollupBuilder] = [:]
             for item in allItems {
                 let validSubs = item.subItems.filter { $0.archivedAt == nil && $0.status.lowercased() != "canceled" }
                 if item.archivedAt != nil || item.status.lowercased() == "canceled" {
-                    // Canceled or archived parents hide themselves while promoting open children to top-level visibility;
-                    // count those promoted children under their project's completion and exception rollups!
                     for sub in validSubs {
-                        let subKey = normalizedProjectKey(sub.projectName, fallback: item.projectName)
-                        var subBuilder = altitudeByProject[subKey] ?? ProjectRollupBuilder()
+                        let subKey = Self.canonicalWorkProjectKey(for: sub, fallback: item)
+                        var subBuilder = altitudeByProjectKey[subKey] ?? ProjectRollupBuilder()
                         subBuilder.recordPresenceAndExceptions(sub, refNowMs: refNowMs)
                         if subBuilder.countedLeafIds.insert(sub.id).inserted {
                             subBuilder.totalCount += 1
                             if sub.status.lowercased() == "done" { subBuilder.doneCount += 1 }
                         }
-                        altitudeByProject[subKey] = subBuilder
+                        altitudeByProjectKey[subKey] = subBuilder
                     }
                     continue
                 }
-                let key = normalizedProjectKey(item.projectName)
-                var builder = altitudeByProject[key] ?? ProjectRollupBuilder()
+                let key = Self.canonicalWorkProjectKey(for: item)
+                var builder = altitudeByProjectKey[key] ?? ProjectRollupBuilder()
                 builder.recordPresenceAndExceptions(item, refNowMs: refNowMs)
                 if !validSubs.isEmpty {
-                    altitudeByProject[key] = builder
+                    altitudeByProjectKey[key] = builder
                     for sub in validSubs {
-                        let subKey = normalizedProjectKey(sub.projectName, fallback: item.projectName)
-                        var subBuilder = altitudeByProject[subKey] ?? ProjectRollupBuilder()
+                        let subKey = Self.canonicalWorkProjectKey(for: sub, fallback: item)
+                        var subBuilder = altitudeByProjectKey[subKey] ?? ProjectRollupBuilder()
                         subBuilder.recordPresenceAndExceptions(sub, refNowMs: refNowMs)
                         if subBuilder.countedLeafIds.insert(sub.id).inserted {
                             subBuilder.totalCount += 1
                             if sub.status.lowercased() == "done" { subBuilder.doneCount += 1 }
                         }
-                        altitudeByProject[subKey] = subBuilder
+                        altitudeByProjectKey[subKey] = subBuilder
                     }
                 } else {
                     if builder.countedLeafIds.insert(item.id).inserted {
                         builder.totalCount += 1
                         if item.status.lowercased() == "done" { builder.doneCount += 1 }
                     }
-                    altitudeByProject[key] = builder
+                    altitudeByProjectKey[key] = builder
                 }
             }
 
+            // In Project grouping, keep each project's running Work items LOCAL to that project
+            // (never exiled to a detached global bottom drawer!) so header rollups & active backends
+            // always reconcile visually with the rows right underneath.
             var order: [String] = []
-            var byProject: [String: [FlowWorkItemModel]] = [:]
+            var seenOrder = Set<String>()
+            var foregroundByKey: [String: [FlowWorkItemModel]] = [:]
+            var runningByKey: [String: [FlowWorkItemModel]] = [:]
+
             for item in foregroundItems {
-                let raw = item.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let key = raw.isEmpty ? "Workspace" : raw
-                if byProject[key] == nil {
-                    order.append(key)
-                    byProject[key] = []
-                }
-                byProject[key]?.append(item)
+                let key = Self.canonicalWorkProjectKey(for: item)
+                if seenOrder.insert(key).inserted { order.append(key) }
+                foregroundByKey[key, default: []].append(item)
             }
-            for project in order {
-                let sorted = (byProject[project] ?? []).sorted { a, b in
-                    let ra = Self.workUrgencyRank(a, referenceNowMs: refNowMs)
-                    let rb = Self.workUrgencyRank(b, referenceNowMs: refNowMs)
-                    if ra != rb { return ra < rb }
-                    return a.updatedAt > b.updatedAt
-                }
-                if !sorted.isEmpty {
-                    let b = altitudeByProject[project] ?? ProjectRollupBuilder()
+            for item in runningItems {
+                let key = Self.canonicalWorkProjectKey(for: item)
+                if seenOrder.insert(key).inserted { order.append(key) }
+                runningByKey[key, default: []].append(item)
+            }
+            // Global bottom running drawer is strictly for Status grouping.
+            runningItems.removeAll()
+            doneItems.sort { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
+
+            for key in order {
+                let sortedForeground = (foregroundByKey[key] ?? []).sorted { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
+                let sortedRunning = (runningByKey[key] ?? []).sorted { Self.compareWorkItems($0, $1, referenceNowMs: refNowMs) }
+                if !sortedForeground.isEmpty || !sortedRunning.isEmpty {
+                    let b = altitudeByProjectKey[key] ?? ProjectRollupBuilder()
+                    let displayLabel = displayNameByKey[key] ?? key
                     let summary = WorkProjectAltitudeSummary(
-                        projectName: project,
+                        projectKey: key,
+                        projectName: displayLabel,
                         doneCount: b.doneCount,
                         totalCount: b.totalCount,
                         activeBackends: b.activeBackends,
@@ -7430,9 +7707,10 @@ public final class WorkspaceState: @unchecked Sendable {
                     let tone: WorkDisplayGroup.Tone =
                         summary.needsYouCount > 0 ? .amber : (summary.stuckCount > 0 ? .coral : .neutral)
                     groups.append(WorkDisplayGroup(
-                        id: "project:\(project)",
-                        title: project,
-                        items: sorted,
+                        id: "project:\(key)",
+                        title: displayLabel,
+                        items: sortedForeground,
+                        runningItems: sortedRunning,
                         tone: tone,
                         projectAltitude: summary
                     ))
@@ -7470,11 +7748,16 @@ public final class WorkspaceState: @unchecked Sendable {
             }
         }
         for group in layout.groups {
-            if let alt = group.projectAltitude, collapsedWorkProjectNames.contains(alt.projectName) {
+            if let alt = group.projectAltitude, isWorkProjectCollapsed(alt) {
                 continue
             }
             for item in group.items {
                 appendItemAndSubItems(item)
+            }
+            if let alt = group.projectAltitude, !group.runningItems.isEmpty, isProjectRunningExpanded(for: alt.projectKey) {
+                for item in group.runningItems {
+                    appendItemAndSubItems(item)
+                }
             }
         }
         if !collapseRunningWork {
@@ -7588,6 +7871,7 @@ public final class WorkspaceState: @unchecked Sendable {
                 }
             } else {
                 activeWorkDetailId = nil
+                workDetailBackStack.removeAll()
                 workLandPreviewRequestGen &+= 1
                 workDetailFinishConfirmOpen = false
                 workDetailFinishPreview = nil
