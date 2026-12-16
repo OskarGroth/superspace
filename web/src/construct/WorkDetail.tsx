@@ -1,0 +1,936 @@
+// Proof-First Work Detail surface inside Flow › Work.
+// Solid 2 component backed by plain-TS `workStore` + `flowStore`.
+//
+// Invariants:
+// - Never destructures props; never writes reactive state in memos, effect compute fns, or body.
+// - Never renders `revision` visibly — always enforces `expectedRevision` + stable `operationId` silently.
+// - All mutating actions (`Land to Branch`, `Run as Goal in Worktree`, `Mark Done`/`Reopen`,
+//   `Snooze`, `Archive`) live strictly here, never on Work list rows.
+// - Landing a worktree branch always fetches `/api/sessions/:id/finish/preview` and requires
+//   an explicit confirmation naming source branch, target branch, and checkout path.
+
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
+import type {
+  FinishPreview,
+  FinishResult,
+  FlowProofRef,
+  FlowWorkItem,
+  FlowWorkProof,
+  SessionSummary,
+} from '../../../shared/types.ts';
+import { fromStore } from '../adapter.ts';
+import { post, sessionPath } from '../api.ts';
+import { ago, backendLabel, plainTitle } from '../format.ts';
+import { DEFAULT_FLOW_SNOOZE_MS, refreshFlow } from '../state/flow.ts';
+import { resumeGoalById, updateGoal } from '../state/goals.ts';
+import {
+  archiveWorkItem,
+  dismissWorkNotice,
+  getWorkDetailActions,
+  launchGoalOnWorkItem,
+  makeWorkOperationId,
+  trailingWorkSignal,
+  updateWorkItem,
+  workProofToFlowProofRef,
+  workStore,
+} from '../state/work.ts';
+import { ChevronLeftIcon, GitDiffIcon, GlobeIcon, LayersIcon, FileTextIcon } from './icons.tsx';
+
+export interface WorkDetailProps {
+  item: FlowWorkItem;
+  sessions: Map<string, SessionSummary>;
+  now: number;
+  connected: boolean;
+  onBack: () => void;
+  onSelectWork: (workId: string) => void;
+  onOpenThread: (sessionId: string) => void;
+  onPeekProof: (proof: FlowProofRef) => void;
+  onOpenArtifact: (artifactId: string) => void;
+}
+
+function statusPillLabel(item: FlowWorkItem): string {
+  switch (item.derivedState) {
+    case 'needs_you':
+      return 'Needs you';
+    case 'working':
+      return 'Running';
+    case 'review':
+      return 'Ready for review';
+    case 'blocked':
+      return 'Blocked';
+    case 'active':
+      return 'In progress';
+    case 'pending':
+      return 'Pending';
+    case 'done':
+      return 'Done';
+    case 'canceled':
+      return 'Canceled';
+  }
+}
+
+function proofKindLabel(kind: FlowWorkProof['kind']): string {
+  switch (kind) {
+    case 'uncommittedChanges':
+      return 'Uncommitted changes';
+    case 'commits':
+      return 'Commits';
+    case 'pullRequest':
+      return 'Pull request';
+    case 'preview':
+      return 'Live preview';
+    case 'artifact':
+      return 'Artifact';
+  }
+}
+
+function isSafeHttpUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' || u.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function formatSnoozeHint(until: number | undefined, now: number): string {
+  if (!until) return 'Snoozed';
+  const remMin = Math.max(1, Math.ceil((until - now) / 60_000));
+  if (remMin < 60) return `Snoozed · ${remMin}m left`;
+  const hrs = Math.round(remMin / 60);
+  return `Snoozed · ${hrs}h left`;
+}
+
+export function WorkDetail(props: WorkDetailProps) {
+  const ui = fromStore(workStore);
+
+  const [landPanelOpen, setLandPanelOpen] = createSignal(false);
+  const [landLoading, setLandLoading] = createSignal(false);
+  const [landBusy, setLandBusy] = createSignal(false);
+  const [landPreview, setLandPreview] = createSignal<FinishPreview | undefined>(undefined);
+  const [landError, setLandError] = createSignal<string | undefined>(undefined);
+  const [landSuccess, setLandSuccess] = createSignal<string | undefined>(undefined);
+
+  const [goalActionBusy, setGoalActionBusy] = createSignal(false);
+  const [goalActionError, setGoalActionError] = createSignal<string | undefined>(undefined);
+
+  let landFetchSeq = 0;
+  let landAc: AbortController | undefined;
+  let disposed = false;
+
+  onSettled(() => () => {
+    disposed = true;
+    landAc?.abort();
+  });
+
+  // Reset transient landing/action state when switching work items.
+  createEffect(
+    () => props.item.id,
+    () => {
+      landFetchSeq += 1;
+      landAc?.abort();
+      setLandPanelOpen(false);
+      setLandLoading(false);
+      setLandBusy(false);
+      setLandPreview(undefined);
+      setLandError(undefined);
+      setLandSuccess(undefined);
+      setGoalActionBusy(false);
+      setGoalActionError(undefined);
+    },
+  );
+
+  const actions = createMemo(() => getWorkDetailActions(props.item, props.now));
+  const isBusy = createMemo(() => Boolean(ui().busyByWorkId[props.item.id]) || landBusy() || goalActionBusy());
+  const isSnoozed = createMemo(() => props.item.snoozedUntil !== undefined && props.item.snoozedUntil > props.now);
+
+  const hasGoalEvidence = createMemo(() => {
+    const it = props.item;
+    return Boolean(
+      it.goalCheckCommand ||
+        it.goalCheckPassed !== undefined ||
+        it.goalCheckOutput ||
+        it.goalAuditVerdict,
+    );
+  });
+
+  const linkedThreads = createMemo<Array<{ sessionId: string; title: string; role?: string }>>(() => {
+    const it = props.item;
+    const seen = new Set<string>();
+    const list: Array<{ sessionId: string; title: string; role?: string }> = [];
+    const push = (sid: string | undefined, role?: string) => {
+      if (!sid || seen.has(sid)) return;
+      seen.add(sid);
+      const sess = props.sessions.get(sid);
+      list.push({
+        sessionId: sid,
+        title: sess ? plainTitle(sess.title) : sid,
+        ...(role ? { role } : {}),
+      });
+    };
+    push(it.sessionId, 'primary');
+    push(it.delegateThread, 'delegate');
+    for (const link of it.links) {
+      if (link.kind === 'thread') push(link.target, link.role);
+    }
+    return list;
+  });
+
+  const openLandConfirmation = async () => {
+    const sid = props.item.sessionId;
+    if (!sid || !props.connected) return;
+    if (landPanelOpen()) {
+      setLandPanelOpen(false);
+      setLandError(undefined);
+      return;
+    }
+    const seq = ++landFetchSeq;
+    landAc?.abort();
+    const ac = new AbortController();
+    landAc = ac;
+    setLandPanelOpen(true);
+    setLandLoading(true);
+    setLandError(undefined);
+    setLandSuccess(undefined);
+    setLandPreview(undefined);
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/finish/preview`, {
+        cache: 'no-store',
+        signal: ac.signal,
+      });
+      if (disposed || seq !== landFetchSeq) return;
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        setLandError(body?.error ?? `Could not check branch status (${res.status})`);
+        return;
+      }
+      const preview = (await res.json()) as FinishPreview;
+      if (disposed || seq !== landFetchSeq) return;
+      setLandPreview(preview);
+    } catch (err) {
+      if (disposed || seq !== landFetchSeq || (err as Error)?.name === 'AbortError') return;
+      setLandError(err instanceof Error ? err.message : 'Could not inspect worktree branch.');
+    } finally {
+      if (!disposed && seq === landFetchSeq) setLandLoading(false);
+    }
+  };
+
+  const confirmLandBranch = async () => {
+    const sid = props.item.sessionId;
+    const pv = landPreview();
+    if (
+      !sid ||
+      !pv ||
+      !pv.canFastForward ||
+      !pv.baseBranch ||
+      !pv.baseOid ||
+      !pv.sourceOid ||
+      !pv.mainRoot ||
+      landBusy() ||
+      !props.connected
+    ) {
+      return;
+    }
+    setLandBusy(true);
+    setLandError(undefined);
+    try {
+      const result = await post<FinishResult>(sessionPath(sid, 'finish'), {
+        expectedBaseBranch: pv.baseBranch,
+        expectedBaseOid: pv.baseOid,
+        expectedSourceOid: pv.sourceOid,
+        confirmTarget: pv.mainRoot,
+      });
+      if (disposed) return;
+      const countLabel = `${result.commitsLanded} ${result.commitsLanded === 1 ? 'commit' : 'commits'}`;
+      setLandSuccess(`Landed ${countLabel} onto ${result.baseBranch} (${result.landedOid.slice(0, 7)}).`);
+      setLandPanelOpen(false);
+      await refreshFlow();
+    } catch (err) {
+      if (disposed) return;
+      setLandError(err instanceof Error ? err.message : 'Could not land branch.');
+    } finally {
+      if (!disposed) setLandBusy(false);
+    }
+  };
+
+  const handleRunAsGoalInWorktree = async () => {
+    if (isBusy() || !props.connected) return;
+    const it = props.item;
+    try {
+      await launchGoalOnWorkItem(it.id, {
+        objective: it.title,
+        ...(it.description ? { verification: it.description } : {}),
+        createWorktree: true,
+        ...(it.projectKey ? { cwd: it.projectKey } : {}),
+        clientId: makeWorkOperationId('work-goal'),
+      });
+    } catch {
+      // Handled via workStore error / 409 staleNotice.
+    }
+  };
+
+  const handleToggleDone = async () => {
+    if (isBusy() || !props.connected) return;
+    const it = props.item;
+    const nextStatus = actions().canMarkDone ? 'done' : 'active';
+    try {
+      await updateWorkItem(it.id, {
+        status: nextStatus,
+        expectedRevision: it.revision,
+        operationId: makeWorkOperationId('work-status'),
+      });
+    } catch {
+      // Handled via workStore error / 409 staleNotice.
+    }
+  };
+
+  const handleToggleSnooze = async () => {
+    if (isBusy() || !props.connected) return;
+    const it = props.item;
+    try {
+      await updateWorkItem(it.id, {
+        snooze: actions().canUnsnooze ? false : { durationMs: DEFAULT_FLOW_SNOOZE_MS },
+        expectedRevision: it.revision,
+        operationId: makeWorkOperationId('work-snooze'),
+      });
+    } catch {
+      // Handled via workStore error / 409 staleNotice.
+    }
+  };
+
+  const handleArchive = async () => {
+    if (isBusy() || !props.connected) return;
+    const it = props.item;
+    try {
+      await archiveWorkItem(it.id, it.revision, makeWorkOperationId('work-archive'));
+      props.onBack();
+    } catch {
+      // Handled via workStore error / 409 staleNotice.
+    }
+  };
+
+  const handleResumeGoal = async () => {
+    const gid = props.item.goalId;
+    if (!gid || goalActionBusy() || !props.connected) return;
+    setGoalActionBusy(true);
+    setGoalActionError(undefined);
+    try {
+      await resumeGoalById(gid, props.item.goalRevision);
+      await refreshFlow();
+    } catch (err) {
+      setGoalActionError(err instanceof Error ? err.message : 'Could not resume Goal');
+    } finally {
+      setGoalActionBusy(false);
+    }
+  };
+
+  const handleContinueGoal5 = async () => {
+    const gid = props.item.goalId;
+    if (!gid || goalActionBusy() || !props.connected) return;
+    setGoalActionBusy(true);
+    setGoalActionError(undefined);
+    try {
+      await updateGoal(gid, {
+        addTurns: 5,
+        ...(props.item.goalRevision !== undefined ? { expectedRevision: props.item.goalRevision } : {}),
+      });
+      await refreshFlow();
+    } catch (err) {
+      setGoalActionError(err instanceof Error ? err.message : 'Could not extend Goal turns');
+    } finally {
+      setGoalActionBusy(false);
+    }
+  };
+
+  const handleInspectProof = (proof: FlowWorkProof) => {
+    if (proof.kind === 'artifact' && proof.artifactId) {
+      props.onOpenArtifact(proof.artifactId);
+      return;
+    }
+    const ref = workProofToFlowProofRef(proof, props.item.sessionId);
+    if (ref) props.onPeekProof(ref);
+  };
+
+  return (
+    <div class="work-detail" aria-label={`Work item: ${props.item.title}`}>
+      {/* Header: <- Work back link, title, status badge, project name */}
+      <div class="work-detail-nav">
+        <button
+          type="button"
+          class="work-back-btn"
+          onClick={() => props.onBack()}
+        >
+          <ChevronLeftIcon size={15} />
+          <span>Work</span>
+        </button>
+      </div>
+
+      <Show when={ui().staleNotice}>
+        {(notice) => (
+          <div class="flow-banner" role="status">
+            <span>{notice()}</span>
+            <button type="button" class="flow-quiet-btn" onClick={() => dismissWorkNotice()}>
+              Dismiss
+            </button>
+          </div>
+        )}
+      </Show>
+
+      <Show when={ui().error}>
+        {(errMsg) => (
+          <div class="flow-banner is-error" role="alert">
+            <span>{errMsg()}</span>
+            <button type="button" class="flow-quiet-btn" onClick={() => dismissWorkNotice()}>
+              Dismiss
+            </button>
+          </div>
+        )}
+      </Show>
+
+      <Show when={landSuccess()}>
+        {(msg) => (
+          <div class="flow-banner" role="status">
+            <span>{msg()}</span>
+            <button type="button" class="flow-quiet-btn" onClick={() => setLandSuccess(undefined)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+      </Show>
+
+      <header class="work-detail-header">
+        <div class="work-detail-meta">
+          <span
+            class={[
+              props.item.derivedState === 'needs_you' || props.item.derivedState === 'blocked'
+                ? 'flow-runtime-dot'
+                : props.item.verified
+                  ? 'flow-emerald-dot'
+                  : props.item.derivedState === 'working'
+                    ? 'flow-working-dot'
+                    : 'flow-monochrome-dot',
+            ]}
+            aria-hidden="true"
+          />
+          <span
+            class={[
+              'flow-pill',
+              {
+                'is-verified': props.item.verified === true,
+                'is-warn': props.item.derivedState === 'needs_you' || props.item.derivedState === 'blocked',
+              },
+            ]}
+          >
+            {statusPillLabel(props.item)}
+          </span>
+          <Show when={props.item.verified}>
+            <span class="flow-pill is-verified">Verified</span>
+          </Show>
+          <span class="work-detail-project">{props.item.projectName}</span>
+          <Show when={isSnoozed()}>
+            <span class="flow-meta-sep" aria-hidden="true">·</span>
+            <span class="work-detail-project">{formatSnoozeHint(props.item.snoozedUntil, props.now)}</span>
+          </Show>
+        </div>
+
+        <h2 class="work-detail-title">{props.item.title}</h2>
+
+        <Show when={props.item.description}>
+          {(desc) => <p class="work-detail-desc">{desc()}</p>}
+        </Show>
+
+        <Show when={props.item.outcomeNote}>
+          {(note) => <p class="work-detail-outcome">{note()}</p>}
+        </Show>
+      </header>
+
+      {/* Section 1: Proof (Proof-First) + Explicit Mutating Actions */}
+      <section class="work-detail-section" aria-label="Proof">
+        <div class="work-section-head">
+          <h3 class="work-section-title">Proof</h3>
+          <Show when={props.item.proofs.length > 0}>
+            <span class="work-section-count">{props.item.proofs.length}</span>
+          </Show>
+        </div>
+
+        <Show when={hasGoalEvidence()}>
+          <div class="flow-goal-evidence">
+            <Show
+              when={
+                props.item.goalCheckCommand ||
+                props.item.goalCheckPassed !== undefined ||
+                props.item.goalCheckOutput
+              }
+            >
+              <div class="flow-goal-evidence-row">
+                <span
+                  class={[
+                    'flow-goal-badge',
+                    {
+                      'is-passed': props.item.goalCheckPassed === true,
+                      'is-failed': props.item.goalCheckPassed === false,
+                    },
+                  ]}
+                >
+                  {props.item.goalCheckPassed === true
+                    ? 'Check passed'
+                    : props.item.goalCheckPassed === false
+                      ? 'Check failed'
+                      : 'Check'}
+                </span>
+                <Show when={props.item.goalCheckCommand}>
+                  {(cmd) => <code class="flow-goal-cmd">{cmd()}</code>}
+                </Show>
+              </div>
+              <Show when={props.item.goalCheckOutput}>
+                {(out) => <pre class="flow-goal-output">{out()}</pre>}
+              </Show>
+            </Show>
+
+            <Show when={props.item.goalAuditVerdict}>
+              {(verdict) => (
+                <div class="flow-goal-evidence-row">
+                  <span
+                    class={[
+                      'flow-goal-badge',
+                      {
+                        'is-passed': verdict() === 'approved',
+                        'is-warn': verdict() === 'changes_required',
+                      },
+                    ]}
+                  >
+                    {verdict() === 'approved' ? 'Approved' : 'Changes requested'}
+                  </span>
+                  <Show when={props.item.goalAuditBackend}>
+                    {(audBackend) => (
+                      <span class="flow-goal-audit-by">
+                        Blind review · {backendLabel(audBackend())}
+                      </span>
+                    )}
+                  </Show>
+                </div>
+              )}
+            </Show>
+          </div>
+        </Show>
+
+        <Show
+          when={props.item.proofs.length > 0}
+          fallback={
+            <Show when={!hasGoalEvidence()}>
+              <p class="work-empty-hint">No proofs captured yet.</p>
+            </Show>
+          }
+        >
+          <div class="work-proof-list">
+            <For each={props.item.proofs}>
+              {(proof) => {
+                const ref = createMemo(() => workProofToFlowProofRef(proof, props.item.sessionId));
+                const isExternalUrl = createMemo(() => proof.kind === 'pullRequest' && isSafeHttpUrl(proof.target));
+                return (
+                  <div class="work-proof-row">
+                    <div class="work-proof-main">
+                      <span class="work-proof-glyph" aria-hidden="true">
+                        <Show
+                          when={proof.kind === 'uncommittedChanges' || proof.kind === 'commits'}
+                          fallback={
+                            <Show
+                              when={proof.kind === 'preview' || proof.kind === 'pullRequest'}
+                              fallback={<FileTextIcon size={14} />}
+                            >
+                              <GlobeIcon size={14} />
+                            </Show>
+                          }
+                        >
+                          <GitDiffIcon size={14} />
+                        </Show>
+                      </span>
+                      <div class="work-proof-copy">
+                        <span class="work-proof-label">{proof.label}</span>
+                        <span class="work-proof-sub">
+                          {proofKindLabel(proof.kind)}
+                          <Show when={proof.version}>
+                            {(ver) => ` · ${ver().slice(0, 10)}`}
+                          </Show>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div class="work-proof-action">
+                      <Show when={isExternalUrl()}>
+                        <a
+                          href={proof.target}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="flow-quiet-btn"
+                        >
+                          Open PR
+                        </a>
+                      </Show>
+                      <Show when={!isExternalUrl() && ref()}>
+                        <button
+                          type="button"
+                          class="flow-quiet-btn"
+                          onClick={() => handleInspectProof(proof)}
+                        >
+                          {proof.kind === 'uncommittedChanges' || proof.kind === 'commits'
+                            ? 'Inspect diff'
+                            : proof.kind === 'preview'
+                              ? 'Open preview'
+                              : 'Inspect'}
+                        </button>
+                      </Show>
+                    </div>
+                  </div>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+
+        {/* Explicit Mutating Actions (strictly inside WorkDetail) */}
+        <div class="work-detail-actions">
+          <Show when={actions().canLandToBranch}>
+            <button
+              type="button"
+              class="flow-primary-btn"
+              disabled={isBusy() || !props.connected}
+              onClick={() => void openLandConfirmation()}
+            >
+              {landLoading() ? 'Checking branch…' : 'Land to Branch'}
+            </button>
+          </Show>
+
+          <Show when={actions().canRunAsGoal}>
+            <button
+              type="button"
+              class={[actions().canLandToBranch ? 'flow-quiet-btn' : 'flow-primary-btn']}
+              disabled={isBusy() || !props.connected}
+              onClick={() => void handleRunAsGoalInWorktree()}
+            >
+              {ui().busyByWorkId[props.item.id] ? 'Working…' : 'Run as Goal in Worktree'}
+            </button>
+          </Show>
+
+          <Show when={actions().canMarkDone}>
+            <button
+              type="button"
+              class="flow-quiet-btn"
+              disabled={isBusy() || !props.connected}
+              onClick={() => void handleToggleDone()}
+            >
+              Mark Done
+            </button>
+          </Show>
+
+          <Show when={actions().canReopen}>
+            <button
+              type="button"
+              class="flow-quiet-btn"
+              disabled={isBusy() || !props.connected}
+              onClick={() => void handleToggleDone()}
+            >
+              Reopen
+            </button>
+          </Show>
+
+          <Show when={actions().canSnooze || actions().canUnsnooze}>
+            <button
+              type="button"
+              class="flow-quiet-btn"
+              disabled={isBusy() || !props.connected}
+              onClick={() => void handleToggleSnooze()}
+            >
+              {actions().canUnsnooze ? 'Unsnooze' : 'Snooze'}
+            </button>
+          </Show>
+
+          <Show when={actions().canArchive}>
+            <button
+              type="button"
+              class="flow-quiet-btn is-muted"
+              disabled={isBusy() || !props.connected}
+              onClick={() => void handleArchive()}
+            >
+              Archive
+            </button>
+          </Show>
+        </div>
+
+        {/* Inline Explicit Landing Confirmation Bar (never auto-lands without confirmation) */}
+        <Show when={landPanelOpen()}>
+          <div class="work-land-panel" role="region" aria-label="Confirm landing worktree branch">
+            <Show when={landLoading()}>
+              <p class="work-empty-hint">Checking fast-forward status…</p>
+            </Show>
+
+            <Show when={landError()}>
+              {(msg) => <p class="flow-stream-whisper is-error">{msg()}</p>}
+            </Show>
+
+            <Show when={landPreview()}>
+              {(pv) => (
+                <Show
+                  when={pv().canFastForward}
+                  fallback={
+                    <div class="work-land-copy">
+                      <p class="work-detail-desc">
+                        {pv().reason || pv().busyCheckout || 'This worktree cannot fast-forward cleanly right now.'}
+                      </p>
+                      <div class="work-detail-actions">
+                        <Show when={props.item.sessionId}>
+                          {(sid) => (
+                            <button
+                              type="button"
+                              class="flow-quiet-btn"
+                              onClick={() =>
+                                props.onPeekProof({ kind: 'diffs', label: 'Changes', sessionId: sid() })
+                              }
+                            >
+                              Open Changes
+                            </button>
+                          )}
+                        </Show>
+                        <button
+                          type="button"
+                          class="flow-quiet-btn is-muted"
+                          onClick={() => setLandPanelOpen(false)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  }
+                >
+                  <div class="work-land-copy">
+                    <p class="work-detail-desc">
+                      Fast-forward <strong>{pv().ahead}</strong> {pv().ahead === 1 ? 'commit' : 'commits'} from{' '}
+                      <code>{pv().sourceBranch}</code> onto <code>{pv().baseBranch}</code> in{' '}
+                      <code>{pv().mainRoot}</code>. Local only (never pushes).
+                    </p>
+                    <div class="work-detail-actions">
+                      <button
+                        type="button"
+                        class="flow-primary-btn"
+                        disabled={landBusy() || !props.connected}
+                        onClick={() => void confirmLandBranch()}
+                      >
+                        {landBusy() ? 'Landing…' : 'Confirm land'}
+                      </button>
+                      <button
+                        type="button"
+                        class="flow-quiet-btn is-muted"
+                        disabled={landBusy()}
+                        onClick={() => setLandPanelOpen(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                </Show>
+              )}
+            </Show>
+          </div>
+        </Show>
+      </section>
+
+      {/* Section 2: Blockers / Decisions */}
+      <Show when={actions().showBlockersSection}>
+        <section class="work-detail-section" aria-label="Blockers and decisions">
+          <div class="work-section-head">
+            <span class="flow-runtime-dot" aria-hidden="true" />
+            <h3 class="work-section-title">Blockers & decisions</h3>
+          </div>
+
+          <div class="work-blocker-card">
+            <Show when={props.item.needsYouCount > 0}>
+              <p class="work-blocker-line">
+                {props.item.needsYouCount === 1
+                  ? '1 runtime request is waiting for your response.'
+                  : `${props.item.needsYouCount} runtime requests are waiting for your response.`}
+              </p>
+            </Show>
+
+            <Show when={props.item.blockedNote}>
+              {(note) => <p class="work-blocker-line">{note()}</p>}
+            </Show>
+
+            <Show
+              when={
+                !props.item.blockedNote &&
+                props.item.needsYouCount === 0 &&
+                (props.item.goalStatus === 'exhausted' || props.item.goalStatus === 'paused')
+              }
+            >
+              <p class="work-blocker-line">
+                {props.item.goalStatus === 'exhausted'
+                  ? 'Goal reached its turn budget. Grant 5 more turns or inspect the thread.'
+                  : 'Goal is paused and waiting to resume.'}
+              </p>
+            </Show>
+
+            <Show when={goalActionError()}>
+              {(msg) => <p class="flow-stream-whisper is-error">{msg()}</p>}
+            </Show>
+
+            <div class="work-detail-actions">
+              <Show when={actions().canOpenThread}>
+                <button
+                  type="button"
+                  class="flow-primary-btn"
+                  onClick={() => {
+                    if (props.item.sessionId) props.onOpenThread(props.item.sessionId);
+                  }}
+                >
+                  Open Thread
+                </button>
+              </Show>
+
+              <Show when={actions().canResumeGoal}>
+                <button
+                  type="button"
+                  class="flow-quiet-btn"
+                  disabled={goalActionBusy() || !props.connected}
+                  onClick={() => void handleResumeGoal()}
+                >
+                  {goalActionBusy() ? 'Resuming…' : 'Resume'}
+                </button>
+              </Show>
+
+              <Show when={actions().canContinueGoal5}>
+                <button
+                  type="button"
+                  class="flow-quiet-btn"
+                  disabled={goalActionBusy() || !props.connected}
+                  onClick={() => void handleContinueGoal5()}
+                >
+                  {goalActionBusy() ? 'Updating…' : 'Continue +5'}
+                </button>
+              </Show>
+            </div>
+          </div>
+        </section>
+      </Show>
+
+      {/* Section 3: Sub-items */}
+      <Show when={props.item.subItems.length > 0}>
+        <section class="work-detail-section" aria-label="Sub-items">
+          <div class="work-section-head">
+            <h3 class="work-section-title">Sub-items</h3>
+            <span class="work-section-count">{props.item.subItems.length}</span>
+          </div>
+          <div class="work-group-list">
+            <For each={props.item.subItems} keyed={(sub) => sub.id}>
+              {(sub) => {
+                const signal = createMemo(() => trailingWorkSignal(sub(), props.now));
+                return (
+                  <button
+                    type="button"
+                    class="work-row"
+                    onClick={() => props.onSelectWork(sub().id)}
+                  >
+                    <span
+                      class={[
+                        'work-glyph',
+                        `is-${sub().derivedState}`,
+                      ]}
+                      aria-hidden="true"
+                    />
+                    <span class="work-row-title">{sub().title}</span>
+                    <Show when={signal()}>
+                      {(sig) => (
+                        <span
+                          class={[
+                            'work-row-signal',
+                            {
+                              'is-amber': sig().tone === 'amber',
+                              'is-verified': sig().tone === 'verified',
+                            },
+                          ]}
+                        >
+                          {sig().label}
+                        </span>
+                      )}
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </div>
+        </section>
+      </Show>
+
+      {/* Section 4: Execution History (collapsed by default) */}
+      <section class="work-detail-section" aria-label="Execution history">
+        <details class="work-history-details">
+          <summary class="work-history-summary">
+            <LayersIcon size={13} />
+            <span>Execution history</span>
+          </summary>
+
+          <div class="work-history-body">
+            <Show when={props.item.goalProgress || props.item.goalStatus}>
+              <div class="work-history-row">
+                <span class="work-history-label">Goal</span>
+                <span class="work-history-value">
+                  {props.item.goalProgress || props.item.goalStatus}
+                  <Show when={props.item.backend}>
+                    {(b) => ` · ${backendLabel(b())}`}
+                  </Show>
+                </span>
+              </div>
+            </Show>
+
+            <Show when={props.item.worktreePath}>
+              {(wt) => (
+                <div class="work-history-row">
+                  <span class="work-history-label">Worktree</span>
+                  <code class="work-history-code">{wt()}</code>
+                </div>
+              )}
+            </Show>
+
+            <Show when={linkedThreads().length > 0}>
+              <div class="work-history-row is-stack">
+                <span class="work-history-label">Linked threads</span>
+                <div class="work-history-threads">
+                  <For each={linkedThreads()}>
+                    {(t) => (
+                      <button
+                        type="button"
+                        class="flow-quiet-btn"
+                        onClick={() => props.onOpenThread(t.sessionId)}
+                      >
+                        {t.title}
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </div>
+            </Show>
+
+            <div class="work-history-row">
+              <span class="work-history-label">Updated</span>
+              <span class="work-history-value">{ago(props.item.updatedAt, props.now)}</span>
+            </div>
+
+            <Show when={props.item.shippedAt}>
+              {(ts) => (
+                <div class="work-history-row">
+                  <span class="work-history-label">Completed</span>
+                  <span class="work-history-value">
+                    {ago(ts(), props.now)}
+                    <Show when={props.item.shippedBy}>
+                      {(who) => ` · ${who()}`}
+                    </Show>
+                  </span>
+                </div>
+              )}
+            </Show>
+          </div>
+        </details>
+      </section>
+    </div>
+  );
+}

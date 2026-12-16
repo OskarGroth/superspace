@@ -1,5 +1,5 @@
-// Adaptive Flow Surface (Focus Mode + Overview Mode + 1-Tap Ari Voice Pulse).
-// Solid 2 component backed by plain-TS `flowStore` (zero Solid inside `web/src/state/flow.ts`).
+// Adaptive Flow Surface (Focus Mode + Work Mode + 1-Tap Ari Voice Pulse).
+// Solid 2 component backed by plain-TS `flowStore` + `workStore` (zero Solid inside `web/src/state/`).
 //
 // Invariants:
 // - Never destructures props; never writes reactive state in memos, effect compute fns, or body.
@@ -15,7 +15,6 @@ import type {
   FlowDigestHighlight,
   FlowItem,
   FlowProofRef,
-  FlowStream,
   LiveState,
   PendingRequest,
   SessionSummary,
@@ -31,21 +30,15 @@ import {
   decisionDraftKey,
   DEFAULT_FLOW_SNOOZE_MS,
   dismissWithdrawnBanner,
-  filterOutcomesByProject,
-  filterStreamsByProject,
   flowStore,
-  groupOverviewStreams,
   isConfirmedWithdrawnArtifact,
   isRuntimeNeedsYouItem,
-  launchBlindAudit,
-  launchCouncil,
   nextFlowItem,
   prevFlowItem,
   refreshFlow,
   setDecisionDraft,
   setDecisionNote,
   setFlowDisplayMode,
-  setFlowProjectFilter,
   snoozeFlow,
   speakCatchUpBrief,
   speakWebVoicePulse,
@@ -59,6 +52,7 @@ import { resumeGoalById, stopGoalById, updateGoal } from '../state/goals.ts';
 import { parseDecisionPayload, type ReviewSubmitBody, type ReviewSubmitResult } from './DecisionPane.tsx';
 import { ChevronLeftIcon, ChevronRightIcon, XIcon } from './icons.tsx';
 import { reviewArtifact as submitArtifactReview } from './store.ts';
+import { WorkSurface } from './WorkSurface.tsx';
 import './flowSurface.css';
 
 const ARMING_DELAY_MS = 450;
@@ -92,6 +86,7 @@ interface PendingDecisionRetry {
 export interface FlowSurfaceProps {
   sessions: Map<string, SessionSummary>;
   artifacts: Map<string, Artifact>;
+  spaceId?: string;
   now: number;
   connected: boolean;
   snapshotSeq: number;
@@ -122,15 +117,6 @@ function formatSnoozeRemaining(until: number | undefined, now: number): string {
   if (remMin < 60) return `Snoozed · ${remMin}m left`;
   const hrs = Math.round(remMin / 60);
   return `Snoozed · ${hrs}h left`;
-}
-
-function formatWorkerCount(stream: FlowStream): string | undefined {
-  if (stream.workerCount <= 0) return undefined;
-  const base = `${stream.workerCount} ${stream.workerCount === 1 ? 'worker' : 'workers'}`;
-  if (stream.activeWorkers > 0) {
-    return `${stream.activeWorkers} active · ${base}`;
-  }
-  return base;
 }
 
 export function FlowSurface(props: FlowSurfaceProps) {
@@ -197,8 +183,6 @@ export function FlowSurface(props: FlowSurfaceProps) {
   const workingCount = createMemo(() => snapshot()?.workingCount ?? 0);
   const digest = createMemo(() => snapshot()?.digest);
   const digestHighlights = createMemo<FlowDigestHighlight[]>(() => (digest()?.highlights ?? []).slice(0, 3));
-  const distinctProjects = createMemo<string[]>(() => digest()?.distinctProjects ?? []);
-  const activeProject = createMemo<string | null>(() => ui().selectedProject);
 
   const selectedItem = createMemo<FlowItem | undefined>(() => {
     const list = decisions();
@@ -651,149 +635,6 @@ export function FlowSurface(props: FlowSurfaceProps) {
     swipeLockedHorizontal = false;
   };
 
-  const filteredStreams = createMemo(() => filterStreamsByProject(snapshot()?.streams ?? [], activeProject()));
-  const filteredOutcomes = createMemo(() => filterOutcomesByProject(snapshot()?.outcomes ?? [], activeProject()));
-  const overviewGroups = createMemo(() => groupOverviewStreams(filteredStreams()));
-
-  const renderStreamRow = (stream: FlowStream) => {
-    const workers = createMemo(() => formatWorkerCount(stream));
-    const detail = createMemo(() => stream.ephemeralStep || stream.summary || stream.goalProgress || '');
-    const auditState = createMemo(() => ui().blindAuditBySession[stream.sessionId]);
-    const councilState = createMemo(() => ui().councilBySession[stream.sessionId]);
-    return (
-      <div class="flow-stream-row">
-        <div class="flow-stream-main">
-          <div class="flow-stream-top">
-            <span class="flow-stream-title" title={plainTitle(stream.title)}>
-              {plainTitle(stream.title)}
-            </span>
-            <span class="flow-stream-meta">{stream.projectName}</span>
-            <Show when={workers()}>
-              {(w) => (
-                <>
-                  <span class="flow-meta-sep" aria-hidden="true">·</span>
-                  <span class="flow-stream-meta">{w()}</span>
-                </>
-              )}
-            </Show>
-            <Show when={stream.openDecisionCount > 0}>
-              <span class="flow-pill is-muted">
-                {stream.openDecisionCount === 1 ? '1 decision' : `${stream.openDecisionCount} decisions`}
-              </span>
-            </Show>
-          </div>
-          <Show when={detail()}>
-            {(d) => <p class="flow-stream-summary">{d()}</p>}
-          </Show>
-          <Show when={auditState()?.status === 'error'}>
-            <p class="flow-stream-whisper is-error" role="status">
-              {auditState()?.message}
-            </p>
-          </Show>
-          <Show when={councilState()?.status === 'error'}>
-            <p class="flow-stream-whisper is-error" role="status">
-              {councilState()?.message}
-            </p>
-          </Show>
-        </div>
-        <div class="flow-stream-actions">
-          <Show when={stream.proof}>
-            {(proof) => (
-              <button
-                type="button"
-                class="flow-quiet-btn"
-                onClick={() => props.onPeekProof(proof())}
-              >
-                Peek
-              </button>
-            )}
-          </Show>
-          <Show when={stream.canBlindAudit === true}>
-            <button
-              type="button"
-              class={['flow-quiet-btn', { 'is-muted': auditState()?.status === 'started' }]}
-              disabled={
-                !props.connected ||
-                auditState()?.status === 'pending' ||
-                auditState()?.status === 'started'
-              }
-              onClick={() => void launchBlindAudit(stream.sessionId, stream.backend, props.artifacts)}
-            >
-              {auditState()?.status === 'pending'
-                ? 'Auditing…'
-                : auditState()?.status === 'started'
-                  ? 'Audit started'
-                  : 'Blind audit'}
-            </button>
-            <button
-              type="button"
-              class={['flow-quiet-btn', { 'is-muted': councilState()?.status === 'started' }]}
-              disabled={
-                !props.connected ||
-                councilState()?.status === 'pending' ||
-                councilState()?.status === 'started'
-              }
-              onClick={() => void launchCouncil(stream.sessionId, props.artifacts)}
-            >
-              {councilState()?.status === 'pending'
-                ? 'Launching…'
-                : councilState()?.status === 'started'
-                  ? councilState()?.message ?? 'Council started'
-                  : 'Council'}
-            </button>
-          </Show>
-          <button
-            type="button"
-            class="flow-quiet-btn"
-            onClick={() => props.onOpenThread(stream.sessionId)}
-          >
-            Open
-          </button>
-        </div>
-      </div>
-    );
-  };
-
-  const renderOutcomeRow = (item: FlowItem) => (
-    <div class="flow-stream-row">
-      <div class="flow-stream-main">
-        <div class="flow-stream-top">
-          <span class="flow-stream-title" title={plainTitle(item.title || item.sessionTitle)}>
-            {plainTitle(item.title || item.sessionTitle)}
-          </span>
-          <span class="flow-stream-meta">{item.projectName}</span>
-          <span class="flow-meta-sep" aria-hidden="true">·</span>
-          <span class="flow-stream-meta">{ago(item.createdAt, props.now)}</span>
-        </div>
-        <Show when={item.summary}>
-          <p class="flow-stream-summary">{item.summary}</p>
-        </Show>
-      </div>
-      <div class="flow-stream-actions">
-        <Show when={item.proof}>
-          {(proof) => (
-            <button
-              type="button"
-              class="flow-quiet-btn"
-              onClick={() => props.onPeekProof(proof())}
-            >
-              Peek
-            </button>
-          )}
-        </Show>
-        <Show when={item.sessionId}>
-          <button
-            type="button"
-            class="flow-quiet-btn"
-            onClick={() => props.onOpenThread(item.sessionId)}
-          >
-            Open
-          </button>
-        </Show>
-      </div>
-    </div>
-  );
-
   const renderSnoozedList = () => (
     <div class="flow-snoozed-list" aria-label="Snoozed items">
       <For each={snoozed()}>
@@ -838,11 +679,11 @@ export function FlowSurface(props: FlowSurfaceProps) {
           <button
             type="button"
             role="tab"
-            aria-selected={displayMode() === 'overview' ? 'true' : 'false'}
-            class={['flow-seg-btn', { 'is-active': displayMode() === 'overview' }]}
-            onClick={() => setFlowDisplayMode('overview')}
+            aria-selected={displayMode() === 'work' ? 'true' : 'false'}
+            class={['flow-seg-btn', { 'is-active': displayMode() === 'work' }]}
+            onClick={() => setFlowDisplayMode('work')}
           >
-            Overview
+            Work
           </button>
         </div>
 
@@ -1039,123 +880,16 @@ export function FlowSurface(props: FlowSurfaceProps) {
           <Show
             when={displayMode() === 'focus'}
             fallback={
-              /* ---- Overview Mode (Linear-Grade Calm Lanes) ---- */
-              <div class="flow-lanes" role="tabpanel" aria-label="Workstreams overview">
-                <Show when={distinctProjects().length > 1}>
-                  <div class="flow-project-bar" role="group" aria-label="Filter by project">
-                    <button
-                      type="button"
-                      class={['flow-project-chip', { 'is-active': activeProject() === null }]}
-                      aria-pressed={activeProject() === null ? 'true' : 'false'}
-                      onClick={() => setFlowProjectFilter(null)}
-                    >
-                      All
-                    </button>
-                    <For each={distinctProjects()}>
-                      {(project) => (
-                        <button
-                          type="button"
-                          class={['flow-project-chip', { 'is-active': activeProject() === project }]}
-                          aria-pressed={activeProject() === project ? 'true' : 'false'}
-                          onClick={() => setFlowProjectFilter(project)}
-                        >
-                          {project}
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-
-                <Show when={overviewGroups().needsYou.length > 0}>
-                  <div class="flow-lane">
-                    <div class="flow-lane-head">
-                      <span class="flow-runtime-dot" aria-hidden="true" />
-                      <h2 class="flow-lane-title">Needs you</h2>
-                      <span class="flow-lane-count">{overviewGroups().needsYou.length}</span>
-                    </div>
-                    <div class="flow-lane-list">
-                      <For each={overviewGroups().needsYou}>{(s) => renderStreamRow(s)}</For>
-                    </div>
-                  </div>
-                </Show>
-
-                <Show when={overviewGroups().working.length > 0}>
-                  <div class="flow-lane">
-                    <div class="flow-lane-head">
-                      <span class="flow-working-dot" aria-hidden="true" />
-                      <h2 class="flow-lane-title">Working</h2>
-                      <span class="flow-lane-count">{overviewGroups().working.length}</span>
-                    </div>
-                    <div class="flow-lane-list">
-                      <For each={overviewGroups().working}>{(s) => renderStreamRow(s)}</For>
-                    </div>
-                  </div>
-                </Show>
-
-                <Show when={overviewGroups().ready.length > 0}>
-                  <div class="flow-lane">
-                    <div class="flow-lane-head">
-                      <span class="flow-monochrome-dot" aria-hidden="true" />
-                      <h2 class="flow-lane-title">Ready to review</h2>
-                      <span class="flow-lane-count">{overviewGroups().ready.length}</span>
-                    </div>
-                    <div class="flow-lane-list">
-                      <For each={overviewGroups().ready}>{(s) => renderStreamRow(s)}</For>
-                    </div>
-                  </div>
-                </Show>
-
-                <Show when={filteredOutcomes().length > 0}>
-                  <div class="flow-lane">
-                    <div class="flow-lane-head">
-                      <span class="flow-monochrome-dot" aria-hidden="true" />
-                      <h2 class="flow-lane-title">Recent outcomes</h2>
-                      <span class="flow-lane-count">{filteredOutcomes().length}</span>
-                    </div>
-                    <div class="flow-lane-list">
-                      <For each={filteredOutcomes()}>{(o) => renderOutcomeRow(o)}</For>
-                    </div>
-                  </div>
-                </Show>
-
-                <Show
-                  when={
-                    overviewGroups().needsYou.length === 0 &&
-                    overviewGroups().working.length === 0 &&
-                    overviewGroups().ready.length === 0 &&
-                    filteredOutcomes().length === 0
-                  }
-                >
-                  <div class="flow-zero">
-                    <h2 class="flow-zero-title">All clear</h2>
-                    <p class="flow-zero-sub">No active workstreams right now.</p>
-                  </div>
-                  <Show when={overviewGroups().idle.length > 0}>
-                    <div class="flow-lane">
-                      <div class="flow-lane-head">
-                        <h2 class="flow-lane-title">Recent</h2>
-                        <span class="flow-lane-count">{overviewGroups().idle.length}</span>
-                      </div>
-                      <div class="flow-lane-list">
-                        <For each={overviewGroups().idle}>{(s) => renderStreamRow(s)}</For>
-                      </div>
-                    </div>
-                  </Show>
-                </Show>
-
-                <Show when={snoozed().length > 0}>
-                  <div class="flow-lane">
-                    <div class="flow-lane-head">
-                      <button type="button" class="flow-quiet-btn" onClick={() => toggleShowSnoozed()}>
-                        {ui().showSnoozed
-                          ? 'Hide snoozed'
-                          : `Show ${snoozed().length} snoozed`}
-                      </button>
-                    </div>
-                    <Show when={ui().showSnoozed}>{renderSnoozedList()}</Show>
-                  </div>
-                </Show>
-              </div>
+              <WorkSurface
+                snapshot={snapshot()}
+                sessions={props.sessions}
+                spaceId={props.spaceId ?? 'main'}
+                now={props.now}
+                connected={props.connected}
+                onOpenThread={props.onOpenThread}
+                onPeekProof={props.onPeekProof}
+                onOpenArtifact={props.onOpenArtifact}
+              />
             }
           >
             {/* ---- Focus Mode (Thumb-Zone Single-Focus) ---- */}
@@ -1200,9 +934,9 @@ export function FlowSurface(props: FlowSurfaceProps) {
                             <button
                               type="button"
                               class="flow-quiet-btn"
-                              onClick={() => setFlowDisplayMode('overview')}
+                              onClick={() => setFlowDisplayMode('work')}
                             >
-                              View streams
+                              View work
                             </button>
                           </div>
                           <Show when={ui().showSnoozed && snoozed().length > 0}>

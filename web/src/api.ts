@@ -1,4 +1,14 @@
-import type { FlowSnapshot, FlowSnoozeEntry } from '../../shared/types.ts';
+import type {
+  BackendId,
+  CreateGoalRequest,
+  FlowSnapshot,
+  FlowSnoozeEntry,
+  FlowUnlinkedSession,
+  FlowWorkItem,
+  GoalRecord,
+  WorkItem,
+  WorkStatus,
+} from '../../shared/types.ts';
 import { key, unpaired } from './state/key.ts';
 
 /** Headers every change carries: JSON, and this browser's key. */
@@ -65,6 +75,141 @@ export async function snoozeFlowItem(
 /** Restores a snoozed Flow item immediately (`DELETE /api/flow/snooze/:itemId` with pairing key). */
 export async function unsnoozeFlowItem(itemId: string): Promise<{ ok: true }> {
   return del<{ ok: true }>(`/api/flow/snooze/${encodeURIComponent(itemId)}`);
+}
+
+// ---- Canonical Work Ledger API (`/api/work*`) ------------------------------------------
+
+export interface FetchWorkItemsOptions {
+  includeDone?: boolean;
+  includeArchived?: boolean;
+  space?: string;
+  projectKey?: string;
+  signal?: AbortSignal;
+}
+
+export interface WorkListResponse {
+  generatedAt: number;
+  workItems: FlowWorkItem[];
+  items: FlowWorkItem[];
+  unlinkedActiveSessions: FlowUnlinkedSession[];
+  runningWorkCount: number;
+}
+
+export interface LaunchWorkGoalRequest extends Partial<CreateGoalRequest> {
+  backend?: BackendId;
+  cwd?: string;
+  createWorktree?: boolean;
+  sessionId?: string;
+  profile?: string;
+}
+
+export interface CreateWorkItemRequest {
+  title: string;
+  description?: string;
+  spaceId?: string;
+  projectKey?: string;
+  cwd?: string;
+  parentId?: string;
+  createWorktree?: boolean;
+  startGoal?: boolean | LaunchWorkGoalRequest;
+  operationId?: string;
+}
+
+export interface CreateWorkItemResponse {
+  workItem: WorkItem;
+  goal?: GoalRecord;
+  sessionId?: string;
+  replayed?: boolean;
+}
+
+export interface UpdateWorkItemPatch {
+  title?: string;
+  description?: string | null;
+  status?: WorkStatus;
+  projectKey?: string | null;
+  cwd?: string;
+  parentId?: string | null;
+  outcomeNote?: string | null;
+  blockedNote?: string | null;
+  delegateThread?: string | null;
+  dependsOn?: string[];
+  snooze?: { durationMs?: number } | boolean | null;
+  archive?: boolean;
+  force?: boolean;
+  expectedRevision?: number;
+  operationId?: string;
+}
+
+export interface WorkItemMutationResponse {
+  workItem: WorkItem;
+  replayed?: boolean;
+}
+
+export interface LaunchWorkGoalResponse {
+  workItem: WorkItem;
+  goal: GoalRecord;
+  sessionId: string;
+}
+
+export interface PromoteSessionRequest {
+  sessionId?: string;
+  title?: string;
+  description?: string;
+  spaceId?: string;
+  expectedRevision?: number;
+  operationId?: string;
+}
+
+/** Fetches the projected Work Ledger items (`GET /api/work`). */
+export async function fetchWorkItemsApi(opts: FetchWorkItemsOptions = {}): Promise<WorkListResponse> {
+  const params = new URLSearchParams();
+  if (opts.includeDone) params.set('includeDone', '1');
+  if (opts.includeArchived) params.set('includeArchived', '1');
+  if (opts.space) params.set('space', opts.space);
+  if (opts.projectKey) params.set('projectKey', opts.projectKey);
+  const qs = params.toString();
+  const res = await fetch(`/api/work${qs ? `?${qs}` : ''}`, {
+    cache: 'no-store',
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
+  if (res.status === 401) unpaired.set(true);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(data?.error ?? `Could not load work items (${res.status})`, res.status);
+  return data as WorkListResponse;
+}
+
+/** Creates a Work Ledger item (`POST /api/work`), optionally launching a Goal in a fresh worktree. */
+export async function postWorkItem(req: CreateWorkItemRequest): Promise<CreateWorkItemResponse> {
+  return post<CreateWorkItemResponse>('/api/work', req);
+}
+
+/** Patches a Work Ledger item (`PATCH /api/work/:id`) with optimistic revision & idempotent operationId. */
+export async function patchWorkItem(workId: string, body: UpdateWorkItemPatch): Promise<WorkItemMutationResponse> {
+  return patch<WorkItemMutationResponse>(`/api/work/${encodeURIComponent(workId)}`, body);
+}
+
+/** Promotes an unlinked active session into a Work Ledger item (`POST /api/work/:id/promote-session`). */
+export async function postPromoteSessionToWork(
+  targetId: string,
+  body: PromoteSessionRequest = {},
+): Promise<WorkItemMutationResponse> {
+  return post<WorkItemMutationResponse>(`/api/work/${encodeURIComponent(targetId)}/promote-session`, body);
+}
+
+/** Launches a Goal on a Work Ledger item (`POST /api/work/:id/goal`), optionally in a fresh worktree. */
+export async function postWorkItemGoal(
+  workId: string,
+  req: LaunchWorkGoalRequest = {},
+): Promise<LaunchWorkGoalResponse> {
+  return post<LaunchWorkGoalResponse>(`/api/work/${encodeURIComponent(workId)}/goal`, req);
+}
+
+/** Archives a Work Ledger item cleanly without deleting history (`POST /api/work/:id/archive`). */
+export async function postArchiveWorkItem(
+  workId: string,
+  body: { expectedRevision?: number; operationId?: string } = {},
+): Promise<WorkItemMutationResponse> {
+  return post<WorkItemMutationResponse>(`/api/work/${encodeURIComponent(workId)}/archive`, body);
 }
 
 export const sessionPath = (id: string, action: string) => `/api/sessions/${encodeURIComponent(id)}/${action}`;

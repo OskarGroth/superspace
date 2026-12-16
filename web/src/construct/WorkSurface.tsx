@@ -1,0 +1,708 @@
+// Calm Linear-Clarity Work View inside Adaptive Flow (`Focus | Work`).
+// Solid 2 component backed by plain-TS `workStore` + host-derived `FlowSnapshot`.
+//
+// Invariants:
+// - Never destructures props; never writes reactive state in memos, effect compute fns, or body.
+// - Inline controls strictly limited to `Status | Project` grouping + quiet `Show done` + 1-line Quick Capture.
+//   (Zero `Stack | Feed` toggle, zero Display Options popover, zero trailing mutating row buttons.)
+// - Rows are calm, borderless, monochrome (`min-height: 44px`), showing status glyph, crisp title,
+//   muted project tag (only when grouped by Status), and at most ONE quiet trailing signal.
+// - Quietly running items collapse into "Running in background (N)" by default.
+// - Unlinked active sessions collapse into "Other active sessions (N)" with 1-click Promote to Work + Open.
+// - Full keyboard grammar: J/K over stable workIds, Space Peek Proof, Enter open WorkDetail, H snooze, Esc unwind.
+
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
+import type {
+  FlowProofRef,
+  FlowSnapshot,
+  FlowUnlinkedSession,
+  FlowWorkItem,
+  SessionSummary,
+} from '../../../shared/types.ts';
+import { fromStore } from '../adapter.ts';
+import { requestIds } from '../api.ts';
+import { ago, plainTitle } from '../format.ts';
+import { DEFAULT_FLOW_SNOOZE_MS } from '../state/flow.ts';
+import {
+  closeWorkItemDetail,
+  createWorkItem,
+  dismissWorkNotice,
+  fetchWorkItems,
+  findWorkItemById,
+  flattenVisibleWorkIds,
+  groupWorkItems,
+  makeWorkOperationId,
+  openWorkItemDetail,
+  promoteSessionToWork,
+  resolvePrimaryWorkProofRef,
+  selectWorkItem,
+  setWorkGroupBy,
+  stepWorkItemId,
+  toggleWorkRunningExpanded,
+  toggleWorkShowDone,
+  toggleWorkUnlinkedExpanded,
+  trailingWorkSignal,
+  updateWorkItem,
+  workStore,
+} from '../state/work.ts';
+import { ChevronRightIcon, PlusIcon } from './icons.tsx';
+import { WorkDetail } from './WorkDetail.tsx';
+
+export interface WorkSurfaceProps {
+  snapshot: FlowSnapshot | null;
+  sessions: Map<string, SessionSummary>;
+  spaceId: string;
+  now: number;
+  connected: boolean;
+  onOpenThread: (sessionId: string) => void;
+  onPeekProof: (proof: FlowProofRef) => void;
+  onOpenArtifact: (artifactId: string) => void;
+}
+
+interface WorkRowProps {
+  item: FlowWorkItem;
+  nested: boolean;
+  selected: boolean;
+  showProjectTag: boolean;
+  now: number;
+  onSelect: (workId: string) => void;
+  onRegisterEl: (workId: string, el: HTMLButtonElement | undefined) => void;
+}
+
+function WorkRow(props: WorkRowProps) {
+  const signal = createMemo(() => trailingWorkSignal(props.item, props.now));
+  let registeredId = '';
+  let btnEl: HTMLButtonElement | undefined;
+
+  onSettled(() => () => {
+    if (registeredId && btnEl) {
+      props.onRegisterEl(registeredId, undefined);
+    }
+    btnEl = undefined;
+  });
+
+  return (
+    <button
+      ref={(el) => {
+        btnEl = el;
+        registeredId = props.item.id;
+        props.onRegisterEl(registeredId, el);
+      }}
+      type="button"
+      class={[
+        'work-row',
+        {
+          'is-sub': props.nested,
+          'is-selected': props.selected,
+          'is-done': props.item.status === 'done' || props.item.status === 'canceled',
+        },
+      ]}
+      data-work-id={props.item.id}
+      aria-current={props.selected ? 'true' : undefined}
+      onClick={() => props.onSelect(props.item.id)}
+    >
+      <span
+        class={['work-glyph', `is-${props.item.derivedState}`]}
+        aria-hidden="true"
+      />
+      <span class="work-row-main">
+        <span class="work-row-title" title={props.item.title}>
+          {props.item.title}
+        </span>
+        <Show when={props.showProjectTag && Boolean(props.item.projectName)}>
+          <span class="work-row-project">{props.item.projectName}</span>
+        </Show>
+      </span>
+      <Show when={signal()}>
+        {(sig) => (
+          <span
+            class={[
+              'work-row-signal',
+              {
+                'is-amber': sig().tone === 'amber',
+                'is-verified': sig().tone === 'verified',
+              },
+            ]}
+          >
+            {sig().label}
+          </span>
+        )}
+      </Show>
+    </button>
+  );
+}
+
+export function WorkSurface(props: WorkSurfaceProps) {
+  const ui = fromStore(workStore);
+
+  const [captureTitle, setCaptureTitle] = createSignal('');
+  const [runAsGoalInWorktree, setRunAsGoalInWorktree] = createSignal(false);
+  const [selectedFolder, setSelectedFolder] = createSignal('');
+  const [captureBusy, setCaptureBusy] = createSignal(false);
+  const [captureError, setCaptureError] = createSignal<string | null>(null);
+
+  let captureInputEl: HTMLInputElement | undefined;
+  let captureIdFor = requestIds();
+  const rowEls = new Map<string, HTMLButtonElement>();
+
+  // Keep `GET /api/work?includeDone=1` fresh while `Show done` is enabled.
+  createEffect(
+    () => ({
+      showDone: ui().showDone,
+      generatedAt: props.snapshot?.generatedAt ?? 0,
+      connected: props.connected,
+    }),
+    ({ showDone, connected }) => {
+      if (!showDone || !connected) return;
+      void fetchWorkItems({ includeDone: true }).catch(() => {});
+    },
+  );
+
+  // Known project folders derived from sessions for 1-step "Run as Goal in worktree".
+  const projectFolders = createMemo<Array<{ name: string; path: string }>>(() => {
+    const seen = new Map<string, { name: string; path: string; lastActivity: number }>();
+    for (const s of props.sessions.values()) {
+      if (s.archived) continue;
+      const pPath = s.project?.path || s.cwd;
+      if (!pPath) continue;
+      const cur = seen.get(pPath);
+      if (!cur || s.lastActivity > cur.lastActivity) {
+        seen.set(pPath, { name: s.project?.name || pPath, path: pPath, lastActivity: s.lastActivity });
+      }
+    }
+    return Array.from(seen.values())
+      .sort((a, b) => b.lastActivity - a.lastActivity)
+      .map(({ name, path }) => ({ name, path }));
+  });
+
+  const effectiveCaptureCwd = createMemo<string | undefined>(() => {
+    const picked = selectedFolder().trim();
+    if (picked) return picked;
+    return projectFolders()[0]?.path;
+  });
+
+  const sourceWorkItems = createMemo<FlowWorkItem[]>(() => {
+    const st = ui();
+    if (st.showDone && st.workItems) return st.workItems;
+    return props.snapshot?.workItems ?? st.workItems ?? [];
+  });
+
+  const unlinkedSessions = createMemo<FlowUnlinkedSession[]>(() => {
+    return props.snapshot?.unlinkedActiveSessions ?? ui().unlinkedActiveSessions ?? [];
+  });
+
+  const grouped = createMemo(() =>
+    groupWorkItems(sourceWorkItems(), {
+      groupBy: ui().groupBy,
+      showDone: ui().showDone,
+      collapseRunning: true,
+    }),
+  );
+
+  const visibleWorkIds = createMemo(() =>
+    flattenVisibleWorkIds(grouped().groups, grouped().runningItems, ui().runningExpanded),
+  );
+
+  const activeDetailItem = createMemo<FlowWorkItem | undefined>(() => {
+    const openId = ui().openWorkId;
+    if (!openId) return undefined;
+    return findWorkItemById(sourceWorkItems(), openId);
+  });
+
+  const handleQuickCaptureSubmit = async (e: SubmitEvent) => {
+    e.preventDefault();
+    const title = captureTitle().trim();
+    if (!title || captureBusy() || !props.connected) return;
+    setCaptureBusy(true);
+    setCaptureError(null);
+    const wantsGoal = runAsGoalInWorktree();
+    const cwd = effectiveCaptureCwd();
+    const payloadKey = {
+      spaceId: props.spaceId,
+      title,
+      wantsGoal,
+      cwd: cwd ?? null,
+    };
+    const operationId = captureIdFor(payloadKey);
+    try {
+      await createWorkItem({
+        title,
+        spaceId: props.spaceId,
+        ...(cwd ? { cwd } : {}),
+        ...(wantsGoal
+          ? {
+              createWorktree: true,
+              startGoal: {
+                objective: title,
+                createWorktree: true,
+                ...(cwd ? { cwd } : {}),
+              },
+            }
+          : {}),
+        operationId,
+      });
+      setCaptureTitle('');
+      setRunAsGoalInWorktree(false);
+      captureIdFor = requestIds();
+    } catch (err) {
+      setCaptureError(err instanceof Error ? err.message : 'Could not add work item.');
+    } finally {
+      setCaptureBusy(false);
+    }
+  };
+
+  const handlePromoteSession = async (session: FlowUnlinkedSession) => {
+    if (!props.connected || ui().busyByWorkId[session.sessionId]) return;
+    try {
+      await promoteSessionToWork(session.sessionId, plainTitle(session.title), {
+        spaceId: props.spaceId,
+        operationId: makeWorkOperationId('work-promote'),
+      });
+    } catch {
+      // Handled via workStore error / staleNotice.
+    }
+  };
+
+  // Full keyboard grammar for Flow › Work:
+  // J/K over stable workIds, Space Peek Proof, Enter open WorkDetail, H snooze, Esc unwind.
+  onSettled(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const inEditable = Boolean(target?.closest('input, textarea, select, [contenteditable]'));
+
+      if (e.key === 'Escape') {
+        if (inEditable && target === captureInputEl) {
+          e.preventDefault();
+          e.stopPropagation();
+          captureInputEl?.blur();
+          return;
+        }
+        if (workStore.get().openWorkId !== null) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeWorkItemDetail();
+          return;
+        }
+        return;
+      }
+
+      if (inEditable) return;
+      if (workStore.get().openWorkId !== null) return;
+
+      const key = e.key.toLowerCase();
+      const ids = visibleWorkIds();
+      if (ids.length === 0) return;
+
+      if (key === 'j' || key === 'k') {
+        e.preventDefault();
+        const delta = key === 'j' ? 1 : -1;
+        const nextId = stepWorkItemId(ids, workStore.get().selectedWorkId, delta);
+        if (nextId) {
+          selectWorkItem(nextId);
+          rowEls.get(nextId)?.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
+
+      const curId = workStore.get().selectedWorkId;
+      if (!curId) return;
+      const curItem = findWorkItemById(sourceWorkItems(), curId);
+      if (!curItem) return;
+
+      if (e.key === 'Enter') {
+        // Avoid double-triggering if focus is already on a button.
+        if (target?.tagName === 'BUTTON') return;
+        e.preventDefault();
+        openWorkItemDetail(curItem.id);
+        return;
+      }
+
+      if (e.key === ' ') {
+        const proofRef = resolvePrimaryWorkProofRef(curItem);
+        if (proofRef) {
+          e.preventDefault();
+          props.onPeekProof(proofRef);
+        }
+        return;
+      }
+
+      if (key === 'h') {
+        if (!props.connected || curItem.status === 'done' || curItem.status === 'canceled') return;
+        e.preventDefault();
+        const isCurrentlySnoozed = curItem.snoozedUntil !== undefined && curItem.snoozedUntil > props.now;
+        void updateWorkItem(curItem.id, {
+          snooze: isCurrentlySnoozed ? false : { durationMs: DEFAULT_FLOW_SNOOZE_MS },
+          expectedRevision: curItem.revision,
+          operationId: makeWorkOperationId('work-snooze-key'),
+        }).catch(() => {});
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  const registerRowEl = (workId: string, el: HTMLButtonElement | undefined) => {
+    if (el) rowEls.set(workId, el);
+    else rowEls.delete(workId);
+  };
+
+  return (
+    <div class="work-surface" role="tabpanel" aria-label="Work ledger">
+      <Show
+        when={ui().openWorkId === null}
+        fallback={
+          <Show
+            when={activeDetailItem()}
+            fallback={
+              <div class="work-detail">
+                <div class="work-detail-nav">
+                  <button
+                    type="button"
+                    class="work-back-btn"
+                    onClick={() => closeWorkItemDetail()}
+                  >
+                    <span>← Work</span>
+                  </button>
+                </div>
+                <div class="flow-zero">
+                  <h2 class="flow-zero-title">Work item unavailable</h2>
+                  <p class="flow-zero-sub">This item was archived or is no longer visible.</p>
+                  <div class="flow-zero-actions">
+                    <button
+                      type="button"
+                      class="flow-quiet-btn"
+                      onClick={() => closeWorkItemDetail()}
+                    >
+                      Back to Work
+                    </button>
+                  </div>
+                </div>
+              </div>
+            }
+          >
+            {(detailItem) => (
+              <WorkDetail
+                item={detailItem()}
+                sessions={props.sessions}
+                now={props.now}
+                connected={props.connected}
+                onBack={() => closeWorkItemDetail()}
+                onSelectWork={(wid) => openWorkItemDetail(wid)}
+                onOpenThread={props.onOpenThread}
+                onPeekProof={props.onPeekProof}
+                onOpenArtifact={props.onOpenArtifact}
+              />
+            )}
+          </Show>
+        }
+      >
+        {/* Clean Inline Controls: Status | Project + quiet Show done (NO Display Options popover, NO Stack|Feed) */}
+        <div class="work-controls">
+          <div class="flow-segmented work-group-seg" role="group" aria-label="Group work by">
+            <button
+              type="button"
+              class={['flow-seg-btn', { 'is-active': ui().groupBy === 'status' }]}
+              aria-pressed={ui().groupBy === 'status' ? 'true' : 'false'}
+              onClick={() => setWorkGroupBy('status')}
+            >
+              Status
+            </button>
+            <button
+              type="button"
+              class={['flow-seg-btn', { 'is-active': ui().groupBy === 'project' }]}
+              aria-pressed={ui().groupBy === 'project' ? 'true' : 'false'}
+              onClick={() => setWorkGroupBy('project')}
+            >
+              Project
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class={['work-done-toggle', { 'is-active': ui().showDone }]}
+            aria-pressed={ui().showDone ? 'true' : 'false'}
+            onClick={() => toggleWorkShowDone()}
+          >
+            Show done
+          </button>
+        </div>
+
+        {/* 1-Line Quick Capture (+ Add work… with optional "Run as Goal in worktree") */}
+        <form class="work-capture" onSubmit={(e) => void handleQuickCaptureSubmit(e)}>
+          <div class="work-capture-line">
+            <span class="work-capture-plus" aria-hidden="true">
+              <PlusIcon size={15} />
+            </span>
+            <input
+              ref={(el) => (captureInputEl = el)}
+              type="text"
+              class="work-capture-input"
+              name="quick-work-title"
+              placeholder="Add work…"
+              aria-label="Add work"
+              maxlength={160}
+              value={captureTitle()}
+              disabled={captureBusy() || !props.connected}
+              onInput={(e) => {
+                setCaptureTitle(e.currentTarget.value);
+                if (captureError()) setCaptureError(null);
+              }}
+            />
+            <Show when={captureTitle().trim().length > 0}>
+              <button
+                type="submit"
+                class="work-capture-submit"
+                disabled={captureBusy() || !props.connected}
+              >
+                {captureBusy()
+                  ? 'Adding…'
+                  : runAsGoalInWorktree()
+                    ? 'Run'
+                    : 'Add'}
+              </button>
+            </Show>
+          </div>
+
+          <div class="work-capture-options">
+            <label class="work-capture-check">
+              <input
+                type="checkbox"
+                checked={runAsGoalInWorktree()}
+                disabled={captureBusy()}
+                onChange={(e) => setRunAsGoalInWorktree(e.currentTarget.checked)}
+              />
+              <span>Run as Goal in worktree</span>
+            </label>
+
+            <Show when={runAsGoalInWorktree() && projectFolders().length > 1}>
+              <select
+                class="work-capture-folder"
+                aria-label="Project folder"
+                value={effectiveCaptureCwd() ?? ''}
+                disabled={captureBusy()}
+                onChange={(e) => setSelectedFolder(e.currentTarget.value)}
+              >
+                <For each={projectFolders()}>
+                  {(folder) => <option value={folder.path}>{folder.name}</option>}
+                </For>
+              </select>
+            </Show>
+          </div>
+        </form>
+
+        <Show when={captureError()}>
+          {(err) => (
+            <div class="flow-banner is-error" role="alert">
+              <span>{err()}</span>
+              <button type="button" class="flow-quiet-btn" onClick={() => setCaptureError(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
+        </Show>
+
+        <Show when={ui().staleNotice}>
+          {(notice) => (
+            <div class="flow-banner" role="status">
+              <span>{notice()}</span>
+              <button type="button" class="flow-quiet-btn" onClick={() => dismissWorkNotice()}>
+                Dismiss
+              </button>
+            </div>
+          )}
+        </Show>
+
+        <Show when={ui().error}>
+          {(err) => (
+            <div class="flow-banner is-error" role="alert">
+              <span>{err()}</span>
+              <button type="button" class="flow-quiet-btn" onClick={() => dismissWorkNotice()}>
+                Dismiss
+              </button>
+            </div>
+          )}
+        </Show>
+
+        {/* Primary Grouped Work List */}
+        <Show
+          when={grouped().groups.length > 0 || grouped().runningCount > 0}
+          fallback={
+            <div class="flow-zero">
+              <h2 class="flow-zero-title">All clear</h2>
+              <p class="flow-zero-sub">
+                {ui().showDone
+                  ? 'No work items yet. Capture one above or promote an active session below.'
+                  : 'No open work items right now.'}
+              </p>
+            </div>
+          }
+        >
+          <div class="work-groups">
+            <For each={grouped().groups} keyed={(g) => g.key}>
+              {(group) => (
+                <section class="work-group" aria-label={group().label}>
+                  <div class="work-group-head">
+                    <span
+                      class={[group().tone === 'amber' ? 'flow-runtime-dot' : 'flow-monochrome-dot']}
+                      aria-hidden="true"
+                    />
+                    <h2 class="work-group-title">{group().label}</h2>
+                    <span class="work-group-count">{group().items.length}</span>
+                  </div>
+                  <div class="work-group-list">
+                    <For each={group().items} keyed={(w) => w.id}>
+                      {(item) => (
+                        <>
+                          <WorkRow
+                            item={item()}
+                            nested={false}
+                            selected={ui().selectedWorkId === item().id}
+                            showProjectTag={ui().groupBy === 'status'}
+                            now={props.now}
+                            onSelect={(wid) => openWorkItemDetail(wid)}
+                            onRegisterEl={registerRowEl}
+                          />
+                          <For each={item().subItems} keyed={(sub) => sub.id}>
+                            {(sub) => (
+                              <WorkRow
+                                item={sub()}
+                                nested
+                                selected={ui().selectedWorkId === sub().id}
+                                showProjectTag={ui().groupBy === 'status'}
+                                now={props.now}
+                                onSelect={(wid) => openWorkItemDetail(wid)}
+                                onRegisterEl={registerRowEl}
+                              />
+                            )}
+                          </For>
+                        </>
+                      )}
+                    </For>
+                  </div>
+                </section>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        {/* Collapsed "Running in background (N)" Expandable Band */}
+        <Show when={grouped().runningCount > 0}>
+          <section class="work-band" aria-label="Running in background">
+            <button
+              type="button"
+              class={['work-band-toggle', { 'is-open': ui().runningExpanded }]}
+              aria-expanded={ui().runningExpanded ? 'true' : 'false'}
+              onClick={() => toggleWorkRunningExpanded()}
+            >
+              <span class="work-band-left">
+                <span class="flow-working-dot" aria-hidden="true" />
+                <span class="work-band-label">
+                  Running in background ({grouped().runningCount})
+                </span>
+              </span>
+              <span class={['work-band-chevron', { 'is-open': ui().runningExpanded }]} aria-hidden="true">
+                <ChevronRightIcon size={14} />
+              </span>
+            </button>
+
+            <Show when={ui().runningExpanded}>
+              <div class="work-group-list work-band-list">
+                <For each={grouped().runningItems} keyed={(w) => w.id}>
+                  {(item) => (
+                    <>
+                      <WorkRow
+                        item={item()}
+                        nested={false}
+                        selected={ui().selectedWorkId === item().id}
+                        showProjectTag={ui().groupBy === 'status'}
+                        now={props.now}
+                        onSelect={(wid) => openWorkItemDetail(wid)}
+                        onRegisterEl={registerRowEl}
+                      />
+                      <For each={item().subItems} keyed={(sub) => sub.id}>
+                        {(sub) => (
+                          <WorkRow
+                            item={sub()}
+                            nested
+                            selected={ui().selectedWorkId === sub().id}
+                            showProjectTag={ui().groupBy === 'status'}
+                            now={props.now}
+                            onSelect={(wid) => openWorkItemDetail(wid)}
+                            onRegisterEl={registerRowEl}
+                          />
+                        )}
+                      </For>
+                    </>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </section>
+        </Show>
+
+        {/* Collapsed "Other active sessions (N)" Expandable Footer */}
+        <Show when={unlinkedSessions().length > 0}>
+          <section class="work-band" aria-label="Other active sessions">
+            <button
+              type="button"
+              class={['work-band-toggle', { 'is-open': ui().unlinkedExpanded }]}
+              aria-expanded={ui().unlinkedExpanded ? 'true' : 'false'}
+              onClick={() => toggleWorkUnlinkedExpanded()}
+            >
+              <span class="work-band-left">
+                <span class="flow-monochrome-dot" aria-hidden="true" />
+                <span class="work-band-label">
+                  Other active sessions ({unlinkedSessions().length})
+                </span>
+              </span>
+              <span class={['work-band-chevron', { 'is-open': ui().unlinkedExpanded }]} aria-hidden="true">
+                <ChevronRightIcon size={14} />
+              </span>
+            </button>
+
+            <Show when={ui().unlinkedExpanded}>
+              <div class="work-group-list work-band-list">
+                <For each={unlinkedSessions()} keyed={(s) => s.sessionId}>
+                  {(session) => {
+                    const promoting = createMemo(() => Boolean(ui().busyByWorkId[session().sessionId]));
+                    return (
+                      <div class="work-unlinked-row">
+                        <div class="work-unlinked-main">
+                          <span class="work-row-title" title={plainTitle(session().title)}>
+                            {plainTitle(session().title)}
+                          </span>
+                          <span class="work-unlinked-meta">
+                            {session().projectName} · {ago(session().lastActivity, props.now)}
+                          </span>
+                        </div>
+                        <div class="work-unlinked-actions">
+                          <button
+                            type="button"
+                            class="flow-quiet-btn"
+                            disabled={promoting() || !props.connected}
+                            onClick={() => void handlePromoteSession(session())}
+                          >
+                            {promoting() ? 'Promoting…' : 'Promote to Work'}
+                          </button>
+                          <button
+                            type="button"
+                            class="flow-quiet-btn"
+                            onClick={() => props.onOpenThread(session().sessionId)}
+                          >
+                            Open
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
+          </section>
+        </Show>
+      </Show>
+    </div>
+  );
+}

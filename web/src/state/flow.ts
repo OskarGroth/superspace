@@ -16,7 +16,7 @@ import { Store } from './store.ts';
 
 export const DEFAULT_FLOW_SNOOZE_MS = 15 * 60 * 1000;
 
-export type FlowDisplayMode = 'focus' | 'overview';
+export type FlowDisplayMode = 'focus' | 'work';
 
 export interface FlowWithdrawnBanner {
   id: string;
@@ -722,10 +722,12 @@ let queuedRefresh = false;
 let latestArtifactsForRefresh: ReadonlyMap<string, Artifact> | undefined;
 
 export function openFlow(mode?: FlowDisplayMode): void {
+  const normalized: FlowDisplayMode | undefined =
+    mode === 'focus' || mode === 'work' ? mode : mode ? 'work' : undefined;
   flowStore.update((cur) => ({
     ...cur,
     open: true,
-    displayMode: mode ?? cur.displayMode,
+    displayMode: normalized ?? cur.displayMode,
     error: null,
   }));
 }
@@ -754,7 +756,8 @@ export function closeFlow(): void {
 }
 
 export function setFlowDisplayMode(displayMode: FlowDisplayMode): void {
-  flowStore.update((cur) => (cur.displayMode === displayMode ? cur : { ...cur, displayMode }));
+  const normalized: FlowDisplayMode = displayMode === 'focus' ? 'focus' : 'work';
+  flowStore.update((cur) => (cur.displayMode === normalized ? cur : { ...cur, displayMode: normalized }));
 }
 
 export function setFlowProjectFilter(projectName: string | null): void {

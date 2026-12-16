@@ -6,8 +6,6 @@
 import { createEffect, createMemo, createSignal, onSettled, Show } from 'solid-js';
 import type {
   ArtifactIntent,
-  MissionSnapshot,
-  MissionTaskStatus,
   SessionSummary,
   WidgetManifest,
   WidgetProjection,
@@ -21,13 +19,15 @@ import { PairBanner } from '../PairBanner.tsx';
 import { Import } from '../Import.tsx';
 import { formatArtifactIntentMessage } from '../sandbox.ts';
 import { plainTitle } from '../format.ts';
-import { closeFlow, flowStore, refreshFlow } from '../state/flow.ts';
+import { closeFlow, flowStore, openFlow, refreshFlow } from '../state/flow.ts';
 import { outboxFor } from '../state/outbox.ts';
 import { initPushListener } from '../state/push.ts';
 import { flowUpdates, missionUpdates, spaceUpdates, widgetUpdates, workspaceUpdates } from '../state/sessions.ts';
+import { closeWorkItemDetail, workStore } from '../state/work.ts';
 import { backgroundStore } from '../theme.ts';
 import { construct } from './store.ts';
-import type { SurfaceMissionContext, SurfaceWidgetContext } from './ArtifactSurface.tsx';
+import type { SurfaceWidgetContext } from './ArtifactSurface.tsx';
+import { migrateLegacyMissionSlots } from './layoutEngine.ts';
 import { SpatialAtmosphere, type AtmosphereMood } from './SpatialAtmosphere.tsx';
 import { runSpatialTransition } from './viewTransitions.ts';
 import { OrbitalStage } from './OrbitalStage.tsx';
@@ -66,7 +66,6 @@ export function Construct(props: ConstructProps) {
   const [sidebarOpen, setSidebarOpen] = createSignal(typeof window === 'undefined' ? true : window.innerWidth >= 768);
   const [changesToggleSeq, setChangesToggleSeq] = createSignal(0);
   const [immersiveToggleSeq, setImmersiveToggleSeq] = createSignal(0);
-  const [missionSnap, setMissionSnap] = createSignal<MissionSnapshot>({ tasks: [], cohorts: [], alerts: [] });
   const [widgetList, setWidgetList] = createSignal<WidgetManifest[]>([]);
   const [widgetProjections, setWidgetProjections] = createSignal<Record<string, WidgetProjection>>({});
   const [workspaceState, setWorkspaceState] = createSignal<WorkspaceStateResponse>({
@@ -90,6 +89,7 @@ export function Construct(props: ConstructProps) {
   const [settingsOpen, setSettingsOpen] = createSignal(false);
 
   let lastSnapshotSeq = 0;
+  let lastMigratedMissionKey = '';
 
   const sessions = createMemo(() => props.sessions ?? []);
   const sessionById = createMemo(() => new Map(sessions().map((s) => [s.id, s])));
@@ -111,33 +111,6 @@ export function Construct(props: ConstructProps) {
       void construct.load(activeSpaceId());
     },
   );
-
-  const loadMissions = async (spaceId = activeSpaceId()) => {
-    try {
-      const res = await fetch(`/api/missions?space=${encodeURIComponent(spaceId)}`, { cache: 'no-store' });
-      if (res.ok) setMissionSnap((await res.json()) as MissionSnapshot);
-    } catch {
-      // Non-fatal: retries on next SSE update.
-    }
-  };
-
-  const handleCreateMissionTask = async (input: { title: string; description?: string; ownerSession?: string }) => {
-    const spaceId = activeSpaceId();
-    await post('/api/missions/tasks', { ...input, spaceId });
-    await loadMissions(spaceId);
-  };
-  const handleUpdateMissionTask = async (id: string, patch: { status?: MissionTaskStatus; outcomeNote?: string }) => {
-    await post(`/api/missions/tasks/${encodeURIComponent(id)}`, patch);
-    await loadMissions(activeSpaceId());
-  };
-  const handleDeleteMissionTask = async (id: string) => {
-    await post(`/api/missions/tasks/${encodeURIComponent(id)}/delete`, {});
-    await loadMissions(activeSpaceId());
-  };
-  const handleDismissMissionAlert = async (id: string) => {
-    await post(`/api/missions/alerts/${encodeURIComponent(id)}/dismiss`, {});
-    await loadMissions(activeSpaceId());
-  };
 
   const loadWidgets = async (spaceId = activeSpaceId()) => {
     try {
@@ -168,15 +141,6 @@ export function Construct(props: ConstructProps) {
     await loadWidgets(activeSpaceId());
   };
 
-  const missionSurfaceCtx = createMemo<SurfaceMissionContext>(() => ({
-    snapshot: missionSnap(),
-    spaceId: activeSpaceId(),
-    onCreateTask: handleCreateMissionTask,
-    onUpdateTask: handleUpdateMissionTask,
-    onDeleteTask: handleDeleteMissionTask,
-    onDismissAlert: handleDismissMissionAlert,
-  }));
-
   const widgetSurfaceCtx = createMemo<SurfaceWidgetContext>(() => ({
     widgets: widgetList(),
     projections: widgetProjections(),
@@ -198,12 +162,17 @@ export function Construct(props: ConstructProps) {
       const data = (await res.json()) as WorkspaceStateResponse;
       if (!data?.spec) return;
 
+      const migrated = migrateLegacyMissionSlots(data.spec);
+      const nextData: WorkspaceStateResponse = migrated.hadMissionSlot
+        ? { ...data, spec: migrated.spec }
+        : data;
+
       const loadedArtifactIds = new Set(spaceState().artifacts.map((a) => a.id));
-      const needsSpaceReload = data.spec.slots.some(
+      const needsSpaceReload = nextData.spec.slots.some(
         (s) => s.artifactId && !loadedArtifactIds.has(s.artifactId),
       );
       const loadedWidgetIds = new Set(widgetList().map((w) => w.id));
-      const needsWidgetReload = data.spec.slots.some(
+      const needsWidgetReload = nextData.spec.slots.some(
         (s) => s.kind === 'widget' && s.widgetId && !loadedWidgetIds.has(s.widgetId),
       );
       if (needsSpaceReload || needsWidgetReload) {
@@ -214,13 +183,25 @@ export function Construct(props: ConstructProps) {
       }
 
       const cur = workspaceState().spec;
-      const layoutChanged = slotsLayoutSig(data.spec) !== slotsLayoutSig(cur);
+      const layoutChanged = slotsLayoutSig(nextData.spec) !== slotsLayoutSig(cur);
       if (animate && layoutChanged) {
         runSpatialTransition('split-morph', () => {
-          setWorkspaceState(data);
+          setWorkspaceState(nextData);
         });
       } else {
-        setWorkspaceState(data);
+        setWorkspaceState(nextData);
+      }
+
+      if (migrated.hadMissionSlot) {
+        const migKey = `${spaceId}:${data.spec.revision}`;
+        if (lastMigratedMissionKey !== migKey) {
+          lastMigratedMissionKey = migKey;
+          openFlow(migrated.openFlowMode ?? 'work');
+          void post('/api/workspace/mutate', {
+            spaceId,
+            patch: { slots: migrated.spec.slots, mode: migrated.spec.mode },
+          }).catch(() => {});
+        }
       }
     } catch {
       // Non-fatal: retries on next SSE workspace event.
@@ -352,13 +333,6 @@ export function Construct(props: ConstructProps) {
     if (expectedTargetSessionId !== undefined && target.id !== expectedTargetSessionId) return;
     outboxFor(target.id).send(formatArtifactIntentMessage(sourceTitle, intent));
   };
-
-  createEffect(
-    () => `${activeSpaceId()}::${missionEv().seq}`,
-    () => {
-      void loadMissions(activeSpaceId());
-    },
-  );
 
   createEffect(
     () => `${activeSpaceId()}::${widgetEv().seq}::${missionEv().seq}`,
@@ -539,10 +513,17 @@ export function Construct(props: ConstructProps) {
         return;
       }
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         if (props.importOpen) props.onCloseImport?.();
         else if (settingsOpen()) setSettingsOpen(false);
         else if (summonMode() !== 'closed') setSummonMode('closed');
-        else if (flowState().open) closeFlow();
+        else if (flowState().open) {
+          if (flowState().displayMode === 'work' && workStore.get().openWorkId !== null) {
+            closeWorkItemDetail();
+          } else {
+            closeFlow();
+          }
+        }
       }
     };
     const stopDesktopCommands = desktopBridge()?.onCommand((cmd: DesktopCommand) => {
@@ -623,7 +604,6 @@ export function Construct(props: ConstructProps) {
             onUpdateContent={(artId, content) => construct.updateArtifact(artId, { content }).then(() => undefined)}
             onOpenSummon={(m) => setSummonMode(m)}
             onOpenSettings={() => setSettingsOpen(true)}
-            missionCtx={missionSurfaceCtx()}
             widgetCtx={widgetSurfaceCtx()}
             viewport={viewport()}
             workspaceState={workspaceState()}

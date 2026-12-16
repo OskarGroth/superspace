@@ -22,7 +22,7 @@ const PARKED_KIND_LABELS: Record<WorkspaceSlotKind, string> = {
   artifact: 'Artifact',
   changes: 'Changes',
   terminal: 'Terminal',
-  mission: 'Mission',
+  mission: 'Work',
   widget: 'Widget',
   preview: 'Preview',
 };

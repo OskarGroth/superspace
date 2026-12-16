@@ -42,7 +42,6 @@ import { VoiceButton } from '../VoiceButton.tsx';
 import {
   ArtifactGlyph,
   artifactTitle,
-  type SurfaceMissionContext,
   type SurfaceWidgetContext,
 } from './ArtifactSurface.tsx';
 import {
@@ -61,7 +60,7 @@ export interface ImmersiveLayerProps {
   artifacts: Map<string, Artifact>;
   sessions: Map<string, SessionSummary>;
   now: number;
-  missionCtx?: SurfaceMissionContext;
+  spaceId?: string;
   widgetCtx?: SurfaceWidgetContext;
   fallbackSessionId?: string;
   targetSessionId?: string;
@@ -933,7 +932,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
     const art = resolvedArtifact();
     if (art) return artifactTitle(art, resolvedSlotSession());
     if (s.kind === 'widget') return resolvedWidget()?.name ?? 'Widget';
-    if (s.kind === 'mission') return 'Mission Board';
+    if (s.kind === 'mission') return 'Work';
     if (s.kind === 'changes') {
       const sess = resolvedSlotSession();
       return sess ? `Changes · ${sess.project.name}` : 'Changes';
@@ -1073,7 +1072,7 @@ export function ImmersiveLayer(props: ImmersiveLayerProps) {
   const undoImmersedArtifact = async () => {
     const art = resolvedArtifact();
     if (!art || restoring()) return;
-    const spaceId = props.missionCtx?.spaceId || 'main';
+    const spaceId = props.spaceId || 'main';
     setRestoring(true);
     try {
       const resp = await fetch(

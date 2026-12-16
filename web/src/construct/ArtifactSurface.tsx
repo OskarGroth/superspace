@@ -4,9 +4,10 @@
 
 import { createMemo, Match, Show, Switch } from 'solid-js';
 import type { JSX } from '@solidjs/web';
-import type { Artifact, ArtifactIntent, MissionSnapshot, MissionTaskStatus, SessionSummary, WidgetManifest, WidgetProjection } from '../../../shared/types.ts';
+import type { Artifact, ArtifactIntent, SessionSummary, WidgetManifest, WidgetProjection } from '../../../shared/types.ts';
 import { fromStore } from '../adapter.ts';
 import { ago, backendLabel, plainTitle } from '../format.ts';
+import { openFlow } from '../state/flow.ts';
 import { sessions as sessionsState } from '../state/sessions.ts';
 import { Markdown } from '../Markdown.tsx';
 import { SandboxFrame } from '../SandboxFrame.tsx';
@@ -17,7 +18,6 @@ import { StatusDot } from '../StatusDot.tsx';
 import { DecisionIcon, FilePreviewIcon, FileTextIcon, GitDiffIcon, GlobeIcon, LayersIcon, SparklesIcon } from './icons.tsx';
 import { ArtifactReviewBar, ChildBlockers, DecisionPane, InlinePending, type ReviewSubmitFn } from './DecisionPane.tsx';
 import { FilePreviewPane } from './FilePreviewPane.tsx';
-import { MissionBoard } from './MissionBoard.tsx';
 import { PreviewPane } from './PreviewPane.tsx';
 import { SurfacePane } from './SurfacePane.tsx';
 import { parseTerminalPayload, TerminalPane } from './TerminalPane.tsx';
@@ -162,15 +162,6 @@ export function DocumentPane(props: {
   );
 }
 
-export interface SurfaceMissionContext {
-  snapshot: MissionSnapshot;
-  spaceId: string;
-  onCreateTask: (input: { title: string; description?: string; ownerSession?: string }) => Promise<void>;
-  onUpdateTask: (id: string, patch: { status?: MissionTaskStatus; outcomeNote?: string }) => Promise<void>;
-  onDeleteTask: (id: string) => Promise<void>;
-  onDismissAlert: (id: string) => Promise<void>;
-}
-
 export interface SurfaceWidgetContext {
   widgets: WidgetManifest[];
   projections: Record<string, WidgetProjection>;
@@ -204,7 +195,6 @@ export interface ArtifactSurfaceProps {
   headerLeft?: JSX.Element;
   headerRight?: JSX.Element;
   headerEnd?: JSX.Element;
-  missionCtx?: SurfaceMissionContext;
   widgetCtx?: SurfaceWidgetContext;
   onUpdateContent: (content: string) => Promise<void>;
   onSelectSession?: (sessionId: string) => void;
@@ -315,7 +305,7 @@ export function ArtifactSurface(props: ArtifactSurfaceProps) {
             <div class="surface-tile-placeholder muted">Sandboxed live widget</div>
           </Show>
           <Show when={props.artifact.kind === 'mission'}>
-            <div class="surface-tile-placeholder muted">Host-owned mission board</div>
+            <div class="surface-tile-placeholder muted">Work ledger (moved to Flow)</div>
           </Show>
           <Show when={props.artifact.kind === 'swiftui'}>
             <div class="surface-tile-placeholder muted">SwiftUI preview (run on Mac app)</div>
@@ -452,23 +442,12 @@ export function ArtifactSurface(props: ArtifactSurfaceProps) {
             </Show>
           </Match>
           <Match when={props.artifact.kind === 'mission'}>
-            <Show
-              when={props.missionCtx}
-              fallback={<div class="surface-empty muted">Mission board is loading…</div>}
-            >
-              {(ctx) => (
-                <MissionBoard
-                  snapshot={ctx().snapshot}
-                  sessions={allSessions()}
-                  spaceId={ctx().spaceId}
-                  onCreateTask={ctx().onCreateTask}
-                  onUpdateTask={ctx().onUpdateTask}
-                  onDeleteTask={ctx().onDeleteTask}
-                  onDismissAlert={ctx().onDismissAlert}
-                  onOpenSession={props.onSelectSession}
-                />
-              )}
-            </Show>
+            <div class="surface-empty">
+              <p class="muted">Mission Board has moved to Flow › Work.</p>
+              <button type="button" class="btn primary small" onClick={() => openFlow('work')}>
+                Open Work
+              </button>
+            </div>
           </Match>
           <Match when={props.artifact.kind === 'widget'}>
             <Show

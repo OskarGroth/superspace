@@ -1,7 +1,7 @@
 // Deterministic Master-Stack Stage Layout Solver & Pin-Safe Slot Reducers (Milestone 13A).
 // Pure, zero-DOM OS window-manager layout engine for Superspace's single-plane stage.
 
-import type { WorkspaceMode, WorkspaceSlot } from '../../../shared/types.ts';
+import type { WorkspaceMode, WorkspaceSlot, WorkspaceSpec } from '../../../shared/types.ts';
 
 export const MIN_STAGE_COL_WIDTH = 380;
 export const MIN_STAGE_ROW_HEIGHT = 250;
@@ -454,4 +454,48 @@ export function restoreParkedSlot(slots: readonly WorkspaceSlot[], slotId: strin
   const [target] = next.splice(idx, 1);
   next.push(target);
   return next;
+}
+
+/** True when a stored WorkspaceSlot targets the retired legacy `MissionBoard` surface. */
+export function isLegacyMissionSlot(slot: WorkspaceSlot): boolean {
+  return slot.kind === 'mission' || Boolean(slot.artifactId && slot.artifactId.startsWith('mission:'));
+}
+
+/** Strips retired legacy `mission` slots from a slot list and reports whether any were migrated. */
+export function stripLegacyMissionSlots(
+  slots: readonly WorkspaceSlot[],
+): { slots: WorkspaceSlot[]; hadMissionSlot: boolean } {
+  let hadMissionSlot = false;
+  const kept: WorkspaceSlot[] = [];
+  for (const slot of slots) {
+    if (isLegacyMissionSlot(slot)) {
+      hadMissionSlot = true;
+    } else {
+      kept.push({ ...slot });
+    }
+  }
+  return { slots: kept, hadMissionSlot };
+}
+
+/**
+ * Gracefully migrates a saved `WorkspaceSpec` containing a legacy `mission` slot:
+ * strips the retired `mission` slot, recomputes a valid `mode`, and flags `hadMissionSlot: true`
+ * so the shell opens Flow in `work` mode instead of crashing or showing an empty pane.
+ */
+export function migrateLegacyMissionSlots(
+  spec: WorkspaceSpec,
+): { spec: WorkspaceSpec; hadMissionSlot: boolean; openFlowMode?: 'work' } {
+  const { slots, hadMissionSlot } = stripLegacyMissionSlots(spec.slots);
+  if (!hadMissionSlot) {
+    return { spec, hadMissionSlot: false };
+  }
+  return {
+    spec: {
+      ...spec,
+      slots,
+      mode: resolveModeForSlotCount(slots.length, spec.mode),
+    },
+    hadMissionSlot: true,
+    openFlowMode: 'work',
+  };
 }

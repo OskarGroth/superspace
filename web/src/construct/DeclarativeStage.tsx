@@ -28,11 +28,11 @@ import {
   takePendingFlipRect,
   type ImmersiveRect,
 } from '../state/immersive.ts';
+import { openFlow } from '../state/flow.ts';
 import {
   ArtifactGlyph,
   ArtifactSurface,
   artifactTitle,
-  type SurfaceMissionContext,
   type SurfaceWidgetContext,
 } from './ArtifactSurface.tsx';
 import { ChildBlockers } from './DecisionPane.tsx';
@@ -46,7 +46,6 @@ import {
   UndoIcon,
   XIcon,
 } from './icons.tsx';
-import { MissionBoard } from './MissionBoard.tsx';
 import { TerminalPane } from './TerminalPane.tsx';
 import { WidgetPane } from './WidgetPane.tsx';
 import './workspaceStage.css';
@@ -154,7 +153,6 @@ export interface DeclarativeStageProps {
   sessions: Map<string, SessionSummary>;
   placements: Placement[];
   now: number;
-  missionCtx?: SurfaceMissionContext;
   widgetCtx?: SurfaceWidgetContext;
   fallbackSessionId?: string;
   /** Optional solver-selected visible slots (overrides `spec.slots.slice(0, 4)`). */
@@ -188,7 +186,7 @@ const SLOT_KIND_LABELS: Record<WorkspaceSlotKind, string> = {
   preview: 'Preview',
   changes: 'Changes',
   terminal: 'Terminal',
-  mission: 'Mission',
+  mission: 'Work',
   widget: 'Widget',
 };
 
@@ -841,7 +839,7 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
               const art = resolvedArtifact();
               if (art) return artifactTitle(art, resolvedSession());
               if (s.kind === 'widget') return resolvedWidget()?.name ?? 'Widget';
-              if (s.kind === 'mission') return 'Mission Board';
+              if (s.kind === 'mission') return 'Work';
               if (s.kind === 'changes') {
                 const sess = resolvedSession();
                 return sess ? `Changes · ${sess.project.name}` : 'Changes';
@@ -1071,7 +1069,6 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                                 now={props.now}
                                 mode="pane"
                                 embedded
-                                missionCtx={props.missionCtx}
                                 widgetCtx={props.widgetCtx}
                                 onSelectSession={props.onSelectSession}
                                 onOpenCompanionSession={props.onOpenCompanionSession}
@@ -1109,7 +1106,6 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                                 now={props.now}
                                 mode="pane"
                                 embedded
-                                missionCtx={props.missionCtx}
                                 widgetCtx={props.widgetCtx}
                                 onSelectSession={props.onSelectSession}
                                 onPeekArtifact={props.onPeekArtifact}
@@ -1159,28 +1155,19 @@ export function DeclarativeStage(props: DeclarativeStageProps) {
                     </Match>
 
                     <Match when={slot().kind === 'mission'}>
-                      <Show
-                        when={props.missionCtx}
-                        fallback={
-                          <SlotEmpty
-                            title="Mission Board loading"
-                            detail="Host-owned tasks and cohorts will appear here once connected."
-                          />
-                        }
-                      >
-                        {(ctx) => (
-                          <MissionBoard
-                            snapshot={ctx().snapshot}
-                            sessions={sessionList()}
-                            spaceId={ctx().spaceId}
-                            onCreateTask={ctx().onCreateTask}
-                            onUpdateTask={ctx().onUpdateTask}
-                            onDeleteTask={ctx().onDeleteTask}
-                            onDismissAlert={ctx().onDismissAlert}
-                            onOpenSession={props.onSelectSession}
-                          />
-                        )}
-                      </Show>
+                      <div class="dstage-empty">
+                        <div class="dstage-empty-title">Work moved to Flow</div>
+                        <p class="dstage-empty-detail">
+                          Mission Board has been replaced by the Work ledger inside Flow.
+                        </p>
+                        <button
+                          type="button"
+                          class="btn primary small"
+                          onClick={() => openFlow('work')}
+                        >
+                          Open Work
+                        </button>
+                      </div>
                     </Match>
 
                     <Match when={slot().kind === 'widget'}>
