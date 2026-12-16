@@ -21,7 +21,7 @@ public final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate
     public var suppressNotifications: Bool = false
 
     /// True only when running inside a real macOS `.app` bundle with a valid bundle identifier.
-    /// Bare SwiftPM binaries (`.build/release/superspace-metal`) return `false` and never touch `UNUserNotificationCenter`.
+    /// Bare SwiftPM binaries (`.build/release/superspace`) return `false` and never touch `UNUserNotificationCenter`.
     public let isBundledApp: Bool
 
     /// Current deduplicated count of sessions needing human input.

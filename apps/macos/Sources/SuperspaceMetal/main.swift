@@ -1044,7 +1044,7 @@ final class SuperspaceAppDelegate: NSObject, NSApplicationDelegate {
                         " \u{1B}[32mA\u{1B}[0m apps/macos/Sources/SuperspaceMetal/VoiceRecorder.swift\r\n" +
                         "\r\n" +
                         "\u{1B}[1;36m❯\u{1B}[0m ./apps/macos/build.sh\r\n" +
-                        "\u{1B}[90m[1/3]\u{1B}[0m Compiling SuperspaceCore + superspace-metal...\r\n" +
+                        "\u{1B}[90m[1/3]\u{1B}[0m Compiling SuperspaceCore + superspace...\r\n" +
                         "\u{1B}[90m[2/3]\u{1B}[0m Precompiling Shaders.metallib (120Hz MSL)...\r\n" +
                         "\u{1B}[90m[3/3]\u{1B}[0m Building iosurface_sender.node...\r\n" +
                         "\u{1B}[32m✓ Build complete (0 warnings · 120Hz Metal ready)\u{1B}[0m\r\n" +

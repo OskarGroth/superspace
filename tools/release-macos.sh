@@ -104,7 +104,7 @@ if [[ "$SKIP_TESTS" -eq 0 ]]; then
     fi
     (cd "$MACOS_DIR" && swift test -Xswiftc -warnings-as-errors)
     (cd "$REPO_ROOT" && npm run typecheck && npm run lint)
-    (cd "$MACOS_DIR" && swift build -Xswiftc -warnings-as-errors && .build/debug/superspace-metal --verify-ax)
+    (cd "$MACOS_DIR" && swift build -Xswiftc -warnings-as-errors && .build/debug/superspace --verify-ax)
 else
     echo ""
     echo "[1/7] Skipping preflight tests (--skip-tests)..."
