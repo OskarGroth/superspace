@@ -201,6 +201,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var ambientDragFocusComposerOnTap: Bool = false
     private var ambientSnapGeneration: UInt64 = 0
     private var isMovingOverlayAcrossDisplays: Bool = false
+    private var ambientMagneticSnapTracker = AmbientMagneticSnapTracker()
+    private var trackpadSwipeBackRecognizer = TrackpadSwipeBackRecognizer()
+    private var forceTouchLatch = ForceTouchStageLatch()
+    private var forceTouchPressedWorkRowId: String? = nil
+    private var forceTouchPressedWorkRowHadDetailBefore: Bool = false
 
     var hasBlockingModalOpen: Bool {
         renderer.commandPalette.isOpen
@@ -327,6 +332,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         // Continuous trackpad pinch gesture (1:1 tracking with preserved spring momentum)
         let pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         addGestureRecognizer(pinch)
+
+        // Enable Stage 2 Force Touch deep-click events (`pressureChange(with:)`) for Work row Proof Peek
+        pressureConfiguration = NSPressureConfiguration(pressureBehavior: .primaryDeepClick)
 
         registerForDraggedTypes(AttachmentDropHelper.supportedDragTypes)
 
@@ -1900,6 +1908,19 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             syncWakeWordStandby()
             syncFiveFingerGestureController()
         }
+    }
+
+    func didDismissFloatingOverlay() {
+        guard !inHarnessMode,
+              state.presentationMode == .osPlane,
+              !state.isSummonedTarget,
+              !state.ambientDialogueOpen,
+              !state.voiceModeActive,
+              !state.composerFocused,
+              !hasBlockingModalOpen else {
+            return
+        }
+        spaceSurfaceController.yieldFocusToPreviousAppIfNeeded()
     }
 
     func copyToClipboard(_ text: String) {
@@ -5010,7 +5031,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
             if ambientDragMoved {
                 var targetScreenForMove: NSScreen? = nil
-                var activeFrameAppKit: CGRect? = window?.frame
+                var activeFrameAppKit: CGRect = window?.screen?.frame ?? window?.frame ?? bounds
+                var activeVisibleFrameAppKit: CGRect = window?.screen?.visibleFrame ?? activeFrameAppKit
                 var activeSafeArea = state.safeArea
                 var localPt = pt
 
@@ -5027,6 +5049,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                            let matched = resolvedScreens.first(where: { $0.descriptor.id == dragTarget.screen.id }) {
                             let targetScreen = matched.screen
                             activeFrameAppKit = targetScreen.frame
+                            activeVisibleFrameAppKit = targetScreen.visibleFrame
                             localPt = dragTarget.localFlippedPoint
                             if dragTarget.didCrossDisplay || !win.frame.equalTo(targetScreen.frame) {
                                 targetScreenForMove = targetScreen
@@ -5043,21 +5066,27 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     }
                 }
 
-                let viewportSize = activeFrameAppKit?.size ?? bounds.size
+                let viewportSize = activeFrameAppKit.size
                 let dragCapSize: CGSize = (state.ambientOrbMode != .alwaysBar)
                     ? CGSize(width: 44, height: 44)
                     : CGSize(
                         width: min(320, max(44, viewportSize.width - 48)),
                         height: renderer.lastScene?.capsuleRectPt.height ?? 44
                     )
-                let anchor = DesktopScreenSpace.clampedAmbientDragAnchor(
+                let snapResult = ambientMagneticSnapTracker.update(
                     localFlippedPt: localPt,
-                    viewportSize: viewportSize,
+                    screenFrame: activeFrameAppKit,
+                    visibleFrame: activeVisibleFrameAppKit,
                     capsuleSize: dragCapSize,
                     centerOffset: ambientDragCenterOffset,
                     safeAreaTop: CGFloat(activeSafeArea.top),
-                    safeAreaBottom: CGFloat(activeSafeArea.bottom)
+                    safeAreaBottom: CGFloat(activeSafeArea.bottom),
+                    now: CACurrentMediaTime()
                 )
+                let anchor = snapResult.normalizedAnchor
+                if snapResult.shouldTriggerHaptic && !inHarnessMode {
+                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                }
                 // Update live anchor WITHOUT mutating `ambientOrbPositionsByDisplay` mid-drag
                 // so crossing Display A -> Display B never clobbers Display A's saved position.
                 state.setLiveAmbientAnchor(normX: anchor.x, normY: anchor.y)
@@ -5193,6 +5222,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
            !renderer.commandPalette.isOpen,
            let capRect = renderer.lastScene?.capsuleRectPt,
            capRect.insetBy(dx: -8, dy: -8).contains(pt) {
+            spaceSurfaceController.capturePreviousAppForFloatingOverlay()
             let region = topHitRegion(at: pt)
             let isExplicitButton = isAmbientExplicitActionButton(hit: region, capsuleRect: capRect)
             let isEditingExistingDraft: Bool = {
@@ -5201,6 +5231,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }()
             if !isExplicitButton && !isEditingExistingDraft {
                 spaceSurfaceController.cancelPendingAmbientHoverIntent(suppressUntilExit: false)
+                ambientMagneticSnapTracker.reset()
                 ambientDragArmed = true
                 ambientDragMoved = false
                 ambientDragDownPt = pt
@@ -5327,6 +5358,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             case .workSurfaceAction(let workAct) where workAct.isMutatingAction:
                 pendingInlineClickAction = nil
                 guard event.clickCount <= 1 else { return }
+                updatePreviewIntent(forAction: region.action)
+                controller.handle(action: region.action)
+                return
+            case .workSurfaceAction(.openWorkDetail(let wid)),
+                 .workSurfaceAction(.selectWorkItem(let wid)):
+                pendingInlineClickAction = nil
+                forceTouchPressedWorkRowId = wid
+                forceTouchPressedWorkRowHadDetailBefore = (state.activeWorkDetailId != nil)
                 updatePreviewIntent(forAction: region.action)
                 controller.handle(action: region.action)
                 return
@@ -5535,6 +5574,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
+        forceTouchLatch.reset()
+        forceTouchPressedWorkRowId = nil
+        forceTouchPressedWorkRowHadDetailBefore = false
         if ambientDragArmed {
             let didMove = ambientDragMoved
             let deferredAction = ambientDragDeferredAction
@@ -5543,6 +5585,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             ambientDragMoved = false
             ambientDragDeferredAction = nil
             ambientDragFocusComposerOnTap = false
+            ambientMagneticSnapTracker.reset()
             state.isDraggingAmbientCapsule = false
             state.isRepositioningAmbientOrb = false
             NSCursor.arrow.set()
@@ -6007,6 +6050,36 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if state.showOrbQuickMenu {
             return
         }
+
+        // Two-finger fluid horizontal trackpad swipe-back from WorkDetailView or a Flow-owned peeked proof
+        // (strictly gated at horizontal scroll origin and never hijacking horizontally scrollable terminals/web/canvas/diffs).
+        let scrollGesturePhase: TrackpadScrollGesturePhase = {
+            if event.phase.contains(.began) { return .began }
+            if event.phase.contains(.changed) { return .changed }
+            if event.phase.contains(.ended) { return .ended }
+            if event.phase.contains(.cancelled) { return .cancelled }
+            return .none
+        }()
+        if trackpadSwipeBackRecognizer.processScroll(
+            deltaX: Double(event.scrollingDeltaX),
+            deltaY: Double(event.scrollingDeltaY),
+            isDirectionInvertedFromDevice: event.isDirectionInvertedFromDevice,
+            hasPreciseDeltas: isPrecise,
+            phase: scrollGesturePhase,
+            isMomentum: !event.momentumPhase.isEmpty,
+            isEligibleSurface: isSwipeBackEligible(at: pt),
+            horizontalScrollOriginX: 0
+        ) {
+            if controller.unwindWorkOrProofNavigation() {
+                if !inHarnessMode {
+                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                }
+                state.markDirty()
+                requestRender()
+                return
+            }
+        }
+
         // Route scroll wheel to the exact hovered companion slot
         if let hit = slotKindAndRect(at: pt) {
             switch hit.kind {
@@ -6133,6 +6206,95 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 !state.loadingEarlier {
                 client.loadEarlierEntries()
             }
+        }
+    }
+
+    private func isSwipeBackEligible(at pt: CGPoint) -> Bool {
+        guard !hasBlockingModalOpen,
+              !renderer.commandPalette.isOpen,
+              !state.voiceModeActive,
+              !state.showOrbQuickMenu,
+              controller.canUnwindWorkOrProofNavigation else {
+            return false
+        }
+        if let scene = renderer.lastScene, scene.capsuleRectPt.contains(pt) {
+            return false
+        }
+        guard let hit = slotKindAndRect(at: pt) else {
+            return false
+        }
+        switch hit.kind {
+        case .flow:
+            return true
+        case .surface, .fileViewer, .orchestration, .diffs:
+            // Only unwind when this slot is the active Flow-owned peeked proof
+            // (Diffs/Surface/FileViewer/Orchestration have no horizontal scroll; origin is always 0).
+            return state.flowPeekedSlotKind == hit.kind
+        case .terminal, .web, .swiftui, .appWindow, .shader, .settings:
+            // Never steal horizontal gestures from bounded foreign viewports, terminals, or canvases.
+            return false
+        }
+    }
+
+    override func swipe(with event: NSEvent) {
+        // In AppKit `swipe(with:)`, a discrete rightward swipe reports `deltaX < 0`.
+        guard event.deltaX < 0 else {
+            super.swipe(with: event)
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        guard isSwipeBackEligible(at: pt), controller.unwindWorkOrProofNavigation() else {
+            super.swipe(with: event)
+            return
+        }
+        if !inHarnessMode {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+        state.markDirty()
+        requestRender()
+    }
+
+    override func pressureChange(with event: NSEvent) {
+        guard forceTouchLatch.update(stage: event.stage) else {
+            super.pressureChange(with: event)
+            return
+        }
+        guard !hasBlockingModalOpen,
+              !renderer.commandPalette.isOpen,
+              !state.voiceModeActive,
+              !state.showOrbQuickMenu else {
+            return
+        }
+        let pt = convert(event.locationInWindow, from: nil)
+        var hoveredWorkId: String? = nil
+        if let region = topHitRegion(at: pt) {
+            switch region.action {
+            case .workSurfaceAction(.openWorkDetail(let wid)),
+                 .workSurfaceAction(.selectWorkItem(let wid)):
+                hoveredWorkId = wid
+            default:
+                break
+            }
+        }
+        let targetWorkId = hoveredWorkId ?? forceTouchPressedWorkRowId
+        guard let workId = targetWorkId, !workId.isEmpty else { return }
+
+        // If Stage 1 mouseDown just opened WorkDetailView on this same press, unwind it cleanly
+        // when the item has a live proof so Force Touch lands directly in instant 120Hz Space Proof Peek.
+        if !forceTouchPressedWorkRowHadDetailBefore,
+           state.activeWorkDetailId == workId,
+           let snap = state.effectiveFlowSnapshot,
+           let item = state.findWorkItem(id: workId, in: snap),
+           WorkspaceController.primaryProofRef(for: item) != nil {
+            controller.closeWorkDetail()
+        }
+
+        if controller.peekProofForWorkItem(workId: workId) {
+            if !inHarnessMode {
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            }
+            state.markDirty()
+            requestRender()
         }
     }
 

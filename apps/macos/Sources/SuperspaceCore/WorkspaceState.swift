@@ -1657,6 +1657,9 @@ public enum HitAction: Equatable {
     case stepDiffHunk(Int)
     case jumpToNextUnreviewedDiffFile
     case askAgentDiffHunk(filePath: String, hunkIndex: Int)
+    case toggleDiffChapter(String)
+    case mentionDiffFileInChat(String)
+    case toggleDiffCollapseUnchanged
     case stageClipboardContext
     case snapFrontmostExternalApp
     case cyclePermissionMode
@@ -2941,6 +2944,8 @@ public final class WorkspaceState: @unchecked Sendable {
     }
     public var selectedDiffFilePath: String? = nil
     public var diffFilesExpanded: Bool = false
+    public var collapsedDiffChapters: Set<String> = []
+    public var diffCollapseUnchanged: Bool = false
     public var activeDiffHunkIndex: Int = 0
     /// Content-hash-keyed diff review memory (`"\(sessionId)::\(filePath)" -> fnv1aHexHash`).
     public var reviewedDiffFiles: [String: String] = [:]

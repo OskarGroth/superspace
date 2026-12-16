@@ -874,6 +874,11 @@ public enum KeyEventRouter {
                 return .handled(resetCaret: true)
             } else {
                 controller.setFocus(.none)
+                if state.presentationMode == .osPlane && !state.isSummonedTarget && !state.ambientDialogueOpen {
+                    state.ambientPointerHovering = false
+                    state.syncAmbientPillSpring()
+                    controller.hostDelegate?.didDismissFloatingOverlay()
+                }
                 return .handled(resetCaret: false)
             }
         }
@@ -893,8 +898,15 @@ public enum KeyEventRouter {
             controller.handle(action: .toggleSpaceSummon)
             return .handled(resetCaret: false)
         }
-        if state.presentationMode == .osPlane && !state.isSummonedTarget && state.ambientDialogueOpen {
-            controller.handle(action: .dismissAmbientDialogue)
+        if state.presentationMode == .osPlane && !state.isSummonedTarget {
+            if state.ambientDialogueOpen {
+                controller.handle(action: .dismissAmbientDialogue)
+            } else {
+                state.ambientPointerHovering = false
+                state.syncAmbientPillSpring()
+                controller.hostDelegate?.didDismissFloatingOverlay()
+                state.markDirty()
+            }
             return .handled(resetCaret: false)
         }
         return .handled(resetCaret: false)
