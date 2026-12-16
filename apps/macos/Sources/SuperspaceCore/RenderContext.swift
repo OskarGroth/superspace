@@ -137,14 +137,42 @@ public enum RenderLayer: Int, CaseIterable {
     case skyTop = 4         // Morphing Sky Capsule + Top Stage Pills + Search Bar + Exit Pill + HUD + Palette/Settings
 }
 
-// MARK: - Quiet Obsidian / Nordic Daylight Theme Palette
+// MARK: - Quiet Obsidian / Nordic Daylight Theme Palette & Perceptual Contrast
 
-public struct ThemePalette {
+/// Curated perceptual contrast steps across Dark Obsidian and Light Opal.
+/// `.standard` (`1.0`) is pixel-identical to Superspace's default palette.
+public enum PaletteContrast: String, CaseIterable, Codable, Equatable, Sendable {
+    case standard
+    case crisp
+    case high
+
+    public var label: String {
+        switch self {
+        case .standard: return "Standard"
+        case .crisp: return "Crisp"
+        case .high: return "High"
+        }
+    }
+
+    /// Perceptual contrast scale factor (`1.0` default -> `1.12` Crisp -> `1.26` High).
+    public var factor: Float {
+        switch self {
+        case .standard: return 1.0
+        case .crisp: return 1.12
+        case .high: return 1.26
+        }
+    }
+}
+
+public struct ThemePalette: Equatable, Sendable {
     public let light: Float
+    public let contrast: PaletteContrast
+    public let contrastFactor: Float
     public let textPrimary: SIMD4<Float>
     public let textSecondary: SIMD4<Float>
     public let textMuted: SIMD4<Float>
     public let hairlineColor: SIMD4<Float>
+    public let surfaceStepFill: SIMD4<Float>
     public let activePillFill: SIMD4<Float>
     public let activePillBorder: SIMD4<Float>
     public let glassFill: SIMD4<Float>
@@ -156,25 +184,191 @@ public struct ThemePalette {
     public let warnAmber: SIMD4<Float>
     public let badRose: SIMD4<Float>
 
-    public static func make(light: Float) -> ThemePalette {
-        ThemePalette(
+    /// Canonical resolver for Dark Obsidian / Light Opal + Perceptual Contrast.
+    public static func resolve(lightMode: Float, contrast: PaletteContrast = .standard) -> ThemePalette {
+        make(light: lightMode, contrast: contrast, contrastFactor: contrast.factor)
+    }
+
+    public static func make(
+        light: Float,
+        contrast: PaletteContrast = .standard,
+        contrastFactor: Float? = nil
+    ) -> ThemePalette {
+        let f = max(1.0, contrastFactor ?? contrast.factor)
+        let darkTextPrimaryBase = SIMD4<Float>(0.96, 0.96, 0.97, 0.96)
+        let lightTextPrimaryBase = SIMD4<Float>(0.08, 0.08, 0.09, 0.96)
+        let darkTextSecondaryBase = SIMD4<Float>(0.72, 0.72, 0.75, 0.80)
+        let lightTextSecondaryBase = SIMD4<Float>(0.34, 0.34, 0.36, 0.84)
+        let darkTextMutedBase = SIMD4<Float>(0.54, 0.54, 0.58, 0.64)
+        let lightTextMutedBase = SIMD4<Float>(0.54, 0.54, 0.56, 0.72)
+        let darkHairlineBase = SIMD4<Float>(1, 1, 1, 0.065)
+        let lightHairlineBase = SIMD4<Float>(0, 0, 0, 0.075)
+        let darkSurfaceStepBase = SIMD4<Float>(1.0, 1.0, 1.0, 0.038)
+        let lightSurfaceStepBase = SIMD4<Float>(0.07, 0.07, 0.08, 0.036)
+        let darkActivePillFillBase = SIMD4<Float>(1, 1, 1, 0.075)
+        let lightActivePillFillBase = SIMD4<Float>(0, 0, 0, 0.065)
+        let darkActivePillBorderBase = SIMD4<Float>(1, 1, 1, 0.12)
+        let lightActivePillBorderBase = SIMD4<Float>(0, 0, 0, 0.09)
+        let darkGlassFillBase = SIMD4<Float>(0.068, 0.070, 0.076, 0.72)
+        let lightGlassFillBase = SIMD4<Float>(0.985, 0.987, 0.992, 0.20)
+        let darkGlassBorderBase = SIMD4<Float>(1, 1, 1, 0.58)
+        let lightGlassBorderBase = SIMD4<Float>(1, 1, 1, 0.92)
+        let darkSkyTextPrimaryBase = SIMD4<Float>(0.97, 0.97, 0.98, 0.96)
+        let lightSkyTextPrimaryBase = SIMD4<Float>(0.08, 0.08, 0.09, 0.96)
+        let darkSkyTextMutedBase = SIMD4<Float>(0.78, 0.78, 0.82, 0.74)
+        let lightSkyTextMutedBase = SIMD4<Float>(0.36, 0.36, 0.39, 0.76)
+        let darkAccentBlueBase = SIMD4<Float>(0.38, 0.68, 0.98, 0.95)
+        let lightAccentBlueBase = SIMD4<Float>(0.14, 0.45, 0.88, 0.95)
+        let darkGoodGreenBase = SIMD4<Float>(0.24, 0.80, 0.54, 0.95)
+        let lightGoodGreenBase = SIMD4<Float>(0.12, 0.56, 0.36, 0.95)
+        let darkWarnAmberBase = SIMD4<Float>(0.98, 0.64, 0.14, 0.96)
+        let lightWarnAmberBase = SIMD4<Float>(0.78, 0.46, 0.05, 0.96)
+        let darkBadRoseBase = SIMD4<Float>(0.94, 0.34, 0.38, 0.95)
+        let lightBadRoseBase = SIMD4<Float>(0.76, 0.18, 0.24, 0.95)
+
+        // Exact pixel-identical fast path for `.standard` (`factor == 1.0`).
+        if f <= 1.0001 {
+            return ThemePalette(
+                light: light,
+                contrast: contrast,
+                contrastFactor: 1.0,
+                textPrimary: mixColor(darkTextPrimaryBase, lightTextPrimaryBase, light),
+                textSecondary: mixColor(darkTextSecondaryBase, lightTextSecondaryBase, light),
+                textMuted: mixColor(darkTextMutedBase, lightTextMutedBase, light),
+                hairlineColor: mixColor(darkHairlineBase, lightHairlineBase, light),
+                surfaceStepFill: mixColor(darkSurfaceStepBase, lightSurfaceStepBase, light),
+                activePillFill: mixColor(darkActivePillFillBase, lightActivePillFillBase, light),
+                activePillBorder: mixColor(darkActivePillBorderBase, lightActivePillBorderBase, light),
+                glassFill: mixColor(darkGlassFillBase, lightGlassFillBase, light),
+                glassBorder: mixColor(darkGlassBorderBase, lightGlassBorderBase, light),
+                skyTextPrimary: mixColor(darkSkyTextPrimaryBase, lightSkyTextPrimaryBase, light),
+                skyTextMuted: mixColor(darkSkyTextMutedBase, lightSkyTextMutedBase, light),
+                accentBlue: mixColor(darkAccentBlueBase, lightAccentBlueBase, light),
+                goodGreen: mixColor(darkGoodGreenBase, lightGoodGreenBase, light),
+                warnAmber: mixColor(darkWarnAmberBase, lightWarnAmberBase, light),
+                badRose: mixColor(darkBadRoseBase, lightBadRoseBase, light)
+            )
+        }
+
+        // Normalized perceptual contrast boost `t` in `0...1` (`.crisp` ≈ 0.4615, `.high` = 1.0).
+        let t = max(0.0, min(1.0, (f - 1.0) / (PaletteContrast.high.factor - 1.0)))
+
+        let darkTextPrimary = shiftOKLabLightness(darkTextPrimaryBase, deltaL: 0.025 * t, alpha: mixFloat(0.96, 0.995, t))
+        let lightTextPrimary = shiftOKLabLightness(lightTextPrimaryBase, deltaL: -0.055 * t, alpha: mixFloat(0.96, 0.995, t))
+
+        let darkTextSecondary = shiftOKLabLightness(darkTextSecondaryBase, deltaL: 0.125 * t, alpha: mixFloat(0.80, 0.95, t))
+        let lightTextSecondary = shiftOKLabLightness(lightTextSecondaryBase, deltaL: -0.145 * t, alpha: mixFloat(0.84, 0.96, t))
+
+        let darkTextMuted = shiftOKLabLightness(darkTextMutedBase, deltaL: 0.165 * t, alpha: mixFloat(0.64, 0.87, t))
+        let lightTextMuted = shiftOKLabLightness(lightTextMutedBase, deltaL: -0.195 * t, alpha: mixFloat(0.72, 0.92, t))
+
+        let darkHairline = SIMD4<Float>(1, 1, 1, mixFloat(0.065, 0.175, t))
+        let lightHairline = SIMD4<Float>(0, 0, 0, mixFloat(0.075, 0.195, t))
+
+        let darkSurfaceStep = SIMD4<Float>(1.0, 1.0, 1.0, mixFloat(0.038, 0.082, t))
+        let lightSurfaceStep = SIMD4<Float>(0.07, 0.07, 0.08, mixFloat(0.036, 0.078, t))
+
+        let darkActivePillFill = SIMD4<Float>(1, 1, 1, mixFloat(0.075, 0.150, t))
+        let lightActivePillFill = SIMD4<Float>(0, 0, 0, mixFloat(0.065, 0.140, t))
+
+        let darkActivePillBorder = SIMD4<Float>(1, 1, 1, mixFloat(0.12, 0.27, t))
+        let lightActivePillBorder = SIMD4<Float>(0, 0, 0, mixFloat(0.09, 0.24, t))
+
+        let darkGlassFill = SIMD4<Float>(0.068, 0.070, 0.076, mixFloat(0.72, 0.86, t))
+        let lightGlassFill = SIMD4<Float>(0.985, 0.987, 0.992, mixFloat(0.20, 0.36, t))
+
+        let darkGlassBorder = SIMD4<Float>(1, 1, 1, mixFloat(0.58, 0.80, t))
+        let lightGlassBorder = SIMD4<Float>(1, 1, 1, mixFloat(0.92, 1.0, t))
+
+        let darkSkyTextPrimary = shiftOKLabLightness(darkSkyTextPrimaryBase, deltaL: 0.02 * t, alpha: mixFloat(0.96, 0.995, t))
+        let lightSkyTextPrimary = shiftOKLabLightness(lightSkyTextPrimaryBase, deltaL: -0.055 * t, alpha: mixFloat(0.96, 0.995, t))
+
+        let darkSkyTextMuted = shiftOKLabLightness(darkSkyTextMutedBase, deltaL: 0.105 * t, alpha: mixFloat(0.74, 0.92, t))
+        let lightSkyTextMuted = shiftOKLabLightness(lightSkyTextMutedBase, deltaL: -0.145 * t, alpha: mixFloat(0.76, 0.93, t))
+
+        // Semantic accents preserve OKLCH hue while lifting/deepening perceptual lightness for crisp legibility.
+        let darkAccentBlue = shiftOKLabLightness(darkAccentBlueBase, deltaL: 0.05 * t, alpha: mixFloat(0.95, 1.0, t))
+        let lightAccentBlue = shiftOKLabLightness(lightAccentBlueBase, deltaL: -0.06 * t, alpha: mixFloat(0.95, 1.0, t))
+        let darkGoodGreen = shiftOKLabLightness(darkGoodGreenBase, deltaL: 0.045 * t, alpha: mixFloat(0.95, 1.0, t))
+        let lightGoodGreen = shiftOKLabLightness(lightGoodGreenBase, deltaL: -0.085 * t, alpha: mixFloat(0.95, 1.0, t))
+        let darkWarnAmber = shiftOKLabLightness(darkWarnAmberBase, deltaL: 0.04 * t, alpha: mixFloat(0.96, 1.0, t))
+        let lightWarnAmber = shiftOKLabLightness(lightWarnAmberBase, deltaL: -0.095 * t, alpha: mixFloat(0.96, 1.0, t))
+        let darkBadRose = shiftOKLabLightness(darkBadRoseBase, deltaL: 0.045 * t, alpha: mixFloat(0.95, 1.0, t))
+        let lightBadRose = shiftOKLabLightness(lightBadRoseBase, deltaL: -0.055 * t, alpha: mixFloat(0.95, 1.0, t))
+
+        return ThemePalette(
             light: light,
-            // Pure achromatic Gestalt ink ladder (zero muddy blue-grey Linux tint)
-            textPrimary: mixColor(SIMD4<Float>(0.96, 0.96, 0.97, 0.96), SIMD4<Float>(0.08, 0.08, 0.09, 0.96), light),
-            textSecondary: mixColor(SIMD4<Float>(0.72, 0.72, 0.75, 0.80), SIMD4<Float>(0.34, 0.34, 0.36, 0.84), light),
-            textMuted: mixColor(SIMD4<Float>(0.54, 0.54, 0.58, 0.64), SIMD4<Float>(0.54, 0.54, 0.56, 0.72), light),
-            hairlineColor: mixColor(SIMD4<Float>(1, 1, 1, 0.065), SIMD4<Float>(0, 0, 0, 0.075), light),
-            activePillFill: mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0, 0, 0, 0.065), light),
-            activePillBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.12), SIMD4<Float>(0, 0, 0, 0.09), light),
-            // True optical Apple Liquid Glass crystal (clear smoked obsidian in dark, airy transparent crystal in light)
-            glassFill: mixColor(SIMD4<Float>(0.068, 0.070, 0.076, 0.72), SIMD4<Float>(0.985, 0.987, 0.992, 0.20), light),
-            glassBorder: mixColor(SIMD4<Float>(1, 1, 1, 0.58), SIMD4<Float>(1, 1, 1, 0.92), light),
-            skyTextPrimary: mixColor(SIMD4<Float>(0.97, 0.97, 0.98, 0.96), SIMD4<Float>(0.08, 0.08, 0.09, 0.96), light),
-            skyTextMuted: mixColor(SIMD4<Float>(0.78, 0.78, 0.82, 0.74), SIMD4<Float>(0.36, 0.36, 0.39, 0.76), light),
-            accentBlue: mixColor(SIMD4<Float>(0.38, 0.68, 0.98, 0.95), SIMD4<Float>(0.14, 0.45, 0.88, 0.95), light),
-            goodGreen: mixColor(SIMD4<Float>(0.24, 0.80, 0.54, 0.95), SIMD4<Float>(0.12, 0.56, 0.36, 0.95), light),
-            warnAmber: mixColor(SIMD4<Float>(0.98, 0.64, 0.14, 0.96), SIMD4<Float>(0.78, 0.46, 0.05, 0.96), light),
-            badRose: mixColor(SIMD4<Float>(0.94, 0.34, 0.38, 0.95), SIMD4<Float>(0.76, 0.18, 0.24, 0.95), light)
+            contrast: contrast,
+            contrastFactor: f,
+            textPrimary: mixColor(darkTextPrimary, lightTextPrimary, light),
+            textSecondary: mixColor(darkTextSecondary, lightTextSecondary, light),
+            textMuted: mixColor(darkTextMuted, lightTextMuted, light),
+            hairlineColor: mixColor(darkHairline, lightHairline, light),
+            surfaceStepFill: mixColor(darkSurfaceStep, lightSurfaceStep, light),
+            activePillFill: mixColor(darkActivePillFill, lightActivePillFill, light),
+            activePillBorder: mixColor(darkActivePillBorder, lightActivePillBorder, light),
+            glassFill: mixColor(darkGlassFill, lightGlassFill, light),
+            glassBorder: mixColor(darkGlassBorder, lightGlassBorder, light),
+            skyTextPrimary: mixColor(darkSkyTextPrimary, lightSkyTextPrimary, light),
+            skyTextMuted: mixColor(darkSkyTextMuted, lightSkyTextMuted, light),
+            accentBlue: mixColor(darkAccentBlue, lightAccentBlue, light),
+            goodGreen: mixColor(darkGoodGreen, lightGoodGreen, light),
+            warnAmber: mixColor(darkWarnAmber, lightWarnAmber, light),
+            badRose: mixColor(darkBadRose, lightBadRose, light)
+        )
+    }
+
+    // MARK: - OKLab / OKLCH Perceptual Lightness Curve (Zero AppKit)
+
+    private static func srgbToLinear(_ c: Float) -> Float {
+        let clamped = max(0.0, min(1.0, c))
+        return clamped <= 0.04045 ? (clamped / 12.92) : pow((clamped + 0.055) / 1.055, 2.4)
+    }
+
+    private static func linearToSrgb(_ c: Float) -> Float {
+        let clamped = max(0.0, min(1.0, c))
+        return clamped <= 0.0031308 ? (12.92 * clamped) : (1.055 * pow(clamped, 1.0 / 2.4) - 0.055)
+    }
+
+    /// Shifts a color's OKLab lightness `L` by `deltaL` while preserving its perceptual hue & chroma cleanly.
+    public static func shiftOKLabLightness(_ color: SIMD4<Float>, deltaL: Float, alpha: Float) -> SIMD4<Float> {
+        let r = srgbToLinear(color.x)
+        let g = srgbToLinear(color.y)
+        let b = srgbToLinear(color.z)
+
+        // Linear sRGB -> LMS -> cube root -> OKLab (Björn Ottosson)
+        let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+        let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+        let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+
+        let l_ = cbrtf(max(0.0, l))
+        let m_ = cbrtf(max(0.0, m))
+        let s_ = cbrtf(max(0.0, s))
+
+        let L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+        let A = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+        let B = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+
+        let nextL = max(0.0, min(1.0, L + deltaL))
+
+        // OKLab -> LMS^1/3 -> LMS -> linear sRGB
+        let l2 = nextL + 0.3963377774 * A + 0.2158037573 * B
+        let m2 = nextL - 0.1055613458 * A - 0.0638541728 * B
+        let s2 = nextL - 0.0894841775 * A - 1.2914855480 * B
+
+        let l3 = l2 * l2 * l2
+        let m3 = m2 * m2 * m2
+        let s3 = s2 * s2 * s2
+
+        let outR = +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+        let outG = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+        let outB = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+
+        return SIMD4<Float>(
+            linearToSrgb(outR),
+            linearToSrgb(outG),
+            linearToSrgb(outB),
+            max(0.0, min(1.0, alpha))
         )
     }
 }
@@ -312,10 +506,15 @@ public final class RenderContext {
         clearFrameLists()
     }
 
-    public func beginFrame(scale: Float, light: Float) {
+    public func beginFrame(
+        scale: Float,
+        light: Float,
+        contrast: PaletteContrast = .standard,
+        contrastFactor: Float? = nil
+    ) {
         self.scale = scale
         self.light = light
-        self.pal = ThemePalette.make(light: light)
+        self.pal = ThemePalette.make(light: light, contrast: contrast, contrastFactor: contrastFactor)
         self.activeLayer = .base
         selection.beginFrame()
     }

@@ -45,6 +45,13 @@ public enum PaletteAction: Equatable {
     case grantFrontmostExternalApp
     case openDesktopPermissionsCoach
     case triggerDesktopEmergencyStop
+    case openFlowWork
+    case openWorkItem(String)
+    case peekWorkItemProof(String)
+    case startWorkItemGoalInWorktree(String)
+    case toggleWorkItemDone(workId: String, markDone: Bool, expectedRevision: Int)
+    case toggleWorkItemSnooze(workId: String, snooze: Bool, expectedRevision: Int)
+    case archiveWorkItemFromPalette(workId: String, expectedRevision: Int)
 }
 
 public typealias PaletteCommandID = PaletteAction
@@ -108,6 +115,7 @@ public final class CommandPaletteController {
     /// Maximum visible items returned by `updateQuery(_:state:)`.
     private static let maxResults = 10
     private var lastCapturedAppWindowID: UInt32 = 0
+    private var workItemsById: [String: FlowWorkItemModel] = [:]
     private var lastFilteredQuery: String = ""
     private var lastFilteredSubActionQuery: String = ""
 
@@ -177,7 +185,7 @@ public final class CommandPaletteController {
     /// Returns `true` if `item` exposes contextual secondary actions in the Stage-2 Action Panel.
     public func supportsActionPanel(for item: PaletteItem) -> Bool {
         switch item.action {
-        case .selectSession, .selectArtifact, .toggleSlot(.appWindow), .toggleAppWindowSlot, .captureAppWindow:
+        case .selectSession, .selectArtifact, .toggleSlot(.appWindow), .toggleAppWindowSlot, .captureAppWindow, .openWorkItem:
             return true
         default:
             return false
@@ -383,6 +391,79 @@ public final class CommandPaletteController {
                 ),
             ]
 
+        case .openWorkItem(let wid):
+            let workItem = workItemsById[wid]
+            let isTerminal = workItem.map { WorkspaceState.isTerminalWorkItem($0) } ?? false
+            let isSnoozed = workItem?.snoozedUntil != nil
+            let rev = workItem?.revision ?? 0
+            let hasProof = workItem.flatMap { WorkspaceController.primaryProofRef(for: $0) } != nil
+            let canStartGoalInWorktree: Bool = {
+                guard let w = workItem, !isTerminal else { return false }
+                let gs = w.goalStatus?.lowercased() ?? ""
+                let hasActiveGoal = (w.goalId?.isEmpty == false) && (gs == "active" || gs == "verifying" || gs == "paused" || gs == "needs_human")
+                let hasClaimedDelegate = (w.delegateThread?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    || (w.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                return !hasActiveGoal && !hasClaimedDelegate
+            }()
+
+            var actions: [PaletteItem] = [
+                PaletteItem(
+                    id: "sub:work:\(wid):open",
+                    title: "Open Detail",
+                    subtitle: "Inspect proofs, blockers, and execution history for \(parent.title)",
+                    category: "Action",
+                    shortcut: "↵",
+                    action: .openWorkItem(wid)
+                )
+            ]
+            if hasProof {
+                actions.append(PaletteItem(
+                    id: "sub:work:\(wid):peek-proof",
+                    title: "Peek Proof",
+                    subtitle: "Open primary diff, artifact, or preview beside Work",
+                    category: "Action",
+                    shortcut: "Space",
+                    action: .peekWorkItemProof(wid)
+                ))
+            }
+            if canStartGoalInWorktree {
+                actions.append(PaletteItem(
+                    id: "sub:work:\(wid):start-goal",
+                    title: "Start Goal in Worktree",
+                    subtitle: "Launch an autonomous Goal in an isolated git worktree",
+                    category: "Action",
+                    shortcut: nil,
+                    action: .startWorkItemGoalInWorktree(wid)
+                ))
+            }
+            actions.append(PaletteItem(
+                id: "sub:work:\(wid):toggle-done",
+                title: isTerminal ? "Reopen" : "Mark Done",
+                subtitle: isTerminal ? "Move work item back to active" : "Complete work item with 1-click Undo",
+                category: "Action",
+                shortcut: nil,
+                action: .toggleWorkItemDone(workId: wid, markDone: !isTerminal, expectedRevision: rev)
+            ))
+            if !isTerminal || isSnoozed {
+                actions.append(PaletteItem(
+                    id: "sub:work:\(wid):toggle-snooze",
+                    title: isSnoozed ? "Unsnooze" : "Snooze",
+                    subtitle: isSnoozed ? "Bring work item back immediately" : "Snooze work item for 15 minutes",
+                    category: "Action",
+                    shortcut: "H",
+                    action: .toggleWorkItemSnooze(workId: wid, snooze: !isSnoozed, expectedRevision: rev)
+                ))
+            }
+            actions.append(PaletteItem(
+                id: "sub:work:\(wid):archive",
+                title: "Archive",
+                subtitle: "Hide work item without deleting history",
+                category: "Action",
+                shortcut: nil,
+                action: .archiveWorkItemFromPalette(workId: wid, expectedRevision: rev)
+            ))
+            return actions
+
         default:
             return []
         }
@@ -524,14 +605,80 @@ public final class CommandPaletteController {
 
     private func buildCandidates(state: WorkspaceState) -> [Candidate] {
         var list: [Candidate] = []
+        workItemsById.removeAll(keepingCapacity: true)
         list.reserveCapacity(
             state.sessions.count +
             CompanionSlotKind.allCases.count +
             state.availableAppWindows.count +
             state.spaceArtifacts.count +
             state.previewStatus.ports.count +
-            10
+            20
         )
+
+        // 1B. Canonical Work Ledger Items (`Flow: Work`, with Stage-2 Action Panel support)
+        if let snap = state.effectiveFlowSnapshot {
+            let layout = state.buildWorkProjectionLayout(in: snap)
+            var orderedWork: [FlowWorkItemModel] = []
+            var seenWorkIds = Set<String>()
+            func appendWorkAndSubs(_ item: FlowWorkItemModel) {
+                if seenWorkIds.insert(item.id).inserted {
+                    orderedWork.append(item)
+                }
+                for sub in item.subItems where seenWorkIds.insert(sub.id).inserted {
+                    if state.workShowDone || !WorkspaceState.isTerminalWorkItem(sub) {
+                        orderedWork.append(sub)
+                    }
+                }
+            }
+            for group in layout.groups {
+                for item in group.items {
+                    appendWorkAndSubs(item)
+                }
+            }
+            for item in layout.runningItems {
+                appendWorkAndSubs(item)
+            }
+            if state.workShowDone {
+                for item in layout.doneItems {
+                    appendWorkAndSubs(item)
+                }
+            }
+
+            for (idx, w) in orderedWork.enumerated() {
+                workItemsById[w.id] = w
+                let statusLabel = WorkDetailView.statusLabel(for: w)
+                let proj = w.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let shortId = String(w.id.prefix(8))
+                var subParts: [String] = [statusLabel]
+                if !proj.isEmpty { subParts.append(proj) }
+                if w.snoozedUntil != nil { subParts.append("Snoozed") }
+
+                let ds = w.derivedState.lowercased()
+                let st = w.status.lowercased()
+                let basePriority: Int = {
+                    if w.needsYouCount > 0 || ds == "needs_you" { return 93 - min(idx, 6) }
+                    if ds == "blocked" || st == "blocked" { return 90 - min(idx, 6) }
+                    if ds == "review" || w.hasUnlandedWorktree == true || (w.verified == true && !w.working && !WorkspaceState.isTerminalWorkItem(w)) {
+                        return 88 - min(idx, 8)
+                    }
+                    if ds == "active" || (st == "active" && !w.working) { return 78 - min(idx, 10) }
+                    if ds == "pending" || st == "pending" { return 72 - min(idx, 10) }
+                    if WorkspaceState.isBackgroundRunningWorkItem(w) { return 68 - min(idx, 10) }
+                    return 54 - min(idx, 10)
+                }()
+
+                let item = PaletteItem(
+                    id: "work:\(w.id)",
+                    title: w.title.isEmpty ? "Untitled work" : w.title,
+                    subtitle: subParts.joined(separator: " · "),
+                    category: "Work",
+                    shortcut: nil,
+                    action: .openWorkItem(w.id)
+                )
+                let keywords = "\(w.id) \(shortId) \(proj) \(w.status) \(w.derivedState) \(statusLabel) work task item"
+                list.append(Candidate(item: item, keywords: keywords, basePriority: basePriority))
+            }
+        }
 
         // 1. Live Sessions
         for (idx, session) in state.sessions.enumerated() {
@@ -735,7 +882,7 @@ public final class CommandPaletteController {
         // 5B. Settings Deep Links (`Settings · <Category>`)
         let settingsDeepLinks: [(category: SettingsCategory, subtitle: String, keywords: String, priority: Int)] = [
             (.general, "Space presentation mode, gestures, and active session policy", "settings general space window presentation mode gesture session permission", 74),
-            (.appearance, "Dark Obsidian / Light Opal theme, backdrop atmosphere, and palettes", "settings appearance theme dark light obsidian opal backdrop aurora void palette", 73),
+            (.appearance, "Dark Obsidian / Light Opal theme, contrast, backdrop atmosphere, and palettes", "settings appearance theme contrast dark light obsidian opal backdrop aurora void palette", 73),
             (.companion, "Living Glass Orb eyes, vessel finish, expressivity, and idle style", "settings companion orb eyes vessel bronze mercury quartz expressivity idle style", 72),
             (.voice, "Hold-to-talk, wake phrase, auto-send, spoken replies, and persona", "settings voice ari jarvis alba marius wake phrase hold to talk dictation persona", 71),
             (.host, "Tailscale host pairing, connection status, and local-first privacy", "settings safety host tailscale pair connection privacy local", 70),
@@ -763,6 +910,15 @@ public final class CommandPaletteController {
                 .newSession,
                 "create start agent claude codex gemini prompt",
                 95
+            ),
+            (
+                "cmd:flow-work",
+                "Flow · Work",
+                "Jump straight to the Work ledger",
+                nil,
+                .openFlowWork,
+                "flow work ledger tasks items inbox overview queue",
+                86
             ),
             (
                 "cmd:start-goal",

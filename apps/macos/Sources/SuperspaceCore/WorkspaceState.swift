@@ -100,6 +100,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var voiceReplyMode: VoiceReplyMode
     public var voiceReplyPersona: VoiceReplyPersona
     public var lightMode: Bool
+    public var paletteContrast: PaletteContrast
     public var backdropStyle: BackdropStyle
     public var backdropEnvironment: BackdropEnvironment?
     public var ambientAnchorNormX: Double?
@@ -127,6 +128,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         voiceReplyMode: VoiceReplyMode = .voiceTurns,
         voiceReplyPersona: VoiceReplyPersona = .ari,
         lightMode: Bool = false,
+        paletteContrast: PaletteContrast = .standard,
         backdropStyle: BackdropStyle = .void,
         backdropEnvironment: BackdropEnvironment? = nil,
         ambientAnchorNormX: Double? = nil,
@@ -152,6 +154,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.voiceReplyMode = voiceReplyMode
         self.voiceReplyPersona = voiceReplyPersona
         self.lightMode = lightMode
+        self.paletteContrast = paletteContrast
         self.backdropStyle = backdropStyle
         self.backdropEnvironment = backdropEnvironment
         self.ambientAnchorNormX = ambientAnchorNormX.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
@@ -191,6 +194,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case voiceReplyMode
         case voiceReplyPersona
         case lightMode
+        case paletteContrast
         case backdropStyle
         case backdropEnvironment
         case ambientAnchorNormX
@@ -227,6 +231,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.voiceReplyMode = try container.decodeIfPresent(VoiceReplyMode.self, forKey: .voiceReplyMode) ?? .voiceTurns
         self.voiceReplyPersona = try container.decodeIfPresent(VoiceReplyPersona.self, forKey: .voiceReplyPersona) ?? .ari
         self.lightMode = try container.decodeIfPresent(Bool.self, forKey: .lightMode) ?? false
+        self.paletteContrast = try container.decodeIfPresent(PaletteContrast.self, forKey: .paletteContrast) ?? .standard
         self.backdropStyle = try container.decodeIfPresent(BackdropStyle.self, forKey: .backdropStyle) ?? .void
         self.backdropEnvironment = try container.decodeIfPresent(BackdropEnvironment.self, forKey: .backdropEnvironment)
         let rawAX = try container.decodeIfPresent(Double.self, forKey: .ambientAnchorNormX)
@@ -271,6 +276,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         try container.encode(voiceReplyMode, forKey: .voiceReplyMode)
         try container.encode(voiceReplyPersona, forKey: .voiceReplyPersona)
         try container.encode(lightMode, forKey: .lightMode)
+        try container.encode(paletteContrast, forKey: .paletteContrast)
         try container.encode(backdropStyle, forKey: .backdropStyle)
         try container.encodeIfPresent(backdropEnvironment, forKey: .backdropEnvironment)
         try container.encodeIfPresent(ambientAnchorNormX, forKey: .ambientAnchorNormX)
@@ -1657,6 +1663,9 @@ public enum HitAction: Equatable {
     case stepDiffHunk(Int)
     case jumpToNextUnreviewedDiffFile
     case askAgentDiffHunk(filePath: String, hunkIndex: Int)
+    case toggleDiffChapter(String)
+    case mentionDiffFileInChat(String)
+    case toggleDiffCollapseUnchanged
     case stageClipboardContext
     case snapFrontmostExternalApp
     case cyclePermissionMode
@@ -1859,6 +1868,8 @@ public enum WorkSurfaceHitAction: Equatable, Sendable {
     case promoteUnlinkedSession(sessionId: String, title: String)
     case openWorkBranchDiffs(sessionId: String)
     case dismissWorkError(workId: String)
+    case undoWorkMutation
+    case dismissWorkUndoToast
 
     /// True for state-mutating actions that must ignore rapid double-clicks (`clickCount > 1`)
     /// so a fast completion never immediately reverses the user's intent.
@@ -1871,7 +1882,8 @@ public enum WorkSurfaceHitAction: Equatable, Sendable {
              .unsnoozeWorkItem,
              .archiveWorkItem,
              .confirmLandWorktree,
-             .promoteUnlinkedSession:
+             .promoteUnlinkedSession,
+             .undoWorkMutation:
             return true
         default:
             return false
@@ -2914,7 +2926,37 @@ public final class WorkspaceState: @unchecked Sendable {
         case branch
     }
 
-    public var sessionChanges: SessionChangesModel? = nil
+    public var sessionChanges: SessionChangesModel? = nil {
+        didSet {
+            sessionChangesVersion &+= 1
+            cachedDiffGuidanceEntry = nil
+        }
+    }
+    /// Monotonic generation incremented whenever `sessionChanges` is assigned, enabling strict O(1)
+    /// memoization of risk-chapter classification & lint-suppression counts during 120Hz `DiffsView.render`.
+    public private(set) var sessionChangesVersion: UInt64 = 0
+    private var cachedDiffGuidanceEntry: (version: UInt64, isDemo: Bool, fileCount: Int, snapshot: DiffGuidanceSnapshot)? = nil
+
+    /// Returns the memoized `DiffGuidanceSnapshot` for `changes` in strict O(1) time per 120Hz frame,
+    /// computing risk classification and lint suppression counts at most once per changes snapshot.
+    public func cachedDiffGuidance(for changes: SessionChangesModel) -> DiffGuidanceSnapshot {
+        let isDemo = (sessionChanges == nil && demoMode)
+        let fileCount = changes.files.count
+        if let entry = cachedDiffGuidanceEntry,
+           entry.version == sessionChangesVersion,
+           entry.isDemo == isDemo,
+           entry.fileCount == fileCount {
+            return entry.snapshot
+        }
+        let snapshot = DiffGuidance.analyze(changes)
+        cachedDiffGuidanceEntry = (
+            version: sessionChangesVersion,
+            isDemo: isDemo,
+            fileCount: fileCount,
+            snapshot: snapshot
+        )
+        return snapshot
+    }
     /// The diff source currently requested/active for `sessionChanges`.
     public var sessionChangesSource: SessionDiffSource = .workingTree
     /// The diff source of the payload actually loaded in `sessionChanges` (nil while cleared/loading),
@@ -2942,6 +2984,8 @@ public final class WorkspaceState: @unchecked Sendable {
     }
     public var selectedDiffFilePath: String? = nil
     public var diffFilesExpanded: Bool = false
+    public var collapsedDiffChapters: Set<String> = []
+    public var diffCollapseUnchanged: Bool = false
     public var activeDiffHunkIndex: Int = 0
     /// Content-hash-keyed diff review memory (`"\(sessionId)::\(filePath)" -> fnv1aHexHash`).
     public var reviewedDiffFiles: [String: String] = [:]
@@ -3168,6 +3212,88 @@ public final class WorkspaceState: @unchecked Sendable {
     public var workActionCooldownUntilById: [String: Double] = [:]
     /// Per-item scoped error messages (`workId` or unlinked `sessionId` -> error message) so errors never leak across items.
     public var workErrorsById: [String: String] = [:]
+
+    /// 0ms optimistic display overlay for in-flight Work mutations (`Mark Done` / `Reopen`, `Snooze` / `Unsnooze`, `Archive`).
+    /// Strictly separated from server snapshot truth so SSE updates reconcile cleanly and NEVER corrupt real `revision`s!
+    public struct OptimisticWorkOverride: Equatable, Sendable {
+        public var status: String?
+        public var derivedState: String?
+        /// Epoch ms when optimistically snoozed, `0` when optimistically unsnoozed, or `nil` when unchanged.
+        public var snoozeUntilMs: Double?
+        public var archived: Bool
+        public var baseRevision: Int
+        public var seq: UInt64
+
+        public init(
+            status: String? = nil,
+            derivedState: String? = nil,
+            snoozeUntilMs: Double? = nil,
+            archived: Bool = false,
+            baseRevision: Int,
+            seq: UInt64
+        ) {
+            self.status = status
+            self.derivedState = derivedState
+            self.snoozeUntilMs = snoozeUntilMs
+            self.archived = archived
+            self.baseRevision = baseRevision
+            self.seq = seq
+        }
+    }
+
+    /// Quiet floating Undo toast state for reversible Work mutations (~5s auto-dismiss, `⌘Z` when not editing text).
+    public struct WorkUndoToast: Equatable, Sendable {
+        public enum Kind: Equatable, Sendable {
+            case status(previousStatus: String, previousDerivedState: String, appliedStatus: String)
+            case snooze(previousSnoozedUntil: Double?, appliedDurationMs: Int?)
+            case archive(previousSnoozedUntil: Double?)
+        }
+
+        public let id: UInt64
+        public let workId: String
+        public let title: String
+        public let label: String
+        public let kind: Kind
+        public let baseRevision: Int
+        public var settledRevision: Int?
+        public var forwardInFlight: Bool
+        public var expiresAt: Double
+
+        public init(
+            id: UInt64,
+            workId: String,
+            title: String,
+            label: String,
+            kind: Kind,
+            baseRevision: Int,
+            settledRevision: Int? = nil,
+            forwardInFlight: Bool = false,
+            expiresAt: Double
+        ) {
+            self.id = id
+            self.workId = workId
+            self.title = title
+            self.label = label
+            self.kind = kind
+            self.baseRevision = baseRevision
+            self.settledRevision = settledRevision
+            self.forwardInFlight = forwardInFlight
+            self.expiresAt = expiresAt
+        }
+    }
+
+    public var optimisticWorkOverridesById: [String: OptimisticWorkOverride] = [:]
+    public var optimisticWorkOverrideSeq: UInt64 = 0
+    public var activeWorkUndoToast: WorkUndoToast? = nil
+    public var workUndoToastSeq: UInt64 = 0
+    public var workUndoToastSpring = Spring1D.apple(response: 0.28, dampingFraction: 0.90, initial: 0.0)
+    /// Pending undo requests queued when the user hits Undo before the forward mutation HTTP response settles.
+    public var pendingWorkUndosByToastId: [UInt64: WorkUndoToast] = [:]
+
+    public var activeWorkUndoToastIfVisible: WorkUndoToast? {
+        guard let toast = activeWorkUndoToast else { return nil }
+        return elapsedTime < toast.expiresAt ? toast : nil
+    }
     /// 1-line Quick Capture inline editor (`+ Add work…`) inside `WorkSurfaceView`.
     public var workQuickCaptureEditor = TextEditorState()
     public var workQuickCaptureFocused: Bool = false
@@ -3224,6 +3350,10 @@ public final class WorkspaceState: @unchecked Sendable {
         workActionInFlightIds.removeAll()
         workActionCooldownUntilById.removeAll()
         workErrorsById.removeAll()
+        optimisticWorkOverridesById.removeAll()
+        activeWorkUndoToast = nil
+        pendingWorkUndosByToastId.removeAll()
+        workUndoToastSpring.snap(to: 0.0)
         workQuickCaptureEditor.reset(text: "")
         workQuickCaptureFocused = false
         workQuickCaptureStartGoal = false
@@ -3995,6 +4125,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var expansionSpring = Spring1D.apple(response: 0.38, dampingFraction: 0.84, initial: 0.0)
     /// 0.0 = Dark Obsidian, 1.0 = Light Nordic Daylight
     public var themeSpring = Spring1D.apple(response: 0.45, dampingFraction: 0.94, initial: 0.0)
+    public var paletteContrast: PaletteContrast = .standard
+    public var contrastSpring = Spring1D.apple(response: 0.24, dampingFraction: 1.0, initial: 1.0)
     /// 0.0 = Sky deck tucked (peeking back card), 1.0 = Fanned open
     public var deckFanSpring = Spring1D.apple(response: 0.34, dampingFraction: 0.80, initial: 0.0)
     /// 0.0 = Sky cards collapsed to capsule, 1.0 = Cards expanded
@@ -4432,6 +4564,7 @@ public final class WorkspaceState: @unchecked Sendable {
         menuBarRevealSpring.isSettled &&
         expansionSpring.isSettled &&
         themeSpring.isSettled &&
+        contrastSpring.isSettled &&
         deckFanSpring.isSettled &&
         skyCardsSpring.isSettled &&
         scrollSpring.isSettled &&
@@ -4443,6 +4576,7 @@ public final class WorkspaceState: @unchecked Sendable {
         orchestrationScrollSpring.isSettled &&
         flowScrollSpring.isSettled &&
         flowBannerSpring.isSettled &&
+        workUndoToastSpring.isSettled &&
         sidebarHandleYSpring.isSettled &&
         chatHandleYSpring.isSettled &&
         sidebarHandleFocusSpring.isSettled &&
@@ -5113,6 +5247,7 @@ public final class WorkspaceState: @unchecked Sendable {
         voiceReplyMode = prefs.voiceReplyMode
         voiceReplyPersona = prefs.voiceReplyPersona
         setLightMode(prefs.lightMode, immediate: immediate)
+        setPaletteContrast(prefs.paletteContrast, immediate: immediate)
         setCompanionEyeColor(prefs.companionEyeColor)
         companionExpressivity = prefs.companionExpressivity
         companionIdleStyle = prefs.companionIdleStyle
@@ -5140,6 +5275,7 @@ public final class WorkspaceState: @unchecked Sendable {
             voiceReplyMode: voiceReplyMode,
             voiceReplyPersona: voiceReplyPersona,
             lightMode: lightModeTarget,
+            paletteContrast: paletteContrast,
             backdropStyle: backdropConfig.style,
             backdropEnvironment: hasLocalEnvironmentPreference ? backdropConfig.environment : nil,
             ambientAnchorNormX: ambientAnchorNormX,
@@ -5170,6 +5306,9 @@ public final class WorkspaceState: @unchecked Sendable {
             return false
         }
         if withdrawnBannerItem != nil {
+            return false
+        }
+        if activeWorkUndoToast != nil {
             return false
         }
         if copiedBadgeId != nil && elapsedTime < copiedBadgeExpiry {
@@ -5642,6 +5781,16 @@ public final class WorkspaceState: @unchecked Sendable {
         markDirty()
     }
 
+    public func setPaletteContrast(_ contrast: PaletteContrast, immediate: Bool = false) {
+        paletteContrast = contrast
+        if immediate {
+            contrastSpring.snap(to: Double(contrast.factor))
+        } else {
+            contrastSpring.animate(to: Double(contrast.factor))
+        }
+        markDirty()
+    }
+
     public func toggleDeckFan() {
         skyDeckFanned.toggle()
         deckFanSpring.animate(to: skyDeckFanned ? 1.0 : 0.0)
@@ -5756,6 +5905,7 @@ public final class WorkspaceState: @unchecked Sendable {
         menuBarRevealSpring.step(dt: dt)
         expansionSpring.step(dt: dt)
         themeSpring.step(dt: dt)
+        contrastSpring.step(dt: dt)
         deckFanSpring.step(dt: dt)
         skyCardsSpring.step(dt: dt)
         scrollSpring.step(dt: dt)
@@ -5777,6 +5927,18 @@ public final class WorkspaceState: @unchecked Sendable {
             }
         } else {
             flowBannerSpring.step(dt: dt)
+        }
+        if let toast = activeWorkUndoToast {
+            if elapsedTime >= toast.expiresAt && workUndoToastSpring.target > 0.5 {
+                workUndoToastSpring.animate(to: 0.0)
+            }
+            workUndoToastSpring.step(dt: dt)
+            if workUndoToastSpring.target < 0.1 && workUndoToastSpring.position < 0.02 && workUndoToastSpring.isSettled {
+                activeWorkUndoToast = nil
+                workUndoToastSpring.snap(to: 0.0)
+            }
+        } else {
+            workUndoToastSpring.step(dt: dt)
         }
         if orchestrationReplayPlaying, let snap = orchestrationSnapshot, !snap.events.isEmpty {
             if elapsedTime >= orchestrationReplayAdvanceAt {
@@ -6705,10 +6867,128 @@ public final class WorkspaceState: @unchecked Sendable {
         return 6
     }
 
-    /// Canonical list of top-level Work Ledger items for rendering & navigation.
-    /// Live `snapshot.workItems` ALWAYS wins for active/updated items so Show Done never freezes live data;
-    /// cached `/api/work?includeDone=1` items only supplement additional terminal items not present in `snapshot.workItems`.
-    public func effectiveWorkItems(in snapshot: FlowSnapshotModel) -> [FlowWorkItemModel] {
+    /// Applies 0ms optimistic display overrides onto a Work Ledger item tree WITHOUT ever mutating server `revision`s.
+    public func applyingOptimisticOverrides(to items: [FlowWorkItemModel]) -> [FlowWorkItemModel] {
+        guard !optimisticWorkOverridesById.isEmpty else { return items }
+        var out: [FlowWorkItemModel] = []
+        out.reserveCapacity(items.count)
+        for item in items {
+            let mappedSubs = item.subItems.isEmpty ? item.subItems : applyingOptimisticOverrides(to: item.subItems)
+            if let ov = optimisticWorkOverridesById[item.id], ov.archived {
+                // Promote non-archived children to top-level visibility (matching `server/flow.ts` & terminal parent promotion).
+                for sub in mappedSubs where !Self.isTerminalWorkItem(sub) || workShowDone {
+                    out.append(sub)
+                }
+                continue
+            }
+            if let ov = optimisticWorkOverridesById[item.id] {
+                let nextStatus = ov.status ?? item.status
+                let nextDerived = ov.derivedState ?? item.derivedState
+                let nextWorking = (nextStatus == "done" || nextStatus == "canceled") ? false : item.working
+                let nextSnoozedUntil: Double? = {
+                    if let s = ov.snoozeUntilMs {
+                        return s > 0 ? s : nil
+                    }
+                    return item.snoozedUntil
+                }()
+                out.append(FlowWorkItemModel(
+                    id: item.id,
+                    spaceId: item.spaceId,
+                    projectKey: item.projectKey,
+                    projectName: item.projectName,
+                    parentId: item.parentId,
+                    title: item.title,
+                    description: item.description,
+                    status: nextStatus,
+                    derivedState: nextDerived,
+                    verified: item.verified,
+                    stale: item.stale,
+                    snoozedUntil: nextSnoozedUntil,
+                    needsYouCount: item.needsYouCount,
+                    working: nextWorking,
+                    sessionId: item.sessionId,
+                    delegateThread: item.delegateThread,
+                    backend: item.backend,
+                    goalId: item.goalId,
+                    goalRevision: item.goalRevision,
+                    goalStatus: item.goalStatus,
+                    goalCheckPassed: item.goalCheckPassed,
+                    goalCheckCommand: item.goalCheckCommand,
+                    goalCheckOutput: item.goalCheckOutput,
+                    goalAuditVerdict: item.goalAuditVerdict,
+                    goalAuditBackend: item.goalAuditBackend,
+                    goalProgress: item.goalProgress,
+                    goalCanResume: item.goalCanResume,
+                    hasUnlandedWorktree: item.hasUnlandedWorktree,
+                    worktreePath: item.worktreePath,
+                    proofs: item.proofs,
+                    proof: item.proof,
+                    dependsOn: item.dependsOn,
+                    outcomeNote: item.outcomeNote,
+                    blockedNote: item.blockedNote,
+                    revision: item.revision,
+                    shippedAt: item.shippedAt,
+                    shippedBy: item.shippedBy,
+                    archivedAt: item.archivedAt,
+                    createdAt: item.createdAt,
+                    updatedAt: item.updatedAt,
+                    subItems: mappedSubs,
+                    links: item.links
+                ))
+            } else if mappedSubs != item.subItems {
+                out.append(FlowWorkItemModel(
+                    id: item.id,
+                    spaceId: item.spaceId,
+                    projectKey: item.projectKey,
+                    projectName: item.projectName,
+                    parentId: item.parentId,
+                    title: item.title,
+                    description: item.description,
+                    status: item.status,
+                    derivedState: item.derivedState,
+                    verified: item.verified,
+                    stale: item.stale,
+                    snoozedUntil: item.snoozedUntil,
+                    needsYouCount: item.needsYouCount,
+                    working: item.working,
+                    sessionId: item.sessionId,
+                    delegateThread: item.delegateThread,
+                    backend: item.backend,
+                    goalId: item.goalId,
+                    goalRevision: item.goalRevision,
+                    goalStatus: item.goalStatus,
+                    goalCheckPassed: item.goalCheckPassed,
+                    goalCheckCommand: item.goalCheckCommand,
+                    goalCheckOutput: item.goalCheckOutput,
+                    goalAuditVerdict: item.goalAuditVerdict,
+                    goalAuditBackend: item.goalAuditBackend,
+                    goalProgress: item.goalProgress,
+                    goalCanResume: item.goalCanResume,
+                    hasUnlandedWorktree: item.hasUnlandedWorktree,
+                    worktreePath: item.worktreePath,
+                    proofs: item.proofs,
+                    proof: item.proof,
+                    dependsOn: item.dependsOn,
+                    outcomeNote: item.outcomeNote,
+                    blockedNote: item.blockedNote,
+                    revision: item.revision,
+                    shippedAt: item.shippedAt,
+                    shippedBy: item.shippedBy,
+                    archivedAt: item.archivedAt,
+                    createdAt: item.createdAt,
+                    updatedAt: item.updatedAt,
+                    subItems: mappedSubs,
+                    links: item.links
+                ))
+            } else {
+                out.append(item)
+            }
+        }
+        return out
+    }
+
+    /// Raw server-truth Work Ledger items (without optimistic overrides), used to capture baseline state before mutating.
+    public func rawWorkItems(in snapshot: FlowSnapshotModel) -> [FlowWorkItemModel] {
         guard workShowDone, let withDone = workItemsWithDone, !withDone.isEmpty else {
             return snapshot.workItems
         }
@@ -6725,6 +7005,26 @@ public final class WorkspaceState: @unchecked Sendable {
             merged.append(cached)
         }
         return merged
+    }
+
+    /// Finds the raw (pre-override) server-truth work item by stable `workId`.
+    public func findRawWorkItem(id: String, in snapshot: FlowSnapshotModel) -> FlowWorkItemModel? {
+        guard !id.isEmpty else { return nil }
+        for item in rawWorkItems(in: snapshot) {
+            if item.id == id { return item }
+            if let sub = item.subItems.first(where: { $0.id == id }) {
+                return sub
+            }
+        }
+        return nil
+    }
+
+    /// Canonical list of top-level Work Ledger items for rendering & navigation.
+    /// Live `snapshot.workItems` ALWAYS wins for active/updated items so Show Done never freezes live data;
+    /// cached `/api/work?includeDone=1` items only supplement additional terminal items not present in `snapshot.workItems`.
+    /// 0ms optimistic overrides are layered cleanly on top without mutating server `revision`s.
+    public func effectiveWorkItems(in snapshot: FlowSnapshotModel) -> [FlowWorkItemModel] {
+        applyingOptimisticOverrides(to: rawWorkItems(in: snapshot))
     }
 
     /// Finds a work item by stable `workId` across both top-level items and nested 1-level `subItems`.
@@ -6908,6 +7208,34 @@ public final class WorkspaceState: @unchecked Sendable {
         }()
 
         flowSnapshot = next
+
+        // Reconcile optimistic Work overrides cleanly against incoming live SSE snapshots:
+        // if an item isn't mid-flight and the server snapshot has advanced past `baseRevision`
+        // (or an optimistically archived item is no longer present), prune the override cleanly.
+        if !optimisticWorkOverridesById.isEmpty {
+            let liveById: [String: FlowWorkItemModel] = {
+                var map: [String: FlowWorkItemModel] = [:]
+                for item in rawWorkItems(in: next) {
+                    map[item.id] = item
+                    for sub in item.subItems {
+                        map[sub.id] = sub
+                    }
+                }
+                return map
+            }()
+            var pruned = optimisticWorkOverridesById
+            for (wid, ov) in optimisticWorkOverridesById {
+                guard !workActionInFlightIds.contains(wid) else { continue }
+                if let serverItem = liveById[wid] {
+                    if serverItem.revision > ov.baseRevision {
+                        pruned.removeValue(forKey: wid)
+                    }
+                } else if ov.archived {
+                    pruned.removeValue(forKey: wid)
+                }
+            }
+            optimisticWorkOverridesById = pruned
+        }
 
         // Auto-reset Overview project filter back to "All" when <= 1 project exists or the selected project disappeared.
         if let selProject = flowSelectedProjectFilter {

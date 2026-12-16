@@ -33,6 +33,7 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case focusSettingsSearch
     case clearSettingsSearch
     case setLightMode(Bool)
+    case setPaletteContrast(PaletteContrast)
     case selectCompanionPreset(LivingOrbPreset)
     case setCompanionEyeColor(LivingOrbEyeColor)
     case setCompanionVesselFinish(LivingOrbVesselFinish)
@@ -103,6 +104,7 @@ public enum SettingsRowID: String, Equatable, Sendable {
     case softwareUpdate
     case autoCheckUpdates
     case theme
+    case contrast
     case backdropAtmosphere
     case backdropPalette
     case backdropCustomActions
@@ -224,6 +226,14 @@ public enum SettingsSurfaceView {
             title: "Theme",
             subtitle: "Switches between Dark Obsidian and Light Opal surfaces",
             keywords: ["dark", "light", "obsidian", "opal", "daylight", "appearance"]
+        ),
+        SettingsRowDescriptor(
+            id: .contrast,
+            category: .appearance,
+            group: "Surface",
+            title: "Contrast",
+            subtitle: "Scale surface separation, hairlines, and secondary ink across Dark Obsidian and Light Opal.",
+            keywords: ["contrast", "crisp", "high", "standard", "oklch", "lch", "legibility", "hairlines", "ink", "surface", "accessibility"]
         ),
         SettingsRowDescriptor(
             id: .backdropAtmosphere,
@@ -1124,6 +1134,8 @@ public enum SettingsSurfaceView {
             return (min(136, innerW), 28)
         case .presentationMode, .theme:
             return (min(176, innerW), 28)
+        case .contrast:
+            return (min(220, innerW), 28)
         case .backdropAtmosphere:
             let w = min(348, innerW)
             if w < 228 {
@@ -1512,6 +1524,28 @@ public enum SettingsSurfaceView {
             if rects.count == 2 {
                 appendHit(rects[0], .setLightMode(false), clipBounds, .radioOption(selected: !state.lightModeTarget, groupId: "settings-theme"), "Dark Theme")
                 appendHit(rects[1], .setLightMode(true), clipBounds, .radioOption(selected: state.lightModeTarget, groupId: "settings-theme"), "Light Theme")
+            }
+
+        case .contrast:
+            let levels = PaletteContrast.allCases
+            let selectedIdx = levels.firstIndex(of: state.paletteContrast) ?? 0
+            let rects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: levels.map(\.label),
+                selectedIndex: selectedIdx,
+                amberIndex: nil,
+                x: cx, y: cy, w: cw, h: ch,
+                clipPx: clipPx
+            )
+            for (idx, r) in rects.enumerated() where idx < levels.count {
+                let level = levels[idx]
+                appendHit(
+                    r,
+                    .setPaletteContrast(level),
+                    clipBounds,
+                    .radioOption(selected: level == state.paletteContrast, groupId: "settings-contrast"),
+                    "Contrast: \(level.label)"
+                )
             }
 
         case .backdropAtmosphere:

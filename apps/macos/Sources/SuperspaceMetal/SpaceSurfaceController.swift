@@ -310,6 +310,8 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
     private var activeMode: WindowPresentationMode = .window
     private var savedWindowFrame: NSRect?
     private var previousFrontApp: NSRunningApplication?
+    private var lastObservedExternalApp: NSRunningApplication?
+    private var workspaceAppObservers: [NSObjectProtocol] = []
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var ambientTuckTimer: Timer?
@@ -326,13 +328,30 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
     private var ambientInteractiveRectsViewPt: [CGRect] = []
     private var isAmbientClickThroughActive: Bool = false
 
+    /// Returns `true` iff `app` is a live macOS application other than Superspace itself.
+    private static func isExternalApplication(_ app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated else { return false }
+        if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            return false
+        }
+        if let ownBundle = Bundle.main.bundleIdentifier,
+           !ownBundle.isEmpty,
+           app.bundleIdentifier == ownBundle {
+            return false
+        }
+        return true
+    }
+
     /// PID of the most recent non-Superspace frontmost macOS application (used by 1-click `Snap app`).
     var lastExternalFrontmostPID: pid_t? {
         if let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+           Self.isExternalApplication(front) {
             return front.processIdentifier
         }
-        if let prev = previousFrontApp, !prev.isTerminated {
+        if let observed = lastObservedExternalApp, Self.isExternalApplication(observed) {
+            return observed.processIdentifier
+        }
+        if let prev = previousFrontApp, Self.isExternalApplication(prev) {
             return prev.processIdentifier
         }
         return nil
@@ -557,6 +576,35 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
             self.resumePendingTransitionIfReady(window: w)
         }
         windowLifecycleObservers = [willEnter, didEnter, willExit, didExit, didDeminiaturize]
+
+        if let front = NSWorkspace.shared.frontmostApplication, Self.isExternalApplication(front) {
+            lastObservedExternalApp = front
+        }
+        let wsNC = NSWorkspace.shared.notificationCenter
+        let didActivateApp = wsNC.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            if Self.isExternalApplication(app) {
+                self.lastObservedExternalApp = app
+                // Always keep `previousFrontApp` synced to the most recent external app in `.osPlane`
+                // so switching App A -> overlay -> App B -> overlay never yields back to stale App A.
+                self.previousFrontApp = (self.activeMode == .osPlane) ? app : nil
+            } else if self.activeMode == .osPlane,
+                      self.latestState?.isSummonedTarget == false {
+                // User activated Superspace's floating Ambient Orb / Sky Capsule from an external app.
+                self.capturePreviousAppForFloatingOverlay()
+            } else if self.activeMode == .window {
+                // User explicitly activated Superspace's main workspace window: never steal focus back.
+                self.previousFrontApp = nil
+            }
+        }
+        let didDeactivateApp = wsNC.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  Self.isExternalApplication(app) else { return }
+            self.lastObservedExternalApp = app
+        }
+        workspaceAppObservers = [didActivateApp, didDeactivateApp]
     }
 
     private func removeWindowLifecycleObservers() {
@@ -565,6 +613,11 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
             nc.removeObserver(obs)
         }
         windowLifecycleObservers.removeAll()
+        let wsNC = NSWorkspace.shared.notificationCenter
+        for obs in workspaceAppObservers {
+            wsNC.removeObserver(obs)
+        }
+        workspaceAppObservers.removeAll()
     }
 
     private func resumePendingTransitionIfReady(window w: NSWindow) {
@@ -594,7 +647,17 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
         }
     }
 
-    // MARK: - NSWindowDelegate (Explicit Native Full Screen Failure Handling)
+    // MARK: - NSWindowDelegate (Explicit Native Full Screen Failure Handling & Focus Ownership)
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win === self.window else { return }
+        if activeMode == .window {
+            // User explicitly focused Superspace's main workspace window: never yield focus away.
+            previousFrontApp = nil
+        } else if activeMode == .osPlane && latestState?.isSummonedTarget == false {
+            capturePreviousAppForFloatingOverlay()
+        }
+    }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
         guard window === self.window else { return }
@@ -694,6 +757,42 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Captures the external macOS application that was frontmost before activating Superspace's
+    /// floating Ambient Orb / Sky Capsule / Quick Capture overlay.
+    /// Strictly no-ops in `.window` mode so we never steal focus from the main workspace window.
+    func capturePreviousAppForFloatingOverlay() {
+        guard activeMode == .osPlane else {
+            previousFrontApp = nil
+            return
+        }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           Self.isExternalApplication(front) {
+            lastObservedExternalApp = front
+            previousFrontApp = front
+        } else if let observed = lastObservedExternalApp,
+                  Self.isExternalApplication(observed) {
+            // Always refresh to the latest observed external app (never leave a stale prior app pinned).
+            previousFrontApp = observed
+        }
+    }
+
+    /// Cooperatively yields activation back to the previously active external macOS application
+    /// (`NSApp.yieldActivation(to:)` on macOS 14+ + `activate(options: [])`), then clears the saved reference.
+    /// Guarded so we never steal focus when the user is in Superspace's main workspace window.
+    func yieldFocusToPreviousAppIfNeeded() {
+        guard activeMode == .osPlane else {
+            previousFrontApp = nil
+            return
+        }
+        guard let prev = previousFrontApp else { return }
+        previousFrontApp = nil
+        guard Self.isExternalApplication(prev) else { return }
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: prev)
+        }
+        prev.activate(options: [])
+    }
+
     /// Called right before summoning (`0 -> 1`) so we remember the user's previous app and focus Superspace cleanly.
     func willSummonOSPlane() {
         guard let win = window else { return }
@@ -708,10 +807,7 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
             return
         }
         guard !isWindowMutationBlocked(win) else { return }
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            previousFrontApp = front
-        }
+        capturePreviousAppForFloatingOverlay()
         // Honor the user's chosen ambient display (if still connected) instead of snapping back to another screen.
         if let activeScreen = preferredOverlayScreen(for: latestState, fallbackWindow: win) {
             if !win.frame.equalTo(activeScreen.frame) {
@@ -726,12 +822,9 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
         win.makeKeyAndOrderFront(nil)
     }
 
-    /// Called right after collapsing (`1 -> 0`) into Ambient Floating Sky to hand focus back to the previous Mac app.
+    /// Called right after collapsing (`1 -> 0`) into Ambient Floating Sky to cooperatively yield focus back to the previous Mac app.
     func didCollapseToAmbientSky() {
-        if let prev = previousFrontApp, !prev.isTerminated {
-            prev.activate(options: [])
-        }
-        previousFrontApp = nil
+        yieldFocusToPreviousAppIfNeeded()
     }
 
     // MARK: - Window <-> OS Plane Transition
@@ -760,10 +853,7 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
             if savedWindowFrame == nil {
                 savedWindowFrame = win.frame
             }
-            if let front = NSWorkspace.shared.frontmostApplication,
-               front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                previousFrontApp = front
-            }
+            capturePreviousAppForFloatingOverlay()
             let targetScreen = preferredOverlayScreen(for: latestState, fallbackWindow: win)
             if !win.styleMask.contains(.fullScreen) && win.styleMask != [.borderless] {
                 win.styleMask = [.borderless]
@@ -796,6 +886,7 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
             }
 
         case .window:
+            previousFrontApp = nil
             stopAmbientMouseMonitors()
             skyLight.setWindowBlurRadius(0, windowNumber: win.windowNumber)
             skyLight.detach()
@@ -954,6 +1045,19 @@ final class SpaceSurfaceController: NSObject, NSWindowDelegate {
                     if let s = self.latestState, s.ambientPointerHovering {
                         s.ambientPointerHovering = false
                         s.syncAmbientPillSpring()
+                        // If Superspace is still active in collapsed Ambient Sky with no active overlay/composer,
+                        // cooperatively yield activation back to the user's previous external app on tuck.
+                        if self.activeMode == .osPlane,
+                           !s.isSummonedTarget,
+                           !s.composerFocused,
+                           !s.ambientDialogueOpen,
+                           !s.voiceModeActive,
+                           !s.newSessionSheet.isOpen,
+                           !s.pairHostSheet.isOpen,
+                           !s.goalLauncherSheet.isOpen,
+                           NSApp.isActive {
+                            self.yieldFocusToPreviousAppIfNeeded()
+                        }
                     }
                 }
             }

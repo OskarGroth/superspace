@@ -1994,6 +1994,95 @@
   }
 }
 
+/* ---- Quiet Floating Work Undo Toast ---- */
+
+.work-undo-toast {
+  position: sticky;
+  bottom: 16px;
+  align-self: center;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 6px 4px 14px;
+  border-radius: 999px;
+  background: rgb(26 26 30 / 0.94);
+  box-shadow:
+    0 10px 28px rgb(0 0 0 / 0.32),
+    inset 0 0 0 0.5px rgb(255 255 255 / 0.12);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.work-undo-toast-label {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.work-undo-toast-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.1);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+
+.work-undo-toast-btn:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.17);
+}
+
+.work-undo-toast-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.work-undo-toast-dismiss:hover {
+  background: rgb(255 255 255 / 0.08);
+  color: var(--text);
+}
+
+:root[data-theme='light'] .work-undo-toast {
+  background: rgb(252 252 254 / 0.96);
+  box-shadow:
+    0 10px 26px rgb(0 0 0 / 0.12),
+    inset 0 0 0 0.5px rgb(0 0 0 / 0.1);
+}
+
+:root[data-theme='light'] .work-undo-toast-btn {
+  background: rgb(0 0 0 / 0.07);
+}
+
+:root[data-theme='light'] .work-undo-toast-btn:hover:not(:disabled) {
+  background: rgb(0 0 0 / 0.13);
+}
+
+:root[data-theme='light'] .work-undo-toast-dismiss:hover {
+  background: rgb(0 0 0 / 0.06);
+}
+
 /* ---- Light Opal Parity (Explicit data-theme='light') ---- */
 
 :root[data-theme='light'] .flow-segmented,
@@ -2270,6 +2359,25 @@
     background: var(--del-bg);
     color: var(--error);
   }
+
+  :root:not([data-theme='dark']) .work-undo-toast {
+    background: rgb(252 252 254 / 0.96);
+    box-shadow:
+      0 10px 26px rgb(0 0 0 / 0.12),
+      inset 0 0 0 0.5px rgb(0 0 0 / 0.1);
+  }
+
+  :root:not([data-theme='dark']) .work-undo-toast-btn {
+    background: rgb(0 0 0 / 0.07);
+  }
+
+  :root:not([data-theme='dark']) .work-undo-toast-btn:hover:not(:disabled) {
+    background: rgb(0 0 0 / 0.13);
+  }
+
+  :root:not([data-theme='dark']) .work-undo-toast-dismiss:hover {
+    background: rgb(0 0 0 / 0.06);
+  }
 }
 
 /* ---- Motion & Reduced-Motion Safety ---- */
@@ -2310,6 +2418,8 @@
   .work-band-toggle,
   .work-band-chevron,
   .work-back-btn,
+  .work-undo-toast-btn,
+  .work-undo-toast-dismiss,
   .flow-pulse-btn.is-speaking .flow-pulse-dot {
     animation: none;
     transition: none;
