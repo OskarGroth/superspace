@@ -151,6 +151,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private let multitouchGesture = MultitouchSpaceGestureController()
     private let desktopInterruptGuard = DesktopInterruptGuard()
     private let desktopFastCU = DesktopFastCUClient()
+    private lazy var desktopPilot = DesktopPilotController(fastCU: desktopFastCU)
     private let desktopLocalMotor = DesktopLocalMotorClient()
     private let desktopLocalMotorContextGate = DesktopLocalMotorContextGate()
     private var desktopLocalMotorTask: Task<Void, Never>? = nil
@@ -702,6 +703,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.desktopGrantEmergencyEpoch &+= 1
             self.desktopGrantSyncGeneration &+= 1
             self.state.clearDesktopGrantState()
+            if self.state.desktopPilotActive {
+                self.exitDesktopPilotMode()
+            }
             self.cancelLocalMotorTask()
             self.desktopInterruptGuard.setHasAnyActiveGrant(false)
             self.desktopBridgeClient?.executor.setHasActiveDesktopGrant(false)
@@ -1248,63 +1252,21 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.markDirty()
             self.requestRender()
         }
-        desktopFastCU.onMidSpeechExecuted = { [weak self] summary, elapsedMs in
-            guard let self else { return }
-            let ms = Int(elapsedMs.rounded())
-            self.state.voiceModeLastSpokenText = "⚡ \(summary) · \(ms) ms"
-            self.state.composerStatusNote = "⚡ \(summary) · \(ms) ms"
-            self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
-            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-            self.state.syncAmbientPillSpring()
-            self.state.markDirty()
-            self.requestRender()
-        }
         realtimeVoice.onLiveTranscript = { [weak self] finalText, volatileText in
             guard let self else { return }
             self.state.voiceLiveFinalText = finalText
             self.state.voiceLiveVolatileText = volatileText
             // <30ms local voice reflex: unconditionally trip emergency stop on "stop" / "abort" / "cancel desktop"
-            // whenever desktop control is active/armed or any synthetic inputs are in flight/held!
-            let fastMotorArmed = self.isLocalFastMotorArmed
-            if self.state.desktopControlActive || fastMotorArmed || (self.desktopBridgeClient?.executor.shouldMonitorPhysicalYield == true) {
+            // whenever desktop control is active or any synthetic inputs are in flight/held!
+            if self.state.desktopControlActive || (self.desktopBridgeClient?.executor.shouldMonitorPhysicalYield == true) {
                 let combined = [finalText, volatileText]
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
                     .joined(separator: " ")
                 if DesktopLocalReflexMatcher.match(combined) == .emergencyStop {
                     self.desktopInterruptGuard.triggerEmergencyStop(reason: "voice_reflex_stop")
-                    self.desktopFastCU.resetUtteranceCursor()
                     self.state.composerStatusNote = "Desktop control stopped"
                     self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
-                } else if (self.state.voiceModeActive || self.state.presentationMode == .osPlane),
-                          fastMotorArmed,
-                          !combined.isEmpty,
-                          let bridge = self.desktopBridgeClient {
-                    let hostBaseURL = self.client.baseURL
-                    let hostPairingKey = self.client.currentVerifiedSecret()
-                    if self.desktopFastCU.isAvailable(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) {
-                        // OpenDive 3-Stage Streaming Mid-Speech Firing: Rule 0 (0ms) -> BiencWhen (~5ms) -> Valen-2B (~40ms)!
-                        self.syncLocalMotorContextGate()
-                        let imm = self.currentDesktopSelfImmunitySnapshot()
-                        let gate = self.desktopLocalMotorContextGate
-                        self.desktopFastCU.handleStreamingTranscript(
-                            combined,
-                            inspector: bridge.inspector,
-                            executor: bridge.executor,
-                            deviceId: bridge.deviceId,
-                            selfImmunity: imm,
-                            hostBaseURL: hostBaseURL,
-                            hostPairingKey: hostPairingKey,
-                            isStillArmed: { gate.isDesktopControlArmed }
-                        )
-                    } else if self.desktopLocalMotor.isAvailable(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey) {
-                        self.desktopLocalMotor.triggerSpeculativeGlanceIfIdle(
-                            inspector: bridge.inspector,
-                            deviceId: bridge.deviceId,
-                            hostBaseURL: hostBaseURL,
-                            hostPairingKey: hostPairingKey
-                        )
-                    }
                 }
             }
             self.state.markDirty()
@@ -1989,6 +1951,152 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     func toggleVoiceRecording() {
         toggleVoiceDictation()
+    }
+
+    func toggleDesktopPilotMode() {
+        if state.desktopPilotActive {
+            exitDesktopPilotMode()
+        } else {
+            enterDesktopPilotMode()
+        }
+    }
+
+    func enterDesktopPilotMode() {
+        guard !state.desktopPilotActive else { return }
+        guard DesktopAXInspector.isAccessibilityTrusted() else {
+            state.composerStatusNote = "Grant Accessibility in System Settings to use Pilot"
+            state.composerStatusExpiry = state.elapsedTime + 3.2
+            state.markDirty()
+            requestRender()
+            return
+        }
+        guard let bridge = desktopBridgeClient else {
+            state.composerStatusNote = "Desktop bridge not ready yet"
+            state.composerStatusExpiry = state.elapsedTime + 2.5
+            state.markDirty()
+            requestRender()
+            return
+        }
+
+        // Cleanly yield Ari Voice Mode / mic so Pilot Mode owns the mic exclusively with zero Ari competition!
+        if state.voiceModeActive {
+            controller.handle(action: .exitVoiceMode)
+        }
+        realtimeVoice.stopStandbyWake()
+        realtimeVoice.cancelStreaming()
+        voiceOutput.stop(fadeMs: 25)
+        state.voiceRecording = false
+        state.voiceCaptureActive = false
+
+        // Skydive posture: float cleanly over the desktop in the Ambient Pill so target apps are immediately visible!
+        if state.presentationMode != .osPlane {
+            controller.handle(action: .setPresentationMode(.osPlane))
+        }
+        if state.isSummonedTarget {
+            controller.handle(action: .toggleSpaceSummon)
+        }
+
+        desktopPilot.onAudioLevel = { [weak self] level in
+            guard let self, self.state.desktopPilotActive else { return }
+            self.state.voiceAudioLevel = level
+            self.state.markDirty()
+            self.requestRender()
+        }
+        desktopPilot.onLiveTranscript = { [weak self] text, guess in
+            guard let self, self.state.desktopPilotActive else { return }
+            self.state.desktopPilotLiveText = text
+            self.state.desktopPilotLiveGuess = guess
+            self.state.markDirty()
+            self.requestRender()
+        }
+        desktopPilot.onActionExecuted = { [weak self] summary, elapsedMs, _ in
+            guard let self, self.state.desktopPilotActive else { return }
+            let ms = Int(elapsedMs.rounded())
+            self.state.desktopPilotLiveText = ""
+            self.state.desktopPilotLiveGuess = ""
+            self.state.composerStatusNote = "⚡ \(summary) · \(ms) ms"
+            self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+            self.state.syncAmbientPillSpring()
+            self.state.markDirty()
+            self.requestRender()
+        }
+        desktopPilot.onStatusNote = { [weak self] note in
+            guard let self, self.state.desktopPilotActive else { return }
+            self.state.desktopPilotLiveText = ""
+            self.state.desktopPilotLiveGuess = ""
+            self.state.composerStatusNote = note
+            self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
+            self.state.markDirty()
+            self.requestRender()
+        }
+        desktopPilot.onNeedsApproval = { [weak self] reason, spokenText in
+            guard let self else { return }
+            self.state.composerStatusNote = "Confirm required: \(reason)"
+            self.state.composerStatusExpiry = self.state.elapsedTime + 3.2
+            if !spokenText.isEmpty {
+                self.state.composerEditor.setText(spokenText, selectEnd: true, recordUndo: true)
+                _ = self.submitComposer(fromVoice: true)
+            }
+            self.state.markDirty()
+            self.requestRender()
+        }
+        desktopPilot.onAskAri = { [weak self] prompt in
+            guard let self else { return }
+            self.state.composerStatusNote = "Sent to Ari"
+            self.state.composerStatusExpiry = self.state.elapsedTime + 2.0
+            self.state.composerEditor.setText(prompt, selectEnd: true, recordUndo: true)
+            _ = self.submitComposer(fromVoice: true)
+            self.state.markDirty()
+            self.requestRender()
+        }
+        desktopPilot.onExitRequested = { [weak self] _ in
+            self?.exitDesktopPilotMode()
+        }
+
+        let started = desktopPilot.start(
+            inspector: bridge.inspector,
+            executor: bridge.executor,
+            deviceId: bridge.deviceId,
+            selfImmunityProvider: { [weak self] in
+                guard let self else {
+                    return DesktopSelfImmunitySnapshot(ownPid: ProcessInfo.processInfo.processIdentifier, ambientInteractiveRectsPt: [], approvalCardRectsPt: [], visibleStandardWindowFramePt: nil)
+                }
+                return DispatchQueue.main.sync { self.currentDesktopSelfImmunitySnapshot() }
+            },
+            hostBaseURLProvider: { [weak self] in self?.client.baseURL },
+            hostPairingKeyProvider: { [weak self] in self?.client.currentVerifiedSecret() }
+        )
+
+        if started {
+            state.desktopPilotActive = true
+            state.desktopPilotLiveText = ""
+            state.desktopPilotLiveGuess = ""
+            state.composerStatusNote = "Pilot · listening (Earlybird-29M)"
+            state.composerStatusExpiry = state.elapsedTime + 2.0
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+        } else {
+            state.composerStatusNote = "Allow Microphone access to start Pilot"
+            state.composerStatusExpiry = state.elapsedTime + 3.0
+        }
+        state.syncAmbientPillSpring()
+        state.markDirty()
+        requestRender()
+    }
+
+    func exitDesktopPilotMode() {
+        guard state.desktopPilotActive || desktopPilot.active else { return }
+        desktopPilot.stop()
+        state.desktopPilotActive = false
+        state.desktopPilotLiveText = ""
+        state.desktopPilotLiveGuess = ""
+        state.voiceAudioLevel = 0
+        state.composerStatusNote = "Pilot stopped"
+        state.composerStatusExpiry = state.elapsedTime + 1.6
+        syncWakeWordStandby()
+        state.syncAmbientPillSpring()
+        state.markDirty()
+        requestRender()
     }
 
     func enterVoiceMode() {
@@ -7436,185 +7544,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
             }
 
-            // Establish replacement ownership immediately at Voice Mode utterance commit so ANY
-            // older queued frontier prompt (`voiceModePendingSend`) is retired even if the local
-            // fast motor handles this utterance without ever reaching the frontier!
+            // Dedicated Ari Voice Mode: always route cleanly to Ari without competing against
+            // Dedicated Desktop Pilot Mode (`Pilot` / ⌥⌘P).
             retireQueuedVoiceModeFrontierSend()
-
-            let hostBaseURL = client.baseURL
-            let hostPairingKey = client.currentVerifiedSecret()
-            let fastMotorArmed = isLocalFastMotorArmed
-            if fastMotorArmed,
-               desktopFastCU.isAvailable(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey),
-               let bridge = desktopBridgeClient {
-                desktopLocalMotorGen &+= 1
-                desktopLocalMotorTask?.cancel()
-                desktopLocalMotorTask = nil
-                let utteranceCtx = DesktopLocalMotorUtteranceContext(
-                    generation: desktopLocalMotorGen,
-                    sessionId: targetSid,
-                    voiceModeActive: true,
-                    voiceModeActionGen: voiceModeActionGen,
-                    desktopControlActive: fastMotorArmed,
-                    utterance: trimmed
-                )
-                desktopLocalMotorActiveContext = utteranceCtx
-                syncLocalMotorContextGate()
-                let contextGate = desktopLocalMotorContextGate
-                let imm = currentDesktopSelfImmunitySnapshot()
-                let inspector = bridge.inspector
-                let executor = bridge.executor
-                let deviceId = bridge.deviceId
-                let fastCU = desktopFastCU
-                desktopLocalMotorTask = Task { [weak self] in
-                    let outcome = await fastCU.handleCommittedUtterance(
-                        trimmed,
-                        inspector: inspector,
-                        executor: executor,
-                        deviceId: deviceId,
-                        selfImmunity: imm,
-                        hostBaseURL: hostBaseURL,
-                        hostPairingKey: hostPairingKey,
-                        isContextStillCurrent: { contextGate.isCurrent(utteranceCtx) }
-                    )
-                    guard !Task.isCancelled else { return }
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        self.syncLocalMotorContextGate()
-                        guard utteranceCtx.isStillCurrent(
-                            currentGeneration: self.desktopLocalMotorGen,
-                            currentSessionId: self.state.activeSessionId,
-                            currentVoiceModeActive: self.state.voiceModeActive,
-                            currentVoiceModeActionGen: self.voiceModeActionGen,
-                            currentDesktopControlActive: self.isLocalFastMotorArmed,
-                            pendingRequestCount: self.state.pendingRequests.count + self.state.livePendingCount
-                        ) else { return }
-                        self.desktopLocalMotorTask = nil
-                        self.desktopLocalMotorActiveContext = nil
-                        switch outcome {
-                        case .executed(let summary, let elapsedMs, _):
-                            let ms = Int(elapsedMs.rounded())
-                            self.state.voiceModeLastSpokenText = "⚡ \(summary) · \(ms) ms"
-                            self.state.composerStatusNote = "⚡ \(summary) · \(ms) ms"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
-                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                            if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
-                                self.scheduleVoiceModeAutoResume(delay: 0.15)
-                            }
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .alreadyExecutedMidSpeech(let summary):
-                            self.state.voiceModeLastSpokenText = "⚡ \(summary)"
-                            if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
-                                self.scheduleVoiceModeAutoResume(delay: 0.15)
-                            }
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .abstainedNone:
-                            if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
-                                self.scheduleVoiceModeAutoResume(delay: 0.15)
-                            }
-                        case .requiresApproval(let reason):
-                            self.state.voiceModeLastSpokenText = "Confirm required: \(reason)"
-                            self.state.composerStatusNote = "Confirm required: \(reason)"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
-                            self.dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: utteranceCtx.sessionId)
-                        case .handoffToFrontier(let remainder, _):
-                            let prompt = remainder.isEmpty ? trimmed : remainder
-                            self.dispatchVoiceModeFrontierUtterance(prompt, targetSessionId: utteranceCtx.sessionId)
-                        }
-                    }
-                }
-                return
-            }
-            if fastMotorArmed,
-               desktopLocalMotor.isAvailable(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey),
-               let bridge = desktopBridgeClient {
-                cancelLocalMotorTask()
-                let utteranceCtx = DesktopLocalMotorUtteranceContext(
-                    generation: desktopLocalMotorGen,
-                    sessionId: targetSid,
-                    voiceModeActive: true,
-                    voiceModeActionGen: voiceModeActionGen,
-                    desktopControlActive: fastMotorArmed,
-                    utterance: trimmed
-                )
-                desktopLocalMotorActiveContext = utteranceCtx
-                syncLocalMotorContextGate()
-                let contextGate = desktopLocalMotorContextGate
-                let imm = currentDesktopSelfImmunitySnapshot()
-                let inspector = bridge.inspector
-                let executor = bridge.executor
-                let deviceId = bridge.deviceId
-                let motor = desktopLocalMotor
-                desktopLocalMotorTask = Task { [weak self] in
-                    let outcome = await motor.routeAndExecute(
-                        utterance: trimmed,
-                        inspector: inspector,
-                        executor: executor,
-                        deviceId: deviceId,
-                        selfImmunity: imm,
-                        hostBaseURL: hostBaseURL,
-                        hostPairingKey: hostPairingKey,
-                        isContextStillCurrent: {
-                            contextGate.isCurrent(utteranceCtx)
-                        }
-                    )
-                    guard !Task.isCancelled else { return }
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        self.syncLocalMotorContextGate()
-                        guard utteranceCtx.isStillCurrent(
-                            currentGeneration: self.desktopLocalMotorGen,
-                            currentSessionId: self.state.activeSessionId,
-                            currentVoiceModeActive: self.state.voiceModeActive,
-                            currentVoiceModeActionGen: self.voiceModeActionGen,
-                            currentDesktopControlActive: self.isLocalFastMotorArmed,
-                            pendingRequestCount: self.state.pendingRequests.count + self.state.livePendingCount
-                        ) else {
-                            return
-                        }
-                        self.desktopLocalMotorTask = nil
-                        self.desktopLocalMotorActiveContext = nil
-                        switch outcome {
-                        case .executed(let summary, let elapsedMs):
-                            let ms = Int(elapsedMs.rounded())
-                            self.state.voiceModeLastSpokenText = "\(summary) · \(ms) ms"
-                            self.state.composerStatusNote = "\(summary) (\(ms) ms)"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
-                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                            if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
-                                self.scheduleVoiceModeAutoResume(delay: 0.15)
-                            }
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .partialExecuted(let summary, let remainingNote, let elapsedMs):
-                            let ms = Int(elapsedMs.rounded())
-                            self.state.voiceModeLastSpokenText = "\(summary) · \(remainingNote)"
-                            self.state.composerStatusNote = "Partial: \(summary) — \(remainingNote) (\(ms) ms)"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 3.4
-                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                            if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
-                                self.scheduleVoiceModeAutoResume(delay: 0.15)
-                            }
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .abstainedNone:
-                            // Never silently drop a committed Voice Mode utterance — hand off cleanly to Ari.
-                            self.dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: utteranceCtx.sessionId)
-                        case .requiresApproval(let reason):
-                            self.state.voiceModeLastSpokenText = "Confirm required: \(reason)"
-                            self.state.composerStatusNote = "Confirm required: \(reason)"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
-                            self.dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: utteranceCtx.sessionId)
-                        case .handoffToFrontier:
-                            self.dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: utteranceCtx.sessionId)
-                        }
-                    }
-                }
-                return
-            }
-
             dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: targetSid)
             return
         }
@@ -7632,197 +7564,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             && state.pendingRequests.isEmpty
 
         if shouldAutoSend {
-            // Fast Local CUA in Ambient Pill / OS-plane voice commands: execute desktop controls
-            // locally in ~200 ms with ZERO 5-10s frontier delay and ZERO TTS babble!
-            let hostBaseURL = client.baseURL
-            let hostPairingKey = client.currentVerifiedSecret()
-            let fastMotorArmed = isLocalFastMotorArmed
-            if fastMotorArmed,
-               let targetSid = state.activeSessionId, !targetSid.isEmpty,
-               desktopFastCU.isAvailable(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey),
-               let bridge = desktopBridgeClient {
-                desktopLocalMotorGen &+= 1
-                desktopLocalMotorTask?.cancel()
-                desktopLocalMotorTask = nil
-                let utteranceCtx = DesktopLocalMotorUtteranceContext(
-                    generation: desktopLocalMotorGen,
-                    sessionId: targetSid,
-                    voiceModeActive: false,
-                    voiceModeActionGen: voiceModeActionGen,
-                    desktopControlActive: fastMotorArmed,
-                    utterance: trimmed
-                )
-                desktopLocalMotorActiveContext = utteranceCtx
-                syncLocalMotorContextGate()
-                let contextGate = desktopLocalMotorContextGate
-                let imm = currentDesktopSelfImmunitySnapshot()
-                let inspector = bridge.inspector
-                let executor = bridge.executor
-                let deviceId = bridge.deviceId
-                let fastCU = desktopFastCU
-                desktopLocalMotorTask = Task { [weak self] in
-                    let outcome = await fastCU.handleCommittedUtterance(
-                        trimmed,
-                        inspector: inspector,
-                        executor: executor,
-                        deviceId: deviceId,
-                        selfImmunity: imm,
-                        hostBaseURL: hostBaseURL,
-                        hostPairingKey: hostPairingKey,
-                        isContextStillCurrent: { contextGate.isCurrent(utteranceCtx) }
-                    )
-                    guard !Task.isCancelled else { return }
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        self.syncLocalMotorContextGate()
-                        guard utteranceCtx.isStillCurrent(
-                            currentGeneration: self.desktopLocalMotorGen,
-                            currentSessionId: self.state.activeSessionId,
-                            currentVoiceModeActive: self.state.voiceModeActive,
-                            currentVoiceModeActionGen: self.voiceModeActionGen,
-                            currentDesktopControlActive: self.isLocalFastMotorArmed,
-                            pendingRequestCount: self.state.pendingRequests.count + self.state.livePendingCount
-                        ) else { return }
-                        self.desktopLocalMotorTask = nil
-                        self.desktopLocalMotorActiveContext = nil
-                        switch outcome {
-                        case .executed(let summary, let elapsedMs, _):
-                            let ms = Int(elapsedMs.rounded())
-                            self.state.composerStatusNote = "⚡ \(summary) · \(ms) ms"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
-                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                            self.state.syncAmbientPillSpring()
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .alreadyExecutedMidSpeech(let summary):
-                            self.state.composerStatusNote = "⚡ \(summary)"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 1.8
-                            self.state.syncAmbientPillSpring()
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .abstainedNone:
-                            self.state.syncAmbientPillSpring()
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .requiresApproval(let reason):
-                            self.state.composerStatusNote = "Confirm required: \(reason)"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
-                            self.state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
-                            _ = self.submitComposer(fromVoice: true)
-                            self.state.syncAmbientPillSpring()
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .handoffToFrontier(let remainder, _):
-                            let prompt = remainder.isEmpty ? trimmed : remainder
-                            self.state.composerEditor.setText(prompt, selectEnd: true, recordUndo: true)
-                            let noteBeforeSubmit = self.state.composerStatusNote
-                            if self.submitComposer(fromVoice: true) {
-                                if self.state.composerStatusNote == noteBeforeSubmit || self.state.composerStatusNote == nil {
-                                    self.state.composerStatusNote = "Sent voice prompt"
-                                    self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
-                                }
-                            }
-                            self.state.syncAmbientPillSpring()
-                            self.state.markDirty()
-                            self.requestRender()
-                        }
-                    }
-                }
-                return
-            }
-            if fastMotorArmed,
-               let targetSid = state.activeSessionId, !targetSid.isEmpty,
-               desktopLocalMotor.isAvailable(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey),
-               let bridge = desktopBridgeClient {
-                cancelLocalMotorTask()
-                let utteranceCtx = DesktopLocalMotorUtteranceContext(
-                    generation: desktopLocalMotorGen,
-                    sessionId: targetSid,
-                    voiceModeActive: false,
-                    voiceModeActionGen: voiceModeActionGen,
-                    desktopControlActive: fastMotorArmed,
-                    utterance: trimmed
-                )
-                desktopLocalMotorActiveContext = utteranceCtx
-                syncLocalMotorContextGate()
-                let contextGate = desktopLocalMotorContextGate
-                let imm = currentDesktopSelfImmunitySnapshot()
-                let inspector = bridge.inspector
-                let executor = bridge.executor
-                let deviceId = bridge.deviceId
-                let motor = desktopLocalMotor
-                desktopLocalMotorTask = Task { [weak self] in
-                    let outcome = await motor.routeAndExecute(
-                        utterance: trimmed,
-                        inspector: inspector,
-                        executor: executor,
-                        deviceId: deviceId,
-                        selfImmunity: imm,
-                        hostBaseURL: hostBaseURL,
-                        hostPairingKey: hostPairingKey,
-                        isContextStillCurrent: {
-                            contextGate.isCurrent(utteranceCtx)
-                        }
-                    )
-                    guard !Task.isCancelled else { return }
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        self.syncLocalMotorContextGate()
-                        guard utteranceCtx.isStillCurrent(
-                            currentGeneration: self.desktopLocalMotorGen,
-                            currentSessionId: self.state.activeSessionId,
-                            currentVoiceModeActive: self.state.voiceModeActive,
-                            currentVoiceModeActionGen: self.voiceModeActionGen,
-                            currentDesktopControlActive: self.isLocalFastMotorArmed,
-                            pendingRequestCount: self.state.pendingRequests.count + self.state.livePendingCount
-                        ) else {
-                            return
-                        }
-                        self.desktopLocalMotorTask = nil
-                        self.desktopLocalMotorActiveContext = nil
-                        switch outcome {
-                        case .executed(let summary, let elapsedMs):
-                            let ms = Int(elapsedMs.rounded())
-                            self.state.composerStatusNote = "\(summary) · \(ms) ms"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 2.2
-                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                            self.state.syncAmbientPillSpring()
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .partialExecuted(let summary, let remainingNote, let elapsedMs):
-                            let ms = Int(elapsedMs.rounded())
-                            self.state.composerStatusNote = "\(summary) · \(remainingNote) (\(ms) ms)"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
-                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                            self.state.syncAmbientPillSpring()
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .requiresApproval(let reason):
-                            self.state.composerStatusNote = "Confirm required: \(reason)"
-                            self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
-                            self.state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
-                            _ = self.submitComposer(fromVoice: true)
-                            self.state.syncAmbientPillSpring()
-                            self.state.markDirty()
-                            self.requestRender()
-                        case .abstainedNone, .handoffToFrontier:
-                            self.state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
-                            let noteBeforeSubmit = self.state.composerStatusNote
-                            if self.submitComposer(fromVoice: true) {
-                                if self.state.composerStatusNote == noteBeforeSubmit || self.state.composerStatusNote == nil {
-                                    self.state.composerStatusNote = "Sent voice prompt"
-                                    self.state.composerStatusExpiry = self.state.elapsedTime + 2.5
-                                }
-                            }
-                            self.state.syncAmbientPillSpring()
-                            self.state.markDirty()
-                            self.requestRender()
-                        }
-                    }
-                }
-                return
-            }
-
+            // Normal Ari dictation goes straight to Ari (Dedicated Desktop Pilot Mode owns FastCU + Earlybird-29M).
             state.composerEditor.setText(trimmed, selectEnd: true, recordUndo: true)
             let noteBeforeSubmit = state.composerStatusNote
             if submitComposer(fromVoice: true) {

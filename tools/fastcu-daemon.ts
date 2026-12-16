@@ -31,6 +31,7 @@ const PORT = Number(arg('port', '18496'));
 const VALEN_PORT = Number(arg('valen-port', '18497'));
 const GGUF_PATH = arg('gguf', path.join(MODELS_DIR, 'superspace-fastcu-valen-2b-q8_0.gguf'));
 const BIENC_DIR = arg('bienc', path.join(MODELS_DIR, 'bienc-minilm'));
+const EARLYBIRD_DIR = arg('earlybird', path.join(MODELS_DIR, 'earlybird-29m'));
 const CAL_PATH = arg('calibration', path.join(MODELS_DIR, 'calibration.json'));
 const LLAMA_BIN = arg('llama-bin', path.join(MODELS_DIR, 'bin', 'llama-server'));
 const PYTHON_BIN = arg('python', path.join(MODELS_DIR, 'venv', 'bin', 'python'));
@@ -100,6 +101,9 @@ async function main() {
     '--valen-url', `http://127.0.0.1:${VALEN_PORT}`,
     '--token', token,
   ];
+  if (fs.existsSync(EARLYBIRD_DIR)) {
+    pyArgs.push('--earlybird-dir', EARLYBIRD_DIR);
+  }
   if (fs.existsSync(CAL_PATH)) {
     pyArgs.push('--calibration', CAL_PATH);
   }

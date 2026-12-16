@@ -66,6 +66,22 @@ describe('3-Stage FastCU host relay & Codex cua_repl suppression', () => {
           }));
           return;
         }
+        if (req.url === '/v1/audio') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            ok: true,
+            text: 'volume up',
+            pendingText: 'volume up',
+            action: 'sys:volume_up',
+            stage: 'valen_2b',
+            firedMid: true,
+            earlybirdMs: 8.9,
+            biencMs: 3.2,
+            valenMs: 41.0,
+            totalMs: 53.5,
+          }));
+          return;
+        }
         res.writeHead(404);
         res.end();
       });
@@ -172,6 +188,24 @@ describe('3-Stage FastCU host relay & Codex cua_repl suppression', () => {
       expect(stepJson.action).toBe('sys:cursor_center');
       expect(stepJson.stage).toBe('valen_2b');
       expect(stepJson.valenMs).toBeCloseTo(31.2, 1);
+
+      const audioRes = await fetch(`${origin}/api/desktop/fast-cu/audio`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sessionId: 'pilot-test',
+          screenId: 'safari-42',
+          appName: 'Safari',
+          pcm16Base64: Buffer.alloc(2560).toString('base64'),
+          endOfUtterance: false,
+        }),
+      });
+      expect(audioRes.status).toBe(200);
+      const audioJson = (await audioRes.json()) as { ok: boolean; action: string; firedMid: boolean; earlybirdMs: number };
+      expect(audioJson.ok).toBe(true);
+      expect(audioJson.action).toBe('sys:volume_up');
+      expect(audioJson.firedMid).toBe(true);
+      expect(audioJson.earlybirdMs).toBeCloseTo(8.9, 1);
     } finally {
       child.kill('SIGTERM');
       mockFastCU.close();

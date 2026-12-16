@@ -326,6 +326,8 @@ public enum KeyEventRouter {
             if event.keyCode == keyEscape {
                 if state.showOrbQuickMenu {
                     controller.handle(action: .dismissOrbQuickMenu)
+                } else if state.desktopPilotActive {
+                    controller.handle(action: .exitDesktopPilotMode)
                 } else if state.voiceModeActive {
                     controller.handle(action: .exitVoiceMode)
                 } else if state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || state.goalLauncherSheet.isOpen {
@@ -1044,6 +1046,9 @@ public enum KeyEventRouter {
             return .handled(resetCaret: false)
         case "v" where flags.contains(.option):
             controller.handle(action: state.voiceModeActive ? .exitVoiceMode : .enterVoiceMode)
+            return .handled(resetCaret: false)
+        case "p" where flags.contains(.option):
+            controller.handle(action: .toggleDesktopPilotMode)
             return .handled(resetCaret: false)
         case "v" where flags.contains(.shift):
             controller.handle(action: .toggleVoice)

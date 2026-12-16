@@ -23,6 +23,7 @@ public enum PaletteAction: Equatable {
     case openSettingsCategory(SettingsCategory)
     case toggleVoice
     case toggleVoiceMode
+    case toggleDesktopPilotMode
     case retryOutbox
     case loadChatStressTest
     case toggleOSPlane
@@ -1072,6 +1073,15 @@ public final class CommandPaletteController {
                 .openDesktopPermissionsCoach,
                 "desktop permissions coach accessibility screen recording automation",
                 71
+            ),
+            (
+                "cmd:toggle-desktop-pilot",
+                state.desktopPilotActive ? "Exit Desktop Pilot" : "Start Desktop Pilot",
+                state.desktopPilotActive ? "Stop hands-free Mac voice control" : "Dedicated Skydive-style voice Mac control (Earlybird-29M + FastCU, zero Ari chat spam)",
+                "⌥⌘P",
+                .toggleDesktopPilotMode,
+                "pilot skydive desktop control earlybird fastcu voice hands free mac",
+                state.desktopPilotActive ? 99 : 91
             ),
             (
                 "cmd:toggle-voice-mode",

@@ -36,7 +36,7 @@ private final class FastCUNoRedirectDelegate: NSObject, URLSessionTaskDelegate, 
 }
 
 /// Cached live desktop context (AX elements + real `AXMenuBar` + safe installed apps + tabs/system/routes).
-private struct DesktopFastCUScreenSnapshot: Sendable {
+struct DesktopFastCUScreenSnapshot: Sendable {
     let screenId: String
     let pid: Int32
     let appName: String
@@ -496,7 +496,7 @@ final class DesktopFastCUClient: @unchecked Sendable {
 
     // MARK: - Unified Screen Capture & Server Caching
 
-    private func ensureFreshScreen(
+    func ensureFreshScreen(
         backend: FastCUBackend,
         inspector: DesktopAXInspector,
         deviceId: String,
@@ -716,13 +716,82 @@ final class DesktopFastCUClient: @unchecked Sendable {
 
     // MARK: - Native Execution (`AXPress`-first, MenuBar, Tabs, System, Apps, Routes)
 
-    private enum ExecResult {
+    struct AudioChunkResponse: Sendable {
+        let text: String
+        let pendingText: String
+        let guess: String
+        let action: String
+        let stage: String
+        let firedMid: Bool
+        let confidence: Double
+        let earlybirdMs: Double
+        let biencMs: Double
+        let valenMs: Double
+        let totalMs: Double
+    }
+
+    func sendAudioChunk(
+        backend: FastCUBackend,
+        sessionId: String,
+        screen: DesktopFastCUScreenSnapshot?,
+        pcm16Data: Data,
+        endOfUtterance: Bool,
+        reset: Bool = false,
+        profile: String = "balanced"
+    ) async -> AudioChunkResponse? {
+        var body: [String: Any] = [
+            "sessionId": sessionId,
+            "endOfUtterance": endOfUtterance,
+            "reset": reset,
+            "profile": profile
+        ]
+        if let screen {
+            body["screenId"] = screen.screenId
+            body["appName"] = screen.appName
+            if !screen.registeredOnServer {
+                body["candidates"] = encodeCandidatesJSON(screen.candidates)
+            }
+        }
+        if !pcm16Data.isEmpty {
+            body["pcm16Base64"] = pcm16Data.base64EncodedString()
+        }
+        guard let req = makeRequest(backend: backend, path: "audio", body: body) else { return nil }
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse else { return nil }
+            if http.statusCode == 503 {
+                lock.withLock { serviceUnavailableUntilUptime = ProcessInfo.processInfo.systemUptime + 15.0 }
+                return nil
+            }
+            guard (200..<300).contains(http.statusCode),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                return nil
+            }
+            return AudioChunkResponse(
+                text: (json["text"] as? String) ?? "",
+                pendingText: (json["pendingText"] as? String) ?? "",
+                guess: (json["guess"] as? String) ?? "",
+                action: (json["action"] as? String) ?? "@not_yet",
+                stage: (json["stage"] as? String) ?? "earlybird_only",
+                firedMid: (json["firedMid"] as? Bool) ?? false,
+                confidence: (json["confidence"] as? Double) ?? 0.0,
+                earlybirdMs: (json["earlybirdMs"] as? Double) ?? 0.0,
+                biencMs: (json["biencMs"] as? Double) ?? 0.0,
+                valenMs: (json["valenMs"] as? Double) ?? 0.0,
+                totalMs: (json["totalMs"] as? Double) ?? 0.0
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    enum ExecResult: Sendable {
         case executed(String)
         case requiresApproval(String)
         case failed(String)
     }
 
-    private func executeCandidate(
+    func executeCandidate(
         _ cand: DesktopFastCandidate,
         utterance: String,
         screen: DesktopFastCUScreenSnapshot,

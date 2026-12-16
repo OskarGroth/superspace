@@ -2217,9 +2217,14 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       return json(res, { ok: false, error: 'local_motor_unreachable' }, 503);
     }
   }
-  // 3-Stage FastCU relay (BiencWhen 22.7M semantic gate + post-trained Valen-2B single-pass Metal /v1/decisions).
+  // 3-Stage FastCU relay (Earlybird-29M predictive STT + BiencWhen 22.7M gate + post-trained Valen-2B /v1/decisions).
   // Strictly localhost/Tailscale paired-client auth -> loopback-only sidecar (`fastcu-service.json`, 0600).
-  if (parts[1] === 'desktop' && parts[2] === 'fast-cu' && parts.length === 4 && (parts[3] === 'screen' || parts[3] === 'step')) {
+  if (
+    parts[1] === 'desktop'
+    && parts[2] === 'fast-cu'
+    && parts.length === 4
+    && (parts[3] === 'screen' || parts[3] === 'step' || parts[3] === 'audio')
+  ) {
     const endpoint = parts[3];
     const bodyLimit = endpoint === 'screen' ? 512 * 1024 : 256 * 1024;
     const fastBody = await readPairedDesktopRemoteJson(req, bodyLimit);
@@ -2278,11 +2283,13 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       }
       const data = (await upstream.json()) as Record<string, unknown>;
       const elapsedMs = Date.now() - t0;
-      if (endpoint === 'step') {
+      if (endpoint === 'step' || (endpoint === 'audio' && typeof data.action === 'string' && !data.action.startsWith('@'))) {
         oplog('desktop-fast-cu', {
+          endpoint,
           action: typeof data.action === 'string' ? data.action.slice(0, 48) : 'unknown',
           stage: typeof data.stage === 'string' ? data.stage : 'unknown',
-          endHere: Boolean((fastBody as Record<string, unknown>).endHere),
+          firedMid: Boolean(data.firedMid),
+          earlybirdMs: typeof data.earlybirdMs === 'number' ? data.earlybirdMs : 0,
           biencMs: typeof data.biencMs === 'number' ? data.biencMs : 0,
           valenMs: typeof data.valenMs === 'number' ? data.valenMs : 0,
           elapsedMs,

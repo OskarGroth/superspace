@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Superspace FastCU 3-Stage Local Decision Service (Loopback-only).
+"""Superspace FastCU 3-Stage Local Decision + Earlybird-29M Streaming Audio Service (Loopback-only).
 
-Combines:
+Combines all 3 OpenDive stages in one zero-overhead loopback daemon (100% Apache 2.0 / MIT):
+- Stage 1: `Earlybird-29M` (MIT, 16.8 MB) predictive streaming STT (~9 ms per 80 ms PCM frame on CPU)
+  with screen-aware `NameBias` (biasing multi-token screen controls & installed app names).
 - Stage 2: Trained `BiencWhen` (`all-MiniLM-L6-v2` 22.7M, Apache 2.0) on Apple Silicon MPS
   - Encodes each screen's unified candidate universe ONCE per screen change (LRU-cached)
-  - Scores each live spoken prefix in ~4-5 ms -> Top-16 semantic candidates + calibrated `@not_yet` gate
+  - Scores each live spoken prefix in ~3–5 ms -> Top-16 semantic candidates + calibrated `@not_yet` gate.
 - Stage 3: Post-trained `Valen-Decision-1.5-2B` (Apache 2.0, Q8_0 GGUF) via Metal `llama-server /v1/decisions`
-  - Single-pass decision scoring (~45-55 ms, ZERO generated tokens!) over Top-16 + `@not_yet` / `@hand_off` / `@none`
-  - Calibrated `WhenbigPolicy` (`theta`, `tau`, `end_floor`) for mid-speech firing with <=1% wrong-fire budget.
+  - Single-pass decision scoring (~45–50 ms, ZERO generated tokens!) over Top-16 + `@not_yet` / `@hand_off` / `@none`
+  - Calibrated `WhenbigPolicy` (`theta`, `tau_margin`, `end_floor`) for mid-speech firing with <=1% wrong-fire budget.
 
 Security:
 - Strictly binds to 127.0.0.1 only (proxied to paired Tailscale devices through Superspace host auth).
@@ -17,12 +19,14 @@ Security:
 from __future__ import annotations
 
 import argparse
+import base64
 import http.server
 import json
 import math
 import os
 import secrets
 import socketserver
+import sys
 import threading
 import time
 import urllib.error
@@ -31,6 +35,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from transformers import AutoModel, AutoTokenizer
@@ -47,6 +52,207 @@ VALEN_INSTRUCTIONS = (
     "or Do nothing for chatter/cancel."
 )
 
+# Common voice-control words that benefit from clean screen-aware NameBias
+CORE_COMMAND_VOCAB = [
+    "Safari", "Chrome", "Finder", "Terminal", "Calculator", "Activity Monitor",
+    "TextEdit", "Calendar", "Preview", "Cursor", "Spotify", "Linear", "Slack",
+    "Preferences", "Settings", "Screenshot", "Mission Control", "Spotlight",
+    "Volume", "Brightness", "Previous", "Next tab", "Last tab", "First tab",
+    "Close tab", "New tab", "Reload", "Scroll down", "Scroll up", "Zoom in", "Zoom out",
+]
+
+
+class NameBias:
+    """Screen-aware token continuation bias for Earlybird-29M (adapted from OpenDive fastcu/live/namebias.py)."""
+
+    def __init__(self, tokenizer, names: list[str], bonus: float = 3.5):
+        self.bonus = float(bonus)
+        self.next: dict[tuple[int, ...], set[int]] = {}
+        self.longest = 0
+        seen: set[tuple[int, ...]] = set()
+        for raw in names:
+            name = " ".join(str(raw).split()).strip()
+            if not name or len(name) > 40:
+                continue
+            for form in (name, name.lower(), name.title()):
+                ids = tuple(tokenizer.encode(form, add_special_tokens=False))
+                if len(ids) < 2 or ids in seen:
+                    continue
+                seen.add(ids)
+                self.longest = max(self.longest, len(ids))
+                for i in range(1, len(ids)):
+                    self.next.setdefault(ids[:i], set()).add(ids[i])
+
+    def pick(self, row: torch.Tensor, toks: list[int]) -> int:
+        t = int(row.argmax())
+        if not self.next or not toks:
+            return t
+        best = float(row[t])
+        max_n = min(len(toks), self.longest - 1)
+        for n in range(1, max_n + 1):
+            for cand in self.next.get(tuple(toks[-n:]), ()):
+                v = float(row[cand]) + self.bonus
+                if v > best:
+                    t, best = cand, v
+        return t
+
+
+def install_name_bias(stream, bias: NameBias) -> None:
+    def decode(cross, max_new):
+        s = stream
+        prev = s.hyp
+        cache = [None] * len(s.dec.layers)
+        logp = F.log_softmax(s._dec([s.bos] + prev, 0, cache, cross), dim=-1)
+        keep = 0
+        while keep < len(prev) and keep < max_new and bias.pick(logp[keep], prev[:keep]) == prev[keep]:
+            keep += 1
+        toks = prev[:keep]
+        probs = [math.exp(logp[i, t]) for i, t in enumerate(toks)]
+        cache = [(k[:, :, : keep + 1], v[:, :, : keep + 1]) for k, v in cache]
+        row = logp[keep]
+        while len(toks) < max_new:
+            t = bias.pick(row, toks)
+            if t == s.eos:
+                break
+            toks.append(t)
+            probs.append(math.exp(row[t]))
+            if len(toks) >= max_new:
+                break
+            row = F.log_softmax(s._dec([t], len(toks), cache, cross)[-1], dim=-1)
+        s.hyp, s.probs = toks, probs
+        s.guess_toks, s.guess_probs = [], []
+        if s.n_guess and len(toks) < max_new:
+            s._guess(cache, cross, len(toks) + 1)
+
+    stream._decode = decode
+
+
+class EarlybirdRuntime:
+    """In-process Earlybird-29M predictive streaming STT manager (MIT, ~9 ms per 80 ms audio chunk on CPU)."""
+
+    def __init__(self, model_dir: Path, threads: int = 2, max_sessions: int = 8):
+        self.model_dir = model_dir
+        sys.path.insert(0, str(model_dir))
+        from earlybird import Earlybird  # type: ignore
+
+        t0 = time.perf_counter()
+        self.eb = Earlybird.from_pretrained(str(model_dir), threads=threads)
+        self.load_ms = (time.perf_counter() - t0) * 1000.0
+        self.lock = threading.Lock()
+        self.max_sessions = max_sessions
+        # sessionId -> {"stream": Stream, "screenId": str, "consumedWords": int, "lastEvalText": str, "lastText": str, "lastWords": list, "lastGuess": list}
+        self.sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def _get_or_create_unlocked(self, session_id: str, screen_id: str, bias_names: list[str] | None = None) -> dict[str, Any]:
+        sess = self.sessions.get(session_id)
+        if sess is None:
+            st = self.eb.stream(guess=2)
+            if bias_names:
+                install_name_bias(st, NameBias(self.eb.tok, CORE_COMMAND_VOCAB + bias_names))
+            sess = {
+                "stream": st,
+                "screenId": screen_id,
+                "consumedWords": 0,
+                "lastEvalText": "",
+                "lastText": "",
+                "lastWords": [],
+                "lastGuess": [],
+            }
+            self.sessions[session_id] = sess
+        elif screen_id and sess["screenId"] != screen_id:
+            sess["screenId"] = screen_id
+            if bias_names:
+                install_name_bias(sess["stream"], NameBias(self.eb.tok, CORE_COMMAND_VOCAB + bias_names))
+        self.sessions.move_to_end(session_id)
+        while len(self.sessions) > self.max_sessions:
+            self.sessions.popitem(last=False)
+        return sess
+
+    def reset_session(self, session_id: str) -> None:
+        with self.lock:
+            sess = self.sessions.get(session_id)
+            if sess is not None:
+                sess["stream"].reset()
+                sess["consumedWords"] = 0
+                sess["lastEvalText"] = ""
+                sess["lastText"] = ""
+                sess["lastWords"] = []
+                sess["lastGuess"] = []
+
+    def advance_consumed(self, session_id: str, total_consumed: int) -> None:
+        with self.lock:
+            sess = self.sessions.get(session_id)
+            if sess is not None:
+                sess["consumedWords"] = max(sess["consumedWords"], total_consumed)
+                sess["lastEvalText"] = ""
+
+    def feed_pcm16(
+        self,
+        session_id: str,
+        screen_id: str,
+        pcm_bytes: bytes,
+        end_of_utterance: bool,
+        bias_names: list[str] | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0 if pcm_bytes else np.zeros(0, dtype=np.float32)
+
+        with self.lock:
+            sess = self._get_or_create_unlocked(session_id, screen_id, bias_names=bias_names)
+            st = sess["stream"]
+            updates = st.feed(samples) if len(samples) > 0 else []
+            if end_of_utterance:
+                u = st.finish()
+            elif updates:
+                u = updates[-1]
+            else:
+                u = st.update()
+
+            text = u.text.strip()
+            words = [(w, round(float(p), 3)) for w, p in u.words]
+            guess = [(w, round(float(p), 3)) for w, p in u.guess]
+            sess["lastText"] = text
+            sess["lastWords"] = words
+            sess["lastGuess"] = guess
+
+            consumed = sess["consumedWords"]
+            if len(words) < consumed:
+                consumed = 0
+                sess["consumedWords"] = 0
+
+            rem_words = words[consumed:]
+            # Mid-speech stability guard: keep words up to the last reasonably confident word (>= 0.65)
+            # so brand-new half-heard 20% hallucinations don't misfire!
+            if not end_of_utterance:
+                stable_end = len(rem_words)
+                while stable_end > 0 and rem_words[stable_end - 1][1] < 0.65:
+                    stable_end -= 1
+                eval_words = [w for w, _ in rem_words[:stable_end]]
+            else:
+                eval_words = [w for w, _ in rem_words]
+
+            pending_text = " ".join(eval_words).strip()
+            changed = (pending_text != sess["lastEvalText"]) or end_of_utterance
+            if pending_text:
+                sess["lastEvalText"] = pending_text
+
+            if end_of_utterance:
+                st.reset()
+                sess["consumedWords"] = 0
+                sess["lastEvalText"] = ""
+
+        eb_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "text": text,
+            "pendingText": pending_text,
+            "words": [{"w": w, "p": p} for w, p in words],
+            "guess": " ".join(w for w, _ in guess),
+            "totalWords": len(words),
+            "consumedWords": consumed,
+            "changed": changed,
+            "earlybirdMs": round(eb_ms, 2),
+        }
+
 
 class BiencRuntime:
     def __init__(self, model_dir: Path, device_str: str = "mps", cache_size: int = 32):
@@ -62,13 +268,10 @@ class BiencRuntime:
         self.enc = AutoModel.from_pretrained(model_dir, local_files_only=True).to(self.device).eval()
         self.lock = threading.Lock()
         self.cache_size = cache_size
-        # screenId -> {"appName": str, "candidates": list[dict], "opt_vec": Tensor}
         self.screens: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
-        # Pre-encode the 3 special texts once!
         with torch.no_grad():
             self.special_vec = self._encode_unlocked([SPECIAL_TEXT[s] for s in SPECIALS])
-            # Warm up MPS kernels once
             _ = self._encode_unlocked(["open settings"])
             if self.device.type == "mps":
                 torch.mps.synchronize()
@@ -87,6 +290,7 @@ class BiencRuntime:
     def put_screen(self, screen_id: str, app_name: str, candidates: list[dict[str, Any]]) -> float:
         t0 = time.perf_counter()
         texts = [c["rendered"] for c in candidates]
+        bias_names = [c["title"] for c in candidates if c.get("kind") in ("element", "app") and c.get("title")][:120]
         with self.lock:
             if texts:
                 cand_vec = self._encode_unlocked(texts)
@@ -98,12 +302,18 @@ class BiencRuntime:
             self.screens[screen_id] = {
                 "appName": app_name,
                 "candidates": candidates,
+                "biasNames": bias_names,
                 "opt_vec": opt_vec,
             }
             self.screens.move_to_end(screen_id)
             while len(self.screens) > self.cache_size:
                 self.screens.popitem(last=False)
         return (time.perf_counter() - t0) * 1000.0
+
+    def bias_names_for(self, screen_id: str) -> list[str]:
+        with self.lock:
+            entry = self.screens.get(screen_id)
+            return list(entry["biasNames"]) if entry else []
 
     def score_prefix(self, screen_id: str, words: str, top_k: int = 16) -> dict[str, Any] | None:
         t0 = time.perf_counter()
@@ -190,18 +400,19 @@ def query_valen_server(
 
 
 class FastCUState:
-    def __init__(self, bienc: BiencRuntime, valen_url: str, calibration: dict[str, Any], token: str):
+    def __init__(self, bienc: BiencRuntime, valen_url: str, calibration: dict[str, Any], token: str, earlybird: EarlybirdRuntime | None = None):
         self.bienc = bienc
         self.valen_url = valen_url
         self.calibration = calibration
         self.token = token
+        self.earlybird = earlybird
 
     def thresholds(self, profile: str = "balanced") -> tuple[float, float, float]:
         profiles = self.calibration.get("profiles", {})
         p = profiles.get(profile) or profiles.get("balanced") or {}
         theta = float(p.get("theta", self.bienc.theta_98))
-        tau_margin = float(p.get("tau_margin", 0.0))
-        end_floor = float(p.get("end_floor", 0.25))
+        tau_margin = float(p.get("tau_margin", -5.5 if profile == "pilot" else -6.0))
+        end_floor = float(p.get("end_floor", 0.15))
         return theta, tau_margin, end_floor
 
     def decide_step(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -223,7 +434,6 @@ class FastCUState:
                 "totalMs": 0.1,
             }
 
-        # Inline screen registration if caller passed candidates for an uncached screenId
         screen_encode_ms = 0.0
         inline_cands = req.get("candidates")
         if screen_id not in self.bienc.screens and isinstance(inline_cands, list):
@@ -241,10 +451,9 @@ class FastCUState:
                 "totalMs": (time.perf_counter() - t_start) * 1000.0,
             }
 
-        theta, tau, end_floor = self.thresholds(profile)
+        theta, tau_margin, end_floor = self.thresholds(profile)
         gate_margin = stage2["gate_margin"]
 
-        # Stage 2 Fast Gate: during mid-speech, if BiencWhen says wait (margin > theta), skip 2B (~5 ms total!)
         if (not end_here) and (gate_margin > theta):
             total_ms = (time.perf_counter() - t_start) * 1000.0
             return {
@@ -259,7 +468,6 @@ class FastCUState:
                 "totalMs": round(total_ms, 2),
             }
 
-        # Stage 3: Single-pass Valen-Decision-1.5-2B Metal `/v1/decisions` (~48 ms, 0 output tokens!)
         shortlist = stage2["shortlist"]
         cand_by_id = {c["id"]: c for c in shortlist}
         probs, valen_ms = query_valen_server(
@@ -270,7 +478,6 @@ class FastCUState:
             shortlist,
         )
 
-        # Apply exact calibrated OpenDive WhenbigPolicy (log-odds act_margin = log p(best_cand) - log p(@not_yet))
         eps = 1e-12
         ranked = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
         top3 = [{"id": k, "p": round(v, 4)} for k, v in ranked[:3]]
@@ -286,7 +493,7 @@ class FastCUState:
                 act_margin = math.log(max(best_p, eps)) - math.log(p_wait)
                 best_cand = cand_by_id.get(best_id)
                 takes_free_text = bool(best_cand and best_cand.get("slots"))
-                if (best_p >= p_ho) and (best_p >= p_none) and (not takes_free_text) and (act_margin > tau):
+                if (best_p >= p_ho) and (best_p >= p_none) and (not takes_free_text) and (act_margin > tau_margin):
                     action = best_id
                     conf = best_p
                 else:
@@ -296,7 +503,6 @@ class FastCUState:
                 action = "@not_yet"
                 conf = p_wait
         else:
-            # End of speech: mask @not_yet, renormalize over candidates + @hand_off + @none
             rem = [(k, v) for k, v in probs.items() if k != "@not_yet"]
             rem_sum = sum(v for _, v in rem)
             if rem_sum > 1e-9:
@@ -325,6 +531,88 @@ class FastCUState:
             "totalMs": round(total_ms, 2),
         }
 
+    def handle_audio_chunk(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Dedicated Desktop Pilot Mode endpoint: 80ms PCM16 -> Earlybird-29M -> BiencWhen -> Valen-2B in 1 hop!"""
+        t_start = time.perf_counter()
+        if self.earlybird is None:
+            return {"error": "earlybird_not_loaded", "action": "@not_yet"}
+
+        session_id = str(req.get("sessionId") or "default")
+        screen_id = str(req.get("screenId") or "")
+        app_name = str(req.get("appName") or "")
+        end_here = bool(req.get("endOfUtterance", False))
+        profile = str(req.get("profile") or "balanced")
+
+        if req.get("reset"):
+            self.earlybird.reset_session(session_id)
+            return {"ok": True, "reset": True, "action": "@not_yet"}
+
+        inline_cands = req.get("candidates")
+        if screen_id and screen_id not in self.bienc.screens and isinstance(inline_cands, list):
+            self.bienc.put_screen(screen_id, app_name, inline_cands)
+
+        pcm_b64 = req.get("pcm16Base64") or ""
+        pcm_bytes = base64.b64decode(pcm_b64) if pcm_b64 else b""
+        bias_names = self.bienc.bias_names_for(screen_id) if screen_id else []
+
+        eb = self.earlybird.feed_pcm16(
+            session_id=session_id,
+            screen_id=screen_id,
+            pcm_bytes=pcm_bytes,
+            end_of_utterance=end_here,
+            bias_names=bias_names,
+        )
+
+        pending = eb["pendingText"]
+        # Skip Stage 2/3 if Earlybird hasn't produced new words (or fewer than 2 words mid-speech)
+        if not pending or (not end_here and (not eb["changed"] or len(pending.split()) < 2)):
+            return {
+                "ok": True,
+                "text": eb["text"],
+                "pendingText": pending,
+                "guess": eb["guess"],
+                "words": eb["words"],
+                "action": "@none" if (end_here and not pending) else "@not_yet",
+                "stage": "earlybird_only",
+                "firedMid": False,
+                "earlybirdMs": eb["earlybirdMs"],
+                "biencMs": 0.0,
+                "valenMs": 0.0,
+                "totalMs": round((time.perf_counter() - t_start) * 1000.0, 2),
+            }
+
+        step_res = self.decide_step({
+            "screenId": screen_id,
+            "appName": app_name,
+            "words": pending,
+            "endHere": end_here,
+            "profile": profile,
+        })
+
+        action = step_res.get("action", "@not_yet")
+        fired_mid = (not end_here) and (not action.startswith("@"))
+        if fired_mid:
+            # Advance consumed cursor so subsequent spoken words ("and go to the last tab") carry cleanly!
+            self.earlybird.advance_consumed(session_id, eb["totalWords"])
+
+        return {
+            "ok": True,
+            "text": eb["text"],
+            "pendingText": pending,
+            "guess": eb["guess"],
+            "words": eb["words"],
+            "action": action,
+            "candidate": step_res.get("candidate"),
+            "stage": step_res.get("stage", "valen_2b"),
+            "firedMid": fired_mid,
+            "confidence": step_res.get("confidence", 0.0),
+            "top3": step_res.get("top3"),
+            "earlybirdMs": eb["earlybirdMs"],
+            "biencMs": step_res.get("biencMs", 0.0),
+            "valenMs": step_res.get("valenMs", 0.0),
+            "totalMs": round((time.perf_counter() - t_start) * 1000.0, 2),
+        }
+
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
@@ -334,7 +622,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def make_handler(state: FastCUState):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format, *args):
-            return  # quiet by default
+            return
 
         def _send(self, status: int, obj: dict[str, Any]):
             raw = json.dumps(obj).encode("utf-8")
@@ -358,15 +646,16 @@ def make_handler(state: FastCUState):
                         valen_ok = r.status == 200
                 except Exception:
                     valen_ok = False
-                theta, tau, end_floor = state.thresholds("balanced")
+                theta, tau_margin, end_floor = state.thresholds("balanced")
                 self._send(200 if valen_ok else 503, {
                     "status": "ok" if valen_ok else "degraded",
-                    "engine": "superspace-fastcu-3stage",
+                    "engine": "superspace-fastcu-3stage-earlybird",
+                    "earlybirdReady": state.earlybird is not None,
                     "bienc": str(state.bienc.model_dir.name),
                     "biencDevice": str(state.bienc.device),
                     "cachedScreens": len(state.bienc.screens),
                     "valenReady": valen_ok,
-                    "thresholds": {"theta": theta, "tau": tau, "end_floor": end_floor},
+                    "thresholds": {"theta": theta, "tau_margin": tau_margin, "end_floor": end_floor},
                 })
                 return
             self._send(404, {"error": "not_found"})
@@ -404,6 +693,14 @@ def make_handler(state: FastCUState):
                     self._send(500, {"error": str(e), "action": "@hand_off"})
                 return
 
+            if self.path == "/v1/audio":
+                try:
+                    res = state.handle_audio_chunk(body)
+                    self._send(200, res)
+                except Exception as e:
+                    self._send(500, {"error": str(e), "action": "@not_yet"})
+                return
+
             self._send(404, {"error": "not_found"})
 
     return Handler
@@ -414,8 +711,9 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18496)
     ap.add_argument("--bienc-dir", required=True)
+    ap.add_argument("--earlybird-dir", default=None, help="Optional Earlybird-29M directory for /v1/audio streaming STT")
     ap.add_argument("--valen-url", default="http://127.0.0.1:18497")
-    ap.add_argument("--calibration", default=None, help="JSON file with calibrated theta/tau/end_floor profiles")
+    ap.add_argument("--calibration", default=None, help="JSON file with calibrated theta/tau_margin/end_floor profiles")
     ap.add_argument("--token", default=os.environ.get("SUPERSPACE_FASTCU_TOKEN", ""))
     ap.add_argument("--device", default="mps")
     args = ap.parse_args()
@@ -424,15 +722,20 @@ def main():
         raise SystemExit("Refusing to bind FastCU service to non-loopback address!")
 
     bienc = BiencRuntime(Path(args.bienc_dir), device_str=args.device)
+    earlybird = None
+    if args.earlybird_dir and Path(args.earlybird_dir).exists():
+        earlybird = EarlybirdRuntime(Path(args.earlybird_dir), threads=2)
+        print(f"[fastcu-service] Loaded Earlybird-29M from {args.earlybird_dir} in {earlybird.load_ms:.0f} ms", flush=True)
+
     cal = {}
     if args.calibration and Path(args.calibration).exists():
         cal = json.loads(Path(args.calibration).read_text())
 
-    state = FastCUState(bienc, args.valen_url, cal, args.token)
+    state = FastCUState(bienc, args.valen_url, cal, args.token, earlybird=earlybird)
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     print(
         f"[fastcu-service] Listening on http://{args.host}:{args.port} "
-        f"(bienc={args.bienc_dir} on {bienc.device}, valen={args.valen_url})",
+        f"(earlybird={'on' if earlybird else 'off'}, bienc={args.bienc_dir} on {bienc.device}, valen={args.valen_url})",
         flush=True,
     )
     srv.serve_forever()

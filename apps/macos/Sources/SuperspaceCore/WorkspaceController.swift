@@ -11,6 +11,8 @@ public protocol WorkspaceHostDelegate: AnyObject {
     func toggleVoiceRecording()
     func enterVoiceMode()
     func exitVoiceMode()
+    func toggleDesktopPilotMode()
+    func exitDesktopPilotMode()
     func toggleVoiceModeMute()
     func handleVoiceModeOrbTap()
     func performCompanionHaptic()
@@ -75,6 +77,8 @@ public extension WorkspaceHostDelegate {
     func syncPresentationMode(summoning: Bool) {}
     func enterVoiceMode() {}
     func exitVoiceMode() {}
+    func toggleDesktopPilotMode() {}
+    func exitDesktopPilotMode() {}
     func toggleVoiceModeMute() {}
     func handleVoiceModeOrbTap() {}
     func performCompanionHaptic() {}
@@ -1959,8 +1963,17 @@ public final class WorkspaceController {
             state.syncVoiceModePeekSpring()
             state.syncAmbientPillSpring()
             setFocus(.none)
+            if state.desktopPilotActive {
+                hostDelegate?.exitDesktopPilotMode()
+            }
             hostDelegate?.enterVoiceMode()
             state.markDirty()
+
+        case .toggleDesktopPilotMode:
+            hostDelegate?.toggleDesktopPilotMode()
+
+        case .exitDesktopPilotMode:
+            hostDelegate?.exitDesktopPilotMode()
 
         case .exitVoiceMode:
             state.voiceModeActive = false
@@ -4963,6 +4976,8 @@ public final class WorkspaceController {
             handle(action: .toggleVoice)
         case .toggleVoiceMode:
             handle(action: state.voiceModeActive ? .exitVoiceMode : .enterVoiceMode)
+        case .toggleDesktopPilotMode:
+            handle(action: .toggleDesktopPilotMode)
         case .retryOutbox:
             handle(action: .retryOutbox)
         case .toggleOSPlane:
