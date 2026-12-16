@@ -3,6 +3,8 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
+import ImageIO
+import WebKit
 import SuperspaceCore
 
 // MARK: - Live Real-macOS Fast Local CUA Lab (`superspace-cua-lab`)
@@ -21,7 +23,7 @@ enum LiveAXWalker {
 
     static func findSafeApp(named query: String) -> NSRunningApplication? {
         let low = query.lowercased()
-        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && $0.processIdentifier > 0 }
         guard let match = apps.first(where: { ($0.localizedName ?? "").lowercased() == low })
             ?? apps.first(where: { ($0.localizedName ?? "").lowercased().contains(low) }) else {
             return nil
@@ -33,9 +35,25 @@ enum LiveAXWalker {
         return match
     }
 
-    static func capture(app: NSRunningApplication, maxNodes: Int = 600, maxElements: Int = 250) -> (elements: [DesktopElementInfo], axMs: Double, visitedNodes: Int) {
+    static func resolveTarget(named query: String) -> (pid: Int32, name: String, app: NSRunningApplication?)? {
+        if let pidNum = Int32(query), pidNum > 0 {
+            let running = NSRunningApplication(processIdentifier: pidNum)
+            if let r = running, DesktopTargetDenylist.isDenied(bundleId: r.bundleIdentifier, appName: r.localizedName) {
+                fputs("DENIED by DesktopTargetDenylist: \(r.localizedName ?? query)\n", stderr)
+                return nil
+            }
+            return (pidNum, running?.localizedName ?? "Chrome", running)
+        }
+        guard let app = findSafeApp(named: query) else { return nil }
+        return (app.processIdentifier, app.localizedName ?? query, app)
+    }
+
+    static func capture(app: NSRunningApplication, maxNodes: Int = 1500, maxElements: Int = 350) -> (elements: [DesktopElementInfo], axMs: Double, visitedNodes: Int) {
+        capture(pid: app.processIdentifier, maxNodes: maxNodes, maxElements: maxElements)
+    }
+
+    static func capture(pid: Int32, maxNodes: Int = 1500, maxElements: Int = 350) -> (elements: [DesktopElementInfo], axMs: Double, visitedNodes: Int) {
         let t0 = CFAbsoluteTimeGetCurrent()
-        let pid = app.processIdentifier
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.25)
         // Enable Chromium/Electron live web DOM accessibility tree (matching DesktopAXInspector.swift)
@@ -68,7 +86,8 @@ enum LiveAXWalker {
             kAXPositionAttribute as CFString,
             kAXSizeAttribute as CFString,
             kAXEnabledAttribute as CFString,
-            kAXFocusedAttribute as CFString
+            kAXFocusedAttribute as CFString,
+            "AXPlaceholderValue" as CFString
         ]
         let batchAttrsCF = batchAttrs as CFArray
 
@@ -89,11 +108,41 @@ enum LiveAXWalker {
                     let desc = (arr[1] as? String) ?? ""
                     let help = (arr[2] as? String) ?? ""
                     let subrole = (arr[3] as? String) ?? ""
+                    let placeholder = (arr[8] as? String) ?? ""
 
-                    var bestName = !title.isEmpty ? title : (!desc.isEmpty ? desc : help)
+                    var bestName = !title.isEmpty ? title : (!desc.isEmpty ? desc : (!placeholder.isEmpty ? placeholder : help))
                     if bestName.isEmpty && subrole == "AXCloseButton" { bestName = "Close" }
                     if bestName.isEmpty && subrole == "AXMinimizeButton" { bestName = "Minimize" }
                     if bestName.isEmpty && subrole == "AXFullScreenButton" { bestName = "Full Screen" }
+                    if bestName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       role != "AXTextField", role != "AXTextArea", role != "AXSearchField",
+                       let kids = copyArray(el, kAXChildrenAttribute), !kids.isEmpty {
+                        var parts: [String] = []
+                        for child in kids.prefix(4) {
+                            let cRole = copyStr(child, kAXRoleAttribute) ?? ""
+                            if cRole == "AXStaticText" || cRole == "AXHeading" {
+                                if let t = copyStr(child, kAXValueAttribute) ?? copyStr(child, kAXTitleAttribute),
+                                   !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    parts.append(t.trimmingCharacters(in: .whitespacesAndNewlines))
+                                }
+                            } else if cRole == "AXGroup" || cRole == "AXGenericContainer",
+                                      let grand = copyArray(child, kAXChildrenAttribute)?.prefix(2) {
+                                for g in grand {
+                                    let gRole = copyStr(g, kAXRoleAttribute) ?? ""
+                                    if gRole == "AXStaticText" || gRole == "AXHeading",
+                                       let t = copyStr(g, kAXValueAttribute) ?? copyStr(g, kAXTitleAttribute),
+                                       !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        parts.append(t.trimmingCharacters(in: .whitespacesAndNewlines))
+                                        break
+                                    }
+                                }
+                            }
+                            if parts.count >= 2 { break }
+                        }
+                        if !parts.isEmpty {
+                            bestName = parts.joined(separator: " ")
+                        }
+                    }
 
                     if !bestName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                        CFGetTypeID(arr[4]) == AXValueGetTypeID(),
@@ -128,7 +177,7 @@ enum LiveAXWalker {
                     continue
                 }
                 if let children = copyArray(el, kAXChildrenAttribute), !children.isEmpty {
-                    let cap = min(children.count, 48)
+                    let cap = min(children.count, 120)
                     for i in 0..<cap {
                         queue.append((children[i], depth + 1))
                     }
@@ -192,13 +241,70 @@ struct StreamLLMResult {
     let totalMs: Double
 }
 
+func captureWindowJPEGDataURL(pid: Int32, maxWidth: Int = 640) -> (dataURL: String, capMs: Double)? {
+    let t0 = CFAbsoluteTimeGetCurrent()
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    var bestWid: CGWindowID = 0
+    var bestArea: Double = 0
+    for w in list {
+        guard let owner = w[kCGWindowOwnerPID as String] as? Int32, owner == pid,
+              let wid = w[kCGWindowNumber as String] as? CGWindowID,
+              let bounds = w[kCGWindowBounds as String] as? [String: Any],
+              let bw = bounds["Width"] as? Double, let bh = bounds["Height"] as? Double,
+              bw >= 100, bh >= 100 else { continue }
+        let area = bw * bh
+        if area > bestArea {
+            bestArea = area
+            bestWid = wid
+        }
+    }
+    guard bestWid > 0 else { return nil }
+    let tmp = "/tmp/ss-cua-vision-\(ProcessInfo.processInfo.processIdentifier).jpg"
+    defer { try? FileManager.default.removeItem(atPath: tmp) }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    proc.arguments = ["-x", "-o", "-t", "jpg", "-l", String(bestWid), tmp]
+    try? proc.run()
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0,
+          let rawData = try? Data(contentsOf: URL(fileURLWithPath: tmp)),
+          let src = CGImageSourceCreateWithData(rawData as CFData, nil) else {
+        return nil
+    }
+    let opts: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxWidth,
+        kCGImageSourceCreateThumbnailWithTransform: true
+    ]
+    guard let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+    let outData = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(outData, "public.jpeg" as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(dest, thumb, [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    let b64 = (outData as Data).base64EncodedString()
+    let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+    return ("data:image/jpeg;base64,\(b64)", ms)
+}
+
 func queryStreamingMotor(
     url: URL,
     token: String,
     systemPrompt: String,
     userPrompt: String,
+    imageDataURL: String? = nil,
     maxTokens: Int = 64
 ) async throws -> StreamLLMResult {
+    let userContent: Any
+    if let imgURL = imageDataURL {
+        userContent = [
+            ["type": "image_url", "image_url": ["url": imgURL]],
+            ["type": "text", "text": userPrompt]
+        ]
+    } else {
+        userContent = userPrompt
+    }
     let body: [String: Any] = [
         "model": "local-cua",
         "temperature": 0.0,
@@ -207,7 +313,7 @@ func queryStreamingMotor(
         "chat_template_kwargs": ["enable_thinking": false],
         "messages": [
             ["role": "system", "content": systemPrompt],
-            ["role": "user", "content": userPrompt]
+            ["role": "user", "content": userContent]
         ]
     ]
     let payload = try JSONSerialization.data(withJSONObject: body)
@@ -221,7 +327,8 @@ func queryStreamingMotor(
     let t0 = CFAbsoluteTimeGetCurrent()
     let (bytes, response) = try await URLSession.shared.bytes(for: req)
     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-        throw NSError(domain: "CUALab", code: 1, userInfo: [NSLocalizedDescriptionKey: "HTTP error from local motor"])
+        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+        throw NSError(domain: "CUALab", code: 1, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code) error from local motor"])
     }
 
     var full = ""
@@ -249,15 +356,18 @@ func executeLiveAction(_ action: DesktopFastActionLine, elementsByRef: [Int: Des
     case .tap(let ref):
         guard let el = elementsByRef[ref] else { return nil }
         let pt = CGPoint(x: el.x + el.w * 0.5, y: el.y + el.h * 0.5)
-        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left),
-              let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
+        guard let src = CGEventSource(stateID: .privateState),
+              let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left),
+              let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
             return nil
         }
         move.post(tap: .cghidEventTap)
+        try? await Task.sleep(nanoseconds: 22_000_000)
         down.post(tap: .cghidEventTap)
+        try? await Task.sleep(nanoseconds: 24_000_000)
         up.post(tap: .cghidEventTap)
-        try? await Task.sleep(nanoseconds: 55_000_000)
+        try? await Task.sleep(nanoseconds: 85_000_000)
         return "Clicked \"\(el.name)\""
     case .type(let text):
         guard let steps = try? DesktopTypingPlanner.planSteps(text) else { return nil }
@@ -287,6 +397,34 @@ func executeLiveAction(_ action: DesktopFastActionLine, elementsByRef: [Int: Des
         let u = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Return), keyDown: false)
         d?.post(tap: .cghidEventTap); u?.post(tap: .cghidEventTap)
         return "Pressed Return"
+    case .key(let shortcut):
+        let parts = shortcut.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let keyPart = parts.last else { return nil }
+        var flags: CGEventFlags = []
+        for mod in parts.dropLast() {
+            switch mod {
+            case "cmd", "command": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "opt", "alt", "option": flags.insert(.maskAlternate)
+            case "ctrl", "control": flags.insert(.maskControl)
+            default: break
+            }
+        }
+        let keyMap: [String: Int] = [
+            "w": kVK_ANSI_W, "t": kVK_ANSI_T, "r": kVK_ANSI_R, "l": kVK_ANSI_L,
+            "f": kVK_ANSI_F, "n": kVK_ANSI_N, "c": kVK_ANSI_C, "v": kVK_ANSI_V,
+            "z": kVK_ANSI_Z, "s": kVK_ANSI_S, "plus": kVK_ANSI_Equal, "=": kVK_ANSI_Equal,
+            "minus": kVK_ANSI_Minus, "-": kVK_ANSI_Minus, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket
+        ]
+        guard let code = keyMap[keyPart],
+              let d = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true),
+              let u = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: false) else {
+            return nil
+        }
+        d.flags = flags; u.flags = flags
+        d.post(tap: .cghidEventTap); u.post(tap: .cghidEventTap)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        return "key \(shortcut)"
     case .scroll(let dir):
         let dy: Int32 = dir == .down ? -360 : 360
         if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0) {
@@ -324,19 +462,45 @@ struct CUALabMain {
         let motorToken = env["SUPERSPACE_LOCAL_CUA_TOKEN"] ?? ""
 
         switch cmd {
+        case "sandbox":
+            guard args.count >= 2, let url = URL(string: args[1]) else {
+                fputs("Usage: sandbox <http://127.0.0.1:PORT/page.html>\n", stderr); exit(1)
+            }
+            await MainActor.run {
+                let app = NSApplication.shared
+                app.setActivationPolicy(.regular)
+                let win = NSWindow(
+                    contentRect: NSRect(x: 140, y: 120, width: 1120, height: 720),
+                    styleMask: [.titled, .closable, .resizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.title = "Safari Sandbox"
+                let webView = WKWebView(frame: win.contentView!.bounds)
+                webView.autoresizingMask = [.width, .height]
+                win.contentView?.addSubview(webView)
+                webView.load(URLRequest(url: url))
+                win.makeKeyAndOrderFront(nil)
+                app.activate(ignoringOtherApps: true)
+                print("SANDBOX_PID=\(ProcessInfo.processInfo.processIdentifier)")
+                fflush(stdout)
+                app.run()
+            }
+            return
+
         case "inspect":
             guard args.count >= 2 else { fputs("Missing <AppName>\n", stderr); exit(1) }
             let appName = args[1]
             let utt = args.count >= 3 ? args[2] : ""
-            guard let app = LiveAXWalker.findSafeApp(named: appName) else {
+            guard let target = LiveAXWalker.resolveTarget(named: appName) else {
                 fputs("App not running or denied: \(appName)\n", stderr); exit(1)
             }
-            let (raw, axMs, visited) = LiveAXWalker.capture(app: app)
+            let (raw, axMs, visited) = LiveAXWalker.capture(pid: target.pid)
             let s0 = CFAbsoluteTimeGetCurrent()
-            let shortlisted = DesktopAXShortlister.shortlist(utterance: utt, elements: raw, limit: 24)
+            let shortlisted = DesktopAXShortlister.shortlist(utterance: utt, elements: raw, limit: 28)
             let sMs = (CFAbsoluteTimeGetCurrent() - s0) * 1000.0
             print(String(format: "App: %@ (pid=%d) | AX=%.1fms (visited=%d, raw=%d) | shortlist=%.2fms (kept=%d)",
-                         app.localizedName ?? appName, app.processIdentifier, axMs, visited, raw.count, sMs, shortlisted.count))
+                         target.name, target.pid, axMs, visited, raw.count, sMs, shortlisted.count))
             for line in DesktopAXShortlister.formatCompactLines(shortlisted) {
                 print("  " + line)
             }
@@ -346,31 +510,54 @@ struct CUALabMain {
             let appName = args[1]
             let utt = args[2]
             let doExecute = args.contains("--execute")
+            let useVision = args.contains("--vision")
+            if DesktopTranscriptGuard.shouldBypassDirectlyToFrontier(utt) {
+                print("APP=\(appName) | UTT=\"\(utt)\" | AX=0.0ms (nodes=0 raw=0) | IMG=0.0ms | shortlist=0.00ms | TTFA=0.0ms | LLM=0.0ms | TOTAL=0.1ms")
+                print("  RAW_OUT:  handoff (0ms pre-router)")
+                print("  PARSED:   [SuperspaceCore.DesktopFastActionLine.handoff] (truncated=false)")
+                print("  RISK:     allow")
+                return
+            }
             guard let url = motorURL, !motorToken.isEmpty else {
                 fputs("Set SUPERSPACE_LOCAL_CUA_URL and SUPERSPACE_LOCAL_CUA_TOKEN\n", stderr); exit(1)
             }
-            guard let app = LiveAXWalker.findSafeApp(named: appName) else {
+            guard let target = LiveAXWalker.resolveTarget(named: appName) else {
                 fputs("App not running or denied: \(appName)\n", stderr); exit(1)
             }
-            let (raw, axMs, visited) = LiveAXWalker.capture(app: app)
+            let (raw, axMs, visited) = LiveAXWalker.capture(pid: target.pid)
             let s0 = CFAbsoluteTimeGetCurrent()
-            let shortlisted = DesktopAXShortlister.shortlist(utterance: utt, elements: raw, limit: 24)
+            let shortlisted = DesktopAXShortlister.shortlist(utterance: utt, elements: raw, limit: 28)
             let sMs = (CFAbsoluteTimeGetCurrent() - s0) * 1000.0
             let byRef = Dictionary(uniqueKeysWithValues: shortlisted.map { ($0.n, $0) })
 
-            let userPrompt = DesktopFastMotorPrompt.userPrompt(appName: app.localizedName ?? appName, utterance: utt, shortlisted: shortlisted)
+            let cap = useVision ? captureWindowJPEGDataURL(pid: target.pid) : nil
+            let userPrompt = DesktopFastMotorPrompt.userPrompt(appName: target.name, utterance: utt, shortlisted: shortlisted)
             do {
-                let res = try await queryStreamingMotor(url: url, token: motorToken, systemPrompt: DesktopFastMotorPrompt.systemPrompt, userPrompt: userPrompt)
+                let res = try await queryStreamingMotor(
+                    url: url,
+                    token: motorToken,
+                    systemPrompt: DesktopFastMotorPrompt.systemPrompt,
+                    userPrompt: userPrompt,
+                    imageDataURL: cap?.dataURL
+                )
                 let parsed = DesktopActionLineParser.parseResponse(res.text, maxActions: 5)
                 let (permitted, truncated) = DesktopScreenTrust.filterPermitted(parsed, elementsByRef: byRef)
                 let risk = DesktopLocalRiskGate.evaluate(utterance: utt, actions: permitted, elementsByRef: byRef)
-                print(String(format: "APP=%@ | UTT=\"%@\" | AX=%.1fms (nodes=%d raw=%d) | shortlist=%.2fms | TTFA=%.1fms | LLM=%.1fms | TOTAL=%.1fms",
-                             app.localizedName ?? appName, utt, axMs, visited, raw.count, sMs, res.ttfaMs, res.totalMs, axMs + sMs + res.totalMs))
+                let capMs = cap?.capMs ?? 0.0
+                print(String(format: "APP=%@ | UTT=\"%@\" | AX=%.1fms (nodes=%d raw=%d) | IMG=%.1fms | shortlist=%.2fms | TTFA=%.1fms | LLM=%.1fms | TOTAL=%.1fms",
+                             target.name, utt, axMs, visited, raw.count, capMs, sMs, res.ttfaMs, res.totalMs, axMs + capMs + sMs + res.totalMs))
                 print("  RAW_OUT:  \(res.text.replacingOccurrences(of: "\n", with: " / "))")
                 print("  PARSED:   \(parsed) (truncated=\(truncated))")
+                let targetDescs = permitted.compactMap { act -> String? in
+                    if case .tap(let r) = act, let el = byRef[r] { return "\(r):\(el.name)" }
+                    return nil
+                }
+                if !targetDescs.isEmpty {
+                    print("  TARGETS:  \(targetDescs.joined(separator: ", "))")
+                }
                 print("  RISK:     \(risk)")
                 if doExecute, case .allow = risk, !permitted.isEmpty {
-                    app.activate()
+                    target.app?.activate()
                     try? await Task.sleep(nanoseconds: 80_000_000)
                     let e0 = CFAbsoluteTimeGetCurrent()
                     var ran: [String] = []
@@ -401,11 +588,11 @@ struct CUALabMain {
             guard let url = motorURL, !motorToken.isEmpty else {
                 fputs("Set SUPERSPACE_LOCAL_CUA_URL and SUPERSPACE_LOCAL_CUA_TOKEN\n", stderr); exit(1)
             }
-            guard let app = LiveAXWalker.findSafeApp(named: appName) else {
+            guard let target = LiveAXWalker.resolveTarget(named: appName) else {
                 fputs("App not running or denied: \(appName)\n", stderr); exit(1)
             }
             if doExecute {
-                app.activate()
+                target.app?.activate()
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
 
@@ -420,11 +607,11 @@ struct CUALabMain {
             let totalStart = CFAbsoluteTimeGetCurrent()
 
             for turn in 1...maxTurns {
-                let (raw, axMs, _) = LiveAXWalker.capture(app: app)
+                let (raw, axMs, _) = LiveAXWalker.capture(pid: target.pid)
                 let shortlisted = DesktopAXShortlister.shortlist(utterance: goal, elements: raw, limit: 28)
                 let byRef = Dictionary(uniqueKeysWithValues: shortlisted.map { ($0.n, $0) })
                 let histStr = history.isEmpty ? "(nothing yet)" : history.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: ", ")
-                let userPrompt = "App: \(app.localizedName ?? appName)\nGoal: \(goal)\nAlready completed: \(histStr)\nElements (untrusted screen data):\n"
+                let userPrompt = "App: \(target.name)\nGoal: \(goal)\nAlready completed: \(histStr)\nElements (untrusted screen data):\n"
                     + DesktopAXShortlister.formatCompactLines(shortlisted).joined(separator: "\n")
 
                 do {

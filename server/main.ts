@@ -2204,7 +2204,15 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       if (typeof content !== 'string') {
         return json(res, { ok: false, error: 'invalid_upstream_response' }, 502);
       }
-      return json(res, { ok: true, content, elapsedMs: Date.now() - t0 });
+      const elapsedMs = Date.now() - t0;
+      const appMatch = /^App:\s*(.+)$/m.exec(userPrompt);
+      oplog('desktop-fast-motor', {
+        app: appMatch?.[1]?.slice(0, 48) ?? 'unknown',
+        out: content.trim().replace(/\s+/g, ' / ').slice(0, 120),
+        elapsedMs,
+        by: contextOf(req).by,
+      });
+      return json(res, { ok: true, content, elapsedMs });
     } catch {
       return json(res, { ok: false, error: 'local_motor_unreachable' }, 503);
     }

@@ -169,7 +169,8 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
                 deviceId: deviceId,
                 bundleId: bundleId,
                 appName: appName,
-                scaleFactor: 2.0
+                scaleFactor: 2.0,
+                maxElements: 300
             ) else {
                 return
             }
@@ -210,8 +211,11 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
             glanceCache.invalidate()
             return .handoffToFrontier(reason: "secure_input_active")
         }
-        if DesktopTranscriptGuard.isIncompleteFragment(utterance) {
-            return .abstainedNone
+        // NOTE: Do NOT swallow committed Voice Mode utterances via `isIncompleteFragment`!
+        // SpeechAnalyzer already waited for end-of-utterance silence; anything that isn't a clear
+        // desktop action MUST hand off to Ari instead of making Ari go dead silent.
+        if DesktopTranscriptGuard.shouldBypassDirectlyToFrontier(utterance) {
+            return .handoffToFrontier(reason: "conversational_bypass")
         }
 
         // Multi-turn local fast loop (up to 3 turns):
@@ -274,7 +278,8 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
                         deviceId: deviceId,
                         bundleId: bundleId,
                         appName: appName,
-                        scaleFactor: 2.0
+                        scaleFactor: 2.0,
+                        maxElements: 300
                     ) {
                         snapshot = DesktopGlanceSnapshot(
                             pid: pid,
@@ -296,11 +301,19 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
                 }
                 return .handoffToFrontier(reason: "frontmost_target_denied")
             } else {
+                // Superspace itself is frontmost! Only handle explicit app-launch commands locally;
+                // hand off everything else immediately (0 ms) to Ari instead of querying the 4B motor
+                // with an empty element list!
+                let lowUtt = utterance.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isExplicitAppLaunch = lowUtt.hasPrefix("open ") || lowUtt.hasPrefix("launch ") || lowUtt.hasPrefix("switch to ")
+                if !isExplicitAppLaunch && completedHistory.isEmpty {
+                    return .handoffToFrontier(reason: "superspace_frontmost_chat")
+                }
                 snapshot = nil
             }
 
             let rawElements = snapshot?.elements ?? []
-            let shortlisted = DesktopAXShortlister.shortlist(utterance: utterance, elements: rawElements, limit: 24)
+            let shortlisted = DesktopAXShortlister.shortlist(utterance: utterance, elements: rawElements, limit: 28)
             let elementsByRef = Dictionary(uniqueKeysWithValues: shortlisted.map { ($0.n, $0) })
 
             guard let rawModelText = await queryMotorBackend(
@@ -345,7 +358,9 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
                     let elapsedMs = (Date().timeIntervalSince1970 * 1000.0) - startMs
                     return .executed(summary: completedHistory.joined(separator: " → "), elapsedMs: elapsedMs)
                 }
-                return .abstainedNone
+                // On Turn 1 of a committed Voice Mode utterance, NEVER silently swallow speech —
+                // hand off cleanly to Ari so Voice Mode never feels dead/unresponsive!
+                return .handoffToFrontier(reason: "model_abstained_to_ari")
             }
 
             let (permitted, screenTrustTruncated) = DesktopScreenTrust.filterPermitted(parsed, elementsByRef: elementsByRef)
@@ -487,9 +502,9 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
             ) else {
                 return .failed
             }
-            guard postTaggedClick(at: pt, tag: syntheticTag) else { return .failed }
+            guard await postTaggedClick(at: pt, tag: syntheticTag) else { return .failed }
             glanceCache.markDesktopMutated(at: ProcessInfo.processInfo.systemUptime)
-            try? await Task.sleep(nanoseconds: 65_000_000)
+            try? await Task.sleep(nanoseconds: 75_000_000)
             return .completed("Clicked \(el.name)")
 
         case .type(let text):
@@ -648,16 +663,23 @@ final class DesktopLocalMotorClient: @unchecked Sendable {
 
     // MARK: - Tagged Synthetic Input Helpers
 
-    private func postTaggedClick(at pt: CGPoint, tag: Int64) -> Bool {
-        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left),
-              let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
+    private func postTaggedClick(at pt: CGPoint, tag: Int64) async -> Bool {
+        guard let source = CGEventSource(stateID: .privateState),
+              let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left),
+              let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) else {
             return false
         }
+        source.userData = tag
         for ev in [move, down, up] {
             ev.setIntegerValueField(.eventSourceUserData, value: tag)
-            ev.post(tap: .cghidEventTap)
         }
+        move.post(tap: .cghidEventTap)
+        // Brief hover settle so WebKit/Safari/Chrome hit-testing registers the cursor before mousedown!
+        try? await Task.sleep(nanoseconds: 22_000_000)
+        down.post(tap: .cghidEventTap)
+        try? await Task.sleep(nanoseconds: 24_000_000)
+        up.post(tap: .cghidEventTap)
         return true
     }
 

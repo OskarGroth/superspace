@@ -450,12 +450,15 @@ final class DesktopAXInspector: @unchecked Sendable {
 
         var collected: [(AXUIElement, DesktopElementSnapshot)] = []
         collected.reserveCapacity(160)
+        var actionableCollected = 0
+        var nonActionableCollected = 0
+        let maxNonActionableCandidates = 80
         var visitedCount = 0
 
         var queue: [(element: AXUIElement, depth: Int)] = [(rootEl, 0)]
         var head = 0
 
-        while head < queue.count && visitedCount < maxVisitedNodes && collected.count < maxCollectedCandidates {
+        while head < queue.count && visitedCount < maxVisitedNodes && actionableCollected < maxCollectedCandidates {
             let current = queue[head]
             head += 1
             visitedCount += 1
@@ -502,8 +505,12 @@ final class DesktopAXInspector: @unchecked Sendable {
                 ) {
                     let isActionable = DesktopElementOrdering.isActionableRole(role)
                     let hasLabel = !snap.name.isEmpty
-                    if isActionable || (Self.staticTextRoles.contains(role) && hasLabel) || (role == "AXImage" && hasLabel) {
+                    if isActionable {
                         collected.append((current.element, snap))
+                        actionableCollected += 1
+                    } else if nonActionableCollected < maxNonActionableCandidates && ((Self.staticTextRoles.contains(role) && hasLabel) || (role == "AXImage" && hasLabel)) {
+                        collected.append((current.element, snap))
+                        nonActionableCollected += 1
                     }
                 }
             }
@@ -1069,6 +1076,41 @@ final class DesktopAXInspector: @unchecked Sendable {
         if !editableValueExcludedRoles.contains(role), staticTextRoles.contains(role) {
             if let val = copyStringAttribute(element, kAXValueAttribute), !val.isEmpty {
                 return sanitizeLabel(val)
+            }
+        }
+        // Web DOM fallback: `<a href><span>Billing</span></a>` or `<button><div>Export</div></button>`
+        // frequently expose empty `AXTitle`/`AXDescription` on the link/button while placing the
+        // human-readable label on a direct non-secure `AXStaticText` child.
+        if DesktopElementOrdering.isActionableRole(role),
+           !editableValueExcludedRoles.contains(role),
+           let kids = (batched?.visibleChildren ?? batched?.children ?? copyChildren(element)),
+           !kids.isEmpty {
+            var parts: [String] = []
+            for child in kids.prefix(4) {
+                let cRole = copyStringAttribute(child, kAXRoleAttribute) ?? ""
+                let cSub = copyStringAttribute(child, kAXSubroleAttribute)
+                if DesktopTargetDenylist.isSecureRole(cRole, subrole: cSub) { continue }
+                if staticTextRoles.contains(cRole) {
+                    if let t = copyStringAttribute(child, kAXValueAttribute) ?? copyStringAttribute(child, kAXTitleAttribute),
+                       !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        parts.append(t.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                } else if cRole == "AXGroup" || cRole == "AXGenericContainer",
+                          let grand = copyChildren(child)?.prefix(2) {
+                    for g in grand {
+                        let gRole = copyStringAttribute(g, kAXRoleAttribute) ?? ""
+                        if staticTextRoles.contains(gRole),
+                           let t = copyStringAttribute(g, kAXValueAttribute) ?? copyStringAttribute(g, kAXTitleAttribute),
+                           !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            parts.append(t.trimmingCharacters(in: .whitespacesAndNewlines))
+                            break
+                        }
+                    }
+                }
+                if parts.count >= 2 { break }
+            }
+            if !parts.isEmpty {
+                return sanitizeLabel(parts.joined(separator: " "))
             }
         }
         return ""

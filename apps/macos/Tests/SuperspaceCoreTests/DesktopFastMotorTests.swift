@@ -543,4 +543,42 @@ final class DesktopFastMotorTests: XCTestCase {
         }
         XCTAssertEqual(normalResult, "fast-ok")
     }
+
+    func testConversationalPreRouterBypassesChatWithoutBlockingDesktopCommands() {
+        XCTAssertTrue(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("hey Ari what's on this page?"))
+        XCTAssertTrue(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("summarize all 150 projects"))
+        XCTAssertTrue(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("hello"))
+        XCTAssertTrue(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("wait never mind"))
+        XCTAssertTrue(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("why did my git tests fail?"))
+
+        XCTAssertFalse(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("click Starred"))
+        XCTAssertFalse(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("uh can you open the billing tab please"))
+        XCTAssertFalse(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("search for Q4 budget"))
+        XCTAssertFalse(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("scroll down please"))
+        XCTAssertFalse(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("refresh the page"))
+        XCTAssertFalse(DesktopTranscriptGuard.shouldBypassDirectlyToFrontier("switch to Energy tab"))
+    }
+
+    func testShortlisterHidesBrowserOmniboxWhenInPageSearchExistsAndFiltersStopWords() {
+        let elements: [DesktopElementInfo] = [
+            DesktopElementInfo(n: 1, role: "AXButton", name: "Close", x: 10, y: 10, w: 14, h: 14),
+            DesktopElementInfo(n: 2, role: "AXButton", name: "New tab", x: 120, y: 10, w: 28, h: 28),
+            DesktopElementInfo(n: 3, role: "AXTextField", name: "Address and search bar", x: 200, y: 40, w: 500, h: 32),
+            DesktopElementInfo(n: 20, role: "AXSearchField", name: "Search mail", x: 240, y: 120, w: 300, h: 34),
+            DesktopElementInfo(n: 21, role: "AXLink", name: "Billing", x: 20, y: 240, w: 160, h: 32)
+        ]
+
+        // In-page search hides Chrome's URL omnibox so it never hijacks "search for Q4 budget"
+        let searchShortlist = DesktopAXShortlister.shortlist(utterance: "search for Q4 budget", elements: elements, limit: 4)
+        XCTAssertFalse(searchShortlist.contains(where: { $0.name == "Address and search bar" }))
+        XCTAssertTrue(searchShortlist.contains(where: { $0.name == "Search mail" }))
+
+        // Explicit web/URL navigation still keeps the address bar
+        let urlShortlist = DesktopAXShortlister.shortlist(utterance: "search google for weather", elements: elements, limit: 5)
+        XCTAssertTrue(urlShortlist.contains(where: { $0.name == "Address and search bar" }))
+
+        // Stop-word filtering ensures "uh can you open the billing tab please" ranks Billing above generic "New tab"
+        let billingShortlist = DesktopAXShortlister.shortlist(utterance: "uh can you open the billing tab please", elements: elements, limit: 2)
+        XCTAssertTrue(billingShortlist.contains(where: { $0.name == "Billing" }))
+    }
 }

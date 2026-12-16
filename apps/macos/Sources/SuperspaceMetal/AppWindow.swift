@@ -1244,8 +1244,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             self.state.voiceLiveFinalText = finalText
             self.state.voiceLiveVolatileText = volatileText
             // <30ms local voice reflex: unconditionally trip emergency stop on "stop" / "abort" / "cancel desktop"
-            // whenever desktop control is active or any synthetic inputs are in flight/held!
-            if self.state.desktopControlActive || (self.desktopBridgeClient?.executor.shouldMonitorPhysicalYield == true) {
+            // whenever desktop control is active/armed or any synthetic inputs are in flight/held!
+            let fastMotorArmed = self.isLocalFastMotorArmed
+            if self.state.desktopControlActive || fastMotorArmed || (self.desktopBridgeClient?.executor.shouldMonitorPhysicalYield == true) {
                 let combined = [finalText, volatileText]
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
@@ -1255,7 +1256,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     self.state.composerStatusNote = "Desktop control stopped"
                     self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
                 } else if self.state.voiceModeActive,
-                          self.state.desktopControlActive,
+                          fastMotorArmed,
                           !combined.isEmpty,
                           self.desktopLocalMotor.isAvailable(
                             hostBaseURL: self.client.baseURL,
@@ -2276,13 +2277,21 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
     }
 
+    /// Voice Mode fast local CUA is armed by default whenever `Allow Desktop Mode` is enabled AND
+    /// macOS Accessibility permission is granted (or when an explicit desktop grant is active).
+    /// All safety invariants (`DesktopLocalRiskGate`, `DesktopTargetDenylist`, `IsSecureEventInputEnabled`,
+    /// `DesktopSelfImmunity`, `Double-Esc`, and physical yield) remain unconditionally enforced.
+    private var isLocalFastMotorArmed: Bool {
+        state.desktopControlActive || (state.allowDesktopMode && DesktopAXInspector.isAccessibilityTrusted())
+    }
+
     private func syncLocalMotorContextGate() {
         desktopLocalMotorContextGate.update(
             generation: desktopLocalMotorGen,
             activeSessionId: state.activeSessionId,
             voiceModeActive: state.voiceModeActive,
             voiceModeActionGen: voiceModeActionGen,
-            desktopControlActive: state.desktopControlActive,
+            desktopControlActive: isLocalFastMotorArmed,
             pendingRequestCount: state.pendingRequests.count + state.livePendingCount
         )
         if let activeCtx = desktopLocalMotorActiveContext,
@@ -7232,7 +7241,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
             let hostBaseURL = client.baseURL
             let hostPairingKey = client.currentVerifiedSecret()
-            if state.desktopControlActive,
+            let fastMotorArmed = isLocalFastMotorArmed
+            if fastMotorArmed,
                desktopLocalMotor.isAvailable(hostBaseURL: hostBaseURL, hostPairingKey: hostPairingKey),
                let bridge = desktopBridgeClient {
                 cancelLocalMotorTask()
@@ -7241,7 +7251,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                     sessionId: targetSid,
                     voiceModeActive: true,
                     voiceModeActionGen: voiceModeActionGen,
-                    desktopControlActive: state.desktopControlActive,
+                    desktopControlActive: fastMotorArmed,
                     utterance: trimmed
                 )
                 desktopLocalMotorActiveContext = utteranceCtx
@@ -7274,7 +7284,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                             currentSessionId: self.state.activeSessionId,
                             currentVoiceModeActive: self.state.voiceModeActive,
                             currentVoiceModeActionGen: self.voiceModeActionGen,
-                            currentDesktopControlActive: self.state.desktopControlActive,
+                            currentDesktopControlActive: self.isLocalFastMotorArmed,
                             pendingRequestCount: self.state.pendingRequests.count + self.state.livePendingCount
                         ) else {
                             return
@@ -7283,28 +7293,32 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         self.desktopLocalMotorActiveContext = nil
                         switch outcome {
                         case .executed(let summary, let elapsedMs):
-                            self.state.composerStatusNote = "\(summary) (\(Int(elapsedMs.rounded())) ms)"
+                            let ms = Int(elapsedMs.rounded())
+                            self.state.voiceModeLastSpokenText = "\(summary) · \(ms) ms"
+                            self.state.composerStatusNote = "\(summary) (\(ms) ms)"
                             self.state.composerStatusExpiry = self.state.elapsedTime + 2.4
+                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
                             if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
-                                self.scheduleVoiceModeAutoResume(delay: 0.25)
+                                self.scheduleVoiceModeAutoResume(delay: 0.15)
                             }
                             self.state.markDirty()
                             self.requestRender()
                         case .partialExecuted(let summary, let remainingNote, let elapsedMs):
-                            self.state.composerStatusNote = "Partial: \(summary) — \(remainingNote) (\(Int(elapsedMs.rounded())) ms)"
+                            let ms = Int(elapsedMs.rounded())
+                            self.state.voiceModeLastSpokenText = "\(summary) · \(remainingNote)"
+                            self.state.composerStatusNote = "Partial: \(summary) — \(remainingNote) (\(ms) ms)"
                             self.state.composerStatusExpiry = self.state.elapsedTime + 3.4
+                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
                             if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
-                                self.scheduleVoiceModeAutoResume(delay: 0.25)
+                                self.scheduleVoiceModeAutoResume(delay: 0.15)
                             }
                             self.state.markDirty()
                             self.requestRender()
                         case .abstainedNone:
-                            if !self.state.voiceModeMuted && self.realtimeVoice.mode != .streaming {
-                                self.scheduleVoiceModeAutoResume(delay: 0.20)
-                            }
-                            self.state.markDirty()
-                            self.requestRender()
+                            // Never silently drop a committed Voice Mode utterance — hand off cleanly to Ari.
+                            self.dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: utteranceCtx.sessionId)
                         case .requiresApproval(let reason):
+                            self.state.voiceModeLastSpokenText = "Confirm required: \(reason)"
                             self.state.composerStatusNote = "Confirm required: \(reason)"
                             self.state.composerStatusExpiry = self.state.elapsedTime + 3.0
                             self.dispatchVoiceModeFrontierUtterance(trimmed, targetSessionId: utteranceCtx.sessionId)
