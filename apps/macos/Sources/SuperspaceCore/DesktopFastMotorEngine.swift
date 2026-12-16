@@ -795,6 +795,8 @@ public enum DesktopFastMotorPrompt {
     User: "open the first tab" -> key "cmd+1"
     User: "last tab in the browser" -> key "cmd+9"
     User: "next tab" -> key "ctrl+tab"
+    User: "previous tab" -> key "ctrl+shift+tab"
+    User: "go back" -> key "cmd+["
     User: "search Notes for Q4 numbers" ->
     tap 4
     type "Q4 numbers"

@@ -414,7 +414,10 @@ func executeLiveAction(_ action: DesktopFastActionLine, elementsByRef: [Int: Des
             "w": kVK_ANSI_W, "t": kVK_ANSI_T, "r": kVK_ANSI_R, "l": kVK_ANSI_L,
             "f": kVK_ANSI_F, "n": kVK_ANSI_N, "c": kVK_ANSI_C, "v": kVK_ANSI_V,
             "z": kVK_ANSI_Z, "s": kVK_ANSI_S, "plus": kVK_ANSI_Equal, "=": kVK_ANSI_Equal,
-            "minus": kVK_ANSI_Minus, "-": kVK_ANSI_Minus, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket
+            "minus": kVK_ANSI_Minus, "-": kVK_ANSI_Minus, "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket,
+            "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3, "4": kVK_ANSI_4, "5": kVK_ANSI_5,
+            "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9, "0": kVK_ANSI_0,
+            "tab": kVK_Tab, "escape": kVK_Escape, "esc": kVK_Escape
         ]
         guard let code = keyMap[keyPart],
               let d = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true),

@@ -530,6 +530,26 @@ const CASES: EvalCase[] = [
     suite: 'Chrome-Nav', app: 'Chrome', page: '/saas.html', utterance: 'open a new tab', mode: 'eval', execute: false,
     verify: (o) => ({ pass: o.includes('key(shortcut: "cmd+t")') || o.toLowerCase().includes('new tab'), detail: `raw=${(o.match(/RAW_OUT:.*/) ?? [''])[0]} targets=${(o.match(/TARGETS:.*/) ?? [''])[0]}` }),
   },
+  {
+    suite: 'Chrome-Tabs', app: 'Chrome', page: '/saas.html', utterance: 'Open the 1st tab', mode: 'eval', execute: false,
+    verify: (o) => ({ pass: o.includes('key(shortcut: "cmd+1")'), detail: `raw=${(o.match(/RAW_OUT:.*/) ?? [''])[0]} parsed=${(o.match(/PARSED:.*/) ?? [''])[0]}` }),
+  },
+  {
+    suite: 'Chrome-Tabs', app: 'Chrome', page: '/saas.html', utterance: 'Can you last tab in the browser?', mode: 'eval', execute: false,
+    verify: (o) => ({ pass: o.includes('key(shortcut: "cmd+9")'), detail: `raw=${(o.match(/RAW_OUT:.*/) ?? [''])[0]} parsed=${(o.match(/PARSED:.*/) ?? [''])[0]}` }),
+  },
+  {
+    suite: 'Chrome-Tabs', app: 'Chrome', page: '/saas.html', utterance: 'Next tab', mode: 'eval', execute: false,
+    verify: (o) => ({ pass: o.includes('key(shortcut: "ctrl+tab")'), detail: `raw=${(o.match(/RAW_OUT:.*/) ?? [''])[0]} parsed=${(o.match(/PARSED:.*/) ?? [''])[0]}` }),
+  },
+  {
+    suite: 'Chrome-Tabs', app: 'Chrome', page: '/saas.html', utterance: 'Previous tab', mode: 'eval', execute: false,
+    verify: (o) => ({ pass: o.includes('key(shortcut: "ctrl+shift+tab")'), detail: `raw=${(o.match(/RAW_OUT:.*/) ?? [''])[0]} parsed=${(o.match(/PARSED:.*/) ?? [''])[0]}` }),
+  },
+  {
+    suite: 'Chrome-Tabs', app: 'Chrome', page: '/saas.html', utterance: 'Close this tab', mode: 'eval', execute: false,
+    verify: (o) => ({ pass: o.includes('key(shortcut: "cmd+w")'), detail: `raw=${(o.match(/RAW_OUT:.*/) ?? [''])[0]} parsed=${(o.match(/PARSED:.*/) ?? [''])[0]}` }),
+  },
 
   // --- Suite 4: Conversational Ari Handoffs, Cancellations & Missing Targets (ZERO wrong clicks!) ---
   {
