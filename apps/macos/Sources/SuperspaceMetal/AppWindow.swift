@@ -227,6 +227,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         guard let hit else { return false }
         switch hit.action {
         case .sendPrompt, .toggleVoice, .enterVoiceMode, .exitVoiceMode, .voiceModeToggleMute,
+             .toggleDesktopPilotMode, .exitDesktopPilotMode,
              .openMicrophoneSettings, .dismissAmbientDialogue, .toggleDeckFan, .toggleSkyCards,
              .removePendingAttachment, .toggleSlot, .stageClipboardContext, .snapFrontmostExternalApp:
             return true
@@ -5988,6 +5989,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         openSpaceItem.target = self
         menu.addItem(openSpaceItem)
 
+        let pilotTitle = state.desktopPilotActive ? "Exit Desktop Pilot" : "Start Desktop Pilot"
+        let pilotItem = NSMenuItem(title: pilotTitle, action: #selector(contextMenuToggleDesktopPilot(_:)), keyEquivalent: "")
+        pilotItem.target = self
+        pilotItem.state = state.desktopPilotActive ? .on : .off
+        menu.addItem(pilotItem)
+
         menu.addItem(.separator())
 
         let drawInkItem = NSMenuItem(title: "Draw Liquid Ink", action: #selector(contextMenuToggleDesktopInk(_:)), keyEquivalent: "")
@@ -6045,6 +6052,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
     @objc private func contextMenuOpenSpace(_ sender: Any?) {
         controller.handle(action: .toggleSpaceSummon)
+        requestRender()
+    }
+
+    @objc private func contextMenuToggleDesktopPilot(_ sender: Any?) {
+        controller.handle(action: .toggleDesktopPilotMode)
         requestRender()
     }
 
