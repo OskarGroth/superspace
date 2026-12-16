@@ -1441,13 +1441,14 @@
   background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 .goal-pill.goal-needs_human,
-.goal-pill.goal-paused {
+.goal-pill.goal-paused,
+.goal-pill.goal-exhausted {
   color: color-mix(in srgb, var(--warn) 86%, var(--text));
   background: color-mix(in srgb, var(--warn) 14%, transparent);
 }
 .goal-pill.goal-met {
-  color: var(--ok, #4ade80);
-  background: color-mix(in srgb, var(--ok, #4ade80) 14%, transparent);
+  color: var(--add-fg);
+  background: var(--add-bg);
 }
 .goal-objective {
   font-size: 13px;
@@ -1494,8 +1495,112 @@
   line-height: 1.4;
   color: var(--muted);
 }
-.goal-bar.goal-needs_human .goal-reason {
+.goal-bar.goal-needs_human .goal-reason,
+.goal-bar.goal-exhausted .goal-reason {
   color: color-mix(in srgb, var(--warn) 82%, var(--text));
+}
+.goal-reviewer-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+.goal-reviewer-label {
+  white-space: nowrap;
+}
+.goal-reviewer-select {
+  min-height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--pill);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.goal-reviewer-select:hover:not(:disabled) {
+  background: var(--hover);
+}
+.goal-receipts {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.goal-receipt-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.goal-receipt-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 520;
+  white-space: nowrap;
+  background: var(--pill);
+  color: var(--text-2);
+}
+.goal-receipt-pill.tone-passed,
+.goal-receipt-pill.tone-approved {
+  color: var(--add-fg);
+  background: var(--add-bg);
+}
+.goal-receipt-pill.tone-failed {
+  color: var(--del-fg);
+  background: var(--del-bg);
+}
+.goal-receipt-pill.tone-changes_required {
+  color: color-mix(in srgb, var(--warn) 86%, var(--text));
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+.goal-receipt-cmd {
+  font-size: 11.5px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.goal-receipt-excerpt {
+  min-width: 0;
+  flex: 1 1 180px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goal-receipt-link {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.goal-check-editor {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding-top: 2px;
+}
+.goal-check-editor-input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.goal-check-editor-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .council-bar {
   display: flex;
@@ -1637,12 +1742,14 @@
   justify-content: space-between;
   gap: 8px;
 }
+.goal-sheet-head .link {
+  display: inline-flex;
+  align-items: center;
+}
 .goal-sheet-title {
-  font-size: 12px;
-  font-weight: 560;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
+  font-size: 13px;
+  font-weight: 580;
+  color: var(--text);
 }
 .goal-sheet-input,
 .goal-sheet-field {
@@ -1655,6 +1762,10 @@
   font: inherit;
   font-size: 13px;
   resize: vertical;
+}
+.goal-sheet-mono {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 12.5px;
 }
 .goal-sheet-input:focus,
 .goal-sheet-field:focus {
@@ -1671,6 +1782,7 @@
   margin-left: auto;
 }
 .goal-sheet-budget,
+.goal-sheet-reviewer,
 .goal-sheet-check {
   display: inline-flex;
   align-items: center;
@@ -1680,28 +1792,44 @@
 }
 :root[data-theme='light'] .goal-pill.goal-needs_human,
 :root[data-theme='light'] .goal-pill.goal-paused,
+:root[data-theme='light'] .goal-pill.goal-exhausted,
+:root[data-theme='light'] .goal-receipt-pill.tone-changes_required,
 :root[data-theme='light'] .council-chip.waiting,
 :root[data-theme='light'] .child-worker-status.tone-warn,
 :root[data-theme='light'] .setting-mode-pill.is-super.active {
   color: #8a4b00;
 }
 :root[data-theme='light'] .goal-pill.goal-met {
-  color: #15803d;
+  color: var(--add-fg);
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme='dark']) .goal-pill.goal-needs_human,
   :root:not([data-theme='dark']) .goal-pill.goal-paused,
+  :root:not([data-theme='dark']) .goal-pill.goal-exhausted,
+  :root:not([data-theme='dark']) .goal-receipt-pill.tone-changes_required,
   :root:not([data-theme='dark']) .council-chip.waiting,
   :root:not([data-theme='dark']) .child-worker-status.tone-warn,
   :root:not([data-theme='dark']) .setting-mode-pill.is-super.active {
     color: #8a4b00;
   }
   :root:not([data-theme='dark']) .goal-pill.goal-met {
-    color: #15803d;
+    color: var(--add-fg);
   }
 }
 @media (pointer: coarse) {
   .goal-btn,
+  .goal-reviewer-select,
+  .goal-receipt-link,
+  .goal-sheet .btn,
+  .goal-sheet .link,
+  .goal-sheet select.setting,
+  .goal-sheet-input,
+  .goal-sheet-field,
+  .goal-check-editor-input {
+    min-height: 44px;
+    padding-left: 12px;
+    padding-right: 12px;
+  }
   .council-chip,
   .composer-host-chip,
   .composer-footer-row .settings .popover-button {

@@ -10,6 +10,7 @@
 
 import type { Artifact, BackendId, DecisionPayload, FlowItem, FlowSnapshot, FlowStream } from '../../../shared/types.ts';
 import { fetchFlow, post, postHeaders, sessionPath, snoozeFlowItem, unsnoozeFlowItem } from '../api.ts';
+import { markGoalsHydrated } from './goals.ts';
 import { pairingGeneration, unpaired } from './key.ts';
 import { Store } from './store.ts';
 
@@ -102,9 +103,64 @@ export function initialFlowState(): FlowState {
   };
 }
 
-/** True strictly for host-owned runtime needs-you items (NEVER agent-authored `decision` artifacts). */
+/** True strictly for host-owned runtime needs-you items (NEVER agent-authored `decision` artifacts or `goal` verdict cards). */
 export function isRuntimeNeedsYouItem(item: FlowItem): boolean {
   return item.kind === 'approval' || item.kind === 'plan' || item.kind === 'question' || item.kind === 'hold';
+}
+
+export type GoalFlowVariant = 'verified' | 'completed' | 'blocked' | 'paused' | 'exhausted';
+export type GoalFlowActionKind = 'open_diff' | 'open_thread' | 'resume' | 'continue_5' | 'stop';
+
+export interface GoalFlowPresentation {
+  variant: GoalFlowVariant;
+  badgeLabel: string;
+  indicatorTone: 'emerald' | 'amber' | 'neutral';
+  actions: readonly GoalFlowActionKind[];
+}
+
+/**
+ * Classifies a `kind === 'goal'` Flow item into its calm visual variant, indicator tone,
+ * and strictly non-approval 1-click actions.
+ */
+export function classifyGoalFlowItem(item: FlowItem): GoalFlowPresentation {
+  if (item.goalStatus === 'needs_human') {
+    return {
+      variant: 'blocked',
+      badgeLabel: 'Blocked',
+      indicatorTone: 'amber',
+      actions: ['resume', 'continue_5', 'stop', 'open_thread'],
+    };
+  }
+  if (item.goalStatus === 'paused') {
+    return {
+      variant: 'paused',
+      badgeLabel: 'Paused',
+      indicatorTone: 'neutral',
+      actions: ['resume', 'continue_5', 'stop', 'open_thread'],
+    };
+  }
+  if (item.goalStatus === 'exhausted') {
+    return {
+      variant: 'exhausted',
+      badgeLabel: 'Budget reached',
+      indicatorTone: 'amber',
+      actions: ['continue_5', 'open_thread'],
+    };
+  }
+  if (item.goalVerified === true) {
+    return {
+      variant: 'verified',
+      badgeLabel: 'Verified',
+      indicatorTone: 'emerald',
+      actions: ['open_diff', 'open_thread'],
+    };
+  }
+  return {
+    variant: 'completed',
+    badgeLabel: 'Completed',
+    indicatorTone: 'neutral',
+    actions: ['open_diff', 'open_thread'],
+  };
 }
 
 /** Revision-bound draft key for structured decision cards. */
@@ -801,6 +857,7 @@ export async function refreshFlow(
             return null;
           }
           flowStore.update((cur) => reconcileFlowSnapshot(cur, snapshot, latestArtifactsForRefresh));
+          markGoalsHydrated();
           lastSnapshot = snapshot;
         } catch (err) {
           if (flowAuditGeneration !== iterGen || flowAuditGeneration !== startGen) {

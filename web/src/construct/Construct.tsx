@@ -45,6 +45,8 @@ export interface ConstructProps {
   owner?: string;
   /** Deep-linked session id from `#/s/<id>`. */
   selectedSessionId?: string;
+  /** Reports the actual visible/focused session ID from sidebar navigation or stage slots. */
+  onActiveSessionChange?: (sessionId: string | undefined) => void;
   /** True when `#/import` modal is open. */
   importOpen?: boolean;
   onCloseImport?: () => void;
@@ -314,6 +316,35 @@ export function Construct(props: ConstructProps) {
     }
     return best;
   });
+
+  const activeVisibleSessionId = createMemo<string | undefined>(() => {
+    const selId = selectedId();
+    const aMap = artifactById();
+    if (selId) {
+      const selPlacement = placementById().get(selId);
+      const selArt = selPlacement ? aMap.get(selPlacement.artifactId) : undefined;
+      if (selArt?.kind === 'thread' && selArt.sessionId) {
+        return selArt.sessionId;
+      }
+    }
+    const slots = workspaceState().spec.slots;
+    for (const slot of slots) {
+      if (slot.kind !== 'thread') continue;
+      if (slot.sessionId) return slot.sessionId;
+      if (slot.artifactId) {
+        const art = aMap.get(slot.artifactId);
+        if (art?.sessionId) return art.sessionId;
+      }
+    }
+    return props.selectedSessionId;
+  });
+
+  createEffect(
+    () => activeVisibleSessionId(),
+    (sid) => {
+      props.onActiveSessionChange?.(sid);
+    },
+  );
 
   const handleSendArtifactIntent = (sourceTitle: string, intent: ArtifactIntent, expectedTargetSessionId?: string) => {
     const target = intentTargetSession();

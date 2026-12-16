@@ -4,7 +4,9 @@ import { plainTitle } from './format.ts';
 import { fromStore } from './adapter.ts';
 import { followSessions, sessions as sessionsState } from './state/sessions.ts';
 import { CONSTRUCT, IMPORT, TRIAGE, route, select } from './state/route.ts';
-import { watcher } from './state/notify.ts';
+import { goalWatcher, watcher } from './state/notify.ts';
+import { flowStore, openFlow } from './state/flow.ts';
+import { goalsStore } from './state/goals.ts';
 import { openTriage, triageStore } from './state/triage.ts';
 import { isGloballyActionable } from './state/sessionTree.ts';
 import { startOutboxes } from './state/outbox.ts';
@@ -43,6 +45,8 @@ export function App() {
     const r = selected();
     return r && r !== CONSTRUCT && r !== IMPORT && r !== TRIAGE ? r : undefined;
   });
+  const [activeVisibleSessionId, setActiveVisibleSessionId] = createSignal<string | undefined>(undefined);
+  const visibleSessionId = createMemo(() => activeVisibleSessionId() ?? selectedSessionId());
   const importOpen = createMemo(() => selected() === IMPORT);
 
   const triageState = fromStore(triageStore);
@@ -70,15 +74,24 @@ export function App() {
 
   // Actionable sessions needing Oskar (global, matching rail & triage queue).
   const needsYou = createMemo(() => (sessions() ?? []).filter((s) => isGloballyActionable(s)));
+  const goalsFeed = fromStore(goalsStore);
   const notify = watcher(
     () => openTriage(sessionsState.get().sessions ?? []),
-    { isTriageOpen: () => triageStore.get().open },
+    { isTriageOpen: () => triageStore.get().open || flowStore.get().open },
+  );
+  const notifyGoal = goalWatcher(
+    () => openFlow('focus'),
+    { isTriageOpen: () => triageStore.get().open || flowStore.get().open },
   );
   createEffect(
     () => sessions(),
-    (list) => list && notify(list, selectedSessionId() ?? ''),
+    (list) => list && notify(list, visibleSessionId() ?? ''),
   );
-  const current = createMemo(() => sessions()?.find((s) => s.id === selectedSessionId()));
+  createEffect(
+    () => goalsFeed(),
+    (g) => notifyGoal(g.bySession, visibleSessionId() ?? '', { hydrated: g.hydrated, seededKeys: g.hydratedFingerprints }),
+  );
+  const current = createMemo(() => sessions()?.find((s) => s.id === visibleSessionId()));
   createEffect(
     () => [current()?.title, needsYou().length] as const,
     ([title, waiting]) => {
@@ -108,6 +121,7 @@ export function App() {
       device={device()}
       owner={owner()}
       selectedSessionId={selectedSessionId()}
+      onActiveSessionChange={setActiveVisibleSessionId}
       importOpen={importOpen()}
       onCloseImport={() => select(CONSTRUCT)}
     />
