@@ -2982,6 +2982,22 @@ describe('ADHD-Calm Tasks Redesign (`Now` · `Milestones`) & 1-Dot Color Budget'
       await inFlight;
       expect(workStore.get().workItems).toBeNull();
       expect(workStore.get().loading).toBe(false);
+
+      // Pass-5 P2: Calling `setWorkCompletedExpanded(false)` when ALREADY false while a fetch is in-flight
+      // MUST STILL clear `loading: false` (never leave `loading: true` stuck!).
+      const inFlightWhileCollapsed = fetchWorkItems({ includeDone: true });
+      expect(workStore.get().loading).toBe(true);
+      setWorkCompletedExpanded(false);
+      expect(workStore.get().loading).toBe(false);
+      resolveStaleFetch(
+        new Response(JSON.stringify({ workItems: [doneMs] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await inFlightWhileCollapsed;
+      expect(workStore.get().workItems).toBeNull();
+      expect(workStore.get().loading).toBe(false);
     } finally {
       vi.unstubAllGlobals();
       invalidateWorkHostContext();

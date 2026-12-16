@@ -882,6 +882,20 @@ describe('Wave 1A: P1/P2 audit invariants (concurrency, deps, proof revisions, l
           expectedRevision: latestLegacyGoalTask.revision,
         }),
       ).toThrow(/Cannot convert a Goal-linked task into a milestone/i);
+
+      // Pass-5 P1: Unbounded `listForeignSpaceSessionIds` returns foreign-space Goal sessions even with >50 Goals!
+      for (let i = 0; i < 55; i += 1) {
+        const sp = i === 0 ? 'space-b' : 'space-a';
+        db.sql
+          .prepare(
+            `INSERT INTO goals (id, session_id, space_id, objective, status, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'active', 'oskar', ?, ?)`,
+          )
+          .run(`g-cap-${i}`, `s-goal-cap-${i}`, sp, `Obj ${i}`, 1000 + i, 1000 + i);
+      }
+      const foreignForA = ledger.listForeignSpaceSessionIds('space-a');
+      expect(foreignForA.has('s-goal-cap-0')).toBe(true);
+      expect(foreignForA.has('s-goal-cap-54')).toBe(false);
     } finally {
       db.close();
     }

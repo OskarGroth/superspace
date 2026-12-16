@@ -4888,21 +4888,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       includeArchived,
       includeLinks: true,
     });
-    const allGoals = goals.listGoals();
-    let foreignSessionIds: Set<string> | undefined;
-    if (spaceId) {
-      foreignSessionIds = new Set<string>();
-      for (const other of missions.work.listWorkItems({ includeArchived: true, includeLinks: true })) {
-        if (other.spaceId === spaceId) continue;
-        if (other.delegateThread) foreignSessionIds.add(other.delegateThread);
-        for (const link of other.links ?? []) {
-          if (link.kind === 'thread' && link.target) foreignSessionIds.add(link.target);
-        }
-      }
-      for (const g of allGoals) {
-        if (g.spaceId !== spaceId && g.sessionId) foreignSessionIds.add(g.sessionId);
-      }
-    }
+    const foreignSessionIds = spaceId ? missions.work.listForeignSpaceSessionIds(spaceId) : undefined;
     const dirtySessionIds = await collectDirtySessionIds(sessions);
     const flowSnap = deriveFlow({
       sessions,
@@ -4910,7 +4896,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       liveBySession,
       artifacts: spaces.listAllArtifacts(),
       cohorts: missions.listCohorts(),
-      goals: allGoals,
+      goals: goals.listGoals(),
       workItems: rawItems,
       resolveWorkItemById: (id) => missions.work.getWorkItem(id),
       ...(foreignSessionIds ? { foreignSessionIds } : {}),

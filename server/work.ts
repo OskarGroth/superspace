@@ -1415,6 +1415,39 @@ export class WorkLedger {
     return this.getUnmetDependencies(item).length === 0;
   }
 
+  /**
+   * Unbounded SQLite lookup of every session ID owned by a Goal or WorkItem in ANY space other than
+   * `spaceId`. Used by space-filtered `GET /api/work?space=<id>` so cross-space sessions can never
+   * leak `ephemeralStep` / presence into `spaceId` even when >50 Goals exist in the database.
+   */
+  listForeignSpaceSessionIds(spaceId: string): Set<string> {
+    const out = new Set<string>();
+    const goalRows = this.db.sql
+      .prepare('SELECT DISTINCT session_id FROM goals WHERE space_id != ? AND session_id IS NOT NULL')
+      .all(spaceId) as Array<{ session_id: string }>;
+    for (const r of goalRows) {
+      if (r.session_id) out.add(r.session_id);
+    }
+    const workRows = this.db.sql
+      .prepare('SELECT DISTINCT delegate_thread FROM work_items WHERE space_id != ? AND delegate_thread IS NOT NULL')
+      .all(spaceId) as Array<{ delegate_thread: string }>;
+    for (const r of workRows) {
+      if (r.delegate_thread) out.add(r.delegate_thread);
+    }
+    const linkRows = this.db.sql
+      .prepare(
+        `SELECT DISTINCT wl.target
+         FROM work_links wl
+         JOIN work_items w ON w.id = wl.work_id
+         WHERE w.space_id != ? AND wl.kind = 'thread'`,
+      )
+      .all(spaceId) as Array<{ target: string }>;
+    for (const r of linkRows) {
+      if (r.target) out.add(r.target);
+    }
+    return out;
+  }
+
   // ---- Mutations ------------------------------------------------------------------------
 
   createWorkItem(input: CreateWorkItemInput): WorkMutationResult<WorkItem> {

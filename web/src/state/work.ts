@@ -2142,10 +2142,12 @@ export function setWorkCompletedExpanded(completedExpanded: boolean): void {
     // Clearing cached `workItems` on collapse ensures stale `includeDone=1` entries (e.g. a `done`
     // milestone archived while collapsed or on another device) can NEVER reappear before refetch.
     const nextWorkItems = completedExpanded ? cur.workItems : null;
+    const nextLoading = completedExpanded ? cur.loading : false;
     if (
       cur.completedExpanded === completedExpanded &&
       cur.showDone === completedExpanded &&
-      cur.workItems === nextWorkItems
+      cur.workItems === nextWorkItems &&
+      cur.loading === nextLoading
     ) {
       return cur;
     }
@@ -2154,7 +2156,7 @@ export function setWorkCompletedExpanded(completedExpanded: boolean): void {
       completedExpanded,
       showDone: completedExpanded,
       workItems: nextWorkItems,
-      ...(!completedExpanded ? { loading: false } : {}),
+      loading: nextLoading,
     };
   });
 }
