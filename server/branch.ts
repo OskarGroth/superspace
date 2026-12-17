@@ -468,7 +468,11 @@ export async function finishPreviewIn(
     countDirtyEntries(mainRepo),
     hasGitlinks(mainRepo),
     findRepo(diff.root).then((r) => (r ? hasGitlinks(r) : true)),
-    inspectWorktreeIgnoredFiles(diff.root).catch(() => ({ hasIgnoredFiles: false, ignoredCount: 0 })),
+    inspectWorktreeIgnoredFiles(diff.root).catch(() => ({
+      hasIgnoredFiles: false,
+      ignoredCount: 0,
+      ignoredInspectionFailed: true,
+    })),
   ]);
   const mainClean = !mainDirty.failed && mainDirty.count === 0;
   const sourceClean = diff.uncommittedCount === 0;
@@ -524,6 +528,7 @@ export async function finishPreviewIn(
     worktreePath: diff.root,
     hasIgnoredFiles: ignoredInfo.hasIgnoredFiles,
     ignoredCount: ignoredInfo.ignoredCount,
+    ...(ignoredInfo.ignoredInspectionFailed ? { ignoredInspectionFailed: true } : {}),
   };
 }
 

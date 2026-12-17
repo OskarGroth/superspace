@@ -1755,4 +1755,64 @@ describe('Antigravity parity: live pulse telemetry, non-swallowing narration, an
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('checked Goal (with checkCommand) ALSO fails closed to needs_human when audit evidence_diff_digest is null', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-goal-checked-null-audit-digest-'));
+    const db = new Db(join(dir, 'superspace.db'));
+    try {
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async () => {},
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => 'fp-checked',
+        diffDigest: async () => 'digest-check-pass-1',
+        headOid: async () => 'dddddddddddddddddddddddddddddddddddddddd',
+        sessionChecklist: () => undefined,
+        quotaStatus: () => 'ok',
+        availableBackends: () => ['claude', 'codex'],
+        runCheckCommand: async () => ({
+          command: 'npm test',
+          passed: true,
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 120,
+          outputTail: 'PASS',
+          diffDigest: 'digest-check-pass-1',
+          ranAt: 70_000,
+        }),
+        // Simulate audit launch unable to capture a verifiable snapshot digest!
+        launchBlindAudit: async ({ round, targetBackend }) => ({
+          auditorSessionId: `aud-checked-null-r${round}`,
+          backend: targetBackend,
+          evidenceHeadOid: undefined,
+          evidenceDiffDigest: undefined,
+        }),
+        now: () => 70_000,
+      });
+
+      const g = await engine.createGoal(
+        'sess-checked-null',
+        'main',
+        { objective: 'Ship verified fix', checkCommand: 'npm test', verifyBackend: 'codex' },
+        'oskar',
+      );
+      engine.handleGoalTool('sess-checked-null', { action: 'complete', evidence: 'Tests green' });
+      await engine.onSessionIdle('sess-checked-null');
+      expect(engine.getGoal(g.id)?.status).toBe('verifying');
+      expect(engine.getGoal(g.id)?.audits[0]?.evidenceDiffDigest).toBeUndefined();
+
+      // Even though checkCommand passed with matching digest, null audit digest MUST fail closed (never 'met')!
+      await engine.onAuditorTurnEnded('aud-checked-null-r1', 'LGTM\nVERDICT: APPROVED');
+      const after = engine.getGoal(g.id)!;
+      expect(after.status).toBe('needs_human');
+      expect(after.pauseReason).toMatch(/Could not verify unchanged working tree digest/i);
+      expect(after.audits[0]?.status).toBe('superseded');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

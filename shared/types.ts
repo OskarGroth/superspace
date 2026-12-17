@@ -552,6 +552,8 @@ export interface FinishPreview {
   hasIgnoredFiles?: boolean;
   /** Count of top-level ignored entries detected in the worktree folder. */
   ignoredCount?: number;
+  /** True when ignored-file inspection failed or could not run (UI must warn conservatively). */
+  ignoredInspectionFailed?: boolean;
 }
 
 export interface FinishResult {

@@ -295,11 +295,18 @@ export function FinishStrip(props: FinishStripProps) {
             <div class="muted small">
               Local branch <span class="mono">{props.preview!.sourceBranch}</span> will be kept.{' '}
               <Show
-                when={props.preview!.hasIgnoredFiles}
-                fallback="Any gitignored files (such as .env or local caches) inside this folder will be permanently deleted."
+                when={props.preview!.ignoredInspectionFailed}
+                fallback={
+                  <Show
+                    when={props.preview!.hasIgnoredFiles}
+                    fallback="Any gitignored files (such as .env or local caches) inside this folder will be permanently deleted."
+                  >
+                    Warning: {props.preview!.ignoredCount ?? 1}{' '}
+                    {(props.preview!.ignoredCount ?? 1) === 1 ? 'gitignored item' : 'gitignored items'} (such as .env or local caches) inside this worktree folder will be permanently deleted.
+                  </Show>
+                }
               >
-                Warning: {props.preview!.ignoredCount ?? 1}{' '}
-                {(props.preview!.ignoredCount ?? 1) === 1 ? 'gitignored item' : 'gitignored items'} (such as .env or local caches) inside this worktree folder will be permanently deleted.
+                Warning: could not verify whether gitignored files (such as .env or local caches) exist inside this worktree folder — any ignored files present will be permanently deleted.
               </Show>
             </div>
           </div>

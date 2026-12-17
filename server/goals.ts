@@ -3445,27 +3445,34 @@ export class GoalEngine {
           const digestValid =
             !this.deps.diffDigest ||
             (Boolean(parsedCheck?.diffDigest) && Boolean(currentDigest) && currentDigest === parsedCheck?.diffDigest);
-          const auditMismatch = auditDigestChanged || auditHeadChanged;
-          if (!checkValid || !digestValid || auditMismatch) {
+          const auditMissingOrMismatch = auditDigestMissing || auditDigestChanged || auditHeadMissing || auditHeadChanged;
+          if (!checkValid || !digestValid || auditMissingOrMismatch) {
+            const unverifiable = checkValid && digestValid && (auditDigestMissing || auditHeadMissing);
+            const excerptReason = unverifiable
+              ? 'Audit approval could not be certified because audit working tree digest was unavailable.'
+              : 'Audit approval invalidated because working tree changed since verification check passed.';
+            const pauseReason = unverifiable
+              ? 'Could not verify unchanged working tree digest for audited Goal.'
+              : 'Working tree changed since verification check passed — re-verify before marking met.';
             const invRes = this.deps.db.sql
               .prepare(
                 `UPDATE goal_audits
                  SET status = 'superseded',
-                     verdict_excerpt = 'Audit approval invalidated because working tree changed since verification check passed.',
+                     verdict_excerpt = ?,
                      settled_at = ?
                  WHERE id = ? AND status = 'running'`,
               )
-              .run(ts, auditRow.id);
+              .run(excerptReason, ts, auditRow.id);
             if (Number(invRes.changes) !== 1) return undefined;
             this.deps.db.sql
               .prepare(
                 `UPDATE goals
                  SET status = 'needs_human', active_audit_session_id = NULL, last_check_json = NULL,
-                     pause_reason = 'Working tree changed since verification check passed — re-verify before marking met.',
+                     pause_reason = ?,
                      revision = revision + 1, updated_at = ?
                  WHERE id = ?`,
               )
-              .run(ts, goalRow.id);
+              .run(pauseReason, ts, goalRow.id);
             return { kind: 'needs_human' as const, goal: this.getGoal(goalRow.id)! };
           }
         } else if (auditDigestMissing || auditDigestChanged || auditHeadMissing || auditHeadChanged) {

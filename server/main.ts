@@ -3793,11 +3793,15 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       typeof body.expectedBranch === 'string' && body.expectedBranch.trim() ? body.expectedBranch.trim() : undefined;
     const removed = await withCheckoutReservation(rawPath, async () => {
       const activeWorktreePaths = await collectActiveWorktreePaths();
+      const knownManagedPaths = new Set(
+        driver.worktrees().map((w) => resolveWorktreeRootSync(w.path) ?? w.path).filter(Boolean),
+      );
       return removeWorktree(rawPath, {
         activeWorktreePaths,
         force: body.force === true,
         deleteBranch: body.deleteBranch === true,
         ...(expectedBranch ? { expectedBranch } : {}),
+        knownManagedPaths,
       });
     });
     oplog('worktree-removed', {
@@ -5026,7 +5030,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       ...driver.worktrees().map((w) => w.origin),
       ...openWorktreePaths,
     ];
-    return json(res, { worktrees: await listWorktrees(repoRoots, sessions, { openWorktreePaths }) });
+    const knownManagedPaths = new Set(
+      driver.worktrees().map((w) => resolveWorktreeRootSync(w.path) ?? w.path).filter(Boolean),
+    );
+    return json(res, { worktrees: await listWorktrees(repoRoots, sessions, { openWorktreePaths, knownManagedPaths }) });
   }
   if (parts[1] === 'whoami' && parts.length === 2) {
     const ctx = contextOf(req);

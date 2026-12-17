@@ -1072,13 +1072,17 @@ export class ReviewCoordinator {
   }
 
   /**
-   * Records the live workspace revision observed when an auditor session completes a turn.
-   * Detects mid-review drift (workspace mutated while the reviewer was inspecting files on disk),
-   * even if files are later reverted back before `forwardReview`.
+   * Records the live workspace revision observed when an auditor session completes its first turn.
+   * Strictly WRITE-ONCE so host restarts or subsequent idle events can NEVER overwrite previously
+   * captured mid-review drift (`post_review_diff_digest` / `post_review_head_oid`).
    */
   async recordAuditorCompletion(auditorId: string): Promise<void> {
     const auditorMeta = this.driver.meta(auditorId);
     if (!auditorMeta?.reviewOf) return;
+    const existing = this.getReviewEvidence(auditorId);
+    if (existing?.postReviewDiffDigest !== undefined || existing?.postReviewHeadOid !== undefined) {
+      return;
+    }
     const ctx = await this.loadSource(auditorMeta.reviewOf).catch(() => undefined);
     if (!ctx) return;
     const liveChanges = ctx.workspaceChanges ?? ctx.changes;
@@ -1091,7 +1095,10 @@ export class ReviewCoordinator {
         .prepare(
           `UPDATE review_requests
            SET post_review_head_oid = ?, post_review_diff_digest = ?
-           WHERE kind = 'start' AND auditor_session_id = ?`,
+           WHERE kind = 'start'
+             AND auditor_session_id = ?
+             AND post_review_diff_digest IS NULL
+             AND post_review_head_oid IS NULL`,
         )
         .run(postHeadOid ?? null, postDiffDigest ?? null, auditorId);
       return;
@@ -1099,7 +1106,7 @@ export class ReviewCoordinator {
     for (const rec of this.memRecords.values()) {
       if (rec.kind !== 'start') continue;
       const sid = rec.auditorSessionId ?? (rec.result && 'id' in rec.result ? rec.result.id : undefined);
-      if (sid === auditorId) {
+      if (sid === auditorId && rec.postReviewDiffDigest === undefined && rec.postReviewHeadOid === undefined) {
         rec.postReviewHeadOid = postHeadOid;
         rec.postReviewDiffDigest = postDiffDigest;
       }
@@ -1147,7 +1154,8 @@ export class ReviewCoordinator {
         ...(req.desktopEvidence && req.desktopEvidence.entries.length > 0 ? { desktopEvidence: req.desktopEvidence } : {}),
       });
 
-      // Partial retry guard: refuse to mix a newly captured revision B with an earlier member on revision A!
+      // Partial retry guard: refuse to mix a newly captured revision/packet B with an earlier
+      // member on revision/packet A — even in non-Git cwds where both `diffDigest`s are null!
       for (const prior of existingRecords.values()) {
         const diffChanged = Boolean(
           prior.evidenceDiffDigest && snapshot.diffDigest && prior.evidenceDiffDigest !== snapshot.diffDigest,
@@ -1156,7 +1164,9 @@ export class ReviewCoordinator {
           prior.evidenceHeadOid && snapshot.headOid && prior.evidenceHeadOid !== snapshot.headOid,
         );
         const completenessMismatch = Boolean(prior.evidenceDiffDigest) !== Boolean(snapshot.diffDigest);
-        if (diffChanged || headChanged || completenessMismatch) {
+        const packetMismatch =
+          !prior.evidencePacketDigest || prior.evidencePacketDigest !== snapshot.packetDigest;
+        if (diffChanged || headChanged || completenessMismatch || packetMismatch) {
           throw new DriveError(
             409,
             'Workspace changed since the first council reviewer started — start a new council request so all reviewers inspect the same revision.',
@@ -1168,6 +1178,8 @@ export class ReviewCoordinator {
                 ...(snapshot.headOid ? { currentHeadOid: snapshot.headOid } : {}),
                 ...(prior.evidenceDiffDigest ? { priorDiffDigest: prior.evidenceDiffDigest } : {}),
                 ...(snapshot.diffDigest ? { currentDiffDigest: snapshot.diffDigest } : {}),
+                ...(prior.evidencePacketDigest ? { priorPacketDigest: prior.evidencePacketDigest } : {}),
+                currentPacketDigest: snapshot.packetDigest,
               },
             },
           );
@@ -1210,19 +1222,24 @@ export class ReviewCoordinator {
       throw new DriveError(409, skipped[0]?.reason ?? 'Could not start any council auditors');
     }
 
-    // Verify revision consensus across returned auditors (never stamp snapshot B onto a snapshot-A reviewer).
+    // Verify revision & packet consensus across returned auditors (never stamp snapshot B onto a snapshot-A reviewer).
     const firstDigest = auditors[0]!.evidenceDiffDigest;
     const firstHead = auditors[0]!.evidenceHeadOid;
+    const firstPacket = auditors[0]!.evidencePacketDigest;
     let anyMismatch = false;
     for (const member of auditors) {
-      if (member.evidenceDiffDigest !== firstDigest || member.evidenceHeadOid !== firstHead) {
+      if (
+        member.evidenceDiffDigest !== firstDigest ||
+        member.evidenceHeadOid !== firstHead ||
+        member.evidencePacketDigest !== firstPacket
+      ) {
         member.revisionMismatch = true;
         anyMismatch = true;
       }
     }
     const consensusHead = !anyMismatch ? firstHead : undefined;
     const consensusDigest = !anyMismatch ? firstDigest : undefined;
-    const consensusPacket = !anyMismatch ? auditors[0]!.evidencePacketDigest : undefined;
+    const consensusPacket = !anyMismatch ? firstPacket : undefined;
     const truncated = snapshot?.truncated ?? this.getReviewEvidence(auditors[0]!.sessionId)?.evidenceTruncated;
 
     return {

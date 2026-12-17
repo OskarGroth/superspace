@@ -855,16 +855,73 @@ async function writeSuperspaceManagedMarker(wtReal: string, commonReal: string, 
 
 /**
  * Returns true ONLY when a worktree under `.superspace/worktrees/` carries Superspace provenance:
- * either the admin-dir `superspace-managed` marker file written by `createWorktree`, or a legacy
- * `superspace/<shortId>` branch created before marker files existed.
+ * either the admin-dir `superspace-managed` marker file written by `createWorktree`, or (for
+ * backward compatibility with pre-marker worktrees) an explicit existing Superspace session/DB
+ * record in `knownManagedPaths`. NEVER trusts a branch name alone (a manual checkout on a
+ * `superspace/*` branch stays `external` and non-removable!).
  */
-async function hasSuperspaceProvenance(adminDir: string | undefined, branch: string | undefined): Promise<boolean> {
+async function hasSuperspaceProvenance(
+  adminDir: string | undefined,
+  canonicalPath: string,
+  knownManagedPaths?: Set<string>,
+): Promise<boolean> {
   if (adminDir) {
     const markerPath = join(adminDir, SUPERSPACE_MANAGED_MARKER);
     const st = await lstat(markerPath).catch(() => undefined);
     if (st && !st.isSymbolicLink() && st.isFile()) return true;
   }
-  return Boolean(branch && SAFE_SUPERSPACE_BRANCH.test(branch));
+  return Boolean(knownManagedPaths?.has(canonicalPath));
+}
+
+const MAX_NESTED_GIT_SCAN_ENTRIES = 10_000;
+const MAX_NESTED_GIT_SCAN_MS = 500;
+
+/**
+ * Bounded streaming walk checking whether any nested git repository or foreign-repo linked
+ * worktree (`.git` file or directory) exists inside `wtRoot`, skipping the worktree's own root
+ * `.git`, `node_modules`, symlinks, and known tracked submodule gitlink paths (handled separately).
+ */
+async function detectNestedGitCheckout(
+  wtRoot: string,
+  allowedSubmoduleRelPaths: Set<string>,
+): Promise<{ foundPath?: string; scanTruncated: boolean }> {
+  const deadline = Date.now() + MAX_NESTED_GIT_SCAN_MS;
+  const queue: Array<{ abs: string; rel: string }> = [{ abs: wtRoot, rel: '' }];
+  let seenEntries = 0;
+
+  while (queue.length > 0) {
+    if (seenEntries >= MAX_NESTED_GIT_SCAN_ENTRIES || Date.now() >= deadline) {
+      return { scanTruncated: true };
+    }
+    const { abs, rel } = queue.shift()!;
+    const dh = await opendir(abs).catch(() => undefined);
+    if (!dh) continue;
+    try {
+      for await (const d of dh) {
+        if (seenEntries >= MAX_NESTED_GIT_SCAN_ENTRIES || Date.now() >= deadline) {
+          return { scanTruncated: true };
+        }
+        seenEntries++;
+        if (d.name === '.git') {
+          if (rel !== '' && !allowedSubmoduleRelPaths.has(rel)) {
+            return { foundPath: rel, scanTruncated: false };
+          }
+          continue;
+        }
+        if (d.name === 'node_modules') continue;
+        if (d.isSymbolicLink()) continue;
+        if (d.isDirectory()) {
+          const childRel = rel ? `${rel}/${d.name}` : d.name;
+          if (allowedSubmoduleRelPaths.has(childRel)) continue;
+          queue.push({ abs: join(abs, d.name), rel: childRel });
+        }
+      }
+    } finally {
+      await dh.close().catch(() => {});
+    }
+  }
+
+  return { scanTruncated: false };
 }
 
 function isSuperspaceWorktreesDirEntry(relPath: string): boolean {
@@ -911,6 +968,7 @@ interface InspectedWorktreeGit {
   branch?: string;
   failed?: boolean;
   hasPopulatedSubmodule?: boolean;
+  submoduleRelPaths?: Set<string>;
 }
 
 const MAX_SIZE_SCAN_ENTRIES = 4_000;
@@ -975,12 +1033,15 @@ async function estimateWorktreeSizeBytes(wtPath: string, mtimeMs: number): Promi
  * Lightweight, read-only check for gitignored files (e.g. `.env`, local caches) inside a worktree.
  * Uses `--untracked-files=normal --ignored=matching` (never `--untracked-files=no`, which Git
  * rejects when combined with `--ignored=matching`) and counts only `!! ` entries.
+ * Fails closed by setting `ignoredInspectionFailed: true` on error instead of silently reporting 0.
  */
 export async function inspectWorktreeIgnoredFiles(
   wtPath: string,
-): Promise<{ hasIgnoredFiles: boolean; ignoredCount: number }> {
+): Promise<{ hasIgnoredFiles: boolean; ignoredCount: number; ignoredInspectionFailed: boolean }> {
   const wtRepo = await findRepo(wtPath).catch(() => undefined);
-  if (!wtRepo || (await usesReftable(wtRepo))) return { hasIgnoredFiles: false, ignoredCount: 0 };
+  if (!wtRepo || (await usesReftable(wtRepo))) {
+    return { hasIgnoredFiles: false, ignoredCount: 0, ignoredInspectionFailed: true };
+  }
   try {
     return await isolated(wtRepo, async (git) => {
       const out = await git([
@@ -1004,10 +1065,10 @@ export async function inspectWorktreeIgnoredFiles(
         }
         if (xy.includes('R') || xy.includes('C')) i++;
       }
-      return { hasIgnoredFiles: ignoredCount > 0, ignoredCount };
+      return { hasIgnoredFiles: ignoredCount > 0, ignoredCount, ignoredInspectionFailed: false };
     });
   } catch {
-    return { hasIgnoredFiles: false, ignoredCount: 0 };
+    return { hasIgnoredFiles: false, ignoredCount: 0, ignoredInspectionFailed: true };
   }
 }
 
@@ -1089,12 +1150,14 @@ async function inspectWorktreeGit(
       // git config: if a submodule directory is populated on disk, treat the worktree as dirty so
       // non-force removal never silently discards uncommitted submodule files.
       let hasPopulatedSubmodule = false;
+      const submoduleRelPaths = new Set<string>();
       for (const entry of stageRaw.split('\0')) {
         if (!entry.startsWith('160000 ')) continue;
         const tab = entry.indexOf('\t');
         if (tab < 0) continue;
         const relSub = entry.slice(tab + 1);
         if (!insideTree(relSub)) continue;
+        submoduleRelPaths.add(relSub);
         const subFull = join(wtPath, relSub);
         const subSt = await lstat(subFull).catch(() => undefined);
         if (subSt && !subSt.isSymbolicLink() && subSt.isDirectory()) {
@@ -1120,6 +1183,7 @@ async function inspectWorktreeGit(
         branch: head.branch,
         ...(revListFailed ? { failed: true } : {}),
         hasPopulatedSubmodule,
+        submoduleRelPaths,
       };
     });
   } catch {
@@ -1302,6 +1366,8 @@ export function collectOpenWorktreePaths(input: {
 export interface ListWorktreesOptions {
   /** Canonical or raw worktree paths currently referenced by open Work Ledger items. */
   openWorktreePaths?: Set<string>;
+  /** Legacy Superspace-owned worktree paths from existing Superspace session/DB records (backward compat for pre-marker worktrees). */
+  knownManagedPaths?: Set<string>;
 }
 
 /**
@@ -1351,6 +1417,16 @@ export async function listWorktrees(
       const trimmed = raw.length > 1 && raw.endsWith('/') ? raw.slice(0, -1) : raw;
       normalizedOpenWorkPaths.add(trimmed);
       normalizedOpenWorkPaths.add(await normalizeWorktreeCwd(trimmed));
+    }
+  }
+
+  const normalizedKnownManagedPaths = new Set<string>();
+  if (opts?.knownManagedPaths) {
+    for (const raw of opts.knownManagedPaths) {
+      if (!raw) continue;
+      const trimmed = raw.length > 1 && raw.endsWith('/') ? raw.slice(0, -1) : raw;
+      normalizedKnownManagedPaths.add(trimmed);
+      normalizedKnownManagedPaths.add(await normalizeWorktreeCwd(trimmed));
     }
   }
 
@@ -1487,10 +1563,11 @@ export async function listWorktrees(
         }
       }
 
-      // Require Superspace provenance (admin-dir marker or legacy `superspace/*` branch) before
-      // classifying a checkout under `.superspace/worktrees/` as Superspace-managed.
+      // Require Superspace provenance (admin-dir `superspace-managed` marker OR explicit pre-marker
+      // Superspace session/DB record) — never trust a manual checkout merely because of its branch name!
       const managedBy: WorktreeManagedBy =
-        info.managedBy === 'superspace' && (await hasSuperspaceProvenance(adminDir, branch))
+        info.managedBy === 'superspace' &&
+        (await hasSuperspaceProvenance(adminDir, wtPath, normalizedKnownManagedPaths))
           ? 'superspace'
           : 'external';
 
@@ -1607,7 +1684,13 @@ export interface RemoveWorktreeOutcome {
  */
 export async function removeWorktree(
   worktreePath: string,
-  opts: { activeWorktreePaths: Set<string>; force?: boolean; deleteBranch?: boolean; expectedBranch?: string },
+  opts: {
+    activeWorktreePaths: Set<string>;
+    force?: boolean;
+    deleteBranch?: boolean;
+    expectedBranch?: string;
+    knownManagedPaths?: Set<string>;
+  },
 ): Promise<RemoveWorktreeOutcome> {
   if (typeof worktreePath !== 'string' || !worktreePath || !isAbsolute(worktreePath) || worktreePath.includes('\0')) {
     throw new WorktreeError(400, 'Invalid worktree path.');
@@ -1722,8 +1805,19 @@ export async function removeWorktree(
     throw new WorktreeError(404, 'Worktree not found.');
   }
 
+  const normalizedKnownManagedPaths = new Set<string>();
+  if (opts.knownManagedPaths) {
+    for (const raw of opts.knownManagedPaths) {
+      if (!raw) continue;
+      const trimmed = raw.length > 1 && raw.endsWith('/') ? raw.slice(0, -1) : raw;
+      normalizedKnownManagedPaths.add(trimmed);
+      normalizedKnownManagedPaths.add(await normalizeWorktreeCwd(trimmed));
+    }
+  }
+
   let branch = matchedPorcelain?.branch;
   let targetAdminDir: string | undefined;
+  let allowedSubmoduleRelPaths = new Set<string>();
   if (targetSt) {
     // Require verified linked-worktree linkage to this repository's `commonReal` before
     // ever inspecting or removing a directory on disk (prevents deleting standalone repos).
@@ -1734,8 +1828,23 @@ export async function removeWorktree(
     targetAdminDir = verifiedLink.gitDirReal;
     const gitStatus = await inspectWorktreeGit(canonicalTarget, commonReal);
     if (!branch && gitStatus.branch) branch = gitStatus.branch;
-    if (!(await hasSuperspaceProvenance(targetAdminDir, branch))) {
+    if (gitStatus.submoduleRelPaths) allowedSubmoduleRelPaths = gitStatus.submoduleRelPaths;
+    if (!(await hasSuperspaceProvenance(targetAdminDir, canonicalTarget, normalizedKnownManagedPaths))) {
       throw new WorktreeError(400, 'Refusing to remove externally managed worktree.');
+    }
+    // Check for any nested external git repo or foreign-repo linked worktree inside `canonicalTarget`!
+    const nestedCheck = await detectNestedGitCheckout(canonicalTarget, allowedSubmoduleRelPaths);
+    if (nestedCheck.foundPath) {
+      throw new WorktreeError(
+        400,
+        `Refusing to remove worktree because a nested git repository or worktree exists at "${nestedCheck.foundPath}".`,
+      );
+    }
+    if (nestedCheck.scanTruncated) {
+      throw new WorktreeError(
+        400,
+        'Could not finish checking for nested git repositories inside this worktree; refusing removal for safety.',
+      );
     }
     if ((gitStatus.dirty || gitStatus.failed) && !opts.force) {
       const msg = gitStatus.hasPopulatedSubmodule
@@ -1745,20 +1854,23 @@ export async function removeWorktree(
     }
   } else {
     targetAdminDir = await findSingleWorktreeAdminDir(commonReal, canonicalTarget);
-    if (!(await hasSuperspaceProvenance(targetAdminDir, branch))) {
+    if (!(await hasSuperspaceProvenance(targetAdminDir, canonicalTarget, normalizedKnownManagedPaths))) {
       throw new WorktreeError(400, 'Refusing to remove externally managed worktree.');
     }
   }
 
-  // When caller requests branch deletion bound to `expectedBranch`, fail closed with 409 BEFORE
-  // unlinking anything if the worktree's current branch no longer matches what the caller confirmed.
+  // Whenever caller requests `deleteBranch: true`, strictly require a non-empty `expectedBranch`
+  // (HTTP 400 if omitted) AND require it to match the live branch (HTTP 409 on drift) BEFORE unlinking!
   const wantsBranchDelete = opts.deleteBranch === true;
-  if (wantsBranchDelete && opts.expectedBranch !== undefined) {
-    const expected = opts.expectedBranch.trim();
-    if (!expected || branch !== expected) {
+  if (wantsBranchDelete) {
+    const expected = typeof opts.expectedBranch === 'string' ? opts.expectedBranch.trim() : '';
+    if (!expected) {
+      throw new WorktreeError(400, 'Deleting a branch requires expectedBranch to match the confirmed branch name.');
+    }
+    if (branch !== expected) {
       throw new WorktreeError(
         409,
-        `Worktree branch changed (expected "${expected || 'none'}", found "${branch ?? 'detached HEAD'}") — refresh and confirm again.`,
+        `Worktree branch changed (expected "${expected}", found "${branch ?? 'detached HEAD'}") — refresh and confirm again.`,
       );
     }
   }

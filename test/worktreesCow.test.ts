@@ -352,10 +352,22 @@ describe('removeWorktree', () => {
     assert.equal(existsSync(wtKeepExplicit.worktreeRoot), false);
     assert.equal(git(repo, 'branch', '--list', 'superspace/keepexp00002'), 'superspace/keepexp00002');
 
-    // 3. Explicit deleteBranch: true deletes the superspace/* branch and reports truthful metadata.
+    // 3. Explicit deleteBranch: true without expectedBranch MUST fail closed with 400!
+    await assert.rejects(
+      () =>
+        removeWorktree(wtDeleteExplicit.worktreeRoot, {
+          activeWorktreePaths: new Set(),
+          deleteBranch: true,
+        }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+    assert.equal(existsSync(wtDeleteExplicit.worktreeRoot), true);
+
+    // 4. Explicit deleteBranch: true WITH matching expectedBranch deletes the superspace/* branch cleanly.
     const resDel = await removeWorktree(wtDeleteExplicit.worktreeRoot, {
       activeWorktreePaths: new Set(),
       deleteBranch: true,
+      expectedBranch: 'superspace/delexp000003',
     });
     assert.equal(resDel.removedPath, wtDeleteExplicit.worktreeRoot);
     assert.equal(resDel.branchName, 'superspace/delexp000003');
@@ -389,11 +401,12 @@ describe('removeWorktree', () => {
     );
     assert.equal(existsSync(wt.worktreeRoot), true);
 
-    // Dirty worktree with force: true and deleteBranch: true -> removes directory, prunes git metadata, deletes branch.
+    // Dirty worktree with force: true and deleteBranch: true + expectedBranch -> removes directory, prunes git metadata, deletes branch.
     const res = await removeWorktree(wt.worktreeRoot, {
       activeWorktreePaths: new Set(),
       force: true,
       deleteBranch: true,
+      expectedBranch: 'superspace/rmdirty00001',
     });
     assert.equal(res.removed, wt.worktreeRoot);
     assert.equal(res.removedPath, wt.worktreeRoot);
@@ -409,8 +422,12 @@ describe('removeWorktree', () => {
     const repo = makeRepo('superspace-rm-clean-');
     const wt = await createWorktree(repo, 'rmclean00001');
 
-    // Clean worktree with deleteBranch: true removes cleanly and deletes superspace/* branch.
-    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), deleteBranch: true });
+    // Clean worktree with deleteBranch: true + expectedBranch removes cleanly and deletes superspace/* branch.
+    const res = await removeWorktree(wt.worktreeRoot, {
+      activeWorktreePaths: new Set(),
+      deleteBranch: true,
+      expectedBranch: 'superspace/rmclean00001',
+    });
     assert.equal(res.removed, wt.worktreeRoot);
     assert.equal(res.branchName, 'superspace/rmclean00001');
     assert.equal(res.branchDeleted, true);
@@ -425,6 +442,7 @@ describe('removeWorktree', () => {
       activeWorktreePaths: new Set(),
       force: true,
       deleteBranch: true,
+      expectedBranch: 'feat/keep-my-branch',
     });
     assert.equal(res2.branchName, 'feat/keep-my-branch');
     assert.equal(res2.branchDeleted, false);
@@ -476,7 +494,11 @@ describe('removeWorktree', () => {
     assert.equal(before.length, 1);
     assert.equal(before[0].exists, false);
 
-    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), deleteBranch: true });
+    const res = await removeWorktree(wt.worktreeRoot, {
+      activeWorktreePaths: new Set(),
+      deleteBranch: true,
+      expectedBranch: 'superspace/rmstale00001',
+    });
     assert.equal(res.removed, wt.worktreeRoot);
     assert.equal(res.branchName, 'superspace/rmstale00001');
     assert.equal(res.branchDeleted, true);
@@ -616,11 +638,12 @@ describe('removeWorktree', () => {
   it('refuses manually created external checkouts under .superspace/worktrees, refuses nested linked worktrees, and binds expectedBranch on deleteBranch: true', async () => {
     const repo = makeRepo('superspace-rm-prov-');
 
-    // 1. Manually created git worktree placed inside `.superspace/worktrees/` on a non-superspace branch
-    //    (lacks `superspace-managed` marker AND lacks `superspace/*` branch) -> external read-only, 400 on remove!
+    // 1. Manually created git worktree placed inside `.superspace/worktrees/` — EVEN on a `superspace/*`
+    //    branch! — lacks the `superspace-managed` provenance marker and lacks any DB/session record, so
+    //    it MUST be classified external (read-only) and refused with 400 on remove!
     mkdirSync(join(repo, '.superspace', 'worktrees'), { recursive: true });
     const manualWt = join(repo, '.superspace', 'worktrees', 'manual000001');
-    git(repo, 'worktree', 'add', '-b', 'feat/manual-checkout', manualWt, 'HEAD');
+    git(repo, 'worktree', 'add', '-b', 'superspace/spoofed0001', manualWt, 'HEAD');
 
     const listed = await listWorktrees([repo], []);
     const manualEntry = listed.find((w) => w.path === manualWt);
@@ -629,12 +652,19 @@ describe('removeWorktree', () => {
     assert.ok(manualEntry.keptBecause.includes('external_managed'));
 
     await assert.rejects(
-      () => removeWorktree(manualWt, { activeWorktreePaths: new Set(), force: true, deleteBranch: true }),
+      () =>
+        removeWorktree(manualWt, {
+          activeWorktreePaths: new Set(),
+          force: true,
+          deleteBranch: true,
+          expectedBranch: 'superspace/spoofed0001',
+        }),
       (e: unknown) => e instanceof WorktreeError && e.status === 400,
     );
     assert.equal(existsSync(manualWt), true);
 
-    // 2. Nested external linked worktree inside a Superspace-managed worktree -> refuses removal with 400!
+    // 2. Nested external linked worktree AND nested standalone external git repo inside a managed worktree
+    //    MUST BOTH cause removeWorktree to refuse with HTTP 400!
     const parentWt = await createWorktree(repo, 'parent000001');
     const nestedWt = join(parentWt.worktreeRoot, 'nested-ext');
     git(repo, 'worktree', 'add', '-b', 'feat/nested-ext', nestedWt, 'HEAD');
@@ -644,6 +674,18 @@ describe('removeWorktree', () => {
     );
     assert.equal(existsSync(parentWt.worktreeRoot), true);
     assert.equal(existsSync(nestedWt), true);
+
+    const parentWithStandalone = await createWorktree(repo, 'parent000002');
+    const nestedStandalone = join(parentWithStandalone.worktreeRoot, 'vendor', 'foreign-repo');
+    mkdirSync(nestedStandalone, { recursive: true });
+    git(nestedStandalone, 'init', '-q');
+    writeFileSync(join(nestedStandalone, 'keep.txt'), 'precious\n');
+    await assert.rejects(
+      () => removeWorktree(parentWithStandalone.worktreeRoot, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400 && /nested git/i.test(e.message),
+    );
+    assert.equal(existsSync(parentWithStandalone.worktreeRoot), true);
+    assert.equal(readFileSync(join(nestedStandalone, 'keep.txt'), 'utf8'), 'precious\n');
 
     // 3. expectedBranch mismatch when deleteBranch: true -> fails closed with 409 BEFORE removing anything!
     const wtBound = await createWorktree(repo, 'boundbr00001');
@@ -685,10 +727,13 @@ describe('removeWorktree', () => {
     const ign = await inspectWorktreeIgnoredFiles(wt.worktreeRoot);
     assert.equal(ign.hasIgnoredFiles, true);
     assert.equal(ign.ignoredCount, 2);
+    assert.equal(ign.ignoredInspectionFailed, false);
 
-    // Corrupt this worktree's git index so `git status` fails -> listWorktrees MUST fail closed with `inspection_failed`!
+    // Corrupt this worktree's git index so `git status` fails -> BOTH inspectWorktreeIgnoredFiles AND listWorktrees MUST fail closed!
     const adminIndex = join(repo, '.git', 'worktrees', 'igncheck0001', 'index');
     writeFileSync(adminIndex, 'NOT_A_VALID_GIT_INDEX_HEADER');
+    const ignFailed = await inspectWorktreeIgnoredFiles(wt.worktreeRoot);
+    assert.equal(ignFailed.ignoredInspectionFailed, true);
     const listed = await listWorktrees([repo], []);
     const item = listed.find((w) => w.path === wt.worktreeRoot);
     assert.ok(item);

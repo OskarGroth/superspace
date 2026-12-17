@@ -1233,14 +1233,19 @@ describe('ReviewCoordinator persisted idempotency, recovery, and TOCTOU-safe sen
         }),
       ).rejects.toMatchObject({ status: 409, code: 'council_revision_mismatch' });
 
-      // 2) Finding #2: Mid-review drift — recordAuditorCompletion observes rev-B while codex audited rev-A.
-      //    Even if files are later reverted back to rev-A, forwardReview MUST STILL reject as `mid_review_drift`!
+      // 2) Finding #2 & Pass-2 Fix #1: Mid-review drift is WRITE-ONCE!
+      //    recordAuditorCompletion observes rev-B while codex audited rev-A. Even after reverting
+      //    files back to rev-A AND calling recordAuditorCompletion a SECOND time (simulating host
+      //    restart), the recorded mid-review drift MUST NOT be overwritten and forwardReview MUST STILL
+      //    reject as `mid_review_drift`!
       const codexAudId = partial.auditors[0]!.sessionId;
       await coord.recordAuditorCompletion(codexAudId);
       headOid = '1111111111111111111111111111111111111111';
       stateToken = 'tok-rev-A';
+      const coordAfterRestart = new ReviewCoordinator(driver, loadSource, db);
+      await coordAfterRestart.recordAuditorCompletion(codexAudId);
       await expect(
-        coord.forwardReview({
+        coordAfterRestart.forwardReview({
           auditorId: codexAudId,
           expectedTargetId: 'src',
           expectedReplyDigest: replyDigest,
@@ -1383,6 +1388,54 @@ describe('ReviewCoordinator persisted idempotency, recovery, and TOCTOU-safe sen
       expect(deliveredEvidence).toBe(truncSnap.packetText);
       expect(deliveredEvidence.length).toBe(truncSnap.packetText.length);
       expect(createHash('sha256').update(deliveredEvidence, 'utf8').digest('hex').slice(0, 16)).toBe(truncSnap.packetDigest);
+
+      // 7) Pass-2 Fix #2: Non-Git partial Council retry (both diffDigests null!) MUST reject when packetDigest changed!
+      let nonGitProposal = 'Proposal A: use AES-GCM';
+      let failAgyNonGit = true;
+      const nonGitCoord = new ReviewCoordinator(
+        {
+          ...driver,
+          start: async (opts: { backend: 'codex' | 'antigravity'; reviewOf?: string; prompt: string; clientId: string }) => {
+            if (opts.backend === 'antigravity' && failAgyNonGit) {
+              throw new DriveError(503, 'Temporary outage');
+            }
+            const audId = `aud-nongit-${opts.backend}-${++seq}`;
+            metas.set(audId, { backend: opts.backend, cwd: '/non-git', reviewOf: opts.reviewOf });
+            startedByMap.set(opts.clientId, { id: audId });
+            deliveryMap.set(`${audId}:${opts.clientId}`, 'read');
+            return audId;
+          },
+        } as unknown as Driver,
+        async () => ({
+          title: 'Non-git proposal',
+          entries: [
+            { kind: 'user', id: 'u-ng', text: 'Review design', images: 0 },
+            { kind: 'assistant', id: 'a-ng', text: nonGitProposal },
+          ],
+          changes: { git: false, files: [] },
+          isArchived: () => false,
+        }),
+        db,
+      );
+      const ngPartial = await nonGitCoord.launchCouncil({
+        sourceId: 'src',
+        targetBackends: ['codex', 'antigravity'],
+        clientId: 'council-nongit-retry',
+      });
+      expect(ngPartial.auditors).toHaveLength(1);
+      expect(ngPartial.auditors[0]?.evidenceDiffDigest).toBeUndefined();
+      expect(ngPartial.auditors[0]?.evidencePacketDigest).toBeTruthy();
+
+      // Mutate proposal B while still non-Git (null diffDigest === null diffDigest!) -> MUST reject with 409 council_revision_mismatch!
+      nonGitProposal = 'Proposal B: completely different protocol';
+      failAgyNonGit = false;
+      await expect(
+        nonGitCoord.launchCouncil({
+          sourceId: 'src',
+          targetBackends: ['codex', 'antigravity'],
+          clientId: 'council-nongit-retry',
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'council_revision_mismatch' });
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
