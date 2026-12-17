@@ -15,6 +15,7 @@ import { parseFileChipTarget } from './markdown.ts';
 import { Popover } from './Popover.tsx';
 import { ReviewForwardBar } from './ReviewForwardBar.tsx';
 import { ThreadSwitchPopover } from './ThreadSwitchPopover.tsx';
+import { preferredReadyProfile } from './state/carryTargets.ts';
 import { Collapsible, EntryView } from './Entries.tsx';
 import { GoalStrip } from './GoalStrip.tsx';
 import { DesktopSupervisionBar } from './DesktopSupervisionBar.tsx';
@@ -197,10 +198,12 @@ export function Conversation(props: {
   const handoffTo = async (target: BackendId) => {
     setHandoffBusy(true);
     setActionError(undefined);
+    const profile = preferredReadyProfile(target, allProfiles(), allCodexProfiles());
     try {
       const { id } = await post<{ id: string }>(sessionPath(props.session.id, 'handoff'), {
         backend: target,
-        clientId: handoffIdFor(target),
+        ...(profile ? { profile } : {}),
+        clientId: handoffIdFor(`${target}:${profile ?? ''}`),
       });
       select(id);
     } catch (err) {
@@ -214,10 +217,12 @@ export function Conversation(props: {
     const reqGen = ++reviewReqGen;
     setHandoffBusy(true);
     setActionError(undefined);
+    const profile = preferredReadyProfile(target, allProfiles(), allCodexProfiles());
     try {
       const { id } = await post<{ id: string }>(sessionPath(sourceId, 'review'), {
         backend: target,
-        clientId: reviewIdFor(`${sourceId}:${target}:${reviewSeq()}`),
+        ...(profile ? { profile } : {}),
+        clientId: reviewIdFor(`${sourceId}:${target}:${profile ?? ''}:${reviewSeq()}`),
       });
       if (disposed || reqGen !== reviewReqGen || props.session.id !== sourceId) return;
       setReviewSeq((n) => n + 1);

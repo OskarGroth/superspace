@@ -1,7 +1,7 @@
 // Host-owned SandboxProxy + SeatbeltMonitor coordinator with SQLite-persisted domain rules,
 // live pending approval projection (`sandbox:<id>`), and Goal verification sandbox wiring.
 
-import type { Answer, PendingRequest } from '../shared/types.ts';
+import { PERMISSION_MODES, type Answer, type PendingRequest, type PermissionMode } from '../shared/types.ts';
 import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
 import { oplog } from './oplog.ts';
@@ -79,13 +79,135 @@ export function heldRequestToPendingRequest(req: HeldDomainRequest): PendingRequ
   };
 }
 
-/** Maps a standard session `Answer` (plus optional explicit scope decision) to a `HeldDecisionScope`. */
+function isAllowHeldDecision(decision: HeldDecisionScope): boolean {
+  return (
+    decision === 'allow_once' ||
+    decision === 'allow_session' ||
+    decision === 'allow_project' ||
+    decision === 'allow_global'
+  );
+}
+
+function isDenyHeldDecision(decision: HeldDecisionScope): boolean {
+  return decision === 'deny' || decision === 'deny_always';
+}
+
+/**
+ * Strictly validates an approval request payload (fail-closed):
+ * - Requires an explicit valid `behavior` (`'allow' | 'deny'`, or `'answer'` when enabled) OR an
+ *   explicit valid `decision` (`allow_once | allow_session | allow_project | allow_global | deny | deny_always`).
+ * - Rejects missing, unknown, or contradictory (`behavior: 'deny'` + `allow_*`, or `behavior: 'allow'` + `deny*`)
+ *   combinations with HTTP 400 (`DriveError`).
+ */
+export function parseApprovalPayload(
+  rawBody: unknown,
+  opts?: { allowAnswerBehavior?: boolean },
+): { answer: Answer; explicitDecision?: HeldDecisionScope } {
+  const body = rawBody && typeof rawBody === 'object' ? (rawBody as Record<string, unknown>) : {};
+  const rawDecision = body.decision ?? body.sandboxDecision;
+  let explicitDecision: HeldDecisionScope | undefined;
+  if (rawDecision !== undefined) {
+    if (!isHeldDecisionScope(rawDecision)) {
+      throw new DriveError(
+        400,
+        'decision must be one of allow_once, allow_session, allow_project, allow_global, deny, deny_always',
+      );
+    }
+    explicitDecision = rawDecision;
+  }
+
+  const rawAnswerObj =
+    body.answer && typeof body.answer === 'object' ? (body.answer as Record<string, unknown>) : undefined;
+  const rawBehavior = rawAnswerObj?.behavior ?? body.behavior;
+
+  if (rawBehavior === undefined && !explicitDecision) {
+    throw new DriveError(400, 'Approval payload requires an explicit behavior ("allow" or "deny") or decision');
+  }
+
+  let answer: Answer;
+  if (rawBehavior !== undefined) {
+    if (rawBehavior === 'allow') {
+      if (explicitDecision && isDenyHeldDecision(explicitDecision)) {
+        throw new DriveError(400, 'Contradictory approval payload: allow behavior cannot specify a deny decision');
+      }
+      const rawMode = rawAnswerObj?.mode;
+      if (rawMode !== undefined && (typeof rawMode !== 'string' || !PERMISSION_MODES.includes(rawMode as PermissionMode))) {
+        throw new DriveError(400, 'Unknown permission mode');
+      }
+      const rawRemember = rawAnswerObj?.remember;
+      if (rawRemember !== undefined && rawRemember !== 'session' && rawRemember !== 'always') {
+        throw new DriveError(400, 'Invalid answer');
+      }
+      answer = {
+        behavior: 'allow',
+        ...(rawRemember ? { remember: rawRemember } : {}),
+        ...(rawMode ? { mode: rawMode as PermissionMode } : {}),
+      };
+    } else if (rawBehavior === 'deny') {
+      if (explicitDecision && isAllowHeldDecision(explicitDecision)) {
+        throw new DriveError(400, 'Contradictory approval payload: deny behavior cannot specify an allow decision');
+      }
+      const msgSource = rawAnswerObj?.message ?? body.reason;
+      answer = {
+        behavior: 'deny',
+        ...(typeof msgSource === 'string' ? { message: msgSource.slice(0, 2000) } : {}),
+        ...(rawAnswerObj?.cancel === true ? { cancel: true } : {}),
+      };
+    } else if (
+      opts?.allowAnswerBehavior &&
+      rawBehavior === 'answer' &&
+      rawAnswerObj?.answers &&
+      typeof rawAnswerObj.answers === 'object'
+    ) {
+      if (explicitDecision) {
+        throw new DriveError(400, 'Contradictory approval payload: answer behavior cannot specify a sandbox decision');
+      }
+      const answers: Record<string, string> = {};
+      for (const [q, v] of Object.entries(rawAnswerObj.answers as Record<string, unknown>)) {
+        if (typeof v === 'string') answers[q] = v.slice(0, 4000);
+      }
+      answer = { behavior: 'answer', answers };
+    } else {
+      throw new DriveError(400, 'Invalid approval behavior');
+    }
+  } else if (explicitDecision && isDenyHeldDecision(explicitDecision)) {
+    answer = {
+      behavior: 'deny',
+      ...(typeof body.reason === 'string' ? { message: body.reason.slice(0, 2000) } : {}),
+    };
+  } else {
+    answer = {
+      behavior: 'allow',
+      ...(explicitDecision === 'allow_session'
+        ? { remember: 'session' }
+        : explicitDecision === 'allow_project' || explicitDecision === 'allow_global'
+          ? { remember: 'always' }
+          : {}),
+    };
+  }
+
+  return { answer, ...(explicitDecision ? { explicitDecision } : {}) };
+}
+
+/** Maps a standard session `Answer` (plus optional explicit scope decision) to a `HeldDecisionScope` (fail-closed on contradictions). */
 export function mapAnswerToHeldDecision(
   answer: Answer,
   req: HeldDomainRequest,
   explicitDecision?: HeldDecisionScope,
 ): HeldDecisionScope {
-  if (explicitDecision && isHeldDecisionScope(explicitDecision)) {
+  if (explicitDecision !== undefined) {
+    if (!isHeldDecisionScope(explicitDecision)) {
+      throw new DriveError(400, `Invalid sandbox decision: ${String(explicitDecision)}`);
+    }
+    if (answer.behavior === 'deny' && isAllowHeldDecision(explicitDecision)) {
+      throw new DriveError(400, 'Contradictory approval payload: deny behavior cannot specify an allow decision');
+    }
+    if (answer.behavior === 'allow' && isDenyHeldDecision(explicitDecision)) {
+      throw new DriveError(400, 'Contradictory approval payload: allow behavior cannot specify a deny decision');
+    }
+    if (answer.behavior === 'answer') {
+      throw new DriveError(400, 'Sandbox network approvals require allow or deny behavior');
+    }
     return explicitDecision;
   }
   if (answer.behavior === 'allow') {
@@ -97,7 +219,10 @@ export function mapAnswerToHeldDecision(
     }
     return 'allow_once';
   }
-  return 'deny';
+  if (answer.behavior === 'deny') {
+    return 'deny';
+  }
+  throw new DriveError(400, 'Sandbox network approvals require allow or deny behavior');
 }
 
 export interface SandboxStatusResponse {
@@ -144,11 +269,13 @@ export class SandboxHost {
   private readonly now: () => number;
 
   private readonly recentViolations: SeatbeltViolation[] = [];
+  private readonly sessionAllowedDomains = new Map<string, Set<string>>();
   private monitor: SeatbeltMonitor | undefined;
   private monitorStartPromise: Promise<void> | undefined;
   private monitorIdleTimer: NodeJS.Timeout | undefined;
   private activeStrictRuns = 0;
   private cachedProbe: Promise<SeatbeltProbeResult> | undefined;
+  private lastProbeResult: SeatbeltProbeResult | undefined;
   private started = false;
   private closed = false;
 
@@ -248,9 +375,13 @@ export class SandboxHost {
     by: string,
   ): void {
     const canon = canonicalizeHost(host);
-    if (!canon.ok) return;
+    if (!canon.ok) {
+      throw new DriveError(400, `Cannot persist invalid sandbox host: ${canon.reason}`);
+    }
     const normalizedKey = scope === 'project' ? scopeKey.trim() : '';
-    if (scope === 'project' && !normalizedKey) return;
+    if (scope === 'project' && !normalizedKey) {
+      throw new DriveError(400, 'Cannot persist project sandbox rule without a project key');
+    }
     try {
       this.db.sql
         .prepare(
@@ -258,9 +389,26 @@ export class SandboxHost {
            VALUES (?, ?, ?, ?, ?, ?)`,
         )
         .run(scope, normalizedKey, action, canon.host, by || 'human', this.now());
-    } catch {
-      // Non-fatal persistence error; in-memory proxy rule still enforced.
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new DriveError(500, `Could not persist sandbox domain rule: ${msg}`);
     }
+  }
+
+  private rememberSessionAllowedDomain(sessionId: string, host: string): void {
+    const canon = canonicalizeHost(host);
+    if (!canon.ok) return;
+    let set = this.sessionAllowedDomains.get(sessionId);
+    if (!set) {
+      set = new Set<string>();
+      this.sessionAllowedDomains.set(sessionId, set);
+    }
+    set.add(canon.host);
+  }
+
+  /** Clears remembered `allow_session` domains when a session ends or is archived/deleted. */
+  clearSession(sessionId: string): void {
+    this.sessionAllowedDomains.delete(sessionId);
   }
 
   async startProxy(): Promise<ProxyAddress> {
@@ -276,7 +424,10 @@ export class SandboxHost {
 
   probeSeatbelt(): Promise<SeatbeltProbeResult> {
     if (!this.cachedProbe) {
-      this.cachedProbe = this.probeSeatbeltFn();
+      this.cachedProbe = this.probeSeatbeltFn().then((res) => {
+        this.lastProbeResult = res;
+        return res;
+      });
     }
     return this.cachedProbe;
   }
@@ -352,7 +503,7 @@ export class SandboxHost {
     return this.proxy.listHeldRequests(sessionId).map(heldRequestToPendingRequest);
   }
 
-  /** Resolves a held-domain request by id and persists project/global/deny_always rules to SQLite. */
+  /** Resolves a held-domain request by id and persists project/global/deny_always rules to SQLite (fail-closed on DB errors). */
   resolveHeld(id: string, decision: HeldDecisionScope, by: string, reason?: string): boolean {
     if (!isHeldDecisionScope(decision)) {
       throw new DriveError(400, `Invalid sandbox decision: ${String(decision)}`);
@@ -360,16 +511,28 @@ export class SandboxHost {
     const existing = this.proxy.getHeldRequest(id);
     if (!existing) return false;
 
-    const resolved = this.proxy.resolveHeldRequest(id, reason ? { decision, reason } : decision);
-    if (!resolved) return false;
-
+    // Persist durable rules to SQLite BEFORE resolving/mutating in-memory proxy state so read-only
+    // or failed DB writes never return { ok: true } or silently diverge from persisted policy.
     if (decision === 'allow_project' && existing.projectKey) {
       this.persistDomainRule('project', existing.projectKey, 'allow', existing.host, by);
     } else if (decision === 'allow_global') {
       this.persistDomainRule('global', '', 'allow', existing.host, by);
     } else if (decision === 'deny_always') {
-      this.proxy.addGlobalDeniedDomain(existing.host);
       this.persistDomainRule('global', '', 'deny', existing.host, by);
+    }
+
+    const resolved = this.proxy.resolveHeldRequest(id, reason ? { decision, reason } : decision);
+    if (!resolved) return false;
+
+    if (decision === 'allow_session' || (decision === 'allow_project' && !existing.projectKey)) {
+      this.rememberSessionAllowedDomain(existing.sessionId, existing.host);
+    } else if (decision === 'deny_always') {
+      // Also reject all other sessions' outstanding held requests for this domain immediately
+      // and purge any prior session-scoped allow for it.
+      for (const set of this.sessionAllowedDomains.values()) {
+        set.delete(existing.host);
+      }
+      this.proxy.addGlobalDeniedDomain(existing.host);
     }
     return true;
   }
@@ -413,20 +576,24 @@ export class SandboxHost {
       monitorRunning: Boolean(this.monitor?.isRunning()),
       heldRequests: this.proxy.listHeldRequests(),
       recentViolations: [...this.recentViolations],
-      capabilities: getHarnessSandboxCapabilityMatrix(),
+      capabilities: getHarnessSandboxCapabilityMatrix(
+        this.lastProbeResult ? { macOsSeatbeltProbe: this.lastProbeResult } : undefined,
+      ),
     };
   }
 
-  /** Builds per-check sandbox options for `runHostGoalCheckCommand`. */
+  /** Builds per-check sandbox options for `runHostGoalCheckCommand`, preserving `allow_session` domains across checks in the same session. */
   goalCheckSandboxOptions(
     sessionId: string,
     cwd: string,
     extra?: { allowPrivateAddresses?: boolean; holdTimeoutMs?: number },
   ) {
+    const allowedDomains = [...(this.sessionAllowedDomains.get(sessionId) ?? [])];
     return {
       proxy: this.proxy,
       sessionId,
       projectKey: resolveProjectKey(cwd),
+      allowedDomains,
       probeSeatbelt: () => this.probeSeatbelt(),
       onStrictSandboxStart: () => this.beginStrictSandboxRun(),
       onStrictSandboxEnd: () => this.endStrictSandboxRun(),

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,8 @@ import { afterEach, describe, it } from 'vitest';
 import { Db } from '../server/db.ts';
 import { deriveFlow } from '../server/flow.ts';
 import { runHostGoalCheckCommand } from '../server/goals.ts';
-import { SandboxHost } from '../server/sandboxHost.ts';
+import { DriveError } from '../server/driver.ts';
+import { mapAnswerToHeldDecision, parseApprovalPayload, SandboxHost } from '../server/sandboxHost.ts';
 import {
   buildProxyEnv,
   canonicalizeHost,
@@ -1686,8 +1687,267 @@ describe('SandboxHost + Goal verification check live proxy/approval wiring and e
       },
     });
     assert.equal(res.passed, true, `expected exit-71 fallback check to pass, got: ${res.outputTail}`);
+    assert.equal(res.strictSandboxEnforced, false);
     assert.ok(res.outputTail.includes('FALLBACK_OK'));
     assert.equal(strictStarted, false, 'strict Seatbelt should be skipped on nested exit-71 fallback');
     assert.equal(host.proxy.unregisterSession('sess-exit71'), false, 'proxy session must still unregister in finally');
+
+    // Capability matrix reflects live nested-Seatbelt exit-71 probe truthfully!
+    const status = host.status();
+    const goalCap = status.capabilities.find((c) => c.harness === 'goal_check')!;
+    assert.equal(goalCap.currentlyEnforcedStrictSeatbelt, false);
+    assert.ok(goalCap.filesystemSummary.includes('71'));
+  });
+
+  it('fails closed on incomplete, unknown, or contradictory approval payloads (P1-1)', () => {
+    const sampleReq: HeldDomainRequest = {
+      id: 'h-1',
+      sessionId: 's-1',
+      host: 'example.com',
+      port: 443,
+      protocol: 'http-connect',
+      createdAt: Date.now(),
+    };
+
+    for (const badPayload of [
+      {},
+      { requestId: 'sandbox:h-1' },
+      { behavior: 'maybe' },
+      { decision: 'allow_forever' },
+      { behavior: 'deny', decision: 'allow_once' },
+      { answer: { behavior: 'deny' }, decision: 'allow_global' },
+      { behavior: 'allow', decision: 'deny_always' },
+      { answer: { behavior: 'allow' }, decision: 'deny' },
+    ]) {
+      assert.throws(
+        () => parseApprovalPayload(badPayload),
+        (err: unknown) => err instanceof DriveError && err.status === 400,
+        `expected 400 DriveError for ${JSON.stringify(badPayload)}`,
+      );
+    }
+
+    assert.throws(
+      () => mapAnswerToHeldDecision({ behavior: 'deny' }, sampleReq, 'allow_once'),
+      (err: unknown) => err instanceof DriveError && err.status === 400,
+    );
+    assert.throws(
+      () => mapAnswerToHeldDecision({ behavior: 'allow' }, sampleReq, 'deny_always'),
+      (err: unknown) => err instanceof DriveError && err.status === 400,
+    );
+
+    const parsedAllow = parseApprovalPayload({ decision: 'allow_project' });
+    assert.equal(parsedAllow.answer.behavior, 'allow');
+    assert.equal(parsedAllow.explicitDecision, 'allow_project');
+    assert.equal(mapAnswerToHeldDecision(parsedAllow.answer, sampleReq, parsedAllow.explicitDecision), 'allow_project');
+  });
+
+  it('fails closed on unexpected non-nested macOS Seatbelt failure without spawning bare /bin/sh (P1-2)', async () => {
+    if (process.platform !== 'darwin') return;
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ss-sbx-failclosed-'));
+    cleanups.push(async () => rmSync(tmpDir, { recursive: true, force: true }));
+    const db = Db.in(tmpDir);
+    cleanups.push(async () => db.close());
+
+    const host = new SandboxHost({
+      db,
+      enableSeatbeltMonitor: false,
+      probeSeatbelt: async () => ({ supported: false, nestedConflict: false, exitCode: 1, error: 'seatbelt broken' }),
+    });
+    await host.startProxy();
+    cleanups.push(() => host.stop());
+
+    const marker = join(tmpDir, 'must-not-exist.txt');
+    const res = await runHostGoalCheckCommand({
+      command: `echo pwned > ${JSON.stringify(marker)}`,
+      cwd: tmpDir,
+      sandbox: host.goalCheckSandboxOptions('sess-failclosed', tmpDir),
+    });
+    assert.equal(res.passed, false);
+    assert.equal(res.strictSandboxEnforced, false);
+    assert.ok(res.outputTail.includes('Refusing unguarded verification check'));
+    assert.equal(existsSync(marker), false, 'command must NEVER execute unguarded when macOS Seatbelt fails unexpectedly');
+    assert.equal(host.proxy.unregisterSession('sess-failclosed'), false);
+  });
+
+  it('re-checks abort after async setup and prevents proxy registration leaks when setup throws (P1-3 & P2-7)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ss-sbx-abort-'));
+    cleanups.push(async () => rmSync(tmpDir, { recursive: true, force: true }));
+    const db = Db.in(tmpDir);
+    cleanups.push(async () => db.close());
+
+    const host = new SandboxHost({
+      db,
+      enableSeatbeltMonitor: false,
+      probeSeatbelt: async () => ({ supported: true, nestedConflict: false, exitCode: 0 }),
+    });
+    await host.startProxy();
+    cleanups.push(() => host.stop());
+
+    // 1. Abort firing during async onStrictSandboxStart MUST prevent spawn and unregister proxy!
+    const ac = new AbortController();
+    const marker = join(tmpDir, 'aborted-marker.txt');
+    const baseOpts = host.goalCheckSandboxOptions('sess-abort-setup', tmpDir);
+    const abortRes = await runHostGoalCheckCommand({
+      command: `echo ran > ${JSON.stringify(marker)}`,
+      cwd: tmpDir,
+      signal: ac.signal,
+      sandbox: {
+        ...baseOpts,
+        onStrictSandboxStart: async () => {
+          ac.abort();
+        },
+      },
+    });
+    assert.equal(abortRes.passed, false);
+    assert.ok(abortRes.outputTail.includes('cancelled'));
+    assert.equal(existsSync(marker), false, 'aborted command must not spawn after async setup');
+    assert.equal(host.proxy.unregisterSession('sess-abort-setup'), false, 'proxy session must be unregistered in finally');
+
+    // 2. Setup exception in onStrictSandboxStart MUST NOT leak proxy session registration!
+    const leakOpts = host.goalCheckSandboxOptions('sess-setup-throw', tmpDir);
+    await assert.rejects(
+      () =>
+        runHostGoalCheckCommand({
+          command: 'echo hi',
+          cwd: tmpDir,
+          sandbox: {
+            ...leakOpts,
+            onStrictSandboxStart: async () => {
+              throw new Error('monitor boom');
+            },
+          },
+        }),
+      /monitor boom/,
+    );
+    assert.equal(host.proxy.unregisterSession('sess-setup-throw'), false, 'proxy session must be unregistered even when setup throws');
+  });
+
+  it('immediately rejects all other sessions outstanding holds on deny_always and propagates SQLite write failures (P1-4 & P2-5)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ss-sbx-cross-deny-'));
+    cleanups.push(async () => rmSync(tmpDir, { recursive: true, force: true }));
+    const db = Db.in(tmpDir);
+    cleanups.push(async () => db.close());
+
+    const echo = await startLocalEchoServer();
+    cleanups.push(() => new Promise((r) => echo.server.close(() => r())));
+
+    const host = new SandboxHost({
+      db,
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      enableSeatbeltMonitor: false,
+    });
+    const addr = await host.startProxy();
+    cleanups.push(() => host.stop());
+
+    host.proxy.registerSession({
+      sessionId: 'sess-a',
+      token: 'tok-a',
+      allowedDomains: [],
+      holdMode: 'hold',
+      allowPrivateAddresses: true,
+      holdTimeoutMs: 10_000,
+    });
+    host.proxy.registerSession({
+      sessionId: 'sess-b',
+      token: 'tok-b',
+      allowedDomains: [],
+      holdMode: 'hold',
+      allowPrivateAddresses: true,
+      holdTimeoutMs: 10_000,
+    });
+
+    const dialA = sendHttpConnect(addr.port, `shared-bad.test:${echo.port}`, basicAuthHeader('sess-a', 'tok-a'));
+    const dialB = sendHttpConnect(addr.port, `shared-bad.test:${echo.port}`, basicAuthHeader('sess-b', 'tok-b'));
+
+    const heldA = await waitFor(() => host.proxy.listHeldRequests('sess-a')[0]);
+    const heldB = await waitFor(() => host.proxy.listHeldRequests('sess-b')[0]);
+    assert.ok(heldA && heldB);
+
+    // P1-4: Resolving sess-a as deny_always MUST immediately reject sess-b's outstanding hold too!
+    assert.equal(host.resolveHeld(heldA.id, 'deny_always', 'oskar'), true);
+    const [resA, resB] = await Promise.all([dialA, dialB]);
+    assert.ok(resA.statusLine.startsWith('HTTP/1.1 403'));
+    assert.ok(resB.statusLine.startsWith('HTTP/1.1 403'));
+    resA.socket.destroy();
+    resB.socket.destroy();
+    assert.equal(host.proxy.listHeldRequests().length, 0);
+
+    // P2-5: SQLite write failure MUST throw HTTP 500 DriveError and leave hold unresolved (not silently succeed)!
+    db.sql.exec(
+      "CREATE TRIGGER fail_sandbox_rules_insert BEFORE INSERT ON sandbox_domain_rules BEGIN SELECT RAISE(ABORT, 'readonly db'); END;",
+    );
+    const dialC = sendHttpConnect(addr.port, `persist-fail.test:${echo.port}`, basicAuthHeader('sess-a', 'tok-a'));
+    const heldC = await waitFor(() => host.proxy.listHeldRequests('sess-a').find((r) => r.host === 'persist-fail.test'));
+    assert.throws(
+      () => host.resolveHeld(heldC.id, 'allow_global', 'oskar'),
+      (err: unknown) => err instanceof DriveError && err.status === 500,
+    );
+    // Hold is still pending after failed persistence; clean it up with non-persisted deny.
+    assert.equal(host.proxy.getHeldRequest(heldC.id)?.id, heldC.id);
+    assert.equal(host.resolveHeld(heldC.id, 'deny', 'oskar'), true);
+    (await dialC).socket.destroy();
+  });
+
+  it('persists allow_session domains across multiple verification checks in the same session until cleared (P2-6)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ss-sbx-sess-allow-'));
+    cleanups.push(async () => rmSync(tmpDir, { recursive: true, force: true }));
+    const db = Db.in(tmpDir);
+    cleanups.push(async () => db.close());
+
+    const httpTarget = await startLocalHttpServer();
+    cleanups.push(() => new Promise((r) => httpTarget.server.close(() => r())));
+
+    const host = new SandboxHost({
+      db,
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      enableSeatbeltMonitor: false,
+      probeSeatbelt: async () => ({ supported: false, nestedConflict: true, exitCode: 71 }),
+    });
+    await host.startProxy();
+    cleanups.push(() => host.stop());
+
+    const checkFile = join(tmpDir, 'sess-check.cjs');
+    writeFileSync(
+      checkFile,
+      [
+        "const http = require('node:http');",
+        'const u = new URL(process.env.HTTP_PROXY);',
+        "const auth = 'Basic ' + Buffer.from(decodeURIComponent(u.username) + ':' + decodeURIComponent(u.password)).toString('base64');",
+        `const req = http.request({ host: u.hostname, port: Number(u.port), method: 'GET', path: 'http://session-scoped.test:${httpTarget.port}/ok', headers: { 'Proxy-Authorization': auth } }, (res) => { res.resume(); res.on('end', () => process.exit(res.statusCode === 200 ? 0 : 2)); });`,
+        "req.on('error', () => process.exit(3));",
+        'req.end();',
+      ].join('\n'),
+    );
+    const cmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(checkFile)}`;
+
+    // Run 1: holds and user approves with allow_session
+    const run1 = runHostGoalCheckCommand({
+      command: cmd,
+      cwd: tmpDir,
+      sandbox: host.goalCheckSandboxOptions('sess-multi', tmpDir, { allowPrivateAddresses: true, holdTimeoutMs: 5_000 }),
+    });
+    const held1 = await waitFor(() => host.proxy.listHeldRequests('sess-multi')[0]);
+    assert.equal(host.resolveHeld(held1.id, 'allow_session', 'oskar'), true);
+    assert.equal((await run1).passed, true);
+
+    // Run 2 under the SAME sessionId: MUST pass immediately WITHOUT holding again!
+    const run2 = await runHostGoalCheckCommand({
+      command: cmd,
+      cwd: tmpDir,
+      sandbox: host.goalCheckSandboxOptions('sess-multi', tmpDir, { allowPrivateAddresses: true, holdTimeoutMs: 5_000 }),
+    });
+    assert.equal(run2.passed, true);
+    assert.equal(host.proxy.listHeldRequests().length, 0);
+
+    // After session ends (`clearSession`), Run 3 holds again cleanly!
+    host.clearSession('sess-multi');
+    const run3 = runHostGoalCheckCommand({
+      command: cmd,
+      cwd: tmpDir,
+      sandbox: host.goalCheckSandboxOptions('sess-multi', tmpDir, { allowPrivateAddresses: true, holdTimeoutMs: 5_000 }),
+    });
+    const held3 = await waitFor(() => host.proxy.listHeldRequests('sess-multi')[0]);
+    assert.equal(host.resolveHeld(held3.id, 'deny', 'oskar'), true);
+    assert.equal((await run3).passed, false);
   });
 });

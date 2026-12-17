@@ -338,27 +338,40 @@ export interface HarnessSandboxCapability {
 /**
  * Truthful, empirically verified capability matrix describing live wired enforcement
  * across all Superspace execution harnesses without overclaiming.
+ * When a live `macOsSeatbeltProbe` result is provided, reflects actual runtime Seatbelt
+ * enforcement honestly (marking `currentlyEnforcedStrictSeatbelt: false` if nested exit 71
+ * or unsupported on the current host).
  */
-export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapability[] {
+export function getHarnessSandboxCapabilityMatrix(opts?: {
+  macOsSeatbeltProbe?: SeatbeltProbeResult;
+}): readonly HarnessSandboxCapability[] {
+  const probe = opts?.macOsSeatbeltProbe;
+  const goalCheckStrictEnforced = probe ? probe.supported : process.platform === 'darwin';
+  const goalCheckFsSummary =
+    probe && probe.nestedConflict
+      ? 'Degraded (nested-Seatbelt exit 71 detected on current host): host Goal verification checks cannot nest sandbox-exec and fall back to non-nested execution (`strictSandboxEnforced: false`) while still routing through SandboxProxy.'
+      : probe && !probe.supported
+        ? `Unavailable on current host (${probe.error ?? 'Seatbelt probe failed'}): macOS Goal verification checks fail closed rather than running unguarded.`
+        : 'Live wired on macOS: host Goal verification checks execute inside buildStrictSeatbeltProfile (deny-default, workspace/temp write confinement, mandatory .git/hooks/.git/config/credential write-deny & move-blocking). Fails closed on unexpected macOS Seatbelt errors; degrades cleanly (`strictSandboxEnforced: false`) only when already inside an outer Seatbelt sandbox (exit 71).';
+
   return [
     {
       harness: 'goal_check',
       label: 'Host Goal Verification Checks',
       runnerModule: 'server/goals.ts',
       filesystemConfinement: 'strict_seatbelt_ready',
-      filesystemSummary:
-        'Live wired: host Goal verification checks execute inside buildStrictSeatbeltProfile (deny-default, workspace/temp write confinement, mandatory .git/hooks/.git/config/credential write-deny & move-blocking), falling back cleanly to non-nested execution if probeMacOsSeatbelt() hits nested-Seatbelt exit code 71.',
+      filesystemSummary: goalCheckFsSummary,
       networkEgressConfinement: 'proxy_enforced_ready',
       networkSummary:
-        'Live wired: pure host-owned verification commands run with kernel-enforced strict loopback lock to host SandboxProxy (zero direct external TCP/UDP/DNS egress) and ephemeral per-check credentials.',
+        'Live wired: pure host-owned verification commands run with kernel-enforced strict loopback lock to host SandboxProxy on macOS (zero direct external TCP/UDP/DNS egress) and ephemeral per-check credentials; in nested exit-71 environments, proxy env routing still applies without nested kernel lock.',
       nestedSeatbeltRisk: 'none',
       nestedSeatbeltNote:
-        'No inner CLI sandbox-exec; empirically verified on live macOS with zero nested-Seatbelt exit code 71.',
+        'No inner CLI sandbox-exec; empirically verified on live macOS. If the Superspace host itself runs inside an outer Seatbelt sandbox (exit 71), checks explicitly report degraded non-strict execution (`strictSandboxEnforced: false`); non-nested macOS Seatbelt failures fail closed.',
       approvalOwnership: 'host_explicit',
       approvalSummary:
         'Live wired: only human-authored verification commands execute; unlisted outbound domains are held by SandboxProxy and surfaced as host Decide approval cards (sandbox:<id>) across Web, Mac, and iPhone.',
       providerApiExclusions: [],
-      currentlyEnforcedStrictSeatbelt: true,
+      currentlyEnforcedStrictSeatbelt: goalCheckStrictEnforced,
       currentlyWiredToEgressProxy: true,
     },
     {

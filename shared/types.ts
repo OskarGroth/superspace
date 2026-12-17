@@ -1432,6 +1432,8 @@ export interface GoalCheckRecord {
   diffDigest: string;
   outputTail: string;
   ranAt: number;
+  /** True when macOS strict deny-default Seatbelt + proxy lock enforced this check; false on nested exit-71 degradation or failure. */
+  strictSandboxEnforced?: boolean;
 }
 
 export interface GoalAuditRecord {

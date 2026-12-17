@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_KINDS, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkItem, type WorkKind, type WorkStatus } from '../shared/types.ts';
 import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
-import { isHeldDecisionScope, parseSandboxRequestId, SandboxHost } from './sandboxHost.ts';
+import { isHeldDecisionScope, parseApprovalPayload, parseSandboxRequestId, SandboxHost } from './sandboxHost.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
 import { Driver, DriveError, type DrivenMeta } from './driver.ts';
@@ -2490,28 +2490,12 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const requestId = typeof body?.requestId === 'string' ? body.requestId.trim() : '';
     const sessionId = typeof body?.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
     if (!requestId) throw new DriveError(400, 'Missing requestId');
-    const explicitDecision = isHeldDecisionScope(body?.decision) ? body.decision : undefined;
-    const rawBehavior = body?.answer?.behavior ?? body?.behavior;
-    const answer: Answer =
-      rawBehavior === 'deny' || explicitDecision === 'deny' || explicitDecision === 'deny_always'
-        ? {
-            behavior: 'deny',
-            message: typeof (body?.answer?.message ?? body?.reason) === 'string'
-              ? String(body?.answer?.message ?? body?.reason).slice(0, 2000)
-              : undefined,
-          }
-        : {
-            behavior: 'allow',
-            remember:
-              body?.answer?.remember === 'session' || body?.answer?.remember === 'always'
-                ? body.answer.remember
-                : undefined,
-          };
+    const { answer, explicitDecision } = parseApprovalPayload(body);
+    const expectedRevision =
+      typeof body?.expectedRevision === 'string' && body.expectedRevision.trim()
+        ? body.expectedRevision.trim()
+        : undefined;
     if (parseSandboxRequestId(requestId)) {
-      const expectedRevision =
-        typeof body?.expectedRevision === 'string' && body.expectedRevision.trim()
-          ? body.expectedRevision.trim()
-          : undefined;
       const result = sandboxHost.resolveFromSessionAnswer(sessionId, requestId, answer, by, {
         expectedRevision,
         explicitDecision,
@@ -2519,10 +2503,6 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       return json(res, { ...result, confirmed: true });
     }
     if (!sessionId || !SESSION_ID.test(sessionId)) throw new DriveError(400, 'Missing valid sessionId');
-    const expectedRevision =
-      typeof body?.expectedRevision === 'string' && body.expectedRevision.trim()
-        ? body.expectedRevision.trim()
-        : undefined;
     const outcome = await driver.answer(sessionId, requestId, answer, by, { expectedRevision });
     desktopApprovalCrops.delete(requestId);
     return json(res, { ok: true, confirmed: outcome.confirmed }, outcome.confirmed ? 200 : 202);
@@ -4163,6 +4143,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     await archive.set(id, body.archived, by);
     if (body.archived) {
       simGrants.revokeForSession(id);
+      sandboxHost.clearSession(id);
       desktopGrants.revokeSession(id);
       desktopApprovalCrops.clearSession(id);
       driver.cancelHostApprovals(id, 'session_archived');
@@ -4188,6 +4169,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     swiftuiHostPreviews.stopSession(id);
     simGrants.revokeForSession(id);
     desktopGrants.revokeSession(id);
+    sandboxHost.clearSession(id);
     desktopAgent.clearSession(id);
     desktopApprovalCrops.clearSession(id);
     driver.cancelHostApprovals(id, 'session_deleted');
@@ -4251,6 +4233,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     simGrants.revokeForSession(id);
     desktopGrants.revokeSession(id);
     desktopApprovalCrops.clearSession(id);
+    sandboxHost.clearSession(id);
     driver.cancelHostApprovals(id, 'session_stopped');
     await driver.stop(id, by);
     return json(res, { ok: true });
@@ -4362,23 +4345,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
   if (parts[3] === 'approve' && parts.length === 4) {
     const requestId = typeof body?.requestId === 'string' ? body.requestId.trim() : '';
     if (!requestId) throw new DriveError(400, 'Missing requestId');
-    const explicitDecision = isHeldDecisionScope(body?.decision) ? body.decision : undefined;
-    const a = body?.answer;
-    const rawBehavior = a?.behavior ?? body?.behavior;
-    let answer: Answer;
-    if (rawBehavior === 'deny' || explicitDecision === 'deny' || explicitDecision === 'deny_always') {
-      answer = {
-        behavior: 'deny',
-        message: typeof (a?.message ?? body?.reason) === 'string' ? String(a?.message ?? body?.reason).slice(0, 2000) : undefined,
-        ...(a?.cancel === true ? { cancel: true } : {}),
-      };
-    } else if (rawBehavior === 'allow' || explicitDecision) {
-      if (a?.mode !== undefined && !PERMISSION_MODES.includes(a.mode)) throw new DriveError(400, 'Unknown permission mode');
-      if (a?.remember !== undefined && a.remember !== 'session' && a.remember !== 'always') throw new DriveError(400, 'Invalid answer');
-      answer = { behavior: 'allow', remember: a?.remember, mode: a?.mode };
-    } else {
-      throw new DriveError(400, 'Invalid approval payload');
-    }
+    const { answer, explicitDecision } = parseApprovalPayload(body);
     const expectedRevision = typeof body?.expectedRevision === 'string' && body.expectedRevision.trim() ? body.expectedRevision.trim() : undefined;
     if (parseSandboxRequestId(requestId)) {
       const result = sandboxHost.resolveFromSessionAnswer(id, requestId, answer, by, {
@@ -4392,19 +4359,6 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     return json(res, { ok: true, confirmed: outcome.confirmed }, outcome.confirmed ? 200 : 202);
   }
   if (parts[3] === 'requests' && parts.length === 5) {
-    const a = body.answer;
-    let answer: Answer;
-    if (a?.behavior === 'allow') {
-      if (a.mode !== undefined && !PERMISSION_MODES.includes(a.mode)) throw new DriveError(400, 'Unknown permission mode');
-      if (a.remember !== undefined && a.remember !== 'session' && a.remember !== 'always') throw new DriveError(400, 'Invalid answer');
-      answer = { behavior: 'allow', remember: a.remember, mode: a.mode };
-    }
-    else if (a?.behavior === 'deny') answer = { behavior: 'deny', message: typeof a.message === 'string' ? a.message.slice(0, 2000) : undefined, ...(a.cancel === true ? { cancel: true } : {}) };
-    else if (a?.behavior === 'answer' && a.answers && typeof a.answers === 'object') {
-      const answers: Record<string, string> = {};
-      for (const [q, v] of Object.entries(a.answers)) if (typeof v === 'string') answers[q] = v.slice(0, 4000);
-      answer = { behavior: 'answer', answers };
-    } else throw new DriveError(400, 'Invalid answer');
     let requestId: string;
     try {
       requestId = decodeURIComponent(parts[4] ?? '');
@@ -4412,9 +4366,10 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       throw new DriveError(400, 'Invalid request id');
     }
     if (!requestId) throw new DriveError(400, 'Invalid request id');
+    const isSandboxReq = Boolean(parseSandboxRequestId(requestId));
+    const { answer, explicitDecision } = parseApprovalPayload(body, { allowAnswerBehavior: !isSandboxReq });
     const expectedRevision = typeof body.expectedRevision === 'string' && body.expectedRevision.trim() ? body.expectedRevision.trim() : undefined;
-    if (parseSandboxRequestId(requestId)) {
-      const explicitDecision = isHeldDecisionScope(body?.decision) ? body.decision : undefined;
+    if (isSandboxReq) {
       const result = sandboxHost.resolveFromSessionAnswer(id, requestId, answer, by, {
         expectedRevision,
         explicitDecision,

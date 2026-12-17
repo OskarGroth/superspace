@@ -16,7 +16,7 @@ import { checkAgyAuth, readAgyUsage } from '../server/acp.ts';
 import { initialState, publicState, reduce } from '../server/streamState.ts';
 import { CODEX_RATE_LIMITS_META, codexInitialState, codexReduce } from '../server/codexState.ts';
 import { formatResetIn, mostUrgentQuota, primaryQuotaPace, quotaProviderName, selectEffectiveQuota } from '../web/src/state/quota.ts';
-import { rankCarryTargets, supportsNamedProfiles } from '../web/src/state/carryTargets.ts';
+import { preferredReadyProfile, rankCarryTargets, supportsNamedProfiles } from '../web/src/state/carryTargets.ts';
 
 const tmpRoot = mkdtempSync(join(tmpdir(), 'ss-quota-'));
 afterAll(() => rmSync(tmpRoot, { recursive: true, force: true }));
@@ -628,5 +628,30 @@ describe('ToS-safety static guardrails', () => {
     expect(ranked[0]?.backend).toBe('codex');
     expect(ranked[0]?.profileName).toBe('main');
     expect(ranked[0]?.headroomText).toBe('80% left');
+
+    // P2-10: Secondary-only signed-in Codex profile resolves explicitly instead of targeting logged-out main!
+    expect(
+      preferredReadyProfile(
+        'codex',
+        [{ name: 'main', ready: true }],
+        [
+          { name: 'main', ready: false, reason: 'Not logged in' },
+          { name: 'work', ready: true },
+        ],
+      ),
+    ).toBe('work');
+    expect(
+      preferredReadyProfile(
+        'codex',
+        [{ name: 'main', ready: true }],
+        [
+          { name: 'main', ready: true },
+          { name: 'work', ready: true },
+        ],
+      ),
+    ).toBeUndefined();
+    expect(
+      preferredReadyProfile('antigravity', [{ name: 'main', ready: false }], [{ name: 'work', ready: true }]),
+    ).toBeUndefined();
   });
 });

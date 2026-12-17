@@ -61,6 +61,24 @@ export function supportsNamedProfiles(backend: BackendId): boolean {
   return backend === 'claude' || backend === 'codex';
 }
 
+/**
+ * Resolves the preferred signed-in profile for launching a handoff or second-opinion on `backend`:
+ * prefers `main` (`undefined`) when signed in, otherwise returns the first signed-in named profile
+ * (e.g. `'work'`) so secondary-only Claude or Codex setups never target a logged-out `main` profile.
+ */
+export function preferredReadyProfile(
+  backend: BackendId,
+  claudeProfiles: readonly ProfileOption[],
+  codexProfiles: readonly ProfileOption[] = [],
+): string | undefined {
+  if (!supportsNamedProfiles(backend)) return undefined;
+  const list = backend === 'codex' ? codexProfiles : claudeProfiles;
+  if (!list.length) return undefined;
+  if (list.some((p) => p.name === MAIN_PROFILE && p.ready)) return undefined;
+  const readyNamed = list.find((p) => p.ready && p.name !== MAIN_PROFILE);
+  return readyNamed?.name;
+}
+
 function tierOf(ready: boolean, q: ProviderQuota | undefined): CarryTier {
   if (!ready) return 4;
   if (!q || q.status === 'unknown') return 1;

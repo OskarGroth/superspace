@@ -202,58 +202,40 @@ export async function runHostGoalCheckCommand(input: {
   let seatbelt: string | undefined;
   let registeredProxySessionId: string | undefined;
   let strictSandboxStarted = false;
+  let strictSandboxEnforced: boolean | undefined;
+
+  const cancelledRecord = (): GoalCheckRecord => {
+    const cancelAt = nowFn();
+    return {
+      command: input.command,
+      exitCode: null,
+      passed: false,
+      timedOut: false,
+      durationMs: Math.max(0, cancelAt - startedAt),
+      diffDigest: preDigest,
+      outputTail: 'Verification check cancelled before launch.',
+      ranAt: cancelAt,
+      ...(strictSandboxEnforced !== undefined ? { strictSandboxEnforced } : {}),
+    };
+  };
+
+  const timedOutBeforeLaunchRecord = (): GoalCheckRecord => {
+    const t = nowFn();
+    return {
+      command: input.command,
+      exitCode: null,
+      passed: false,
+      timedOut: true,
+      durationMs: Math.max(0, t - startedAt),
+      diffDigest: preDigest,
+      outputTail: 'Verification check timed out before launch.',
+      ranAt: t,
+      ...(strictSandboxEnforced !== undefined ? { strictSandboxEnforced } : {}),
+    };
+  };
 
   const sbx = input.sandbox;
   const proxyAddr = sbx?.proxy.address();
-  if (sbx && proxyAddr) {
-    const cmdId = sbx.cmdId ?? `chk-${randomBytes(4).toString('hex')}`;
-    const token = randomBytes(24).toString('hex');
-    const probe =
-      process.platform === 'darwin' && existsSync('/usr/bin/sandbox-exec')
-        ? await (sbx.probeSeatbelt ? sbx.probeSeatbelt() : defaultSeatbeltProbe())
-        : { supported: false, nestedConflict: false };
-
-    sbx.proxy.registerSession({
-      sessionId: sbx.sessionId,
-      token,
-      ...(sbx.projectKey ? { projectKey: sbx.projectKey } : {}),
-      allowedDomains: sbx.allowedDomains ?? [],
-      ...(sbx.deniedDomains ? { deniedDomains: sbx.deniedDomains } : {}),
-      holdMode: 'hold',
-      ...(sbx.allowPrivateAddresses ? { allowPrivateAddresses: true } : {}),
-      ...(sbx.holdTimeoutMs !== undefined ? { holdTimeoutMs: sbx.holdTimeoutMs } : {}),
-    });
-    registeredProxySessionId = sbx.sessionId;
-    Object.assign(env, buildProxyEnv(proxyAddr, { sessionId: sbx.sessionId, token, cmdId }));
-
-    if (probe.supported) {
-      seatbelt = buildStrictSeatbeltProfile({
-        sessionId: sbx.sessionId,
-        cmdId,
-        allowedWriteRoots: [input.cwd],
-        deniedReadWriteRoots: input.guardedPaths,
-        protectedFiles: input.guardedFiles,
-        proxyPort: proxyAddr.port,
-        workspaceRoot: input.cwd,
-      });
-      await sbx.onStrictSandboxStart?.();
-      strictSandboxStarted = true;
-    } else if (probe.nestedConflict) {
-      oplog('goal-check-seatbelt-fallback', {
-        sessionId: sbx.sessionId,
-        reason: 'nested-seatbelt-exit-71',
-      });
-    }
-  } else if (
-    process.platform === 'darwin' &&
-    existsSync('/usr/bin/sandbox-exec') &&
-    ((input.guardedPaths?.length ?? 0) > 0 || (input.guardedFiles?.length ?? 0) > 0)
-  ) {
-    seatbelt = acpSeatbeltProfile(input.guardedPaths, input.guardedFiles);
-  }
-
-  const spawnBin = seatbelt ? '/usr/bin/sandbox-exec' : '/bin/sh';
-  const spawnArgs = seatbelt ? ['-p', seatbelt, '/bin/sh', '-lc', input.command] : ['-lc', input.command];
 
   let tail = '';
   const appendOutput = (chunk: Buffer | string) => {
@@ -270,6 +252,98 @@ export async function runHostGoalCheckCommand(input: {
   let aborted = false;
 
   try {
+    if (sbx && proxyAddr) {
+      const cmdId = sbx.cmdId ?? `chk-${randomBytes(4).toString('hex')}`;
+      const token = randomBytes(24).toString('hex');
+      const isDarwin = process.platform === 'darwin';
+      const hasSandboxExec = isDarwin && existsSync('/usr/bin/sandbox-exec');
+      const probe: SeatbeltProbeResult = isDarwin
+        ? hasSandboxExec
+          ? await (sbx.probeSeatbelt ? sbx.probeSeatbelt() : defaultSeatbeltProbe())
+          : { supported: false, nestedConflict: false, error: '/usr/bin/sandbox-exec not found' }
+        : { supported: false, nestedConflict: false, error: 'not macOS' };
+
+      if (input.signal?.aborted) return cancelledRecord();
+      if (nowFn() - startedAt >= timeoutMs) return timedOutBeforeLaunchRecord();
+      input.assertBeforeSpawn?.();
+
+      // Fail closed on macOS when Seatbelt is unexpectedly unavailable for a non-nested reason!
+      // Only an explicit nested-Seatbelt exit code 71 (outer Seatbelt already active) degrades cleanly.
+      if (isDarwin && !probe.supported && !probe.nestedConflict) {
+        strictSandboxEnforced = false;
+        const failAt = nowFn();
+        oplog('goal-check-seatbelt-refused', {
+          sessionId: sbx.sessionId,
+          exitCode: probe.exitCode ?? null,
+          error: probe.error ?? 'macOS Seatbelt probe failed',
+        });
+        return {
+          command: input.command,
+          exitCode: null,
+          passed: false,
+          timedOut: false,
+          durationMs: Math.max(0, failAt - startedAt),
+          diffDigest: preDigest,
+          outputTail: `Refusing unguarded verification check: macOS Seatbelt sandbox probe failed (${probe.error ?? `exit ${String(probe.exitCode ?? 'unknown')}`}).`,
+          ranAt: failAt,
+          strictSandboxEnforced: false,
+        };
+      }
+
+      sbx.proxy.registerSession({
+        sessionId: sbx.sessionId,
+        token,
+        ...(sbx.projectKey ? { projectKey: sbx.projectKey } : {}),
+        allowedDomains: sbx.allowedDomains ?? [],
+        ...(sbx.deniedDomains ? { deniedDomains: sbx.deniedDomains } : {}),
+        holdMode: 'hold',
+        ...(sbx.allowPrivateAddresses ? { allowPrivateAddresses: true } : {}),
+        ...(sbx.holdTimeoutMs !== undefined ? { holdTimeoutMs: sbx.holdTimeoutMs } : {}),
+      });
+      registeredProxySessionId = sbx.sessionId;
+      Object.assign(env, buildProxyEnv(proxyAddr, { sessionId: sbx.sessionId, token, cmdId }));
+
+      if (probe.supported) {
+        seatbelt = buildStrictSeatbeltProfile({
+          sessionId: sbx.sessionId,
+          cmdId,
+          allowedWriteRoots: [input.cwd],
+          deniedReadWriteRoots: input.guardedPaths,
+          protectedFiles: input.guardedFiles,
+          proxyPort: proxyAddr.port,
+          workspaceRoot: input.cwd,
+        });
+        await sbx.onStrictSandboxStart?.();
+        strictSandboxStarted = true;
+        strictSandboxEnforced = true;
+      } else {
+        strictSandboxEnforced = false;
+        if (probe.nestedConflict) {
+          oplog('goal-check-seatbelt-fallback', {
+            sessionId: sbx.sessionId,
+            reason: 'nested-seatbelt-exit-71',
+            strictSandboxEnforced: false,
+          });
+        }
+      }
+    } else if (
+      process.platform === 'darwin' &&
+      existsSync('/usr/bin/sandbox-exec') &&
+      ((input.guardedPaths?.length ?? 0) > 0 || (input.guardedFiles?.length ?? 0) > 0)
+    ) {
+      seatbelt = acpSeatbeltProfile(input.guardedPaths, input.guardedFiles);
+    }
+
+    // Re-check abort, timeout budget, and durable Goal authority immediately before spawning
+    // so cancellations or deadlines firing during async sandbox/monitor setup never spawn!
+    if (input.signal?.aborted) return cancelledRecord();
+    const remainingTimeoutMs = timeoutMs - Math.max(0, nowFn() - startedAt);
+    if (remainingTimeoutMs <= 0) return timedOutBeforeLaunchRecord();
+    input.assertBeforeSpawn?.();
+
+    const spawnBin = seatbelt ? '/usr/bin/sandbox-exec' : '/bin/sh';
+    const spawnArgs = seatbelt ? ['-p', seatbelt, '/bin/sh', '-lc', input.command] : ['-lc', input.command];
+
     await new Promise<void>((resolve) => {
       let settled = false;
       let killGraceTimer: NodeJS.Timeout | undefined;
@@ -328,7 +402,7 @@ export async function runHostGoalCheckCommand(input: {
       const timeoutTimer = setTimeout(() => {
         timedOut = true;
         terminateWithGrace();
-      }, timeoutMs);
+      }, remainingTimeoutMs);
       timeoutTimer.unref();
 
       child.stdout?.on('data', appendOutput);
@@ -390,6 +464,7 @@ export async function runHostGoalCheckCommand(input: {
     diffDigest,
     outputTail,
     ranAt: finishedAt,
+    ...(strictSandboxEnforced !== undefined ? { strictSandboxEnforced } : {}),
   };
 }
 
@@ -640,15 +715,23 @@ export function evaluateGoalQuotaPace(
   const backendName = quota.backend === 'claude' ? 'Claude' : quota.backend === 'codex' ? 'Codex' : 'Antigravity';
   const accountLabel = quota.profile ? `${backendName} (${quota.profile})` : backendName;
 
-  const exhaustedWindow = quota.windows.find(
+  const exhaustedWindows = quota.windows.filter(
     (w) => w.status === 'limited' || (w.remainingPercent !== undefined && w.remainingPercent <= 0),
   );
   if (
     quota.status === 'limited' ||
     (quota.remainingPercent !== undefined && quota.remainingPercent <= 0) ||
-    exhaustedWindow
+    exhaustedWindows.length > 0
   ) {
-    const resetsAt = exhaustedWindow?.resetsAt ?? quota.resetsAt;
+    // When multiple windows are exhausted (e.g. 5h AND 7d), the account stays blocked until
+    // the LATEST exhausted window resets, not the earliest one.
+    let latestReset: number | undefined;
+    for (const w of exhaustedWindows) {
+      if (w.resetsAt !== undefined && Number.isFinite(w.resetsAt)) {
+        latestReset = latestReset === undefined ? w.resetsAt : Math.max(latestReset, w.resetsAt);
+      }
+    }
+    const resetsAt = latestReset ?? quota.resetsAt;
     const resetText = resetsAt && resetsAt > nowMs ? ` (resets in ${formatDurationShort(resetsAt - nowMs)})` : '';
     return {
       exhausted: true,
@@ -2315,6 +2398,50 @@ export class GoalEngine {
     if (live && live.phase === 'working') return;
     if (!allowExited && (!live || live.phase === 'exited')) return;
     if (this.deps.isStopPending?.(sessionId)) return;
+
+    // Evaluate exhausted quota / live.limit BEFORE the `sessionNeedsHuman` early return so an idle
+    // builder blocked on `live.limit` transitions the active Goal cleanly into `needs_human` instead
+    // of stalling forever in `active`!
+    if (goal.status === 'active' && (!live?.pending?.length)) {
+      const preMeta = this.deps.sessionMeta(sessionId);
+      const preBackend: BackendId = preMeta?.backend ?? 'claude';
+      const prePace = evaluateGoalQuotaPace(this.deps.quotaProvider?.(preBackend, preMeta?.profile), preNow);
+      const preLimited =
+        this.deps.quotaStatus(preBackend, preMeta?.profile) === 'limited' ||
+        prePace.exhausted ||
+        Boolean(live?.limit);
+      if (preLimited) {
+        const liveResetRaw = live?.limit?.resetsAt;
+        const liveResetMs =
+          typeof liveResetRaw === 'number' && Number.isFinite(liveResetRaw) && liveResetRaw > 0
+            ? (liveResetRaw < 1e12 ? liveResetRaw * 1000 : liveResetRaw)
+            : undefined;
+        const backendLabel = preBackend === 'claude' ? 'Claude' : preBackend === 'codex' ? 'Codex' : 'Antigravity';
+        const accountLabel = preMeta?.profile ? `${backendLabel} (${preMeta.profile})` : backendLabel;
+        const resetSuffix =
+          liveResetMs && liveResetMs > preNow ? ` (resets in ${formatDurationShort(liveResetMs - preNow)})` : '';
+        const reason =
+          prePace.reason ?? `${accountLabel} usage limit reached${resetSuffix} — resume when quota resets or switch accounts.`;
+        const updated = this.tx(() => {
+          const res = this.deps.db.sql
+            .prepare(
+              `UPDATE goals
+               SET status = 'needs_human', pause_reason = ?, quota_pace_warning = NULL,
+                   pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ? AND status = 'active' AND revision = ?`,
+            )
+            .run(cap(reason, MAX_PAUSE_REASON_CHARS), preNow, goal.id, goal.revision);
+          return Number(res.changes) > 0 ? this.getGoal(goal.id) : undefined;
+        });
+        if (updated) {
+          oplog('goal-quota-exhausted', { goalId: goal.id, sessionId, backend: preBackend });
+          this.emitChange(updated, 'active');
+        }
+        return;
+      }
+    }
+
     if (this.deps.sessionNeedsHuman(live)) return;
     this.deps.reconcileAbandonedCohorts?.(sessionId);
     if (this.deps.hasUnsettledWorkers(sessionId, { allowExitedResume: allowExited })) return;

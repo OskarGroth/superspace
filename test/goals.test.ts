@@ -1921,4 +1921,89 @@ describe('Antigravity parity: live pulse telemetry, non-swallowing narration, an
       cleanup();
     }
   });
+
+  it('transitions active Goal to needs_human when live.limit is set (even if sessionNeedsHuman returns true) and uses LATEST reset across multiple exhausted windows (P2-8 & P2-9)', async () => {
+    const baseNow = Date.parse('2026-12-17T22:00:00Z');
+
+    // P2-9: When both 1h and 48h windows are exhausted, report the 48h (2d) reset — NOT 1h!
+    const dualExhausted: ProviderQuota = {
+      backend: 'claude',
+      status: 'limited',
+      remainingPercent: 0,
+      resetsAt: baseNow + 1 * 3600_000,
+      windows: [
+        {
+          label: '5h',
+          remainingPercent: 0,
+          resetsAt: baseNow + 1 * 3600_000,
+          windowDurationMins: 300,
+          tone: 'red',
+          status: 'limited',
+        },
+        {
+          label: '7d',
+          remainingPercent: 0,
+          resetsAt: baseNow + 48 * 3600_000,
+          windowDurationMins: 7 * 1440,
+          tone: 'red',
+          status: 'limited',
+        },
+      ],
+      updatedAt: baseNow,
+      source: 'claude-stream',
+    };
+    const dualEval = evaluateGoalQuotaPace(dualExhausted, baseNow);
+    expect(dualEval.exhausted).toBe(true);
+    expect(dualEval.reason).toContain('2d');
+    expect(dualEval.reason).not.toContain('1h');
+
+    // P2-8: Active Goal with idle live.limit MUST NOT stall in 'active' even when sessionNeedsHuman(live) is true!
+    const { db, cleanup } = tempDb();
+    try {
+      let currentLive: { phase: 'idle'; pending: []; settings: Record<string, never>; limit?: { resetsAt?: number } } = {
+        phase: 'idle',
+        pending: [],
+        settings: {},
+      };
+      const sent: string[] = [];
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async (_sid, prompt) => {
+          sent.push(prompt);
+        },
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo' }),
+        sessionLive: () => currentLive,
+        // Exact server/main.ts:1948 predicate: returns true when live.limit is set!
+        sessionNeedsHuman: (live) => Boolean(live && (live.pending.length > 0 || live.error || live.limit || live.agentNote)),
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => 'fp-limit',
+        sessionChecklist: () => undefined,
+        quotaStatus: () => 'ok',
+        quotaProvider: () => undefined,
+        launchBlindAudit: async () => {
+          throw new Error('not used');
+        },
+        now: () => baseNow,
+      });
+
+      const goal = await engine.createGoal('sess-live-limit', 'main', { objective: 'Handle live limit cleanly', maxTurns: 5 }, 'oskar');
+      expect(sent.length).toBe(1);
+
+      // Builder finishes turn with live.limit set (epoch seconds, 2h ahead)
+      currentLive = {
+        phase: 'idle',
+        pending: [],
+        settings: {},
+        limit: { resetsAt: Math.floor((baseNow + 2 * 3600_000) / 1000) },
+      };
+      await engine.onSessionIdle('sess-live-limit');
+      expect(sent.length).toBe(1);
+      const after = engine.getGoal(goal.id)!;
+      expect(after.status).toBe('needs_human');
+      expect(after.pauseReason).toMatch(/Claude usage limit reached/i);
+      expect(after.pauseReason).toContain('2h');
+    } finally {
+      cleanup();
+    }
+  });
 });
