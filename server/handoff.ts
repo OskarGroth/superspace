@@ -105,8 +105,28 @@ const HEADING_TO_KEY = new Map<string, CarriedSectionKey>([
   ['critical context', 'criticalContext'],
 ]);
 
-const BOUNDARY_OPEN_RE = /^<<<[A-Za-z0-9_-]+>>>$/;
-const BOUNDARY_CLOSE_RE = /^<<<END_[A-Za-z0-9_-]+>>>$/;
+const BOUNDARY_OPEN_RE = /^<<<([A-Za-z0-9_-]+)>>>$/;
+const RECENT_CONV_HEADER = 'Recent conversation (newest last):';
+
+/** Prefix slice that never splits a UTF-16 surrogate pair (guarantees well-formed strings). */
+export function safeSlice(text: string, maxLen: number): string {
+  if (maxLen <= 0) return '';
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+/** Suffix (tail) slice that never splits a UTF-16 surrogate pair (guarantees well-formed strings). */
+export function safeTailSlice(text: string, maxLen: number): string {
+  if (maxLen <= 0) return '';
+  if (text.length <= maxLen) return text;
+  let start = text.length - maxLen;
+  const firstCode = text.charCodeAt(start);
+  if (firstCode >= 0xdc00 && firstCode <= 0xdfff) start += 1;
+  return text.slice(start);
+}
 
 function normalizeHeadingTitle(raw: string): string {
   return raw.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -120,10 +140,82 @@ function trimBlankEdgeLines(lines: string[]): string {
   return lines.slice(start, end).join('\n');
 }
 
+function updateFenceState(trimmed: string, activeFence: string | undefined): string | undefined {
+  const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+  if (!fenceMatch) return activeFence;
+  if (!activeFence) return fenceMatch[1];
+  if (trimmed.startsWith(activeFence[0].repeat(activeFence.length)) && trimmed.slice(activeFence.length).trim() === '') {
+    return undefined;
+  }
+  return activeFence;
+}
+
+/**
+ * Bijectively escapes raw `## ` lines (and literal `Recent conversation (newest last):` sentinel)
+ * outside fenced code blocks so untrusted section body text can never spoof a carried section
+ * heading or truncate parsing on re-parse.
+ */
+function escapeSectionBody(body: string): string {
+  const lines = body.split('\n');
+  const out: string[] = [];
+  let activeFence: string | undefined;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const nextFence = updateFenceState(trimmed, activeFence);
+    if (nextFence !== activeFence) {
+      activeFence = nextFence;
+      out.push(line);
+      continue;
+    }
+    if (!activeFence) {
+      if (/^(\s*)(\\*)##(\s+)/.test(line)) {
+        out.push(line.replace(/^(\s*)(\\*)##(\s+)/, '$1$2\\##$3'));
+        continue;
+      }
+      if (/^(\s*)(\\*)(Recent conversation \(newest last\):)$/.test(line)) {
+        out.push(line.replace(/^(\s*)(\\*)(Recent conversation \(newest last\):)$/, '$1$2\\$3'));
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function unescapeSectionBody(body: string): string {
+  const lines = body.split('\n');
+  const out: string[] = [];
+  let activeFence: string | undefined;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const nextFence = updateFenceState(trimmed, activeFence);
+    if (nextFence !== activeFence) {
+      activeFence = nextFence;
+      out.push(line);
+      continue;
+    }
+    if (!activeFence) {
+      if (/^(\s*)(\\*)(?:\\##)(\s+)/.test(line)) {
+        out.push(line.replace(/^(\s*)(\\*)(?:\\##)(\s+)/, '$1$2##$3'));
+        continue;
+      }
+      if (/^(\s*)(\\*)(?:\\Recent conversation \(newest last\):)$/.test(line)) {
+        out.push(line.replace(/^(\s*)(\\*)(?:\\Recent conversation \(newest last\):)$/, '$1$2Recent conversation (newest last):'));
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
 /**
  * Pure, deterministic parser for Superspace's 10-section structured handoff markdown.
- * Ignores headings inside fenced code blocks and stops at a closing untrusted handoff boundary
- * (`<<<END_...>>>`) so an earlier structured handoff brief can be parsed directly across chains.
+ * - Ignores headings inside fenced code blocks.
+ * - When parsing inside a delimited handoff envelope (`<<<TAG>>>`), terminates ONLY on the
+ *   exact matching closing marker (`<<<END_TAG>>>`), never on spoofed `<<<END_OTHER>>>` lines.
+ * - Unescapes bijectively escaped body headings (`\## ...` -> `## ...`) so user text stays intact
+ *   inside its own section without ever spoofing another section.
  */
 export function parseCarriedSections(markdown: string): CarriedSections {
   if (!markdown || typeof markdown !== 'string') return {};
@@ -132,10 +224,13 @@ export function parseCarriedSections(markdown: string): CarriedSections {
   let currentKey: CarriedSectionKey | undefined;
   let currentLines: string[] = [];
   let activeFence: string | undefined;
+  let activeBoundary: string | undefined;
+  let sawAnySection = false;
 
   const flush = () => {
     if (!currentKey) return;
-    const body = trimBlankEdgeLines(currentLines);
+    const rawBody = trimBlankEdgeLines(currentLines);
+    const body = rawBody ? unescapeSectionBody(rawBody) : '';
     if (body) {
       const existing = buckets.get(currentKey);
       if (existing) existing.push(body);
@@ -146,20 +241,24 @@ export function parseCarriedSections(markdown: string): CarriedSections {
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
-    if (!activeFence && (BOUNDARY_CLOSE_RE.test(trimmed) || trimmed === 'Recent conversation (newest last):')) {
-      break;
-    }
-    if (!activeFence && BOUNDARY_OPEN_RE.test(trimmed)) {
-      continue;
-    }
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      if (!activeFence) {
-        activeFence = marker;
-      } else if (trimmed.startsWith(activeFence[0].repeat(activeFence.length)) && trimmed.slice(activeFence.length).trim() === '') {
-        activeFence = undefined;
+    if (!activeFence) {
+      if (activeBoundary !== undefined && trimmed === `<<<END_${activeBoundary}>>>`) {
+        break;
       }
+      if (trimmed === RECENT_CONV_HEADER) {
+        break;
+      }
+      if (!sawAnySection && activeBoundary === undefined) {
+        const openMatch = BOUNDARY_OPEN_RE.exec(trimmed);
+        if (openMatch && !openMatch[1].startsWith('END_')) {
+          activeBoundary = openMatch[1];
+          continue;
+        }
+      }
+    }
+    const nextFence = updateFenceState(trimmed, activeFence);
+    if (nextFence !== activeFence) {
+      activeFence = nextFence;
       if (currentKey) currentLines.push(rawLine);
       continue;
     }
@@ -168,6 +267,7 @@ export function parseCarriedSections(markdown: string): CarriedSections {
       if (headingMatch) {
         flush();
         currentKey = HEADING_TO_KEY.get(normalizeHeadingTitle(headingMatch[1]));
+        if (currentKey) sawAnySection = true;
         continue;
       }
     }
@@ -185,15 +285,71 @@ export function parseCarriedSections(markdown: string): CarriedSections {
   return out;
 }
 
-/** Renders non-empty carried sections in canonical 10-section order. */
+/**
+ * Extracts prior carried sections from conversation entries (prior handoff envelopes and
+ * structured summaries) in chronological order so production chained carry-overs automatically
+ * preserve sticky `Constraints & Settings`, `Decisions`, and `Work Log`.
+ */
+export function extractCarriedSectionsFromEntries(entries: Entry[]): CarriedSections | undefined {
+  let acc: CarriedSections | undefined;
+  for (const e of entries) {
+    if (e.kind !== 'user' && e.kind !== 'compact-summary') continue;
+    if (e.kind === 'user' && (e.from || attachedFileName(e.text))) continue;
+    const text = e.text;
+    if (!text) continue;
+    const hasEnvelope = /(?:^|\r?\n)<<<([A-Za-z0-9_-]+)>>>\r?\n/.test(text);
+    const parsed = parseCarriedSections(text);
+    const hasAny = CARRIED_SECTION_KEYS.some((k) => Boolean(parsed[k]));
+    if (!hasAny) continue;
+    // Only auto-activate from non-envelope entries when they explicitly contain a sticky section.
+    if (!hasEnvelope && !STICKY_SECTION_KEYS.some((k) => Boolean(parsed[k]))) continue;
+    acc = acc ? mergeCarriedSections(acc, parsed, MAX_HANDOFF_CHARS) : parsed;
+  }
+  return acc;
+}
+
+/** Renders non-empty carried sections in canonical 10-section order with heading escaping. */
 export function renderCarriedSections(sections: CarriedSections): string {
   const blocks: string[] = [];
   for (const key of CARRIED_SECTION_KEYS) {
     const body = sections[key]?.trim();
     if (!body) continue;
-    blocks.push(`${CARRIED_SECTION_HEADINGS[key]}\n${body}`);
+    blocks.push(`${CARRIED_SECTION_HEADINGS[key]}\n${escapeSectionBody(body)}`);
   }
   return blocks.join('\n\n');
+}
+
+/**
+ * Splits sticky section content into indivisible units: fenced code blocks stay whole (preserving
+ * opening and closing fences intact), while non-fenced lines are individual units.
+ */
+function splitStickyUnits(text: string): string[] {
+  const lines = text.split('\n');
+  const units: string[] = [];
+  let activeFence: string | undefined;
+  let fenceLines: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const nextFence = updateFenceState(trimmed, activeFence);
+    if (!activeFence && nextFence) {
+      activeFence = nextFence;
+      fenceLines = [line];
+      continue;
+    }
+    if (activeFence) {
+      fenceLines.push(line);
+      if (!nextFence) {
+        activeFence = undefined;
+        units.push(fenceLines.join('\n'));
+        fenceLines = [];
+      }
+      continue;
+    }
+    if (trimmed) units.push(line);
+  }
+  if (fenceLines.length > 0) units.push(fenceLines.join('\n'));
+  return units;
 }
 
 function mergeStickyContent(priorRaw: string | undefined, incomingRaw: string | undefined): string | undefined {
@@ -202,30 +358,26 @@ function mergeStickyContent(priorRaw: string | undefined, incomingRaw: string | 
   if (!prior && !incoming) return undefined;
   if (!prior) return incoming;
   if (!incoming) return prior;
-  if (incoming === prior || incoming.includes(prior)) return incoming;
-  if (prior.includes(incoming)) return prior;
+  if (incoming === prior) return prior;
 
-  const priorLines = new Set(prior.split('\n').map((l) => l.trim()).filter(Boolean));
-  const extraLines: string[] = [];
-  for (const line of incoming.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      if (extraLines.length > 0 && extraLines[extraLines.length - 1] !== '') extraLines.push('');
-      continue;
-    }
-    if (!priorLines.has(trimmed)) {
-      priorLines.add(trimmed);
-      extraLines.push(line);
-    }
+  // Deduplicate strictly by exact normalized atomic unit (never substring `.includes()`, and never
+  // splitting/stripping closing fences of fenced code blocks).
+  const priorUnits = splitStickyUnits(prior);
+  const seen = new Set(priorUnits.map((u) => u.trim()));
+  const extraUnits: string[] = [];
+  for (const unit of splitStickyUnits(incoming)) {
+    const norm = unit.trim();
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    extraUnits.push(unit);
   }
-  const extra = trimBlankEdgeLines(extraLines);
-  return extra ? `${prior}\n${extra}` : prior;
+  return extraUnits.length > 0 ? `${prior}\n${extraUnits.join('\n')}` : prior;
 }
 
 function trimBodyTail(body: string, allowedChars: number): string | undefined {
   if (allowedChars < MIN_TRUNCATED_BODY_CHARS + TRIMMED_SUFFIX.length) return undefined;
   const keep = allowedChars - TRIMMED_SUFFIX.length;
-  let slice = body.slice(0, keep);
+  let slice = safeSlice(body, keep);
   const lastNl = slice.lastIndexOf('\n');
   if (lastNl >= Math.floor(keep * 0.6)) slice = slice.slice(0, lastNl);
   slice = slice.trimEnd();
@@ -233,21 +385,21 @@ function trimBodyTail(body: string, allowedChars: number): string | undefined {
   return `${slice}${TRIMMED_SUFFIX}`;
 }
 
-/** Condenses a sticky section oldest-first, preserving the newest tail lines within `allowedChars`. */
+/** Condenses a sticky section oldest-first (by atomic units, surrogate-safe), keeping newest tail. */
 function condenseStickyOldestFirst(body: string, allowedChars: number): string | undefined {
   if (allowedChars <= 0) return undefined;
   if (body.length <= allowedChars) return body;
 
-  const lines = body.split('\n');
+  const units = splitStickyUnits(body);
   if (allowedChars > CONDENSED_PREFIX.length + 12) {
     const tailBudget = allowedChars - CONDENSED_PREFIX.length;
     const kept: string[] = [];
     let used = 0;
-    for (let i = lines.length - 1; i >= 0; i--) {
+    for (let i = units.length - 1; i >= 0; i--) {
       const sepLen = kept.length > 0 ? 1 : 0;
-      const need = lines[i].length + sepLen;
+      const need = units[i].length + sepLen;
       if (used + need <= tailBudget) {
-        kept.push(lines[i]);
+        kept.push(units[i]);
         used += need;
       } else {
         break;
@@ -258,13 +410,13 @@ function condenseStickyOldestFirst(body: string, allowedChars: number): string |
       return `${CONDENSED_PREFIX}${kept.join('\n')}`;
     }
     const tailSliceLen = Math.max(1, tailBudget - 1);
-    return `${CONDENSED_PREFIX}…${body.slice(body.length - tailSliceLen)}`;
+    return `${CONDENSED_PREFIX}…${safeTailSlice(body, tailSliceLen)}`;
   }
 
   if (allowedChars >= 2) {
-    return `…${body.slice(body.length - (allowedChars - 1))}`;
+    return `…${safeTailSlice(body, allowedChars - 1)}`;
   }
-  return body.slice(body.length - allowedChars);
+  return safeTailSlice(body, allowedChars);
 }
 
 /**
@@ -300,45 +452,38 @@ export function mergeCarriedSections(
 
   if (renderCarriedSections(merged).length <= budget) return merged;
 
-  const shrinkCompressible = (order: readonly CarriedSectionKey[]) => {
-    for (const key of order) {
-      const current = merged[key];
-      if (!current) continue;
-      const total = renderCarriedSections(merged).length;
-      if (total <= budget) return;
-      const excess = total - budget;
-      const allowedBody = current.length - excess;
-      const trimmed = trimBodyTail(current, allowedBody);
-      if (trimmed) {
-        merged[key] = trimmed;
-        if (renderCarriedSections(merged).length <= budget) return;
-      }
-      delete merged[key];
+  const shrinkSection = (key: CarriedSectionKey, shrinkFn: (body: string, allowed: number) => string | undefined): boolean => {
+    const current = merged[key];
+    if (!current) return false;
+    const total = renderCarriedSections(merged).length;
+    if (total <= budget) return true;
+    let allowedBody = current.length - (total - budget);
+    while (allowedBody > 0) {
+      const candidate = shrinkFn(current, allowedBody);
+      if (!candidate) break;
+      merged[key] = candidate;
+      const nextTotal = renderCarriedSections(merged).length;
+      if (nextTotal <= budget) return true;
+      const overshoot = nextTotal - budget;
+      allowedBody -= Math.max(1, overshoot);
     }
+    delete merged[key];
+    return renderCarriedSections(merged).length <= budget;
   };
 
   // Tier 1: trim secondary compressible sections first.
-  shrinkCompressible(['criticalContext', 'errorsAndDeadEnds', 'commandsAndEnvironment', 'files']);
-  if (renderCarriedSections(merged).length <= budget) return merged;
+  for (const key of ['criticalContext', 'errorsAndDeadEnds', 'commandsAndEnvironment', 'files'] as const) {
+    if (shrinkSection(key, trimBodyTail)) return merged;
+  }
 
   // Tier 2: trim primary compressible sections only after secondary sections are exhausted.
-  shrinkCompressible(['nextSteps', 'currentState', 'goal']);
-  if (renderCarriedSections(merged).length <= budget) return merged;
+  for (const key of ['nextSteps', 'currentState', 'goal'] as const) {
+    if (shrinkSection(key, trimBodyTail)) return merged;
+  }
 
   // Tier 3: condense sticky sections oldest-first ONLY when sticky sections alone exceed budget.
   for (const key of ['workLog', 'decisions', 'constraintsAndSettings'] as const) {
-    const current = merged[key];
-    if (!current) continue;
-    const total = renderCarriedSections(merged).length;
-    if (total <= budget) return merged;
-    const excess = total - budget;
-    const allowedBody = current.length - excess;
-    const condensed = condenseStickyOldestFirst(current, allowedBody);
-    if (condensed) {
-      merged[key] = condensed;
-      if (renderCarriedSections(merged).length <= budget) return merged;
-    }
-    delete merged[key];
+    if (shrinkSection(key, condenseStickyOldestFirst)) return merged;
   }
 
   return merged;
@@ -395,13 +540,13 @@ export function scrub(text: string, boundary: string): string {
 
 function oneLine(text: string, boundary: string, max: number): string {
   const s = scrub(text, boundary).replace(/\s+/g, ' ').trim();
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  return s.length > max ? `${safeSlice(s, max - 1)}…` : s;
 }
 
 function capTurn(text: string, boundary: string): string {
   const s = scrub(text, boundary).trim();
   if (s.length <= MAX_TURN_CHARS) return s;
-  return `${s.slice(0, MAX_TURN_CHARS - 1)}…`;
+  return `${safeSlice(s, MAX_TURN_CHARS - 1)}…`;
 }
 
 /**
@@ -500,7 +645,7 @@ function fitConversationTail(turns: string[], budget: number): string {
     } else {
       if (selected.length === 0 && remaining > 40) {
         const sliceLen = Math.max(0, remaining - reserveOmitted - 2);
-        if (sliceLen > 20) selected.push(`…${turns[i].slice(turns[i].length - sliceLen)}`);
+        if (sliceLen > 20) selected.push(`…${safeTailSlice(turns[i], sliceLen)}`);
       }
       break;
     }
@@ -528,7 +673,7 @@ export function formatStructuredHandoffBrief(input: StructuredHandoffBriefInput)
     `<<<${boundary}>>>`,
   ].join('\n');
 
-  const note = input.note?.trim() ? scrub(input.note.trim().slice(0, MAX_NOTE_CHARS), boundary) : '';
+  const note = input.note?.trim() ? scrub(safeSlice(input.note.trim(), MAX_NOTE_CHARS), boundary) : '';
   const epilogue = [
     `<<<END_${boundary}>>>`,
     '',
@@ -565,8 +710,8 @@ export function formatStructuredHandoffBrief(input: StructuredHandoffBriefInput)
   const fixedLen = preamble.length + 1 + metaBlock.length + 1 + epilogue.length;
   const bodyBudget = maxChars - fixedLen;
   if (bodyBudget <= 0) {
-    const trimmedMeta = metaBlock.slice(0, Math.max(0, metaBlock.length + bodyBudget - 2));
-    return `${preamble}\n${trimmedMeta}\n${epilogue}`.slice(0, maxChars);
+    const trimmedMeta = safeSlice(metaBlock, Math.max(0, metaBlock.length + bodyBudget - 2));
+    return safeSlice(`${preamble}\n${trimmedMeta}\n${epilogue}`, maxChars);
   }
 
   // Reserve 2 chars for the `\n\n` separator between metadata and carried sections.
@@ -593,7 +738,12 @@ export function formatStructuredHandoffBrief(input: StructuredHandoffBriefInput)
  * the randomized boundary markers, and Oskar's instruction outside the boundary.
  */
 export function buildHandoffBrief(input: HandoffBriefInput): string {
-  if (input.carriedSections || input.priorCarriedSections) {
+  const extractedPrior = extractCarriedSectionsFromEntries(input.entries);
+  const combinedPrior =
+    extractedPrior && input.priorCarriedSections
+      ? mergeCarriedSections(extractedPrior, input.priorCarriedSections, MAX_HANDOFF_CHARS)
+      : (input.priorCarriedSections ?? extractedPrior);
+  if (input.carriedSections || combinedPrior) {
     return formatStructuredHandoffBrief({
       sourceTitle: input.sourceTitle,
       sourceBackend: input.sourceBackend,
@@ -602,7 +752,7 @@ export function buildHandoffBrief(input: HandoffBriefInput): string {
       changes: input.changes,
       checklist: input.checklist,
       entries: input.entries,
-      priorSections: input.priorCarriedSections,
+      priorSections: combinedPrior,
       incomingSections: input.carriedSections,
       note: input.note,
       boundary: input.boundary,
@@ -619,7 +769,7 @@ export function buildHandoffBrief(input: HandoffBriefInput): string {
     `<<<${boundary}>>>`,
   ].join('\n');
 
-  const note = input.note?.trim() ? scrub(input.note.trim().slice(0, MAX_NOTE_CHARS), boundary) : '';
+  const note = input.note?.trim() ? scrub(safeSlice(input.note.trim(), MAX_NOTE_CHARS), boundary) : '';
   const epilogue = [
     `<<<END_${boundary}>>>`,
     '',
@@ -666,40 +816,12 @@ export function buildHandoffBrief(input: HandoffBriefInput): string {
   const budget = MAX_HANDOFF_CHARS - fixedLen;
   if (budget < 0) {
     // Extremely long note/metadata fallback: trim metadata first so boundaries and note stay intact.
-    const trimmedMeta = metaBlock.slice(0, Math.max(0, metaBlock.length + budget - 2));
-    return `${preamble}\n${trimmedMeta}\n${epilogue}`.slice(0, MAX_HANDOFF_CHARS);
+    const trimmedMeta = safeSlice(metaBlock, Math.max(0, metaBlock.length + budget - 2));
+    return safeSlice(`${preamble}\n${trimmedMeta}\n${epilogue}`, MAX_HANDOFF_CHARS);
   }
 
-  const selected: string[] = [];
-  if (turns.length > 0 && budget > 48) {
-    const header = '\n\nRecent conversation (newest last):\n';
-    const omittedNotice = '[Earlier messages omitted for brevity]\n\n';
-    let remaining = budget - header.length;
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const sep = selected.length > 0 ? '\n\n' : '';
-      const need = turns[i].length + sep.length;
-      const reserveOmitted = i > 0 ? omittedNotice.length : 0;
-      if (need + reserveOmitted <= remaining) {
-        selected.push(turns[i]);
-        remaining -= need;
-      } else {
-        // If even the single newest turn is larger than remaining budget, fit a tail slice of it.
-        if (selected.length === 0 && remaining > 40) {
-          const sliceLen = Math.max(0, remaining - reserveOmitted - 2);
-          if (sliceLen > 20) selected.push(`…${turns[i].slice(turns[i].length - sliceLen)}`);
-        }
-        break;
-      }
-    }
-    selected.reverse();
-    const omitted = selected.length < turns.length;
-    const convBlock = selected.length
-      ? `${header}${omitted ? omittedNotice : ''}${selected.join('\n\n')}`
-      : '';
-    return `${preamble}\n${metaBlock}${convBlock}\n${epilogue}`;
-  }
-
-  return `${preamble}\n${metaBlock}\n${epilogue}`;
+  const convBlock = fitConversationTail(turns, budget);
+  return `${preamble}\n${metaBlock}${convBlock}\n${epilogue}`;
 }
 
 export interface HandoffSourceContext {
@@ -825,7 +947,7 @@ export class HandoffCoordinator {
     const live = this.driver.live(req.sourceId);
     const permissionMode = authoritativePermissionMode(live, meta.settings);
     const effort = meta.settings?.effort && EFFORTS.includes(meta.settings.effort) ? meta.settings.effort : undefined;
-    const title = (ctx.title || meta.title || meta.firstPrompt || 'Session').replace(/\s+/g, ' ').trim().slice(0, 160);
+    const title = safeSlice((ctx.title || meta.title || meta.firstPrompt || 'Session').replace(/\s+/g, ' ').trim(), 160);
 
     const brief = buildHandoffBrief({
       sourceTitle: title,

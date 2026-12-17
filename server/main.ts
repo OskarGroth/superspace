@@ -81,7 +81,7 @@ import {
   WorktreeError,
   worktreePortEnvForSession,
 } from './worktrees.ts';
-import { checkCodexAuth, codexVersion } from './codex.ts';
+import { codexVersion } from './codex.ts';
 import { agyVersion, readAgyUsage } from './acp.ts';
 import { deriveAttention, deriveGlance } from './attention.ts';
 import { QuotaTracker, expireStaleQuota, sqliteQuotaStore } from './quota.ts';
@@ -97,7 +97,7 @@ import { slugOf } from './paths.ts';
 import { claudeDir, inGitRepo, SESSION_ID } from './paths.ts';
 import { projectOf, TranscriptIndex } from './sessions.ts';
 import { Conversations } from './conversations.ts';
-import { createProfile, listProfiles, MAIN, openLogin, profileConfigFile, profileNamed, PROFILE_NAME, ProfileAuth } from './profiles.ts';
+import { backendSupportsNamedProfiles, CodexProfileAuth, createProfile, listProfiles, loginCommand, MAIN, openLogin, profileConfigFile, profileNamed, PROFILE_NAME, ProfileAuth, type Profile } from './profiles.ts';
 import { liveness } from './registry.ts';
 import { forwardedClient, Tailnet, type Device } from './tailnet.ts';
 import { Transcript } from './transcript.ts';
@@ -186,12 +186,9 @@ const CLAUDE_BIN = process.env.SUPERSPACE_CLAUDE_BIN || 'claude';
 const CODEX_BIN = process.env.SUPERSPACE_CODEX_BIN || 'codex';
 const AGY_BIN = process.env.SUPERSPACE_AGY_BIN || 'agy';
 const profileAuth = new ProfileAuth(CLAUDE_BIN);
-let codexAuthCache: { at: number; status: Promise<{ ok: boolean; reason?: string }> } | undefined;
-function codexAuthStatus(fresh = false): Promise<{ ok: boolean; reason?: string }> {
-  if (!fresh && codexAuthCache && Date.now() - codexAuthCache.at < 30_000) return codexAuthCache.status;
-  const status = checkCodexAuth(CODEX_BIN);
-  codexAuthCache = { at: Date.now(), status };
-  return status;
+const codexProfileAuth = new CodexProfileAuth(CODEX_BIN);
+function codexAuthStatus(fresh = false, profile?: Profile): Promise<{ ok: boolean; reason?: string }> {
+  return codexProfileAuth.status(profile, fresh);
 }
 const quotaTracker = new QuotaTracker({ store: sqliteQuotaStore(db) });
 function observeSessionQuota(meta: DrivenMeta | undefined, quota: ProviderQuota | undefined): void {
@@ -248,7 +245,7 @@ const driver = new Driver({
   agyBin: AGY_BIN,
   checkFork: checkCanCopy,
   auth: (p) => profileAuth.status(p ?? profileNamed(MAIN)!, true),
-  codexAuth: () => codexAuthStatus(true),
+  codexAuth: (p) => codexAuthStatus(true, p),
   agyAuth: () => agyAuthStatus(true),
   findTranscript: (id) => conversations.locate(id),
   guarded: GUARDED,
@@ -1722,11 +1719,28 @@ function clientIdOf(body: any): string | undefined {
   throw new DriveError(400, 'Invalid client id');
 }
 
-/** A profile named in a request body: one that exists, or none (main). */
-function profileOf(body: any): string | undefined {
+/** A profile named in a request body: one that exists for `backend`, or none (main). */
+function profileOf(body: any, backend: BackendId = 'claude'): string | undefined {
   if (body?.profile === undefined || body.profile === MAIN) return undefined;
-  if (typeof body.profile !== 'string' || !PROFILE_NAME.test(body.profile) || !profileNamed(body.profile)) throw new DriveError(400, 'Unknown profile');
+  if (!backendSupportsNamedProfiles(backend)) {
+    const label = backend === 'antigravity' ? 'Antigravity' : backend;
+    throw new DriveError(400, `${label} does not support named profiles`);
+  }
+  if (typeof body.profile !== 'string' || !PROFILE_NAME.test(body.profile) || !profileNamed(body.profile, backend)) {
+    throw new DriveError(400, 'Unknown profile');
+  }
   return body.profile;
+}
+
+/** Backend selector for profile management routes (`claude` default, plus `codex`). */
+function profileBackendParamOf(body: any): 'claude' | 'codex' {
+  const raw = body?.backend;
+  if (raw === undefined || raw === 'claude') return 'claude';
+  if (raw === 'codex') return 'codex';
+  if (raw === 'antigravity' || raw === 'acp') {
+    throw new DriveError(400, 'Antigravity does not support named profiles');
+  }
+  throw new DriveError(400, `Unknown backend: ${String(raw)}`);
 }
 
 /** Mode, model and effort from a request body; anything else is refused. */
@@ -2658,7 +2672,9 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const worktree = body.worktree === true;
     if (worktree && !inGitRepo(cwd)) throw new DriveError(400, 'That folder is not in a git repository, so it can’t have a worktree');
     const voiceTitle = body.voiceMode === true && rawPrompt.trim() ? rawPrompt.trim().replace(/\s+/g, ' ').slice(0, 120) : undefined;
-    const id = await driver.start({ cwd, backend, prompt, attachments, title: voiceTitle, by, settings: settingsOf(body), worktree, profile: backend && backend !== 'claude' ? undefined : profileOf(body), clientId: clientIdOf(body) });
+    const effectiveBackend: BackendId = backend ?? 'claude';
+    const profile = profileOf(body, effectiveBackend);
+    const id = await driver.start({ cwd, backend, prompt, attachments, title: voiceTitle, by, settings: settingsOf(body), worktree, profile, clientId: clientIdOf(body) });
     if (worktree) {
       const startedMeta = driver.meta(id);
       const wtTitle = voiceTitle || rawPrompt.trim().replace(/\s+/g, ' ').slice(0, 120) || 'Worktree session';
@@ -2683,24 +2699,34 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     return json(res, { id });
   }
   if (parts[1] === 'profiles' && parts.length === 2) {
-    // A new profile's empty folder; Oskar logs it in through Anthropic's own flow.
+    // A new profile's empty folder; Oskar logs it in through the provider's own official CLI flow.
+    const targetBackend = profileBackendParamOf(body);
     const name = String(body.name ?? '');
     if (!PROFILE_NAME.test(name) || name === MAIN) throw new DriveError(400, 'Use lowercase letters, digits and dashes');
-    if (profileNamed(name)) throw new DriveError(409, 'There’s already a profile with that name');
+    if (profileNamed(name, targetBackend)) throw new DriveError(409, 'There’s already a profile with that name');
+    let created: Profile;
     try {
-      createProfile(name);
+      created = createProfile(name, targetBackend);
     } catch (err) {
       throw new DriveError(400, (err as Error).message);
     }
     scheduleList(0);
+    if (targetBackend === 'codex') {
+      return json(res, {
+        backend: 'codex',
+        profile: { name: created.name, ready: false, login: loginCommand(created) },
+        profiles: await codexProfileAuth.options(),
+      });
+    }
     return json(res, { profiles: await profileAuth.options() });
   }
   if (parts[1] === 'profiles' && parts.length === 4 && parts[3] === 'login') {
     // Only at the Mac itself: it opens Terminal there, which a phone couldn't see.
-    const profile = profileNamed(parts[2]);
+    const targetBackend = profileBackendParamOf(body);
+    const profile = profileNamed(parts[2], targetBackend);
     if (!profile) throw new DriveError(404, 'Unknown profile');
     if (contextOf(req).via !== 'local') throw new DriveError(403, 'Log in at the Mac: open Terminal there and run the command shown');
-    quotaTracker.invalidate('claude', profile.name);
+    quotaTracker.invalidate(targetBackend, profile.name);
     await openLogin(profile, join(STATE_DIR, 'login'));
     return json(res, { ok: true });
   }
@@ -3588,16 +3614,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (!clientId) throw new DriveError(400, 'Invalid client id');
     const targetBackend = backendParamOf({ backend: body?.targetBackend ?? body?.backend });
     if (!targetBackend) throw new DriveError(400, 'Pick an agent backend to switch to');
-    const profile =
-      body?.profile === undefined
-        ? undefined
-        : targetBackend === 'claude'
-          ? profileOf(body)
-          : body.profile === MAIN
-            ? undefined
-            : (() => {
-                throw new DriveError(400, 'Only Claude Code supports named profiles');
-              })();
+    const profile = profileOf(body, targetBackend);
     const model = typeof body?.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 80) : undefined;
     const effort =
       body?.effort === undefined
@@ -3875,7 +3892,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const backend = backendParamOf(body);
     if (!backend) throw new DriveError(400, 'Pick an agent to hand off to');
     if (body?.permissionMode !== undefined) throw new DriveError(400, 'Permission mode is carried over from the source session');
-    const profile = body?.profile === undefined ? undefined : backend === 'claude' ? profileOf(body) : body.profile === MAIN ? undefined : (() => { throw new DriveError(400, 'Only Claude Code supports named profiles'); })();
+    const profile = profileOf(body, backend);
     const note = typeof body?.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 4000) : undefined;
     const newId = await handoffs.handoff({ sourceId: id, targetBackend: backend, profile, note, clientId, by });
     return json(res, { id: newId });
@@ -3939,7 +3956,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (!clientId) throw new DriveError(400, 'Invalid client id');
     const backend = backendParamOf(body);
     if (!backend) throw new DriveError(400, 'Pick a model family for the second opinion');
-    const profile = body?.profile === undefined ? undefined : backend === 'claude' ? profileOf(body) : body.profile === MAIN ? undefined : (() => { throw new DriveError(400, 'Only Claude Code supports named profiles'); })();
+    const profile = profileOf(body, backend);
     const turn =
       body?.turn === undefined || body?.turn === null
         ? undefined

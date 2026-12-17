@@ -44,6 +44,7 @@ describe('parseClaudeRateLimit', () => {
           label: '5h',
           remainingPercent: 28,
           resetsAt: resetsMs,
+          windowDurationMins: 300,
           updatedAt: NOW,
           tone: 'green',
           pace: {
@@ -132,6 +133,7 @@ describe('parseCodexRateLimits', () => {
         label: '5h',
         remainingPercent: 82,
         resetsAt: reset5hMs,
+        windowDurationMins: 300,
         tone: 'green',
         pace: {
           elapsedFraction: elapsed5h,
@@ -144,6 +146,7 @@ describe('parseCodexRateLimits', () => {
         label: '7d',
         remainingPercent: 16,
         resetsAt: reset7dMs,
+        windowDurationMins: 10080,
         tone: 'green',
         pace: {
           elapsedFraction: elapsed7d,

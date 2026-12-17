@@ -47,7 +47,7 @@ import { DriveError, type DrivenMeta, type Driver, type StartRequest } from './d
 import { authoritativePermissionMode, buildHandoffBrief, MAX_HANDOFF_CHARS } from './handoff.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
 import { oplog } from './oplog.ts';
-import { MAIN } from './profiles.ts';
+import { backendSupportsNamedProfiles, MAIN } from './profiles.ts';
 
 export { MAX_HANDOFF_CHARS };
 
@@ -504,7 +504,8 @@ export class ThreadSwitchService {
     }
     const rawProfile = req.profile?.trim() ? req.profile.trim() : undefined;
     const profile = rawProfile === MAIN ? undefined : rawProfile;
-    if (req.targetBackend !== 'claude' && profile) {
+    const targetSupportsProfiles = backendSupportsNamedProfiles(req.targetBackend);
+    if (!targetSupportsProfiles && profile) {
       throw new DriveError(400, `${backendOf(req.targetBackend).label} does not support named profiles.`);
     }
     if (req.effort !== undefined && !EFFORTS.includes(req.effort)) {
@@ -512,7 +513,7 @@ export class ThreadSwitchService {
     }
 
     const expectedActiveSessionId = req.expectedActiveSessionId?.trim() || undefined;
-    const expectedProfile = req.targetBackend === 'claude' ? (profile ?? MAIN) : MAIN;
+    const expectedProfile = targetSupportsProfiles ? (profile ?? MAIN) : MAIN;
     const sig = JSON.stringify([
       req.sessionId,
       req.targetBackend,
@@ -603,9 +604,10 @@ export class ThreadSwitchService {
 
       const activeBackend: BackendId = initialActiveMeta.backend ?? 'claude';
       const activeProfile = normalizeProfile(activeBackend, initialActiveMeta.profile);
+      const targetSupportsProfiles = backendSupportsNamedProfiles(req.targetBackend);
       if (
         activeBackend === req.targetBackend &&
-        (req.targetBackend !== 'claude' || (activeProfile ?? MAIN) === expectedProfile)
+        (!targetSupportsProfiles || (activeProfile ?? MAIN) === expectedProfile)
       ) {
         throw new DriveError(400, 'This thread is already running on that model/backend.');
       }
@@ -623,7 +625,7 @@ export class ThreadSwitchService {
       const priorSegment = segments.find(
         (s) =>
           s.backend === req.targetBackend &&
-          (req.targetBackend !== 'claude' || (normalizeProfile(s.backend, s.profile) ?? MAIN) === expectedProfile) &&
+          (!targetSupportsProfiles || (normalizeProfile(s.backend, s.profile) ?? MAIN) === expectedProfile) &&
           this.driver.has(s.sessionId),
       );
 

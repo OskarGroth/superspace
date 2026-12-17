@@ -18,7 +18,7 @@ import { PERMISSION_MODES, PLAN_APPROVAL_MODES, EFFORTS, permissionModeRank, typ
 import type { ToolAnswer } from './agentTools.ts';
 import { messageContent } from './attachments.ts';
 import { checkAuth, childEnv, claudeLaunchClass, guardSettings, type AuthStatus, type LaunchMode } from './claude.ts';
-import { checkCodexAuth, codexLaunchClass } from './codex.ts';
+import { checkCodexAuth, codexEnv, codexLaunchClass } from './codex.ts';
 import { acpLaunchClass, checkAgyAuth } from './acp.ts';
 import { backendSupportsNamedProfiles, MAIN, profileEnv, profileNamed, type Profile, type ProfileBackendInput } from './profiles.ts';
 import { backendOf, type BackendId } from './backends.ts';
@@ -1786,7 +1786,10 @@ export class Driver extends EventEmitter {
     // A stable node path (not the versioned one this host runs on), so Homebrew upgrades and cleanups don't strand runners.
     const node = stableNode();
     const wtPortEnv = worktreePortEnvForSession(meta);
-    const runnerEnv = wtPortEnv ? { ...childEnv(), ...wtPortEnv } : childEnv();
+    // Align Main Codex CODEX_HOME / CODEX_SQLITE_HOME between checkCodexAuth and the detached runner
+    // (childEnv scrubs CODEX_*; codexEnv keeps CODEX_HOME and CODEX_SQLITE_HOME while scrubbing keys).
+    const baseRunnerEnv = backend.id === 'codex' ? codexEnv(process.env) : childEnv();
+    const runnerEnv = wtPortEnv ? { ...baseRunnerEnv, ...wtPortEnv } : baseRunnerEnv;
     const child = spawn(node, [RUNNER, dir], { cwd: dir, env: runnerEnv, detached: true, stdio: 'ignore' });
     if (spawned) spawned.pid = child.pid;
     // A missing binary is reported as an error event; without a listener it would crash the host.

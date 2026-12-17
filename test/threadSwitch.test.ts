@@ -744,12 +744,12 @@ describe('ThreadSwitchService', () => {
       (err: unknown) => err instanceof DriveError && err.status === 400,
     );
 
-    // Non-Claude named profile -> 400
+    // Single-profile backend (Antigravity) named profile -> 400
     await assert.rejects(
       () =>
         service.switchBackend({
           sessionId: 's-c1',
-          targetBackend: 'codex',
+          targetBackend: 'antigravity',
           profile: 'work',
           clientId: 'p3',
           by: 'oskar',
@@ -780,6 +780,19 @@ describe('ThreadSwitchService', () => {
     assert.equal(switched.reusedSegment, false);
     assert.equal(switched.state.activeProfile, 'work');
     assert.equal(driver.startCalls[0].profile, 'work');
+
+    // Claude work -> Codex work named profile also succeeds!
+    const codexSwitched = await service.switchBackend({
+      sessionId: switched.state.activeSessionId,
+      targetBackend: 'codex',
+      profile: 'work',
+      clientId: 'p6',
+      by: 'oskar',
+    });
+    assert.equal(codexSwitched.reusedSegment, false);
+    assert.equal(codexSwitched.state.activeBackend, 'codex');
+    assert.equal(codexSwitched.state.activeProfile, 'work');
+    assert.equal(driver.startCalls[1].profile, 'work');
   });
 
   it('enforces clientId idempotency (completed + in-flight replay returns identical result; mismatch throws 409)', async () => {

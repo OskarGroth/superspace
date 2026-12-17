@@ -14,11 +14,12 @@
 // - Superspace only creates empty 0700 profile folders and hands Oskar the official CLI login command.
 
 import { execFile } from 'node:child_process';
-import { lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
 import type { ProfileOption } from '../shared/types.ts';
 import { checkAuth, type AuthStatus } from './claude.ts';
+import { checkCodexAuth } from './codex.ts';
 import { claudeDir } from './paths.ts';
 
 export const MAIN = 'main';
@@ -119,6 +120,44 @@ export function resolveBackendProfileEnv(backend: ProfileBackendInput, profileDi
   return {};
 }
 
+function safeRootBoundaries(): Set<string> {
+  const out = new Set<string>(['/', '/tmp', '/private/tmp', resolve(homedir()), resolve(tmpdir())]);
+  try {
+    out.add(realpathSync(homedir()));
+  } catch {
+    // Ignore if unavailable.
+  }
+  try {
+    out.add(realpathSync(tmpdir()));
+  } catch {
+    // Ignore if unavailable.
+  }
+  return out;
+}
+
+/**
+ * Checks `target` and its parent components (stopping at trusted system/home/tmp roots) to ensure
+ * no existing segment is a symlink or non-directory that could escape profile directory isolation.
+ */
+function hasUnsafeSymlinkAncestor(target: string): boolean {
+  const stops = safeRootBoundaries();
+  let cur = resolve(target);
+  while (true) {
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return true;
+    }
+    if (stops.has(cur)) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+    if (stops.has(cur)) break;
+  }
+  return false;
+}
+
 /** Main first, then named profiles sorted by name (defaults to `'claude'` for backward compatibility). */
 export function listProfiles(backend: ProfileBackendInput = 'claude'): Profile[] {
   const b = normalizeProfileBackend(backend);
@@ -128,7 +167,7 @@ export function listProfiles(backend: ProfileBackendInput = 'claude'): Profile[]
   const mainDir = b === 'codex' ? codexMainDir() : claudeDir();
   const out: Profile[] = [{ backend: b, name: MAIN, dir: mainDir }];
   const root = profilesRoot(b);
-  if (!root) return out;
+  if (!root || hasUnsafeSymlinkAncestor(root)) return out;
   let names: string[];
   try {
     names = readdirSync(root);
@@ -205,6 +244,7 @@ export function createProfile(name: string, backend: ProfileBackendInput = 'clau
   }
   const root = profilesRoot(b);
   if (!root) throw new Error('This host has no profiles folder');
+  if (hasUnsafeSymlinkAncestor(root)) throw new Error('Profiles folder path must not traverse a symlink');
   if (!PROFILE_NAME.test(name) || name === MAIN) throw new Error('Use lowercase letters, digits and dashes');
   const resolvedRoot = resolve(root);
   const dir = join(root, name);
@@ -268,6 +308,42 @@ export class ProfileAuth {
   async options(): Promise<ProfileOption[]> {
     return Promise.all(
       listProfiles('claude').map(async (p) => {
+        const s = await this.status(p);
+        return { name: p.name, ready: s.ok, ...(s.ok ? {} : { reason: s.reason, login: loginCommand(p) }) };
+      }),
+    );
+  }
+}
+
+/**
+ * Login state per Codex profile (main + isolated `~/.superspace/profiles/codex/<name>` folders),
+ * keyed by resolved `configDir` so main and named profiles never pollute each other's auth cache.
+ */
+export class CodexProfileAuth {
+  private cache = new Map<string, { at: number; status: Promise<AuthStatus> }>();
+  private check: (configDir?: string) => Promise<AuthStatus>;
+  constructor(codexBin: string, check?: (configDir?: string) => Promise<AuthStatus>) {
+    this.check = check ?? ((configDir) => checkCodexAuth(codexBin, configDir));
+  }
+
+  status(profile?: Profile, fresh = false): Promise<AuthStatus> {
+    const configDir = profile && profile.name !== MAIN ? profile.dir : undefined;
+    const key = configDir ?? '';
+    const hit = this.cache.get(key);
+    if (!fresh && hit && Date.now() - hit.at < 30_000) return hit.status;
+    const status = this.check(configDir);
+    this.cache.set(key, { at: Date.now(), status });
+    void status.then((s) => {
+      if (!s.ok && this.cache.get(key)?.status === status) {
+        this.cache.set(key, { at: Date.now() - 30_000 + FAILED_FOR_MS, status });
+      }
+    });
+    return status;
+  }
+
+  async options(): Promise<ProfileOption[]> {
+    return Promise.all(
+      listProfiles('codex').map(async (p) => {
         const s = await this.status(p);
         return { name: p.name, ready: s.ok, ...(s.ok ? {} : { reason: s.reason, login: loginCommand(p) }) };
       }),

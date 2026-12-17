@@ -366,6 +366,8 @@ export interface QuotaWindow {
   remainingPercent?: number;
   /** Reset time, epoch ms, when known. */
   resetsAt?: number;
+  /** Window duration in minutes, when known (used to recompute usage pace dynamically over time). */
+  windowDurationMins?: number;
   /** When this specific window was last observed, epoch ms (used for per-window freshness). */
   updatedAt?: number;
   /** Visual severity tone derived from used percent (>= 95 red, >= 85 orange, else green). */
