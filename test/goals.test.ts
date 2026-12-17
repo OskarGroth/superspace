@@ -2006,4 +2006,72 @@ describe('Antigravity parity: live pulse telemetry, non-swallowing narration, an
       cleanup();
     }
   });
+
+  it('ignores expired live.limit (resetsAt <= now) and preserves strictSandboxEnforced in parseLastCheck (Pass-2 P2-3 & P2-4)', async () => {
+    const { db, cleanup } = tempDb();
+    try {
+      let clock = Date.parse('2026-12-17T22:00:00Z');
+      const expiredResetsAtSec = Math.floor((clock - 60_000) / 1000);
+      const sent: string[] = [];
+      let fpSeq = 0;
+
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async (_sid, prompt) => {
+          sent.push(prompt);
+        },
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo' }),
+        sessionLive: () => ({
+          phase: 'idle',
+          pending: [],
+          settings: {},
+          limit: { resetsAt: expiredResetsAtSec },
+        }),
+        sessionNeedsHuman: (live) => Boolean(live && (live.pending.length > 0 || live.error || live.agentNote)),
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => `fp-exp-${++fpSeq}`,
+        diffDigest: async () => 'dig-sbx-1',
+        sessionChecklist: () => undefined,
+        quotaStatus: () => 'ok',
+        quotaProvider: () => undefined,
+        runCheckCommand: async (goal) => ({
+          command: goal.checkCommand!,
+          exitCode: 0,
+          passed: true,
+          timedOut: false,
+          durationMs: 12,
+          diffDigest: 'dig-sbx-1',
+          outputTail: 'ok',
+          ranAt: clock,
+          strictSandboxEnforced: false,
+        }),
+        launchBlindAudit: async () => {
+          throw new Error('not used');
+        },
+        now: () => clock,
+      });
+
+      const goal = await engine.createGoal(
+        'sess-expired-limit',
+        'main',
+        { objective: 'Continue after limit expired', checkCommand: 'echo ok', maxTurns: 5 },
+        'oskar',
+      );
+      expect(sent.length).toBe(1);
+
+      // Expired live.limit MUST NOT re-pause the active Goal into needs_human — Turn 2 dispatches normally!
+      await engine.onSessionIdle('sess-expired-limit');
+      expect(sent.length).toBe(2);
+      expect(engine.getGoal(goal.id)?.status).toBe('active');
+
+      // Completing runs host check returning strictSandboxEnforced: false; parseLastCheck MUST preserve it!
+      engine.handleGoalTool('sess-expired-limit', { action: 'complete', evidence: 'verified' });
+      await engine.onSessionIdle('sess-expired-limit');
+      const met = engine.getGoal(goal.id)!;
+      expect(met.status).toBe('met');
+      expect(met.lastCheck?.strictSandboxEnforced).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
 });

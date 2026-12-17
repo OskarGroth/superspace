@@ -1139,13 +1139,25 @@ describe('sandboxPolicy pure profile generation & truthful cross-harness capabil
     assert.deepEqual(ids, ['acp', 'claude', 'codex', 'goal_check']);
 
     const goalCheck = matrix.find((m) => m.harness === 'goal_check')!;
-    assert.equal(goalCheck.currentlyEnforcedStrictSeatbelt, true);
+    // Before probing, never overclaim strict Seatbelt enforcement (including on Linux CI!).
+    assert.equal(goalCheck.currentlyEnforcedStrictSeatbelt, false);
     assert.equal(goalCheck.currentlyWiredToEgressProxy, true);
     assert.equal(goalCheck.filesystemConfinement, 'strict_seatbelt_ready');
     assert.equal(goalCheck.networkEgressConfinement, 'proxy_enforced_ready');
     assert.equal(goalCheck.nestedSeatbeltRisk, 'none');
     assert.deepEqual(goalCheck.providerApiExclusions, []);
     assert.ok(goalCheck.approvalSummary.includes('sandbox:<id>'));
+
+    const probedOk = getHarnessSandboxCapabilityMatrix({
+      macOsSeatbeltProbe: { supported: true, nestedConflict: false, exitCode: 0 },
+    }).find((m) => m.harness === 'goal_check')!;
+    assert.equal(probedOk.currentlyEnforcedStrictSeatbelt, true);
+
+    const probed71 = getHarnessSandboxCapabilityMatrix({
+      macOsSeatbeltProbe: { supported: false, nestedConflict: true, exitCode: 71, error: 'nested sandbox' },
+    }).find((m) => m.harness === 'goal_check')!;
+    assert.equal(probed71.currentlyEnforcedStrictSeatbelt, false);
+    assert.ok(probed71.filesystemSummary.includes('71'));
 
     for (const harness of ['acp', 'claude', 'codex'] as const) {
       const entry = matrix.find((m) => m.harness === harness)!;
@@ -1692,11 +1704,13 @@ describe('SandboxHost + Goal verification check live proxy/approval wiring and e
     assert.equal(strictStarted, false, 'strict Seatbelt should be skipped on nested exit-71 fallback');
     assert.equal(host.proxy.unregisterSession('sess-exit71'), false, 'proxy session must still unregister in finally');
 
-    // Capability matrix reflects live nested-Seatbelt exit-71 probe truthfully!
+    // Capability matrix reflects live nested-Seatbelt exit-71 probe truthfully on macOS (and never overclaims on Linux)!
     const status = host.status();
     const goalCap = status.capabilities.find((c) => c.harness === 'goal_check')!;
     assert.equal(goalCap.currentlyEnforcedStrictSeatbelt, false);
-    assert.ok(goalCap.filesystemSummary.includes('71'));
+    if (process.platform === 'darwin') {
+      assert.ok(goalCap.filesystemSummary.includes('71'));
+    }
   });
 
   it('fails closed on incomplete, unknown, or contradictory approval payloads (P1-1)', () => {
@@ -1718,6 +1732,10 @@ describe('SandboxHost + Goal verification check live proxy/approval wiring and e
       { answer: { behavior: 'deny' }, decision: 'allow_global' },
       { behavior: 'allow', decision: 'deny_always' },
       { answer: { behavior: 'allow' }, decision: 'deny' },
+      { behavior: 'deny', answer: { behavior: 'allow' } },
+      { behavior: 'allow', answer: { behavior: 'deny' } },
+      { decision: 'allow_once', sandboxDecision: 'deny' },
+      { decision: 'allow_once', sandboxDecision: 'allow_session' },
     ]) {
       assert.throws(
         () => parseApprovalPayload(badPayload),
@@ -1769,6 +1787,52 @@ describe('SandboxHost + Goal verification check live proxy/approval wiring and e
     assert.equal(host.proxy.unregisterSession('sess-failclosed'), false);
   });
 
+  it('fails closed when sandbox is requested but SandboxProxy is unavailable or registerSession throws (Pass-2 P1-2)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ss-sbx-noproxy-'));
+    cleanups.push(async () => rmSync(tmpDir, { recursive: true, force: true }));
+    const db = Db.in(tmpDir);
+    cleanups.push(async () => db.close());
+
+    // 1. Proxy not started (`proxy.address() === undefined`) -> fail closed without spawning!
+    const unstartedHost = new SandboxHost({ db, enableSeatbeltMonitor: false });
+    const marker1 = join(tmpDir, 'must-not-run-1.txt');
+    const unavailRes = await runHostGoalCheckCommand({
+      command: `echo pwned > ${JSON.stringify(marker1)}`,
+      cwd: tmpDir,
+      sandbox: unstartedHost.goalCheckSandboxOptions('sess-noproxy', tmpDir),
+    });
+    assert.equal(unavailRes.passed, false);
+    assert.equal(unavailRes.strictSandboxEnforced, false);
+    assert.ok(unavailRes.outputTail.includes('SandboxProxy is unavailable'));
+    assert.equal(existsSync(marker1), false, 'must never spawn when SandboxProxy is unavailable');
+
+    // 2. Proxy running, but `registerSession` throws -> fail closed without spawning!
+    const runningHost = new SandboxHost({
+      db,
+      enableSeatbeltMonitor: false,
+      probeSeatbelt: async () => ({ supported: true, nestedConflict: false, exitCode: 0 }),
+    });
+    await runningHost.startProxy();
+    cleanups.push(() => runningHost.stop());
+    const baseOpts = runningHost.goalCheckSandboxOptions('sess-regfail', tmpDir);
+    const throwingProxy = Object.assign(Object.create(Object.getPrototypeOf(runningHost.proxy)), runningHost.proxy, {
+      address: () => runningHost.proxy.address(),
+      registerSession: () => {
+        throw new Error('session table full');
+      },
+    });
+    const marker2 = join(tmpDir, 'must-not-run-2.txt');
+    const regFailRes = await runHostGoalCheckCommand({
+      command: `echo pwned > ${JSON.stringify(marker2)}`,
+      cwd: tmpDir,
+      sandbox: { ...baseOpts, proxy: throwingProxy },
+    });
+    assert.equal(regFailRes.passed, false);
+    assert.equal(regFailRes.strictSandboxEnforced, false);
+    assert.ok(regFailRes.outputTail.includes('session registration failed'));
+    assert.equal(existsSync(marker2), false, 'must never spawn when SandboxProxy registerSession fails');
+  });
+
   it('re-checks abort after async setup and prevents proxy registration leaks when setup throws (P1-3 & P2-7)', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'ss-sbx-abort-'));
     cleanups.push(async () => rmSync(tmpDir, { recursive: true, force: true }));
@@ -1783,43 +1847,63 @@ describe('SandboxHost + Goal verification check live proxy/approval wiring and e
     await host.startProxy();
     cleanups.push(() => host.stop());
 
-    // 1. Abort firing during async onStrictSandboxStart MUST prevent spawn and unregister proxy!
-    const ac = new AbortController();
-    const marker = join(tmpDir, 'aborted-marker.txt');
-    const baseOpts = host.goalCheckSandboxOptions('sess-abort-setup', tmpDir);
-    const abortRes = await runHostGoalCheckCommand({
-      command: `echo ran > ${JSON.stringify(marker)}`,
+    // 0. Cross-platform: abort firing during async pre-spawn setup (computeDiffDigest) prevents spawn cleanly on ALL OSes!
+    const acDigest = new AbortController();
+    const markerDigest = join(tmpDir, 'aborted-digest-marker.txt');
+    const digestAbortRes = await runHostGoalCheckCommand({
+      command: `echo ran > ${JSON.stringify(markerDigest)}`,
       cwd: tmpDir,
-      signal: ac.signal,
-      sandbox: {
-        ...baseOpts,
-        onStrictSandboxStart: async () => {
-          ac.abort();
-        },
+      signal: acDigest.signal,
+      computeDiffDigest: async () => {
+        acDigest.abort();
+        return 'dig-1';
       },
+      sandbox: host.goalCheckSandboxOptions('sess-abort-digest', tmpDir),
     });
-    assert.equal(abortRes.passed, false);
-    assert.ok(abortRes.outputTail.includes('cancelled'));
-    assert.equal(existsSync(marker), false, 'aborted command must not spawn after async setup');
-    assert.equal(host.proxy.unregisterSession('sess-abort-setup'), false, 'proxy session must be unregistered in finally');
+    assert.equal(digestAbortRes.passed, false);
+    assert.ok(digestAbortRes.outputTail.includes('cancelled'));
+    assert.equal(existsSync(markerDigest), false, 'aborted command must not spawn after async digest');
+    assert.equal(host.proxy.unregisterSession('sess-abort-digest'), false);
 
-    // 2. Setup exception in onStrictSandboxStart MUST NOT leak proxy session registration!
-    const leakOpts = host.goalCheckSandboxOptions('sess-setup-throw', tmpDir);
-    await assert.rejects(
-      () =>
-        runHostGoalCheckCommand({
-          command: 'echo hi',
-          cwd: tmpDir,
-          sandbox: {
-            ...leakOpts,
-            onStrictSandboxStart: async () => {
-              throw new Error('monitor boom');
-            },
+    if (process.platform === 'darwin') {
+      // 1. macOS: Abort firing during async onStrictSandboxStart MUST prevent spawn and unregister proxy!
+      const ac = new AbortController();
+      const marker = join(tmpDir, 'aborted-marker.txt');
+      const baseOpts = host.goalCheckSandboxOptions('sess-abort-setup', tmpDir);
+      const abortRes = await runHostGoalCheckCommand({
+        command: `echo ran > ${JSON.stringify(marker)}`,
+        cwd: tmpDir,
+        signal: ac.signal,
+        sandbox: {
+          ...baseOpts,
+          onStrictSandboxStart: async () => {
+            ac.abort();
           },
-        }),
-      /monitor boom/,
-    );
-    assert.equal(host.proxy.unregisterSession('sess-setup-throw'), false, 'proxy session must be unregistered even when setup throws');
+        },
+      });
+      assert.equal(abortRes.passed, false);
+      assert.ok(abortRes.outputTail.includes('cancelled'));
+      assert.equal(existsSync(marker), false, 'aborted command must not spawn after async setup');
+      assert.equal(host.proxy.unregisterSession('sess-abort-setup'), false, 'proxy session must be unregistered in finally');
+
+      // 2. macOS: Setup exception in onStrictSandboxStart MUST NOT leak proxy session registration!
+      const leakOpts = host.goalCheckSandboxOptions('sess-setup-throw', tmpDir);
+      await assert.rejects(
+        () =>
+          runHostGoalCheckCommand({
+            command: 'echo hi',
+            cwd: tmpDir,
+            sandbox: {
+              ...leakOpts,
+              onStrictSandboxStart: async () => {
+                throw new Error('monitor boom');
+              },
+            },
+          }),
+        /monitor boom/,
+      );
+      assert.equal(host.proxy.unregisterSession('sess-setup-throw'), false, 'proxy session must be unregistered even when setup throws');
+    }
   });
 
   it('immediately rejects all other sessions outstanding holds on deny_always and propagates SQLite write failures (P1-4 & P2-5)', async () => {

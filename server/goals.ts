@@ -252,7 +252,24 @@ export async function runHostGoalCheckCommand(input: {
   let aborted = false;
 
   try {
-    if (sbx && proxyAddr) {
+    if (sbx) {
+      if (!proxyAddr) {
+        strictSandboxEnforced = false;
+        const failAt = nowFn();
+        oplog('goal-check-proxy-unavailable', { sessionId: sbx.sessionId });
+        return {
+          command: input.command,
+          exitCode: null,
+          passed: false,
+          timedOut: false,
+          durationMs: Math.max(0, failAt - startedAt),
+          diffDigest: preDigest,
+          outputTail: 'Refusing unguarded verification check: SandboxProxy is unavailable.',
+          ranAt: failAt,
+          strictSandboxEnforced: false,
+        };
+      }
+
       const cmdId = sbx.cmdId ?? `chk-${randomBytes(4).toString('hex')}`;
       const token = randomBytes(24).toString('hex');
       const isDarwin = process.platform === 'darwin';
@@ -290,16 +307,34 @@ export async function runHostGoalCheckCommand(input: {
         };
       }
 
-      sbx.proxy.registerSession({
-        sessionId: sbx.sessionId,
-        token,
-        ...(sbx.projectKey ? { projectKey: sbx.projectKey } : {}),
-        allowedDomains: sbx.allowedDomains ?? [],
-        ...(sbx.deniedDomains ? { deniedDomains: sbx.deniedDomains } : {}),
-        holdMode: 'hold',
-        ...(sbx.allowPrivateAddresses ? { allowPrivateAddresses: true } : {}),
-        ...(sbx.holdTimeoutMs !== undefined ? { holdTimeoutMs: sbx.holdTimeoutMs } : {}),
-      });
+      try {
+        sbx.proxy.registerSession({
+          sessionId: sbx.sessionId,
+          token,
+          ...(sbx.projectKey ? { projectKey: sbx.projectKey } : {}),
+          allowedDomains: sbx.allowedDomains ?? [],
+          ...(sbx.deniedDomains ? { deniedDomains: sbx.deniedDomains } : {}),
+          holdMode: 'hold',
+          ...(sbx.allowPrivateAddresses ? { allowPrivateAddresses: true } : {}),
+          ...(sbx.holdTimeoutMs !== undefined ? { holdTimeoutMs: sbx.holdTimeoutMs } : {}),
+        });
+      } catch (err) {
+        strictSandboxEnforced = false;
+        const failAt = nowFn();
+        const msg = err instanceof Error ? err.message : String(err);
+        oplog('goal-check-proxy-register-failed', { sessionId: sbx.sessionId, error: msg });
+        return {
+          command: input.command,
+          exitCode: null,
+          passed: false,
+          timedOut: false,
+          durationMs: Math.max(0, failAt - startedAt),
+          diffDigest: preDigest,
+          outputTail: `Refusing unguarded verification check: SandboxProxy session registration failed (${msg}).`,
+          ranAt: failAt,
+          strictSandboxEnforced: false,
+        };
+      }
       registeredProxySessionId = sbx.sessionId;
       Object.assign(env, buildProxyEnv(proxyAddr, { sessionId: sbx.sessionId, token, cmdId }));
 
@@ -878,6 +913,9 @@ export class GoalEngine {
         diffDigest: typeof parsed.diffDigest === 'string' ? parsed.diffDigest : '',
         outputTail: typeof parsed.outputTail === 'string' ? parsed.outputTail : '',
         ranAt: typeof parsed.ranAt === 'number' && Number.isFinite(parsed.ranAt) ? parsed.ranAt : 0,
+        ...(typeof parsed.strictSandboxEnforced === 'boolean'
+          ? { strictSandboxEnforced: parsed.strictSandboxEnforced }
+          : {}),
       };
     } catch {
       return undefined;
@@ -2406,16 +2444,18 @@ export class GoalEngine {
       const preMeta = this.deps.sessionMeta(sessionId);
       const preBackend: BackendId = preMeta?.backend ?? 'claude';
       const prePace = evaluateGoalQuotaPace(this.deps.quotaProvider?.(preBackend, preMeta?.profile), preNow);
+      const liveResetRaw = live?.limit?.resetsAt;
+      const liveResetMs =
+        typeof liveResetRaw === 'number' && Number.isFinite(liveResetRaw) && liveResetRaw > 0
+          ? (liveResetRaw < 1e12 ? liveResetRaw * 1000 : liveResetRaw)
+          : undefined;
+      // Only treat `live.limit` as active exhaustion when its reset time is unknown or still in the future!
+      const liveLimitActive = Boolean(live?.limit && (liveResetMs === undefined || liveResetMs > preNow));
       const preLimited =
         this.deps.quotaStatus(preBackend, preMeta?.profile) === 'limited' ||
         prePace.exhausted ||
-        Boolean(live?.limit);
+        liveLimitActive;
       if (preLimited) {
-        const liveResetRaw = live?.limit?.resetsAt;
-        const liveResetMs =
-          typeof liveResetRaw === 'number' && Number.isFinite(liveResetRaw) && liveResetRaw > 0
-            ? (liveResetRaw < 1e12 ? liveResetRaw * 1000 : liveResetRaw)
-            : undefined;
         const backendLabel = preBackend === 'claude' ? 'Claude' : preBackend === 'codex' ? 'Codex' : 'Antigravity';
         const accountLabel = preMeta?.profile ? `${backendLabel} (${preMeta.profile})` : backendLabel;
         const resetSuffix =

@@ -346,13 +346,15 @@ export function getHarnessSandboxCapabilityMatrix(opts?: {
   macOsSeatbeltProbe?: SeatbeltProbeResult;
 }): readonly HarnessSandboxCapability[] {
   const probe = opts?.macOsSeatbeltProbe;
-  const goalCheckStrictEnforced = probe ? probe.supported : process.platform === 'darwin';
+  const goalCheckStrictEnforced = Boolean(probe?.supported);
   const goalCheckFsSummary =
-    probe && probe.nestedConflict
-      ? 'Degraded (nested-Seatbelt exit 71 detected on current host): host Goal verification checks cannot nest sandbox-exec and fall back to non-nested execution (`strictSandboxEnforced: false`) while still routing through SandboxProxy.'
-      : probe && !probe.supported
-        ? `Unavailable on current host (${probe.error ?? 'Seatbelt probe failed'}): macOS Goal verification checks fail closed rather than running unguarded.`
-        : 'Live wired on macOS: host Goal verification checks execute inside buildStrictSeatbeltProfile (deny-default, workspace/temp write confinement, mandatory .git/hooks/.git/config/credential write-deny & move-blocking). Fails closed on unexpected macOS Seatbelt errors; degrades cleanly (`strictSandboxEnforced: false`) only when already inside an outer Seatbelt sandbox (exit 71).';
+    probe && probe.supported
+      ? 'Live wired & verified on macOS: host Goal verification checks execute inside buildStrictSeatbeltProfile (deny-default, workspace/temp write confinement, mandatory .git/hooks/.git/config/credential write-deny & move-blocking). Fails closed on unexpected macOS Seatbelt errors; degrades cleanly (`strictSandboxEnforced: false`) only when already inside an outer Seatbelt sandbox (exit 71).'
+      : probe && probe.nestedConflict
+        ? 'Degraded (nested-Seatbelt exit 71 detected on current host): host Goal verification checks cannot nest sandbox-exec and fall back to non-nested execution (`strictSandboxEnforced: false`) while still routing through SandboxProxy.'
+        : probe && !probe.supported
+          ? `Unavailable on current host (${probe.error ?? 'Seatbelt probe failed'}): macOS Goal verification checks fail closed rather than running unguarded.`
+          : 'Wired for macOS strict Seatbelt (not yet probed on this host): host Goal verification checks execute inside buildStrictSeatbeltProfile when probeMacOsSeatbelt() succeeds, fail closed on unexpected macOS Seatbelt errors, and degrade cleanly (`strictSandboxEnforced: false`) only on nested-Seatbelt exit 71.';
 
   return [
     {

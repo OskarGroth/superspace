@@ -104,21 +104,37 @@ export function parseApprovalPayload(
   opts?: { allowAnswerBehavior?: boolean },
 ): { answer: Answer; explicitDecision?: HeldDecisionScope } {
   const body = rawBody && typeof rawBody === 'object' ? (rawBody as Record<string, unknown>) : {};
-  const rawDecision = body.decision ?? body.sandboxDecision;
   let explicitDecision: HeldDecisionScope | undefined;
-  if (rawDecision !== undefined) {
-    if (!isHeldDecisionScope(rawDecision)) {
+  if (body.decision !== undefined) {
+    if (!isHeldDecisionScope(body.decision)) {
       throw new DriveError(
         400,
         'decision must be one of allow_once, allow_session, allow_project, allow_global, deny, deny_always',
       );
     }
-    explicitDecision = rawDecision;
+    explicitDecision = body.decision;
+  }
+  if (body.sandboxDecision !== undefined) {
+    if (!isHeldDecisionScope(body.sandboxDecision)) {
+      throw new DriveError(
+        400,
+        'decision must be one of allow_once, allow_session, allow_project, allow_global, deny, deny_always',
+      );
+    }
+    if (explicitDecision !== undefined && explicitDecision !== body.sandboxDecision) {
+      throw new DriveError(400, 'Contradictory approval payload: decision and sandboxDecision disagree');
+    }
+    explicitDecision = body.sandboxDecision;
   }
 
   const rawAnswerObj =
     body.answer && typeof body.answer === 'object' ? (body.answer as Record<string, unknown>) : undefined;
-  const rawBehavior = rawAnswerObj?.behavior ?? body.behavior;
+  const nestedBehavior = rawAnswerObj?.behavior;
+  const topBehavior = body.behavior;
+  if (nestedBehavior !== undefined && topBehavior !== undefined && nestedBehavior !== topBehavior) {
+    throw new DriveError(400, 'Contradictory approval payload: top-level behavior and answer.behavior disagree');
+  }
+  const rawBehavior = nestedBehavior ?? topBehavior;
 
   if (rawBehavior === undefined && !explicitDecision) {
     throw new DriveError(400, 'Approval payload requires an explicit behavior ("allow" or "deny") or decision');
