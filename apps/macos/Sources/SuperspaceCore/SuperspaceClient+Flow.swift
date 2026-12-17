@@ -2115,7 +2115,7 @@ public extension SuperspaceClient {
         let hostGen = capturedHostGen
         let myGen: UInt64 = capturedGen ?? beginReviewForwardInfoFetch()
         let mySeq: UInt64 = await MainActor.run { [weak self] in
-            self?.state?.bumpReviewInfoFetchSeq() ?? 0
+            self?.state?.beginActiveReviewInfoFetch() ?? 0
         }
         let isStillCurrent: () -> Bool = { [weak self] in
             guard let self else { return false }
@@ -2126,9 +2126,11 @@ public extension SuperspaceClient {
               let encoded = Self.encodePathSegment(sessionId),
               let url = URL(string: "/api/sessions/\(encoded)/review-info", relativeTo: ctx.baseURL) else {
             DispatchQueue.main.async { [weak self] in
-                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-                s.reviewForwardLoading = false
-                s.reviewForwardInfoStale = true
+                guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
+                s.finishActiveReviewInfoFetch(seq: mySeq)
+                if isStillCurrent() {
+                    s.reviewForwardInfoStale = true
+                }
                 s.markDirty()
             }
             return nil
@@ -2136,7 +2138,9 @@ public extension SuperspaceClient {
 
         DispatchQueue.main.async { [weak self] in
             guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-            s.reviewForwardLoading = true
+            if s.activeReviewInfoFetchSeq == mySeq {
+                s.reviewForwardLoading = true
+            }
             if !preserveError {
                 s.reviewForwardError = nil
             }
@@ -2160,15 +2164,19 @@ public extension SuperspaceClient {
             if (200..<300).contains(code),
                let decoded = ReviewForwardInfoModel.decode(from: data, sessionId: sessionId) {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                    guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
+                    guard isStillCurrent() else {
+                        s.finishActiveReviewInfoFetch(seq: mySeq)
+                        s.markDirty()
+                        return
+                    }
                     guard s.livePhase != "working" && s.livePhase != "starting" else {
                         s.resetReviewForwardPanelState()
                         s.markDirty()
                         return
                     }
-                    if s.applyReviewForwardInfo(decoded, ifMatchingSeq: mySeq) {
-                        s.markDirty()
-                    }
+                    _ = s.applyReviewForwardInfo(decoded, ifMatchingSeq: mySeq)
+                    s.markDirty()
                 }
                 return decoded
             }
@@ -2176,8 +2184,12 @@ public extension SuperspaceClient {
             let serverErr = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let msg = (serverErr?.isEmpty == false) ? serverErr! : "Couldn’t load review details (\(code))"
             DispatchQueue.main.async { [weak self] in
-                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-                s.reviewForwardLoading = false
+                guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
+                s.finishActiveReviewInfoFetch(seq: mySeq)
+                guard isStillCurrent() else {
+                    s.markDirty()
+                    return
+                }
                 s.reviewForwardInfoStale = true
                 if !preserveError {
                     s.reviewForwardError = msg
@@ -2187,8 +2199,12 @@ public extension SuperspaceClient {
             return nil
         } catch {
             DispatchQueue.main.async { [weak self] in
-                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-                s.reviewForwardLoading = false
+                guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
+                s.finishActiveReviewInfoFetch(seq: mySeq)
+                guard isStillCurrent() else {
+                    s.markDirty()
+                    return
+                }
                 s.reviewForwardInfoStale = true
                 if !preserveError {
                     s.reviewForwardError = "Couldn’t reach host to load review details"
@@ -2407,11 +2423,11 @@ public extension SuperspaceClient {
             ? "stale:\(info.currentDiffDigest ?? ""):\(info.currentHeadOid ?? "")"
             : "fresh"
         let opKey = "fix:\(sessionId):\(info.reviewOf):\(findingIds.sorted().joined(separator: ",")):\(staleKey)"
-        // Invalidate any in-flight `review-info` refresh started before this mutation so it can't overwrite `sent` states.
+        // Invalidate any in-flight `review-info` refresh started before this mutation AND clear its loading flag so UI never wedges.
         _ = beginReviewForwardInfoFetch()
         DispatchQueue.main.async { [weak self] in
             guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-            _ = s.bumpReviewInfoFetchSeq()
+            _ = s.bumpReviewInfoFetchSeq(invalidatingLoading: true)
             s.reviewForwardSending = true
             s.reviewForwardError = nil
             s.markDirty()
@@ -2539,11 +2555,11 @@ public extension SuperspaceClient {
             return nil
         }
 
-        // Invalidate any in-flight `review-info` refresh started before this finding mutation so it can never resurrect a dismissed finding.
+        // Invalidate any in-flight `review-info` refresh started before this finding mutation AND clear its loading flag so UI never wedges.
         _ = beginReviewForwardInfoFetch()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
-            _ = s.bumpReviewInfoFetchSeq()
+            _ = s.bumpReviewInfoFetchSeq(invalidatingLoading: true)
             s.reviewForwardUpdatingFindingId = findingId
             s.reviewForwardError = nil
             if cleanState == "dismissed" {
@@ -2563,8 +2579,11 @@ public extension SuperspaceClient {
             if (200..<300).contains(code),
                let decoded = try? JSONDecoder().decode(Envelope.self, from: data) {
                 let updated = decoded.finding
+                // Also bump generation & seq on completion so any refresh started mid-mutation can never resurrect pre-dismissal state.
+                _ = beginReviewForwardInfoFetch()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
+                    _ = s.bumpReviewInfoFetchSeq(invalidatingLoading: true)
                     if var curInfo = s.reviewForwardInfo, curInfo.sessionId == sessionId {
                         if let idx = curInfo.findings.firstIndex(where: { $0.id == findingId }) {
                             curInfo.findings[idx].state = updated.state

@@ -1197,14 +1197,25 @@ public enum SettingsSurfaceView {
             let listH: Float = hasList ? 30 : 0
             return (innerW, listH + 34 + (innerW < 340 ? 32 : 0))
         case .hostQuotaUsage:
-            let windowCount = state.providerQuotas.reduce(0) { acc, q in
-                acc + max(q.windows.isEmpty ? (q.remainingPercent != nil ? 1 : 0) : min(3, q.windows.count), 0)
-            }
-            if windowCount == 0 {
+            if state.providerQuotas.isEmpty {
                 return (min(110, innerW), 28)
             }
-            let h = Float(state.providerQuotas.count) * 20 + Float(windowCount) * 42 + 34
-            return (innerW, min(344, max(82, h)))
+            var totalH: Float = 0
+            for (pIdx, q) in state.providerQuotas.enumerated() {
+                if pIdx > 0 { totalH += 6 }
+                totalH += 17
+                let wins: [QuotaWindowModel] = q.windows.isEmpty
+                    ? [QuotaWindowModel(label: "Usage", remainingPercent: q.remainingPercent, resetsAt: q.resetsAt, status: q.status)]
+                    : Array(q.windows.prefix(3))
+                for win in wins {
+                    totalH += 24.5
+                    if let pl = win.pace?.paceLabel, !pl.isEmpty {
+                        totalH += 14.0
+                    }
+                    totalH += 4.0
+                }
+            }
+            return (innerW, max(56, totalH + 6))
         case .hostDesktopPermissions:
             return (min(156, innerW), 28)
         case .hostPrivacy:
@@ -2123,6 +2134,7 @@ public enum SettingsSurfaceView {
             }
 
         case .hostQuotaUsage:
+            let isCompactTouch = (cw < 420 || state.isCompactPhoneLayout || !state.supportsLocalDesktopPreviews)
             if state.providerQuotas.isEmpty {
                 let btnCandidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch))
                 let refRect = drawHoverableQuietButton(
@@ -2134,10 +2146,11 @@ public enum SettingsSurfaceView {
                     opacity: alpha,
                     clipPx: clipPx
                 )
-                appendHit(refRect, .refreshProfilesAndQuota, clipBounds, .button, "Refresh quota usage")
+                let refHitRect = isCompactTouch ? refRect.insetBy(dx: 0, dy: -8) : refRect
+                appendHit(refHitRect, .refreshProfilesAndQuota, clipBounds, .button, "Refresh quota usage")
             } else {
                 var qy = cy
-                // Subtle always-available Refresh button in top-right of Usage & pace
+                // Subtle always-available Refresh button in top-right of Usage & pace (>= 44pt touch hit on compact/iPhone)
                 let refW: Float = 66
                 let refH: Float = 22
                 let refX = cx + cw - refW
@@ -2151,7 +2164,8 @@ public enum SettingsSurfaceView {
                     opacity: alpha,
                     clipPx: clipPx
                 )
-                appendHit(refRect, .refreshProfilesAndQuota, clipBounds, .button, "Refresh quota usage")
+                let refHitRect = isCompactTouch ? refRect.insetBy(dx: -4, dy: -11) : refRect
+                appendHit(refHitRect, .refreshProfilesAndQuota, clipBounds, .button, "Refresh quota usage")
 
                 for (pIdx, q) in state.providerQuotas.enumerated() {
                     if pIdx > 0 { qy += 6 }

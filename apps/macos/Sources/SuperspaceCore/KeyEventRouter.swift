@@ -685,6 +685,28 @@ public enum KeyEventRouter {
             return .interpretTextInput(.secondary(.settingsSearch))
         }
 
+        // 9A2. Settings inline new-profile name input
+        if state.companionSlots.contains(.settings) && state.settingsNewProfileFocused {
+            let composing = state.settingsNewProfileEditor.hasMarkedText
+            if !composing {
+                if event.keyCode == keyEscape {
+                    if !state.settingsNewProfileEditor.text.isEmpty {
+                        state.settingsNewProfileEditor.reset(text: "")
+                    } else {
+                        state.settingsNewProfileFocused = false
+                        state.clearKeyboardFocus()
+                    }
+                    state.markDirty()
+                    return .handled(resetCaret: false)
+                }
+                if event.keyCode == keyReturn || event.keyCode == keyKeypadEnter {
+                    controller.handle(action: .settingsSurfaceAction(.submitSettingsNewProfile))
+                    return .handled(resetCaret: false)
+                }
+            }
+            return .interpretTextInput(.secondary(.settingsNewProfileName))
+        }
+
         // 9B. Settings scope without search focused
         if activeScope == .settings {
             if event.keyCode == keyEscape {

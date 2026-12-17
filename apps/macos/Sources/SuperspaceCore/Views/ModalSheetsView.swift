@@ -416,7 +416,6 @@ public struct NewSessionSheetState {
         var map: [String: BackendOptionModel] = [:]
         for b in hostBackends { map[b.id] = b }
         self.backendReadinessById = map
-        let hadTypedPrompt = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         // Preserve each profile-supporting backend's intended profile name across refreshes & backend switches.
         var previousIntendedByBackend: [String: String] = [:]
@@ -438,13 +437,13 @@ public struct NewSessionSheetState {
         for bid in ["claude", "codex"] {
             let nextList = hostProfiles.filter { $0.normalizedBackend == bid }
             let intendedName = previousIntendedByBackend[bid]
-            let wasAlreadyMissing = missingSelectedProfileNameByBackend[bid] != nil
             if let intendedName, let matchIdx = nextList.firstIndex(where: { $0.name == intendedName }) {
                 selectedProfileIndexByBackend[bid] = matchIdx
                 missingSelectedProfileNameByBackend.removeValue(forKey: bid)
                 missingProfileNoticeByBackend.removeValue(forKey: bid)
-            } else if let intendedName, (hadTypedPrompt || wasAlreadyMissing) {
-                // Never silently reset to index 0 (Main) — preserve the missing-profile block cleanly!
+            } else if let intendedName {
+                // Never silently fall back to Main or another ready profile when the user's saved/selected profile vanished,
+                // even when the prompt is empty or the sheet was reopened — require explicit recovery.
                 selectedProfileIndexByBackend[bid] = -1
                 missingSelectedProfileNameByBackend[bid] = intendedName
                 missingProfileNoticeByBackend[bid] = nextList.isEmpty
@@ -521,8 +520,6 @@ public struct NewSessionSheetState {
             self.backends = Self.defaultBackends
         }
         self.selectedBackendIndex = max(0, min(backends.count - 1, selectedBackendIndex))
-        self.missingSelectedProfileNameByBackend.removeAll()
-        self.missingProfileNoticeByBackend.removeAll()
         self.promptEditor.reset(text: "")
         self.syncHostReadiness(backends: hostBackends, profiles: hostProfiles)
 

@@ -4096,11 +4096,35 @@ public final class WorkspaceState: @unchecked Sendable {
     /// Monotonic sequence bumped on every `review-info` fetch start AND every finding state / fix-selected mutation,
     /// ensuring an overlapping `review-info` response can never resurrect a finding dismissed mid-flight.
     public var reviewInfoFetchSeq: UInt64 = 0
+    /// Sequence of the currently active in-flight `review-info` fetch (if any), so invalidated fetches
+    /// always clear `reviewForwardLoading` cleanly instead of leaving Refresh / Fix Selected stuck disabled.
+    public var activeReviewInfoFetchSeq: UInt64? = nil
 
     @discardableResult
-    public func bumpReviewInfoFetchSeq() -> UInt64 {
+    public func bumpReviewInfoFetchSeq(invalidatingLoading: Bool = false) -> UInt64 {
         reviewInfoFetchSeq &+= 1
+        if invalidatingLoading {
+            activeReviewInfoFetchSeq = nil
+            reviewForwardLoading = false
+        }
         return reviewInfoFetchSeq
+    }
+
+    /// Marks the start of an active `review-info` fetch and returns its assigned sequence.
+    @discardableResult
+    public func beginActiveReviewInfoFetch() -> UInt64 {
+        let seq = bumpReviewInfoFetchSeq(invalidatingLoading: false)
+        activeReviewInfoFetchSeq = seq
+        reviewForwardLoading = true
+        return seq
+    }
+
+    /// Clears `reviewForwardLoading` if `seq` is still the active fetch (never clearing a newer fetch).
+    public func finishActiveReviewInfoFetch(seq: UInt64) {
+        if activeReviewInfoFetchSeq == seq {
+            activeReviewInfoFetchSeq = nil
+            reviewForwardLoading = false
+        }
     }
 
     /// Routes scroll-wheel or touch pan deltas inside the rendered review-findings checklist viewport
@@ -4159,8 +4183,11 @@ public final class WorkspaceState: @unchecked Sendable {
     /// are discarded cleanly so a dismissed or fixed finding is never resurrected.
     @discardableResult
     public func applyReviewForwardInfo(_ nextInfo: ReviewForwardInfoModel, ifMatchingSeq expectedSeq: UInt64? = nil) -> Bool {
-        if let expectedSeq, expectedSeq != reviewInfoFetchSeq {
-            return false
+        if let expectedSeq {
+            defer { finishActiveReviewInfoFetch(seq: expectedSeq) }
+            if expectedSeq != reviewInfoFetchSeq {
+                return false
+            }
         }
         let prevInfo = reviewForwardInfo
         reviewForwardAllowStale = ReviewForwardInfoModel.reconcileStaleConsent(
@@ -4171,6 +4198,7 @@ public final class WorkspaceState: @unchecked Sendable {
         reviewForwardInfo = nextInfo
         reviewForwardInfoStale = false
         reviewForwardLoading = false
+        activeReviewInfoFetchSeq = nil
 
         let findings = nextInfo.findings
         if findings.isEmpty {
@@ -4203,6 +4231,7 @@ public final class WorkspaceState: @unchecked Sendable {
         reviewForwardScrollY = 0
         reviewForwardMaxScrollY = 0
         reviewForwardChecklistRect = .zero
+        activeReviewInfoFetchSeq = nil
     }
     public var flowScrollY: Double = 0
     public var flowMaxScrollY: Double = 0

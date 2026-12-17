@@ -2047,6 +2047,12 @@ public final class SuperspaceClient: @unchecked Sendable {
         return "deny"
     }
 
+    /// Fallback to the legacy `/api/sessions/:id/requests/:reqId` approval endpoint is permitted ONLY
+    /// when `/api/sandbox/held/:id/resolve` explicitly returns HTTP 404 (never on transport errors/timeouts).
+    public static func shouldFallbackSandboxHeldResolution(statusCode: Int?, transportError: Bool) -> Bool {
+        !transportError && statusCode == 404
+    }
+
     /// Answers a pending permission, question, or plan request (`POST /api/sessions/:id/requests/:encodedReqId`),
     /// routing held-domain requests (`sandbox:<id>`) to `POST /api/sandbox/held/:id/resolve` with automatic
     /// fallback to the session request endpoint if the host does not expose the held-domain route.
@@ -2166,7 +2172,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                             }
                             return
                         }
-                        if status != 404 {
+                        if !Self.shouldFallbackSandboxHeldResolution(statusCode: status, transportError: false) {
                             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                             let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
                             if status == 401 { self.markNeedsPairing() }
@@ -2174,7 +2180,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                             return
                         }
                     } catch {
-                        // Fall through to standard session request endpoint on transport/route mismatch.
+                        // Never replay on transport errors/timeouts — only HTTP 404 falls back to legacy approval endpoint.
+                        self.setStatusNote("Request failed (host unreachable)")
+                        return
                     }
                 }
             }

@@ -3322,6 +3322,7 @@ public final class WorkspaceController {
         case .refreshReviewForwardInfo:
             guard !state.reviewForwardLoading,
                   !state.reviewForwardSending,
+                  state.reviewForwardUpdatingFindingId == nil,
                   let active = state.activeSession,
                   let reviewOf = active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !reviewOf.isEmpty else {
@@ -3390,7 +3391,7 @@ public final class WorkspaceController {
             guard !state.reviewForwardSending,
                   state.reviewForwardUpdatingFindingId == nil,
                   let active = state.activeSession else { return }
-            _ = state.bumpReviewInfoFetchSeq()
+            _ = state.bumpReviewInfoFetchSeq(invalidatingLoading: true)
             if newState == "dismissed" {
                 state.reviewForwardSelectedFindingIds.remove(findingId)
             }

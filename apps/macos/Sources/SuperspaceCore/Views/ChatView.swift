@@ -313,6 +313,7 @@ public enum ChatView {
             }()
             let builderTitle = rawBuilderTitle
             let sentDigest = state.reviewForwardSentDigestBySession[activeSess.id]
+            let isCompactPhone = isCompactPhone || !state.supportsLocalDesktopPreviews
 
             if state.reviewForwardOpen {
                 let padX: Float = 14
@@ -530,7 +531,7 @@ public enum ChatView {
 
                     let refreshLabel = "Refresh"
                     let refreshW = max(isCompactPhone ? 44 : 0, Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2)) + 10)
-                    let refreshDisabled = state.reviewForwardLoading || state.reviewForwardSending
+                    let refreshDisabled = state.reviewForwardLoading || state.reviewForwardSending || state.reviewForwardUpdatingFindingId != nil
                     let refreshRect = CGRect(x: CGFloat(hdrRightX - refreshW), y: CGFloat(rowY), width: CGFloat(refreshW), height: CGFloat(headerRowH))
                     ctx.drawLine(
                         refreshLabel,
@@ -688,8 +689,8 @@ public enum ChatView {
                                     )
                                 default:
                                     return (
-                                        mixColor(SIMD4<Float>(1, 1, 1, 0.055), SIMD4<Float>(0.07, 0.07, 0.09, 0.055), light),
-                                        pal.textMuted
+                                        mixColor(SIMD4<Float>(1, 1, 1, 0.055), SIMD4<Float>(0.07, 0.07, 0.09, 0.065), light),
+                                        aaMutedInk
                                     )
                                 }
                             }()
@@ -703,24 +704,27 @@ public enum ChatView {
                                 pTag,
                                 x: pTagX + (pTagW - ptw) * 0.5, y: pTagY + 3.0,
                                 role: .monoMedium, sizePt: 10.0,
-                                color: pInk, opacity: rowOpacity, clipPx: listClipPx
+                                color: pInk, opacity: rowOpacity * mixFloat(0.95, 1.0, light), clipPx: listClipPx
                             )
 
-                            // Right quiet dismiss `×` or `Restore`
+                            // Right quiet dismiss `×` or `Restore` (WCAG AA >= 4.5:1 in Light Opal!)
                             let rightBtnLabel = rl.isDismissed ? "Restore" : "×"
-                            let rightBtnW: Float = rl.isDismissed ? 48 : (isCompactPhone ? 44 : 24)
+                            let rightBtnW: Float = rl.isDismissed ? 52 : (isCompactPhone ? 44 : 24)
                             let rightBtnX = dockX + padX + innerW - rightBtnW
                             let rightBtnH: Float = isCompactPhone ? 44 : 24
                             let rightBtnY = fy + (isCompactPhone ? 2 : 6)
                             let rlw = Float(atlas.measureWidth(text: rightBtnLabel, role: .medium, sizePt: rl.isDismissed ? 10.5 : 13.5))
                             let isUpdatingThis = (state.reviewForwardUpdatingFindingId == f.id)
+                            let rightBtnInk: SIMD4<Float> = rl.isDismissed
+                                ? mixColor(pal.textSecondary, SIMD4<Float>(0.24, 0.25, 0.29, 1.0), light)
+                                : aaMutedInk
                             ctx.drawLine(
                                 rightBtnLabel,
                                 x: rightBtnX + (rightBtnW - rlw) * 0.5,
                                 y: rightBtnY + (rightBtnH - (rl.isDismissed ? 13 : 16)) * 0.5,
                                 role: .medium, sizePt: rl.isDismissed ? 10.5 : 13.5,
-                                color: pal.textMuted,
-                                opacity: splitChatAlpha * ((isUpdatingThis || state.reviewForwardSending) ? 0.35 : 0.82),
+                                color: rightBtnInk,
+                                opacity: splitChatAlpha * ((isUpdatingThis || state.reviewForwardSending) ? 0.35 : mixFloat(0.88, 1.0, light)),
                                 clipPx: listClipPx
                             )
                             if !isUpdatingThis && !state.reviewForwardSending {
@@ -962,7 +966,7 @@ public enum ChatView {
                     dockCursorY = cardY - 8
                 } else {
                     // Prose-only fallback when no structured findings exist
-                    let headerRowH: Float = 20
+                    let headerRowH: Float = isCompactPhone ? 44 : 20
 
                     let previewIsMono = (scopedInfo?.replyPreview?.isEmpty == false)
                     let previewLines: [String] = {
@@ -1010,15 +1014,18 @@ public enum ChatView {
 
                     // Header: "Forward blind findings to <builder>" + right-aligned quiet Refresh & Cancel
                     var hdrRightX = dockX + dockW - padX
+                    let proseHdrTextY = rowY + (headerRowH - 14.0) * 0.5
+                    let proseHdrInk = mixColor(pal.textMuted, SIMD4<Float>(0.30, 0.31, 0.35, 1.0), light)
                     let cancelLabel = "Cancel"
-                    let cancelW = Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2)) + 10
-                    let cancelRect = CGRect(x: CGFloat(hdrRightX - cancelW), y: CGFloat(rowY - 1), width: CGFloat(cancelW), height: 22)
+                    let cancelW = max(isCompactPhone ? 44 : 0, Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2)) + 10)
+                    let cancelRect = CGRect(x: CGFloat(hdrRightX - cancelW), y: CGFloat(rowY), width: CGFloat(cancelW), height: CGFloat(isCompactPhone ? 44 : 22))
                     ctx.drawLine(
                         cancelLabel,
-                        x: Float(cancelRect.minX) + 5, y: rowY + 3,
+                        x: Float(cancelRect.minX) + (cancelW - Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2))) * 0.5,
+                        y: proseHdrTextY,
                         role: .medium, sizePt: 11.2,
-                        color: pal.textMuted,
-                        opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.88),
+                        color: proseHdrInk,
+                        opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : mixFloat(0.88, 1.0, light)),
                         clipPx: chatDockClipPx
                     )
                     if !state.reviewForwardSending {
@@ -1027,15 +1034,16 @@ public enum ChatView {
                     hdrRightX -= (cancelW + 4)
 
                     let refreshLabel = "Refresh"
-                    let refreshW = Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2)) + 10
-                    let refreshDisabled = state.reviewForwardLoading || state.reviewForwardSending
-                    let refreshRect = CGRect(x: CGFloat(hdrRightX - refreshW), y: CGFloat(rowY - 1), width: CGFloat(refreshW), height: 22)
+                    let refreshW = max(isCompactPhone ? 44 : 0, Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2)) + 10)
+                    let refreshDisabled = state.reviewForwardLoading || state.reviewForwardSending || state.reviewForwardUpdatingFindingId != nil
+                    let refreshRect = CGRect(x: CGFloat(hdrRightX - refreshW), y: CGFloat(rowY), width: CGFloat(refreshW), height: CGFloat(isCompactPhone ? 44 : 22))
                     ctx.drawLine(
                         refreshLabel,
-                        x: Float(refreshRect.minX) + 5, y: rowY + 3,
+                        x: Float(refreshRect.minX) + (refreshW - Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2))) * 0.5,
+                        y: proseHdrTextY,
                         role: .medium, sizePt: 11.2,
-                        color: pal.textMuted,
-                        opacity: splitChatAlpha * (refreshDisabled ? 0.40 : 0.88),
+                        color: proseHdrInk,
+                        opacity: splitChatAlpha * (refreshDisabled ? 0.40 : mixFloat(0.88, 1.0, light)),
                         clipPx: chatDockClipPx
                     )
                     if !refreshDisabled {
@@ -1050,7 +1058,7 @@ public enum ChatView {
                     )
                     ctx.drawLine(
                         hdrTitle,
-                        x: dockX + padX, y: rowY + 2,
+                        x: dockX + padX, y: rowY + (headerRowH - 14.8) * 0.5,
                         role: .semibold, sizePt: 12.2,
                         color: pal.textPrimary, opacity: splitChatAlpha
                     )
@@ -1289,18 +1297,21 @@ public enum ChatView {
                 } else {
                     var rightEdge = dockX + dockW - 10
                     let againLabel = "Send again"
-                    let againW = Float(atlas.measureWidth(text: againLabel, role: .medium, sizePt: 11.0)) + 10
+                    let againW = max(isCompactPhone ? 44 : 0, Float(atlas.measureWidth(text: againLabel, role: .medium, sizePt: 11.0)) + 10)
+                    let againH: Float = isCompactPhone ? stripH : 24
+                    let againY: Float = isCompactPhone ? stripY : (stripY + 4)
                     let againRect = CGRect(
                         x: CGFloat(rightEdge - againW),
-                        y: CGFloat(stripY + 4),
+                        y: CGFloat(againY),
                         width: CGFloat(againW),
-                        height: 24
+                        height: CGFloat(againH)
                     )
                     ctx.drawLine(
                         againLabel,
-                        x: Float(againRect.minX) + 5, y: stripY + 9,
+                        x: Float(againRect.minX) + (againW - Float(atlas.measureWidth(text: againLabel, role: .medium, sizePt: 11.0))) * 0.5,
+                        y: stripY + (stripH - 13.4) * 0.5,
                         role: .medium, sizePt: 11.0,
-                        color: pal.textSecondary, opacity: splitChatAlpha * 0.90,
+                        color: pal.textSecondary, opacity: splitChatAlpha * 0.94,
                         clipPx: chatDockClipPx
                     )
                     appendCollapsedHit(againRect, action: .openReviewForwardPanel, label: "Send findings again")
@@ -1312,26 +1323,29 @@ public enum ChatView {
                         role: .medium, sizePt: 11.0,
                         maxWidthPt: max(36, openMaxW - 16)
                     )
-                    let openW = Float(atlas.measureWidth(text: openLabel, role: .medium, sizePt: 11.0)) + 16
-                    let openRect = CGRect(
+                    let openW = max(isCompactPhone ? 44 : 0, Float(atlas.measureWidth(text: openLabel, role: .medium, sizePt: 11.0)) + 16)
+                    let openVisualH: Float = 22
+                    let openVisualY = stripY + (stripH - openVisualH) * 0.5
+                    let openHitRect = CGRect(
                         x: CGFloat(rightEdge - openW),
-                        y: CGFloat(stripY + 5),
+                        y: CGFloat(isCompactPhone ? stripY : openVisualY),
                         width: CGFloat(openW),
-                        height: 22
+                        height: CGFloat(isCompactPhone ? stripH : openVisualH)
                     )
                     ctx.addSolidRect(
-                        x: Float(openRect.minX), y: Float(openRect.minY), w: openW, h: 22,
+                        x: Float(openHitRect.minX), y: openVisualY, w: openW, h: openVisualH,
                         radius: 11, fill: pal.activePillFill, border: .zero, borderWidth: 0,
                         opacity: splitChatAlpha * 0.90, clipPx: chatDockClipPx
                     )
                     ctx.drawLine(
                         openLabel,
-                        x: Float(openRect.minX) + 8, y: stripY + 9,
+                        x: Float(openHitRect.minX) + (openW - Float(atlas.measureWidth(text: openLabel, role: .medium, sizePt: 11.0))) * 0.5,
+                        y: stripY + (stripH - 13.4) * 0.5,
                         role: .medium, sizePt: 11.0,
                         color: pal.textPrimary, opacity: splitChatAlpha * 0.94,
                         clipPx: chatDockClipPx
                     )
-                    appendCollapsedHit(openRect, action: .selectSession(reviewOf), label: "Open \(builderTitle)")
+                    appendCollapsedHit(openHitRect, action: .selectSession(reviewOf), label: "Open \(builderTitle)")
                     rightEdge -= (openW + 8)
 
                     let sentMaxW = CGFloat(max(36, rightEdge - (dockX + 12)))
@@ -1343,9 +1357,10 @@ public enum ChatView {
                         )
                         ctx.drawLine(
                             sentLabel,
-                            x: dockX + 12, y: stripY + 9,
+                            x: dockX + 12, y: stripY + (stripH - 13.6) * 0.5,
                             role: .regular, sizePt: 11.2,
-                            color: pal.textMuted, opacity: splitChatAlpha * 0.90
+                            color: mixColor(pal.textMuted, SIMD4<Float>(0.30, 0.31, 0.35, 1.0), light),
+                            opacity: splitChatAlpha * mixFloat(0.90, 1.0, light)
                         )
                     }
                 }
