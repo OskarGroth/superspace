@@ -225,6 +225,78 @@ describe('parseStructuredReviewFindings', () => {
     expect(findings[0]?.body).toContain('```');
   });
 
+  it('uses a CommonMark-compliant fence scanner so earlier c++/tilde blocks never swallow ``` json blocks (Pass-2 Fix #7)', () => {
+    const reply = [
+      'Here is a C++ example:',
+      '```c++',
+      'int main() { return 0; }',
+      '```',
+      '',
+      'And a tilde block:',
+      '~~~bash',
+      'echo "```not-a-fence"',
+      '~~~',
+      '',
+      'Final structured verdict:',
+      '``` json ',
+      JSON.stringify({
+        findings: [
+          {
+            title: 'Parsed after c++ and tilde fences',
+            body: 'Works cleanly with spaces around json info string.',
+            priority: 1,
+            path: 'server/reviewFindings.ts',
+            startLine: 10,
+            endLine: 12,
+          },
+        ],
+      }),
+      '```',
+    ].join('\n');
+
+    const findings = parseStructuredReviewFindings(reply, {
+      reviewId: 'rev-cm',
+      sourceSessionId: 'src-1',
+      backend: 'claude',
+    });
+    expect(findings).toHaveLength(1);
+    expect(findings[0]?.title).toBe('Parsed after c++ and tilde fences');
+  });
+
+  it('rejects non-integer, < 1, or reversed anchor line ranges instead of clamping/swapping, and treats malformed findings:[{}] as unstructured (Pass-2 Fix #5 & #6)', () => {
+    const reply = [
+      '```json',
+      JSON.stringify({
+        findings: [
+          { title: 'Zero startLine', body: 'Bad start', priority: 1, path: 'src/a.ts', startLine: 0, endLine: 2 },
+          { title: 'Negative startLine', body: 'Bad start', priority: 1, path: 'src/a.ts', startLine: -4, endLine: 2 },
+          { title: 'Float startLine', body: 'Bad start', priority: 1, path: 'src/a.ts', startLine: 1.5, endLine: 3 },
+          { title: 'Reversed range', body: 'Bad end', priority: 1, path: 'src/a.ts', startLine: 10, endLine: 5 },
+          { title: 'Non-numeric endLine', body: 'Bad end', priority: 1, path: 'src/a.ts', startLine: 2, endLine: 'nope' },
+        ],
+      }),
+      '```',
+    ].join('\n');
+
+    const findings = parseStructuredReviewFindings(reply, {
+      reviewId: 'rev-bad-lines',
+      sourceSessionId: 'src-1',
+      backend: 'codex',
+    });
+    expect(findings).toHaveLength(5);
+    for (const f of findings) {
+      expect(f.anchor).toBeUndefined();
+    }
+
+    // Non-empty `findings` array whose entries all fail validation MUST be treated as malformed (not empty approval!)
+    const malformed = parseStructuredReviewPayload('```json\n{"findings":[{}, {"body":"missing title"}]}\n```', {
+      reviewId: 'rev-malformed',
+      sourceSessionId: 'src-1',
+      backend: 'codex',
+    });
+    expect(malformed).toEqual({ hasStructuredPayload: false, findings: [] });
+  });
+
   it('rejects every path traversal, control-char, drive-letter, and backslash variant', () => {
     expect(sanitizeFindingPath('src/foo.ts')).toBe('src/foo.ts');
     expect(sanitizeFindingPath('./src/foo.ts')).toBe('src/foo.ts');
@@ -391,6 +463,24 @@ describe('mergeCouncilFindings (anti-groupthink deterministic merger)', () => {
     expect(countFindingDisagreements(mergedForward)).toBe(1);
     // Consensus finding (priority 1, raisedBy+agree = 3) ranks BEFORE single-reviewer P1 (raisedBy+agree = 1)
     expect(mergedForward[0]?.id).toBe(consensus.id);
+    // Merged cluster tracks all contributing finding IDs & review IDs
+    expect(consensus.mergedIds).toEqual(expect.arrayContaining(['rf_codex_1', 'rf_claude_1']));
+    expect(consensus.reviewIds).toEqual(expect.arrayContaining(['rev-codex', 'rev-claude']));
+
+    // Dismissed/addressed/sent state takes precedence over open when merging siblings (Pass-2 Fix #2)
+    const dismissedMerge = mergeCouncilFindings([
+      makeFinding({ id: 'rf_a', reviewId: 'rev-1', state: 'dismissed', anchor: { path: 'src/x.ts', startLine: 10, endLine: 12 } }),
+      makeFinding({ id: 'rf_b', reviewId: 'rev-2', state: 'open', anchor: { path: 'src/x.ts', startLine: 11, endLine: 13 } }),
+    ]);
+    expect(dismissedMerge).toHaveLength(1);
+    expect(dismissedMerge[0]?.state).toBe('dismissed');
+    expect(dismissedMerge[0]?.mergedIds).toEqual(['rf_a', 'rf_b']);
+
+    const sentMerge = mergeCouncilFindings([
+      makeFinding({ id: 'rf_c', reviewId: 'rev-1', state: 'open', anchor: { path: 'src/x.ts', startLine: 10, endLine: 12 } }),
+      makeFinding({ id: 'rf_d', reviewId: 'rev-2', state: 'sent', anchor: { path: 'src/x.ts', startLine: 11, endLine: 13 } }),
+    ]);
+    expect(sentMerge[0]?.state).toBe('sent');
   });
 
   it('enforces exact sort order: priority ASC -> (raisedBy + agree) DESC -> disagree ASC -> confidence DESC -> createdAt ASC -> id ASC', () => {

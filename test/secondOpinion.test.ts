@@ -2025,4 +2025,282 @@ describe('Structured review findings, live lineHash staleness, and revision-boun
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('fixes Pass-2 regressions: sibling staleness, merged state propagation, lost-delivery dismissal exclusion, expectedCurrentDiffDigest consent binding, and reconciliation updates/malformed preservation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-review-pass2-'));
+    const repoDir = join(dir, 'repo');
+    mkdirSync(join(repoDir, 'src'), { recursive: true });
+    const targetFile = join(repoDir, 'src/app.ts');
+    writeFileSync(
+      targetFile,
+      [
+        'export function one() { return 1; }',
+        'export function two() { return 2; }',
+        '// spacer 1',
+        '// spacer 2',
+        '// spacer 3',
+        '// spacer 4',
+        'export function three() { return 3; }',
+        'export function four() { return 4; }',
+      ].join('\n') + '\n',
+    );
+
+    const db = Db.in(dir);
+    try {
+      let headOid = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      let stateToken = 'tok-A';
+      const delivered: Array<{ id: string; text: string; cid?: string }> = [];
+      const deliveryMap = new Map<string, 'read' | 'unread' | 'lost' | 'unknown'>();
+      const metas = new Map<string, { backend: 'claude' | 'codex' | 'antigravity'; cwd: string; reviewOf?: string }>([
+        ['builder-p2', { backend: 'claude', cwd: repoDir }],
+      ]);
+      const startedByMap = new Map<string, { id: string }>();
+      const replies = new Map<string, string>();
+      let seq = 0;
+
+      const driver = {
+        meta: (id: string) => metas.get(id),
+        live: () => ({ phase: 'idle', pending: [] }),
+        pendingStart: () => 'none',
+        startedBy: (cid: string) => startedByMap.get(cid),
+        delivery: (id: string, cid: string) => deliveryMap.get(`${id}:${cid}`) ?? 'unknown',
+        lastTurn: (id: string) => ({ reply: replies.get(id) }),
+        start: async (opts: { backend: 'codex' | 'antigravity'; reviewOf?: string; prompt: string; clientId: string }) => {
+          const audId = `aud-${opts.backend}-${++seq}`;
+          metas.set(audId, { backend: opts.backend, cwd: repoDir, reviewOf: opts.reviewOf });
+          startedByMap.set(opts.clientId, { id: audId });
+          deliveryMap.set(`${audId}:${opts.clientId}`, 'read');
+          return audId;
+        },
+        send: async (id: string, text: string, _by?: string, cid?: string) => {
+          delivered.push({ id, text, cid });
+          if (cid) deliveryMap.set(`${id}:${cid}`, 'read');
+        },
+      } as unknown as Driver;
+
+      const loadSource = async () => ({
+        title: 'Pass 2 verification',
+        entries: [{ kind: 'user' as const, id: 'u1', text: 'Audit app.ts', images: 0 }],
+        changes: {
+          git: true,
+          root: repoDir,
+          branch: 'main',
+          headOid,
+          stateToken,
+          files: [
+            {
+              path: 'src/app.ts',
+              status: 'modified' as const,
+              added: 1,
+              removed: 0,
+              hunks: [{ oldStart: 1, oldLines: 8, newStart: 1, newLines: 8, lines: ['+export function one() { return 1; }'] }],
+            },
+          ],
+        },
+        isArchived: () => false,
+      });
+
+      const coord = new ReviewCoordinator(driver, loadSource, db);
+
+      // --- Pass-2 Fix #5: Reconciliation updates corrected body/priority (keeping state) & ignores malformed `findings: [{}]` ---
+      const revRecon = await coord.startReview({
+        sourceId: 'builder-p2',
+        targetBackend: 'codex',
+        clientId: 'start-recon-1',
+      });
+      replies.set(
+        revRecon.id,
+        '```json\n' +
+          JSON.stringify({
+            findings: [
+              { title: 'Check function one', body: 'Initial body', priority: 2, path: 'src/app.ts', startLine: 1, endLine: 1 },
+              { title: 'Check function three', body: 'Second finding', priority: 2, path: 'src/app.ts', startLine: 7, endLine: 7 },
+            ],
+          }) +
+          '\n```',
+      );
+      await coord.recordAuditorCompletion(revRecon.id);
+      const reconInitial = await coord.getReviewFindings(revRecon.id);
+      const reconOne = reconInitial.find((f) => f.title === 'Check function one')!;
+      const reconThree = reconInitial.find((f) => f.title === 'Check function three')!;
+      coord.updateFindingState(reconOne.id, 'dismissed');
+
+      // Follow-up reply corrects body & priority of `reconOne` -> updates metadata while preserving `dismissed`!
+      replies.set(
+        revRecon.id,
+        '```json\n' +
+          JSON.stringify({
+            findings: [
+              { title: 'Check function one', body: 'Corrected detailed body', priority: 0, path: 'src/app.ts', startLine: 1, endLine: 1 },
+              { title: 'Check function three', body: 'Second finding', priority: 2, path: 'src/app.ts', startLine: 7, endLine: 7 },
+            ],
+          }) +
+          '\n```',
+      );
+      const reconUpdated = await coord.getReviewFindings(revRecon.id);
+      const updatedOne = reconUpdated.find((f) => f.id === reconOne.id)!;
+      expect(updatedOne.body).toBe('Corrected detailed body');
+      expect(updatedOne.priority).toBe(0);
+      expect(updatedOne.state).toBe('dismissed');
+
+      // Malformed `findings: [{}]` MUST NOT wipe existing persisted findings!
+      replies.set(revRecon.id, '```json\n{"findings":[{}]}\n```');
+      const afterMalformed = await coord.getReviewFindings(revRecon.id);
+      expect(afterMalformed).toHaveLength(2);
+
+      // --- Pass-2 Fix #3: Lost-delivery retry excludes subsequently dismissed findings ---
+      coord.updateFindingState(reconOne.id, 'open');
+      await coord.forwardSelectedFindings({
+        auditorId: revRecon.id,
+        findingIds: [reconOne.id, reconThree.id],
+        expectedTargetId: 'builder-p2',
+        clientId: 'fix-lost-retry-1',
+      });
+      expect(delivered.at(-1)?.text).toContain(reconOne.id);
+      expect(delivered.at(-1)?.text).toContain(reconThree.id);
+
+      // First delivery is lost AND user dismisses `reconThree` before retrying!
+      deliveryMap.set('builder-p2:fix-lost-retry-1', 'lost');
+      coord.updateFindingState(reconThree.id, 'dismissed');
+      const retryRes = await coord.forwardSelectedFindings({
+        auditorId: revRecon.id,
+        findingIds: [reconOne.id, reconThree.id],
+        expectedTargetId: 'builder-p2',
+        clientId: 'fix-lost-retry-1',
+      });
+      expect(retryRes.findingIds).toEqual([reconOne.id]);
+      expect(retryRes.sentCount).toBe(1);
+      expect(delivered.at(-1)?.cid).toBe('fix-lost-retry-1:retry:1');
+      expect(delivered.at(-1)?.text).toContain(reconOne.id);
+      expect(delivered.at(-1)?.text).not.toContain(reconThree.id);
+      const afterRetryRows = await coord.getReviewFindings(revRecon.id);
+      expect(afterRetryRows.find((f) => f.id === reconThree.id)?.state).toBe('dismissed');
+      expect(afterRetryRows.find((f) => f.id === reconOne.id)?.state).toBe('sent');
+
+      // Now retry is ALSO lost and `reconOne` is dismissed too -> retry MUST fail closed with 409!
+      deliveryMap.set('builder-p2:fix-lost-retry-1:retry:1', 'lost');
+      coord.updateFindingState(reconOne.id, 'dismissed');
+      await expect(
+        coord.forwardSelectedFindings({
+          auditorId: revRecon.id,
+          findingIds: [reconOne.id, reconThree.id],
+          expectedTargetId: 'builder-p2',
+          clientId: 'fix-lost-retry-1',
+        }),
+      ).rejects.toMatchObject({ status: 409 });
+
+      // --- Pass-2 Fix #2 (sibling propagation) + Fix #1 (sibling mid_review_drift staleness) ---
+      const council = await coord.launchCouncil({
+        sourceId: 'builder-p2',
+        targetBackends: ['codex', 'antigravity'],
+        clientId: 'council-pass2-1',
+      });
+      const codexAud = council.auditors.find((a) => a.backend === 'codex')!.sessionId;
+      const agyAud = council.auditors.find((a) => a.backend === 'antigravity')!.sessionId;
+
+      replies.set(
+        codexAud,
+        '```json\n' +
+          JSON.stringify({
+            findings: [
+              { title: 'Shared bug on line 1', body: 'Codex bug 1', priority: 1, path: 'src/app.ts', startLine: 1, endLine: 2 },
+              { title: 'Shared bug on line 7', body: 'Codex bug 7', priority: 1, path: 'src/app.ts', startLine: 7, endLine: 8 },
+            ],
+          }) +
+          '\n```',
+      );
+      replies.set(
+        agyAud,
+        '```json\n' +
+          JSON.stringify({
+            findings: [
+              { title: 'Duplicate bug on line 1', body: 'Agy bug 1', priority: 1, path: 'src/app.ts', startLine: 1, endLine: 2 },
+              { title: 'Duplicate bug on line 7', body: 'Agy bug 7', priority: 1, path: 'src/app.ts', startLine: 7, endLine: 8 },
+            ],
+          }) +
+          '\n```',
+      );
+
+      // Codex finishes while workspace is STILL rev-A (fresh!)
+      await coord.recordAuditorCompletion(codexAud);
+      // Workspace drifts to rev-B while Antigravity is running, then Antigravity finishes (capturing mid_review_drift!)
+      headOid = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      stateToken = 'tok-B';
+      await coord.recordAuditorCompletion(agyAud);
+      // Workspace reverts to rev-A so `codexAud` alone appears completely fresh!
+      headOid = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      stateToken = 'tok-A';
+
+      const merged = await coord.getReviewFindings(codexAud, { includeCouncil: true });
+      expect(merged).toHaveLength(2);
+      const mergedLine1 = merged.find((f) => f.anchor?.startLine === 1)!;
+      const mergedLine7 = merged.find((f) => f.anchor?.startLine === 7)!;
+      expect(mergedLine1.mergedIds).toHaveLength(2);
+
+      // Fix #2: Dismissing `mergedLine1` propagates `dismissed` to BOTH sibling DB rows so it NEVER reopens as `open`!
+      coord.updateFindingState(mergedLine1.id, 'dismissed');
+      const mergedAfterDismiss = await coord.getReviewFindings(codexAud, { includeCouncil: true });
+      expect(mergedAfterDismiss.find((f) => f.anchor?.startLine === 1)?.state).toBe('dismissed');
+      expect((await coord.getReviewFindings(codexAud)).find((f) => f.anchor?.startLine === 1)?.state).toBe('dismissed');
+      expect((await coord.getReviewFindings(agyAud)).find((f) => f.anchor?.startLine === 1)?.state).toBe('dismissed');
+
+      // Fix #1: Cohort staleness detects `agyAud`'s `mid_review_drift` even when forwarding from fresh `codexAud`!
+      const cohortStale = await coord.checkReviewStaleness(codexAud, { includeCouncil: true });
+      expect(cohortStale?.stale).toBe(true);
+      expect(cohortStale?.staleReason).toBe('mid_review_drift');
+
+      await expect(
+        coord.forwardSelectedFindings({
+          auditorId: codexAud,
+          findingIds: [mergedLine7.id],
+          expectedTargetId: 'builder-p2',
+          clientId: 'fix-sibling-drift-1',
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'review_stale',
+        payload: { staleReason: 'mid_review_drift' },
+      });
+
+      // --- Pass-2 Fix #4: Bind `allowStale: true` to `expectedCurrentDiffDigest` / `expectedCurrentHeadOid` ---
+      const revStaleCheck = await coord.checkReviewStaleness(codexAud, { includeCouncil: true });
+      const digestAtPreview = revStaleCheck!.currentDiffDigest!;
+      const headAtPreview = revStaleCheck!.currentHeadOid!;
+
+      // Workspace mutates AGAIN to rev-C after user previewed rev-A's mid_review_drift warning!
+      headOid = 'cccccccccccccccccccccccccccccccccccccccc';
+      stateToken = 'tok-C';
+
+      await expect(
+        coord.forwardSelectedFindings({
+          auditorId: codexAud,
+          findingIds: [mergedLine7.id],
+          expectedTargetId: 'builder-p2',
+          allowStale: true,
+          expectedCurrentDiffDigest: digestAtPreview,
+          expectedCurrentHeadOid: headAtPreview,
+          clientId: 'fix-stale-consent-mismatch',
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'review_stale' });
+
+      // Refreshing and binding consent to rev-C succeeds AND propagates `sent` to BOTH sibling rows!
+      const refreshedStale = await coord.checkReviewStaleness(codexAud, { includeCouncil: true });
+      const sentMerged = await coord.forwardSelectedFindings({
+        auditorId: codexAud,
+        findingIds: [mergedLine7.id],
+        expectedTargetId: 'builder-p2',
+        allowStale: true,
+        expectedCurrentDiffDigest: refreshedStale!.currentDiffDigest,
+        expectedCurrentHeadOid: refreshedStale!.currentHeadOid,
+        clientId: 'fix-stale-consent-matched',
+      });
+      expect(sentMerged.sentCount).toBe(1);
+      expect(sentMerged.stale).toBe(true);
+      expect((await coord.getReviewFindings(codexAud)).find((f) => f.anchor?.startLine === 7)?.state).toBe('sent');
+      expect((await coord.getReviewFindings(agyAud)).find((f) => f.anchor?.startLine === 7)?.state).toBe('sent');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

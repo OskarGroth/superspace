@@ -2322,6 +2322,10 @@ export interface ReviewFinding {
   raisedBy: string[];
   votes: ReviewFindingVote[];
   state: ReviewFindingState;
+  /** All persisted finding IDs folded into this finding when merged across a Council cohort. */
+  mergedIds?: string[];
+  /** All distinct auditor review IDs contributing to this finding (for cohort staleness checks). */
+  reviewIds?: string[];
   createdAt: number;
   updatedAt: number;
 }

@@ -362,7 +362,10 @@ export function ReviewForwardBar(props: {
     setSending(true);
     setError(undefined);
     try {
-      const key = `fix:${sid}:${cur.reviewOf}:${[...ids].sort().join(',')}:${effectiveAllowStale ? 'stale' : 'fresh'}`;
+      const staleKey = effectiveAllowStale
+        ? `stale:${cur.currentDiffDigest ?? ''}:${cur.currentHeadOid ?? ''}`
+        : 'fresh';
+      const key = `fix:${sid}:${cur.reviewOf}:${[...ids].sort().join(',')}:${staleKey}`;
       const result = await post<ForwardSelectedFindingsResult>(
         sessionPath(sid, 'review-fix-selected'),
         {
@@ -370,6 +373,12 @@ export function ReviewForwardBar(props: {
           findingIds: ids,
           allowResume: needsResume(),
           allowStale: effectiveAllowStale,
+          ...(effectiveAllowStale && cur.currentDiffDigest
+            ? { expectedCurrentDiffDigest: cur.currentDiffDigest }
+            : {}),
+          ...(effectiveAllowStale && cur.currentHeadOid
+            ? { expectedCurrentHeadOid: cur.currentHeadOid }
+            : {}),
           clientId: forwardIdFor(key),
         },
       );
@@ -411,7 +420,10 @@ export function ReviewForwardBar(props: {
     setSending(true);
     setError(undefined);
     try {
-      const key = `${sid}:${cur.reviewOf}:${cur.replyDigest}:${effectiveAllowStale ? 'stale' : 'fresh'}`;
+      const staleKey = effectiveAllowStale
+        ? `stale:${cur.currentDiffDigest ?? ''}:${cur.currentHeadOid ?? ''}`
+        : 'fresh';
+      const key = `${sid}:${cur.reviewOf}:${cur.replyDigest}:${staleKey}`;
       await post<{ ok: true; targetId: string; replyDigest: string }>(
         sessionPath(sid, 'forward-review'),
         {
@@ -419,6 +431,12 @@ export function ReviewForwardBar(props: {
           expectedReplyDigest: cur.replyDigest,
           allowResume: needsResume(),
           allowStale: effectiveAllowStale,
+          ...(effectiveAllowStale && cur.currentDiffDigest
+            ? { expectedCurrentDiffDigest: cur.currentDiffDigest }
+            : {}),
+          ...(effectiveAllowStale && cur.currentHeadOid
+            ? { expectedCurrentHeadOid: cur.currentHeadOid }
+            : {}),
           clientId: forwardIdFor(key),
         },
       );

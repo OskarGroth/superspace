@@ -227,6 +227,10 @@ export interface ForwardReviewRequest {
   allowResume?: boolean;
   /** Explicit opt-in to forward findings even if the workspace changed since the review snapshot. */
   allowStale?: boolean;
+  /** When `allowStale: true`, binds stale opt-in to the exact live diff digest the user previewed. */
+  expectedCurrentDiffDigest?: string;
+  /** When `allowStale: true`, binds stale opt-in to the exact live HEAD OID the user previewed. */
+  expectedCurrentHeadOid?: string;
   clientId: string;
   by?: string;
 }
@@ -245,6 +249,10 @@ export interface ForwardSelectedFindingsRequest {
   allowResume?: boolean;
   /** Explicit opt-in to dispatch selected findings even if the workspace changed since the review snapshot. */
   allowStale?: boolean;
+  /** When `allowStale: true`, binds stale opt-in to the exact live diff digest the user previewed. */
+  expectedCurrentDiffDigest?: string;
+  /** When `allowStale: true`, binds stale opt-in to the exact live HEAD OID the user previewed. */
+  expectedCurrentHeadOid?: string;
   clientId: string;
   by?: string;
 }
@@ -1322,11 +1330,23 @@ export class ReviewCoordinator {
     return ids;
   }
 
-  private reconcileReviewFindings(reviewId: string, newFindings: ReviewFinding[], withdrawnIds: string[]): void {
-    if (newFindings.length === 0 && withdrawnIds.length === 0) return;
+  private reconcileReviewFindings(
+    reviewId: string,
+    newFindings: ReviewFinding[],
+    updatedFindings: ReviewFinding[],
+    withdrawnIds: string[],
+  ): void {
+    if (newFindings.length === 0 && updatedFindings.length === 0 && withdrawnIds.length === 0) return;
+    const now = Date.now();
     if (this.db) {
       const deleteStmt = this.db.sql.prepare(
         'DELETE FROM review_findings WHERE review_id = ? AND id = ?',
+      );
+      const updateStmt = this.db.sql.prepare(
+        `UPDATE review_findings
+         SET title = ?, body = ?, priority = ?, category = ?, tags_json = ?,
+             confidence = ?, excerpt = ?, suggestion = ?, updated_at = ?
+         WHERE review_id = ? AND id = ?`,
       );
       const insertStmt = this.db.sql.prepare(
         `INSERT OR IGNORE INTO review_findings (
@@ -1340,6 +1360,21 @@ export class ReviewCoordinator {
       try {
         for (const id of withdrawnIds) {
           deleteStmt.run(reviewId, id);
+        }
+        for (const f of updatedFindings) {
+          updateStmt.run(
+            f.title,
+            f.body,
+            f.priority,
+            f.category ?? null,
+            JSON.stringify(f.tags),
+            f.confidence,
+            f.excerpt ?? null,
+            f.suggestion ?? null,
+            now,
+            reviewId,
+            f.id,
+          );
         }
         for (const f of newFindings) {
           insertStmt.run(
@@ -1378,6 +1413,23 @@ export class ReviewCoordinator {
       const existing = this.memFindings.get(id);
       if (existing?.reviewId === reviewId) this.memFindings.delete(id);
     }
+    for (const f of updatedFindings) {
+      const cur = this.memFindings.get(f.id);
+      if (cur && cur.reviewId === reviewId) {
+        this.memFindings.set(f.id, {
+          ...cur,
+          title: f.title,
+          body: f.body,
+          priority: f.priority,
+          category: f.category,
+          tags: [...f.tags],
+          confidence: f.confidence,
+          excerpt: f.excerpt,
+          suggestion: f.suggestion,
+          updatedAt: now,
+        });
+      }
+    }
     for (const f of newFindings) {
       if (!this.memFindings.has(f.id)) {
         this.memFindings.set(f.id, { ...f });
@@ -1388,8 +1440,10 @@ export class ReviewCoordinator {
   /**
    * Idempotently reconciles structured findings from an auditor's latest reply against persisted rows:
    * - Preserves existing persisted `state` (`dismissed`/`sent`/`addressed`), `votes`, and `anchor.lineHash`
-   *   for surviving findings (order-independent deterministic IDs prevent duplicate/resurrected rows).
-   * - Removes findings withdrawn in a valid structured follow-up reply (including `findings: []`).
+   *   for surviving findings while updating corrected metadata (`title`, `body`, `priority`, `category`,
+   *   `tags`, `confidence`, `excerpt`, `suggestion`).
+   * - Removes findings withdrawn in a valid structured follow-up reply (including `findings: []`),
+   *   while leaving persisted rows untouched if a reply is plain prose or malformed (`findings: [{}]`).
    * - Computes `anchor.lineHash` against the git repo root (even for nested `cwd` sessions) only when unchanged.
    */
   async syncReviewFindings(auditorId: string, preloadedCtx?: ReviewSourceContext): Promise<void> {
@@ -1408,12 +1462,26 @@ export class ReviewCoordinator {
     if (!hasStructuredPayload) return;
 
     const existing = this.listPersistedFindingsByReview(auditorId);
-    const existingIds = new Set(existing.map((f) => f.id));
+    const existingById = new Map(existing.map((f) => [f.id, f]));
     const parsedIds = new Set(parsed.map((f) => f.id));
 
     const withdrawnIds = existing.filter((f) => !parsedIds.has(f.id)).map((f) => f.id);
-    const missing = parsed.filter((f) => !existingIds.has(f.id));
-    if (withdrawnIds.length === 0 && missing.length === 0) return;
+    const missing = parsed.filter((f) => !existingById.has(f.id));
+    const updated = parsed.filter((f) => {
+      const prev = existingById.get(f.id);
+      if (!prev) return false;
+      return (
+        prev.title !== f.title ||
+        prev.body !== f.body ||
+        prev.priority !== f.priority ||
+        prev.category !== f.category ||
+        prev.confidence !== f.confidence ||
+        prev.excerpt !== f.excerpt ||
+        prev.suggestion !== f.suggestion ||
+        JSON.stringify(prev.tags) !== JSON.stringify(f.tags)
+      );
+    });
+    if (withdrawnIds.length === 0 && missing.length === 0 && updated.length === 0) return;
 
     let hydrated: ReviewFinding[] = [];
     if (missing.length > 0) {
@@ -1444,7 +1512,7 @@ export class ReviewCoordinator {
       });
     }
 
-    this.reconcileReviewFindings(auditorId, hydrated, withdrawnIds);
+    this.reconcileReviewFindings(auditorId, hydrated, updated, withdrawnIds);
   }
 
   /**
@@ -1494,7 +1562,24 @@ export class ReviewCoordinator {
     return mergeCouncilFindings(combined);
   }
 
-  /** Updates a persisted finding's triage state (`open` | `dismissed` | `addressed`). */
+  private resolveEquivalentCohortFindingIds(finding: Pick<ReviewFinding, 'id' | 'reviewId' | 'sourceSessionId'>): string[] {
+    const siblingReviewIds = this.getCouncilSiblingReviewIds(finding.reviewId);
+    if (siblingReviewIds.length <= 1) return [finding.id];
+    const cohortRows: ReviewFinding[] = [];
+    for (const rid of siblingReviewIds) {
+      cohortRows.push(
+        ...this.listPersistedFindingsByReview(rid).filter((f) => f.sourceSessionId === finding.sourceSessionId),
+      );
+    }
+    const merged = mergeCouncilFindings(cohortRows);
+    const cluster = merged.find((c) => c.id === finding.id || c.mergedIds?.includes(finding.id));
+    return cluster?.mergedIds?.length ? cluster.mergedIds : [finding.id];
+  }
+
+  /**
+   * Updates a persisted finding's triage state (`open` | `dismissed` | `addressed`), atomically
+   * propagating across all equivalent merged sibling rows in the same Council cohort.
+   */
   updateFindingState(findingId: string, state: 'open' | 'dismissed' | 'addressed'): ReviewFinding {
     if (state !== 'open' && state !== 'dismissed' && state !== 'addressed') {
       throw new DriveError(400, `Invalid finding state: ${String(state)}`);
@@ -1511,16 +1596,35 @@ export class ReviewCoordinator {
         )
         .get(findingId) as unknown as ReviewFindingRow | undefined;
       if (!existing) throw new DriveError(404, 'Review finding not found');
-      this.db.sql
-        .prepare('UPDATE review_findings SET state = ?, updated_at = ? WHERE id = ?')
-        .run(state, now, findingId);
-      return rowToFinding({ ...existing, state, updated_at: now });
+      const finding = rowToFinding(existing);
+      const targetIds = this.resolveEquivalentCohortFindingIds(finding);
+      const updateStmt = this.db.sql.prepare(
+        'UPDATE review_findings SET state = ?, updated_at = ? WHERE id = ?',
+      );
+      this.db.sql.exec('BEGIN IMMEDIATE');
+      try {
+        for (const id of targetIds) {
+          updateStmt.run(state, now, id);
+        }
+        this.db.sql.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.sql.exec('ROLLBACK');
+        } catch {
+          // Preserve original error.
+        }
+        throw err;
+      }
+      return { ...finding, state, updatedAt: now };
     }
     const existing = this.memFindings.get(findingId);
     if (!existing) throw new DriveError(404, 'Review finding not found');
-    const updated: ReviewFinding = { ...existing, state, updatedAt: now };
-    this.memFindings.set(findingId, updated);
-    return { ...updated };
+    const targetIds = this.resolveEquivalentCohortFindingIds(existing);
+    for (const id of targetIds) {
+      const cur = this.memFindings.get(id);
+      if (cur) this.memFindings.set(id, { ...cur, state, updatedAt: now });
+    }
+    return { ...existing, state, updatedAt: now };
   }
 
   private markFindingsSentAndDelivered(findingIds: string[], deliveredRecord: ReviewRequestRecord): void {
@@ -1789,8 +1893,82 @@ export class ReviewCoordinator {
     };
   }
 
+  private evaluateCohortStaleness(reviewIds: string[], ctx: ReviewSourceContext): ReviewStalenessCheck {
+    const unique = Array.from(new Set(reviewIds.filter(Boolean)));
+    if (unique.length === 0) {
+      return this.evaluateStaleness(undefined, ctx);
+    }
+    const rank = (reason: ReviewStaleReason | undefined): number => {
+      if (reason === 'mid_review_drift') return 3;
+      if (reason === 'workspace_changed') return 2;
+      if (reason === 'unverified_revision') return 1;
+      return 0;
+    };
+    let worst: ReviewStalenessCheck | undefined;
+    for (const rid of unique) {
+      const check = this.evaluateStaleness(this.getReviewEvidence(rid), ctx);
+      if (!worst || (check.stale && (!worst.stale || rank(check.staleReason) > rank(worst.staleReason)))) {
+        worst = check;
+      }
+    }
+    return worst!;
+  }
+
+  private assertStaleGate(
+    staleness: ReviewStalenessCheck,
+    req: {
+      allowStale?: boolean;
+      expectedCurrentDiffDigest?: string;
+      expectedCurrentHeadOid?: string;
+    },
+  ): void {
+    if (!staleness.stale) return;
+    const payload = {
+      code: 'review_stale' as const,
+      ...(staleness.staleReason ? { staleReason: staleness.staleReason } : {}),
+      ...(staleness.reviewedHeadOid ? { reviewedHeadOid: staleness.reviewedHeadOid } : {}),
+      ...(staleness.currentHeadOid ? { currentHeadOid: staleness.currentHeadOid } : {}),
+      ...(staleness.reviewedDiffDigest ? { reviewedDiffDigest: staleness.reviewedDiffDigest } : {}),
+      ...(staleness.currentDiffDigest ? { currentDiffDigest: staleness.currentDiffDigest } : {}),
+      ...(staleness.postReviewHeadOid ? { postReviewHeadOid: staleness.postReviewHeadOid } : {}),
+      ...(staleness.postReviewDiffDigest ? { postReviewDiffDigest: staleness.postReviewDiffDigest } : {}),
+    };
+    if (!req.allowStale) {
+      const msg =
+        staleness.staleReason === 'unverified_revision'
+          ? 'Could not verify that the workspace matches the reviewed revision — re-run the review or pass allowStale: true to forward anyway.'
+          : staleness.staleReason === 'mid_review_drift'
+            ? 'Workspace changed while this review was running — re-run the review or explicitly allow forwarding stale findings.'
+            : 'Workspace changed since this review was captured — re-run the review or explicitly allow forwarding stale findings.';
+      throw new DriveError(409, msg, { code: 'review_stale', payload });
+    }
+    if (
+      req.expectedCurrentDiffDigest !== undefined &&
+      staleness.currentDiffDigest !== req.expectedCurrentDiffDigest
+    ) {
+      throw new DriveError(
+        409,
+        'Workspace changed again since you opted into forwarding stale findings — refresh and confirm again.',
+        { code: 'review_stale', payload },
+      );
+    }
+    if (
+      req.expectedCurrentHeadOid !== undefined &&
+      staleness.currentHeadOid !== req.expectedCurrentHeadOid
+    ) {
+      throw new DriveError(
+        409,
+        'Workspace HEAD changed again since you opted into forwarding stale findings — refresh and confirm again.',
+        { code: 'review_stale', payload },
+      );
+    }
+  }
+
   /** Public staleness probe for UI surfaces (`GET /api/sessions/:id/review-info`). */
-  async checkReviewStaleness(auditorId: string): Promise<ReviewStalenessCheck | undefined> {
+  async checkReviewStaleness(
+    auditorId: string,
+    opts?: { includeCouncil?: boolean },
+  ): Promise<ReviewStalenessCheck | undefined> {
     const auditorMeta = this.driver.meta(auditorId);
     if (!auditorMeta?.reviewOf) return undefined;
     const evidence = this.getReviewEvidence(auditorId);
@@ -1804,6 +1982,9 @@ export class ReviewCoordinator {
         ...(evidence?.evidenceHeadOid ? { reviewedHeadOid: evidence.evidenceHeadOid } : {}),
         ...(evidence?.evidenceDiffDigest ? { reviewedDiffDigest: evidence.evidenceDiffDigest } : {}),
       };
+    }
+    if (opts?.includeCouncil) {
+      return this.evaluateCohortStaleness(this.getCouncilSiblingReviewIds(auditorId), ctx);
     }
     return this.evaluateStaleness(evidence, ctx);
   }
@@ -2160,30 +2341,11 @@ export class ReviewCoordinator {
     }
 
     // Stale-revision check: fail closed with HTTP 409 (`code: 'review_stale'`) whenever the
-    // workspace drifted, drifted mid-review, or revision evidence cannot be verified — unless `allowStale: true`.
+    // workspace drifted, drifted mid-review, revision evidence cannot be verified, or live state
+    // moved past what `allowStale` consented to.
     const evidence = this.getReviewEvidence(req.auditorId);
     const staleness = this.evaluateStaleness(evidence, ctx);
-    if (staleness.stale && !req.allowStale) {
-      const msg =
-        staleness.staleReason === 'unverified_revision'
-          ? 'Could not verify that the workspace matches the reviewed revision — re-run the review or pass allowStale: true to forward anyway.'
-          : staleness.staleReason === 'mid_review_drift'
-            ? 'Workspace changed while this review was running — re-run the review or explicitly allow forwarding stale findings.'
-            : 'Workspace changed since this review was captured — re-run the review or explicitly allow forwarding stale findings.';
-      throw new DriveError(409, msg, {
-        code: 'review_stale',
-        payload: {
-          code: 'review_stale',
-          ...(staleness.staleReason ? { staleReason: staleness.staleReason } : {}),
-          ...(staleness.reviewedHeadOid ? { reviewedHeadOid: staleness.reviewedHeadOid } : {}),
-          ...(staleness.currentHeadOid ? { currentHeadOid: staleness.currentHeadOid } : {}),
-          ...(staleness.reviewedDiffDigest ? { reviewedDiffDigest: staleness.reviewedDiffDigest } : {}),
-          ...(staleness.currentDiffDigest ? { currentDiffDigest: staleness.currentDiffDigest } : {}),
-          ...(staleness.postReviewHeadOid ? { postReviewHeadOid: staleness.postReviewHeadOid } : {}),
-          ...(staleness.postReviewDiffDigest ? { postReviewDiffDigest: staleness.postReviewDiffDigest } : {}),
-        },
-      });
-    }
+    this.assertStaleGate(staleness, req);
 
     // On lost-delivery retry when the workspace has since become stale (and caller opted into `allowStale`),
     // NEVER reuse a stale-free cached brief — rebuild with the explicit stale/unverified banner!
@@ -2374,31 +2536,6 @@ export class ReviewCoordinator {
       throw new DriveError(409, 'The original session has ended — confirm "Resume & send" to wake it with these findings');
     }
 
-    // Exact same fail-closed staleness gate as `forwardReview`.
-    const evidence = this.getReviewEvidence(req.auditorId);
-    const staleness = this.evaluateStaleness(evidence, ctx);
-    if (staleness.stale && !req.allowStale) {
-      const msg =
-        staleness.staleReason === 'unverified_revision'
-          ? 'Could not verify that the workspace matches the reviewed revision — re-run the review or pass allowStale: true to forward anyway.'
-          : staleness.staleReason === 'mid_review_drift'
-            ? 'Workspace changed while this review was running — re-run the review or explicitly allow forwarding stale findings.'
-            : 'Workspace changed since this review was captured — re-run the review or explicitly allow forwarding stale findings.';
-      throw new DriveError(409, msg, {
-        code: 'review_stale',
-        payload: {
-          code: 'review_stale',
-          ...(staleness.staleReason ? { staleReason: staleness.staleReason } : {}),
-          ...(staleness.reviewedHeadOid ? { reviewedHeadOid: staleness.reviewedHeadOid } : {}),
-          ...(staleness.currentHeadOid ? { currentHeadOid: staleness.currentHeadOid } : {}),
-          ...(staleness.reviewedDiffDigest ? { reviewedDiffDigest: staleness.reviewedDiffDigest } : {}),
-          ...(staleness.currentDiffDigest ? { currentDiffDigest: staleness.currentDiffDigest } : {}),
-          ...(staleness.postReviewHeadOid ? { postReviewHeadOid: staleness.postReviewHeadOid } : {}),
-          ...(staleness.postReviewDiffDigest ? { postReviewDiffDigest: staleness.postReviewDiffDigest } : {}),
-        },
-      });
-    }
-
     const allFindings = await this.getReviewFindings(req.auditorId, { includeCouncil: true });
     const byId = new Map(allFindings.map((f) => [f.id, f]));
     const selected: ReviewFinding[] = [];
@@ -2410,7 +2547,8 @@ export class ReviewCoordinator {
       selected.push(found);
     }
 
-    // Refuse or skip findings that were dismissed concurrently so dismissal can never be overwritten as `sent`.
+    // Refuse or skip findings that were dismissed concurrently (including before a lost-delivery retry)
+    // so dismissal can never be overwritten as `sent`.
     const actionable = selected.filter((f) => f.state !== 'dismissed');
     if (actionable.length === 0) {
       throw new DriveError(
@@ -2419,15 +2557,34 @@ export class ReviewCoordinator {
       );
     }
 
+    // Check staleness across ALL distinct `reviewId`s represented by the initiating auditor and
+    // selected findings (including sibling Council reviewers) so a sibling with `mid_review_drift`
+    // can never forward without explicit stale consent + warning banner.
+    const representedReviewIds = [
+      req.auditorId,
+      ...actionable.flatMap((f) => (f.reviewIds?.length ? f.reviewIds : [f.reviewId])),
+    ];
+    const staleness = this.evaluateCohortStaleness(representedReviewIds, ctx);
+    this.assertStaleGate(staleness, req);
+
     const persistedHasStaleBanner = Boolean(
       persisted?.brief &&
         (persisted.brief.startsWith('[STALE REVIEW') || persisted.brief.startsWith('[UNVERIFIED REVISION')),
     );
     const persistedRes = persisted?.result as ForwardSelectedFindingsResult | undefined;
+    const actionableIdSet = new Set(actionable.map((f) => f.id));
+    const persistedHasDismissed = Boolean(
+      persistedRes?.findingIds?.some((fid) => !actionableIdSet.has(fid)),
+    );
     let wrapped: string;
     let includedIds: string[];
     let omittedIds: string[];
-    if (persisted?.brief && persistedRes?.findingIds && (!staleness.stale || persistedHasStaleBanner)) {
+    if (
+      persisted?.brief &&
+      persistedRes?.findingIds &&
+      !persistedHasDismissed &&
+      (!staleness.stale || persistedHasStaleBanner)
+    ) {
       wrapped = persisted.brief;
       includedIds = persistedRes.findingIds;
       omittedIds = persistedRes.omittedIds ?? [];
@@ -2490,7 +2647,11 @@ export class ReviewCoordinator {
       throw err;
     }
 
-    this.markFindingsSentAndDelivered(result.findingIds, { ...pendingRecord, delivered: true });
+    // Propagate `sent` atomically to every merged sibling row represented by `includedIds`.
+    const siblingIdsToMarkSent = Array.from(
+      new Set(includedIds.flatMap((fid) => byId.get(fid)?.mergedIds ?? [fid])),
+    );
+    this.markFindingsSentAndDelivered(siblingIdsToMarkSent, { ...pendingRecord, delivered: true });
     oplog('review-findings-forwarded', {
       auditor: req.auditorId,
       target: targetId,

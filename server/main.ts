@@ -3968,12 +3968,22 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const expectedReplyDigest = typeof body?.expectedReplyDigest === 'string' ? body.expectedReplyDigest.trim() : '';
     const allowResume = body?.allowResume === true;
     const allowStale = body?.allowStale === true;
+    const expectedCurrentDiffDigest =
+      typeof body?.expectedCurrentDiffDigest === 'string' && body.expectedCurrentDiffDigest.trim()
+        ? body.expectedCurrentDiffDigest.trim()
+        : undefined;
+    const expectedCurrentHeadOid =
+      typeof body?.expectedCurrentHeadOid === 'string' && body.expectedCurrentHeadOid.trim()
+        ? body.expectedCurrentHeadOid.trim()
+        : undefined;
     const result = await reviews.forwardReview({
       auditorId: id,
       expectedTargetId,
       expectedReplyDigest,
       allowResume,
       allowStale,
+      ...(expectedCurrentDiffDigest ? { expectedCurrentDiffDigest } : {}),
+      ...(expectedCurrentHeadOid ? { expectedCurrentHeadOid } : {}),
       clientId,
       by,
     });
@@ -3989,12 +3999,22 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       : [];
     const allowResume = body?.allowResume === true;
     const allowStale = body?.allowStale === true;
+    const expectedCurrentDiffDigest =
+      typeof body?.expectedCurrentDiffDigest === 'string' && body.expectedCurrentDiffDigest.trim()
+        ? body.expectedCurrentDiffDigest.trim()
+        : undefined;
+    const expectedCurrentHeadOid =
+      typeof body?.expectedCurrentHeadOid === 'string' && body.expectedCurrentHeadOid.trim()
+        ? body.expectedCurrentHeadOid.trim()
+        : undefined;
     const result = await reviews.forwardSelectedFindings({
       auditorId: id,
       findingIds,
       expectedTargetId,
       allowResume,
       allowStale,
+      ...(expectedCurrentDiffDigest ? { expectedCurrentDiffDigest } : {}),
+      ...(expectedCurrentHeadOid ? { expectedCurrentHeadOid } : {}),
       clientId,
       by,
     });
@@ -5383,7 +5403,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const targetMeta = driver.meta(targetId);
     const targetLive = targetMeta ? driver.live(targetId) : undefined;
     const auditorLive = driver.live(id);
-    const staleness = await reviews.checkReviewStaleness(id).catch(() => undefined);
+    const staleness = await reviews.checkReviewStaleness(id, { includeCouncil: true }).catch(() => undefined);
     const councilReviewIds = reviews.getCouncilSiblingReviewIds(id);
     const findings = await reviews.getReviewFindings(id, { includeCouncil: true }).catch(() => []);
     const disagreementCount = countFindingDisagreements(findings);

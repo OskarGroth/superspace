@@ -138,17 +138,19 @@ function parseTags(raw: unknown): ReviewFindingTag[] {
   return out;
 }
 
-function clampLine(raw: unknown, fallback?: number): number | undefined {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.min(MAX_LINE_NUMBER, Math.max(1, Math.floor(raw)));
+function parseStrictLine(raw: unknown): number | undefined {
+  if (typeof raw === 'number') {
+    if (!Number.isInteger(raw) || raw < 1 || raw > MAX_LINE_NUMBER) return undefined;
+    return raw;
   }
-  if (typeof raw === 'string' && raw.trim()) {
-    const n = Number(raw.trim());
-    if (Number.isFinite(n)) {
-      return Math.min(MAX_LINE_NUMBER, Math.max(1, Math.floor(n)));
-    }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const n = Number(trimmed);
+    if (!Number.isInteger(n) || n < 1 || n > MAX_LINE_NUMBER) return undefined;
+    return n;
   }
-  return fallback;
+  return undefined;
 }
 
 function clampText(raw: unknown, max: number): string | undefined {
@@ -198,12 +200,21 @@ function parseAnchor(
     anchorObj?.end_line ??
     lineRange?.end ??
     item.endLine ??
-    item.end_line ??
-    rawStart;
+    item.end_line;
 
-  const startLine = clampLine(rawStart, 1) ?? 1;
-  const rawEndClamped = clampLine(rawEnd, startLine) ?? startLine;
-  const endLine = Math.min(startLine + MAX_ANCHOR_SPAN, Math.max(startLine, rawEndClamped));
+  // Validate anchor line ranges strictly BEFORE any span capping:
+  // reject non-integer, < 1, or reversed (`endLine < startLine`) ranges cleanly.
+  const startLine = rawStart === undefined || rawStart === null ? 1 : parseStrictLine(rawStart);
+  if (startLine === undefined) return undefined;
+
+  let endLine: number;
+  if (rawEnd === undefined || rawEnd === null) {
+    endLine = startLine;
+  } else {
+    const parsedEnd = parseStrictLine(rawEnd);
+    if (parsedEnd === undefined || parsedEnd < startLine) return undefined;
+    endLine = Math.min(startLine + MAX_ANCHOR_SPAN, parsedEnd);
+  }
 
   return {
     path: cleanPath,
@@ -215,31 +226,40 @@ function parseAnchor(
 
 function extractCandidatePayloads(reply: string): unknown[] {
   const candidates: unknown[] = [];
-  // Scan CommonMark fenced code blocks line-by-line so literal triple backticks inside JSON
-  // string values never prematurely close a valid ```json fence.
+  // CommonMark-compliant fenced code block scanner:
+  // tracks fence char (` or ~) and length (>= 3), allows arbitrary info strings (e.g. `c++`,
+  // ` json `, `ts title="x"`), and closes ONLY on a line with the same char and >= length.
   const fencedMatches: Array<{ isJsonTag: boolean; content: string }> = [];
   const lines = reply.split(/\r?\n/);
-  let openTicks = 0;
+  let openChar = '';
+  let openLen = 0;
   let openLang = '';
   let buf: string[] = [];
 
   for (const line of lines) {
-    if (openTicks === 0) {
-      const openMatch = /^[ \t]*(`{3,})([a-zA-Z0-9_-]*)[ \t]*$/.exec(line);
+    if (openLen === 0) {
+      const openMatch = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
       if (openMatch) {
-        openTicks = openMatch[1]!.length;
-        openLang = (openMatch[2] ?? '').trim().toLowerCase();
+        const fence = openMatch[1]!;
+        const fenceChar = fence[0]!;
+        const info = (openMatch[2] ?? '').trim();
+        // Per CommonMark, backtick fence info strings cannot contain backticks.
+        if (fenceChar === '`' && info.includes('`')) continue;
+        openChar = fenceChar;
+        openLen = fence.length;
+        openLang = (info.split(/\s+/)[0] ?? '').toLowerCase();
         buf = [];
       }
       continue;
     }
-    const closeMatch = /^[ \t]*(`{3,})[ \t]*$/.exec(line);
-    if (closeMatch && closeMatch[1]!.length >= openTicks) {
+    const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+    if (closeMatch && closeMatch[1]![0] === openChar && closeMatch[1]!.length >= openLen) {
       const content = buf.join('\n').trim();
       if (content.startsWith('{') || content.startsWith('[')) {
         fencedMatches.push({ isJsonTag: openLang === 'json' || openLang === 'jsonc', content });
       }
-      openTicks = 0;
+      openChar = '';
+      openLen = 0;
       openLang = '';
       buf = [];
       continue;
@@ -366,6 +386,12 @@ export function parseStructuredReviewPayload(
       createdAt: now,
       updatedAt: now,
     });
+  }
+
+  // If a non-empty `findings` array failed validation on EVERY element (e.g. `findings: [{}]`),
+  // treat the payload as malformed so reconciliation never wipes existing persisted findings!
+  if (rawFindings.length > 0 && findings.length === 0) {
+    return { hasStructuredPayload: false, findings: [] };
   }
 
   return { hasStructuredPayload: true, findings };
@@ -594,27 +620,30 @@ function mergeRaisedBy(existing: string[], incoming: string[]): string[] {
 
 function mergeState(a: ReviewFinding['state'], b: ReviewFinding['state']): ReviewFinding['state'] {
   if (a === b) return a;
-  if (a === 'open' || b === 'open') return 'open';
-  if (a === 'sent' || b === 'sent') return 'sent';
+  // User triage decisions (`dismissed`, `addressed`, `sent`) take precedence over `open`
+  // so dismissing or dispatching a merged Council finding never reopens as `open`.
+  if (a === 'dismissed' || b === 'dismissed') return 'dismissed';
   if (a === 'addressed' || b === 'addressed') return 'addressed';
-  return 'dismissed';
+  if (a === 'sent' || b === 'sent') return 'sent';
+  return 'open';
 }
 
 /**
  * Anti-groupthink deterministic Council merger.
  * Merges findings from 2+ independent blind reviewers matching `(anchor.path, overlapping line range ±3)`
  * or normalized `(title, path)`, combining `raisedBy` while preserving every disagreement vote verbatim
- * in `votes` (never averaging away disagreement!).
+ * in `votes` (never averaging away disagreement!), and tracks `mergedIds` + `reviewIds` for
+ * sibling state propagation and cohort staleness enforcement.
  */
 export function mergeCouncilFindings(findings: ReviewFinding[]): ReviewFinding[] {
   if (findings.length === 0) return [];
   // Sort deterministically before clustering so input order never changes cluster identity or fields.
   const ordered = [...findings].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 
-  const clusters: Array<{ finding: ReviewFinding; reviewIds: Set<string> }> = [];
+  const clusters: Array<{ finding: ReviewFinding; reviewIds: Set<string>; mergedIds: Set<string> }> = [];
 
   for (const item of ordered) {
-    let matchedCluster: { finding: ReviewFinding; reviewIds: Set<string> } | undefined;
+    let matchedCluster: { finding: ReviewFinding; reviewIds: Set<string>; mergedIds: Set<string> } | undefined;
     for (const cluster of clusters) {
       // Never collapse two distinct findings emitted within the exact same single review.
       if (cluster.reviewIds.has(item.reviewId)) continue;
@@ -625,6 +654,8 @@ export function mergeCouncilFindings(findings: ReviewFinding[]): ReviewFinding[]
     }
 
     if (!matchedCluster) {
+      const initialReviewIds = new Set<string>(item.reviewIds?.length ? item.reviewIds : [item.reviewId]);
+      const initialMergedIds = new Set<string>(item.mergedIds?.length ? item.mergedIds : [item.id]);
       clusters.push({
         finding: {
           ...item,
@@ -633,13 +664,19 @@ export function mergeCouncilFindings(findings: ReviewFinding[]): ReviewFinding[]
           raisedBy: mergeRaisedBy(item.raisedBy, []),
           votes: mergeVotes(item.votes, []),
         },
-        reviewIds: new Set([item.reviewId]),
+        reviewIds: initialReviewIds,
+        mergedIds: initialMergedIds,
       });
       continue;
     }
 
     const cur = matchedCluster.finding;
-    matchedCluster.reviewIds.add(item.reviewId);
+    for (const rid of item.reviewIds?.length ? item.reviewIds : [item.reviewId]) {
+      matchedCluster.reviewIds.add(rid);
+    }
+    for (const mid of item.mergedIds?.length ? item.mergedIds : [item.id]) {
+      matchedCluster.mergedIds.add(mid);
+    }
     matchedCluster.finding = {
       ...cur,
       priority: Math.min(cur.priority, item.priority) as ReviewFindingPriority,
@@ -658,7 +695,17 @@ export function mergeCouncilFindings(findings: ReviewFinding[]): ReviewFinding[]
     };
   }
 
-  return sortReviewFindings(clusters.map((c) => c.finding));
+  return sortReviewFindings(
+    clusters.map((c) => {
+      const mergedIds = [...c.mergedIds];
+      const reviewIds = [...c.reviewIds];
+      return {
+        ...c.finding,
+        ...(mergedIds.length > 1 ? { mergedIds } : {}),
+        ...(reviewIds.length > 1 ? { reviewIds } : {}),
+      };
+    }),
+  );
 }
 
 function escapeXmlBlock(text: string): string {
