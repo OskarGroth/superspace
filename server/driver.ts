@@ -152,6 +152,10 @@ export interface DrivenMeta {
   baseBranch?: string;
   /** Commit OID the worktree branched from. */
   baseOid?: string;
+  /** Canonical worktree root provably created by Superspace during this session's `Driver.start` (never set for Claude origin cwds). */
+  createdWorktreeRoot?: string;
+  /** Exact `superspace/<shortId>` branch provably created alongside `createdWorktreeRoot` during `Driver.start`. */
+  createdWorktreeBranch?: string;
   /** The client's id for the request that started it, so a repeated request starts nothing new. */
   clientId?: string;
   /** The agent it runs (server/backends.ts); missing means Claude Code. */
@@ -969,6 +973,8 @@ export class Driver extends EventEmitter {
         if (createdWorktree) {
           if (createdWorktree.baseBranch) meta.baseBranch = createdWorktree.baseBranch;
           meta.baseOid = createdWorktree.baseOid;
+          meta.createdWorktreeRoot = createdWorktree.worktreeRoot;
+          meta.createdWorktreeBranch = createdWorktree.branch;
         } else {
           // Claude Code creates its own worktree from `resolvedCwd`: snapshot origin HEAD as base provenance.
           const originRepo = await findRepo(resolvedCwd).catch(() => undefined);

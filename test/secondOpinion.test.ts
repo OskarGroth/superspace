@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,9 +26,12 @@ import {
   ReviewCoordinator,
   buildForwardReviewMessage,
   buildReviewBrief,
+  captureReviewEvidenceSnapshot,
+  computeChangesDiffDigest,
   digestReviewReply,
   isSensitiveChangedFile,
   isSensitiveReviewPath,
+  renderBriefFromSnapshot,
   type HostDesktopReviewEvidence,
 } from '../server/review.ts';
 import { buildDeltaHandoffBrief } from '../server/threadSwitch.ts';
@@ -732,9 +736,28 @@ describe('ReviewCoordinator persisted idempotency, recovery, and TOCTOU-safe sen
         aud: { phase: 'idle', pending: [] },
       };
       const { driver, sent } = mockDriver(metas, lives, { aud: reply });
+      const matchingChanges: Changes = {
+        git: true,
+        root: '/work/repo',
+        branch: 'main',
+        headOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        stateToken: 'tok-stable-fwd-1',
+        files: [],
+      };
+      const matchingDigest = computeChangesDiffDigest(matchingChanges)!;
+      db.sql
+        .prepare(
+          `INSERT INTO review_requests (
+             client_id, kind, sig, result_json, auditor_session_id,
+             evidence_head_oid, evidence_diff_digest, delivery_attempt, delivered, created_at
+           )
+           VALUES ('seed-aud-start', 'start', 'sig', ?, 'aud', ?, ?, 0, 1, ?)`,
+        )
+        .run(JSON.stringify({ id: 'aud', scope: 'working-tree' }), matchingChanges.headOid ?? null, matchingDigest, Date.now());
       const loadSource = async () => ({
         title: 'Fix cache',
         entries: [],
+        changes: matchingChanges,
         isArchived: () => false,
       });
       const coord = new ReviewCoordinator(driver, loadSource, db);
@@ -892,10 +915,29 @@ describe('ReviewCoordinator persisted idempotency, recovery, and TOCTOU-safe sen
           Date.now(),
         );
 
+      const stableChanges: Changes = {
+        git: true,
+        root: '/work/repo',
+        branch: 'main',
+        headOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        stateToken: 'tok-stable-lost-1',
+        files: [],
+      };
+      const stableDigest = computeChangesDiffDigest(stableChanges)!;
+      db.sql
+        .prepare(
+          `INSERT INTO review_requests (
+             client_id, kind, sig, result_json, auditor_session_id,
+             evidence_head_oid, evidence_diff_digest, delivery_attempt, delivered, created_at
+           )
+           VALUES ('seed-aud-lost', 'start', 'sig', ?, 'aud', ?, ?, 0, 1, ?)`,
+        )
+        .run(JSON.stringify({ id: 'aud', scope: 'working-tree' }), stableChanges.headOid ?? null, stableDigest, Date.now());
+
       const loadSource = vi.fn(async () => ({
         title: 'Changed',
         entries: [{ kind: 'assistant' as const, id: 'a1', text: 'Proposal fallback should NOT be used' }],
-        changes: { git: true, files: [] },
+        changes: stableChanges,
         isArchived: () => false,
       }));
       const coord = new ReviewCoordinator(driver, loadSource, db);
@@ -1096,6 +1138,251 @@ describe('ReviewCoordinator persisted idempotency, recovery, and TOCTOU-safe sen
       expect(freshFwd).toEqual({ ok: true, targetId: 'src', replyDigest });
       expect(forwardedMessages).toHaveLength(2);
       expect(forwardedMessages[1]).not.toContain('[STALE REVIEW');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces mid-review drift detection, Council retry mixed-revision 409, historical checkpoint binding, fail-closed unverified forwardReview, lost-delivery stale banner, and exact packetDigest == delivered evidence', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-p1-p2-review-'));
+    const db = new Db(join(dir, 'superspace.db'));
+    try {
+      let headOid = '1111111111111111111111111111111111111111';
+      let stateToken = 'tok-rev-A';
+      let failAgy = true;
+      const delivered: Array<{ id: string; text: string; cid?: string }> = [];
+      const deliveryMap = new Map<string, 'read' | 'unread' | 'lost' | 'unknown'>();
+      const metas = new Map<string, { backend: 'claude' | 'codex' | 'antigravity'; cwd: string; reviewOf?: string }>([
+        ['src', { backend: 'claude', cwd: '/repo' }],
+        ['legacy-aud', { backend: 'codex', cwd: '/repo', reviewOf: 'src' }],
+      ]);
+      const startedBriefs = new Map<string, string>();
+      const startedByMap = new Map<string, { id: string }>();
+      let seq = 0;
+
+      const driver = {
+        meta: (id: string) => metas.get(id),
+        live: () => ({ phase: 'idle', pending: [] }),
+        pendingStart: () => 'none',
+        startedBy: (cid: string) => startedByMap.get(cid),
+        delivery: (id: string, cid: string) => deliveryMap.get(`${id}:${cid}`) ?? 'unknown',
+        lastTurn: () => ({ reply: 'Verdict: Changes required\n1. [high] src/x.ts:1 — bug' }),
+        start: async (opts: { backend: 'codex' | 'antigravity'; reviewOf?: string; prompt: string; clientId: string }) => {
+          if (opts.backend === 'antigravity' && failAgy) {
+            throw new DriveError(503, 'Temporary antigravity outage');
+          }
+          const audId = `aud-${opts.backend}-${++seq}`;
+          metas.set(audId, { backend: opts.backend, cwd: '/repo', reviewOf: opts.reviewOf });
+          startedBriefs.set(audId, opts.prompt);
+          startedByMap.set(opts.clientId, { id: audId });
+          deliveryMap.set(`${audId}:${opts.clientId}`, 'read');
+          return audId;
+        },
+        send: async (id: string, text: string, _by?: string, cid?: string) => {
+          delivered.push({ id, text, cid });
+          if (cid) deliveryMap.set(`${id}:${cid}`, 'read');
+        },
+      } as unknown as Driver;
+
+      const loadSource = async () => ({
+        title: 'Target',
+        entries: [{ kind: 'user' as const, id: 'u1', text: 'Check safety', images: 0 }],
+        changes: {
+          git: true,
+          root: '/repo',
+          branch: 'main',
+          headOid,
+          stateToken,
+          files: [
+            {
+              path: 'src/x.ts',
+              status: 'modified' as const,
+              added: 1,
+              removed: 0,
+              hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['+const a = 1;'] }],
+            },
+          ],
+        },
+        isArchived: () => false,
+      });
+
+      const coord = new ReviewCoordinator(driver, loadSource, db);
+      const replyDigest = digestReviewReply('Verdict: Changes required\n1. [high] src/x.ts:1 — bug');
+
+      // 1) Finding #3: Partial Council launch succeeds for codex on rev-A, fails for antigravity.
+      const partial = await coord.launchCouncil({
+        sourceId: 'src',
+        targetBackends: ['codex', 'antigravity'],
+        clientId: 'council-retry-1',
+      });
+      expect(partial.auditors).toHaveLength(1);
+      expect(partial.auditors[0]?.backend).toBe('codex');
+      expect(partial.auditors[0]?.evidenceHeadOid).toBe('1111111111111111111111111111111111111111');
+      expect(partial.auditors[0]?.evidenceDiffDigest).toBeTruthy();
+
+      // Workspace mutates to rev-B, antigravity recovers -> retrying SAME Council clientId MUST reject with 409 council_revision_mismatch!
+      headOid = '2222222222222222222222222222222222222222';
+      stateToken = 'tok-rev-B';
+      failAgy = false;
+      await expect(
+        coord.launchCouncil({
+          sourceId: 'src',
+          targetBackends: ['codex', 'antigravity'],
+          clientId: 'council-retry-1',
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'council_revision_mismatch' });
+
+      // 2) Finding #2: Mid-review drift — recordAuditorCompletion observes rev-B while codex audited rev-A.
+      //    Even if files are later reverted back to rev-A, forwardReview MUST STILL reject as `mid_review_drift`!
+      const codexAudId = partial.auditors[0]!.sessionId;
+      await coord.recordAuditorCompletion(codexAudId);
+      headOid = '1111111111111111111111111111111111111111';
+      stateToken = 'tok-rev-A';
+      await expect(
+        coord.forwardReview({
+          auditorId: codexAudId,
+          expectedTargetId: 'src',
+          expectedReplyDigest: replyDigest,
+          clientId: 'fwd-mid-drift',
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'review_stale',
+        payload: { staleReason: 'mid_review_drift' },
+      });
+
+      // 3) Finding #6: Legacy auditor with NO persisted evidenceDiffDigest FAILS CLOSED with `unverified_revision`!
+      await expect(
+        coord.forwardReview({
+          auditorId: 'legacy-aud',
+          expectedTargetId: 'src',
+          expectedReplyDigest: replyDigest,
+          clientId: 'fwd-legacy-1',
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'review_stale',
+        payload: { staleReason: 'unverified_revision' },
+      });
+      const legacyOptIn = await coord.forwardReview({
+        auditorId: 'legacy-aud',
+        expectedTargetId: 'src',
+        expectedReplyDigest: replyDigest,
+        allowStale: true,
+        clientId: 'fwd-legacy-1',
+      });
+      expect(legacyOptIn.stale).toBe(true);
+      expect(delivered.at(-1)?.text).toContain('[UNVERIFIED REVISION — STALE REVIEW');
+
+      // 4) Finding #13: Lost-delivery retry when workspace drifted between attempt 0 (fresh) and retry (stale + allowStale: true)
+      //    MUST deliver the stale banner instead of reusing stale-free cached text!
+      const freshAud = await coord.startReview({
+        sourceId: 'src',
+        targetBackend: 'antigravity',
+        clientId: 'start-for-lost-stale',
+      });
+      await coord.forwardReview({
+        auditorId: freshAud.id,
+        expectedTargetId: 'src',
+        expectedReplyDigest: replyDigest,
+        clientId: 'fwd-lost-then-stale',
+      });
+      expect(delivered.at(-1)?.text).not.toContain('[STALE REVIEW');
+      // Mark attempt 0 lost AND mutate workspace to rev-C!
+      deliveryMap.set('src:fwd-lost-then-stale', 'lost');
+      headOid = '3333333333333333333333333333333333333333';
+      stateToken = 'tok-rev-C';
+      await coord.forwardReview({
+        auditorId: freshAud.id,
+        expectedTargetId: 'src',
+        expectedReplyDigest: replyDigest,
+        allowStale: true,
+        clientId: 'fwd-lost-then-stale',
+      });
+      expect(delivered.at(-1)?.cid).toBe('fwd-lost-then-stale:retry:1');
+      expect(delivered.at(-1)?.text).toContain('[STALE REVIEW — workspace changed since reviewed revision');
+
+      // 5) Finding #5: Historical checkpoint fallback binds checkpoint A's own OID/digest (NOT clean live workspace B's digest!)
+      const cpSnap = await captureReviewEvidenceSnapshot({
+        sourceId: 'src',
+        cwd: '/repo',
+        ctx: {
+          title: 'Clean live checkout B',
+          entries: [{ kind: 'user', id: 'u1', text: 'Audit', images: 0 }],
+          changes: {
+            git: true,
+            root: '/repo',
+            branch: 'main',
+            headOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            stateToken: 'live-clean-B',
+            files: [],
+          },
+          latestCheckpointTurn: 1,
+          checkpointChanges: async () => ({
+            git: true,
+            root: '/repo',
+            branch: 'main',
+            headOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            files: [
+              {
+                path: 'src/old.ts',
+                status: 'modified',
+                added: 1,
+                removed: 0,
+                hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['+old'] }],
+              },
+            ],
+          }),
+          isArchived: () => false,
+        },
+      });
+      expect(cpSnap.sourceKind).toBe('checkpoint');
+      expect(cpSnap.headOid).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+      const liveDigestB = computeChangesDiffDigest({
+        git: true,
+        root: '/repo',
+        branch: 'main',
+        headOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        stateToken: 'live-clean-B',
+        files: [],
+      });
+      expect(cpSnap.diffDigest).toBeTruthy();
+      expect(cpSnap.diffDigest).not.toBe(liveDigestB);
+
+      // 6) Finding #14: Exact `packetDigest` == delivered evidence bytes even under heavy truncation!
+      const hugeHunks = Array.from({ length: 400 }, (_, i) => `+const line_${i} = "${'x'.repeat(160)}";`);
+      const truncSnap = await captureReviewEvidenceSnapshot({
+        sourceId: 'src',
+        cwd: '/repo',
+        ctx: {
+          title: 'Huge diff',
+          entries: [{ kind: 'user', id: 'u1', text: 'Review huge change', images: 0 }],
+          changes: {
+            git: true,
+            root: '/repo',
+            branch: 'main',
+            headOid: 'cccccccccccccccccccccccccccccccccccccccc',
+            stateToken: 'tok-huge',
+            files: Array.from({ length: 12 }, (_, idx) => ({
+              path: `src/file_${idx}.ts`,
+              status: 'modified' as const,
+              added: 400,
+              removed: 0,
+              hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 400, lines: hugeHunks }],
+            })),
+          },
+          isArchived: () => false,
+        },
+      });
+      expect(truncSnap.truncated).toBe(true);
+      const deliveredBrief = renderBriefFromSnapshot(truncSnap);
+      const m = /<<<(SUPERSPACE_REVIEW_[0-9a-f]{12})>>>\n\n([\s\S]*)\n\n<<<END_\1>>>/.exec(deliveredBrief);
+      expect(m).toBeTruthy();
+      const deliveredEvidence = m![2]!;
+      expect(deliveredEvidence).toBe(truncSnap.packetText);
+      expect(deliveredEvidence.length).toBe(truncSnap.packetText.length);
+      expect(createHash('sha256').update(deliveredEvidence, 'utf8').digest('hex').slice(0, 16)).toBe(truncSnap.packetDigest);
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });

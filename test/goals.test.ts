@@ -1706,4 +1706,53 @@ describe('Antigravity parity: live pulse telemetry, non-swallowing narration, an
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('audit-only Goal fails closed to needs_human when working-tree diffDigest is unavailable (e.g. non-Git folder), never certifying null === null', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-goal-audit-only-unverifiable-'));
+    const db = new Db(join(dir, 'superspace.db'));
+    try {
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async () => {},
+        sessionMeta: () => ({ backend: 'claude', cwd: '/non-git-folder' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => 'fp-nongit',
+        // Non-Git or unreadable workspace returns undefined at both launch and verdict!
+        diffDigest: async () => undefined,
+        headOid: async () => undefined,
+        sessionChecklist: () => undefined,
+        quotaStatus: () => 'ok',
+        availableBackends: () => ['claude', 'codex'],
+        launchBlindAudit: async ({ round, targetBackend }) => ({
+          auditorSessionId: `aud-nongit-r${round}`,
+          backend: targetBackend,
+          evidenceHeadOid: undefined,
+          evidenceDiffDigest: undefined,
+        }),
+        now: () => 60_000,
+      });
+
+      const g = await engine.createGoal(
+        'sess-nongit',
+        'main',
+        { objective: 'Update non-git notes', verifyBackend: 'codex' },
+        'oskar',
+      );
+      engine.handleGoalTool('sess-nongit', { action: 'complete', evidence: 'Done' });
+      await engine.onSessionIdle('sess-nongit');
+      expect(engine.getGoal(g.id)?.status).toBe('verifying');
+
+      // Even when the auditor replies APPROVED, null === null MUST NOT certify 'met'!
+      await engine.onAuditorTurnEnded('aud-nongit-r1', 'Looks fine.\nVERDICT: APPROVED');
+      const after = engine.getGoal(g.id)!;
+      expect(after.status).toBe('needs_human');
+      expect(after.pauseReason).toMatch(/Could not verify unchanged working tree digest for audit-only Goal/i);
+      expect(after.audits[0]?.status).toBe('superseded');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

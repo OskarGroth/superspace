@@ -619,7 +619,8 @@ export type WorktreeKeptReason =
   | 'ignored_files'
   | 'unmerged_commits'
   | 'open_work_item'
-  | 'external_managed';
+  | 'external_managed'
+  | 'inspection_failed';
 
 /** One git worktree for inventory and safe Oskar-confirmed cleanup. */
 export interface WorktreeInfo {
@@ -1491,6 +1492,10 @@ export interface CouncilMemberResult {
   backend: BackendId;
   profile?: string;
   title: string;
+  evidenceHeadOid?: string;
+  evidenceDiffDigest?: string;
+  evidencePacketDigest?: string;
+  revisionMismatch?: boolean;
 }
 
 export interface CouncilLaunchResult {
@@ -1502,6 +1507,7 @@ export interface CouncilLaunchResult {
   evidenceDiffDigest?: string;
   evidencePacketDigest?: string;
   evidenceTruncated?: boolean;
+  revisionMismatch?: boolean;
 }
 
 export type OrchestrationEventKind =

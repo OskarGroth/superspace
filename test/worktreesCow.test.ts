@@ -16,12 +16,16 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { SessionSummary } from '../shared/types.ts';
+import { Db } from '../server/db.ts';
 import {
   cloneNodeModules,
+  collectOpenWorktreePaths,
   copyWorktreeInclude,
   createWorktree,
+  inspectWorktreeIgnoredFiles,
   listWorktrees,
   removeWorktree,
+  resolveRollbackWorktreeTarget,
   WorktreeError,
 } from '../server/worktrees.ts';
 
@@ -607,5 +611,170 @@ describe('removeWorktree', () => {
     assert.equal(existsSync(copiedPath), true);
     assert.equal((lstatSync(copiedPath).mode & 0o100) !== 0, true);
     await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), force: true });
+  });
+
+  it('refuses manually created external checkouts under .superspace/worktrees, refuses nested linked worktrees, and binds expectedBranch on deleteBranch: true', async () => {
+    const repo = makeRepo('superspace-rm-prov-');
+
+    // 1. Manually created git worktree placed inside `.superspace/worktrees/` on a non-superspace branch
+    //    (lacks `superspace-managed` marker AND lacks `superspace/*` branch) -> external read-only, 400 on remove!
+    mkdirSync(join(repo, '.superspace', 'worktrees'), { recursive: true });
+    const manualWt = join(repo, '.superspace', 'worktrees', 'manual000001');
+    git(repo, 'worktree', 'add', '-b', 'feat/manual-checkout', manualWt, 'HEAD');
+
+    const listed = await listWorktrees([repo], []);
+    const manualEntry = listed.find((w) => w.path === manualWt);
+    assert.ok(manualEntry);
+    assert.equal(manualEntry.managedBy, 'external');
+    assert.ok(manualEntry.keptBecause.includes('external_managed'));
+
+    await assert.rejects(
+      () => removeWorktree(manualWt, { activeWorktreePaths: new Set(), force: true, deleteBranch: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+    assert.equal(existsSync(manualWt), true);
+
+    // 2. Nested external linked worktree inside a Superspace-managed worktree -> refuses removal with 400!
+    const parentWt = await createWorktree(repo, 'parent000001');
+    const nestedWt = join(parentWt.worktreeRoot, 'nested-ext');
+    git(repo, 'worktree', 'add', '-b', 'feat/nested-ext', nestedWt, 'HEAD');
+    await assert.rejects(
+      () => removeWorktree(parentWt.worktreeRoot, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400 && /nested/i.test(e.message),
+    );
+    assert.equal(existsSync(parentWt.worktreeRoot), true);
+    assert.equal(existsSync(nestedWt), true);
+
+    // 3. expectedBranch mismatch when deleteBranch: true -> fails closed with 409 BEFORE removing anything!
+    const wtBound = await createWorktree(repo, 'boundbr00001');
+    await assert.rejects(
+      () =>
+        removeWorktree(wtBound.worktreeRoot, {
+          activeWorktreePaths: new Set(),
+          deleteBranch: true,
+          expectedBranch: 'superspace/otherbranch',
+        }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 409,
+    );
+    assert.equal(existsSync(wtBound.worktreeRoot), true);
+    assert.match(git(repo, 'branch', '--list', 'superspace/boundbr00001'), /\+?\s*superspace\/boundbr00001$/);
+
+    // Matching expectedBranch succeeds and deletes branch cleanly.
+    const removedBound = await removeWorktree(wtBound.worktreeRoot, {
+      activeWorktreePaths: new Set(),
+      deleteBranch: true,
+      expectedBranch: 'superspace/boundbr00001',
+    });
+    assert.equal(removedBound.branchDeleted, true);
+    assert.equal(existsSync(wtBound.worktreeRoot), false);
+    assert.equal(git(repo, 'branch', '--list', 'superspace/boundbr00001'), '');
+  });
+
+  it('detects real gitignored files (.env and .superspace/local.log) in inspectWorktreeIgnoredFiles and fails closed with inspection_failed on git error', async () => {
+    const repo = makeRepo('superspace-ign-');
+    writeFileSync(join(repo, '.gitignore'), '.env\n.superspace/local.log\n');
+    git(repo, 'add', '.gitignore');
+    git(repo, 'commit', '-q', '-m', 'add gitignore');
+
+    const wt = await createWorktree(repo, 'igncheck0001');
+    writeFileSync(join(wt.worktreeRoot, '.env'), 'API_KEY=secret\n');
+    mkdirSync(join(wt.worktreeRoot, '.superspace'), { recursive: true });
+    writeFileSync(join(wt.worktreeRoot, '.superspace', 'local.log'), 'user log\n');
+
+    // inspectWorktreeIgnoredFiles (used by FinishPreview) MUST report BOTH `.env` and `.superspace/local.log`!
+    const ign = await inspectWorktreeIgnoredFiles(wt.worktreeRoot);
+    assert.equal(ign.hasIgnoredFiles, true);
+    assert.equal(ign.ignoredCount, 2);
+
+    // Corrupt this worktree's git index so `git status` fails -> listWorktrees MUST fail closed with `inspection_failed`!
+    const adminIndex = join(repo, '.git', 'worktrees', 'igncheck0001', 'index');
+    writeFileSync(adminIndex, 'NOT_A_VALID_GIT_INDEX_HEADER');
+    const listed = await listWorktrees([repo], []);
+    const item = listed.find((w) => w.path === wt.worktreeRoot);
+    assert.ok(item);
+    assert.ok(item.keptBecause.includes('inspection_failed'));
+    assert.ok(!/safe to clean up/i.test(item.keptBecauseSummary));
+    assert.match(item.keptBecauseSummary, /Git inspection failed/i);
+  });
+
+  it('resolveRollbackWorktreeTarget never targets originCwd for Claude worktree launches and collectOpenWorktreePaths resolves delegateThread links', async () => {
+    const repo = makeRepo('superspace-rollback-');
+    const existingWt = await createWorktree(repo, 'existing0001');
+    const freshWt = await createWorktree(repo, 'freshnew0002');
+
+    // Claude worktree launch from an existing managed checkout retains originCwd without createdWorktreeRoot -> MUST return undefined!
+    const claudeRollback = resolveRollbackWorktreeTarget({
+      isFreshSession: true,
+      createWt: true,
+      originCwd: existingWt.worktreeRoot,
+      originWorktreeRoot: existingWt.worktreeRoot,
+      startedMeta: {},
+    });
+    assert.equal(claudeRollback, undefined);
+
+    // Even if createdWorktreeRoot somehow matched originCwd -> MUST return undefined!
+    const sameOriginRollback = resolveRollbackWorktreeTarget({
+      isFreshSession: true,
+      createWt: true,
+      originCwd: existingWt.worktreeRoot,
+      originWorktreeRoot: existingWt.worktreeRoot,
+      startedMeta: {
+        createdWorktreeRoot: existingWt.worktreeRoot,
+        createdWorktreeBranch: existingWt.branch,
+      },
+    });
+    assert.equal(sameOriginRollback, undefined);
+
+    // Provably newly created worktree distinct from originCwd -> returns exact path + expectedBranch!
+    const validRollback = resolveRollbackWorktreeTarget({
+      isFreshSession: true,
+      createWt: true,
+      originCwd: existingWt.worktreeRoot,
+      originWorktreeRoot: existingWt.worktreeRoot,
+      startedMeta: {
+        createdWorktreeRoot: freshWt.worktreeRoot,
+        createdWorktreeBranch: freshWt.branch,
+      },
+    });
+    assert.deepEqual(validRollback, {
+      path: freshWt.worktreeRoot,
+      expectedBranch: freshWt.branch,
+    });
+
+    // Open Work item linked ONLY via delegate_thread + thread_segments resolves worktree path!
+    const dbDir = makeTempDir('superspace-open-wt-db-');
+    const db = new Db(join(dbDir, 'superspace.db'));
+    try {
+      const now = Date.now();
+      db.sql
+        .prepare(
+          `INSERT INTO work_items (id, space_id, title, status, delegate_thread, revision, created_at, updated_at)
+           VALUES ('w-open-1', 'main', 'Open delegate task', 'active', 'thread-1', 1, ?, ?)`,
+        )
+        .run(now, now);
+      db.sql
+        .prepare(
+          `INSERT INTO thread_segments (thread_id, seq, session_id, backend, started_at, last_seen_at)
+           VALUES ('thread-1', 1, 'sess-wt-1', 'codex', ?, ?)`,
+        )
+        .run(now, now);
+      const openPaths = collectOpenWorktreePaths({
+        db,
+        sessions: [
+          makeSession({
+            id: 'sess-wt-1',
+            cwd: existingWt.worktreeRoot,
+            status: 'not-running',
+          }),
+        ],
+      });
+      assert.equal(openPaths.has(existingWt.worktreeRoot), true);
+      const listed = await listWorktrees([repo], [], { openWorktreePaths: openPaths });
+      const item = listed.find((w) => w.path === existingWt.worktreeRoot);
+      assert.ok(item);
+      assert.ok(item.keptBecause.includes('open_work_item'));
+    } finally {
+      db.close();
+    }
   });
 });

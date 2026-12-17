@@ -2913,8 +2913,16 @@ export class GoalEngine {
             targetProfile,
             assertBeforeLaunch: assertAuditStillAuthorized,
           });
-          const boundDiffDigest = launched.evidenceDiffDigest ?? preLaunchDigest ?? null;
-          const boundHeadOid = launched.evidenceHeadOid ?? preLaunchHeadOid ?? null;
+          // Never substitute an unrelated pre-launch digest when `launchBlindAudit` explicitly
+          // returned snapshot evidence fields (including `undefined` when unverifiable).
+          const boundDiffDigest =
+            'evidenceDiffDigest' in launched
+              ? (launched.evidenceDiffDigest ?? null)
+              : (preLaunchDigest ?? null);
+          const boundHeadOid =
+            'evidenceHeadOid' in launched
+              ? (launched.evidenceHeadOid ?? null)
+              : (preLaunchHeadOid ?? null);
           const ts = this.now();
           this.tx(() => {
             const cur = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(verifyingGoal.id) as GoalRow | undefined;
@@ -3407,19 +3415,27 @@ export class GoalEngine {
         return undefined;
       }
 
-      // If an approval arrives after the worktree drifted (either from `lastCheck` on checked Goals
-      // OR from the audit launch snapshot on audit-only Goals), invalidate the audit row atomically
-      // (`status = 'running'` guard) instead of storing `'approved'`!
+      // If an approval arrives after the worktree drifted — OR when an audit-only Goal cannot
+      // verify a non-null working-tree digest at both launch and approval — fail closed by
+      // invalidating the audit row atomically (`status = 'running'` guard) instead of storing `'approved'`!
       if (verdict === 'approved') {
-        const auditDigestMismatch = Boolean(
-          this.deps.diffDigest &&
-            ((auditRow.evidence_diff_digest && (!currentDigest || currentDigest !== auditRow.evidence_diff_digest)) ||
-              (!auditRow.evidence_diff_digest && Boolean(currentDigest))),
+        const auditDigestMissing = Boolean(
+          this.deps.diffDigest && (!auditRow.evidence_diff_digest || !currentDigest),
         );
-        const auditHeadMismatch = Boolean(
+        const auditDigestChanged = Boolean(
+          this.deps.diffDigest &&
+            auditRow.evidence_diff_digest &&
+            currentDigest &&
+            currentDigest !== auditRow.evidence_diff_digest,
+        );
+        const auditHeadMissing = Boolean(
+          this.deps.headOid && (!auditRow.evidence_head_oid || !currentHeadOid),
+        );
+        const auditHeadChanged = Boolean(
           this.deps.headOid &&
-            ((auditRow.evidence_head_oid && (!currentHeadOid || currentHeadOid !== auditRow.evidence_head_oid)) ||
-              (!auditRow.evidence_head_oid && Boolean(currentHeadOid))),
+            auditRow.evidence_head_oid &&
+            currentHeadOid &&
+            currentHeadOid !== auditRow.evidence_head_oid,
         );
         if (goalRow.check_command) {
           const parsedCheck = this.parseLastCheck(goalRow.last_check_json);
@@ -3429,7 +3445,8 @@ export class GoalEngine {
           const digestValid =
             !this.deps.diffDigest ||
             (Boolean(parsedCheck?.diffDigest) && Boolean(currentDigest) && currentDigest === parsedCheck?.diffDigest);
-          if (!checkValid || !digestValid || auditDigestMismatch || auditHeadMismatch) {
+          const auditMismatch = auditDigestChanged || auditHeadChanged;
+          if (!checkValid || !digestValid || auditMismatch) {
             const invRes = this.deps.db.sql
               .prepare(
                 `UPDATE goal_audits
@@ -3451,26 +3468,33 @@ export class GoalEngine {
               .run(ts, goalRow.id);
             return { kind: 'needs_human' as const, goal: this.getGoal(goalRow.id)! };
           }
-        } else if (auditDigestMismatch || auditHeadMismatch) {
+        } else if (auditDigestMissing || auditDigestChanged || auditHeadMissing || auditHeadChanged) {
+          const unverifiable = auditDigestMissing || auditHeadMissing;
+          const excerptReason = unverifiable
+            ? 'Audit approval could not be certified because working tree digest was unavailable.'
+            : 'Audit approval invalidated because working tree changed since blind audit started.';
+          const pauseReason = unverifiable
+            ? 'Could not verify unchanged working tree digest for audit-only Goal.'
+            : 'Working tree changed since blind audit started — re-verify before marking met.';
           const invRes = this.deps.db.sql
             .prepare(
               `UPDATE goal_audits
                SET status = 'superseded',
-                   verdict_excerpt = 'Audit approval invalidated because working tree changed since blind audit started.',
+                   verdict_excerpt = ?,
                    settled_at = ?
                WHERE id = ? AND status = 'running'`,
             )
-            .run(ts, auditRow.id);
+            .run(excerptReason, ts, auditRow.id);
           if (Number(invRes.changes) !== 1) return undefined;
           this.deps.db.sql
             .prepare(
               `UPDATE goals
                SET status = 'needs_human', active_audit_session_id = NULL,
-                   pause_reason = 'Working tree changed since blind audit started — re-verify before marking met.',
+                   pause_reason = ?,
                    revision = revision + 1, updated_at = ?
                WHERE id = ?`,
             )
-            .run(ts, goalRow.id);
+            .run(pauseReason, ts, goalRow.id);
           return { kind: 'needs_human' as const, goal: this.getGoal(goalRow.id)! };
         }
       }

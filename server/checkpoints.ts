@@ -861,6 +861,7 @@ export async function checkpointDiff(
       git: true,
       root: repo.root,
       branch: target.branch ?? head.branch,
+      headOid: target.oid,
       files: files.slice(0, MAX_FILES),
       more: !opts?.file && totalTracked > MAX_FILES,
     };

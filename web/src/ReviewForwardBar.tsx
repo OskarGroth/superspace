@@ -25,6 +25,7 @@ interface ReviewInfo {
   targetPhase: string;
   targetPendingCount: number;
   stale?: boolean;
+  staleReason?: 'workspace_changed' | 'mid_review_drift' | 'unverified_revision';
   reviewedHeadOid?: string;
   currentHeadOid?: string;
   reviewedDiffDigest?: string;
@@ -264,7 +265,11 @@ export function ReviewForwardBar(props: {
             <Show when={info()?.stale}>
               <div class="review-forward-status" role="status">
                 <div>
-                  Workspace changed since this review was captured. Re-run the review for fresh findings, or opt in to forward with a stale warning banner.
+                  {info()?.staleReason === 'unverified_revision'
+                    ? 'Could not verify that the workspace matches the reviewed revision. Re-run the review for verified findings, or opt in to forward with an unverified warning banner.'
+                    : info()?.staleReason === 'mid_review_drift'
+                      ? 'Workspace changed while this review was running. Re-run the review for fresh findings, or opt in to forward with a stale warning banner.'
+                      : 'Workspace changed since this review was captured. Re-run the review for fresh findings, or opt in to forward with a stale warning banner.'}
                 </div>
                 <label
                   class="small"

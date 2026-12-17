@@ -731,6 +731,8 @@ const DATA_MIGRATIONS: DataMigration[] = [
       if (!existingRev.has('evidence_diff_digest')) sql.exec('ALTER TABLE review_requests ADD COLUMN evidence_diff_digest TEXT');
       if (!existingRev.has('evidence_packet_digest')) sql.exec('ALTER TABLE review_requests ADD COLUMN evidence_packet_digest TEXT');
       if (!existingRev.has('evidence_truncated')) sql.exec('ALTER TABLE review_requests ADD COLUMN evidence_truncated INTEGER');
+      if (!existingRev.has('post_review_head_oid')) sql.exec('ALTER TABLE review_requests ADD COLUMN post_review_head_oid TEXT');
+      if (!existingRev.has('post_review_diff_digest')) sql.exec('ALTER TABLE review_requests ADD COLUMN post_review_diff_digest TEXT');
       sql.exec(
         'CREATE INDEX IF NOT EXISTS review_requests_auditor ON review_requests (auditor_session_id) WHERE auditor_session_id IS NOT NULL',
       );
@@ -740,6 +742,15 @@ const DATA_MIGRATIONS: DataMigration[] = [
     if (existingAudit.size > 0) {
       if (!existingAudit.has('evidence_head_oid')) sql.exec('ALTER TABLE goal_audits ADD COLUMN evidence_head_oid TEXT');
       if (!existingAudit.has('evidence_diff_digest')) sql.exec('ALTER TABLE goal_audits ADD COLUMN evidence_diff_digest TEXT');
+    }
+  },
+  // 29: Idempotently add post-review drift columns for DBs already migrated to v28.
+  (sql: DatabaseSync) => {
+    const revCols = sql.prepare('PRAGMA table_info(review_requests)').all() as Array<{ name: string }>;
+    const existingRev = new Set(revCols.map((c) => c.name));
+    if (existingRev.size > 0) {
+      if (!existingRev.has('post_review_head_oid')) sql.exec('ALTER TABLE review_requests ADD COLUMN post_review_head_oid TEXT');
+      if (!existingRev.has('post_review_diff_digest')) sql.exec('ALTER TABLE review_requests ADD COLUMN post_review_diff_digest TEXT');
     }
   },
 ];

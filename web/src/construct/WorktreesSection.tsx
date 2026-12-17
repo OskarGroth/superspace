@@ -103,6 +103,7 @@ export function WorktreesSection() {
         path: wt.path,
         force: wt.dirty,
         deleteBranch,
+        ...(deleteBranch && wt.branch ? { expectedBranch: wt.branch } : {}),
       });
       setWorktrees((prev) => (prev ? prev.filter((item) => item.path !== wt.path) : []));
       setConfirmPath(undefined);
