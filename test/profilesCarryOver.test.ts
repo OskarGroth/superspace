@@ -715,13 +715,13 @@ describe('10-section structured carried_sections handoffs', () => {
       targetBackend: 'codex',
       cwd: '/tmp/superspace',
       incomingSections: {
-        goal: 'before sentinel\nRecent conversation (newest last):   \t\nafter sentinel',
+        goal: 'before sentinel\nRecent conversation (newest last):   \t\u00A0\nafter sentinel',
         decisions: '- Survives after trailing-space sentinel',
       },
       boundary: 'SENTINEL_B',
     });
     const reparsed = parseCarriedSections(brief);
-    expect(reparsed.goal).toBe('before sentinel\nRecent conversation (newest last):   \t\nafter sentinel');
+    expect(reparsed.goal).toBe('before sentinel\nRecent conversation (newest last):   \t\u00A0\nafter sentinel');
     expect(reparsed.decisions).toBe('- Survives after trailing-space sentinel');
   });
 });

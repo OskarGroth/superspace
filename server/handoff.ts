@@ -172,8 +172,8 @@ function escapeSectionBody(body: string): string {
         out.push(line.replace(/^(\s*)(\\*)##(\s+)/, '$1$2\\##$3'));
         continue;
       }
-      if (/^(\s*)(\\*)(Recent conversation \(newest last\):[ \t]*)$/.test(line)) {
-        out.push(line.replace(/^(\s*)(\\*)(Recent conversation \(newest last\):[ \t]*)$/, '$1$2\\$3'));
+      if (/^(\s*)(\\*)(Recent conversation \(newest last\):\s*)$/.test(line)) {
+        out.push(line.replace(/^(\s*)(\\*)(Recent conversation \(newest last\):\s*)$/, '$1$2\\$3'));
         continue;
       }
     }
@@ -199,8 +199,8 @@ function unescapeSectionBody(body: string): string {
         out.push(line.replace(/^(\s*)(\\*)(?:\\##)(\s+)/, '$1$2##$3'));
         continue;
       }
-      if (/^(\s*)(\\*)(?:\\)(Recent conversation \(newest last\):[ \t]*)$/.test(line)) {
-        out.push(line.replace(/^(\s*)(\\*)(?:\\)(Recent conversation \(newest last\):[ \t]*)$/, '$1$2$3'));
+      if (/^(\s*)(\\*)(?:\\)(Recent conversation \(newest last\):\s*)$/.test(line)) {
+        out.push(line.replace(/^(\s*)(\\*)(?:\\)(Recent conversation \(newest last\):\s*)$/, '$1$2$3'));
         continue;
       }
     }
