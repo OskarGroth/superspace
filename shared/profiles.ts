@@ -4,10 +4,11 @@ export const MAIN_PROFILE = 'main';
 
 /**
  * Canonical profile normalizer shared across host, persistence, and web UI.
- * Main profile, empty/whitespace, and non-Claude backends always normalize to `undefined`.
+ * Supports named profiles for Claude and Codex; main profile, empty/whitespace, and single-profile
+ * backends (Antigravity) always normalize to `undefined`.
  */
 export function normalizeProfile(backend: BackendId, profile: string | undefined | null): string | undefined {
-  if (backend !== 'claude') return undefined;
+  if (backend !== 'claude' && backend !== 'codex') return undefined;
   const trimmed = typeof profile === 'string' ? profile.trim() : '';
   if (!trimmed || trimmed === MAIN_PROFILE) return undefined;
   return trimmed;

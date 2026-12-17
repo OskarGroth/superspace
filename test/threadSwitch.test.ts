@@ -15,6 +15,7 @@ import type {
 } from '../shared/types.ts';
 import { Db } from '../server/db.ts';
 import { DriveError, type DrivenMeta, type StartRequest } from '../server/driver.ts';
+import { formatStructuredHandoffBrief } from '../server/handoff.ts';
 import {
   buildDeltaHandoffBrief,
   MAX_HANDOFF_CHARS,
@@ -744,12 +745,12 @@ describe('ThreadSwitchService', () => {
       (err: unknown) => err instanceof DriveError && err.status === 400,
     );
 
-    // Non-Claude named profile -> 400
+    // Single-profile backend (Antigravity) named profile -> 400
     await assert.rejects(
       () =>
         service.switchBackend({
           sessionId: 's-c1',
-          targetBackend: 'codex',
+          targetBackend: 'antigravity',
           profile: 'work',
           clientId: 'p3',
           by: 'oskar',
@@ -780,6 +781,19 @@ describe('ThreadSwitchService', () => {
     assert.equal(switched.reusedSegment, false);
     assert.equal(switched.state.activeProfile, 'work');
     assert.equal(driver.startCalls[0].profile, 'work');
+
+    // Claude work -> Codex work named profile also succeeds!
+    const codexSwitched = await service.switchBackend({
+      sessionId: switched.state.activeSessionId,
+      targetBackend: 'codex',
+      profile: 'work',
+      clientId: 'p6',
+      by: 'oskar',
+    });
+    assert.equal(codexSwitched.reusedSegment, false);
+    assert.equal(codexSwitched.state.activeBackend, 'codex');
+    assert.equal(codexSwitched.state.activeProfile, 'work');
+    assert.equal(driver.startCalls[1].profile, 'work');
   });
 
   it('enforces clientId idempotency (completed + in-flight replay returns identical result; mismatch throws 409)', async () => {
@@ -1238,5 +1252,64 @@ describe('ThreadSwitchService', () => {
     assert.equal(drv.isBusySync('s-codex'), true);
     driven.activeSends = 0;
     assert.equal(drv.isBusySync('s-codex'), false);
+  });
+
+  it('extracts sticky decisions BEFORE stripping prior handoff envelopes during chained switches (Pass-2 #2 & #5)', async () => {
+    const { driver, service } = createHarness();
+    // Seed a session whose first user message IS a prior Superspace structured handoff envelope
+    // (which `isSuperspaceBriefEntry` strips from raw conversation entries!).
+    const priorEnvelope = formatStructuredHandoffBrief({
+      sourceTitle: 'Sticky Chain',
+      sourceBackend: 'claude',
+      targetBackend: 'codex',
+      cwd: '/repo/sticky',
+      incomingSections: {
+        constraintsAndSettings: '- STICKY_SWITCH_CONSTRAINT: never bypass approvals',
+        decisions: '- STICKY_SWITCH_DECISION: preserve SQLite WAL mode',
+        workLog: '- [Claude] Audited schema',
+      },
+    });
+
+    driver.seed({
+      id: 's-codex-chained',
+      cwd: '/repo/sticky',
+      backend: 'codex',
+      title: 'Sticky Chain',
+      entries: [
+        { id: 'u0', kind: 'user', text: priorEnvelope, images: 0 },
+        { id: 'a1', kind: 'assistant', text: 'Codex verified WAL mode.' },
+      ],
+    });
+
+    const sw = await service.switchBackend({
+      sessionId: 's-codex-chained',
+      targetBackend: 'antigravity',
+      clientId: 'sticky-chain-switch-1',
+      by: 'oskar',
+      note: 'Continue audit ' + '😀'.repeat(2500),
+    });
+
+    assert.equal(sw.reusedSegment, false);
+    const prompt = driver.startCalls[0].prompt ?? '';
+    assert.ok(prompt.includes('STICKY_SWITCH_CONSTRAINT: never bypass approvals'));
+    assert.ok(prompt.includes('STICKY_SWITCH_DECISION: preserve SQLite WAL mode'));
+    assert.ok(prompt.includes('[Claude] Audited schema'));
+    assert.ok(prompt.includes('Codex verified WAL mode.'));
+    assert.equal((prompt as string & { isWellFormed(): boolean }).isWellFormed(), true);
+
+    // Surrogate-safe delta brief truncation at MAX_TURN_CHARS boundary.
+    const delta = buildDeltaHandoffBrief({
+      threadTitle: 'Emoji ' + '😀'.repeat(100),
+      targetBackend: 'claude',
+      cwd: '/repo/sticky',
+      deltaSegments: [
+        {
+          backend: 'codex',
+          entries: [{ id: 'u-emoji', kind: 'user', text: 'x'.repeat(2398) + '😀a', images: 0 }],
+        },
+      ],
+      note: '😀'.repeat(2500),
+    });
+    assert.equal((delta.prompt as string & { isWellFormed(): boolean }).isWellFormed(), true);
   });
 });

@@ -48,7 +48,7 @@ import { DriveError, type Driver } from './driver.ts';
 import { scrub } from './handoff.ts';
 import { findRepo } from './isolatedGit.ts';
 import { oplog } from './oplog.ts';
-import { MAIN } from './profiles.ts';
+import { backendSupportsNamedProfiles, MAIN } from './profiles.ts';
 import {
   buildFixSelectedMessage,
   computeAnchorLineHash,
@@ -2033,10 +2033,11 @@ export class ReviewCoordinator {
     if (!req.clientId) throw new DriveError(400, 'Invalid client id');
     if (!BACKENDS.includes(req.targetBackend)) throw new DriveError(400, `Unknown backend: ${String(req.targetBackend)}`);
     const profile = req.profile === MAIN ? undefined : req.profile;
-    if (req.targetBackend !== 'claude' && profile) {
-      throw new DriveError(400, `${backendOf(req.targetBackend).label} does not support named profiles yet`);
+    const targetSupportsProfiles = backendSupportsNamedProfiles(req.targetBackend);
+    if (!targetSupportsProfiles && profile) {
+      throw new DriveError(400, `${backendOf(req.targetBackend).label} does not support named profiles`);
     }
-    const expectedProfile = req.targetBackend === 'claude' ? (profile ?? MAIN) : MAIN;
+    const expectedProfile = targetSupportsProfiles ? (profile ?? MAIN) : MAIN;
     const sig = JSON.stringify([req.sourceId, req.targetBackend, expectedProfile, req.turn ?? null]);
 
     // Reject conflicting clientId reuse across Driver or in-flight requests.

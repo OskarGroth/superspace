@@ -346,6 +346,18 @@ export interface LostMessage {
 }
 
 export type QuotaStatus = 'ok' | 'warning' | 'limited' | 'unknown';
+export type QuotaTone = 'green' | 'orange' | 'red';
+
+export interface UsagePace {
+  /** Fraction of the quota window elapsed so far [0..1). */
+  elapsedFraction: number;
+  /** Projected usage percentage at window reset (suppressed when elapsedFraction < 0.05). */
+  projectedPercent?: number;
+  /** Predicted epoch ms when usage hits 100% before reset (when projectedPercent >= 100 && used < 100). */
+  runsOutAt?: number;
+  /** Concise human-readable pacing summary (suppressed when elapsedFraction < 0.05). */
+  paceLabel?: string;
+}
 
 export interface QuotaWindow {
   /** Short window label (e.g. "5h", "7d", "Gemini", "Claude/GPT"). */
@@ -354,8 +366,14 @@ export interface QuotaWindow {
   remainingPercent?: number;
   /** Reset time, epoch ms, when known. */
   resetsAt?: number;
+  /** Window duration in minutes, when known (used to recompute usage pace dynamically over time). */
+  windowDurationMins?: number;
   /** When this specific window was last observed, epoch ms (used for per-window freshness). */
   updatedAt?: number;
+  /** Visual severity tone derived from used percent (>= 95 red, >= 85 orange, else green). */
+  tone?: QuotaTone;
+  /** Usage-pace forecast when resetsAt and window duration are known. */
+  pace?: UsagePace;
   status: QuotaStatus;
 }
 

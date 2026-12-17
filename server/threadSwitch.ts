@@ -44,10 +44,19 @@ import { attachedFileName } from './attachments.ts';
 import { backendOf } from './backends.ts';
 import type { Db } from './db.ts';
 import { DriveError, type DrivenMeta, type Driver, type StartRequest } from './driver.ts';
-import { authoritativePermissionMode, buildHandoffBrief, MAX_HANDOFF_CHARS } from './handoff.ts';
+import {
+  authoritativePermissionMode,
+  buildHandoffBrief,
+  extractCarriedSectionsFromEntries,
+  MAX_HANDOFF_CHARS,
+  mergeCarriedSections,
+  safeSlice,
+  safeTailSlice,
+  type CarriedSections,
+} from './handoff.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
 import { oplog } from './oplog.ts';
-import { MAIN } from './profiles.ts';
+import { backendSupportsNamedProfiles, MAIN } from './profiles.ts';
 
 export { MAX_HANDOFF_CHARS };
 
@@ -94,13 +103,13 @@ function scrub(text: string, boundary: string): string {
 
 function oneLine(text: string, boundary: string, max: number): string {
   const s = scrub(text, boundary).replace(/\s+/g, ' ').trim();
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  return s.length > max ? `${safeSlice(s, max - 1)}…` : s;
 }
 
 function capTurn(text: string, boundary: string): string {
   const s = scrub(text, boundary).trim();
   if (s.length <= MAX_TURN_CHARS) return s;
-  return `${s.slice(0, MAX_TURN_CHARS - 1)}…`;
+  return `${safeSlice(s, MAX_TURN_CHARS - 1)}…`;
 }
 
 /**
@@ -184,7 +193,7 @@ export function buildDeltaHandoffBrief(input: DeltaHandoffBriefInput): DeltaHand
     `<<<${boundary}>>>`,
   ].join('\n');
 
-  const note = input.note?.trim() ? scrub(input.note.trim().slice(0, MAX_NOTE_CHARS), boundary) : '';
+  const note = input.note?.trim() ? scrub(safeSlice(input.note.trim(), MAX_NOTE_CHARS), boundary) : '';
   const epilogue = [
     `<<<END_${boundary}>>>`,
     '',
@@ -229,9 +238,9 @@ export function buildDeltaHandoffBrief(input: DeltaHandoffBriefInput): DeltaHand
   const fixedLen = preamble.length + 1 + metaBlock.length + 1 + epilogue.length;
   const budget = MAX_HANDOFF_CHARS - fixedLen;
   if (budget < 0) {
-    const trimmedMeta = metaBlock.slice(0, Math.max(0, metaBlock.length + budget - 2));
+    const trimmedMeta = safeSlice(metaBlock, Math.max(0, metaBlock.length + budget - 2));
     return {
-      prompt: `${preamble}\n${trimmedMeta}\n${epilogue}`.slice(0, MAX_HANDOFF_CHARS),
+      prompt: safeSlice(`${preamble}\n${trimmedMeta}\n${epilogue}`, MAX_HANDOFF_CHARS),
       carriedTurns: 0,
     };
   }
@@ -252,7 +261,7 @@ export function buildDeltaHandoffBrief(input: DeltaHandoffBriefInput): DeltaHand
       } else {
         if (selected.length === 0 && remaining > 40) {
           const sliceLen = Math.max(0, remaining - reserveOmitted - 2);
-          if (sliceLen > 20) selected.push(`…${turns[i].slice(turns[i].length - sliceLen)}`);
+          if (sliceLen > 20) selected.push(`…${safeTailSlice(turns[i], sliceLen)}`);
         }
         break;
       }
@@ -504,7 +513,8 @@ export class ThreadSwitchService {
     }
     const rawProfile = req.profile?.trim() ? req.profile.trim() : undefined;
     const profile = rawProfile === MAIN ? undefined : rawProfile;
-    if (req.targetBackend !== 'claude' && profile) {
+    const targetSupportsProfiles = backendSupportsNamedProfiles(req.targetBackend);
+    if (!targetSupportsProfiles && profile) {
       throw new DriveError(400, `${backendOf(req.targetBackend).label} does not support named profiles.`);
     }
     if (req.effort !== undefined && !EFFORTS.includes(req.effort)) {
@@ -512,7 +522,7 @@ export class ThreadSwitchService {
     }
 
     const expectedActiveSessionId = req.expectedActiveSessionId?.trim() || undefined;
-    const expectedProfile = req.targetBackend === 'claude' ? (profile ?? MAIN) : MAIN;
+    const expectedProfile = targetSupportsProfiles ? (profile ?? MAIN) : MAIN;
     const sig = JSON.stringify([
       req.sessionId,
       req.targetBackend,
@@ -603,9 +613,10 @@ export class ThreadSwitchService {
 
       const activeBackend: BackendId = initialActiveMeta.backend ?? 'claude';
       const activeProfile = normalizeProfile(activeBackend, initialActiveMeta.profile);
+      const targetSupportsProfiles = backendSupportsNamedProfiles(req.targetBackend);
       if (
         activeBackend === req.targetBackend &&
-        (req.targetBackend !== 'claude' || (activeProfile ?? MAIN) === expectedProfile)
+        (!targetSupportsProfiles || (activeProfile ?? MAIN) === expectedProfile)
       ) {
         throw new DriveError(400, 'This thread is already running on that model/backend.');
       }
@@ -615,15 +626,17 @@ export class ThreadSwitchService {
 
       const rootMeta = this.driver.meta(threadId) ?? initialActiveMeta;
       const rootTitle =
-        (rootMeta.title || initialActiveMeta.title || rootMeta.firstPrompt || initialActiveMeta.firstPrompt || 'Session')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 160) || 'Session';
+        safeSlice(
+          (rootMeta.title || initialActiveMeta.title || rootMeta.firstPrompt || initialActiveMeta.firstPrompt || 'Session')
+            .replace(/\s+/g, ' ')
+            .trim(),
+          160,
+        ) || 'Session';
 
       const priorSegment = segments.find(
         (s) =>
           s.backend === req.targetBackend &&
-          (req.targetBackend !== 'claude' || (normalizeProfile(s.backend, s.profile) ?? MAIN) === expectedProfile) &&
+          (!targetSupportsProfiles || (normalizeProfile(s.backend, s.profile) ?? MAIN) === expectedProfile) &&
           this.driver.has(s.sessionId),
       );
 
@@ -871,20 +884,30 @@ export class ThreadSwitchService {
 
     const entryCounts = new Map<string, number>();
     const combinedEntries: Entry[] = [];
+    let priorCarriedSections: CarriedSections | undefined;
+
+    const collectEntries = (entries: Entry[]) => {
+      // Extract sticky carried sections BEFORE stripping synthetic handoff envelopes!
+      const extracted = extractCarriedSectionsFromEntries(entries);
+      if (extracted) {
+        priorCarriedSections = priorCarriedSections
+          ? mergeCarriedSections(priorCarriedSections, extracted, MAX_HANDOFF_CHARS)
+          : extracted;
+      }
+      for (const e of entries) {
+        if (!isSuperspaceBriefEntry(e)) combinedEntries.push(e);
+      }
+    };
 
     if (segments.length === 0) {
       const entries = await this.readEntries(activeSessionId);
       entryCounts.set(activeSessionId, entries.length);
-      for (const e of entries) {
-        if (!isSuperspaceBriefEntry(e)) combinedEntries.push(e);
-      }
+      collectEntries(entries);
     } else {
       for (const seg of segments) {
         const entries = await this.readEntries(seg.sessionId);
         entryCounts.set(seg.sessionId, entries.length);
-        for (const e of entries) {
-          if (!isSuperspaceBriefEntry(e)) combinedEntries.push(e);
-        }
+        collectEntries(entries);
       }
     }
 
@@ -920,6 +943,7 @@ export class ThreadSwitchService {
       changes,
       checklist,
       entries: combinedEntries,
+      ...(priorCarriedSections ? { priorCarriedSections } : {}),
       note: req.note,
     });
     const carriedTurns = countCarriedTurnsInFullBrief(combinedEntries, activeBackend, brief);

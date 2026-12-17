@@ -30,27 +30,46 @@ describe('parseClaudeRateLimit', () => {
       NOW,
       'work',
     );
+    const resetsMs = resetsSec * 1000;
+    const win5hStart = resetsMs - 300 * 60_000;
+    const elapsed5h = (NOW - win5hStart) / (300 * 60_000);
     expect(q).toEqual({
       backend: 'claude',
       profile: 'work',
       status: 'ok',
       remainingPercent: 28,
-      resetsAt: resetsSec * 1000,
-      windows: [{ label: '5h', remainingPercent: 28, resetsAt: resetsSec * 1000, updatedAt: NOW, status: 'ok' }],
+      resetsAt: resetsMs,
+      windows: [
+        {
+          label: '5h',
+          remainingPercent: 28,
+          resetsAt: resetsMs,
+          windowDurationMins: 300,
+          updatedAt: NOW,
+          tone: 'green',
+          pace: {
+            elapsedFraction: elapsed5h,
+            projectedPercent: 72 / elapsed5h,
+            runsOutAt: Math.round(win5hStart + (NOW - win5hStart) * (100 / 72)),
+            paceLabel: 'At this rate, hits limit before reset',
+          },
+          status: 'ok',
+        },
+      ],
       updatedAt: NOW,
       source: 'claude-stream',
     });
 
-    const resetsMs = NOW + 3 * 86_400_000;
+    const resets3dMs = NOW + 3 * 86_400_000;
     const opus = parseClaudeRateLimit(
-      { status: 'allowed', utilization: 0.4, resetsAt: resetsMs, rateLimitType: 'seven_day_opus' },
+      { status: 'allowed', utilization: 0.4, resetsAt: resets3dMs, rateLimitType: 'seven_day_opus' },
       NOW,
     );
     expect(opus?.windows[0]?.label).toBe('7d Opus');
-    expect(opus?.resetsAt).toBe(resetsMs);
+    expect(opus?.resetsAt).toBe(resets3dMs);
 
     const sonnet = parseClaudeRateLimit(
-      { status: 'allowed', utilization: 0, resetsAt: resetsMs, rateLimitType: 'seven_day_sonnet' },
+      { status: 'allowed', utilization: 0, resetsAt: resets3dMs, rateLimitType: 'seven_day_sonnet' },
       NOW,
     );
     expect(sonnet?.windows[0]?.label).toBe('7d Sonnet');
@@ -103,9 +122,40 @@ describe('parseCodexRateLimits', () => {
     expect(q?.status).toBe('warning');
     expect(q?.remainingPercent).toBe(16);
     expect(q?.resetsAt).toBe(reset7d * 1000);
+    const reset5hMs = reset5h * 1000;
+    const reset7dMs = reset7d * 1000;
+    const start5h = reset5hMs - 300 * 60_000;
+    const start7d = reset7dMs - 10080 * 60_000;
+    const elapsed5h = (NOW - start5h) / (300 * 60_000);
+    const elapsed7d = (NOW - start7d) / (10080 * 60_000);
     expect(q?.windows).toEqual([
-      { label: '5h', remainingPercent: 82, resetsAt: reset5h * 1000, status: 'ok' },
-      { label: '7d', remainingPercent: 16, resetsAt: reset7d * 1000, status: 'warning' },
+      {
+        label: '5h',
+        remainingPercent: 82,
+        resetsAt: reset5hMs,
+        windowDurationMins: 300,
+        tone: 'green',
+        pace: {
+          elapsedFraction: elapsed5h,
+          projectedPercent: 18 / elapsed5h,
+          paceLabel: `On pace for ~${Math.round(18 / elapsed5h)}% at reset`,
+        },
+        status: 'ok',
+      },
+      {
+        label: '7d',
+        remainingPercent: 16,
+        resetsAt: reset7dMs,
+        windowDurationMins: 10080,
+        tone: 'green',
+        pace: {
+          elapsedFraction: elapsed7d,
+          projectedPercent: 84 / elapsed7d,
+          runsOutAt: Math.round(start7d + (NOW - start7d) * (100 / 84)),
+          paceLabel: 'At this rate, hits limit before reset',
+        },
+        status: 'warning',
+      },
     ]);
   });
 

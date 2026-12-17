@@ -8,11 +8,25 @@
 // Never reads credential files or macOS secrets, never makes direct provider HTTP calls,
 // and never invokes experimental private usage endpoints.
 
-import { BACKENDS, type BackendId, type ProviderQuota, type QuotaSnapshot, type QuotaStatus, type QuotaWindow } from '../shared/types.ts';
+import {
+  BACKENDS,
+  type BackendId,
+  type ProviderQuota,
+  type QuotaSnapshot,
+  type QuotaStatus,
+  type QuotaTone,
+  type QuotaWindow,
+  type UsagePace,
+} from '../shared/types.ts';
 import { normalizeProfile, quotaKey } from '../shared/profiles.ts';
 import type { Db } from './db.ts';
 
+export type { QuotaTone, UsagePace };
+
 const WARNING_THRESHOLD = 20;
+const EARLY_WINDOW_SUPPRESSION_FRACTION = 0.05;
+const FIVE_HOUR_MINS = 5 * 60;
+const SEVEN_DAY_MINS = 7 * 24 * 60;
 export const DEFAULT_AGY_TTL_MS = 60_000;
 /** `ok` / `warning` observations older than 60 minutes are flagged `stale: true` in snapshots. */
 export const QUOTA_STALE_AFTER_MS = 60 * 60_000;
@@ -20,6 +34,76 @@ export const QUOTA_STALE_AFTER_MS = 60 * 60_000;
 export const LIMITED_NO_RESET_TTL_MS = 5 * 3600_000;
 /** `ok` / `warning` observations without a future `resetsAt` expire to unknown after 6 hours. */
 export const NO_RESET_MAX_AGE_MS = 6 * 3600_000;
+
+export interface UsagePaceInput {
+  usedPercent: number;
+  resetsAt: number;
+  windowDurationMins: number;
+}
+
+/** Severity tone derived from percentage used (`>= 95` red, `>= 85` orange, else green). */
+export function usageTone(usedPercent: number): QuotaTone {
+  if (!Number.isFinite(usedPercent)) return 'green';
+  if (usedPercent >= 95) return 'red';
+  if (usedPercent >= 85) return 'orange';
+  return 'green';
+}
+
+/**
+ * Computes linear usage-pace projection for a quota window.
+ * - Returns `undefined` for invalid/expired `resetsAt` or non-positive durations.
+ * - Suppresses noisy early-window projections when `elapsedFraction < 0.05` (returns `{ elapsedFraction }`).
+ * - Projects `projectedPercent = usedPercent / elapsedFraction`.
+ * - Computes `runsOutAt = windowStart + (nowMs - windowStart) * (100 / usedPercent)` when
+ *   `projectedPercent >= 100 && usedPercent < 100`.
+ */
+export function computeUsagePace(input: UsagePaceInput, nowMs = Date.now()): UsagePace | undefined {
+  const { usedPercent, resetsAt, windowDurationMins } = input;
+  if (
+    !Number.isFinite(usedPercent) ||
+    usedPercent < 0 ||
+    !Number.isFinite(resetsAt) ||
+    resetsAt <= 0 ||
+    !Number.isFinite(windowDurationMins) ||
+    windowDurationMins <= 0 ||
+    !Number.isFinite(nowMs)
+  ) {
+    return undefined;
+  }
+
+  const durationMs = windowDurationMins * 60_000;
+  const windowStart = resetsAt - durationMs;
+  if (resetsAt <= nowMs || nowMs < windowStart) return undefined;
+
+  const elapsedMs = nowMs - windowStart;
+  const elapsedFraction = elapsedMs / durationMs;
+  if (elapsedFraction < EARLY_WINDOW_SUPPRESSION_FRACTION) {
+    return { elapsedFraction };
+  }
+
+  const projectedPercent = usedPercent / elapsedFraction;
+  if (usedPercent >= 100) {
+    return {
+      elapsedFraction,
+      projectedPercent,
+      paceLabel: 'Limit reached',
+    };
+  }
+  if (projectedPercent >= 100) {
+    const runsOutAt = Math.round(windowStart + elapsedMs * (100 / usedPercent));
+    return {
+      elapsedFraction,
+      projectedPercent,
+      runsOutAt,
+      paceLabel: 'At this rate, hits limit before reset',
+    };
+  }
+  return {
+    elapsedFraction,
+    projectedPercent,
+    paceLabel: `On pace for ~${Math.round(projectedPercent)}% at reset`,
+  };
+}
 
 function clampPercent(value: number): number {
   return Math.max(0, Math.min(100, Math.round(value)));
@@ -130,6 +214,21 @@ function claudeWindowLabel(raw: unknown): string {
   }
 }
 
+function claudeWindowDurationMins(raw: unknown): number | undefined {
+  if (typeof raw !== 'string') return undefined;
+  switch (raw) {
+    case 'five_hour':
+      return FIVE_HOUR_MINS;
+    case 'seven_day':
+    case 'seven_day_opus':
+    case 'seven_day_sonnet':
+    case 'seven_day_haiku':
+      return SEVEN_DAY_MINS;
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Normalizes a passive Claude Code `rate_limit_event` (`rate_limit_info`) into a ProviderQuota.
  * Handles both `0..1` fractions and `1 < u <= 100` percentages defensively; missing utilization
@@ -145,10 +244,11 @@ export function parseClaudeRateLimit(info: unknown, now = Date.now(), profile?: 
   const knownStatus = rawStatus === 'allowed' || rawStatus === 'allowed_warning' || rawStatus === 'rejected';
   if (!knownStatus && utilRaw === undefined && resetsAt === undefined) return undefined;
 
+  let usedPct: number | undefined;
   let rawRemaining: number | undefined;
   let remainingPercent: number | undefined;
   if (utilRaw !== undefined) {
-    const usedPct = utilRaw <= 1 ? Math.max(0, utilRaw) * 100 : utilRaw;
+    usedPct = utilRaw <= 1 ? Math.max(0, utilRaw) * 100 : Math.max(0, utilRaw);
     rawRemaining = 100 - usedPct;
     remainingPercent = displayRemainingPercent(rawRemaining);
   }
@@ -160,12 +260,22 @@ export function parseClaudeRateLimit(info: unknown, now = Date.now(), profile?: 
   else status = 'unknown';
 
   const normProfile = normalizeProfile('claude', profile);
-  const label = claudeWindowLabel(r.rateLimitType ?? r.rate_limit_type);
+  const rawType = r.rateLimitType ?? r.rate_limit_type;
+  const label = claudeWindowLabel(rawType);
+  const durationMins = claudeWindowDurationMins(rawType);
+  const tone = usedPct !== undefined ? usageTone(usedPct) : undefined;
+  const pace =
+    usedPct !== undefined && resetsAt !== undefined && durationMins !== undefined
+      ? computeUsagePace({ usedPercent: usedPct, resetsAt, windowDurationMins: durationMins }, now)
+      : undefined;
   const win: QuotaWindow = {
     label,
     ...(remainingPercent !== undefined ? { remainingPercent } : {}),
     ...(resetsAt !== undefined ? { resetsAt } : {}),
+    ...(durationMins !== undefined ? { windowDurationMins: durationMins } : {}),
     updatedAt: now,
+    ...(tone !== undefined ? { tone } : {}),
+    ...(pace !== undefined ? { pace } : {}),
     status,
   };
 
@@ -189,14 +299,16 @@ function codexWindowLabel(durationMins: unknown, fallback: string): string {
   return `${Math.round(durationMins)}m`;
 }
 
-function parseCodexWindow(raw: unknown, fallbackLabel: string, ordinaryBlocked: boolean): QuotaWindow | undefined {
+function parseCodexWindow(raw: unknown, fallbackLabel: string, ordinaryBlocked: boolean, now: number): QuotaWindow | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const w = raw as Record<string, unknown>;
   const usedRaw = w.usedPercent ?? w.used_percent;
-  const rawRemaining = typeof usedRaw === 'number' && Number.isFinite(usedRaw) ? 100 - usedRaw : undefined;
+  const usedPct = typeof usedRaw === 'number' && Number.isFinite(usedRaw) ? Math.max(0, usedRaw) : undefined;
+  const rawRemaining = usedPct !== undefined ? 100 - usedPct : undefined;
   const remainingPercent = rawRemaining !== undefined ? displayRemainingPercent(rawRemaining) : undefined;
   const resetsAt = normalizeEpochMs(w.resetsAt ?? w.resets_at);
-  const durationMins = w.windowDurationMins ?? w.window_duration_mins;
+  const durationRaw = w.windowDurationMins ?? w.window_duration_mins;
+  const durationMins = typeof durationRaw === 'number' && Number.isFinite(durationRaw) && durationRaw > 0 ? durationRaw : undefined;
 
   if (rawRemaining === undefined && resetsAt === undefined && !ordinaryBlocked) return undefined;
 
@@ -206,10 +318,19 @@ function parseCodexWindow(raw: unknown, fallbackLabel: string, ordinaryBlocked: 
   else if (rawRemaining !== undefined) status = 'ok';
   else status = 'unknown';
 
+  const tone = usedPct !== undefined ? usageTone(usedPct) : undefined;
+  const pace =
+    usedPct !== undefined && resetsAt !== undefined && durationMins !== undefined
+      ? computeUsagePace({ usedPercent: usedPct, resetsAt, windowDurationMins: durationMins }, now)
+      : undefined;
+
   return {
     label: codexWindowLabel(durationMins, fallbackLabel),
     ...(remainingPercent !== undefined ? { remainingPercent } : {}),
     ...(resetsAt !== undefined ? { resetsAt } : {}),
+    ...(durationMins !== undefined ? { windowDurationMins: durationMins } : {}),
+    ...(tone !== undefined ? { tone } : {}),
+    ...(pace !== undefined ? { pace } : {}),
     status,
   };
 }
@@ -218,7 +339,7 @@ function parseCodexWindow(raw: unknown, fallbackLabel: string, ordinaryBlocked: 
  * Normalizes Codex app-server v2 `account/rateLimits/read` responses or
  * `account/rateLimits/updated` notification payloads (either wrapped in `{ rateLimits }` or direct).
  */
-export function parseCodexRateLimits(payload: unknown, now = Date.now()): ProviderQuota | undefined {
+export function parseCodexRateLimits(payload: unknown, now = Date.now(), profile?: string): ProviderQuota | undefined {
   if (!payload || typeof payload !== 'object') return undefined;
   const p = payload as Record<string, unknown>;
 
@@ -240,16 +361,18 @@ export function parseCodexRateLimits(payload: unknown, now = Date.now()): Provid
 
   const ordinaryBlocked = ordinaryUsageAllowed === false;
   const windows: QuotaWindow[] = [];
-  const primary = parseCodexWindow(snap.primary, '5h', ordinaryBlocked);
+  const primary = parseCodexWindow(snap.primary, '5h', ordinaryBlocked, now);
   if (primary) windows.push(primary);
-  const secondary = parseCodexWindow(snap.secondary, '7d', ordinaryBlocked);
+  const secondary = parseCodexWindow(snap.secondary, '7d', ordinaryBlocked, now);
   if (secondary) windows.push(secondary);
 
   if (!windows.length && !ordinaryBlocked) return undefined;
 
+  const normProfile = normalizeProfile('codex', profile);
   const summary = summarizeWindows(windows, ordinaryBlocked);
   return {
     backend: 'codex',
+    ...(normProfile ? { profile: normProfile } : {}),
     ...summary,
     windows,
     updatedAt: now,
@@ -325,10 +448,20 @@ export function parseAgyUsageJson(stdout: string, now = Date.now()): ProviderQuo
 
       const winShort = shortenAgyWindow(b);
       const label = groupLabel ? `${groupLabel} ${winShort}` : winShort;
+      const usedPct = rawRemaining !== undefined ? Math.max(0, 100 - rawRemaining) : undefined;
+      const durationMins = winShort === '5h' ? FIVE_HOUR_MINS : winShort === '7d' ? SEVEN_DAY_MINS : undefined;
+      const tone = usedPct !== undefined ? usageTone(usedPct) : undefined;
+      const pace =
+        usedPct !== undefined && resetsAt !== undefined && durationMins !== undefined
+          ? computeUsagePace({ usedPercent: usedPct, resetsAt, windowDurationMins: durationMins }, now)
+          : undefined;
       windows.push({
         label,
         ...(remainingPercent !== undefined ? { remainingPercent } : {}),
         ...(resetsAt !== undefined ? { resetsAt } : {}),
+        ...(durationMins !== undefined ? { windowDurationMins: durationMins } : {}),
+        ...(tone !== undefined ? { tone } : {}),
+        ...(pace !== undefined ? { pace } : {}),
         status,
       });
     }
@@ -387,14 +520,70 @@ export function expireStaleQuota(q: ProviderQuota, now = Date.now()): ProviderQu
   };
 }
 
-/** Computes dynamic freshness (`stale?: true`) without mutating stored timestamps. */
+function inferWindowDurationMins(w: QuotaWindow): number | undefined {
+  if (typeof w.windowDurationMins === 'number' && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0) {
+    return w.windowDurationMins;
+  }
+  const dayMatch = /\b(\d+)d\b/i.exec(w.label);
+  if (dayMatch) return Number(dayMatch[1]) * 1440;
+  const hourMatch = /\b(\d+)h\b/i.exec(w.label);
+  if (hourMatch) return Number(hourMatch[1]) * 60;
+  const minMatch = /\b(\d+)m\b/i.exec(w.label);
+  if (minMatch) return Number(minMatch[1]);
+  return undefined;
+}
+
+/**
+ * Recomputes dynamic `pace` (and `tone`) against live `now` so loaded/persisted quota windows
+ * never emit stale `runsOutAt` timestamps in the past.
+ */
+function refreshWindowPace(w: QuotaWindow, parentUpdatedAt: number, now: number, isStale: boolean): QuotaWindow {
+  const obsAt = w.updatedAt ?? parentUpdatedAt;
+  const usedPct = w.remainingPercent !== undefined ? Math.max(0, 100 - w.remainingPercent) : undefined;
+  const tone = w.tone ?? (usedPct !== undefined ? usageTone(usedPct) : undefined);
+
+  let pace: UsagePace | undefined;
+  if (!isStale) {
+    const durationMins = inferWindowDurationMins(w);
+    const storedValidNow =
+      w.pace !== undefined &&
+      now <= obsAt &&
+      (w.pace.runsOutAt === undefined || w.pace.runsOutAt > now);
+    if (storedValidNow) {
+      pace = w.pace;
+    } else if (usedPct !== undefined && w.resetsAt !== undefined && durationMins !== undefined) {
+      pace = computeUsagePace({ usedPercent: usedPct, resetsAt: w.resetsAt, windowDurationMins: durationMins }, now);
+    } else if (w.pace && (w.pace.runsOutAt === undefined || w.pace.runsOutAt > now)) {
+      pace = w.pace;
+    }
+  }
+
+  const sameTone = tone === w.tone;
+  const samePace = pace === w.pace || (pace === undefined && w.pace === undefined);
+  if (sameTone && samePace) return w;
+
+  const next: QuotaWindow = { ...w };
+  if (tone !== undefined) next.tone = tone;
+  else delete next.tone;
+  if (pace !== undefined) next.pace = pace;
+  else delete next.pace;
+  return next;
+}
+
+/** Computes dynamic freshness (`stale?: true`) and live `pace` against `now` without mutating stored entries. */
 export function withQuotaFreshness(q: ProviderQuota, now = Date.now()): ProviderQuota {
   const age = now - q.updatedAt;
   const isStale = (q.status === 'ok' || q.status === 'warning') && age >= QUOTA_STALE_AFTER_MS;
-  if (!isStale && !q.stale) return q;
-  if (isStale) return { ...q, stale: true };
-  const copy = { ...q };
-  delete copy.stale;
+  let windowsChanged = false;
+  const windows = q.windows.map((w) => {
+    const next = refreshWindowPace(w, q.updatedAt, now, isStale);
+    if (next !== w) windowsChanged = true;
+    return next;
+  });
+  if (!isStale && !q.stale && !windowsChanged) return q;
+  const copy: ProviderQuota = { ...q, ...(windowsChanged ? { windows } : {}) };
+  if (isStale) copy.stale = true;
+  else delete copy.stale;
   return copy;
 }
 
@@ -444,7 +633,31 @@ export function mergeProviderQuota(prev: ProviderQuota | undefined, next: Provid
 }
 
 const VALID_STATUSES = new Set<QuotaStatus>(['ok', 'warning', 'limited', 'unknown']);
+const VALID_TONES = new Set<QuotaTone>(['green', 'orange', 'red']);
 const VALID_SOURCES = new Set<ProviderQuota['source']>(['claude-stream', 'codex-rpc', 'agy-cli']);
+
+function parseStoredPace(raw: unknown): UsagePace | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const p = raw as Record<string, unknown>;
+  if (typeof p.elapsedFraction !== 'number' || !Number.isFinite(p.elapsedFraction) || p.elapsedFraction < 0 || p.elapsedFraction > 1) {
+    return undefined;
+  }
+  const projectedPercent =
+    typeof p.projectedPercent === 'number' && Number.isFinite(p.projectedPercent) && p.projectedPercent >= 0
+      ? p.projectedPercent
+      : undefined;
+  const runsOutAt =
+    typeof p.runsOutAt === 'number' && Number.isFinite(p.runsOutAt) && p.runsOutAt > 0
+      ? p.runsOutAt
+      : undefined;
+  const paceLabel = typeof p.paceLabel === 'string' && p.paceLabel.trim() ? p.paceLabel : undefined;
+  return {
+    elapsedFraction: p.elapsedFraction,
+    ...(projectedPercent !== undefined ? { projectedPercent } : {}),
+    ...(runsOutAt !== undefined ? { runsOutAt } : {}),
+    ...(paceLabel !== undefined ? { paceLabel } : {}),
+  };
+}
 
 function parseStoredWindow(raw: unknown): QuotaWindow | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -465,6 +678,13 @@ function parseStoredWindow(raw: unknown): QuotaWindow | undefined {
         ? w.resetsAt
         : null;
   if (resetsAt === null) return undefined;
+  const windowDurationMins =
+    w.windowDurationMins === undefined
+      ? undefined
+      : typeof w.windowDurationMins === 'number' && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0
+        ? w.windowDurationMins
+        : null;
+  if (windowDurationMins === null) return undefined;
   const updatedAt =
     w.updatedAt === undefined
       ? undefined
@@ -472,11 +692,16 @@ function parseStoredWindow(raw: unknown): QuotaWindow | undefined {
         ? w.updatedAt
         : null;
   if (updatedAt === null) return undefined;
+  const tone = typeof w.tone === 'string' && VALID_TONES.has(w.tone as QuotaTone) ? (w.tone as QuotaTone) : undefined;
+  const pace = parseStoredPace(w.pace);
   return {
     label: w.label,
     ...(remainingPercent !== undefined ? { remainingPercent } : {}),
     ...(resetsAt !== undefined ? { resetsAt } : {}),
+    ...(windowDurationMins !== undefined ? { windowDurationMins } : {}),
     ...(updatedAt !== undefined ? { updatedAt } : {}),
+    ...(tone !== undefined ? { tone } : {}),
+    ...(pace !== undefined ? { pace } : {}),
     status: w.status as QuotaStatus,
   };
 }

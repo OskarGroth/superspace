@@ -20,15 +20,19 @@ import { rankCarryTargets, selectContinueCandidates } from '../web/src/state/car
 import { deliverCarryDraft, stashCarryDraft, subscribeCarryDraft, takeCarryDraft } from '../web/src/state/drafts.ts';
 
 describe('Canonical profile normalization & quota edge cases (council findings)', () => {
-  it('normalizes main, empty, and non-Claude profiles identically across server and client', () => {
+  it('normalizes main, empty, and single-profile backends identically across server and client', () => {
     expect(normalizeProfile('claude', undefined)).toBeUndefined();
     expect(normalizeProfile('claude', '')).toBeUndefined();
     expect(normalizeProfile('claude', 'main')).toBeUndefined();
     expect(normalizeProfile('claude', 'work')).toBe('work');
-    expect(normalizeProfile('codex', 'work')).toBeUndefined();
+    expect(normalizeProfile('codex', 'main')).toBeUndefined();
+    expect(normalizeProfile('codex', 'work')).toBe('work');
+    expect(normalizeProfile('antigravity', 'work')).toBeUndefined();
     expect(quotaKey('claude', 'main')).toBe('claude:');
     expect(quotaKey('claude', undefined)).toBe('claude:');
     expect(quotaKey('claude', 'work')).toBe('claude:work');
+    expect(quotaKey('codex', 'main')).toBe('codex:');
+    expect(quotaKey('codex', 'work')).toBe('codex:work');
   });
 
   it('never rounds 0.4% remaining down to limited (computes status from unrounded capacity)', () => {

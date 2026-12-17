@@ -29,7 +29,7 @@ const SCRUB_EXACT = new Set([
   'GOOGLE_GENAI_USE_VERTEXAI',
 ]);
 const SCRUB_PREFIX = ['OPENAI_', 'AZURE_OPENAI_', 'CODEX_', 'ANTHROPIC_', 'CLAUDE_', 'GEMINI_', 'OTEL_'];
-const KEEP = new Set(['CODEX_HOME']);
+const KEEP = new Set(['CODEX_HOME', 'CODEX_SQLITE_HOME']);
 
 /** Scrubbed environment for Codex child processes (zero API-key or base-URL overrides). */
 export function codexEnv(env: NodeJS.ProcessEnv = process.env, configDir?: string): NodeJS.ProcessEnv {
@@ -38,7 +38,10 @@ export function codexEnv(env: NodeJS.ProcessEnv = process.env, configDir?: strin
     if (!KEEP.has(k) && (SCRUB_EXACT.has(k) || SCRUB_PREFIX.some((p) => k.startsWith(p)) || k.endsWith('_BASE_URL'))) continue;
     out[k] = v;
   }
-  if (configDir) out.CODEX_HOME = configDir;
+  if (configDir) {
+    out.CODEX_HOME = configDir;
+    out.CODEX_SQLITE_HOME = configDir;
+  }
   return out;
 }
 
