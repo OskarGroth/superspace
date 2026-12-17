@@ -12,9 +12,21 @@ public struct NewSessionSheetState {
     public var backends: [(label: String, id: String)]
     public var selectedBackendIndex: Int
     public var profiles: [ProfileOptionModel]
-    public var selectedProfileIndex: Int
-    public var missingSelectedProfileName: String?
-    public var missingProfileNotice: String?
+    public var selectedProfileIndexByBackend: [String: Int]
+    public var missingSelectedProfileNameByBackend: [String: String]
+    public var missingProfileNoticeByBackend: [String: String]
+    public var selectedProfileIndex: Int {
+        get { selectedProfileIndexByBackend[selectedBackendId.lowercased()] ?? 0 }
+        set { selectedProfileIndexByBackend[selectedBackendId.lowercased()] = newValue }
+    }
+    public var missingSelectedProfileName: String? {
+        get { missingSelectedProfileNameByBackend[selectedBackendId.lowercased()] }
+        set { missingSelectedProfileNameByBackend[selectedBackendId.lowercased()] = newValue }
+    }
+    public var missingProfileNotice: String? {
+        get { missingProfileNoticeByBackend[selectedBackendId.lowercased()] }
+        set { missingProfileNoticeByBackend[selectedBackendId.lowercased()] = newValue }
+    }
     public var backendReadinessById: [String: BackendOptionModel]
     public var modes: [(label: String, id: String)]
     public var selectedModeIndex: Int
@@ -92,9 +104,10 @@ public struct NewSessionSheetState {
         self.backends = backends
         self.selectedBackendIndex = selectedBackendIndex
         self.profiles = profiles
-        self.selectedProfileIndex = selectedProfileIndex
-        self.missingSelectedProfileName = nil
-        self.missingProfileNotice = nil
+        let initialBackend = (!backends.isEmpty ? backends[max(0, min(backends.count - 1, selectedBackendIndex))].id : "claude").lowercased()
+        self.selectedProfileIndexByBackend = [initialBackend: selectedProfileIndex]
+        self.missingSelectedProfileNameByBackend = [:]
+        self.missingProfileNoticeByBackend = [:]
         self.backendReadinessById = backendReadinessById
         self.modes = modes
         self.selectedModeIndex = selectedModeIndex
@@ -129,31 +142,40 @@ public struct NewSessionSheetState {
         return modes[idx].id
     }
 
+    /// Profiles matching the currently selected backend (`claude` or `codex`; empty for `antigravity`).
+    public var profilesForSelectedBackend: [ProfileOptionModel] {
+        let bid = selectedBackendId.lowercased()
+        guard ProfileOptionModel.backendSupportsNamedProfiles(bid) else { return [] }
+        return profiles.filter { $0.normalizedBackend == bid }
+    }
+
     public var selectedProfile: ProfileOptionModel? {
-        guard selectedBackendId == "claude", !profiles.isEmpty else { return nil }
-        let idx = max(0, min(profiles.count - 1, selectedProfileIndex))
-        return profiles[idx]
+        let activeProfiles = profilesForSelectedBackend
+        guard !activeProfiles.isEmpty else { return nil }
+        let idx = max(0, min(activeProfiles.count - 1, selectedProfileIndex))
+        return activeProfiles[idx]
     }
 
     public var selectedProfileName: String? {
         selectedProfile?.name
     }
 
-    /// Returns an actionable readiness blocker when the currently selected backend or Claude profile is not logged in / ready.
-    public var selectedReadinessBlocker: (message: String, loginCommand: String?, profileName: String?)? {
-        if selectedBackendId == "claude", let missing = missingProfileNotice, !missing.isEmpty {
-            return (missing, nil, nil)
+    /// Returns an actionable readiness blocker when the currently selected backend or Claude/Codex profile is not logged in / ready.
+    public var selectedReadinessBlocker: (message: String, loginCommand: String?, profileName: String?, backend: String)? {
+        let bid = selectedBackendId.lowercased()
+        if ProfileOptionModel.backendSupportsNamedProfiles(bid), let missing = missingProfileNotice, !missing.isEmpty {
+            return (missing, nil, nil, bid)
         }
-        if selectedBackendId == "claude", let prof = selectedProfile, !prof.ready {
+        if ProfileOptionModel.backendSupportsNamedProfiles(bid), let prof = selectedProfile, !prof.ready {
             let reason = prof.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
             let msg = (reason?.isEmpty == false) ? reason! : "\(prof.displayLabel) isn't logged in"
-            return (msg, prof.login, prof.name)
+            return (msg, prof.login, prof.name, prof.normalizedBackend)
         }
         if let backendOpt = backendReadinessById[selectedBackendId], !backendOpt.ready {
             let reason = backendOpt.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
             let label = backends.first(where: { $0.id == selectedBackendId })?.label ?? selectedBackendId
             let msg = (reason?.isEmpty == false) ? reason! : "\(label) isn't ready on this host"
-            return (msg, nil, nil)
+            return (msg, nil, nil, bid)
         }
         return nil
     }
@@ -347,21 +369,24 @@ public struct NewSessionSheetState {
     }
 
     public mutating func selectProfile(at index: Int) {
-        guard !profiles.isEmpty else {
+        let activeProfiles = profilesForSelectedBackend
+        guard !activeProfiles.isEmpty else {
             selectedProfileIndex = 0
             return
         }
-        selectedProfileIndex = max(0, min(profiles.count - 1, index))
+        selectedProfileIndex = max(0, min(activeProfiles.count - 1, index))
         missingSelectedProfileName = nil
         missingProfileNotice = nil
         errorMessage = nil
     }
 
-    /// Selects a Claude profile by stable name (immune to background refresh reordering/removal).
+    /// Selects a Claude or Codex profile by stable name for the currently selected backend
+    /// (immune to background refresh reordering/removal).
     /// Returns false without clearing any missing-profile warning if that profile no longer exists.
     @discardableResult
     public mutating func selectProfile(named name: String) -> Bool {
-        guard let idx = profiles.firstIndex(where: { $0.name == name }) else {
+        let activeProfiles = profilesForSelectedBackend
+        guard let idx = activeProfiles.firstIndex(where: { $0.name == name }) else {
             return false
         }
         selectedProfileIndex = idx
@@ -375,35 +400,48 @@ public struct NewSessionSheetState {
         var map: [String: BackendOptionModel] = [:]
         for b in hostBackends { map[b.id] = b }
         self.backendReadinessById = map
-        // Preserve the user's intended Claude profile name across repeated refreshes AND across temporary
-        // backend switches (e.g. Claude work -> Codex -> refresh removes work -> back to Claude).
-        var currentClaudeProfileName: String? = nil
-        if !profiles.isEmpty {
-            let idx = max(0, min(profiles.count - 1, selectedProfileIndex))
-            currentClaudeProfileName = profiles[idx].name
-        }
-        let intendedName = missingSelectedProfileName ?? currentClaudeProfileName
         let hadTypedPrompt = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        // Preserve each profile-supporting backend's intended profile name across refreshes & backend switches.
+        var previousIntendedByBackend: [String: String] = [:]
+        for bid in ["claude", "codex"] {
+            let oldList = profiles.filter { $0.normalizedBackend == bid }
+            var currentName: String? = nil
+            if !oldList.isEmpty {
+                let rawIdx = selectedProfileIndexByBackend[bid] ?? 0
+                let idx = max(0, min(oldList.count - 1, rawIdx))
+                currentName = oldList[idx].name
+            }
+            if let intended = missingSelectedProfileNameByBackend[bid] ?? currentName {
+                previousIntendedByBackend[bid] = intended
+            }
+        }
+
         self.profiles = hostProfiles
-        if let intendedName, let matchIdx = hostProfiles.firstIndex(where: { $0.name == intendedName }) {
-            self.selectedProfileIndex = matchIdx
-            self.missingSelectedProfileName = nil
-            self.missingProfileNotice = nil
-        } else if let intendedName, (hadTypedPrompt || missingSelectedProfileName != nil) {
-            // Never silently switch to a different account (or clear the warning on a second refresh or empty list).
-            self.selectedProfileIndex = 0
-            self.missingSelectedProfileName = intendedName
-            self.missingProfileNotice = hostProfiles.isEmpty
-                ? "Profile '\(intendedName)' is no longer available — refresh or switch backend to continue"
-                : "Profile '\(intendedName)' is no longer available — pick a profile to continue"
-        } else if let readyIdx = hostProfiles.firstIndex(where: \.ready) {
-            self.selectedProfileIndex = readyIdx
-            self.missingSelectedProfileName = nil
-            self.missingProfileNotice = nil
-        } else {
-            self.selectedProfileIndex = 0
-            self.missingSelectedProfileName = nil
-            self.missingProfileNotice = nil
+
+        for bid in ["claude", "codex"] {
+            let nextList = hostProfiles.filter { $0.normalizedBackend == bid }
+            let intendedName = previousIntendedByBackend[bid]
+            let wasAlreadyMissing = missingSelectedProfileNameByBackend[bid] != nil
+            if let intendedName, let matchIdx = nextList.firstIndex(where: { $0.name == intendedName }) {
+                selectedProfileIndexByBackend[bid] = matchIdx
+                missingSelectedProfileNameByBackend.removeValue(forKey: bid)
+                missingProfileNoticeByBackend.removeValue(forKey: bid)
+            } else if let intendedName, (hadTypedPrompt || wasAlreadyMissing) {
+                selectedProfileIndexByBackend[bid] = 0
+                missingSelectedProfileNameByBackend[bid] = intendedName
+                missingProfileNoticeByBackend[bid] = nextList.isEmpty
+                    ? "Profile '\(intendedName)' is no longer available — refresh or switch backend to continue"
+                    : "Profile '\(intendedName)' is no longer available — pick a profile to continue"
+            } else if let readyIdx = nextList.firstIndex(where: \.ready) {
+                selectedProfileIndexByBackend[bid] = readyIdx
+                missingSelectedProfileNameByBackend.removeValue(forKey: bid)
+                missingProfileNoticeByBackend.removeValue(forKey: bid)
+            } else {
+                selectedProfileIndexByBackend[bid] = 0
+                missingSelectedProfileNameByBackend.removeValue(forKey: bid)
+                missingProfileNoticeByBackend.removeValue(forKey: bid)
+            }
         }
     }
 
@@ -466,8 +504,8 @@ public struct NewSessionSheetState {
             self.backends = Self.defaultBackends
         }
         self.selectedBackendIndex = max(0, min(backends.count - 1, selectedBackendIndex))
-        self.missingSelectedProfileName = nil
-        self.missingProfileNotice = nil
+        self.missingSelectedProfileNameByBackend.removeAll()
+        self.missingProfileNoticeByBackend.removeAll()
         self.promptEditor.reset(text: "")
         self.syncHostReadiness(backends: hostBackends, profiles: hostProfiles)
 
@@ -1532,7 +1570,7 @@ public enum ModalSheetHitAction: Equatable, Sendable {
     case selectNewSessionBackend(Int)
     case selectNewSessionProfile(String)
     case refreshNewSessionOptions
-    case openProfileLogin(String)
+    case openProfileLogin(name: String, backend: String)
     case copyProfileLoginCommand(String)
     case selectNewSessionMode(Int)
     case focusNewSessionPrompt
@@ -1608,9 +1646,10 @@ public enum ModalSheetsView {
         let hasError = !(sheet.errorMessage ?? "").isEmpty
         let subtitle: String? = hostLabel.isEmpty ? nil : hostLabel
 
-        // Keep profile row visible when >1 profile exists OR when a prior profile disappeared (so user can explicitly pick remaining profile).
-        let showProfileRow = (sheet.selectedBackendId == "claude"
-            && (sheet.profiles.count > 1 || (sheet.missingSelectedProfileName != nil && !sheet.profiles.isEmpty)))
+        // Keep profile row visible for Claude & Codex when >1 profile exists OR when a prior profile disappeared.
+        let activeBackendProfiles = sheet.profilesForSelectedBackend
+        let showProfileRow = (ProfileOptionModel.backendSupportsNamedProfiles(sheet.selectedBackendId)
+            && (activeBackendProfiles.count > 1 || (sheet.missingSelectedProfileName != nil && !activeBackendProfiles.isEmpty)))
         let readinessBlocker = sheet.selectedReadinessBlocker
 
         // Pre-measure exact multi-row chip placement using `UIPrimitives.drawQuietChip`'s exact 11.5pt metrics.
@@ -1624,13 +1663,13 @@ public enum ModalSheetsView {
         }
         func layoutProfileChips(rowStep: Float, chipH: Float) -> (slots: [ProfileChipSlot], height: Float) {
             guard showProfileRow else { return ([], 0) }
-            if sheet.profiles.count <= 4 { return ([], 32) }
+            if activeBackendProfiles.count <= 4 { return ([], 32) }
             var slots: [ProfileChipSlot] = []
-            slots.reserveCapacity(sheet.profiles.count)
+            slots.reserveCapacity(activeBackendProfiles.count)
             var px: Float = 0
             var py: Float = 2
             var rows = 1
-            for (idx, p) in sheet.profiles.enumerated() {
+            for (idx, p) in activeBackendProfiles.enumerated() {
                 let chipLabel = p.ready ? p.displayLabel : "\(p.displayLabel)!"
                 let isSelected = (idx == sheet.selectedProfileIndex && sheet.missingSelectedProfileName == nil)
                 let role: FontRole = isSelected ? .semibold : .medium
@@ -1676,7 +1715,7 @@ public enum ModalSheetsView {
         let stdCompactFixedH: Float = stdCompactHeaderH + 6
             + (16 + 26 + (sheet.folderBrowserOpen ? 6 : 0)) + 5
             + (16 + 28) + 5
-            + (showProfileRow ? (16 + ((sheet.profiles.count <= 4) ? 28 : compactProfileLayout.height) + 5) : 0)
+            + (showProfileRow ? (16 + ((activeBackendProfiles.count <= 4) ? 28 : compactProfileLayout.height) + 5) : 0)
             + (readinessBlocker != nil ? (((readinessBlocker?.loginCommand != nil) ? 40 : 24) + 5) : 0)
             + (16 + 28) + 5
             + (16 + 5)
@@ -1695,7 +1734,7 @@ public enum ModalSheetsView {
         let backendBlockH: Float = labelH + segH
         let activeProfileLayout = compactForHeight ? compactProfileLayout : spaciousProfileLayout
         let wrappedProfileSlots = activeProfileLayout.slots
-        let profileContentH: Float = showProfileRow ? ((sheet.profiles.count <= 4) ? segH : activeProfileLayout.height) : 0
+        let profileContentH: Float = showProfileRow ? ((activeBackendProfiles.count <= 4) ? segH : activeProfileLayout.height) : 0
         let profileBlockH: Float = showProfileRow ? (labelH + profileContentH) : 0
         let readinessBlockH: Float = (readinessBlocker != nil)
             ? ((readinessBlocker?.loginCommand != nil) ? (tightCompact ? 36 : (compactForHeight ? 40 : 54)) : (compactForHeight ? 22 : 28))
@@ -2118,17 +2157,17 @@ public enum ModalSheetsView {
 
         cy += segH + sectionGap
 
-        // 4b. Claude Profile selector (shown only when >1 Claude profile is configured — zero clutter for single-profile users)
+        // 4b. Claude & Codex Profile selector (shown only when >1 profile is configured for the active backend)
         if showProfileRow {
             UIPrimitives.drawFieldLabel(ctx: ctx, text: "Profile", x: innerX, y: cy, clipPx: sheetClip)
             cy += labelH
-            let profileLabels = sheet.profiles.map { p -> String in
+            let profileLabels = activeBackendProfiles.map { p -> String in
                 p.ready ? p.displayLabel : "\(p.displayLabel) · login"
             }
-            if sheet.profiles.count <= 4 {
+            if activeBackendProfiles.count <= 4 {
                 let visualSelIdx = sheet.missingSelectedProfileName != nil
                     ? -1
-                    : max(0, min(sheet.profiles.count - 1, sheet.selectedProfileIndex))
+                    : max(0, min(activeBackendProfiles.count - 1, sheet.selectedProfileIndex))
                 let profRects = UIPrimitives.drawSegmentedControl(
                     ctx: ctx,
                     labels: profileLabels,
@@ -2140,20 +2179,20 @@ public enum ModalSheetsView {
                     h: segH,
                     clipPx: sheetClip
                 )
-                for (idx, rect) in profRects.enumerated() where idx < sheet.profiles.count {
-                    let p = sheet.profiles[idx]
+                for (idx, rect) in profRects.enumerated() where idx < activeBackendProfiles.count {
+                    let p = activeBackendProfiles[idx]
                     hits.append(ModalSheetHitRegion(
                         rectPt: rect,
                         action: .selectNewSessionProfile(p.name),
-                        controlKey: "modal:ns-profile-\(p.name)",
+                        controlKey: "modal:ns-profile-\(p.normalizedBackend)-\(p.name)",
                         accessibilityLabel: "Profile: \(p.displayLabel)\(p.ready ? "" : " (not logged in)")",
                         semantics: .radioOption(selected: idx == sheet.selectedProfileIndex && sheet.missingSelectedProfileName == nil, groupId: "ns-profile")
                     ))
                 }
             } else {
                 // Multi-row chip wrap using exact pre-measured coordinates so every profile is reachable and never overflows sheetH
-                for slot in wrappedProfileSlots where slot.index < sheet.profiles.count {
-                    let p = sheet.profiles[slot.index]
+                for slot in wrappedProfileSlots where slot.index < activeBackendProfiles.count {
+                    let p = activeBackendProfiles[slot.index]
                     let isSelected = (slot.index == sheet.selectedProfileIndex && sheet.missingSelectedProfileName == nil)
                     let chipRect = UIPrimitives.drawQuietChip(
                         ctx: ctx,
@@ -2168,7 +2207,7 @@ public enum ModalSheetsView {
                     hits.append(ModalSheetHitRegion(
                         rectPt: chipRect,
                         action: .selectNewSessionProfile(slot.name),
-                        controlKey: "modal:ns-profile-\(p.name)",
+                        controlKey: "modal:ns-profile-\(p.normalizedBackend)-\(p.name)",
                         accessibilityLabel: "Profile: \(p.displayLabel)\(p.ready ? "" : " (not logged in)")",
                         semantics: .radioOption(selected: isSelected, groupId: "ns-profile")
                     ))
@@ -2223,7 +2262,7 @@ public enum ModalSheetsView {
                     )
                     hits.append(ModalSheetHitRegion(
                         rectPt: loginRect,
-                        action: .openProfileLogin(profName),
+                        action: .openProfileLogin(name: profName, backend: blocker.backend),
                         controlKey: "modal:ns-open-login",
                         accessibilityLabel: "Open login in Terminal for \(profName)"
                     ))

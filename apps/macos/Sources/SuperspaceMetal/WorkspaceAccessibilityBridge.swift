@@ -345,7 +345,7 @@ final class WorkspaceAccessibilityBridge {
         switch fieldId {
         case .commandPaletteQuery, .commandPaletteSubAction, .newSessionFolderSearch, .newSessionPrompt, .pairHostURL, .pairHostCode, .goalObjective, .goalCheckCommand:
             return .modal
-        case .settingsSearch, .appWindowFilter, .documentReviewNote, .workQuickCapture:
+        case .settingsSearch, .settingsNewProfileName, .appWindowFilter, .documentReviewNote, .workQuickCapture:
             return .slot
         case .findInThread:
             return .chatBody
@@ -1309,6 +1309,20 @@ final class WorkspaceAccessibilityBridge {
             )
         case .launchCouncil(let sid):
             return ButtonDescriptor(key: "council-launch:\(sid)", title: explicit ?? "Launch cross-model council", approvalSnapshot: nil)
+        case .toggleReviewFindingSelected(let fid):
+            return ButtonDescriptor(key: "review-finding-select:\(fid)", title: explicit ?? "Toggle finding selection", approvalSnapshot: nil)
+        case .toggleReviewFindingExpanded(let fid):
+            return ButtonDescriptor(key: "review-finding-expand:\(fid)", title: explicit ?? "Expand finding details", approvalSnapshot: nil)
+        case .toggleReviewSelectAll:
+            return ButtonDescriptor(key: "review-finding-select-all", title: explicit ?? "Select all findings", approvalSnapshot: nil)
+        case .toggleReviewAllowStale:
+            return ButtonDescriptor(key: "review-allow-stale", title: explicit ?? "Send anyway despite stale review", approvalSnapshot: nil)
+        case .toggleReviewShowDismissed:
+            return ButtonDescriptor(key: "review-show-dismissed", title: explicit ?? "Toggle dismissed findings", approvalSnapshot: nil)
+        case .setReviewFindingState(let fid, let st):
+            return ButtonDescriptor(key: "review-finding-state:\(fid):\(st)", title: explicit ?? (st == "dismissed" ? "Dismiss finding" : "Restore finding"), approvalSnapshot: nil)
+        case .confirmReviewFixSelected(let sid, let tid, let fids, let resume, let stale):
+            return ButtonDescriptor(key: "review-fix-selected:\(sid):\(tid):\(fids.count):\(resume ? "1" : "0"):\(stale ? "1" : "0")", title: explicit ?? "Fix selected (\(fids.count))", approvalSnapshot: nil)
         case .toggleReviewLinePin(let sid, let source, let path, let lineSide, let lineNumber, _):
             let safePath = ReviewPinModel.sanitizeInline(path, maxChars: 120)
             let sideTag = source == .diff ? (lineSide == "+" ? " added" : (lineSide == "-" ? " removed" : " context")) : ""
@@ -1378,7 +1392,7 @@ final class WorkspaceAccessibilityBridge {
             return "Profile: \(name)"
         case .refreshNewSessionOptions:
             return "Check login readiness again"
-        case .openProfileLogin(let name):
+        case .openProfileLogin(let name, _):
             return "Open login in Terminal for \(name)"
         case .copyProfileLoginCommand:
             return "Copy login command"
@@ -1520,6 +1534,11 @@ final class WorkspaceAccessibilityBridge {
         case .openUpdateReleaseNotes: return "Release Notes"
         case .toggleAutoCheckUpdates: return "Check for Updates Automatically"
         case .toggleParkPreferences: return state.preferencesParked ? "Unpark Preferences" : "Park Preferences"
+        case .selectSettingsNewProfileBackend(let b): return "Profile backend: \(b)"
+        case .focusSettingsNewProfileName: return "New profile name"
+        case .submitSettingsNewProfile: return "Create profile"
+        case .openSettingsProfileLogin(let name, _): return "Open login in Terminal for \(name)"
+        case .refreshProfilesAndQuota: return "Refresh quota usage"
         }
     }
 }
@@ -1828,6 +1847,7 @@ final class TextInputAccessibilityElement: NSAccessibilityElement {
             } else if host.activeFocusedSecondaryFieldID() == fid {
                 switch fid {
                 case .settingsSearch: host.state.settingsSearchFocused = false
+                case .settingsNewProfileName: host.state.settingsNewProfileFocused = false
                 case .appWindowFilter: host.state.appWindowFilterFocused = false
                 case .workQuickCapture: host.state.workQuickCaptureFocused = false
                 case .documentReviewNote:
@@ -2220,6 +2240,9 @@ final class TextInputAccessibilityElement: NSAccessibilityElement {
             case .settingsSearch:
                 host.state.settingsSearchFocused = false
                 host.state.markDirty()
+                return true
+            case .settingsNewProfileName:
+                host.controller.handle(action: .settingsSurfaceAction(.submitSettingsNewProfile))
                 return true
             case .appWindowFilter:
                 host.state.appWindowFilterFocused = false

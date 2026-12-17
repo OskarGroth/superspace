@@ -1110,6 +1110,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             }
         case .settingsSearch, .findInThread, .appWindowFilter, .documentReviewNote:
             textInputBridge.blur()
+        case .settingsNewProfileName:
+            textInputBridge.commitMarkedTextIfNeeded()
+            controller.handle(action: .settingsSurfaceAction(.submitSettingsNewProfile))
+            textInputBridge.blur()
         case .workQuickCapture:
             textInputBridge.commitMarkedTextIfNeeded()
             controller.handle(action: .workSurfaceAction(.submitQuickCapture))
@@ -1288,10 +1292,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case .refreshNewSessionOptions:
             client.fetchStartOptions()
             client.fetchQuota()
-        case .openProfileLogin(let name):
+        case .openProfileLogin(let name, let backend):
             let pinnedHostGen = client.currentHostSwitchGen
             Task { [weak self] in
-                _ = await self?.client.openProfileLogin(name: name, expectedHostGen: pinnedHostGen)
+                _ = await self?.client.openProfileLogin(name: name, backend: backend, expectedHostGen: pinnedHostGen)
             }
         case .copyProfileLoginCommand(let cmd):
             copyToClipboard(cmd)

@@ -2115,7 +2115,7 @@ public enum SkyOverlayView {
             }
         }
 
-        // 5G. Compact Top-Right Liquid Glass Telemetry Popover (toggled via the 3-bar top-right icon or Cmd+I)
+        // 5G. Compact Top-Right Liquid Glass Telemetry & Quota Usage-Pace Popover (toggled via the 3-bar top-right icon or Cmd+I)
         if state.showHud && workspaceAlpha > 0.05 {
             let hz = state.lastPresentedIntervalMs > 0.1 ? Int((1000.0 / state.lastPresentedIntervalMs).rounded()) : 120
             var rows: [(String, String)] = [
@@ -2141,10 +2141,53 @@ public enum SkyOverlayView {
                 rows.append(("Mood", String(format: "%+.2f", moodVal)))
             }
 
-            let popW: Float = (state.lastAffectSource != nil) ? 208 : 188
+            // Build concise quota entries when live provider quota windows exist
+            struct QuotaDisplayGroup {
+                let providerLabel: String
+                let windows: [QuotaWindowModel]
+            }
+            let quotaGroups: [QuotaDisplayGroup] = state.providerQuotas.compactMap { q in
+                if !q.windows.isEmpty {
+                    return QuotaDisplayGroup(providerLabel: q.displayLabel, windows: Array(q.windows.prefix(3)))
+                }
+                if q.remainingPercent != nil || q.status != "unknown" {
+                    let fallbackWin = QuotaWindowModel(
+                        label: "Usage",
+                        remainingPercent: q.remainingPercent,
+                        resetsAt: q.resetsAt,
+                        status: q.status
+                    )
+                    return QuotaDisplayGroup(providerLabel: q.displayLabel, windows: [fallbackWin])
+                }
+                return nil
+            }
+
+            let hasQuotas = !quotaGroups.isEmpty
+            let popW: Float = hasQuotas
+                ? min(max(248, windowW - 36), 276)
+                : ((state.lastAffectSource != nil) ? 208 : 188)
             let rowH: Float = 22
+            let padX: Float = 14
             let padY: Float = 12
-            let popH: Float = padY * 2 + Float(rows.count) * rowH
+            let innerW = popW - padX * 2
+
+            var quotaBlockH: Float = 0
+            if hasQuotas {
+                for (gIdx, grp) in quotaGroups.enumerated() {
+                    if gIdx > 0 { quotaBlockH += 8 }
+                    quotaBlockH += 17 // provider label
+                    for win in grp.windows {
+                        quotaBlockH += 24.5
+                        if let pl = win.pace?.paceLabel, !pl.isEmpty {
+                            quotaBlockH += 14.0
+                        }
+                        quotaBlockH += 5.0
+                    }
+                }
+                quotaBlockH += 10 // hairline gap before perf rows
+            }
+
+            let popH: Float = padY * 2 + quotaBlockH + Float(rows.count) * rowH
             let hasNotchBand = (state.safeArea.top >= 24 && state.safeArea.topCutoutRectPt.width > 20)
             let popX = max(16, windowW - popW - 18)
             let popY: Float = (hasNotchBand ? max(32, state.safeArea.top) : (menuReveal > 0.05 ? 36 : 10)) + 8
@@ -2158,28 +2201,66 @@ public enum SkyOverlayView {
                 fill: pal.glassFill, border: pal.glassBorder, borderWidth: 1.0,
                 opacity: 0.96 * workspaceAlpha, glassStrength: 1.0
             )
+            let popClip = SIMD4<Float>(popX * scale, popY * scale, popW * scale, popH * scale)
 
             var ry = popY + padY
+            if hasQuotas {
+                for (gIdx, grp) in quotaGroups.enumerated() {
+                    if gIdx > 0 { ry += 8 }
+                    ctx.drawLine(
+                        atlas.truncateSingleLine(text: grp.providerLabel, role: .semibold, sizePt: 11.4, maxWidthPt: CGFloat(innerW)),
+                        x: popX + padX, y: ry,
+                        role: .semibold, sizePt: 11.4,
+                        color: pal.skyTextPrimary, opacity: 0.95 * workspaceAlpha,
+                        clipPx: popClip
+                    )
+                    ry += 17
+                    for win in grp.windows {
+                        let usedH = UIPrimitives.drawQuotaWindowBar(
+                            ctx: ctx,
+                            window: win,
+                            x: popX + padX,
+                            y: ry,
+                            width: innerW,
+                            opacity: workspaceAlpha,
+                            clipPx: popClip
+                        )
+                        ry += usedH + 5.0
+                    }
+                }
+                UIPrimitives.drawSettingsRowDivider(
+                    ctx: ctx,
+                    x: popX + padX,
+                    y: ry + 2,
+                    w: innerW,
+                    opacity: workspaceAlpha * 0.9,
+                    clipPx: popClip
+                )
+                ry += 10
+            }
+
             for (label, value) in rows {
                 ctx.drawLine(
                     label,
-                    x: popX + 14, y: ry + 3.5,
+                    x: popX + padX, y: ry + 3.5,
                     role: .regular, sizePt: 11.5,
-                    color: pal.skyTextMuted, opacity: 0.85 * workspaceAlpha
+                    color: pal.skyTextMuted, opacity: 0.85 * workspaceAlpha,
+                    clipPx: popClip
                 )
                 let valW = Float(atlas.measureWidth(text: value, role: .monoMedium, sizePt: 11.0))
                 ctx.drawLine(
                     value,
-                    x: popX + popW - 14 - valW, y: ry + 4.0,
+                    x: popX + popW - padX - valW, y: ry + 4.0,
                     role: .monoMedium, sizePt: 11.0,
-                    color: pal.skyTextPrimary, opacity: 0.95 * workspaceAlpha
+                    color: pal.skyTextPrimary, opacity: 0.95 * workspaceAlpha,
+                    clipPx: popClip
                 )
                 ry += rowH
             }
             ctx.hitRegions.append(HitRegion(
                 rectPt: CGRect(x: CGFloat(popX), y: CGFloat(popY), width: CGFloat(popW), height: CGFloat(popH)),
                 action: .executePaletteItem(.toggleHud),
-                accessibilityLabel: "Dismiss Telemetry HUD",
+                accessibilityLabel: "Dismiss Telemetry & Usage HUD",
                 controlKey: "hud-popover:dismiss",
                 region: .topBar
             ))

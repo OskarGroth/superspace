@@ -206,7 +206,10 @@ public enum ChatView {
 
         // Subtle monochrome active model/backend (+ connected MCP count) left of Permission Mode pill (zero boxed pill!)
         if let activeSess = state.activeSession {
-            let activeBadge = activeSess.backendBadgeWithProfile(showMainProfile: state.startOptions.profiles.count > 1)
+            let activeBackendProfileCount = state.startOptions.profiles.filter {
+                $0.normalizedBackend == activeSess.backend.lowercased()
+            }.count
+            let activeBadge = activeSess.backendBadgeWithProfile(showMainProfile: activeBackendProfileCount > 1)
             var modelTag: String
             if let lm = state.liveModel, !lm.isEmpty {
                 modelTag = "\(activeBadge) · \(lm)"
@@ -311,38 +314,42 @@ public enum ChatView {
                 let padX: Float = 14
                 let padY: Float = 12
                 let innerW = max(60, dockW - padX * 2)
-                let headerRowH: Float = 20
+                let chatDockClipRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(max(0, windowH - threadTop)))
+                let chatDockClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, max(0, windowH - threadTop) * scale)
+                func appendForwardHit(_ rect: CGRect, action: HitAction, label: String, isEnabled: Bool = true) {
+                    guard splitChatAlpha > 0.5 else { return }
+                    let clipped = rect.intersection(chatDockClipRect)
+                    guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, isEnabled: isEnabled, region: .chatBody))
+                }
 
-                let previewIsMono = (scopedInfo?.replyPreview?.isEmpty == false)
-                let previewLines: [String] = {
-                    if let preview = scopedInfo?.replyPreview, !preview.isEmpty {
-                        return atlas.wrapLines(
-                            text: preview,
-                            role: .mono,
-                            sizePt: 10.8,
-                            maxWidthPt: CGFloat(max(40, innerW - 20)),
-                            maxLines: 4,
-                            ellipsisOnTruncate: true
-                        )
-                    }
-                    if state.reviewForwardLoading {
-                        return ["Loading latest findings…"]
-                    }
-                    return ["No completed findings to preview yet."]
-                }()
-                let previewLineH: Float = 15.0
-                let previewBoxH: Float = max(30, Float(previewLines.count) * previewLineH + 14)
-
-                let noteText = "Sent as quoted untrusted review findings — never an automatic approval."
-                let noteLines = atlas.wrapLines(
-                    text: noteText,
-                    role: .regular,
-                    sizePt: 10.6,
-                    maxWidthPt: CGFloat(innerW),
-                    maxLines: 2,
-                    ellipsisOnTruncate: true
+                // WCAG AA (>= 4.5:1) stale banner colors across BOTH Dark Obsidian & Light Opal
+                let staleFill = mixColor(
+                    SIMD4<Float>(0.98, 0.64, 0.14, 0.14),
+                    SIMD4<Float>(0.72, 0.38, 0.02, 0.11),
+                    light
                 )
-                let noteH = Float(noteLines.count) * 14.0
+                let staleInk = mixColor(
+                    SIMD4<Float>(1.0, 0.82, 0.46, 1.0),
+                    SIMD4<Float>(0.48, 0.23, 0.01, 1.0),
+                    light
+                )
+                let isStaleReview = (scopedInfo?.stale == true)
+                let staleLines: [String] = {
+                    guard isStaleReview, let msg = scopedInfo?.staleWarningMessage else { return [] }
+                    return atlas.wrapLines(
+                        text: msg,
+                        role: .medium,
+                        sizePt: 11.0,
+                        maxWidthPt: CGFloat(max(40, innerW - 20)),
+                        maxLines: 2,
+                        ellipsisOnTruncate: true
+                    )
+                }()
+                let staleOptInRowH: Float = isCompactPhone ? 44 : 24
+                let staleBannerH: Float = isStaleReview
+                    ? (8 + Float(max(1, staleLines.count)) * 14.5 + 4 + staleOptInRowH + 6)
+                    : 0
 
                 let blockedLines: [String] = {
                     guard let reason = scopedInfo?.blockedReason, !reason.isEmpty else { return [] }
@@ -372,209 +379,856 @@ public enum ChatView {
                 }()
                 let errorH: Float = errorLines.isEmpty ? 0 : (6 + Float(errorLines.count) * 14.5)
 
-                let actionRowH: Float = 30
-                let cardH = padY + headerRowH + 8 + previewBoxH + 7 + noteH + blockedH + errorH + 10 + actionRowH + padY
-                let cardY = dockCursorY - cardH
+                let actionRowH: Float = isCompactPhone ? 44 : 30
 
-                UIPrimitives.drawSettingsGroup(
-                    ctx: ctx,
-                    x: dockX, y: cardY, w: dockW, h: cardH,
-                    radius: 12, opacity: splitChatAlpha
-                )
-
-                var rowY = cardY + padY
-
-                let chatDockClipRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(max(0, windowH - threadTop)))
-                let chatDockClipPx = SIMD4<Float>(cx * scale, threadTop * scale, cw * scale, max(0, windowH - threadTop) * scale)
-                func appendForwardHit(_ rect: CGRect, action: HitAction, label: String, isEnabled: Bool = true) {
-                    guard splitChatAlpha > 0.5 else { return }
-                    let clipped = rect.intersection(chatDockClipRect)
-                    guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
-                    ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, isEnabled: isEnabled, region: .chatBody))
-                }
-
-                // Header: "Forward blind findings to <builder>" + right-aligned quiet Refresh & Cancel
-                var hdrRightX = dockX + dockW - padX
-                let cancelLabel = "Cancel"
-                let cancelW = Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2)) + 10
-                let cancelRect = CGRect(x: CGFloat(hdrRightX - cancelW), y: CGFloat(rowY - 1), width: CGFloat(cancelW), height: 22)
-                ctx.drawLine(
-                    cancelLabel,
-                    x: Float(cancelRect.minX) + 5, y: rowY + 3,
-                    role: .medium, sizePt: 11.2,
-                    color: pal.textMuted,
-                    opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.88),
-                    clipPx: chatDockClipPx
-                )
-                if !state.reviewForwardSending {
-                    appendForwardHit(cancelRect, action: .closeReviewForwardPanel, label: "Cancel forwarding findings")
-                }
-                hdrRightX -= (cancelW + 4)
-
-                let refreshLabel = "Refresh"
-                let refreshW = Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2)) + 10
-                let refreshDisabled = state.reviewForwardLoading || state.reviewForwardSending
-                let refreshRect = CGRect(x: CGFloat(hdrRightX - refreshW), y: CGFloat(rowY - 1), width: CGFloat(refreshW), height: 22)
-                ctx.drawLine(
-                    refreshLabel,
-                    x: Float(refreshRect.minX) + 5, y: rowY + 3,
-                    role: .medium, sizePt: 11.2,
-                    color: pal.textMuted,
-                    opacity: splitChatAlpha * (refreshDisabled ? 0.40 : 0.88),
-                    clipPx: chatDockClipPx
-                )
-                if !refreshDisabled {
-                    appendForwardHit(refreshRect, action: .refreshReviewForwardInfo, label: "Refresh review findings")
-                }
-                hdrRightX -= (refreshW + 8)
-
-                let titleMaxW = CGFloat(max(40, hdrRightX - (dockX + padX)))
-                let hdrTitle = atlas.truncateSingleLine(
-                    text: "Forward blind findings to \(builderTitle)",
-                    role: .semibold, sizePt: 12.2, maxWidthPt: titleMaxW
-                )
-                ctx.drawLine(
-                    hdrTitle,
-                    x: dockX + padX, y: rowY + 2,
-                    role: .semibold, sizePt: 12.2,
-                    color: pal.textPrimary, opacity: splitChatAlpha
-                )
-                rowY += headerRowH + 8
-
-                // Authoritative reply preview box (up to 4 wrapped lines, borderless recessed tonal well)
-                let previewFill = mixColor(
-                    SIMD4<Float>(1, 1, 1, 0.044),
-                    SIMD4<Float>(0.07, 0.07, 0.08, 0.048),
-                    light
-                )
-                ctx.addSolidRect(
-                    x: dockX + padX, y: rowY, w: innerW, h: previewBoxH,
-                    radius: 8, fill: previewFill, border: .zero, borderWidth: 0,
-                    opacity: splitChatAlpha
-                )
-                var py = rowY + 7
-                for line in previewLines {
-                    ctx.drawLine(
-                        line,
-                        x: dockX + padX + 10, y: py,
-                        role: previewIsMono ? .mono : .regular,
-                        sizePt: previewIsMono ? 10.8 : 11.2,
-                        color: previewIsMono ? pal.textSecondary : pal.textMuted,
-                        opacity: splitChatAlpha * (previewIsMono ? 0.94 : 0.86)
-                    )
-                    py += previewLineH
-                }
-                rowY += previewBoxH + 7
-
-                // Calm untrusted-data reminder
-                for line in noteLines {
-                    ctx.drawLine(
-                        line,
-                        x: dockX + padX, y: rowY,
-                        role: .regular, sizePt: 10.6,
-                        color: pal.textMuted, opacity: splitChatAlpha * 0.84
-                    )
-                    rowY += 14.0
-                }
-
-                // Optional blocked reason whisper
-                if !blockedLines.isEmpty {
-                    rowY += 6
-                    for line in blockedLines {
-                        ctx.drawLine(
-                            line,
-                            x: dockX + padX, y: rowY,
-                            role: .medium, sizePt: 11.0,
-                            color: pal.textSecondary, opacity: splitChatAlpha * 0.92
-                        )
-                        rowY += 14.5
+                if let info = scopedInfo, info.hasStructuredFindings {
+                    // Calm, borderless Decide-posture `Fix Selected` Review Findings checklist
+                    let activeFindings = info.activeFindings
+                    let dismissedFindings = info.dismissedFindings
+                    let visibleFindings = state.reviewForwardShowDismissed ? info.findings : activeFindings
+                    let selectedIds = activeFindings
+                        .filter { state.reviewForwardSelectedFindingIds.contains($0.id) }
+                        .map(\.id)
+                    let allActiveSelected = !activeFindings.isEmpty && activeFindings.allSatisfy {
+                        state.reviewForwardSelectedFindingIds.contains($0.id)
                     }
-                }
 
-                // Optional error whisper
-                if !errorLines.isEmpty {
-                    rowY += 6
-                    for line in errorLines {
-                        ctx.drawLine(
-                            line,
-                            x: dockX + padX, y: rowY,
-                            role: .medium, sizePt: 11.0,
-                            color: pal.badRose, opacity: splitChatAlpha * 0.96
-                        )
-                        rowY += 14.5
+                    // Measure finding row heights deterministically
+                    struct FindingRowLayout {
+                        let finding: ReviewFindingModel
+                        let isSelected: Bool
+                        let isExpanded: Bool
+                        let isDismissed: Bool
+                        let metaText: String
+                        let disagreeText: String?
+                        let bodyLines: [String]
+                        let suggestionLines: [String]
+                        let rowHeight: Float
                     }
-                }
+                    let textColW = max(60, innerW - (isCompactPhone ? 76 : 64))
+                    var rowLayouts: [FindingRowLayout] = []
+                    rowLayouts.reserveCapacity(visibleFindings.count)
+                    var totalRowsH: Float = 0
+                    for f in visibleFindings {
+                        let isDim = (f.state == "dismissed")
+                        let isSel = !isDim && state.reviewForwardSelectedFindingIds.contains(f.id)
+                        let isExp = state.reviewForwardExpandedFindingIds.contains(f.id)
+                        var metaParts: [String] = []
+                        if let loc = f.anchor?.formattedLocation, !loc.isEmpty {
+                            metaParts.append(loc)
+                        }
+                        if f.outdated {
+                            metaParts.append("Outdated")
+                        }
+                        if let pill = f.statusPillLabel {
+                            metaParts.append(pill)
+                        }
+                        let disagree = f.disagreementWhisper
+                        let raisedLabel = f.raisedBy.map(ReviewFindingModel.formatBackendLabel).filter { !$0.isEmpty }.joined(separator: " · ")
+                        if !raisedLabel.isEmpty {
+                            metaParts.append(raisedLabel)
+                        }
+                        let metaStr = metaParts.joined(separator: " · ")
 
-                rowY += 10
+                        var bodyLines: [String] = []
+                        var suggLines: [String] = []
+                        if isExp {
+                            let cleanBody = f.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !cleanBody.isEmpty {
+                                bodyLines = atlas.wrapLines(
+                                    text: cleanBody,
+                                    role: .regular,
+                                    sizePt: 11.0,
+                                    maxWidthPt: CGFloat(max(40, textColW - 14)),
+                                    maxLines: 5,
+                                    ellipsisOnTruncate: true
+                                )
+                            }
+                            if let sugg = f.suggestion?.trimmingCharacters(in: .whitespacesAndNewlines), !sugg.isEmpty {
+                                suggLines = atlas.wrapLines(
+                                    text: sugg,
+                                    role: .mono,
+                                    sizePt: 10.4,
+                                    maxWidthPt: CGFloat(max(40, textColW - 14)),
+                                    maxLines: 3,
+                                    ellipsisOnTruncate: true
+                                )
+                            }
+                        }
 
-                // Primary inverted monochrome confirmation CTA (disabled while loading/sending/stale/blocked/missing digest)
-                let ctaLabel = Self.reviewForwardPrimaryLabel(
-                    sending: state.reviewForwardSending,
-                    info: scopedInfo,
-                    builderTitle: builderTitle,
-                    sentDigest: sentDigest
-                )
-                let canConfirm = !state.reviewForwardLoading
-                    && !state.reviewForwardSending
-                    && !state.reviewForwardInfoStale
-                    && (scopedInfo?.blockedReason == nil)
-                    && (scopedInfo?.replyDigest?.isEmpty == false)
-                let measuredCtaW = Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28
-                let ctaW = min(innerW, max(124, measuredCtaW))
-                let ctaX = dockX + padX + innerW - ctaW
+                        var rh: Float = isCompactPhone ? 46 : 38
+                        if !metaStr.isEmpty { rh += 14 }
+                        if disagree != nil { rh += 14 }
+                        if isExp && (!bodyLines.isEmpty || !suggLines.isEmpty) {
+                            let detailInnerH = Float(bodyLines.count) * 14.5
+                                + (suggLines.isEmpty ? 0 : (6 + Float(suggLines.count) * 14.0))
+                            rh += detailInnerH + 16
+                        }
+                        rowLayouts.append(FindingRowLayout(
+                            finding: f,
+                            isSelected: isSel,
+                            isExpanded: isExp,
+                            isDismissed: isDim,
+                            metaText: metaStr,
+                            disagreeText: disagree,
+                            bodyLines: bodyLines,
+                            suggestionLines: suggLines,
+                            rowHeight: rh
+                        ))
+                        totalRowsH += rh
+                    }
 
-                // Optional subtle character count on left if room allows
-                if let chars = scopedInfo?.replyChars, chars > 0 {
-                    let charsText = "\(chars) chars"
-                    let charsW = Float(atlas.measureWidth(text: charsText, role: .regular, sizePt: 10.5))
-                    if ctaX - (dockX + padX) > charsW + 12 {
+                    let dismissedToggleH: Float = dismissedFindings.isEmpty ? 0 : (isCompactPhone ? 36 : 22)
+                    let headerRowH: Float = isCompactPhone ? 28 : 22
+                    let maxListH = max(120, min(totalRowsH, (dockCursorY - threadTop) - (padY * 2 + headerRowH + (isStaleReview ? staleBannerH + 8 : 0) + dismissedToggleH + blockedH + errorH + actionRowH + 28)))
+                    let listViewportH = min(totalRowsH, max(64, maxListH))
+                    let maxListScroll = max(0, totalRowsH - listViewportH)
+                    state.reviewForwardScrollY = max(0, min(maxListScroll, state.reviewForwardScrollY))
+
+                    let cardH = padY + headerRowH + 8
+                        + (isStaleReview ? (staleBannerH + 8) : 0)
+                        + listViewportH
+                        + (dismissedFindings.isEmpty ? 0 : (4 + dismissedToggleH))
+                        + blockedH + errorH + 10 + actionRowH + padY
+                    let cardY = max(threadTop + 4, dockCursorY - cardH)
+                    let actualCardH = min(cardH, max(120, dockCursorY - cardY))
+
+                    UIPrimitives.drawSettingsGroup(
+                        ctx: ctx,
+                        x: dockX, y: cardY, w: dockW, h: actualCardH,
+                        radius: 12, opacity: splitChatAlpha
+                    )
+
+                    let cardClipRect = CGRect(x: CGFloat(dockX), y: CGFloat(cardY), width: CGFloat(dockW), height: CGFloat(actualCardH)).intersection(chatDockClipRect)
+                    let cardClipPx = SIMD4<Float>(Float(cardClipRect.minX) * scale, Float(cardClipRect.minY) * scale, Float(cardClipRect.width) * scale, Float(cardClipRect.height) * scale)
+                    var rowY = cardY + padY
+
+                    // Summary header: "3 findings · 1 P1 · 1 disagreement" + Select all + Refresh + Cancel
+                    var hdrRightX = dockX + dockW - padX
+                    let cancelLabel = "Cancel"
+                    let cancelW = Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2)) + 10
+                    let cancelRect = CGRect(x: CGFloat(hdrRightX - cancelW), y: CGFloat(rowY - (isCompactPhone ? 8 : 1)), width: CGFloat(cancelW), height: CGFloat(isCompactPhone ? 44 : 22))
+                    ctx.drawLine(
+                        cancelLabel,
+                        x: Float(cancelRect.minX) + 5, y: rowY + 3,
+                        role: .medium, sizePt: 11.2,
+                        color: pal.textMuted,
+                        opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.88),
+                        clipPx: cardClipPx
+                    )
+                    if !state.reviewForwardSending {
+                        appendForwardHit(cancelRect, action: .closeReviewForwardPanel, label: "Close review findings")
+                    }
+                    hdrRightX -= (cancelW + 4)
+
+                    let refreshLabel = "Refresh"
+                    let refreshW = Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2)) + 10
+                    let refreshDisabled = state.reviewForwardLoading || state.reviewForwardSending
+                    let refreshRect = CGRect(x: CGFloat(hdrRightX - refreshW), y: CGFloat(rowY - (isCompactPhone ? 8 : 1)), width: CGFloat(refreshW), height: CGFloat(isCompactPhone ? 44 : 22))
+                    ctx.drawLine(
+                        refreshLabel,
+                        x: Float(refreshRect.minX) + 5, y: rowY + 3,
+                        role: .medium, sizePt: 11.2,
+                        color: pal.textMuted,
+                        opacity: splitChatAlpha * (refreshDisabled ? 0.40 : 0.88),
+                        clipPx: cardClipPx
+                    )
+                    if !refreshDisabled {
+                        appendForwardHit(refreshRect, action: .refreshReviewForwardInfo, label: "Refresh review findings")
+                    }
+                    hdrRightX -= (refreshW + 4)
+
+                    if !activeFindings.isEmpty {
+                        let selAllLabel = allActiveSelected ? "Clear" : "Select all"
+                        let selAllW = Float(atlas.measureWidth(text: selAllLabel, role: .medium, sizePt: 11.2)) + 10
+                        let selAllRect = CGRect(x: CGFloat(hdrRightX - selAllW), y: CGFloat(rowY - (isCompactPhone ? 8 : 1)), width: CGFloat(selAllW), height: CGFloat(isCompactPhone ? 44 : 22))
                         ctx.drawLine(
-                            charsText,
-                            x: dockX + padX, y: rowY + 8,
+                            selAllLabel,
+                            x: Float(selAllRect.minX) + 5, y: rowY + 3,
+                            role: .medium, sizePt: 11.2,
+                            color: pal.textSecondary,
+                            opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.92),
+                            clipPx: cardClipPx
+                        )
+                        if !state.reviewForwardSending {
+                            appendForwardHit(selAllRect, action: .toggleReviewSelectAll, label: allActiveSelected ? "Deselect all findings" : "Select all findings")
+                        }
+                        hdrRightX -= (selAllW + 6)
+                    }
+
+                    let sumMaxW = CGFloat(max(40, hdrRightX - (dockX + padX)))
+                    let sumStr = atlas.truncateSingleLine(
+                        text: info.summaryLine,
+                        role: .semibold, sizePt: 12.2, maxWidthPt: sumMaxW
+                    )
+                    ctx.drawLine(
+                        sumStr,
+                        x: dockX + padX, y: rowY + 2,
+                        role: .semibold, sizePt: 12.2,
+                        color: pal.textPrimary, opacity: splitChatAlpha,
+                        clipPx: cardClipPx
+                    )
+                    rowY += headerRowH + 8
+
+                    // Explicit WCAG AA Stale Warning Banner + unchecked `Send anyway` opt-in
+                    if isStaleReview {
+                        ctx.addSolidRect(
+                            x: dockX + padX, y: rowY, w: innerW, h: staleBannerH,
+                            radius: 9, fill: staleFill, border: .zero, borderWidth: 0,
+                            opacity: splitChatAlpha, clipPx: cardClipPx
+                        )
+                        var sy = rowY + 8
+                        for line in staleLines {
+                            ctx.drawLine(
+                                line,
+                                x: dockX + padX + 10, y: sy,
+                                role: .medium, sizePt: 11.0,
+                                color: staleInk, opacity: splitChatAlpha,
+                                clipPx: cardClipPx
+                            )
+                            sy += 14.5
+                        }
+                        sy += 4
+                        let cbY = sy + (staleOptInRowH - 16) * 0.5
+                        UIPrimitives.drawMonochromeCheckbox(
+                            ctx: ctx,
+                            checked: state.reviewForwardAllowStale,
+                            x: dockX + padX + 10,
+                            y: cbY,
+                            size: 16,
+                            enabled: !state.reviewForwardSending,
+                            opacity: splitChatAlpha,
+                            clipPx: cardClipPx
+                        )
+                        ctx.drawLine(
+                            "Send anyway",
+                            x: dockX + padX + 33, y: cbY + 1.5,
+                            role: .semibold, sizePt: 11.2,
+                            color: staleInk, opacity: splitChatAlpha,
+                            clipPx: cardClipPx
+                        )
+                        if !state.reviewForwardSending {
+                            appendForwardHit(
+                                CGRect(x: CGFloat(dockX + padX), y: CGFloat(sy), width: CGFloat(innerW), height: CGFloat(staleOptInRowH)),
+                                action: .toggleReviewAllowStale,
+                                label: "Send anyway despite stale review"
+                            )
+                        }
+                        rowY += staleBannerH + 8
+                    }
+
+                    // Borderless finding rows separated by whisper inset hairlines
+                    let listTopY = rowY
+                    let listClipRect = CGRect(x: CGFloat(dockX + padX), y: CGFloat(listTopY), width: CGFloat(innerW), height: CGFloat(listViewportH)).intersection(cardClipRect)
+                    let listClipPx = SIMD4<Float>(Float(listClipRect.minX) * scale, Float(listClipRect.minY) * scale, Float(listClipRect.width) * scale, Float(listClipRect.height) * scale)
+                    var fy = listTopY - state.reviewForwardScrollY
+                    for (idx, rl) in rowLayouts.enumerated() {
+                        let f = rl.finding
+                        let rowBottom = fy + rl.rowHeight
+                        if rowBottom >= listTopY && fy <= listTopY + listViewportH {
+                            if idx > 0 {
+                                UIPrimitives.drawSettingsRowDivider(
+                                    ctx: ctx,
+                                    x: dockX + padX, y: fy, w: innerW,
+                                    opacity: splitChatAlpha * 0.90, clipPx: listClipPx
+                                )
+                            }
+                            let rowOpacity = splitChatAlpha * (rl.isDismissed ? 0.55 : 1.0)
+                            let cbX = dockX + padX
+                            let cbY = fy + (isCompactPhone ? 14 : 10)
+                            UIPrimitives.drawMonochromeCheckbox(
+                                ctx: ctx,
+                                checked: rl.isSelected,
+                                x: cbX, y: cbY, size: 16,
+                                enabled: !rl.isDismissed && !state.reviewForwardSending && state.reviewForwardUpdatingFindingId == nil,
+                                opacity: rowOpacity,
+                                clipPx: listClipPx
+                            )
+                            if !rl.isDismissed && !state.reviewForwardSending && state.reviewForwardUpdatingFindingId == nil {
+                                let cbHitSz: Float = isCompactPhone ? 44 : 26
+                                let cbHitRect = CGRect(
+                                    x: CGFloat(cbX - (isCompactPhone ? 10 : 4)),
+                                    y: CGFloat(cbY - (cbHitSz - 16) * 0.5),
+                                    width: CGFloat(cbHitSz),
+                                    height: CGFloat(cbHitSz)
+                                ).intersection(listClipRect)
+                                if !cbHitRect.isNull {
+                                    appendForwardHit(cbHitRect, action: .toggleReviewFindingSelected(f.id), label: "\(rl.isSelected ? "Deselect" : "Select") \(f.title)")
+                                }
+                            }
+
+                            // Crisp borderless P0–P3 tag
+                            let pTag = f.priorityTag
+                            let pTagW: Float = 26
+                            let pTagX = cbX + 24
+                            let pTagY = cbY - 1
+                            let (pFill, pInk): (SIMD4<Float>, SIMD4<Float>) = {
+                                switch f.priority {
+                                case 0:
+                                    return (
+                                        mixColor(SIMD4<Float>(0.92, 0.30, 0.34, 0.18), SIMD4<Float>(0.76, 0.14, 0.20, 0.12), light),
+                                        mixColor(SIMD4<Float>(0.98, 0.50, 0.54, 1.0), SIMD4<Float>(0.68, 0.11, 0.17, 1.0), light)
+                                    )
+                                case 1:
+                                    return (staleFill, staleInk)
+                                case 2:
+                                    return (
+                                        mixColor(SIMD4<Float>(1, 1, 1, 0.09), SIMD4<Float>(0.07, 0.07, 0.09, 0.08), light),
+                                        pal.textSecondary
+                                    )
+                                default:
+                                    return (
+                                        mixColor(SIMD4<Float>(1, 1, 1, 0.055), SIMD4<Float>(0.07, 0.07, 0.09, 0.055), light),
+                                        pal.textMuted
+                                    )
+                                }
+                            }()
+                            ctx.addSolidRect(
+                                x: pTagX, y: pTagY, w: pTagW, h: 18,
+                                radius: 5, fill: pFill, border: .zero, borderWidth: 0,
+                                opacity: rowOpacity, clipPx: listClipPx
+                            )
+                            let ptw = Float(atlas.measureWidth(text: pTag, role: .monoMedium, sizePt: 10.0))
+                            ctx.drawLine(
+                                pTag,
+                                x: pTagX + (pTagW - ptw) * 0.5, y: pTagY + 3.0,
+                                role: .monoMedium, sizePt: 10.0,
+                                color: pInk, opacity: rowOpacity, clipPx: listClipPx
+                            )
+
+                            // Right quiet dismiss `×` or `Restore`
+                            let rightBtnLabel = rl.isDismissed ? "Restore" : "×"
+                            let rightBtnW: Float = rl.isDismissed ? 48 : (isCompactPhone ? 44 : 24)
+                            let rightBtnX = dockX + padX + innerW - rightBtnW
+                            let rightBtnH: Float = isCompactPhone ? 44 : 24
+                            let rightBtnY = fy + (isCompactPhone ? 2 : 6)
+                            let rlw = Float(atlas.measureWidth(text: rightBtnLabel, role: .medium, sizePt: rl.isDismissed ? 10.5 : 13.5))
+                            let isUpdatingThis = (state.reviewForwardUpdatingFindingId == f.id)
+                            ctx.drawLine(
+                                rightBtnLabel,
+                                x: rightBtnX + (rightBtnW - rlw) * 0.5,
+                                y: rightBtnY + (rightBtnH - (rl.isDismissed ? 13 : 16)) * 0.5,
+                                role: .medium, sizePt: rl.isDismissed ? 10.5 : 13.5,
+                                color: pal.textMuted,
+                                opacity: splitChatAlpha * ((isUpdatingThis || state.reviewForwardSending) ? 0.35 : 0.82),
+                                clipPx: listClipPx
+                            )
+                            if !isUpdatingThis && !state.reviewForwardSending {
+                                let dismissHit = CGRect(x: CGFloat(rightBtnX), y: CGFloat(rightBtnY), width: CGFloat(rightBtnW), height: CGFloat(rightBtnH)).intersection(listClipRect)
+                                if !dismissHit.isNull {
+                                    appendForwardHit(
+                                        dismissHit,
+                                        action: .setReviewFindingState(findingId: f.id, state: rl.isDismissed ? "open" : "dismissed"),
+                                        label: rl.isDismissed ? "Restore finding \(f.title)" : "Dismiss finding \(f.title)"
+                                    )
+                                }
+                            }
+
+                            // Title + expand hit target
+                            let titleX = pTagX + pTagW + 8
+                            let titleMaxW = max(40, rightBtnX - titleX - 6)
+                            let fittedTitle = atlas.truncateSingleLine(
+                                text: f.title,
+                                role: .medium, sizePt: 11.8,
+                                maxWidthPt: CGFloat(titleMaxW)
+                            )
+                            ctx.drawLine(
+                                fittedTitle,
+                                x: titleX, y: cbY + 0.5,
+                                role: .medium, sizePt: 11.8,
+                                color: pal.textPrimary, opacity: rowOpacity,
+                                clipPx: listClipPx
+                            )
+
+                            var detailY = cbY + 18.0
+                            if !rl.metaText.isEmpty {
+                                let fittedMeta = atlas.truncateSingleLine(
+                                    text: rl.metaText,
+                                    role: .mono, sizePt: 10.2,
+                                    maxWidthPt: CGFloat(titleMaxW)
+                                )
+                                ctx.drawLine(
+                                    fittedMeta,
+                                    x: titleX, y: detailY,
+                                    role: .mono, sizePt: 10.2,
+                                    color: pal.textMuted, opacity: rowOpacity * 0.86,
+                                    clipPx: listClipPx
+                                )
+                                detailY += 14.0
+                            }
+                            if let dw = rl.disagreeText {
+                                let fittedDisagree = atlas.truncateSingleLine(
+                                    text: dw,
+                                    role: .regular, sizePt: 10.4,
+                                    maxWidthPt: CGFloat(titleMaxW)
+                                )
+                                ctx.drawLine(
+                                    fittedDisagree,
+                                    x: titleX, y: detailY,
+                                    role: .regular, sizePt: 10.4,
+                                    color: staleInk, opacity: rowOpacity * 0.92,
+                                    clipPx: listClipPx
+                                )
+                                detailY += 14.0
+                            }
+
+                            let expandHit = CGRect(
+                                x: CGFloat(pTagX),
+                                y: CGFloat(fy + 2),
+                                width: CGFloat(max(40, rightBtnX - pTagX - 2)),
+                                height: CGFloat(max(isCompactPhone ? 44 : 32, detailY - fy + 4))
+                            ).intersection(listClipRect)
+                            if !expandHit.isNull {
+                                appendForwardHit(
+                                    expandHit,
+                                    action: .toggleReviewFindingExpanded(f.id),
+                                    label: "\(rl.isExpanded ? "Collapse" : "Expand") \(f.title)"
+                                )
+                            }
+
+                            // Expanded borderless recessed body + suggestion well
+                            if rl.isExpanded && (!rl.bodyLines.isEmpty || !rl.suggestionLines.isEmpty) {
+                                let wellH = Float(rl.bodyLines.count) * 14.5
+                                    + (rl.suggestionLines.isEmpty ? 0 : (6 + Float(rl.suggestionLines.count) * 14.0))
+                                    + 12
+                                let wellW = max(40, dockX + padX + innerW - titleX)
+                                let wellFill = mixColor(
+                                    SIMD4<Float>(1, 1, 1, 0.044),
+                                    SIMD4<Float>(0.07, 0.07, 0.08, 0.048),
+                                    light
+                                )
+                                ctx.addSolidRect(
+                                    x: titleX, y: detailY + 2, w: wellW, h: wellH,
+                                    radius: 7, fill: wellFill, border: .zero, borderWidth: 0,
+                                    opacity: rowOpacity, clipPx: listClipPx
+                                )
+                                var wy = detailY + 8
+                                for bl in rl.bodyLines {
+                                    ctx.drawLine(
+                                        bl,
+                                        x: titleX + 8, y: wy,
+                                        role: .regular, sizePt: 11.0,
+                                        color: pal.textSecondary, opacity: rowOpacity * 0.94,
+                                        clipPx: listClipPx
+                                    )
+                                    wy += 14.5
+                                }
+                                if !rl.suggestionLines.isEmpty {
+                                    wy += 4
+                                    for sl in rl.suggestionLines {
+                                        ctx.drawLine(
+                                            sl,
+                                            x: titleX + 8, y: wy,
+                                            role: .mono, sizePt: 10.4,
+                                            color: pal.textPrimary, opacity: rowOpacity * 0.92,
+                                            clipPx: listClipPx
+                                        )
+                                        wy += 14.0
+                                    }
+                                }
+                            }
+                        }
+                        fy += rl.rowHeight
+                    }
+                    rowY = listTopY + listViewportH
+
+                    // Optional dismissed toggle
+                    if !dismissedFindings.isEmpty {
+                        rowY += 4
+                        let dLabel = state.reviewForwardShowDismissed
+                            ? "Hide dismissed"
+                            : "Show \(dismissedFindings.count) dismissed"
+                        let dW = Float(atlas.measureWidth(text: dLabel, role: .medium, sizePt: 10.8)) + 10
+                        ctx.drawLine(
+                            dLabel,
+                            x: dockX + padX, y: rowY + (dismissedToggleH - 13) * 0.5,
+                            role: .medium, sizePt: 10.8,
+                            color: pal.textMuted, opacity: splitChatAlpha * 0.86,
+                            clipPx: cardClipPx
+                        )
+                        appendForwardHit(
+                            CGRect(x: CGFloat(dockX + padX - 4), y: CGFloat(rowY), width: CGFloat(max(64, dW + 8)), height: CGFloat(dismissedToggleH)),
+                            action: .toggleReviewShowDismissed,
+                            label: dLabel
+                        )
+                        rowY += dismissedToggleH
+                    }
+
+                    // Blocked & error whispers
+                    if !blockedLines.isEmpty {
+                        rowY += 6
+                        for line in blockedLines {
+                            ctx.drawLine(
+                                line,
+                                x: dockX + padX, y: rowY,
+                                role: .medium, sizePt: 11.0,
+                                color: pal.textSecondary, opacity: splitChatAlpha * 0.92,
+                                clipPx: cardClipPx
+                            )
+                            rowY += 14.5
+                        }
+                    }
+                    if !errorLines.isEmpty {
+                        rowY += 6
+                        for line in errorLines {
+                            ctx.drawLine(
+                                line,
+                                x: dockX + padX, y: rowY,
+                                role: .medium, sizePt: 11.0,
+                                color: pal.badRose, opacity: splitChatAlpha * 0.96,
+                                clipPx: cardClipPx
+                            )
+                            rowY += 14.5
+                        }
+                    }
+
+                    rowY += 10
+
+                    // Primary inverted monochrome `Fix selected (N)` CTA
+                    let effectiveAllowStale = info.effectiveAllowStale(state.reviewForwardAllowStale)
+                    let ctaLabel: String = {
+                        if state.reviewForwardSending { return "Sending…" }
+                        let n = selectedIds.count
+                        if info.needsResume {
+                            return n > 0 ? "Resume & fix (\(n))" : "Fix selected (0)"
+                        }
+                        return "Fix selected (\(n))"
+                    }()
+                    let canFixSelected = !state.reviewForwardLoading
+                        && !state.reviewForwardSending
+                        && !state.reviewForwardInfoStale
+                        && state.reviewForwardUpdatingFindingId == nil
+                        && info.blockedReason == nil
+                        && !selectedIds.isEmpty
+                        && (!info.stale || effectiveAllowStale)
+                    let measuredCtaW = Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28
+                    let ctaW = min(innerW, max(124, measuredCtaW))
+                    let ctaX = dockX + padX + innerW - ctaW
+
+                    let leftFootText: String = {
+                        if let sent = state.reviewForwardSentSelectedSummary, sent.sentCount > 0 {
+                            let noun = sent.sentCount == 1 ? "finding" : "findings"
+                            return "Sent \(sent.sentCount) \(noun) to \(builderTitle)"
+                        }
+                        return "Quoted untrusted findings"
+                    }()
+                    let leftFootMaxW = ctaX - (dockX + padX) - 10
+                    if leftFootMaxW > 48 {
+                        let fittedFoot = atlas.truncateSingleLine(
+                            text: leftFootText,
                             role: .regular, sizePt: 10.5,
-                            color: pal.textMuted, opacity: splitChatAlpha * 0.78,
-                            clipPx: chatDockClipPx
+                            maxWidthPt: CGFloat(leftFootMaxW)
+                        )
+                        ctx.drawLine(
+                            fittedFoot,
+                            x: dockX + padX, y: rowY + (actionRowH - 13.0) * 0.5,
+                            role: .regular, sizePt: 10.5,
+                            color: pal.textMuted, opacity: splitChatAlpha * 0.80,
+                            clipPx: cardClipPx
                         )
                     }
-                }
 
-                let ctaRect = UIPrimitives.drawPrimaryButton(
-                    ctx: ctx,
-                    label: ctaLabel,
-                    x: ctaX, y: rowY, w: ctaW, h: actionRowH,
-                    enabled: canConfirm,
-                    opacity: splitChatAlpha,
-                    clipPx: chatDockClipPx
-                )
-                if canConfirm,
-                   let info = scopedInfo,
-                   let digest = info.replyDigest, !digest.isEmpty {
+                    let ctaRect = UIPrimitives.drawPrimaryButton(
+                        ctx: ctx,
+                        label: ctaLabel,
+                        x: ctaX, y: rowY, w: ctaW, h: actionRowH,
+                        enabled: canFixSelected,
+                        opacity: splitChatAlpha,
+                        clipPx: cardClipPx
+                    )
                     appendForwardHit(
                         ctaRect,
-                        action: .confirmReviewForward(
+                        action: .confirmReviewFixSelected(
                             sessionId: info.sessionId,
                             targetId: info.reviewOf,
-                            replyDigest: digest,
-                            allowResume: info.needsResume
+                            findingIds: selectedIds,
+                            allowResume: info.needsResume,
+                            allowStale: effectiveAllowStale
                         ),
                         label: ctaLabel,
-                        isEnabled: true
+                        isEnabled: canFixSelected
                     )
-                } else {
-                    appendForwardHit(
-                        ctaRect,
-                        action: .confirmReviewForward(
-                            sessionId: scopedInfo?.sessionId ?? activeSess.id,
-                            targetId: scopedInfo?.reviewOf ?? reviewOf,
-                            replyDigest: scopedInfo?.replyDigest ?? "",
-                            allowResume: scopedInfo?.needsResume ?? false
-                        ),
-                        label: ctaLabel,
-                        isEnabled: false
-                    )
-                }
 
-                dockCursorY = cardY - 8
+                    dockCursorY = cardY - 8
+                } else {
+                    // Prose-only fallback when no structured findings exist
+                    let headerRowH: Float = 20
+
+                    let previewIsMono = (scopedInfo?.replyPreview?.isEmpty == false)
+                    let previewLines: [String] = {
+                        if let preview = scopedInfo?.replyPreview, !preview.isEmpty {
+                            return atlas.wrapLines(
+                                text: preview,
+                                role: .mono,
+                                sizePt: 10.8,
+                                maxWidthPt: CGFloat(max(40, innerW - 20)),
+                                maxLines: 4,
+                                ellipsisOnTruncate: true
+                            )
+                        }
+                        if state.reviewForwardLoading {
+                            return ["Loading latest findings…"]
+                        }
+                        return ["No completed findings to preview yet."]
+                    }()
+                    let previewLineH: Float = 15.0
+                    let previewBoxH: Float = max(30, Float(previewLines.count) * previewLineH + 14)
+
+                    let noteText = "Sent as quoted untrusted review findings — never an automatic approval."
+                    let noteLines = atlas.wrapLines(
+                        text: noteText,
+                        role: .regular,
+                        sizePt: 10.6,
+                        maxWidthPt: CGFloat(innerW),
+                        maxLines: 2,
+                        ellipsisOnTruncate: true
+                    )
+                    let noteH = Float(noteLines.count) * 14.0
+
+                    let cardH = padY + headerRowH + 8
+                        + (isStaleReview ? (staleBannerH + 8) : 0)
+                        + previewBoxH + 7 + noteH + blockedH + errorH + 10 + actionRowH + padY
+                    let cardY = dockCursorY - cardH
+
+                    UIPrimitives.drawSettingsGroup(
+                        ctx: ctx,
+                        x: dockX, y: cardY, w: dockW, h: cardH,
+                        radius: 12, opacity: splitChatAlpha
+                    )
+
+                    var rowY = cardY + padY
+
+                    // Header: "Forward blind findings to <builder>" + right-aligned quiet Refresh & Cancel
+                    var hdrRightX = dockX + dockW - padX
+                    let cancelLabel = "Cancel"
+                    let cancelW = Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2)) + 10
+                    let cancelRect = CGRect(x: CGFloat(hdrRightX - cancelW), y: CGFloat(rowY - 1), width: CGFloat(cancelW), height: 22)
+                    ctx.drawLine(
+                        cancelLabel,
+                        x: Float(cancelRect.minX) + 5, y: rowY + 3,
+                        role: .medium, sizePt: 11.2,
+                        color: pal.textMuted,
+                        opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.88),
+                        clipPx: chatDockClipPx
+                    )
+                    if !state.reviewForwardSending {
+                        appendForwardHit(cancelRect, action: .closeReviewForwardPanel, label: "Cancel forwarding findings")
+                    }
+                    hdrRightX -= (cancelW + 4)
+
+                    let refreshLabel = "Refresh"
+                    let refreshW = Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2)) + 10
+                    let refreshDisabled = state.reviewForwardLoading || state.reviewForwardSending
+                    let refreshRect = CGRect(x: CGFloat(hdrRightX - refreshW), y: CGFloat(rowY - 1), width: CGFloat(refreshW), height: 22)
+                    ctx.drawLine(
+                        refreshLabel,
+                        x: Float(refreshRect.minX) + 5, y: rowY + 3,
+                        role: .medium, sizePt: 11.2,
+                        color: pal.textMuted,
+                        opacity: splitChatAlpha * (refreshDisabled ? 0.40 : 0.88),
+                        clipPx: chatDockClipPx
+                    )
+                    if !refreshDisabled {
+                        appendForwardHit(refreshRect, action: .refreshReviewForwardInfo, label: "Refresh review findings")
+                    }
+                    hdrRightX -= (refreshW + 8)
+
+                    let titleMaxW = CGFloat(max(40, hdrRightX - (dockX + padX)))
+                    let hdrTitle = atlas.truncateSingleLine(
+                        text: "Forward blind findings to \(builderTitle)",
+                        role: .semibold, sizePt: 12.2, maxWidthPt: titleMaxW
+                    )
+                    ctx.drawLine(
+                        hdrTitle,
+                        x: dockX + padX, y: rowY + 2,
+                        role: .semibold, sizePt: 12.2,
+                        color: pal.textPrimary, opacity: splitChatAlpha
+                    )
+                    rowY += headerRowH + 8
+
+                    if isStaleReview {
+                        ctx.addSolidRect(
+                            x: dockX + padX, y: rowY, w: innerW, h: staleBannerH,
+                            radius: 9, fill: staleFill, border: .zero, borderWidth: 0,
+                            opacity: splitChatAlpha, clipPx: chatDockClipPx
+                        )
+                        var sy = rowY + 8
+                        for line in staleLines {
+                            ctx.drawLine(
+                                line,
+                                x: dockX + padX + 10, y: sy,
+                                role: .medium, sizePt: 11.0,
+                                color: staleInk, opacity: splitChatAlpha,
+                                clipPx: chatDockClipPx
+                            )
+                            sy += 14.5
+                        }
+                        sy += 4
+                        let cbY = sy + (staleOptInRowH - 16) * 0.5
+                        UIPrimitives.drawMonochromeCheckbox(
+                            ctx: ctx,
+                            checked: state.reviewForwardAllowStale,
+                            x: dockX + padX + 10,
+                            y: cbY,
+                            size: 16,
+                            enabled: !state.reviewForwardSending,
+                            opacity: splitChatAlpha,
+                            clipPx: chatDockClipPx
+                        )
+                        ctx.drawLine(
+                            "Send anyway",
+                            x: dockX + padX + 33, y: cbY + 1.5,
+                            role: .semibold, sizePt: 11.2,
+                            color: staleInk, opacity: splitChatAlpha,
+                            clipPx: chatDockClipPx
+                        )
+                        if !state.reviewForwardSending {
+                            appendForwardHit(
+                                CGRect(x: CGFloat(dockX + padX), y: CGFloat(sy), width: CGFloat(innerW), height: CGFloat(staleOptInRowH)),
+                                action: .toggleReviewAllowStale,
+                                label: "Send anyway despite stale review"
+                            )
+                        }
+                        rowY += staleBannerH + 8
+                    }
+
+                    // Authoritative reply preview box (up to 4 wrapped lines, borderless recessed tonal well)
+                    let previewFill = mixColor(
+                        SIMD4<Float>(1, 1, 1, 0.044),
+                        SIMD4<Float>(0.07, 0.07, 0.08, 0.048),
+                        light
+                    )
+                    ctx.addSolidRect(
+                        x: dockX + padX, y: rowY, w: innerW, h: previewBoxH,
+                        radius: 8, fill: previewFill, border: .zero, borderWidth: 0,
+                        opacity: splitChatAlpha
+                    )
+                    var py = rowY + 7
+                    for line in previewLines {
+                        ctx.drawLine(
+                            line,
+                            x: dockX + padX + 10, y: py,
+                            role: previewIsMono ? .mono : .regular,
+                            sizePt: previewIsMono ? 10.8 : 11.2,
+                            color: previewIsMono ? pal.textSecondary : pal.textMuted,
+                            opacity: splitChatAlpha * (previewIsMono ? 0.94 : 0.86)
+                        )
+                        py += previewLineH
+                    }
+                    rowY += previewBoxH + 7
+
+                    // Calm untrusted-data reminder
+                    for line in noteLines {
+                        ctx.drawLine(
+                            line,
+                            x: dockX + padX, y: rowY,
+                            role: .regular, sizePt: 10.6,
+                            color: pal.textMuted, opacity: splitChatAlpha * 0.84
+                        )
+                        rowY += 14.0
+                    }
+
+                    // Optional blocked reason whisper
+                    if !blockedLines.isEmpty {
+                        rowY += 6
+                        for line in blockedLines {
+                            ctx.drawLine(
+                                line,
+                                x: dockX + padX, y: rowY,
+                                role: .medium, sizePt: 11.0,
+                                color: pal.textSecondary, opacity: splitChatAlpha * 0.92
+                            )
+                            rowY += 14.5
+                        }
+                    }
+
+                    // Optional error whisper
+                    if !errorLines.isEmpty {
+                        rowY += 6
+                        for line in errorLines {
+                            ctx.drawLine(
+                                line,
+                                x: dockX + padX, y: rowY,
+                                role: .medium, sizePt: 11.0,
+                                color: pal.badRose, opacity: splitChatAlpha * 0.96
+                            )
+                            rowY += 14.5
+                        }
+                    }
+
+                    rowY += 10
+
+                    // Primary inverted monochrome confirmation CTA (disabled while loading/sending/stale/blocked/missing digest)
+                    let ctaLabel = Self.reviewForwardPrimaryLabel(
+                        sending: state.reviewForwardSending,
+                        info: scopedInfo,
+                        builderTitle: builderTitle,
+                        sentDigest: sentDigest
+                    )
+                    let effectiveAllowStale = scopedInfo?.effectiveAllowStale(state.reviewForwardAllowStale) ?? false
+                    let canConfirm = !state.reviewForwardLoading
+                        && !state.reviewForwardSending
+                        && !state.reviewForwardInfoStale
+                        && (scopedInfo?.blockedReason == nil)
+                        && (scopedInfo?.replyDigest?.isEmpty == false)
+                        && (!isStaleReview || effectiveAllowStale)
+                    let measuredCtaW = Float(atlas.measureWidth(text: ctaLabel, role: .semibold, sizePt: 12)) + 28
+                    let ctaW = min(innerW, max(124, measuredCtaW))
+                    let ctaX = dockX + padX + innerW - ctaW
+
+                    // Optional subtle character count on left if room allows
+                    if let chars = scopedInfo?.replyChars, chars > 0 {
+                        let charsText = "\(chars) chars"
+                        let charsW = Float(atlas.measureWidth(text: charsText, role: .regular, sizePt: 10.5))
+                        if ctaX - (dockX + padX) > charsW + 12 {
+                            ctx.drawLine(
+                                charsText,
+                                x: dockX + padX, y: rowY + (actionRowH - 13.0) * 0.5,
+                                role: .regular, sizePt: 10.5,
+                                color: pal.textMuted, opacity: splitChatAlpha * 0.78,
+                                clipPx: chatDockClipPx
+                            )
+                        }
+                    }
+
+                    let ctaRect = UIPrimitives.drawPrimaryButton(
+                        ctx: ctx,
+                        label: ctaLabel,
+                        x: ctaX, y: rowY, w: ctaW, h: actionRowH,
+                        enabled: canConfirm,
+                        opacity: splitChatAlpha,
+                        clipPx: chatDockClipPx
+                    )
+                    if canConfirm,
+                       let info = scopedInfo,
+                       let digest = info.replyDigest, !digest.isEmpty {
+                        appendForwardHit(
+                            ctaRect,
+                            action: .confirmReviewForward(
+                                sessionId: info.sessionId,
+                                targetId: info.reviewOf,
+                                replyDigest: digest,
+                                allowResume: info.needsResume
+                            ),
+                            label: ctaLabel,
+                            isEnabled: true
+                        )
+                    } else {
+                        appendForwardHit(
+                            ctaRect,
+                            action: .confirmReviewForward(
+                                sessionId: scopedInfo?.sessionId ?? activeSess.id,
+                                targetId: scopedInfo?.reviewOf ?? reviewOf,
+                                replyDigest: scopedInfo?.replyDigest ?? "",
+                                allowResume: scopedInfo?.needsResume ?? false
+                            ),
+                            label: ctaLabel,
+                            isEnabled: false
+                        )
+                    }
+
+                    dockCursorY = cardY - 8
+                }
             } else {
                 // Collapsed Step-1 quiet borderless tonal strip (`radius: 10`, `borderWidth: 0`)
                 let chatDockClipRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(max(0, windowH - threadTop)))
@@ -586,7 +1240,7 @@ public enum ChatView {
                     ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label))
                 }
 
-                let stripH: Float = 32
+                let stripH: Float = isCompactPhone ? 44 : 32
                 let stripY = dockCursorY - stripH
                 ctx.addSolidRect(
                     x: dockX, y: stripY, w: dockW, h: stripH,
@@ -596,9 +1250,15 @@ public enum ChatView {
 
                 if sentDigest == nil {
                     // Left-aligned trigger pill so it never overlaps the right-aligned Step-2 confirmation CTA on double-click!
-                    let triggerMaxW = min(dockW - 20, max(120, dockW * 0.58))
+                    let triggerMaxW = min(dockW - 20, max(120, dockW * 0.68))
+                    let rawTrigger: String = {
+                        if let info = scopedInfo, info.hasStructuredFindings {
+                            return "\(info.summaryLine) · Review & fix…"
+                        }
+                        return "Send findings to \(builderTitle)…"
+                    }()
                     let triggerText = atlas.truncateSingleLine(
-                        text: "Send findings to \(builderTitle)…",
+                        text: rawTrigger,
                         role: .medium, sizePt: 11.6,
                         maxWidthPt: CGFloat(max(40, triggerMaxW - 20))
                     )
@@ -606,7 +1266,7 @@ public enum ChatView {
                     let triggerHitW = min(dockW - 12, triggerTextW + 24)
                     ctx.drawLine(
                         triggerText,
-                        x: dockX + 12, y: stripY + 8.5,
+                        x: dockX + 12, y: stripY + (stripH - 14.0) * 0.5,
                         role: .medium, sizePt: 11.6,
                         color: pal.textPrimary, opacity: splitChatAlpha * 0.92,
                         clipPx: chatDockClipPx
@@ -614,7 +1274,7 @@ public enum ChatView {
                     appendCollapsedHit(
                         CGRect(x: CGFloat(dockX + 4), y: CGFloat(stripY), width: CGFloat(triggerHitW), height: CGFloat(stripH)),
                         action: .openReviewForwardPanel,
-                        label: "Send findings to \(builderTitle)"
+                        label: rawTrigger
                     )
                 } else {
                     var rightEdge = dockX + dockW - 10

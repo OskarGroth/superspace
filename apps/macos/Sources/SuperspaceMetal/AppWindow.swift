@@ -8080,12 +8080,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             state.composerStatusNote = "Checking account readiness…"
             state.composerStatusExpiry = state.elapsedTime + 2.0
             state.markDirty()
-        case .openProfileLogin(let name):
+        case .openProfileLogin(let name, let backend):
             let loginEpoch = state.modalInstanceEpoch
             let pinnedHostGen = client.currentHostSwitchGen
             Task { [weak self] in
                 guard let self else { return }
-                let res = await self.client.openProfileLogin(name: name, expectedHostGen: pinnedHostGen)
+                let res = await self.client.openProfileLogin(name: name, backend: backend, expectedHostGen: pinnedHostGen)
                 DispatchQueue.main.async {
                     guard self.state.modalInstanceEpoch == loginEpoch,
                           self.client.currentHostSwitchGen == pinnedHostGen else { return }

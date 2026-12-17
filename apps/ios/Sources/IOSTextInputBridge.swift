@@ -147,7 +147,7 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 hiddenTextView.autocapitalizationType = .none
                 hiddenTextView.isSecureTextEntry = false
                 hiddenTextView.returnKeyType = .go
-            case .goalCheckCommand:
+            case .goalCheckCommand, .settingsNewProfileName:
                 hiddenTextView.keyboardType = .asciiCapable
                 hiddenTextView.autocorrectionType = .no
                 hiddenTextView.autocapitalizationType = .none
@@ -251,6 +251,8 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 return (controller.commandPalette.subActionQueryEditor.text, controller.commandPalette.subActionQueryEditor.selectedNSRange)
             case .settingsSearch:
                 return (state.settingsSearchEditor.text, state.settingsSearchEditor.selectedNSRange)
+            case .settingsNewProfileName:
+                return (state.settingsNewProfileEditor.text, state.settingsNewProfileEditor.selectedNSRange)
             case .findInThread:
                 return (controller.selection.searchEditor.text, controller.selection.searchEditor.selectedNSRange)
             case .appWindowFilter:
@@ -297,6 +299,10 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
             case .settingsSearch:
                 let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: false, selectionUTF16: selection, markedRangeUTF16: markedRange)
                 state.settingsSearchEditor.syncFromPlatformTextWithMarkedRange(s.text, selectedRangeUTF16: s.selectionUTF16, markedRangeUTF16: s.markedRangeUTF16, recordUndo: s.markedRangeUTF16 == nil)
+                if markedRange == nil && s.text != text { syncFromCoreToTextView() }
+            case .settingsNewProfileName:
+                let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: true, selectionUTF16: selection, markedRangeUTF16: markedRange)
+                state.settingsNewProfileEditor.syncFromPlatformTextWithMarkedRange(s.text, selectedRangeUTF16: s.selectionUTF16, markedRangeUTF16: s.markedRangeUTF16, recordUndo: s.markedRangeUTF16 == nil)
                 if markedRange == nil && s.text != text { syncFromCoreToTextView() }
             case .findInThread:
                 let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: false, selectionUTF16: selection, markedRangeUTF16: markedRange)
@@ -381,6 +387,8 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 controller.commandPalette.subActionQueryEditor.setSelection(utf16Range: lo..<hi)
             case .settingsSearch:
                 state.settingsSearchEditor.setSelection(utf16Range: lo..<hi)
+            case .settingsNewProfileName:
+                state.settingsNewProfileEditor.setSelection(utf16Range: lo..<hi)
             case .findInThread:
                 controller.selection.searchEditor.setSelection(utf16Range: lo..<hi)
             case .appWindowFilter:
