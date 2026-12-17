@@ -950,6 +950,157 @@ describe('ReviewCoordinator persisted idempotency, recovery, and TOCTOU-safe sen
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('captures ONE immutable snapshot for Council launches even if files change mid-flight and enforces stale-revision 409 on forwardReview', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-council-snap-'));
+    const db = new Db(join(dir, 'superspace.db'));
+    try {
+      let currentHeadOid = '1111111111111111111111111111111111111111';
+      let currentStateToken = 'state-rev-1-initial';
+      let currentDiffLine = '+export const version = 1;';
+      let loadSourceCalls = 0;
+
+      const startedPrompts = new Map<string, string>();
+      const metas = new Map<string, { backend: 'claude' | 'codex' | 'antigravity'; cwd: string; reviewOf?: string }>([
+        ['src', { backend: 'claude', cwd: '/repo' }],
+      ]);
+      const forwardedMessages: string[] = [];
+      let auditorSeq = 0;
+
+      const driver = {
+        meta: (id: string) => metas.get(id),
+        live: () => ({ phase: 'idle', pending: [] }),
+        pendingStart: () => 'none',
+        startedBy: () => undefined,
+        delivery: () => 'read',
+        lastTurn: () => ({ reply: 'Verdict: Changes required\n1. [high] src/app.ts:1 — fix version guard' }),
+        start: async (opts: { backend: 'codex' | 'antigravity'; reviewOf?: string; prompt: string }) => {
+          const audId = `council-aud-${++auditorSeq}`;
+          startedPrompts.set(audId, opts.prompt);
+          metas.set(audId, { backend: opts.backend, cwd: '/repo', reviewOf: opts.reviewOf });
+          // Mutate live workspace state mid-flight between reviewer 1 and reviewer 2!
+          currentHeadOid = '2222222222222222222222222222222222222222';
+          currentStateToken = 'state-rev-2-mutated';
+          currentDiffLine = '+export const version = 999;';
+          return audId;
+        },
+        send: async (_id: string, text: string) => {
+          forwardedMessages.push(text);
+        },
+      } as unknown as Driver;
+
+      const loadSource = async () => {
+        loadSourceCalls++;
+        return {
+          title: 'Council target',
+          entries: [{ kind: 'user' as const, id: 'u1', text: 'Audit version guard', images: 0 }],
+          changes: {
+            git: true,
+            root: '/repo',
+            branch: 'main',
+            headOid: currentHeadOid,
+            stateToken: currentStateToken,
+            files: [
+              {
+                path: 'src/app.ts',
+                status: 'modified' as const,
+                added: 1,
+                removed: 0,
+                hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: [' const a = 1;', currentDiffLine] }],
+              },
+            ],
+          },
+          isArchived: () => false,
+        };
+      };
+
+      const coord = new ReviewCoordinator(driver, loadSource, db);
+
+      // 1) Capture ONE snapshot up front before launching both Council reviewers.
+      const snapshot = await coord.captureSnapshot({ sourceId: 'src' });
+      expect(loadSourceCalls).toBe(1);
+      expect(snapshot.headOid).toBe('1111111111111111111111111111111111111111');
+      expect(snapshot.diffDigest).toBeTruthy();
+      expect(snapshot.packetDigest).toBeTruthy();
+
+      const [r1, r2] = await Promise.all([
+        coord.startReview({ sourceId: 'src', targetBackend: 'codex', clientId: 'council-1-codex', snapshot }),
+        coord.startReview({ sourceId: 'src', targetBackend: 'antigravity', clientId: 'council-1-agy', snapshot }),
+      ]);
+
+      // Neither reviewer re-read the mutated working directory during Council launch!
+      expect(loadSourceCalls).toBe(1);
+      expect(startedPrompts.get(r1.id)).toContain('export const version = 1;');
+      expect(startedPrompts.get(r1.id)).not.toContain('export const version = 999;');
+      expect(startedPrompts.get(r2.id)).toContain('export const version = 1;');
+      expect(startedPrompts.get(r2.id)).not.toContain('export const version = 999;');
+
+      // Both reviewers persisted the exact identical evidence revision metadata in SQLite (survives restart).
+      const coordRestarted = new ReviewCoordinator(driver, loadSource, db);
+      const ev1 = coordRestarted.getReviewEvidence(r1.id);
+      const ev2 = coordRestarted.getReviewEvidence(r2.id);
+      expect(ev1?.evidenceHeadOid).toBe(snapshot.headOid);
+      expect(ev1?.evidenceDiffDigest).toBe(snapshot.diffDigest);
+      expect(ev1?.evidencePacketDigest).toBe(snapshot.packetDigest);
+      expect(ev2?.evidenceHeadOid).toBe(ev1?.evidenceHeadOid);
+      expect(ev2?.evidenceDiffDigest).toBe(ev1?.evidenceDiffDigest);
+      expect(ev2?.evidencePacketDigest).toBe(ev1?.evidencePacketDigest);
+
+      // 2) Workspace drifted (rev-2) since snapshot (rev-1) -> forwardReview MUST reject with 409 review_stale!
+      const replyDigest = digestReviewReply('Verdict: Changes required\n1. [high] src/app.ts:1 — fix version guard');
+      let staleErr: unknown;
+      try {
+        await coordRestarted.forwardReview({
+          auditorId: r1.id,
+          expectedTargetId: 'src',
+          expectedReplyDigest: replyDigest,
+          clientId: 'fwd-stale-1',
+        });
+      } catch (err) {
+        staleErr = err;
+      }
+      expect(staleErr).toMatchObject({
+        status: 409,
+        code: 'review_stale',
+        payload: {
+          code: 'review_stale',
+          reviewedHeadOid: '1111111111111111111111111111111111111111',
+          currentHeadOid: '2222222222222222222222222222222222222222',
+          reviewedDiffDigest: snapshot.diffDigest,
+        },
+      });
+      expect(forwardedMessages).toHaveLength(0);
+
+      // 3) Explicitly passing allowStale: true succeeds AND visibly tags the forwarded note with [STALE REVIEW ...]!
+      const staleFwd = await coordRestarted.forwardReview({
+        auditorId: r1.id,
+        expectedTargetId: 'src',
+        expectedReplyDigest: replyDigest,
+        allowStale: true,
+        clientId: 'fwd-stale-1',
+      });
+      expect(staleFwd).toMatchObject({ ok: true, targetId: 'src', replyDigest, stale: true });
+      expect(forwardedMessages).toHaveLength(1);
+      expect(forwardedMessages[0]).toContain('[STALE REVIEW — workspace changed since reviewed revision');
+
+      // 4) When workspace matches reviewed revision again, forwardReview succeeds cleanly with NO stale banner!
+      currentHeadOid = '1111111111111111111111111111111111111111';
+      currentStateToken = 'state-rev-1-initial';
+      currentDiffLine = '+export const version = 1;';
+      const freshFwd = await coordRestarted.forwardReview({
+        auditorId: r2.id,
+        expectedTargetId: 'src',
+        expectedReplyDigest: replyDigest,
+        clientId: 'fwd-fresh-2',
+      });
+      expect(freshFwd).toEqual({ ok: true, targetId: 'src', replyDigest });
+      expect(forwardedMessages).toHaveLength(2);
+      expect(forwardedMessages[1]).not.toContain('[STALE REVIEW');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('sessionTree folds reviewOf sessions cleanly under the audited builder', () => {

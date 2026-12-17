@@ -24,6 +24,11 @@ interface ReviewInfo {
   targetTitle: string;
   targetPhase: string;
   targetPendingCount: number;
+  stale?: boolean;
+  reviewedHeadOid?: string;
+  currentHeadOid?: string;
+  reviewedDiffDigest?: string;
+  currentDiffDigest?: string;
 }
 
 export function ReviewForwardBar(props: {
@@ -39,6 +44,7 @@ export function ReviewForwardBar(props: {
   const [info, setInfo] = createSignal<ReviewInfo | undefined>(undefined);
   const [error, setError] = createSignal<string | undefined>(undefined);
   const [sentDigest, setSentDigest] = createSignal<string | undefined>(undefined);
+  const [allowStale, setAllowStale] = createSignal(false);
   const forwardIdFor = requestIds();
   let disposed = false;
   let infoReqGen = 0;
@@ -64,6 +70,7 @@ export function ReviewForwardBar(props: {
       setInfo(undefined);
       setError(undefined);
       setSentDigest(undefined);
+      setAllowStale(false);
     },
   );
 
@@ -79,6 +86,7 @@ export function ReviewForwardBar(props: {
         setSending(false);
         setInfo(undefined);
         setError(undefined);
+        setAllowStale(false);
       }
     },
   );
@@ -115,6 +123,7 @@ export function ReviewForwardBar(props: {
   };
 
   const handleOpen = () => {
+    setAllowStale(false);
     setOpen(true);
     void loadInfo();
   };
@@ -142,24 +151,26 @@ export function ReviewForwardBar(props: {
 
   const handleConfirmSend = async () => {
     const cur = info();
-    if (!cur?.replyDigest || sending() || blockedReason()) return;
+    if (!cur?.replyDigest || sending() || blockedReason() || (cur.stale && !allowStale())) return;
     const sid = props.session.id;
     const gen = ++sendReqGen;
     setSending(true);
     setError(undefined);
     try {
-      const key = `${sid}:${cur.reviewOf}:${cur.replyDigest}`;
+      const key = `${sid}:${cur.reviewOf}:${cur.replyDigest}:${allowStale() ? 'stale' : 'fresh'}`;
       await post<{ ok: true; targetId: string; replyDigest: string }>(
         sessionPath(sid, 'forward-review'),
         {
           expectedTargetId: cur.reviewOf,
           expectedReplyDigest: cur.replyDigest,
           allowResume: needsResume(),
+          allowStale: allowStale(),
           clientId: forwardIdFor(key),
         },
       );
       if (disposed || gen !== sendReqGen || props.session.id !== sid) return;
       setSentDigest(cur.replyDigest);
+      setAllowStale(false);
       setOpen(false);
     } catch (err) {
       if (disposed || gen !== sendReqGen || props.session.id !== sid) return;
@@ -250,6 +261,26 @@ export function ReviewForwardBar(props: {
               Sent as quoted untrusted review findings for {builderTitle()} to verify against the code — never an automatic approval.
             </div>
 
+            <Show when={info()?.stale}>
+              <div class="review-forward-status" role="status">
+                <div>
+                  Workspace changed since this review was captured. Re-run the review for fresh findings, or opt in to forward with a stale warning banner.
+                </div>
+                <label
+                  class="small"
+                  style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px', 'margin-top': '6px', cursor: 'pointer' }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={allowStale()}
+                    disabled={sending()}
+                    onChange={(e) => setAllowStale(e.currentTarget.checked)}
+                  />
+                  <span>Forward stale findings anyway</span>
+                </label>
+              </div>
+            </Show>
+
             <Show when={blockedReason()}>
               {(reason) => <div class="review-forward-status">{reason()}</div>}
             </Show>
@@ -262,7 +293,13 @@ export function ReviewForwardBar(props: {
               <button
                 type="button"
                 class="btn primary"
-                disabled={loading() || sending() || Boolean(blockedReason()) || !info()?.replyDigest}
+                disabled={
+                  loading() ||
+                  sending() ||
+                  Boolean(blockedReason()) ||
+                  !info()?.replyDigest ||
+                  Boolean(info()?.stale && !allowStale())
+                }
                 onClick={() => void handleConfirmSend()}
               >
                 {sending()

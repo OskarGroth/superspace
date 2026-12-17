@@ -548,6 +548,10 @@ export interface FinishPreview {
   commits: BranchCommit[];
   canRemoveWorktree: boolean;
   worktreePath?: string;
+  /** True when gitignored files (e.g. `.env` or local caches) exist inside the worktree folder. */
+  hasIgnoredFiles?: boolean;
+  /** Count of top-level ignored entries detected in the worktree folder. */
+  ignoredCount?: number;
 }
 
 export interface FinishResult {
@@ -606,20 +610,45 @@ export interface CommitResult {
   filesCommitted: number;
 }
 
-/** One Superspace-managed git worktree for inventory and safe Oskar-confirmed cleanup. */
+export type WorktreeManagedBy = 'superspace' | 'external';
+
+export type WorktreeKeptReason =
+  | 'active_session'
+  | 'dirty_tracked'
+  | 'untracked_files'
+  | 'ignored_files'
+  | 'unmerged_commits'
+  | 'open_work_item'
+  | 'external_managed';
+
+/** One git worktree for inventory and safe Oskar-confirmed cleanup. */
 export interface WorktreeInfo {
-  /** Absolute path to `<mainRoot>/.superspace/worktrees/<shortId>`. */
+  /** Absolute path to the worktree directory (e.g. `<mainRoot>/.superspace/worktrees/<shortId>`). */
   path: string;
   /** Main repository root this worktree belongs to. */
   mainRoot: string;
   /** Repository display name. */
   repoName: string;
+  /** Whether Superspace created/manages this worktree or it is an external read-only worktree (e.g. `.claude/worktrees`). */
+  managedBy: WorktreeManagedBy;
   /** Branch name (e.g. `superspace/<shortId>`). */
   branch?: string;
   /** True when the worktree has uncommitted tracked or untracked changes. */
   dirty: boolean;
   /** Count of modified/untracked files when dirty. */
   dirtyCount?: number;
+  /** True when gitignored files (such as `.env` or local artifacts) exist inside this worktree. */
+  hasIgnoredFiles: boolean;
+  /** Bounded count of gitignored entries inside this worktree. */
+  ignoredCount: number;
+  /** Count of commits on this worktree ahead of the main checkout's HEAD, when known. */
+  unmergedCommits?: number;
+  /** Approximate directory size in bytes (fast bounded/cached estimate; APFS CoW clones share blocks). */
+  sizeBytes?: number;
+  /** Machine-readable reasons why this worktree is retained or needs attention before removal. */
+  keptBecause: WorktreeKeptReason[];
+  /** Concise human-readable summary of `keptBecause` (e.g. `"Active session · 2 uncommitted changes"` or `"Safe to clean up"`). */
+  keptBecauseSummary: string;
   /** Linked Superspace session id, if known. */
   sessionId?: string;
   /** Linked Superspace session title, if known. */
@@ -630,6 +659,20 @@ export interface WorktreeInfo {
   lastActivity: number;
   /** False when the directory was removed on disk and only stale git metadata remains. */
   exists: boolean;
+}
+
+export interface RemoveWorktreeResult {
+  ok: true;
+  /** Canonical path removed (kept for backward compatibility alongside `removedPath`). */
+  removed: string;
+  /** Canonical path removed. */
+  removedPath: string;
+  /** Git branch checked out in the worktree, if any. */
+  branchName?: string;
+  /** True only when the local branch was actually deleted. */
+  branchDeleted: boolean;
+  /** True when the worktree had a local branch and it was retained. */
+  branchKept: boolean;
 }
 
 export interface WorktreeList {
@@ -1376,6 +1419,8 @@ export interface GoalAuditRecord {
   backend: BackendId;
   status: 'running' | 'approved' | 'changes_required' | 'failed' | 'superseded';
   verdictExcerpt?: string;
+  evidenceHeadOid?: string;
+  evidenceDiffDigest?: string;
   createdAt: number;
   settledAt?: number;
 }
@@ -1453,6 +1498,10 @@ export interface CouncilLaunchResult {
   sourceSessionId: string;
   auditors: CouncilMemberResult[];
   skipped?: Array<{ backend: BackendId; reason: string }>;
+  evidenceHeadOid?: string;
+  evidenceDiffDigest?: string;
+  evidencePacketDigest?: string;
+  evidenceTruncated?: boolean;
 }
 
 export type OrchestrationEventKind =

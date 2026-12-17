@@ -204,21 +204,30 @@ describe('macOS APFS CoW node_modules cloning', () => {
 });
 
 describe('listWorktrees', () => {
-  it('lists only Superspace worktrees with dirty counts, session activity, and stale detection', async () => {
+  it('lists managed and read-only external worktrees with keptBecause reasons, ignored-file counts, size estimates, and stale detection', async () => {
     const repo = makeRepo('superspace-list-');
+    writeFileSync(join(repo, '.gitignore'), '.env\n*.log\n');
+    git(repo, 'add', '.gitignore');
+    git(repo, 'commit', '-q', '-m', 'add gitignore');
 
-    // Create an external worktree outside `.superspace/worktrees/` — must NEVER appear.
-    const externalWt = join(makeTempDir('superspace-ext-wt-'), 'ext');
-    git(repo, 'worktree', 'add', '-b', 'external-branch', externalWt, 'HEAD');
+    // Create an external worktree (simulating `.claude/worktrees/*`) — visible as read-only!
+    const claudeWtBase = join(repo, '.claude', 'worktrees');
+    mkdirSync(claudeWtBase, { recursive: true });
+    const externalWt = join(claudeWtBase, 'claude-ext-1');
+    git(repo, 'worktree', 'add', '-b', 'claude/ext-branch', externalWt, 'HEAD');
 
-    // Create three Superspace worktrees: active-clean, inactive-dirty, stale-missing.
+    // Create three Superspace worktrees: active-clean, inactive-dirty+ignored+unmerged, stale-missing.
     const wtActive = await createWorktree(repo, 'active111111');
     const wtDirty = await createWorktree(repo, 'dirty2222222');
     const wtStale = await createWorktree(repo, 'stale3333333');
 
-    // Make wtDirty have 1 modified tracked file + 1 untracked file => dirtyCount === 2.
+    // Add an unmerged commit, 1 modified tracked file, 1 untracked file, and 1 gitignored .env file in wtDirty.
+    writeFileSync(join(wtDirty.worktreeRoot, 'feature.ts'), 'export const v = 1;\n');
+    git(wtDirty.worktreeRoot, 'add', 'feature.ts');
+    git(wtDirty.worktreeRoot, 'commit', '-q', '-m', 'unmerged commit');
     writeFileSync(join(wtDirty.worktreeRoot, 'README.md'), '# modified\n');
     writeFileSync(join(wtDirty.worktreeRoot, 'untracked.txt'), 'hello\n');
+    writeFileSync(join(wtDirty.worktreeRoot, '.env'), 'SECRET=1\n');
 
     // Remove wtStale directory on disk so only git metadata remains.
     rmSync(wtStale.worktreeRoot, { recursive: true, force: true });
@@ -241,41 +250,117 @@ describe('listWorktrees', () => {
       }),
     ];
 
-    // Pass both main repo and a linked worktree path to test deduplication.
-    const list = await listWorktrees([repo, wtActive.worktreeRoot], sessions);
-    assert.equal(list.length, 3);
+    // Pass both main repo and a linked worktree path to test deduplication, plus an open work item path.
+    const list = await listWorktrees([repo, wtActive.worktreeRoot], sessions, {
+      openWorktreePaths: new Set([wtDirty.worktreeRoot]),
+    });
+    assert.equal(list.length, 4);
 
-    // Must never include main checkout or external worktree.
+    // Must never include the main checkout itself.
     assert.ok(!list.some((w) => w.path === repo));
-    assert.ok(!list.some((w) => w.path === externalWt));
+
+    // External `.claude/worktrees/*` is visible as read-only inventory with `external_managed`.
+    const extItem = list.find((w) => w.path === externalWt);
+    assert.ok(extItem);
+    assert.equal(extItem.managedBy, 'external');
+    assert.ok(extItem.keptBecause.includes('external_managed'));
+    assert.match(extItem.keptBecauseSummary, /Externally managed/i);
 
     // Active worktree sorts first even when its timestamp is older than inactive worktrees.
     assert.equal(list[0].path, wtActive.worktreeRoot);
+    assert.equal(list[0].managedBy, 'superspace');
     assert.equal(list[0].active, true);
     assert.equal(list[0].sessionId, 'sess-active');
     assert.equal(list[0].sessionTitle, 'Active idle runner');
     assert.equal(list[0].dirty, false);
     assert.equal(list[0].exists, true);
     assert.equal(list[0].branch, 'superspace/active111111');
+    assert.ok(list[0].keptBecause.includes('active_session'));
+    assert.equal(typeof list[0].sizeBytes, 'number');
+    assert.ok((list[0].sizeBytes ?? 0) >= 0);
 
     const dirtyItem = list.find((w) => w.path === wtDirty.worktreeRoot)!;
     assert.ok(dirtyItem);
+    assert.equal(dirtyItem.managedBy, 'superspace');
     assert.equal(dirtyItem.active, false);
     assert.equal(dirtyItem.dirty, true);
     assert.equal(dirtyItem.dirtyCount, 2);
+    assert.equal(dirtyItem.hasIgnoredFiles, true);
+    assert.equal(dirtyItem.ignoredCount, 1);
+    assert.equal(dirtyItem.unmergedCommits, 1);
+    assert.ok(dirtyItem.keptBecause.includes('open_work_item'));
+    assert.ok(dirtyItem.keptBecause.includes('dirty_tracked'));
+    assert.ok(dirtyItem.keptBecause.includes('untracked_files'));
+    assert.ok(dirtyItem.keptBecause.includes('unmerged_commits'));
+    assert.ok(dirtyItem.keptBecause.includes('ignored_files'));
+    assert.match(dirtyItem.keptBecauseSummary, /2 uncommitted changes/);
+    assert.match(dirtyItem.keptBecauseSummary, /1 ignored file/);
+    assert.equal(typeof dirtyItem.sizeBytes, 'number');
+    assert.ok((dirtyItem.sizeBytes ?? 0) > 0);
     assert.equal(dirtyItem.sessionId, 'sess-stopped');
     assert.equal(dirtyItem.exists, true);
 
     const staleItem = list.find((w) => w.path === wtStale.worktreeRoot)!;
     assert.ok(staleItem);
+    assert.equal(staleItem.managedBy, 'superspace');
     assert.equal(staleItem.exists, false);
     assert.equal(staleItem.active, false);
     assert.equal(staleItem.dirty, false);
+    assert.equal(staleItem.hasIgnoredFiles, false);
+    assert.equal(staleItem.ignoredCount, 0);
     assert.equal(staleItem.branch, 'superspace/stale3333333');
+    assert.match(staleItem.keptBecauseSummary, /safe to clean up/i);
+
+    // Refuses to delete externally owned `.claude/worktrees/*` worktree (HTTP 400)!
+    await assert.rejects(
+      () => removeWorktree(externalWt, { activeWorktreePaths: new Set(), force: true, deleteBranch: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400,
+    );
+    assert.equal(existsSync(externalWt), true);
   });
 });
 
 describe('removeWorktree', () => {
+  it('retains superspace/* branch by default and when deleteBranch: false, and deletes it only when deleteBranch: true', async () => {
+    const repo = makeRepo('superspace-rm-branch-policy-');
+    const wtKeepDefault = await createWorktree(repo, 'keepdef00001');
+    const wtKeepExplicit = await createWorktree(repo, 'keepexp00002');
+    const wtDeleteExplicit = await createWorktree(repo, 'delexp000003');
+
+    // 1. Omitted deleteBranch defaults to safe retention (branch kept!).
+    const resDefault = await removeWorktree(wtKeepDefault.worktreeRoot, { activeWorktreePaths: new Set() });
+    assert.equal(resDefault.removedPath, wtKeepDefault.worktreeRoot);
+    assert.equal(resDefault.branchName, 'superspace/keepdef00001');
+    assert.equal(resDefault.branchDeleted, false);
+    assert.equal(resDefault.branchKept, true);
+    assert.equal(existsSync(wtKeepDefault.worktreeRoot), false);
+    assert.equal(git(repo, 'branch', '--list', 'superspace/keepdef00001'), 'superspace/keepdef00001');
+
+    // 2. Explicit deleteBranch: false MUST retain the superspace/* branch (P0 data-loss regression fix).
+    const resKeep = await removeWorktree(wtKeepExplicit.worktreeRoot, {
+      activeWorktreePaths: new Set(),
+      deleteBranch: false,
+    });
+    assert.equal(resKeep.removedPath, wtKeepExplicit.worktreeRoot);
+    assert.equal(resKeep.branchName, 'superspace/keepexp00002');
+    assert.equal(resKeep.branchDeleted, false);
+    assert.equal(resKeep.branchKept, true);
+    assert.equal(existsSync(wtKeepExplicit.worktreeRoot), false);
+    assert.equal(git(repo, 'branch', '--list', 'superspace/keepexp00002'), 'superspace/keepexp00002');
+
+    // 3. Explicit deleteBranch: true deletes the superspace/* branch and reports truthful metadata.
+    const resDel = await removeWorktree(wtDeleteExplicit.worktreeRoot, {
+      activeWorktreePaths: new Set(),
+      deleteBranch: true,
+    });
+    assert.equal(resDel.removedPath, wtDeleteExplicit.worktreeRoot);
+    assert.equal(resDel.branchName, 'superspace/delexp000003');
+    assert.equal(resDel.branchDeleted, true);
+    assert.equal(resDel.branchKept, false);
+    assert.equal(existsSync(wtDeleteExplicit.worktreeRoot), false);
+    assert.equal(git(repo, 'branch', '--list', 'superspace/delexp000003'), '');
+  });
+
   it('refuses active worktrees (409), refuses dirty worktrees without force (409), and removes dirty with force: true', async () => {
     const repo = makeRepo('superspace-rm-');
     const wt = await createWorktree(repo, 'rmdirty00001');
@@ -287,6 +372,7 @@ describe('removeWorktree', () => {
         removeWorktree(wt.worktreeRoot, {
           activeWorktreePaths: new Set([join(wt.worktreeRoot, 'packages', 'app')]),
           force: true,
+          deleteBranch: true,
         }),
       (e: unknown) => e instanceof WorktreeError && e.status === 409,
     );
@@ -299,10 +385,17 @@ describe('removeWorktree', () => {
     );
     assert.equal(existsSync(wt.worktreeRoot), true);
 
-    // Dirty worktree with force: true -> removes directory, prunes git metadata, deletes branch.
-    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), force: true });
+    // Dirty worktree with force: true and deleteBranch: true -> removes directory, prunes git metadata, deletes branch.
+    const res = await removeWorktree(wt.worktreeRoot, {
+      activeWorktreePaths: new Set(),
+      force: true,
+      deleteBranch: true,
+    });
     assert.equal(res.removed, wt.worktreeRoot);
-    assert.equal(res.branchDeleted, 'superspace/rmdirty00001');
+    assert.equal(res.removedPath, wt.worktreeRoot);
+    assert.equal(res.branchName, 'superspace/rmdirty00001');
+    assert.equal(res.branchDeleted, true);
+    assert.equal(res.branchKept, false);
     assert.equal(existsSync(wt.worktreeRoot), false);
     assert.equal(git(repo, 'branch', '--list', 'superspace/rmdirty00001'), '');
     assert.equal((await listWorktrees([repo], [])).length, 0);
@@ -312,18 +405,26 @@ describe('removeWorktree', () => {
     const repo = makeRepo('superspace-rm-clean-');
     const wt = await createWorktree(repo, 'rmclean00001');
 
-    // Clean worktree removes cleanly and deletes superspace/* branch.
-    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set() });
+    // Clean worktree with deleteBranch: true removes cleanly and deletes superspace/* branch.
+    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), deleteBranch: true });
     assert.equal(res.removed, wt.worktreeRoot);
-    assert.equal(res.branchDeleted, 'superspace/rmclean00001');
+    assert.equal(res.branchName, 'superspace/rmclean00001');
+    assert.equal(res.branchDeleted, true);
+    assert.equal(res.branchKept, false);
     assert.equal(existsSync(wt.worktreeRoot), false);
     assert.equal(git(repo, 'branch', '--list', 'superspace/rmclean00001'), '');
 
-    // Worktree manually switched to a user branch must NEVER delete that branch even with force: true.
+    // Worktree manually switched to a user branch must NEVER delete that branch even with force: true + deleteBranch: true.
     const wtUserBranch = await createWorktree(repo, 'userbr000001');
     git(wtUserBranch.worktreeRoot, 'checkout', '-q', '-b', 'feat/keep-my-branch');
-    const res2 = await removeWorktree(wtUserBranch.worktreeRoot, { activeWorktreePaths: new Set(), force: true });
-    assert.equal(res2.branchDeleted, undefined);
+    const res2 = await removeWorktree(wtUserBranch.worktreeRoot, {
+      activeWorktreePaths: new Set(),
+      force: true,
+      deleteBranch: true,
+    });
+    assert.equal(res2.branchName, 'feat/keep-my-branch');
+    assert.equal(res2.branchDeleted, false);
+    assert.equal(res2.branchKept, true);
     assert.equal(existsSync(wtUserBranch.worktreeRoot), false);
     assert.equal(git(repo, 'branch', '--list', 'feat/keep-my-branch'), 'feat/keep-my-branch');
   });
@@ -371,9 +472,11 @@ describe('removeWorktree', () => {
     assert.equal(before.length, 1);
     assert.equal(before[0].exists, false);
 
-    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set() });
+    const res = await removeWorktree(wt.worktreeRoot, { activeWorktreePaths: new Set(), deleteBranch: true });
     assert.equal(res.removed, wt.worktreeRoot);
-    assert.equal(res.branchDeleted, 'superspace/rmstale00001');
+    assert.equal(res.branchName, 'superspace/rmstale00001');
+    assert.equal(res.branchDeleted, true);
+    assert.equal(res.branchKept, false);
     assert.equal(git(repo, 'branch', '--list', 'superspace/rmstale00001'), '');
     assert.equal((await listWorktrees([repo], [])).length, 0);
   });

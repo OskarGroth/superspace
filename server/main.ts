@@ -40,7 +40,7 @@ import {
   type SimulatorStreamInputEvent,
 } from './simHost.ts';
 import { SANDBOX_PERMISSIONS_POLICY } from '../shared/visualSandbox.ts';
-import { digestReviewReply, ReviewCoordinator } from './review.ts';
+import { computeChangesDiffDigest, digestReviewReply, ReviewCoordinator } from './review.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
 import { BUILTIN_WIDGET_TEMPLATES, WidgetRegistry, buildWidgetProjection } from './widgets.ts';
@@ -70,7 +70,7 @@ import { branchDiffIn, finishFastForward, finishPreviewIn, resolveMainCheckout }
 import { CheckpointError, checkpointDiff, commitChanges, listCheckpoints, restoreCheckpoint } from './checkpoints.ts';
 import { CheckoutBusyError, withCheckoutReservation, withCheckoutReservations } from './checkoutLock.ts';
 import { FilePreviewError, readFilePreviewMeta, streamFilePreview } from './filePreview.ts';
-import { findRepo } from './isolatedGit.ts';
+import { findRepo, readHead } from './isolatedGit.ts';
 import { DEFAULT_TAILNET_PREVIEW_PORT, PreviewProxy } from './preview.ts';
 import { listWorktrees, removeWorktree, WorktreeError, worktreePortEnvForSession } from './worktrees.ts';
 import { checkCodexAuth, codexVersion } from './codex.ts';
@@ -1810,11 +1810,12 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
     ]);
     return { title: meta.title || summary?.title || meta.firstPrompt || 'Session', entries: page.entries };
   };
-  const [loaded, changes, cpList] = await Promise.all([
+  const [loaded, changes, workspaceChanges, cpList] = await Promise.all([
     loadEntries(),
     turn !== undefined
       ? checkpointDiff(meta.cwd, id, turn).catch(() => undefined)
       : changesIn(meta.cwd).catch(() => undefined),
+    turn !== undefined ? changesIn(meta.cwd).catch(() => undefined) : Promise.resolve(undefined),
     listCheckpoints(meta.cwd, id).catch(() => undefined),
   ]);
   const checkpoints = cpList?.checkpoints ?? [];
@@ -1823,6 +1824,7 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
     title: loaded.title,
     entries: loaded.entries,
     changes,
+    ...(workspaceChanges ? { workspaceChanges } : {}),
     latestCheckpointTurn,
     checkpointChanges: (t) => checkpointDiff(meta.cwd, id, t).catch(() => undefined),
     checkpointCreatedAt: async (t) => checkpoints.find((c) => c.turn === t)?.createdAt,
@@ -1842,26 +1844,16 @@ async function workingTreeDiffDigest(sessionId: string): Promise<string | undefi
   const changes = await changesIn(cwd).catch(() => undefined);
   // Fail closed whenever git inspection fails, reports an unstable/unreadable snapshot,
   // or is not a verifiable git working tree — never return a bogus hash over empty input!
-  if (!changes || !changes.git || !changes.stateToken || changes.note) {
-    return undefined;
-  }
-  const hasher = createHash('sha256');
-  // Include the content-sensitive working-tree stateToken so edits to >500-line, binary, or
-  // tiered files are never misclassified as unchanged when hunks are omitted for presentation.
-  hasher.update(`state:${changes.stateToken}\n`);
-  if (changes.files) {
-    const sorted = [...changes.files].sort((a, b) => a.path.localeCompare(b.path));
-    for (const f of sorted) {
-      hasher.update(`${f.path}:${f.status}:${f.added}:${f.removed}\n`);
-      if (f.hunks?.length) {
-        for (const h of f.hunks) {
-          hasher.update(`@${h.oldStart},${h.oldLines}+${h.newStart},${h.newLines}\n`);
-          for (const line of h.lines) hasher.update(`${line}\n`);
-        }
-      }
-    }
-  }
-  return hasher.digest('hex').slice(0, 24);
+  return computeChangesDiffDigest(changes);
+}
+
+async function workingTreeHeadOid(sessionId: string): Promise<string | undefined> {
+  const cwd = driver.meta(sessionId)?.cwd;
+  if (!cwd) return undefined;
+  const repo = await findRepo(cwd).catch(() => undefined);
+  if (!repo) return undefined;
+  const head = await readHead(repo).catch(() => undefined);
+  return head?.commit;
 }
 
 /** Host-owned Autonomous Goal Contract engine (bounded turns, no-progress guard, host check gate, opt-in blind audit). */
@@ -1922,6 +1914,7 @@ const goals = new GoalEngine({
     return hasher.digest('hex').slice(0, 24);
   },
   diffDigest: (sessionId) => workingTreeDiffDigest(sessionId),
+  headOid: (sessionId) => workingTreeHeadOid(sessionId),
   quotaStatus: (backend, profile) => {
     const snap = quotaTracker.snapshot();
     const normProfile = normalizeProfile(backend, profile);
@@ -1977,8 +1970,14 @@ const goals = new GoalEngine({
       },
       ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
     });
+    const evidence = reviews.getReviewEvidence(result.id);
     scheduleList(0);
-    return { auditorSessionId: result.id, backend: targetBackend };
+    return {
+      auditorSessionId: result.id,
+      backend: targetBackend,
+      ...(evidence?.evidenceHeadOid ? { evidenceHeadOid: evidence.evidenceHeadOid } : {}),
+      ...(evidence?.evidenceDiffDigest ? { evidenceDiffDigest: evidence.evidenceDiffDigest } : {}),
+    };
   },
   onChange: (sessionId) => scheduleGoalBroadcast(sessionId),
   onGoalTransition: (goal) => {
@@ -3036,6 +3035,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
             worktreeCleaned = await removeWorktree(freshlySpawnedWorktreePath, {
               activeWorktreePaths: new Set(),
               force: true,
+              deleteBranch: true,
             })
               .then(() => true)
               .catch(() => false);
@@ -3764,9 +3764,18 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       return removeWorktree(rawPath, {
         activeWorktreePaths,
         force: body.force === true,
+        deleteBranch: body.deleteBranch === true,
       });
     });
-    oplog('worktree-removed', { path: removed.removed, branch: removed.branchDeleted, force: body.force === true, by });
+    oplog('worktree-removed', {
+      path: removed.removedPath,
+      branch: removed.branchName,
+      branchDeleted: removed.branchDeleted,
+      branchKept: removed.branchKept,
+      deleteBranch: body.deleteBranch === true,
+      force: body.force === true,
+      by,
+    });
     return json(res, { ok: true, ...removed });
   }
   const id = parts[2];
@@ -3862,6 +3871,12 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       throw new DriveError(412, 'No other model families are signed in for a cross-model council.');
     }
     const desktopEvidence = desktopAgent.getReviewEvidence(id);
+    // Capture ONE immutable revision-bound evidence snapshot up front and pass it to every
+    // Council reviewer so all models inspect the identical code state even if files change mid-flight.
+    const snapshot = await reviews.captureSnapshot({
+      sourceId: id,
+      ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
+    });
     const launched = await Promise.allSettled(
       readyTargets.map(async (targetBackend) => {
         const resReview = await reviews.startReview({
@@ -3870,6 +3885,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           clientId: `${clientId.slice(0, 48)}-${targetBackend}`,
           by,
           titlePrefix: 'Council',
+          snapshot,
           ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
         });
         const meta = driver.meta(resReview.id);
@@ -3889,7 +3905,16 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       throw new DriveError(409, skipped[0]?.reason ?? 'Could not start any council auditors');
     }
     scheduleList(0);
-    const payload: CouncilLaunchResult = { ok: true, sourceSessionId: id, auditors, ...(skipped.length ? { skipped } : {}) };
+    const payload: CouncilLaunchResult = {
+      ok: true,
+      sourceSessionId: id,
+      auditors,
+      ...(skipped.length ? { skipped } : {}),
+      ...(snapshot.headOid ? { evidenceHeadOid: snapshot.headOid } : {}),
+      ...(snapshot.diffDigest ? { evidenceDiffDigest: snapshot.diffDigest } : {}),
+      evidencePacketDigest: snapshot.packetDigest,
+      evidenceTruncated: snapshot.truncated,
+    };
     return json(res, payload);
   }
   if (action === 'review') {
@@ -3925,11 +3950,13 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const expectedTargetId = typeof body?.expectedTargetId === 'string' ? body.expectedTargetId.trim() : '';
     const expectedReplyDigest = typeof body?.expectedReplyDigest === 'string' ? body.expectedReplyDigest.trim() : '';
     const allowResume = body?.allowResume === true;
+    const allowStale = body?.allowStale === true;
     const result = await reviews.forwardReview({
       auditorId: id,
       expectedTargetId,
       expectedReplyDigest,
       allowResume,
+      allowStale,
       clientId,
       by,
     });
@@ -4210,8 +4237,18 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     try {
       return await handlePost(req, res, parts);
     } catch (err) {
+      if (err instanceof DriveError) {
+        return json(
+          res,
+          {
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.payload ?? {}),
+          },
+          err.status,
+        );
+      }
       if (
-        err instanceof DriveError ||
         err instanceof CheckpointError ||
         err instanceof WorktreeError ||
         err instanceof CheckoutBusyError ||
@@ -4975,15 +5012,28 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (parts[1] === 'worktrees' && parts.length === 2) {
     await refreshList();
     const sessions = JSON.parse(listJson) as SessionSummary[];
-    // Only probe historical Claude folders that actually have a `.superspace` directory so a
-    // headless LaunchAgent never triggers macOS TCC `open()` prompts on unrelated external volumes.
-    const foldersWithSuperspace = (await knownFolders()).filter((p) => existsSync(join(p, '.superspace')));
+    // Only probe historical Claude folders that actually have a `.superspace` or `.claude/worktrees`
+    // directory so a headless LaunchAgent never triggers macOS TCC `open()` prompts on unrelated volumes.
+    const foldersWithWorktrees = (await knownFolders()).filter(
+      (p) => existsSync(join(p, '.superspace')) || existsSync(join(p, '.claude', 'worktrees')),
+    );
     const repoRoots = [
-      ...foldersWithSuperspace,
+      ...foldersWithWorktrees,
       ...sessions.flatMap((s) => [s.project.path, s.cwd].filter(Boolean)),
       ...driver.worktrees().map((w) => w.origin),
     ];
-    return json(res, { worktrees: await listWorktrees(repoRoots, sessions) });
+    const openWorkRows = db.sql
+      .prepare(
+        `SELECT DISTINCT l.target
+         FROM work_links l
+         INNER JOIN work_items w ON w.id = l.work_id
+         WHERE l.kind = 'worktree'
+           AND w.archived_at IS NULL
+           AND w.status NOT IN ('done', 'canceled')`,
+      )
+      .all() as Array<{ target: string }>;
+    const openWorktreePaths = new Set(openWorkRows.map((r) => r.target).filter(Boolean));
+    return json(res, { worktrees: await listWorktrees(repoRoots, sessions, { openWorktreePaths }) });
   }
   if (parts[1] === 'whoami' && parts.length === 2) {
     const ctx = contextOf(req);
@@ -5296,6 +5346,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const targetMeta = driver.meta(targetId);
     const targetLive = targetMeta ? driver.live(targetId) : undefined;
     const auditorLive = driver.live(id);
+    const staleness = await reviews.checkReviewStaleness(id).catch(() => undefined);
     return json(res, {
       reviewOf: targetId,
       replyDigest: trimmed ? digestReviewReply(trimmed) : undefined,
@@ -5307,6 +5358,15 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       targetTitle: targetMeta?.title || targetMeta?.firstPrompt || 'Original session',
       targetPhase: targetLive?.phase ?? 'exited',
       targetPendingCount: targetLive?.pending.length ?? 0,
+      ...(staleness
+        ? {
+            stale: staleness.stale,
+            ...(staleness.reviewedHeadOid ? { reviewedHeadOid: staleness.reviewedHeadOid } : {}),
+            ...(staleness.currentHeadOid ? { currentHeadOid: staleness.currentHeadOid } : {}),
+            ...(staleness.reviewedDiffDigest ? { reviewedDiffDigest: staleness.reviewedDiffDigest } : {}),
+            ...(staleness.currentDiffDigest ? { currentDiffDigest: staleness.currentDiffDigest } : {}),
+          }
+        : {}),
     });
   }
   // For the composer of a session Superspace drives: its commands (merged with local skills/commands) and folder files.
@@ -5631,7 +5691,7 @@ async function health() {
     serve,
     disk,
     sessions: { driven: ids.length, running: ids.filter((id) => driver.live(id)?.phase !== 'exited').length },
-    // Made by Superspace's sessions and never removed by it: GET /api/worktrees lists them.
+    // Isolated worktrees managed by Superspace: GET /api/worktrees lists them with retention reasons.
     worktrees: driver.worktrees().filter((w) => w.exists).length,
   };
 }

@@ -111,10 +111,20 @@ export class DriveError extends Error {
   status: number;
   /** True ONLY when the driver proved the command failed before writing any bytes to the runner socket. */
   beforeWrite?: boolean;
-  constructor(status: number, message: string, opts?: { beforeWrite?: boolean }) {
+  /** Optional machine-readable error code (e.g. `'review_stale'`). */
+  code?: string;
+  /** Optional structured fields merged into the HTTP JSON error body. */
+  payload?: Record<string, unknown>;
+  constructor(
+    status: number,
+    message: string,
+    opts?: { beforeWrite?: boolean; code?: string; payload?: Record<string, unknown> },
+  ) {
     super(message);
     this.status = status;
     if (opts?.beforeWrite !== undefined) this.beforeWrite = opts.beforeWrite;
+    if (opts?.code !== undefined) this.code = opts.code;
+    if (opts?.payload !== undefined) this.payload = opts.payload;
   }
 }
 

@@ -16,7 +16,7 @@ import type { BranchCommit, BranchDiff, FinishPreview, FinishResult } from '../s
 import { applyDiffTiering, diffTracked, MAX_FILES } from './changes.ts';
 import { CheckpointError, resolveVerifiedRepo, runSeatbeltGit, withWorkspaceLease } from './checkpoints.ts';
 import { detectGitBusyOperation, findRepo, insideTree, isolated, readHead, readSafe, usesReftable, type Repo } from './isolatedGit.ts';
-import { SUPERSPACE_WORKTREES_REL } from './worktrees.ts';
+import { inspectWorktreeIgnoredFiles, SUPERSPACE_WORKTREES_REL } from './worktrees.ts';
 
 const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 const MAX_BRANCH_COMMITS = 50;
@@ -464,10 +464,11 @@ export async function finishPreviewIn(
   }
 
   const mainHead = await readHead(mainRepo);
-  const [mainDirty, mainHasSubmodules, sourceHasSubmodules] = await Promise.all([
+  const [mainDirty, mainHasSubmodules, sourceHasSubmodules, ignoredInfo] = await Promise.all([
     countDirtyEntries(mainRepo),
     hasGitlinks(mainRepo),
     findRepo(diff.root).then((r) => (r ? hasGitlinks(r) : true)),
+    inspectWorktreeIgnoredFiles(diff.root).catch(() => ({ hasIgnoredFiles: false, ignoredCount: 0 })),
   ]);
   const mainClean = !mainDirty.failed && mainDirty.count === 0;
   const sourceClean = diff.uncommittedCount === 0;
@@ -521,6 +522,8 @@ export async function finishPreviewIn(
     commits: diff.commits,
     canRemoveWorktree: Boolean(diff.canRemoveWorktree),
     worktreePath: diff.root,
+    hasIgnoredFiles: ignoredInfo.hasIgnoredFiles,
+    ignoredCount: ignoredInfo.ignoredCount,
   };
 }
 
