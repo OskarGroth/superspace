@@ -1203,8 +1203,8 @@ public enum SettingsSurfaceView {
             if windowCount == 0 {
                 return (min(110, innerW), 28)
             }
-            let h = Float(state.providerQuotas.count) * 20 + Float(windowCount) * 42 + 8
-            return (innerW, min(320, max(56, h)))
+            let h = Float(state.providerQuotas.count) * 20 + Float(windowCount) * 42 + 34
+            return (innerW, min(344, max(82, h)))
         case .hostDesktopPermissions:
             return (min(156, innerW), 28)
         case .hostPrivacy:
@@ -2137,10 +2137,27 @@ public enum SettingsSurfaceView {
                 appendHit(refRect, .refreshProfilesAndQuota, clipBounds, .button, "Refresh quota usage")
             } else {
                 var qy = cy
+                // Subtle always-available Refresh button in top-right of Usage & pace
+                let refW: Float = 66
+                let refH: Float = 22
+                let refX = cx + cw - refW
+                let refCandidate = CGRect(x: CGFloat(refX), y: CGFloat(qy - 2), width: CGFloat(refW), height: CGFloat(refH))
+                let refRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Refresh",
+                    x: refX, y: qy - 2, w: refW, h: refH,
+                    tone: .subtle,
+                    hovered: isHovered(refCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                appendHit(refRect, .refreshProfilesAndQuota, clipBounds, .button, "Refresh quota usage")
+
                 for (pIdx, q) in state.providerQuotas.enumerated() {
                     if pIdx > 0 { qy += 6 }
+                    let labelMaxW = (pIdx == 0) ? max(60, cw - refW - 8) : cw
                     ctx.drawLine(
-                        atlas.truncateSingleLine(text: q.displayLabel, role: .semibold, sizePt: 11.4, maxWidthPt: CGFloat(cw)),
+                        atlas.truncateSingleLine(text: q.displayLabel, role: .semibold, sizePt: 11.4, maxWidthPt: CGFloat(labelMaxW)),
                         x: cx, y: qy,
                         role: .semibold, sizePt: 11.4,
                         color: pal.textPrimary, opacity: alpha * 0.94,

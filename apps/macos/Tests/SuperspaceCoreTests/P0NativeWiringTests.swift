@@ -354,6 +354,19 @@ final class P0NativeWiringTests: XCTestCase {
         let dismissHit = try XCTUnwrap(ctx.hitRegions.first { $0.action == .setReviewFindingState(findingId: "f-p0", state: "dismissed") })
         XCTAssertGreaterThanOrEqual(dismissHit.rectPt.height, 44.0, "iPhone dismiss button hit target must be >= 44pt tall")
 
+        let expandHit = try XCTUnwrap(ctx.hitRegions.first { $0.action == .toggleReviewFindingExpanded("f-p0") })
+        XCTAssertFalse(checkboxHit.rectPt.intersects(expandHit.rectPt), "iPhone checkbox hit rect must NEVER overlap row expand hit rect")
+        XCTAssertGreaterThanOrEqual(expandHit.rectPt.minX, checkboxHit.rectPt.maxX, "Row expand hit must start strictly right of checkbox hit")
+        XCTAssertGreaterThanOrEqual(checkboxHit.rectPt.width, 44.0, "iPhone checkbox hit target must be >= 44pt wide")
+
+        let dismissedToggleHit = try XCTUnwrap(ctx.hitRegions.first { $0.action == .toggleReviewShowDismissed })
+        XCTAssertGreaterThanOrEqual(dismissedToggleHit.rectPt.height, 44.0, "iPhone dismissed toggle hit target must be >= 44pt tall")
+
+        for headerAction in [HitAction.toggleReviewSelectAll, .refreshReviewForwardInfo, .closeReviewForwardPanel] {
+            let hHit = try XCTUnwrap(ctx.hitRegions.first { $0.action == headerAction })
+            XCTAssertGreaterThanOrEqual(hHit.rectPt.height, 44.0, "iPhone checklist header hit \(headerAction) must be >= 44pt tall")
+        }
+
         // After opting in to `Send anyway`, CTA becomes enabled
         controller.handle(action: .toggleReviewAllowStale)
         XCTAssertTrue(state.reviewForwardAllowStale)
@@ -621,7 +634,272 @@ final class P0NativeWiringTests: XCTestCase {
         }, "Sandbox held-domain decisions must never expose Always allow")
     }
 
-    // MARK: - 5. Env-Gated Headless Retina Visual Capture (Dark Obsidian & Light Opal)
+    // MARK: - 5. Codex Astra Review Regressions (P1 #1–#4 & P2 #5–#9)
+
+    func testCodexProfilesArrayDecodeAndImmediateMergePreservesClaudeProfiles() {
+        let payload: [String: Any] = [
+            "profiles": [
+                ["name": "main", "ready": true],
+                ["name": "work", "ready": true]
+            ],
+            "codexProfiles": [
+                ["name": "main", "ready": true],
+                ["name": "team", "ready": false, "login": "codex login"]
+            ]
+        ]
+        let decoded = SuperspaceClient.decodeProfiles(fromStartOptions: payload)
+        XCTAssertEqual(decoded.filter { $0.normalizedBackend == "claude" }.map(\.name), ["main", "work"])
+        XCTAssertEqual(decoded.filter { $0.normalizedBackend == "codex" }.map(\.name), ["main", "team"])
+
+        let state = WorkspaceState(hostURL: testHostURL, demoMode: false)
+        state.startOptions = StartOptionsModel(folders: ["/tmp/repo"], backends: [], profiles: decoded)
+        state.newSessionSheet.isOpen = true
+        state.newSessionSheet.syncHostReadiness(backends: [], profiles: decoded)
+
+        // Immediately merge a newly created Codex profile without disturbing Claude profiles
+        state.mergeProfiles([
+            ProfileOptionModel(name: "main", backend: "codex", ready: true),
+            ProfileOptionModel(name: "team", backend: "codex", ready: false, login: "codex login"),
+            ProfileOptionModel(name: "staging", backend: "codex", ready: false, login: "codex login")
+        ], forBackend: "codex")
+
+        XCTAssertEqual(state.startOptions.profiles.filter { $0.normalizedBackend == "claude" }.map(\.name), ["main", "work"])
+        XCTAssertEqual(state.startOptions.profiles.filter { $0.normalizedBackend == "codex" }.map(\.name), ["main", "team", "staging"])
+        XCTAssertTrue(state.newSessionSheet.profiles.contains(where: { $0.normalizedBackend == "codex" && $0.name == "staging" }))
+    }
+
+    func testSettingsNewProfileNameFocusAllowedInSettingsScope() {
+        XCTAssertTrue(KeyboardFocusNavigator.isSecondaryFieldAllowed(.settingsNewProfileName, in: .settings))
+        XCTAssertTrue(KeyboardFocusNavigator.isSecondaryFieldAllowed(.settingsSearch, in: .settings))
+        XCTAssertFalse(KeyboardFocusNavigator.isSecondaryFieldAllowed(.settingsNewProfileName, in: .main))
+
+        let state = WorkspaceState(hostURL: testHostURL, demoMode: false)
+        state.companionSlots = [.settings]
+        state.selectedSettingsCategory = .host
+        let controller = WorkspaceController(state: state)
+
+        controller.focusSecondaryTextField(.settingsNewProfileName)
+        XCTAssertTrue(state.settingsNewProfileFocused)
+        XCTAssertFalse(state.settingsSearchFocused)
+
+        controller.handle(action: .settingsSurfaceAction(.selectSettingsCategory(.general)))
+        XCTAssertFalse(state.settingsNewProfileFocused, "Switching settings category must blur inline profile name field")
+    }
+
+    func testReviewForwardChecklistScrollingClampsAndIgnoresOutsidePoints() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+        let state = WorkspaceState(hostURL: testHostURL, demoMode: false)
+        let auditor = makeSession(id: "aud-scroll", title: "Audit", backend: "codex", reviewOf: "bld-scroll")
+        state.sessions = [auditor]
+        state.activeSessionId = auditor.id
+        state.livePhase = "idle"
+        state.entries = [
+            ChatEntry(id: "a1", kind: "assistant", text: "Done", toolName: nil, isError: false, toolUseId: nil, imageKeys: [], ts: nil)
+        ]
+        let manyFindings = (1...8).map { i in
+            ReviewFindingModel(
+                id: "f-\(i)",
+                reviewId: "rev-s",
+                title: "Finding #\(i) covering edge-case validation",
+                body: "Body \(i)",
+                priority: i % 4,
+                anchor: ReviewFindingAnchorModel(path: "server/file\(i).ts", startLine: i * 10, endLine: i * 10 + 4),
+                raisedBy: ["codex"],
+                state: "open"
+            )
+        }
+        state.reviewForwardOpen = true
+        state.applyReviewForwardInfo(ReviewForwardInfoModel(
+            sessionId: auditor.id,
+            reviewOf: "bld-scroll",
+            targetTitle: "Builder",
+            findings: manyFindings
+        ))
+
+        let atlas = CoreTextAtlas(device: device)
+        let sel = NativeTextSelectionController()
+        let ctx = RenderContext(atlas: atlas, selection: sel)
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        _ = ChatView.render(
+            ctx: ctx,
+            state: state,
+            virtualizer: ChatVirtualizer(),
+            chatRect: CGRect(x: 0, y: 0, width: 640, height: 520),
+            windowW: 640,
+            windowH: 520,
+            topInset: 0,
+            bottomInset: 0,
+            composerH: 52,
+            expClamped: 0,
+            splitChatAlpha: 1.0,
+            isCompactPhone: false
+        )
+
+        XCTAssertFalse(state.reviewForwardChecklistRect.isEmpty, "Checklist viewport rect must be recorded during render")
+        XCTAssertGreaterThan(state.reviewForwardMaxScrollY, 10, "8 findings in 520pt viewport must overflow and be scrollable")
+
+        let insidePt = CGPoint(x: state.reviewForwardChecklistRect.midX, y: state.reviewForwardChecklistRect.midY)
+        let outsidePt = CGPoint(x: 10, y: 60)
+
+        XCTAssertFalse(state.scrollReviewForwardChecklist(deltaY: 40, at: outsidePt), "Scroll outside checklist must fall through to chat")
+        XCTAssertEqual(state.reviewForwardScrollY, 0)
+
+        XCTAssertTrue(state.scrollReviewForwardChecklist(deltaY: 45, at: insidePt), "Scroll inside checklist must be consumed")
+        XCTAssertEqual(state.reviewForwardScrollY, min(45, state.reviewForwardMaxScrollY), accuracy: 0.01)
+
+        // Clamping at bottom and top
+        XCTAssertTrue(state.scrollReviewForwardChecklist(deltaY: 99_999, at: insidePt))
+        XCTAssertEqual(state.reviewForwardScrollY, state.reviewForwardMaxScrollY, accuracy: 0.01)
+        XCTAssertTrue(state.scrollReviewForwardChecklist(deltaY: -99_999, at: insidePt))
+        XCTAssertEqual(state.reviewForwardScrollY, 0, accuracy: 0.01)
+    }
+
+    func testMissingProfileNeverSilentlyFallsBackToMainAndBlocksSubmission() {
+        let initialProfiles = [
+            ProfileOptionModel(name: "main", backend: "codex", ready: true),
+            ProfileOptionModel(name: "team", backend: "codex", ready: true)
+        ]
+        var sheet = NewSessionSheetState(isOpen: true, folders: ["/tmp/repo"], selectedBackendIndex: 1, profiles: initialProfiles)
+        sheet.syncHostReadiness(backends: [BackendOptionModel(id: "codex", ready: true, reason: nil)], profiles: initialProfiles)
+        XCTAssertTrue(sheet.selectProfile(named: "team"))
+        sheet.promptText = "Ship release"
+
+        // "team" disappears on background refresh
+        sheet.syncHostReadiness(
+            backends: [BackendOptionModel(id: "codex", ready: true, reason: nil)],
+            profiles: [ProfileOptionModel(name: "main", backend: "codex", ready: true)]
+        )
+
+        XCTAssertEqual(sheet.missingSelectedProfileName, "team")
+        XCTAssertEqual(sheet.selectedProfileIndex, -1, "Must NEVER silently reset missing profile to index 0 (Main)")
+        XCTAssertNil(sheet.selectedProfile, "selectedProfile must be nil while missing-profile warning is active")
+        XCTAssertNil(sheet.selectedProfileName, "selectedProfileName must be nil while missing-profile warning is active")
+        XCTAssertNotNil(sheet.validateForSubmission(), "Shared macOS & iPhone submission validation MUST block missing profile")
+        XCTAssertFalse(sheet.canSubmit)
+    }
+
+    func testProseForwardOperationKeyAndStaleRefreshDismissRaceGuard() {
+        let info = ReviewForwardInfoModel(
+            sessionId: "aud-1",
+            reviewOf: "bld-1",
+            replyDigest: "sha256:xyz",
+            replyPreview: "Looks good with 1 caveat",
+            findings: [
+                ReviewFindingModel(id: "f-dismiss", reviewId: "r1", title: "Nitpick", body: "Detail", priority: 3, state: "open")
+            ],
+            stale: true,
+            staleReason: "workspace_changed",
+            currentHeadOid: "head-9",
+            currentDiffDigest: "diff-9"
+        )
+
+        let freshKey = SuperspaceClient.forwardReviewOperationKey(
+            sessionId: "aud-1",
+            targetId: "bld-1",
+            replyDigest: "sha256:xyz",
+            info: info,
+            allowStale: false
+        )
+        let staleKey = SuperspaceClient.forwardReviewOperationKey(
+            sessionId: "aud-1",
+            targetId: "bld-1",
+            replyDigest: "sha256:xyz",
+            info: info,
+            allowStale: true
+        )
+        XCTAssertEqual(freshKey, "aud-1:bld-1:sha256:xyz:fresh")
+        XCTAssertEqual(staleKey, "aud-1:bld-1:sha256:xyz:stale:diff-9:head-9")
+
+        // Overlapping review-info refresh started BEFORE a local dismiss MUST be discarded and never resurrect the finding
+        let state = WorkspaceState(hostURL: testHostURL, demoMode: false)
+        let auditor = makeSession(id: "aud-1", title: "Audit", backend: "claude", reviewOf: "bld-1")
+        state.sessions = [auditor]
+        state.activeSessionId = auditor.id
+        state.applyReviewForwardInfo(info)
+
+        let staleFetchSeq = state.bumpReviewInfoFetchSeq()
+        let controller = WorkspaceController(state: state)
+        controller.handle(action: .setReviewFindingState(findingId: "f-dismiss", state: "dismissed"))
+        XCTAssertEqual(state.reviewForwardInfo?.findings.first?.state, "dismissed")
+
+        // Stale in-flight refresh arrives carrying the old `state == "open"` finding
+        let applied = state.applyReviewForwardInfo(info, ifMatchingSeq: staleFetchSeq)
+        XCTAssertFalse(applied, "Stale overlapping review-info response MUST be discarded")
+        XCTAssertEqual(state.reviewForwardInfo?.findings.first?.state, "dismissed", "Dismissed finding must NOT be resurrected")
+    }
+
+    func testSettingsUsageKeepsRefreshButtonVisibleAndLightOpalWCAGAAContrast() throws {
+        // 1. Verify Settings -> Safety & Host -> Usage & pace keeps Refresh hit region even when quotas are loaded
+        if let device = MTLCreateSystemDefaultDevice() {
+            let state = WorkspaceState(hostURL: testHostURL, demoMode: false)
+            state.companionSlots = [.settings]
+            state.selectedSettingsCategory = .host
+            state.providerQuotas = [
+                ProviderQuotaModel(
+                    backend: "claude",
+                    status: "ok",
+                    remainingPercent: 64,
+                    windows: [
+                        QuotaWindowModel(
+                            label: "7d",
+                            remainingPercent: 64,
+                            tone: "green",
+                            pace: UsagePaceModel(elapsedFraction: 0.50, projectedPercent: 72, paceLabel: "On pace for ~72% at reset"),
+                            status: "ok"
+                        )
+                    ]
+                )
+            ]
+            let atlas = CoreTextAtlas(device: device)
+            let sel = NativeTextSelectionController()
+            let ctx = RenderContext(atlas: atlas, selection: sel)
+            ctx.beginFrame(scale: 2.0, light: 1.0)
+            let out = SettingsSurfaceView.render(
+                ctx: ctx,
+                state: state,
+                backdrop: BackdropConfig(),
+                slotRect: CGRect(x: 0, y: 0, width: 960, height: 860),
+                scrollY: 0,
+                alpha: 1.0,
+                osrRunning: false,
+                osrStatusNote: ""
+            )
+            XCTAssertTrue(
+                out.hitRegions.contains(where: { $0.action == .refreshProfilesAndQuota }),
+                "Usage & pace must keep a subtle Refresh action visible even when quotas are already loaded"
+            )
+        }
+
+        // 2. Verify exact WCAG AA >= 4.5:1 contrast ratio on Light Opal card surface (#EAECEF)
+        func srgbToLinear(_ c: Double) -> Double {
+            c <= 0.03928 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+        }
+        func luminance(_ col: SIMD4<Float>) -> Double {
+            0.2126 * srgbToLinear(Double(col.x))
+                + 0.7152 * srgbToLinear(Double(col.y))
+                + 0.0722 * srgbToLinear(Double(col.z))
+        }
+        func contrastRatio(_ fg: SIMD4<Float>, on bg: SIMD4<Float>) -> Double {
+            let l1 = max(luminance(fg), luminance(bg))
+            let l2 = min(luminance(fg), luminance(bg))
+            return (l1 + 0.05) / (l2 + 0.05)
+        }
+        let lightCardBg = SIMD4<Float>(0.918, 0.925, 0.937, 1.0) // Light Opal tonal card (~#EAECEF)
+        for tone in ["green", "orange", "red"] {
+            let col = UIPrimitives.quotaSemanticColor(tone: tone, light: 1.0)
+            XCTAssertGreaterThanOrEqual(
+                contrastRatio(col, on: lightCardBg),
+                4.5,
+                "Light Opal quota tone '\(tone)' must meet WCAG AA >= 4.5:1"
+            )
+        }
+        let mutedLightInk = SIMD4<Float>(0.30, 0.31, 0.35, 1.0)
+        XCTAssertGreaterThanOrEqual(contrastRatio(mutedLightInk, on: lightCardBg), 4.5, "Light Opal muted metadata/pace ink must meet WCAG AA >= 4.5:1")
+        let staleLightInk = SIMD4<Float>(0.48, 0.23, 0.01, 1.0)
+        XCTAssertGreaterThanOrEqual(contrastRatio(staleLightInk, on: lightCardBg), 4.5, "Light Opal stale warning ink must meet WCAG AA >= 4.5:1")
+    }
+
+    // MARK: - 6. Env-Gated Headless Retina Visual Capture (Dark Obsidian & Light Opal)
 
     func testCaptureP0NativeWiringRetinaScreenshots() throws {
         guard let outDir = ProcessInfo.processInfo.environment["SUPERSPACE_P0_WIRE_SCREENS_DIR"],

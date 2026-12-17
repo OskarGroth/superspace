@@ -2477,6 +2477,22 @@ public final class SuperspaceClient: @unchecked Sendable {
             let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             if (200..<300).contains(status) {
                 let backendLabel = normalizedBackend == "codex" ? "Codex" : "Claude"
+                var mergedList: [ProfileOptionModel] = []
+                if let rawProfiles = obj?["profiles"] as? [[String: Any]], !rawProfiles.isEmpty {
+                    mergedList = Self.decodeProfiles(fromStartOptions: [
+                        (normalizedBackend == "codex") ? "codexProfiles" : "profiles": rawProfiles
+                    ])
+                } else if let rawSingle = obj?["profile"] as? [String: Any] {
+                    mergedList = Self.decodeProfiles(fromStartOptions: [
+                        (normalizedBackend == "codex") ? "codexProfiles" : "profiles": [rawSingle]
+                    ])
+                }
+                if !mergedList.isEmpty {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.currentHostSwitchGen == pinnedHostGen, let s = self.state else { return }
+                        s.mergeProfiles(mergedList, forBackend: normalizedBackend)
+                    }
+                }
                 setStatusNote("Created \(backendLabel) profile '\(trimmed)'", expectedHostGen: pinnedHostGen)
                 fetchStartOptions()
                 fetchQuota()

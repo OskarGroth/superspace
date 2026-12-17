@@ -1229,6 +1229,8 @@ public final class WorkspaceController {
         }
         hostDelegate?.syncOSRLifecycle()
         hostDelegate?.syncTerminalLifecycle()
+        client?.fetchQuota()
+        client?.fetchStartOptions()
         state.markDirty()
     }
 
@@ -3388,6 +3390,7 @@ public final class WorkspaceController {
             guard !state.reviewForwardSending,
                   state.reviewForwardUpdatingFindingId == nil,
                   let active = state.activeSession else { return }
+            _ = state.bumpReviewInfoFetchSeq()
             if newState == "dismissed" {
                 state.reviewForwardSelectedFindingIds.remove(findingId)
             }
@@ -3437,6 +3440,7 @@ public final class WorkspaceController {
                 return
             }
             if let client {
+                _ = state.bumpReviewInfoFetchSeq()
                 let staleKey = effectiveAllowStale
                     ? "stale:\(info.currentDiffDigest ?? ""):\(info.currentHeadOid ?? "")"
                     : "fresh"
@@ -3497,10 +3501,14 @@ public final class WorkspaceController {
                 return
             }
             if let client {
-                let staleKey = effectiveAllowStale
-                    ? "stale:\(info.currentDiffDigest ?? ""):\(info.currentHeadOid ?? "")"
-                    : "fresh"
-                let opKey = "\(expectedSessionId):\(expectedTargetId):\(expectedDigest):\(staleKey)"
+                _ = state.bumpReviewInfoFetchSeq()
+                let opKey = SuperspaceClient.forwardReviewOperationKey(
+                    sessionId: expectedSessionId,
+                    targetId: expectedTargetId,
+                    replyDigest: expectedDigest,
+                    info: info,
+                    allowStale: effectiveAllowStale
+                )
                 let stableClientId: String = {
                     if let existing = state.reviewForwardClientIdByOpKey[opKey], !existing.isEmpty {
                         return existing
@@ -5108,8 +5116,13 @@ public final class WorkspaceController {
             state.selectedSettingsCategory = category
             state.settingsSearchQuery = ""
             state.settingsSearchFocused = false
+            state.settingsNewProfileFocused = false
             state.settingsScrollSpring.snap(to: 0)
             state.settingsScrollY = 0
+            if category == .host {
+                client?.fetchQuota()
+                client?.fetchStartOptions()
+            }
             state.markDirty()
 
         case .focusSettingsSearch:
@@ -5434,6 +5447,9 @@ public final class WorkspaceController {
             handle(action: .toggleTheme)
         case .toggleHud:
             state.showHud.toggle()
+            if state.showHud {
+                client?.fetchQuota()
+            }
             state.markDirty()
         case .openSearch:
             selection.searchOpen = true

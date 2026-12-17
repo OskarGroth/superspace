@@ -4091,11 +4091,77 @@ public final class WorkspaceState: @unchecked Sendable {
     public var reviewForwardInitializedSelectionForSession: String? = nil
     public var reviewForwardSentSelectedSummary: (sentCount: Int, omittedCount: Int)? = nil
     public var reviewForwardScrollY: Float = 0
+    public var reviewForwardMaxScrollY: Float = 0
+    public var reviewForwardChecklistRect: CGRect = .zero
+    /// Monotonic sequence bumped on every `review-info` fetch start AND every finding state / fix-selected mutation,
+    /// ensuring an overlapping `review-info` response can never resurrect a finding dismissed mid-flight.
+    public var reviewInfoFetchSeq: UInt64 = 0
+
+    @discardableResult
+    public func bumpReviewInfoFetchSeq() -> UInt64 {
+        reviewInfoFetchSeq &+= 1
+        return reviewInfoFetchSeq
+    }
+
+    /// Routes scroll-wheel or touch pan deltas inside the rendered review-findings checklist viewport
+    /// to `reviewForwardScrollY`, returning `true` when consumed so background chat does not scroll.
+    @discardableResult
+    public func scrollReviewForwardChecklist(deltaY: Float, at pt: CGPoint) -> Bool {
+        guard reviewForwardOpen,
+              reviewForwardMaxScrollY > 0.5,
+              !reviewForwardChecklistRect.isEmpty,
+              reviewForwardChecklistRect.contains(pt) else {
+            return false
+        }
+        let next = max(0, min(reviewForwardMaxScrollY, reviewForwardScrollY + deltaY))
+        if abs(next - reviewForwardScrollY) > 0.01 {
+            reviewForwardScrollY = next
+            markDirty()
+        }
+        return true
+    }
+
+    /// Merges newly created or refreshed profiles for `backend` (`"claude"` | `"codex"`) into
+    /// `startOptions.profiles` without disturbing the other backend's profiles, syncing `newSessionSheet` if open.
+    public func mergeProfiles(_ incoming: [ProfileOptionModel], forBackend backend: String) {
+        let normBackend = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ProfileOptionModel.backendSupportsNamedProfiles(normBackend), !incoming.isEmpty else { return }
+        var preserved = startOptions.profiles.filter { $0.normalizedBackend != normBackend }
+        var seen: Set<String> = Set(preserved.map(\.id))
+        for p in incoming {
+            let normalized = ProfileOptionModel(
+                name: p.name,
+                backend: p.normalizedBackend == normBackend ? normBackend : p.normalizedBackend,
+                ready: p.ready,
+                reason: p.reason,
+                login: p.login
+            )
+            if !seen.contains(normalized.id) {
+                seen.insert(normalized.id)
+                preserved.append(normalized)
+            }
+        }
+        startOptions = StartOptionsModel(
+            folders: startOptions.folders,
+            backends: startOptions.backends,
+            profiles: preserved
+        )
+        if newSessionSheet.isOpen {
+            newSessionSheet.syncHostReadiness(backends: startOptions.backends, profiles: preserved)
+        }
+        markDirty()
+    }
 
     /// Applies an authoritative `ReviewForwardInfoModel` snapshot, automatically reconciling revision-bound
     /// stale consent (`reviewForwardAllowStale` resets to `false` on any change to `stale` / `currentDiffDigest` / `currentHeadOid`)
     /// and syncing default finding selections for the session.
-    public func applyReviewForwardInfo(_ nextInfo: ReviewForwardInfoModel) {
+    /// When `expectedSeq` is supplied, stale overlapping responses whose sequence no longer matches `reviewInfoFetchSeq`
+    /// are discarded cleanly so a dismissed or fixed finding is never resurrected.
+    @discardableResult
+    public func applyReviewForwardInfo(_ nextInfo: ReviewForwardInfoModel, ifMatchingSeq expectedSeq: UInt64? = nil) -> Bool {
+        if let expectedSeq, expectedSeq != reviewInfoFetchSeq {
+            return false
+        }
         let prevInfo = reviewForwardInfo
         reviewForwardAllowStale = ReviewForwardInfoModel.reconcileStaleConsent(
             prev: prevInfo,
@@ -4116,6 +4182,7 @@ public final class WorkspaceState: @unchecked Sendable {
             let validIds = Set(findings.filter { $0.state != "dismissed" }.map(\.id))
             reviewForwardSelectedFindingIds = reviewForwardSelectedFindingIds.intersection(validIds)
         }
+        return true
     }
 
     public func resetReviewForwardPanelState() {
@@ -4134,6 +4201,8 @@ public final class WorkspaceState: @unchecked Sendable {
         reviewForwardInitializedSelectionForSession = nil
         reviewForwardSentSelectedSummary = nil
         reviewForwardScrollY = 0
+        reviewForwardMaxScrollY = 0
+        reviewForwardChecklistRect = .zero
     }
     public var flowScrollY: Double = 0
     public var flowMaxScrollY: Double = 0

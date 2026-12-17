@@ -1974,6 +1974,21 @@ public extension SuperspaceClient {
 
     // MARK: - Native Two-Step Forward Review & 1-Click Cross-Model Council
 
+    /// Canonical operation key for prose `forward-review` idempotency caching and post-success eviction.
+    static func forwardReviewOperationKey(
+        sessionId: String,
+        targetId: String,
+        replyDigest: String,
+        info: ReviewForwardInfoModel,
+        allowStale: Bool
+    ) -> String {
+        let effectiveAllowStale = info.effectiveAllowStale(allowStale)
+        let staleKey = effectiveAllowStale
+            ? "stale:\(info.currentDiffDigest ?? ""):\(info.currentHeadOid ?? "")"
+            : "fresh"
+        return "\(sessionId):\(targetId):\(replyDigest):\(staleKey)"
+    }
+
     /// Generates a unique per-submission idempotency client id for `POST /api/sessions/:id/forward-review`
     /// matching server `clientIdOf` (`/^[\w-]{8,64}$/`).
     static func makeForwardReviewClientId() -> String {
@@ -2099,6 +2114,9 @@ public extension SuperspaceClient {
         let ctx = capturedContext
         let hostGen = capturedHostGen
         let myGen: UInt64 = capturedGen ?? beginReviewForwardInfoFetch()
+        let mySeq: UInt64 = await MainActor.run { [weak self] in
+            self?.state?.bumpReviewInfoFetchSeq() ?? 0
+        }
         let isStillCurrent: () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.currentHostSwitchGen == hostGen &&
@@ -2148,8 +2166,9 @@ public extension SuperspaceClient {
                         s.markDirty()
                         return
                     }
-                    s.applyReviewForwardInfo(decoded)
-                    s.markDirty()
+                    if s.applyReviewForwardInfo(decoded, ifMatchingSeq: mySeq) {
+                        s.markDirty()
+                    }
                 }
                 return decoded
             }
@@ -2240,7 +2259,13 @@ public extension SuperspaceClient {
             return false
         }
 
-        let opKey = "\(sessionId):\(info.reviewOf):\(digest)"
+        let opKey = Self.forwardReviewOperationKey(
+            sessionId: sessionId,
+            targetId: info.reviewOf,
+            replyDigest: digest,
+            info: info,
+            allowStale: effectiveAllowStale
+        )
         DispatchQueue.main.async { [weak self] in
             guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
             s.reviewForwardSending = true
@@ -2382,8 +2407,11 @@ public extension SuperspaceClient {
             ? "stale:\(info.currentDiffDigest ?? ""):\(info.currentHeadOid ?? "")"
             : "fresh"
         let opKey = "fix:\(sessionId):\(info.reviewOf):\(findingIds.sorted().joined(separator: ",")):\(staleKey)"
+        // Invalidate any in-flight `review-info` refresh started before this mutation so it can't overwrite `sent` states.
+        _ = beginReviewForwardInfoFetch()
         DispatchQueue.main.async { [weak self] in
             guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+            _ = s.bumpReviewInfoFetchSeq()
             s.reviewForwardSending = true
             s.reviewForwardError = nil
             s.markDirty()
@@ -2511,8 +2539,11 @@ public extension SuperspaceClient {
             return nil
         }
 
+        // Invalidate any in-flight `review-info` refresh started before this finding mutation so it can never resurrect a dismissed finding.
+        _ = beginReviewForwardInfoFetch()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
+            _ = s.bumpReviewInfoFetchSeq()
             s.reviewForwardUpdatingFindingId = findingId
             s.reviewForwardError = nil
             if cleanState == "dismissed" {

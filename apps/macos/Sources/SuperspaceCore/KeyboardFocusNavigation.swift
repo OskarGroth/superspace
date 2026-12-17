@@ -819,7 +819,7 @@ public enum KeyboardFocusNavigator {
         case .orbQuickMenu, .voiceMode:
             return false
         case .settings:
-            return id == .settingsSearch
+            return id == .settingsSearch || id == .settingsNewProfileName
         case .documentReview:
             return id == .documentReviewNote
         case .main:

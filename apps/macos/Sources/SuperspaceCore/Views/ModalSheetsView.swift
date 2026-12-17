@@ -150,10 +150,26 @@ public struct NewSessionSheetState {
     }
 
     public var selectedProfile: ProfileOptionModel? {
+        guard missingSelectedProfileName == nil else { return nil }
         let activeProfiles = profilesForSelectedBackend
         guard !activeProfiles.isEmpty else { return nil }
-        let idx = max(0, min(activeProfiles.count - 1, selectedProfileIndex))
+        let rawIdx = selectedProfileIndex
+        guard rawIdx >= 0 else { return nil }
+        let idx = min(activeProfiles.count - 1, rawIdx)
         return activeProfiles[idx]
+    }
+
+    /// Canonical submission validation shared identically by macOS and iOS (including hardware/software Return).
+    /// Returns an actionable error string when submission must be blocked (empty prompt, missing profile, or unready backend/profile).
+    public func validateForSubmission() -> String? {
+        let prompt = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if prompt.isEmpty {
+            return "Enter a prompt to start the session"
+        }
+        if let blocker = selectedReadinessBlocker {
+            return blocker.message
+        }
+        return nil
     }
 
     public var selectedProfileName: String? {
@@ -428,7 +444,8 @@ public struct NewSessionSheetState {
                 missingSelectedProfileNameByBackend.removeValue(forKey: bid)
                 missingProfileNoticeByBackend.removeValue(forKey: bid)
             } else if let intendedName, (hadTypedPrompt || wasAlreadyMissing) {
-                selectedProfileIndexByBackend[bid] = 0
+                // Never silently reset to index 0 (Main) — preserve the missing-profile block cleanly!
+                selectedProfileIndexByBackend[bid] = -1
                 missingSelectedProfileNameByBackend[bid] = intendedName
                 missingProfileNoticeByBackend[bid] = nextList.isEmpty
                     ? "Profile '\(intendedName)' is no longer available — refresh or switch backend to continue"

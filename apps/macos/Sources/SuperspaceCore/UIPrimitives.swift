@@ -1212,25 +1212,25 @@ public enum UIPrimitives {
         return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(size), height: CGFloat(size))
     }
 
-    /// Semantic fill color for a quota progress bar (`"green"` | `"orange"` | `"red"`), WCAG-tuned across Dark Obsidian & Light Opal.
+    /// Semantic fill color for a quota progress bar (`"green"` | `"orange"` | `"red"`), WCAG AA (>= 4.5:1) tuned across Dark Obsidian & Light Opal.
     public static func quotaSemanticColor(tone: String, light: Float) -> SIMD4<Float> {
         switch tone.lowercased() {
         case "red":
             return mixColor(
-                SIMD4<Float>(0.94, 0.36, 0.40, 0.92),
-                SIMD4<Float>(0.76, 0.15, 0.21, 0.92),
+                SIMD4<Float>(0.94, 0.36, 0.40, 0.94),
+                SIMD4<Float>(0.70, 0.10, 0.16, 1.0),
                 light
             )
         case "orange":
             return mixColor(
-                SIMD4<Float>(0.98, 0.66, 0.20, 0.92),
-                SIMD4<Float>(0.76, 0.41, 0.03, 0.92),
+                SIMD4<Float>(0.98, 0.68, 0.24, 0.94),
+                SIMD4<Float>(0.58, 0.27, 0.00, 1.0),
                 light
             )
         default:
             return mixColor(
-                SIMD4<Float>(0.34, 0.80, 0.56, 0.86),
-                SIMD4<Float>(0.11, 0.54, 0.32, 0.90),
+                SIMD4<Float>(0.34, 0.80, 0.56, 0.88),
+                SIMD4<Float>(0.07, 0.45, 0.24, 1.0),
                 light
             )
         }
@@ -1355,15 +1355,20 @@ public enum UIPrimitives {
                 maxWidthPt: CGFloat(width)
             )
             let isAheadWarning = (window.pace?.runsOutAt != nil) || (tone == "red")
+            let mutedPaceInk = mixColor(
+                pal.textMuted,
+                SIMD4<Float>(0.30, 0.31, 0.35, 1.0),
+                light
+            )
             let paceInk: SIMD4<Float> = isAheadWarning
                 ? quotaSemanticColor(tone: tone == "red" ? "red" : "orange", light: light)
-                : pal.textMuted
+                : mutedPaceInk
             ctx.drawLine(
                 fittedPace,
                 x: x, y: barY + barH + 4.5,
                 role: .regular, sizePt: 10.0,
                 color: paceInk,
-                opacity: opacity * (isAheadWarning ? 0.94 : 0.86),
+                opacity: opacity * (isAheadWarning ? 1.0 : mixFloat(0.88, 1.0, light)),
                 clipPx: clipPx
             )
             consumedH += 14.0

@@ -287,6 +287,10 @@ public enum ChatView {
         let dockX = cx + dockPad
         let subtleSurfaceFill = mixColor(SIMD4<Float>(1, 1, 1, 0.052), SIMD4<Float>(0.07, 0.07, 0.08, 0.048), light)
 
+        // Reset review-forward checklist scroll rect each frame unless active structured checklist populates it below
+        state.reviewForwardChecklistRect = .zero
+        state.reviewForwardMaxScrollY = 0
+
         // Native Two-Step Digest-Bound Forward Review Confirmation Bar (only on completed blind review sessions)
         if Self.canOfferReviewForward(state: state),
            let activeSess = state.activeSession,
@@ -405,7 +409,7 @@ public enum ChatView {
                         let suggestionLines: [String]
                         let rowHeight: Float
                     }
-                    let textColW = max(60, innerW - (isCompactPhone ? 76 : 64))
+                    let textColW = max(60, innerW - (isCompactPhone ? 104 : 64))
                     var rowLayouts: [FindingRowLayout] = []
                     rowLayouts.reserveCapacity(visibleFindings.count)
                     var totalRowsH: Float = 0
@@ -456,7 +460,7 @@ public enum ChatView {
                             }
                         }
 
-                        var rh: Float = isCompactPhone ? 46 : 38
+                        var rh: Float = isCompactPhone ? 52 : 38
                         if !metaStr.isEmpty { rh += 14 }
                         if disagree != nil { rh += 14 }
                         if isExp && (!bodyLines.isEmpty || !suggLines.isEmpty) {
@@ -478,11 +482,12 @@ public enum ChatView {
                         totalRowsH += rh
                     }
 
-                    let dismissedToggleH: Float = dismissedFindings.isEmpty ? 0 : (isCompactPhone ? 36 : 22)
-                    let headerRowH: Float = isCompactPhone ? 28 : 22
+                    let dismissedToggleH: Float = dismissedFindings.isEmpty ? 0 : (isCompactPhone ? 44 : 22)
+                    let headerRowH: Float = isCompactPhone ? 44 : 22
                     let maxListH = max(120, min(totalRowsH, (dockCursorY - threadTop) - (padY * 2 + headerRowH + (isStaleReview ? staleBannerH + 8 : 0) + dismissedToggleH + blockedH + errorH + actionRowH + 28)))
                     let listViewportH = min(totalRowsH, max(64, maxListH))
                     let maxListScroll = max(0, totalRowsH - listViewportH)
+                    state.reviewForwardMaxScrollY = maxListScroll
                     state.reviewForwardScrollY = max(0, min(maxListScroll, state.reviewForwardScrollY))
 
                     let cardH = padY + headerRowH + 8
@@ -505,15 +510,17 @@ public enum ChatView {
 
                     // Summary header: "3 findings · 1 P1 · 1 disagreement" + Select all + Refresh + Cancel
                     var hdrRightX = dockX + dockW - padX
+                    let hdrTextY = rowY + (headerRowH - 14.0) * 0.5
                     let cancelLabel = "Cancel"
-                    let cancelW = Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2)) + 10
-                    let cancelRect = CGRect(x: CGFloat(hdrRightX - cancelW), y: CGFloat(rowY - (isCompactPhone ? 8 : 1)), width: CGFloat(cancelW), height: CGFloat(isCompactPhone ? 44 : 22))
+                    let cancelW = max(isCompactPhone ? 44 : 0, Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2)) + 10)
+                    let cancelRect = CGRect(x: CGFloat(hdrRightX - cancelW), y: CGFloat(rowY), width: CGFloat(cancelW), height: CGFloat(headerRowH))
                     ctx.drawLine(
                         cancelLabel,
-                        x: Float(cancelRect.minX) + 5, y: rowY + 3,
+                        x: Float(cancelRect.minX) + (cancelW - Float(atlas.measureWidth(text: cancelLabel, role: .medium, sizePt: 11.2))) * 0.5,
+                        y: hdrTextY,
                         role: .medium, sizePt: 11.2,
-                        color: pal.textMuted,
-                        opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.88),
+                        color: mixColor(pal.textMuted, SIMD4<Float>(0.30, 0.31, 0.35, 1.0), light),
+                        opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : mixFloat(0.88, 1.0, light)),
                         clipPx: cardClipPx
                     )
                     if !state.reviewForwardSending {
@@ -522,15 +529,16 @@ public enum ChatView {
                     hdrRightX -= (cancelW + 4)
 
                     let refreshLabel = "Refresh"
-                    let refreshW = Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2)) + 10
+                    let refreshW = max(isCompactPhone ? 44 : 0, Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2)) + 10)
                     let refreshDisabled = state.reviewForwardLoading || state.reviewForwardSending
-                    let refreshRect = CGRect(x: CGFloat(hdrRightX - refreshW), y: CGFloat(rowY - (isCompactPhone ? 8 : 1)), width: CGFloat(refreshW), height: CGFloat(isCompactPhone ? 44 : 22))
+                    let refreshRect = CGRect(x: CGFloat(hdrRightX - refreshW), y: CGFloat(rowY), width: CGFloat(refreshW), height: CGFloat(headerRowH))
                     ctx.drawLine(
                         refreshLabel,
-                        x: Float(refreshRect.minX) + 5, y: rowY + 3,
+                        x: Float(refreshRect.minX) + (refreshW - Float(atlas.measureWidth(text: refreshLabel, role: .medium, sizePt: 11.2))) * 0.5,
+                        y: hdrTextY,
                         role: .medium, sizePt: 11.2,
-                        color: pal.textMuted,
-                        opacity: splitChatAlpha * (refreshDisabled ? 0.40 : 0.88),
+                        color: mixColor(pal.textMuted, SIMD4<Float>(0.30, 0.31, 0.35, 1.0), light),
+                        opacity: splitChatAlpha * (refreshDisabled ? 0.40 : mixFloat(0.88, 1.0, light)),
                         clipPx: cardClipPx
                     )
                     if !refreshDisabled {
@@ -540,14 +548,15 @@ public enum ChatView {
 
                     if !activeFindings.isEmpty {
                         let selAllLabel = allActiveSelected ? "Clear" : "Select all"
-                        let selAllW = Float(atlas.measureWidth(text: selAllLabel, role: .medium, sizePt: 11.2)) + 10
-                        let selAllRect = CGRect(x: CGFloat(hdrRightX - selAllW), y: CGFloat(rowY - (isCompactPhone ? 8 : 1)), width: CGFloat(selAllW), height: CGFloat(isCompactPhone ? 44 : 22))
+                        let selAllW = max(isCompactPhone ? 44 : 0, Float(atlas.measureWidth(text: selAllLabel, role: .medium, sizePt: 11.2)) + 10)
+                        let selAllRect = CGRect(x: CGFloat(hdrRightX - selAllW), y: CGFloat(rowY), width: CGFloat(selAllW), height: CGFloat(headerRowH))
                         ctx.drawLine(
                             selAllLabel,
-                            x: Float(selAllRect.minX) + 5, y: rowY + 3,
+                            x: Float(selAllRect.minX) + (selAllW - Float(atlas.measureWidth(text: selAllLabel, role: .medium, sizePt: 11.2))) * 0.5,
+                            y: hdrTextY,
                             role: .medium, sizePt: 11.2,
                             color: pal.textSecondary,
-                            opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.92),
+                            opacity: splitChatAlpha * (state.reviewForwardSending ? 0.40 : 0.96),
                             clipPx: cardClipPx
                         )
                         if !state.reviewForwardSending {
@@ -563,7 +572,7 @@ public enum ChatView {
                     )
                     ctx.drawLine(
                         sumStr,
-                        x: dockX + padX, y: rowY + 2,
+                        x: dockX + padX, y: rowY + (headerRowH - 14.8) * 0.5,
                         role: .semibold, sizePt: 12.2,
                         color: pal.textPrimary, opacity: splitChatAlpha,
                         clipPx: cardClipPx
@@ -620,7 +629,9 @@ public enum ChatView {
                     // Borderless finding rows separated by whisper inset hairlines
                     let listTopY = rowY
                     let listClipRect = CGRect(x: CGFloat(dockX + padX), y: CGFloat(listTopY), width: CGFloat(innerW), height: CGFloat(listViewportH)).intersection(cardClipRect)
+                    state.reviewForwardChecklistRect = listClipRect
                     let listClipPx = SIMD4<Float>(Float(listClipRect.minX) * scale, Float(listClipRect.minY) * scale, Float(listClipRect.width) * scale, Float(listClipRect.height) * scale)
+                    let aaMutedInk = mixColor(pal.textMuted, SIMD4<Float>(0.30, 0.31, 0.35, 1.0), light)
                     var fy = listTopY - state.reviewForwardScrollY
                     for (idx, rl) in rowLayouts.enumerated() {
                         let f = rl.finding
@@ -634,8 +645,10 @@ public enum ChatView {
                                 )
                             }
                             let rowOpacity = splitChatAlpha * (rl.isDismissed ? 0.55 : 1.0)
-                            let cbX = dockX + padX
-                            let cbY = fy + (isCompactPhone ? 14 : 10)
+                            let cbHitSz: Float = isCompactPhone ? 44 : 26
+                            let cbHitX = dockX + padX
+                            let cbX = isCompactPhone ? (cbHitX + (cbHitSz - 16) * 0.5) : cbHitX
+                            let cbY = isCompactPhone ? (fy + (cbHitSz - 16) * 0.5) : (fy + 10)
                             UIPrimitives.drawMonochromeCheckbox(
                                 ctx: ctx,
                                 checked: rl.isSelected,
@@ -644,23 +657,20 @@ public enum ChatView {
                                 opacity: rowOpacity,
                                 clipPx: listClipPx
                             )
-                            if !rl.isDismissed && !state.reviewForwardSending && state.reviewForwardUpdatingFindingId == nil {
-                                let cbHitSz: Float = isCompactPhone ? 44 : 26
-                                let cbHitRect = CGRect(
-                                    x: CGFloat(cbX - (isCompactPhone ? 10 : 4)),
-                                    y: CGFloat(cbY - (cbHitSz - 16) * 0.5),
-                                    width: CGFloat(cbHitSz),
-                                    height: CGFloat(cbHitSz)
-                                ).intersection(listClipRect)
-                                if !cbHitRect.isNull {
-                                    appendForwardHit(cbHitRect, action: .toggleReviewFindingSelected(f.id), label: "\(rl.isSelected ? "Deselect" : "Select") \(f.title)")
-                                }
+                            let cbHitRect = CGRect(
+                                x: CGFloat(isCompactPhone ? cbHitX : (cbX - 4)),
+                                y: CGFloat(isCompactPhone ? fy : (cbY - (cbHitSz - 16) * 0.5)),
+                                width: CGFloat(cbHitSz),
+                                height: CGFloat(cbHitSz)
+                            ).intersection(listClipRect)
+                            if !rl.isDismissed && !state.reviewForwardSending && state.reviewForwardUpdatingFindingId == nil && !cbHitRect.isNull {
+                                appendForwardHit(cbHitRect, action: .toggleReviewFindingSelected(f.id), label: "\(rl.isSelected ? "Deselect" : "Select") \(f.title)")
                             }
 
-                            // Crisp borderless P0–P3 tag
+                            // Crisp borderless P0–P3 tag (starts strictly to the right of checkbox hit rect — zero overlap on iPhone!)
                             let pTag = f.priorityTag
                             let pTagW: Float = 26
-                            let pTagX = cbX + 24
+                            let pTagX = isCompactPhone ? (cbHitX + cbHitSz + 4) : (cbX + 24)
                             let pTagY = cbY - 1
                             let (pFill, pInk): (SIMD4<Float>, SIMD4<Float>) = {
                                 switch f.priority {
@@ -751,7 +761,7 @@ public enum ChatView {
                                     fittedMeta,
                                     x: titleX, y: detailY,
                                     role: .mono, sizePt: 10.2,
-                                    color: pal.textMuted, opacity: rowOpacity * 0.86,
+                                    color: aaMutedInk, opacity: rowOpacity * mixFloat(0.86, 1.0, light),
                                     clipPx: listClipPx
                                 )
                                 detailY += 14.0
@@ -766,7 +776,7 @@ public enum ChatView {
                                     fittedDisagree,
                                     x: titleX, y: detailY,
                                     role: .regular, sizePt: 10.4,
-                                    color: staleInk, opacity: rowOpacity * 0.92,
+                                    color: staleInk, opacity: rowOpacity * mixFloat(0.94, 1.0, light),
                                     clipPx: listClipPx
                                 )
                                 detailY += 14.0
@@ -774,7 +784,7 @@ public enum ChatView {
 
                             let expandHit = CGRect(
                                 x: CGFloat(pTagX),
-                                y: CGFloat(fy + 2),
+                                y: CGFloat(fy),
                                 width: CGFloat(max(40, rightBtnX - pTagX - 2)),
                                 height: CGFloat(max(isCompactPhone ? 44 : 32, detailY - fy + 4))
                             ).intersection(listClipRect)
@@ -843,7 +853,7 @@ public enum ChatView {
                             dLabel,
                             x: dockX + padX, y: rowY + (dismissedToggleH - 13) * 0.5,
                             role: .medium, sizePt: 10.8,
-                            color: pal.textMuted, opacity: splitChatAlpha * 0.86,
+                            color: aaMutedInk, opacity: splitChatAlpha * mixFloat(0.88, 1.0, light),
                             clipPx: cardClipPx
                         )
                         appendForwardHit(
@@ -923,7 +933,7 @@ public enum ChatView {
                             fittedFoot,
                             x: dockX + padX, y: rowY + (actionRowH - 13.0) * 0.5,
                             role: .regular, sizePt: 10.5,
-                            color: pal.textMuted, opacity: splitChatAlpha * 0.80,
+                            color: aaMutedInk, opacity: splitChatAlpha * mixFloat(0.82, 1.0, light),
                             clipPx: cardClipPx
                         )
                     }
