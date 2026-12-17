@@ -41,6 +41,7 @@ import {
 } from './simHost.ts';
 import { SANDBOX_PERMISSIONS_POLICY } from '../shared/visualSandbox.ts';
 import { computeChangesDiffDigest, digestReviewReply, ReviewCoordinator } from './review.ts';
+import { countFindingDisagreements } from './reviewFindings.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
 import { BUILTIN_WIDGET_TEMPLATES, WidgetRegistry, buildWidgetProjection } from './widgets.ts';
@@ -3735,6 +3736,21 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     }
     throw new DriveError(404, 'Not found');
   }
+  if (parts[1] === 'reviews' && parts[2] === 'findings' && parts[4] === 'state' && parts.length === 5) {
+    let findingId = '';
+    try {
+      findingId = decodeURIComponent(parts[3] ?? '').trim();
+    } catch {
+      throw new DriveError(400, 'Invalid finding id');
+    }
+    if (!findingId) throw new DriveError(400, 'Missing finding id');
+    const state = body?.state;
+    if (state !== 'open' && state !== 'dismissed' && state !== 'addressed') {
+      throw new DriveError(400, 'Invalid finding state (expected open, dismissed, or addressed)');
+    }
+    const finding = reviews.updateFindingState(findingId, state);
+    return json(res, { ok: true, finding });
+  }
   if (parts[1] === 'artifacts' && parts.length === 4 && parts[3] === 'review') {
     const SAFE_ID = /^[\w:-]{1,64}$/;
     let artifactId = '';
@@ -3952,12 +3968,53 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const expectedReplyDigest = typeof body?.expectedReplyDigest === 'string' ? body.expectedReplyDigest.trim() : '';
     const allowResume = body?.allowResume === true;
     const allowStale = body?.allowStale === true;
+    const expectedCurrentDiffDigest =
+      typeof body?.expectedCurrentDiffDigest === 'string' && body.expectedCurrentDiffDigest.trim()
+        ? body.expectedCurrentDiffDigest.trim()
+        : undefined;
+    const expectedCurrentHeadOid =
+      typeof body?.expectedCurrentHeadOid === 'string' && body.expectedCurrentHeadOid.trim()
+        ? body.expectedCurrentHeadOid.trim()
+        : undefined;
     const result = await reviews.forwardReview({
       auditorId: id,
       expectedTargetId,
       expectedReplyDigest,
       allowResume,
       allowStale,
+      ...(expectedCurrentDiffDigest ? { expectedCurrentDiffDigest } : {}),
+      ...(expectedCurrentHeadOid ? { expectedCurrentHeadOid } : {}),
+      clientId,
+      by,
+    });
+    scheduleList(0);
+    return json(res, result);
+  }
+  if (action === 'review-fix-selected') {
+    const clientId = clientIdOf(body);
+    if (!clientId) throw new DriveError(400, 'Invalid client id');
+    const expectedTargetId = typeof body?.expectedTargetId === 'string' ? body.expectedTargetId.trim() : '';
+    const findingIds = Array.isArray(body?.findingIds)
+      ? body.findingIds.filter((fid: unknown): fid is string => typeof fid === 'string')
+      : [];
+    const allowResume = body?.allowResume === true;
+    const allowStale = body?.allowStale === true;
+    const expectedCurrentDiffDigest =
+      typeof body?.expectedCurrentDiffDigest === 'string' && body.expectedCurrentDiffDigest.trim()
+        ? body.expectedCurrentDiffDigest.trim()
+        : undefined;
+    const expectedCurrentHeadOid =
+      typeof body?.expectedCurrentHeadOid === 'string' && body.expectedCurrentHeadOid.trim()
+        ? body.expectedCurrentHeadOid.trim()
+        : undefined;
+    const result = await reviews.forwardSelectedFindings({
+      auditorId: id,
+      findingIds,
+      expectedTargetId,
+      allowResume,
+      allowStale,
+      ...(expectedCurrentDiffDigest ? { expectedCurrentDiffDigest } : {}),
+      ...(expectedCurrentHeadOid ? { expectedCurrentHeadOid } : {}),
       clientId,
       by,
     });
@@ -5346,7 +5403,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const targetMeta = driver.meta(targetId);
     const targetLive = targetMeta ? driver.live(targetId) : undefined;
     const auditorLive = driver.live(id);
-    const staleness = await reviews.checkReviewStaleness(id).catch(() => undefined);
+    const staleness = await reviews.checkReviewStaleness(id, { includeCouncil: true }).catch(() => undefined);
+    const councilReviewIds = reviews.getCouncilSiblingReviewIds(id);
+    const findings = await reviews.getReviewFindings(id, { includeCouncil: true }).catch(() => []);
+    const disagreementCount = countFindingDisagreements(findings);
     return json(res, {
       reviewOf: targetId,
       replyDigest: trimmed ? digestReviewReply(trimmed) : undefined,
@@ -5358,6 +5418,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       targetTitle: targetMeta?.title || targetMeta?.firstPrompt || 'Original session',
       targetPhase: targetLive?.phase ?? 'exited',
       targetPendingCount: targetLive?.pending.length ?? 0,
+      findings,
+      disagreementCount,
+      ...(councilReviewIds.length > 1 ? { councilReviewIds } : {}),
       ...(staleness
         ? {
             stale: staleness.stale,
