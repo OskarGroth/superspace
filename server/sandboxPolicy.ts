@@ -375,7 +375,7 @@ export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapa
         'macOS refuses nested sandbox-exec with exit code 71. Existing outer acpSeatbeltProfile runs cleanly around agy --sandbox, but strict (deny default) + network lock requires live end-to-end verification before enabling by default.',
       approvalOwnership: 'host_bridged',
       approvalSummary:
-        'Currently wired: session/request_permission RPCs are classified via AcpToolTracker/classifyAcpPermission; safe host tool tiers (and explicit super-mode one-time allow_once executable calls, excluding guarded paths and questions) auto-resolve while escalating, external, or guarded calls wait for human approval.',
+        'Currently wired: session/request_permission RPCs are classified via AcpToolTracker/classifyAcpPermission; guarded-path requests are automatically denied, safe host tool tiers (and explicit super-mode one-time allow_once executable calls, excluding guarded paths and questions) auto-resolve, and remaining escalating or external calls wait for human approval.',
       providerApiExclusions: ['googleapis.com', '*.googleapis.com', 'accounts.google.com', 'oauth2.googleapis.com'],
       currentlyEnforcedStrictSeatbelt: false,
       currentlyWiredToEgressProxy: false,

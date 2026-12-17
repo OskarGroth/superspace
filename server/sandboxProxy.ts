@@ -554,6 +554,7 @@ interface InternalSession {
   maxHeldRequests: number;
   holdTimeoutMs: number;
   activeSockets: Set<Socket>;
+  requestSocketRefs: Map<Socket, { count: number; onClose: () => void }>;
 }
 
 interface HeldWaiter {
@@ -739,6 +740,7 @@ export class SandboxProxy {
     }
     const existing = this.sessions.get(policy.sessionId);
     const activeSockets = existing?.activeSockets ?? new Set<Socket>();
+    const requestSocketRefs = existing?.requestSocketRefs ?? new Map<Socket, { count: number; onClose: () => void }>();
     this.sessions.set(policy.sessionId, {
       sessionId: policy.sessionId,
       token: policy.token,
@@ -750,6 +752,7 @@ export class SandboxProxy {
       maxHeldRequests: policy.maxHeldRequests ?? this.defaultMaxHeldPerSession,
       holdTimeoutMs: policy.holdTimeoutMs ?? this.defaultHoldTimeoutMs,
       activeSockets,
+      requestSocketRefs,
     });
   }
 
@@ -777,6 +780,10 @@ export class SandboxProxy {
       }
     }
     if (opts?.closeActiveConnections !== false) {
+      for (const [sock, ref] of Array.from(sess.requestSocketRefs.entries())) {
+        sock.off('close', ref.onClose);
+      }
+      sess.requestSocketRefs.clear();
       for (const sock of Array.from(sess.activeSockets)) {
         sock.destroy();
       }
@@ -1125,22 +1132,37 @@ export class SandboxProxy {
   }
 
   /**
-   * Tracks a keep-alive HTTP socket for the lifetime of a single request, detaching its
-   * per-request `close` listener on cleanup so sequential keep-alive requests never leak listeners.
+   * Refcounted per-request tracking for keep-alive / pipelined HTTP sockets: keeps the socket
+   * associated with `session.activeSockets` until ALL concurrent pipelined requests complete,
+   * while attaching at most one `close` listener per `(session, socket)` and removing it once
+   * the refcount drops to 0.
    */
   private trackRequestSocket(socket: Socket, session: InternalSession): () => void {
-    const alreadyTracked = session.activeSockets.has(socket);
-    if (!alreadyTracked) session.activeSockets.add(socket);
-    const onClose = () => {
-      session.activeSockets.delete(socket);
-    };
-    socket.once('close', onClose);
+    let ref = session.requestSocketRefs.get(socket);
+    if (!ref) {
+      const onClose = () => {
+        session.requestSocketRefs.delete(socket);
+        session.activeSockets.delete(socket);
+      };
+      ref = { count: 0, onClose };
+      session.requestSocketRefs.set(socket, ref);
+      session.activeSockets.add(socket);
+      socket.once('close', onClose);
+    }
+    ref.count += 1;
+
     let cleaned = false;
     return () => {
       if (cleaned) return;
       cleaned = true;
-      socket.off('close', onClose);
-      if (!alreadyTracked) session.activeSockets.delete(socket);
+      const cur = session.requestSocketRefs.get(socket);
+      if (!cur) return;
+      cur.count -= 1;
+      if (cur.count <= 0) {
+        session.requestSocketRefs.delete(socket);
+        socket.off('close', cur.onClose);
+        session.activeSockets.delete(socket);
+      }
     };
   }
 

@@ -993,6 +993,91 @@ describe('SandboxProxy single-port HTTP CONNECT, plain HTTP, SOCKS5, SSRF, and h
     assert.equal(maxListenersSeen, baselineListeners, 'close listener count must not grow across sequential keep-alive requests');
     assert.ok(maxListenersSeen <= 4, `expected bounded close listeners (got ${maxListenersSeen})`);
   });
+
+  it('retains session socket tracking across pipelined requests so unregisterSession aborts an in-flight second request', async () => {
+    let secondRes: http.ServerResponse | undefined;
+    let resolveSecondArrived!: () => void;
+    const secondArrived = new Promise<void>((resolve) => {
+      resolveSecondArrived = resolve;
+    });
+
+    const targetServer = http.createServer((req, res) => {
+      if (req.url === '/first') {
+        res.writeHead(200, { 'Content-Length': '5', Connection: 'keep-alive' });
+        res.end('FIRST');
+      } else {
+        secondRes = res;
+        res.writeHead(200, { 'Content-Length': '12', Connection: 'keep-alive' });
+        res.write('PART1');
+        resolveSecondArrived();
+      }
+    });
+    await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', resolve));
+    const targetPort = (targetServer.address() as net.AddressInfo).port;
+    cleanups.push(async () => {
+      secondRes?.destroy();
+      await new Promise<void>((r) => targetServer.close(() => r()));
+    });
+
+    const proxy = new SandboxProxy({
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    });
+    const addr = await proxy.start();
+    cleanups.push(() => proxy.close());
+
+    proxy.registerSession({
+      sessionId: 'pipe-sess',
+      token: 'pipe-tok',
+      allowedDomains: ['pipe.test'],
+      allowPrivateAddresses: true,
+      holdMode: 'deny',
+    });
+
+    const auth = basicAuthHeader('pipe-sess', 'pipe-tok');
+    const rawClient = net.createConnection({ host: '127.0.0.1', port: addr.port });
+    cleanups.push(async () => {
+      rawClient.destroy();
+    });
+    await new Promise<void>((resolve, reject) => {
+      rawClient.once('connect', resolve);
+      rawClient.once('error', reject);
+    });
+
+    let received = '';
+    rawClient.setEncoding('utf8');
+    rawClient.on('data', (chunk) => {
+      received += chunk;
+    });
+
+    const closedPromise = new Promise<boolean>((resolve) => {
+      rawClient.once('close', () => resolve(true));
+    });
+
+    // Send 2 pipelined HTTP/1.1 requests on the SAME TCP socket before reading the first response.
+    rawClient.write(
+      `GET http://pipe.test:${targetPort}/first HTTP/1.1\r\n` +
+        `Host: pipe.test:${targetPort}\r\n` +
+        `Proxy-Authorization: ${auth}\r\n` +
+        `Connection: keep-alive\r\n\r\n` +
+        `GET http://pipe.test:${targetPort}/second HTTP/1.1\r\n` +
+        `Host: pipe.test:${targetPort}\r\n` +
+        `Proxy-Authorization: ${auth}\r\n` +
+        `Connection: keep-alive\r\n\r\n`,
+    );
+
+    // Wait for first response to complete AND second request to be mid-stream.
+    await secondArrived;
+    await waitFor(() => (received.includes('FIRST') && received.includes('PART1') ? true : undefined));
+
+    // Unregistering the session MUST immediately tear down the pipelined socket while the 2nd request is in flight!
+    assert.equal(proxy.unregisterSession('pipe-sess'), true);
+    const closed = await Promise.race([
+      closedPromise,
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1_500)),
+    ]);
+    assert.equal(closed, true, 'pipelined socket must be destroyed when unregisterSession runs mid-second-request');
+    assert.equal(received.includes('SECOND_TAIL'), false);
+  });
 });
 
 describe('sandboxPolicy pure profile generation & truthful cross-harness capability matrix', () => {
@@ -1072,6 +1157,7 @@ describe('sandboxPolicy pure profile generation & truthful cross-harness capabil
 
     const acp = matrix.find((m) => m.harness === 'acp')!;
     assert.ok(acp.approvalSummary.includes('auto-resolve'));
+    assert.ok(acp.approvalSummary.includes('guarded-path requests are automatically denied'));
   });
 });
 
