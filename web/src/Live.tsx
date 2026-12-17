@@ -1533,6 +1533,7 @@ function ContinueElsewhere(props: {
   const hostQuota = fromStore(quotaStore);
   const now = fromStore(quotaClock);
   const [profiles, setProfiles] = createSignal<ProfileOption[]>([]);
+  const [codexProfiles, setCodexProfiles] = createSignal<ProfileOption[]>([]);
   const [backends, setBackends] = createSignal<BackendOption[]>([]);
   const [threadState, setThreadState] = createSignal<ThreadSwitchState | undefined>(undefined);
   let disposed = false;
@@ -1549,6 +1550,7 @@ function ContinueElsewhere(props: {
       (o) => {
         if (disposed || props.session.id !== sid) return;
         setProfiles(o.profiles ?? []);
+        setCodexProfiles(o.codexProfiles ?? []);
         setBackends(o.backends ?? []);
       },
       () => {},
@@ -1578,6 +1580,7 @@ function ContinueElsewhere(props: {
     rankCarryTargets({
       backends: backends(),
       profiles: profiles(),
+      codexProfiles: codexProfiles(),
       snapshot: hostQuota().snapshot,
       segments: threadState()?.segments,
       excludeBackend: props.session.backend ?? 'claude',
@@ -1604,7 +1607,7 @@ function ContinueElsewhere(props: {
         `/api/threads/${encodeURIComponent(threadId)}/switch`,
         {
           targetBackend: target.backend,
-          ...(target.backend === 'claude' && target.profile ? { profile: target.profile } : {}),
+          ...((target.backend === 'claude' || target.backend === 'codex') && target.profile ? { profile: target.profile } : {}),
           clientId: idFor(key),
         },
       );

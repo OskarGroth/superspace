@@ -25,6 +25,7 @@ import {
   type GoalStatus,
   type GoalVerifyChoice,
   type LiveState,
+  type ProviderQuota,
   type UpdateGoalRequest,
 } from '../shared/types.ts';
 import { acpEnv, acpSeatbeltProfile } from './acp.ts';
@@ -32,6 +33,8 @@ import type { Db } from './db.ts';
 import { DriveError } from './driver.ts';
 import { oplog } from './oplog.ts';
 import { scrub } from './handoff.ts';
+import { buildStrictSeatbeltProfile, probeMacOsSeatbelt, type SeatbeltProbeResult } from './sandboxPolicy.ts';
+import { buildProxyEnv, type SandboxProxy } from './sandboxProxy.ts';
 import { DEFAULT_SPACE_ID } from './spaces.ts';
 import {
   isLinkedGitWorktreeSync,
@@ -112,10 +115,33 @@ function stripAnsi(raw: string): string {
   return raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
 }
 
+let cachedDefaultSeatbeltProbe: Promise<SeatbeltProbeResult> | undefined;
+function defaultSeatbeltProbe(): Promise<SeatbeltProbeResult> {
+  if (!cachedDefaultSeatbeltProbe) {
+    cachedDefaultSeatbeltProbe = probeMacOsSeatbelt();
+  }
+  return cachedDefaultSeatbeltProbe;
+}
+
+export interface GoalCheckSandboxOptions {
+  proxy: SandboxProxy;
+  sessionId: string;
+  cmdId?: string;
+  projectKey?: string;
+  allowedDomains?: string[];
+  deniedDomains?: string[];
+  allowPrivateAddresses?: boolean;
+  holdTimeoutMs?: number;
+  probeSeatbelt?: () => Promise<SeatbeltProbeResult>;
+  onStrictSandboxStart?: () => void | Promise<void>;
+  onStrictSandboxEnd?: () => void;
+}
+
 /**
  * Executes a human-authored verification check command inside the session's working directory
- * with a strictly scrubbed environment, optional macOS Seatbelt protection for Superspace's state dir,
- * process-group timeout termination, bounded output tail, and working-tree diff digest binding.
+ * with a strictly scrubbed environment, strict macOS Seatbelt + loopback SandboxProxy egress
+ * confinement (with clean exit-71 nested-sandbox fallback), process-group timeout termination,
+ * bounded output tail, and working-tree diff digest binding.
  */
 export async function runHostGoalCheckCommand(input: {
   command: string;
@@ -124,6 +150,7 @@ export async function runHostGoalCheckCommand(input: {
   timeoutMs?: number;
   guardedPaths?: string[];
   guardedFiles?: string[];
+  sandbox?: GoalCheckSandboxOptions;
   baseEnv?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   assertBeforeSpawn?: () => void;
@@ -172,15 +199,43 @@ export async function runHostGoalCheckCommand(input: {
   }
 
   const env = scrubGoalCheckEnv(input.baseEnv ?? process.env);
-  const seatbelt =
-    process.platform === 'darwin' &&
-    existsSync('/usr/bin/sandbox-exec') &&
-    ((input.guardedPaths?.length ?? 0) > 0 || (input.guardedFiles?.length ?? 0) > 0)
-      ? acpSeatbeltProfile(input.guardedPaths, input.guardedFiles)
-      : undefined;
+  let seatbelt: string | undefined;
+  let registeredProxySessionId: string | undefined;
+  let strictSandboxStarted = false;
+  let strictSandboxEnforced: boolean | undefined;
 
-  const spawnBin = seatbelt ? '/usr/bin/sandbox-exec' : '/bin/sh';
-  const spawnArgs = seatbelt ? ['-p', seatbelt, '/bin/sh', '-lc', input.command] : ['-lc', input.command];
+  const cancelledRecord = (): GoalCheckRecord => {
+    const cancelAt = nowFn();
+    return {
+      command: input.command,
+      exitCode: null,
+      passed: false,
+      timedOut: false,
+      durationMs: Math.max(0, cancelAt - startedAt),
+      diffDigest: preDigest,
+      outputTail: 'Verification check cancelled before launch.',
+      ranAt: cancelAt,
+      ...(strictSandboxEnforced !== undefined ? { strictSandboxEnforced } : {}),
+    };
+  };
+
+  const timedOutBeforeLaunchRecord = (): GoalCheckRecord => {
+    const t = nowFn();
+    return {
+      command: input.command,
+      exitCode: null,
+      passed: false,
+      timedOut: true,
+      durationMs: Math.max(0, t - startedAt),
+      diffDigest: preDigest,
+      outputTail: 'Verification check timed out before launch.',
+      ranAt: t,
+      ...(strictSandboxEnforced !== undefined ? { strictSandboxEnforced } : {}),
+    };
+  };
+
+  const sbx = input.sandbox;
+  const proxyAddr = sbx?.proxy.address();
 
   let tail = '';
   const appendOutput = (chunk: Buffer | string) => {
@@ -196,79 +251,215 @@ export async function runHostGoalCheckCommand(input: {
   let timedOut = false;
   let aborted = false;
 
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    let killGraceTimer: NodeJS.Timeout | undefined;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      if (killGraceTimer) clearTimeout(killGraceTimer);
-      input.signal?.removeEventListener('abort', onAbort);
-      resolve();
-    };
+  try {
+    if (sbx) {
+      if (!proxyAddr) {
+        strictSandboxEnforced = false;
+        const failAt = nowFn();
+        oplog('goal-check-proxy-unavailable', { sessionId: sbx.sessionId });
+        return {
+          command: input.command,
+          exitCode: null,
+          passed: false,
+          timedOut: false,
+          durationMs: Math.max(0, failAt - startedAt),
+          diffDigest: preDigest,
+          outputTail: 'Refusing unguarded verification check: SandboxProxy is unavailable.',
+          ranAt: failAt,
+          strictSandboxEnforced: false,
+        };
+      }
 
-    const child = spawn(spawnBin, spawnArgs, {
-      cwd: input.cwd,
-      env,
-      detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+      const cmdId = sbx.cmdId ?? `chk-${randomBytes(4).toString('hex')}`;
+      const token = randomBytes(24).toString('hex');
+      const isDarwin = process.platform === 'darwin';
+      const hasSandboxExec = isDarwin && existsSync('/usr/bin/sandbox-exec');
+      const probe: SeatbeltProbeResult = isDarwin
+        ? hasSandboxExec
+          ? await (sbx.probeSeatbelt ? sbx.probeSeatbelt() : defaultSeatbeltProbe())
+          : { supported: false, nestedConflict: false, error: '/usr/bin/sandbox-exec not found' }
+        : { supported: false, nestedConflict: false, error: 'not macOS' };
 
-    const killGroup = (signal: NodeJS.Signals) => {
-      if (child.pid) {
-        try {
-          process.kill(-child.pid, signal);
-          return;
-        } catch {
-          // Fall back to direct child kill.
+      if (input.signal?.aborted) return cancelledRecord();
+      if (nowFn() - startedAt >= timeoutMs) return timedOutBeforeLaunchRecord();
+      input.assertBeforeSpawn?.();
+
+      // Fail closed on macOS when Seatbelt is unexpectedly unavailable for a non-nested reason!
+      // Only an explicit nested-Seatbelt exit code 71 (outer Seatbelt already active) degrades cleanly.
+      if (isDarwin && !probe.supported && !probe.nestedConflict) {
+        strictSandboxEnforced = false;
+        const failAt = nowFn();
+        oplog('goal-check-seatbelt-refused', {
+          sessionId: sbx.sessionId,
+          exitCode: probe.exitCode ?? null,
+          error: probe.error ?? 'macOS Seatbelt probe failed',
+        });
+        return {
+          command: input.command,
+          exitCode: null,
+          passed: false,
+          timedOut: false,
+          durationMs: Math.max(0, failAt - startedAt),
+          diffDigest: preDigest,
+          outputTail: `Refusing unguarded verification check: macOS Seatbelt sandbox probe failed (${probe.error ?? `exit ${String(probe.exitCode ?? 'unknown')}`}).`,
+          ranAt: failAt,
+          strictSandboxEnforced: false,
+        };
+      }
+
+      try {
+        sbx.proxy.registerSession({
+          sessionId: sbx.sessionId,
+          token,
+          ...(sbx.projectKey ? { projectKey: sbx.projectKey } : {}),
+          allowedDomains: sbx.allowedDomains ?? [],
+          ...(sbx.deniedDomains ? { deniedDomains: sbx.deniedDomains } : {}),
+          holdMode: 'hold',
+          ...(sbx.allowPrivateAddresses ? { allowPrivateAddresses: true } : {}),
+          ...(sbx.holdTimeoutMs !== undefined ? { holdTimeoutMs: sbx.holdTimeoutMs } : {}),
+        });
+      } catch (err) {
+        strictSandboxEnforced = false;
+        const failAt = nowFn();
+        const msg = err instanceof Error ? err.message : String(err);
+        oplog('goal-check-proxy-register-failed', { sessionId: sbx.sessionId, error: msg });
+        return {
+          command: input.command,
+          exitCode: null,
+          passed: false,
+          timedOut: false,
+          durationMs: Math.max(0, failAt - startedAt),
+          diffDigest: preDigest,
+          outputTail: `Refusing unguarded verification check: SandboxProxy session registration failed (${msg}).`,
+          ranAt: failAt,
+          strictSandboxEnforced: false,
+        };
+      }
+      registeredProxySessionId = sbx.sessionId;
+      Object.assign(env, buildProxyEnv(proxyAddr, { sessionId: sbx.sessionId, token, cmdId }));
+
+      if (probe.supported) {
+        seatbelt = buildStrictSeatbeltProfile({
+          sessionId: sbx.sessionId,
+          cmdId,
+          allowedWriteRoots: [input.cwd],
+          deniedReadWriteRoots: input.guardedPaths,
+          protectedFiles: input.guardedFiles,
+          proxyPort: proxyAddr.port,
+          workspaceRoot: input.cwd,
+        });
+        await sbx.onStrictSandboxStart?.();
+        strictSandboxStarted = true;
+        strictSandboxEnforced = true;
+      } else {
+        strictSandboxEnforced = false;
+        if (probe.nestedConflict) {
+          oplog('goal-check-seatbelt-fallback', {
+            sessionId: sbx.sessionId,
+            reason: 'nested-seatbelt-exit-71',
+            strictSandboxEnforced: false,
+          });
         }
       }
-      try {
-        child.kill(signal);
-      } catch {
-        // Already exited.
-      }
-    };
-
-    const terminateWithGrace = () => {
-      killGroup('SIGTERM');
-      if (!killGraceTimer) {
-        killGraceTimer = setTimeout(() => {
-          killGroup('SIGKILL');
-        }, 2000);
-        killGraceTimer.unref();
-      }
-    };
-
-    const onAbort = () => {
-      aborted = true;
-      terminateWithGrace();
-    };
-    if (input.signal?.aborted) {
-      onAbort();
-    } else {
-      input.signal?.addEventListener('abort', onAbort, { once: true });
+    } else if (
+      process.platform === 'darwin' &&
+      existsSync('/usr/bin/sandbox-exec') &&
+      ((input.guardedPaths?.length ?? 0) > 0 || (input.guardedFiles?.length ?? 0) > 0)
+    ) {
+      seatbelt = acpSeatbeltProfile(input.guardedPaths, input.guardedFiles);
     }
 
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      terminateWithGrace();
-    }, timeoutMs);
-    timeoutTimer.unref();
+    // Re-check abort, timeout budget, and durable Goal authority immediately before spawning
+    // so cancellations or deadlines firing during async sandbox/monitor setup never spawn!
+    if (input.signal?.aborted) return cancelledRecord();
+    const remainingTimeoutMs = timeoutMs - Math.max(0, nowFn() - startedAt);
+    if (remainingTimeoutMs <= 0) return timedOutBeforeLaunchRecord();
+    input.assertBeforeSpawn?.();
 
-    child.stdout?.on('data', appendOutput);
-    child.stderr?.on('data', appendOutput);
-    child.on('error', (err) => {
-      appendOutput(`\n${err.message}`);
-      exitCode = null;
-      finish();
+    const spawnBin = seatbelt ? '/usr/bin/sandbox-exec' : '/bin/sh';
+    const spawnArgs = seatbelt ? ['-p', seatbelt, '/bin/sh', '-lc', input.command] : ['-lc', input.command];
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let killGraceTimer: NodeJS.Timeout | undefined;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        if (killGraceTimer) clearTimeout(killGraceTimer);
+        input.signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+
+      const child = spawn(spawnBin, spawnArgs, {
+        cwd: input.cwd,
+        env,
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      const killGroup = (signal: NodeJS.Signals) => {
+        if (child.pid) {
+          try {
+            process.kill(-child.pid, signal);
+            return;
+          } catch {
+            // Fall back to direct child kill.
+          }
+        }
+        try {
+          child.kill(signal);
+        } catch {
+          // Already exited.
+        }
+      };
+
+      const terminateWithGrace = () => {
+        killGroup('SIGTERM');
+        if (!killGraceTimer) {
+          killGraceTimer = setTimeout(() => {
+            killGroup('SIGKILL');
+          }, 2000);
+          killGraceTimer.unref();
+        }
+      };
+
+      const onAbort = () => {
+        aborted = true;
+        terminateWithGrace();
+      };
+      if (input.signal?.aborted) {
+        onAbort();
+      } else {
+        input.signal?.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateWithGrace();
+      }, remainingTimeoutMs);
+      timeoutTimer.unref();
+
+      child.stdout?.on('data', appendOutput);
+      child.stderr?.on('data', appendOutput);
+      child.on('error', (err) => {
+        appendOutput(`\n${err.message}`);
+        exitCode = null;
+        finish();
+      });
+      child.on('close', (code) => {
+        exitCode = typeof code === 'number' ? code : null;
+        finish();
+      });
     });
-    child.on('close', (code) => {
-      exitCode = typeof code === 'number' ? code : null;
-      finish();
-    });
-  });
+  } finally {
+    if (registeredProxySessionId && sbx) {
+      sbx.proxy.unregisterSession(registeredProxySessionId, { closeActiveConnections: true });
+    }
+    if (strictSandboxStarted && sbx) {
+      sbx.onStrictSandboxEnd?.();
+    }
+  }
 
   const finishedAt = nowFn();
   let postDigest = '';
@@ -308,6 +499,7 @@ export async function runHostGoalCheckCommand(input: {
     diffDigest,
     outputTail,
     ranAt: finishedAt,
+    ...(strictSandboxEnforced !== undefined ? { strictSandboxEnforced } : {}),
   };
 }
 
@@ -343,6 +535,7 @@ interface GoalRow {
   check_command?: string | null;
   last_check_json?: string | null;
   check_in_flight_at?: number | null;
+  quota_pace_warning?: string | null;
   work_id?: string | null;
   status: string;
   max_turns: number;
@@ -422,6 +615,8 @@ export interface GoalRuntimeDeps {
   sessionChecklist: (sessionId: string) => ChecklistItem[] | undefined;
   /** Returns quota status ('ok' | 'warning' | 'limited' | 'unknown') for a backend/profile. */
   quotaStatus: (backend: BackendId, profile?: string) => 'ok' | 'warning' | 'limited' | 'unknown';
+  /** Optional live ProviderQuota lookup (including per-window UsagePace & tone) for pace-aware Goal dispatch. */
+  quotaProvider?: (backend: BackendId, profile?: string) => ProviderQuota | undefined;
   /** Optional list of authenticated/ready backends on the host for the exact profile to be launched. */
   availableBackends?: (opts?: { claudeProfile?: string }) => BackendId[] | Promise<BackendId[]>;
   /** Optional host verification check command runner (default wired in `server/main.ts`). */
@@ -522,6 +717,105 @@ export function isGoalVerified(g: GoalRecord): boolean {
   return checkPassed || auditApproved;
 }
 
+export interface GoalQuotaPaceEvaluation {
+  exhausted: boolean;
+  reason?: string;
+  warning?: string;
+}
+
+function formatDurationShort(ms: number): string {
+  const totalMins = Math.max(1, Math.round(ms / 60_000));
+  if (totalMins < 60) return `${totalMins}m`;
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours < 24) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+/**
+ * Inspects a live `ProviderQuota` (and its per-window `UsagePace` & `tone`) before dispatching
+ * a new autonomous Goal continuation turn:
+ * - Returns `exhausted: true` if rate-limited or any window has `usedPercent >= 100` (`remainingPercent <= 0`).
+ * - Returns a concise non-blocking `warning` when any window has `tone === 'orange' | 'red'` or
+ *   `pace.runsOutAt` is projected before reset.
+ */
+export function evaluateGoalQuotaPace(
+  quota: ProviderQuota | undefined,
+  nowMs = Date.now(),
+): GoalQuotaPaceEvaluation {
+  if (!quota || quota.stale) return { exhausted: false };
+
+  const backendName = quota.backend === 'claude' ? 'Claude' : quota.backend === 'codex' ? 'Codex' : 'Antigravity';
+  const accountLabel = quota.profile ? `${backendName} (${quota.profile})` : backendName;
+
+  const exhaustedWindows = quota.windows.filter(
+    (w) => w.status === 'limited' || (w.remainingPercent !== undefined && w.remainingPercent <= 0),
+  );
+  if (
+    quota.status === 'limited' ||
+    (quota.remainingPercent !== undefined && quota.remainingPercent <= 0) ||
+    exhaustedWindows.length > 0
+  ) {
+    // When multiple windows are exhausted (e.g. 5h AND 7d), the account stays blocked until
+    // the LATEST exhausted window resets, not the earliest one.
+    let latestReset: number | undefined;
+    for (const w of exhaustedWindows) {
+      if (w.resetsAt !== undefined && Number.isFinite(w.resetsAt)) {
+        latestReset = latestReset === undefined ? w.resetsAt : Math.max(latestReset, w.resetsAt);
+      }
+    }
+    const resetsAt = latestReset ?? quota.resetsAt;
+    const resetText = resetsAt && resetsAt > nowMs ? ` (resets in ${formatDurationShort(resetsAt - nowMs)})` : '';
+    return {
+      exhausted: true,
+      reason: `${accountLabel} usage limit reached${resetText} — resume when quota resets or switch accounts.`,
+    };
+  }
+
+  let worstWindow: ProviderQuota['windows'][number] | undefined;
+  let worstScore = 0;
+  for (const w of quota.windows) {
+    const hasRunsOut = typeof w.pace?.runsOutAt === 'number' && Number.isFinite(w.pace.runsOutAt) && w.pace.runsOutAt > nowMs;
+    const score =
+      w.tone === 'red'
+        ? 3
+        : w.tone === 'orange'
+          ? 2
+          : hasRunsOut
+            ? 1
+            : 0;
+    if (score === 0) continue;
+    if (
+      !worstWindow ||
+      score > worstScore ||
+      (score === worstScore && (w.remainingPercent ?? 100) < (worstWindow.remainingPercent ?? 100))
+    ) {
+      worstWindow = w;
+      worstScore = score;
+    }
+  }
+
+  if (!worstWindow) return { exhausted: false };
+
+  const usedPct =
+    worstWindow.remainingPercent !== undefined ? Math.max(0, Math.min(100, Math.round(100 - worstWindow.remainingPercent))) : undefined;
+  const parts: string[] = [`${accountLabel} ${worstWindow.label}`];
+  if (usedPct !== undefined) parts.push(`${usedPct}% used`);
+  if (worstWindow.pace?.runsOutAt && worstWindow.pace.runsOutAt > nowMs) {
+    parts.push(`projected to hit limit in ~${formatDurationShort(worstWindow.pace.runsOutAt - nowMs)}`);
+  } else if (worstWindow.pace?.paceLabel) {
+    parts.push(worstWindow.pace.paceLabel);
+  } else if (worstWindow.tone === 'red' || worstWindow.tone === 'orange') {
+    parts.push('high usage pace');
+  }
+  return {
+    exhausted: false,
+    warning: parts.join(' · ').slice(0, 160),
+  };
+}
+
 export function buildGoalContinuationPrompt(goal: GoalRecord): string {
   const remaining = Math.max(0, goal.maxTurns - goal.turnsUsed);
   const parts = [
@@ -619,6 +913,9 @@ export class GoalEngine {
         diffDigest: typeof parsed.diffDigest === 'string' ? parsed.diffDigest : '',
         outputTail: typeof parsed.outputTail === 'string' ? parsed.outputTail : '',
         ranAt: typeof parsed.ranAt === 'number' && Number.isFinite(parsed.ranAt) ? parsed.ranAt : 0,
+        ...(typeof parsed.strictSandboxEnforced === 'boolean'
+          ? { strictSandboxEnforced: parsed.strictSandboxEnforced }
+          : {}),
       };
     } catch {
       return undefined;
@@ -700,6 +997,7 @@ export class GoalEngine {
       maxVerifyRounds: Number(row.max_verify_rounds),
       ...(row.active_audit_session_id ? { activeAuditSessionId: row.active_audit_session_id } : {}),
       ...(lastCheck ? { lastCheck } : {}),
+      ...(row.quota_pace_warning ? { quotaPaceWarning: row.quota_pace_warning } : {}),
       stagnantTurns: Number(row.stagnant_turns),
       revision: Number(row.revision),
       ...(row.summary ? { summary: row.summary } : {}),
@@ -1539,8 +1837,9 @@ export class GoalEngine {
     }
     const meta = this.deps.sessionMeta(cur.sessionId);
     const builderBackend: BackendId = meta?.backend ?? 'claude';
-    if (this.deps.quotaStatus(builderBackend, meta?.profile) === 'limited') {
-      throw new DriveError(409, `${builderBackend} usage limit reached before turn dispatch`);
+    const paceEval = evaluateGoalQuotaPace(this.deps.quotaProvider?.(builderBackend, meta?.profile), this.now());
+    if (this.deps.quotaStatus(builderBackend, meta?.profile) === 'limited' || paceEval.exhausted) {
+      throw new DriveError(409, paceEval.reason ?? `${builderBackend} usage limit reached before turn dispatch`);
     }
   }
 
@@ -1920,6 +2219,7 @@ export class GoalEngine {
           : []),
         ...(goal.constraints ? [`Constraints: ${goal.constraints}`] : []),
         ...(auditorDesc ? [`Blind auditor: ${auditorDesc} (${goal.verifyRoundsUsed}/${goal.maxVerifyRounds} rounds)`] : ['Blind auditor: off']),
+        ...(goal.quotaPaceWarning ? [`Quota pace: ${goal.quotaPaceWarning}`] : []),
         ...(goal.pauseReason ? [`Note: ${goal.pauseReason}`] : []),
       ];
       return { text: lines.join('\n') };
@@ -2136,6 +2436,52 @@ export class GoalEngine {
     if (live && live.phase === 'working') return;
     if (!allowExited && (!live || live.phase === 'exited')) return;
     if (this.deps.isStopPending?.(sessionId)) return;
+
+    // Evaluate exhausted quota / live.limit BEFORE the `sessionNeedsHuman` early return so an idle
+    // builder blocked on `live.limit` transitions the active Goal cleanly into `needs_human` instead
+    // of stalling forever in `active`!
+    if (goal.status === 'active' && (!live?.pending?.length)) {
+      const preMeta = this.deps.sessionMeta(sessionId);
+      const preBackend: BackendId = preMeta?.backend ?? 'claude';
+      const prePace = evaluateGoalQuotaPace(this.deps.quotaProvider?.(preBackend, preMeta?.profile), preNow);
+      const liveResetRaw = live?.limit?.resetsAt;
+      const liveResetMs =
+        typeof liveResetRaw === 'number' && Number.isFinite(liveResetRaw) && liveResetRaw > 0
+          ? (liveResetRaw < 1e12 ? liveResetRaw * 1000 : liveResetRaw)
+          : undefined;
+      // Only treat `live.limit` as active exhaustion when its reset time is unknown or still in the future!
+      const liveLimitActive = Boolean(live?.limit && (liveResetMs === undefined || liveResetMs > preNow));
+      const preLimited =
+        this.deps.quotaStatus(preBackend, preMeta?.profile) === 'limited' ||
+        prePace.exhausted ||
+        liveLimitActive;
+      if (preLimited) {
+        const backendLabel = preBackend === 'claude' ? 'Claude' : preBackend === 'codex' ? 'Codex' : 'Antigravity';
+        const accountLabel = preMeta?.profile ? `${backendLabel} (${preMeta.profile})` : backendLabel;
+        const resetSuffix =
+          liveResetMs && liveResetMs > preNow ? ` (resets in ${formatDurationShort(liveResetMs - preNow)})` : '';
+        const reason =
+          prePace.reason ?? `${accountLabel} usage limit reached${resetSuffix} — resume when quota resets or switch accounts.`;
+        const updated = this.tx(() => {
+          const res = this.deps.db.sql
+            .prepare(
+              `UPDATE goals
+               SET status = 'needs_human', pause_reason = ?, quota_pace_warning = NULL,
+                   pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ? AND status = 'active' AND revision = ?`,
+            )
+            .run(cap(reason, MAX_PAUSE_REASON_CHARS), preNow, goal.id, goal.revision);
+          return Number(res.changes) > 0 ? this.getGoal(goal.id) : undefined;
+        });
+        if (updated) {
+          oplog('goal-quota-exhausted', { goalId: goal.id, sessionId, backend: preBackend });
+          this.emitChange(updated, 'active');
+        }
+        return;
+      }
+    }
+
     if (this.deps.sessionNeedsHuman(live)) return;
     this.deps.reconcileAbandonedCohorts?.(sessionId);
     if (this.deps.hasUnsettledWorkers(sessionId, { allowExitedResume: allowExited })) return;
@@ -3039,9 +3385,35 @@ export class GoalEngine {
         return;
       }
       const builderBackend: BackendId = meta?.backend ?? 'claude';
-      if (this.deps.quotaStatus(builderBackend, meta?.profile) === 'limited') {
-        this.pauseGoal(fresh.id, 'superspace', fresh.revision, `${builderBackend} usage limit reached.`);
+      const paceEval = evaluateGoalQuotaPace(this.deps.quotaProvider?.(builderBackend, meta?.profile), now);
+      if (this.deps.quotaStatus(builderBackend, meta?.profile) === 'limited' || paceEval.exhausted) {
+        const reason =
+          paceEval.reason ?? `${builderBackend} usage limit reached — resume when quota resets or switch accounts.`;
+        const updated = this.tx(() => {
+          const res = this.deps.db.sql
+            .prepare(
+              `UPDATE goals
+               SET status = 'needs_human', pause_reason = ?, quota_pace_warning = NULL,
+                   pending_dispatch_cid = NULL, pending_dispatch_prompt = NULL, allow_exited_resume = 0,
+                   revision = revision + 1, updated_at = ?
+               WHERE id = ? AND status = 'active' AND revision = ?`,
+            )
+            .run(cap(reason, MAX_PAUSE_REASON_CHARS), now, fresh.id, fresh.revision);
+          return Number(res.changes) > 0 ? this.getGoal(fresh.id) : undefined;
+        });
+        if (updated) {
+          oplog('goal-quota-exhausted', { goalId: fresh.id, sessionId, backend: builderBackend });
+          this.emitChange(updated, 'active');
+        }
         return;
+      }
+
+      const nextQuotaPaceWarning = paceEval.warning ?? null;
+      if ((fresh.quotaPaceWarning ?? null) !== nextQuotaPaceWarning) {
+        this.deps.db.sql
+          .prepare("UPDATE goals SET quota_pace_warning = ?, updated_at = ? WHERE id = ? AND status = 'active'")
+          .run(nextQuotaPaceWarning, now, fresh.id);
+        this.deps.onChange?.(sessionId);
       }
 
       // Crash recovery runs BEFORE turn-budget exhaustion so an already-reserved final turn (e.g. maxTurns: 1)

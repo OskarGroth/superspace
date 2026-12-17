@@ -323,6 +323,8 @@ export interface StartOptions {
   models: ModelOption[];
   commands: CommandOption[];
   profiles: ProfileOption[];
+  /** Named Codex profiles (main + isolated CODEX_HOME/CODEX_SQLITE_HOME profiles). */
+  codexProfiles?: ProfileOption[];
   backends?: BackendOption[];
   /** Host-synced global default permission mode for fresh UI-created sessions. */
   defaultPermissionMode?: PermissionMode;
@@ -1430,6 +1432,8 @@ export interface GoalCheckRecord {
   diffDigest: string;
   outputTail: string;
   ranAt: number;
+  /** True when macOS strict deny-default Seatbelt + proxy lock enforced this check; false on nested exit-71 degradation or failure. */
+  strictSandboxEnforced?: boolean;
 }
 
 export interface GoalAuditRecord {
@@ -1471,6 +1475,8 @@ export interface GoalRecord {
   activeAuditSessionId?: string;
   /** Latest host-run verification check receipt. */
   lastCheck?: GoalCheckRecord;
+  /** Concise non-blocking quota pace warning surfaced when usage tone is orange/red or projected to run out before reset. */
+  quotaPaceWarning?: string;
   stagnantTurns: number;
   revision: number;
   summary?: string;
@@ -1624,6 +1630,16 @@ export interface FlowItem {
   defaultToNo?: boolean;
   /** Set for runtime `PendingRequest` items (`approval` / `plan` / `question`). */
   requestId?: string;
+  /** Structured sandbox egress scope metadata when `requestId` starts with `'sandbox:'`. */
+  sandboxScope?: {
+    heldId: string;
+    host: string;
+    port: number;
+    protocol: string;
+    projectKey?: string;
+  };
+  /** Concise non-blocking quota pace warning when `kind === 'goal'`. */
+  quotaPaceWarning?: string;
   /** Set for structured `decision` artifacts. */
   artifactId?: string;
   /** Canonical Work Ledger item id when this FlowItem belongs to a tracked work item (single-owner dedupe). */

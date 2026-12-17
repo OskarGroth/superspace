@@ -1,7 +1,7 @@
 // Host quota telemetry state (GET /api/quota), with visibility-aware 60s refresh.
 // Plain TypeScript module; Solid components read it via fromStore(quota).
 
-import type { BackendId, ProviderQuota, QuotaSnapshot, QuotaStatus, QuotaWindow } from '../../../shared/types.ts';
+import type { BackendId, ProviderQuota, QuotaSnapshot, QuotaStatus, QuotaTone, QuotaWindow } from '../../../shared/types.ts';
 import { normalizeProfile, quotaKey } from '../../../shared/profiles.ts';
 import { Store } from './store.ts';
 
@@ -230,8 +230,58 @@ export function mostUrgentQuota(snapshot: QuotaSnapshot | null, now = Date.now()
 export function quotaProviderName(backend: BackendId, profile?: string): string {
   const base = backend === 'claude' ? 'Claude' : backend === 'codex' ? 'Codex' : 'Antigravity';
   const norm = normalizeProfile(backend, profile);
-  if (backend === 'claude' && norm) return `${base} · ${norm}`;
+  if ((backend === 'claude' || backend === 'codex') && norm) return `${base} · ${norm}`;
   return base;
+}
+
+export interface PrimaryQuotaPace {
+  windowLabel: string;
+  /** Clamped [0..100] elapsed window percentage for positioning the quiet pace tick. */
+  elapsedPercent: number;
+  paceLabel?: string;
+  tone?: QuotaTone;
+  runsOutAt?: number;
+}
+
+const TONE_RANK: Record<QuotaTone, number> = {
+  red: 3,
+  orange: 2,
+  green: 1,
+};
+
+/**
+ * Selects the primary active window's `UsagePace` for rendering the quiet pace tick
+ * (`elapsedFraction * 100%`) and concise `paceLabel` tooltip/caption on Web quota meters.
+ */
+export function primaryQuotaPace(q: ProviderQuota | undefined): PrimaryQuotaPace | undefined {
+  if (!q || q.stale || !q.windows.length) return undefined;
+  let best: QuotaWindow | undefined;
+  let bestScore = -1;
+  for (const w of q.windows) {
+    const frac = w.pace?.elapsedFraction;
+    if (typeof frac !== 'number' || !Number.isFinite(frac) || frac < 0 || frac > 1) continue;
+    const toneScore = w.tone ? TONE_RANK[w.tone] : 0;
+    const matchesMin = q.remainingPercent !== undefined && w.remainingPercent === q.remainingPercent ? 2 : 0;
+    const hasLabel = w.pace?.paceLabel ? 1 : 0;
+    const score = toneScore * 10 + matchesMin * 2 + hasLabel;
+    if (
+      !best ||
+      score > bestScore ||
+      (score === bestScore && (w.remainingPercent ?? 101) < (best.remainingPercent ?? 101))
+    ) {
+      best = w;
+      bestScore = score;
+    }
+  }
+  if (!best?.pace) return undefined;
+  const elapsedPercent = Math.max(0, Math.min(100, Math.round(best.pace.elapsedFraction * 1000) / 10));
+  return {
+    windowLabel: best.label,
+    elapsedPercent,
+    ...(best.pace.paceLabel ? { paceLabel: best.pace.paceLabel } : {}),
+    ...(best.tone ? { tone: best.tone } : {}),
+    ...(best.pace.runsOutAt !== undefined ? { runsOutAt: best.pace.runsOutAt } : {}),
+  };
 }
 
 function clientWindowExpired(w: QuotaWindow, parentUpdatedAt: number, now: number): boolean {

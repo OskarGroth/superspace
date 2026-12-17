@@ -13,6 +13,7 @@ import {
   formatQuotaAge,
   formatResetIn,
   mostUrgentQuota,
+  primaryQuotaPace,
   quota,
   quotaClock,
   quotaFor,
@@ -60,12 +61,16 @@ export function QuotaPopoverSection() {
   const state = fromStore(quota);
   const now = fromStore(quotaClock);
   const [profiles, setProfiles] = createSignal<ProfileOption[]>([]);
+  const [codexProfiles, setCodexProfiles] = createSignal<ProfileOption[]>([]);
 
   onSettled(() => {
     let disposed = false;
     void startOptions().then(
       (o) => {
-        if (!disposed) setProfiles(o.profiles ?? []);
+        if (!disposed) {
+          setProfiles(o.profiles ?? []);
+          setCodexProfiles(o.codexProfiles ?? []);
+        }
       },
       () => {},
     );
@@ -81,55 +86,59 @@ export function QuotaPopoverSection() {
     const items: QuotaRowItem[] = [];
     const seenKeys = new Set<string>();
 
-    // Claude: always keep configured profiles visible (main never disappears when a secondary profile is observed).
-    const configured = profiles();
-    if (configured.length > 1) {
-      for (const prof of configured) {
-        const norm = normalizeProfile('claude', prof.name);
-        const key = quotaKey('claude', norm);
-        seenKeys.add(key);
-        const data = quotaFor(snap, 'claude', norm, t);
+    const appendProfiledBackend = (backend: 'claude' | 'codex', configured: readonly ProfileOption[]) => {
+      const baseLabel = backend === 'claude' ? 'Claude' : 'Codex';
+      if (configured.length > 1) {
+        for (const prof of configured) {
+          const norm = normalizeProfile(backend, prof.name);
+          const key = quotaKey(backend, norm);
+          seenKeys.add(key);
+          const data = quotaFor(snap, backend, norm, t);
+          items.push({
+            key,
+            backend,
+            ...(norm ? { profile: norm } : {}),
+            label: prof.name === MAIN_PROFILE ? `${baseLabel} · Default` : `${baseLabel} · ${prof.name}`,
+            data,
+            unready: !prof.ready,
+          });
+        }
+      } else {
+        const mainKey = quotaKey(backend, undefined);
+        seenKeys.add(mainKey);
+        const mainProfile = configured[0];
         items.push({
-          key,
-          backend: 'claude',
-          ...(norm ? { profile: norm } : {}),
-          label: prof.name === MAIN_PROFILE ? 'Claude · Default' : `Claude · ${prof.name}`,
-          data,
-          unready: !prof.ready,
+          key: mainKey,
+          backend,
+          label: quotaProviderName(backend),
+          data: quotaFor(snap, backend, undefined, t),
+          unready: mainProfile ? !mainProfile.ready : false,
         });
       }
-    } else {
-      const mainKey = quotaKey('claude', undefined);
-      seenKeys.add(mainKey);
-      const mainProfile = configured[0];
-      items.push({
-        key: mainKey,
-        backend: 'claude',
-        label: quotaProviderName('claude'),
-        data: quotaFor(snap, 'claude', undefined, t),
-        unready: mainProfile ? !mainProfile.ready : false,
-      });
-    }
 
-    // Include any observed Claude profile not already listed above.
-    for (const p of observed) {
-      if (p.backend !== 'claude') continue;
-      const norm = normalizeProfile('claude', p.profile);
-      const key = quotaKey('claude', norm);
-      if (seenKeys.has(key)) continue;
-      seenKeys.add(key);
-      items.push({
-        key,
-        backend: 'claude',
-        ...(norm ? { profile: norm } : {}),
-        label: quotaProviderName('claude', norm),
-        data: quotaFor(snap, 'claude', norm, t),
-      });
-    }
+      for (const p of observed) {
+        if (p.backend !== backend) continue;
+        const norm = normalizeProfile(backend, p.profile);
+        const key = quotaKey(backend, norm);
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        items.push({
+          key,
+          backend,
+          ...(norm ? { profile: norm } : {}),
+          label: quotaProviderName(backend, norm),
+          data: quotaFor(snap, backend, norm, t),
+        });
+      }
+    };
 
-    // Non-Claude backends (Codex, Antigravity)
+    // Multi-profile backends (Claude & Codex)
+    appendProfiledBackend('claude', profiles());
+    appendProfiledBackend('codex', codexProfiles());
+
+    // Single-profile backends (Antigravity)
     for (const backend of BACKENDS) {
-      if (backend === 'claude') continue;
+      if (backend === 'claude' || backend === 'codex') continue;
       items.push({
         key: quotaKey(backend, undefined),
         backend,
@@ -159,6 +168,11 @@ export function QuotaPopoverSection() {
         <For each={rows()} keyed={(r) => r.key}>
           {(row) => {
             const detail = () => windowDetail(row().data, now());
+            const pace = () => primaryQuotaPace(row().data);
+            const paceWarn = () => {
+              const p = pace();
+              return Boolean(p && (p.tone === 'orange' || p.tone === 'red' || p.runsOutAt !== undefined));
+            };
             const staleAge = () => (row().data?.stale ? formatQuotaAge(row().data?.updatedAt, now()) : '');
             const rowTitle = () => {
               const parts = [row().label];
@@ -166,6 +180,8 @@ export function QuotaPopoverSection() {
               else if (row().data?.status === 'limited') parts.push('usage limit reached');
               else if (row().data?.remainingPercent !== undefined) parts.push(`${row().data!.remainingPercent}% left`);
               if (detail()) parts.push(detail());
+              const p = pace();
+              if (p?.paceLabel) parts.push(p.paceLabel);
               if (staleAge()) parts.push(`observed ${staleAge()}`);
               return parts.join(' · ');
             };
@@ -176,6 +192,7 @@ export function QuotaPopoverSection() {
                   {
                     warning: row().data?.status === 'warning' && !row().data?.stale,
                     limited: row().data?.status === 'limited',
+                    'pace-warn': paceWarn(),
                     stale: Boolean(row().data?.stale),
                     unready: Boolean(row().unready),
                   },
@@ -190,6 +207,15 @@ export function QuotaPopoverSection() {
                   <Show when={!row().unready && row().data?.remainingPercent !== undefined}>
                     <div class="quota-fill" style={{ width: `${row().data!.remainingPercent!}%` }} />
                   </Show>
+                  <Show when={!row().unready && pace()}>
+                    {(p) => (
+                      <div
+                        class="quota-pace-tick"
+                        style={{ left: `${p().elapsedPercent}%` }}
+                        title={p().paceLabel ?? `${Math.round(p().elapsedPercent)}% of window elapsed`}
+                      />
+                    )}
+                  </Show>
                 </div>
                 <Show when={!row().unready && (detail() || staleAge())}>
                   <div class="quota-meta">
@@ -198,6 +224,9 @@ export function QuotaPopoverSection() {
                       {(age) => <>{detail() ? ' · ' : ''}observed {age()}</>}
                     </Show>
                   </div>
+                </Show>
+                <Show when={!row().unready && pace()?.paceLabel}>
+                  {(label) => <div class="quota-pace-caption">{label()}</div>}
                 </Show>
               </div>
             );

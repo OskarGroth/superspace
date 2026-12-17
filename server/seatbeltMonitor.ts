@@ -390,6 +390,30 @@ export class SeatbeltMonitor {
     });
   }
 
+  /** Synchronous best-effort teardown for process exit hooks (triggers immediate fd-3 EOF + SIGTERM). */
+  stopSync(): void {
+    const child = this.child;
+    this.running = false;
+    this.child = undefined;
+    this.expectedProbeTag = undefined;
+    if (this.probeResolve) {
+      const res = this.probeResolve;
+      this.probeResolve = undefined;
+      res(false);
+    }
+    if (!child) return;
+    try {
+      child.stdin?.end();
+    } catch {
+      // Ignore.
+    }
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Ignore.
+    }
+  }
+
   private handleLine(line: string): void {
     const violation = parseSeatbeltViolationLine(line);
     if (!violation) return;

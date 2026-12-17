@@ -24,6 +24,7 @@ export interface ThreadSwitchPopoverProps {
   state: ThreadSwitchState;
   backends: BackendOption[];
   profiles: ProfileOption[];
+  codexProfiles?: ProfileOption[];
   disabled?: boolean;
   disabledReason?: string;
   onSwitch: (req: Omit<ThreadSwitchRequest, 'clientId'>) => Promise<void>;
@@ -53,7 +54,7 @@ function handoffTag(mode: ThreadHandoffMode): string {
 }
 
 function normalizedProfile(backend: BackendId, profile: string | undefined): string {
-  if (backend !== 'claude') return MAIN_PROFILE;
+  if (backend !== 'claude' && backend !== 'codex') return MAIN_PROFILE;
   return !profile || profile === MAIN_PROFILE ? MAIN_PROFILE : profile;
 }
 
@@ -100,12 +101,19 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
     normalizedProfile(props.state.activeBackend, props.state.activeProfile),
   );
 
-  const hasMultipleProfiles = createMemo(() => props.profiles.length > 1);
+  const profilesForBackend = (id: BackendId): readonly ProfileOption[] => {
+    if (id === 'claude') return props.profiles;
+    if (id === 'codex') return props.codexProfiles ?? [];
+    return [];
+  };
+
+  const hasMultipleProfilesFor = (id: BackendId): boolean => profilesForBackend(id).length > 1;
 
   const rankedTargets = createMemo(() =>
     rankCarryTargets({
       backends: backendList(),
       profiles: props.profiles,
+      codexProfiles: props.codexProfiles,
       snapshot: hostQuota().snapshot,
       segments: props.state.segments,
       excludeBackend: props.state.activeBackend,
@@ -130,42 +138,53 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
     backendList().find((b) => b.id === targetBackend()),
   );
 
+  const defaultProfileFor = (id: BackendId): string => {
+    if (id !== 'claude' && id !== 'codex') return MAIN_PROFILE;
+    const list = profilesForBackend(id);
+    const top = rankedTargets().find((t) => t.backend === id && t.ready);
+    return (
+      top?.profileName ??
+      (props.state.activeBackend === id && list.length > 1
+        ? list.find((p) => p.ready && p.name !== activeProfileNorm())?.name
+        : undefined) ??
+      list.find((p) => p.ready)?.name ??
+      MAIN_PROFILE
+    );
+  };
+
   const effectiveProfile = createMemo<string>(() => {
-    if (targetBackend() !== 'claude') return MAIN_PROFILE;
+    const b = targetBackend();
+    if (b !== 'claude' && b !== 'codex') return MAIN_PROFILE;
     const chosen = pickedProfile();
     if (chosen) return chosen;
-    const topClaude = rankedTargets().find((t) => t.backend === 'claude' && t.ready);
-    if (topClaude) return topClaude.profileName;
-    if (props.state.activeBackend === 'claude' && hasMultipleProfiles()) {
-      const otherReady = props.profiles.find((p) => p.ready && p.name !== activeProfileNorm());
-      if (otherReady) return otherReady.name;
-    }
-    return props.profiles.find((p) => p.ready)?.name ?? MAIN_PROFILE;
+    return defaultProfileFor(b);
   });
 
   const targetProfileOption = createMemo<ProfileOption | undefined>(() =>
-    props.profiles.find((p) => p.name === effectiveProfile()),
+    profilesForBackend(targetBackend()).find((p) => p.name === effectiveProfile()),
   );
 
-  const targetQuota = createMemo(() =>
-    quotaFor(
+  const targetQuota = createMemo(() => {
+    const b = targetBackend();
+    return quotaFor(
       hostQuota().snapshot,
-      targetBackend(),
-      targetBackend() === 'claude' ? effectiveProfile() : undefined,
+      b,
+      b === 'claude' || b === 'codex' ? effectiveProfile() : undefined,
       now(),
-    ),
-  );
+    );
+  });
 
   const targetLimitedNotice = createMemo(() => {
     const q = targetQuota();
     if (!q || q.status !== 'limited') return undefined;
-    const name = quotaProviderName(targetBackend(), targetBackend() === 'claude' ? effectiveProfile() : undefined);
+    const b = targetBackend();
+    const name = quotaProviderName(b, b === 'claude' || b === 'codex' ? effectiveProfile() : undefined);
     const reset = formatResetIn(q.resetsAt, now());
     return reset ? `${name} hit its limit · ${reset}` : `${name} hit its limit`;
   });
 
   const backendHeadroom = (id: BackendId): { text: string; limited: boolean; stale: boolean; title?: string } | undefined => {
-    const prof = id === 'claude' ? effectiveProfile() : undefined;
+    const prof = id === 'claude' || id === 'codex' ? (targetBackend() === id ? effectiveProfile() : defaultProfileFor(id)) : undefined;
     const q = quotaFor(hostQuota().snapshot, id, prof, now());
     if (!q || q.status === 'unknown') return undefined;
     const reset = formatResetIn(q.resetsAt, now());
@@ -196,8 +215,8 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
 
   const isSameAsActive = (backend: BackendId, profileName?: string): boolean => {
     if (backend !== props.state.activeBackend) return false;
-    if (backend !== 'claude') return true;
-    return normalizedProfile('claude', profileName) === activeProfileNorm();
+    if (backend !== 'claude' && backend !== 'codex') return true;
+    return normalizedProfile(backend, profileName) === activeProfileNorm();
   };
 
   const findPriorSegment = (backend: BackendId, profileName?: string): ProviderSegment | undefined => {
@@ -221,7 +240,7 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
     const opt = targetOption();
     if (!opt) return 'Choose a target backend.';
     if (!opt.ready) return opt.reason || `${opt.label} is not signed in.`;
-    if (targetBackend() === 'claude' && hasMultipleProfiles()) {
+    if (hasMultipleProfilesFor(targetBackend())) {
       const pOpt = targetProfileOption();
       if (pOpt && !pOpt.ready) return pOpt.reason || `Profile ${profileLabel(pOpt.name)} is not signed in.`;
     }
@@ -242,18 +261,6 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
     return `${first} → … → ${last}`;
   });
 
-  const defaultClaudeProfile = (): string => {
-    const topClaude = rankedTargets().find((t) => t.backend === 'claude' && t.ready);
-    return (
-      topClaude?.profileName ??
-      (props.state.activeBackend === 'claude' && hasMultipleProfiles()
-        ? props.profiles.find((p) => p.ready && p.name !== activeProfileNorm())?.name
-        : undefined) ??
-      props.profiles.find((p) => p.ready)?.name ??
-      MAIN_PROFILE
-    );
-  };
-
   const toggleOpen = () => {
     const next = !open();
     if (next) {
@@ -261,7 +268,7 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
       // without yanking the user's selected backend/profile while typing a note or picking a model.
       const initialBackend = defaultTargetBackend();
       setPickedBackend(initialBackend);
-      setPickedProfile(initialBackend === 'claude' ? defaultClaudeProfile() : undefined);
+      setPickedProfile(initialBackend === 'claude' || initialBackend === 'codex' ? defaultProfileFor(initialBackend) : undefined);
       setPickedModel('');
       setError(undefined);
     }
@@ -270,8 +277,10 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
 
   const selectBackend = (id: BackendId) => {
     setPickedBackend(id);
-    if (id === 'claude' && !pickedProfile()) {
-      setPickedProfile(defaultClaudeProfile());
+    if (id === 'claude' || id === 'codex') {
+      setPickedProfile(defaultProfileFor(id));
+    } else {
+      setPickedProfile(undefined);
     }
     setPickedModel('');
     setError(undefined);
@@ -285,7 +294,7 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
   const submitSwitch = async () => {
     if (!canSwitch()) return;
     const backend = targetBackend();
-    const prof = backend === 'claude' && effectiveProfile() !== MAIN_PROFILE ? effectiveProfile() : undefined;
+    const prof = (backend === 'claude' || backend === 'codex') && effectiveProfile() !== MAIN_PROFILE ? effectiveProfile() : undefined;
     const modelVal = pickedModel().trim() || undefined;
     const noteVal = note().trim() || undefined;
 
@@ -310,7 +319,11 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
 
   const triggerLabelText = createMemo(() => {
     const active = shortLabel(props.state.activeBackend);
-    if (props.state.activeBackend === 'claude' && props.state.activeProfile && props.state.activeProfile !== MAIN_PROFILE) {
+    if (
+      (props.state.activeBackend === 'claude' || props.state.activeBackend === 'codex') &&
+      props.state.activeProfile &&
+      props.state.activeProfile !== MAIN_PROFILE
+    ) {
       return `${active} · ${profileLabel(props.state.activeProfile)}`;
     }
     return active;
@@ -382,10 +395,13 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
             <For each={backendList()}>
               {(b) => {
                 const selected = () => targetBackend() === b.id;
-                const profForCheck = () => (b.id === 'claude' ? effectiveProfile() : MAIN_PROFILE);
+                const profForCheck = () =>
+                  b.id === 'claude' || b.id === 'codex'
+                    ? (targetBackend() === b.id ? effectiveProfile() : defaultProfileFor(b.id))
+                    : MAIN_PROFILE;
                 const activeNow = () => isSameAsActive(b.id, profForCheck());
                 const willReuse = () => !activeNow() && !!findPriorSegment(b.id, profForCheck());
-                const canSelect = () => b.ready && (!activeNow() || (b.id === 'claude' && hasMultipleProfiles()));
+                const canSelect = () => b.ready && (!activeNow() || hasMultipleProfilesFor(b.id));
                 const hr = () => backendHeadroom(b.id);
                 return (
                   <button
@@ -429,7 +445,7 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
                           when={!activeNow()}
                           fallback={
                             <span class="ts-muted-line">
-                              {b.id === 'claude' && hasMultipleProfiles()
+                              {hasMultipleProfilesFor(b.id)
                                 ? 'Currently active — pick another profile below'
                                 : 'Currently active in this thread'}
                             </span>
@@ -450,9 +466,9 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
           </div>
         </div>
 
-        <Show when={targetBackend() === 'claude' && hasMultipleProfiles()}>
+        <Show when={(targetBackend() === 'claude' || targetBackend() === 'codex') && hasMultipleProfilesFor(targetBackend())}>
           <label class="ts-field">
-            <span class="ts-field-label">Claude profile</span>
+            <span class="ts-field-label">{targetBackend() === 'codex' ? 'Codex profile' : 'Claude profile'}</span>
             <select
               class="setting ts-select"
               value={effectiveProfile()}
@@ -462,9 +478,9 @@ export function ThreadSwitchPopover(props: ThreadSwitchPopoverProps) {
                 setError(undefined);
               }}
             >
-              <For each={props.profiles}>
+              <For each={profilesForBackend(targetBackend())}>
                 {(p) => {
-                  const q = () => quotaFor(hostQuota().snapshot, 'claude', p.name, now());
+                  const q = () => quotaFor(hostQuota().snapshot, targetBackend(), p.name, now());
                   const suffix = () => {
                     if (!p.ready) return ' (sign in required)';
                     const cur = q();

@@ -607,6 +607,9 @@ export function GoalStrip(props: { session: SessionSummary; live?: LiveState; on
                   </Show>
                 </div>
               </Show>
+              <Show when={g().quotaPaceWarning}>
+                {(warn) => <div class="goal-reason">{warn()}</div>}
+              </Show>
               <Show when={g().pauseReason}>
                 <div class="goal-reason">{g().pauseReason}</div>
               </Show>

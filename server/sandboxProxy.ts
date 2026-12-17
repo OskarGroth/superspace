@@ -802,6 +802,87 @@ export class SandboxProxy {
     return out;
   }
 
+  getHeldRequest(id: string): HeldDomainRequest | undefined {
+    const entry = this.heldById.get(id);
+    return entry ? { ...entry.req } : undefined;
+  }
+
+  addGlobalAllowedDomain(pattern: string): void {
+    if (pattern && !this.globalAllowedDomains.includes(pattern)) {
+      this.globalAllowedDomains.push(pattern);
+    }
+  }
+
+  addGlobalDeniedDomain(pattern: string): void {
+    if (pattern && !this.globalDeniedDomains.includes(pattern)) {
+      this.globalDeniedDomains.push(pattern);
+    }
+    if (pattern) {
+      this.denyMatchingHeldRequests(pattern, `${pattern} is explicitly denied`);
+    }
+  }
+
+  /**
+   * Immediately rejects all currently held connections across ALL sessions whose target
+   * matches `pattern` (e.g. when one session resolves `deny_always` for a domain).
+   */
+  denyMatchingHeldRequests(pattern: string, reason = 'denied by policy'): number {
+    let denied = 0;
+    for (const [id, entry] of Array.from(this.heldById.entries())) {
+      if (!matchesDomainList(entry.req.host, entry.req.port, [pattern])) continue;
+      clearTimeout(entry.timer);
+      this.heldById.delete(id);
+      this.heldByKey.delete(entry.key);
+      this.onHeldResolved?.({
+        id,
+        sessionId: entry.req.sessionId,
+        host: entry.req.host,
+        port: entry.req.port,
+        decision: 'deny',
+        reason,
+      });
+      for (const waiter of entry.waiters) {
+        waiter.resolve({ allowed: false, reason });
+      }
+      entry.waiters.clear();
+      denied += 1;
+    }
+    return denied;
+  }
+
+  addProjectPolicyDomain(projectKey: string, action: 'allow' | 'deny', pattern: string): void {
+    if (!projectKey || !pattern) return;
+    const proj = this.projectPolicies.get(projectKey) ?? { allowedDomains: [], deniedDomains: [] };
+    const list = action === 'allow' ? proj.allowedDomains : proj.deniedDomains;
+    if (!list.includes(pattern)) list.push(pattern);
+    this.projectPolicies.set(projectKey, proj);
+  }
+
+  /** Synchronous best-effort teardown for process exit hooks (destroys sockets and closes listener). */
+  closeSync(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const sessionId of Array.from(this.sessions.keys())) {
+      this.unregisterSession(sessionId, { closeActiveConnections: true });
+    }
+    for (const id of Array.from(this.heldById.keys())) {
+      this.abortHeldEntry(id, 'proxy closing');
+    }
+    for (const sock of Array.from(this.allSockets)) {
+      sock.destroy();
+    }
+    this.allSockets.clear();
+    const mux = this.muxServer;
+    this.muxServer = undefined;
+    this.httpServer = undefined;
+    this.boundAddress = undefined;
+    try {
+      mux?.close();
+    } catch {
+      // Ignore close failure during process exit.
+    }
+  }
+
   /**
    * Resolves a pending held-domain request. Returns true if the request existed and was resolved.
    */
@@ -1092,9 +1173,22 @@ export class SandboxProxy {
         this.onBlocked?.({ sessionId: session.sessionId, cmdId, host: canon.host, port, protocol, code, reason });
         return { ok: false, status: 403, code, reason };
       }
-      // Verify session is still registered after waking from hold.
-      if (!this.sessions.has(session.sessionId)) {
+      // Verify session is still registered after waking from hold AND re-check deny lists
+      // so a concurrent global/project/session deny_always can NEVER be bypassed.
+      const currentSession = this.sessions.get(session.sessionId);
+      if (!currentSession) {
         return { ok: false, status: 403, code: 'blocked-by-allowlist', reason: 'session ended' };
+      }
+      const projAfter = currentSession.projectKey ? this.projectPolicies.get(currentSession.projectKey) : undefined;
+      const deniedAfter = [
+        ...this.globalDeniedDomains,
+        ...(projAfter?.deniedDomains ?? []),
+        ...currentSession.deniedDomains,
+      ];
+      if (matchesDomainList(canon.host, port, deniedAfter)) {
+        const reason = `${canon.host}:${port} is explicitly denied`;
+        this.onBlocked?.({ sessionId: currentSession.sessionId, cmdId, host: canon.host, port, protocol, code: 'blocked-by-allowlist', reason });
+        return { ok: false, status: 403, code: 'blocked-by-allowlist', reason };
       }
     }
 

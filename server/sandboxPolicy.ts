@@ -336,29 +336,45 @@ export interface HarnessSandboxCapability {
 }
 
 /**
- * Truthful, code-grounded capability matrix describing currently wired behavior vs.
- * planned Wave 2B enforcement across all Superspace execution harnesses without overclaiming.
+ * Truthful, empirically verified capability matrix describing live wired enforcement
+ * across all Superspace execution harnesses without overclaiming.
+ * When a live `macOsSeatbeltProbe` result is provided, reflects actual runtime Seatbelt
+ * enforcement honestly (marking `currentlyEnforcedStrictSeatbelt: false` if nested exit 71
+ * or unsupported on the current host).
  */
-export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapability[] {
+export function getHarnessSandboxCapabilityMatrix(opts?: {
+  macOsSeatbeltProbe?: SeatbeltProbeResult;
+}): readonly HarnessSandboxCapability[] {
+  const probe = opts?.macOsSeatbeltProbe;
+  const goalCheckStrictEnforced = Boolean(probe?.supported);
+  const goalCheckFsSummary =
+    probe && probe.supported
+      ? 'Live wired & verified on macOS: host Goal verification checks execute inside buildStrictSeatbeltProfile (deny-default, workspace/temp write confinement, mandatory .git/hooks/.git/config/credential write-deny & move-blocking). Fails closed on unexpected macOS Seatbelt errors; degrades cleanly (`strictSandboxEnforced: false`) only when already inside an outer Seatbelt sandbox (exit 71).'
+      : probe && probe.nestedConflict
+        ? 'Degraded (nested-Seatbelt exit 71 detected on current host): host Goal verification checks cannot nest sandbox-exec and fall back to non-nested execution (`strictSandboxEnforced: false`) while still routing through SandboxProxy.'
+        : probe && !probe.supported
+          ? `Unavailable on current host (${probe.error ?? 'Seatbelt probe failed'}): macOS Goal verification checks fail closed rather than running unguarded.`
+          : 'Wired for macOS strict Seatbelt (not yet probed on this host): host Goal verification checks execute inside buildStrictSeatbeltProfile when probeMacOsSeatbelt() succeeds, fail closed on unexpected macOS Seatbelt errors, and degrade cleanly (`strictSandboxEnforced: false`) only on nested-Seatbelt exit 71.';
+
   return [
     {
       harness: 'goal_check',
       label: 'Host Goal Verification Checks',
       runnerModule: 'server/goals.ts',
       filesystemConfinement: 'strict_seatbelt_ready',
-      filesystemSummary:
-        'Currently wired: wrapped in acpSeatbeltProfile (allow-default + guarded denies). Planned (Wave 2B): upgrade to buildStrictSeatbeltProfile write confinement with zero CLI friction.',
+      filesystemSummary: goalCheckFsSummary,
       networkEgressConfinement: 'proxy_enforced_ready',
       networkSummary:
-        'Currently wired: no egress proxy enforced yet (host network). Planned (Wave 2B): pure host-owned shell commands require no provider API endpoints and are ready for strict kernel network-deny + loopback SandboxProxy.',
+        'Live wired: pure host-owned verification commands run with kernel-enforced strict loopback lock to host SandboxProxy on macOS (zero direct external TCP/UDP/DNS egress) and ephemeral per-check credentials; in nested exit-71 environments, proxy env routing still applies without nested kernel lock.',
       nestedSeatbeltRisk: 'none',
-      nestedSeatbeltNote: 'No inner CLI sandbox-exec; zero risk of macOS nested-Seatbelt exit code 71.',
+      nestedSeatbeltNote:
+        'No inner CLI sandbox-exec; empirically verified on live macOS. If the Superspace host itself runs inside an outer Seatbelt sandbox (exit 71), checks explicitly report degraded non-strict execution (`strictSandboxEnforced: false`); non-nested macOS Seatbelt failures fail closed.',
       approvalOwnership: 'host_explicit',
       approvalSummary:
-        'Currently wired: only human-authored verification commands execute (not yet wired to SandboxProxy held-domain approval). Planned (Wave 2B): held-domain proxy requests will route directly to host Decide cards.',
+        'Live wired: only human-authored verification commands execute; unlisted outbound domains are held by SandboxProxy and surfaced as host Decide approval cards (sandbox:<id>) across Web, Mac, and iPhone.',
       providerApiExclusions: [],
-      currentlyEnforcedStrictSeatbelt: false,
-      currentlyWiredToEgressProxy: false,
+      currentlyEnforcedStrictSeatbelt: goalCheckStrictEnforced,
+      currentlyWiredToEgressProxy: true,
     },
     {
       harness: 'acp',
@@ -369,10 +385,10 @@ export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapa
         'Currently wired: wrapped in outer acpSeatbeltProfile (denying Superspace state/socket dirs and guarded files) alongside agy --sandbox and isGuardedPermission defense-in-depth.',
       networkEgressConfinement: 'prototype_required',
       networkSummary:
-        'Currently wired: no egress proxy enforced. Planned prototype: enforcing outer (deny network*) + SandboxProxy requires empirically verifying exact Google/Antigravity OAuth & API endpoints and confirming agy --sandbox does not nest sandbox-exec.',
+        'Currently wired: no egress proxy enforced. Empirical dry check (`agy --version`) exits 0 inside strict Seatbelt, but live `agy acp --stdio --sandbox` turns still require verifying Google OAuth/API endpoints and inner sandbox behavior before enabling strict outer network lock.',
       nestedSeatbeltRisk: 'verify_inner_sandbox',
       nestedSeatbeltNote:
-        'macOS refuses nested sandbox-exec with exit code 71. Existing outer acpSeatbeltProfile runs cleanly around agy --sandbox, but strict (deny default) + network lock requires live end-to-end verification before enabling by default.',
+        'macOS refuses nested sandbox-exec with exit code 71. Existing outer acpSeatbeltProfile runs cleanly around agy --sandbox and `agy --version` exits 0 inside strict Seatbelt, but live interactive turns require full endpoint & inner-sandbox verification before enabling by default.',
       approvalOwnership: 'host_bridged',
       approvalSummary:
         'Currently wired: session/request_permission RPCs are classified via AcpToolTracker/classifyAcpPermission; guarded-path requests are automatically denied, safe host tool tiers (and explicit super-mode one-time allow_once executable calls, excluding guarded paths and questions) auto-resolve, and remaining escalating or external calls wait for human approval.',
@@ -389,7 +405,7 @@ export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapa
         'Currently wired: wrapped in outer acpSeatbeltProfile via claudeSpawnSpec plus PreToolUse checkGuardedToolCall defense-in-depth.',
       networkEgressConfinement: 'prototype_required',
       networkSummary:
-        'Currently wired: no egress proxy enforced. Planned prototype: outer (deny network*) + SandboxProxy requires allowlisting Anthropic API/OAuth hosts and disabling Claude Code inner bash Seatbelt so child shells do not hit exit 71.',
+        'Currently wired: no egress proxy enforced. Empirical dry check (`claude --version`) exits 0 inside strict Seatbelt, but live turns require allowlisting Anthropic API/OAuth hosts and disabling Claude Code inner bash Seatbelt so child shells do not hit exit 71.',
       nestedSeatbeltRisk: 'high_exit_71',
       nestedSeatbeltNote:
         'Claude Code uses @anthropic-ai/sandbox-runtime internally when its bash sandbox is active; nesting inside an outer macOS sandbox-exec fails with exit code 71 unless inner Seatbelt is disabled.',
@@ -409,7 +425,7 @@ export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapa
         'Currently wired: enforced natively by Codex Seatbelt via codexGuardConfigArgs (-c default_permissions / permissions.<profile>.filesystem) blocking Superspace state/sockets ("none") and guarded files ("read"). Superspace deliberately does NOT wrap codex in an outer sandbox-exec.',
       networkEgressConfinement: 'cli_native_or_proxy_unverified',
       networkSummary:
-        'Currently wired: Codex disables network in plan/standard profiles and enables network.enabled=true only in explicit super mode (no Superspace egress proxy wired). Proxy honor inside Codex native Seatbelt is unverified; outer sandbox-exec would break Codex inner Seatbelt (exit 71).',
+        'Currently wired: Codex disables network in plan/standard profiles and enables network.enabled=true only in explicit super mode (no Superspace egress proxy wired). Empirical dry check (`codex --version`) warns on blocked PATH alias writes under strict outer Seatbelt, and outer sandbox-exec breaks Codex inner per-turn Seatbelt (exit 71).',
       nestedSeatbeltRisk: 'high_exit_71',
       nestedSeatbeltNote:
         'Codex launches its own per-turn macOS sandbox-exec; wrapping codex app-server in an outer sandbox-exec causes macOS exit code 71.',
