@@ -1974,6 +1974,21 @@ public extension SuperspaceClient {
 
     // MARK: - Native Two-Step Forward Review & 1-Click Cross-Model Council
 
+    /// Canonical operation key for prose `forward-review` idempotency caching and post-success eviction.
+    static func forwardReviewOperationKey(
+        sessionId: String,
+        targetId: String,
+        replyDigest: String,
+        info: ReviewForwardInfoModel,
+        allowStale: Bool
+    ) -> String {
+        let effectiveAllowStale = info.effectiveAllowStale(allowStale)
+        let staleKey = effectiveAllowStale
+            ? "stale:\(info.currentDiffDigest ?? ""):\(info.currentHeadOid ?? "")"
+            : "fresh"
+        return "\(sessionId):\(targetId):\(replyDigest):\(staleKey)"
+    }
+
     /// Generates a unique per-submission idempotency client id for `POST /api/sessions/:id/forward-review`
     /// matching server `clientIdOf` (`/^[\w-]{8,64}$/`).
     static func makeForwardReviewClientId() -> String {
@@ -1990,7 +2005,8 @@ public extension SuperspaceClient {
     /// Never omits `expectedTargetId`, `expectedReplyDigest`, `allowResume`, or `clientId`.
     static func buildForwardReviewPayload(
         info: ReviewForwardInfoModel,
-        clientId: String? = nil
+        clientId: String? = nil,
+        allowStale: Bool = false
     ) -> [String: Any]? {
         guard !info.reviewOf.isEmpty,
               let digest = info.replyDigest, !digest.isEmpty else {
@@ -2002,12 +2018,64 @@ public extension SuperspaceClient {
             }
             return makeForwardReviewClientId()
         }()
-        return [
+        let effectiveAllowStale = info.effectiveAllowStale(allowStale)
+        var payload: [String: Any] = [
             "expectedTargetId": info.reviewOf,
             "expectedReplyDigest": digest,
             "allowResume": info.needsResume,
+            "allowStale": effectiveAllowStale,
             "clientId": resolvedClientId
         ]
+        if effectiveAllowStale {
+            if let diffDigest = info.currentDiffDigest, !diffDigest.isEmpty {
+                payload["expectedCurrentDiffDigest"] = diffDigest
+            }
+            if let headOid = info.currentHeadOid, !headOid.isEmpty {
+                payload["expectedCurrentHeadOid"] = headOid
+            }
+        }
+        return payload
+    }
+
+    /// Builds the canonical revision-bound payload for `POST /api/sessions/:id/review-fix-selected`.
+    static func buildFixSelectedFindingsPayload(
+        info: ReviewForwardInfoModel,
+        findingIds: [String],
+        clientId: String? = nil,
+        allowStale: Bool = false
+    ) -> [String: Any]? {
+        let cleanIds = findingIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !info.reviewOf.isEmpty, !cleanIds.isEmpty else {
+            return nil
+        }
+        let effectiveAllowStale = info.effectiveAllowStale(allowStale)
+        if info.stale && !effectiveAllowStale {
+            return nil
+        }
+        let resolvedClientId: String = {
+            if let existing = clientId?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                return existing
+            }
+            return makeForwardReviewClientId()
+        }()
+        var payload: [String: Any] = [
+            "expectedTargetId": info.reviewOf,
+            "findingIds": cleanIds,
+            "allowResume": info.needsResume,
+            "allowStale": effectiveAllowStale,
+            "clientId": resolvedClientId
+        ]
+        if effectiveAllowStale {
+            if let diffDigest = info.currentDiffDigest, !diffDigest.isEmpty {
+                payload["expectedCurrentDiffDigest"] = diffDigest
+            }
+            if let headOid = info.currentHeadOid, !headOid.isEmpty {
+                payload["expectedCurrentHeadOid"] = headOid
+            }
+        }
+        return payload
     }
 
     /// Builds the canonical payload for `POST /api/sessions/:id/council`.
@@ -2056,20 +2124,24 @@ public extension SuperspaceClient {
               let url = URL(string: "/api/sessions/\(encoded)/review-info", relativeTo: ctx.baseURL) else {
             DispatchQueue.main.async { [weak self] in
                 guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-                s.reviewForwardLoading = false
                 s.reviewForwardInfoStale = true
                 s.markDirty()
             }
             return nil
         }
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-            s.reviewForwardLoading = true
+        // Verify session & generation match BEFORE setting `reviewForwardLoading = true` so a stale/other-session fetch can never wedge loading.
+        let mySeq: UInt64? = await MainActor.run { [weak self] in
+            guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return nil }
+            let seq = s.beginActiveReviewInfoFetch()
             if !preserveError {
                 s.reviewForwardError = nil
             }
             s.markDirty()
+            return seq
+        }
+        guard let mySeq else {
+            return nil
         }
 
         var req = URLRequest(url: url)
@@ -2089,15 +2161,18 @@ public extension SuperspaceClient {
             if (200..<300).contains(code),
                let decoded = ReviewForwardInfoModel.decode(from: data, sessionId: sessionId) {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                    guard let self, let s = self.state else { return }
+                    guard s.activeSessionId == sessionId, isStillCurrent() else {
+                        s.finishActiveReviewInfoFetch(seq: mySeq)
+                        s.markDirty()
+                        return
+                    }
                     guard s.livePhase != "working" && s.livePhase != "starting" else {
                         s.resetReviewForwardPanelState()
                         s.markDirty()
                         return
                     }
-                    s.reviewForwardInfo = decoded
-                    s.reviewForwardInfoStale = false
-                    s.reviewForwardLoading = false
+                    _ = s.applyReviewForwardInfo(decoded, ifMatchingSeq: mySeq)
                     s.markDirty()
                 }
                 return decoded
@@ -2106,8 +2181,12 @@ public extension SuperspaceClient {
             let serverErr = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let msg = (serverErr?.isEmpty == false) ? serverErr! : "Couldn’t load review details (\(code))"
             DispatchQueue.main.async { [weak self] in
-                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-                s.reviewForwardLoading = false
+                guard let self, let s = self.state else { return }
+                s.finishActiveReviewInfoFetch(seq: mySeq)
+                guard s.activeSessionId == sessionId, isStillCurrent() else {
+                    s.markDirty()
+                    return
+                }
                 s.reviewForwardInfoStale = true
                 if !preserveError {
                     s.reviewForwardError = msg
@@ -2117,8 +2196,12 @@ public extension SuperspaceClient {
             return nil
         } catch {
             DispatchQueue.main.async { [weak self] in
-                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-                s.reviewForwardLoading = false
+                guard let self, let s = self.state else { return }
+                s.finishActiveReviewInfoFetch(seq: mySeq)
+                guard s.activeSessionId == sessionId, isStillCurrent() else {
+                    s.markDirty()
+                    return
+                }
                 s.reviewForwardInfoStale = true
                 if !preserveError {
                     s.reviewForwardError = "Couldn’t reach host to load review details"
@@ -2132,7 +2215,12 @@ public extension SuperspaceClient {
     /// Confirms and sends digest-bound blind audit findings back to the original builder session via
     /// `POST /api/sessions/:id/forward-review`. Never auto-invoked without explicit human confirmation.
     @discardableResult
-    func submitForwardReview(sessionId: String, info: ReviewForwardInfoModel, clientId: String? = nil) async -> Bool {
+    func submitForwardReview(
+        sessionId: String,
+        info: ReviewForwardInfoModel,
+        clientId: String? = nil,
+        allowStale: Bool = false
+    ) async -> Bool {
         let snap = snapshotRequestContextWithHostGen()
         let sendGen = beginReviewForwardSend()
         return await submitForwardReview(
@@ -2141,11 +2229,12 @@ public extension SuperspaceClient {
             capturedContext: snap.context,
             capturedHostGen: snap.hostGen,
             capturedSendGen: sendGen,
-            clientId: clientId
+            clientId: clientId,
+            allowStale: allowStale
         )
     }
 
-    /// Submits `POST /api/sessions/:id/forward-review` with `(expectedTargetId, expectedReplyDigest, allowResume, clientId)`
+    /// Submits `POST /api/sessions/:id/forward-review` with `(expectedTargetId, expectedReplyDigest, allowResume, allowStale, clientId)`
     /// using an atomic host/auth snapshot, hostGen guard, synchronously allocated `reviewForwardSendGen`,
     /// and stable per-operation `clientId` so retries honor server idempotency.
     @discardableResult
@@ -2155,7 +2244,8 @@ public extension SuperspaceClient {
         capturedContext: AtomicRequestContext,
         capturedHostGen: UInt64,
         capturedSendGen: UInt64? = nil,
-        clientId: String? = nil
+        clientId: String? = nil,
+        allowStale: Bool = false
     ) async -> Bool {
         let ctx = capturedContext
         let hostGen = capturedHostGen
@@ -2166,10 +2256,12 @@ public extension SuperspaceClient {
                 self.stateLock.withLock { self.reviewForwardSendGen == myGen }
         }
 
+        let effectiveAllowStale = info.effectiveAllowStale(allowStale)
         guard !sessionId.isEmpty,
               info.blockedReason == nil,
+              (!info.stale || effectiveAllowStale),
               let digest = info.replyDigest, !digest.isEmpty,
-              let payload = Self.buildForwardReviewPayload(info: info, clientId: clientId),
+              let payload = Self.buildForwardReviewPayload(info: info, clientId: clientId, allowStale: effectiveAllowStale),
               let encoded = Self.encodePathSegment(sessionId),
               let url = URL(string: "/api/sessions/\(encoded)/forward-review", relativeTo: ctx.baseURL) else {
             DispatchQueue.main.async { [weak self] in
@@ -2180,7 +2272,13 @@ public extension SuperspaceClient {
             return false
         }
 
-        let opKey = "\(sessionId):\(info.reviewOf):\(digest)"
+        let opKey = Self.forwardReviewOperationKey(
+            sessionId: sessionId,
+            targetId: info.reviewOf,
+            replyDigest: digest,
+            info: info,
+            allowStale: effectiveAllowStale
+        )
         DispatchQueue.main.async { [weak self] in
             guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
             s.reviewForwardSending = true
@@ -2199,6 +2297,7 @@ public extension SuperspaceClient {
                     guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
                     s.reviewForwardSending = false
                     s.reviewForwardInfoStale = false
+                    s.reviewForwardAllowStale = false
                     s.reviewForwardSentDigestBySession[sessionId] = digest
                     s.reviewForwardClientIdByOpKey.removeValue(forKey: opKey)
                     s.reviewForwardOpen = false
@@ -2251,6 +2350,277 @@ public extension SuperspaceClient {
                 )
             }
             return false
+        }
+    }
+
+    /// Dispatches selected structured review findings via `POST /api/sessions/:id/review-fix-selected`.
+    @discardableResult
+    func submitFixSelectedFindings(
+        sessionId: String,
+        info: ReviewForwardInfoModel,
+        findingIds: [String],
+        allowStale: Bool = false,
+        clientId: String? = nil
+    ) async -> ForwardSelectedFindingsResultModel? {
+        let snap = snapshotRequestContextWithHostGen()
+        let sendGen = beginReviewForwardSend()
+        return await submitFixSelectedFindings(
+            sessionId: sessionId,
+            info: info,
+            findingIds: findingIds,
+            allowStale: allowStale,
+            capturedContext: snap.context,
+            capturedHostGen: snap.hostGen,
+            capturedSendGen: sendGen,
+            clientId: clientId
+        )
+    }
+
+    @discardableResult
+    internal func submitFixSelectedFindings(
+        sessionId: String,
+        info: ReviewForwardInfoModel,
+        findingIds: [String],
+        allowStale: Bool = false,
+        capturedContext: AtomicRequestContext,
+        capturedHostGen: UInt64,
+        capturedSendGen: UInt64? = nil,
+        clientId: String? = nil
+    ) async -> ForwardSelectedFindingsResultModel? {
+        let ctx = capturedContext
+        let hostGen = capturedHostGen
+        let myGen: UInt64 = capturedSendGen ?? beginReviewForwardSend()
+        let isStillCurrent: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.currentHostSwitchGen == hostGen &&
+                self.stateLock.withLock { self.reviewForwardSendGen == myGen }
+        }
+
+        let effectiveAllowStale = info.effectiveAllowStale(allowStale)
+        guard !sessionId.isEmpty,
+              info.blockedReason == nil,
+              (!info.stale || effectiveAllowStale),
+              let payload = Self.buildFixSelectedFindingsPayload(
+                  info: info,
+                  findingIds: findingIds,
+                  clientId: clientId,
+                  allowStale: effectiveAllowStale
+              ),
+              let encoded = Self.encodePathSegment(sessionId),
+              let url = URL(string: "/api/sessions/\(encoded)/review-fix-selected", relativeTo: ctx.baseURL) else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardSending = false
+                s.markDirty()
+            }
+            return nil
+        }
+
+        let staleKey = effectiveAllowStale
+            ? "stale:\(info.currentDiffDigest ?? ""):\(info.currentHeadOid ?? "")"
+            : "fresh"
+        let opKey = "fix:\(sessionId):\(info.reviewOf):\(findingIds.sorted().joined(separator: ",")):\(staleKey)"
+        // Invalidate any in-flight `review-info` refresh started before this mutation AND clear its loading flag so UI never wedges.
+        _ = beginReviewForwardInfoFetch()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+            _ = s.bumpReviewInfoFetchSeq(invalidatingLoading: true)
+            s.reviewForwardSending = true
+            s.reviewForwardError = nil
+            s.markDirty()
+        }
+
+        let req = Self.makeAuthenticatedPost(url: url, body: payload, context: ctx)
+        do {
+            let (data, resp) = try await ctx.session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (200..<300).contains(code),
+               let result = try? JSONDecoder().decode(ForwardSelectedFindingsResultModel.self, from: data) {
+                let targetTitle = info.cleanTargetTitle
+                let sentSet = Set(result.findingIds)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                    s.reviewForwardSending = false
+                    s.reviewForwardInfoStale = false
+                    s.reviewForwardAllowStale = false
+                    s.reviewForwardClientIdByOpKey.removeValue(forKey: opKey)
+                    if var curInfo = s.reviewForwardInfo, curInfo.sessionId == sessionId {
+                        for idx in curInfo.findings.indices where sentSet.contains(curInfo.findings[idx].id) {
+                            curInfo.findings[idx].state = "sent"
+                        }
+                        s.reviewForwardInfo = curInfo
+                    }
+                    s.reviewForwardSelectedFindingIds.subtract(sentSet)
+                    s.reviewForwardSentSelectedSummary = (
+                        sentCount: result.sentCount,
+                        omittedCount: result.omittedIds?.count ?? 0
+                    )
+                    s.reviewForwardError = nil
+                    let noun = result.sentCount == 1 ? "finding" : "findings"
+                    s.composerStatusNote = "Sent \(result.sentCount) \(noun) to \(targetTitle)"
+                    s.composerStatusExpiry = s.elapsedTime + 3.2
+                    s.markDirty()
+                }
+                if currentHostSwitchGen == hostGen {
+                    fetchOrchestration(sessionId: sessionId)
+                    _ = await fetchFlowSnapshot()
+                }
+                return result
+            }
+
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let serverErr = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let errMsg = (serverErr?.isEmpty == false) ? serverErr! : "Couldn’t send selected findings (HTTP \(code))"
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardSending = false
+                s.reviewForwardError = errMsg
+                s.markDirty()
+            }
+            if isStillCurrent() {
+                let infoGen = beginReviewForwardInfoFetch()
+                _ = await fetchReviewForwardInfo(
+                    sessionId: sessionId,
+                    capturedContext: ctx,
+                    capturedHostGen: hostGen,
+                    capturedGen: infoGen,
+                    preserveError: true
+                )
+            }
+            return nil
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardSending = false
+                s.reviewForwardError = "Couldn’t reach host to send selected findings"
+                s.markDirty()
+            }
+            if isStillCurrent() {
+                let infoGen = beginReviewForwardInfoFetch()
+                _ = await fetchReviewForwardInfo(
+                    sessionId: sessionId,
+                    capturedContext: ctx,
+                    capturedHostGen: hostGen,
+                    capturedGen: infoGen,
+                    preserveError: true
+                )
+            }
+            return nil
+        }
+    }
+
+    /// Updates a structured review finding's state (`"dismissed"` | `"open"` | `"addressed"`)
+    /// via `POST /api/reviews/findings/:findingId/state`.
+    @discardableResult
+    func updateReviewFindingState(
+        sessionId: String,
+        findingId: String,
+        newState: String
+    ) async -> ReviewFindingModel? {
+        let snap = snapshotRequestContextWithHostGen()
+        return await updateReviewFindingState(
+            sessionId: sessionId,
+            findingId: findingId,
+            newState: newState,
+            capturedContext: snap.context,
+            capturedHostGen: snap.hostGen
+        )
+    }
+
+    @discardableResult
+    internal func updateReviewFindingState(
+        sessionId: String,
+        findingId: String,
+        newState: String,
+        capturedContext: AtomicRequestContext,
+        capturedHostGen: UInt64
+    ) async -> ReviewFindingModel? {
+        let ctx = capturedContext
+        let hostGen = capturedHostGen
+        let cleanState = newState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard cleanState == "open" || cleanState == "dismissed" || cleanState == "addressed",
+              !findingId.isEmpty,
+              let encodedId = Self.encodePathSegment(findingId),
+              let url = URL(string: "/api/reviews/findings/\(encodedId)/state", relativeTo: ctx.baseURL) else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
+                if s.reviewForwardUpdatingFindingId == findingId {
+                    s.reviewForwardUpdatingFindingId = nil
+                }
+                s.markDirty()
+            }
+            return nil
+        }
+
+        // Invalidate any in-flight `review-info` refresh ONLY if this session is still active, and clear its loading flag so UI never wedges.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
+            _ = self.beginReviewForwardInfoFetch()
+            _ = s.bumpReviewInfoFetchSeq(invalidatingLoading: true)
+            s.reviewForwardUpdatingFindingId = findingId
+            s.reviewForwardError = nil
+            if cleanState == "dismissed" {
+                s.reviewForwardSelectedFindingIds.remove(findingId)
+            }
+            s.markDirty()
+        }
+
+        let req = Self.makeAuthenticatedPost(url: url, body: ["state": cleanState], context: ctx)
+        do {
+            let (data, resp) = try await ctx.session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            struct Envelope: Decodable {
+                let ok: Bool?
+                let finding: ReviewFindingModel
+            }
+            if (200..<300).contains(code),
+               let decoded = try? JSONDecoder().decode(Envelope.self, from: data) {
+                let updated = decoded.finding
+                // Bump generation & seq ONLY if this session is still active so a late completion from a previous session never invalidates the current session's refresh.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
+                    _ = self.beginReviewForwardInfoFetch()
+                    _ = s.bumpReviewInfoFetchSeq(invalidatingLoading: true)
+                    if var curInfo = s.reviewForwardInfo, curInfo.sessionId == sessionId {
+                        if let idx = curInfo.findings.firstIndex(where: { $0.id == findingId }) {
+                            curInfo.findings[idx].state = updated.state
+                            curInfo.findings[idx].updatedAt = updated.updatedAt
+                            s.reviewForwardInfo = curInfo
+                        }
+                    }
+                    if updated.state == "dismissed" {
+                        s.reviewForwardSelectedFindingIds.remove(findingId)
+                    }
+                    if s.reviewForwardUpdatingFindingId == findingId {
+                        s.reviewForwardUpdatingFindingId = nil
+                    }
+                    s.markDirty()
+                }
+                return updated
+            }
+
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let serverErr = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let errMsg = (serverErr?.isEmpty == false) ? serverErr! : "Couldn’t update finding (HTTP \(code))"
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
+                if s.reviewForwardUpdatingFindingId == findingId {
+                    s.reviewForwardUpdatingFindingId = nil
+                }
+                s.reviewForwardError = errMsg
+                s.markDirty()
+            }
+            return nil
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
+                if s.reviewForwardUpdatingFindingId == findingId {
+                    s.reviewForwardUpdatingFindingId = nil
+                }
+                s.reviewForwardError = "Couldn’t reach host to update finding"
+                s.markDirty()
+            }
+            return nil
         }
     }
 

@@ -72,6 +72,11 @@ public enum SettingsSurfaceAction: Equatable, Sendable {
     case openUpdateReleaseNotes
     case toggleAutoCheckUpdates
     case toggleParkPreferences
+    case selectSettingsNewProfileBackend(String)
+    case focusSettingsNewProfileName
+    case submitSettingsNewProfile
+    case openSettingsProfileLogin(name: String, backend: String)
+    case refreshProfilesAndQuota
 }
 
 /// Hit-testable interactive region emitted by `SettingsSurfaceView.render(...)`.
@@ -117,6 +122,8 @@ public enum SettingsRowID: String, Equatable, Sendable {
     case voiceSpokenReplies
     case voicePersona
     case hostConnection
+    case hostProfiles
+    case hostQuotaUsage
     case hostDesktopPermissions
     case hostAllowDesktopMode
     case hostMLXPointer
@@ -336,6 +343,22 @@ public enum SettingsSurfaceView {
             title: "Host connection",
             subtitle: "Connect or re-pair with your local or Tailscale Superspace host",
             keywords: ["host", "pair", "tailscale", "url", "server", "connect", "switch"]
+        ),
+        SettingsRowDescriptor(
+            id: .hostProfiles,
+            category: .host,
+            group: "Accounts & usage",
+            title: "Named profiles",
+            subtitle: "Select, create, and sign in to Claude & Codex profiles (Antigravity stays single-account)",
+            keywords: ["profile", "profiles", "claude", "codex", "account", "accounts", "login", "add"]
+        ),
+        SettingsRowDescriptor(
+            id: .hostQuotaUsage,
+            category: .host,
+            group: "Accounts & usage",
+            title: "Usage & pace",
+            subtitle: "Live quota windows with elapsed-time pace tick and burn-rate forecast",
+            keywords: ["quota", "usage", "pace", "limit", "burn", "5h", "7d", "claude", "codex", "gemini"]
         ),
         SettingsRowDescriptor(
             id: .hostDesktopPermissions,
@@ -1167,6 +1190,32 @@ public enum SettingsSurfaceView {
             return (w, twoRows ? 60 : 28)
         case .hostConnection:
             return (min(144, innerW), 28)
+        case .hostProfiles:
+            let claudeCount = state.startOptions.profiles.filter { $0.normalizedBackend == "claude" }.count
+            let codexCount = state.startOptions.profiles.filter { $0.normalizedBackend == "codex" }.count
+            let hasList = (claudeCount + codexCount) > 0
+            let listH: Float = hasList ? 30 : 0
+            return (innerW, listH + 34 + (innerW < 340 ? 32 : 0))
+        case .hostQuotaUsage:
+            if state.providerQuotas.isEmpty {
+                return (min(110, innerW), 28)
+            }
+            var totalH: Float = 0
+            for (pIdx, q) in state.providerQuotas.enumerated() {
+                if pIdx > 0 { totalH += 6 }
+                totalH += 17
+                let wins: [QuotaWindowModel] = q.windows.isEmpty
+                    ? [QuotaWindowModel(label: "Usage", remainingPercent: q.remainingPercent, resetsAt: q.resetsAt, status: q.status)]
+                    : Array(q.windows.prefix(3))
+                for win in wins {
+                    totalH += 24.5
+                    if let pl = win.pace?.paceLabel, !pl.isEmpty {
+                        totalH += 14.0
+                    }
+                    totalH += 4.0
+                }
+            }
+            return (innerW, max(56, totalH + 6))
         case .hostDesktopPermissions:
             return (min(156, innerW), 28)
         case .hostPrivacy:
@@ -1240,6 +1289,15 @@ public enum SettingsSurfaceView {
                 status = note.isEmpty ? "Offline" : note
             }
             return "\(status) · \(state.hostURL.absoluteString)"
+        case .hostProfiles:
+            let cCount = state.startOptions.profiles.filter { $0.normalizedBackend == "claude" }.count
+            let xCount = state.startOptions.profiles.filter { $0.normalizedBackend == "codex" }.count
+            if cCount + xCount > 0 {
+                return "\(cCount) Claude · \(xCount) Codex profiles (Antigravity stays single-account)"
+            }
+            return desc.subtitle
+        case .hostQuotaUsage:
+            return state.providerQuotas.isEmpty ? "No active quota windows observed yet" : desc.subtitle
         case .hostMLXPointer:
             if state.mlxPointerEnabled, let validURL = DesktopLoopbackURLValidator.normalizedURLString(state.mlxPointerURL) {
                 return "\(validURL) · falls back to on-device Vision OCR"
@@ -1947,6 +2005,193 @@ public enum SettingsSurfaceView {
                 clipPx: clipPx
             )
             appendHit(pairRect, .openPairing, clipBounds, .button, "Pair / Switch Host")
+
+        case .hostProfiles:
+            var py = cy
+            // Row 1: Configured Claude & Codex profile chips (clicking unready triggers Terminal login)
+            let namedProfiles = state.startOptions.profiles.filter {
+                ProfileOptionModel.backendSupportsNamedProfiles($0.normalizedBackend)
+            }
+            if !namedProfiles.isEmpty {
+                var px = cx
+                for p in namedProfiles.prefix(8) {
+                    let prefix = p.normalizedBackend == "codex" ? "Codex" : "Claude"
+                    let chipLabel = p.ready ? "\(prefix): \(p.displayLabel)" : "\(prefix): \(p.displayLabel) · Login"
+                    let availW = (cx + cw) - px
+                    if availW < 52 { break }
+                    let chipRect: CGRect
+                    if p.ready {
+                        chipRect = UIPrimitives.drawQuietChip(
+                            ctx: ctx,
+                            label: chipLabel,
+                            x: px, y: py,
+                            maxW: min(168, availW),
+                            selected: false,
+                            amberAccent: false,
+                            clipPx: clipPx
+                        )
+                    } else {
+                        let btnW = min(min(184, availW), Float(atlas.measureWidth(text: chipLabel, role: .medium, sizePt: 11.2)) + 18)
+                        chipRect = UIPrimitives.drawQuietButton(
+                            ctx: ctx,
+                            label: chipLabel,
+                            x: px, y: py, w: btnW, h: 24,
+                            tone: .amber,
+                            opacity: alpha,
+                            fontSizePt: 11.2,
+                            clipPx: clipPx
+                        )
+                        appendHit(
+                            chipRect,
+                            .openSettingsProfileLogin(name: p.name, backend: p.normalizedBackend),
+                            clipBounds,
+                            .button,
+                            "Open login for \(prefix) profile \(p.displayLabel)"
+                        )
+                    }
+                    px += Float(chipRect.width) + 6
+                }
+                py += 30
+            }
+
+            // Row 2: Inline Claude | Codex backend selector + borderless profile name well + Add CTA
+            let segW: Float = min(132, cw * 0.42)
+            let selectedBackendIdx = (state.settingsNewProfileBackend.lowercased() == "codex") ? 1 : 0
+            let segRects = UIPrimitives.drawSegmentedControl(
+                ctx: ctx,
+                labels: ["Claude", "Codex"],
+                selectedIndex: selectedBackendIdx,
+                amberIndex: nil,
+                x: cx, y: py, w: segW, h: 28,
+                clipPx: clipPx
+            )
+            if segRects.count == 2 {
+                appendHit(segRects[0], .selectSettingsNewProfileBackend("claude"), clipBounds, .radioOption(selected: selectedBackendIdx == 0, groupId: "settings-prof-backend"), "Claude profile backend")
+                appendHit(segRects[1], .selectSettingsNewProfileBackend("codex"), clipBounds, .radioOption(selected: selectedBackendIdx == 1, groupId: "settings-prof-backend"), "Codex profile backend")
+            }
+
+            let stacked = (cw < 340)
+            let inputX: Float = stacked ? cx : (cx + segW + 8)
+            let inputY: Float = stacked ? (py + 32) : py
+            let addW: Float = 54
+            let inputW: Float = max(60, (cx + cw) - inputX - addW - 6)
+            let inputRect = CGRect(x: CGFloat(inputX), y: CGFloat(inputY), width: CGFloat(inputW), height: 28)
+            UIPrimitives.drawTextWell(
+                ctx: ctx,
+                x: inputX, y: inputY, w: inputW, h: 28,
+                focused: state.settingsNewProfileFocused,
+                radius: 8,
+                clipPx: clipPx
+            )
+            let draftName = state.settingsNewProfileEditor.text
+            let textPadX: Float = 9
+            let textRectPt = CGRect(x: CGFloat(inputX + textPadX), y: CGFloat(inputY + 6), width: CGFloat(max(24, inputW - textPadX * 2)), height: 16)
+            let placeholder = selectedBackendIdx == 1 ? "codex-profile" : "claude-profile"
+            let pr = TextEditorRenderer.renderSingleLine(
+                ctx: ctx,
+                editor: state.settingsNewProfileEditor,
+                textRectPt: textRectPt,
+                placeholder: placeholder,
+                placeholderColor: pal.textMuted,
+                placeholderOpacity: alpha * 0.62,
+                textColor: pal.textPrimary,
+                textOpacity: alpha * 0.96,
+                focused: state.settingsNewProfileFocused,
+                caretBlinkVisible: state.caretBlinkVisible,
+                role: .mono,
+                fontSizePt: 11.2,
+                outerClipPx: clipPx
+            )
+            ctx.secondaryTextFields.append(RenderedSecondaryTextField(
+                id: .settingsNewProfileName,
+                kind: .standard,
+                title: "New profile name",
+                placeholder: placeholder,
+                frameRectPt: inputRect,
+                textRectPt: textRectPt,
+                caretRectPt: pr.caretRectPt,
+                role: .mono,
+                fontSizePt: 11.2,
+                lineHeightPt: 16.0,
+                isMultiline: false,
+                scrollX: pr.clampedScrollX,
+                scrollY: 0
+            ))
+            appendHit(inputRect, .focusSettingsNewProfileName, clipBounds, .button, "New profile name")
+
+            let canAdd = !state.settingsNewProfileSubmitting && !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let addX = inputX + inputW + 6
+            let addRect = UIPrimitives.drawPrimaryButton(
+                ctx: ctx,
+                label: state.settingsNewProfileSubmitting ? "…" : "Add",
+                x: addX, y: inputY, w: addW, h: 28,
+                enabled: canAdd,
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            if canAdd {
+                appendHit(addRect, .submitSettingsNewProfile, clipBounds, .button, "Create \(selectedBackendIdx == 1 ? "Codex" : "Claude") profile")
+            }
+
+        case .hostQuotaUsage:
+            let isCompactTouch = (cw < 420 || state.isCompactPhoneLayout || !state.supportsLocalDesktopPreviews)
+            if state.providerQuotas.isEmpty {
+                let btnCandidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch))
+                let refRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Refresh",
+                    x: cx, y: cy, w: cw, h: ch,
+                    tone: .neutral,
+                    hovered: isHovered(btnCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                let refHitRect = isCompactTouch ? refRect.insetBy(dx: 0, dy: -8) : refRect
+                appendHit(refHitRect, .refreshProfilesAndQuota, clipBounds, .button, "Refresh quota usage")
+            } else {
+                var qy = cy
+                // Subtle always-available Refresh button in top-right of Usage & pace (>= 44pt touch hit on compact/iPhone)
+                let refW: Float = 66
+                let refH: Float = 22
+                let refX = cx + cw - refW
+                let refCandidate = CGRect(x: CGFloat(refX), y: CGFloat(qy - 2), width: CGFloat(refW), height: CGFloat(refH))
+                let refRect = drawHoverableQuietButton(
+                    ctx: ctx,
+                    label: "Refresh",
+                    x: refX, y: qy - 2, w: refW, h: refH,
+                    tone: .subtle,
+                    hovered: isHovered(refCandidate),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                let refHitRect = isCompactTouch ? refRect.insetBy(dx: -4, dy: -11) : refRect
+                appendHit(refHitRect, .refreshProfilesAndQuota, clipBounds, .button, "Refresh quota usage")
+
+                for (pIdx, q) in state.providerQuotas.enumerated() {
+                    if pIdx > 0 { qy += 6 }
+                    let labelMaxW = (pIdx == 0) ? max(60, cw - refW - 8) : cw
+                    ctx.drawLine(
+                        atlas.truncateSingleLine(text: q.displayLabel, role: .semibold, sizePt: 11.4, maxWidthPt: CGFloat(labelMaxW)),
+                        x: cx, y: qy,
+                        role: .semibold, sizePt: 11.4,
+                        color: pal.textPrimary, opacity: alpha * 0.94,
+                        clipPx: clipPx
+                    )
+                    qy += 17
+                    let wins: [QuotaWindowModel] = q.windows.isEmpty
+                        ? [QuotaWindowModel(label: "Usage", remainingPercent: q.remainingPercent, resetsAt: q.resetsAt, status: q.status)]
+                        : Array(q.windows.prefix(3))
+                    for win in wins {
+                        let usedH = UIPrimitives.drawQuotaWindowBar(
+                            ctx: ctx,
+                            window: win,
+                            x: cx, y: qy, width: cw,
+                            opacity: alpha, clipPx: clipPx
+                        )
+                        qy += usedH + 4
+                    }
+                }
+            }
 
         case .hostDesktopPermissions:
             let btnCandidate = CGRect(x: CGFloat(cx), y: CGFloat(cy), width: CGFloat(cw), height: CGFloat(ch))

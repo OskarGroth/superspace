@@ -27,6 +27,16 @@ public enum ApprovalCardView {
         if let explicit = req.title?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
             return explicit
         }
+        if req.isSandboxHeldDomain {
+            if let net = req.networkBadge?.trimmingCharacters(in: .whitespacesAndNewlines), !net.isEmpty {
+                let cleaned = net.hasPrefix("Network · ") ? String(net.dropFirst("Network · ".count)) : net
+                return "Allow network: \(cleaned)"
+            }
+            if let desc = req.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                return "Allow network: \(desc)"
+            }
+            return "Allow network access?"
+        }
         if req.kind == "plan" {
             return "Plan Ready for Review"
         }
@@ -392,6 +402,16 @@ public enum ApprovalCardView {
         } else if req.kind == "question" {
             addActionButton(label: "Submit", fill: primaryFill, textColor: primaryText, action: .submitQuestionAnswers(requestId: req.requestId, revision: snapRev, ended: false))
             addActionButton(label: "Dismiss", fill: neutralFill, textColor: pal.skyTextMuted, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+        } else if req.isSandboxHeldDomain {
+            if req.defaultToNo {
+                addActionButton(label: "Deny", fill: denyProminentFill, textColor: whiteText, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+                addActionButton(label: "Allow once", fill: neutralFill, textColor: pal.skyTextPrimary, action: .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+                addActionButton(label: "Allow for session", fill: neutralFill, textColor: pal.textSecondary, action: .approveRequest(requestId: req.requestId, remember: "session", mode: nil, revision: snapRev, ended: false))
+            } else {
+                addActionButton(label: "Allow once", fill: primaryFill, textColor: primaryText, action: .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+                addActionButton(label: "Allow for session", fill: neutralFill, textColor: pal.skyTextPrimary, action: .approveRequest(requestId: req.requestId, remember: "session", mode: nil, revision: snapRev, ended: false))
+                addActionButton(label: "Deny", fill: neutralFill, textColor: pal.textSecondary, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+            }
         } else {
             if req.defaultToNo {
                 addActionButton(label: "Deny", fill: denyProminentFill, textColor: whiteText, action: .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
@@ -509,6 +529,16 @@ public enum ApprovalCardView {
         } else if req.kind == "question" {
             pushBtn("Submit", primaryFill, primaryText, .submitQuestionAnswers(requestId: req.requestId, revision: snapRev, ended: false))
             pushBtn("Dismiss", neutralFill, pal.textMuted, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+        } else if req.isSandboxHeldDomain {
+            if req.defaultToNo {
+                pushBtn("Deny", denyProminentFill, whiteText, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+                pushBtn("Allow once", neutralFill, pal.textPrimary, .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+                pushBtn("Allow for session", neutralFill, pal.textSecondary, .approveRequest(requestId: req.requestId, remember: "session", mode: nil, revision: snapRev, ended: false))
+            } else {
+                pushBtn("Allow once", primaryFill, primaryText, .approveRequest(requestId: req.requestId, remember: nil, mode: nil, revision: snapRev, ended: false))
+                pushBtn("Allow for session", neutralFill, pal.textPrimary, .approveRequest(requestId: req.requestId, remember: "session", mode: nil, revision: snapRev, ended: false))
+                pushBtn("Deny", neutralFill, pal.textSecondary, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))
+            }
         } else {
             if req.defaultToNo {
                 pushBtn("Deny", denyProminentFill, whiteText, .denyRequest(requestId: req.requestId, cancel: false, revision: snapRev, ended: false))

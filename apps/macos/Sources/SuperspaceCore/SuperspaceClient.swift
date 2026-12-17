@@ -2039,7 +2039,40 @@ public final class SuperspaceClient: @unchecked Sendable {
 
     // MARK: - Approvals, Questions, Plans, Session Lifecycle, Diffs, Previews & Intents
 
-    /// Answers a pending permission, question, or plan request (`POST /api/sessions/:id/requests/:encodedReqId`).
+    /// Maps a native approval action to the host `SandboxProxy.resolveHeldRequest` decision string.
+    public static func sandboxHeldDecision(behavior: String, remember: String?) -> String {
+        if behavior == "allow" {
+            return (remember == "session") ? "allow_session" : "allow_once"
+        }
+        return "deny"
+    }
+
+    /// Fallback to the legacy `/api/sessions/:id/requests/:reqId` approval endpoint is permitted ONLY
+    /// when `/api/sandbox/held/:id/resolve` explicitly returns HTTP 404 (never on transport errors/timeouts).
+    public static func shouldFallbackSandboxHeldResolution(statusCode: Int?, transportError: Bool) -> Bool {
+        !transportError && statusCode == 404
+    }
+
+    /// Validates a held-domain request ID (`sandbox:<id>`), returning the safe held ID segment or `nil`
+    /// if empty, dot-segment (`.` / `..`), or containing slashes / unsafe characters.
+    public static func validatedSandboxHeldId(from requestId: String) -> String? {
+        guard requestId.hasPrefix("sandbox:") else { return nil }
+        let heldId = String(requestId.dropFirst("sandbox:".count))
+        guard !heldId.isEmpty, heldId != ".", heldId != ".." else { return nil }
+        for scalar in heldId.unicodeScalars {
+            let v = scalar.value
+            let isAlphaNum = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+            let isSafePunct = (v == 0x2D || v == 0x5F || v == 0x2E) // '-', '_', '.'
+            if !isAlphaNum && !isSafePunct {
+                return nil
+            }
+        }
+        return heldId
+    }
+
+    /// Answers a pending permission, question, or plan request (`POST /api/sessions/:id/requests/:encodedReqId`),
+    /// routing held-domain requests (`sandbox:<id>`) to `POST /api/sandbox/held/:id/resolve` with automatic
+    /// fallback to the session request endpoint if the host does not expose the held-domain route.
     /// Strictly enforces render-time `expectedRevision` snapshot (never silently substituting a newer revision)
     /// and rejects `"allow"` / `"answer"` if the request is `ended == true`.
     public func answerRequest(
@@ -2120,6 +2153,59 @@ public final class SuperspaceClient: @unchecked Sendable {
             if self.verifiedSecret == nil {
                 await self.verifyPairingSecret()
             }
+
+            // Route sandbox held-domain decisions (`sandbox:<id>`) to `POST /api/sandbox/held/:id/resolve`
+            // with graceful 404 fallback to the standard session request approval endpoint.
+            // Malformed `sandbox:` IDs fail closed instead of falling through to the legacy endpoint.
+            if requestId.hasPrefix("sandbox:") {
+                guard let heldId = Self.validatedSandboxHeldId(from: requestId),
+                      let encodedHeldId = Self.encodePathSegment(heldId),
+                      let heldURL = URL(string: "/api/sandbox/held/\(encodedHeldId)/resolve", relativeTo: self.baseURL) else {
+                    self.setStatusNote("Invalid held network request ID")
+                    return
+                }
+                let decision = Self.sandboxHeldDecision(behavior: behavior, remember: remember)
+                var heldPayload: [String: Any] = ["decision": decision]
+                if let rev = resolvedRevision, !rev.isEmpty {
+                    heldPayload["expectedRevision"] = rev
+                }
+                let heldReq = self.makeAuthenticatedPost(url: heldURL, body: heldPayload)
+                do {
+                    let (data, resp) = try await self.session.data(for: heldReq)
+                    let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if (200..<300).contains(status) {
+                        let label: String
+                        switch decision {
+                        case "allow_session": label = "Allowed domain for session"
+                        case "allow_once": label = "Allowed domain once"
+                        default: label = "Denied domain"
+                        }
+                        DispatchQueue.main.async { [weak self] in
+                            guard let s = self?.state else { return }
+                            s.pendingRequests.removeAll { $0.requestId == requestId }
+                            s.questionDraftAnswers.removeValue(forKey: requestId)
+                            s.livePendingCount = s.pendingRequests.count
+                            s.composerStatusNote = label
+                            s.composerStatusExpiry = s.elapsedTime + 2.8
+                            s.markDirty()
+                            self?.onAttentionChanged?()
+                        }
+                        return
+                    }
+                    if !Self.shouldFallbackSandboxHeldResolution(statusCode: status, transportError: false) {
+                        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                        let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                        if status == 401 { self.markNeedsPairing() }
+                        self.setStatusNote("Host: \(errMsg)")
+                        return
+                    }
+                } catch {
+                    // Never replay on transport errors/timeouts — only HTTP 404 falls back to legacy approval endpoint.
+                    self.setStatusNote("Request failed (host unreachable)")
+                    return
+                }
+            }
+
             guard let encodedSid = Self.encodePathSegment(sessionId),
                   let encodedReqId = Self.encodePathSegment(requestId),
                   let url = URL(string: "/api/sessions/\(encodedSid)/requests/\(encodedReqId)", relativeTo: self.baseURL) else {
@@ -2202,13 +2288,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                 return BackendOptionModel(id: id, ready: ready, reason: reason)
             }
 
-            let profiles: [ProfileOptionModel] = (obj["profiles"] as? [[String: Any]] ?? []).compactMap { p in
-                guard let name = p["name"] as? String, !name.isEmpty else { return nil }
-                let ready = (p["ready"] as? Bool) ?? false
-                let reason = p["reason"] as? String
-                let login = p["login"] as? String
-                return ProfileOptionModel(name: name, ready: ready, reason: reason, login: login)
-            }
+            let profiles = Self.decodeProfiles(fromStartOptions: obj)
 
             let defaultPermMode = (obj["defaultPermissionMode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let model = StartOptionsModel(folders: folders, backends: backends, profiles: profiles)
@@ -2235,7 +2315,35 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
-    /// Fetches per-backend / per-profile quota snapshots (`GET /api/quota`) for limit-aware carry-over ranking.
+    /// Decodes Claude & Codex named profiles from a `GET /api/options` payload.
+    /// Supports both unified `profiles` entries carrying `backend: "claude" | "codex"` (default `"claude"`)
+    /// and an optional separate `codexProfiles` array, deduplicated by `(backend, name)`.
+    public static func decodeProfiles(fromStartOptions obj: [String: Any]) -> [ProfileOptionModel] {
+        var out: [ProfileOptionModel] = []
+        var seen: Set<String> = []
+        func appendList(_ rawList: [[String: Any]]?, defaultBackend: String) {
+            guard let rawList else { return }
+            for p in rawList {
+                guard let name = (p["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !name.isEmpty else { continue }
+                let rawBackend = (p["backend"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let backend = (rawBackend?.isEmpty == false) ? rawBackend! : defaultBackend
+                guard ProfileOptionModel.backendSupportsNamedProfiles(backend) else { continue }
+                let key = "\(backend):\(name)"
+                guard !seen.contains(key) else { continue }
+                seen.insert(key)
+                let ready = (p["ready"] as? Bool) ?? false
+                let reason = p["reason"] as? String
+                let login = p["login"] as? String
+                out.append(ProfileOptionModel(name: name, backend: backend, ready: ready, reason: reason, login: login))
+            }
+        }
+        appendList(obj["profiles"] as? [[String: Any]], defaultBackend: "claude")
+        appendList(obj["codexProfiles"] as? [[String: Any]], defaultBackend: "codex")
+        return out
+    }
+
+    /// Fetches per-backend / per-profile quota snapshots (`GET /api/quota`) including per-window usage-pace forecasts.
     public func fetchQuota() {
         guard !offlineOnly else { return }
         recordScheduledNetworkRequest()
@@ -2252,24 +2360,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         do {
             let (data, resp) = try await reqCtx.session.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let rawProviders = obj["providers"] as? [[String: Any]] else { return }
-            let quotas: [ProviderQuotaModel] = rawProviders.compactMap { p -> ProviderQuotaModel? in
-                guard let backend = p["backend"] as? String, !backend.isEmpty,
-                      let status = p["status"] as? String else { return nil }
-                let profile = (p["profile"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let rem = (p["remainingPercent"] as? NSNumber)?.doubleValue
-                let resetsAt = (p["resetsAt"] as? NSNumber)?.doubleValue
-                let stale = (p["stale"] as? Bool) ?? false
-                return ProviderQuotaModel(
-                    backend: backend,
-                    profile: (profile?.isEmpty == false) ? profile : nil,
-                    status: status,
-                    remainingPercent: rem,
-                    resetsAt: resetsAt,
-                    stale: stale
-                )
-            }
+                  let quotas = ProviderQuotaModel.decodeSnapshot(from: data) else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.currentHostSwitchGen == expectedHostGen, let s = self.state else { return }
                 s.providerQuotas = quotas
@@ -2336,7 +2427,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             "permissionMode": permissionMode,
             "clientId": UUID().uuidString
         ]
-        if backend.lowercased() == "claude",
+        if ProfileOptionModel.backendSupportsNamedProfiles(backend),
            let trimmedProfile = profile?.trimmingCharacters(in: .whitespacesAndNewlines),
            !trimmedProfile.isEmpty,
            trimmedProfile != "main" {
@@ -2373,14 +2464,92 @@ public final class SuperspaceClient: @unchecked Sendable {
         }
     }
 
+    /// Creates a new named Claude or Codex profile on the host (`POST /api/profiles`).
+    /// Antigravity stays single-account and is rejected cleanly before hitting the network.
+    @discardableResult
+    public func createProfile(
+        name: String,
+        backend: String = "claude",
+        expectedHostGen: UInt64? = nil
+    ) async -> (ok: Bool, message: String) {
+        let pinnedHostGen = expectedHostGen ?? currentHostSwitchGen
+        guard !offlineOnly else { return (false, "Offline mode — cannot create profile") }
+        let normalizedBackend = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ProfileOptionModel.backendSupportsNamedProfiles(normalizedBackend) else {
+            return (false, "Only Claude and Codex support named profiles")
+        }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty, trimmed != "main" else {
+            return (false, "Use lowercase letters, digits, and dashes")
+        }
+        if verifiedSecret == nil {
+            await verifyPairingSecret()
+        }
+        let (reqCtx, snapshotHostGen) = snapshotRequestContextWithHostGen()
+        guard snapshotHostGen == pinnedHostGen else {
+            return (false, "Host changed")
+        }
+        guard let url = URL(string: "/api/profiles", relativeTo: reqCtx.baseURL) else {
+            return (false, "Invalid host URL")
+        }
+        let body: [String: Any] = [
+            "name": trimmed,
+            "backend": normalizedBackend
+        ]
+        let req = Self.makeAuthenticatedPost(url: url, body: body, context: reqCtx)
+        do {
+            let (data, resp) = try await reqCtx.session.data(for: req)
+            guard currentHostSwitchGen == pinnedHostGen else { return (false, "Host changed") }
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if (200..<300).contains(status) {
+                let backendLabel = normalizedBackend == "codex" ? "Codex" : "Claude"
+                var mergedList: [ProfileOptionModel] = []
+                if let rawProfiles = obj?["profiles"] as? [[String: Any]], !rawProfiles.isEmpty {
+                    mergedList = Self.decodeProfiles(fromStartOptions: [
+                        (normalizedBackend == "codex") ? "codexProfiles" : "profiles": rawProfiles
+                    ])
+                } else if let rawSingle = obj?["profile"] as? [String: Any] {
+                    mergedList = Self.decodeProfiles(fromStartOptions: [
+                        (normalizedBackend == "codex") ? "codexProfiles" : "profiles": [rawSingle]
+                    ])
+                }
+                if !mergedList.isEmpty {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.currentHostSwitchGen == pinnedHostGen, let s = self.state else { return }
+                        s.mergeProfiles(mergedList, forBackend: normalizedBackend)
+                    }
+                }
+                setStatusNote("Created \(backendLabel) profile '\(trimmed)'", expectedHostGen: pinnedHostGen)
+                fetchStartOptions()
+                fetchQuota()
+                return (true, "Created \(backendLabel) profile '\(trimmed)'")
+            }
+            let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+            if status == 401 { markNeedsPairing(expectedHostGen: pinnedHostGen) }
+            setStatusNote("Profile: \(errMsg)", expectedHostGen: pinnedHostGen)
+            return (false, errMsg)
+        } catch {
+            guard currentHostSwitchGen == pinnedHostGen else {
+                return (false, "Host changed")
+            }
+            return (false, "Host unreachable")
+        }
+    }
+
     /// Launches the official interactive CLI login flow in Terminal on the Mac host (`POST /api/profiles/:name/login`).
     @discardableResult
     public func openProfileLogin(
         name: String,
+        backend: String = "claude",
         expectedHostGen: UInt64? = nil
     ) async -> (ok: Bool, message: String) {
         let pinnedHostGen = expectedHostGen ?? currentHostSwitchGen
         guard !offlineOnly else { return (false, "Offline mode — login unavailable") }
+        let normalizedBackend = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ProfileOptionModel.backendSupportsNamedProfiles(normalizedBackend) else {
+            return (false, "Only Claude and Codex support profile login")
+        }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let encoded = Self.encodePathSegment(trimmed) else {
             return (false, "Invalid profile name")
@@ -2398,7 +2567,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         guard let url = URL(string: "/api/profiles/\(encoded)/login", relativeTo: reqCtx.baseURL) else {
             return (false, "Invalid host URL")
         }
-        let req = Self.makeAuthenticatedPost(url: url, body: [:], context: reqCtx)
+        let req = Self.makeAuthenticatedPost(url: url, body: ["backend": normalizedBackend], context: reqCtx)
         do {
             let (data, resp) = try await reqCtx.session.data(for: req)
             guard currentHostSwitchGen == pinnedHostGen else { return (false, "Host changed") }
@@ -2562,7 +2731,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             "clientId": clientId,
             "expectedActiveSessionId": trimmedSid
         ]
-        if targetBackend.lowercased() == "claude",
+        if ProfileOptionModel.backendSupportsNamedProfiles(targetBackend),
            let trimmedProfile = profile?.trimmingCharacters(in: .whitespacesAndNewlines),
            !trimmedProfile.isEmpty,
            trimmedProfile != "main" {
@@ -2581,7 +2750,11 @@ public final class SuperspaceClient: @unchecked Sendable {
                let nextSid = obj?["activeSessionId"] as? String, !nextSid.isEmpty {
                 let targetLabel: String = {
                     switch targetBackend.lowercased() {
-                    case "codex": return "Codex"
+                    case "codex":
+                        if let p = profile, !p.isEmpty, p != "main" {
+                            return "Codex (\(p))"
+                        }
+                        return "Codex"
                     case "antigravity": return "Gemini"
                     default:
                         if let p = profile, !p.isEmpty, p != "main" {

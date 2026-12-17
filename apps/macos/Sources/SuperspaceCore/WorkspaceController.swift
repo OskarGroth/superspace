@@ -359,6 +359,9 @@ public final class WorkspaceController {
             if state.settingsSearchFocused {
                 state.settingsSearchFocused = false
             }
+            if state.settingsNewProfileFocused {
+                state.settingsNewProfileFocused = false
+            }
         }
         if state.appWindowFilterFocused {
             state.appWindowFilterFocused = false
@@ -448,6 +451,12 @@ public final class WorkspaceController {
             guard state.companionSlots.contains(.settings) else { return }
             setFocus(.settings, preserveKeyboardFocus: fromKeyboard)
             state.settingsSearchFocused = true
+            state.settingsNewProfileFocused = false
+        case .settingsNewProfileName:
+            guard state.companionSlots.contains(.settings) else { return }
+            setFocus(.settings, preserveKeyboardFocus: fromKeyboard)
+            state.settingsSearchFocused = false
+            state.settingsNewProfileFocused = true
         case .findInThread:
             guard selection.searchOpen else { return }
             setFocus(.findBar, preserveKeyboardFocus: fromKeyboard, keepFindBarOpen: true)
@@ -1223,6 +1232,8 @@ public final class WorkspaceController {
         }
         hostDelegate?.syncOSRLifecycle()
         hostDelegate?.syncTerminalLifecycle()
+        client?.fetchQuota()
+        client?.fetchStartOptions()
         state.markDirty()
     }
 
@@ -1257,6 +1268,7 @@ public final class WorkspaceController {
     private func closeSettingsSlot() {
         pauseFollowIfUserNavigated(reason: "closeSettings")
         state.settingsSearchFocused = false
+        state.settingsNewProfileFocused = false
         state.settingsSearchQuery = ""
         state.bumpModalInstanceEpoch()
         let hadWeb = state.hasWebSlotOpen
@@ -1569,6 +1581,7 @@ public final class WorkspaceController {
             // Clear stale Settings / Diffs focus whenever those slots leave the stage
             if !state.companionSlots.contains(.settings) {
                 state.settingsSearchFocused = false
+                state.settingsNewProfileFocused = false
                 if state.focusTarget == .settings {
                     setFocus(.none)
                 }
@@ -2133,11 +2146,11 @@ public final class WorkspaceController {
                 case .refreshNewSessionOptions:
                     client?.fetchStartOptions()
                     client?.fetchQuota()
-                case .openProfileLogin(let name):
+                case .openProfileLogin(let name, let backend):
                     let apiClient = self.client
                     let pinnedHostGen = apiClient?.currentHostSwitchGen
                     Task {
-                        _ = await apiClient?.openProfileLogin(name: name, expectedHostGen: pinnedHostGen)
+                        _ = await apiClient?.openProfileLogin(name: name, backend: backend, expectedHostGen: pinnedHostGen)
                     }
                 case .copyProfileLoginCommand(let cmd):
                     hostDelegate?.copyToClipboard(cmd)
@@ -3281,6 +3294,7 @@ public final class WorkspaceController {
             state.reviewForwardOpenedAt = state.elapsedTime
             state.reviewForwardError = nil
             state.reviewForwardInfoStale = false
+            state.reviewForwardAllowStale = false
             if let client {
                 let captured = client.snapshotRequestContextWithHostGen()
                 let infoGen = client.beginReviewForwardInfoFetch()
@@ -3305,12 +3319,14 @@ public final class WorkspaceController {
             state.reviewForwardOpen = false
             state.reviewForwardLoading = false
             state.reviewForwardInfoStale = false
+            state.reviewForwardAllowStale = false
             state.reviewForwardError = nil
             state.markDirty()
 
         case .refreshReviewForwardInfo:
             guard !state.reviewForwardLoading,
                   !state.reviewForwardSending,
+                  state.reviewForwardUpdatingFindingId == nil,
                   let active = state.activeSession,
                   let reviewOf = active.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !reviewOf.isEmpty else {
@@ -3335,6 +3351,135 @@ public final class WorkspaceController {
                 state.markDirty()
             }
 
+        case .toggleReviewFindingSelected(let findingId):
+            guard !state.reviewForwardSending,
+                  state.reviewForwardUpdatingFindingId == nil,
+                  let info = state.reviewForwardInfo,
+                  let finding = info.findings.first(where: { $0.id == findingId }),
+                  finding.state != "dismissed" else { return }
+            if state.reviewForwardSelectedFindingIds.contains(findingId) {
+                state.reviewForwardSelectedFindingIds.remove(findingId)
+            } else {
+                state.reviewForwardSelectedFindingIds.insert(findingId)
+            }
+            state.markDirty()
+
+        case .toggleReviewFindingExpanded(let findingId):
+            if state.reviewForwardExpandedFindingIds.contains(findingId) {
+                state.reviewForwardExpandedFindingIds.remove(findingId)
+            } else {
+                state.reviewForwardExpandedFindingIds.insert(findingId)
+            }
+            state.markDirty()
+
+        case .toggleReviewSelectAll:
+            guard !state.reviewForwardSending, let info = state.reviewForwardInfo else { return }
+            let activeIds = Set(info.activeFindings.map(\.id))
+            if !activeIds.isEmpty && activeIds.isSubset(of: state.reviewForwardSelectedFindingIds) {
+                state.reviewForwardSelectedFindingIds.removeAll()
+            } else {
+                state.reviewForwardSelectedFindingIds = activeIds
+            }
+            state.markDirty()
+
+        case .toggleReviewAllowStale:
+            guard !state.reviewForwardSending, let info = state.reviewForwardInfo, info.stale else { return }
+            state.reviewForwardAllowStale.toggle()
+            state.markDirty()
+
+        case .toggleReviewShowDismissed:
+            state.reviewForwardShowDismissed.toggle()
+            state.markDirty()
+
+        case .setReviewFindingState(let findingId, let newState):
+            guard !state.reviewForwardSending,
+                  state.reviewForwardUpdatingFindingId == nil,
+                  let active = state.activeSession else { return }
+            _ = state.bumpReviewInfoFetchSeq(invalidatingLoading: true)
+            if newState == "dismissed" {
+                state.reviewForwardSelectedFindingIds.remove(findingId)
+            }
+            if let client {
+                let captured = client.snapshotRequestContextWithHostGen()
+                state.reviewForwardUpdatingFindingId = findingId
+                state.reviewForwardError = nil
+                state.markDirty()
+                Task {
+                    _ = await client.updateReviewFindingState(
+                        sessionId: active.id,
+                        findingId: findingId,
+                        newState: newState,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen
+                    )
+                }
+            } else if var info = state.reviewForwardInfo,
+                      let idx = info.findings.firstIndex(where: { $0.id == findingId }) {
+                info.findings[idx].state = newState
+                state.reviewForwardInfo = info
+                state.markDirty()
+            }
+
+        case .confirmReviewFixSelected(let expectedSessionId, let expectedTargetId, let findingIds, let expectedAllowResume, let expectedAllowStale):
+            guard (state.elapsedTime - state.reviewForwardOpenedAt) >= 0.35 || state.reviewForwardOpenedAt < 0 else {
+                return
+            }
+            guard state.reviewForwardOpen,
+                  !state.reviewForwardLoading,
+                  !state.reviewForwardSending,
+                  !state.reviewForwardInfoStale,
+                  state.reviewForwardUpdatingFindingId == nil,
+                  !findingIds.isEmpty,
+                  let active = state.activeSession,
+                  active.id == expectedSessionId,
+                  let info = state.reviewForwardInfo,
+                  info.sessionId == expectedSessionId,
+                  info.reviewOf == expectedTargetId,
+                  info.needsResume == expectedAllowResume,
+                  info.blockedReason == nil else {
+                return
+            }
+            let effectiveAllowStale = info.effectiveAllowStale(state.reviewForwardAllowStale)
+            guard effectiveAllowStale == expectedAllowStale,
+                  (!info.stale || effectiveAllowStale) else {
+                return
+            }
+            if let client {
+                _ = state.bumpReviewInfoFetchSeq()
+                let staleKey = effectiveAllowStale
+                    ? "stale:\(info.currentDiffDigest ?? ""):\(info.currentHeadOid ?? "")"
+                    : "fresh"
+                let opKey = "fix:\(expectedSessionId):\(expectedTargetId):\(findingIds.sorted().joined(separator: ",")):\(staleKey)"
+                let stableClientId: String = {
+                    if let existing = state.reviewForwardClientIdByOpKey[opKey], !existing.isEmpty {
+                        return existing
+                    }
+                    let fresh = SuperspaceClient.makeForwardReviewClientId()
+                    state.reviewForwardClientIdByOpKey[opKey] = fresh
+                    return fresh
+                }()
+                let captured = client.snapshotRequestContextWithHostGen()
+                let sendGen = client.beginReviewForwardSend()
+                state.reviewForwardSending = true
+                state.reviewForwardError = nil
+                state.markDirty()
+                Task {
+                    _ = await client.submitFixSelectedFindings(
+                        sessionId: active.id,
+                        info: info,
+                        findingIds: findingIds,
+                        allowStale: effectiveAllowStale,
+                        capturedContext: captured.context,
+                        capturedHostGen: captured.hostGen,
+                        capturedSendGen: sendGen,
+                        clientId: stableClientId
+                    )
+                }
+            } else {
+                state.reviewForwardError = "Sending selected findings requires a live host connection."
+                state.markDirty()
+            }
+
         case .confirmReviewForward(let expectedSessionId, let expectedTargetId, let expectedDigest, let expectedAllowResume):
             // Guard against accidental double-click immediately after opening the Step-2 panel
             // AND strictly verify that every preview-bound field still matches the live authoritative info.
@@ -3356,8 +3501,19 @@ public final class WorkspaceController {
                   !expectedDigest.isEmpty else {
                 return
             }
+            let effectiveAllowStale = info.effectiveAllowStale(state.reviewForwardAllowStale)
+            guard !info.stale || effectiveAllowStale else {
+                return
+            }
             if let client {
-                let opKey = "\(expectedSessionId):\(expectedTargetId):\(expectedDigest)"
+                _ = state.bumpReviewInfoFetchSeq()
+                let opKey = SuperspaceClient.forwardReviewOperationKey(
+                    sessionId: expectedSessionId,
+                    targetId: expectedTargetId,
+                    replyDigest: expectedDigest,
+                    info: info,
+                    allowStale: effectiveAllowStale
+                )
                 let stableClientId: String = {
                     if let existing = state.reviewForwardClientIdByOpKey[opKey], !existing.isEmpty {
                         return existing
@@ -3378,7 +3534,8 @@ public final class WorkspaceController {
                         capturedContext: captured.context,
                         capturedHostGen: captured.hostGen,
                         capturedSendGen: sendGen,
-                        clientId: stableClientId
+                        clientId: stableClientId,
+                        allowStale: effectiveAllowStale
                     )
                 }
             } else {
@@ -4964,8 +5121,13 @@ public final class WorkspaceController {
             state.selectedSettingsCategory = category
             state.settingsSearchQuery = ""
             state.settingsSearchFocused = false
+            state.settingsNewProfileFocused = false
             state.settingsScrollSpring.snap(to: 0)
             state.settingsScrollY = 0
+            if category == .host {
+                client?.fetchQuota()
+                client?.fetchStartOptions()
+            }
             state.markDirty()
 
         case .focusSettingsSearch:
@@ -5134,6 +5296,53 @@ public final class WorkspaceController {
         case .openPairing:
             openPairHostSheet()
 
+        case .selectSettingsNewProfileBackend(let backend):
+            let clean = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard ProfileOptionModel.backendSupportsNamedProfiles(clean) else { return }
+            state.settingsNewProfileBackend = clean
+            state.markDirty()
+
+        case .focusSettingsNewProfileName:
+            focusSecondaryTextField(.settingsNewProfileName)
+
+        case .submitSettingsNewProfile:
+            guard !state.settingsNewProfileSubmitting else { return }
+            let draft = state.settingsNewProfileEditor.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !draft.isEmpty else { return }
+            let targetBackend = state.settingsNewProfileBackend.lowercased()
+            guard let apiClient = self.client else {
+                state.composerStatusNote = "Creating profiles requires a live host"
+                state.composerStatusExpiry = state.elapsedTime + 3.0
+                state.markDirty()
+                return
+            }
+            let pinnedHostGen = apiClient.currentHostSwitchGen
+            let ws = self.state
+            ws.settingsNewProfileSubmitting = true
+            ws.markDirty()
+            Task {
+                let res = await apiClient.createProfile(name: draft, backend: targetBackend, expectedHostGen: pinnedHostGen)
+                DispatchQueue.main.async {
+                    ws.settingsNewProfileSubmitting = false
+                    if res.ok {
+                        ws.settingsNewProfileEditor.reset(text: "")
+                        ws.settingsNewProfileFocused = false
+                    }
+                    ws.markDirty()
+                }
+            }
+
+        case .openSettingsProfileLogin(let name, let backend):
+            let apiClient = self.client
+            let pinnedHostGen = apiClient?.currentHostSwitchGen
+            Task {
+                _ = await apiClient?.openProfileLogin(name: name, backend: backend, expectedHostGen: pinnedHostGen)
+            }
+
+        case .refreshProfilesAndQuota:
+            client?.fetchStartOptions()
+            client?.fetchQuota()
+
         case .openDesktopPermissions:
             hostDelegate?.openDesktopPermissionsCoach()
 
@@ -5243,6 +5452,9 @@ public final class WorkspaceController {
             handle(action: .toggleTheme)
         case .toggleHud:
             state.showHud.toggle()
+            if state.showHud {
+                client?.fetchQuota()
+            }
             state.markDirty()
         case .openSearch:
             selection.searchOpen = true

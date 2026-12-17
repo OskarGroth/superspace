@@ -611,6 +611,239 @@ public struct FilePreviewModel: Equatable, Sendable {
     }
 }
 
+// MARK: - Structured Review Findings & Revision-Bound Fix Selected (Matches shared/types.ts)
+
+public struct ReviewFindingAnchorModel: Equatable, Sendable, Codable {
+    public let path: String
+    public let startLine: Int
+    public let endLine: Int
+    public let lineHash: String?
+    public let revisionDigest: String?
+
+    public init(
+        path: String,
+        startLine: Int,
+        endLine: Int,
+        lineHash: String? = nil,
+        revisionDigest: String? = nil
+    ) {
+        self.path = path
+        self.startLine = max(1, startLine)
+        self.endLine = max(self.startLine, endLine)
+        self.lineHash = lineHash
+        self.revisionDigest = revisionDigest
+    }
+
+    public var formattedLocation: String {
+        startLine == endLine ? "\(path):\(startLine)" : "\(path):\(startLine)-\(endLine)"
+    }
+}
+
+public struct ReviewFindingVoteModel: Equatable, Sendable, Codable {
+    public let backend: String
+    public let verdict: String // "agree" | "disagree"
+    public let note: String?
+
+    public init(backend: String, verdict: String, note: String? = nil) {
+        self.backend = backend
+        self.verdict = verdict
+        let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.note = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+}
+
+public struct ReviewFindingModel: Identifiable, Equatable, Sendable, Codable {
+    public let id: String
+    public let reviewId: String
+    public let sourceSessionId: String
+    public let title: String
+    public let body: String
+    public let priority: Int // 0..3
+    public let category: String?
+    public let tags: [String]
+    public let confidence: Double
+    public let anchor: ReviewFindingAnchorModel?
+    public let outdated: Bool
+    public let excerpt: String?
+    public let suggestion: String?
+    public let raisedBy: [String]
+    public let votes: [ReviewFindingVoteModel]
+    public var state: String // "open" | "sent" | "addressed" | "dismissed"
+    public let mergedIds: [String]?
+    public let reviewIds: [String]?
+    public let createdAt: Double
+    public var updatedAt: Double
+
+    public init(
+        id: String,
+        reviewId: String,
+        sourceSessionId: String = "",
+        title: String,
+        body: String,
+        priority: Int = 2,
+        category: String? = nil,
+        tags: [String] = [],
+        confidence: Double = 1.0,
+        anchor: ReviewFindingAnchorModel? = nil,
+        outdated: Bool = false,
+        excerpt: String? = nil,
+        suggestion: String? = nil,
+        raisedBy: [String] = [],
+        votes: [ReviewFindingVoteModel] = [],
+        state: String = "open",
+        mergedIds: [String]? = nil,
+        reviewIds: [String]? = nil,
+        createdAt: Double = 0,
+        updatedAt: Double = 0
+    ) {
+        self.id = id
+        self.reviewId = reviewId
+        self.sourceSessionId = sourceSessionId
+        self.title = title
+        self.body = body
+        self.priority = max(0, min(3, priority))
+        self.category = category
+        self.tags = tags
+        self.confidence = confidence
+        self.anchor = anchor
+        self.outdated = outdated
+        self.excerpt = excerpt
+        self.suggestion = suggestion
+        self.raisedBy = raisedBy
+        self.votes = votes
+        self.state = state
+        self.mergedIds = mergedIds
+        self.reviewIds = reviewIds
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, reviewId, sourceSessionId, title, body, priority, category, tags
+        case confidence, anchor, outdated, excerpt, suggestion, raisedBy, votes
+        case state, mergedIds, reviewIds, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(String.self, forKey: .id)
+        let reviewId = try c.decodeIfPresent(String.self, forKey: .reviewId) ?? ""
+        let sourceSessionId = try c.decodeIfPresent(String.self, forKey: .sourceSessionId) ?? ""
+        let title = try c.decode(String.self, forKey: .title)
+        let body = try c.decodeIfPresent(String.self, forKey: .body) ?? ""
+        let priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? 2
+        let category = try c.decodeIfPresent(String.self, forKey: .category)
+        let tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        let confidence = try c.decodeIfPresent(Double.self, forKey: .confidence) ?? 1.0
+        let anchor = try c.decodeIfPresent(ReviewFindingAnchorModel.self, forKey: .anchor)
+        let outdated = try c.decodeIfPresent(Bool.self, forKey: .outdated) ?? false
+        let excerpt = try c.decodeIfPresent(String.self, forKey: .excerpt)
+        let suggestion = try c.decodeIfPresent(String.self, forKey: .suggestion)
+        let raisedBy = try c.decodeIfPresent([String].self, forKey: .raisedBy) ?? []
+        let votes = try c.decodeIfPresent([ReviewFindingVoteModel].self, forKey: .votes) ?? []
+        let state = try c.decodeIfPresent(String.self, forKey: .state) ?? "open"
+        let mergedIds = try c.decodeIfPresent([String].self, forKey: .mergedIds)
+        let reviewIds = try c.decodeIfPresent([String].self, forKey: .reviewIds)
+        let createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        let updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        self.init(
+            id: id,
+            reviewId: reviewId,
+            sourceSessionId: sourceSessionId,
+            title: title,
+            body: body,
+            priority: priority,
+            category: category,
+            tags: tags,
+            confidence: confidence,
+            anchor: anchor,
+            outdated: outdated,
+            excerpt: excerpt,
+            suggestion: suggestion,
+            raisedBy: raisedBy,
+            votes: votes,
+            state: state,
+            mergedIds: mergedIds,
+            reviewIds: reviewIds,
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
+    }
+
+    public var priorityTag: String { "P\(priority)" }
+
+    public static func formatBackendLabel(_ backend: String) -> String {
+        switch backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "antigravity": return "Antigravity"
+        default:
+            let trimmed = backend.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Reviewer" : trimmed
+        }
+    }
+
+    public var disagreeVotes: [ReviewFindingVoteModel] {
+        votes.filter { $0.verdict.lowercased() == "disagree" }
+    }
+
+    public var provenanceSummary: String {
+        var parts: [String] = []
+        let raised = raisedBy.map(Self.formatBackendLabel).filter { !$0.isEmpty }
+        if !raised.isEmpty {
+            parts.append(raised.joined(separator: " · "))
+        }
+        let dCount = disagreeVotes.count
+        if dCount > 0 {
+            parts.append("\(dCount) disagrees")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public var disagreementWhisper: String? {
+        guard let first = disagreeVotes.first else { return nil }
+        let label = Self.formatBackendLabel(first.backend)
+        if let note = first.note, !note.isEmpty {
+            return "\(label) disagrees — \(note)"
+        }
+        return "\(label) disagrees"
+    }
+
+    public var statusPillLabel: String? {
+        switch state {
+        case "sent": return "Fix requested"
+        case "addressed": return "Addressed"
+        case "dismissed": return "Dismissed"
+        default: return nil
+        }
+    }
+}
+
+public struct ForwardSelectedFindingsResultModel: Equatable, Sendable, Codable {
+    public let ok: Bool
+    public let targetId: String
+    public let findingIds: [String]
+    public let sentCount: Int
+    public let omittedIds: [String]?
+    public let stale: Bool?
+
+    public init(
+        ok: Bool = true,
+        targetId: String,
+        findingIds: [String],
+        sentCount: Int,
+        omittedIds: [String]? = nil,
+        stale: Bool? = nil
+    ) {
+        self.ok = ok
+        self.targetId = targetId
+        self.findingIds = findingIds
+        self.sentCount = sentCount
+        self.omittedIds = omittedIds
+        self.stale = stale
+    }
+}
+
 /// Authoritative host snapshot returned by `GET /api/sessions/:id/review-info` for
 /// two-step human confirmation before forwarding blind second-opinion findings to the builder session.
 public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
@@ -625,6 +858,15 @@ public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
     public let targetTitle: String
     public let targetPhase: String
     public let targetPendingCount: Int
+    public var findings: [ReviewFindingModel]
+    public let disagreementCount: Int
+    public let councilReviewIds: [String]?
+    public let stale: Bool
+    public let staleReason: String?
+    public let reviewedHeadOid: String?
+    public let currentHeadOid: String?
+    public let reviewedDiffDigest: String?
+    public let currentDiffDigest: String?
 
     public init(
         sessionId: String,
@@ -637,7 +879,16 @@ public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
         targetArchived: Bool = false,
         targetTitle: String = "Original session",
         targetPhase: String = "idle",
-        targetPendingCount: Int = 0
+        targetPendingCount: Int = 0,
+        findings: [ReviewFindingModel] = [],
+        disagreementCount: Int = 0,
+        councilReviewIds: [String]? = nil,
+        stale: Bool = false,
+        staleReason: String? = nil,
+        reviewedHeadOid: String? = nil,
+        currentHeadOid: String? = nil,
+        reviewedDiffDigest: String? = nil,
+        currentDiffDigest: String? = nil
     ) {
         self.sessionId = sessionId
         self.reviewOf = reviewOf
@@ -652,6 +903,20 @@ public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
         self.targetTitle = targetTitle
         self.targetPhase = targetPhase
         self.targetPendingCount = max(0, targetPendingCount)
+        self.findings = findings
+        self.disagreementCount = max(0, disagreementCount)
+        self.councilReviewIds = councilReviewIds
+        self.stale = stale
+        let cleanStaleReason = staleReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.staleReason = (cleanStaleReason?.isEmpty == false) ? cleanStaleReason : nil
+        let cleanRevHead = reviewedHeadOid?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reviewedHeadOid = (cleanRevHead?.isEmpty == false) ? cleanRevHead : nil
+        let cleanCurHead = currentHeadOid?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.currentHeadOid = (cleanCurHead?.isEmpty == false) ? cleanCurHead : nil
+        let cleanRevDiff = reviewedDiffDigest?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reviewedDiffDigest = (cleanRevDiff?.isEmpty == false) ? cleanRevDiff : nil
+        let cleanCurDiff = currentDiffDigest?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.currentDiffDigest = (cleanCurDiff?.isEmpty == false) ? cleanCurDiff : nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -666,6 +931,15 @@ public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
         case targetTitle
         case targetPhase
         case targetPendingCount
+        case findings
+        case disagreementCount
+        case councilReviewIds
+        case stale
+        case staleReason
+        case reviewedHeadOid
+        case currentHeadOid
+        case reviewedDiffDigest
+        case currentDiffDigest
     }
 
     public init(from decoder: Decoder) throws {
@@ -681,6 +955,16 @@ public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
         let targetTitle = try c.decodeIfPresent(String.self, forKey: .targetTitle) ?? "Original session"
         let targetPhase = try c.decodeIfPresent(String.self, forKey: .targetPhase) ?? "exited"
         let targetPendingCount = try c.decodeIfPresent(Int.self, forKey: .targetPendingCount) ?? 0
+        let findings = try c.decodeIfPresent([ReviewFindingModel].self, forKey: .findings) ?? []
+        let disagreementCount = try c.decodeIfPresent(Int.self, forKey: .disagreementCount)
+            ?? findings.filter { !$0.disagreeVotes.isEmpty }.count
+        let councilReviewIds = try c.decodeIfPresent([String].self, forKey: .councilReviewIds)
+        let stale = try c.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+        let staleReason = try c.decodeIfPresent(String.self, forKey: .staleReason)
+        let reviewedHeadOid = try c.decodeIfPresent(String.self, forKey: .reviewedHeadOid)
+        let currentHeadOid = try c.decodeIfPresent(String.self, forKey: .currentHeadOid)
+        let reviewedDiffDigest = try c.decodeIfPresent(String.self, forKey: .reviewedDiffDigest)
+        let currentDiffDigest = try c.decodeIfPresent(String.self, forKey: .currentDiffDigest)
         self.init(
             sessionId: sid,
             reviewOf: reviewOf,
@@ -692,7 +976,16 @@ public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
             targetArchived: targetArchived,
             targetTitle: targetTitle,
             targetPhase: targetPhase,
-            targetPendingCount: targetPendingCount
+            targetPendingCount: targetPendingCount,
+            findings: findings,
+            disagreementCount: disagreementCount,
+            councilReviewIds: councilReviewIds,
+            stale: stale,
+            staleReason: staleReason,
+            reviewedHeadOid: reviewedHeadOid,
+            currentHeadOid: currentHeadOid,
+            reviewedDiffDigest: reviewedDiffDigest,
+            currentDiffDigest: currentDiffDigest
         )
     }
 
@@ -713,13 +1006,87 @@ public struct ReviewForwardInfoModel: Equatable, Sendable, Codable {
             targetArchived: raw.targetArchived,
             targetTitle: raw.targetTitle,
             targetPhase: raw.targetPhase,
-            targetPendingCount: raw.targetPendingCount
+            targetPendingCount: raw.targetPendingCount,
+            findings: raw.findings,
+            disagreementCount: raw.disagreementCount,
+            councilReviewIds: raw.councilReviewIds,
+            stale: raw.stale,
+            staleReason: raw.staleReason,
+            reviewedHeadOid: raw.reviewedHeadOid,
+            currentHeadOid: raw.currentHeadOid,
+            reviewedDiffDigest: raw.reviewedDiffDigest,
+            currentDiffDigest: raw.currentDiffDigest
         )
     }
 
-    /// Exact parity with `web/src/ReviewForwardBar.tsx:122-135`.
+    public var hasStructuredFindings: Bool { !findings.isEmpty }
+    public var activeFindings: [ReviewFindingModel] { findings.filter { $0.state != "dismissed" } }
+    public var dismissedFindings: [ReviewFindingModel] { findings.filter { $0.state == "dismissed" } }
+
+    /// Exact parity with `web/src/state/reviewConsent.ts` (`staleConsentFingerprint`).
+    /// Any change to this fingerprint invalidates prior `allowStale` opt-in so consent cannot survive a revision flip.
+    public var staleConsentFingerprint: String {
+        [
+            stale ? "1" : "0",
+            staleReason ?? "",
+            reviewedHeadOid ?? "",
+            currentHeadOid ?? "",
+            reviewedDiffDigest ?? "",
+            currentDiffDigest ?? ""
+        ].joined(separator: "|")
+    }
+
+    /// Reconciles prior `allowStale` opt-in across a `review-info` update.
+    /// Preserves opt-in ONLY when the new snapshot is STILL stale with the exact same staleness reason and revision digests.
+    public static func reconcileStaleConsent(
+        prev: ReviewForwardInfoModel?,
+        next: ReviewForwardInfoModel?,
+        prevAllowStale: Bool
+    ) -> Bool {
+        guard prevAllowStale, let next, next.stale else { return false }
+        return prev?.staleConsentFingerprint == next.staleConsentFingerprint
+    }
+
+    /// Only authorizes stale dispatch when the currently loaded snapshot is stale AND explicitly opted in.
+    public func effectiveAllowStale(_ optIn: Bool) -> Bool {
+        stale && optIn
+    }
+
+    /// Concise summary header matching `web/src/ReviewForwardBar.tsx` (e.g. `"3 findings · 1 P1 · 1 disagreement"`).
+    public var summaryLine: String {
+        let active = activeFindings
+        var counts = [0, 0, 0, 0]
+        for f in active {
+            let p = max(0, min(3, f.priority))
+            counts[p] += 1
+        }
+        var parts: [String] = ["\(active.count) \(active.count == 1 ? "finding" : "findings")"]
+        for p in 0...3 where counts[p] > 0 {
+            parts.append("\(counts[p]) P\(p)")
+        }
+        let dCount = max(disagreementCount, active.filter { !$0.disagreeVotes.isEmpty }.count)
+        if dCount > 0 {
+            parts.append("\(dCount) \(dCount == 1 ? "disagreement" : "disagreements")")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public var staleWarningMessage: String {
+        switch staleReason {
+        case "workspace_changed":
+            return "Workspace changed since this review — findings may be outdated."
+        case "mid_review_drift":
+            return "Files changed while this review ran — double-check before sending."
+        case "unverified_revision":
+            return "Could not verify current workspace against the reviewed revision."
+        default:
+            return "Review is stale against the current workspace."
+        }
+    }
+
+    /// Exact parity with `web/src/ReviewForwardBar.tsx`.
     public var blockedReason: String? {
-        if (replyDigest?.isEmpty != false) || (replyPreview?.isEmpty != false) {
+        if !hasStructuredFindings && ((replyDigest?.isEmpty != false) || (replyPreview?.isEmpty != false)) {
             return "No completed findings to forward yet."
         }
         if !targetExists {
@@ -901,6 +1268,18 @@ public struct PendingRequestModel: Identifiable, Equatable, Sendable, Codable {
     public let networkBadge: String?
     public let inputCwd: String?
     public var requiresBiometric: Bool = false
+
+    /// True when this pending request represents a sandbox proxy held-domain decision (`sandbox:<id>`).
+    public var isSandboxHeldDomain: Bool {
+        requestId.hasPrefix("sandbox:")
+    }
+
+    /// Extracts `<id>` from a `"sandbox:<id>"` request ID, or `nil` for non-sandbox requests.
+    public var sandboxHeldId: String? {
+        guard requestId.hasPrefix("sandbox:") else { return nil }
+        let raw = String(requestId.dropFirst("sandbox:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : raw
+    }
 
     public init(
         id: String? = nil,
@@ -1148,33 +1527,192 @@ public struct BackendOptionModel: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct ProfileOptionModel: Identifiable, Equatable, Sendable {
+public struct ProfileOptionModel: Identifiable, Equatable, Sendable, Codable {
     public let name: String
+    public let backend: String // "claude" | "codex" (default "claude")
     public let ready: Bool
     public let reason: String?
     public let login: String?
 
-    public var id: String { name }
+    public var normalizedBackend: String {
+        let trimmed = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? "claude" : trimmed
+    }
+
+    public var id: String { "\(normalizedBackend):\(name)" }
 
     public var displayLabel: String {
         name == "main" ? "Main" : name
     }
 
-    public init(name: String, ready: Bool, reason: String? = nil, login: String? = nil) {
+    public var backendDisplayLabel: String {
+        switch normalizedBackend {
+        case "codex": return "Codex"
+        case "antigravity": return "Gemini"
+        default: return "Claude"
+        }
+    }
+
+    public static func backendSupportsNamedProfiles(_ backend: String) -> Bool {
+        let b = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return b == "claude" || b == "codex"
+    }
+
+    public init(
+        name: String,
+        backend: String = "claude",
+        ready: Bool,
+        reason: String? = nil,
+        login: String? = nil
+    ) {
         self.name = name
+        let cleanBackend = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.backend = cleanBackend.isEmpty ? "claude" : cleanBackend
         self.ready = ready
         self.reason = reason
         self.login = login
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, backend, ready, reason, login
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let name = try c.decode(String.self, forKey: .name)
+        let backend = try c.decodeIfPresent(String.self, forKey: .backend) ?? "claude"
+        let ready = try c.decodeIfPresent(Bool.self, forKey: .ready) ?? false
+        let reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        let login = try c.decodeIfPresent(String.self, forKey: .login)
+        self.init(name: name, backend: backend, ready: ready, reason: reason, login: login)
+    }
 }
 
-public struct ProviderQuotaModel: Equatable, Sendable {
+public struct UsagePaceModel: Equatable, Sendable, Codable {
+    public let elapsedFraction: Double
+    public let projectedPercent: Double?
+    public let runsOutAt: Double?
+    public let paceLabel: String?
+
+    public init(
+        elapsedFraction: Double,
+        projectedPercent: Double? = nil,
+        runsOutAt: Double? = nil,
+        paceLabel: String? = nil
+    ) {
+        self.elapsedFraction = max(0.0, min(1.0, elapsedFraction))
+        self.projectedPercent = projectedPercent
+        self.runsOutAt = runsOutAt
+        let trimmed = paceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.paceLabel = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case elapsedFraction, projectedPercent, runsOutAt, paceLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let elapsedFraction = try c.decode(Double.self, forKey: .elapsedFraction)
+        let projectedPercent = try c.decodeIfPresent(Double.self, forKey: .projectedPercent)
+        let runsOutAt = try c.decodeIfPresent(Double.self, forKey: .runsOutAt)
+        let paceLabel = try c.decodeIfPresent(String.self, forKey: .paceLabel)
+        self.init(
+            elapsedFraction: elapsedFraction,
+            projectedPercent: projectedPercent,
+            runsOutAt: runsOutAt,
+            paceLabel: paceLabel
+        )
+    }
+}
+
+public struct QuotaWindowModel: Equatable, Sendable, Codable {
+    public let label: String
+    public let remainingPercent: Double?
+    public let resetsAt: Double?
+    public let windowDurationMins: Double?
+    public let updatedAt: Double?
+    public let tone: String? // "green" | "orange" | "red"
+    public let pace: UsagePaceModel?
+    public let status: String
+
+    public init(
+        label: String,
+        remainingPercent: Double? = nil,
+        resetsAt: Double? = nil,
+        windowDurationMins: Double? = nil,
+        updatedAt: Double? = nil,
+        tone: String? = nil,
+        pace: UsagePaceModel? = nil,
+        status: String = "unknown"
+    ) {
+        self.label = label
+        self.remainingPercent = remainingPercent
+        self.resetsAt = resetsAt
+        self.windowDurationMins = windowDurationMins
+        self.updatedAt = updatedAt
+        let cleanTone = tone?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.tone = (cleanTone == "green" || cleanTone == "orange" || cleanTone == "red") ? cleanTone : nil
+        self.pace = pace
+        self.status = status
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case label, remainingPercent, resetsAt, windowDurationMins, updatedAt, tone, pace, status
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        let remainingPercent = try c.decodeIfPresent(Double.self, forKey: .remainingPercent)
+        let resetsAt = try c.decodeIfPresent(Double.self, forKey: .resetsAt)
+        let windowDurationMins = try c.decodeIfPresent(Double.self, forKey: .windowDurationMins)
+        let updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
+        let tone = try c.decodeIfPresent(String.self, forKey: .tone)
+        let pace = try c.decodeIfPresent(UsagePaceModel.self, forKey: .pace)
+        let status = try c.decodeIfPresent(String.self, forKey: .status) ?? "unknown"
+        self.init(
+            label: label,
+            remainingPercent: remainingPercent,
+            resetsAt: resetsAt,
+            windowDurationMins: windowDurationMins,
+            updatedAt: updatedAt,
+            tone: tone,
+            pace: pace,
+            status: status
+        )
+    }
+
+    /// Fraction of the window used [0..1], or nil when remainingPercent is unknown.
+    public var usedFraction: Float? {
+        guard let rem = remainingPercent else { return nil }
+        let used = max(0.0, min(100.0, 100.0 - rem))
+        return Float(used / 100.0)
+    }
+
+    /// Semantic severity tone matching `shared/types.ts` (>=95 red, >=85 orange, else green).
+    public var resolvedTone: String {
+        if let explicit = tone { return explicit }
+        if status == "limited" { return "red" }
+        if let rem = remainingPercent {
+            let used = 100.0 - rem
+            if used >= 95.0 { return "red" }
+            if used >= 85.0 { return "orange" }
+        }
+        return status == "warning" ? "orange" : "green"
+    }
+}
+
+public struct ProviderQuotaModel: Equatable, Sendable, Codable {
     public let backend: String
     public let profile: String?
     public let status: String
     public let remainingPercent: Double?
     public let resetsAt: Double?
     public let stale: Bool
+    public let windows: [QuotaWindowModel]
+    public let updatedAt: Double?
+    public let source: String?
 
     public init(
         backend: String,
@@ -1182,14 +1720,70 @@ public struct ProviderQuotaModel: Equatable, Sendable {
         status: String,
         remainingPercent: Double? = nil,
         resetsAt: Double? = nil,
-        stale: Bool = false
+        stale: Bool = false,
+        windows: [QuotaWindowModel] = [],
+        updatedAt: Double? = nil,
+        source: String? = nil
     ) {
         self.backend = backend
-        self.profile = profile
+        let trimmed = profile?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.profile = (trimmed?.isEmpty == false) ? trimmed : nil
         self.status = status
         self.remainingPercent = remainingPercent
         self.resetsAt = resetsAt
         self.stale = stale
+        self.windows = windows
+        self.updatedAt = updatedAt
+        self.source = source
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case backend, profile, status, remainingPercent, resetsAt, stale, windows, updatedAt, source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let backend = try c.decode(String.self, forKey: .backend)
+        let profile = try c.decodeIfPresent(String.self, forKey: .profile)
+        let status = try c.decodeIfPresent(String.self, forKey: .status) ?? "unknown"
+        let remainingPercent = try c.decodeIfPresent(Double.self, forKey: .remainingPercent)
+        let resetsAt = try c.decodeIfPresent(Double.self, forKey: .resetsAt)
+        let stale = try c.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+        let windows = try c.decodeIfPresent([QuotaWindowModel].self, forKey: .windows) ?? []
+        let updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt)
+        let source = try c.decodeIfPresent(String.self, forKey: .source)
+        self.init(
+            backend: backend,
+            profile: profile,
+            status: status,
+            remainingPercent: remainingPercent,
+            resetsAt: resetsAt,
+            stale: stale,
+            windows: windows,
+            updatedAt: updatedAt,
+            source: source
+        )
+    }
+
+    public var displayLabel: String {
+        let base: String
+        switch backend.lowercased() {
+        case "codex": base = "Codex"
+        case "antigravity": base = "Gemini"
+        default: base = "Claude"
+        }
+        if let p = profile, !p.isEmpty, p != "main" {
+            return "\(base) (\(p))"
+        }
+        return base
+    }
+
+    /// Decodes a `GET /api/quota` payload (`{ providers: [...] }`) cleanly.
+    public static func decodeSnapshot(from data: Data) -> [ProviderQuotaModel]? {
+        struct Envelope: Decodable {
+            let providers: [ProviderQuotaModel]
+        }
+        return try? JSONDecoder().decode(Envelope.self, from: data).providers
     }
 }
 
@@ -1569,13 +2163,13 @@ public struct SessionItem: Identifiable, Equatable, Sendable {
 
     /// Formats the backend badge with an optional profile tag when non-main or when multiple profiles exist.
     public func backendBadgeWithProfile(showMainProfile: Bool = false) -> String {
-        guard backend == "claude" else { return backendBadge }
+        guard ProfileOptionModel.backendSupportsNamedProfiles(backend) else { return backendBadge }
         let rawProfile = profile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !rawProfile.isEmpty && rawProfile != "main" {
-            return "Claude (\(rawProfile))"
+            return "\(backendBadge) (\(rawProfile))"
         }
         if showMainProfile {
-            return "Claude (Main)"
+            return "\(backendBadge) (Main)"
         }
         return backendBadge
     }
@@ -1830,11 +2424,18 @@ public enum HitAction: Equatable {
     case snapWebPreviewToChat
     case snapSwiftUIPreviewToChat
 
-    // Native Two-Step Forward Review Bar & 1-Click Cross-Model Council
+    // Native Two-Step Forward Review Bar, Structured Fix Selected Checklist & 1-Click Cross-Model Council
     case openReviewForwardPanel
     case closeReviewForwardPanel
     case refreshReviewForwardInfo
     case confirmReviewForward(sessionId: String, targetId: String, replyDigest: String, allowResume: Bool)
+    case toggleReviewFindingSelected(String)
+    case toggleReviewFindingExpanded(String)
+    case toggleReviewSelectAll
+    case toggleReviewAllowStale
+    case toggleReviewShowDismissed
+    case setReviewFindingState(findingId: String, state: String)
+    case confirmReviewFixSelected(sessionId: String, targetId: String, findingIds: [String], allowResume: Bool, allowStale: Bool)
     case launchCouncil(sessionId: String)
 
     // Multi-Line Gutter Review Pinning & Batched Draft Tray (`DiffsView` + `FileViewerView`)
@@ -3471,7 +4072,7 @@ public final class WorkspaceState: @unchecked Sendable {
         sessionChangesRequestGen &+= 1
     }
 
-    // Native Two-Step Digest-Bound Forward Review Confirmation Bar state
+    // Native Two-Step Digest-Bound Forward Review Confirmation Bar & Fix Selected Checklist state
     public var reviewForwardOpen: Bool = false
     public var reviewForwardOpenedAt: Double = -10.0
     public var reviewForwardLoading: Bool = false
@@ -3480,9 +4081,137 @@ public final class WorkspaceState: @unchecked Sendable {
     public var reviewForwardInfo: ReviewForwardInfoModel? = nil
     public var reviewForwardError: String? = nil
     public var reviewForwardSentDigestBySession: [String: String] = [:]
-    /// Stable per-operation clientId map (`"\(sessionId):\(targetId):\(replyDigest)"`) so retries
-    /// after lost responses honor server idempotency instead of double-delivering.
+    /// Stable per-operation clientId map so retries after lost responses honor server idempotency.
     public var reviewForwardClientIdByOpKey: [String: String] = [:]
+    public var reviewForwardSelectedFindingIds: Set<String> = []
+    public var reviewForwardExpandedFindingIds: Set<String> = []
+    public var reviewForwardShowDismissed: Bool = false
+    public var reviewForwardAllowStale: Bool = false
+    public var reviewForwardUpdatingFindingId: String? = nil
+    public var reviewForwardInitializedSelectionForSession: String? = nil
+    public var reviewForwardSentSelectedSummary: (sentCount: Int, omittedCount: Int)? = nil
+    public var reviewForwardScrollY: Float = 0
+    public var reviewForwardMaxScrollY: Float = 0
+    public var reviewForwardChecklistRect: CGRect = .zero
+    /// Monotonic sequence bumped on every `review-info` fetch start AND every finding state / fix-selected mutation,
+    /// ensuring an overlapping `review-info` response can never resurrect a finding dismissed mid-flight.
+    public var reviewInfoFetchSeq: UInt64 = 0
+    /// Sequence of the currently active in-flight `review-info` fetch (if any), so invalidated fetches
+    /// always clear `reviewForwardLoading` cleanly instead of leaving Refresh / Fix Selected stuck disabled.
+    public var activeReviewInfoFetchSeq: UInt64? = nil
+
+    @discardableResult
+    public func bumpReviewInfoFetchSeq(invalidatingLoading: Bool = false) -> UInt64 {
+        reviewInfoFetchSeq &+= 1
+        if invalidatingLoading {
+            activeReviewInfoFetchSeq = nil
+            reviewForwardLoading = false
+        }
+        return reviewInfoFetchSeq
+    }
+
+    /// Marks the start of an active `review-info` fetch and returns its assigned sequence.
+    @discardableResult
+    public func beginActiveReviewInfoFetch() -> UInt64 {
+        let seq = bumpReviewInfoFetchSeq(invalidatingLoading: false)
+        activeReviewInfoFetchSeq = seq
+        reviewForwardLoading = true
+        return seq
+    }
+
+    /// Clears `reviewForwardLoading` if `seq` is still the active fetch (never clearing a newer fetch).
+    public func finishActiveReviewInfoFetch(seq: UInt64) {
+        if activeReviewInfoFetchSeq == seq {
+            activeReviewInfoFetchSeq = nil
+            reviewForwardLoading = false
+        }
+    }
+
+    /// Routes scroll-wheel or touch pan deltas inside the rendered review-findings checklist viewport
+    /// to `reviewForwardScrollY`, returning `true` when consumed so background chat does not scroll.
+    @discardableResult
+    public func scrollReviewForwardChecklist(deltaY: Float, at pt: CGPoint) -> Bool {
+        guard reviewForwardOpen,
+              reviewForwardMaxScrollY > 0.5,
+              !reviewForwardChecklistRect.isEmpty,
+              reviewForwardChecklistRect.contains(pt) else {
+            return false
+        }
+        let next = max(0, min(reviewForwardMaxScrollY, reviewForwardScrollY + deltaY))
+        if abs(next - reviewForwardScrollY) > 0.01 {
+            reviewForwardScrollY = next
+            markDirty()
+        }
+        return true
+    }
+
+    /// Merges newly created or refreshed profiles for `backend` (`"claude"` | `"codex"`) into
+    /// `startOptions.profiles` without disturbing the other backend's profiles, syncing `newSessionSheet` if open.
+    public func mergeProfiles(_ incoming: [ProfileOptionModel], forBackend backend: String) {
+        let normBackend = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ProfileOptionModel.backendSupportsNamedProfiles(normBackend), !incoming.isEmpty else { return }
+        var preserved = startOptions.profiles.filter { $0.normalizedBackend != normBackend }
+        var seen: Set<String> = Set(preserved.map(\.id))
+        for p in incoming {
+            let normalized = ProfileOptionModel(
+                name: p.name,
+                backend: p.normalizedBackend == normBackend ? normBackend : p.normalizedBackend,
+                ready: p.ready,
+                reason: p.reason,
+                login: p.login
+            )
+            if !seen.contains(normalized.id) {
+                seen.insert(normalized.id)
+                preserved.append(normalized)
+            }
+        }
+        startOptions = StartOptionsModel(
+            folders: startOptions.folders,
+            backends: startOptions.backends,
+            profiles: preserved
+        )
+        if newSessionSheet.isOpen {
+            newSessionSheet.syncHostReadiness(backends: startOptions.backends, profiles: preserved)
+        }
+        markDirty()
+    }
+
+    /// Applies an authoritative `ReviewForwardInfoModel` snapshot, automatically reconciling revision-bound
+    /// stale consent (`reviewForwardAllowStale` resets to `false` on any change to `stale` / `currentDiffDigest` / `currentHeadOid`)
+    /// and syncing default finding selections for the session.
+    /// When `expectedSeq` is supplied, stale overlapping responses whose sequence no longer matches `reviewInfoFetchSeq`
+    /// are discarded cleanly so a dismissed or fixed finding is never resurrected.
+    @discardableResult
+    public func applyReviewForwardInfo(_ nextInfo: ReviewForwardInfoModel, ifMatchingSeq expectedSeq: UInt64? = nil) -> Bool {
+        if let expectedSeq {
+            defer { finishActiveReviewInfoFetch(seq: expectedSeq) }
+            if expectedSeq != reviewInfoFetchSeq {
+                return false
+            }
+        }
+        let prevInfo = reviewForwardInfo
+        reviewForwardAllowStale = ReviewForwardInfoModel.reconcileStaleConsent(
+            prev: prevInfo,
+            next: nextInfo,
+            prevAllowStale: reviewForwardAllowStale
+        )
+        reviewForwardInfo = nextInfo
+        reviewForwardInfoStale = false
+        reviewForwardLoading = false
+        activeReviewInfoFetchSeq = nil
+
+        let findings = nextInfo.findings
+        if findings.isEmpty {
+            reviewForwardSelectedFindingIds.removeAll()
+        } else if reviewForwardInitializedSelectionForSession != nextInfo.sessionId {
+            reviewForwardInitializedSelectionForSession = nextInfo.sessionId
+            reviewForwardSelectedFindingIds = Set(findings.filter { $0.state == "open" }.map(\.id))
+        } else {
+            let validIds = Set(findings.filter { $0.state != "dismissed" }.map(\.id))
+            reviewForwardSelectedFindingIds = reviewForwardSelectedFindingIds.intersection(validIds)
+        }
+        return true
+    }
 
     public func resetReviewForwardPanelState() {
         reviewForwardOpen = false
@@ -3492,6 +4221,17 @@ public final class WorkspaceState: @unchecked Sendable {
         reviewForwardInfoStale = false
         reviewForwardInfo = nil
         reviewForwardError = nil
+        reviewForwardSelectedFindingIds.removeAll()
+        reviewForwardExpandedFindingIds.removeAll()
+        reviewForwardShowDismissed = false
+        reviewForwardAllowStale = false
+        reviewForwardUpdatingFindingId = nil
+        reviewForwardInitializedSelectionForSession = nil
+        reviewForwardSentSelectedSummary = nil
+        reviewForwardScrollY = 0
+        reviewForwardMaxScrollY = 0
+        reviewForwardChecklistRect = .zero
+        activeReviewInfoFetchSeq = nil
     }
     public var flowScrollY: Double = 0
     public var flowMaxScrollY: Double = 0
@@ -3703,6 +4443,10 @@ public final class WorkspaceState: @unchecked Sendable {
     public var previewStatus: PreviewStatusModel = PreviewStatusModel(enabled: false, activePort: nil, origin: nil, ports: [])
     public var startOptions: StartOptionsModel = StartOptionsModel(folders: [], backends: [], profiles: [])
     public var providerQuotas: [ProviderQuotaModel] = []
+    public var settingsNewProfileBackend: String = "codex" // "claude" | "codex"
+    public var settingsNewProfileEditor: TextEditorState = TextEditorState()
+    public var settingsNewProfileFocused: Bool = false
+    public var settingsNewProfileSubmitting: Bool = false
     /// Tracks in-flight `/api/threads/:id/switch` carry-over calls per session to prevent A->B->A re-entrancy.
     public var threadSwitchInFlightSessionIds: Set<String> = []
 
@@ -3784,34 +4528,36 @@ public final class WorkspaceState: @unchecked Sendable {
 
         var candidates: [(candidate: CarryOverCandidateModel, freshnessTier: Int, score: Double, sameFamily: Bool)] = []
 
-        // 1. Alternate ready Claude profiles (only when Claude backend itself is not explicitly unready)
-        let claudeBackendOption = startOptions.backends.first(where: { $0.id == "claude" })
-        let claudeBackendAvailable = (claudeBackendOption?.ready ?? true) || !startOptions.profiles.isEmpty
-        if claudeBackendAvailable {
-            for prof in startOptions.profiles where prof.ready {
-                if currentBackend == "claude" && prof.name == currentProfile { continue }
-                let q = quota(for: "claude", profile: prof.name)
+        // 1. Alternate ready named profiles for backends that support named profiles (Claude + Codex)
+        var backendsHandledViaProfiles: Set<String> = []
+        for bid in ["claude", "codex"] {
+            let backendProfiles = startOptions.profiles.filter { $0.normalizedBackend == bid }
+            guard !backendProfiles.isEmpty else { continue }
+            backendsHandledViaProfiles.insert(bid)
+            let backendOpt = startOptions.backends.first(where: { $0.id.lowercased() == bid })
+            let backendAvailable = (backendOpt?.ready ?? true) || backendProfiles.contains(where: \.ready)
+            guard backendAvailable else { continue }
+            let baseName = (bid == "codex") ? "Codex" : "Claude"
+            for prof in backendProfiles where prof.ready {
+                if currentBackend == bid && prof.name == currentProfile { continue }
+                let q = quota(for: bid, profile: prof.name)
                 if isCurrentlyLimited(q) { continue }
                 let ranked = effectiveRank(q)
-                let label = startOptions.profiles.count > 1 ? "Claude (\(prof.displayLabel))" : "Claude"
+                let label = backendProfiles.count > 1 ? "\(baseName) (\(prof.displayLabel))" : baseName
                 candidates.append((
-                    CarryOverCandidateModel(backend: "claude", profile: prof.name, label: label, remainingPercent: q?.stale == true ? nil : q?.remainingPercent),
+                    CarryOverCandidateModel(backend: bid, profile: prof.name, label: label, remainingPercent: q?.stale == true ? nil : q?.remainingPercent),
                     ranked.freshnessTier,
                     ranked.score,
-                    currentBackend == "claude"
+                    currentBackend == bid
                 ))
             }
         }
 
-        // 2. Alternate ready backends (Codex, Gemini/Antigravity, or Claude when profiles array is empty)
+        // 2. Alternate ready backends (Gemini/Antigravity, or Claude/Codex when no profiles list was returned for them)
         for b in startOptions.backends where b.ready {
             let bid = b.id.lowercased()
-            if bid == "claude" {
-                if !startOptions.profiles.isEmpty { continue }
-                if currentBackend == "claude" { continue }
-            } else if bid == currentBackend {
-                continue
-            }
+            if backendsHandledViaProfiles.contains(bid) { continue }
+            if bid == currentBackend { continue }
             let q = quota(for: bid, profile: nil)
             if isCurrentlyLimited(q) { continue }
             let ranked = effectiveRank(q)
@@ -4506,6 +5252,8 @@ public final class WorkspaceState: @unchecked Sendable {
             switch field.id {
             case .settingsSearch:
                 settingsSearchEditor.scrollX = field.scrollX
+            case .settingsNewProfileName:
+                settingsNewProfileEditor.scrollX = field.scrollX
             case .appWindowFilter:
                 appWindowFilterEditor.scrollX = field.scrollX
             case .documentReviewNote:

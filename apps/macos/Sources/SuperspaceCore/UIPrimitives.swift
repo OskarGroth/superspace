@@ -1153,4 +1153,226 @@ public enum UIPrimitives {
             )
         }
     }
+
+    /// Draws a calm borderless monochrome checkbox (`16×16pt` default) with inverted fill + check glyph when checked.
+    @discardableResult
+    public static func drawMonochromeCheckbox(
+        ctx: RenderContext,
+        checked: Bool,
+        x: Float,
+        y: Float,
+        size: Float = 16,
+        enabled: Bool = true,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) -> CGRect {
+        let pal = ctx.pal
+        let fill: SIMD4<Float>
+        if checked {
+            fill = mixColor(
+                SIMD4<Float>(0.94, 0.94, 0.96, enabled ? 0.94 : 0.42),
+                SIMD4<Float>(0.10, 0.10, 0.12, enabled ? 0.92 : 0.36),
+                pal.light
+            )
+        } else {
+            fill = mixColor(
+                SIMD4<Float>(1, 1, 1, enabled ? 0.11 : 0.05),
+                SIMD4<Float>(0.07, 0.07, 0.09, enabled ? 0.10 : 0.05),
+                pal.light
+            )
+        }
+        ctx.addSolidRect(
+            x: x, y: y, w: size, h: size,
+            radius: 4.5,
+            fill: fill,
+            border: .zero,
+            borderWidth: 0,
+            opacity: opacity,
+            clipPx: clipPx
+        )
+        if checked {
+            let checkInk = mixColor(
+                SIMD4<Float>(0.05, 0.05, 0.06, enabled ? 0.98 : 0.60),
+                SIMD4<Float>(0.98, 0.98, 0.99, enabled ? 0.98 : 0.60),
+                pal.light
+            )
+            let mark = "✓"
+            let mw = Float(ctx.atlas.measureWidth(text: mark, role: .semibold, sizePt: 10.5))
+            ctx.drawLine(
+                mark,
+                x: x + (size - mw) * 0.5,
+                y: y + (size - 12.6) * 0.5,
+                role: .semibold,
+                sizePt: 10.5,
+                color: checkInk,
+                opacity: opacity,
+                clipPx: clipPx
+            )
+        }
+        return CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(size), height: CGFloat(size))
+    }
+
+    /// Semantic fill color for a quota progress bar (`"green"` | `"orange"` | `"red"`), WCAG AA (>= 4.5:1) tuned across Dark Obsidian & Light Opal.
+    public static func quotaSemanticColor(tone: String, light: Float) -> SIMD4<Float> {
+        switch tone.lowercased() {
+        case "red":
+            return mixColor(
+                SIMD4<Float>(0.94, 0.36, 0.40, 0.94),
+                SIMD4<Float>(0.70, 0.10, 0.16, 1.0),
+                light
+            )
+        case "orange":
+            return mixColor(
+                SIMD4<Float>(0.98, 0.68, 0.24, 0.94),
+                SIMD4<Float>(0.58, 0.27, 0.00, 1.0),
+                light
+            )
+        default:
+            return mixColor(
+                SIMD4<Float>(0.34, 0.80, 0.56, 0.88),
+                SIMD4<Float>(0.07, 0.45, 0.24, 1.0),
+                light
+            )
+        }
+    }
+
+    /// Draws a calm borderless quota window progress bar with a crisp 1.5pt vertical usage-pace tick
+    /// at `barX + barW * elapsedFraction` and concise `paceLabel` below. Returns total vertical height consumed.
+    @discardableResult
+    public static func drawQuotaWindowBar(
+        ctx: RenderContext,
+        window: QuotaWindowModel,
+        x: Float,
+        y: Float,
+        width: Float,
+        opacity: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) -> Float {
+        let pal = ctx.pal
+        let atlas = ctx.atlas
+        let light = pal.light
+
+        // Header row: window label (e.g. "5h") on left, remaining % (or "—") on right
+        let remText: String = {
+            if let rem = window.remainingPercent {
+                return "\(Int(max(0, min(100, rem)).rounded()))% left"
+            }
+            return "—"
+        }()
+        let remW = Float(atlas.measureWidth(text: remText, role: .monoMedium, sizePt: 10.2))
+        let lblText = atlas.truncateSingleLine(
+            text: window.label.isEmpty ? "Window" : window.label,
+            role: .medium,
+            sizePt: 10.6,
+            maxWidthPt: CGFloat(max(24, width - remW - 8))
+        )
+        ctx.drawLine(
+            lblText,
+            x: x, y: y,
+            role: .medium, sizePt: 10.6,
+            color: pal.textSecondary,
+            opacity: opacity * 0.92,
+            clipPx: clipPx
+        )
+        let tone = window.resolvedTone
+        let remInk: SIMD4<Float> = (tone == "red" || tone == "orange")
+            ? quotaSemanticColor(tone: tone, light: light)
+            : pal.textPrimary
+        ctx.drawLine(
+            remText,
+            x: x + width - remW, y: y + 0.4,
+            role: .monoMedium, sizePt: 10.2,
+            color: remInk,
+            opacity: opacity * 0.94,
+            clipPx: clipPx
+        )
+
+        // Progress bar track + semantic used fill + 1.5pt vertical pace tick
+        let barY = y + 16.0
+        let barH: Float = 5.0
+        let barRadius: Float = 2.5
+        let trackFill = mixColor(
+            SIMD4<Float>(1, 1, 1, 0.11),
+            SIMD4<Float>(0.07, 0.07, 0.09, 0.11),
+            light
+        )
+        ctx.addSolidRect(
+            x: x, y: barY, w: width, h: barH,
+            radius: barRadius, fill: trackFill,
+            border: .zero, borderWidth: 0,
+            opacity: opacity, clipPx: clipPx
+        )
+
+        if let usedFrac = window.usedFraction, usedFrac > 0.004 {
+            let fillW = max(barH, width * usedFrac)
+            let barFill = quotaSemanticColor(tone: tone, light: light)
+            ctx.addSolidRect(
+                x: x, y: barY, w: min(width, fillW), h: barH,
+                radius: barRadius, fill: barFill,
+                border: .zero, borderWidth: 0,
+                opacity: opacity, clipPx: clipPx
+            )
+        }
+
+        // Crisp 1.5pt vertical pace tick at `barX + barW * elapsedFraction` (clearly contrasting in Dark Obsidian & Light Opal)
+        if let pace = window.pace, pace.elapsedFraction > 0.005, pace.elapsedFraction < 0.995 {
+            let tickW: Float = 1.5
+            let tickH: Float = barH + 5.0
+            let rawTickX = x + width * Float(pace.elapsedFraction) - tickW * 0.5
+            let tickX = max(x, min(x + width - tickW, rawTickX))
+            let tickY = barY - 2.5
+            // Subtle contrasting halo so tick stays crisp whether sitting over empty track or colored fill
+            let haloColor = mixColor(
+                SIMD4<Float>(0.04, 0.04, 0.05, 0.72),
+                SIMD4<Float>(0.98, 0.98, 0.99, 0.85),
+                light
+            )
+            ctx.addSolidRect(
+                x: tickX - 0.75, y: tickY - 0.5, w: tickW + 1.5, h: tickH + 1.0,
+                radius: 1.25, fill: haloColor,
+                border: .zero, borderWidth: 0,
+                opacity: opacity, clipPx: clipPx
+            )
+            let tickColor = mixColor(
+                SIMD4<Float>(0.98, 0.98, 1.0, 0.96),
+                SIMD4<Float>(0.08, 0.08, 0.10, 0.92),
+                light
+            )
+            ctx.addSolidRect(
+                x: tickX, y: tickY, w: tickW, h: tickH,
+                radius: 0.75, fill: tickColor,
+                border: .zero, borderWidth: 0,
+                opacity: opacity, clipPx: clipPx
+            )
+        }
+
+        var consumedH: Float = 24.5
+        if let paceLabel = window.pace?.paceLabel, !paceLabel.isEmpty {
+            let fittedPace = atlas.truncateSingleLine(
+                text: paceLabel,
+                role: .regular,
+                sizePt: 10.0,
+                maxWidthPt: CGFloat(width)
+            )
+            let isAheadWarning = (window.pace?.runsOutAt != nil) || (tone == "red")
+            let mutedPaceInk = mixColor(
+                pal.textMuted,
+                SIMD4<Float>(0.30, 0.31, 0.35, 1.0),
+                light
+            )
+            let paceInk: SIMD4<Float> = isAheadWarning
+                ? quotaSemanticColor(tone: tone == "red" ? "red" : "orange", light: light)
+                : mutedPaceInk
+            ctx.drawLine(
+                fittedPace,
+                x: x, y: barY + barH + 4.5,
+                role: .regular, sizePt: 10.0,
+                color: paceInk,
+                opacity: opacity * (isAheadWarning ? 1.0 : mixFloat(0.88, 1.0, light)),
+                clipPx: clipPx
+            )
+            consumedH += 14.0
+        }
+        return consumedH
+    }
 }

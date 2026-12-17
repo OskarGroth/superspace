@@ -40,6 +40,9 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             if state.companionSlots.contains(.settings) && state.settingsSearchFocused {
                 return .settingsSearch
             }
+            if state.companionSlots.contains(.settings) && state.settingsNewProfileFocused {
+                return .settingsNewProfileName
+            }
             if state.companionSlots.contains(.flow) && state.activeWorkDetailId == nil && state.activeNowTriageFlowItemId == nil && state.workQuickCaptureFocused && !state.workQuickCaptureSubmitting {
                 return .workQuickCapture
             }
@@ -67,6 +70,7 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         case .commandPaletteQuery: return renderer.commandPalette.queryEditor
         case .commandPaletteSubAction: return renderer.commandPalette.subActionQueryEditor
         case .settingsSearch: return state.settingsSearchEditor
+        case .settingsNewProfileName: return state.settingsNewProfileEditor
         case .findInThread: return renderer.selection.searchEditor
         case .appWindowFilter: return state.appWindowFilterEditor
         case .documentReviewNote: return state.documentReviewNoteEditor
@@ -82,7 +86,7 @@ extension MetalWorkspaceView: NSMenuItemValidation {
 
     func secondaryMaxLength(for id: SecondaryTextFieldID) -> Int? {
         switch id {
-        case .settingsSearch, .appWindowFilter: return 80
+        case .settingsSearch, .settingsNewProfileName, .appWindowFilter: return 80
         case .pairHostCode: return PairHostSheetState.maxCodeLength
         default: return nil
         }
@@ -132,6 +136,9 @@ extension MetalWorkspaceView: NSMenuItemValidation {
                 state.settingsScrollSpring.snap(to: 0)
                 state.settingsScrollY = 0
             }
+        case .settingsNewProfileName:
+            guard !state.settingsNewProfileSubmitting else { return }
+            body(&state.settingsNewProfileEditor)
         case .findInThread:
             let prev = renderer.selection.searchEditor.text
             body(&renderer.selection.searchEditor)

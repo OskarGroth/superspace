@@ -135,6 +135,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case settings
         case surface
         case fileViewer
+        case reviewForwardChecklist
         case newSessionFolderList
     }
     private var activeScrollTarget: ScrollTarget = .none
@@ -772,7 +773,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
             if hit.action == .sendPrompt {
                 textInputBridge.commitMarkedTextIfNeeded()
-            } else if hit.action == .workSurfaceAction(.submitQuickCapture) {
+            } else if hit.action == .workSurfaceAction(.submitQuickCapture) || hit.action == .settingsSurfaceAction(.submitSettingsNewProfile) {
                 textInputBridge.commitMarkedTextIfNeeded()
             } else if case .modalSheetAction(let modalAction) = hit.action {
                 switch modalAction {
@@ -819,7 +820,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             return true
         case .executePaletteItem(.openGoalLauncher):
             return true
-        case .settingsSurfaceAction(.focusSettingsSearch):
+        case .settingsSurfaceAction(.focusSettingsSearch),
+             .settingsSurfaceAction(.focusSettingsNewProfileName),
+             .settingsSurfaceAction(.selectSettingsNewProfileBackend),
+             .settingsSurfaceAction(.submitSettingsNewProfile):
             return true
         case .workSurfaceAction(let wAct):
             return wAct.isQuickCaptureAction
@@ -978,6 +982,12 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         if let r = scene.surfaceSlotRectPt, r.contains(pt) { return .surface }
         if let r = scene.fileViewerSlotRectPt, r.contains(pt) { return .fileViewer }
         if state.companionSlots.contains(.settings) { return .settings }
+        if state.isChatVisible
+            && state.reviewForwardOpen
+            && state.reviewForwardMaxScrollY > 0.5
+            && state.reviewForwardChecklistRect.contains(pt) {
+            return .reviewForwardChecklist
+        }
         if state.isChatVisible { return .chat }
         return .none
     }
@@ -1006,6 +1016,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             }
         case .newSessionFolderList:
             state.newSessionSheet.scrollFolderBrowser(deltaY: Float(deltaY))
+        case .reviewForwardChecklist:
+            let next = max(0, min(state.reviewForwardMaxScrollY, state.reviewForwardScrollY + Float(deltaY)))
+            state.reviewForwardScrollY = next
         case .flow:
             let next = max(0, min(state.flowMaxScrollY, state.flowScrollY + deltaY))
             state.flowScrollY = next
@@ -1056,6 +1069,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             textInputBridge.focus(target: .secondary(.goalObjective))
         case .settingsSurfaceAction(.focusSettingsSearch):
             textInputBridge.focus(target: .secondary(.settingsSearch))
+        case .settingsSurfaceAction(.focusSettingsNewProfileName):
+            textInputBridge.focus(target: .secondary(.settingsNewProfileName))
+        case .settingsSurfaceAction(.submitSettingsNewProfile):
+            textInputBridge.blur()
         case .openDocumentReviewFeedback, .focusDocumentReviewNote:
             textInputBridge.focus(target: .secondary(.documentReviewNote))
         case .workSurfaceAction(.toggleQuickCaptureOpen):
@@ -1109,6 +1126,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
                 textInputBridge.blur()
             }
         case .settingsSearch, .findInThread, .appWindowFilter, .documentReviewNote:
+            textInputBridge.blur()
+        case .settingsNewProfileName:
+            textInputBridge.commitMarkedTextIfNeeded()
+            controller.handle(action: .settingsSurfaceAction(.submitSettingsNewProfile))
             textInputBridge.blur()
         case .workQuickCapture:
             textInputBridge.commitMarkedTextIfNeeded()
@@ -1288,10 +1309,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case .refreshNewSessionOptions:
             client.fetchStartOptions()
             client.fetchQuota()
-        case .openProfileLogin(let name):
+        case .openProfileLogin(let name, let backend):
             let pinnedHostGen = client.currentHostSwitchGen
             Task { [weak self] in
-                _ = await self?.client.openProfileLogin(name: name, expectedHostGen: pinnedHostGen)
+                _ = await self?.client.openProfileLogin(name: name, backend: backend, expectedHostGen: pinnedHostGen)
             }
         case .copyProfileLoginCommand(let cmd):
             copyToClipboard(cmd)
@@ -1339,12 +1360,12 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         textInputBridge.commitMarkedTextIfNeeded()
         textInputBridge.blur()
         guard !state.newSessionSheet.isSubmitting else { return }
-        let prompt = state.newSessionSheet.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else {
-            state.newSessionSheet.errorMessage = "Enter a prompt to start the session"
+        if let validationError = state.newSessionSheet.validateForSubmission() {
+            state.newSessionSheet.errorMessage = validationError
             state.markDirty()
             return
         }
+        let prompt = state.newSessionSheet.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         let cwd = state.newSessionSheet.selectedFolder
         let backend = state.newSessionSheet.selectedBackendId
         let profile = state.newSessionSheet.selectedProfileName

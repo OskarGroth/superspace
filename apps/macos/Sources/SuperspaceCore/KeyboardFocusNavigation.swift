@@ -429,6 +429,20 @@ public enum KeyboardFocusNavigator {
             return "review-forward-refresh"
         case .confirmReviewForward(let sid, let tid, let digest, let resume):
             return "review-forward-confirm:\(sid):\(tid):\(digest):\(resume ? "1" : "0")"
+        case .toggleReviewFindingSelected(let fid):
+            return "review-finding-select:\(fid)"
+        case .toggleReviewFindingExpanded(let fid):
+            return "review-finding-expand:\(fid)"
+        case .toggleReviewSelectAll:
+            return "review-finding-select-all"
+        case .toggleReviewAllowStale:
+            return "review-allow-stale"
+        case .toggleReviewShowDismissed:
+            return "review-show-dismissed"
+        case .setReviewFindingState(let fid, let st):
+            return "review-finding-state:\(fid):\(st)"
+        case .confirmReviewFixSelected(let sid, let tid, let fids, let resume, let stale):
+            return "review-fix-selected:\(sid):\(tid):\(fids.count):\(resume ? "1" : "0"):\(stale ? "1" : "0")"
         case .launchCouncil(let sid):
             return "council-launch:\(sid)"
         case .insertReviewPinsToDraft:
@@ -613,7 +627,7 @@ public enum KeyboardFocusNavigator {
         case .selectNewSessionBackend(let i): return "ns-backend-\(i)"
         case .selectNewSessionProfile(let name): return "ns-profile-\(name)"
         case .refreshNewSessionOptions: return "ns-refresh-options"
-        case .openProfileLogin(let p): return "ns-open-login-\(p)"
+        case .openProfileLogin(let p, let b): return "ns-open-login-\(b)-\(p)"
         case .copyProfileLoginCommand: return "ns-copy-login"
         case .selectNewSessionMode(let i): return "ns-mode-\(i)"
         case .focusNewSessionPrompt: return "ns-prompt"
@@ -675,6 +689,11 @@ public enum KeyboardFocusNavigator {
         case .openUpdateReleaseNotes: return "update-notes"
         case .toggleAutoCheckUpdates: return "update-auto-check"
         case .toggleParkPreferences: return "debug-park-prefs"
+        case .selectSettingsNewProfileBackend(let b): return "settings-profile-backend:\(b)"
+        case .focusSettingsNewProfileName: return "settings-profile-name"
+        case .submitSettingsNewProfile: return "settings-profile-submit"
+        case .openSettingsProfileLogin(let n, let b): return "settings-profile-login:\(b):\(n)"
+        case .refreshProfilesAndQuota: return "settings-refresh-quota"
         }
     }
 
@@ -800,7 +819,7 @@ public enum KeyboardFocusNavigator {
         case .orbQuickMenu, .voiceMode:
             return false
         case .settings:
-            return id == .settingsSearch
+            return id == .settingsSearch || id == .settingsNewProfileName
         case .documentReview:
             return id == .documentReviewNote
         case .main:
@@ -871,7 +890,7 @@ public enum KeyboardFocusNavigator {
                  .goalObjective, .goalCheckCommand,
                  .commandPaletteQuery, .commandPaletteSubAction:
                 return .modal
-            case .settingsSearch, .appWindowFilter, .documentReviewNote, .workQuickCapture:
+            case .settingsSearch, .settingsNewProfileName, .appWindowFilter, .documentReviewNote, .workQuickCapture:
                 return .slot
             case .findInThread:
                 return .chatHeader

@@ -1445,6 +1445,7 @@ public enum SecondaryTextFieldID: String, Hashable, CaseIterable, Sendable {
     case commandPaletteQuery
     case commandPaletteSubAction
     case settingsSearch
+    case settingsNewProfileName
     case findInThread
     case appWindowFilter
     case documentReviewNote
