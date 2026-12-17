@@ -8,6 +8,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, it } from 'vitest';
+import { Db } from '../server/db.ts';
+import { deriveFlow } from '../server/flow.ts';
+import { runHostGoalCheckCommand } from '../server/goals.ts';
+import { SandboxHost } from '../server/sandboxHost.ts';
 import {
   buildProxyEnv,
   canonicalizeHost,
@@ -1133,7 +1137,17 @@ describe('sandboxPolicy pure profile generation & truthful cross-harness capabil
     const ids = matrix.map((m) => m.harness).sort();
     assert.deepEqual(ids, ['acp', 'claude', 'codex', 'goal_check']);
 
-    for (const entry of matrix) {
+    const goalCheck = matrix.find((m) => m.harness === 'goal_check')!;
+    assert.equal(goalCheck.currentlyEnforcedStrictSeatbelt, true);
+    assert.equal(goalCheck.currentlyWiredToEgressProxy, true);
+    assert.equal(goalCheck.filesystemConfinement, 'strict_seatbelt_ready');
+    assert.equal(goalCheck.networkEgressConfinement, 'proxy_enforced_ready');
+    assert.equal(goalCheck.nestedSeatbeltRisk, 'none');
+    assert.deepEqual(goalCheck.providerApiExclusions, []);
+    assert.ok(goalCheck.approvalSummary.includes('sandbox:<id>'));
+
+    for (const harness of ['acp', 'claude', 'codex'] as const) {
+      const entry = matrix.find((m) => m.harness === harness)!;
       assert.equal(entry.currentlyEnforcedStrictSeatbelt, false);
       assert.equal(entry.currentlyWiredToEgressProxy, false);
     }
@@ -1142,13 +1156,6 @@ describe('sandboxPolicy pure profile generation & truthful cross-harness capabil
     assert.equal(codex.filesystemConfinement, 'cli_native_seatbelt');
     assert.equal(codex.nestedSeatbeltRisk, 'high_exit_71');
     assert.ok(codex.nestedSeatbeltNote.includes('71'));
-
-    const goalCheck = matrix.find((m) => m.harness === 'goal_check')!;
-    assert.equal(goalCheck.filesystemConfinement, 'strict_seatbelt_ready');
-    assert.equal(goalCheck.networkEgressConfinement, 'proxy_enforced_ready');
-    assert.equal(goalCheck.nestedSeatbeltRisk, 'none');
-    assert.deepEqual(goalCheck.providerApiExclusions, []);
-    assert.ok(goalCheck.approvalSummary.includes('not yet wired'));
 
     const claude = matrix.find((m) => m.harness === 'claude')!;
     assert.equal(claude.nestedSeatbeltRisk, 'high_exit_71');
@@ -1472,5 +1479,215 @@ describe('seatbeltMonitor NDJSON parser, noise filter, deduplication, and orphan
     child2.emit('exit', 0, 'SIGTERM');
     await finalStop;
     assert.equal(monitor.isRunning(), false);
+  });
+});
+
+describe('SandboxHost + Goal verification check live proxy/approval wiring and exit-71 fallback', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length) {
+      const fn = cleanups.pop()!;
+      await fn();
+    }
+  });
+
+  it('holds unlisted domain during Goal verification check, surfaces sandbox:<id> in Flow decisions, resolves via approval route, persists rules, and unregisters in finally', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ss-sbx-host-'));
+    cleanups.push(async () => rmSync(tmpDir, { recursive: true, force: true }));
+    const db = Db.in(tmpDir);
+    cleanups.push(async () => db.close());
+
+    const wsDir = join(tmpDir, 'repo');
+    mkdirSync(wsDir, { recursive: true });
+
+    const httpTarget = await startLocalHttpServer();
+    cleanups.push(() => new Promise((r) => httpTarget.server.close(() => r())));
+
+    const heldNotified: string[] = [];
+    const host = new SandboxHost({
+      db,
+      lookup: async (h) =>
+        h === 'held-goal-check.test' || h === 'deny-forever.test'
+          ? [{ address: '127.0.0.1', family: 4 }]
+          : [],
+      enableSeatbeltMonitor: false,
+      onHeldChanged: (sid) => heldNotified.push(sid),
+    });
+    await host.startProxy();
+    cleanups.push(() => host.stop());
+
+    const initialStatus = host.status();
+    assert.equal(initialStatus.proxyRunning, true);
+    assert.equal(typeof initialStatus.proxyPort, 'number');
+    assert.equal(initialStatus.heldRequests.length, 0);
+    assert.equal(initialStatus.capabilities.find((c) => c.harness === 'goal_check')?.currentlyWiredToEgressProxy, true);
+
+    const sessionId = 'sess-goal-sbx-1';
+    const checkFile = join(wsDir, 'check-proxy.cjs');
+    writeFileSync(
+      checkFile,
+      [
+        "const http = require('node:http');",
+        'const targetHost = process.argv[2];',
+        `const targetPort = ${httpTarget.port};`,
+        'const u = new URL(process.env.HTTP_PROXY);',
+        "const auth = 'Basic ' + Buffer.from(decodeURIComponent(u.username) + ':' + decodeURIComponent(u.password)).toString('base64');",
+        'const req = http.request({',
+        '  host: u.hostname,',
+        '  port: Number(u.port),',
+        "  method: 'GET',",
+        '  path: `http://${targetHost}:${targetPort}/ok`,',
+        "  headers: { 'Proxy-Authorization': auth },",
+        '}, (res) => {',
+        "  let body = '';",
+        "  res.on('data', (c) => body += c);",
+        "  res.on('end', () => {",
+        '    if (res.statusCode !== 200) process.exit(2);',
+        "    console.log('CHECK_OK:' + JSON.parse(body).url);",
+        '  });',
+        '});',
+        "req.on('error', (e) => { console.error(e.message); process.exit(3); });",
+        'req.end();',
+      ].join('\n'),
+    );
+    const checkScript = `${JSON.stringify(process.execPath)} ${JSON.stringify(checkFile)} held-goal-check.test`;
+
+    const checkPromise = runHostGoalCheckCommand({
+      command: checkScript,
+      cwd: wsDir,
+      sandbox: host.goalCheckSandboxOptions(sessionId, wsDir, { allowPrivateAddresses: true, holdTimeoutMs: 10_000 }),
+    });
+
+    // Wait for the held request to appear on SandboxHost and project into deriveFlow().decisions!
+    const pending = await waitFor(() => {
+      const list = host.pendingRequestsForSession(sessionId);
+      return list.length > 0 ? list[0] : undefined;
+    });
+    assert.ok(pending.requestId.startsWith('sandbox:'));
+    assert.equal(pending.title, `Allow network: held-goal-check.test:${httpTarget.port}`);
+    assert.ok(heldNotified.includes(sessionId));
+
+    const flow = deriveFlow({
+      sessions: [
+        {
+          id: sessionId,
+          project: { key: 'repo', name: 'repo', path: wsDir },
+          cwd: wsDir,
+          title: 'Goal thread',
+          lastActivity: Date.now(),
+          size: 0,
+          status: 'waiting',
+        },
+      ],
+      pendingBySession: new Map([[sessionId, host.pendingRequestsForSession(sessionId)]]),
+      artifacts: [],
+      cohorts: [],
+      goals: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now: Date.now(),
+    });
+    assert.equal(flow.decisions.length, 1);
+    assert.equal(flow.decisions[0]!.kind, 'approval');
+    assert.equal(flow.decisions[0]!.requestId, pending.requestId);
+    assert.equal(flow.decisions[0]!.title, `Allow network: held-goal-check.test:${httpTarget.port}`);
+    assert.equal(flow.decisions[0]!.sandboxScope?.host, 'held-goal-check.test');
+    assert.equal(flow.decisions[0]!.sandboxScope?.port, httpTarget.port);
+
+    // Resolve through standard session approval path (with remember: 'always' -> persists allow_project to SQLite!)
+    const resolved = host.resolveFromSessionAnswer(
+      sessionId,
+      pending.requestId,
+      { behavior: 'allow', remember: 'always' },
+      'oskar',
+      { expectedRevision: pending.revision },
+    );
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.decision, 'allow_project');
+
+    const result = await checkPromise;
+    assert.equal(result.passed, true, `expected goal check to pass, got: ${result.outputTail}`);
+    assert.ok(result.outputTail.includes('CHECK_OK:/ok'));
+    // Unregistered cleanly in finally!
+    assert.equal(host.proxy.listHeldRequests(sessionId).length, 0);
+    assert.equal(host.proxy.unregisterSession(sessionId), false);
+
+    // A fresh SandboxHost against the SAME SQLite Db loads the persisted allow_project rule automatically!
+    const host2 = new SandboxHost({
+      db,
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      enableSeatbeltMonitor: false,
+    });
+    await host2.startProxy();
+    cleanups.push(() => host2.stop());
+
+    const secondRun = await runHostGoalCheckCommand({
+      command: checkScript,
+      cwd: wsDir,
+      sandbox: host2.goalCheckSandboxOptions('sess-goal-sbx-2', wsDir, { allowPrivateAddresses: true, holdTimeoutMs: 5_000 }),
+    });
+    assert.equal(secondRun.passed, true, 'persisted allow_project rule should allow subsequent check without holding');
+    assert.equal(host2.proxy.listHeldRequests().length, 0);
+
+    // Verify deny_always persists globally across restarts as well.
+    const denyCmd = checkScript.replace('held-goal-check.test', 'deny-forever.test');
+    const denyPromise = runHostGoalCheckCommand({
+      command: denyCmd,
+      cwd: wsDir,
+      sandbox: host2.goalCheckSandboxOptions('sess-goal-deny', wsDir, { allowPrivateAddresses: true, holdTimeoutMs: 5_000 }),
+    });
+    const heldDeny = await waitFor(() => host2.proxy.listHeldRequests('sess-goal-deny')[0]);
+    assert.equal(host2.resolveHeld(heldDeny.id, 'deny_always', 'oskar'), true);
+    const denyRes = await denyPromise;
+    assert.equal(denyRes.passed, false);
+
+    const host3 = new SandboxHost({
+      db,
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      enableSeatbeltMonitor: false,
+    });
+    await host3.startProxy();
+    cleanups.push(() => host3.stop());
+    // Should deny immediately without ever holding!
+    const immediateDeny = await runHostGoalCheckCommand({
+      command: denyCmd,
+      cwd: wsDir,
+      sandbox: host3.goalCheckSandboxOptions('sess-goal-deny-2', wsDir, { allowPrivateAddresses: true, holdTimeoutMs: 5_000 }),
+    });
+    assert.equal(immediateDeny.passed, false);
+    assert.equal(host3.proxy.listHeldRequests().length, 0);
+  });
+
+  it('falls back cleanly when probeMacOsSeatbelt reports nested-Seatbelt exit 71 without breaking checks', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ss-sbx-e71-'));
+    cleanups.push(async () => rmSync(tmpDir, { recursive: true, force: true }));
+    const db = Db.in(tmpDir);
+    cleanups.push(async () => db.close());
+
+    const host = new SandboxHost({
+      db,
+      enableSeatbeltMonitor: false,
+      probeSeatbelt: async () => ({ supported: false, nestedConflict: true, exitCode: 71, error: 'nested sandbox' }),
+    });
+    await host.startProxy();
+    cleanups.push(() => host.stop());
+
+    let strictStarted = false;
+    const baseOpts = host.goalCheckSandboxOptions('sess-exit71', tmpDir);
+    const res = await runHostGoalCheckCommand({
+      command: 'echo FALLBACK_OK && test -n "$HTTP_PROXY"',
+      cwd: tmpDir,
+      sandbox: {
+        ...baseOpts,
+        onStrictSandboxStart: () => {
+          strictStarted = true;
+        },
+      },
+    });
+    assert.equal(res.passed, true, `expected exit-71 fallback check to pass, got: ${res.outputTail}`);
+    assert.ok(res.outputTail.includes('FALLBACK_OK'));
+    assert.equal(strictStarted, false, 'strict Seatbelt should be skipped on nested exit-71 fallback');
+    assert.equal(host.proxy.unregisterSession('sess-exit71'), false, 'proxy session must still unregister in finally');
   });
 });

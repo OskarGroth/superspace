@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_KINDS, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkItem, type WorkKind, type WorkStatus } from '../shared/types.ts';
 import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
+import { isHeldDecisionScope, parseSandboxRequestId, SandboxHost } from './sandboxHost.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
 import { Driver, DriveError, type DrivenMeta } from './driver.ts';
@@ -593,11 +594,20 @@ const desktopAgent = new DesktopAgentController({
     clientDevices.listOnline().find((d) => d.deviceId === deviceId)?.deviceName,
   resolvePreferredDeviceId: (sessionId) => clientDevices.deviceForSession(sessionId),
 });
+const sandboxHost = new SandboxHost({
+  db,
+  onHeldChanged: (sid) => {
+    liveChanged(sid);
+    scheduleList(0);
+    scheduleFlowBroadcast();
+  },
+});
 process.on('exit', () => {
   swiftuiHostPreviews.stopAll(true);
   simStreams.stopAll(true);
   simLifecycle.stop();
   desktopBridge.closeSync();
+  sandboxHost.stopSync();
 });
 const widgets = new WidgetRegistry(db);
 let widgetBroadcastTimer: NodeJS.Timeout | undefined;
@@ -764,8 +774,10 @@ function liveOf(id: string): LiveState | null {
   const activeQuota = live.quota ? expireStaleQuota(live.quota, now) : undefined;
   const freshQuota = activeQuota ? withQuotaFreshness(activeQuota, now) : undefined;
   const activeDeviceId = clientDevices.deviceForSession(id);
-  if (!note && freshQuota === live.quota && !activeDeviceId) return live;
+  const sandboxPending = sandboxHost.pendingRequestsForSession(id);
+  if (!note && freshQuota === live.quota && !activeDeviceId && sandboxPending.length === 0) return live;
   const out: LiveState = { ...live };
+  if (sandboxPending.length > 0) out.pending = [...live.pending, ...sandboxPending];
   if (freshQuota) out.quota = freshQuota;
   else delete out.quota;
   if (note) out.agentNote = note;
@@ -918,7 +930,7 @@ async function sessionList(): Promise<SessionSummary[]> {
   const list = await Promise.all(
     driver.ids().map(async (id): Promise<SessionSummary> => {
       const meta = driver.meta(id)!;
-      const live = driver.live(id)!;
+      const live = liveOf(id) ?? driver.live(id)!;
       const usesItems = meta.backend === 'codex' || meta.backend === 'antigravity';
       const path = usesItems ? undefined : await transcriptOf(id);
       const t = usesItems ? await readCodexSummary(driver.sessionDir(id)) : path ? await own.read(path) : undefined;
@@ -1668,10 +1680,10 @@ function writeDefaultPermissionMode(mode: PrimaryPermissionMode, by: string): Pe
 }
 
 async function startOptions(cwd?: string): Promise<StartOptions> {
-  const [folders, profiles, codexAuth, agyAuth] = await Promise.all([
+  const [folders, profiles, codexProfiles, agyAuth] = await Promise.all([
     knownFolders().then((list) => list.map((path) => ({ path, git: inGitRepo(path) }))),
     profileAuth.options(),
-    codexAuthStatus(),
+    codexProfileAuth.options(),
     agyAuthStatus(),
   ]);
   const claudeModels = driver.models('claude') ?? DEFAULT_MODELS;
@@ -1679,6 +1691,8 @@ async function startOptions(cwd?: string): Promise<StartOptions> {
   const agyModels = driver.models('antigravity') ?? DEFAULT_AGY_MODELS;
   const mainClaude = profiles.find((p) => p.name === MAIN) ?? profiles[0];
   const anyClaudeReady = profiles.some((p) => p.ready);
+  const mainCodex = codexProfiles.find((p) => p.name === MAIN) ?? codexProfiles[0];
+  const anyCodexReady = codexProfiles.some((p) => p.ready);
   const backends: BackendOption[] = [
     {
       id: 'claude',
@@ -1687,7 +1701,13 @@ async function startOptions(cwd?: string): Promise<StartOptions> {
       ...(anyClaudeReady ? {} : { reason: mainClaude?.reason, login: mainClaude?.login }),
       models: claudeModels,
     },
-    { id: 'codex', label: 'Codex', ready: codexAuth.ok, ...(codexAuth.ok ? {} : { reason: codexAuth.reason, login: 'codex login' }), models: codexModels },
+    {
+      id: 'codex',
+      label: 'Codex',
+      ready: anyCodexReady,
+      ...(anyCodexReady ? {} : { reason: mainCodex?.reason, login: mainCodex?.login ?? 'codex login' }),
+      models: codexModels,
+    },
     { id: 'antigravity', label: 'Antigravity', ready: agyAuth.ok, ...(agyAuth.ok ? {} : { reason: agyAuth.reason, login: 'agy' }), models: agyModels },
   ];
   const localCommands = await discoverLocalCommands(cwd).catch(() => []);
@@ -1696,6 +1716,7 @@ async function startOptions(cwd?: string): Promise<StartOptions> {
     models: claudeModels,
     commands: mergeCommands(driver.commands(undefined, cwd), localCommands),
     profiles,
+    codexProfiles,
     backends,
     defaultPermissionMode: readDefaultPermissionMode(),
   };
@@ -1973,6 +1994,7 @@ const goals = new GoalEngine({
     const match = snap.providers.find((p) => p.backend === backend && (p.profile ?? undefined) === normProfile);
     return match?.status ?? 'unknown';
   },
+  quotaProvider: (backend, profile) => quotaTracker.get(backend, profile),
   availableBackends: async (opts) => {
     const [profiles, codexAuth, agyAuth] = await Promise.all([
       profileAuth.options().catch(() => []),
@@ -1999,6 +2021,7 @@ const goals = new GoalEngine({
       computeDiffDigest: () => workingTreeDiffDigest(goal.sessionId),
       guardedPaths: GUARDED,
       guardedFiles: GUARDED_FILES,
+      sandbox: sandboxHost.goalCheckSandboxOptions(goal.sessionId, cwd),
       signal: opts?.signal,
       assertBeforeSpawn: opts?.assertBeforeSpawn,
     });
@@ -2442,6 +2465,67 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       return json(res, { ok: true, ...result });
     }
     return notFound(res);
+  }
+  if (parts[1] === 'sandbox' && parts[2] === 'held' && parts.length === 5 && parts[4] === 'resolve') {
+    let heldId: string;
+    try {
+      heldId = decodeURIComponent(parts[3] ?? '').trim();
+    } catch {
+      throw new DriveError(400, 'Invalid sandbox held request id');
+    }
+    if (!heldId) throw new DriveError(400, 'Invalid sandbox held request id');
+    const decision = body?.decision;
+    if (!isHeldDecisionScope(decision)) {
+      throw new DriveError(
+        400,
+        'decision must be one of allow_once, allow_session, allow_project, allow_global, deny, deny_always',
+      );
+    }
+    const reason = typeof body?.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 500) : undefined;
+    const ok = sandboxHost.resolveHeld(heldId, decision, by, reason);
+    if (!ok) throw new DriveError(404, 'Held sandbox request not found or already resolved');
+    return json(res, { ok: true, id: heldId, decision });
+  }
+  if (parts[1] === 'flow' && parts[2] === 'approve' && parts.length === 3) {
+    const requestId = typeof body?.requestId === 'string' ? body.requestId.trim() : '';
+    const sessionId = typeof body?.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+    if (!requestId) throw new DriveError(400, 'Missing requestId');
+    const explicitDecision = isHeldDecisionScope(body?.decision) ? body.decision : undefined;
+    const rawBehavior = body?.answer?.behavior ?? body?.behavior;
+    const answer: Answer =
+      rawBehavior === 'deny' || explicitDecision === 'deny' || explicitDecision === 'deny_always'
+        ? {
+            behavior: 'deny',
+            message: typeof (body?.answer?.message ?? body?.reason) === 'string'
+              ? String(body?.answer?.message ?? body?.reason).slice(0, 2000)
+              : undefined,
+          }
+        : {
+            behavior: 'allow',
+            remember:
+              body?.answer?.remember === 'session' || body?.answer?.remember === 'always'
+                ? body.answer.remember
+                : undefined,
+          };
+    if (parseSandboxRequestId(requestId)) {
+      const expectedRevision =
+        typeof body?.expectedRevision === 'string' && body.expectedRevision.trim()
+          ? body.expectedRevision.trim()
+          : undefined;
+      const result = sandboxHost.resolveFromSessionAnswer(sessionId, requestId, answer, by, {
+        expectedRevision,
+        explicitDecision,
+      });
+      return json(res, { ...result, confirmed: true });
+    }
+    if (!sessionId || !SESSION_ID.test(sessionId)) throw new DriveError(400, 'Missing valid sessionId');
+    const expectedRevision =
+      typeof body?.expectedRevision === 'string' && body.expectedRevision.trim()
+        ? body.expectedRevision.trim()
+        : undefined;
+    const outcome = await driver.answer(sessionId, requestId, answer, by, { expectedRevision });
+    desktopApprovalCrops.delete(requestId);
+    return json(res, { ok: true, confirmed: outcome.confirmed }, outcome.confirmed ? 200 : 202);
   }
   if (parts[1] === 'flow' && parts[2] === 'snooze' && parts.length === 3) {
     const snooze = flowSnoozes.snooze({
@@ -4275,6 +4359,38 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     });
     return json(res, result);
   }
+  if (parts[3] === 'approve' && parts.length === 4) {
+    const requestId = typeof body?.requestId === 'string' ? body.requestId.trim() : '';
+    if (!requestId) throw new DriveError(400, 'Missing requestId');
+    const explicitDecision = isHeldDecisionScope(body?.decision) ? body.decision : undefined;
+    const a = body?.answer;
+    const rawBehavior = a?.behavior ?? body?.behavior;
+    let answer: Answer;
+    if (rawBehavior === 'deny' || explicitDecision === 'deny' || explicitDecision === 'deny_always') {
+      answer = {
+        behavior: 'deny',
+        message: typeof (a?.message ?? body?.reason) === 'string' ? String(a?.message ?? body?.reason).slice(0, 2000) : undefined,
+        ...(a?.cancel === true ? { cancel: true } : {}),
+      };
+    } else if (rawBehavior === 'allow' || explicitDecision) {
+      if (a?.mode !== undefined && !PERMISSION_MODES.includes(a.mode)) throw new DriveError(400, 'Unknown permission mode');
+      if (a?.remember !== undefined && a.remember !== 'session' && a.remember !== 'always') throw new DriveError(400, 'Invalid answer');
+      answer = { behavior: 'allow', remember: a?.remember, mode: a?.mode };
+    } else {
+      throw new DriveError(400, 'Invalid approval payload');
+    }
+    const expectedRevision = typeof body?.expectedRevision === 'string' && body.expectedRevision.trim() ? body.expectedRevision.trim() : undefined;
+    if (parseSandboxRequestId(requestId)) {
+      const result = sandboxHost.resolveFromSessionAnswer(id, requestId, answer, by, {
+        expectedRevision,
+        explicitDecision,
+      });
+      return json(res, { ...result, confirmed: true });
+    }
+    const outcome = await driver.answer(id, requestId, answer, by, { expectedRevision });
+    desktopApprovalCrops.delete(requestId);
+    return json(res, { ok: true, confirmed: outcome.confirmed }, outcome.confirmed ? 200 : 202);
+  }
   if (parts[3] === 'requests' && parts.length === 5) {
     const a = body.answer;
     let answer: Answer;
@@ -4297,6 +4413,14 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     }
     if (!requestId) throw new DriveError(400, 'Invalid request id');
     const expectedRevision = typeof body.expectedRevision === 'string' && body.expectedRevision.trim() ? body.expectedRevision.trim() : undefined;
+    if (parseSandboxRequestId(requestId)) {
+      const explicitDecision = isHeldDecisionScope(body?.decision) ? body.decision : undefined;
+      const result = sandboxHost.resolveFromSessionAnswer(id, requestId, answer, by, {
+        expectedRevision,
+        explicitDecision,
+      });
+      return json(res, { ...result, confirmed: true });
+    }
     const outcome = await driver.answer(id, requestId, answer, by, { expectedRevision });
     desktopApprovalCrops.delete(requestId);
     return json(res, { ok: true, confirmed: outcome.confirmed }, outcome.confirmed ? 200 : 202);
@@ -4961,6 +5085,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       projections,
       templates: BUILTIN_WIDGET_TEMPLATES.map(({ id, name, description, scopes }) => ({ id, name, description, scopes })),
     });
+  }
+  if (parts[1] === 'sandbox' && parts[2] === 'status' && parts.length === 3) {
+    return json(res, sandboxHost.status());
   }
   if (parts[1] === 'transcribe' && parts[2] === 'status' && parts.length === 3) {
     return json(res, getTranscribeStatus());
@@ -5834,6 +5961,15 @@ desktopBridge.start().catch((err) => {
   oplog('desktop-bridge-failed', { error: errorCode(err) });
   console.error(`Could not start desktop execution socket: ${(err as Error).message}`);
 });
+sandboxHost.startProxy().then(
+  (addr) => {
+    oplog('sandbox-proxy-started', { host: addr.host, port: addr.port });
+  },
+  (err) => {
+    oplog('sandbox-proxy-failed', { error: errorCode(err) });
+    console.error(`Could not start sandbox egress proxy: ${(err as Error).message}`);
+  },
+);
 if (previewProxy) {
   previewProxy.start().then(
     () => {

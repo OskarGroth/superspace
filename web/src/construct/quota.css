@@ -95,11 +95,12 @@
 }
 
 .quota-track {
+  position: relative;
   height: 2px;
   width: 100%;
   border-radius: 999px;
   background: rgb(255 255 255 / 0.1);
-  overflow: hidden;
+  overflow: visible;
 }
 
 .quota-fill {
@@ -107,6 +108,23 @@
   border-radius: 999px;
   background: color-mix(in srgb, var(--text) 46%, transparent);
   transition: width 0.25s ease;
+}
+
+.quota-pace-tick {
+  position: absolute;
+  top: -2px;
+  width: 1.5px;
+  height: 6px;
+  margin-left: -0.75px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--text) 56%, transparent);
+  pointer-events: none;
+}
+
+.quota-row.warning .quota-pace-tick,
+.quota-row.limited .quota-pace-tick,
+.quota-row.pace-warn .quota-pace-tick {
+  background: color-mix(in srgb, var(--needs-you) 82%, var(--text));
 }
 
 .quota-row.warning .quota-fill,
@@ -121,6 +139,21 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.quota-pace-caption {
+  font-size: 10.5px;
+  color: color-mix(in srgb, var(--muted) 88%, var(--text));
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quota-row.pace-warn .quota-pace-caption,
+.quota-row.warning .quota-pace-caption,
+.quota-row.limited .quota-pace-caption {
+  color: var(--needs-you);
 }
 
 /* Subtle top-bar amber chip: rendered ONLY when a provider is warning or limited. */
@@ -345,9 +378,16 @@
   background: rgb(0 0 0 / 0.08);
 }
 
+:root[data-theme='light'] .quota-pace-tick {
+  background: rgb(0 0 0 / 0.42);
+}
+
 :root[data-theme='light'] .quota-chip,
 :root[data-theme='light'] .quota-row.warning .quota-pct,
 :root[data-theme='light'] .quota-row.limited .quota-pct,
+:root[data-theme='light'] .quota-row.pace-warn .quota-pace-caption,
+:root[data-theme='light'] .quota-row.warning .quota-pace-caption,
+:root[data-theme='light'] .quota-row.limited .quota-pace-caption,
 :root[data-theme='light'] .accounts-headroom.warn {
   color: #9a5200;
 }
@@ -367,9 +407,15 @@
   :root:not([data-theme='dark']) .quota-track {
     background: rgb(0 0 0 / 0.08);
   }
+  :root:not([data-theme='dark']) .quota-pace-tick {
+    background: rgb(0 0 0 / 0.42);
+  }
   :root:not([data-theme='dark']) .quota-chip,
   :root:not([data-theme='dark']) .quota-row.warning .quota-pct,
   :root:not([data-theme='dark']) .quota-row.limited .quota-pct,
+  :root:not([data-theme='dark']) .quota-row.pace-warn .quota-pace-caption,
+  :root:not([data-theme='dark']) .quota-row.warning .quota-pace-caption,
+  :root:not([data-theme='dark']) .quota-row.limited .quota-pace-caption,
   :root:not([data-theme='dark']) .accounts-headroom.warn {
     color: #9a5200;
   }

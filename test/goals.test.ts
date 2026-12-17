@@ -2,9 +2,9 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { BackendId, Entry, GoalRecord } from '../shared/types.ts';
+import type { BackendId, Entry, GoalRecord, ProviderQuota } from '../shared/types.ts';
 import { Db } from '../server/db.ts';
-import { GoalEngine, parseAuditVerdict, runHostGoalCheckCommand, sanitizeCheckCommand, scrubGoalCheckEnv, wrapGoalAuditFindings, wrapGoalCheckFailure } from '../server/goals.ts';
+import { evaluateGoalQuotaPace, GoalEngine, parseAuditVerdict, runHostGoalCheckCommand, sanitizeCheckCommand, scrubGoalCheckEnv, wrapGoalAuditFindings, wrapGoalCheckFailure } from '../server/goals.ts';
 import { deriveFlow } from '../server/flow.ts';
 import { MissionEngine } from '../server/missions.ts';
 import { initialState, publicState, reduce } from '../server/streamState.ts';
@@ -1813,6 +1813,112 @@ describe('Antigravity parity: live pulse telemetry, non-swallowing narration, an
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('surfaces non-blocking quotaPaceWarning on orange/red or imminent runsOutAt and auto-pauses into needs_human when usedPercent >= 100', async () => {
+    const { db, cleanup } = tempDb();
+    try {
+      const baseNow = Date.parse('2026-12-17T22:00:00Z');
+      let currentQuota: ProviderQuota | undefined = {
+        backend: 'codex',
+        profile: 'work',
+        status: 'ok',
+        remainingPercent: 12,
+        resetsAt: baseNow + 2 * 3600_000,
+        windows: [
+          {
+            label: '5h',
+            remainingPercent: 12,
+            resetsAt: baseNow + 2 * 3600_000,
+            windowDurationMins: 300,
+            tone: 'orange',
+            pace: {
+              elapsedFraction: 0.6,
+              projectedPercent: 146.7,
+              runsOutAt: baseNow + 25 * 60_000,
+              paceLabel: 'At this rate, hits limit before reset',
+            },
+            status: 'warning',
+          },
+        ],
+        updatedAt: baseNow,
+        source: 'codex-rpc',
+      };
+
+      const pureWarn = evaluateGoalQuotaPace(currentQuota, baseNow);
+      expect(pureWarn.exhausted).toBe(false);
+      expect(pureWarn.warning).toContain('Codex (work)');
+      expect(pureWarn.warning).toContain('88% used');
+      expect(pureWarn.warning).toContain('25m');
+
+      const sent: string[] = [];
+      let fpSeq = 0;
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async (_sid, prompt) => {
+          sent.push(prompt);
+        },
+        sessionMeta: () => ({ backend: 'codex', profile: 'work', cwd: '/repo' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => `fp-${++fpSeq}`,
+        sessionChecklist: () => undefined,
+        quotaStatus: () => currentQuota?.status ?? 'unknown',
+        quotaProvider: () => currentQuota,
+        launchBlindAudit: async () => {
+          throw new Error('not used');
+        },
+        now: () => baseNow,
+      });
+
+      const goal = await engine.createGoal('sess-pace-1', 'main', { objective: 'Finish pace test', maxTurns: 5 }, 'oskar');
+      expect(sent.length).toBe(1);
+
+      // Continuation turn under orange tone / imminent runsOutAt MUST NOT block, but MUST surface quotaPaceWarning!
+      await engine.onSessionIdle('sess-pace-1');
+      expect(sent.length).toBe(2);
+      const afterWarn = engine.getGoal(goal.id)!;
+      expect(afterWarn.status).toBe('active');
+      expect(afterWarn.quotaPaceWarning).toContain('88% used');
+      expect(engine.handleGoalTool('sess-pace-1', { action: 'status' }).text).toContain('Quota pace:');
+
+      // Now simulate exhausted quota (usedPercent >= 100 -> remainingPercent: 0) -> MUST auto-pause cleanly into needs_human without sending Turn 3!
+      currentQuota = {
+        backend: 'codex',
+        profile: 'work',
+        status: 'limited',
+        remainingPercent: 0,
+        resetsAt: baseNow + 90 * 60_000,
+        windows: [
+          {
+            label: '5h',
+            remainingPercent: 0,
+            resetsAt: baseNow + 90 * 60_000,
+            windowDurationMins: 300,
+            tone: 'red',
+            pace: {
+              elapsedFraction: 0.7,
+              projectedPercent: 142.8,
+              paceLabel: 'Limit reached',
+            },
+            status: 'limited',
+          },
+        ],
+        updatedAt: baseNow,
+        source: 'codex-rpc',
+      };
+
+      await engine.onSessionIdle('sess-pace-1');
+      expect(sent.length).toBe(2); // Zero wasted retries!
+      const afterLimit = engine.getGoal(goal.id)!;
+      expect(afterLimit.status).toBe('needs_human');
+      expect(afterLimit.pauseReason).toMatch(/Codex \(work\) usage limit reached/i);
+      expect(afterLimit.pauseReason).toMatch(/1h 30m/);
+      expect(afterLimit.quotaPaceWarning).toBeUndefined();
+    } finally {
+      cleanup();
     }
   });
 });

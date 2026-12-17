@@ -1,5 +1,6 @@
-// Calm Claude multi-profile (CLAUDE_CONFIG_DIR) management section for SettingsModal.
-// Never touches credentials; delegates login strictly to Anthropic's official CLI flow.
+// Calm multi-profile account management for Claude (`CLAUDE_CONFIG_DIR`) and Codex
+// (`CODEX_HOME` + `CODEX_SQLITE_HOME`) in SettingsModal (Antigravity stays single-profile).
+// Never touches credentials; delegates login strictly to each provider's official CLI flow.
 
 import { createSignal, For, onSettled, Show } from 'solid-js';
 import type { ProfileOption } from '../../../shared/types.ts';
@@ -8,14 +9,25 @@ import { fromStore } from '../adapter.ts';
 import { post } from '../api.ts';
 import { profileLabel } from '../format.ts';
 import { startOptions } from '../settings.tsx';
-import { formatResetIn, quota, quotaClock, quotaFor } from '../state/quota.ts';
+import { formatResetIn, primaryQuotaPace, quota, quotaClock, quotaFor } from '../state/quota.ts';
 
-export function AccountsSection() {
+type MultiProfileBackend = 'claude' | 'codex';
+
+interface BackendAccountsGroupProps {
+  backend: MultiProfileBackend;
+  title: string;
+  headingId: string;
+  cliHint: string;
+  profiles: ProfileOption[];
+  loading: boolean;
+  local: boolean;
+  onUpdated: (profiles: ProfileOption[]) => void;
+  onRefresh: () => void;
+}
+
+function BackendAccountsGroup(props: BackendAccountsGroupProps) {
   const hostQuota = fromStore(quota);
   const now = fromStore(quotaClock);
-  const [profiles, setProfiles] = createSignal<ProfileOption[]>([]);
-  const [loading, setLoading] = createSignal(true);
-  const [local, setLocal] = createSignal(false);
   const [adding, setAdding] = createSignal(false);
   const [newName, setNewName] = createSignal('');
   const [busy, setBusy] = createSignal(false);
@@ -23,34 +35,8 @@ export function AccountsSection() {
   const [error, setError] = createSignal<string | undefined>(undefined);
 
   let disposed = false;
-  let reqGen = 0;
-
-  const loadProfiles = async (fresh = false) => {
-    const gen = ++reqGen;
-    setLoading(true);
-    try {
-      const o = await startOptions(fresh);
-      if (disposed || gen !== reqGen) return;
-      setProfiles(o.profiles ?? []);
-    } catch {
-      // Keep last known profiles.
-    } finally {
-      if (!disposed && gen === reqGen) setLoading(false);
-    }
-  };
-
-  onSettled(() => {
-    void loadProfiles(true);
-    void fetch('/api/whoami')
-      .then((r) => (r.ok ? r.json() : {}))
-      .then((w: { via?: string }) => {
-        if (!disposed) setLocal(w.via === 'local');
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-      reqGen++;
-    };
+  onSettled(() => () => {
+    disposed = true;
   });
 
   const handleAdd = async (e: Event) => {
@@ -60,10 +46,12 @@ export function AccountsSection() {
     setBusy(true);
     setError(undefined);
     try {
-      const res = await post<{ profiles: ProfileOption[] }>('/api/profiles', { name });
+      const res = await post<{ profiles: ProfileOption[] }>('/api/profiles', {
+        name,
+        backend: props.backend,
+      });
       if (disposed) return;
-      setProfiles(res.profiles);
-      // Invalidate/refresh the shared startOptions cache so reopening Settings or UserMenu sees the new profile immediately.
+      props.onUpdated(res.profiles);
       void startOptions(true);
       setNewName('');
       setAdding(false);
@@ -77,7 +65,7 @@ export function AccountsSection() {
   const handleOpenLogin = async (name: string) => {
     setError(undefined);
     try {
-      await post(`/api/profiles/${encodeURIComponent(name)}/login`);
+      await post(`/api/profiles/${encodeURIComponent(name)}/login`, { backend: props.backend });
     } catch (err) {
       if (!disposed) setError((err as Error).message);
     }
@@ -97,10 +85,10 @@ export function AccountsSection() {
   };
 
   return (
-    <section class="settings-section" aria-labelledby="settings-accounts-label">
+    <section class="settings-section" aria-labelledby={props.headingId}>
       <div class="settings-section-head">
-        <span id="settings-accounts-label" class="settings-section-title">
-          Claude Accounts
+        <span id={props.headingId} class="settings-section-title">
+          {props.title}
         </span>
         <Show
           when={!adding()}
@@ -153,10 +141,14 @@ export function AccountsSection() {
       </Show>
 
       <div class="accounts-list">
-        <Show when={!loading() || profiles().length > 0} fallback={<div class="muted small">Checking Claude profiles…</div>}>
-          <For each={profiles()} keyed={(p) => p.name}>
+        <Show
+          when={!props.loading || props.profiles.length > 0}
+          fallback={<div class="muted small">Checking {props.title.toLowerCase()}…</div>}
+        >
+          <For each={props.profiles} keyed={(p) => p.name}>
             {(p) => {
-              const q = () => quotaFor(hostQuota().snapshot, 'claude', p().name, now());
+              const q = () => quotaFor(hostQuota().snapshot, props.backend, p().name, now());
+              const pace = () => primaryQuotaPace(q());
               const reset = () => formatResetIn(q()?.resetsAt, now());
               const headroom = () => {
                 const cur = q();
@@ -181,16 +173,24 @@ export function AccountsSection() {
                       <span class="accounts-status">{p().ready ? 'Signed in' : 'Not signed in'}</span>
                     </div>
                     <Show when={headroom()}>
-                      {(text) => <span class={['accounts-headroom', { warn: isWarn() }]}>{text()}</span>}
+                      {(text) => (
+                        <span class={['accounts-headroom', { warn: isWarn() }]} title={pace()?.paceLabel}>
+                          {text()}
+                        </span>
+                      )}
                     </Show>
                   </div>
 
+                  <Show when={p().ready && pace()?.paceLabel}>
+                    {(label) => <div class="quota-pace-caption">{label()}</div>}
+                  </Show>
+
                   <Show when={!p().ready && p().login}>
                     <div class="accounts-login">
-                      <span>Sign in through Anthropic’s CLI on your Mac:</span>
+                      <span>{props.cliHint}</span>
                       <code>{p().login}</code>
                       <div class="accounts-login-actions">
-                        <Show when={local()}>
+                        <Show when={props.local}>
                           <button
                             type="button"
                             class="btn small"
@@ -209,7 +209,7 @@ export function AccountsSection() {
                         <button
                           type="button"
                           class="btn small"
-                          onClick={() => void loadProfiles(true)}
+                          onClick={() => props.onRefresh()}
                         >
                           Check again
                         </button>
@@ -223,5 +223,71 @@ export function AccountsSection() {
         </Show>
       </div>
     </section>
+  );
+}
+
+export function AccountsSection() {
+  const [claudeProfiles, setClaudeProfiles] = createSignal<ProfileOption[]>([]);
+  const [codexProfiles, setCodexProfiles] = createSignal<ProfileOption[]>([]);
+  const [loading, setLoading] = createSignal(true);
+  const [local, setLocal] = createSignal(false);
+
+  let disposed = false;
+  let reqGen = 0;
+
+  const loadProfiles = async (fresh = false) => {
+    const gen = ++reqGen;
+    setLoading(true);
+    try {
+      const o = await startOptions(fresh);
+      if (disposed || gen !== reqGen) return;
+      setClaudeProfiles(o.profiles ?? []);
+      setCodexProfiles(o.codexProfiles ?? []);
+    } catch {
+      // Keep last known profiles.
+    } finally {
+      if (!disposed && gen === reqGen) setLoading(false);
+    }
+  };
+
+  onSettled(() => {
+    void loadProfiles(true);
+    void fetch('/api/whoami')
+      .then((r) => (r.ok ? r.json() : {}))
+      .then((w: { via?: string }) => {
+        if (!disposed) setLocal(w.via === 'local');
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      reqGen++;
+    };
+  });
+
+  return (
+    <>
+      <BackendAccountsGroup
+        backend="claude"
+        title="Claude Accounts"
+        headingId="settings-accounts-claude"
+        cliHint="Sign in through Anthropic’s CLI on your Mac:"
+        profiles={claudeProfiles()}
+        loading={loading()}
+        local={local()}
+        onUpdated={setClaudeProfiles}
+        onRefresh={() => void loadProfiles(true)}
+      />
+      <BackendAccountsGroup
+        backend="codex"
+        title="Codex Accounts"
+        headingId="settings-accounts-codex"
+        cliHint="Sign in through OpenAI’s Codex CLI on your Mac:"
+        profiles={codexProfiles()}
+        loading={loading()}
+        local={local()}
+        onUpdated={setCodexProfiles}
+        onRefresh={() => void loadProfiles(true)}
+      />
+    </>
   );
 }

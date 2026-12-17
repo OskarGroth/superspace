@@ -802,6 +802,56 @@ export class SandboxProxy {
     return out;
   }
 
+  getHeldRequest(id: string): HeldDomainRequest | undefined {
+    const entry = this.heldById.get(id);
+    return entry ? { ...entry.req } : undefined;
+  }
+
+  addGlobalAllowedDomain(pattern: string): void {
+    if (pattern && !this.globalAllowedDomains.includes(pattern)) {
+      this.globalAllowedDomains.push(pattern);
+    }
+  }
+
+  addGlobalDeniedDomain(pattern: string): void {
+    if (pattern && !this.globalDeniedDomains.includes(pattern)) {
+      this.globalDeniedDomains.push(pattern);
+    }
+  }
+
+  addProjectPolicyDomain(projectKey: string, action: 'allow' | 'deny', pattern: string): void {
+    if (!projectKey || !pattern) return;
+    const proj = this.projectPolicies.get(projectKey) ?? { allowedDomains: [], deniedDomains: [] };
+    const list = action === 'allow' ? proj.allowedDomains : proj.deniedDomains;
+    if (!list.includes(pattern)) list.push(pattern);
+    this.projectPolicies.set(projectKey, proj);
+  }
+
+  /** Synchronous best-effort teardown for process exit hooks (destroys sockets and closes listener). */
+  closeSync(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const sessionId of Array.from(this.sessions.keys())) {
+      this.unregisterSession(sessionId, { closeActiveConnections: true });
+    }
+    for (const id of Array.from(this.heldById.keys())) {
+      this.abortHeldEntry(id, 'proxy closing');
+    }
+    for (const sock of Array.from(this.allSockets)) {
+      sock.destroy();
+    }
+    this.allSockets.clear();
+    const mux = this.muxServer;
+    this.muxServer = undefined;
+    this.httpServer = undefined;
+    this.boundAddress = undefined;
+    try {
+      mux?.close();
+    } catch {
+      // Ignore close failure during process exit.
+    }
+  }
+
   /**
    * Resolves a pending held-domain request. Returns true if the request existed and was resolved.
    */

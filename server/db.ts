@@ -778,6 +778,26 @@ const DATA_MIGRATIONS: DataMigration[] = [
     CREATE INDEX IF NOT EXISTS review_findings_review_id ON review_findings (review_id);
     CREATE INDEX IF NOT EXISTS review_findings_source_session_id ON review_findings (source_session_id);
   `,
+  // 31: Persisted sandbox proxy allow/deny domain rules + non-blocking Goal quota pace warnings.
+  (sql: DatabaseSync) => {
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS sandbox_domain_rules (
+        scope TEXT NOT NULL,
+        scope_key TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        created_by TEXT NOT NULL DEFAULT 'human',
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, scope_key, action, pattern)
+      );
+      CREATE INDEX IF NOT EXISTS sandbox_domain_rules_scope ON sandbox_domain_rules (scope, scope_key);
+    `);
+    const goalCols = sql.prepare('PRAGMA table_info(goals)').all() as Array<{ name: string }>;
+    const existingGoals = new Set(goalCols.map((c) => c.name));
+    if (existingGoals.size > 0 && !existingGoals.has('quota_pace_warning')) {
+      sql.exec('ALTER TABLE goals ADD COLUMN quota_pace_warning TEXT');
+    }
+  },
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

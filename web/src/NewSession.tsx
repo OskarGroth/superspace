@@ -18,6 +18,7 @@ interface Remembered {
   effort?: Effort | '';
   worktree?: boolean;
   profile?: string;
+  codexProfile?: string;
 }
 const KEY = 'superspace.newSession';
 function remembered(): Remembered {
@@ -55,7 +56,9 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
   const [effort, setEffort] = createSignal<Effort | ''>(last.effort ?? '');
   const [worktree, setWorktree] = createSignal(last.worktree ?? false);
   const [profiles, setProfiles] = createSignal<ProfileOption[]>([]);
+  const [codexProfiles, setCodexProfiles] = createSignal<ProfileOption[]>([]);
   const [profile, setProfile] = createSignal(last.profile ?? MAIN_PROFILE);
+  const [codexProfile, setCodexProfile] = createSignal(last.codexProfile ?? MAIN_PROFILE);
   // The message field is uncontrolled; this tracks only whether it has text.
   const [hasPrompt, setHasPrompt] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
@@ -85,6 +88,7 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
         setFallbackModels(o.models);
         setBackends(o.backends ?? []);
         setProfiles(o.profiles);
+        setCodexProfiles(o.codexProfiles ?? []);
         // Never silently swap a deleted remembered profile to main — keep it flagged unavailable until changed.
         setCwd((c) => c || (o.folders.some((f) => f.path === last.cwd) ? last.cwd! : (o.folders[0]?.path ?? '')));
         if (!modeTouched() && o.defaultPermissionMode) setModeRaw(o.defaultPermissionMode);
@@ -110,15 +114,22 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
   };
 
   const git = () => folders()?.find((f) => f.path === cwd())?.git ?? false;
-  const chosen = () => profiles().find((p) => p.name === profile());
+  const isProfiledBackend = () => backend() === 'claude' || backend() === 'codex';
+  const activeProfiles = () => (backend() === 'codex' ? codexProfiles() : profiles());
+  const activeProfileName = () => (backend() === 'codex' ? codexProfile() : profile());
+  const setActiveProfileName = (next: string) => {
+    if (backend() === 'codex') setCodexProfile(next);
+    else setProfile(next);
+  };
+  const chosen = () => activeProfiles().find((p) => p.name === activeProfileName());
   const rememberedProfileMissing = createMemo(
-    () => backend() === 'claude' && profiles().length > 0 && !chosen(),
+    () => isProfiledBackend() && activeProfiles().length > 0 && !chosen(),
   );
-  const backendReady = () => (backend() === 'claude' ? Boolean(chosen()?.ready) : activeBackend()?.ready !== false);
+  const backendReady = () => (isProfiledBackend() ? Boolean(chosen()?.ready) : activeBackend()?.ready !== false);
   const ready = () => !!cwd() && (hasPrompt() || input.files().length > 0) && backendReady();
 
   const selectedQuota = createMemo(() =>
-    quotaFor(hostQuota().snapshot, backend(), backend() === 'claude' ? profile() : undefined, now()),
+    quotaFor(hostQuota().snapshot, backend(), isProfiledBackend() ? activeProfileName() : undefined, now()),
   );
 
   const betterAlternative = createMemo(() => {
@@ -127,9 +138,10 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
     const ranked = rankCarryTargets({
       backends: backends(),
       profiles: profiles(),
+      codexProfiles: codexProfiles(),
       snapshot: hostQuota().snapshot,
       excludeBackend: backend(),
-      excludeProfile: backend() === 'claude' ? profile() : undefined,
+      excludeProfile: isProfiledBackend() ? activeProfileName() : undefined,
       now: now(),
     });
     return ranked.find((t) => t.ready && (t.tier === 0 || t.tier === 1));
@@ -138,7 +150,7 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
   const selectedQuotaHint = createMemo(() => {
     const q = selectedQuota();
     if (!q || (q.status !== 'limited' && (q.status !== 'warning' || q.stale))) return undefined;
-    const name = quotaProviderName(backend(), backend() === 'claude' ? profile() : undefined);
+    const name = quotaProviderName(backend(), isProfiledBackend() ? activeProfileName() : undefined);
     const reset = formatResetIn(q.resetsAt, now());
     if (q.status === 'limited') {
       return reset ? `${name} limited · ${reset}` : `${name} usage limit reached`;
@@ -157,13 +169,22 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
       model: model(),
       effort: effort() || undefined,
       worktree: worktree() && git(),
-      ...(backend() === 'claude' ? { profile: profile() } : {}),
+      ...(isProfiledBackend() ? { profile: activeProfileName() } : {}),
     };
     try {
       const body = { cwd: cwd(), prompt: field?.value ?? '', attachments: input.attachments(), ...choice };
       const { id } = await post<{ id: string }>('/api/sessions', { ...body, clientId: idFor(body) });
       input.clear();
-      remember({ cwd: cwd(), backend: backend(), permissionMode: mode(), model: model(), effort: effort(), worktree: worktree(), profile: profile() });
+      remember({
+        cwd: cwd(),
+        backend: backend(),
+        permissionMode: mode(),
+        model: model(),
+        effort: effort(),
+        worktree: worktree(),
+        profile: profile(),
+        codexProfile: codexProfile(),
+      });
       props.onStarted(id);
     } catch (err) {
       setError((err as Error).message);
@@ -257,6 +278,7 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
                     setBackend(alt().backend);
                     setModel('default');
                     if (alt().backend === 'claude') setProfile(alt().profileName);
+                    else if (alt().backend === 'codex') setCodexProfile(alt().profileName);
                     setError(undefined);
                   }}
                 >
@@ -273,18 +295,18 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
       <Show when={rememberedProfileMissing()}>
         <div class="new-session-quota-hint" role="status">
           <span class="new-session-quota-text">
-            Previously selected profile “{profileLabel(profile())}” is no longer available. Choose another profile below.
+            Previously selected profile “{profileLabel(activeProfileName())}” is no longer available. Choose another profile below.
           </span>
           <button
             type="button"
             class="btn small"
-            onClick={() => setProfile(profiles().find((p) => p.ready)?.name ?? MAIN_PROFILE)}
+            onClick={() => setActiveProfileName(activeProfiles().find((p) => p.ready)?.name ?? MAIN_PROFILE)}
           >
-            Use {profileLabel(profiles().find((p) => p.ready)?.name ?? MAIN_PROFILE)}
+            Use {profileLabel(activeProfiles().find((p) => p.ready)?.name ?? MAIN_PROFILE)}
           </button>
         </div>
       </Show>
-      <Show when={backend() !== 'claude' && activeBackend() && !activeBackend()!.ready}>
+      <Show when={!isProfiledBackend() && activeBackend() && !activeBackend()!.ready}>
         <div class="profile-login">
           <span class="muted">{activeBackend()!.reason ?? `${activeBackend()!.label} isn’t signed in.`} On the Mac, run</span>
           <code>{activeBackend()!.login ?? (backend() === 'antigravity' ? 'agy' : 'codex login')}</code>
@@ -298,11 +320,14 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
         </span>
       </label>
       <Show when={backend() === 'claude'}>
-        <Profiles profiles={profiles()} chosen={profile()} onChoose={setProfile} onChanged={setProfiles} />
+        <Profiles backend="claude" profiles={profiles()} chosen={profile()} onChoose={setProfile} onChanged={setProfiles} />
         <div class="hint muted">Folders you already use with Claude Code. Their hooks and MCP servers run in Superspace sessions too.</div>
         <a class="link import-link" href="#/import">
           Import a conversation
         </a>
+      </Show>
+      <Show when={backend() === 'codex'}>
+        <Profiles backend="codex" profiles={codexProfiles()} chosen={codexProfile()} onChoose={setCodexProfile} onChanged={setCodexProfiles} />
       </Show>
       <Show when={error()}>
         <div class="card-error">{error()}</div>
@@ -312,27 +337,29 @@ export function NewSession(props: { onStarted: (id: string) => void }) {
 }
 
 /**
- * Which of Oskar's Claude profiles the session runs under, shown once there's more than one,
- * and adding one. A profile is logged in through Anthropic's own flow: Superspace shows the
- * command, or opens it in Terminal when this page is on the Mac itself.
+ * Which of Oskar's Claude or Codex profiles the session runs under, shown once there's more than
+ * one, and adding one. A profile is logged in through the provider's own official CLI flow:
+ * Superspace shows the command, or opens it in Terminal when this page is on the Mac itself.
  */
-export function Profiles(props: { profiles: ProfileOption[]; chosen: string; onChoose: (name: string) => void; onChanged: (profiles: ProfileOption[]) => void; canAdd?: boolean }) {
+export function Profiles(props: { backend?: 'claude' | 'codex'; profiles: ProfileOption[]; chosen: string; onChoose: (name: string) => void; onChanged: (profiles: ProfileOption[]) => void; canAdd?: boolean }) {
   const [adding, setAdding] = createSignal(false);
   const [error, setError] = createSignal<string>();
   const [local, setLocal] = createSignal(false);
   onSettled(() => {
     fetch('/api/whoami').then((r) => (r.ok ? r.json() : {})).then((w: { via?: string }) => setLocal(w.via === 'local'), () => {});
   });
+  const targetBackend = () => props.backend ?? 'claude';
+  const backendName = () => (targetBackend() === 'codex' ? 'Codex' : 'Claude');
   const chosen = () => props.profiles.find((p) => p.name === props.chosen);
   const refresh = () =>
     startOptions(true).then(
-      (o) => props.onChanged(o.profiles),
+      (o) => props.onChanged(targetBackend() === 'codex' ? (o.codexProfiles ?? []) : o.profiles),
       () => {},
     );
   const add = async (name: string) => {
     setError(undefined);
     try {
-      const { profiles } = await post<{ profiles: ProfileOption[] }>('/api/profiles', { name });
+      const { profiles } = await post<{ profiles: ProfileOption[] }>('/api/profiles', { name, backend: targetBackend() });
       props.onChanged(profiles);
       props.onChoose(name);
       setAdding(false);
@@ -364,7 +391,14 @@ export function Profiles(props: { profiles: ProfileOption[]; chosen: string; onC
             <code>{p().login}</code>
             <span class="profile-actions">
               <Show when={local()}>
-                <button class="btn small" onClick={() => void post(`/api/profiles/${encodeURIComponent(p().name)}/login`).catch((err: Error) => setError(err.message))}>
+                <button
+                  class="btn small"
+                  onClick={() =>
+                    void post(`/api/profiles/${encodeURIComponent(p().name)}/login`, { backend: targetBackend() }).catch(
+                      (err: Error) => setError(err.message),
+                    )
+                  }
+                >
                   Open in Terminal
                 </button>
               </Show>
@@ -380,7 +414,7 @@ export function Profiles(props: { profiles: ProfileOption[]; chosen: string; onC
         fallback={
           <Show when={props.canAdd !== false}>
             <button class="link muted" onClick={() => setAdding(true)}>
-              Add a Claude profile
+              Add a {backendName()} profile
             </button>
           </Show>
         }

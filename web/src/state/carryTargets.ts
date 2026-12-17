@@ -48,11 +48,17 @@ export interface RankedCarryTarget {
 export interface RankCarryTargetsInput {
   backends: readonly BackendOption[];
   profiles: readonly ProfileOption[];
+  codexProfiles?: readonly ProfileOption[];
   snapshot: QuotaSnapshot | null | undefined;
   segments?: readonly ProviderSegment[];
   excludeBackend?: BackendId;
   excludeProfile?: string | null;
   now?: number;
+}
+
+/** True for backends that support isolated named profiles in Superspace UI (`claude` and `codex`; never `antigravity`). */
+export function supportsNamedProfiles(backend: BackendId): boolean {
+  return backend === 'claude' || backend === 'codex';
 }
 
 function tierOf(ready: boolean, q: ProviderQuota | undefined): CarryTier {
@@ -85,10 +91,11 @@ function detailTooltip(label: string, q: ProviderQuota | undefined, resetText: s
   return parts.join(' · ');
 }
 
-function labelForTarget(backend: BackendId, profileName: string, multipleClaudeProfiles: boolean): string {
-  if (backend === 'claude') {
-    if (profileName !== MAIN_PROFILE) return `Claude · ${profileName}`;
-    return multipleClaudeProfiles ? 'Claude · Default' : 'Claude';
+function labelForTarget(backend: BackendId, profileName: string, multipleProfiles: boolean): string {
+  if (backend === 'claude' || backend === 'codex') {
+    const base = backend === 'claude' ? 'Claude' : 'Codex';
+    if (profileName !== MAIN_PROFILE) return `${base} · ${profileName}`;
+    return multipleProfiles ? `${base} · Default` : base;
   }
   return quotaProviderName(backend);
 }
@@ -107,7 +114,15 @@ export function rankCarryTargets(input: RankCarryTargetsInput): RankedCarryTarge
           const cb = input.backends.find((b) => b.id === 'claude');
           return cb ? [{ name: MAIN_PROFILE, ready: cb.ready, reason: cb.reason, login: cb.login }] : [];
         })();
+  const codexProfiles: readonly ProfileOption[] =
+    input.codexProfiles && input.codexProfiles.length > 0
+      ? input.codexProfiles
+      : (() => {
+          const xb = input.backends.find((b) => b.id === 'codex');
+          return xb ? [{ name: MAIN_PROFILE, ready: xb.ready, reason: xb.reason, login: xb.login }] : [];
+        })();
   const multipleClaude = claudeProfiles.length > 1;
+  const multipleCodex = codexProfiles.length > 1;
 
   const hasSegment = (backend: BackendId, profile: string | undefined): boolean => {
     if (!input.segments?.length) return false;
@@ -118,35 +133,44 @@ export function rankCarryTargets(input: RankCarryTargetsInput): RankedCarryTarge
 
   const candidates: RankedCarryTarget[] = [];
 
-  // Concrete Claude profile targets
-  for (const p of claudeProfiles) {
-    const norm = normalizeProfile('claude', p.name);
-    if (input.excludeBackend === 'claude' && norm === excludeNorm) continue;
-    const q = quotaFor(input.snapshot, 'claude', norm, now);
-    const tier = tierOf(p.ready, q);
-    const label = labelForTarget('claude', p.name, multipleClaude);
-    const resetText = formatResetIn(q?.resetsAt, now);
-    candidates.push({
-      key: quotaKey('claude', norm),
-      backend: 'claude',
-      ...(norm ? { profile: norm } : {}),
-      profileName: p.name,
-      label,
-      ready: p.ready,
-      ...(p.reason ? { reason: p.reason } : {}),
-      tier,
-      reusesSegment: hasSegment('claude', norm),
-      ...(q ? { quota: q } : {}),
-      headroomText: headroomLabel(q),
-      resetText,
-      detailTitle: detailTooltip(label, q, resetText, now),
-      stale: Boolean(q?.stale),
-    });
-  }
+  const pushProfileTargets = (
+    backend: 'claude' | 'codex',
+    list: readonly ProfileOption[],
+    multiple: boolean,
+  ) => {
+    for (const p of list) {
+      const norm = normalizeProfile(backend, p.name);
+      if (input.excludeBackend === backend && norm === excludeNorm) continue;
+      const q = quotaFor(input.snapshot, backend, norm, now);
+      const tier = tierOf(p.ready, q);
+      const label = labelForTarget(backend, p.name, multiple);
+      const resetText = formatResetIn(q?.resetsAt, now);
+      candidates.push({
+        key: quotaKey(backend, norm),
+        backend,
+        ...(norm ? { profile: norm } : {}),
+        profileName: p.name,
+        label,
+        ready: p.ready,
+        ...(p.reason ? { reason: p.reason } : {}),
+        tier,
+        reusesSegment: hasSegment(backend, norm),
+        ...(q ? { quota: q } : {}),
+        headroomText: headroomLabel(q),
+        resetText,
+        detailTitle: detailTooltip(label, q, resetText, now),
+        stale: Boolean(q?.stale),
+      });
+    }
+  };
 
-  // Non-Claude backends (Codex, Antigravity)
+  // Concrete Claude & Codex profile targets
+  pushProfileTargets('claude', claudeProfiles, multipleClaude);
+  pushProfileTargets('codex', codexProfiles, multipleCodex);
+
+  // Single-profile backends (Antigravity)
   for (const b of input.backends) {
-    if (b.id === 'claude') continue;
+    if (b.id === 'claude' || b.id === 'codex') continue;
     if (input.excludeBackend === b.id) continue;
     const q = quotaFor(input.snapshot, b.id, undefined, now);
     const tier = tierOf(b.ready, q);

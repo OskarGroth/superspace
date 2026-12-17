@@ -542,6 +542,21 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
         const kind: FlowItemKind = req.kind === 'plan' ? 'plan' : req.kind === 'question' ? 'question' : 'approval';
         const revision = req.revision ?? String(req.since);
         const linkedWorkId = resolveWorkIdFor({ sessionId: s.id });
+        const sandboxScope =
+          req.requestId.startsWith('sandbox:') &&
+          typeof req.input?.host === 'string' &&
+          typeof req.input?.port === 'number'
+            ? {
+                heldId:
+                  typeof req.input.heldId === 'string' && req.input.heldId
+                    ? req.input.heldId
+                    : req.requestId.slice('sandbox:'.length),
+                host: req.input.host,
+                port: req.input.port,
+                protocol: typeof req.input.protocol === 'string' ? req.input.protocol : (req.networkContext?.protocol ?? 'http-connect'),
+                ...(typeof req.input.projectKey === 'string' && req.input.projectKey ? { projectKey: req.input.projectKey } : {}),
+              }
+            : undefined;
         actionable.push({
           id: `req:${s.id}:${req.requestId}`,
           kind,
@@ -555,6 +570,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
           createdAt: req.since,
           ...(req.defaultToNo ? { defaultToNo: true } : {}),
           requestId: req.requestId,
+          ...(sandboxScope ? { sandboxScope } : {}),
           ...(linkedWorkId ? { workId: linkedWorkId } : {}),
           ...(proof ? { proof } : {}),
         });
@@ -690,6 +706,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
       ...(latestAudit ? { goalAuditVerdict: latestAudit.status as 'approved' | 'changes_required' } : {}),
       ...(auditBackend ? { goalAuditBackend: auditBackend } : {}),
       goalProgress: formatGoalProgress(g),
+      ...(g.quotaPaceWarning ? { quotaPaceWarning: cleanText(g.quotaPaceWarning, 160) } : {}),
       ...(canResume ? { goalCanResume: true } : {}),
       ...(proof ? { proof } : {}),
     });

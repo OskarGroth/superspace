@@ -15,7 +15,8 @@ import {
 import { checkAgyAuth, readAgyUsage } from '../server/acp.ts';
 import { initialState, publicState, reduce } from '../server/streamState.ts';
 import { CODEX_RATE_LIMITS_META, codexInitialState, codexReduce } from '../server/codexState.ts';
-import { formatResetIn, mostUrgentQuota, selectEffectiveQuota } from '../web/src/state/quota.ts';
+import { formatResetIn, mostUrgentQuota, primaryQuotaPace, quotaProviderName, selectEffectiveQuota } from '../web/src/state/quota.ts';
+import { rankCarryTargets, supportsNamedProfiles } from '../web/src/state/carryTargets.ts';
 
 const tmpRoot = mkdtempSync(join(tmpdir(), 'ss-quota-'));
 afterAll(() => rmSync(tmpRoot, { recursive: true, force: true }));
@@ -554,5 +555,78 @@ describe('ToS-safety static guardrails', () => {
     // Only template-literal `${...}` is allowed; never literal `$` currency formatting.
     const withoutTemplateInterp = uiSrc.replace(/\$\{/g, '');
     expect(withoutTemplateInterp).not.toContain('$');
+  });
+
+  it('unlocks Codex named profiles alongside Claude (keeping Antigravity single-profile) and computes Web quota pace ticks cleanly', () => {
+    expect(supportsNamedProfiles('claude')).toBe(true);
+    expect(supportsNamedProfiles('codex')).toBe(true);
+    expect(supportsNamedProfiles('antigravity')).toBe(false);
+
+    expect(quotaProviderName('claude', 'work')).toBe('Claude · work');
+    expect(quotaProviderName('codex', 'work')).toBe('Codex · work');
+    expect(quotaProviderName('codex', 'main')).toBe('Codex');
+    expect(quotaProviderName('antigravity', 'work')).toBe('Antigravity');
+
+    const snapNow = NOW;
+    const codexWorkQuota = parseCodexRateLimits(
+      {
+        primary: {
+          usedPercent: 88,
+          windowDurationMins: 300,
+          resetsAt: Math.floor((snapNow + 2 * 3600_000) / 1000),
+        },
+      },
+      snapNow,
+      'work',
+    )!;
+    const codexMainQuota = parseCodexRateLimits(
+      {
+        primary: {
+          usedPercent: 20,
+          windowDurationMins: 300,
+          resetsAt: Math.floor((snapNow + 2 * 3600_000) / 1000),
+        },
+      },
+      snapNow,
+    )!;
+
+    // primaryQuotaPace selects active window elapsedFraction * 100% and concise paceLabel
+    const pace = primaryQuotaPace(codexWorkQuota);
+    expect(pace).toBeDefined();
+    expect(pace!.elapsedPercent).toBeCloseTo(60, 0);
+    expect(pace!.tone).toBe('orange');
+    expect(pace!.paceLabel).toMatch(/hits limit before reset/i);
+    expect(pace!.runsOutAt).toBeGreaterThan(snapNow);
+
+    // Stale observations omit pace ticks cleanly
+    expect(primaryQuotaPace({ ...codexWorkQuota, stale: true })).toBeUndefined();
+
+    // rankCarryTargets ranks both Claude and Codex named profiles cleanly while excluding active profile
+    const ranked = rankCarryTargets({
+      backends: [
+        { id: 'claude', label: 'Claude Code', ready: true, models: [] },
+        { id: 'codex', label: 'Codex', ready: true, models: [] },
+        { id: 'antigravity', label: 'Antigravity', ready: true, models: [] },
+      ],
+      profiles: [{ name: 'main', ready: true }],
+      codexProfiles: [
+        { name: 'main', ready: true },
+        { name: 'work', ready: true },
+      ],
+      snapshot: {
+        providers: [codexMainQuota, codexWorkQuota],
+        updatedAt: snapNow,
+      },
+      excludeBackend: 'codex',
+      excludeProfile: 'work',
+      now: snapNow,
+    });
+
+    expect(ranked.some((t) => t.backend === 'codex' && t.profileName === 'main' && t.label === 'Codex · Default')).toBe(true);
+    expect(ranked.some((t) => t.backend === 'codex' && t.profileName === 'work')).toBe(false);
+    // Codex Default (80% left, tier 0) ranks ahead of Claude/Antigravity (unknown, tier 1)
+    expect(ranked[0]?.backend).toBe('codex');
+    expect(ranked[0]?.profileName).toBe('main');
+    expect(ranked[0]?.headroomText).toBe('80% left');
   });
 });

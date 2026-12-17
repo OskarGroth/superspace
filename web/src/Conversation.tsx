@@ -34,6 +34,7 @@ import { VirtualList, type VirtualListHandle } from './VirtualList.tsx';
 const threadStateCache = new Map<string, ThreadSwitchState>();
 let cachedBackends: BackendOption[] = [];
 let cachedProfiles: ProfileOption[] = [];
+let cachedCodexProfiles: ProfileOption[] = [];
 
 const agoLong = (ms: number) => (ago(ms) === 'now' ? 'just now' : `${ago(ms)} ago`);
 
@@ -128,6 +129,7 @@ export function Conversation(props: {
   const started = createMemo(() => feed().sessions?.filter((s) => s.parent === props.session.id || s.reviewOf === props.session.id) ?? []);
   const [allBackends, setAllBackends] = createSignal<BackendOption[]>(cachedBackends);
   const [allProfiles, setAllProfiles] = createSignal<ProfileOption[]>(cachedProfiles);
+  const [allCodexProfiles, setAllCodexProfiles] = createSignal<ProfileOption[]>(cachedCodexProfiles);
   const [otherBackends, setOtherBackends] = createSignal<BackendOption[]>(
     cachedBackends.filter((b) => b.ready && b.id !== initialBackend),
   );
@@ -150,8 +152,10 @@ export function Conversation(props: {
         if (disposed || props.session.id !== sid) return;
         cachedBackends = o.backends ?? [];
         cachedProfiles = o.profiles ?? [];
+        cachedCodexProfiles = o.codexProfiles ?? [];
         setAllBackends(cachedBackends);
         setAllProfiles(cachedProfiles);
+        setAllCodexProfiles(cachedCodexProfiles);
         setOtherBackends(cachedBackends.filter((b) => b.ready && b.id !== ownBackend));
       },
       () => {},
@@ -481,6 +485,7 @@ export function Conversation(props: {
                   state={st()}
                   backends={allBackends()}
                   profiles={allProfiles()}
+                  codexProfiles={allCodexProfiles()}
                   disabled={blocked()}
                   disabledReason={reason()}
                   onSwitch={switchThreadBackend}
