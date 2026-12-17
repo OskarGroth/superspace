@@ -700,11 +700,15 @@ public enum ChatView {
                                 opacity: rowOpacity, clipPx: listClipPx
                             )
                             let ptw = Float(atlas.measureWidth(text: pTag, role: .monoMedium, sizePt: 10.0))
+                            // Keep dismissed badge labels WCAG AA >= 4.5:1 composited in Light Opal while pill fill stays calmly receded
+                            let pTagTextOpacity = splitChatAlpha * (rl.isDismissed
+                                ? mixFloat(0.55, 0.88, light)
+                                : mixFloat(0.95, 1.0, light))
                             ctx.drawLine(
                                 pTag,
                                 x: pTagX + (pTagW - ptw) * 0.5, y: pTagY + 3.0,
                                 role: .monoMedium, sizePt: 10.0,
-                                color: pInk, opacity: rowOpacity * mixFloat(0.95, 1.0, light), clipPx: listClipPx
+                                color: pInk, opacity: pTagTextOpacity, clipPx: listClipPx
                             )
 
                             // Right quiet dismiss `×` or `Restore` (WCAG AA >= 4.5:1 in Light Opal!)

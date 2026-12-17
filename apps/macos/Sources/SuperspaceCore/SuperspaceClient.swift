@@ -2053,6 +2053,23 @@ public final class SuperspaceClient: @unchecked Sendable {
         !transportError && statusCode == 404
     }
 
+    /// Validates a held-domain request ID (`sandbox:<id>`), returning the safe held ID segment or `nil`
+    /// if empty, dot-segment (`.` / `..`), or containing slashes / unsafe characters.
+    public static func validatedSandboxHeldId(from requestId: String) -> String? {
+        guard requestId.hasPrefix("sandbox:") else { return nil }
+        let heldId = String(requestId.dropFirst("sandbox:".count))
+        guard !heldId.isEmpty, heldId != ".", heldId != ".." else { return nil }
+        for scalar in heldId.unicodeScalars {
+            let v = scalar.value
+            let isAlphaNum = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+            let isSafePunct = (v == 0x2D || v == 0x5F || v == 0x2E) // '-', '_', '.'
+            if !isAlphaNum && !isSafePunct {
+                return nil
+            }
+        }
+        return heldId
+    }
+
     /// Answers a pending permission, question, or plan request (`POST /api/sessions/:id/requests/:encodedReqId`),
     /// routing held-domain requests (`sandbox:<id>`) to `POST /api/sandbox/held/:id/resolve` with automatic
     /// fallback to the session request endpoint if the host does not expose the held-domain route.
@@ -2139,51 +2156,53 @@ public final class SuperspaceClient: @unchecked Sendable {
 
             // Route sandbox held-domain decisions (`sandbox:<id>`) to `POST /api/sandbox/held/:id/resolve`
             // with graceful 404 fallback to the standard session request approval endpoint.
+            // Malformed `sandbox:` IDs fail closed instead of falling through to the legacy endpoint.
             if requestId.hasPrefix("sandbox:") {
-                let heldId = String(requestId.dropFirst("sandbox:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !heldId.isEmpty,
-                   let encodedHeldId = Self.encodePathSegment(heldId),
-                   let heldURL = URL(string: "/api/sandbox/held/\(encodedHeldId)/resolve", relativeTo: self.baseURL) {
-                    let decision = Self.sandboxHeldDecision(behavior: behavior, remember: remember)
-                    var heldPayload: [String: Any] = ["decision": decision]
-                    if let rev = resolvedRevision, !rev.isEmpty {
-                        heldPayload["expectedRevision"] = rev
-                    }
-                    let heldReq = self.makeAuthenticatedPost(url: heldURL, body: heldPayload)
-                    do {
-                        let (data, resp) = try await self.session.data(for: heldReq)
-                        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                        if (200..<300).contains(status) {
-                            let label: String
-                            switch decision {
-                            case "allow_session": label = "Allowed domain for session"
-                            case "allow_once": label = "Allowed domain once"
-                            default: label = "Denied domain"
-                            }
-                            DispatchQueue.main.async { [weak self] in
-                                guard let s = self?.state else { return }
-                                s.pendingRequests.removeAll { $0.requestId == requestId }
-                                s.questionDraftAnswers.removeValue(forKey: requestId)
-                                s.livePendingCount = s.pendingRequests.count
-                                s.composerStatusNote = label
-                                s.composerStatusExpiry = s.elapsedTime + 2.8
-                                s.markDirty()
-                                self?.onAttentionChanged?()
-                            }
-                            return
+                guard let heldId = Self.validatedSandboxHeldId(from: requestId),
+                      let encodedHeldId = Self.encodePathSegment(heldId),
+                      let heldURL = URL(string: "/api/sandbox/held/\(encodedHeldId)/resolve", relativeTo: self.baseURL) else {
+                    self.setStatusNote("Invalid held network request ID")
+                    return
+                }
+                let decision = Self.sandboxHeldDecision(behavior: behavior, remember: remember)
+                var heldPayload: [String: Any] = ["decision": decision]
+                if let rev = resolvedRevision, !rev.isEmpty {
+                    heldPayload["expectedRevision"] = rev
+                }
+                let heldReq = self.makeAuthenticatedPost(url: heldURL, body: heldPayload)
+                do {
+                    let (data, resp) = try await self.session.data(for: heldReq)
+                    let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if (200..<300).contains(status) {
+                        let label: String
+                        switch decision {
+                        case "allow_session": label = "Allowed domain for session"
+                        case "allow_once": label = "Allowed domain once"
+                        default: label = "Denied domain"
                         }
-                        if !Self.shouldFallbackSandboxHeldResolution(statusCode: status, transportError: false) {
-                            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                            let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
-                            if status == 401 { self.markNeedsPairing() }
-                            self.setStatusNote("Host: \(errMsg)")
-                            return
+                        DispatchQueue.main.async { [weak self] in
+                            guard let s = self?.state else { return }
+                            s.pendingRequests.removeAll { $0.requestId == requestId }
+                            s.questionDraftAnswers.removeValue(forKey: requestId)
+                            s.livePendingCount = s.pendingRequests.count
+                            s.composerStatusNote = label
+                            s.composerStatusExpiry = s.elapsedTime + 2.8
+                            s.markDirty()
+                            self?.onAttentionChanged?()
                         }
-                    } catch {
-                        // Never replay on transport errors/timeouts — only HTTP 404 falls back to legacy approval endpoint.
-                        self.setStatusNote("Request failed (host unreachable)")
                         return
                     }
+                    if !Self.shouldFallbackSandboxHeldResolution(statusCode: status, transportError: false) {
+                        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                        let errMsg = obj?["error"] as? String ?? "HTTP \(status)"
+                        if status == 401 { self.markNeedsPairing() }
+                        self.setStatusNote("Host: \(errMsg)")
+                        return
+                    }
+                } catch {
+                    // Never replay on transport errors/timeouts — only HTTP 404 falls back to legacy approval endpoint.
+                    self.setStatusNote("Request failed (host unreachable)")
+                    return
                 }
             }
 

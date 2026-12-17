@@ -685,8 +685,8 @@ public enum KeyEventRouter {
             return .interpretTextInput(.secondary(.settingsSearch))
         }
 
-        // 9A2. Settings inline new-profile name input
-        if state.companionSlots.contains(.settings) && state.settingsNewProfileFocused {
+        // 9A2. Settings inline new-profile name input (strictly requires Settings open + .settings focus)
+        if state.companionSlots.contains(.settings) && state.focusTarget == .settings && state.settingsNewProfileFocused {
             let composing = state.settingsNewProfileEditor.hasMarkedText
             if !composing {
                 if event.keyCode == keyEscape {
@@ -695,6 +695,9 @@ public enum KeyEventRouter {
                     } else {
                         state.settingsNewProfileFocused = false
                         state.clearKeyboardFocus()
+                        if state.focusTarget == .settings {
+                            controller.setFocus(.none)
+                        }
                     }
                     state.markDirty()
                     return .handled(resetCaret: false)

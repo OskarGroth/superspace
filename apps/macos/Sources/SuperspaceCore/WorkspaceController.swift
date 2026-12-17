@@ -359,6 +359,9 @@ public final class WorkspaceController {
             if state.settingsSearchFocused {
                 state.settingsSearchFocused = false
             }
+            if state.settingsNewProfileFocused {
+                state.settingsNewProfileFocused = false
+            }
         }
         if state.appWindowFilterFocused {
             state.appWindowFilterFocused = false
@@ -1265,6 +1268,7 @@ public final class WorkspaceController {
     private func closeSettingsSlot() {
         pauseFollowIfUserNavigated(reason: "closeSettings")
         state.settingsSearchFocused = false
+        state.settingsNewProfileFocused = false
         state.settingsSearchQuery = ""
         state.bumpModalInstanceEpoch()
         let hadWeb = state.hasWebSlotOpen

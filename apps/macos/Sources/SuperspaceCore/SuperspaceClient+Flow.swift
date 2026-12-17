@@ -2114,9 +2114,6 @@ public extension SuperspaceClient {
         let ctx = capturedContext
         let hostGen = capturedHostGen
         let myGen: UInt64 = capturedGen ?? beginReviewForwardInfoFetch()
-        let mySeq: UInt64 = await MainActor.run { [weak self] in
-            self?.state?.beginActiveReviewInfoFetch() ?? 0
-        }
         let isStillCurrent: () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.currentHostSwitchGen == hostGen &&
@@ -2126,25 +2123,25 @@ public extension SuperspaceClient {
               let encoded = Self.encodePathSegment(sessionId),
               let url = URL(string: "/api/sessions/\(encoded)/review-info", relativeTo: ctx.baseURL) else {
             DispatchQueue.main.async { [weak self] in
-                guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
-                s.finishActiveReviewInfoFetch(seq: mySeq)
-                if isStillCurrent() {
-                    s.reviewForwardInfoStale = true
-                }
+                guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
+                s.reviewForwardInfoStale = true
                 s.markDirty()
             }
             return nil
         }
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return }
-            if s.activeReviewInfoFetchSeq == mySeq {
-                s.reviewForwardLoading = true
-            }
+        // Verify session & generation match BEFORE setting `reviewForwardLoading = true` so a stale/other-session fetch can never wedge loading.
+        let mySeq: UInt64? = await MainActor.run { [weak self] in
+            guard let self, isStillCurrent(), let s = self.state, s.activeSessionId == sessionId else { return nil }
+            let seq = s.beginActiveReviewInfoFetch()
             if !preserveError {
                 s.reviewForwardError = nil
             }
             s.markDirty()
+            return seq
+        }
+        guard let mySeq else {
+            return nil
         }
 
         var req = URLRequest(url: url)
@@ -2164,8 +2161,8 @@ public extension SuperspaceClient {
             if (200..<300).contains(code),
                let decoded = ReviewForwardInfoModel.decode(from: data, sessionId: sessionId) {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
-                    guard isStillCurrent() else {
+                    guard let self, let s = self.state else { return }
+                    guard s.activeSessionId == sessionId, isStillCurrent() else {
                         s.finishActiveReviewInfoFetch(seq: mySeq)
                         s.markDirty()
                         return
@@ -2184,9 +2181,9 @@ public extension SuperspaceClient {
             let serverErr = (obj?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let msg = (serverErr?.isEmpty == false) ? serverErr! : "Couldn’t load review details (\(code))"
             DispatchQueue.main.async { [weak self] in
-                guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
+                guard let self, let s = self.state else { return }
                 s.finishActiveReviewInfoFetch(seq: mySeq)
-                guard isStillCurrent() else {
+                guard s.activeSessionId == sessionId, isStillCurrent() else {
                     s.markDirty()
                     return
                 }
@@ -2199,9 +2196,9 @@ public extension SuperspaceClient {
             return nil
         } catch {
             DispatchQueue.main.async { [weak self] in
-                guard let self, let s = self.state, s.activeSessionId == sessionId else { return }
+                guard let self, let s = self.state else { return }
                 s.finishActiveReviewInfoFetch(seq: mySeq)
-                guard isStillCurrent() else {
+                guard s.activeSessionId == sessionId, isStillCurrent() else {
                     s.markDirty()
                     return
                 }
@@ -2555,10 +2552,10 @@ public extension SuperspaceClient {
             return nil
         }
 
-        // Invalidate any in-flight `review-info` refresh started before this finding mutation AND clear its loading flag so UI never wedges.
-        _ = beginReviewForwardInfoFetch()
+        // Invalidate any in-flight `review-info` refresh ONLY if this session is still active, and clear its loading flag so UI never wedges.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
+            _ = self.beginReviewForwardInfoFetch()
             _ = s.bumpReviewInfoFetchSeq(invalidatingLoading: true)
             s.reviewForwardUpdatingFindingId = findingId
             s.reviewForwardError = nil
@@ -2579,10 +2576,10 @@ public extension SuperspaceClient {
             if (200..<300).contains(code),
                let decoded = try? JSONDecoder().decode(Envelope.self, from: data) {
                 let updated = decoded.finding
-                // Also bump generation & seq on completion so any refresh started mid-mutation can never resurrect pre-dismissal state.
-                _ = beginReviewForwardInfoFetch()
+                // Bump generation & seq ONLY if this session is still active so a late completion from a previous session never invalidates the current session's refresh.
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.currentHostSwitchGen == hostGen, let s = self.state, s.activeSessionId == sessionId else { return }
+                    _ = self.beginReviewForwardInfoFetch()
                     _ = s.bumpReviewInfoFetchSeq(invalidatingLoading: true)
                     if var curInfo = s.reviewForwardInfo, curInfo.sessionId == sessionId {
                         if let idx = curInfo.findings.firstIndex(where: { $0.id == findingId }) {

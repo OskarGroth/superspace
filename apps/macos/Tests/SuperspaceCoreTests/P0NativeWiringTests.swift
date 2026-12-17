@@ -895,6 +895,18 @@ final class P0NativeWiringTests: XCTestCase {
         }
         let mutedLightInk = SIMD4<Float>(0.30, 0.31, 0.35, 1.0)
         XCTAssertGreaterThanOrEqual(contrastRatio(mutedLightInk, on: lightCardBg), 4.5, "Light Opal muted metadata/pace/P3/dismiss ink must meet WCAG AA >= 4.5:1")
+        let dismissedP3Alpha: Float = 0.88
+        let compositedDismissedP3 = SIMD4<Float>(
+            mutedLightInk.x * dismissedP3Alpha + lightCardBg.x * (1 - dismissedP3Alpha),
+            mutedLightInk.y * dismissedP3Alpha + lightCardBg.y * (1 - dismissedP3Alpha),
+            mutedLightInk.z * dismissedP3Alpha + lightCardBg.z * (1 - dismissedP3Alpha),
+            1.0
+        )
+        XCTAssertGreaterThanOrEqual(
+            contrastRatio(compositedDismissedP3, on: lightCardBg),
+            4.5,
+            "Light Opal dismissed P3 badge composited text contrast must meet WCAG AA >= 4.5:1"
+        )
         let restoreLightInk = SIMD4<Float>(0.24, 0.25, 0.29, 1.0)
         XCTAssertGreaterThanOrEqual(contrastRatio(restoreLightInk, on: lightCardBg), 4.5, "Light Opal enabled Restore ink must meet WCAG AA >= 4.5:1")
         let staleLightInk = SIMD4<Float>(0.48, 0.23, 0.01, 1.0)
@@ -907,9 +919,11 @@ final class P0NativeWiringTests: XCTestCase {
         let state = WorkspaceState(hostURL: testHostURL, demoMode: false)
         state.companionSlots = [.settings]
         state.selectedSettingsCategory = .host
-        state.settingsNewProfileFocused = true
-        state.settingsNewProfileEditor.reset(text: "team")
         let controller = WorkspaceController(state: state)
+        controller.focusSecondaryTextField(.settingsNewProfileName)
+        state.settingsNewProfileEditor.reset(text: "team")
+        XCTAssertEqual(state.focusTarget, .settings)
+        XCTAssertTrue(state.settingsNewProfileFocused)
 
         // Printable text MUST route to .secondary(.settingsNewProfileName), never swallowed by Settings scope
         let charResult = KeyEventRouter.route(
@@ -936,7 +950,35 @@ final class P0NativeWiringTests: XCTestCase {
         XCTAssertEqual(retResult, .handled(resetCaret: false))
         XCTAssertEqual(state.composerStatusNote, "Creating profiles requires a live host")
 
-        // First Escape clears draft text while keeping focus
+        // Moving focus to Composer while Settings stays open MUST clear settingsNewProfileFocused and NOT hijack typing
+        controller.setFocus(.composer)
+        XCTAssertFalse(state.settingsNewProfileFocused)
+        let composerChar = KeyEventRouter.route(
+            event: KeyEvent(keyCode: 0, characters: "x", charactersIgnoringModifiers: "x"),
+            controller: controller,
+            scene: nil
+        )
+        XCTAssertNotEqual(composerChar, .interpretTextInput(.secondary(.settingsNewProfileName)))
+
+        // Re-focus profile input, then close Settings -> MUST clear settingsNewProfileFocused and NEVER route to .settingsNewProfileName
+        controller.focusSecondaryTextField(.settingsNewProfileName)
+        XCTAssertTrue(state.settingsNewProfileFocused)
+        controller.handle(action: .closeSettings)
+        XCTAssertFalse(state.companionSlots.contains(.settings))
+        XCTAssertFalse(state.settingsNewProfileFocused)
+        // Even if settingsNewProfileFocused were stale with settings closed, KeyEventRouter MUST NOT route to .settingsNewProfileName
+        state.settingsNewProfileFocused = true
+        let closedResult = KeyEventRouter.route(
+            event: KeyEvent(keyCode: 0, characters: "z", charactersIgnoringModifiers: "z"),
+            controller: controller,
+            scene: nil
+        )
+        XCTAssertNotEqual(closedResult, .interpretTextInput(.secondary(.settingsNewProfileName)))
+
+        // Reopen Settings & verify Escape clears text first, then blurs focus + .settings target
+        state.companionSlots = [.settings]
+        controller.focusSecondaryTextField(.settingsNewProfileName)
+        state.settingsNewProfileEditor.reset(text: "team")
         let esc1 = KeyEventRouter.route(
             event: KeyEvent(keyCode: KeyEventRouter.keyEscape),
             controller: controller,
@@ -946,7 +988,6 @@ final class P0NativeWiringTests: XCTestCase {
         XCTAssertEqual(state.settingsNewProfileEditor.text, "")
         XCTAssertTrue(state.settingsNewProfileFocused)
 
-        // Second Escape blurs focus cleanly
         let esc2 = KeyEventRouter.route(
             event: KeyEvent(keyCode: KeyEventRouter.keyEscape),
             controller: controller,
@@ -954,6 +995,7 @@ final class P0NativeWiringTests: XCTestCase {
         )
         XCTAssertEqual(esc2, .handled(resetCaret: false))
         XCTAssertFalse(state.settingsNewProfileFocused)
+        XCTAssertNotEqual(state.focusTarget, .settings)
     }
 
     func testMissingSavedProfilePersistsWhenPromptEmptyAndAcrossSheetReopen() {
@@ -1080,6 +1122,16 @@ final class P0NativeWiringTests: XCTestCase {
         XCTAssertFalse(SuperspaceClient.shouldFallbackSandboxHeldResolution(statusCode: 401, transportError: false))
         XCTAssertFalse(SuperspaceClient.shouldFallbackSandboxHeldResolution(statusCode: 409, transportError: false))
         XCTAssertFalse(SuperspaceClient.shouldFallbackSandboxHeldResolution(statusCode: 200, transportError: false))
+
+        // Malformed sandbox:<id> values MUST fail closed (never fall through to legacy endpoint)
+        XCTAssertEqual(SuperspaceClient.validatedSandboxHeldId(from: "sandbox:held-abc_1.2"), "held-abc_1.2")
+        XCTAssertNil(SuperspaceClient.validatedSandboxHeldId(from: "sandbox:"))
+        XCTAssertNil(SuperspaceClient.validatedSandboxHeldId(from: "sandbox:."))
+        XCTAssertNil(SuperspaceClient.validatedSandboxHeldId(from: "sandbox:.."))
+        XCTAssertNil(SuperspaceClient.validatedSandboxHeldId(from: "sandbox:../escape"))
+        XCTAssertNil(SuperspaceClient.validatedSandboxHeldId(from: "sandbox:a/b"))
+        XCTAssertNil(SuperspaceClient.validatedSandboxHeldId(from: "sandbox:bad id"))
+        XCTAssertNil(SuperspaceClient.validatedSandboxHeldId(from: "regular-req-1"))
     }
 
     func testSettingsQuotaSectionHeightGrowsWithoutOverlappingDesktopPermissions() throws {
