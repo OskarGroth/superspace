@@ -79,6 +79,7 @@ import type { WidgetRegistry } from './widgets.ts';
 import type { ToolCall } from './streamState.ts';
 import { errorCode, oplog } from './oplog.ts';
 import { inGitRepo } from './paths.ts';
+import { backendSupportsNamedProfiles } from './profiles.ts';
 
 export interface Limits {
   /** Messages one session may send in ten minutes, to anyone. */
@@ -4027,7 +4028,7 @@ export class Messaging extends EventEmitter {
         // Monotone privilege ceiling: inherits caller's effective mode or an explicit strictly-narrower downgrade.
         settings: { permissionMode: targetMode, ...(model ? { model } : {}), ...(effort ? { effort } : {}) },
         worktree: args.worktree === true,
-        profile: targetBackend === 'claude' && sameBackend ? parent.profile : undefined,
+        profile: sameBackend && backendSupportsNamedProfiles(targetBackend) ? parent.profile : undefined,
         clientId: key,
         parent: caller,
         by: `session ${caller}`,

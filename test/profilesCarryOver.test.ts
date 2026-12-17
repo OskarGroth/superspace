@@ -41,11 +41,13 @@ import {
 import type { Entry } from '../shared/types.ts';
 import {
   computeUsagePace,
+  expireStaleQuota,
   parseClaudeRateLimit,
   parseCodexRateLimits,
   QuotaTracker,
   sqliteQuotaStore,
   usageTone,
+  withQuotaFreshness,
 } from '../server/quota.ts';
 
 const FAKE_CODEX = fileURLToPath(new URL('../tools/fake-codex.ts', import.meta.url));
@@ -655,6 +657,73 @@ describe('10-section structured carried_sections handoffs', () => {
     expect(brief2.length).toBeLessThanOrEqual(MAX_HANDOFF_CHARS);
     expect(isWellFormed(brief2)).toBe(true);
   });
+
+  it('closes truncated fenced code blocks so subsequent sections and turns never leak into Work Log (Pass-2 #3)', () => {
+    const oversizedFence = '```ts\n' + Array.from({ length: 120 }, (_, i) => `const line_${i} = ${i};`).join('\n') + '\n```';
+    // 1. Oversized fenced block inside Work Log condensed by Tier 3: must close/balance fences!
+    const condensed = mergeCarriedSections(
+      undefined,
+      {
+        constraintsAndSettings: '- Keep fences balanced',
+        workLog: oversizedFence,
+      },
+      320,
+    );
+    expect(condensed.workLog).toBeDefined();
+    expect((condensed.workLog!.match(/```/g) ?? []).length % 2).toBe(0);
+
+    // 2. Oversized fenced block inside a compressible section trimmed by trimBodyTail: must close fence!
+    const trimmed = mergeCarriedSections(
+      undefined,
+      {
+        constraintsAndSettings: '- Sticky rule intact',
+        files: oversizedFence,
+      },
+      260,
+    );
+    if (trimmed.files) {
+      expect((trimmed.files.match(/```/g) ?? []).length % 2).toBe(0);
+    }
+
+    // 3. Rendered structured brief with oversized fenced block in Work Log + Goal + Recent conversation:
+    // re-parsing must cleanly recover Goal (never swallowed into Work Log by an unclosed fence!).
+    const hugeFence = '```sh\n' + 'echo hello_world_line\n'.repeat(1200) + '```';
+    const brief = formatStructuredHandoffBrief({
+      sourceTitle: 'Fence Truncation',
+      sourceBackend: 'claude',
+      targetBackend: 'codex',
+      cwd: '/tmp/superspace',
+      incomingSections: {
+        constraintsAndSettings: '- Rule 1',
+        workLog: hugeFence,
+      },
+      entries: [{ id: '1', kind: 'user', text: 'Latest human turn after fence', images: 0 }],
+      maxChars: 1400,
+    });
+    expect(brief.length).toBeLessThanOrEqual(1400);
+    const reparsed = parseCarriedSections(brief);
+    expect(reparsed.constraintsAndSettings).toBe('- Rule 1');
+    expect(reparsed.workLog).toBeDefined();
+    expect((reparsed.workLog!.match(/```/g) ?? []).length % 2).toBe(0);
+    expect(reparsed.workLog).not.toContain('Latest human turn after fence');
+  });
+
+  it('escapes Recent conversation sentinel even with trailing spaces/tabs so parsing never terminates early (Pass-2 #4)', () => {
+    const brief = formatStructuredHandoffBrief({
+      sourceTitle: 'Sentinel Defense',
+      sourceBackend: 'claude',
+      targetBackend: 'codex',
+      cwd: '/tmp/superspace',
+      incomingSections: {
+        goal: 'before sentinel\nRecent conversation (newest last):   \t\nafter sentinel',
+        decisions: '- Survives after trailing-space sentinel',
+      },
+      boundary: 'SENTINEL_B',
+    });
+    const reparsed = parseCarriedSections(brief);
+    expect(reparsed.goal).toBe('before sentinel\nRecent conversation (newest last):   \t\nafter sentinel');
+    expect(reparsed.decisions).toBe('- Survives after trailing-space sentinel');
+  });
 });
 
 describe('Quota usageTone and computeUsagePace', () => {
@@ -853,5 +922,10 @@ describe('Quota usageTone and computeUsagePace', () => {
     const stale = reloaded.get('codex', undefined, sixtyFiveMinsLater)!;
     expect(stale.stale).toBe(true);
     expect(stale.windows[0].pace).toBeUndefined();
+
+    // Direct liveOf path (`withQuotaFreshness(expireStaleQuota(live.quota, now), now)`) also recomputes pace!
+    const expired = expireStaleQuota(initial, tenMinsLater)!;
+    const liveRefreshed = withQuotaFreshness(expired, tenMinsLater);
+    expect(liveRefreshed.windows[0].pace?.runsOutAt).toBeGreaterThan(tenMinsLater);
   });
 });

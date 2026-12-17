@@ -17,7 +17,7 @@ import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
 import { Driver, DriveError, type DrivenMeta } from './driver.ts';
-import { authoritativePermissionMode, HandoffCoordinator } from './handoff.ts';
+import { authoritativePermissionMode, HandoffCoordinator, safeSlice } from './handoff.ts';
 import { Messaging } from './messaging.ts';
 import { ClientDeviceRegistry } from './clientDevices.ts';
 import { MissionEngine } from './missions.ts';
@@ -84,7 +84,7 @@ import {
 import { codexVersion } from './codex.ts';
 import { agyVersion, readAgyUsage } from './acp.ts';
 import { deriveAttention, deriveGlance } from './attention.ts';
-import { QuotaTracker, expireStaleQuota, sqliteQuotaStore } from './quota.ts';
+import { QuotaTracker, expireStaleQuota, sqliteQuotaStore, withQuotaFreshness } from './quota.ts';
 import { codexItemsPath, CodexTranscript, readCodexSummary } from './codexEntries.ts';
 import { IMAGE_KEY, imageFrom } from './images.ts';
 import { logTo } from './log.ts';
@@ -760,7 +760,9 @@ function liveOf(id: string): LiveState | null {
   const live = driver.live(id);
   if (!live) return null;
   const note = messaging.note(id);
-  const freshQuota = live.quota ? expireStaleQuota(live.quota) : undefined;
+  const now = Date.now();
+  const activeQuota = live.quota ? expireStaleQuota(live.quota, now) : undefined;
+  const freshQuota = activeQuota ? withQuotaFreshness(activeQuota, now) : undefined;
   const activeDeviceId = clientDevices.deviceForSession(id);
   if (!note && freshQuota === live.quota && !activeDeviceId) return live;
   const out: LiveState = { ...live };
@@ -3624,7 +3626,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           : (() => {
               throw new DriveError(400, `Unknown effort: ${String(body.effort)}`);
             })();
-    const note = typeof body?.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 4000) : undefined;
+    const note = typeof body?.note === 'string' && body.note.trim() ? safeSlice(body.note.trim(), 4000) : undefined;
     const expectedActiveSessionId =
       typeof body?.expectedActiveSessionId === 'string' && body.expectedActiveSessionId.trim()
         ? body.expectedActiveSessionId.trim().slice(0, 128)
@@ -3893,7 +3895,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     if (!backend) throw new DriveError(400, 'Pick an agent to hand off to');
     if (body?.permissionMode !== undefined) throw new DriveError(400, 'Permission mode is carried over from the source session');
     const profile = profileOf(body, backend);
-    const note = typeof body?.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 4000) : undefined;
+    const note = typeof body?.note === 'string' && body.note.trim() ? safeSlice(body.note.trim(), 4000) : undefined;
     const newId = await handoffs.handoff({ sourceId: id, targetBackend: backend, profile, note, clientId, by });
     return json(res, { id: newId });
   }

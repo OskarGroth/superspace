@@ -172,8 +172,8 @@ function escapeSectionBody(body: string): string {
         out.push(line.replace(/^(\s*)(\\*)##(\s+)/, '$1$2\\##$3'));
         continue;
       }
-      if (/^(\s*)(\\*)(Recent conversation \(newest last\):)$/.test(line)) {
-        out.push(line.replace(/^(\s*)(\\*)(Recent conversation \(newest last\):)$/, '$1$2\\$3'));
+      if (/^(\s*)(\\*)(Recent conversation \(newest last\):[ \t]*)$/.test(line)) {
+        out.push(line.replace(/^(\s*)(\\*)(Recent conversation \(newest last\):[ \t]*)$/, '$1$2\\$3'));
         continue;
       }
     }
@@ -199,8 +199,8 @@ function unescapeSectionBody(body: string): string {
         out.push(line.replace(/^(\s*)(\\*)(?:\\##)(\s+)/, '$1$2##$3'));
         continue;
       }
-      if (/^(\s*)(\\*)(?:\\Recent conversation \(newest last\):)$/.test(line)) {
-        out.push(line.replace(/^(\s*)(\\*)(?:\\Recent conversation \(newest last\):)$/, '$1$2Recent conversation (newest last):'));
+      if (/^(\s*)(\\*)(?:\\)(Recent conversation \(newest last\):[ \t]*)$/.test(line)) {
+        out.push(line.replace(/^(\s*)(\\*)(?:\\)(Recent conversation \(newest last\):[ \t]*)$/, '$1$2$3'));
         continue;
       }
     }
@@ -374,18 +374,46 @@ function mergeStickyContent(priorRaw: string | undefined, incomingRaw: string | 
   return extraUnits.length > 0 ? `${prior}\n${extraUnits.join('\n')}` : prior;
 }
 
+/** Returns the active unmatched fence marker at the end of `text`, or `undefined` if balanced. */
+function trailingOpenFence(text: string): string | undefined {
+  let activeFence: string | undefined;
+  for (const line of text.split('\n')) {
+    activeFence = updateFenceState(line.trim(), activeFence);
+  }
+  return activeFence;
+}
+
+/** Ensures a truncated markdown fragment never leaves an unclosed fenced code block open. */
+function balanceTruncatedFences(text: string, maxChars: number): string {
+  const open = trailingOpenFence(text);
+  if (!open) return text;
+  const closer = `\n${open[0].repeat(open.length)}`;
+  if (text.length + closer.length <= maxChars) return `${text}${closer}`;
+  const room = maxChars - closer.length;
+  if (room <= 0) return '';
+  let trimmed = safeSlice(text, room).trimEnd();
+  // Re-check after trimming in case trimming removed the opening fence itself.
+  const openAfter = trailingOpenFence(trimmed);
+  if (!openAfter) return trimmed;
+  const closerAfter = `\n${openAfter[0].repeat(openAfter.length)}`;
+  if (trimmed.length + closerAfter.length > maxChars) {
+    trimmed = safeSlice(trimmed, Math.max(0, maxChars - closerAfter.length)).trimEnd();
+  }
+  return `${trimmed}${closerAfter}`;
+}
+
 function trimBodyTail(body: string, allowedChars: number): string | undefined {
   if (allowedChars < MIN_TRUNCATED_BODY_CHARS + TRIMMED_SUFFIX.length) return undefined;
   const keep = allowedChars - TRIMMED_SUFFIX.length;
   let slice = safeSlice(body, keep);
   const lastNl = slice.lastIndexOf('\n');
   if (lastNl >= Math.floor(keep * 0.6)) slice = slice.slice(0, lastNl);
-  slice = slice.trimEnd();
+  slice = balanceTruncatedFences(slice.trimEnd(), keep);
   if (!slice) return undefined;
   return `${slice}${TRIMMED_SUFFIX}`;
 }
 
-/** Condenses a sticky section oldest-first (by atomic units, surrogate-safe), keeping newest tail. */
+/** Condenses a sticky section oldest-first (by atomic units, surrogate-safe, fence-balanced), keeping newest tail. */
 function condenseStickyOldestFirst(body: string, allowedChars: number): string | undefined {
   if (allowedChars <= 0) return undefined;
   if (body.length <= allowedChars) return body;
@@ -409,12 +437,25 @@ function condenseStickyOldestFirst(body: string, allowedChars: number): string |
       kept.reverse();
       return `${CONDENSED_PREFIX}${kept.join('\n')}`;
     }
-    const tailSliceLen = Math.max(1, tailBudget - 1);
-    return `${CONDENSED_PREFIX}…${safeTailSlice(body, tailSliceLen)}`;
+    // Single oversized unit (e.g. a giant fenced code block or long paragraph): take surrogate-safe
+    // tail and re-open/close fences so truncated code blocks can never leak into later sections.
+    let tailSliceLen = Math.max(1, tailBudget - 1);
+    let tail = safeTailSlice(body, tailSliceLen);
+    const startIdx = body.length - tail.length;
+    const priorOpen = trailingOpenFence(body.slice(0, startIdx));
+    if (priorOpen) {
+      const opener = `${priorOpen[0].repeat(priorOpen.length)}\n`;
+      tailSliceLen = Math.max(1, tailBudget - opener.length - 1);
+      tail = safeTailSlice(body, tailSliceLen);
+      const balanced = balanceTruncatedFences(`${opener}…${tail}`, tailBudget);
+      return `${CONDENSED_PREFIX}${balanced}`;
+    }
+    const balanced = balanceTruncatedFences(`…${tail}`, tailBudget);
+    return `${CONDENSED_PREFIX}${balanced}`;
   }
 
   if (allowedChars >= 2) {
-    return `…${safeTailSlice(body, allowedChars - 1)}`;
+    return balanceTruncatedFences(`…${safeTailSlice(body, allowedChars - 1)}`, allowedChars);
   }
   return safeTailSlice(body, allowedChars);
 }
