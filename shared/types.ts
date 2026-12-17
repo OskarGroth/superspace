@@ -2269,3 +2269,67 @@ export interface DesktopConnectedClientInfo {
   capabilities: DesktopBridgeCapabilities;
   transport?: 'unix' | 'remote';
 }
+
+// ---- Structured Second-Opinion Review Findings & Revision-Bound Fix Selected -----------
+
+export const REVIEW_FINDING_PRIORITIES = [0, 1, 2, 3] as const;
+export type ReviewFindingPriority = (typeof REVIEW_FINDING_PRIORITIES)[number];
+
+export const REVIEW_FINDING_CATEGORIES = ['bug', 'test-gap', 'improvement'] as const;
+export type ReviewFindingCategory = (typeof REVIEW_FINDING_CATEGORIES)[number];
+
+export const REVIEW_FINDING_TAGS = [
+  'security',
+  'privacy',
+  'data-loss',
+  'crash',
+  'performance',
+  'accessibility',
+] as const;
+export type ReviewFindingTag = (typeof REVIEW_FINDING_TAGS)[number];
+
+export const REVIEW_FINDING_STATES = ['open', 'sent', 'addressed', 'dismissed'] as const;
+export type ReviewFindingState = (typeof REVIEW_FINDING_STATES)[number];
+
+export interface ReviewFindingAnchor {
+  path: string;
+  startLine: number;
+  endLine: number;
+  lineHash?: string;
+  revisionDigest?: string;
+}
+
+export interface ReviewFindingVote {
+  backend: string;
+  verdict: 'agree' | 'disagree';
+  note?: string;
+}
+
+export interface ReviewFinding {
+  id: string;
+  reviewId: string;
+  sourceSessionId: string;
+  title: string;
+  body: string;
+  priority: ReviewFindingPriority;
+  category?: ReviewFindingCategory;
+  tags: ReviewFindingTag[];
+  confidence: number;
+  anchor?: ReviewFindingAnchor;
+  outdated: boolean;
+  excerpt?: string;
+  suggestion?: string;
+  raisedBy: string[];
+  votes: ReviewFindingVote[];
+  state: ReviewFindingState;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ForwardSelectedFindingsResult {
+  ok: true;
+  targetId: string;
+  findingIds: string[];
+  sentCount: number;
+  stale?: boolean;
+}

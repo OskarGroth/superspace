@@ -753,6 +753,31 @@ const DATA_MIGRATIONS: DataMigration[] = [
       if (!existingRev.has('post_review_diff_digest')) sql.exec('ALTER TABLE review_requests ADD COLUMN post_review_diff_digest TEXT');
     }
   },
+  // 30: Structured P0–P3 review findings with live lineHash anchors, votes, and Fix Selected state.
+  `
+    CREATE TABLE IF NOT EXISTS review_findings (
+      id TEXT PRIMARY KEY,
+      review_id TEXT NOT NULL,
+      source_session_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      priority INTEGER NOT NULL,
+      category TEXT,
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      confidence REAL NOT NULL DEFAULT 0.5,
+      anchor_json TEXT,
+      outdated INTEGER NOT NULL DEFAULT 0,
+      excerpt TEXT,
+      suggestion TEXT,
+      raised_by_json TEXT NOT NULL DEFAULT '[]',
+      votes_json TEXT NOT NULL DEFAULT '[]',
+      state TEXT NOT NULL DEFAULT 'open',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS review_findings_review_id ON review_findings (review_id);
+    CREATE INDEX IF NOT EXISTS review_findings_source_session_id ON review_findings (source_session_id);
+  `,
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

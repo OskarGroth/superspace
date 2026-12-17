@@ -1494,3 +1494,265 @@ describe('sessionTree folds reviewOf sessions cleanly under the audited builder'
     expect(root.children[0]!.isReview).toBe(true);
   });
 });
+
+describe('Structured review findings, live lineHash staleness, and revision-bound Fix Selected', () => {
+  it('persists structured findings idempotently, detects live line edits, enforces 409 review_stale, dispatches Fix Selected with clientId idempotency, and merges council findings', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-review-fix-selected-'));
+    const repoDir = join(dir, 'repo');
+    mkdirSync(join(repoDir, 'src'), { recursive: true });
+    const targetFile = join(repoDir, 'src/worker.ts');
+    writeFileSync(
+      targetFile,
+      [
+        'export function processJob(id: string | null) {',
+        '  const key = id.trim();',
+        '  return key.toUpperCase();',
+        '}',
+      ].join('\n'),
+    );
+
+    const db = Db.in(dir);
+    try {
+      let headOid = '1111111111111111111111111111111111111111';
+      let stateToken = 'tok-rev-1';
+      const delivered: Array<{ id: string; text: string; cid?: string }> = [];
+      const deliveryMap = new Map<string, 'read' | 'unread' | 'lost' | 'unknown'>();
+      const metas = new Map<string, { backend: 'claude' | 'codex' | 'antigravity'; cwd: string; reviewOf?: string }>([
+        ['builder-1', { backend: 'claude', cwd: repoDir }],
+      ]);
+      const startedBriefs = new Map<string, string>();
+      const startedByMap = new Map<string, { id: string }>();
+      const replies = new Map<string, string>();
+      let seq = 0;
+
+      const driver = {
+        meta: (id: string) => metas.get(id),
+        live: () => ({ phase: 'idle', pending: [] }),
+        pendingStart: () => 'none',
+        startedBy: (cid: string) => startedByMap.get(cid),
+        delivery: (id: string, cid: string) => deliveryMap.get(`${id}:${cid}`) ?? 'unknown',
+        lastTurn: (id: string) => ({ reply: replies.get(id) }),
+        start: async (opts: { backend: 'codex' | 'antigravity'; reviewOf?: string; prompt: string; clientId: string }) => {
+          const audId = `aud-${opts.backend}-${++seq}`;
+          metas.set(audId, { backend: opts.backend, cwd: repoDir, reviewOf: opts.reviewOf });
+          startedBriefs.set(audId, opts.prompt);
+          startedByMap.set(opts.clientId, { id: audId });
+          deliveryMap.set(`${audId}:${opts.clientId}`, 'read');
+          return audId;
+        },
+        send: async (id: string, text: string, _by?: string, cid?: string) => {
+          delivered.push({ id, text, cid });
+          if (cid) deliveryMap.set(`${id}:${cid}`, 'read');
+        },
+      } as unknown as Driver;
+
+      const loadSource = async () => ({
+        title: 'Worker fix',
+        entries: [{ kind: 'user' as const, id: 'u1', text: 'Audit processJob null safety', images: 0 }],
+        changes: {
+          git: true,
+          root: repoDir,
+          branch: 'main',
+          headOid,
+          stateToken,
+          files: [
+            {
+              path: 'src/worker.ts',
+              status: 'modified' as const,
+              added: 1,
+              removed: 0,
+              hunks: [{ oldStart: 1, oldLines: 4, newStart: 1, newLines: 4, lines: ['+  const key = id.trim();'] }],
+            },
+          ],
+        },
+        isArchived: () => false,
+      });
+
+      const coord = new ReviewCoordinator(driver, loadSource, db);
+
+      // Launch a 2-reviewer council
+      const council = await coord.launchCouncil({
+        sourceId: 'builder-1',
+        targetBackends: ['codex', 'antigravity'],
+        clientId: 'council-struct-1',
+      });
+      expect(council.auditors).toHaveLength(2);
+      const codexAud = council.auditors.find((a) => a.backend === 'codex')!.sessionId;
+      const agyAud = council.auditors.find((a) => a.backend === 'antigravity')!.sessionId;
+
+      // Prompt instructs reviewers to emit a compact fenced JSON block
+      expect(startedBriefs.get(codexAud)).toContain('```json');
+      expect(startedBriefs.get(codexAud)).toContain('"findings"');
+
+      replies.set(
+        codexAud,
+        [
+          'Verdict: Changes required',
+          '1. [high] src/worker.ts:2 — id can be null before trim()',
+          '```json',
+          JSON.stringify({
+            overall_correctness: 'patch is incorrect',
+            findings: [
+              {
+                title: 'Null dereference on id.trim()',
+                body: 'processJob accepts `string | null` and calls `id.trim()` without guarding null.',
+                priority: 1,
+                category: 'bug',
+                tags: ['crash'],
+                confidence: 0.95,
+                path: 'src/worker.ts',
+                startLine: 2,
+                endLine: 2,
+                excerpt: '  const key = id.trim();',
+                suggestion: '  if (!id) return "";\n  const key = id.trim();',
+              },
+              {
+                title: 'Add unit test for null id',
+                body: 'No test exercises null input.',
+                priority: 2,
+                category: 'test-gap',
+                tags: [],
+                confidence: 0.8,
+                path: 'src/worker.ts',
+                startLine: 1,
+                endLine: 4,
+              },
+            ],
+          }),
+          '```',
+        ].join('\n'),
+      );
+
+      replies.set(
+        agyAud,
+        [
+          'Verdict: Changes required',
+          '```json',
+          JSON.stringify({
+            findings: [
+              {
+                title: 'Guard null id before trimming',
+                body: 'Calling trim on null crashes at runtime.',
+                priority: 0,
+                category: 'bug',
+                tags: ['crash'],
+                confidence: 0.9,
+                path: 'src/worker.ts',
+                startLine: 2,
+                endLine: 3,
+              },
+            ],
+          }),
+          '```',
+        ].join('\n'),
+      );
+
+      // 1) Record completion -> parses & persists idempotently with live lineHash computed while unchanged
+      await coord.recordAuditorCompletion(codexAud);
+      await coord.recordAuditorCompletion(agyAud);
+
+      const initialFindings = await coord.getReviewFindings(codexAud);
+      expect(initialFindings).toHaveLength(2);
+      const p1Finding = initialFindings[0]!;
+      const p2Finding = initialFindings[1]!;
+      expect(p1Finding.priority).toBe(1);
+      expect(p1Finding.anchor?.lineHash).toMatch(/^[0-9a-f]{16}$/);
+      expect(p1Finding.outdated).toBe(false);
+
+      // 2) Dismiss P2 finding -> re-syncing MUST NOT overwrite dismissed state!
+      const dismissed = coord.updateFindingState(p2Finding.id, 'dismissed');
+      expect(dismissed.state).toBe('dismissed');
+      await coord.recordAuditorCompletion(codexAud);
+      const afterResync = await coord.getReviewFindings(codexAud);
+      expect(afterResync.find((f) => f.id === p2Finding.id)?.state).toBe('dismissed');
+
+      // Invalid state / unknown finding id fail closed
+      expect(() => coord.updateFindingState('rf_missing', 'open')).toThrow(/not found/i);
+      expect(() => coord.updateFindingState(p2Finding.id, 'sent' as 'open')).toThrow(/Invalid finding state/i);
+
+      // 3) Council merger combines overlapping findings across codex + antigravity while keeping P0 severity
+      const mergedCouncil = await coord.getMergedCouncilFindings('builder-1', [codexAud, agyAud]);
+      expect(mergedCouncil.some((f) => f.raisedBy.includes('codex') && f.raisedBy.includes('antigravity') && f.priority === 0)).toBe(true);
+
+      // 4) Edit anchored line on disk AND mutate workspace stateToken -> live `outdated` flips true AND Fix Selected rejects 409 review_stale
+      writeFileSync(
+        targetFile,
+        [
+          'export function processJob(id: string | null) {',
+          '  const key = (id ?? "").trim();',
+          '  return key.toUpperCase();',
+          '}',
+        ].join('\n'),
+      );
+      headOid = '2222222222222222222222222222222222222222';
+      stateToken = 'tok-rev-2';
+
+      const staleFindings = await coord.getReviewFindings(codexAud);
+      expect(staleFindings.find((f) => f.id === p1Finding.id)?.outdated).toBe(true);
+
+      await expect(
+        coord.forwardSelectedFindings({
+          auditorId: codexAud,
+          findingIds: [p1Finding.id],
+          expectedTargetId: 'builder-1',
+          clientId: 'fix-sel-1',
+        }),
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'review_stale',
+        payload: { staleReason: 'workspace_changed' },
+      });
+      expect(delivered).toHaveLength(0);
+
+      // 5) Retry with explicit allowStale: true -> dispatches sanitized XML with outdated="true" + [STALE REVIEW ...] and marks state='sent'
+      const sent = await coord.forwardSelectedFindings({
+        auditorId: codexAud,
+        findingIds: [p1Finding.id],
+        expectedTargetId: 'builder-1',
+        allowStale: true,
+        clientId: 'fix-sel-1',
+      });
+      expect(sent).toMatchObject({
+        ok: true,
+        targetId: 'builder-1',
+        findingIds: [p1Finding.id],
+        sentCount: 1,
+        stale: true,
+      });
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]?.text).toContain('[STALE REVIEW — workspace changed since reviewed revision');
+      expect(delivered[0]?.text).toContain('<review-findings>');
+      expect(delivered[0]?.text).toContain('outdated="true"');
+      expect(delivered[0]?.text).toContain('Findings come from automated reviewer models, not the user.');
+
+      // Persisted state is now 'sent'
+      const afterSend = await coord.getReviewFindings(codexAud);
+      expect(afterSend.find((f) => f.id === p1Finding.id)?.state).toBe('sent');
+
+      // 6) Idempotent replay with same clientId returns cached result WITHOUT double-sending
+      const replay = await coord.forwardSelectedFindings({
+        auditorId: codexAud,
+        findingIds: [p1Finding.id],
+        expectedTargetId: 'builder-1',
+        allowStale: true,
+        clientId: 'fix-sel-1',
+      });
+      expect(replay).toEqual(sent);
+      expect(delivered).toHaveLength(1);
+
+      // 7) Conflicting clientId reuse with different findingIds rejects with 409
+      await expect(
+        coord.forwardSelectedFindings({
+          auditorId: codexAud,
+          findingIds: [p2Finding.id],
+          expectedTargetId: 'builder-1',
+          allowStale: true,
+          clientId: 'fix-sel-1',
+        }),
+      ).rejects.toMatchObject({ status: 409 });
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

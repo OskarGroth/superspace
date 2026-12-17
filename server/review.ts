@@ -30,7 +30,15 @@ import {
   type DesktopStoryboardClassification,
   type DesktopStoryboardKind,
   type Entry,
+  type ForwardSelectedFindingsResult,
   type GoalCheckRecord,
+  type ReviewFinding,
+  type ReviewFindingAnchor,
+  type ReviewFindingCategory,
+  type ReviewFindingPriority,
+  type ReviewFindingState,
+  type ReviewFindingTag,
+  type ReviewFindingVote,
 } from '../shared/types.ts';
 import { isHostGeneratedEnvelope } from '../shared/envelope.ts';
 import { attachedFileName } from './attachments.ts';
@@ -40,6 +48,14 @@ import { DriveError, type Driver } from './driver.ts';
 import { scrub } from './handoff.ts';
 import { oplog } from './oplog.ts';
 import { MAIN } from './profiles.ts';
+import {
+  buildFixSelectedMessage,
+  computeAnchorLineHash,
+  mergeCouncilFindings,
+  parseStructuredReviewFindings,
+  refreshFindingOutdatedState,
+  sortReviewFindings,
+} from './reviewFindings.ts';
 import { redactLiveOutputText } from './streamState.ts';
 
 export const MAX_REVIEW_CHARS = 52_000;
@@ -219,6 +235,17 @@ export interface ForwardReviewResult {
   targetId: string;
   replyDigest: string;
   stale?: boolean;
+}
+
+export interface ForwardSelectedFindingsRequest {
+  auditorId: string;
+  findingIds: string[];
+  expectedTargetId: string;
+  allowResume?: boolean;
+  /** Explicit opt-in to dispatch selected findings even if the workspace changed since the review snapshot. */
+  allowStale?: boolean;
+  clientId: string;
+  by?: string;
 }
 
 const SENSITIVE_BASENAME_RE =
@@ -451,6 +478,12 @@ function buildReviewEpilogue(boundary: string): string {
     'Verdict: Approved | Changes required | Can’t tell',
     '1. [high|med|low] path:line — concrete defect, why it matters, and minimal fix. (at most 7 findings)',
     'Unverified: any areas or suspicions you could not verify.',
+    '',
+    'After your short verdict and summary, include a compact fenced ```json block with structured findings:',
+    '```json',
+    '{"overall_correctness":"patch is correct"|"patch is incorrect","findings":[{"title":"<=80 chars imperative","body":"concrete defect & minimal fix","priority":0|1|2|3,"category":"bug"|"test-gap"|"improvement","tags":["security"|"privacy"|"data-loss"|"crash"|"performance"|"accessibility"],"confidence":0.0,"path":"repo-relative/file.ts","startLine":10,"endLine":14,"excerpt":"reviewed lines","suggestion":"optional replacement"}]}',
+    '```',
+    'Priority: 0=P0 (critical), 1=P1 (urgent), 2=P2 (normal), 3=P3 (minor); at most 2 tags per finding; use an empty findings array if Approved.',
   ].join('\n');
 }
 
@@ -860,7 +893,7 @@ interface ReviewRequestRecord {
   clientId: string;
   kind: 'start' | 'forward';
   sig: string;
-  result?: StartReviewResult | ForwardReviewResult;
+  result?: StartReviewResult | ForwardReviewResult | ForwardSelectedFindingsResult;
   brief?: string;
   title?: string;
   auditorSessionId?: string;
@@ -875,6 +908,69 @@ interface ReviewRequestRecord {
   createdAt: number;
 }
 
+interface ReviewFindingRow {
+  id: string;
+  review_id: string;
+  source_session_id: string;
+  title: string;
+  body: string;
+  priority: number;
+  category: string | null;
+  tags_json: string;
+  confidence: number;
+  anchor_json: string | null;
+  outdated: number;
+  excerpt: string | null;
+  suggestion: string | null;
+  raised_by_json: string;
+  votes_json: string;
+  state: string;
+  created_at: number;
+  updated_at: number;
+}
+
+function rowToFinding(row: ReviewFindingRow): ReviewFinding {
+  const tags = safeJsonParse<ReviewFindingTag[]>(row.tags_json, []);
+  const anchor = row.anchor_json ? safeJsonParse<ReviewFindingAnchor | undefined>(row.anchor_json, undefined) : undefined;
+  const raisedBy = safeJsonParse<string[]>(row.raised_by_json, []);
+  const votes = safeJsonParse<ReviewFindingVote[]>(row.votes_json, []);
+  const priority = Math.min(3, Math.max(0, Math.round(row.priority))) as ReviewFindingPriority;
+  const state: ReviewFindingState =
+    row.state === 'sent' || row.state === 'addressed' || row.state === 'dismissed' ? row.state : 'open';
+  const category =
+    row.category === 'bug' || row.category === 'test-gap' || row.category === 'improvement'
+      ? (row.category as ReviewFindingCategory)
+      : undefined;
+  return {
+    id: row.id,
+    reviewId: row.review_id,
+    sourceSessionId: row.source_session_id,
+    title: row.title,
+    body: row.body,
+    priority,
+    ...(category ? { category } : {}),
+    tags,
+    confidence: row.confidence,
+    ...(anchor ? { anchor } : {}),
+    outdated: row.outdated === 1,
+    ...(row.excerpt ? { excerpt: row.excerpt } : {}),
+    ...(row.suggestion ? { suggestion: row.suggestion } : {}),
+    raisedBy,
+    votes,
+    state,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function safeJsonParse<T>(raw: string, fallback: T): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 function deliveryIdOf(clientId: string, attempt: number): string {
   return attempt <= 0 ? clientId : `${clientId}:retry:${attempt}`;
 }
@@ -884,8 +980,10 @@ export class ReviewCoordinator {
   private loadSource: (id: string, turn?: number) => Promise<ReviewSourceContext>;
   private db?: Db;
   private memRecords = new Map<string, ReviewRequestRecord>();
+  private memFindings = new Map<string, ReviewFinding>();
   private startInflight = new Map<string, { sig: string; promise: Promise<StartReviewResult> }>();
   private forwardInflight = new Map<string, { sig: string; promise: Promise<ForwardReviewResult> }>();
+  private fixSelectedInflight = new Map<string, { sig: string; promise: Promise<ForwardSelectedFindingsResult> }>();
 
   constructor(driver: Driver, loadSource: (id: string, turn?: number) => Promise<ReviewSourceContext>, db?: Db) {
     this.driver = driver;
@@ -1072,45 +1170,263 @@ export class ReviewCoordinator {
   }
 
   /**
-   * Records the live workspace revision observed when an auditor session completes its first turn.
-   * Strictly WRITE-ONCE so host restarts or subsequent idle events can NEVER overwrite previously
-   * captured mid-review drift (`post_review_diff_digest` / `post_review_head_oid`).
+   * Records the live workspace revision observed when an auditor session completes its first turn
+   * and idempotently extracts & persists any structured P0–P3 findings from the auditor's reply.
+   * Mid-review drift columns are strictly WRITE-ONCE so host restarts or subsequent idle events
+   * can NEVER overwrite previously captured drift (`post_review_diff_digest` / `post_review_head_oid`).
    */
   async recordAuditorCompletion(auditorId: string): Promise<void> {
     const auditorMeta = this.driver.meta(auditorId);
     if (!auditorMeta?.reviewOf) return;
     const existing = this.getReviewEvidence(auditorId);
-    if (existing?.postReviewDiffDigest !== undefined || existing?.postReviewHeadOid !== undefined) {
-      return;
-    }
-    const ctx = await this.loadSource(auditorMeta.reviewOf).catch(() => undefined);
-    if (!ctx) return;
-    const liveChanges = ctx.workspaceChanges ?? ctx.changes;
-    const postHeadOid = liveChanges?.headOid ?? ctx.headOid;
-    const postDiffDigest = computeChangesDiffDigest(liveChanges) ?? ctx.diffDigest;
-    if (!postHeadOid && !postDiffDigest) return;
-
-    if (this.db) {
-      this.db.sql
-        .prepare(
-          `UPDATE review_requests
-           SET post_review_head_oid = ?, post_review_diff_digest = ?
-           WHERE kind = 'start'
-             AND auditor_session_id = ?
-             AND post_review_diff_digest IS NULL
-             AND post_review_head_oid IS NULL`,
-        )
-        .run(postHeadOid ?? null, postDiffDigest ?? null, auditorId);
-      return;
-    }
-    for (const rec of this.memRecords.values()) {
-      if (rec.kind !== 'start') continue;
-      const sid = rec.auditorSessionId ?? (rec.result && 'id' in rec.result ? rec.result.id : undefined);
-      if (sid === auditorId && rec.postReviewDiffDigest === undefined && rec.postReviewHeadOid === undefined) {
-        rec.postReviewHeadOid = postHeadOid;
-        rec.postReviewDiffDigest = postDiffDigest;
+    let ctx: ReviewSourceContext | undefined;
+    if (existing?.postReviewDiffDigest === undefined && existing?.postReviewHeadOid === undefined) {
+      ctx = await this.loadSource(auditorMeta.reviewOf).catch(() => undefined);
+      if (ctx) {
+        const liveChanges = ctx.workspaceChanges ?? ctx.changes;
+        const postHeadOid = liveChanges?.headOid ?? ctx.headOid;
+        const postDiffDigest = computeChangesDiffDigest(liveChanges) ?? ctx.diffDigest;
+        if (postHeadOid || postDiffDigest) {
+          if (this.db) {
+            this.db.sql
+              .prepare(
+                `UPDATE review_requests
+                 SET post_review_head_oid = ?, post_review_diff_digest = ?
+                 WHERE kind = 'start'
+                   AND auditor_session_id = ?
+                   AND post_review_diff_digest IS NULL
+                   AND post_review_head_oid IS NULL`,
+              )
+              .run(postHeadOid ?? null, postDiffDigest ?? null, auditorId);
+          } else {
+            for (const rec of this.memRecords.values()) {
+              if (rec.kind !== 'start') continue;
+              const sid = rec.auditorSessionId ?? (rec.result && 'id' in rec.result ? rec.result.id : undefined);
+              if (sid === auditorId && rec.postReviewDiffDigest === undefined && rec.postReviewHeadOid === undefined) {
+                rec.postReviewHeadOid = postHeadOid;
+                rec.postReviewDiffDigest = postDiffDigest;
+              }
+            }
+          }
+        }
       }
     }
+    await this.syncReviewFindings(auditorId, ctx);
+  }
+
+  private listPersistedFindingsByReview(reviewId: string): ReviewFinding[] {
+    if (this.db) {
+      const rows = this.db.sql
+        .prepare(
+          `SELECT id, review_id, source_session_id, title, body, priority, category,
+                  tags_json, confidence, anchor_json, outdated, excerpt, suggestion,
+                  raised_by_json, votes_json, state, created_at, updated_at
+           FROM review_findings
+           WHERE review_id = ?`,
+        )
+        .all(reviewId) as unknown as ReviewFindingRow[];
+      return rows.map(rowToFinding);
+    }
+    const out: ReviewFinding[] = [];
+    for (const f of this.memFindings.values()) {
+      if (f.reviewId === reviewId) out.push({ ...f });
+    }
+    return out;
+  }
+
+  private persistNewFindings(findings: ReviewFinding[]): void {
+    if (findings.length === 0) return;
+    if (this.db) {
+      const stmt = this.db.sql.prepare(
+        `INSERT OR IGNORE INTO review_findings (
+           id, review_id, source_session_id, title, body, priority, category,
+           tags_json, confidence, anchor_json, outdated, excerpt, suggestion,
+           raised_by_json, votes_json, state, created_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      this.db.sql.exec('BEGIN IMMEDIATE');
+      try {
+        for (const f of findings) {
+          stmt.run(
+            f.id,
+            f.reviewId,
+            f.sourceSessionId,
+            f.title,
+            f.body,
+            f.priority,
+            f.category ?? null,
+            JSON.stringify(f.tags),
+            f.confidence,
+            f.anchor ? JSON.stringify(f.anchor) : null,
+            f.outdated ? 1 : 0,
+            f.excerpt ?? null,
+            f.suggestion ?? null,
+            JSON.stringify(f.raisedBy),
+            JSON.stringify(f.votes),
+            f.state,
+            f.createdAt,
+            f.updatedAt,
+          );
+        }
+        this.db.sql.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.sql.exec('ROLLBACK');
+        } catch {
+          // Preserve original error.
+        }
+        throw err;
+      }
+      return;
+    }
+    for (const f of findings) {
+      if (!this.memFindings.has(f.id)) {
+        this.memFindings.set(f.id, { ...f });
+      }
+    }
+  }
+
+  /**
+   * Idempotently parses structured findings from an auditor's latest reply and persists any new
+   * findings, computing `anchor.lineHash` against the workspace only when the workspace matches
+   * the reviewed revision (never overwriting existing persisted states, votes, or hashes).
+   */
+  async syncReviewFindings(auditorId: string, preloadedCtx?: ReviewSourceContext): Promise<void> {
+    const auditorMeta = this.driver.meta(auditorId);
+    if (!auditorMeta?.reviewOf) return;
+    const { reply } = this.driver.lastTurn(auditorId);
+    if (!reply || !reply.trim()) return;
+
+    const evidence = this.getReviewEvidence(auditorId);
+    const parsed = parseStructuredReviewFindings(reply, {
+      reviewId: auditorId,
+      sourceSessionId: auditorMeta.reviewOf,
+      backend: auditorMeta.backend ?? 'claude',
+      revisionDigest: evidence?.evidenceDiffDigest,
+    });
+    if (parsed.length === 0) return;
+
+    const existingIds = new Set(this.listPersistedFindingsByReview(auditorId).map((f) => f.id));
+    const missing = parsed.filter((f) => !existingIds.has(f.id));
+    if (missing.length === 0) return;
+
+    const ctx = preloadedCtx ?? (await this.loadSource(auditorMeta.reviewOf).catch(() => undefined));
+    const staleness = ctx ? this.evaluateStaleness(evidence, ctx) : { stale: true, staleReason: 'unverified_revision' as const };
+    const workspaceRoot = this.driver.meta(auditorMeta.reviewOf)?.cwd ?? auditorMeta.cwd;
+
+    const hydrated: ReviewFinding[] = missing.map((f) => {
+      if (!f.anchor) return f;
+      if (!staleness.stale && workspaceRoot) {
+        const lineHash = computeAnchorLineHash(workspaceRoot, f.anchor);
+        return {
+          ...f,
+          anchor: {
+            ...f.anchor,
+            ...(lineHash ? { lineHash } : {}),
+          },
+          outdated: lineHash === undefined,
+        };
+      }
+      if (staleness.staleReason === 'workspace_changed' || staleness.staleReason === 'mid_review_drift') {
+        return { ...f, outdated: true };
+      }
+      return f;
+    });
+
+    this.persistNewFindings(hydrated);
+  }
+
+  /** Returns persisted structured findings for one review, syncing if needed and refreshing `outdated` live. */
+  async getReviewFindings(reviewId: string): Promise<ReviewFinding[]> {
+    await this.syncReviewFindings(reviewId);
+    const persisted = this.listPersistedFindingsByReview(reviewId);
+    if (persisted.length === 0) return [];
+    const auditorMeta = this.driver.meta(reviewId);
+    const sourceId = auditorMeta?.reviewOf ?? persisted[0]?.sourceSessionId;
+    const workspaceRoot = (sourceId ? this.driver.meta(sourceId)?.cwd : undefined) ?? auditorMeta?.cwd;
+    const refreshed = refreshFindingOutdatedState(persisted, workspaceRoot);
+    return sortReviewFindings(refreshed);
+  }
+
+  /**
+   * Loads, refreshes `outdated` live, and deterministically merges findings across 2+ Council reviewers
+   * while preserving every disagreement vote verbatim.
+   */
+  async getMergedCouncilFindings(sourceSessionId: string, reviewIds: string[]): Promise<ReviewFinding[]> {
+    const uniqueReviewIds = Array.from(new Set(reviewIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueReviewIds.length === 0) return [];
+    const workspaceRoot = this.driver.meta(sourceSessionId)?.cwd;
+    const combined: ReviewFinding[] = [];
+    for (const reviewId of uniqueReviewIds) {
+      const auditorMeta = this.driver.meta(reviewId);
+      if (auditorMeta?.reviewOf && auditorMeta.reviewOf !== sourceSessionId) continue;
+      await this.syncReviewFindings(reviewId);
+      const rows = this.listPersistedFindingsByReview(reviewId).filter(
+        (f) => f.sourceSessionId === sourceSessionId,
+      );
+      combined.push(...refreshFindingOutdatedState(rows, workspaceRoot ?? auditorMeta?.cwd));
+    }
+    return mergeCouncilFindings(combined);
+  }
+
+  /** Updates a persisted finding's triage state (`open` | `dismissed` | `addressed`). */
+  updateFindingState(findingId: string, state: 'open' | 'dismissed' | 'addressed'): ReviewFinding {
+    if (state !== 'open' && state !== 'dismissed' && state !== 'addressed') {
+      throw new DriveError(400, `Invalid finding state: ${String(state)}`);
+    }
+    const now = Date.now();
+    if (this.db) {
+      const existing = this.db.sql
+        .prepare(
+          `SELECT id, review_id, source_session_id, title, body, priority, category,
+                  tags_json, confidence, anchor_json, outdated, excerpt, suggestion,
+                  raised_by_json, votes_json, state, created_at, updated_at
+           FROM review_findings
+           WHERE id = ?`,
+        )
+        .get(findingId) as unknown as ReviewFindingRow | undefined;
+      if (!existing) throw new DriveError(404, 'Review finding not found');
+      this.db.sql
+        .prepare('UPDATE review_findings SET state = ?, updated_at = ? WHERE id = ?')
+        .run(state, now, findingId);
+      return rowToFinding({ ...existing, state, updated_at: now });
+    }
+    const existing = this.memFindings.get(findingId);
+    if (!existing) throw new DriveError(404, 'Review finding not found');
+    const updated: ReviewFinding = { ...existing, state, updatedAt: now };
+    this.memFindings.set(findingId, updated);
+    return { ...updated };
+  }
+
+  private markFindingsSentAndDelivered(findingIds: string[], deliveredRecord: ReviewRequestRecord): void {
+    const now = Date.now();
+    if (this.db) {
+      this.db.sql.exec('BEGIN IMMEDIATE');
+      try {
+        const updateFinding = this.db.sql.prepare(
+          'UPDATE review_findings SET state = ?, updated_at = ? WHERE id = ?',
+        );
+        for (const fid of findingIds) {
+          updateFinding.run('sent', now, fid);
+        }
+        this.saveRecord(deliveredRecord);
+        this.db.sql.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.sql.exec('ROLLBACK');
+        } catch {
+          // Preserve original error.
+        }
+        throw err;
+      }
+      return;
+    }
+    for (const fid of findingIds) {
+      const cur = this.memFindings.get(fid);
+      if (cur) this.memFindings.set(fid, { ...cur, state: 'sent', updatedAt: now });
+    }
+    this.saveRecord(deliveredRecord);
   }
 
   /**
@@ -1387,7 +1703,7 @@ export class ReviewCoordinator {
       throw new DriveError(409, 'That request id was already used for something else');
     }
 
-    if (this.forwardInflight.has(req.clientId)) {
+    if (this.forwardInflight.has(req.clientId) || this.fixSelectedInflight.has(req.clientId)) {
       throw new DriveError(409, 'That request id was already used for something else');
     }
 
@@ -1629,7 +1945,11 @@ export class ReviewCoordinator {
 
     const sig = JSON.stringify([req.auditorId, req.expectedTargetId, req.expectedReplyDigest]);
 
-    if (this.startInflight.has(req.clientId) || this.driver.startedBy(req.clientId)) {
+    if (
+      this.startInflight.has(req.clientId) ||
+      this.fixSelectedInflight.has(req.clientId) ||
+      this.driver.startedBy(req.clientId)
+    ) {
       throw new DriveError(409, 'That request id was already used for something else');
     }
 
@@ -1808,6 +2128,228 @@ export class ReviewCoordinator {
       auditor: req.auditorId,
       target: targetId,
       replyDigest: actualDigest,
+      resumed: targetExited,
+      ...(staleness.stale ? { stale: true, allowStale: true } : {}),
+      ...(deliveryAttempt > 0 ? { retryAttempt: deliveryAttempt } : {}),
+      by: req.by,
+    });
+    return result;
+  }
+
+  /**
+   * Revision-bound, prompt-injection-hardened `Fix Selected` dispatch.
+   * Enforces the exact same fail-closed staleness gate, target session state checks, and `clientId`
+   * idempotency as `forwardReview`, then atomically marks all dispatched findings `state = 'sent'`.
+   */
+  async forwardSelectedFindings(req: ForwardSelectedFindingsRequest): Promise<ForwardSelectedFindingsResult> {
+    if (!req.clientId) throw new DriveError(400, 'Invalid client id');
+    if (!req.expectedTargetId) throw new DriveError(400, 'Missing target session');
+    if (!Array.isArray(req.findingIds)) throw new DriveError(400, 'Select at least one finding to fix');
+
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of req.findingIds) {
+      if (typeof rawId !== 'string') continue;
+      const trimmed = rawId.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      uniqueIds.push(trimmed);
+      if (uniqueIds.length > 50) break;
+    }
+    if (uniqueIds.length === 0) {
+      throw new DriveError(400, 'Select at least one finding to fix');
+    }
+
+    const canonicalIds = [...uniqueIds].sort();
+    const sig = JSON.stringify(['fix-selected', req.auditorId, req.expectedTargetId, canonicalIds]);
+
+    if (
+      this.startInflight.has(req.clientId) ||
+      this.forwardInflight.has(req.clientId) ||
+      this.driver.startedBy(req.clientId)
+    ) {
+      throw new DriveError(409, 'That request id was already used for something else');
+    }
+
+    const inflight = this.fixSelectedInflight.get(req.clientId);
+    if (inflight) {
+      if (inflight.sig !== sig) {
+        throw new DriveError(409, 'That request id was already used for a different fix-selected request');
+      }
+      return inflight.promise;
+    }
+
+    let nextAttempt = 0;
+    let savedRecord: ReviewRequestRecord | undefined;
+    const saved = this.loadRecord(req.clientId);
+    if (saved) {
+      if (saved.kind !== 'forward' || saved.sig !== sig) {
+        throw new DriveError(409, 'That request id was already used for a different fix-selected request');
+      }
+      const savedResult = saved.result as ForwardSelectedFindingsResult | undefined;
+      const curDeliveryId = deliveryIdOf(req.clientId, saved.deliveryAttempt);
+      const deliveryState = savedResult ? this.driver.delivery(savedResult.targetId, curDeliveryId) : 'unknown';
+
+      if (saved.delivered && savedResult && deliveryState !== 'lost') {
+        return savedResult;
+      }
+      if (!saved.delivered && savedResult && (deliveryState === 'read' || deliveryState === 'unread')) {
+        this.markFindingsSentAndDelivered(savedResult.findingIds, { ...saved, delivered: true });
+        return savedResult;
+      }
+      nextAttempt = deliveryState === 'lost' ? saved.deliveryAttempt + 1 : saved.deliveryAttempt;
+      savedRecord = saved;
+    }
+
+    const promise = this.runForwardSelectedFindings(req, uniqueIds, sig, nextAttempt, savedRecord).finally(() =>
+      this.fixSelectedInflight.delete(req.clientId),
+    );
+    this.fixSelectedInflight.set(req.clientId, { sig, promise });
+    return promise;
+  }
+
+  private async runForwardSelectedFindings(
+    req: ForwardSelectedFindingsRequest,
+    selectedIds: string[],
+    sig: string,
+    deliveryAttempt: number,
+    persisted?: ReviewRequestRecord,
+  ): Promise<ForwardSelectedFindingsResult> {
+    const auditorMeta = this.driver.meta(req.auditorId);
+    if (!auditorMeta) throw new DriveError(404, 'Review session not found');
+    if (!auditorMeta.reviewOf) throw new DriveError(400, 'This session is not a second-opinion review');
+    if (auditorMeta.reviewOf !== req.expectedTargetId) {
+      throw new DriveError(409, 'Destination session does not match the audited session');
+    }
+
+    const auditorLive = this.driver.live(req.auditorId);
+    if (auditorLive && (auditorLive.phase === 'working' || auditorLive.phase === 'starting')) {
+      throw new DriveError(409, 'Wait for the second opinion to finish before forwarding findings');
+    }
+
+    const targetId = auditorMeta.reviewOf;
+    const targetMeta = this.driver.meta(targetId);
+    if (!targetMeta) throw new DriveError(404, 'The original session no longer exists');
+
+    const ctx = await this.loadSource(targetId);
+    if (ctx.isArchived(targetId)) {
+      throw new DriveError(409, 'The original session is archived — unarchive it before forwarding findings');
+    }
+
+    const targetLive = this.driver.live(targetId);
+    if (targetLive && (targetLive.phase === 'working' || targetLive.phase === 'starting')) {
+      throw new DriveError(409, 'Wait for the original session to finish its current turn first');
+    }
+    if (targetLive && targetLive.pending.length > 0) {
+      throw new DriveError(409, 'Answer open prompts in the original session before forwarding findings');
+    }
+    const targetExited = !targetLive || targetLive.phase === 'exited';
+    if (targetExited && !req.allowResume) {
+      throw new DriveError(409, 'The original session has ended — confirm "Resume & send" to wake it with these findings');
+    }
+
+    // Exact same fail-closed staleness gate as `forwardReview`.
+    const evidence = this.getReviewEvidence(req.auditorId);
+    const staleness = this.evaluateStaleness(evidence, ctx);
+    if (staleness.stale && !req.allowStale) {
+      const msg =
+        staleness.staleReason === 'unverified_revision'
+          ? 'Could not verify that the workspace matches the reviewed revision — re-run the review or pass allowStale: true to forward anyway.'
+          : staleness.staleReason === 'mid_review_drift'
+            ? 'Workspace changed while this review was running — re-run the review or explicitly allow forwarding stale findings.'
+            : 'Workspace changed since this review was captured — re-run the review or explicitly allow forwarding stale findings.';
+      throw new DriveError(409, msg, {
+        code: 'review_stale',
+        payload: {
+          code: 'review_stale',
+          ...(staleness.staleReason ? { staleReason: staleness.staleReason } : {}),
+          ...(staleness.reviewedHeadOid ? { reviewedHeadOid: staleness.reviewedHeadOid } : {}),
+          ...(staleness.currentHeadOid ? { currentHeadOid: staleness.currentHeadOid } : {}),
+          ...(staleness.reviewedDiffDigest ? { reviewedDiffDigest: staleness.reviewedDiffDigest } : {}),
+          ...(staleness.currentDiffDigest ? { currentDiffDigest: staleness.currentDiffDigest } : {}),
+          ...(staleness.postReviewHeadOid ? { postReviewHeadOid: staleness.postReviewHeadOid } : {}),
+          ...(staleness.postReviewDiffDigest ? { postReviewDiffDigest: staleness.postReviewDiffDigest } : {}),
+        },
+      });
+    }
+
+    const allFindings = await this.getReviewFindings(req.auditorId);
+    const byId = new Map(allFindings.map((f) => [f.id, f]));
+    const selected: ReviewFinding[] = [];
+    for (const fid of selectedIds) {
+      const found = byId.get(fid);
+      if (!found || found.sourceSessionId !== targetId) {
+        throw new DriveError(404, `Review finding not found: ${fid}`);
+      }
+      selected.push(found);
+    }
+
+    const persistedHasStaleBanner = Boolean(
+      persisted?.brief &&
+        (persisted.brief.startsWith('[STALE REVIEW') || persisted.brief.startsWith('[UNVERIFIED REVISION')),
+    );
+    const wrapped =
+      persisted?.brief && (!staleness.stale || persistedHasStaleBanner)
+        ? persisted.brief
+        : buildFixSelectedMessage({
+            auditorBackend: auditorMeta.backend ?? 'claude',
+            findings: selected,
+            ...(staleness.stale
+              ? {
+                  staleContext: {
+                    staleReason: staleness.staleReason,
+                    reviewedHeadOid: staleness.reviewedHeadOid,
+                    currentHeadOid: staleness.currentHeadOid,
+                    reviewedDiffDigest: staleness.reviewedDiffDigest,
+                    currentDiffDigest: staleness.currentDiffDigest,
+                  },
+                }
+              : {}),
+          });
+
+    const deliveryId = deliveryIdOf(req.clientId, deliveryAttempt);
+    const result: ForwardSelectedFindingsResult = {
+      ok: true,
+      targetId,
+      findingIds: selected.map((f) => f.id),
+      sentCount: selected.length,
+      ...(staleness.stale ? { stale: true } : {}),
+    };
+    const pendingRecord: ReviewRequestRecord = {
+      clientId: req.clientId,
+      kind: 'forward',
+      sig,
+      result,
+      brief: wrapped,
+      deliveryAttempt,
+      delivered: false,
+      createdAt: persisted?.createdAt ?? Date.now(),
+    };
+    this.saveRecord(pendingRecord);
+
+    try {
+      await this.driver.send(targetId, wrapped, req.by, deliveryId, [], {
+        idleOnly: true,
+        allowResume: Boolean(req.allowResume),
+      });
+    } catch (err) {
+      const st = this.driver.delivery(targetId, deliveryId);
+      if (st === 'unknown') {
+        if (persisted) {
+          this.saveRecord({ ...persisted, delivered: false });
+        } else {
+          this.deleteRecord(req.clientId);
+        }
+      }
+      throw err;
+    }
+
+    this.markFindingsSentAndDelivered(result.findingIds, { ...pendingRecord, delivered: true });
+    oplog('review-findings-forwarded', {
+      auditor: req.auditorId,
+      target: targetId,
+      findingIds: result.findingIds.join(','),
+      sentCount: result.sentCount,
       resumed: targetExited,
       ...(staleness.stale ? { stale: true, allowStale: true } : {}),
       ...(deliveryAttempt > 0 ? { retryAttempt: deliveryAttempt } : {}),
