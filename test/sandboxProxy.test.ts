@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, it } from 'vitest';
 import {
   buildProxyEnv,
@@ -12,6 +14,7 @@ import {
   classifyBlockedIp,
   matchesDomainList,
   SandboxProxy,
+  type BlockedConnectionEvent,
   type DnsAddress,
   type HeldDomainRequest,
   type PolicyScopeUpdate,
@@ -27,7 +30,9 @@ import {
   ORPHAN_PROOF_LOG_WRAPPER_SH,
   parseSeatbeltViolationLine,
   SEATBELT_LOG_PREDICATE,
+  SeatbeltMonitor,
   SeatbeltViolationDeduplicator,
+  type SeatbeltViolation,
 } from '../server/seatbeltMonitor.ts';
 
 async function startLocalEchoServer(): Promise<{ server: net.Server; port: number }> {
@@ -782,13 +787,241 @@ describe('SandboxProxy single-port HTTP CONNECT, plain HTTP, SOCKS5, SSRF, and h
       child.stdin.write('SSH-2.0-test');
     });
     assert.equal(tunneled, 'ECHO:SSH-2.0-test');
+
+    // IPv6 host literal (2001:db8::1, port 22) is bracketed as CONNECT [2001:db8::1]:22
+    const blockedEvents: BlockedConnectionEvent[] = [];
+    const ipv6Proxy = new SandboxProxy({
+      onBlocked: (ev) => blockedEvents.push(ev),
+    });
+    const ipv6Addr = await ipv6Proxy.start();
+    cleanups.push(() => ipv6Proxy.close());
+    ipv6Proxy.registerSession({
+      sessionId: 'ssh-v6',
+      token: 'tok-v6',
+      allowedDomains: [],
+      holdMode: 'deny',
+    });
+    const v6Env = buildProxyEnv(ipv6Addr, { sessionId: 'ssh-v6', token: 'tok-v6' });
+    const v6Match = v6Env.GIT_SSH_COMMAND?.match(/ProxyCommand='(.*)'$/);
+    assert.ok(v6Match);
+    const v6Cmd = v6Match[1]!.replace(/'\\''/g, `'`).replace('%h', '2001:db8::1').replace('%p', '22');
+    const v6Code = await new Promise<number>((resolve) => {
+      const child = spawn('/bin/sh', ['-c', v6Cmd], {
+        env: { ...process.env, ...v6Env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      child.once('exit', (code) => resolve(code ?? 1));
+    });
+    assert.notEqual(v6Code, 0);
+    const v6Blocked = blockedEvents.find((e) => e.sessionId === 'ssh-v6');
+    assert.ok(v6Blocked, 'expected proxy to parse bracketed IPv6 CONNECT authority cleanly');
+    assert.equal(v6Blocked.host, '2001:db8::1');
+    assert.equal(v6Blocked.port, 22);
+    assert.equal(v6Blocked.code, 'blocked-by-allowlist');
+  });
+
+  it('resolves immediately when onHeldRequest calls resolveHeldRequest synchronously (allow_once and deny)', async () => {
+    const echo = await startLocalEchoServer();
+    cleanups.push(() => new Promise((r) => echo.server.close(() => r())));
+
+    let nextDecision: 'allow_once' | 'deny' = 'deny';
+    let proxy!: SandboxProxy;
+    proxy = new SandboxProxy({
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      onHeldRequest: (req) => {
+        // Synchronous decision right inside the callback MUST NOT stall!
+        proxy.resolveHeldRequest(req.id, nextDecision);
+      },
+    });
+    const addr = await proxy.start();
+    cleanups.push(() => proxy.close());
+
+    proxy.registerSession({
+      sessionId: 'sync-hold',
+      token: 'tok',
+      allowedDomains: [],
+      holdMode: 'hold',
+      allowPrivateAddresses: true,
+      holdTimeoutMs: 10_000,
+    });
+
+    const auth = basicAuthHeader('sync-hold', 'tok');
+
+    nextDecision = 'deny';
+    const denyStart = Date.now();
+    const denied = await sendHttpConnect(addr.port, `sync-deny.test:${echo.port}`, auth);
+    assert.ok(Date.now() - denyStart < 1_000, 'synchronous deny should resolve immediately without stalling');
+    assert.ok(denied.statusLine.startsWith('HTTP/1.1 403'));
+    assert.equal(denied.headers['x-proxy-error'], 'blocked-by-allowlist');
+    denied.socket.destroy();
+
+    nextDecision = 'allow_once';
+    const allowStart = Date.now();
+    const allowed = await sendHttpConnect(addr.port, `sync-allow.test:${echo.port}`, auth, Buffer.from('fast'));
+    assert.ok(Date.now() - allowStart < 1_000, 'synchronous allow_once should resolve immediately without stalling');
+    assert.ok(allowed.statusLine.startsWith('HTTP/1.1 200'));
+    const echoed = await readExactFromSocket(allowed.socket, 'ECHO:fast'.length, allowed.rest);
+    assert.equal(echoed.data.toString('utf8'), 'ECHO:fast');
+    allowed.socket.destroy();
+  });
+
+  it('destroys downstream client promptly when upstream HTTP response is truncated mid-body', async () => {
+    const truncServer = net.createServer((sock) => {
+      sock.once('data', () => {
+        sock.write('HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nhello');
+        setTimeout(() => sock.destroy(), 20);
+      });
+    });
+    await new Promise<void>((resolve) => truncServer.listen(0, '127.0.0.1', resolve));
+    const truncPort = (truncServer.address() as net.AddressInfo).port;
+    cleanups.push(() => new Promise((r) => truncServer.close(() => r())));
+
+    const proxy = new SandboxProxy({
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    });
+    const addr = await proxy.start();
+    cleanups.push(() => proxy.close());
+
+    proxy.registerSession({
+      sessionId: 'trunc-sess',
+      token: 'tok',
+      allowedDomains: ['trunc.test'],
+      allowPrivateAddresses: true,
+      holdMode: 'deny',
+    });
+
+    const outcome = await new Promise<{ abortedOrErrored: boolean; received: string; elapsedMs: number }>((resolve) => {
+      const started = Date.now();
+      let received = '';
+      let settled = false;
+      const done = (abortedOrErrored: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve({ abortedOrErrored, received, elapsedMs: Date.now() - started });
+      };
+
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: addr.port,
+          method: 'GET',
+          path: `http://trunc.test:${truncPort}/partial`,
+          headers: { 'Proxy-Authorization': basicAuthHeader('trunc-sess', 'tok') },
+        },
+        (res) => {
+          res.setEncoding('utf8');
+          res.on('data', (c) => {
+            received += c;
+          });
+          res.on('aborted', () => done(true));
+          res.on('error', () => done(true));
+          res.on('close', () => done(!res.complete));
+          res.on('end', () => done(false));
+        },
+      );
+      req.on('error', () => done(true));
+      req.end();
+    });
+
+    assert.equal(outcome.abortedOrErrored, true, 'truncated upstream response must abort/error downstream rather than hanging or completing cleanly');
+    assert.equal(outcome.received, 'hello');
+    assert.ok(outcome.elapsedMs < 2_000);
+  });
+
+  it('keeps close listener count bounded across 15 sequential HTTP keep-alive requests on one socket', async () => {
+    const httpTarget = await startLocalHttpServer();
+    cleanups.push(() => new Promise((r) => httpTarget.server.close(() => r())));
+
+    const proxy = new SandboxProxy({
+      lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    });
+    const addr = await proxy.start();
+    cleanups.push(() => proxy.close());
+
+    proxy.registerSession({
+      sessionId: 'ka-sess',
+      token: 'tok',
+      allowedDomains: ['keepalive.test'],
+      allowPrivateAddresses: true,
+      holdMode: 'deny',
+    });
+
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    cleanups.push(async () => agent.destroy());
+
+    const auth = basicAuthHeader('ka-sess', 'tok');
+    const serverSockets = (proxy as unknown as { allSockets: Set<net.Socket> }).allSockets;
+    let baselineListeners = -1;
+    let maxListenersSeen = 0;
+
+    for (let i = 0; i < 15; i++) {
+      const body = await new Promise<string>((resolve, reject) => {
+        const req = http.request(
+          {
+            agent,
+            host: '127.0.0.1',
+            port: addr.port,
+            method: 'GET',
+            path: `http://keepalive.test:${httpTarget.port}/req-${i}`,
+            headers: {
+              'Proxy-Authorization': auth,
+              Connection: 'keep-alive',
+            },
+          },
+          (res) => {
+            let data = '';
+            res.setEncoding('utf8');
+            res.on('data', (c) => {
+              data += c;
+            });
+            res.on('end', () => resolve(data));
+          },
+        );
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(JSON.parse(body).url, `/req-${i}`);
+
+      const tracked = [...serverSockets];
+      assert.equal(tracked.length, 1, 'all 15 requests should reuse the single keep-alive client socket');
+      const count = tracked[0]!.listenerCount('close');
+      if (baselineListeners < 0) baselineListeners = count;
+      if (count > maxListenersSeen) maxListenersSeen = count;
+    }
+
+    assert.ok(baselineListeners >= 0);
+    assert.equal(maxListenersSeen, baselineListeners, 'close listener count must not grow across sequential keep-alive requests');
+    assert.ok(maxListenersSeen <= 4, `expected bounded close listeners (got ${maxListenersSeen})`);
   });
 });
 
 describe('sandboxPolicy pure profile generation & truthful cross-harness capability matrix', () => {
-  it('generates strict deny-default SBPL with sanitized tag, trustd, move-blocking, and loopback proxy lock', () => {
+  it('generates strict deny-default SBPL with lossless UUID/hyphen tags, trustd, move-blocking, and loopback proxy lock', () => {
     const tag = formatSeatbeltTag('sess-1/2', 'cmd:9!');
-    assert.equal(tag, 'SUPERSPACE_SBX_sess12_cmd9_SUPERSPACE_SBX');
+    assert.equal(tag, 'SUPERSPACE_SBX_sess-12_cmd9_SUPERSPACE_SBX');
+
+    // Lossless UUID round-trip and zero collision between `sess-1` and `sess1`
+    const uuid = 'a1b2c3d4-e5f6-4789-abcd-0123456789ef';
+    const uuidTag = formatSeatbeltTag(uuid, 'cmd-01');
+    assert.equal(uuidTag, `SUPERSPACE_SBX_${uuid}_cmd-01_SUPERSPACE_SBX`);
+    const parsedUuid = parseSeatbeltViolationLine(
+      JSON.stringify({ eventMessage: `Sandbox: sh(7) deny(1) file-write-create /tmp/x ${uuidTag}` }),
+    );
+    assert.ok(parsedUuid);
+    assert.equal(parsedUuid.sessionId, uuid);
+    assert.equal(parsedUuid.cmdId, 'cmd-01');
+
+    const tagHyphen = formatSeatbeltTag('sess-1', 'c-1');
+    const tagPlain = formatSeatbeltTag('sess1', 'c1');
+    assert.notEqual(tagHyphen, tagPlain);
+    assert.equal(
+      parseSeatbeltViolationLine(JSON.stringify({ eventMessage: `Sandbox: sh(1) deny(1) file-write-data /x ${tagHyphen}` }))?.sessionId,
+      'sess-1',
+    );
+    assert.equal(
+      parseSeatbeltViolationLine(JSON.stringify({ eventMessage: `Sandbox: sh(1) deny(1) file-write-data /x ${tagPlain}` }))?.sessionId,
+      'sess1',
+    );
 
     const profile = buildStrictSeatbeltProfile({
       sessionId: 'sess-1',
@@ -815,21 +1048,30 @@ describe('sandboxPolicy pure profile generation & truthful cross-harness capabil
     const ids = matrix.map((m) => m.harness).sort();
     assert.deepEqual(ids, ['acp', 'claude', 'codex', 'goal_check']);
 
+    for (const entry of matrix) {
+      assert.equal(entry.currentlyEnforcedStrictSeatbelt, false);
+      assert.equal(entry.currentlyWiredToEgressProxy, false);
+    }
+
     const codex = matrix.find((m) => m.harness === 'codex')!;
     assert.equal(codex.filesystemConfinement, 'cli_native_seatbelt');
     assert.equal(codex.nestedSeatbeltRisk, 'high_exit_71');
     assert.ok(codex.nestedSeatbeltNote.includes('71'));
-    assert.equal(codex.currentlyEnforcedStrictSeatbelt, false);
 
     const goalCheck = matrix.find((m) => m.harness === 'goal_check')!;
     assert.equal(goalCheck.filesystemConfinement, 'strict_seatbelt_ready');
     assert.equal(goalCheck.networkEgressConfinement, 'proxy_enforced_ready');
     assert.equal(goalCheck.nestedSeatbeltRisk, 'none');
     assert.deepEqual(goalCheck.providerApiExclusions, []);
+    assert.ok(goalCheck.approvalSummary.includes('not yet wired'));
 
     const claude = matrix.find((m) => m.harness === 'claude')!;
     assert.equal(claude.nestedSeatbeltRisk, 'high_exit_71');
     assert.ok(claude.providerApiExclusions.includes('api.anthropic.com'));
+    assert.ok(claude.approvalSummary.includes('auto-resolve'));
+
+    const acp = matrix.find((m) => m.harness === 'acp')!;
+    assert.ok(acp.approvalSummary.includes('auto-resolve'));
   });
 });
 
@@ -843,11 +1085,15 @@ describe.runIf(process.platform === 'darwin')('Real macOS sandbox-exec kernel en
     }
   });
 
-  it('kernel-blocks direct unproxied egress, holds & unblocks proxied unlisted domain, and blocks .git/hooks writes', async () => {
+  it('kernel-blocks direct unproxied egress, holds & unblocks proxied unlisted domain, and blocks .git/hooks writes', async (ctx) => {
     const probe = await probeMacOsSeatbelt();
     if (!probe.supported) {
-      // If the test runner itself is already inside an outer Seatbelt sandbox (exit 71), skip gracefully.
-      return;
+      if (probe.nestedConflict) {
+        ctx.skip();
+      }
+      assert.fail(
+        `macOS sandbox-exec probe failed unexpectedly (exitCode=${String(probe.exitCode)}): ${probe.error ?? 'unknown error'}`,
+      );
     }
 
     const wsDir = mkdtempSync(join(tmpdir(), 'superspace-sbx-test-'));
@@ -1074,5 +1320,71 @@ describe('seatbeltMonitor NDJSON parser, noise filter, deduplication, and orphan
     child.stdin.end();
     await exitPromise;
     assert.ok(Date.now() - started < 2_000, 'wrapper should terminate child promptly on stdin EOF');
+  });
+
+  it('preserves ownership of replacement child when stop() is immediately followed by start()', async () => {
+    interface FakeChild extends EventEmitter {
+      stdin: PassThrough;
+      stdout: PassThrough;
+      kill: (signal?: NodeJS.Signals | number) => boolean;
+      killedWith: Array<NodeJS.Signals | number | undefined>;
+    }
+    const created: FakeChild[] = [];
+    const makeFakeChild = (): FakeChild => {
+      const ee = new EventEmitter() as FakeChild;
+      ee.stdin = new PassThrough();
+      ee.stdout = new PassThrough();
+      ee.killedWith = [];
+      ee.kill = (sig) => {
+        ee.killedWith.push(sig);
+        return true;
+      };
+      created.push(ee);
+      return ee;
+    };
+
+    const violations: SeatbeltViolation[] = [];
+    const monitor = new SeatbeltMonitor({
+      onViolation: (v) => violations.push(v),
+      spawnFn: () => makeFakeChild() as unknown as ChildProcess,
+      startupHealthCheckMs: 10,
+    });
+
+    const firstStart = await monitor.start();
+    assert.equal(firstStart.started, true);
+    assert.equal(created.length, 1);
+    const child1 = created[0]!;
+
+    // Initiate stop() WITHOUT awaiting child1's delayed exit, then immediately start() a replacement child!
+    const stopPromise = monitor.stop();
+    const secondStart = await monitor.start();
+    assert.equal(secondStart.started, true);
+    assert.equal(created.length, 2);
+    const child2 = created[1]!;
+
+    // Now the old child1 emits stale output, an error, and finally exits.
+    child1.stdout.write(
+      JSON.stringify({ eventMessage: 'Sandbox: sh(1) deny(1) file-write-data /stale SUPERSPACE_SBX_old-sess_SUPERSPACE_SBX' }) + '\n',
+    );
+    child1.emit('error', new Error('stale child1 error'));
+    child1.emit('exit', 0, 'SIGTERM');
+    await stopPromise;
+
+    // Replacement child2 MUST still be owned and running, and emit violations cleanly!
+    assert.equal(monitor.isRunning(), true);
+    assert.equal(violations.length, 0);
+
+    child2.stdout.write(
+      JSON.stringify({ eventMessage: 'Sandbox: curl(9) deny(1) network-outbound 1.1.1.1:443 SUPERSPACE_SBX_new-sess_cmd-2_SUPERSPACE_SBX' }) + '\n',
+    );
+    assert.equal(violations.length, 1);
+    assert.equal(violations[0]!.sessionId, 'new-sess');
+    assert.equal(violations[0]!.cmdId, 'cmd-2');
+
+    // Clean shutdown of child2
+    const finalStop = monitor.stop();
+    child2.emit('exit', 0, 'SIGTERM');
+    await finalStop;
+    assert.equal(monitor.isRunning(), false);
   });
 });

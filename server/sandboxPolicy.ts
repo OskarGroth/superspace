@@ -75,10 +75,14 @@ export interface StrictSeatbeltOptions {
   workspaceRoot?: string;
 }
 
-/** Sanitizes an identifier to strict alphanumeric (`[A-Za-z0-9]`) so `_` stays an unambiguous field delimiter. */
+/**
+ * Sanitizes an identifier to `[A-Za-z0-9-]` (preserving hyphens so UUID session IDs
+ * round-trip losslessly and `sess-1` never collides with `sess1`) while keeping `_`
+ * reserved as the unambiguous Seatbelt tag field delimiter.
+ */
 export function sanitizeSeatbeltTagSegment(raw: string, fallback = '0'): string {
-  const cleaned = raw.replace(/[^A-Za-z0-9]/g, '').slice(0, 48);
-  return cleaned || fallback;
+  const cleaned = raw.replace(/[^A-Za-z0-9-]/g, '').slice(0, 64);
+  return cleaned && /[A-Za-z0-9]/.test(cleaned) ? cleaned : fallback;
 }
 
 /**
@@ -328,11 +332,12 @@ export interface HarnessSandboxCapability {
   approvalSummary: string;
   providerApiExclusions: readonly string[];
   currentlyEnforcedStrictSeatbelt: boolean;
+  currentlyWiredToEgressProxy: boolean;
 }
 
 /**
- * Truthful, code-grounded capability matrix describing current vs. ready sandbox guarantees
- * across all Superspace execution harnesses without overclaiming unverified enforcement.
+ * Truthful, code-grounded capability matrix describing currently wired behavior vs.
+ * planned Wave 2B enforcement across all Superspace execution harnesses without overclaiming.
  */
 export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapability[] {
   return [
@@ -342,16 +347,18 @@ export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapa
       runnerModule: 'server/goals.ts',
       filesystemConfinement: 'strict_seatbelt_ready',
       filesystemSummary:
-        'Currently wrapped in acpSeatbeltProfile (allow-default + guarded denies); ready for immediate upgrade to buildStrictSeatbeltProfile write confinement with zero CLI friction.',
+        'Currently wired: wrapped in acpSeatbeltProfile (allow-default + guarded denies). Planned (Wave 2B): upgrade to buildStrictSeatbeltProfile write confinement with zero CLI friction.',
       networkEgressConfinement: 'proxy_enforced_ready',
       networkSummary:
-        'Pure host-owned shell commands require no provider API endpoints and are 100% compatible with strict kernel network-deny + loopback SandboxProxy.',
+        'Currently wired: no egress proxy enforced yet (host network). Planned (Wave 2B): pure host-owned shell commands require no provider API endpoints and are ready for strict kernel network-deny + loopback SandboxProxy.',
       nestedSeatbeltRisk: 'none',
       nestedSeatbeltNote: 'No inner CLI sandbox-exec; zero risk of macOS nested-Seatbelt exit code 71.',
       approvalOwnership: 'host_explicit',
-      approvalSummary: 'Only human-authored verification commands run; held-domain proxy requests route directly to host Decide cards.',
+      approvalSummary:
+        'Currently wired: only human-authored verification commands execute (not yet wired to SandboxProxy held-domain approval). Planned (Wave 2B): held-domain proxy requests will route directly to host Decide cards.',
       providerApiExclusions: [],
       currentlyEnforcedStrictSeatbelt: false,
+      currentlyWiredToEgressProxy: false,
     },
     {
       harness: 'acp',
@@ -359,17 +366,19 @@ export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapa
       runnerModule: 'server/acpAgent.ts',
       filesystemConfinement: 'outer_seatbelt_guarded',
       filesystemSummary:
-        'Currently wrapped in outer acpSeatbeltProfile (denying Superspace state/socket dirs and guarded files) alongside agy --sandbox and isGuardedPermission defense-in-depth.',
+        'Currently wired: wrapped in outer acpSeatbeltProfile (denying Superspace state/socket dirs and guarded files) alongside agy --sandbox and isGuardedPermission defense-in-depth.',
       networkEgressConfinement: 'prototype_required',
       networkSummary:
-        'Not yet network-locked by default; enforcing outer (deny network*) + SandboxProxy requires empirically verifying exact Google/Antigravity OAuth & API endpoints and confirming agy --sandbox does not nest sandbox-exec.',
+        'Currently wired: no egress proxy enforced. Planned prototype: enforcing outer (deny network*) + SandboxProxy requires empirically verifying exact Google/Antigravity OAuth & API endpoints and confirming agy --sandbox does not nest sandbox-exec.',
       nestedSeatbeltRisk: 'verify_inner_sandbox',
       nestedSeatbeltNote:
         'macOS refuses nested sandbox-exec with exit code 71. Existing outer acpSeatbeltProfile runs cleanly around agy --sandbox, but strict (deny default) + network lock requires live end-to-end verification before enabling by default.',
       approvalOwnership: 'host_bridged',
-      approvalSummary: 'session/request_permission RPCs are classified via AcpToolTracker and routed to Superspace human approval.',
+      approvalSummary:
+        'Currently wired: session/request_permission RPCs are classified via AcpToolTracker/classifyAcpPermission; safe host tool tiers (and explicit super-mode one-time allow_once executable calls, excluding guarded paths and questions) auto-resolve while escalating, external, or guarded calls wait for human approval.',
       providerApiExclusions: ['googleapis.com', '*.googleapis.com', 'accounts.google.com', 'oauth2.googleapis.com'],
       currentlyEnforcedStrictSeatbelt: false,
+      currentlyWiredToEgressProxy: false,
     },
     {
       harness: 'claude',
@@ -377,17 +386,19 @@ export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapa
       runnerModule: 'server/claudeAgent.ts',
       filesystemConfinement: 'outer_seatbelt_guarded',
       filesystemSummary:
-        'Currently wrapped in outer acpSeatbeltProfile via claudeSpawnSpec plus PreToolUse checkGuardedToolCall defense-in-depth.',
+        'Currently wired: wrapped in outer acpSeatbeltProfile via claudeSpawnSpec plus PreToolUse checkGuardedToolCall defense-in-depth.',
       networkEgressConfinement: 'prototype_required',
       networkSummary:
-        'Not yet network-locked by default; outer (deny network*) + SandboxProxy requires allowlisting Anthropic API/OAuth hosts and disabling Claude Code inner bash Seatbelt so child shells do not hit exit 71.',
+        'Currently wired: no egress proxy enforced. Planned prototype: outer (deny network*) + SandboxProxy requires allowlisting Anthropic API/OAuth hosts and disabling Claude Code inner bash Seatbelt so child shells do not hit exit 71.',
       nestedSeatbeltRisk: 'high_exit_71',
       nestedSeatbeltNote:
         'Claude Code uses @anthropic-ai/sandbox-runtime internally when its bash sandbox is active; nesting inside an outer macOS sandbox-exec fails with exit code 71 unless inner Seatbelt is disabled.',
       approvalOwnership: 'host_bridged',
-      approvalSummary: 'SDK canUseTool callback waits inside the detached runner for explicit human approval.',
+      approvalSummary:
+        'Currently wired: SDK canUseTool enforces permission modes inside the detached runner; safe/mode-permitted tool tiers auto-resolve (with guarded paths blocked by checkGuardedToolCall) while explicit approval classes wait for human approval.',
       providerApiExclusions: ['api.anthropic.com', 'claude.ai', 'console.anthropic.com'],
       currentlyEnforcedStrictSeatbelt: false,
+      currentlyWiredToEgressProxy: false,
     },
     {
       harness: 'codex',
@@ -395,18 +406,19 @@ export function getHarnessSandboxCapabilityMatrix(): readonly HarnessSandboxCapa
       runnerModule: 'server/codexAgent.ts',
       filesystemConfinement: 'cli_native_seatbelt',
       filesystemSummary:
-        'Enforced natively by Codex Seatbelt via codexGuardConfigArgs (-c default_permissions / permissions.<profile>.filesystem) blocking Superspace state/sockets ("none") and guarded files ("read"). Superspace deliberately does NOT wrap codex in an outer sandbox-exec.',
+        'Currently wired: enforced natively by Codex Seatbelt via codexGuardConfigArgs (-c default_permissions / permissions.<profile>.filesystem) blocking Superspace state/sockets ("none") and guarded files ("read"). Superspace deliberately does NOT wrap codex in an outer sandbox-exec.',
       networkEgressConfinement: 'cli_native_or_proxy_unverified',
       networkSummary:
-        'Codex disables network in plan/standard profiles and enables network.enabled=true only in explicit super mode. Proxy honor inside Codex native Seatbelt is unverified; outer sandbox-exec would break Codex inner Seatbelt (exit 71).',
+        'Currently wired: Codex disables network in plan/standard profiles and enables network.enabled=true only in explicit super mode (no Superspace egress proxy wired). Proxy honor inside Codex native Seatbelt is unverified; outer sandbox-exec would break Codex inner Seatbelt (exit 71).',
       nestedSeatbeltRisk: 'high_exit_71',
       nestedSeatbeltNote:
         'Codex launches its own per-turn macOS sandbox-exec; wrapping codex app-server in an outer sandbox-exec causes macOS exit code 71.',
       approvalOwnership: 'host_bridged',
       approvalSummary:
-        'JSON-RPC item/*/requestApproval routes to Superspace UI; approvalPolicy="never" is strictly gated to explicit non-review super mode.',
+        'Currently wired: JSON-RPC item/*/requestApproval routes escalated commands/writes to Superspace UI under untrusted/on-request modes while in-sandbox actions follow Codex policy; approvalPolicy="never" is strictly gated to explicit non-review super mode.',
       providerApiExclusions: ['chatgpt.com', 'api.openai.com', 'auth.openai.com'],
       currentlyEnforcedStrictSeatbelt: false,
+      currentlyWiredToEgressProxy: false,
     },
   ];
 }

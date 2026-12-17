@@ -925,6 +925,7 @@ export class SandboxProxy {
   ): Promise<{ allowed: boolean; code?: string; reason?: string }> {
     const key = `${session.sessionId}\0${host}\0${port}`;
     let entry = this.heldByKey.get(key);
+    let createdNew = false;
 
     if (!entry) {
       if (this.countHeldForSession(session.sessionId) >= session.maxHeldRequests) {
@@ -968,7 +969,7 @@ export class SandboxProxy {
       entry = { req, key, waiters: new Set<HeldWaiter>(), timer };
       this.heldById.set(id, entry);
       this.heldByKey.set(key, entry);
-      this.onHeldRequest?.({ ...req });
+      createdNew = true;
     }
 
     const activeEntry = entry;
@@ -996,9 +997,15 @@ export class SandboxProxy {
           });
         },
       };
+      // Register waiter BEFORE invoking `onHeldRequest` so a synchronous `resolveHeldRequest`
+      // call inside `onHeldRequest` immediately resolves this waiter instead of stalling.
       activeEntry.waiters.add(waiter);
       clientSocket.once('close', onSocketClose);
       clientSocket.once('error', onSocketClose);
+
+      if (createdNew) {
+        this.onHeldRequest?.({ ...activeEntry.req });
+      }
     });
   }
 
@@ -1103,12 +1110,38 @@ export class SandboxProxy {
   }
 
   private trackSocket(socket: Socket, session?: InternalSession): void {
-    this.allSockets.add(socket);
-    if (session) session.activeSockets.add(socket);
-    socket.once('close', () => {
-      this.allSockets.delete(socket);
-      session?.activeSockets.delete(socket);
-    });
+    if (!this.allSockets.has(socket)) {
+      this.allSockets.add(socket);
+      socket.once('close', () => {
+        this.allSockets.delete(socket);
+      });
+    }
+    if (session && !session.activeSockets.has(socket)) {
+      session.activeSockets.add(socket);
+      socket.once('close', () => {
+        session.activeSockets.delete(socket);
+      });
+    }
+  }
+
+  /**
+   * Tracks a keep-alive HTTP socket for the lifetime of a single request, detaching its
+   * per-request `close` listener on cleanup so sequential keep-alive requests never leak listeners.
+   */
+  private trackRequestSocket(socket: Socket, session: InternalSession): () => void {
+    const alreadyTracked = session.activeSockets.has(socket);
+    if (!alreadyTracked) session.activeSockets.add(socket);
+    const onClose = () => {
+      session.activeSockets.delete(socket);
+    };
+    socket.once('close', onClose);
+    let cleaned = false;
+    return () => {
+      if (cleaned) return;
+      cleaned = true;
+      socket.off('close', onClose);
+      if (!alreadyTracked) session.activeSockets.delete(socket);
+    };
   }
 
   /**
@@ -1266,7 +1299,9 @@ export class SandboxProxy {
       return;
     }
 
-    this.trackSocket(clientSocket, authed.session);
+    const untrackRequestSocket = this.trackRequestSocket(clientSocket, authed.session);
+    res.once('finish', untrackRequestSocket);
+    res.once('close', untrackRequestSocket);
 
     let targetUrl: URL;
     try {
@@ -1279,12 +1314,14 @@ export class SandboxProxy {
         throw new Error('missing target URL');
       }
     } catch {
+      untrackRequestSocket();
       res.writeHead(400, { 'X-Proxy-Error': 'invalid-url', Connection: 'close' });
       res.end();
       return;
     }
 
     if (targetUrl.protocol !== 'http:') {
+      untrackRequestSocket();
       res.writeHead(403, { 'X-Proxy-Error': 'unsupported-scheme', Connection: 'close' });
       res.end();
       return;
@@ -1292,6 +1329,7 @@ export class SandboxProxy {
 
     const port = targetUrl.port ? Number(targetUrl.port) : 80;
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      untrackRequestSocket();
       res.writeHead(400, { 'X-Proxy-Error': 'invalid-port', Connection: 'close' });
       res.end();
       return;
@@ -1306,6 +1344,7 @@ export class SandboxProxy {
       clientSocket,
     );
     if (!resolved.ok) {
+      untrackRequestSocket();
       if (!res.writableEnded) {
         res.writeHead(resolved.status, {
           'X-Proxy-Error': resolved.code,
@@ -1316,7 +1355,10 @@ export class SandboxProxy {
       return;
     }
 
-    if (clientSocket.destroyed || res.writableEnded) return;
+    if (clientSocket.destroyed || res.writableEnded) {
+      untrackRequestSocket();
+      return;
+    }
 
     // Strip hop-by-hop proxy headers so ephemeral session credentials NEVER leak upstream.
     const forwardHeaders: http.OutgoingHttpHeaders = {};
@@ -1338,6 +1380,25 @@ export class SandboxProxy {
         timeout: this.connectTimeoutMs,
       },
       (upstreamRes) => {
+        const abortDownstream = () => {
+          untrackRequestSocket();
+          if (!res.headersSent) {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(502, { 'X-Proxy-Error': 'upstream-aborted', Connection: 'close' });
+              res.end();
+            }
+          } else if (!res.writableEnded && !res.destroyed) {
+            res.destroy();
+          }
+          if (!upstreamReq.destroyed) upstreamReq.destroy();
+        };
+
+        upstreamRes.once('aborted', abortDownstream);
+        upstreamRes.once('error', abortDownstream);
+        upstreamRes.once('close', () => {
+          if (!upstreamRes.complete) abortDownstream();
+        });
+
         if (!res.headersSent) {
           res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
         }
@@ -1350,14 +1411,21 @@ export class SandboxProxy {
     });
 
     upstreamReq.on('error', () => {
+      untrackRequestSocket();
       if (!res.headersSent) {
         res.writeHead(502, { 'X-Proxy-Error': 'upstream-connect-failed', Connection: 'close' });
+        if (!res.writableEnded) res.end();
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.destroy();
       }
-      if (!res.writableEnded) res.end();
     });
 
-    res.on('close', () => {
+    const onResClose = () => {
       if (!upstreamReq.destroyed) upstreamReq.destroy();
+    };
+    res.once('close', onResClose);
+    res.once('finish', () => {
+      res.off('close', onResClose);
     });
 
     req.resume();
@@ -1590,12 +1658,13 @@ export function buildSshProxyCommand(proxyHost: string, proxyPort: number): stri
   const nodeTunnel = [
     'const net=require("node:net");',
     'const [host,port]=process.argv.slice(1);',
+    'const target=(host.includes(":")&&!host.startsWith("[")?"["+host+"]":host)+":"+port;',
     'const u=new URL(process.env.HTTPS_PROXY||process.env.HTTP_PROXY||"");',
     'const auth=Buffer.from(decodeURIComponent(u.username)+":"+decodeURIComponent(u.password)).toString("base64");',
     `const s=net.createConnection({host:${JSON.stringify(proxyHost)},port:${proxyPort}});`,
     's.on("error",()=>process.exit(1));',
     'let buf=Buffer.alloc(0),ok=false;',
-    's.on("connect",()=>{s.write("CONNECT "+host+":"+port+" HTTP/1.1\\r\\nHost: "+host+":"+port+"\\r\\nProxy-Authorization: Basic "+auth+"\\r\\n\\r\\n");});',
+    's.on("connect",()=>{s.write("CONNECT "+target+" HTTP/1.1\\r\\nHost: "+target+"\\r\\nProxy-Authorization: Basic "+auth+"\\r\\n\\r\\n");});',
     's.on("data",(c)=>{if(ok){process.stdout.write(c);return;}buf=Buffer.concat([buf,c]);const i=buf.indexOf("\\r\\n\\r\\n");if(i<0)return;const head=buf.subarray(0,i).toString("utf8");if(!/^HTTP\\/1\\.[01] 200\\b/.test(head)){process.exit(1);}ok=true;const rest=buf.subarray(i+4);if(rest.length)process.stdout.write(rest);process.stdin.pipe(s);});',
     's.on("end",()=>process.exit(ok?0:1));',
   ].join('');
@@ -1609,6 +1678,7 @@ export function buildSshProxyCommand(proxyHost: string, proxyPort: number): stri
  */
 export function buildProxyEnv(proxyAddr: ProxyAddress, sessionAuth: ProxySessionAuth): Record<string, string> {
   const host = proxyAddr.host || '127.0.0.1';
+  const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   const port = proxyAddr.port;
   // Percent-encode the entire userinfo username (including `/` between sessionId and cmdId)
   // so RFC 3986 URL parsers (Node `NODE_USE_ENV_PROXY=1` / undici, curl, git) never split the
@@ -1617,8 +1687,8 @@ export function buildProxyEnv(proxyAddr: ProxyAddress, sessionAuth: ProxySession
     ? encodeURIComponent(`${sessionAuth.sessionId}/${sessionAuth.cmdId}`)
     : encodeURIComponent(sessionAuth.sessionId);
   const rawPass = encodeURIComponent(sessionAuth.token);
-  const httpUrl = `http://${rawUser}:${rawPass}@${host}:${port}`;
-  const socksUrl = `socks5h://${rawUser}:${rawPass}@${host}:${port}`;
+  const httpUrl = `http://${rawUser}:${rawPass}@${urlHost}:${port}`;
+  const socksUrl = `socks5h://${rawUser}:${rawPass}@${urlHost}:${port}`;
   const noProxyEntries = ['localhost', '127.0.0.1', '::1', ...(sessionAuth.noProxyExtra ?? [])];
   const noProxy = [...new Set(noProxyEntries)].join(',');
 

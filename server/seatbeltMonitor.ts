@@ -68,6 +68,10 @@ export interface SeatbeltMonitorOptions {
   startupTimeoutMs?: number;
   /** Override predicate for testing. */
   predicate?: string;
+  /** Optional custom spawn function for deterministic lifecycle testing. */
+  spawnFn?: (command: string, args: string[]) => ChildProcess;
+  /** Startup health check settle delay in milliseconds (default 150). */
+  startupHealthCheckMs?: number;
 }
 
 /** Builds the exact `/bin/sh` + `/usr/bin/log stream` spawn specification. */
@@ -272,14 +276,16 @@ export class SeatbeltMonitor {
 
   async start(): Promise<{ started: boolean; probeVerified: boolean; reason?: string }> {
     if (this.running) return { started: true, probeVerified: false };
-    if (process.platform !== 'darwin') {
+    if (process.platform !== 'darwin' && !this.options.spawnFn) {
       return { started: false, probeVerified: false, reason: 'Seatbelt violation monitor requires macOS' };
     }
 
     const spec = buildSeatbeltLogStreamCommand(this.options.predicate ?? SEATBELT_LOG_PREDICATE);
-    const child = spawn(spec.command, spec.args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const child = this.options.spawnFn
+      ? this.options.spawnFn(spec.command, spec.args)
+      : spawn(spec.command, spec.args, {
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
     this.child = child;
     this.running = true;
     this.stdoutBuffer = '';
@@ -287,16 +293,19 @@ export class SeatbeltMonitor {
     let earlyExitError: string | undefined;
     child.on('error', (err) => {
       earlyExitError = err.message;
+      if (this.child !== child) return;
       this.running = false;
+      this.child = undefined;
       this.options.onError?.(err);
     });
 
     child.on('exit', (code, signal) => {
-      this.running = false;
-      this.child = undefined;
       if (!earlyExitError && code !== 0 && code !== null) {
         earlyExitError = `log stream exited with code ${code}${signal ? ` (${signal})` : ''}`;
       }
+      if (this.child !== child) return;
+      this.running = false;
+      this.child = undefined;
       if (this.probeResolve) {
         const res = this.probeResolve;
         this.probeResolve = undefined;
@@ -306,6 +315,7 @@ export class SeatbeltMonitor {
 
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
+      if (this.child !== child) return;
       this.stdoutBuffer += chunk;
       let nlIdx: number;
       while ((nlIdx = this.stdoutBuffer.indexOf('\n')) >= 0) {
@@ -315,9 +325,9 @@ export class SeatbeltMonitor {
       }
     });
 
-    // Startup health check: verify process didn't immediately crash.
-    await new Promise((r) => setTimeout(r, 150));
-    if (!this.running || !this.child) {
+    // Startup health check: verify process didn't immediately crash (or get replaced by stop/start).
+    await new Promise((r) => setTimeout(r, this.options.startupHealthCheckMs ?? 150));
+    if (!this.running || this.child !== child) {
       return { started: false, probeVerified: false, reason: earlyExitError ?? 'log stream exited immediately' };
     }
 
@@ -327,7 +337,7 @@ export class SeatbeltMonitor {
 
     const probeVerified = await this.runStartupProbe(this.options.startupTimeoutMs ?? 5_000);
     return {
-      started: this.running,
+      started: this.running && this.child === child,
       probeVerified,
       ...(!probeVerified ? { reason: 'Seatbelt violation monitor did not receive startup probe denial in time' } : {}),
     };
