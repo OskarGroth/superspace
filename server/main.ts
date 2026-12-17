@@ -5384,7 +5384,8 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const targetLive = targetMeta ? driver.live(targetId) : undefined;
     const auditorLive = driver.live(id);
     const staleness = await reviews.checkReviewStaleness(id).catch(() => undefined);
-    const findings = await reviews.getReviewFindings(id).catch(() => []);
+    const councilReviewIds = reviews.getCouncilSiblingReviewIds(id);
+    const findings = await reviews.getReviewFindings(id, { includeCouncil: true }).catch(() => []);
     const disagreementCount = countFindingDisagreements(findings);
     return json(res, {
       reviewOf: targetId,
@@ -5399,6 +5400,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       targetPendingCount: targetLive?.pending.length ?? 0,
       findings,
       disagreementCount,
+      ...(councilReviewIds.length > 1 ? { councilReviewIds } : {}),
       ...(staleness
         ? {
             stale: staleness.stale,

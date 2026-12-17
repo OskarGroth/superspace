@@ -46,13 +46,14 @@ import { backendOf } from './backends.ts';
 import type { Db } from './db.ts';
 import { DriveError, type Driver } from './driver.ts';
 import { scrub } from './handoff.ts';
+import { findRepo } from './isolatedGit.ts';
 import { oplog } from './oplog.ts';
 import { MAIN } from './profiles.ts';
 import {
   buildFixSelectedMessage,
   computeAnchorLineHash,
   mergeCouncilFindings,
-  parseStructuredReviewFindings,
+  parseStructuredReviewPayload,
   refreshFindingOutdatedState,
   sortReviewFindings,
 } from './reviewFindings.ts';
@@ -1234,10 +1235,100 @@ export class ReviewCoordinator {
     return out;
   }
 
-  private persistNewFindings(findings: ReviewFinding[]): void {
-    if (findings.length === 0) return;
+  private async resolveAnchorRoot(cwd: string | undefined, ctx?: ReviewSourceContext): Promise<string | undefined> {
+    const fromChanges = ctx?.workspaceChanges?.root ?? ctx?.changes?.root;
+    if (fromChanges) return fromChanges;
+    if (!cwd) return undefined;
+    const repo = await findRepo(cwd).catch(() => undefined);
+    return repo?.root ?? cwd;
+  }
+
+  /**
+   * Lists all auditor session IDs in the same multi-model Council cohort (launched together via
+   * `launchCouncil` with matching `<clientId>-<backend>` cohort prefix, `sourceSessionId`, and
+   * immutable `evidencePacketDigest`), always including `auditorId`.
+   */
+  getCouncilSiblingReviewIds(auditorId: string): string[] {
+    const auditorMeta = this.driver.meta(auditorId);
+    if (!auditorMeta?.reviewOf) return [auditorId];
+    const sourceId = auditorMeta.reviewOf;
+    const auditorBackend = auditorMeta.backend ?? 'claude';
+    const suffix = `-${auditorBackend}`;
+
+    let ownClientId: string | undefined;
+    let packetDigest: string | undefined;
     if (this.db) {
-      const stmt = this.db.sql.prepare(
+      const ownRow = this.db.sql
+        .prepare(
+          `SELECT client_id, evidence_packet_digest
+           FROM review_requests
+           WHERE kind = 'start' AND auditor_session_id = ?
+           ORDER BY created_at DESC
+           LIMIT 1`,
+        )
+        .get(auditorId) as { client_id: string; evidence_packet_digest: string | null } | undefined;
+      ownClientId = ownRow?.client_id;
+      packetDigest = ownRow?.evidence_packet_digest ?? undefined;
+    } else {
+      for (const rec of this.memRecords.values()) {
+        if (rec.kind !== 'start') continue;
+        const sid = rec.auditorSessionId ?? (rec.result && 'id' in rec.result ? rec.result.id : undefined);
+        if (sid === auditorId) {
+          ownClientId = rec.clientId;
+          packetDigest = rec.evidencePacketDigest;
+          break;
+        }
+      }
+    }
+
+    if (!ownClientId || !packetDigest || !ownClientId.endsWith(suffix)) return [auditorId];
+    const cohortBase = ownClientId.slice(0, -suffix.length);
+    if (!cohortBase) return [auditorId];
+
+    const expectedClientIds = new Set(BACKENDS.map((b) => `${cohortBase}-${b}`));
+    const ids: string[] = [auditorId];
+    const seen = new Set<string>([auditorId]);
+
+    if (this.db) {
+      const rows = this.db.sql
+        .prepare(
+          `SELECT client_id, auditor_session_id
+           FROM review_requests
+           WHERE kind = 'start'
+             AND evidence_packet_digest = ?
+             AND auditor_session_id IS NOT NULL`,
+        )
+        .all(packetDigest) as Array<{ client_id: string; auditor_session_id: string | null }>;
+      for (const row of rows) {
+        if (!expectedClientIds.has(row.client_id)) continue;
+        const sid = row.auditor_session_id;
+        if (!sid || seen.has(sid)) continue;
+        if (this.driver.meta(sid)?.reviewOf !== sourceId) continue;
+        seen.add(sid);
+        ids.push(sid);
+      }
+      return ids;
+    }
+
+    for (const rec of this.memRecords.values()) {
+      if (rec.kind !== 'start' || rec.evidencePacketDigest !== packetDigest) continue;
+      if (!expectedClientIds.has(rec.clientId)) continue;
+      const sid = rec.auditorSessionId ?? (rec.result && 'id' in rec.result ? rec.result.id : undefined);
+      if (!sid || seen.has(sid)) continue;
+      if (this.driver.meta(sid)?.reviewOf !== sourceId) continue;
+      seen.add(sid);
+      ids.push(sid);
+    }
+    return ids;
+  }
+
+  private reconcileReviewFindings(reviewId: string, newFindings: ReviewFinding[], withdrawnIds: string[]): void {
+    if (newFindings.length === 0 && withdrawnIds.length === 0) return;
+    if (this.db) {
+      const deleteStmt = this.db.sql.prepare(
+        'DELETE FROM review_findings WHERE review_id = ? AND id = ?',
+      );
+      const insertStmt = this.db.sql.prepare(
         `INSERT OR IGNORE INTO review_findings (
            id, review_id, source_session_id, title, body, priority, category,
            tags_json, confidence, anchor_json, outdated, excerpt, suggestion,
@@ -1247,8 +1338,11 @@ export class ReviewCoordinator {
       );
       this.db.sql.exec('BEGIN IMMEDIATE');
       try {
-        for (const f of findings) {
-          stmt.run(
+        for (const id of withdrawnIds) {
+          deleteStmt.run(reviewId, id);
+        }
+        for (const f of newFindings) {
+          insertStmt.run(
             f.id,
             f.reviewId,
             f.sourceSessionId,
@@ -1280,7 +1374,11 @@ export class ReviewCoordinator {
       }
       return;
     }
-    for (const f of findings) {
+    for (const id of withdrawnIds) {
+      const existing = this.memFindings.get(id);
+      if (existing?.reviewId === reviewId) this.memFindings.delete(id);
+    }
+    for (const f of newFindings) {
       if (!this.memFindings.has(f.id)) {
         this.memFindings.set(f.id, { ...f });
       }
@@ -1288,9 +1386,11 @@ export class ReviewCoordinator {
   }
 
   /**
-   * Idempotently parses structured findings from an auditor's latest reply and persists any new
-   * findings, computing `anchor.lineHash` against the workspace only when the workspace matches
-   * the reviewed revision (never overwriting existing persisted states, votes, or hashes).
+   * Idempotently reconciles structured findings from an auditor's latest reply against persisted rows:
+   * - Preserves existing persisted `state` (`dismissed`/`sent`/`addressed`), `votes`, and `anchor.lineHash`
+   *   for surviving findings (order-independent deterministic IDs prevent duplicate/resurrected rows).
+   * - Removes findings withdrawn in a valid structured follow-up reply (including `findings: []`).
+   * - Computes `anchor.lineHash` against the git repo root (even for nested `cwd` sessions) only when unchanged.
    */
   async syncReviewFindings(auditorId: string, preloadedCtx?: ReviewSourceContext): Promise<void> {
     const auditorMeta = this.driver.meta(auditorId);
@@ -1299,53 +1399,75 @@ export class ReviewCoordinator {
     if (!reply || !reply.trim()) return;
 
     const evidence = this.getReviewEvidence(auditorId);
-    const parsed = parseStructuredReviewFindings(reply, {
+    const { hasStructuredPayload, findings: parsed } = parseStructuredReviewPayload(reply, {
       reviewId: auditorId,
       sourceSessionId: auditorMeta.reviewOf,
       backend: auditorMeta.backend ?? 'claude',
       revisionDigest: evidence?.evidenceDiffDigest,
     });
-    if (parsed.length === 0) return;
+    if (!hasStructuredPayload) return;
 
-    const existingIds = new Set(this.listPersistedFindingsByReview(auditorId).map((f) => f.id));
+    const existing = this.listPersistedFindingsByReview(auditorId);
+    const existingIds = new Set(existing.map((f) => f.id));
+    const parsedIds = new Set(parsed.map((f) => f.id));
+
+    const withdrawnIds = existing.filter((f) => !parsedIds.has(f.id)).map((f) => f.id);
     const missing = parsed.filter((f) => !existingIds.has(f.id));
-    if (missing.length === 0) return;
+    if (withdrawnIds.length === 0 && missing.length === 0) return;
 
-    const ctx = preloadedCtx ?? (await this.loadSource(auditorMeta.reviewOf).catch(() => undefined));
-    const staleness = ctx ? this.evaluateStaleness(evidence, ctx) : { stale: true, staleReason: 'unverified_revision' as const };
-    const workspaceRoot = this.driver.meta(auditorMeta.reviewOf)?.cwd ?? auditorMeta.cwd;
+    let hydrated: ReviewFinding[] = [];
+    if (missing.length > 0) {
+      const ctx = preloadedCtx ?? (await this.loadSource(auditorMeta.reviewOf).catch(() => undefined));
+      const staleness = ctx
+        ? this.evaluateStaleness(evidence, ctx)
+        : { stale: true, staleReason: 'unverified_revision' as const };
+      const rawCwd = this.driver.meta(auditorMeta.reviewOf)?.cwd ?? auditorMeta.cwd;
+      const anchorRoot = await this.resolveAnchorRoot(rawCwd, ctx);
 
-    const hydrated: ReviewFinding[] = missing.map((f) => {
-      if (!f.anchor) return f;
-      if (!staleness.stale && workspaceRoot) {
-        const lineHash = computeAnchorLineHash(workspaceRoot, f.anchor);
-        return {
-          ...f,
-          anchor: {
-            ...f.anchor,
-            ...(lineHash ? { lineHash } : {}),
-          },
-          outdated: lineHash === undefined,
-        };
-      }
-      if (staleness.staleReason === 'workspace_changed' || staleness.staleReason === 'mid_review_drift') {
-        return { ...f, outdated: true };
-      }
-      return f;
-    });
+      hydrated = missing.map((f) => {
+        if (!f.anchor) return f;
+        if (!staleness.stale && anchorRoot) {
+          const lineHash = computeAnchorLineHash(anchorRoot, f.anchor);
+          return {
+            ...f,
+            anchor: {
+              ...f.anchor,
+              ...(lineHash ? { lineHash } : {}),
+            },
+            outdated: lineHash === undefined,
+          };
+        }
+        if (staleness.staleReason === 'workspace_changed' || staleness.staleReason === 'mid_review_drift') {
+          return { ...f, outdated: true };
+        }
+        return f;
+      });
+    }
 
-    this.persistNewFindings(hydrated);
+    this.reconcileReviewFindings(auditorId, hydrated, withdrawnIds);
   }
 
-  /** Returns persisted structured findings for one review, syncing if needed and refreshing `outdated` live. */
-  async getReviewFindings(reviewId: string): Promise<ReviewFinding[]> {
+  /**
+   * Returns persisted structured findings for one review, syncing if needed and refreshing `outdated` live.
+   * When `includeCouncil` is true and sibling Council reviews exist on the same immutable snapshot,
+   * returns the deterministically merged Council findings (preserving cross-reviewer `raisedBy` & `votes`).
+   */
+  async getReviewFindings(reviewId: string, opts?: { includeCouncil?: boolean }): Promise<ReviewFinding[]> {
+    const auditorMeta = this.driver.meta(reviewId);
+    if (opts?.includeCouncil && auditorMeta?.reviewOf) {
+      const siblings = this.getCouncilSiblingReviewIds(reviewId);
+      if (siblings.length > 1) {
+        return this.getMergedCouncilFindings(auditorMeta.reviewOf, siblings);
+      }
+    }
     await this.syncReviewFindings(reviewId);
     const persisted = this.listPersistedFindingsByReview(reviewId);
     if (persisted.length === 0) return [];
-    const auditorMeta = this.driver.meta(reviewId);
     const sourceId = auditorMeta?.reviewOf ?? persisted[0]?.sourceSessionId;
-    const workspaceRoot = (sourceId ? this.driver.meta(sourceId)?.cwd : undefined) ?? auditorMeta?.cwd;
-    const refreshed = refreshFindingOutdatedState(persisted, workspaceRoot);
+    const rawCwd = (sourceId ? this.driver.meta(sourceId)?.cwd : undefined) ?? auditorMeta?.cwd;
+    const ctx = sourceId ? await this.loadSource(sourceId).catch(() => undefined) : undefined;
+    const anchorRoot = await this.resolveAnchorRoot(rawCwd, ctx);
+    const refreshed = refreshFindingOutdatedState(persisted, anchorRoot);
     return sortReviewFindings(refreshed);
   }
 
@@ -1356,16 +1478,18 @@ export class ReviewCoordinator {
   async getMergedCouncilFindings(sourceSessionId: string, reviewIds: string[]): Promise<ReviewFinding[]> {
     const uniqueReviewIds = Array.from(new Set(reviewIds.map((id) => id.trim()).filter(Boolean)));
     if (uniqueReviewIds.length === 0) return [];
-    const workspaceRoot = this.driver.meta(sourceSessionId)?.cwd;
+    const ctx = await this.loadSource(sourceSessionId).catch(() => undefined);
+    const sourceAnchorRoot = await this.resolveAnchorRoot(this.driver.meta(sourceSessionId)?.cwd, ctx);
     const combined: ReviewFinding[] = [];
     for (const reviewId of uniqueReviewIds) {
       const auditorMeta = this.driver.meta(reviewId);
       if (auditorMeta?.reviewOf && auditorMeta.reviewOf !== sourceSessionId) continue;
-      await this.syncReviewFindings(reviewId);
+      await this.syncReviewFindings(reviewId, ctx);
       const rows = this.listPersistedFindingsByReview(reviewId).filter(
         (f) => f.sourceSessionId === sourceSessionId,
       );
-      combined.push(...refreshFindingOutdatedState(rows, workspaceRoot ?? auditorMeta?.cwd));
+      const anchorRoot = sourceAnchorRoot ?? (await this.resolveAnchorRoot(auditorMeta?.cwd, ctx));
+      combined.push(...refreshFindingOutdatedState(rows, anchorRoot));
     }
     return mergeCouncilFindings(combined);
   }
@@ -1405,7 +1529,7 @@ export class ReviewCoordinator {
       this.db.sql.exec('BEGIN IMMEDIATE');
       try {
         const updateFinding = this.db.sql.prepare(
-          'UPDATE review_findings SET state = ?, updated_at = ? WHERE id = ?',
+          "UPDATE review_findings SET state = ?, updated_at = ? WHERE id = ? AND state != 'dismissed'",
         );
         for (const fid of findingIds) {
           updateFinding.run('sent', now, fid);
@@ -1424,7 +1548,9 @@ export class ReviewCoordinator {
     }
     for (const fid of findingIds) {
       const cur = this.memFindings.get(fid);
-      if (cur) this.memFindings.set(fid, { ...cur, state: 'sent', updatedAt: now });
+      if (cur && cur.state !== 'dismissed') {
+        this.memFindings.set(fid, { ...cur, state: 'sent', updatedAt: now });
+      }
     }
     this.saveRecord(deliveredRecord);
   }
@@ -2273,7 +2399,7 @@ export class ReviewCoordinator {
       });
     }
 
-    const allFindings = await this.getReviewFindings(req.auditorId);
+    const allFindings = await this.getReviewFindings(req.auditorId, { includeCouncil: true });
     const byId = new Map(allFindings.map((f) => [f.id, f]));
     const selected: ReviewFinding[] = [];
     for (const fid of selectedIds) {
@@ -2284,35 +2410,55 @@ export class ReviewCoordinator {
       selected.push(found);
     }
 
+    // Refuse or skip findings that were dismissed concurrently so dismissal can never be overwritten as `sent`.
+    const actionable = selected.filter((f) => f.state !== 'dismissed');
+    if (actionable.length === 0) {
+      throw new DriveError(
+        409,
+        'Selected findings were dismissed — refresh and select open findings to fix.',
+      );
+    }
+
     const persistedHasStaleBanner = Boolean(
       persisted?.brief &&
         (persisted.brief.startsWith('[STALE REVIEW') || persisted.brief.startsWith('[UNVERIFIED REVISION')),
     );
-    const wrapped =
-      persisted?.brief && (!staleness.stale || persistedHasStaleBanner)
-        ? persisted.brief
-        : buildFixSelectedMessage({
-            auditorBackend: auditorMeta.backend ?? 'claude',
-            findings: selected,
-            ...(staleness.stale
-              ? {
-                  staleContext: {
-                    staleReason: staleness.staleReason,
-                    reviewedHeadOid: staleness.reviewedHeadOid,
-                    currentHeadOid: staleness.currentHeadOid,
-                    reviewedDiffDigest: staleness.reviewedDiffDigest,
-                    currentDiffDigest: staleness.currentDiffDigest,
-                  },
-                }
-              : {}),
-          });
+    const persistedRes = persisted?.result as ForwardSelectedFindingsResult | undefined;
+    let wrapped: string;
+    let includedIds: string[];
+    let omittedIds: string[];
+    if (persisted?.brief && persistedRes?.findingIds && (!staleness.stale || persistedHasStaleBanner)) {
+      wrapped = persisted.brief;
+      includedIds = persistedRes.findingIds;
+      omittedIds = persistedRes.omittedIds ?? [];
+    } else {
+      const built = buildFixSelectedMessage({
+        auditorBackend: auditorMeta.backend ?? 'claude',
+        findings: actionable,
+        ...(staleness.stale
+          ? {
+              staleContext: {
+                staleReason: staleness.staleReason,
+                reviewedHeadOid: staleness.reviewedHeadOid,
+                currentHeadOid: staleness.currentHeadOid,
+                reviewedDiffDigest: staleness.reviewedDiffDigest,
+                currentDiffDigest: staleness.currentDiffDigest,
+              },
+            }
+          : {}),
+      });
+      wrapped = built.message;
+      includedIds = built.includedIds;
+      omittedIds = built.omittedIds;
+    }
 
     const deliveryId = deliveryIdOf(req.clientId, deliveryAttempt);
     const result: ForwardSelectedFindingsResult = {
       ok: true,
       targetId,
-      findingIds: selected.map((f) => f.id),
-      sentCount: selected.length,
+      findingIds: includedIds,
+      sentCount: includedIds.length,
+      ...(omittedIds.length > 0 ? { omittedIds } : {}),
       ...(staleness.stale ? { stale: true } : {}),
     };
     const pendingRecord: ReviewRequestRecord = {

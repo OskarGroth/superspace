@@ -2331,5 +2331,6 @@ export interface ForwardSelectedFindingsResult {
   targetId: string;
   findingIds: string[];
   sentCount: number;
+  omittedIds?: string[];
   stale?: boolean;
 }

@@ -2541,6 +2541,10 @@
   color: var(--text-2);
 }
 
+:root[data-theme='light'] .review-forward-status {
+  color: #9a3412;
+}
+
 :root[data-theme='light'] .review-finding-row + .review-finding-row {
   border-top-color: rgb(15 23 42 / 0.07);
 }
@@ -2592,6 +2596,10 @@
     border-color: rgb(15 23 42 / 0.08);
     background: rgb(15 23 42 / 0.04);
     color: var(--text-2);
+  }
+
+  :root:not([data-theme='dark']) .review-forward-status {
+    color: #9a3412;
   }
 
   :root:not([data-theme='dark']) .review-finding-row + .review-finding-row {

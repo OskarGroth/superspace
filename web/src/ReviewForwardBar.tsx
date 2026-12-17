@@ -18,6 +18,11 @@ import type {
 } from '../../shared/types.ts';
 import { post, requestIds, sessionPath } from './api.ts';
 import { plainTitle } from './format.ts';
+import {
+  reconcileStaleConsent,
+  resolveEffectiveAllowStale,
+  staleConsentFingerprint,
+} from './state/reviewConsent.ts';
 
 interface ReviewInfo {
   reviewOf: string;
@@ -32,6 +37,7 @@ interface ReviewInfo {
   targetPendingCount: number;
   findings?: ReviewFinding[];
   disagreementCount?: number;
+  councilReviewIds?: string[];
   stale?: boolean;
   staleReason?: 'workspace_changed' | 'mid_review_drift' | 'unverified_revision';
   reviewedHeadOid?: string;
@@ -88,7 +94,9 @@ export function ReviewForwardBar(props: {
   const [info, setInfo] = createSignal<ReviewInfo | undefined>(undefined);
   const [error, setError] = createSignal<string | undefined>(undefined);
   const [sentDigest, setSentDigest] = createSignal<string | undefined>(undefined);
-  const [sentSelectedCount, setSentSelectedCount] = createSignal<number | undefined>(undefined);
+  const [sentSelectedSummary, setSentSelectedSummary] = createSignal<
+    { sentCount: number; omittedCount: number } | undefined
+  >(undefined);
   const [allowStale, setAllowStale] = createSignal(false);
   const [selectedMap, setSelectedMap] = createSignal<Record<string, boolean>>({});
   const [expandedMap, setExpandedMap] = createSignal<Record<string, boolean>>({});
@@ -121,7 +129,7 @@ export function ReviewForwardBar(props: {
       setInfo(undefined);
       setError(undefined);
       setSentDigest(undefined);
-      setSentSelectedCount(undefined);
+      setSentSelectedSummary(undefined);
       setAllowStale(false);
       setSelectedMap({});
       setExpandedMap({});
@@ -194,6 +202,8 @@ export function ReviewForwardBar(props: {
       if (!res.ok) throw new Error(body.error || `Couldn’t load review details (${res.status})`);
       if (disposed || gen !== infoReqGen || props.session.id !== sid) return;
       const loaded = body as ReviewInfo;
+      const prevInfo = info();
+      setAllowStale((prev) => reconcileStaleConsent(prevInfo, loaded, prev));
       setInfo(loaded);
       syncSelectionDefaults(sid, loaded.findings ?? []);
     } catch (err) {
@@ -203,6 +213,15 @@ export function ReviewForwardBar(props: {
       if (!disposed && gen === infoReqGen && props.session.id === sid) setLoading(false);
     }
   };
+
+  // Invalidate any prior `allowStale` opt-in whenever staleness or revision digests change
+  // so consent can never silently persist after the checkbox hides and reappears.
+  createEffect(
+    () => staleConsentFingerprint(info()),
+    () => {
+      setAllowStale(false);
+    },
+  );
 
   // Quietly probe review-info once a review turn finishes so structured findings materialize directly.
   createEffect(
@@ -292,6 +311,15 @@ export function ReviewForwardBar(props: {
     const sid = props.session.id;
     setUpdatingId(findingId);
     setError(undefined);
+    if (state === 'dismissed') {
+      // Immediately deselect so concurrent clicks cannot include a finding being dismissed.
+      setSelectedMap((prev) => {
+        if (!prev[findingId]) return prev;
+        const next = { ...prev };
+        delete next[findingId];
+        return next;
+      });
+    }
     try {
       const res = await post<{ ok: true; finding: ReviewFinding }>(
         `/api/reviews/findings/${encodeURIComponent(findingId)}/state`,
@@ -307,13 +335,6 @@ export function ReviewForwardBar(props: {
           ),
         };
       });
-      if (state === 'dismissed') {
-        setSelectedMap((prev) => {
-          const next = { ...prev };
-          delete next[findingId];
-          return next;
-        });
-      }
     } catch (err) {
       if (disposed || props.session.id !== sid) return;
       setError((err as Error).message);
@@ -325,20 +346,30 @@ export function ReviewForwardBar(props: {
   const handleFixSelected = async () => {
     const cur = info();
     const ids = selectedFindingIds();
-    if (!cur || ids.length === 0 || sending() || blockedReason() || (cur.stale && !allowStale())) return;
+    const effectiveAllowStale = resolveEffectiveAllowStale(cur, allowStale());
+    if (
+      !cur ||
+      ids.length === 0 ||
+      sending() ||
+      Boolean(updatingId()) ||
+      blockedReason() ||
+      (cur.stale && !effectiveAllowStale)
+    ) {
+      return;
+    }
     const sid = props.session.id;
     const gen = ++sendReqGen;
     setSending(true);
     setError(undefined);
     try {
-      const key = `fix:${sid}:${cur.reviewOf}:${[...ids].sort().join(',')}:${allowStale() ? 'stale' : 'fresh'}`;
+      const key = `fix:${sid}:${cur.reviewOf}:${[...ids].sort().join(',')}:${effectiveAllowStale ? 'stale' : 'fresh'}`;
       const result = await post<ForwardSelectedFindingsResult>(
         sessionPath(sid, 'review-fix-selected'),
         {
           expectedTargetId: cur.reviewOf,
           findingIds: ids,
           allowResume: needsResume(),
-          allowStale: allowStale(),
+          allowStale: effectiveAllowStale,
           clientId: forwardIdFor(key),
         },
       );
@@ -356,7 +387,10 @@ export function ReviewForwardBar(props: {
         for (const fid of result.findingIds) delete next[fid];
         return next;
       });
-      setSentSelectedCount(result.sentCount);
+      setSentSelectedSummary({
+        sentCount: result.sentCount,
+        omittedCount: result.omittedIds?.length ?? 0,
+      });
       setAllowStale(false);
     } catch (err) {
       if (disposed || gen !== sendReqGen || props.session.id !== sid) return;
@@ -370,20 +404,21 @@ export function ReviewForwardBar(props: {
 
   const handleConfirmSend = async () => {
     const cur = info();
-    if (!cur?.replyDigest || sending() || blockedReason() || (cur.stale && !allowStale())) return;
+    const effectiveAllowStale = resolveEffectiveAllowStale(cur, allowStale());
+    if (!cur?.replyDigest || sending() || blockedReason() || (cur.stale && !effectiveAllowStale)) return;
     const sid = props.session.id;
     const gen = ++sendReqGen;
     setSending(true);
     setError(undefined);
     try {
-      const key = `${sid}:${cur.reviewOf}:${cur.replyDigest}:${allowStale() ? 'stale' : 'fresh'}`;
+      const key = `${sid}:${cur.reviewOf}:${cur.replyDigest}:${effectiveAllowStale ? 'stale' : 'fresh'}`;
       await post<{ ok: true; targetId: string; replyDigest: string }>(
         sessionPath(sid, 'forward-review'),
         {
           expectedTargetId: cur.reviewOf,
           expectedReplyDigest: cur.replyDigest,
           allowResume: needsResume(),
-          allowStale: allowStale(),
+          allowStale: effectiveAllowStale,
           clientId: forwardIdFor(key),
         },
       );
@@ -581,6 +616,7 @@ export function ReviewForwardBar(props: {
                   disabled={
                     loading() ||
                     sending() ||
+                    Boolean(updatingId()) ||
                     selectedFindingIds().length === 0 ||
                     Boolean(blockedReason()) ||
                     Boolean(info()?.stale && !allowStale())
@@ -596,10 +632,10 @@ export function ReviewForwardBar(props: {
               </div>
             </div>
 
-            <Show when={sentSelectedCount()}>
-              {(count) => (
+            <Show when={sentSelectedSummary()}>
+              {(summary) => (
                 <div class="review-forward-done">
-                  Sent {count()} {count() === 1 ? 'finding' : 'findings'} to{' '}
+                  Sent {summary().sentCount} {summary().sentCount === 1 ? 'finding' : 'findings'} to{' '}
                   <button
                     type="button"
                     class="link"
@@ -607,6 +643,12 @@ export function ReviewForwardBar(props: {
                   >
                     {builderTitle()}
                   </button>
+                  <Show when={summary().omittedCount > 0}>
+                    <span>
+                      {' '}
+                      ({summary().omittedCount} omitted due to payload size limit — still selected)
+                    </span>
+                  </Show>
                 </div>
               )}
             </Show>
