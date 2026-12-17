@@ -20,7 +20,7 @@ import { messageContent } from './attachments.ts';
 import { checkAuth, childEnv, claudeLaunchClass, guardSettings, type AuthStatus, type LaunchMode } from './claude.ts';
 import { checkCodexAuth, codexLaunchClass } from './codex.ts';
 import { acpLaunchClass, checkAgyAuth } from './acp.ts';
-import { MAIN, profileEnv, profileNamed, type Profile } from './profiles.ts';
+import { backendSupportsNamedProfiles, MAIN, profileEnv, profileNamed, type Profile, type ProfileBackendInput } from './profiles.ts';
 import { backendOf, type BackendId } from './backends.ts';
 import { errorCode, oplog } from './oplog.ts';
 import { claudeDir, slugOf } from './paths.ts';
@@ -257,8 +257,8 @@ export interface DriverOptions {
   agyBin?: string;
   /** Whether a Claude profile (undefined: main) is logged in. Overridable for tests. */
   auth?: (profile: Profile | undefined) => Promise<AuthStatus>;
-  /** Whether Codex is logged in with ChatGPT. Overridable for tests. */
-  codexAuth?: () => Promise<AuthStatus>;
+  /** Whether Codex (undefined: main) is logged in with ChatGPT. Overridable for tests. */
+  codexAuth?: (profile?: Profile) => Promise<AuthStatus>;
   /** Whether Antigravity is signed in with Google. Overridable for tests. */
   agyAuth?: () => Promise<AuthStatus>;
   /** Folders no session may read or change (Superspace's key, code and socket); see guardSettings. */
@@ -267,8 +267,8 @@ export interface DriverOptions {
   guardedFiles?: string[];
   /** Where any profile keeps a session's transcript, when it isn't where its own profile would. */
   findTranscript?: (id: string) => Promise<string | undefined>;
-  /** A profile by name (undefined: main); undefined when there's no such profile. */
-  profile?: (name: string | undefined) => Profile | undefined;
+  /** A profile by name (undefined: main) for a backend; undefined when there's no such profile. */
+  profile?: (name: string | undefined, backend?: ProfileBackendInput) => Profile | undefined;
   /** Where Claude Code keeps a session's transcript. */
   transcriptPath?: (meta: DrivenMeta) => string;
   /**
@@ -312,9 +312,9 @@ export class Driver extends EventEmitter {
   private sessionsDir: string;
   private bins: Record<BackendId, string>;
   private auth: (profile: Profile | undefined) => Promise<AuthStatus>;
-  private codexAuth?: () => Promise<AuthStatus>;
+  private codexAuth?: (profile?: Profile) => Promise<AuthStatus>;
   private agyAuth?: () => Promise<AuthStatus>;
-  private profile: (name: string | undefined) => Profile | undefined;
+  private profile: (name: string | undefined, backend?: ProfileBackendInput) => Profile | undefined;
   private findTranscript: (id: string) => Promise<string | undefined>;
   private guard: string;
   private guardedPaths: string[];
@@ -327,7 +327,7 @@ export class Driver extends EventEmitter {
     this.sessionsDir = join(opts.stateDir, 'sessions');
     this.bins = { claude: opts.claudeBin ?? 'claude', codex: opts.codexBin ?? 'codex', antigravity: opts.agyBin ?? 'agy' };
     this.auth = opts.auth ?? ((p) => checkAuth(this.bins.claude, profileEnv(p)));
-    this.codexAuth = opts.codexAuth ?? (() => checkCodexAuth(this.bins.codex));
+    this.codexAuth = opts.codexAuth ?? ((p) => checkCodexAuth(this.bins.codex, p && p.name !== MAIN ? p.dir : undefined));
     this.agyAuth = opts.agyAuth ?? (() => checkAgyAuth(this.bins.antigravity));
     this.profile = opts.profile ?? profileNamed;
     this.findTranscript = opts.findTranscript ?? (async () => undefined);
@@ -915,7 +915,7 @@ export class Driver extends EventEmitter {
       throw new DriveError(400, `Unknown agent backend: ${String(backendId)}`);
     }
     const profile = opts.profile === MAIN ? undefined : opts.profile;
-    if (backendId !== 'claude' && profile) throw new DriveError(400, `${backendOf(backendId).label} does not support named profiles yet`);
+    if (profile && !backendSupportsNamedProfiles(backendId)) throw new DriveError(400, `${backendOf(backendId).label} does not support named profiles`);
     if (backendId !== 'claude' && opts.forkOf) throw new DriveError(400, `Importing or forking is only supported for Claude Code right now`);
     await this.requireAuth(backendId, profile);
     opts.assertBeforeWrite?.();
@@ -1645,12 +1645,14 @@ export class Driver extends EventEmitter {
   private async requireAuth(backendId: BackendId, name: string | undefined): Promise<Profile | undefined> {
     switch (backendId) {
       case 'codex': {
-        const auth = this.codexAuth ? await this.codexAuth() : { ok: false, reason: 'Codex auth checker not configured' };
+        const profile = this.profile(name, 'codex');
+        if (name && !profile) throw new DriveError(412, `There’s no Codex profile called “${name}” any more`, { beforeWrite: true });
+        const auth = this.codexAuth ? await this.codexAuth(profile) : { ok: false, reason: 'Codex auth checker not configured' };
         if (!auth.ok) {
-          oplog('login-refused', { backend: 'codex', reason: auth.reason });
-          throw new DriveError(412, auth.reason ?? 'Codex is not logged in with ChatGPT', { beforeWrite: true });
+          oplog('login-refused', { backend: 'codex', ...(name ? { profile: name } : {}), reason: auth.reason });
+          throw new DriveError(412, name ? `${name}: ${auth.reason ?? 'not logged in with ChatGPT'}` : (auth.reason ?? 'Codex is not logged in with ChatGPT'), { beforeWrite: true });
         }
-        return undefined;
+        return profile;
       }
       case 'antigravity': {
         const auth = this.agyAuth ? await this.agyAuth() : { ok: false, reason: 'Antigravity auth checker not configured' };
@@ -1757,9 +1759,12 @@ export class Driver extends EventEmitter {
   ): Promise<void> {
     // Only a start before the worktree exists makes one; later starts run inside it.
     const makeWorktree = mode.kind === 'new' && !!meta.worktree && meta.cwd === meta.origin;
-    const configDir = meta.profile ? this.profile(meta.profile)?.dir : undefined;
-    if (meta.profile && !configDir) throw new DriveError(412, `There’s no Claude profile called “${meta.profile}” any more`);
     const backend = backendOf(meta.backend);
+    const configDir = meta.profile ? this.profile(meta.profile, backend.id)?.dir : undefined;
+    if (meta.profile && !configDir) {
+      const label = backend.id === 'claude' ? 'Claude' : backend.label;
+      throw new DriveError(412, `There’s no ${label} profile called “${meta.profile}” any more`);
+    }
     const readOnlyDirs = meta.reviewOf ? await resolveReviewReadOnlyDirs(meta.cwd) : undefined;
     // The deny rules (this.guard / guardedPaths) go on every launch, whichever backend runs it.
     const launch: Launch = {
