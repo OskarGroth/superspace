@@ -1113,12 +1113,14 @@ describe('ReviewCoordinator persisted idempotency, recovery, and TOCTOU-safe sen
       });
       expect(forwardedMessages).toHaveLength(0);
 
-      // 3) Explicitly passing allowStale: true succeeds AND visibly tags the forwarded note with [STALE REVIEW ...]!
+      // 3) Explicitly passing allowStale: true + previewed expectedCurrentDiffDigest succeeds AND visibly tags [STALE REVIEW ...]!
+      const staleCheck1 = await coordRestarted.checkReviewStaleness(r1.id);
       const staleFwd = await coordRestarted.forwardReview({
         auditorId: r1.id,
         expectedTargetId: 'src',
         expectedReplyDigest: replyDigest,
         allowStale: true,
+        expectedCurrentDiffDigest: staleCheck1?.currentDiffDigest,
         clientId: 'fwd-stale-1',
       });
       expect(staleFwd).toMatchObject({ ok: true, targetId: 'src', replyDigest, stale: true });
@@ -1270,11 +1272,13 @@ describe('ReviewCoordinator persisted idempotency, recovery, and TOCTOU-safe sen
         code: 'review_stale',
         payload: { staleReason: 'unverified_revision' },
       });
+      const legacyStale = await coord.checkReviewStaleness('legacy-aud');
       const legacyOptIn = await coord.forwardReview({
         auditorId: 'legacy-aud',
         expectedTargetId: 'src',
         expectedReplyDigest: replyDigest,
         allowStale: true,
+        expectedCurrentDiffDigest: legacyStale?.currentDiffDigest,
         clientId: 'fwd-legacy-1',
       });
       expect(legacyOptIn.stale).toBe(true);
@@ -1298,11 +1302,13 @@ describe('ReviewCoordinator persisted idempotency, recovery, and TOCTOU-safe sen
       deliveryMap.set('src:fwd-lost-then-stale', 'lost');
       headOid = '3333333333333333333333333333333333333333';
       stateToken = 'tok-rev-C';
+      const revCStale = await coord.checkReviewStaleness(freshAud.id);
       await coord.forwardReview({
         auditorId: freshAud.id,
         expectedTargetId: 'src',
         expectedReplyDigest: replyDigest,
         allowStale: true,
+        expectedCurrentDiffDigest: revCStale?.currentDiffDigest,
         clientId: 'fwd-lost-then-stale',
       });
       expect(delivered.at(-1)?.cid).toBe('fwd-lost-then-stale:retry:1');
@@ -1704,12 +1710,25 @@ describe('Structured review findings, live lineHash staleness, and revision-boun
       });
       expect(delivered).toHaveLength(0);
 
-      // 5) Retry with explicit allowStale: true -> dispatches sanitized XML with outdated="true" + [STALE REVIEW ...] and marks state='sent'
+      // 5) Retry with bare allowStale: true (missing expectedCurrentDiffDigest) MUST fail closed with 409 review_stale;
+      //    passing the previewed expectedCurrentDiffDigest dispatches sanitized XML and marks state='sent'!
+      await expect(
+        coord.forwardSelectedFindings({
+          auditorId: codexAud,
+          findingIds: [p1Finding.id],
+          expectedTargetId: 'builder-1',
+          allowStale: true,
+          clientId: 'fix-sel-missing-digest',
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'review_stale' });
+
+      const staleProbe = await coord.checkReviewStaleness(codexAud, { includeCouncil: true });
       const sent = await coord.forwardSelectedFindings({
         auditorId: codexAud,
         findingIds: [p1Finding.id],
         expectedTargetId: 'builder-1',
         allowStale: true,
+        expectedCurrentDiffDigest: staleProbe?.currentDiffDigest,
         clientId: 'fix-sel-1',
       });
       expect(sent).toMatchObject({
@@ -1735,6 +1754,7 @@ describe('Structured review findings, live lineHash staleness, and revision-boun
         findingIds: [p1Finding.id],
         expectedTargetId: 'builder-1',
         allowStale: true,
+        expectedCurrentDiffDigest: staleProbe?.currentDiffDigest,
         clientId: 'fix-sel-1',
       });
       expect(replay).toEqual(sent);
@@ -1747,6 +1767,7 @@ describe('Structured review findings, live lineHash staleness, and revision-boun
           findingIds: [p2Finding.id],
           expectedTargetId: 'builder-1',
           allowStale: true,
+          expectedCurrentDiffDigest: staleProbe?.currentDiffDigest,
           clientId: 'fix-sel-1',
         }),
       ).rejects.toMatchObject({ status: 409 });
@@ -2078,27 +2099,31 @@ describe('Structured review findings, live lineHash staleness, and revision-boun
         },
       } as unknown as Driver;
 
-      const loadSource = async () => ({
-        title: 'Pass 2 verification',
-        entries: [{ kind: 'user' as const, id: 'u1', text: 'Audit app.ts', images: 0 }],
-        changes: {
-          git: true,
-          root: repoDir,
-          branch: 'main',
-          headOid,
-          stateToken,
-          files: [
-            {
-              path: 'src/app.ts',
-              status: 'modified' as const,
-              added: 1,
-              removed: 0,
-              hunks: [{ oldStart: 1, oldLines: 8, newStart: 1, newLines: 8, lines: ['+export function one() { return 1; }'] }],
-            },
-          ],
-        },
-        isArchived: () => false,
-      });
+      let loadSourceCalls = 0;
+      const loadSource = async () => {
+        loadSourceCalls++;
+        return {
+          title: 'Pass 2 verification',
+          entries: [{ kind: 'user' as const, id: 'u1', text: 'Audit app.ts', images: 0 }],
+          changes: {
+            git: true,
+            root: repoDir,
+            branch: 'main',
+            headOid,
+            stateToken,
+            files: [
+              {
+                path: 'src/app.ts',
+                status: 'modified' as const,
+                added: 1,
+                removed: 0,
+                hunks: [{ oldStart: 1, oldLines: 8, newStart: 1, newLines: 8, lines: ['+export function one() { return 1; }'] }],
+              },
+            ],
+          },
+          isArchived: () => false,
+        };
+      };
 
       const coord = new ReviewCoordinator(driver, loadSource, db);
 
@@ -2283,8 +2308,9 @@ describe('Structured review findings, live lineHash staleness, and revision-boun
         }),
       ).rejects.toMatchObject({ status: 409, code: 'review_stale' });
 
-      // Refreshing and binding consent to rev-C succeeds AND propagates `sent` to BOTH sibling rows!
+      // Refreshing and binding consent to rev-C succeeds (strictly 1 loadSource call!) AND propagates `sent` to BOTH sibling rows!
       const refreshedStale = await coord.checkReviewStaleness(codexAud, { includeCouncil: true });
+      const callsBeforeForward = loadSourceCalls;
       const sentMerged = await coord.forwardSelectedFindings({
         auditorId: codexAud,
         findingIds: [mergedLine7.id],
@@ -2294,8 +2320,28 @@ describe('Structured review findings, live lineHash staleness, and revision-boun
         expectedCurrentHeadOid: refreshedStale!.currentHeadOid,
         clientId: 'fix-stale-consent-matched',
       });
+      // Pass-3 Fix #1: strictly single-read `loadSource` inside `forwardSelectedFindings`!
+      expect(loadSourceCalls - callsBeforeForward).toBe(1);
       expect(sentMerged.sentCount).toBe(1);
       expect(sentMerged.stale).toBe(true);
+      expect((await coord.getReviewFindings(codexAud)).find((f) => f.anchor?.startLine === 7)?.state).toBe('sent');
+      expect((await coord.getReviewFindings(agyAud)).find((f) => f.anchor?.startLine === 7)?.state).toBe('sent');
+
+      // Pass-3 Fix #2: Delivery recovery (`delivered = 0`, `driver.delivery === 'read'`) marks ALL merged Council sibling rows `sent`!
+      db.sql.prepare("UPDATE review_requests SET delivered = 0 WHERE client_id = 'fix-stale-consent-matched'").run();
+      for (const fid of mergedLine7.mergedIds ?? [mergedLine7.id]) {
+        db.sql.prepare("UPDATE review_findings SET state = 'open' WHERE id = ?").run(fid);
+      }
+      const recovered = await coord.forwardSelectedFindings({
+        auditorId: codexAud,
+        findingIds: [mergedLine7.id],
+        expectedTargetId: 'builder-p2',
+        allowStale: true,
+        expectedCurrentDiffDigest: refreshedStale!.currentDiffDigest,
+        expectedCurrentHeadOid: refreshedStale!.currentHeadOid,
+        clientId: 'fix-stale-consent-matched',
+      });
+      expect(recovered).toEqual(sentMerged);
       expect((await coord.getReviewFindings(codexAud)).find((f) => f.anchor?.startLine === 7)?.state).toBe('sent');
       expect((await coord.getReviewFindings(agyAud)).find((f) => f.anchor?.startLine === 7)?.state).toBe('sent');
     } finally {

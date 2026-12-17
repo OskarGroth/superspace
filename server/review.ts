@@ -1520,20 +1520,23 @@ export class ReviewCoordinator {
    * When `includeCouncil` is true and sibling Council reviews exist on the same immutable snapshot,
    * returns the deterministically merged Council findings (preserving cross-reviewer `raisedBy` & `votes`).
    */
-  async getReviewFindings(reviewId: string, opts?: { includeCouncil?: boolean }): Promise<ReviewFinding[]> {
+  async getReviewFindings(
+    reviewId: string,
+    opts?: { includeCouncil?: boolean; preloadedCtx?: ReviewSourceContext },
+  ): Promise<ReviewFinding[]> {
     const auditorMeta = this.driver.meta(reviewId);
     if (opts?.includeCouncil && auditorMeta?.reviewOf) {
       const siblings = this.getCouncilSiblingReviewIds(reviewId);
       if (siblings.length > 1) {
-        return this.getMergedCouncilFindings(auditorMeta.reviewOf, siblings);
+        return this.getMergedCouncilFindings(auditorMeta.reviewOf, siblings, opts.preloadedCtx);
       }
     }
-    await this.syncReviewFindings(reviewId);
+    await this.syncReviewFindings(reviewId, opts?.preloadedCtx);
     const persisted = this.listPersistedFindingsByReview(reviewId);
     if (persisted.length === 0) return [];
     const sourceId = auditorMeta?.reviewOf ?? persisted[0]?.sourceSessionId;
     const rawCwd = (sourceId ? this.driver.meta(sourceId)?.cwd : undefined) ?? auditorMeta?.cwd;
-    const ctx = sourceId ? await this.loadSource(sourceId).catch(() => undefined) : undefined;
+    const ctx = opts?.preloadedCtx ?? (sourceId ? await this.loadSource(sourceId).catch(() => undefined) : undefined);
     const anchorRoot = await this.resolveAnchorRoot(rawCwd, ctx);
     const refreshed = refreshFindingOutdatedState(persisted, anchorRoot);
     return sortReviewFindings(refreshed);
@@ -1543,10 +1546,14 @@ export class ReviewCoordinator {
    * Loads, refreshes `outdated` live, and deterministically merges findings across 2+ Council reviewers
    * while preserving every disagreement vote verbatim.
    */
-  async getMergedCouncilFindings(sourceSessionId: string, reviewIds: string[]): Promise<ReviewFinding[]> {
+  async getMergedCouncilFindings(
+    sourceSessionId: string,
+    reviewIds: string[],
+    preloadedCtx?: ReviewSourceContext,
+  ): Promise<ReviewFinding[]> {
     const uniqueReviewIds = Array.from(new Set(reviewIds.map((id) => id.trim()).filter(Boolean)));
     if (uniqueReviewIds.length === 0) return [];
-    const ctx = await this.loadSource(sourceSessionId).catch(() => undefined);
+    const ctx = preloadedCtx ?? (await this.loadSource(sourceSessionId).catch(() => undefined));
     const sourceAnchorRoot = await this.resolveAnchorRoot(this.driver.meta(sourceSessionId)?.cwd, ctx);
     const combined: ReviewFinding[] = [];
     for (const reviewId of uniqueReviewIds) {
@@ -1560,6 +1567,37 @@ export class ReviewCoordinator {
       combined.push(...refreshFindingOutdatedState(rows, anchorRoot));
     }
     return mergeCouncilFindings(combined);
+  }
+
+  private loadPersistedFindingById(findingId: string): ReviewFinding | undefined {
+    if (this.db) {
+      const row = this.db.sql
+        .prepare(
+          `SELECT id, review_id, source_session_id, title, body, priority, category,
+                  tags_json, confidence, anchor_json, outdated, excerpt, suggestion,
+                  raised_by_json, votes_json, state, created_at, updated_at
+           FROM review_findings
+           WHERE id = ?`,
+        )
+        .get(findingId) as unknown as ReviewFindingRow | undefined;
+      return row ? rowToFinding(row) : undefined;
+    }
+    const existing = this.memFindings.get(findingId);
+    return existing ? { ...existing } : undefined;
+  }
+
+  private expandCohortFindingIds(findingIds: string[]): string[] {
+    const expanded = new Set<string>();
+    for (const fid of findingIds) {
+      expanded.add(fid);
+      const found = this.loadPersistedFindingById(fid);
+      if (found) {
+        for (const sibId of this.resolveEquivalentCohortFindingIds(found)) {
+          expanded.add(sibId);
+        }
+      }
+    }
+    return [...expanded];
   }
 
   private resolveEquivalentCohortFindingIds(finding: Pick<ReviewFinding, 'id' | 'reviewId' | 'sourceSessionId'>): string[] {
@@ -1943,12 +1981,14 @@ export class ReviewCoordinator {
       throw new DriveError(409, msg, { code: 'review_stale', payload });
     }
     if (
-      req.expectedCurrentDiffDigest !== undefined &&
-      staleness.currentDiffDigest !== req.expectedCurrentDiffDigest
+      (staleness.currentDiffDigest && req.expectedCurrentDiffDigest !== staleness.currentDiffDigest) ||
+      (req.expectedCurrentDiffDigest !== undefined && staleness.currentDiffDigest !== req.expectedCurrentDiffDigest)
     ) {
       throw new DriveError(
         409,
-        'Workspace changed again since you opted into forwarding stale findings — refresh and confirm again.',
+        req.expectedCurrentDiffDigest
+          ? 'Workspace changed again since you opted into forwarding stale findings — refresh and confirm again.'
+          : 'Missing previewed revision digest (expectedCurrentDiffDigest) for stale override — refresh and confirm again.',
         { code: 'review_stale', payload },
       );
     }
@@ -2482,7 +2522,8 @@ export class ReviewCoordinator {
         return savedResult;
       }
       if (!saved.delivered && savedResult && (deliveryState === 'read' || deliveryState === 'unread')) {
-        this.markFindingsSentAndDelivered(savedResult.findingIds, { ...saved, delivered: true });
+        const siblingIdsToMarkSent = this.expandCohortFindingIds(savedResult.findingIds);
+        this.markFindingsSentAndDelivered(siblingIdsToMarkSent, { ...saved, delivered: true });
         return savedResult;
       }
       nextAttempt = deliveryState === 'lost' ? saved.deliveryAttempt + 1 : saved.deliveryAttempt;
@@ -2536,7 +2577,10 @@ export class ReviewCoordinator {
       throw new DriveError(409, 'The original session has ended — confirm "Resume & send" to wake it with these findings');
     }
 
-    const allFindings = await this.getReviewFindings(req.auditorId, { includeCouncil: true });
+    const allFindings = await this.getReviewFindings(req.auditorId, {
+      includeCouncil: true,
+      preloadedCtx: ctx,
+    });
     const byId = new Map(allFindings.map((f) => [f.id, f]));
     const selected: ReviewFinding[] = [];
     for (const fid of selectedIds) {
