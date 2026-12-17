@@ -111,10 +111,20 @@ export class DriveError extends Error {
   status: number;
   /** True ONLY when the driver proved the command failed before writing any bytes to the runner socket. */
   beforeWrite?: boolean;
-  constructor(status: number, message: string, opts?: { beforeWrite?: boolean }) {
+  /** Optional machine-readable error code (e.g. `'review_stale'`). */
+  code?: string;
+  /** Optional structured fields merged into the HTTP JSON error body. */
+  payload?: Record<string, unknown>;
+  constructor(
+    status: number,
+    message: string,
+    opts?: { beforeWrite?: boolean; code?: string; payload?: Record<string, unknown> },
+  ) {
     super(message);
     this.status = status;
     if (opts?.beforeWrite !== undefined) this.beforeWrite = opts.beforeWrite;
+    if (opts?.code !== undefined) this.code = opts.code;
+    if (opts?.payload !== undefined) this.payload = opts.payload;
   }
 }
 
@@ -142,6 +152,10 @@ export interface DrivenMeta {
   baseBranch?: string;
   /** Commit OID the worktree branched from. */
   baseOid?: string;
+  /** Canonical worktree root provably created by Superspace during this session's `Driver.start` (never set for Claude origin cwds). */
+  createdWorktreeRoot?: string;
+  /** Exact `superspace/<shortId>` branch provably created alongside `createdWorktreeRoot` during `Driver.start`. */
+  createdWorktreeBranch?: string;
   /** The client's id for the request that started it, so a repeated request starts nothing new. */
   clientId?: string;
   /** The agent it runs (server/backends.ts); missing means Claude Code. */
@@ -959,6 +973,8 @@ export class Driver extends EventEmitter {
         if (createdWorktree) {
           if (createdWorktree.baseBranch) meta.baseBranch = createdWorktree.baseBranch;
           meta.baseOid = createdWorktree.baseOid;
+          meta.createdWorktreeRoot = createdWorktree.worktreeRoot;
+          meta.createdWorktreeBranch = createdWorktree.branch;
         } else {
           // Claude Code creates its own worktree from `resolvedCwd`: snapshot origin HEAD as base provenance.
           const originRepo = await findRepo(resolvedCwd).catch(() => undefined);

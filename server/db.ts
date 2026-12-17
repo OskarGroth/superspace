@@ -721,6 +721,38 @@ const DATA_MIGRATIONS: DataMigration[] = [
       sql.exec("ALTER TABLE work_items ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'");
     }
   },
+  // 28: Revision-bound immutable review snapshots on `review_requests` and `goal_audits`.
+  (sql: DatabaseSync) => {
+    const revCols = sql.prepare('PRAGMA table_info(review_requests)').all() as Array<{ name: string }>;
+    const existingRev = new Set(revCols.map((c) => c.name));
+    if (existingRev.size > 0) {
+      if (!existingRev.has('auditor_session_id')) sql.exec('ALTER TABLE review_requests ADD COLUMN auditor_session_id TEXT');
+      if (!existingRev.has('evidence_head_oid')) sql.exec('ALTER TABLE review_requests ADD COLUMN evidence_head_oid TEXT');
+      if (!existingRev.has('evidence_diff_digest')) sql.exec('ALTER TABLE review_requests ADD COLUMN evidence_diff_digest TEXT');
+      if (!existingRev.has('evidence_packet_digest')) sql.exec('ALTER TABLE review_requests ADD COLUMN evidence_packet_digest TEXT');
+      if (!existingRev.has('evidence_truncated')) sql.exec('ALTER TABLE review_requests ADD COLUMN evidence_truncated INTEGER');
+      if (!existingRev.has('post_review_head_oid')) sql.exec('ALTER TABLE review_requests ADD COLUMN post_review_head_oid TEXT');
+      if (!existingRev.has('post_review_diff_digest')) sql.exec('ALTER TABLE review_requests ADD COLUMN post_review_diff_digest TEXT');
+      sql.exec(
+        'CREATE INDEX IF NOT EXISTS review_requests_auditor ON review_requests (auditor_session_id) WHERE auditor_session_id IS NOT NULL',
+      );
+    }
+    const auditCols = sql.prepare('PRAGMA table_info(goal_audits)').all() as Array<{ name: string }>;
+    const existingAudit = new Set(auditCols.map((c) => c.name));
+    if (existingAudit.size > 0) {
+      if (!existingAudit.has('evidence_head_oid')) sql.exec('ALTER TABLE goal_audits ADD COLUMN evidence_head_oid TEXT');
+      if (!existingAudit.has('evidence_diff_digest')) sql.exec('ALTER TABLE goal_audits ADD COLUMN evidence_diff_digest TEXT');
+    }
+  },
+  // 29: Idempotently add post-review drift columns for DBs already migrated to v28.
+  (sql: DatabaseSync) => {
+    const revCols = sql.prepare('PRAGMA table_info(review_requests)').all() as Array<{ name: string }>;
+    const existingRev = new Set(revCols.map((c) => c.name));
+    if (existingRev.size > 0) {
+      if (!existingRev.has('post_review_head_oid')) sql.exec('ALTER TABLE review_requests ADD COLUMN post_review_head_oid TEXT');
+      if (!existingRev.has('post_review_diff_digest')) sql.exec('ALTER TABLE review_requests ADD COLUMN post_review_diff_digest TEXT');
+    }
+  },
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */

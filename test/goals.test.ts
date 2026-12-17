@@ -1624,4 +1624,195 @@ describe('Antigravity parity: live pulse telemetry, non-swallowing narration, an
     // 4. Unified Antigravity naming
     expect(backendLabel('antigravity')).toBe('Antigravity');
   });
+
+  it('audit-only Goal (no checkCommand) binds diffDigest & headOid at audit launch and rejects approval if working tree mutates mid-audit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-goal-audit-only-digest-'));
+    const db = new Db(join(dir, 'superspace.db'));
+    try {
+      let currentDigest = 'digest-audit-only-v1';
+      let currentHeadOid = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      let roundLaunched = 0;
+
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async () => {},
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => `fp-${currentDigest}`,
+        diffDigest: async () => currentDigest,
+        headOid: async () => currentHeadOid,
+        sessionChecklist: () => undefined,
+        quotaStatus: () => 'ok',
+        availableBackends: () => ['claude', 'codex'],
+        launchBlindAudit: async ({ round, targetBackend }) => {
+          roundLaunched = round;
+          return {
+            auditorSessionId: `aud-only-r${round}`,
+            backend: targetBackend,
+            evidenceHeadOid: currentHeadOid,
+            evidenceDiffDigest: currentDigest,
+          };
+        },
+        now: () => 50_000,
+      });
+
+      // Create audit-only Goal (NO checkCommand!)
+      const g = await engine.createGoal(
+        'sess-audit-only',
+        'main',
+        { objective: 'Harden auth middleware', verifyBackend: 'codex' },
+        'oskar',
+      );
+      expect(g.checkCommand).toBeUndefined();
+
+      // Builder completes and enters verifying -> launches round 1 blind audit bound to v1 digest/head.
+      engine.handleGoalTool('sess-audit-only', { action: 'complete', evidence: 'Done' });
+      await engine.onSessionIdle('sess-audit-only');
+      expect(roundLaunched).toBe(1);
+      const midGoal = engine.getGoal(g.id)!;
+      expect(midGoal.status).toBe('verifying');
+      expect(midGoal.audits).toHaveLength(1);
+      expect(midGoal.audits[0]?.evidenceDiffDigest).toBe('digest-audit-only-v1');
+      expect(midGoal.audits[0]?.evidenceHeadOid).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+
+      // Working tree mutates AFTER audit launch and BEFORE auditor sends APPROVED!
+      currentDigest = 'digest-audit-only-v2-mutated';
+
+      await engine.onAuditorTurnEnded('aud-only-r1', 'Looks good!\nVERDICT: APPROVED');
+
+      // MUST invalidate the obsolete approval and require a fresh audit round (NEVER 'met')!
+      const afterDrift = engine.getGoal(g.id)!;
+      expect(afterDrift.status).toBe('needs_human');
+      expect(afterDrift.activeAuditSessionId).toBeUndefined();
+      expect(afterDrift.pauseReason).toMatch(/working tree changed since blind audit started/i);
+      expect(afterDrift.audits[0]?.status).toBe('superseded');
+      expect(afterDrift.audits[0]?.verdictExcerpt).toMatch(/invalidated/i);
+
+      // Resume -> builder re-completes -> round 2 audit launches on v2 digest -> stays unchanged -> APPROVED succeeds!
+      await engine.resumeGoal(g.id, 'oskar');
+      engine.handleGoalTool('sess-audit-only', { action: 'complete', evidence: 'Re-verified on v2' });
+      await engine.onSessionIdle('sess-audit-only');
+      expect(roundLaunched).toBe(2);
+      expect(engine.getGoal(g.id)?.audits[1]?.evidenceDiffDigest).toBe('digest-audit-only-v2-mutated');
+
+      await engine.onAuditorTurnEnded('aud-only-r2', 'Verified clean.\nVERDICT: APPROVED');
+      const finalGoal = engine.getGoal(g.id)!;
+      expect(finalGoal.status).toBe('met');
+      expect(finalGoal.audits[1]?.status).toBe('approved');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('audit-only Goal fails closed to needs_human when working-tree diffDigest is unavailable (e.g. non-Git folder), never certifying null === null', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-goal-audit-only-unverifiable-'));
+    const db = new Db(join(dir, 'superspace.db'));
+    try {
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async () => {},
+        sessionMeta: () => ({ backend: 'claude', cwd: '/non-git-folder' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => 'fp-nongit',
+        // Non-Git or unreadable workspace returns undefined at both launch and verdict!
+        diffDigest: async () => undefined,
+        headOid: async () => undefined,
+        sessionChecklist: () => undefined,
+        quotaStatus: () => 'ok',
+        availableBackends: () => ['claude', 'codex'],
+        launchBlindAudit: async ({ round, targetBackend }) => ({
+          auditorSessionId: `aud-nongit-r${round}`,
+          backend: targetBackend,
+          evidenceHeadOid: undefined,
+          evidenceDiffDigest: undefined,
+        }),
+        now: () => 60_000,
+      });
+
+      const g = await engine.createGoal(
+        'sess-nongit',
+        'main',
+        { objective: 'Update non-git notes', verifyBackend: 'codex' },
+        'oskar',
+      );
+      engine.handleGoalTool('sess-nongit', { action: 'complete', evidence: 'Done' });
+      await engine.onSessionIdle('sess-nongit');
+      expect(engine.getGoal(g.id)?.status).toBe('verifying');
+
+      // Even when the auditor replies APPROVED, null === null MUST NOT certify 'met'!
+      await engine.onAuditorTurnEnded('aud-nongit-r1', 'Looks fine.\nVERDICT: APPROVED');
+      const after = engine.getGoal(g.id)!;
+      expect(after.status).toBe('needs_human');
+      expect(after.pauseReason).toMatch(/Could not verify unchanged working tree digest for audit-only Goal/i);
+      expect(after.audits[0]?.status).toBe('superseded');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('checked Goal (with checkCommand) ALSO fails closed to needs_human when audit evidence_diff_digest is null', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ss-goal-checked-null-audit-digest-'));
+    const db = new Db(join(dir, 'superspace.db'));
+    try {
+      const engine = new GoalEngine({
+        db,
+        sendToSession: async () => {},
+        sessionMeta: () => ({ backend: 'claude', cwd: '/repo' }),
+        sessionLive: () => ({ phase: 'idle', pending: [], settings: {} }),
+        sessionNeedsHuman: () => false,
+        hasUnsettledWorkers: () => false,
+        progressFingerprint: async () => 'fp-checked',
+        diffDigest: async () => 'digest-check-pass-1',
+        headOid: async () => 'dddddddddddddddddddddddddddddddddddddddd',
+        sessionChecklist: () => undefined,
+        quotaStatus: () => 'ok',
+        availableBackends: () => ['claude', 'codex'],
+        runCheckCommand: async () => ({
+          command: 'npm test',
+          passed: true,
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 120,
+          outputTail: 'PASS',
+          diffDigest: 'digest-check-pass-1',
+          ranAt: 70_000,
+        }),
+        // Simulate audit launch unable to capture a verifiable snapshot digest!
+        launchBlindAudit: async ({ round, targetBackend }) => ({
+          auditorSessionId: `aud-checked-null-r${round}`,
+          backend: targetBackend,
+          evidenceHeadOid: undefined,
+          evidenceDiffDigest: undefined,
+        }),
+        now: () => 70_000,
+      });
+
+      const g = await engine.createGoal(
+        'sess-checked-null',
+        'main',
+        { objective: 'Ship verified fix', checkCommand: 'npm test', verifyBackend: 'codex' },
+        'oskar',
+      );
+      engine.handleGoalTool('sess-checked-null', { action: 'complete', evidence: 'Tests green' });
+      await engine.onSessionIdle('sess-checked-null');
+      expect(engine.getGoal(g.id)?.status).toBe('verifying');
+      expect(engine.getGoal(g.id)?.audits[0]?.evidenceDiffDigest).toBeUndefined();
+
+      // Even though checkCommand passed with matching digest, null audit digest MUST fail closed (never 'met')!
+      await engine.onAuditorTurnEnded('aud-checked-null-r1', 'LGTM\nVERDICT: APPROVED');
+      const after = engine.getGoal(g.id)!;
+      expect(after.status).toBe('needs_human');
+      expect(after.pauseReason).toMatch(/Could not verify unchanged working tree digest/i);
+      expect(after.audits[0]?.status).toBe('superseded');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

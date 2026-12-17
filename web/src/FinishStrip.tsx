@@ -5,7 +5,7 @@
 // - Worktree removal is a separate, never-preselected follow-up action keeping the branch by default.
 
 import { createSignal, For, onSettled, Show } from 'solid-js';
-import type { BranchDiff, FinishPreview, FinishResult } from '../../shared/types.ts';
+import type { BranchDiff, FinishPreview, FinishResult, RemoveWorktreeResult } from '../../shared/types.ts';
 import { post, sessionPath } from './api.ts';
 import { ago } from './format.ts';
 import { appendReviewDraft, sanitizeReviewPath } from './state/drafts.ts';
@@ -121,12 +121,19 @@ export function FinishStrip(props: FinishStripProps) {
     props.onBusyChange(true);
     props.onError(undefined);
     try {
-      await post('/api/worktrees/remove', { path: wtPath, deleteBranch: false });
+      const res = await post<RemoveWorktreeResult>('/api/worktrees/remove', { path: wtPath, deleteBranch: false });
       if (disposed || props.sessionId !== sid) return;
       setRemoved(true);
       setConfirmRemove(false);
       props.onBusyChange(false);
-      props.onNotice(`Removed worktree ${wtPath}. Branch kept locally.`);
+      const branchSummary = res.branchName
+        ? res.branchKept
+          ? ` Local branch ${res.branchName} was kept.`
+          : res.branchDeleted
+            ? ` Branch ${res.branchName} was deleted.`
+            : ''
+        : '';
+      props.onNotice(`Removed worktree ${res.removedPath}.${branchSummary}`);
       props.onRefresh();
     } catch (err) {
       if (disposed || props.sessionId !== sid) return;
@@ -286,7 +293,21 @@ export function FinishStrip(props: FinishStripProps) {
               Remove worktree folder <span class="mono">{props.preview!.worktreePath}</span>?
             </div>
             <div class="muted small">
-              Local branch <span class="mono">{props.preview!.sourceBranch}</span> is kept. Ignored files inside this worktree folder are deleted.
+              Local branch <span class="mono">{props.preview!.sourceBranch}</span> will be kept.{' '}
+              <Show
+                when={props.preview!.ignoredInspectionFailed}
+                fallback={
+                  <Show
+                    when={props.preview!.hasIgnoredFiles}
+                    fallback="Any gitignored files (such as .env or local caches) inside this folder will be permanently deleted."
+                  >
+                    Warning: {props.preview!.ignoredCount ?? 1}{' '}
+                    {(props.preview!.ignoredCount ?? 1) === 1 ? 'gitignored item' : 'gitignored items'} (such as .env or local caches) inside this worktree folder will be permanently deleted.
+                  </Show>
+                }
+              >
+                Warning: could not verify whether gitignored files (such as .env or local caches) exist inside this worktree folder — any ignored files present will be permanently deleted.
+              </Show>
             </div>
           </div>
           <div class="finish-confirm-actions">
@@ -296,7 +317,7 @@ export function FinishStrip(props: FinishStripProps) {
               disabled={removing()}
               onClick={() => void executeRemoveWorktree()}
             >
-              {removing() ? 'Removing…' : 'Remove worktree'}
+              {removing() ? 'Removing…' : 'Remove worktree (keep branch)'}
             </button>
             <button type="button" class="link" disabled={removing()} onClick={closeConfirmRemove}>
               Cancel

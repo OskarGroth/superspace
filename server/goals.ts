@@ -376,6 +376,8 @@ interface GoalAuditRow {
   backend: string;
   status: string;
   verdict_excerpt: string | null;
+  evidence_head_oid?: string | null;
+  evidence_diff_digest?: string | null;
   created_at: number;
   settled_at: number | null;
 }
@@ -412,8 +414,10 @@ export interface GoalRuntimeDeps {
   reconcileAbandonedCohorts?: (sessionId: string) => void;
   /** Returns deterministic working-tree + checklist progress fingerprint for a session. */
   progressFingerprint: (sessionId: string, checklist?: ChecklistItem[]) => Promise<string>;
-  /** Optional working-tree diff digest for strict check-to-certify binding (wired in `server/main.ts`). */
+  /** Optional working-tree diff digest for strict check-to-certify and audit-to-certify binding (wired in `server/main.ts`). */
   diffDigest?: (sessionId: string) => Promise<string | undefined>;
+  /** Optional current git HEAD commit OID for strict audit-to-certify revision binding (wired in `server/main.ts`). */
+  headOid?: (sessionId: string) => Promise<string | undefined>;
   /** Returns latest checklist for a session. */
   sessionChecklist: (sessionId: string) => ChecklistItem[] | undefined;
   /** Returns quota status ('ok' | 'warning' | 'limited' | 'unknown') for a backend/profile. */
@@ -432,7 +436,12 @@ export interface GoalRuntimeDeps {
     targetBackend: BackendId;
     targetProfile?: string;
     assertBeforeLaunch?: () => void;
-  }) => Promise<{ auditorSessionId: string; backend: BackendId }>;
+  }) => Promise<{
+    auditorSessionId: string;
+    backend: BackendId;
+    evidenceHeadOid?: string;
+    evidenceDiffDigest?: string;
+  }>;
   /** Called whenever goal state changes so SSE clients refresh immediately without a paid model turn. */
   onChange?: (sessionId: string) => void;
   /** Called whenever a Goal transitions status (used for zero-content Goal push notifications). */
@@ -651,6 +660,8 @@ export class GoalEngine {
       backend: r.backend as BackendId,
       status: r.status as GoalAuditRecord['status'],
       ...(r.verdict_excerpt ? { verdictExcerpt: r.verdict_excerpt } : {}),
+      ...(r.evidence_head_oid ? { evidenceHeadOid: r.evidence_head_oid } : {}),
+      ...(r.evidence_diff_digest ? { evidenceDiffDigest: r.evidence_diff_digest } : {}),
       createdAt: Number(r.created_at),
       ...(r.settled_at != null ? { settledAt: Number(r.settled_at) } : {}),
     }));
@@ -2890,6 +2901,11 @@ export class GoalEngine {
 
         try {
           assertAuditStillAuthorized();
+          const [preLaunchDigest, preLaunchHeadOid] = await Promise.all([
+            this.deps.diffDigest ? this.deps.diffDigest(sessionId).catch(() => undefined) : Promise.resolve(undefined),
+            this.deps.headOid ? this.deps.headOid(sessionId).catch(() => undefined) : Promise.resolve(undefined),
+          ]);
+          assertAuditStillAuthorized();
           const launched = await this.deps.launchBlindAudit({
             goal: reservedAudit.goal,
             round: reservedAudit.round,
@@ -2897,6 +2913,16 @@ export class GoalEngine {
             targetProfile,
             assertBeforeLaunch: assertAuditStillAuthorized,
           });
+          // Never substitute an unrelated pre-launch digest when `launchBlindAudit` explicitly
+          // returned snapshot evidence fields (including `undefined` when unverifiable).
+          const boundDiffDigest =
+            'evidenceDiffDigest' in launched
+              ? (launched.evidenceDiffDigest ?? null)
+              : (preLaunchDigest ?? null);
+          const boundHeadOid =
+            'evidenceHeadOid' in launched
+              ? (launched.evidenceHeadOid ?? null)
+              : (preLaunchHeadOid ?? null);
           const ts = this.now();
           this.tx(() => {
             const cur = this.deps.db.sql.prepare('SELECT * FROM goals WHERE id = ?').get(verifyingGoal.id) as GoalRow | undefined;
@@ -2904,10 +2930,19 @@ export class GoalEngine {
             if (stillOwned) {
               this.deps.db.sql
                 .prepare(
-                  `INSERT INTO goal_audits (id, goal_id, round, auditor_session_id, backend, status, created_at)
-                   VALUES (?, ?, ?, ?, ?, 'running', ?)`,
+                  `INSERT INTO goal_audits (id, goal_id, round, auditor_session_id, backend, status, evidence_head_oid, evidence_diff_digest, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)`,
                 )
-                .run(randomUUID(), verifyingGoal.id, reservedAudit.round, launched.auditorSessionId, launched.backend, ts);
+                .run(
+                  randomUUID(),
+                  verifyingGoal.id,
+                  reservedAudit.round,
+                  launched.auditorSessionId,
+                  launched.backend,
+                  boundHeadOid,
+                  boundDiffDigest,
+                  ts,
+                );
               this.deps.db.sql
                 .prepare(
                   `UPDATE goals
@@ -2919,10 +2954,20 @@ export class GoalEngine {
               // Goal was paused or stopped after launch began: record the audit as superseded and clear sentinel.
               this.deps.db.sql
                 .prepare(
-                  `INSERT INTO goal_audits (id, goal_id, round, auditor_session_id, backend, status, verdict_excerpt, created_at, settled_at)
-                   VALUES (?, ?, ?, ?, ?, 'superseded', 'Goal paused or stopped while audit was starting.', ?, ?)`,
+                  `INSERT INTO goal_audits (id, goal_id, round, auditor_session_id, backend, status, verdict_excerpt, evidence_head_oid, evidence_diff_digest, created_at, settled_at)
+                   VALUES (?, ?, ?, ?, ?, 'superseded', 'Goal paused or stopped while audit was starting.', ?, ?, ?, ?)`,
                 )
-                .run(randomUUID(), verifyingGoal.id, reservedAudit.round, launched.auditorSessionId, launched.backend, ts, ts);
+                .run(
+                  randomUUID(),
+                  verifyingGoal.id,
+                  reservedAudit.round,
+                  launched.auditorSessionId,
+                  launched.backend,
+                  boundHeadOid,
+                  boundDiffDigest,
+                  ts,
+                  ts,
+                );
               if (cur) {
                 this.deps.db.sql
                   .prepare(
@@ -3303,14 +3348,18 @@ export class GoalEngine {
     const verdict = parseAuditVerdict(reply);
     const excerpt = cap(reply, 500) || '(Auditor returned an empty reply.)';
 
-    // Revalidate live diffDigest before opening the SQLite transaction when an APPROVED verdict may certify 'met'.
+    // Revalidate live diffDigest & headOid before opening the SQLite transaction whenever an
+    // APPROVED verdict may certify 'met' — for BOTH verified-command AND audit-only Goals!
     const preGoalRow = this.deps.db.sql
       .prepare('SELECT session_id, check_command FROM goals WHERE id = ?')
       .get(auditRow.goal_id) as { session_id: string; check_command?: string | null } | undefined;
-    const currentDigest =
-      verdict === 'approved' && preGoalRow?.check_command && this.deps.diffDigest
-        ? await this.deps.diffDigest(preGoalRow.session_id).catch(() => undefined)
-        : undefined;
+    const [currentDigest, currentHeadOid] =
+      verdict === 'approved' && preGoalRow
+        ? await Promise.all([
+            this.deps.diffDigest ? this.deps.diffDigest(preGoalRow.session_id).catch(() => undefined) : Promise.resolve(undefined),
+            this.deps.headOid ? this.deps.headOid(preGoalRow.session_id).catch(() => undefined) : Promise.resolve(undefined),
+          ])
+        : [undefined, undefined];
 
     const ts = this.now();
 
@@ -3366,36 +3415,93 @@ export class GoalEngine {
         return undefined;
       }
 
-      // If an approval arrives after the worktree drifted from `lastCheck`, invalidate the audit row
-      // atomically (`status = 'running'` guard) instead of storing `'approved'`!
-      if (verdict === 'approved' && goalRow.check_command) {
-        const parsedCheck = this.parseLastCheck(goalRow.last_check_json);
-        const checkValid = Boolean(
-          parsedCheck?.passed === true && parsedCheck.command === goalRow.check_command,
+      // If an approval arrives after the worktree drifted — OR when an audit-only Goal cannot
+      // verify a non-null working-tree digest at both launch and approval — fail closed by
+      // invalidating the audit row atomically (`status = 'running'` guard) instead of storing `'approved'`!
+      if (verdict === 'approved') {
+        const auditDigestMissing = Boolean(
+          this.deps.diffDigest && (!auditRow.evidence_diff_digest || !currentDigest),
         );
-        const digestValid =
-          !this.deps.diffDigest ||
-          (Boolean(parsedCheck?.diffDigest) && Boolean(currentDigest) && currentDigest === parsedCheck?.diffDigest);
-        if (!checkValid || !digestValid) {
+        const auditDigestChanged = Boolean(
+          this.deps.diffDigest &&
+            auditRow.evidence_diff_digest &&
+            currentDigest &&
+            currentDigest !== auditRow.evidence_diff_digest,
+        );
+        const auditHeadMissing = Boolean(
+          this.deps.headOid && (!auditRow.evidence_head_oid || !currentHeadOid),
+        );
+        const auditHeadChanged = Boolean(
+          this.deps.headOid &&
+            auditRow.evidence_head_oid &&
+            currentHeadOid &&
+            currentHeadOid !== auditRow.evidence_head_oid,
+        );
+        if (goalRow.check_command) {
+          const parsedCheck = this.parseLastCheck(goalRow.last_check_json);
+          const checkValid = Boolean(
+            parsedCheck?.passed === true && parsedCheck.command === goalRow.check_command,
+          );
+          const digestValid =
+            !this.deps.diffDigest ||
+            (Boolean(parsedCheck?.diffDigest) && Boolean(currentDigest) && currentDigest === parsedCheck?.diffDigest);
+          const auditMissingOrMismatch = auditDigestMissing || auditDigestChanged || auditHeadMissing || auditHeadChanged;
+          if (!checkValid || !digestValid || auditMissingOrMismatch) {
+            const unverifiable = checkValid && digestValid && (auditDigestMissing || auditHeadMissing);
+            const excerptReason = unverifiable
+              ? 'Audit approval could not be certified because audit working tree digest was unavailable.'
+              : 'Audit approval invalidated because working tree changed since verification check passed.';
+            const pauseReason = unverifiable
+              ? 'Could not verify unchanged working tree digest for audited Goal.'
+              : 'Working tree changed since verification check passed — re-verify before marking met.';
+            const invRes = this.deps.db.sql
+              .prepare(
+                `UPDATE goal_audits
+                 SET status = 'superseded',
+                     verdict_excerpt = ?,
+                     settled_at = ?
+                 WHERE id = ? AND status = 'running'`,
+              )
+              .run(excerptReason, ts, auditRow.id);
+            if (Number(invRes.changes) !== 1) return undefined;
+            this.deps.db.sql
+              .prepare(
+                `UPDATE goals
+                 SET status = 'needs_human', active_audit_session_id = NULL, last_check_json = NULL,
+                     pause_reason = ?,
+                     revision = revision + 1, updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(pauseReason, ts, goalRow.id);
+            return { kind: 'needs_human' as const, goal: this.getGoal(goalRow.id)! };
+          }
+        } else if (auditDigestMissing || auditDigestChanged || auditHeadMissing || auditHeadChanged) {
+          const unverifiable = auditDigestMissing || auditHeadMissing;
+          const excerptReason = unverifiable
+            ? 'Audit approval could not be certified because working tree digest was unavailable.'
+            : 'Audit approval invalidated because working tree changed since blind audit started.';
+          const pauseReason = unverifiable
+            ? 'Could not verify unchanged working tree digest for audit-only Goal.'
+            : 'Working tree changed since blind audit started — re-verify before marking met.';
           const invRes = this.deps.db.sql
             .prepare(
               `UPDATE goal_audits
                SET status = 'superseded',
-                   verdict_excerpt = 'Audit approval invalidated because working tree changed since verification check passed.',
+                   verdict_excerpt = ?,
                    settled_at = ?
                WHERE id = ? AND status = 'running'`,
             )
-            .run(ts, auditRow.id);
+            .run(excerptReason, ts, auditRow.id);
           if (Number(invRes.changes) !== 1) return undefined;
           this.deps.db.sql
             .prepare(
               `UPDATE goals
-               SET status = 'needs_human', active_audit_session_id = NULL, last_check_json = NULL,
-                   pause_reason = 'Working tree changed since verification check passed — re-verify before marking met.',
+               SET status = 'needs_human', active_audit_session_id = NULL,
+                   pause_reason = ?,
                    revision = revision + 1, updated_at = ?
                WHERE id = ?`,
             )
-            .run(ts, goalRow.id);
+            .run(pauseReason, ts, goalRow.id);
           return { kind: 'needs_human' as const, goal: this.getGoal(goalRow.id)! };
         }
       }

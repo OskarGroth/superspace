@@ -40,7 +40,7 @@ import {
   type SimulatorStreamInputEvent,
 } from './simHost.ts';
 import { SANDBOX_PERMISSIONS_POLICY } from '../shared/visualSandbox.ts';
-import { digestReviewReply, ReviewCoordinator } from './review.ts';
+import { computeChangesDiffDigest, digestReviewReply, ReviewCoordinator } from './review.ts';
 import { TerminalManager } from './terminal.ts';
 import { ThreadSwitchService } from './threadSwitch.ts';
 import { BUILTIN_WIDGET_TEMPLATES, WidgetRegistry, buildWidgetProjection } from './widgets.ts';
@@ -70,9 +70,16 @@ import { branchDiffIn, finishFastForward, finishPreviewIn, resolveMainCheckout }
 import { CheckpointError, checkpointDiff, commitChanges, listCheckpoints, restoreCheckpoint } from './checkpoints.ts';
 import { CheckoutBusyError, withCheckoutReservation, withCheckoutReservations } from './checkoutLock.ts';
 import { FilePreviewError, readFilePreviewMeta, streamFilePreview } from './filePreview.ts';
-import { findRepo } from './isolatedGit.ts';
+import { findRepo, readHead } from './isolatedGit.ts';
 import { DEFAULT_TAILNET_PREVIEW_PORT, PreviewProxy } from './preview.ts';
-import { listWorktrees, removeWorktree, WorktreeError, worktreePortEnvForSession } from './worktrees.ts';
+import {
+  collectOpenWorktreePaths,
+  listWorktrees,
+  removeWorktree,
+  resolveRollbackWorktreeTarget,
+  WorktreeError,
+  worktreePortEnvForSession,
+} from './worktrees.ts';
 import { checkCodexAuth, codexVersion } from './codex.ts';
 import { agyVersion, readAgyUsage } from './acp.ts';
 import { deriveAttention, deriveGlance } from './attention.ts';
@@ -1241,6 +1248,7 @@ const liveChanged = (id: string) => {
     if (meta?.reviewOf) {
       const turn = driver.lastTurn(id);
       if (turn.at !== undefined) {
+        void reviews.recordAuditorCompletion(id).catch(() => {});
         void goals.onAuditorTurnEnded(id, turn.reply ?? '').catch(() => {});
       }
     } else {
@@ -1810,11 +1818,12 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
     ]);
     return { title: meta.title || summary?.title || meta.firstPrompt || 'Session', entries: page.entries };
   };
-  const [loaded, changes, cpList] = await Promise.all([
+  const [loaded, changes, workspaceChanges, cpList] = await Promise.all([
     loadEntries(),
     turn !== undefined
       ? checkpointDiff(meta.cwd, id, turn).catch(() => undefined)
       : changesIn(meta.cwd).catch(() => undefined),
+    turn !== undefined ? changesIn(meta.cwd).catch(() => undefined) : Promise.resolve(undefined),
     listCheckpoints(meta.cwd, id).catch(() => undefined),
   ]);
   const checkpoints = cpList?.checkpoints ?? [];
@@ -1823,6 +1832,7 @@ const reviews = new ReviewCoordinator(driver, async (id, turn) => {
     title: loaded.title,
     entries: loaded.entries,
     changes,
+    ...(workspaceChanges ? { workspaceChanges } : {}),
     latestCheckpointTurn,
     checkpointChanges: (t) => checkpointDiff(meta.cwd, id, t).catch(() => undefined),
     checkpointCreatedAt: async (t) => checkpoints.find((c) => c.turn === t)?.createdAt,
@@ -1842,26 +1852,43 @@ async function workingTreeDiffDigest(sessionId: string): Promise<string | undefi
   const changes = await changesIn(cwd).catch(() => undefined);
   // Fail closed whenever git inspection fails, reports an unstable/unreadable snapshot,
   // or is not a verifiable git working tree — never return a bogus hash over empty input!
-  if (!changes || !changes.git || !changes.stateToken || changes.note) {
-    return undefined;
-  }
-  const hasher = createHash('sha256');
-  // Include the content-sensitive working-tree stateToken so edits to >500-line, binary, or
-  // tiered files are never misclassified as unchanged when hunks are omitted for presentation.
-  hasher.update(`state:${changes.stateToken}\n`);
-  if (changes.files) {
-    const sorted = [...changes.files].sort((a, b) => a.path.localeCompare(b.path));
-    for (const f of sorted) {
-      hasher.update(`${f.path}:${f.status}:${f.added}:${f.removed}\n`);
-      if (f.hunks?.length) {
-        for (const h of f.hunks) {
-          hasher.update(`@${h.oldStart},${h.oldLines}+${h.newStart},${h.newLines}\n`);
-          for (const line of h.lines) hasher.update(`${line}\n`);
-        }
+  return computeChangesDiffDigest(changes);
+}
+
+async function workingTreeHeadOid(sessionId: string): Promise<string | undefined> {
+  const cwd = driver.meta(sessionId)?.cwd;
+  if (!cwd) return undefined;
+  const repo = await findRepo(cwd).catch(() => undefined);
+  if (!repo) return undefined;
+  const head = await readHead(repo).catch(() => undefined);
+  return head?.commit;
+}
+
+async function collectActiveWorktreePaths(excludeSessionId?: string): Promise<Set<string>> {
+  const activeWorktreePaths = new Set<string>();
+  for (const sid of driver.ids()) {
+    if (excludeSessionId && sid === excludeSessionId) continue;
+    const live = driver.live(sid);
+    if (!live || live.phase === 'exited') continue;
+    const scwd = driver.meta(sid)?.cwd;
+    if (!scwd) continue;
+    activeWorktreePaths.add(scwd);
+    try {
+      activeWorktreePaths.add(realpathSync(scwd));
+    } catch {
+      // Ignore missing path.
+    }
+    const repo = await findRepo(scwd).catch(() => undefined);
+    if (repo?.root) {
+      activeWorktreePaths.add(repo.root);
+      try {
+        activeWorktreePaths.add(realpathSync(repo.root));
+      } catch {
+        // Ignore missing path.
       }
     }
   }
-  return hasher.digest('hex').slice(0, 24);
+  return activeWorktreePaths;
 }
 
 /** Host-owned Autonomous Goal Contract engine (bounded turns, no-progress guard, host check gate, opt-in blind audit). */
@@ -1922,6 +1949,7 @@ const goals = new GoalEngine({
     return hasher.digest('hex').slice(0, 24);
   },
   diffDigest: (sessionId) => workingTreeDiffDigest(sessionId),
+  headOid: (sessionId) => workingTreeHeadOid(sessionId),
   quotaStatus: (backend, profile) => {
     const snap = quotaTracker.snapshot();
     const normProfile = normalizeProfile(backend, profile);
@@ -1977,8 +2005,14 @@ const goals = new GoalEngine({
       },
       ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
     });
+    const evidence = reviews.getReviewEvidence(result.id);
     scheduleList(0);
-    return { auditorSessionId: result.id, backend: targetBackend };
+    return {
+      auditorSessionId: result.id,
+      backend: targetBackend,
+      evidenceHeadOid: evidence?.evidenceHeadOid,
+      evidenceDiffDigest: evidence?.evidenceDiffDigest,
+    };
   },
   onChange: (sessionId) => scheduleGoalBroadcast(sessionId),
   onGoalTransition: (goal) => {
@@ -2946,7 +2980,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       }
 
       let freshlySpawnedSessionId: string | undefined;
-      let freshlySpawnedWorktreePath: string | undefined;
+      let freshlySpawnedWorktreeTarget: { path: string; expectedBranch?: string } | undefined;
       const previousStatus = existing.status;
       const previousDelegate = existing.delegateThread;
       const previousBlockedNote = existing.blockedNote;
@@ -2999,11 +3033,22 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           const isFreshSession = !preExistingSessions.has(sessionId);
           freshlySpawnedSessionId = isFreshSession ? sessionId : undefined;
           const startedMeta = driver.meta(sessionId);
+          const originWorktreeRoot = isLinkedGitWorktreeSync(realCandidate)
+            ? resolveWorktreeRootSync(realCandidate)
+            : undefined;
           const wtPath =
             startedMeta?.cwd && (startedMeta.worktree || isLinkedGitWorktreeSync(startedMeta.cwd))
               ? resolveWorktreeRootSync(startedMeta.cwd)
               : undefined;
-          freshlySpawnedWorktreePath = isFreshSession && createWt && startedMeta?.worktree && wtPath ? wtPath : undefined;
+          // Rollback may ONLY remove a worktree provably created by THIS launch (`createdWorktreeRoot`
+          // distinct from `realCandidate` / `originWorktreeRoot`) — never an existing Claude checkout!
+          freshlySpawnedWorktreeTarget = resolveRollbackWorktreeTarget({
+            isFreshSession,
+            createWt,
+            originCwd: realCandidate,
+            originWorktreeRoot,
+            startedMeta,
+          });
           missions.work.commitLaunchReservation(workId, attemptId, sessionId, {
             worktreePath: wtPath,
             actor: by,
@@ -3030,12 +3075,18 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           (freshlySpawnedSessionId !== undefined ? goals.getLatestGoalForSession(freshlySpawnedSessionId) : undefined);
         if (!persistedGoal && freshlySpawnedSessionId) {
           const confirmedStopped = await driver.stop(freshlySpawnedSessionId, by).catch(() => false);
-          let worktreeCleaned = !freshlySpawnedWorktreePath;
-          // Only remove the freshly created worktree when stop explicitly confirmed exit!
-          if (confirmedStopped && freshlySpawnedWorktreePath) {
-            worktreeCleaned = await removeWorktree(freshlySpawnedWorktreePath, {
-              activeWorktreePaths: new Set(),
+          let worktreeCleaned = !freshlySpawnedWorktreeTarget;
+          // Only remove the freshly created worktree when stop explicitly confirmed exit AND pass
+          // REAL live activeWorktreePaths + expectedBranch so pre-existing checkouts are never touched!
+          if (confirmedStopped && freshlySpawnedWorktreeTarget) {
+            const liveActivePaths = await collectActiveWorktreePaths(freshlySpawnedSessionId);
+            worktreeCleaned = await removeWorktree(freshlySpawnedWorktreeTarget.path, {
+              activeWorktreePaths: liveActivePaths,
               force: true,
+              deleteBranch: Boolean(freshlySpawnedWorktreeTarget.expectedBranch),
+              ...(freshlySpawnedWorktreeTarget.expectedBranch
+                ? { expectedBranch: freshlySpawnedWorktreeTarget.expectedBranch }
+                : {}),
             })
               .then(() => true)
               .catch(() => false);
@@ -3046,8 +3097,8 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
           if (confirmedStopped && worktreeCleaned) {
             try {
               missions.work.removeLink(existing.id, 'thread', freshlySpawnedSessionId, { role: 'builder', actor: by });
-              if (freshlySpawnedWorktreePath) {
-                missions.work.removeLink(existing.id, 'worktree', freshlySpawnedWorktreePath, {
+              if (freshlySpawnedWorktreeTarget) {
+                missions.work.removeLink(existing.id, 'worktree', freshlySpawnedWorktreeTarget.path, {
                   role: 'builder',
                   actor: by,
                 });
@@ -3738,35 +3789,30 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     await attached;
     const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
     if (!rawPath) throw new DriveError(400, 'Worktree path is required');
+    const expectedBranch =
+      typeof body.expectedBranch === 'string' && body.expectedBranch.trim() ? body.expectedBranch.trim() : undefined;
     const removed = await withCheckoutReservation(rawPath, async () => {
-      const activeWorktreePaths = new Set<string>();
-      for (const sid of driver.ids()) {
-        const live = driver.live(sid);
-        if (!live || live.phase === 'exited') continue;
-        const scwd = driver.meta(sid)?.cwd;
-        if (!scwd) continue;
-        activeWorktreePaths.add(scwd);
-        try {
-          activeWorktreePaths.add(realpathSync(scwd));
-        } catch {
-          // Ignore missing path.
-        }
-        const repo = await findRepo(scwd).catch(() => undefined);
-        if (repo?.root) {
-          activeWorktreePaths.add(repo.root);
-          try {
-            activeWorktreePaths.add(realpathSync(repo.root));
-          } catch {
-            // Ignore missing path.
-          }
-        }
-      }
+      const activeWorktreePaths = await collectActiveWorktreePaths();
+      const knownManagedPaths = new Set(
+        driver.worktrees().map((w) => resolveWorktreeRootSync(w.path) ?? w.path).filter(Boolean),
+      );
       return removeWorktree(rawPath, {
         activeWorktreePaths,
         force: body.force === true,
+        deleteBranch: body.deleteBranch === true,
+        ...(expectedBranch ? { expectedBranch } : {}),
+        knownManagedPaths,
       });
     });
-    oplog('worktree-removed', { path: removed.removed, branch: removed.branchDeleted, force: body.force === true, by });
+    oplog('worktree-removed', {
+      path: removed.removedPath,
+      branch: removed.branchName,
+      branchDeleted: removed.branchDeleted,
+      branchKept: removed.branchKept,
+      deleteBranch: body.deleteBranch === true,
+      force: body.force === true,
+      by,
+    });
     return json(res, { ok: true, ...removed });
   }
   const id = parts[2];
@@ -3848,7 +3894,6 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const sourceBackend: BackendId = sourceMeta.backend ?? 'claude';
     const opts = await startOptions(sourceMeta.cwd);
     const otherBackends = BACKENDS.filter((b) => b !== sourceBackend);
-    const auditors: CouncilMemberResult[] = [];
     const skipped: Array<{ backend: BackendId; reason: string }> = [];
     const readyTargets = otherBackends.filter((b) => {
       const opt = opts.backends?.find((x) => x.id === b);
@@ -3862,34 +3907,15 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       throw new DriveError(412, 'No other model families are signed in for a cross-model council.');
     }
     const desktopEvidence = desktopAgent.getReviewEvidence(id);
-    const launched = await Promise.allSettled(
-      readyTargets.map(async (targetBackend) => {
-        const resReview = await reviews.startReview({
-          sourceId: id,
-          targetBackend,
-          clientId: `${clientId.slice(0, 48)}-${targetBackend}`,
-          by,
-          titlePrefix: 'Council',
-          ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
-        });
-        const meta = driver.meta(resReview.id);
-        return {
-          sessionId: resReview.id,
-          backend: targetBackend,
-          title: meta?.title ?? `Council (${targetBackend})`,
-        } satisfies CouncilMemberResult;
-      }),
-    );
-    for (let i = 0; i < launched.length; i++) {
-      const outcome = launched[i];
-      if (outcome.status === 'fulfilled') auditors.push(outcome.value);
-      else skipped.push({ backend: readyTargets[i], reason: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason) });
-    }
-    if (!auditors.length) {
-      throw new DriveError(409, skipped[0]?.reason ?? 'Could not start any council auditors');
-    }
+    const payload = await reviews.launchCouncil({
+      sourceId: id,
+      targetBackends: readyTargets,
+      clientId,
+      by,
+      skipped,
+      ...(desktopEvidence.entries.length > 0 ? { desktopEvidence } : {}),
+    });
     scheduleList(0);
-    const payload: CouncilLaunchResult = { ok: true, sourceSessionId: id, auditors, ...(skipped.length ? { skipped } : {}) };
     return json(res, payload);
   }
   if (action === 'review') {
@@ -3925,11 +3951,13 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     const expectedTargetId = typeof body?.expectedTargetId === 'string' ? body.expectedTargetId.trim() : '';
     const expectedReplyDigest = typeof body?.expectedReplyDigest === 'string' ? body.expectedReplyDigest.trim() : '';
     const allowResume = body?.allowResume === true;
+    const allowStale = body?.allowStale === true;
     const result = await reviews.forwardReview({
       auditorId: id,
       expectedTargetId,
       expectedReplyDigest,
       allowResume,
+      allowStale,
       clientId,
       by,
     });
@@ -4210,8 +4238,18 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     try {
       return await handlePost(req, res, parts);
     } catch (err) {
+      if (err instanceof DriveError) {
+        return json(
+          res,
+          {
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.payload ?? {}),
+          },
+          err.status,
+        );
+      }
       if (
-        err instanceof DriveError ||
         err instanceof CheckpointError ||
         err instanceof WorktreeError ||
         err instanceof CheckoutBusyError ||
@@ -4975,15 +5013,27 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (parts[1] === 'worktrees' && parts.length === 2) {
     await refreshList();
     const sessions = JSON.parse(listJson) as SessionSummary[];
-    // Only probe historical Claude folders that actually have a `.superspace` directory so a
-    // headless LaunchAgent never triggers macOS TCC `open()` prompts on unrelated external volumes.
-    const foldersWithSuperspace = (await knownFolders()).filter((p) => existsSync(join(p, '.superspace')));
+    // Only probe historical Claude folders that actually have a `.superspace` or `.claude/worktrees`
+    // directory so a headless LaunchAgent never triggers macOS TCC `open()` prompts on unrelated volumes.
+    const foldersWithWorktrees = (await knownFolders()).filter(
+      (p) => existsSync(join(p, '.superspace')) || existsSync(join(p, '.claude', 'worktrees')),
+    );
+    const openWorktreePaths = collectOpenWorktreePaths({
+      db,
+      sessions,
+      sessionCwdById: (sid) => driver.meta(sid)?.cwd,
+      resolveWorktreeRoot: (cwd) => (isLinkedGitWorktreeSync(cwd) ? resolveWorktreeRootSync(cwd) : undefined),
+    });
     const repoRoots = [
-      ...foldersWithSuperspace,
+      ...foldersWithWorktrees,
       ...sessions.flatMap((s) => [s.project.path, s.cwd].filter(Boolean)),
       ...driver.worktrees().map((w) => w.origin),
+      ...openWorktreePaths,
     ];
-    return json(res, { worktrees: await listWorktrees(repoRoots, sessions) });
+    const knownManagedPaths = new Set(
+      driver.worktrees().map((w) => resolveWorktreeRootSync(w.path) ?? w.path).filter(Boolean),
+    );
+    return json(res, { worktrees: await listWorktrees(repoRoots, sessions, { openWorktreePaths, knownManagedPaths }) });
   }
   if (parts[1] === 'whoami' && parts.length === 2) {
     const ctx = contextOf(req);
@@ -5296,6 +5346,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     const targetMeta = driver.meta(targetId);
     const targetLive = targetMeta ? driver.live(targetId) : undefined;
     const auditorLive = driver.live(id);
+    const staleness = await reviews.checkReviewStaleness(id).catch(() => undefined);
     return json(res, {
       reviewOf: targetId,
       replyDigest: trimmed ? digestReviewReply(trimmed) : undefined,
@@ -5307,6 +5358,18 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       targetTitle: targetMeta?.title || targetMeta?.firstPrompt || 'Original session',
       targetPhase: targetLive?.phase ?? 'exited',
       targetPendingCount: targetLive?.pending.length ?? 0,
+      ...(staleness
+        ? {
+            stale: staleness.stale,
+            ...(staleness.staleReason ? { staleReason: staleness.staleReason } : {}),
+            ...(staleness.reviewedHeadOid ? { reviewedHeadOid: staleness.reviewedHeadOid } : {}),
+            ...(staleness.currentHeadOid ? { currentHeadOid: staleness.currentHeadOid } : {}),
+            ...(staleness.reviewedDiffDigest ? { reviewedDiffDigest: staleness.reviewedDiffDigest } : {}),
+            ...(staleness.currentDiffDigest ? { currentDiffDigest: staleness.currentDiffDigest } : {}),
+            ...(staleness.postReviewHeadOid ? { postReviewHeadOid: staleness.postReviewHeadOid } : {}),
+            ...(staleness.postReviewDiffDigest ? { postReviewDiffDigest: staleness.postReviewDiffDigest } : {}),
+          }
+        : {}),
     });
   }
   // For the composer of a session Superspace drives: its commands (merged with local skills/commands) and folder files.
@@ -5631,7 +5694,7 @@ async function health() {
     serve,
     disk,
     sessions: { driven: ids.length, running: ids.filter((id) => driver.live(id)?.phase !== 'exited').length },
-    // Made by Superspace's sessions and never removed by it: GET /api/worktrees lists them.
+    // Isolated worktrees managed by Superspace: GET /api/worktrees lists them with retention reasons.
     worktrees: driver.worktrees().filter((w) => w.exists).length,
   };
 }

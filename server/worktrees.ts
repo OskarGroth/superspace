@@ -20,9 +20,10 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, existsSync, realpathSync } from 'node:fs';
-import { lstat, mkdir, open, readdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, open, opendir, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
-import type { SessionSummary, WorktreeInfo } from '../shared/types.ts';
+import type { Db } from './db.ts';
+import type { SessionSummary, WorktreeInfo, WorktreeKeptReason, WorktreeManagedBy } from '../shared/types.ts';
 import { confinedCowCloneDir, confinedRemove, copyFileHandleBound } from './checkoutLock.ts';
 import { findRepo, insideTree, isolated, readHead, readSafe, usesReftable } from './isolatedGit.ts';
 
@@ -45,6 +46,50 @@ const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
 const CP_BIN = '/bin/cp';
 const O_NOFOLLOW_ANY = 0x20000000; // macOS kernel flag: refuse any symlink anywhere in path.
 export const SUPERSPACE_WORKTREES_REL = '.superspace/worktrees';
+const SUPERSPACE_MANAGED_MARKER = 'superspace-managed';
+const WORKTREE_INSPECT_CONCURRENCY = 4;
+
+/**
+ * Resolves the exact rollback worktree target after a failed Goal launch ONLY when a brand-new
+ * Superspace-managed worktree was provably created during this launch and is strictly distinct
+ * from `originCwd` (never targeting a pre-existing checkout, e.g. a Claude origin worktree).
+ */
+export function resolveRollbackWorktreeTarget(input: {
+  isFreshSession: boolean;
+  createWt: boolean;
+  originCwd: string;
+  originWorktreeRoot?: string;
+  startedMeta?: { createdWorktreeRoot?: string; createdWorktreeBranch?: string };
+}): { path: string; expectedBranch?: string } | undefined {
+  if (!input.isFreshSession || !input.createWt) return undefined;
+  const createdRoot = input.startedMeta?.createdWorktreeRoot?.trim();
+  if (!createdRoot || !isAbsolute(createdRoot)) return undefined;
+  const normCreated = createdRoot.length > 1 ? createdRoot.replace(/\/+$/, '') : createdRoot;
+  if (!normCreated.includes(`/${SUPERSPACE_WORKTREES_REL}/`)) return undefined;
+
+  const normalize = (p: string | undefined): string | undefined => {
+    if (!p) return undefined;
+    const trimmed = p.length > 1 ? p.replace(/\/+$/, '') : p;
+    try {
+      return realpathSync(trimmed);
+    } catch {
+      return trimmed;
+    }
+  };
+  const realCreated = normalize(normCreated) ?? normCreated;
+  const realOrigin = normalize(input.originCwd);
+  const realOriginWt = normalize(input.originWorktreeRoot);
+  if (
+    (realOrigin && (realCreated === realOrigin || realOrigin.startsWith(realCreated + '/'))) ||
+    (realOriginWt && (realCreated === realOriginWt || realOriginWt.startsWith(realCreated + '/')))
+  ) {
+    return undefined;
+  }
+  return {
+    path: realCreated,
+    ...(input.startedMeta?.createdWorktreeBranch ? { expectedBranch: input.startedMeta.createdWorktreeBranch } : {}),
+  };
+}
 
 export const WORKTREE_PORT_RANGE_START = 14000;
 export const WORKTREE_PORT_RANGE_MAX_START = 29990;
@@ -540,6 +585,7 @@ export async function createWorktree(cwd: string, sessionId: string): Promise<Cr
   }
 
   const resolvedWt = await realpath(worktreeRoot);
+  await writeSuperspaceManagedMarker(resolvedWt, commonReal, branch);
   // Preserve subdirectory inside the repo when starting from a nested folder.
   const relSub = relative(repo.root, realCwd);
   let effectiveCwd = resolvedWt;
@@ -782,6 +828,158 @@ async function verifyLinkedWorktreeIdentity(
 }
 
 /**
+ * Writes a tiny provenance marker inside `<gitDirReal>/superspace-managed` (git admin dir, never
+ * inside the working tree so `git status` stays completely clean) to distinguish genuine
+ * Superspace-created worktrees from manually added external checkouts placed under `.superspace/worktrees/`.
+ */
+async function writeSuperspaceManagedMarker(wtReal: string, commonReal: string, branch: string): Promise<void> {
+  const verified = await verifyLinkedWorktreeIdentity(wtReal, commonReal).catch(() => undefined);
+  if (!verified?.gitDirReal) return;
+  const markerPath = join(verified.gitDirReal, SUPERSPACE_MANAGED_MARKER);
+  const flags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_TRUNC |
+    constants.O_NONBLOCK |
+    (process.platform === 'darwin' ? O_NOFOLLOW_ANY : constants.O_NOFOLLOW);
+  let fh;
+  try {
+    fh = await open(markerPath, flags, 0o644);
+    await fh.writeFile(JSON.stringify({ managedBy: 'superspace', branch, createdAt: Date.now() }) + '\n', 'utf8');
+  } catch {
+    // Non-fatal: `superspace/*` branch still identifies newly created worktrees.
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+/**
+ * Returns true ONLY when a worktree under `.superspace/worktrees/` carries Superspace provenance:
+ * either the admin-dir `superspace-managed` marker file written by `createWorktree`, or (for
+ * backward compatibility with pre-marker worktrees) an explicit existing Superspace session/DB
+ * record in `knownManagedPaths`. NEVER trusts a branch name alone (a manual checkout on a
+ * `superspace/*` branch stays `external` and non-removable!).
+ */
+async function hasSuperspaceProvenance(
+  adminDir: string | undefined,
+  canonicalPath: string,
+  knownManagedPaths?: Set<string>,
+): Promise<boolean> {
+  if (adminDir) {
+    const markerPath = join(adminDir, SUPERSPACE_MANAGED_MARKER);
+    const st = await lstat(markerPath).catch(() => undefined);
+    if (st && !st.isSymbolicLink() && st.isFile()) return true;
+  }
+  return Boolean(knownManagedPaths?.has(canonicalPath));
+}
+
+const MAX_NESTED_GIT_SCAN_ENTRIES = 10_000;
+const MAX_NESTED_GIT_SCAN_MS = 500;
+
+/**
+ * Bounded streaming walk checking whether any nested git repository or foreign-repo linked
+ * worktree (`.git` file or directory) exists inside `wtRoot`, skipping the worktree's own root
+ * `.git`, symlinks, and known tracked submodule gitlink paths (handled separately).
+ * - Fails closed on any non-ENOENT directory/stat error (e.g. `EACCES`).
+ * - Inspects `node_modules` package slots (`node_modules/<pkg>/.git` and `node_modules/@scope/<pkg>/.git`)
+ *   without descending into full package trees so nested repos in `node_modules` are caught fast.
+ */
+async function detectNestedGitCheckout(
+  wtRoot: string,
+  allowedSubmoduleRelPaths: Set<string>,
+): Promise<{ foundPath?: string; unreadablePath?: string; scanTruncated: boolean }> {
+  const deadline = Date.now() + MAX_NESTED_GIT_SCAN_MS;
+  const queue: Array<{ abs: string; rel: string; nmDepth?: 0 | 1 }> = [{ abs: wtRoot, rel: '' }];
+  let seenEntries = 0;
+
+  const checkDirectDotGit = async (
+    dirAbs: string,
+    dirRel: string,
+  ): Promise<{ found?: boolean; unreadable?: boolean }> => {
+    try {
+      await lstat(join(dirAbs, '.git'));
+      return { found: true };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return {};
+      return { unreadable: true };
+    }
+  };
+
+  while (queue.length > 0) {
+    if (seenEntries >= MAX_NESTED_GIT_SCAN_ENTRIES || Date.now() >= deadline) {
+      return { scanTruncated: true };
+    }
+    const { abs, rel, nmDepth } = queue.shift()!;
+    let dh;
+    try {
+      dh = await opendir(abs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') continue;
+      return { unreadablePath: rel || '.', scanTruncated: true };
+    }
+    try {
+      for await (const d of dh) {
+        if (seenEntries >= MAX_NESTED_GIT_SCAN_ENTRIES || Date.now() >= deadline) {
+          return { scanTruncated: true };
+        }
+        seenEntries++;
+        if (d.name === '.git') {
+          if (rel !== '' && !allowedSubmoduleRelPaths.has(rel)) {
+            return { foundPath: rel, scanTruncated: false };
+          }
+          continue;
+        }
+        if (d.isSymbolicLink()) continue;
+        if (!d.isDirectory()) continue;
+
+        const childRel = rel ? `${rel}/${d.name}` : d.name;
+        const childAbs = join(abs, d.name);
+
+        if (nmDepth === 0) {
+          if (d.name.startsWith('@')) {
+            queue.push({ abs: childAbs, rel: childRel, nmDepth: 1 });
+          } else {
+            const probe = await checkDirectDotGit(childAbs, childRel);
+            if (probe.found) return { foundPath: childRel, scanTruncated: false };
+            if (probe.unreadable) return { unreadablePath: childRel, scanTruncated: true };
+          }
+          continue;
+        }
+        if (nmDepth === 1) {
+          const probe = await checkDirectDotGit(childAbs, childRel);
+          if (probe.found) return { foundPath: childRel, scanTruncated: false };
+          if (probe.unreadable) return { unreadablePath: childRel, scanTruncated: true };
+          continue;
+        }
+
+        if (d.name === 'node_modules') {
+          queue.push({ abs: childAbs, rel: childRel, nmDepth: 0 });
+          continue;
+        }
+        if (allowedSubmoduleRelPaths.has(childRel)) continue;
+        queue.push({ abs: childAbs, rel: childRel });
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') {
+        return { unreadablePath: rel || '.', scanTruncated: true };
+      }
+    } finally {
+      await dh.close().catch(() => {});
+    }
+  }
+
+  return { scanTruncated: false };
+}
+
+function isSuperspaceWorktreesDirEntry(relPath: string): boolean {
+  const trimmed = relPath.replace(/\/+$/, '');
+  return trimmed === SUPERSPACE_WORKTREES_REL || trimmed.startsWith(`${SUPERSPACE_WORKTREES_REL}/`);
+}
+
+/**
  * Finds the single worktree admin directory under `<commonReal>/worktrees/<name>` whose `gitdir`
  * file points to `<canonicalTarget>/.git` (used when removing a missing/prunable worktree without
  * pruning unrelated worktrees).
@@ -809,33 +1007,186 @@ async function findSingleWorktreeAdminDir(commonReal: string, canonicalTarget: s
   return undefined;
 }
 
+interface InspectedWorktreeGit {
+  dirty: boolean;
+  dirtyCount: number;
+  dirtyTrackedCount: number;
+  untrackedCount: number;
+  hasIgnoredFiles: boolean;
+  ignoredCount: number;
+  unmergedCommits: number;
+  branch?: string;
+  failed?: boolean;
+  hasPopulatedSubmodule?: boolean;
+  submoduleRelPaths?: Set<string>;
+}
+
+const MAX_SIZE_SCAN_ENTRIES = 4_000;
+const MAX_SIZE_SCAN_MS = 200;
+const SIZE_CACHE_TTL_MS = 15_000;
+const sizeEstimateCache = new Map<string, { sizeBytes: number; mtimeMs: number; at: number }>();
+
+/**
+ * Fast, bounded, symlink-safe streaming directory size estimate for worktree inventory display.
+ * Uses `opendir` streaming iteration and enforces BOTH entry count and wall-clock deadline on
+ * every entry so huge directories (e.g. `node_modules`) never stall `/api/worktrees`.
+ * Clearly approximate on APFS where CoW clones share physical blocks.
+ */
+async function estimateWorktreeSizeBytes(wtPath: string, mtimeMs: number): Promise<number | undefined> {
+  const now = Date.now();
+  const cached = sizeEstimateCache.get(wtPath);
+  if (cached && cached.mtimeMs === mtimeMs && now - cached.at < SIZE_CACHE_TTL_MS) {
+    return cached.sizeBytes;
+  }
+
+  const deadline = now + MAX_SIZE_SCAN_MS;
+  const queue: string[] = [wtPath];
+  let totalBytes = 0;
+  let seenEntries = 0;
+
+  while (queue.length > 0 && seenEntries < MAX_SIZE_SCAN_ENTRIES && Date.now() < deadline) {
+    const dir = queue.shift()!;
+    const dh = await opendir(dir).catch(() => undefined);
+    if (!dh) continue;
+    try {
+      for await (const d of dh) {
+        if (seenEntries >= MAX_SIZE_SCAN_ENTRIES || Date.now() >= deadline) break;
+        if (d.name === '.git') continue;
+        seenEntries++;
+        if (d.isSymbolicLink()) continue;
+        const full = join(dir, d.name);
+        if (d.isDirectory()) {
+          queue.push(full);
+        } else if (d.isFile()) {
+          const st = await lstat(full).catch(() => undefined);
+          if (st && !st.isSymbolicLink() && st.isFile()) {
+            totalBytes += st.size;
+          }
+        }
+      }
+    } catch {
+      // Skip unreadable directory entries without failing inventory.
+    } finally {
+      await dh.close().catch(() => {});
+    }
+  }
+
+  if (sizeEstimateCache.size >= 256) {
+    const oldest = sizeEstimateCache.keys().next().value;
+    if (oldest) sizeEstimateCache.delete(oldest);
+  }
+  sizeEstimateCache.set(wtPath, { sizeBytes: totalBytes, mtimeMs, at: Date.now() });
+  return totalBytes;
+}
+
+/**
+ * Lightweight, read-only check for gitignored files (e.g. `.env`, local caches) inside a worktree.
+ * Uses `--untracked-files=normal --ignored=matching` (never `--untracked-files=no`, which Git
+ * rejects when combined with `--ignored=matching`) and counts only `!! ` entries.
+ * Fails closed by setting `ignoredInspectionFailed: true` on error instead of silently reporting 0.
+ */
+export async function inspectWorktreeIgnoredFiles(
+  wtPath: string,
+): Promise<{ hasIgnoredFiles: boolean; ignoredCount: number; ignoredInspectionFailed: boolean }> {
+  const wtRepo = await findRepo(wtPath).catch(() => undefined);
+  if (!wtRepo || (await usesReftable(wtRepo))) {
+    return { hasIgnoredFiles: false, ignoredCount: 0, ignoredInspectionFailed: true };
+  }
+  try {
+    return await isolated(wtRepo, async (git) => {
+      const out = await git([
+        'status',
+        '--porcelain=v1',
+        '-z',
+        '--untracked-files=normal',
+        '--ignored=matching',
+        '--ignore-submodules=all',
+      ]);
+      const tokens = out.split('\0');
+      let ignoredCount = 0;
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (!tok) continue;
+        const xy = tok.slice(0, 2);
+        const p = tok.slice(3);
+        if (xy === '!!') {
+          if (!isSuperspaceWorktreesDirEntry(p)) ignoredCount++;
+          continue;
+        }
+        if (xy.includes('R') || xy.includes('C')) i++;
+      }
+      return { hasIgnoredFiles: ignoredCount > 0, ignoredCount, ignoredInspectionFailed: false };
+    });
+  } catch {
+    return { hasIgnoredFiles: false, ignoredCount: 0, ignoredInspectionFailed: true };
+  }
+}
+
 async function inspectWorktreeGit(
   wtPath: string,
   expectedCommonReal: string,
-): Promise<{ dirty: boolean; dirtyCount: number; branch?: string; failed?: boolean; hasPopulatedSubmodule?: boolean }> {
+  mainHeadOid?: string,
+): Promise<InspectedWorktreeGit> {
   if (!(await verifyLinkedWorktreeIdentity(wtPath, expectedCommonReal))) {
-    return { dirty: false, dirtyCount: 0, failed: true };
+    return {
+      dirty: false,
+      dirtyCount: 0,
+      dirtyTrackedCount: 0,
+      untrackedCount: 0,
+      hasIgnoredFiles: false,
+      ignoredCount: 0,
+      unmergedCommits: 0,
+      failed: true,
+    };
   }
   const wtRepo = await findRepo(wtPath);
-  if (!wtRepo || (await usesReftable(wtRepo))) return { dirty: false, dirtyCount: 0, failed: true };
+  if (!wtRepo || (await usesReftable(wtRepo))) {
+    return {
+      dirty: false,
+      dirtyCount: 0,
+      dirtyTrackedCount: 0,
+      untrackedCount: 0,
+      hasIgnoredFiles: false,
+      ignoredCount: 0,
+      unmergedCommits: 0,
+      failed: true,
+    };
+  }
   try {
     return await isolated(wtRepo, async (git, head) => {
-      const [out, stageRaw, stagedVsHeadRaw] = await Promise.all([
-        git(['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignore-submodules=all']),
+      const [out, stageRaw, stagedVsHeadRaw, unmergedRaw] = await Promise.all([
+        git(['status', '--porcelain=v1', '-z', '--untracked-files=normal', '--ignored=matching', '--ignore-submodules=all']),
         git(['ls-files', '--stage', '-z']),
         // Compare staged index against HEAD without `--ignore-submodules=all` (pure index-vs-HEAD,
         // never reads submodule configs) so staged gitlink updates mark the worktree dirty.
         head.commit ? git(['diff', '--cached', '--name-only', '-z', 'HEAD']) : Promise.resolve(''),
+        mainHeadOid && head.commit && head.commit !== mainHeadOid
+          ? git(['rev-list', '--count', `${mainHeadOid}..${head.commit}`]).catch(() => null)
+          : Promise.resolve('0'),
       ]);
       const tokens = out.split('\0');
       const countedPaths = new Set<string>();
       let dirtyCount = 0;
+      let dirtyTrackedCount = 0;
+      let untrackedCount = 0;
+      let ignoredCount = 0;
       for (let i = 0; i < tokens.length; i++) {
         const tok = tokens[i];
         if (!tok) continue;
-        dirtyCount++;
         const xy = tok.slice(0, 2);
         const p = tok.slice(3);
+        if (xy === '!!') {
+          if (!isSuperspaceWorktreesDirEntry(p)) {
+            ignoredCount++;
+          }
+          continue;
+        }
+        dirtyCount++;
+        if (xy === '??') {
+          untrackedCount++;
+        } else {
+          dirtyTrackedCount++;
+        }
         if (p) countedPaths.add(p);
         if (xy.includes('R') || xy.includes('C')) i++;
       }
@@ -843,17 +1194,20 @@ async function inspectWorktreeGit(
         if (!p || countedPaths.has(p)) continue;
         countedPaths.add(p);
         dirtyCount++;
+        dirtyTrackedCount++;
       }
       // Inspect gitlink (160000) submodule directories without ever executing untrusted submodule
       // git config: if a submodule directory is populated on disk, treat the worktree as dirty so
       // non-force removal never silently discards uncommitted submodule files.
       let hasPopulatedSubmodule = false;
+      const submoduleRelPaths = new Set<string>();
       for (const entry of stageRaw.split('\0')) {
         if (!entry.startsWith('160000 ')) continue;
         const tab = entry.indexOf('\t');
         if (tab < 0) continue;
         const relSub = entry.slice(tab + 1);
         if (!insideTree(relSub)) continue;
+        submoduleRelPaths.add(relSub);
         const subFull = join(wtPath, relSub);
         const subSt = await lstat(subFull).catch(() => undefined);
         if (subSt && !subSt.isSymbolicLink() && subSt.isDirectory()) {
@@ -861,14 +1215,99 @@ async function inspectWorktreeGit(
           if (children.length > 0) {
             hasPopulatedSubmodule = true;
             dirtyCount++;
+            dirtyTrackedCount++;
           }
         }
       }
-      return { dirty: dirtyCount > 0, dirtyCount, branch: head.branch, hasPopulatedSubmodule };
+      const revListFailed = unmergedRaw === null;
+      const parsedUnmerged = revListFailed ? NaN : Number.parseInt(unmergedRaw.trim(), 10);
+      const unmergedCommits = Number.isFinite(parsedUnmerged) && parsedUnmerged > 0 ? parsedUnmerged : 0;
+      return {
+        dirty: dirtyCount > 0,
+        dirtyCount,
+        dirtyTrackedCount,
+        untrackedCount,
+        hasIgnoredFiles: ignoredCount > 0,
+        ignoredCount,
+        unmergedCommits,
+        branch: head.branch,
+        ...(revListFailed ? { failed: true } : {}),
+        hasPopulatedSubmodule,
+        submoduleRelPaths,
+      };
     });
   } catch {
-    return { dirty: false, dirtyCount: 0, failed: true };
+    return {
+      dirty: false,
+      dirtyCount: 0,
+      dirtyTrackedCount: 0,
+      untrackedCount: 0,
+      hasIgnoredFiles: false,
+      ignoredCount: 0,
+      unmergedCommits: 0,
+      failed: true,
+    };
   }
+}
+
+function buildWorktreeKeptReasons(input: {
+  managedBy: WorktreeManagedBy;
+  active: boolean;
+  openWorkItem: boolean;
+  dirtyCount: number;
+  dirtyTrackedCount: number;
+  untrackedCount: number;
+  hasIgnoredFiles: boolean;
+  ignoredCount: number;
+  unmergedCommits: number;
+  inspectionFailed: boolean;
+  exists: boolean;
+}): { keptBecause: WorktreeKeptReason[]; keptBecauseSummary: string } {
+  const keptBecause: WorktreeKeptReason[] = [];
+  const summaryParts: string[] = [];
+
+  if (input.managedBy === 'external') {
+    keptBecause.push('external_managed');
+    summaryParts.push('Externally managed (read-only)');
+  }
+  if (input.inspectionFailed) {
+    keptBecause.push('inspection_failed');
+    summaryParts.push('Git inspection failed');
+  }
+  if (input.active) {
+    keptBecause.push('active_session');
+    summaryParts.push('Active session');
+  }
+  if (input.openWorkItem) {
+    keptBecause.push('open_work_item');
+    summaryParts.push('Open task');
+  }
+  if (input.dirtyTrackedCount > 0) keptBecause.push('dirty_tracked');
+  if (input.untrackedCount > 0) keptBecause.push('untracked_files');
+  if (input.dirtyCount > 0) {
+    summaryParts.push(`${input.dirtyCount} uncommitted ${input.dirtyCount === 1 ? 'change' : 'changes'}`);
+  }
+  if (input.unmergedCommits > 0) {
+    keptBecause.push('unmerged_commits');
+    summaryParts.push(`${input.unmergedCommits} unmerged ${input.unmergedCommits === 1 ? 'commit' : 'commits'}`);
+  }
+  if (input.hasIgnoredFiles) {
+    keptBecause.push('ignored_files');
+    summaryParts.push(
+      input.ignoredCount > 0
+        ? `${input.ignoredCount} ignored ${input.ignoredCount === 1 ? 'file' : 'files'} present`
+        : 'Ignored files present',
+    );
+  }
+
+  const keptBecauseSummary =
+    summaryParts.length > 0
+      ? summaryParts.join(' · ')
+      : !input.exists
+        ? 'Stale metadata · safe to clean up'
+        : 'Safe to clean up';
+
+  return { keptBecause, keptBecauseSummary };
 }
 
 /** Verifies `<mainRoot>/.superspace/worktrees` is a real non-symlink directory if present. */
@@ -890,11 +1329,111 @@ async function verifiedWorktreeBase(mainRoot: string): Promise<{ spReal?: string
 }
 
 /**
- * Lists Superspace-managed worktrees (`<mainRoot>/.superspace/worktrees/<shortId>`) across
- * deduplicated owned repositories, with read-only dirty counts and linked session status.
- * Never exposes the main checkout or external/non-Superspace worktrees.
+ * Collects all worktree paths referenced by open (non-archived, non-done, non-canceled) Work Ledger
+ * items, combining BOTH explicit `work_links(kind='worktree')` rows AND worktree cwds resolved from
+ * open items' `delegate_thread` / `work_links(kind='thread')` sessions (including multi-segment threads).
  */
-export async function listWorktrees(repoRoots: string[], sessions: SessionSummary[]): Promise<WorktreeInfo[]> {
+export function collectOpenWorktreePaths(input: {
+  db: Db;
+  sessions: SessionSummary[];
+  sessionCwdById?: (sessionId: string) => string | undefined;
+  resolveWorktreeRoot?: (cwd: string) => string | undefined;
+}): Set<string> {
+  const out = new Set<string>();
+
+  // 1. Explicit `worktree` links on open Work items.
+  const directRows = input.db.sql
+    .prepare(
+      `SELECT DISTINCT l.target
+       FROM work_links l
+       INNER JOIN work_items w ON w.id = l.work_id
+       WHERE l.kind = 'worktree'
+         AND w.archived_at IS NULL
+         AND w.status NOT IN ('done', 'canceled')`,
+    )
+    .all() as Array<{ target: string }>;
+  for (const r of directRows) {
+    if (r.target) out.add(r.target);
+  }
+
+  // 2. Open Work items' `delegate_thread` and `work_links(kind='thread')` references.
+  const threadIds = new Set<string>();
+  const delegateRows = input.db.sql
+    .prepare(
+      `SELECT DISTINCT delegate_thread
+       FROM work_items
+       WHERE delegate_thread IS NOT NULL AND trim(delegate_thread) != ''
+         AND archived_at IS NULL
+         AND status NOT IN ('done', 'canceled')`,
+    )
+    .all() as Array<{ delegate_thread: string }>;
+  for (const r of delegateRows) {
+    if (r.delegate_thread) threadIds.add(r.delegate_thread.trim());
+  }
+
+  const threadLinkRows = input.db.sql
+    .prepare(
+      `SELECT DISTINCT l.target
+       FROM work_links l
+       INNER JOIN work_items w ON w.id = l.work_id
+       WHERE l.kind = 'thread'
+         AND w.archived_at IS NULL
+         AND w.status NOT IN ('done', 'canceled')`,
+    )
+    .all() as Array<{ target: string }>;
+  for (const r of threadLinkRows) {
+    if (r.target) threadIds.add(r.target.trim());
+  }
+
+  if (threadIds.size === 0) return out;
+
+  // Expand thread IDs via `thread_segments` so switched/multi-segment threads resolve all session IDs.
+  const sessionIds = new Set<string>(threadIds);
+  const threadList = [...threadIds];
+  const segRows = input.db.sql
+    .prepare(
+      `SELECT DISTINCT session_id
+       FROM thread_segments
+       WHERE thread_id IN (${threadList.map(() => '?').join(', ')})`,
+    )
+    .all(...threadList) as Array<{ session_id: string }>;
+  for (const r of segRows) {
+    if (r.session_id) sessionIds.add(r.session_id);
+  }
+
+  const sessionMap = new Map(input.sessions.map((s) => [s.id, s]));
+  for (const sid of sessionIds) {
+    const cwd = sessionMap.get(sid)?.cwd ?? input.sessionCwdById?.(sid);
+    if (!cwd) continue;
+    const resolved = input.resolveWorktreeRoot ? input.resolveWorktreeRoot(cwd) : cwd;
+    if (resolved) out.add(resolved);
+    else if (cwd.includes(`/${SUPERSPACE_WORKTREES_REL}/`) || cwd.includes('/.claude/worktrees/')) out.add(cwd);
+  }
+
+  return out;
+}
+
+export interface ListWorktreesOptions {
+  /** Canonical or raw worktree paths currently referenced by open Work Ledger items. */
+  openWorktreePaths?: Set<string>;
+  /** Legacy Superspace-owned worktree paths from existing Superspace session/DB records (backward compat for pre-marker worktrees). */
+  knownManagedPaths?: Set<string>;
+}
+
+/**
+ * Lists linked git worktrees across deduplicated owned repositories:
+ * - Superspace-managed worktrees (`<mainRoot>/.superspace/worktrees/<shortId>`) with full
+ *   `keptBecause` reasons, ignored-file counts, approximate disk usage, and linked session status.
+ * - Externally managed linked worktrees (e.g. `.claude/worktrees/*`) as strictly read-only
+ *   inventory entries (`managedBy: 'external'`, `keptBecause: ['external_managed', ...]`), never
+ *   removable through Superspace.
+ * Never exposes the main checkout itself.
+ */
+export async function listWorktrees(
+  repoRoots: string[],
+  sessions: SessionSummary[],
+  opts?: ListWorktreesOptions,
+): Promise<WorktreeInfo[]> {
   // Collapse duplicate paths and nested `.claude/worktrees/<name>` folders down to their base
   // repo root before resolving so hundreds of Claude Desktop worktrees don't trigger redundant FS walks.
   const dedupedRoots = new Set<string>();
@@ -921,6 +1460,26 @@ export async function listWorktrees(repoRoots: string[], sessions: SessionSummar
     })),
   );
 
+  const normalizedOpenWorkPaths = new Set<string>();
+  if (opts?.openWorktreePaths) {
+    for (const raw of opts.openWorktreePaths) {
+      if (!raw) continue;
+      const trimmed = raw.length > 1 && raw.endsWith('/') ? raw.slice(0, -1) : raw;
+      normalizedOpenWorkPaths.add(trimmed);
+      normalizedOpenWorkPaths.add(await normalizeWorktreeCwd(trimmed));
+    }
+  }
+
+  const normalizedKnownManagedPaths = new Set<string>();
+  if (opts?.knownManagedPaths) {
+    for (const raw of opts.knownManagedPaths) {
+      if (!raw) continue;
+      const trimmed = raw.length > 1 && raw.endsWith('/') ? raw.slice(0, -1) : raw;
+      normalizedKnownManagedPaths.add(trimmed);
+      normalizedKnownManagedPaths.add(await normalizeWorktreeCwd(trimmed));
+    }
+  }
+
   const results: WorktreeInfo[] = [];
 
   for (const repo of uniqueRepos.values()) {
@@ -928,7 +1487,7 @@ export async function listWorktrees(repoRoots: string[], sessions: SessionSummar
     if (baseCheck.invalid) continue;
 
     // Fast path: if neither `<mainRoot>/.superspace/worktrees` nor `<commonReal>/worktrees` exists,
-    // this repository cannot have any live or prunable Superspace worktrees (avoid open/spawn).
+    // this repository cannot have any live or prunable linked worktrees (avoid open/spawn).
     const adminBaseSt = await lstat(join(repo.commonReal, 'worktrees')).catch(() => undefined);
     const hasAdminWorktrees = Boolean(adminBaseSt && !adminBaseSt.isSymbolicLink() && adminBaseSt.isDirectory());
     if (!baseCheck.wtBaseReal && !hasAdminWorktrees) continue;
@@ -939,15 +1498,43 @@ export async function listWorktrees(repoRoots: string[], sessions: SessionSummar
       continue;
     }
 
-    const candidates = new Map<string, { name: string; branch?: string }>();
+    const mainHead = await readHead({
+      root: repo.mainRoot,
+      gitDir: repo.gitDir,
+      commonDir: repo.commonReal,
+    }).catch(() => ({ commit: undefined as string | undefined }));
 
-    // 1. Seatbelt-confined `git worktree list --porcelain -z`, filtered strictly to `.superspace/worktrees/*`.
+    const candidates = new Map<string, { name: string; branch?: string; managedBy: WorktreeManagedBy }>();
+
+    // 1. Seatbelt-confined `git worktree list --porcelain -z`:
+    //    classify `.superspace/worktrees/*` as `superspace`, and any other linked worktree (e.g.
+    //    `.claude/worktrees/*`) as read-only `external`. Always skip the main checkout itself.
     const porcelainRaw = await runSafeGit(repo.mainRoot, ['worktree', 'list', '--porcelain', '-z']).catch(() => '');
     for (const entry of parseWorktreeListPorcelain(porcelainRaw)) {
-      if (!entry.rawPath.includes(`/${SUPERSPACE_WORKTREES_REL}/`)) continue;
-      const matched = await matchSuperspaceWorktreePath(entry.rawPath, repo.mainRoot);
-      if (!matched) continue;
-      candidates.set(matched.canonicalPath, { name: matched.name, branch: entry.branch });
+      const cleanedEntry = entry.rawPath.length > 1 && entry.rawPath.endsWith('/') ? entry.rawPath.slice(0, -1) : entry.rawPath;
+      const entryReal = await realpath(cleanedEntry).catch(() => undefined);
+      if (cleanedEntry === repo.mainRoot || entryReal === repo.mainRoot) continue;
+
+      if (cleanedEntry.includes(`/${SUPERSPACE_WORKTREES_REL}/`)) {
+        const matched = await matchSuperspaceWorktreePath(cleanedEntry, repo.mainRoot);
+        if (matched) {
+          candidates.set(matched.canonicalPath, {
+            name: matched.name,
+            branch: entry.branch,
+            managedBy: 'superspace',
+          });
+          continue;
+        }
+      }
+
+      // External linked worktree (read-only inventory visibility).
+      const canonicalExternal = entryReal ?? (await normalizeWorktreeCwd(cleanedEntry));
+      if (!canonicalExternal || canonicalExternal === repo.mainRoot) continue;
+      candidates.set(canonicalExternal, {
+        name: basename(canonicalExternal),
+        branch: entry.branch,
+        managedBy: 'external',
+      });
     }
 
     // 2. Direct disk scan of `<mainRoot>/.superspace/worktrees/` ONLY for verified linked worktrees
@@ -959,34 +1546,80 @@ export async function listWorktrees(repoRoots: string[], sessions: SessionSummar
         if (d.isSymbolicLink() || !d.isDirectory()) continue;
         const wtPath = join(baseCheck.wtBaseReal, d.name);
         if (!candidates.has(wtPath) && (await verifyLinkedWorktreeIdentity(wtPath, repo.commonReal))) {
-          candidates.set(wtPath, { name: d.name });
+          candidates.set(wtPath, { name: d.name, managedBy: 'superspace' });
         }
       }
     }
 
     const repoName = basename(repo.mainRoot);
+    const candidateList = [...candidates.entries()];
 
-    for (const [wtPath, info] of candidates.entries()) {
+    const inspectOneCandidate = async (
+      wtPath: string,
+      info: { name: string; branch?: string; managedBy: WorktreeManagedBy },
+    ): Promise<WorktreeInfo | undefined> => {
       const st = await lstat(wtPath).catch(() => undefined);
-      if (st?.isSymbolicLink()) continue;
+      if (st?.isSymbolicLink()) return undefined;
       const exists = Boolean(st?.isDirectory());
 
+      let adminDir: string | undefined;
       if (exists) {
         const wtReal = await realpath(wtPath).catch(() => undefined);
-        if (!wtReal || wtReal !== wtPath) continue;
-        if (!(await verifyLinkedWorktreeIdentity(wtReal, repo.commonReal))) continue;
+        if (!wtReal || wtReal !== wtPath) return undefined;
+        const verifiedLink = await verifyLinkedWorktreeIdentity(wtReal, repo.commonReal);
+        if (!verifiedLink) return undefined;
+        adminDir = verifiedLink.gitDirReal;
+      } else {
+        adminDir = await findSingleWorktreeAdminDir(repo.commonReal, wtPath);
       }
 
       let dirty = false;
       let dirtyCount = 0;
+      let dirtyTrackedCount = 0;
+      let untrackedCount = 0;
+      let hasIgnoredFiles = false;
+      let ignoredCount = 0;
+      let unmergedCommits = 0;
+      let inspectionFailed = false;
+      let sizeBytes: number | undefined;
       let branch = info.branch;
 
       if (exists) {
-        const gitStatus = await inspectWorktreeGit(wtPath, repo.commonReal);
+        const [gitStatus, estimatedSize] = await Promise.all([
+          inspectWorktreeGit(wtPath, repo.commonReal, mainHead.commit),
+          estimateWorktreeSizeBytes(wtPath, Math.round(st!.mtimeMs)),
+        ]);
         dirty = gitStatus.dirty;
         dirtyCount = gitStatus.dirtyCount;
+        dirtyTrackedCount = gitStatus.dirtyTrackedCount;
+        untrackedCount = gitStatus.untrackedCount;
+        hasIgnoredFiles = gitStatus.hasIgnoredFiles;
+        ignoredCount = gitStatus.ignoredCount;
+        unmergedCommits = gitStatus.unmergedCommits;
+        inspectionFailed = Boolean(gitStatus.failed);
+        sizeBytes = estimatedSize;
         if (!branch && gitStatus.branch) branch = gitStatus.branch;
+      } else if (branch && mainHead.commit) {
+        const rawAhead = await runSafeGit(repo.mainRoot, [
+          'rev-list',
+          '--count',
+          `${mainHead.commit}..refs/heads/${branch}`,
+        ]).catch(() => null);
+        if (rawAhead === null) {
+          inspectionFailed = true;
+        } else {
+          const parsed = Number.parseInt(rawAhead.trim(), 10);
+          if (Number.isFinite(parsed) && parsed > 0) unmergedCommits = parsed;
+        }
       }
+
+      // Require Superspace provenance (admin-dir `superspace-managed` marker OR explicit pre-marker
+      // Superspace session/DB record) — never trust a manual checkout merely because of its branch name!
+      const managedBy: WorktreeManagedBy =
+        info.managedBy === 'superspace' &&
+        (await hasSuperspaceProvenance(adminDir, wtPath, normalizedKnownManagedPaths))
+          ? 'superspace'
+          : 'external';
 
       // Match linked session by canonical cwd prefix (prefer active sessions, then latest activity).
       let matchedSession: SessionSummary | undefined;
@@ -1012,32 +1645,67 @@ export async function listWorktrees(repoRoots: string[], sessions: SessionSummar
 
       // Any running runner (`working`, `waiting`, or `idle`) keeps the worktree live.
       const active = Boolean(matchedSession && matchedSession.status !== 'not-running');
+      const openWorkItem = normalizedOpenWorkPaths.has(wtPath);
 
       let lastActivity = matchedSession?.lastActivity ?? 0;
       if (st) {
         lastActivity = Math.max(lastActivity, Math.round(st.mtimeMs));
       } else if (lastActivity === 0) {
-        const metaSt = await lstat(join(repo.commonReal, 'worktrees', info.name)).catch(() => undefined);
+        const metaSt = await lstat(adminDir ?? join(repo.commonReal, 'worktrees', info.name)).catch(() => undefined);
         if (metaSt) lastActivity = Math.round(metaSt.mtimeMs);
       }
 
-      results.push({
+      const { keptBecause, keptBecauseSummary } = buildWorktreeKeptReasons({
+        managedBy,
+        active,
+        openWorkItem,
+        dirtyCount,
+        dirtyTrackedCount,
+        untrackedCount,
+        hasIgnoredFiles,
+        ignoredCount,
+        unmergedCommits,
+        inspectionFailed,
+        exists,
+      });
+
+      return {
         path: wtPath,
         mainRoot: repo.mainRoot,
         repoName,
+        managedBy,
         ...(branch ? { branch } : {}),
         dirty,
         ...(dirty && dirtyCount > 0 ? { dirtyCount } : {}),
+        hasIgnoredFiles,
+        ignoredCount,
+        ...(unmergedCommits > 0 ? { unmergedCommits } : {}),
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        keptBecause,
+        keptBecauseSummary,
         ...(matchedSession ? { sessionId: matchedSession.id, sessionTitle: matchedSession.title } : {}),
         active,
         lastActivity,
         exists,
-      });
-    }
+      };
+    };
+
+    // Inspect candidates with bounded concurrency so many worktrees stay fast without spawning a storm.
+    let nextIdx = 0;
+    const workers = Array.from({ length: Math.min(WORKTREE_INSPECT_CONCURRENCY, candidateList.length) }, async () => {
+      while (nextIdx < candidateList.length) {
+        const i = nextIdx++;
+        const [wtPath, info] = candidateList[i]!;
+        const item = await inspectOneCandidate(wtPath, info);
+        if (item) results.push(item);
+      }
+    });
+    await Promise.all(workers);
   }
 
   results.sort((a, b) => {
     if (a.active !== b.active) return a.active ? -1 : 1;
+    if (a.managedBy !== b.managedBy) return a.managedBy === 'superspace' ? -1 : 1;
     if (b.lastActivity !== a.lastActivity) return b.lastActivity - a.lastActivity;
     return a.path.localeCompare(b.path);
   });
@@ -1045,18 +1713,35 @@ export async function listWorktrees(repoRoots: string[], sessions: SessionSummar
   return results;
 }
 
+export interface RemoveWorktreeOutcome {
+  removed: string;
+  removedPath: string;
+  branchName?: string;
+  branchDeleted: boolean;
+  branchKept: boolean;
+}
+
 /**
  * Safely removes a Superspace-managed worktree (`<mainRoot>/.superspace/worktrees/<shortId>`)
  * using the unlink-before-prune pattern:
  * - Strictly validates path containment, repo ownership, config safety, and zero symlinks (`400`).
+ * - Refuses externally managed worktrees (e.g. `.claude/worktrees/*`) (`400`).
  * - Refuses active worktrees (`409`) and dirty worktrees unless `force: true` (`409`).
- * - Unlinks directory without following symlinks, prunes git worktree metadata, and best-effort
- *   deletes the `superspace/<shortId>` branch (`-d`, or `-D` only when `force: true`).
+ * - Unlinks directory without following symlinks and removes ONLY this worktree's admin metadata.
+ * - Retains the local branch by default (`deleteBranch: false`). Only deletes strictly
+ *   `superspace/<shortId>` branches when `deleteBranch: true` is explicitly passed (`-d`, or `-D`
+ *   when `force: true`). Never deletes main/master or user branches.
  */
 export async function removeWorktree(
   worktreePath: string,
-  opts: { activeWorktreePaths: Set<string>; force?: boolean },
-): Promise<{ removed: string; branchDeleted?: string }> {
+  opts: {
+    activeWorktreePaths: Set<string>;
+    force?: boolean;
+    deleteBranch?: boolean;
+    expectedBranch?: string;
+    knownManagedPaths?: Set<string>;
+  },
+): Promise<RemoveWorktreeOutcome> {
   if (typeof worktreePath !== 'string' || !worktreePath || !isAbsolute(worktreePath) || worktreePath.includes('\0')) {
     throw new WorktreeError(400, 'Invalid worktree path.');
   }
@@ -1145,14 +1830,24 @@ export async function removeWorktree(
     }
   }
 
-  // Check git worktree list for metadata & branch name before deleting anything.
+  // Check git worktree list for metadata, branch name, and nested external worktrees before deleting anything.
   const porcelainRaw = await runSafeGit(mainRoot, ['worktree', 'list', '--porcelain', '-z']).catch(() => '');
+  const porcelainEntries = parseWorktreeListPorcelain(porcelainRaw);
   let matchedPorcelain: PorcelainWorktree | undefined;
-  for (const entry of parseWorktreeListPorcelain(porcelainRaw)) {
-    const matched = await matchSuperspaceWorktreePath(entry.rawPath, mainRoot);
+  for (const entry of porcelainEntries) {
+    const cleanedEntry = entry.rawPath.length > 1 && entry.rawPath.endsWith('/') ? entry.rawPath.slice(0, -1) : entry.rawPath;
+    const matched = await matchSuperspaceWorktreePath(cleanedEntry, mainRoot);
     if (matched?.canonicalPath === canonicalTarget) {
       matchedPorcelain = entry;
-      break;
+      continue;
+    }
+    const entryReal = await realpath(cleanedEntry).catch(() => undefined);
+    const entryNorm = entryReal ?? (await normalizeWorktreeCwd(cleanedEntry));
+    if (entryNorm && entryNorm.startsWith(canonicalTarget + '/')) {
+      throw new WorktreeError(
+        400,
+        'Refusing to remove worktree because another linked git worktree is nested inside it.',
+      );
     }
   }
 
@@ -1160,8 +1855,19 @@ export async function removeWorktree(
     throw new WorktreeError(404, 'Worktree not found.');
   }
 
+  const normalizedKnownManagedPaths = new Set<string>();
+  if (opts.knownManagedPaths) {
+    for (const raw of opts.knownManagedPaths) {
+      if (!raw) continue;
+      const trimmed = raw.length > 1 && raw.endsWith('/') ? raw.slice(0, -1) : raw;
+      normalizedKnownManagedPaths.add(trimmed);
+      normalizedKnownManagedPaths.add(await normalizeWorktreeCwd(trimmed));
+    }
+  }
+
   let branch = matchedPorcelain?.branch;
   let targetAdminDir: string | undefined;
+  let allowedSubmoduleRelPaths = new Set<string>();
   if (targetSt) {
     // Require verified linked-worktree linkage to this repository's `commonReal` before
     // ever inspecting or removing a directory on disk (prevents deleting standalone repos).
@@ -1172,6 +1878,30 @@ export async function removeWorktree(
     targetAdminDir = verifiedLink.gitDirReal;
     const gitStatus = await inspectWorktreeGit(canonicalTarget, commonReal);
     if (!branch && gitStatus.branch) branch = gitStatus.branch;
+    if (gitStatus.submoduleRelPaths) allowedSubmoduleRelPaths = gitStatus.submoduleRelPaths;
+    if (!(await hasSuperspaceProvenance(targetAdminDir, canonicalTarget, normalizedKnownManagedPaths))) {
+      throw new WorktreeError(400, 'Refusing to remove externally managed worktree.');
+    }
+    // Check for any nested external git repo or foreign-repo linked worktree inside `canonicalTarget`!
+    const nestedCheck = await detectNestedGitCheckout(canonicalTarget, allowedSubmoduleRelPaths);
+    if (nestedCheck.foundPath) {
+      throw new WorktreeError(
+        400,
+        `Refusing to remove worktree because a nested git repository or worktree exists at "${nestedCheck.foundPath}".`,
+      );
+    }
+    if (nestedCheck.unreadablePath) {
+      throw new WorktreeError(
+        400,
+        `Could not inspect directory "${nestedCheck.unreadablePath}" for nested git repositories; refusing removal for safety.`,
+      );
+    }
+    if (nestedCheck.scanTruncated) {
+      throw new WorktreeError(
+        400,
+        'Could not finish checking for nested git repositories inside this worktree; refusing removal for safety.',
+      );
+    }
     if ((gitStatus.dirty || gitStatus.failed) && !opts.force) {
       const msg = gitStatus.hasPopulatedSubmodule
         ? 'Worktree has populated submodules or uncommitted changes. Confirm force removal to discard them.'
@@ -1180,6 +1910,25 @@ export async function removeWorktree(
     }
   } else {
     targetAdminDir = await findSingleWorktreeAdminDir(commonReal, canonicalTarget);
+    if (!(await hasSuperspaceProvenance(targetAdminDir, canonicalTarget, normalizedKnownManagedPaths))) {
+      throw new WorktreeError(400, 'Refusing to remove externally managed worktree.');
+    }
+  }
+
+  // Whenever caller requests `deleteBranch: true`, strictly require a non-empty `expectedBranch`
+  // (HTTP 400 if omitted) AND require it to match the live branch (HTTP 409 on drift) BEFORE unlinking!
+  const wantsBranchDelete = opts.deleteBranch === true;
+  if (wantsBranchDelete) {
+    const expected = typeof opts.expectedBranch === 'string' ? opts.expectedBranch.trim() : '';
+    if (!expected) {
+      throw new WorktreeError(400, 'Deleting a branch requires expectedBranch to match the confirmed branch name.');
+    }
+    if (branch !== expected) {
+      throw new WorktreeError(
+        409,
+        `Worktree branch changed (expected "${expected}", found "${branch ?? 'detached HEAD'}") — refresh and confirm again.`,
+      );
+    }
   }
 
   // Unlink-before-cleanup inside kernel Seatbelt confinement (`wtBaseReal`) so an ancestor swap
@@ -1204,17 +1953,25 @@ export async function removeWorktree(
     await confinedRemove(adminBase, targetAdminDir, true).catch(() => {});
   }
 
-  // Best-effort delete strictly `superspace/<shortId>` branch (never main/master or user branches).
-  let branchDeleted: string | undefined;
-  if (branch && SAFE_SUPERSPACE_BRANCH.test(branch)) {
+  // Best-effort delete strictly `superspace/<shortId>` branch ONLY when caller explicitly passes
+  // `deleteBranch: true` (default `false` preserves the local branch safely). Never deletes
+  // main/master or user-created branches.
+  let branchDeleted = false;
+  if (wantsBranchDelete && branch && SAFE_SUPERSPACE_BRANCH.test(branch)) {
     const flag = opts.force ? '-D' : '-d';
-    const deleted = await runSafeGit(mainRoot, ['branch', flag, branch], [mainRoot, commonReal])
+    branchDeleted = await runSafeGit(mainRoot, ['branch', flag, branch], [mainRoot, commonReal])
       .then(() => true)
       .catch(() => false);
-    if (deleted) branchDeleted = branch;
   }
+  const branchKept = Boolean(branch && !branchDeleted);
 
-  return { removed: canonicalTarget, ...(branchDeleted ? { branchDeleted } : {}) };
+  return {
+    removed: canonicalTarget,
+    removedPath: canonicalTarget,
+    ...(branch ? { branchName: branch } : {}),
+    branchDeleted,
+    branchKept,
+  };
 }
 
 /**
