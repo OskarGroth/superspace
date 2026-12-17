@@ -879,23 +879,46 @@ const MAX_NESTED_GIT_SCAN_MS = 500;
 /**
  * Bounded streaming walk checking whether any nested git repository or foreign-repo linked
  * worktree (`.git` file or directory) exists inside `wtRoot`, skipping the worktree's own root
- * `.git`, `node_modules`, symlinks, and known tracked submodule gitlink paths (handled separately).
+ * `.git`, symlinks, and known tracked submodule gitlink paths (handled separately).
+ * - Fails closed on any non-ENOENT directory/stat error (e.g. `EACCES`).
+ * - Inspects `node_modules` package slots (`node_modules/<pkg>/.git` and `node_modules/@scope/<pkg>/.git`)
+ *   without descending into full package trees so nested repos in `node_modules` are caught fast.
  */
 async function detectNestedGitCheckout(
   wtRoot: string,
   allowedSubmoduleRelPaths: Set<string>,
-): Promise<{ foundPath?: string; scanTruncated: boolean }> {
+): Promise<{ foundPath?: string; unreadablePath?: string; scanTruncated: boolean }> {
   const deadline = Date.now() + MAX_NESTED_GIT_SCAN_MS;
-  const queue: Array<{ abs: string; rel: string }> = [{ abs: wtRoot, rel: '' }];
+  const queue: Array<{ abs: string; rel: string; nmDepth?: 0 | 1 }> = [{ abs: wtRoot, rel: '' }];
   let seenEntries = 0;
+
+  const checkDirectDotGit = async (
+    dirAbs: string,
+    dirRel: string,
+  ): Promise<{ found?: boolean; unreadable?: boolean }> => {
+    try {
+      await lstat(join(dirAbs, '.git'));
+      return { found: true };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return {};
+      return { unreadable: true };
+    }
+  };
 
   while (queue.length > 0) {
     if (seenEntries >= MAX_NESTED_GIT_SCAN_ENTRIES || Date.now() >= deadline) {
       return { scanTruncated: true };
     }
-    const { abs, rel } = queue.shift()!;
-    const dh = await opendir(abs).catch(() => undefined);
-    if (!dh) continue;
+    const { abs, rel, nmDepth } = queue.shift()!;
+    let dh;
+    try {
+      dh = await opendir(abs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') continue;
+      return { unreadablePath: rel || '.', scanTruncated: true };
+    }
     try {
       for await (const d of dh) {
         if (seenEntries >= MAX_NESTED_GIT_SCAN_ENTRIES || Date.now() >= deadline) {
@@ -908,13 +931,40 @@ async function detectNestedGitCheckout(
           }
           continue;
         }
-        if (d.name === 'node_modules') continue;
         if (d.isSymbolicLink()) continue;
-        if (d.isDirectory()) {
-          const childRel = rel ? `${rel}/${d.name}` : d.name;
-          if (allowedSubmoduleRelPaths.has(childRel)) continue;
-          queue.push({ abs: join(abs, d.name), rel: childRel });
+        if (!d.isDirectory()) continue;
+
+        const childRel = rel ? `${rel}/${d.name}` : d.name;
+        const childAbs = join(abs, d.name);
+
+        if (nmDepth === 0) {
+          if (d.name.startsWith('@')) {
+            queue.push({ abs: childAbs, rel: childRel, nmDepth: 1 });
+          } else {
+            const probe = await checkDirectDotGit(childAbs, childRel);
+            if (probe.found) return { foundPath: childRel, scanTruncated: false };
+            if (probe.unreadable) return { unreadablePath: childRel, scanTruncated: true };
+          }
+          continue;
         }
+        if (nmDepth === 1) {
+          const probe = await checkDirectDotGit(childAbs, childRel);
+          if (probe.found) return { foundPath: childRel, scanTruncated: false };
+          if (probe.unreadable) return { unreadablePath: childRel, scanTruncated: true };
+          continue;
+        }
+
+        if (d.name === 'node_modules') {
+          queue.push({ abs: childAbs, rel: childRel, nmDepth: 0 });
+          continue;
+        }
+        if (allowedSubmoduleRelPaths.has(childRel)) continue;
+        queue.push({ abs: childAbs, rel: childRel });
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') {
+        return { unreadablePath: rel || '.', scanTruncated: true };
       }
     } finally {
       await dh.close().catch(() => {});
@@ -1838,6 +1888,12 @@ export async function removeWorktree(
       throw new WorktreeError(
         400,
         `Refusing to remove worktree because a nested git repository or worktree exists at "${nestedCheck.foundPath}".`,
+      );
+    }
+    if (nestedCheck.unreadablePath) {
+      throw new WorktreeError(
+        400,
+        `Could not inspect directory "${nestedCheck.unreadablePath}" for nested git repositories; refusing removal for safety.`,
       );
     }
     if (nestedCheck.scanTruncated) {

@@ -2,6 +2,7 @@ import { describe, it, afterEach } from 'vitest';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -686,6 +687,35 @@ describe('removeWorktree', () => {
     );
     assert.equal(existsSync(parentWithStandalone.worktreeRoot), true);
     assert.equal(readFileSync(join(nestedStandalone, 'keep.txt'), 'utf8'), 'precious\n');
+
+    // 2b. Nested git repo inside `node_modules/foreign-repo/` MUST also be caught and refused with 400!
+    const parentWithNmRepo = await createWorktree(repo, 'parent000003');
+    const nmForeignRepo = join(parentWithNmRepo.worktreeRoot, 'node_modules', 'foreign-repo');
+    mkdirSync(nmForeignRepo, { recursive: true });
+    git(nmForeignRepo, 'init', '-q');
+    writeFileSync(join(nmForeignRepo, 'keep.txt'), 'nm-precious\n');
+    await assert.rejects(
+      () => removeWorktree(parentWithNmRepo.worktreeRoot, { activeWorktreePaths: new Set(), force: true }),
+      (e: unknown) => e instanceof WorktreeError && e.status === 400 && /nested git/i.test(e.message),
+    );
+    assert.equal(existsSync(parentWithNmRepo.worktreeRoot), true);
+    assert.equal(readFileSync(join(nmForeignRepo, 'keep.txt'), 'utf8'), 'nm-precious\n');
+
+    // 2c. Unreadable directory (`chmod 000`) inside worktree MUST fail closed with 400 (never silently skipped)!
+    const parentWithLockedDir = await createWorktree(repo, 'parent000004');
+    const lockedDir = join(parentWithLockedDir.worktreeRoot, 'locked-secret');
+    mkdirSync(lockedDir, { recursive: true });
+    writeFileSync(join(lockedDir, 'secret.txt'), 'cannot-read\n');
+    chmodSync(lockedDir, 0o000);
+    try {
+      await assert.rejects(
+        () => removeWorktree(parentWithLockedDir.worktreeRoot, { activeWorktreePaths: new Set(), force: true }),
+        (e: unknown) => e instanceof WorktreeError && e.status === 400 && /Could not inspect directory/i.test(e.message),
+      );
+      assert.equal(existsSync(parentWithLockedDir.worktreeRoot), true);
+    } finally {
+      chmodSync(lockedDir, 0o755);
+    }
 
     // 3. expectedBranch mismatch when deleteBranch: true -> fails closed with 409 BEFORE removing anything!
     const wtBound = await createWorktree(repo, 'boundbr00001');
