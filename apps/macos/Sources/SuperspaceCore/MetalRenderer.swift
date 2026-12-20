@@ -269,6 +269,8 @@ public final class MetalRenderer {
         return anyPurged || atlasPurged
     }
 
+    private let displayP3ColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+
     // Real compositor presentation timestamp tracking
     private var lastPresentedHostTime: CFTimeInterval = 0
 
@@ -1600,38 +1602,74 @@ public final class MetalRenderer {
         return true
     }
 
-    // MARK: - PNG Readback for Deterministic Visual Proofs
+    // MARK: - Zero-Copy Display P3 PNG Readback for Deterministic Visual Proofs
 
-    private func saveBGRA8TextureToPNG(texture: MTLTexture, path: String) {
+    /// Converts a shared/readable BGRA8 Metal texture directly into a Display P3 `CGImage`
+    /// with zero per-pixel CPU byte swapping, preserving exact premultiplied alpha.
+    public func makeDisplayP3CGImage(from texture: MTLTexture) -> CGImage? {
         let w = texture.width
         let h = texture.height
+        guard w > 0, h > 0 else { return nil }
         let bytesPerRow = w * 4
-        var bgra = [UInt8](repeating: 0, count: bytesPerRow * h)
-        texture.getBytes(&bgra, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
-
-        var rgba = [UInt8](repeating: 255, count: bytesPerRow * h)
-        for i in stride(from: 0, to: bgra.count, by: 4) {
-            rgba[i + 0] = bgra[i + 2]
-            rgba[i + 1] = bgra[i + 1]
-            rgba[i + 2] = bgra[i + 0]
-            rgba[i + 3] = 255
+        var data = Data(count: bytesPerRow * h)
+        data.withUnsafeMutableBytes { rawBuf in
+            if let base = rawBuf.baseAddress {
+                texture.getBytes(base, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            }
         }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(
+            width: w, height: h,
+            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
+            space: displayP3ColorSpace, bitmapInfo: bitmapInfo,
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
+    }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
-        guard let provider = CGDataProvider(data: Data(rgba) as CFData),
-              let cgImage = CGImage(
-                width: w, height: h,
-                bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
-                space: colorSpace, bitmapInfo: bitmapInfo,
-                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
-              ) else { return }
-
+    @discardableResult
+    public static func saveCGImageToPNG(_ cgImage: CGImage, path: String) -> Bool {
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) {
-            CGImageDestinationAddImage(dest, cgImage, nil)
-            CGImageDestinationFinalize(dest)
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            return false
         }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        return CGImageDestinationFinalize(dest)
+    }
+
+    /// Headless offscreen encode returning a tagged 2x Display P3 `CGImage` + exact GPU duration.
+    public func encodeOffscreenDisplayP3(
+        scene: RenderScene,
+        state: WorkspaceState,
+        widthPx: Int? = nil,
+        heightPx: Int? = nil,
+        captureToPNGPath: String? = nil,
+        appWindowProvider: AppWindowTextureProvider? = nil,
+        forceContoursRefresh: Bool = true
+    ) -> (image: CGImage, gpuMs: Double)? {
+        guard let tex = encodeOffscreen(
+            scene: scene,
+            state: state,
+            widthPx: widthPx,
+            heightPx: heightPx,
+            captureToPNGPath: nil,
+            appWindowProvider: appWindowProvider,
+            forceContoursRefresh: forceContoursRefresh
+        ),
+        let img = makeDisplayP3CGImage(from: tex) else {
+            return nil
+        }
+        if let outPath = captureToPNGPath {
+            _ = Self.saveCGImageToPNG(img, path: outPath)
+        }
+        return (img, lastOffscreenGpuMs)
+    }
+
+    private func saveBGRA8TextureToPNG(texture: MTLTexture, path: String) {
+        guard let cgImage = makeDisplayP3CGImage(from: texture) else { return }
+        _ = Self.saveCGImageToPNG(cgImage, path: path)
     }
 }
