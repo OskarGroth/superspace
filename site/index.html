@@ -108,6 +108,8 @@
                 alt="Superspace pure-Metal workspace with multi-agent Constellation over living Aurora, rich Markdown, and Ari Companion Orb"
                 width="1920"
                 height="1200"
+                decoding="async"
+                fetchpriority="high"
               />
             </div>
 
@@ -157,8 +159,6 @@
           </div>
 
           <div class="companion-showcase" data-companion-showcase>
-            <canvas class="orb-canvas" data-orb-canvas aria-hidden="true"></canvas>
-
             <div class="orb-shell">
               <div class="orb-top-actions" role="group" aria-label="Companion Orb demo actions">
                 <button type="button" class="orb-pill" data-orb-celebrate>Celebrate</button>
@@ -173,7 +173,9 @@
                   data-orb-hero
                   role="img"
                   aria-label="Interactive Ari Companion Orb — move pointer to guide Ari's gaze or click to interact"
-                ></div>
+                >
+                  <canvas class="orb-canvas" data-orb-canvas aria-hidden="true"></canvas>
+                </div>
 
                 <div class="orb-meta">
                   <div class="orb-title" data-orb-title>Eyes · Curious</div>
