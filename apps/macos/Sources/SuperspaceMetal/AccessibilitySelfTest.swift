@@ -166,8 +166,12 @@ extension WorkspaceAccessibilityBridge {
         let settingsPlainBtn = settingsFlat.compactMap { $0 as? HitRegionAccessibilityElement }.first {
             $0.accessibilityRole() == .button
         }
-        let hasSettingsHeading = settingsFlat.compactMap { $0 as? StaticTextAccessibilityElement }.contains {
-            $0.isHeading
+        let hasSettingsHeading = settingsFlat.compactMap { $0 as? StaticTextAccessibilityElement }.contains { el in
+            guard el.isHeading else { return false }
+            if #available(macOS 26.0, *) {
+                return el.accessibilityRole() == NSAccessibility.Role(rawValue: "AXHeading")
+            }
+            return el.accessibilityRole() == .staticText && el.accessibilityRoleDescription() == "heading"
         }
         check(hasSettingsTab, "[Settings.Roles] Category rail must expose AXTabButton roles")
         check(hasSettingsRadio, "[Settings.Roles] Segmented/option controls must expose AXRadioButton roles")
@@ -445,10 +449,65 @@ extension WorkspaceAccessibilityBridge {
 
         // Third-party CJK IME invariant: selectedRange() must NEVER return NSNotFound even when no editor is active
         state.showOrbQuickMenu = true
+        renderFrame()
         let inactiveSel = host.selectedRange()
         check(inactiveSel.location != NSNotFound && inactiveSel.location == 0 && inactiveSel.length == 0, "[IME.CJK] selectedRange() must return {0, 0} rather than NSNotFound when no editor is active (got \(inactiveSel))")
+        let orbMenuFlat = allDescendants()
+        let orbMenuItem = orbMenuFlat.compactMap { $0 as? HitRegionAccessibilityElement }.first {
+            $0.accessibilityRole() == .menuItem
+        }
+        check(orbMenuItem != nil, "[OrbMenu.Roles] Orb Quick Menu must expose AXMenuItem rows")
+        if let mi = orbMenuItem {
+            check(mi.isAccessibilitySelectorAllowed(#selector(NSAccessibilityElement.isAccessibilitySelected)), "[OrbMenu.SelectorGate] AXMenuItem must allow isAccessibilitySelected")
+            check(!mi.isAccessibilitySelectorAllowed(#selector(NSAccessibilityElement.accessibilityMinValue)), "[OrbMenu.SelectorGate] AXMenuItem must NOT allow accessibilityMinValue")
+        }
         state.showOrbQuickMenu = false
 
+        controller.setFocus(.none)
+        renderFrame()
+
+        // Phase 1.6 performKeyEquivalent: Superspace-owned ⌘K claims event; system ⌘H & unrecognized ⌘B pass through; non-Command passes through.
+        let winNum = host.window?.windowNumber ?? 0
+        if let cmdK = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command],
+            timestamp: 0, windowNumber: winNum, context: nil,
+            characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40
+        ) {
+            let claimed = host.performKeyEquivalent(with: cmdK)
+            check(claimed && host.renderer.commandPalette.isOpen, "[KeyEquiv] performKeyEquivalent must claim ⌘K and open Command Palette")
+            host.renderer.commandPalette.close()
+        }
+        if let cmdH = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command],
+            timestamp: 0, windowNumber: winNum, context: nil,
+            characters: "h", charactersIgnoringModifiers: "h", isARepeat: false, keyCode: 4
+        ) {
+            let claimedH = host.performKeyEquivalent(with: cmdH)
+            check(!claimedH, "[KeyEquiv] performKeyEquivalent must pass through macOS system shortcut ⌘H")
+        }
+        if let cmdB = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command],
+            timestamp: 0, windowNumber: winNum, context: nil,
+            characters: "b", charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11
+        ) {
+            let claimedB = host.performKeyEquivalent(with: cmdB)
+            check(!claimedB, "[KeyEquiv] performKeyEquivalent must pass through unrecognized ⌘B instead of swallowing it")
+        }
+        if let plainA = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: winNum, context: nil,
+            characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0
+        ) {
+            check(!host.performKeyEquivalent(with: plainA), "[KeyEquiv] performKeyEquivalent must ignore non-Command key events")
+        }
+
+        // Phase 1.6 IME cancelOperation: restores pre-composition draft without committing preedit or clearing composer!
+        controller.setFocus(.composer)
+        state.composerEditor.reset(text: "draft ")
+        state.composerEditor.setMarkedText("にほん", selectedRangeUTF16: NSRange(location: 3, length: 0), replacementRangeUTF16: nil)
+        host.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        check(!state.composerEditor.hasMarkedText && state.composerEditor.text == "draft ", "[IME.CancelOp] cancelOperation during active preedit must restore exact pre-composition draft")
+        state.composerEditor.reset(text: "")
         controller.setFocus(.none)
         renderFrame()
         if let mainScene = host.renderer.lastScene {

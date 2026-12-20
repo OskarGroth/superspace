@@ -536,6 +536,13 @@ public struct TextEditorState: Equatable, Sendable {
         lastEditWallTime = CFAbsoluteTimeGetCurrent()
     }
 
+    /// Explicitly cancels active IME composition, restoring the exact pre-composition text and selection
+    /// without committing provisional marked characters (popping any redundant pre-composition undo snapshot).
+    public mutating func cancelMarkedText() {
+        guard markedRangeUTF16 != nil else { return }
+        setMarkedText("", selectedRangeUTF16: NSRange(location: 0, length: 0), replacementRangeUTF16: nil)
+    }
+
     // MARK: - Clipboard Helpers
 
     public mutating func cutSelectedText() -> String? {

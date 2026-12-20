@@ -8605,6 +8605,63 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         )
     }
 
+    /// Native macOS `⌘`-shortcut routing via `performKeyEquivalent(with:)`:
+    /// - Never intercepts non-Command keys (preserves dead keys, Option diacritics, and CJK IME composition).
+    /// - Never steals Command shortcuts from embedded non-self responders (`NSTextView` / child `NSView`s).
+    /// - Lets system menu shortcuts (`⌘H`, `⌘⌥H`, `⌘M`, `⌘W`) fall through to `super.performKeyEquivalent`.
+    /// - Discards stale CJK IME marked text if a Command shortcut switches focus away from the active text input.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown, event.modifierFlags.contains(.command) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if let fr = window?.firstResponder, fr !== self, fr !== window {
+            if let v = fr as? NSView, v.isDescendant(of: self) {
+                return super.performKeyEquivalent(with: event)
+            }
+            if fr is NSTextView {
+                return super.performKeyEquivalent(with: event)
+            }
+        }
+        let keyEvent = Self.translateKeyEvent(event)
+        if KeyEventRouter.isSystemMenuPassThroughCommand(keyEvent) {
+            return super.performKeyEquivalent(with: event)
+        }
+
+        let prevFocus = state.focusTarget
+        let prevSecondary = activeFocusedSecondaryFieldID()
+        let hadMarked = hasMarkedText()
+
+        let res = KeyEventRouter.route(
+            event: keyEvent,
+            controller: controller,
+            scene: renderer.lastScene,
+            env: buildKeyRoutingEnvironment()
+        )
+        guard res != .unhandled else {
+            return super.performKeyEquivalent(with: event)
+        }
+
+        state.noteUserInput()
+        caretBlinkStartTime = CACurrentMediaTime()
+        state.markDirty()
+        executeKeyRouteResult(res, event: event)
+
+        let nextSecondary = activeFocusedSecondaryFieldID()
+        if hadMarked && (prevFocus != state.focusTarget || prevSecondary != nextSecondary) {
+            // Discard any stale AppKit IME session cleanly without touching the newly focused destination editor.
+            inputContext?.discardMarkedText()
+            if prevSecondary == nil && state.composerEditor.hasMarkedText {
+                state.composerEditor.cancelMarkedText()
+            }
+        }
+        if needsImmediateColdWakeSubmit {
+            requestRender(immediateWake: true)
+        } else {
+            requestRender()
+        }
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
         defer {
             if needsImmediateColdWakeSubmit {
@@ -8614,6 +8671,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         state.noteUserInput()
         caretBlinkStartTime = CACurrentMediaTime()
         state.markDirty()
+
+        // Active CJK/dead-key IME composition: Escape cancels marked text FIRST before closing modals or blurring focus.
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == KeyEventRouter.keyEscape
+            && !mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option)
+            && hasMarkedText() {
+            interpretKeyEvents([event])
+            resetCaretBlinkTimer()
+            state.markDirty()
+            return
+        }
+
         let keyEvent = Self.translateKeyEvent(event)
         let res = KeyEventRouter.route(
             event: keyEvent,

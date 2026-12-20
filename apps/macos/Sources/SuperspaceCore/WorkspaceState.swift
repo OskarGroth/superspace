@@ -2937,7 +2937,9 @@ public enum FocusRegion: String, Equatable, Hashable, Sendable {
 }
 
 /// Native macOS control semantics projected into both keyboard navigation (`←`/`→`, `Space`/`Return`)
-/// and true `NSAccessibility` roles (`AXButton`, `AXCheckBox`/`AXSwitch`, `AXRadioButton`, `AXDisclosureTriangle`, `AXTabButton`, `AXLink`).
+/// and true `NSAccessibility` roles (`AXButton`, `AXCheckBox`/`AXSwitch`, `AXRadioButton`,
+/// `AXDisclosureTriangle`, `AXTabButton`, `AXLink`, `AXSlider`, `AXPopUpButton`, `AXMenuItem`,
+/// `AXProgressIndicator`, `AXImage`).
 public enum ControlSemantics: Equatable, Hashable, Sendable {
     case button
     case switchToggle(isOn: Bool)
@@ -2945,6 +2947,11 @@ public enum ControlSemantics: Equatable, Hashable, Sendable {
     case disclosure(expanded: Bool)
     case tab(selected: Bool, groupId: String? = nil)
     case link
+    case slider(value: Double, min: Double = 0.0, max: Double = 1.0)
+    case popUpButton(selectedValue: String)
+    case menuItem(checked: Bool = false)
+    case progressIndicator(value: Double, min: Double = 0.0, max: Double = 1.0)
+    case image
 }
 
 public enum AXContainerRole: String, Equatable, Sendable {
@@ -2953,6 +2960,10 @@ public enum AXContainerRole: String, Equatable, Sendable {
     case scrollArea
     case sheet
     case popover
+    case menu
+    case table
+    case row
+    case cell
 }
 
 public struct AXStaticTextDescriptor: Equatable, Sendable {

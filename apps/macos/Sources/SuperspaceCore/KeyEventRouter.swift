@@ -157,6 +157,22 @@ public enum KeyEventRouter {
     public static let keyDown: UInt16 = 125
     public static let keyUp: UInt16 = 126
 
+    /// True for macOS system/window menu shortcuts (`⌘H`, `⌘⌥H`, `⌘M`, `⌘W`) that Superspace does NOT own
+    /// so `NSView.performKeyEquivalent(with:)` can let AppKit's main menu handle them cleanly.
+    /// Note: `⌘⇧H` (HUD toggle) and `⌘⇧M` (Top Bar focus) carry `.shift` and remain Superspace-owned.
+    public static func isSystemMenuPassThroughCommand(_ event: KeyEvent) -> Bool {
+        let flags = event.modifiers
+        guard flags.contains(.command), !flags.contains(.control), !flags.contains(.shift) else {
+            return false
+        }
+        let lower = event.charactersIgnoringModifiers.lowercased()
+        if !flags.contains(.option) {
+            return lower == "h" || lower == "m" || lower == "w"
+        }
+        // `⌘⌥H` = Hide Others
+        return lower == "h"
+    }
+
     public static func route(
         event: KeyEvent,
         controller: WorkspaceController,
@@ -171,6 +187,16 @@ public enum KeyEventRouter {
         let lower = chars.lowercased()
         let activeScope = KeyboardFocusNavigator.activeScope(state: state, commandPalette: palette)
         let hasBlockingModalOpen = state.newSessionSheet.isOpen || state.pairHostSheet.isOpen || state.goalLauncherSheet.isOpen || palette.isOpen
+
+        // 00. Active CJK/dead-key IME composition: Escape MUST cancel marked text FIRST before closing modals or blurring focus!
+        if env.hasMarkedText && event.keyCode == keyEscape && event.noMeaningfulMods {
+            if let fid = env.activeFocusedSecondaryField, fid != .pairHostCode {
+                return .interpretTextInput(.secondary(fid))
+            }
+            if activeScope == .main && state.composerFocused {
+                return .interpretTextInput(.composer)
+            }
+        }
 
         // 0. Global macOS Top Bar keyboard reachability (`Ctrl+F2` or `⌘⇧M`) in `.main` scope
         if activeScope == .main && !env.hasMarkedText {
@@ -209,7 +235,14 @@ public enum KeyEventRouter {
                 return .handled(resetCaret: true)
             }
             if flags.contains(.command) {
+                if lower == "q" && !flags.contains(.shift) && !flags.contains(.option) && !flags.contains(.control) {
+                    return .terminateApp
+                }
                 if event.keyCode == keyReturn || event.keyCode == keyKeypadEnter || lower == "\r" {
+                    // Never submit unconfirmed CJK IME preedit text via ⌘Return!
+                    if composing {
+                        return .interpretTextInput(.secondary(.documentReviewNote))
+                    }
                     guard state.documentReviewSubmittingKey == nil else { return .handled(resetCaret: false) }
                     controller.handle(action: .submitDocumentReview(
                         artifactId: reviewTarget.artifactId,
@@ -222,7 +255,7 @@ public enum KeyEventRouter {
                 if isEditingNavOrDeleteKey(event.keyCode) {
                     return .interpretTextInput(.secondary(.documentReviewNote))
                 }
-                return .handled(resetCaret: false)
+                return .unhandled
             }
             if !composing && (event.keyCode == keyReturn || event.keyCode == keyKeypadEnter) {
                 if !flags.contains(.shift) && !flags.contains(.option) {
@@ -278,7 +311,7 @@ public enum KeyEventRouter {
             if let edit = standardEditAction(lower: lower, flags: flags) {
                 return .performEditAction(edit)
             }
-            return .handled(resetCaret: false)
+            return .unhandled
         }
 
         // 2. Universal `Tab` / `Shift+Tab` scope-aware keyboard navigation
@@ -916,7 +949,7 @@ public enum KeyEventRouter {
         }
         if state.composerFocused {
             if state.composerEditor.hasMarkedText {
-                state.composerEditor.unmarkText()
+                state.composerEditor.cancelMarkedText()
                 state.markDirty()
                 return .handled(resetCaret: true)
             } else if !state.composerEditor.isEmpty {
@@ -1005,7 +1038,10 @@ public enum KeyEventRouter {
                 controller.handle(action: .exitVoiceMode)
                 return .handled(resetCaret: false)
             }
-            // Consume all other `.main` shortcuts while Voice Mode is active!
+            if isSystemMenuPassThroughCommand(event) {
+                return nil
+            }
+            // Intentionally suppress `.main` workspace shortcuts while Voice Mode is active.
             return .handled(resetCaret: false)
 
         case .commandPalette:
