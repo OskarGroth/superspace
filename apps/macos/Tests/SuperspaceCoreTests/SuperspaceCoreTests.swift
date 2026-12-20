@@ -4864,7 +4864,7 @@ final class SuperspaceCoreTests: XCTestCase {
 
         let resPx = SIMD2<Float>(Float(widthPx), Float(heightPx))
 
-        func encodeUI(instances: [UIInstanceGPU], textVerts: [TextVertexGPU], into target: MTLTexture, readScene: MTLTexture, readBlur: MTLTexture, clear: Bool, cmdBuf: MTLCommandBuffer) {
+        func encodeUI(instances: [UIInstanceGPU], textVerts: [TextVertexGPU], pageRuns: [TextPageRun] = [], into target: MTLTexture, readScene: MTLTexture, readBlur: MTLTexture, clear: Bool, cmdBuf: MTLCommandBuffer) {
             let rp = MTLRenderPassDescriptor()
             rp.colorAttachments[0].texture = target
             rp.colorAttachments[0].loadAction = clear ? .clear : .load
@@ -4883,14 +4883,20 @@ final class SuperspaceCoreTests: XCTestCase {
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
             }
             if !textVerts.isEmpty {
-                var textU = TextPassUniformsGPU(resolution: resPx, isR8Page: atlas.texture.pixelFormat == .r8Unorm ? 1.0 : 0.0)
                 enc.setRenderPipelineState(textPipe)
                 let tbuf = device.makeBuffer(bytes: textVerts, length: MemoryLayout<TextVertexGPU>.stride * textVerts.count, options: .storageModeShared)
-                enc.setVertexBuffer(tbuf, offset: 0, index: 0)
-                enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
-                enc.setFragmentTexture(atlas.texture, index: 0)
-                enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
-                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: textVerts.count)
+                let runs = pageRuns.isEmpty ? [TextPageRun(pageIndex: 0, vertexCount: textVerts.count)] : pageRuns
+                var cursor = 0
+                for run in runs where run.vertexCount > 0 && run.pageIndex < atlas.pages.count {
+                    let pageTex = atlas.pages[run.pageIndex]
+                    var textU = TextPassUniformsGPU(resolution: resPx, isR8Page: pageTex.pixelFormat == .r8Unorm ? 1.0 : 0.0)
+                    enc.setVertexBuffer(tbuf, offset: cursor * MemoryLayout<TextVertexGPU>.stride, index: 0)
+                    enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
+                    enc.setFragmentTexture(pageTex, index: 0)
+                    enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: run.vertexCount)
+                    cursor += run.vertexCount
+                }
             }
             enc.endEncoding()
         }
@@ -4901,12 +4907,13 @@ final class SuperspaceCoreTests: XCTestCase {
         }
         let bgInst = bgCtx.layerUI[RenderLayer.base.rawValue]
         let bgText = bgCtx.layerText[RenderLayer.base.rawValue]
+        let bgRuns = bgCtx.layerTextPageRuns[RenderLayer.base.rawValue]
         let orbInst = orbCtx.layerUI[RenderLayer.base.rawValue]
 
         // Pass 1: Render live background + typography into `sceneTex`, `blurTex`, and `outTex`
-        encodeUI(instances: bgInst, textVerts: bgText, into: sceneTex, readScene: outTex, readBlur: outTex, clear: true, cmdBuf: cmd)
-        encodeUI(instances: bgInst, textVerts: bgText, into: blurTex, readScene: outTex, readBlur: outTex, clear: true, cmdBuf: cmd)
-        encodeUI(instances: bgInst, textVerts: bgText, into: outTex, readScene: sceneTex, readBlur: blurTex, clear: true, cmdBuf: cmd)
+        encodeUI(instances: bgInst, textVerts: bgText, pageRuns: bgRuns, into: sceneTex, readScene: outTex, readBlur: outTex, clear: true, cmdBuf: cmd)
+        encodeUI(instances: bgInst, textVerts: bgText, pageRuns: bgRuns, into: blurTex, readScene: outTex, readBlur: outTex, clear: true, cmdBuf: cmd)
+        encodeUI(instances: bgInst, textVerts: bgText, pageRuns: bgRuns, into: outTex, readScene: sceneTex, readBlur: blurTex, clear: true, cmdBuf: cmd)
         // Pass 2: Composite all Living Glass Orbs ON TOP of the live backdrop, sampling real `sceneTex` & `blurTex`
         encodeUI(instances: orbInst, textVerts: [], into: outTex, readScene: sceneTex, readBlur: blurTex, clear: false, cmdBuf: cmd)
         cmd.commit()
@@ -4993,6 +5000,7 @@ final class SuperspaceCoreTests: XCTestCase {
             func encodeMotion(
                 instances: [UIInstanceGPU],
                 textVerts: [TextVertexGPU],
+                pageRuns: [TextPageRun] = [],
                 into target: MTLTexture,
                 readScene: MTLTexture,
                 readBlur: MTLTexture,
@@ -5038,13 +5046,19 @@ final class SuperspaceCoreTests: XCTestCase {
                         enc.endEncoding()
                         return
                     }
-                    var textU = TextPassUniformsGPU(resolution: resPx, isR8Page: atlas.texture.pixelFormat == .r8Unorm ? 1.0 : 0.0)
                     enc.setRenderPipelineState(textPipe)
-                    enc.setVertexBuffer(tbuf, offset: 0, index: 0)
-                    enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
-                    enc.setFragmentTexture(atlas.texture, index: 0)
-                    enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
-                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: textVerts.count)
+                    let runs = pageRuns.isEmpty ? [TextPageRun(pageIndex: 0, vertexCount: textVerts.count)] : pageRuns
+                    var cursor = 0
+                    for run in runs where run.vertexCount > 0 && run.pageIndex < atlas.pages.count {
+                        let pageTex = atlas.pages[run.pageIndex]
+                        var textU = TextPassUniformsGPU(resolution: resPx, isR8Page: pageTex.pixelFormat == .r8Unorm ? 1.0 : 0.0)
+                        enc.setVertexBuffer(tbuf, offset: cursor * MemoryLayout<TextVertexGPU>.stride, index: 0)
+                        enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
+                        enc.setFragmentTexture(pageTex, index: 0)
+                        enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: run.vertexCount)
+                        cursor += run.vertexCount
+                    }
                 }
                 enc.endEncoding()
             }
@@ -5121,10 +5135,10 @@ final class SuperspaceCoreTests: XCTestCase {
                     XCTFail("Failed to allocate Metal command buffer for motion reel frame \(f)")
                     return
                 }
-                encodeMotion(instances: mBg.layerUI[RenderLayer.base.rawValue], textVerts: mBg.layerText[RenderLayer.base.rawValue], into: mScene, readScene: mOut, readBlur: mOut, clear: true, cmdBuf: mCmd)
-                encodeMotion(instances: mBg.layerUI[RenderLayer.base.rawValue], textVerts: mBg.layerText[RenderLayer.base.rawValue], into: mBlur, readScene: mOut, readBlur: mOut, clear: true, cmdBuf: mCmd)
-                encodeMotion(instances: mBg.layerUI[RenderLayer.base.rawValue], textVerts: mBg.layerText[RenderLayer.base.rawValue], into: mOut, readScene: mScene, readBlur: mBlur, clear: true, cmdBuf: mCmd)
-                encodeMotion(instances: mOrb.layerUI[RenderLayer.base.rawValue], textVerts: [], into: mOut, readScene: mScene, readBlur: mBlur, clear: false, cmdBuf: mCmd)
+                encodeMotion(instances: mBg.layerUI[RenderLayer.base.rawValue], textVerts: mBg.layerText[RenderLayer.base.rawValue], pageRuns: mBg.layerTextPageRuns[RenderLayer.base.rawValue], into: mScene, readScene: mOut, readBlur: mOut, clear: true, cmdBuf: mCmd)
+                encodeMotion(instances: mBg.layerUI[RenderLayer.base.rawValue], textVerts: mBg.layerText[RenderLayer.base.rawValue], pageRuns: mBg.layerTextPageRuns[RenderLayer.base.rawValue], into: mBlur, readScene: mOut, readBlur: mOut, clear: true, cmdBuf: mCmd)
+                encodeMotion(instances: mBg.layerUI[RenderLayer.base.rawValue], textVerts: mBg.layerText[RenderLayer.base.rawValue], pageRuns: mBg.layerTextPageRuns[RenderLayer.base.rawValue], into: mOut, readScene: mScene, readBlur: mBlur, clear: true, cmdBuf: mCmd)
+                encodeMotion(instances: mOrb.layerUI[RenderLayer.base.rawValue], textVerts: [], pageRuns: [], into: mOut, readScene: mScene, readBlur: mBlur, clear: false, cmdBuf: mCmd)
                 mCmd.commit()
                 mCmd.waitUntilCompleted()
                 XCTAssertNil(mCmd.error, "Motion reel Metal command buffer failed on frame \(f): \(String(describing: mCmd.error))")
@@ -5342,14 +5356,21 @@ final class SuperspaceCoreTests: XCTestCase {
                         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: uiInst.count)
                     }
                     if !textVerts.isEmpty {
-                        var textU = TextPassUniformsGPU(resolution: resPx, isR8Page: atlas.texture.pixelFormat == .r8Unorm ? 1.0 : 0.0)
                         enc.setRenderPipelineState(textPipe)
                         let tbuf = device.makeBuffer(bytes: textVerts, length: MemoryLayout<TextVertexGPU>.stride * textVerts.count, options: .storageModeShared)
-                        enc.setVertexBuffer(tbuf, offset: 0, index: 0)
-                        enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
-                        enc.setFragmentTexture(atlas.texture, index: 0)
-                        enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
-                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: textVerts.count)
+                        let runs = ctx.layerTextPageRuns[RenderLayer.skyFront.rawValue]
+                        let effectiveRuns = runs.isEmpty ? [TextPageRun(pageIndex: 0, vertexCount: textVerts.count)] : runs
+                        var cursor = 0
+                        for run in effectiveRuns where run.vertexCount > 0 && run.pageIndex < atlas.pages.count {
+                            let pageTex = atlas.pages[run.pageIndex]
+                            var textU = TextPassUniformsGPU(resolution: resPx, isR8Page: pageTex.pixelFormat == .r8Unorm ? 1.0 : 0.0)
+                            enc.setVertexBuffer(tbuf, offset: cursor * MemoryLayout<TextVertexGPU>.stride, index: 0)
+                            enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
+                            enc.setFragmentTexture(pageTex, index: 0)
+                            enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
+                            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: run.vertexCount)
+                            cursor += run.vertexCount
+                        }
                     }
                     enc.endEncoding()
                 }

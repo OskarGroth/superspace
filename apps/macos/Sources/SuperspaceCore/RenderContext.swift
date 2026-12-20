@@ -383,6 +383,7 @@ public final class RenderContext {
     public var layerUI: [[UIInstanceGPU]]
     public var layerText: [[TextVertexGPU]]
     public var layerTextPageRuns: [[TextPageRun]]
+    public var builtAtlasGeneration: UInt64 = 0
     public var imageQuads: [[ImageQuadCommand]]
     public var glassRectsPx: [CGRect]
     public var cloudRegions: [CloudRegionGPU]
@@ -466,6 +467,7 @@ public final class RenderContext {
         secondaryTextFields.removeAll(keepingCapacity: true)
         axStaticTexts.removeAll(keepingCapacity: true)
         axReadOnlyTextAreas.removeAll(keepingCapacity: true)
+        builtAtlasGeneration = atlas.resetCount
     }
 
     public func addAXStaticText(

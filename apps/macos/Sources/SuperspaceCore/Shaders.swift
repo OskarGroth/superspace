@@ -3278,9 +3278,11 @@ fragment float4 textFragment(
     float2 atlasSz = float2(float(max(1u, atlasTex.get_width())), float(max(1u, atlasTex.get_height())));
     float2 uvDeriv = fwidth(in.uv) * atlasSz;
     float4 sampleVal;
-    // 4-tap rotated-box minification supersampling only when glyph texels are minified (> 1.25 texels/px)
+    // 4-tap rotated-box minification supersampling only when glyph texels are minified (> 1.25 texels/px).
+    // Clamp tap offset strictly inside the 2px per-glyph padding gutter (<= 1.5 texels) so extreme
+    // minification (e.g. drawScale = 0.05) can NEVER sample into adjacent atlas slots.
     if (max(uvDeriv.x, uvDeriv.y) > 1.25) {
-        float2 d = fwidth(in.uv) * 0.25;
+        float2 d = min(fwidth(in.uv) * 0.25, float2(1.5) / atlasSz);
         sampleVal = 0.25 * (
             atlasTex.sample(s, in.uv + float2(-d.x, -d.y)) +
             atlasTex.sample(s, in.uv + float2( d.x, -d.y)) +

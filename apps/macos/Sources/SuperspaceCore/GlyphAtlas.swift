@@ -194,9 +194,11 @@ public final class CoreTextAtlas {
     public var symbolRasterizer: SymbolRasterizer?
 
     private let padding: Int = 2
-    private let softMaxPages: Int = 4
-    private let hardMaxPages: Int = 8
+    private let baseSoftMaxPages: Int = 4
+    private var adaptiveSoftMaxPages: Int = 4
+    private let hardMaxPages: Int = 12
     private var pendingRecycle: Bool = false
+    private var peakPagesInCurrentFrame: Int = 1
 
     private struct RetiredPageBatch {
         let textures: [MTLTexture]
@@ -204,6 +206,7 @@ public final class CoreTextAtlas {
     }
     private var retiredPages: [RetiredPageBatch] = []
     private let retirementRetentionSeconds: CFTimeInterval = 0.35
+    private let maxRetiredBatches: Int = 2
     public var retiredPageBatchCount: Int { retiredPages.count }
 
     private struct ShelfCursor {
@@ -218,7 +221,8 @@ public final class CoreTextAtlas {
     private var rgbaShelf = ShelfCursor()
     private var zeroRowScratch: [UInt8] = []
     private var monoUploadScratch: [UInt8] = []
-    private var monoAdvanceCache: [FontCacheKey: CGFloat] = [:]
+    /// Cached single-glyph advance for genuinely monospaced fonts (`nil` value means non-monospaced fallback).
+    private var monoAdvanceCache: [FontCacheKey: CGFloat?] = [:]
 
     private struct SymbolKey: Hashable {
         let name: String
@@ -494,8 +498,8 @@ public final class CoreTextAtlas {
     }
 
     /// Call once per frame before scene encoding on both macOS and iOS hosts so volatile atlas pages
-    /// are restored, deferred soft-cap recycles run cleanly before geometry emission, and retired pages
-    /// are freed only after in-flight GPU frames across all windows/canvases have finished (`0.35s`).
+    /// are restored, deferred soft-cap recycles run cleanly before geometry emission (without thrashing
+    /// a stable heavy working set), and retired pages are bounded and freed after GPU completion.
     public func beginFrame(now: CFTimeInterval = CACurrentMediaTime()) {
         if isMarkedVolatile {
             _ = setIdlePurgeable(false)
@@ -504,13 +508,24 @@ public final class CoreTextAtlas {
             retiredPages.removeAll { (now - $0.retiredAt) >= retirementRetentionSeconds }
         }
         if pendingRecycle {
-            clearAtlas(now: now)
+            // If the previous frame legitimately required more than `adaptiveSoftMaxPages` pages in one frame,
+            // raise the soft ceiling (up to hardMaxPages - 2) so a stable heavy scene doesn't recycle every frame at 120Hz!
+            if peakPagesInCurrentFrame >= adaptiveSoftMaxPages && adaptiveSoftMaxPages < hardMaxPages - 2 {
+                adaptiveSoftMaxPages = min(hardMaxPages - 2, peakPagesInCurrentFrame + 1)
+                pendingRecycle = false
+            } else {
+                clearAtlas(now: now)
+            }
         }
+        peakPagesInCurrentFrame = pages.count
     }
 
     public func clearAtlas(now: CFTimeInterval = CACurrentMediaTime()) {
         if !pages.isEmpty {
             retiredPages.append(RetiredPageBatch(textures: pages, retiredAt: now))
+            if retiredPages.count > maxRetiredBatches {
+                retiredPages.removeFirst(retiredPages.count - maxRetiredBatches)
+            }
         }
         pages.removeAll(keepingCapacity: true)
         monoShelf = ShelfCursor()
@@ -529,13 +544,14 @@ public final class CoreTextAtlas {
         pendingRecycle = false
         isMarkedVolatile = false
         appendNewPage(isR8: true)
+        peakPagesInCurrentFrame = pages.count
     }
 
     /// Proactively recycles atlas pages before frame geometry starts if a soft-cap recycle was scheduled.
     public func resetIfNearlyFull(threshold: Double = 0.80) {
         if pendingRecycle {
             clearAtlas()
-        } else if pages.count >= softMaxPages, monoShelf.pageIndex >= 0, monoShelf.pageIndex < pages.count {
+        } else if pages.count >= adaptiveSoftMaxPages, monoShelf.pageIndex >= 0, monoShelf.pageIndex < pages.count {
             let h = pages[monoShelf.pageIndex].height
             if monoShelf.cursorY > Int(Double(h) * threshold) {
                 clearAtlas()
@@ -623,13 +639,15 @@ public final class CoreTextAtlas {
         maxLines: Int = 64,
         ellipsisOnTruncate: Bool = false
     ) -> [WrappedPlainLine] {
-        guard maxLines > 0 else { return [] }
-        let safeMaxW = max(24.0, maxWidthPt)
+        guard maxLines > 0, maxWidthPt > 0 else { return [] }
+        let safeMaxW = max(1.0, maxWidthPt)
         if !text.contains("\n"), measureWidth(text: text, role: role, sizePt: sizePt) <= safeMaxW {
             return [WrappedPlainLine(text: text, trailingJoin: .newline)]
         }
-        // 4pt width bucketing prevents cache thrash across live-resize pixels while guaranteeing wrapped lines fit <= maxWidthPt.
-        let cleanMaxW = max(24, (Int(safeMaxW.rounded(.down)) / 4) * 4)
+        // 4pt width bucketing prevents cache thrash across live-resize pixels while honoring narrow widths (< 24pt) accurately.
+        let cleanMaxW: Int = safeMaxW < 24.0
+            ? max(1, Int(safeMaxW.rounded(.down)))
+            : max(4, (Int(safeMaxW.rounded(.down)) / 4) * 4)
         let key = WrapCacheKey(
             textKey: UTF16ExactStringKey(text),
             role: role,
@@ -731,9 +749,9 @@ public final class CoreTextAtlas {
         return result
     }
 
-    /// Truncates a single line with "…" to fit `maxWidthPt`.
+    /// Truncates a single line with "…" to fit strictly within `maxWidthPt`.
     public func truncateSingleLine(text: String, role: FontRole, sizePt: CGFloat, maxWidthPt: CGFloat) -> String {
-        if text.isEmpty { return "" }
+        guard !text.isEmpty, maxWidthPt > 0 else { return "" }
         let trimmed: String = text.utf8.contains(0x0A)
             ? text.replacingOccurrences(of: "\n", with: " ")
             : text
@@ -741,7 +759,12 @@ public final class CoreTextAtlas {
         if measureWidth(text: trimmed, role: role, sizePt: sizePt) <= maxWidthPt {
             return trimmed
         }
-        let widthBucket = max(1, Int((maxWidthPt / 4.0).rounded(.down)))
+        let ellipsisWidth = measureWidth(text: "…", role: role, sizePt: sizePt)
+        guard ellipsisWidth <= maxWidthPt else { return "" }
+
+        let widthBucket: Int = maxWidthPt < 24.0
+            ? -max(1, Int((maxWidthPt * 4.0).rounded(.down)))
+            : max(1, Int((maxWidthPt / 4.0).rounded(.down)))
         let key = TruncateCacheKey(
             textKey: UTF16ExactStringKey(trimmed),
             role: role,
@@ -753,22 +776,27 @@ public final class CoreTextAtlas {
             return cached.result
         }
         let ctFont = font(role: role, sizePt: sizePt)
-        let ellipsisWidth = measureWidth(text: "…", role: role, sizePt: sizePt)
-        let bucketFloorW = CGFloat(widthBucket) * 4.0
-        let avail = max(12, min(maxWidthPt, bucketFloorW) - ellipsisWidth)
+        let bucketFloorW: CGFloat = widthBucket < 0 ? CGFloat(-widthBucket) / 4.0 : CGFloat(widthBucket) * 4.0
+        let effectiveMaxW = min(maxWidthPt, bucketFloorW)
+        let avail = max(0, effectiveMaxW - ellipsisWidth)
         let attr = NSAttributedString(
             string: trimmed,
             attributes: [NSAttributedString.Key(kCTFontAttributeName as String): ctFont]
         )
         let typesetter = CTTypesetterCreateWithAttributedString(attr)
-        let count = CTTypesetterSuggestClusterBreak(typesetter, 0, Double(avail))
-        let result: String
+        let count = avail > 0 ? CTTypesetterSuggestClusterBreak(typesetter, 0, Double(avail)) : 0
+        var result: String
         if count <= 0 {
             result = "…"
         } else {
             let ns = trimmed as NSString
-            let sub = ns.substring(to: min(count, ns.length))
-            result = sub.trimmingCharacters(in: .whitespaces) + "…"
+            var len = min(count, ns.length)
+            result = ns.substring(to: len).trimmingCharacters(in: .whitespaces) + "…"
+            while len > 0 && measureWidth(text: result, role: role, sizePt: sizePt) > maxWidthPt {
+                let prevRange = ns.rangeOfComposedCharacterSequence(at: max(0, len - 1))
+                len = prevRange.location
+                result = (len > 0 ? ns.substring(to: len).trimmingCharacters(in: .whitespaces) : "") + "…"
+            }
         }
         if truncateCache.count >= Self.maxTruncateCacheEntries {
             Self.evictOldestQuarter(&truncateCache, maxEntries: Self.maxTruncateCacheEntries) { $0.lastUsedTick }
@@ -960,24 +988,41 @@ public final class CoreTextAtlas {
 
     public func measureWidth(text: String, role: FontRole, sizePt: CGFloat) -> CGFloat {
         if text.isEmpty { return 0 }
-        // O(1) fixed-pitch printable ASCII fast path for SF Mono (~2 ns vs ~3,000 ns CTLine).
+        // Fast fixed-pitch printable ASCII path for genuinely monospaced `.mono`/`.monoMedium` fonts.
         if role == .mono || role == .monoMedium {
-            var isPrintableASCII = true
-            var asciiCount = 0
-            for b in text.utf8 {
-                if b < 0x20 || b > 0x7E { isPrintableASCII = false; break }
-                asciiCount &+= 1
-            }
-            if isPrintableASCII {
-                let fKey = FontCacheKey(role: role, sizeTenths: Int((sizePt * 10).rounded()))
-                let adv: CGFloat
-                if let cachedAdv = monoAdvanceCache[fKey] {
-                    adv = cachedAdv
-                } else {
-                    adv = cachedLine(text: "M", role: role, sizePt: sizePt).width
+            let fKey = FontCacheKey(role: role, sizeTenths: Int((sizePt * 10).rounded()))
+            let monoAdv: CGFloat?
+            if let cached = monoAdvanceCache[fKey] {
+                monoAdv = cached
+            } else {
+                let ctFont = font(role: role, sizePt: sizePt)
+                if CTFontGetSymbolicTraits(ctFont).contains(.traitMonoSpace) {
+                    let adv = cachedLine(text: "M", role: role, sizePt: sizePt).width
                     monoAdvanceCache[fKey] = adv
+                    monoAdv = adv
+                } else {
+                    monoAdvanceCache[fKey] = nil
+                    monoAdv = nil
                 }
-                return CGFloat(asciiCount) * adv
+            }
+            if let adv = monoAdv {
+                let asciiCount: Int? = text.utf8.withContiguousStorageIfAvailable { buf in
+                    for i in 0..<buf.count {
+                        let b = buf[i]
+                        if b < 0x20 || b > 0x7E { return nil }
+                    }
+                    return buf.count
+                } ?? {
+                    var cnt = 0
+                    for b in text.utf8 {
+                        if b < 0x20 || b > 0x7E { return nil }
+                        cnt &+= 1
+                    }
+                    return cnt
+                }()
+                if let asciiCount {
+                    return CGFloat(asciiCount) * adv
+                }
             }
         }
         return cachedLine(text: text, role: role, sizePt: sizePt).width
@@ -1084,16 +1129,23 @@ public final class CoreTextAtlas {
         let advanceW = Float(cached.width)
         guard color.w > 0.004 else { return advanceW }
         let backingScale = CGFloat(max(1.0, scale))
+        let scaleF = Float(backingScale)
         let scaleTenths = Int((backingScale * 10).rounded())
+        let phaseSteps: Float = scaleF >= 2.0 ? 2.0 : 4.0
+        let phaseStepScale: UInt8 = scaleF >= 2.0 ? 2 : 1
+        let originQuant = Self.quantizeSubpixelNearest(px: xPt * scaleF, phaseSteps: phaseSteps, phaseStepScale: phaseStepScale)
 
-        if cached.bakedScaleTenths == scaleTenths && cached.bakedAtlasGeneration == resetCount {
+        // Baked quads are keyed for integer-pixel line origins (`originQuant.phase == 0`);
+        // fractional-origin spans (e.g. inline syntax-highlighted tokens) route through `emitGlyphQuadsDirect`
+        // so absolute `(xPt + pos.x) * scale` nearest-phase quantization preserves exact inter-span spacing.
+        if originQuant.phase == 0 && cached.bakedScaleTenths == scaleTenths && cached.bakedAtlasGeneration == resetCount {
             emitBakedQuads(
                 cached.bakedQuads,
-                xPt: xPt,
+                snappedOriginXPx: originQuant.basePx,
                 yPt: yPt,
                 color: color,
                 clipPx: clipPx,
-                scale: Float(backingScale),
+                scale: scaleF,
                 into: &verts,
                 pageRuns: &pageRuns
             )
@@ -1102,7 +1154,8 @@ public final class CoreTextAtlas {
 
         let lineGlyphCount = Int(CTLineGetGlyphCount(cached.line))
         let existingBakedCap = cached.bakedRetainedCapacity
-        let canBake = lineGlyphCount <= Self.maxBakedQuadsPerLine
+        let canBake = originQuant.phase == 0
+            && lineGlyphCount <= Self.maxBakedQuadsPerLine
             && (totalBakedQuadCount - existingBakedCap + lineGlyphCount) <= Self.maxTotalBakedQuads
 
         if canBake {
@@ -1115,22 +1168,24 @@ public final class CoreTextAtlas {
             )
             emitBakedQuads(
                 quads,
-                xPt: xPt,
+                snappedOriginXPx: originQuant.basePx,
                 yPt: yPt,
                 color: color,
                 clipPx: clipPx,
-                scale: Float(backingScale),
+                scale: scaleF,
                 into: &verts,
                 pageRuns: &pageRuns
             )
         } else {
-            if existingBakedCap > 0 || !cached.bakedQuads.isEmpty {
-                totalBakedQuadCount = max(0, totalBakedQuadCount - existingBakedCap)
-                cached.bakedQuads.removeAll(keepingCapacity: false)
-                cached.bakedRetainedCapacity = 0
+            if originQuant.phase == 0 {
+                if existingBakedCap > 0 || !cached.bakedQuads.isEmpty {
+                    totalBakedQuadCount = max(0, totalBakedQuadCount - existingBakedCap)
+                    cached.bakedQuads.removeAll(keepingCapacity: false)
+                    cached.bakedRetainedCapacity = 0
+                }
+                cached.bakedScaleTenths = -1
+                cached.bakedAtlasGeneration = .max
             }
-            cached.bakedScaleTenths = -1
-            cached.bakedAtlasGeneration = .max
             emitGlyphQuadsDirect(
                 for: cached,
                 xPt: xPt,
@@ -1139,7 +1194,7 @@ public final class CoreTextAtlas {
                 sizePt: sizePt,
                 color: color,
                 clipPx: clipPx,
-                scale: Float(backingScale),
+                scale: scaleF,
                 backingScale: backingScale,
                 scaleTenths: scaleTenths,
                 into: &verts,
@@ -1147,6 +1202,23 @@ public final class CoreTextAtlas {
             )
         }
         return advanceW
+    }
+
+    @inline(__always)
+    private static func quantizeSubpixelNearest(
+        px: Float,
+        phaseSteps: Float,
+        phaseStepScale: UInt8
+    ) -> (basePx: Float, phase: UInt8) {
+        let stepsInt = Int(phaseSteps)
+        let quantizedStep = Int((px * phaseSteps).rounded())
+        var baseInt = quantizedStep / stepsInt
+        var rem = quantizedStep % stepsInt
+        if rem < 0 {
+            rem += stepsInt
+            baseInt -= 1
+        }
+        return (Float(baseInt), UInt8(rem) &* phaseStepScale)
     }
 
     @inline(__always)
@@ -1159,7 +1231,7 @@ public final class CoreTextAtlas {
 
     private func emitBakedQuads(
         _ quads: [BakedGlyphQuad],
-        xPt: Float,
+        snappedOriginXPx: Float,
         yPt: Float,
         color: SIMD4<Float>,
         clipPx: SIMD4<Float>,
@@ -1170,8 +1242,6 @@ public final class CoreTextAtlas {
         guard !quads.isEmpty else { return }
         growVertsGeometrically(&verts, adding: quads.count * 6)
         let emojiColor = SIMD4<Float>(-1.0, -1.0, -1.0, color.w)
-        // Snap line origin X to nearest device pixel so pre-baked subpixel phases stay optically crisp.
-        let snappedOriginXPx = (xPt * scale).rounded()
         let originYPx = yPt * scale
 
         for q in quads {
@@ -1253,12 +1323,9 @@ public final class CoreTextAtlas {
                 let glyph = glyphsPtr != nil ? glyphsPtr![i] : glyphScratch[i]
                 let pos = positionsPtr != nil ? positionsPtr![i] : posScratch[i]
 
-                let rawPx = Float(pos.x) * scaleF
-                let basePx = floorf(rawPx + 0.002)
-                let frac = max(0, rawPx - basePx)
-                let phase: UInt8 = isColorEmoji
-                    ? 0
-                    : (UInt8(min(Int(phaseSteps) - 1, max(0, Int(floorf(frac * phaseSteps))))) &* phaseStepScale)
+                let (basePx, phase): (Float, UInt8) = isColorEmoji
+                    ? (Float(pos.x) * scaleF, 0)
+                    : Self.quantizeSubpixelNearest(px: Float(pos.x) * scaleF, phaseSteps: phaseSteps, phaseStepScale: phaseStepScale)
 
                 let key = GlyphKey(
                     fontId: fontId,
@@ -1352,7 +1419,6 @@ public final class CoreTextAtlas {
         let fontKeyPtr = Unmanaged.passUnretained(kCTFontAttributeName).toOpaque()
         let phaseSteps: Float = scale >= 2.0 ? 2.0 : 4.0
         let phaseStepScale: UInt8 = scale >= 2.0 ? 2 : 1
-        let snappedOriginXPx = (xPt * scale).rounded()
         let originYPx = yPt * scale
 
         for rIdx in 0..<runCount {
@@ -1393,12 +1459,10 @@ public final class CoreTextAtlas {
                 let glyph = glyphsPtr != nil ? glyphsPtr![i] : glyphScratch[i]
                 let pos = positionsPtr != nil ? positionsPtr![i] : posScratch[i]
 
-                let rawPx = Float(pos.x) * scale
-                let basePx = floorf(rawPx + 0.002)
-                let frac = max(0, rawPx - basePx)
-                let phase: UInt8 = isColorEmoji
-                    ? 0
-                    : (UInt8(min(Int(phaseSteps) - 1, max(0, Int(floorf(frac * phaseSteps))))) &* phaseStepScale)
+                let absPx = (xPt + Float(pos.x)) * scale
+                let (baseAbsPx, phase): (Float, UInt8) = isColorEmoji
+                    ? (absPx, 0)
+                    : Self.quantizeSubpixelNearest(px: absPx, phaseSteps: phaseSteps, phaseStepScale: phaseStepScale)
 
                 let key = GlyphKey(
                     fontId: fontId,
@@ -1423,7 +1487,7 @@ public final class CoreTextAtlas {
 
                 guard entry.widthPt > 0 && entry.heightPt > 0 else { continue }
 
-                let x0 = snappedOriginXPx + ((isColorEmoji ? Float(pos.x) : (basePx / scale)) + entry.offsetXPt) * scale
+                let x0 = baseAbsPx + entry.offsetXPt * scale
                 let y0 = originYPx + ((ascent - Float(pos.y)) + entry.offsetYPt) * scale
                 let x1 = x0 + entry.widthPt * scale
                 let y1 = y0 + entry.heightPt * scale
@@ -1479,14 +1543,19 @@ public final class CoreTextAtlas {
         let v1: Float
     }
 
+    /// Allocates a packed atlas slot without EVER recycling existing pages mid-frame (preventing
+    /// mixed-generation corruption of already-emitted quads). When soft/hard caps are approached,
+    /// `pendingRecycle` is flagged so `beginFrame()` cleanly recycles before the next frame starts.
     private func allocateSlot(widthPx: Int, heightPx: Int, pixels: [UInt8], isR8: Bool) -> AtlasSlot? {
         let activeIdx = isR8 ? monoShelf.pageIndex : rgbaShelf.pageIndex
         if activeIdx < 0 || activeIdx >= pages.count {
-            if pages.count >= softMaxPages { pendingRecycle = true }
-            if pages.count >= hardMaxPages {
-                clearAtlas()
+            if pages.count >= adaptiveSoftMaxPages { pendingRecycle = true }
+            guard pages.count < hardMaxPages else {
+                pendingRecycle = true
+                return nil
             }
             appendNewPage(isR8: isR8)
+            peakPagesInCurrentFrame = max(peakPagesInCurrentFrame, pages.count)
         }
         var shelf = isR8 ? monoShelf : rgbaShelf
         guard shelf.pageIndex >= 0 && shelf.pageIndex < pages.count else { return nil }
@@ -1497,24 +1566,22 @@ public final class CoreTextAtlas {
             shelf.rowHeight = 0
         }
         if shelf.cursorY + heightPx + padding > curSize || (widthPx + padding * 2 > curSize) {
-            if pages.count >= softMaxPages {
+            if pages.count >= adaptiveSoftMaxPages {
                 pendingRecycle = true
             }
-            if pages.count >= hardMaxPages {
-                clearAtlas()
-                if !isR8 {
-                    appendNewPage(isR8: false)
-                }
-            } else {
-                appendNewPage(isR8: isR8)
+            guard pages.count < hardMaxPages else {
+                pendingRecycle = true
+                return nil
             }
+            appendNewPage(isR8: isR8)
+            peakPagesInCurrentFrame = max(peakPagesInCurrentFrame, pages.count)
             shelf = isR8 ? monoShelf : rgbaShelf
             guard shelf.pageIndex >= 0 && shelf.pageIndex < pages.count else { return nil }
             curSize = pages[shelf.pageIndex].width
-            // If a huge glyph doesn't fit the initial 512px Page 0, spill once to a full 2048px page.
             if widthPx + padding * 2 > curSize || heightPx + padding * 2 > curSize {
                 if curSize < atlasWidth && pages.count < hardMaxPages {
                     appendNewPage(isR8: isR8)
+                    peakPagesInCurrentFrame = max(peakPagesInCurrentFrame, pages.count)
                     shelf = isR8 ? monoShelf : rgbaShelf
                     guard shelf.pageIndex >= 0 && shelf.pageIndex < pages.count else { return nil }
                     curSize = pages[shelf.pageIndex].width

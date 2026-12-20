@@ -653,6 +653,7 @@ public final class MetalRenderer {
         let sem = inflightSemaphore
         let gpuCb = self.onGpuCompleted
         let ring = self.timingRing
+        let retainedAtlasPages = atlas.pages
         let didRenderContours = encodeResult.renderedContours
         gpuMetricsLock.lock()
         inflightGPUFrames += 1
@@ -660,6 +661,7 @@ public final class MetalRenderer {
         reclaimGeneration &+= 1
         gpuMetricsLock.unlock()
         cmdBuf.addCompletedHandler { [weak self] cb in
+            _ = retainedAtlasPages
             if didRenderContours && cb.status == .error {
                 self?.markContoursGPUError()
             }
@@ -1602,15 +1604,18 @@ public final class MetalRenderer {
                 enc.setScissorRect(restoreScissor ?? MTLScissorRect(x: 0, y: 0, width: targetW, height: targetH))
             }
         }
-        if r.textCount > 0 {
+        if r.textCount > 0 && ctx.builtAtlasGeneration == atlas.resetCount {
             enc.setRenderPipelineState(pipelines.textPipeline)
             let textStride = MemoryLayout<TextVertexGPU>.stride
             let pages = atlas.pages
-            let fallbackPage = pages.first ?? fallbackGlassTex
             var cursor = 0
             for run in r.textPageRuns {
                 guard run.vertexCount > 0 else { continue }
-                let pageTex = (run.pageIndex >= 0 && run.pageIndex < pages.count) ? pages[run.pageIndex] : fallbackPage
+                guard run.pageIndex >= 0 && run.pageIndex < pages.count else {
+                    cursor += run.vertexCount
+                    continue
+                }
+                let pageTex = pages[run.pageIndex]
                 var textU = TextPassUniformsGPU(
                     resolution: res,
                     isR8Page: (pageTex.pixelFormat == .r8Unorm) ? 1.0 : 0.0,

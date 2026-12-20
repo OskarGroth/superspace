@@ -72,15 +72,32 @@ final class ZeroKitPhase14GlyphAtlasTests: XCTestCase {
         XCTAssertEqual(atlas.retiredPageBatchCount, 0)
     }
 
-    func testFixedPitchMonoFastPathAndRTLSafeHitTestingPreserved() throws {
+    func testFixedPitchMonoFastPathMatchesIndependentCoreTextAndNarrowWidthsFit() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
         let atlas = CoreTextAtlas(device: device)
 
-        let w1 = atlas.measureWidth(text: "M", role: .mono, sizePt: 13)
-        let w10 = atlas.measureWidth(text: "0123456789", role: .mono, sizePt: 13)
-        XCTAssertEqual(w10, w1 * 10.0, accuracy: 0.05, "O(1) ASCII mono width fast path must match 10x single-glyph advance")
+        // Compare mono fast path against an independent CoreText CTLine measurement (not against itself).
+        let sample = "0123456789abcdef"
+        let monoFont = atlas.font(role: .mono, sizePt: 13)
+        let ctLine = CTLineCreateWithAttributedString(NSAttributedString(
+            string: sample,
+            attributes: [NSAttributedString.Key(kCTFontAttributeName as String): monoFont]
+        ))
+        let independentW = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+        let measuredW = atlas.measureWidth(text: sample, role: .mono, sizePt: 13)
+        XCTAssertEqual(measuredW, independentW, accuracy: 0.1, "Mono ASCII fast path must match independent CoreText advance")
+
+        // Narrow truncation widths (e.g. 12pt at 13pt regular) must strictly obey requested width (never overflow to 21.67pt).
+        let narrowTrunc = atlas.truncateSingleLine(text: "MMMMMM", role: .regular, sizePt: 13, maxWidthPt: 12.0)
+        XCTAssertLessThanOrEqual(
+            atlas.measureWidth(text: narrowTrunc, role: .regular, sizePt: 13),
+            12.01,
+            "Narrow truncateSingleLine must strictly fit within maxWidthPt"
+        )
+        let impossibleTrunc = atlas.truncateSingleLine(text: "MMMMMM", role: .regular, sizePt: 13, maxWidthPt: 2.0)
+        XCTAssertEqual(impossibleTrunc, "", "When even ellipsis cannot fit, truncateSingleLine must return empty")
 
         // RTL hit-testing invariant must remain intact (x=0 is NOT hardcoded to logical index 0 for Arabic).
         let rtl = "مرحبا"
@@ -89,6 +106,39 @@ final class ZeroKitPhase14GlyphAtlasTests: XCTestCase {
         XCTAssertGreaterThan(xAtStart, xAtEnd, "RTL logical start must sit to the right of logical end")
         let idxAtLeftEdge = atlas.characterIndex(in: rtl, atXPt: 0, role: .regular, sizePt: 14)
         XCTAssertEqual(idxAtLeftEdge, (rtl as NSString).length, "x=0 on RTL line must hit logical end, not 0")
+    }
+
+    func testNoMidFrameAtlasResetDuringPageSpillAndBoundedRetiredBatches() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let genBefore = atlas.resetCount
+
+        // Emit large glyphs across multiple fonts/sizes within a single frame -> spills from 512px Page 0 to 2048px Page 1
+        // WITHOUT ever resetting `resetCount` mid-frame!
+        var verts: [TextVertexGPU] = []
+        var runs: [TextPageRun] = []
+        for size in stride(from: 24.0, through: 64.0, by: 4.0) {
+            _ = atlas.appendGlyphQuads(
+                text: "ABCDEFGHIJKLMNO",
+                xPt: 0, yPt: Float(size),
+                role: .bold, sizePt: CGFloat(size),
+                color: SIMD4<Float>(1, 1, 1, 1),
+                clipPx: .zero, scale: 2.0,
+                into: &verts,
+                pageRuns: &runs
+            )
+        }
+        XCTAssertEqual(atlas.resetCount, genBefore, "Multi-page spill inside a frame must NEVER recycle mid-frame")
+        XCTAssertGreaterThanOrEqual(atlas.pageCount, 2, "Large glyph burst must spill from 512px Page 0 to 2048px Page 1")
+        XCTAssertEqual(runs.reduce(0) { $0 + $1.vertexCount }, verts.count)
+
+        // Rapid repeated clearAtlas calls must cap retiredPageBatchCount at <= 2 (no unbounded accumulation).
+        for i in 0..<10 {
+            atlas.clearAtlas(now: 100.0 + Double(i) * 0.01)
+        }
+        XCTAssertLessThanOrEqual(atlas.retiredPageBatchCount, 2, "Retired page batches must remain strictly bounded")
     }
 
     func testSymbolRasterizerAndGPUDrawScale() throws {
