@@ -154,18 +154,62 @@ public struct GhostClickDiagnostic: Codable, Equatable, Sendable {
     }
 }
 
+/// Scope-aware pointer click resolution shared between AppKit click dispatch, `--agent-inspect`,
+/// and `diagnoseClick` so overlay ownership (Command Palette, Document Review modal) is never bypassed.
+public enum ScopedClickOutcome: Equatable {
+    case hit(index: Int, region: HitRegion)
+    case interceptedByOverlay(overlayID: String, dismissesOverlay: Bool)
+    case none
+}
+
 public extension RenderScene {
     /// Returns a 1:1 array of unique deterministic semantic IDs parallel to `hitRegions`.
-    /// Duplicate base IDs in the same scene receive `#2`, `#3`, ... suffixes.
+    /// Explicit `HitRegion.id` values are reserved first so generated `#2`, `#3`, ... suffixes
+    /// can never collide with an explicit ID.
     static func deduplicatedHitRegionIDs(for regions: [HitRegion]) -> [String] {
-        var counts: [String: Int] = [:]
+        var reservedExplicit = Set<String>()
+        reservedExplicit.reserveCapacity(regions.count)
+        for region in regions {
+            if let explicit = region.id, !explicit.isEmpty {
+                reservedExplicit.insert(explicit)
+            }
+        }
+
+        var assigned = Set<String>()
+        assigned.reserveCapacity(regions.count)
+        var baseCounters: [String: Int] = [:]
         var out: [String] = []
         out.reserveCapacity(regions.count)
+
         for region in regions {
+            let hasExplicit = (region.id.map { !$0.isEmpty } ?? false)
             let base = region.baseResolvedID
-            let nextCount = (counts[base] ?? 0) + 1
-            counts[base] = nextCount
-            out.append(nextCount == 1 ? base : "\(base)#\(nextCount)")
+
+            if hasExplicit && !assigned.contains(base) {
+                assigned.insert(base)
+                baseCounters[base] = max(baseCounters[base] ?? 0, 1)
+                out.append(base)
+                continue
+            }
+
+            if !hasExplicit && !reservedExplicit.contains(base) && !assigned.contains(base) {
+                assigned.insert(base)
+                baseCounters[base] = max(baseCounters[base] ?? 0, 1)
+                out.append(base)
+                continue
+            }
+
+            var k = max(2, (baseCounters[base] ?? 1) + 1)
+            while true {
+                let candidate = "\(base)#\(k)"
+                if !reservedExplicit.contains(candidate) && !assigned.contains(candidate) {
+                    assigned.insert(candidate)
+                    baseCounters[base] = k
+                    out.append(candidate)
+                    break
+                }
+                k += 1
+            }
         }
         return out
     }
@@ -182,10 +226,82 @@ public extension RenderScene {
         return nil
     }
 
+    /// Resolves what actually receives a pointer click at `pointPt` given the active modal/overlay scope.
+    static func resolveScopedClick(
+        in regions: [HitRegion],
+        at pointPt: CGPoint,
+        commandPaletteOpen: Bool = false,
+        commandPaletteRectPt: CGRect = .zero,
+        documentReviewActive: Bool = false
+    ) -> ScopedClickOutcome {
+        var winnerIndex: Int = -1
+        var winnerZ: Int = Int.min
+        for (idx, region) in regions.enumerated() {
+            if let clip = region.clipRectPt, !clip.contains(pointPt) { continue }
+            guard region.rectPt.contains(pointPt) else { continue }
+            let effZ = region.zOrder ?? idx
+            if winnerIndex < 0 || effZ > winnerZ || (effZ == winnerZ && idx > winnerIndex) {
+                winnerIndex = idx
+                winnerZ = effZ
+            }
+        }
+
+        if commandPaletteOpen {
+            if winnerIndex >= 0 {
+                let top = regions[winnerIndex]
+                switch top.action {
+                case .executePaletteItem, .exitPaletteActionPanel:
+                    return .hit(index: winnerIndex, region: top)
+                default:
+                    break
+                }
+            }
+            if commandPaletteRectPt.contains(pointPt) {
+                return .interceptedByOverlay(overlayID: "command-palette.surface", dismissesOverlay: false)
+            }
+            return .interceptedByOverlay(overlayID: "command-palette.backdrop", dismissesOverlay: true)
+        }
+
+        if documentReviewActive {
+            if winnerIndex >= 0 {
+                let top = regions[winnerIndex]
+                switch top.action {
+                case .submitDocumentReview, .openDocumentReviewFeedback, .cancelDocumentReviewFeedback, .retryDocumentReviewDelivery:
+                    return .hit(index: winnerIndex, region: top)
+                default:
+                    return .interceptedByOverlay(overlayID: "document-review.modal", dismissesOverlay: false)
+                }
+            }
+            return .interceptedByOverlay(overlayID: "document-review.modal", dismissesOverlay: false)
+        }
+
+        if winnerIndex >= 0 {
+            return .hit(index: winnerIndex, region: regions[winnerIndex])
+        }
+        return .none
+    }
+
+    func resolveScopedClick(
+        at pointPt: CGPoint,
+        commandPaletteOpen: Bool = false,
+        documentReviewActive: Bool = false
+    ) -> ScopedClickOutcome {
+        Self.resolveScopedClick(
+            in: hitRegions,
+            at: pointPt,
+            commandPaletteOpen: commandPaletteOpen,
+            commandPaletteRectPt: commandPaletteRectPt,
+            documentReviewActive: documentReviewActive
+        )
+    }
+
     static func diagnoseClick(
         in regions: [HitRegion],
         at pointPt: CGPoint,
-        intendedTargetID: String
+        intendedTargetID: String,
+        commandPaletteOpen: Bool = false,
+        commandPaletteRectPt: CGRect = .zero,
+        documentReviewActive: Bool = false
     ) -> GhostClickDiagnostic {
         let ids = deduplicatedHitRegionIDs(for: regions)
         let targetIndex = ids.firstIndex(of: intendedTargetID)
@@ -194,21 +310,39 @@ public extension RenderScene {
         let enabled = targetRegion?.isEnabled ?? false
 
         var candidateCount = 0
-        var winnerIndex: Int = -1
-        var winnerZ: Int = Int.min
-
-        for (idx, region) in regions.enumerated() {
+        for region in regions {
             if let clip = region.clipRectPt, !clip.contains(pointPt) { continue }
-            guard region.rectPt.contains(pointPt) else { continue }
-            candidateCount += 1
-            let effZ = region.zOrder ?? idx
-            if winnerIndex < 0 || effZ > winnerZ || (effZ == winnerZ && idx > winnerIndex) {
-                winnerIndex = idx
-                winnerZ = effZ
+            if region.rectPt.contains(pointPt) {
+                candidateCount += 1
             }
         }
 
-        let winnerID = winnerIndex >= 0 ? ids[winnerIndex] : nil
+        let scoped = resolveScopedClick(
+            in: regions,
+            at: pointPt,
+            commandPaletteOpen: commandPaletteOpen,
+            commandPaletteRectPt: commandPaletteRectPt,
+            documentReviewActive: documentReviewActive
+        )
+
+        let winnerIndex: Int?
+        let winnerID: String?
+        let overlayInterceptorID: String?
+        switch scoped {
+        case .hit(let idx, _):
+            winnerIndex = idx
+            winnerID = ids[idx]
+            overlayInterceptorID = nil
+        case .interceptedByOverlay(let overlayID, _):
+            winnerIndex = nil
+            winnerID = overlayID
+            overlayInterceptorID = overlayID
+        case .none:
+            winnerIndex = nil
+            winnerID = nil
+            overlayInterceptorID = nil
+        }
+
         let reachable: Bool
         let interceptedBy: String?
         let reason: String
@@ -219,7 +353,7 @@ public extension RenderScene {
             reason = "targetNotInScene"
         } else if !enabled {
             reachable = false
-            interceptedBy = (winnerID == intendedTargetID) ? nil : winnerID
+            interceptedBy = (winnerIndex == targetIndex) ? nil : winnerID
             reason = "targetDisabled"
         } else if let tr = targetRegion, !tr.rectPt.contains(pointPt) {
             reachable = false
@@ -229,7 +363,11 @@ public extension RenderScene {
             reachable = false
             interceptedBy = winnerID
             reason = "clippedByAncestor"
-        } else if winnerID == intendedTargetID {
+        } else if let overlayID = overlayInterceptorID {
+            reachable = false
+            interceptedBy = overlayID
+            reason = "interceptedByOverlay"
+        } else if let wIdx = winnerIndex, let tIdx = targetIndex, wIdx == tIdx {
             reachable = true
             interceptedBy = nil
             reason = "ok"
@@ -252,8 +390,20 @@ public extension RenderScene {
         )
     }
 
-    func diagnoseClick(at pointPt: CGPoint, intendedTargetID: String) -> GhostClickDiagnostic {
-        Self.diagnoseClick(in: hitRegions, at: pointPt, intendedTargetID: intendedTargetID)
+    func diagnoseClick(
+        at pointPt: CGPoint,
+        intendedTargetID: String,
+        commandPaletteOpen: Bool = false,
+        documentReviewActive: Bool = false
+    ) -> GhostClickDiagnostic {
+        Self.diagnoseClick(
+            in: hitRegions,
+            at: pointPt,
+            intendedTargetID: intendedTargetID,
+            commandPaletteOpen: commandPaletteOpen,
+            commandPaletteRectPt: commandPaletteRectPt,
+            documentReviewActive: documentReviewActive
+        )
     }
 }
 

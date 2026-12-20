@@ -115,15 +115,66 @@ final class AgentInspectAndDiagnoseClickTests: XCTestCase {
         XCTAssertEqual(scene.topHitRegion(at: CGPoint(x: 15, y: 15))?.id, "clipped_highest")
     }
 
-    func testDeduplicatedHitRegionIDsAreUniqueAndStable() {
+    func testDeduplicatedHitRegionIDsReserveExplicitIDsWithoutCollision() {
         let r = CGRect(x: 0, y: 0, width: 50, height: 20)
         let ids = RenderScene.deduplicatedHitRegionIDs(for: [
             HitRegion(rectPt: r, action: .toggleSettings),
             HitRegion(rectPt: r, action: .toggleSettings),
-            HitRegion(id: "explicit.id", rectPt: r, action: .toggleTheme),
+            HitRegion(id: "topbar.settings#2", rectPt: r, action: .toggleTheme),
             HitRegion(rectPt: r, action: .toggleSettings)
         ])
-        XCTAssertEqual(ids, ["topbar.settings", "topbar.settings#2", "explicit.id", "topbar.settings#3"])
+        XCTAssertEqual(Set(ids).count, ids.count, "All resolved IDs must be globally unique")
+        XCTAssertEqual(ids[2], "topbar.settings#2", "Explicit ID must never be stolen by a generated suffix")
+        XCTAssertEqual(ids, ["topbar.settings", "topbar.settings#3", "topbar.settings#2", "topbar.settings#4"])
+    }
+
+    func testScopedClickAndDiagnoseClickRespectCommandPaletteAndDocumentReviewOverlays() {
+        let bgBtn = HitRegion(
+            id: "bg.send",
+            rectPt: CGRect(x: 20, y: 20, width: 100, height: 40),
+            action: .sendPrompt
+        )
+        let paletteItem = HitRegion(
+            id: "palette.item.1",
+            rectPt: CGRect(x: 200, y: 120, width: 220, height: 32),
+            action: .executePaletteItem(.toggleTheme)
+        )
+        let paletteRect = CGRect(x: 180, y: 80, width: 260, height: 240)
+        let regions = [bgBtn, paletteItem]
+
+        // Background button under open Command Palette must be reported intercepted, NOT reachable.
+        let bgDiag = RenderScene.diagnoseClick(
+            in: regions,
+            at: CGPoint(x: 50, y: 40),
+            intendedTargetID: "bg.send",
+            commandPaletteOpen: true,
+            commandPaletteRectPt: paletteRect
+        )
+        XCTAssertFalse(bgDiag.reachable)
+        XCTAssertEqual(bgDiag.reason, "interceptedByOverlay")
+        XCTAssertEqual(bgDiag.interceptedBy, "command-palette.backdrop")
+
+        // Palette item inside open Command Palette IS reachable.
+        let palDiag = RenderScene.diagnoseClick(
+            in: regions,
+            at: CGPoint(x: 250, y: 135),
+            intendedTargetID: "palette.item.1",
+            commandPaletteOpen: true,
+            commandPaletteRectPt: paletteRect
+        )
+        XCTAssertTrue(palDiag.reachable)
+        XCTAssertEqual(palDiag.reason, "ok")
+
+        // Background button under Document Review modal must also be intercepted.
+        let reviewDiag = RenderScene.diagnoseClick(
+            in: regions,
+            at: CGPoint(x: 50, y: 40),
+            intendedTargetID: "bg.send",
+            documentReviewActive: true
+        )
+        XCTAssertFalse(reviewDiag.reachable)
+        XCTAssertEqual(reviewDiag.reason, "interceptedByOverlay")
+        XCTAssertEqual(reviewDiag.interceptedBy, "document-review.modal")
     }
 
     func testDisplayP3ZeroCopyCGImageAndNonBlankVerification() throws {
@@ -160,5 +211,12 @@ final class AgentInspectAndDiagnoseClickTests: XCTestCase {
         blankTex.replace(region: MTLRegionMake2D(0, 0, 64, 64), mipmapLevel: 0, withBytes: blankPixels, bytesPerRow: 64 * 4)
         let blankImg = try XCTUnwrap(renderer.makeDisplayP3CGImage(from: blankTex))
         XCTAssertFalse(MetalRenderer.verifyNonBlankFramebuffer(blankImg).passed)
+
+        // Verify unsupported private or non-BGRA8 textures are rejected cleanly instead of trapping.
+        let privDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 16, height: 16, mipmapped: false)
+        privDesc.usage = [.shaderRead]
+        privDesc.storageMode = .private
+        let privTex = try XCTUnwrap(device.makeTexture(descriptor: privDesc))
+        XCTAssertNil(renderer.makeDisplayP3CGImage(from: privTex))
     }
 }

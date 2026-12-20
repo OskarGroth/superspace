@@ -1602,11 +1602,17 @@ public final class MetalRenderer {
         return true
     }
 
-    // MARK: - Zero-Copy Display P3 PNG Readback for Deterministic Visual Proofs
+    // MARK: - Display P3 PNG Readback for Deterministic Visual Proofs
 
-    /// Converts a shared/readable BGRA8 Metal texture directly into a Display P3 `CGImage`
-    /// with zero per-pixel CPU byte swapping, preserving exact premultiplied alpha.
+    /// Copies a shared, single-sample 2D BGRA8 Metal texture into a Display P3 `CGImage`
+    /// without per-pixel CPU byte swapping, preserving exact premultiplied alpha.
     public func makeDisplayP3CGImage(from texture: MTLTexture) -> CGImage? {
+        guard texture.textureType == .type2D,
+              texture.sampleCount == 1,
+              texture.storageMode == .shared,
+              texture.pixelFormat == .bgra8Unorm || texture.pixelFormat == .bgra8Unorm_srgb else {
+            return nil
+        }
         let w = texture.width
         let h = texture.height
         guard w > 0, h > 0 else { return nil }
@@ -1641,6 +1647,7 @@ public final class MetalRenderer {
     }
 
     /// Headless offscreen encode returning a tagged 2x Display P3 `CGImage` + exact GPU duration.
+    /// Returns `nil` if encoding, readback, or an explicit PNG write fails.
     public func encodeOffscreenDisplayP3(
         scene: RenderScene,
         state: WorkspaceState,
@@ -1663,7 +1670,9 @@ public final class MetalRenderer {
             return nil
         }
         if let outPath = captureToPNGPath {
-            _ = Self.saveCGImageToPNG(img, path: outPath)
+            guard Self.saveCGImageToPNG(img, path: outPath) else {
+                return nil
+            }
         }
         return (img, lastOffscreenGpuMs)
     }

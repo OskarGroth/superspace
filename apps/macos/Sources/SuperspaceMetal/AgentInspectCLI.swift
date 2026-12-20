@@ -12,21 +12,66 @@ import SuperspaceCore
 /// - Executes ordered scripted `--actions` (`step`, `click`, `diagnose_click`, `scroll`, `resize`,
 ///   `type`, `key`, `theme`) and verifies non-blank framebuffer, AX presence, zero atlas resets,
 ///   zero ghost-click failures, and zero network requests under `--assert-invariants`.
+/// Inert `WorkspaceHostDelegate` injected during `--agent-inspect` so scripted actions can NEVER
+/// touch real PTYs, Chromium OSR, clipboard, screen capture, microphone, external URLs, or Sparkle updater.
+private final class InertInspectHostDelegate: WorkspaceHostDelegate {
+    func focusComposer() {}
+    func blurComposer() {}
+    func copyToClipboard(_ text: String) {}
+    func openExternalURL(_ url: URL) {}
+    func toggleVoiceRecording() {}
+    func syncOSRLifecycle() {}
+    func shutdownOSR() {}
+    func selectPreviewURL(_ url: URL) {}
+    func notifyWebSlotResized(_ size: CGSize) {}
+    func notifyTerminalGridResized(cols: Int, rows: Int) {}
+    func resetTerminalSession() {}
+    func openPairingSheet() {}
+    func openNewSessionSheet() {}
+}
+
+@MainActor
 enum AgentInspectCLI {
     enum InspectError: LocalizedError {
         case metalUnavailable
         case invalidScene(String)
+        case invalidViewport(String)
         case invalidActionsJSON(String)
         case offscreenEncodeFailed
+        case screenshotWriteFailed(String)
 
         var errorDescription: String? {
             switch self {
             case .metalUnavailable: return "No Metal GPU device available."
             case .invalidScene(let s): return "Unknown --scene '\(s)'."
+            case .invalidViewport(let s): return "Invalid viewport/scale: \(s)"
             case .invalidActionsJSON(let s): return "Invalid --actions JSON: \(s)"
             case .offscreenEncodeFailed: return "Offscreen Metal Display P3 encode failed."
+            case .screenshotWriteFailed(let p): return "Failed to write Display P3 PNG screenshot to '\(p)'."
             }
         }
+    }
+
+    private static let minViewportW: Double = 320
+    private static let minViewportH: Double = 240
+    private static let maxViewportDimPt: Double = 4096
+    private static let maxTextureDimPx: Int = 8192
+    private static let maxPixelBudget: Int = 33_554_432 // 32M pixels (e.g. 8192x4096)
+
+    private static func validateViewport(width: Double, height: Double, scale: Float) throws -> (CGFloat, CGFloat) {
+        guard width.isFinite, height.isFinite, scale.isFinite else {
+            throw InspectError.invalidViewport("Non-finite viewport or scale.")
+        }
+        guard width >= minViewportW, width <= maxViewportDimPt,
+              height >= minViewportH, height <= maxViewportDimPt else {
+            throw InspectError.invalidViewport("Viewport \(width)x\(height)pt outside allowed bounds (\(Int(minViewportW))..4096 x \(Int(minViewportH))..4096).")
+        }
+        let pxW = Int((width * Double(scale)).rounded())
+        let pxH = Int((height * Double(scale)).rounded())
+        guard pxW >= 1, pxH >= 1, pxW <= maxTextureDimPx, pxH <= maxTextureDimPx, pxW * pxH <= maxPixelBudget else {
+            throw InspectError.invalidViewport("Scaled framebuffer \(pxW)x\(pxH)px exceeds Metal texture/pixel budget.")
+        }
+        return (CGFloat(width), CGFloat(height))
     }
 
     static let validScenes: [String] = [
@@ -66,21 +111,27 @@ enum AgentInspectCLI {
         let actionsJSON = argValue("--actions", in: args)
         let includeAXTree = !args.contains("--no-ax")
 
-        var vpW: CGFloat = 1360
-        var vpH: CGFloat = 860
-        if let sz = argValue("--size", in: args) {
-            let parts = sz.lowercased().split(separator: "x")
-            if parts.count == 2, let w = Double(parts[0]), let h = Double(parts[1]), w >= 320, h >= 240 {
-                vpW = CGFloat(w)
-                vpH = CGFloat(h)
-            }
-        }
-        let scale: Float = {
-            if let raw = argValue("--scale", in: args), let v = Float(raw), v >= 1.0, v <= 3.0 {
+        let scale: Float = try {
+            if let raw = argValue("--scale", in: args) {
+                guard let v = Float(raw), v.isFinite, v >= 1.0, v <= 3.0 else {
+                    throw InspectError.invalidViewport("Scale '\(raw)' must be finite and within 1.0...3.0.")
+                }
                 return v
             }
             return 2.0
         }()
+
+        var vpW: CGFloat = 1360
+        var vpH: CGFloat = 860
+        if let sz = argValue("--size", in: args) {
+            let parts = sz.lowercased().split(separator: "x")
+            guard parts.count == 2, let w = Double(parts[0]), let h = Double(parts[1]) else {
+                throw InspectError.invalidViewport("Expected WxH format for --size, got '\(sz)'.")
+            }
+            (vpW, vpH) = try validateViewport(width: w, height: h, scale: scale)
+        } else {
+            (vpW, vpH) = try validateViewport(width: Double(vpW), height: Double(vpH), scale: scale)
+        }
 
         guard validScenes.contains(sceneName) else {
             throw InspectError.invalidScene(sceneName)
@@ -113,10 +164,18 @@ enum AgentInspectCLI {
         let view = try MetalWorkspaceView(frame: win.contentLayoutRect, device: device, state: state, client: client)
         view.inHarnessMode = true
         view.suppressOverlayComposer = true
+        // Strictly isolate preferences and external host side-effects before attaching or seeding.
+        let inertHostDelegate = InertInspectHostDelegate()
+        view.controller.preferencesURL = AppPreferences.preferencesFileURL(stateDir: tempStateDir.path)
+        view.controller.hostDelegate = inertHostDelegate
+        view.controller.onStageClipboardContext = nil
+        view.controller.onSnapFrontmostExternalApp = nil
+        view.controller.terminalProvider = nil
         view.backingScaleOverride = CGFloat(scale)
         view.metalLayer.contentsScale = CGFloat(scale)
         win.contentView = view
         defer {
+            _ = inertHostDelegate
             view.shutdown()
             client.stop()
         }
@@ -185,17 +244,31 @@ enum AgentInspectCLI {
                     actionLog.append(["op": "theme", "light": light, "ok": true])
 
                 case "resize":
-                    let nw = CGFloat(max(320.0, act["width"] as? Double ?? Double(vpW)))
-                    let nh = CGFloat(max(240.0, act["height"] as? Double ?? Double(vpH)))
-                    vpW = nw
-                    vpH = nh
-                    win.setContentSize(NSSize(width: vpW, height: vpH))
-                    view.frame = NSRect(x: 0, y: 0, width: vpW, height: vpH)
-                    snap = try captureSnapshot()
-                    actionLog.append(["op": "resize", "width": Double(vpW), "height": Double(vpH), "ok": true])
+                    let rawW = act["width"] as? Double ?? Double(vpW)
+                    let rawH = act["height"] as? Double ?? Double(vpH)
+                    do {
+                        let (nw, nh) = try validateViewport(width: rawW, height: rawH, scale: scale)
+                        vpW = nw
+                        vpH = nh
+                        win.setContentSize(NSSize(width: vpW, height: vpH))
+                        view.frame = NSRect(x: 0, y: 0, width: vpW, height: vpH)
+                        snap = try captureSnapshot()
+                        actionLog.append(["op": "resize", "width": Double(vpW), "height": Double(vpH), "ok": true])
+                    } catch {
+                        let rec: [String: Any] = ["op": "resize", "ok": false, "reason": "invalidViewport", "detail": error.localizedDescription]
+                        actionLog.append(rec)
+                        failedActions.append(rec)
+                    }
 
                 case "scroll":
-                    let dy = act["dy"] as? Double ?? 0
+                    let rawDy = act["dy"] as? Double ?? 0
+                    guard rawDy.isFinite else {
+                        let rec: [String: Any] = ["op": "scroll", "ok": false, "reason": "nonFiniteDelta"]
+                        actionLog.append(rec)
+                        failedActions.append(rec)
+                        continue
+                    }
+                    let dy = max(-100_000, min(100_000, rawDy))
                     let target = (act["target"] as? String ?? "chat").lowercased()
                     switch target {
                     case "diffs":
@@ -233,20 +306,11 @@ enum AgentInspectCLI {
                         failedActions.append(rec)
                         continue
                     }
-                    if view.renderer.commandPalette.isOpen {
-                        view.renderer.commandPalette.queryEditor.insertSingleLineText(text, maxLength: 160)
-                        view.renderer.commandPalette.updateQuery(view.renderer.commandPalette.queryEditor.text, state: state)
-                    } else if state.newSessionSheet.isOpen {
-                        if state.newSessionSheet.folderBrowserOpen {
-                            state.newSessionSheet.folderSearchEditor.insertSingleLineText(text, maxLength: 160)
-                            state.newSessionSheet.folderSearchQuery = state.newSessionSheet.folderSearchEditor.text
-                        } else {
-                            state.newSessionSheet.promptEditor.insertText(text)
-                        }
-                    } else {
+                    // Route through MetalWorkspaceView's exact NSTextInputClient secondary-field + composer pipeline.
+                    if view.activeFocusedSecondaryFieldID() == nil {
                         view.controller.setFocus(.composer)
-                        state.composerEditor.insertText(text)
                     }
+                    view.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
                     snap = try captureSnapshot()
                     actionLog.append(["op": "type", "text": text, "ok": true])
 
@@ -263,22 +327,37 @@ enum AgentInspectCLI {
                         failedActions.append(rec)
                         continue
                     }
+                    let env = KeyRoutingEnvironment(
+                        activeFocusedSecondaryField: view.activeFocusedSecondaryFieldID()
+                    )
                     let route = KeyEventRouter.route(
                         event: KeyEvent(keyCode: keyCode, characters: chars, charactersIgnoringModifiers: chars, modifiers: mods),
                         controller: view.controller,
-                        scene: snap.scene
+                        scene: snap.scene,
+                        env: env
                     )
                     let handled: Bool
                     switch route {
                     case .handled:
                         handled = true
-                    case .interpretTextInput:
-                        if !chars.isEmpty {
-                            state.composerEditor.insertText(chars)
+                    case .executePaletteSelection(let cmd):
+                        view.controller.executePaletteCommand(cmd)
+                        handled = true
+                    case .interpretTextInput(let target):
+                        if case .composer = target, view.activeFocusedSecondaryFieldID() == nil {
+                            view.controller.setFocus(.composer)
+                        }
+                        if keyCode == KeyEventRouter.keyBackspace {
+                            view.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+                            handled = true
+                        } else if !chars.isEmpty && !KeyEvent(keyCode: keyCode, characters: chars, charactersIgnoringModifiers: chars, modifiers: mods).isNonPrintableNavigationKey {
+                            view.insertText(chars, replacementRange: NSRange(location: NSNotFound, length: 0))
                             handled = true
                         } else {
                             handled = false
                         }
+                    case .submitComposer:
+                        handled = true
                     default:
                         handled = false
                     }
@@ -293,8 +372,14 @@ enum AgentInspectCLI {
 
                 case "click", "diagnose_click":
                     let targetID = act["id"] as? String
+                    if op == "diagnose_click" && (targetID == nil || targetID?.isEmpty == true) {
+                        let rec: [String: Any] = ["op": op, "target": "missing", "ok": false, "reason": "missingTargetID"]
+                        actionLog.append(rec)
+                        failedDiagnoses.append(rec)
+                        continue
+                    }
                     var clickPt: CGPoint? = nil
-                    if let tid = targetID {
+                    if let tid = targetID, !tid.isEmpty {
                         guard let match = snap.scene.hitRegion(forID: tid) else {
                             let rec: [String: Any] = ["op": op, "target": tid, "ok": false, "reason": "targetNotInScene"]
                             actionLog.append(rec)
@@ -310,6 +395,14 @@ enum AgentInspectCLI {
                         }
                         clickPt = CGPoint(x: eff.midX, y: eff.midY)
                     } else if let x = act["x"] as? Double, let y = act["y"] as? Double {
+                        guard x.isFinite, y.isFinite,
+                              x >= -10_000, x <= 100_000,
+                              y >= -10_000, y <= 100_000 else {
+                            let rec: [String: Any] = ["op": op, "target": "invalidPoint", "ok": false, "reason": "invalidCoordinates"]
+                            actionLog.append(rec)
+                            failedActions.append(rec)
+                            continue
+                        }
                         clickPt = CGPoint(x: x, y: y)
                     }
                     guard let pt = clickPt else {
@@ -319,10 +412,19 @@ enum AgentInspectCLI {
                         continue
                     }
 
+                    let paletteOpen = view.renderer.commandPalette.isOpen
+                    let docReviewActive = KeyboardFocusNavigator.activeScope(state: state, commandPalette: view.renderer.commandPalette) == .documentReview
+                    let ptLabel = String(format: "%.1f,%.1f", Double(pt.x), Double(pt.y))
+
                     var diagDict: [String: Any] = [:]
                     var reachable = true
-                    if let tid = targetID {
-                        let diag = snap.scene.diagnoseClick(at: pt, intendedTargetID: tid)
+                    if let tid = targetID, !tid.isEmpty {
+                        let diag = snap.scene.diagnoseClick(
+                            at: pt,
+                            intendedTargetID: tid,
+                            commandPaletteOpen: paletteOpen,
+                            documentReviewActive: docReviewActive
+                        )
                         reachable = diag.reachable
                         diagDict = [
                             "target": diag.target,
@@ -341,13 +443,33 @@ enum AgentInspectCLI {
                     }
 
                     if op == "click" && reachable {
-                        if let top = snap.scene.topHitRegion(at: pt), top.isEnabled {
-                            view.controller.handle(action: top.action)
+                        switch snap.scene.resolveScopedClick(
+                            at: pt,
+                            commandPaletteOpen: paletteOpen,
+                            documentReviewActive: docReviewActive
+                        ) {
+                        case .hit(_, let top) where top.isEnabled:
+                            if paletteOpen, case .executePaletteItem(let cmd) = top.action {
+                                view.controller.executePaletteCommand(cmd)
+                            } else {
+                                view.controller.handle(action: top.action)
+                            }
                             state.snapSpaceSlotTransitions()
                             snap = try captureSnapshot()
-                        } else {
+                        case .interceptedByOverlay(let overlayID, let dismissesOverlay):
+                            if dismissesOverlay {
+                                view.controller.dismissActiveOverlay()
+                                snap = try captureSnapshot()
+                            } else {
+                                reachable = false
+                                let rec: [String: Any] = ["op": op, "target": targetID ?? ptLabel, "ok": false, "reason": "interceptedByOverlay", "interceptedBy": overlayID]
+                                actionLog.append(rec)
+                                failedActions.append(rec)
+                                continue
+                            }
+                        default:
                             reachable = false
-                            let rec: [String: Any] = ["op": op, "target": targetID ?? "\(Int(pt.x)),\(Int(pt.y))", "ok": false, "reason": "noHitAtPoint"]
+                            let rec: [String: Any] = ["op": op, "target": targetID ?? ptLabel, "ok": false, "reason": "noHitAtPoint"]
                             actionLog.append(rec)
                             failedActions.append(rec)
                             continue
@@ -356,7 +478,7 @@ enum AgentInspectCLI {
 
                     actionLog.append([
                         "op": op,
-                        "target": targetID ?? "\(Int(pt.x)),\(Int(pt.y))",
+                        "target": targetID ?? ptLabel,
                         "ok": reachable,
                         "diagnostic": diagDict
                     ])
@@ -370,7 +492,9 @@ enum AgentInspectCLI {
         }
 
         if let screenshotPath {
-            _ = MetalRenderer.saveCGImageToPNG(snap.image, path: screenshotPath)
+            guard MetalRenderer.saveCGImageToPNG(snap.image, path: screenshotPath) else {
+                throw InspectError.screenshotWriteFailed(screenshotPath)
+            }
         }
 
         // Query live NSAccessibility hierarchy from WorkspaceAccessibilityBridge

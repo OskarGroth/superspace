@@ -1271,7 +1271,8 @@ if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--verify-pil
     exit(PilotE2EVerifier.runCLI(arguments: Array(CommandLine.arguments.dropFirst(2))))
 }
 if CommandLine.arguments.contains("--agent-inspect") {
-    exit(AgentInspectCLI.runCLI(arguments: Array(CommandLine.arguments.dropFirst(1))))
+    let args = Array(CommandLine.arguments.dropFirst(1))
+    exit(MainActor.assumeIsolated { AgentInspectCLI.runCLI(arguments: args) })
 }
 let launchStart = CFAbsoluteTimeGetCurrent()
 let config = LaunchConfig.parse(CommandLine.arguments)

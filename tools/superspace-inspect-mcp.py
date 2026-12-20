@@ -18,15 +18,20 @@ Usage in MCP config:
   }
 """
 
+from __future__ import annotations
+
 import base64
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MACOS_PKG = os.path.join(REPO_ROOT, "apps", "macos")
+INSPECT_SRC = os.path.join(MACOS_PKG, "Sources", "SuperspaceMetal", "AgentInspectCLI.swift")
 
 VALID_SCENES = [
     "empty", "split", "approval", "surface", "diffs", "settings",
@@ -35,17 +40,64 @@ VALID_SCENES = [
 
 
 def resolve_binary() -> tuple[list[str], int]:
-    """Return the freshest built `superspace` executable by mtime, or fall back to `swift run`."""
+    """Return a compatible SPM-built `superspace` executable, or fall back to `swift run`."""
+    src_mtime = os.path.getmtime(INSPECT_SRC) if os.path.isfile(INSPECT_SRC) else 0.0
     candidates = [
         os.path.join(MACOS_PKG, ".build", "debug", "superspace"),
         os.path.join(MACOS_PKG, ".build", "release", "superspace"),
-        os.path.join(MACOS_PKG, "dist", "Superspace.app", "Contents", "MacOS", "Superspace"),
     ]
-    existing = [p for p in candidates if os.path.isfile(p) and os.access(p, os.X_OK)]
-    if existing:
-        newest = max(existing, key=os.path.getmtime)
+    compatible = [
+        p for p in candidates
+        if os.path.isfile(p) and os.access(p, os.X_OK) and os.path.getmtime(p) >= src_mtime
+    ]
+    if compatible:
+        newest = max(compatible, key=os.path.getmtime)
         return [newest], 60
     return ["swift", "run", "--package-path", MACOS_PKG, "superspace"], 180
+
+
+def _validate_screenshot_destination(raw_path: str, allowed_root: str) -> str | None:
+    """Only allow PNG output paths inside `allowed_root` (no arbitrary filesystem writes)."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    if not raw_path.lower().endswith(".png"):
+        return None
+    root_real = os.path.realpath(allowed_root)
+    candidate_abs = os.path.abspath(os.path.join(root_real, raw_path)) if not os.path.isabs(raw_path) else os.path.abspath(raw_path)
+    candidate_real = os.path.realpath(candidate_abs)
+    try:
+        if os.path.commonpath([root_real, candidate_real]) != root_real:
+            return None
+    except ValueError:
+        return None
+    return candidate_real
+
+
+def _run_in_isolated_group(cmd: list[str], timeout_s: int) -> tuple[int, str, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=REPO_ROOT,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+        return proc.returncode, stdout, stderr
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
 
 
 def run_inspect(arguments: dict) -> dict:
@@ -63,68 +115,82 @@ def run_inspect(arguments: dict) -> dict:
         cmd.append("--no-ax")
 
     include_image = bool(arguments.get("include_image"))
-    screenshot_path = arguments.get("screenshot")
-    temp_png = None
-    if include_image and not screenshot_path:
-        fd, temp_png = tempfile.mkstemp(prefix="superspace_inspect_", suffix=".png")
-        os.close(fd)
-        screenshot_path = temp_png
-
-    if screenshot_path:
-        cmd += ["--screenshot", str(screenshot_path)]
-    if arguments.get("actions"):
-        cmd += ["--actions", json.dumps(arguments["actions"])]
-    if arguments.get("assert_invariants"):
-        cmd.append("--assert-invariants")
-
+    requested_screenshot = arguments.get("screenshot")
+    private_tmp_dir = tempfile.mkdtemp(prefix="superspace_inspect_")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, cwd=REPO_ROOT)
-    except subprocess.TimeoutExpired:
-        if temp_png and os.path.exists(temp_png):
-            os.unlink(temp_png)
-        return {
-            "content": [{"type": "text", "text": f"Superspace inspect timed out after {timeout_s}s."}],
-            "isError": True,
-        }
-    except OSError as exc:
-        if temp_png and os.path.exists(temp_png):
-            os.unlink(temp_png)
-        return {
-            "content": [{"type": "text", "text": f"Failed to execute superspace inspect binary: {exc}"}],
-            "isError": True,
-        }
+        screenshot_path = None
+        if requested_screenshot is not None:
+            validated = _validate_screenshot_destination(str(requested_screenshot), tempfile.gettempdir())
+            if validated is None:
+                return {
+                    "content": [{
+                        "type": "text",
+                        "text": "Rejected 'screenshot' path: destination must be a .png inside the system temporary directory.",
+                    }],
+                    "isError": True,
+                }
+            screenshot_path = validated
+        elif include_image:
+            screenshot_path = os.path.join(private_tmp_dir, "frame.png")
 
-    stdout = proc.stdout.strip()
-    stderr = proc.stderr.strip()
-    is_error = proc.returncode != 0
+        if screenshot_path:
+            cmd += ["--screenshot", screenshot_path]
+        if arguments.get("actions"):
+            cmd += ["--actions", json.dumps(arguments["actions"])]
+        if arguments.get("assert_invariants"):
+            cmd.append("--assert-invariants")
 
-    if stdout:
         try:
-            json.loads(stdout)
-            text = stdout
-        except json.JSONDecodeError:
-            text = stdout + (f"\n[stderr]\n{stderr}" if stderr else "")
+            returncode, raw_stdout, raw_stderr = _run_in_isolated_group(cmd, timeout_s)
+        except subprocess.TimeoutExpired:
+            return {
+                "content": [{"type": "text", "text": f"Superspace inspect timed out after {timeout_s}s."}],
+                "isError": True,
+            }
+        except OSError as exc:
+            return {
+                "content": [{"type": "text", "text": f"Failed to execute superspace inspect binary: {exc}"}],
+                "isError": True,
+            }
+
+        stdout = raw_stdout.strip()
+        stderr = raw_stderr.strip()
+        is_error = returncode != 0
+
+        if stdout:
+            try:
+                json.loads(stdout)
+                text = stdout
+            except json.JSONDecodeError:
+                text = stdout + (f"\n[stderr]\n{stderr}" if stderr else "")
+                is_error = True
+        else:
+            text = stderr or f"Superspace inspect exited with code {returncode} and empty output."
             is_error = True
-    else:
-        text = stderr or f"Superspace inspect exited with code {proc.returncode} and empty output."
-        is_error = True
 
-    content: list[dict] = [{"type": "text", "text": text}]
-    if not is_error and include_image and screenshot_path and os.path.isfile(screenshot_path):
-        try:
-            raw = open(screenshot_path, "rb").read()
-            if raw:
+        content: list[dict] = [{"type": "text", "text": text}]
+        if not is_error and include_image:
+            if not screenshot_path or not os.path.isfile(screenshot_path):
+                return {
+                    "content": [{"type": "text", "text": "Superspace inspect succeeded but did not produce the expected PNG image."}],
+                    "isError": True,
+                }
+            try:
+                with open(screenshot_path, "rb") as f:
+                    raw = f.read()
+                if not raw:
+                    raise OSError("PNG output is empty")
                 b64 = base64.b64encode(raw).decode("ascii")
                 content.append({"type": "image", "data": b64, "mimeType": "image/png"})
-        except OSError:
-            pass
-    if temp_png and os.path.exists(temp_png):
-        try:
-            os.unlink(temp_png)
-        except OSError:
-            pass
+            except OSError as exc:
+                return {
+                    "content": [{"type": "text", "text": f"Failed to read generated PNG screenshot: {exc}"}],
+                    "isError": True,
+                }
 
-    return {"content": content, "isError": is_error}
+        return {"content": content, "isError": is_error}
+    finally:
+        shutil.rmtree(private_tmp_dir, ignore_errors=True)
 
 
 TOOLS = [

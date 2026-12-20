@@ -3316,10 +3316,11 @@ public struct RenderScene {
         self.shaderSceneIndex = shaderSceneIndex
     }
 
-    public func topHitRegion(at pt: CGPoint) -> HitRegion? {
+    public func topHitRegionIndex(at pt: CGPoint, enabledOnly: Bool = false) -> Int? {
         var bestIdx: Int = -1
         var bestZ: Int = Int.min
         for (idx, region) in hitRegions.enumerated() {
+            if enabledOnly && !region.isEnabled { continue }
             if let clip = region.clipRectPt, !clip.contains(pt) { continue }
             guard region.rectPt.contains(pt) else { continue }
             let effZ = region.zOrder ?? idx
@@ -3328,7 +3329,12 @@ public struct RenderScene {
                 bestZ = effZ
             }
         }
-        return bestIdx >= 0 ? hitRegions[bestIdx] : nil
+        return bestIdx >= 0 ? bestIdx : nil
+    }
+
+    public func topHitRegion(at pt: CGPoint, enabledOnly: Bool = false) -> HitRegion? {
+        guard let idx = topHitRegionIndex(at: pt, enabledOnly: enabledOnly) else { return nil }
+        return hitRegions[idx]
     }
 
     public func secondaryTextField(_ id: SecondaryTextFieldID) -> RenderedSecondaryTextField? {
