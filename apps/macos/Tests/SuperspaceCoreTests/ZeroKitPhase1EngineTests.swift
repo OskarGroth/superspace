@@ -170,7 +170,7 @@ final class ZeroKitPhase1EngineTests: XCTestCase {
             params0: SIMD4<Float>(0, 6.0, 0, 1.0),
             params1: .zero
         )
-        var res = SIMD2<Float>(Float(width), Float(height))
+        var passU = UIPassUniformsGPU(resolution: SIMD2<Float>(Float(width), Float(height)))
 
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = dstTex
@@ -182,9 +182,10 @@ final class ZeroKitPhase1EngineTests: XCTestCase {
         let enc = try XCTUnwrap(cmdBuf.makeRenderCommandEncoder(descriptor: rpd))
         enc.setRenderPipelineState(pipeline)
         enc.setVertexBytes(&inst, length: MemoryLayout<UIInstanceGPU>.stride, index: 0)
-        enc.setVertexBytes(&res, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+        enc.setVertexBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 1)
         enc.setFragmentTexture(dummyTex, index: 0)
         enc.setFragmentTexture(dummyTex, index: 1)
+        enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 1)
         enc.endEncoding()
         cmdBuf.commit()

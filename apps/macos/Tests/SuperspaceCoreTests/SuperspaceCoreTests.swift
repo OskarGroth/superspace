@@ -4872,12 +4872,14 @@ final class SuperspaceCoreTests: XCTestCase {
             rp.colorAttachments[0].clearColor = MTLClearColorMake(0.024, 0.025, 0.032, 1.0)
             guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else { return }
             if !instances.isEmpty {
+                var passU = UIPassUniformsGPU(resolution: resPx)
                 enc.setRenderPipelineState(uiPipe)
                 let buf = device.makeBuffer(bytes: instances, length: MemoryLayout<UIInstanceGPU>.stride * instances.count, options: .storageModeShared)
                 enc.setVertexBuffer(buf, offset: 0, index: 0)
-                enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                enc.setVertexBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 1)
                 enc.setFragmentTexture(readBlur, index: 0)
                 enc.setFragmentTexture(readScene, index: 1)
+                enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
             }
             if !textVerts.isEmpty {
@@ -5015,11 +5017,13 @@ final class SuperspaceCoreTests: XCTestCase {
                         enc.endEncoding()
                         return
                     }
+                    var passU = UIPassUniformsGPU(resolution: resPx)
                     enc.setRenderPipelineState(uiPipe)
                     enc.setVertexBuffer(ibuf, offset: 0, index: 0)
-                    enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                    enc.setVertexBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 1)
                     enc.setFragmentTexture(readBlur, index: 0)
                     enc.setFragmentTexture(readScene, index: 1)
+                    enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
                     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
                 }
                 if !textVerts.isEmpty {
@@ -5323,12 +5327,14 @@ final class SuperspaceCoreTests: XCTestCase {
                 rp.colorAttachments[0].storeAction = .store
                 if let enc = cmd.makeRenderCommandEncoder(descriptor: rp) {
                     if !uiInst.isEmpty {
+                        var passU = UIPassUniformsGPU(resolution: resPx)
                         enc.setRenderPipelineState(uiPipe)
                         let buf = device.makeBuffer(bytes: uiInst, length: MemoryLayout<UIInstanceGPU>.stride * uiInst.count, options: .storageModeShared)
                         enc.setVertexBuffer(buf, offset: 0, index: 0)
-                        enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                        enc.setVertexBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 1)
                         enc.setFragmentTexture(blurTex, index: 0)
                         enc.setFragmentTexture(sceneTex, index: 1)
+                        enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
                         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: uiInst.count)
                     }
                     if !textVerts.isEmpty {
@@ -12165,10 +12171,13 @@ final class SuperspaceCoreTests: XCTestCase {
             XCTAssertEqual(Int(metalLayer.drawableSize.height), expectedH)
             XCTAssertEqual(renderer.currentTargetSizePx.width, expectedW)
             XCTAssertEqual(renderer.currentTargetSizePx.height, expectedH)
-            XCTAssertEqual(renderer.sceneTextureSizePx?.width, expectedW)
-            XCTAssertEqual(renderer.sceneTextureSizePx?.height, expectedH)
-            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.width, max(2, expectedW / 4))
-            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.height, max(2, expectedH / 4))
+            let sceneSize = try XCTUnwrap(renderer.sceneTextureSizePx)
+            XCTAssertGreaterThanOrEqual(sceneSize.width, expectedW)
+            XCTAssertGreaterThanOrEqual(sceneSize.height, expectedH)
+            XCTAssertEqual(sceneSize.width % 256, 0)
+            XCTAssertEqual(sceneSize.height % 256, 0)
+            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.width, max(2, sceneSize.width / 4))
+            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.height, max(2, sceneSize.height / 4))
 
             // 2. Offscreen capture path at the exact same pixel dimensions
             let outTex = renderer.renderToTexture(

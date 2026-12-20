@@ -409,12 +409,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             }
         }
 
-        renderer.onFramePresented = { [weak self] intervalMs in
-            self?.state.recordPresentedInterval(intervalMs)
-        }
-        renderer.onGpuCompleted = { [weak self] gpuMs in
-            self?.state.recordGpuTime(gpuMs)
-        }
+        // Presentation & GPU telemetry are recorded in `renderer.timingRing` and drained on the main thread in `drawFrame`.
         renderer.onRequestSessionImage = { [weak self] sessionId, imageKey in
             guard let self, !sessionId.isEmpty, !imageKey.isEmpty else { return }
             let cacheKey = "\(sessionId)/\(imageKey)"
@@ -701,6 +696,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         // to 0 Hz with a hidden caret stuck on screen.
         syncCaretBlinkTimer()
         renderer.atlas.beginFrame()
+        renderer.timingRing.drainPendingMetrics(
+            onInterval: { state.recordPresentedInterval($0) },
+            onGpuTime: { state.recordGpuTime($0) }
+        )
 
         let scene = renderer.prepareScene(
             state: state,
@@ -712,11 +711,21 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         )
         state.applyScrollMetrics(from: scene)
 
+        let tDrawable0 = CACurrentMediaTime()
         guard let drawable = canvasView.metalLayer.nextDrawable() else {
             // Keep CADisplayLink active so we retry cleanly on the next vsync without publishing stale geometry
             return
         }
-        let encoded = renderer.encode(scene: scene, state: state, drawable: drawable)
+        let drawableWaitMs = (CACurrentMediaTime() - tDrawable0) * 1000.0
+        let maxFps = max(60, view.window?.screen.maximumFramesPerSecond ?? UIScreen.main.maximumFramesPerSecond)
+        let expectedVsyncMs = 1000.0 / Double(maxFps)
+        let encoded = renderer.encode(
+            scene: scene,
+            state: state,
+            drawable: drawable,
+            drawableWaitMs: drawableWaitMs,
+            expectedVsyncMs: expectedVsyncMs
+        )
         guard encoded else {
             return
         }
