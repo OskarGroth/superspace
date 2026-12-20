@@ -1,4 +1,5 @@
-import { COMPANION_ORB_FS, COMPANION_ORB_VS } from './companion-orb-shaders';
+import { renderCompanionOrb2D, type Orb2DParams } from './companion-orb-2d';
+import type { DesktopWebGLOrbRenderer } from './companion-orb-webgl';
 
 interface ProjectionMeta {
   name: string;
@@ -134,7 +135,8 @@ export function mountCompanionOrbShowcase(
   root: HTMLElement,
   initialTheme: 'dark' | 'light',
 ): CompanionOrbController | null {
-  const canvas = root.querySelector<HTMLCanvasElement>('[data-orb-canvas]');
+  const glCanvas = root.querySelector<HTMLCanvasElement>('[data-orb-canvas]');
+  const canvas2D = root.querySelector<HTMLCanvasElement>('[data-orb-canvas-2d]');
   const heroEl = root.querySelector<HTMLElement>('[data-orb-hero]');
   const projTitleEl = root.querySelector<HTMLElement>('[data-orb-title]');
   const projSubEl = root.querySelector<HTMLElement>('[data-orb-sub]');
@@ -150,7 +152,7 @@ export function mountCompanionOrbShowcase(
   const refractBtn = root.querySelector<HTMLButtonElement>('[data-orb-refract]');
 
   if (
-    !canvas ||
+    !canvas2D ||
     !heroEl ||
     !projTitleEl ||
     !projSubEl ||
@@ -168,180 +170,43 @@ export function mountCompanionOrbShowcase(
     return null;
   }
 
-  const isMobileTier = () =>
+  const ctx2D = canvas2D.getContext('2d');
+  if (!ctx2D) return null;
+
+  const isMobileDevice = () =>
+    /Android|iPhone|iPad|iPod|Mobile|EdgA|EdgiOS/i.test(navigator.userAgent || '') ||
     (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
     window.innerWidth <= 768;
   const prefersReducedMotion = () =>
     typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  const uniformNames = [
-    'uBackdrop',
-    'uProjA',
-    'uProjB',
-    'uMorph',
-    'uEmoteA',
-    'uEmoteB',
-    'uEmoteMorph',
-    'uEyeColor',
-    'uBlinkLR',
-    'uHeadRot',
-    'uEyeGaze',
-    'uEyeSquash',
-    'uDizzy',
-    'uTime',
-    'uDay',
-    'uRefract',
-    'uSizePx',
-    'uTilt',
-    'uAudio',
-  ] as const;
-  type UniformName = (typeof uniformNames)[number];
+  let webglRenderer: DesktopWebGLOrbRenderer | null = null;
+  let webglUpgradeStarted = false;
 
-  interface KHRParallelShaderCompile {
-    readonly COMPLETION_STATUS_KHR: number;
-  }
-
-  let gl: WebGL2RenderingContext | null = null;
-  let parallelExt: KHRParallelShaderCompile | null = null;
-  let prog: WebGLProgram | null = null;
-  let vsShader: WebGLShader | null = null;
-  let fsShader: WebGLShader | null = null;
-  let vao: WebGLVertexArrayObject | null = null;
-  let bgTex: WebGLTexture | null = null;
-  let U = {} as Record<UniformName, WebGLUniformLocation | null>;
-  let glState: 'idle' | 'compiling' | 'ready' | 'failed' = 'idle';
-
-  // Offscreen backdrop canvas for live spherical Snell lens refraction
-  const bgCanvas = document.createElement('canvas');
-  bgCanvas.width = 256;
-  bgCanvas.height = 256;
-
-  const paintBackdrop = (lightTheme: boolean) => {
-    if (!gl || !bgTex || glState !== 'ready') return;
-    const ctx = bgCanvas.getContext('2d');
-    if (!ctx) return;
-    const grad = ctx.createLinearGradient(0, 0, 256, 256);
-    if (lightTheme) {
-      grad.addColorStop(0, '#e5e8ee');
-      grad.addColorStop(0.55, '#f4f5f7');
-      grad.addColorStop(1, '#d8dde6');
-    } else {
-      grad.addColorStop(0, '#14161d');
-      grad.addColorStop(0.5, '#0b0c10');
-      grad.addColorStop(1, '#1e212a');
-    }
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 256, 256);
-    const rad = ctx.createRadialGradient(128, 180, 10, 128, 180, 130);
-    rad.addColorStop(0, lightTheme ? 'rgba(255,255,255,0.85)' : 'rgba(180,196,220,0.22)');
-    rad.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = rad;
-    ctx.fillRect(0, 0, 256, 256);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = lightTheme ? 'rgba(20,22,28,0.58)' : 'rgba(244,245,248,0.66)';
-    ctx.font = '600 32px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
-    ctx.fillText('Superspace', 128, 189);
-    ctx.fillStyle = lightTheme ? 'rgba(40,44,54,0.34)' : 'rgba(210,216,228,0.28)';
-    ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
-    ctx.fillText('Companion Orb', 128, 73);
-    gl.bindTexture(gl.TEXTURE_2D, bgTex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 256, gl.RGBA, gl.UNSIGNED_BYTE, bgCanvas);
-  };
-
-  const cleanupProgramRefs = () => {
-    if (!gl) return;
-    if (vsShader) gl.deleteShader(vsShader);
-    if (fsShader) gl.deleteShader(fsShader);
-    vsShader = null;
-    fsShader = null;
-  };
-
-  const startWebGLInit = () => {
-    if (glState === 'compiling' || glState === 'ready') return;
-    try {
-      gl =
-        gl ||
-        canvas.getContext('webgl2', {
-          alpha: true,
-          premultipliedAlpha: true,
-          antialias: false,
-          depth: false,
-          stencil: false,
-          powerPreference: 'default',
-        });
-      if (!gl) {
-        glState = 'failed';
-        return;
-      }
-      parallelExt = gl.getExtension('KHR_parallel_shader_compile') as KHRParallelShaderCompile | null;
-      vsShader = gl.createShader(gl.VERTEX_SHADER);
-      fsShader = gl.createShader(gl.FRAGMENT_SHADER);
-      prog = gl.createProgram();
-      if (!vsShader || !fsShader || !prog) {
-        glState = 'failed';
-        return;
-      }
-      gl.shaderSource(vsShader, COMPANION_ORB_VS);
-      gl.compileShader(vsShader);
-      gl.shaderSource(fsShader, COMPANION_ORB_FS);
-      gl.compileShader(fsShader);
-      gl.attachShader(prog, vsShader);
-      gl.attachShader(prog, fsShader);
-      gl.linkProgram(prog);
-      glState = 'compiling';
-    } catch {
-      glState = 'failed';
-    }
-  };
-
-  const finalizeWebGLInit = (): boolean => {
-    if (!gl || !prog) {
-      glState = 'failed';
-      return false;
-    }
-    try {
-      if (parallelExt && !gl.getProgramParameter(prog, parallelExt.COMPLETION_STATUS_KHR)) {
-        return false;
-      }
-      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-        cleanupProgramRefs();
-        gl.deleteProgram(prog);
-        prog = null;
-        glState = 'failed';
-        return false;
-      }
-      cleanupProgramRefs();
-      gl.useProgram(prog);
-      vao = gl.createVertexArray();
-      gl.bindVertexArray(vao);
-      gl.disable(gl.DEPTH_TEST);
-      gl.disable(gl.BLEND);
-      gl.clearColor(0, 0, 0, 0);
-
-      U = {} as Record<UniformName, WebGLUniformLocation | null>;
-      for (const name of uniformNames) {
-        U[name] = gl.getUniformLocation(prog, name);
-      }
-
-      bgTex = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, bgTex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 256, 256);
-      gl.uniform1i(U.uBackdrop, 0);
-
-      glState = 'ready';
-      paintBackdrop(day);
-      root.dataset.orbReady = 'true';
-      return true;
-    } catch {
-      glState = 'failed';
-      return false;
-    }
+  const maybeUpgradeToDesktopWebGL = () => {
+    // Strictly skip WebGL2 mega-shader on mobile/Android/touch devices so mobile GPU drivers
+    // (Adreno/Mali/ANGLE on Edge Android) never stall compiling or lose context.
+    if (webglUpgradeStarted || !glCanvas || isMobileDevice()) return;
+    webglUpgradeStarted = true;
+    void import('./companion-orb-webgl')
+      .then(({ createDesktopWebGLOrbRenderer }) => {
+        if (isMobileDevice()) return;
+        webglRenderer = createDesktopWebGLOrbRenderer(
+          glCanvas,
+          day,
+          () => {
+            delete root.dataset.orbGl;
+            wakeForInteraction();
+          },
+          () => {
+            wakeForInteraction();
+          },
+        );
+        wakeForInteraction();
+      })
+      .catch(() => {
+        // Stay cleanly on live Canvas 2D renderer
+      });
   };
 
   let targetProj = 7; // Start on expressive Eyes so visitors immediately feel Ari react to their cursor
@@ -782,66 +647,54 @@ export function mountCompanionOrbShowcase(
     ro.observe(heroEl);
   }
 
-  const drawSingleOrb = (
-    vw: number,
-    vh: number,
-    vx: number,
-    vy: number,
-    sizeCss: number,
-    pA: number,
-    pB: number,
-    morph: number,
-    refr: number,
-    useTilt: boolean,
-    aud: Float32Array | number[],
-  ) => {
-    if (!gl) return;
-    gl.viewport(vx, vy, vw, vh);
-    gl.scissor(vx, vy, vw, vh);
-    gl.uniform1i(U.uProjA, pA);
-    gl.uniform1i(U.uProjB, pB);
-    gl.uniform1f(U.uMorph, morph);
-    gl.uniform1f(U.uRefract, refr);
-    gl.uniform1f(U.uSizePx, sizeCss);
-    gl.uniform2f(U.uTilt, useTilt ? tilt.x : 0, useTilt ? tilt.y : 0);
-    gl.uniform3f(
-      U.uHeadRot,
-      useTilt ? headPose.yaw : 0,
-      useTilt ? headPose.pitch : 0,
-      useTilt ? headPose.roll : 0,
-    );
-    gl.uniform2f(U.uEyeGaze, useTilt ? eyeGaze.x : 0, useTilt ? eyeGaze.y : 0);
-    gl.uniform1f(U.uDizzy, useTilt ? dizzyVal : 0);
-    gl.uniform4f(U.uAudio, aud[0], aud[1], aud[2], aud[3]);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-  };
-
   const previewAud = [0.68, 0.62, 0.58, 0.52];
+
+  const paintAllStripThumbnails = (lightTheme: boolean) => {
+    const dayVal = lightTheme ? 1 : 0;
+    for (const sl of stripSlots) {
+      if (!sl.ctx) continue;
+      renderCompanionOrb2D(sl.ctx, sl.canvas.width, {
+        projA: sl.fixedProj,
+        projB: sl.fixedProj,
+        morph: 1,
+        emoteA: 0,
+        emoteB: 0,
+        emoteMorph: 1,
+        eyeColor: activeEyeColor,
+        blinkL: 0,
+        blinkR: 0,
+        headYaw: 0,
+        headPitch: 0,
+        headRoll: 0,
+        gazeX: 0,
+        gazeY: 0,
+        squashX: 1,
+        squashY: 1,
+        dizzy: 0,
+        time: 1.6,
+        day: dayVal,
+        refract: 0,
+        audio: previewAud,
+        isMini: true,
+      });
+    }
+  };
 
   const frame = (now: number) => {
     rafId = 0;
-    if (!isVisible || document.hidden || glState === 'failed') {
+    if (!isVisible || document.hidden) {
       lastNow = null;
       return;
     }
 
-    if (glState === 'idle') {
-      startWebGLInit();
-      if (glState === 'compiling') {
-        rafId = window.requestAnimationFrame(frame);
+    if (webglRenderer && !webglRenderer.isReady() && !webglRenderer.isFailed()) {
+      const glStatus = webglRenderer.pollCompile();
+      if (glStatus === 'ready') {
+        root.dataset.orbGl = 'true';
+        dirtyFrames = Math.max(dirtyFrames, 2);
+      } else if (glStatus === 'failed') {
+        delete root.dataset.orbGl;
       }
-      return;
-    }
-
-    if (glState === 'compiling') {
-      if (!finalizeWebGLInit()) {
-        if (glState === 'compiling') {
-          rafId = window.requestAnimationFrame(frame);
-        }
-        return;
-      }
-      pendingStripIdx = 0;
-      dirtyFrames = Math.max(dirtyFrames, 2);
     }
 
     const activeInteraction =
@@ -850,11 +703,10 @@ export function mountCompanionOrbShowcase(
       Math.abs(heroScaleVel) > 0.02 ||
       Math.abs(renderedDay - Number(day)) > 0.001 ||
       Math.abs(renderedRefract - Number(refractOn)) > 0.001 ||
-      pendingStripIdx < stripSlots.length ||
       Boolean(micStream);
 
     const reduced = prefersReducedMotion();
-    const minIntervalMs = isMobileTier() && !activeInteraction ? 32 : 0;
+    const minIntervalMs = isMobileDevice() && !activeInteraction ? 32 : 0;
     if (minIntervalMs > 0 && lastRenderNow > 0 && now - lastRenderNow < minIntervalMs) {
       rafId = window.requestAnimationFrame(frame);
       return;
@@ -982,76 +834,56 @@ export function mountCompanionOrbShowcase(
     stepAudio(simTime, dt, !initialized);
     initialized = true;
 
-    if (gl && glState === 'ready') {
-      const maxDpr = isMobileTier() ? 1.5 : 2;
-      const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-      const heroPx = Math.max(72, Math.min(576, Math.round(heroCssSize * dpr)));
-      if (canvas.width !== heroPx || canvas.height !== heroPx) {
-        canvas.width = heroPx;
-        canvas.height = heroPx;
+    const sqRoot = Math.sqrt(Math.max(0.68, Math.min(1.32, squashVal)));
+    const clampedMorph = Math.max(0, Math.min(1, morphPos));
+    const renderParams: Orb2DParams = {
+      projA,
+      projB,
+      morph: clampedMorph,
+      emoteA: emoteAId,
+      emoteB: emoteBId,
+      emoteMorph: Math.max(0, Math.min(1, emoteMorph)),
+      eyeColor: activeEyeColor,
+      blinkL,
+      blinkR,
+      headYaw: headPose.yaw,
+      headPitch: headPose.pitch,
+      headRoll: headPose.roll,
+      gazeX: eyeGaze.x,
+      gazeY: eyeGaze.y,
+      squashX: 1.0 / sqRoot,
+      squashY: sqRoot,
+      dizzy: dizzyVal,
+      time: simTime,
+      day: renderedDay,
+      refract: renderedRefract,
+      audio: audioPos,
+    };
+
+    const mobile = isMobileDevice();
+    const maxDpr = mobile ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    const heroPx = Math.max(72, Math.min(mobile ? 432 : 576, Math.round(heroCssSize * dpr)));
+
+    if (webglRenderer && webglRenderer.isReady()) {
+      webglRenderer.render(heroPx, heroCssSize, renderParams, tilt.x, tilt.y);
+    } else {
+      if (canvas2D.width !== heroPx || canvas2D.height !== heroPx) {
+        canvas2D.width = heroPx;
+        canvas2D.height = heroPx;
       }
+      renderCompanionOrb2D(ctx2D, heroPx, renderParams);
+    }
 
-      gl.uniform1f(U.uTime, simTime);
-      gl.uniform1i(U.uEyeColor, activeEyeColor);
+    if (pendingStripIdx === 0) {
+      paintAllStripThumbnails(day);
+      pendingStripIdx = stripSlots.length;
+    }
 
-      // Incrementally populate static 36px strip thumbnails (1/frame mobile, 2/frame desktop)
-      // using a tiny top-left scissor pass before drawing the hero orb, eliminating 13 draw calls/frame.
-      if (pendingStripIdx < stripSlots.length) {
-        const batch = isMobileTier() ? 1 : 2;
-        const thumbPx = Math.min(72, heroPx);
-        gl.uniform1f(U.uDay, Number(day));
-        gl.uniform1i(U.uEmoteA, 0);
-        gl.uniform1i(U.uEmoteB, 0);
-        gl.uniform1f(U.uEmoteMorph, 1.0);
-        gl.uniform2f(U.uBlinkLR, 0.0, 0.0);
-        gl.uniform2f(U.uEyeSquash, 1.0, 1.0);
-        gl.enable(gl.SCISSOR_TEST);
-        for (let i = 0; i < batch && pendingStripIdx < stripSlots.length; i++, pendingStripIdx++) {
-          const sl = stripSlots[pendingStripIdx];
-          if (!sl.ctx) continue;
-          gl.viewport(0, heroPx - thumbPx, thumbPx, thumbPx);
-          gl.scissor(0, heroPx - thumbPx, thumbPx, thumbPx);
-          gl.clear(gl.COLOR_BUFFER_BIT);
-          drawSingleOrb(thumbPx, thumbPx, 0, heroPx - thumbPx, 36, sl.fixedProj, sl.fixedProj, 1.0, 0, false, previewAud);
-          sl.ctx.clearRect(0, 0, sl.canvas.width, sl.canvas.height);
-          sl.ctx.drawImage(canvas, 0, 0, thumbPx, thumbPx, 0, 0, sl.canvas.width, sl.canvas.height);
-        }
-        gl.disable(gl.SCISSOR_TEST);
-      }
-
-      // Single hero orb draw call per frame
-      gl.uniform1f(U.uDay, renderedDay);
-      gl.uniform1i(U.uEmoteA, emoteAId);
-      gl.uniform1i(U.uEmoteB, emoteBId);
-      gl.uniform1f(U.uEmoteMorph, Math.max(0, Math.min(1, emoteMorph)));
-      gl.uniform2f(U.uBlinkLR, blinkL, blinkR);
-      const sqRoot = Math.sqrt(Math.max(0.68, Math.min(1.32, squashVal)));
-      gl.uniform2f(U.uEyeSquash, 1.0 / sqRoot, sqRoot);
-      gl.disable(gl.SCISSOR_TEST);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.enable(gl.SCISSOR_TEST);
-      const clampedMorph = Math.max(0, Math.min(1, morphPos));
-      drawSingleOrb(
-        heroPx,
-        heroPx,
-        0,
-        0,
-        heroCssSize,
-        projA,
-        projB,
-        clampedMorph,
-        renderedRefract,
-        true,
-        audioPos,
-      );
-      gl.disable(gl.SCISSOR_TEST);
-
-      // Mirror the rendered hero orb into the 20px capsule mini orb with zero extra WebGL draw calls
-      if (capCtx && (activeInteraction || now - lastCapBlitNow >= 66 || dirtyFrames > 0)) {
-        lastCapBlitNow = now;
-        capCtx.clearRect(0, 0, capCanvas.width, capCanvas.height);
-        capCtx.drawImage(canvas, 0, 0, heroPx, heroPx, 0, 0, capCanvas.width, capCanvas.height);
-      }
+    // Render 20px capsule mini orb directly in 2D (zero WebGL GPU->CPU readback)
+    if (capCtx && (activeInteraction || now - lastCapBlitNow >= 66 || dirtyFrames > 0)) {
+      lastCapBlitNow = now;
+      renderCompanionOrb2D(capCtx, capCanvas.width, { ...renderParams, refract: 0, isMini: true });
     }
 
     if (dirtyFrames > 0) dirtyFrames -= 1;
@@ -1062,7 +894,7 @@ export function mountCompanionOrbShowcase(
   };
 
   const ensureRunning = () => {
-    if (isVisible && !document.hidden && glState !== 'failed' && rafId === 0) {
+    if (isVisible && !document.hidden && rafId === 0) {
       lastNow = null;
       rafId = window.requestAnimationFrame(frame);
     }
@@ -1072,24 +904,6 @@ export function mountCompanionOrbShowcase(
     dirtyFrames = Math.max(dirtyFrames, 2);
     ensureRunning();
   };
-
-  canvas.addEventListener('webglcontextlost', (e) => {
-    e.preventDefault();
-    if (rafId) {
-      window.cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
-    glState = 'idle';
-    prog = null;
-    vao = null;
-    bgTex = null;
-    delete root.dataset.orbReady;
-  });
-
-  canvas.addEventListener('webglcontextrestored', () => {
-    pendingStripIdx = 0;
-    wakeForInteraction();
-  });
 
   root.addEventListener('click', wakeForInteraction, { passive: true });
   heroEl.addEventListener('pointerdown', wakeForInteraction, { passive: true });
@@ -1111,13 +925,16 @@ export function mountCompanionOrbShowcase(
 
   syncRefract();
   syncUI();
-  startWebGLInit();
+  paintAllStripThumbnails(day);
+  pendingStripIdx = stripSlots.length;
+  root.dataset.orbReady = 'true';
+  maybeUpgradeToDesktopWebGL();
   ensureRunning();
 
   return {
     setTheme(theme: 'dark' | 'light') {
       day = theme === 'light';
-      paintBackdrop(day);
+      webglRenderer?.setTheme(day);
       pendingStripIdx = 0;
       wakeForInteraction();
     },
