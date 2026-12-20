@@ -181,6 +181,9 @@ public final class CoreTextAtlas {
     private var glyphScratch: [CGGlyph] = []
     private var posScratch: [CGPoint] = []
     public private(set) var resetCount: UInt64 = 0
+    private var isMarkedVolatile: Bool = false
+    public private(set) var volatilePurgeRecoveries: Int = 0
+    public var isIdlePurgeable: Bool { isMarkedVolatile }
 
     public var cachedGlyphCount: Int { glyphEntries.count }
     public var cachedLineCount: Int { lineCache.count }
@@ -343,6 +346,37 @@ public final class CoreTextAtlas {
         self.texture = Self.makeZeroedTexture(device: device, width: atlasWidth, height: atlasHeight)
     }
 
+    /// Marks the atlas texture `.volatile` during extended idle (allowing macOS/iOS to reclaim VRAM
+    /// under pressure) and restores `.nonVolatile` on wake. Returns `true` if the OS actually purged
+    /// the texture and the atlas was cleanly reset for on-demand re-rasterization.
+    @discardableResult
+    public func setIdlePurgeable(_ volatile: Bool) -> Bool {
+        if volatile {
+            guard !isMarkedVolatile else { return false }
+            _ = texture.setPurgeableState(.volatile)
+            isMarkedVolatile = true
+            return false
+        } else {
+            guard isMarkedVolatile else { return false }
+            isMarkedVolatile = false
+            let prev = texture.setPurgeableState(.nonVolatile)
+            if prev == .empty {
+                volatilePurgeRecoveries += 1
+                clearAtlas()
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Call once per frame before scene encoding on both macOS and iOS hosts so volatile atlas pages
+    /// are restored to `.nonVolatile` (and cleanly recovered if purged) before any glyph UVs are emitted.
+    public func beginFrame() {
+        if isMarkedVolatile {
+            _ = setIdlePurgeable(false)
+        }
+    }
+
     public func clearAtlas() {
         entries.removeAll(keepingCapacity: true)
         glyphEntries.removeAll(keepingCapacity: true)
@@ -357,6 +391,7 @@ public final class CoreTextAtlas {
         cursorY = 2
         shelfHeight = 0
         resetCount &+= 1
+        isMarkedVolatile = false
         // Allocate a fresh MTLTexture so in-flight GPU frames still reading the previous atlas never race
         self.texture = Self.makeZeroedTexture(device: device, width: atlasWidth, height: atlasHeight)
     }
@@ -1203,6 +1238,9 @@ public final class CoreTextAtlas {
         isColorEmoji: Bool,
         backingScale: CGFloat
     ) -> GlyphEntry {
+        if isMarkedVolatile {
+            _ = setIdlePurgeable(false)
+        }
         var g = glyph
         var bbox = CGRect.zero
         CTFontGetBoundingRectsForGlyphs(runFont, .horizontal, &g, &bbox, 1)
@@ -1317,6 +1355,9 @@ public final class CoreTextAtlas {
     /// Rasterizes (or fetches cached) CoreText line into the Metal RGBA8 atlas.
     public func entry(for text: String, role: FontRole, sizePt: CGFloat, backingScale: CGFloat) -> AtlasEntry? {
         if text.isEmpty { return nil }
+        if isMarkedVolatile {
+            _ = setIdlePurgeable(false)
+        }
         let key = TextKey(
             text: text,
             role: role,

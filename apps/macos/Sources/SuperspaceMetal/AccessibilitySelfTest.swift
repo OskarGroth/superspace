@@ -443,6 +443,12 @@ extension WorkspaceAccessibilityBridge {
         let safeClauses = MetalWorkspaceView.extractMarkedClauses(from: multiClauseAttr, selectedRange: NSRange(location: Int.max - 1, length: 2))
         check(safeClauses.count == 2, "[IME.OverflowGuard] extractMarkedClauses must clamp malformed NSRange without trapping")
 
+        // Third-party CJK IME invariant: selectedRange() must NEVER return NSNotFound even when no editor is active
+        state.showOrbQuickMenu = true
+        let inactiveSel = host.selectedRange()
+        check(inactiveSel.location != NSNotFound && inactiveSel.location == 0 && inactiveSel.length == 0, "[IME.CJK] selectedRange() must return {0, 0} rather than NSNotFound when no editor is active (got \(inactiveSel))")
+        state.showOrbQuickMenu = false
+
         controller.setFocus(.none)
         renderFrame()
         if let mainScene = host.renderer.lastScene {

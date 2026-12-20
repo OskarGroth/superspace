@@ -95,17 +95,30 @@ rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$RESOURCES_DIR" "$OSR_DIR"
 
 echo "[3/5] Copying binary, SwiftUI host helper, Metal shaders, OSR helper, and app icon..."
+SDK_VER="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo "")"
+stamp_host_sdk_version() {
+    local target="$1"
+    if [[ -n "$SDK_VER" ]] && command -v vtool >/dev/null 2>&1; then
+        # Stamp host SDK version strictly BEFORE codesign so macOS 26/27 AppKit/SwiftUI controls
+        # do not fall back to legacy macOS 14/15 compatibility metrics due to SwiftPM's `.macOS(.v14)`.
+        vtool -set-build-version macos 14.0 "$SDK_VER" -replace -output "$target" "$target"
+    fi
+}
+
 cp "$BINARY_SRC" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
+stamp_host_sdk_version "$MACOS_DIR/$APP_NAME"
 if [ -f "$SWIFTUI_HOST_SRC" ]; then
     cp "$SWIFTUI_HOST_SRC" "$HELPERS_DIR/superspace-swiftui-host"
     chmod +x "$HELPERS_DIR/superspace-swiftui-host"
+    stamp_host_sdk_version "$HELPERS_DIR/superspace-swiftui-host"
 else
     echo "Warning: $SWIFTUI_HOST_SRC not found; bundling without isolated SwiftUI preview helper." >&2
 fi
 if [ -f "$SIM_HOST_SRC" ]; then
     cp "$SIM_HOST_SRC" "$HELPERS_DIR/superspace-sim-host"
     chmod +x "$HELPERS_DIR/superspace-sim-host"
+    stamp_host_sdk_version "$HELPERS_DIR/superspace-sim-host"
 else
     echo "Warning: $SIM_HOST_SRC not found; bundling without headless Simulator helper." >&2
 fi

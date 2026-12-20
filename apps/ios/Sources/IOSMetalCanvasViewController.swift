@@ -123,6 +123,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     private var isBackgroundSuspended: Bool = false
     private var lastReportedLightMode: Bool = false
     private var caretBlinkTimer: Timer?
+    private var caretBlinkStartTime: CFTimeInterval = CACurrentMediaTime()
+    private let caretBlinkSettleSeconds: CFTimeInterval = 10.6
+    private var lastCaretActiveTarget: IOSTextInputBridge.Target = .none
+    private var idleReclaimWorkItem: DispatchWorkItem?
 
     // 120Hz touch scroll + exponential momentum physics
     private enum ScrollTarget {
@@ -248,7 +252,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             self?.handleSecondaryFieldReturn(fieldID)
         }
         textInputBridge.onDidChange = { [weak self] in
-            self?.requestRender()
+            guard let self else { return }
+            self.caretBlinkStartTime = CACurrentMediaTime()
+            self.state.caretBlinkVisible = true
+            self.requestRender()
         }
 
         voiceEngine.onSubmitUtterance = { [weak self] text in
@@ -289,6 +296,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     deinit {
         NotificationCenter.default.removeObserver(self)
         caretBlinkTimer?.invalidate()
+        idleReclaimWorkItem?.cancel()
         displayLink?.invalidate()
         client.stop()
     }
@@ -300,6 +308,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         displayLink?.isPaused = true
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
+        idleReclaimWorkItem?.cancel()
+        idleReclaimWorkItem = nil
+        renderer.enterIdleMemoryReclaim()
         // Stop Voice Mode & release audio hardware cleanly when entering background
         if state.voiceModeActive {
             controller.handle(action: .exitVoiceMode)
@@ -311,7 +322,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     func resumeMetalLoop(refreshData: Bool = false) {
         let wasSuspended = isBackgroundSuspended
         isBackgroundSuspended = false
+        idleReclaimWorkItem?.cancel()
+        idleReclaimWorkItem = nil
         lastFrameTimestamp = 0
+        caretBlinkStartTime = CACurrentMediaTime()
         syncSafeAreaInsets()
         if refreshData || wasSuspended {
             refreshFlowAndWorkOnForeground()
@@ -624,6 +638,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         guard !isBackgroundSuspended else { return }
         let wake = { [weak self] in
             guard let self, !self.isBackgroundSuspended else { return }
+            self.idleReclaimWorkItem?.cancel()
+            self.idleReclaimWorkItem = nil
             if self.displayLink?.isPaused == true {
                 self.lastFrameTimestamp = 0
                 self.displayLink?.isPaused = false
@@ -634,6 +650,16 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         } else {
             DispatchQueue.main.async(execute: wake)
         }
+    }
+
+    private func scheduleIdleMemoryReclaim() {
+        idleReclaimWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.displayLink?.isPaused == true else { return }
+            self.renderer.enterIdleMemoryReclaim()
+        }
+        idleReclaimWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
     }
 
     func drawFrame(_ link: CADisplayLink) {
@@ -670,6 +696,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
         let geom = canvasView.syncScaleAndDrawableSize()
         guard geom.windowW >= 1, geom.windowH >= 1 else { return }
+        renderer.atlas.beginFrame()
 
         let scene = renderer.prepareScene(
             state: state,
@@ -709,16 +736,42 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
         if !wantsContinuous && (CFAbsoluteTimeGetCurrent() - state.lastActivityWallTime) > 0.45 {
             link.isPaused = true
+            scheduleIdleMemoryReclaim()
         }
     }
 
     private func syncCaretBlinkTimer() {
-        let needsBlink = (textInputBridge.activeTarget != .none)
+        let target = textInputBridge.activeTarget
+        if target != lastCaretActiveTarget {
+            lastCaretActiveTarget = target
+            caretBlinkStartTime = CACurrentMediaTime()
+            state.caretBlinkVisible = true
+        }
+        let sinceEdit = CACurrentMediaTime() - caretBlinkStartTime
+        let isSettled = sinceEdit >= caretBlinkSettleSeconds
+        let needsBlink = (target != .none) && !isSettled
         if needsBlink && caretBlinkTimer == nil {
             caretBlinkTimer = Timer.scheduledTimer(withTimeInterval: 0.54, repeats: true) { [weak self] _ in
                 guard let self, self.textInputBridge.activeTarget != .none else { return }
+                let elapsed = CACurrentMediaTime() - self.caretBlinkStartTime
+                if elapsed >= self.caretBlinkSettleSeconds {
+                    // Settle solid-visible so Metal reaches true 0 Hz and releases GPU driver idle heap.
+                    self.caretBlinkTimer?.invalidate()
+                    self.caretBlinkTimer = nil
+                    if !self.state.caretBlinkVisible {
+                        self.state.caretBlinkVisible = true
+                        self.requestRender()
+                    }
+                    return
+                }
+                if elapsed < 0.50 {
+                    if !self.state.caretBlinkVisible {
+                        self.state.caretBlinkVisible = true
+                        self.requestRender()
+                    }
+                    return
+                }
                 self.state.caretBlinkVisible.toggle()
-                self.state.markDirty()
                 self.requestRender()
             }
         } else if !needsBlink && caretBlinkTimer != nil {
