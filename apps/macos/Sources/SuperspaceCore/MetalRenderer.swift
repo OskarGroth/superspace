@@ -59,6 +59,9 @@ public final class MetalRenderer {
     private var offscreenTargetsVolatile: Bool = false
     public var areOffscreenTargetsVolatile: Bool { offscreenTargetsVolatile }
     private let gpuMetricsLock = NSLock()
+    private var inflightGPUFrames: Int = 0
+    private var pendingVolatileReclaim: Bool = false
+    private var reclaimGeneration: UInt64 = 0
 
     private let contoursPipeline: MTLRenderPipelineState
     private let artifactPipeline: MTLRenderPipelineState
@@ -192,9 +195,30 @@ public final class MetalRenderer {
 
     /// Reclaims idle GPU VRAM & allocator heap (~1.5s after 0 Hz display-link suspension, or on
     /// window hide / occlusion / miniaturize / iOS background): marks transient offscreen targets
-    /// and the glyph atlas `.volatile` so macOS/iOS can reclaim VRAM under pressure without forcing
-    /// reallocations across brief pauses, and nudges `malloc_zone_pressure_relief`.
+    /// and the glyph atlas `.volatile` strictly AFTER all in-flight GPU command buffers complete
+    /// (preventing Metal validation/corruption hazards), and nudges `malloc_zone_pressure_relief`.
     public func enterIdleMemoryReclaim() {
+        gpuMetricsLock.lock()
+        let busy = (inflightGPUFrames > 0)
+        if busy {
+            pendingVolatileReclaim = true
+            gpuMetricsLock.unlock()
+            return
+        }
+        pendingVolatileReclaim = false
+        gpuMetricsLock.unlock()
+        applyVolatileReclaimNow()
+    }
+
+    private func completeDeferredIdleReclaimIfCurrent(generation: UInt64) {
+        gpuMetricsLock.lock()
+        let shouldApply = (reclaimGeneration == generation && inflightGPUFrames == 0)
+        gpuMetricsLock.unlock()
+        guard shouldApply else { return }
+        applyVolatileReclaimNow()
+    }
+
+    private func applyVolatileReclaimNow() {
         captureTex = nil
         if !offscreenTargetsVolatile {
             _ = sceneTex?.setPurgeableState(.volatile)
@@ -220,6 +244,10 @@ public final class MetalRenderer {
     /// reallocates / recovers with zero corruption if the OS reclaimed any `.volatile` resource.
     @discardableResult
     public func wakeFromIdleMemoryReclaim() -> Bool {
+        gpuMetricsLock.lock()
+        pendingVolatileReclaim = false
+        reclaimGeneration &+= 1
+        gpuMetricsLock.unlock()
         var anyPurged = false
         if offscreenTargetsVolatile {
             offscreenTargetsVolatile = false
@@ -363,9 +391,7 @@ public final class MetalRenderer {
 
     @discardableResult
     private func ensureTargets(width: Int, height: Int, needCapture: Bool) -> Bool {
-        if offscreenTargetsVolatile {
-            _ = wakeFromIdleMemoryReclaim()
-        }
+        _ = wakeFromIdleMemoryReclaim()
         let w = max(width, 4)
         let h = max(height, 4)
         let hasCoreTargets = sceneTex != nil &&
@@ -496,7 +522,8 @@ public final class MetalRenderer {
         selectionDragUpdatePt: CGPoint? = nil,
         publishScene: Bool = true
     ) -> RenderScene {
-        // Restore volatile atlas/offscreen resources cleanly before any glyph UVs are emitted.
+        // Restore volatile atlas/offscreen resources and cancel any pending deferred reclaim before UVs are emitted.
+        _ = wakeFromIdleMemoryReclaim()
         atlas.beginFrame()
         // Proactively reset glyph atlas BEFORE frame geometry if nearly full (>80%)
         atlas.resetIfNearlyFull()
@@ -644,17 +671,33 @@ public final class MetalRenderer {
         let sem = inflightSemaphore
         let gpuCb = self.onGpuCompleted
         let didRenderContours = encodeResult.renderedContours
+        gpuMetricsLock.lock()
+        inflightGPUFrames += 1
+        pendingVolatileReclaim = false
+        reclaimGeneration &+= 1
+        gpuMetricsLock.unlock()
         cmdBuf.addCompletedHandler { [weak self] cb in
             if didRenderContours && cb.status == .error {
                 self?.markContoursGPUError()
             }
             let validGpu = (cb.status == .completed && cb.gpuEndTime > cb.gpuStartTime)
             let gpuMs = validGpu ? (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 : 0.0
+            var deferredGen: UInt64? = nil
             if let self {
                 self.gpuMetricsLock.lock()
                 self._lastGpuExecMs = gpuMs
                 self._lastGpuTimingValid = validGpu
+                self.inflightGPUFrames = max(0, self.inflightGPUFrames - 1)
+                if self.inflightGPUFrames == 0 && self.pendingVolatileReclaim {
+                    self.pendingVolatileReclaim = false
+                    deferredGen = self.reclaimGeneration
+                }
                 self.gpuMetricsLock.unlock()
+            }
+            if let gen = deferredGen {
+                DispatchQueue.main.async { [weak self] in
+                    self?.completeDeferredIdleReclaimIfCurrent(generation: gen)
+                }
             }
             if let gpuCb {
                 DispatchQueue.main.async {

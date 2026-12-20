@@ -696,6 +696,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
         let geom = canvasView.syncScaleAndDrawableSize()
         guard geom.windowW >= 1, geom.windowH >= 1 else { return }
+        // Settle caret visibility BEFORE building scene geometry so a settling frame never pauses
+        // to 0 Hz with a hidden caret stuck on screen.
+        syncCaretBlinkTimer()
         renderer.atlas.beginFrame()
 
         let scene = renderer.prepareScene(
@@ -707,7 +710,6 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             publishScene: false
         )
         state.applyScrollMetrics(from: scene)
-        syncCaretBlinkTimer()
 
         guard let drawable = canvasView.metalLayer.nextDrawable() else {
             // Keep CADisplayLink active so we retry cleanly on the next vsync without publishing stale geometry
