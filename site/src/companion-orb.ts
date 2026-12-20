@@ -168,44 +168,11 @@ export function mountCompanionOrbShowcase(
     return null;
   }
 
-  const gl = canvas.getContext('webgl2', {
-    alpha: true,
-    premultipliedAlpha: true,
-    antialias: false,
-    depth: false,
-    stencil: false,
-  });
-
-  if (!gl) {
-    projTitleEl.textContent = 'WebGL2 unavailable';
-    projSubEl.textContent = 'Your browser does not have WebGL2 enabled to render the interactive Companion Orb.';
-    return null;
-  }
-
-  const compile = (type: number, src: string): WebGLShader => {
-    const sh = gl.createShader(type);
-    if (!sh) throw new Error('Failed to create shader');
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      throw new Error(gl.getShaderInfoLog(sh) || 'Shader compile failed');
-    }
-    return sh;
-  };
-
-  const prog = gl.createProgram();
-  if (!prog) return null;
-  gl.attachShader(prog, compile(gl.VERTEX_SHADER, COMPANION_ORB_VS));
-  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, COMPANION_ORB_FS));
-  gl.linkProgram(prog);
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-    throw new Error(gl.getProgramInfoLog(prog) || 'Program link failed');
-  }
-  gl.useProgram(prog);
-  gl.bindVertexArray(gl.createVertexArray());
-  gl.disable(gl.DEPTH_TEST);
-  gl.disable(gl.BLEND);
-  gl.clearColor(0, 0, 0, 0);
+  const isMobileTier = () =>
+    (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
+    window.innerWidth <= 768;
+  const prefersReducedMotion = () =>
+    typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   const uniformNames = [
     'uBackdrop',
@@ -228,29 +195,32 @@ export function mountCompanionOrbShowcase(
     'uTilt',
     'uAudio',
   ] as const;
-  const U = {} as Record<(typeof uniformNames)[number], WebGLUniformLocation | null>;
-  for (const name of uniformNames) {
-    U[name] = gl.getUniformLocation(prog, name);
+  type UniformName = (typeof uniformNames)[number];
+
+  interface KHRParallelShaderCompile {
+    readonly COMPLETION_STATUS_KHR: number;
   }
 
-  // Offscreen backdrop texture for live spherical Snell lens refraction
+  let gl: WebGL2RenderingContext | null = null;
+  let parallelExt: KHRParallelShaderCompile | null = null;
+  let prog: WebGLProgram | null = null;
+  let vsShader: WebGLShader | null = null;
+  let fsShader: WebGLShader | null = null;
+  let vao: WebGLVertexArrayObject | null = null;
+  let bgTex: WebGLTexture | null = null;
+  let U = {} as Record<UniformName, WebGLUniformLocation | null>;
+  let glState: 'idle' | 'compiling' | 'ready' | 'failed' = 'idle';
+
+  // Offscreen backdrop canvas for live spherical Snell lens refraction
   const bgCanvas = document.createElement('canvas');
-  bgCanvas.width = 512;
-  bgCanvas.height = 512;
-  const bgTex = gl.createTexture();
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, bgTex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 512, 512);
-  gl.uniform1i(U.uBackdrop, 0);
+  bgCanvas.width = 256;
+  bgCanvas.height = 256;
 
   const paintBackdrop = (lightTheme: boolean) => {
+    if (!gl || !bgTex || glState !== 'ready') return;
     const ctx = bgCanvas.getContext('2d');
     if (!ctx) return;
-    const grad = ctx.createLinearGradient(0, 0, 512, 512);
+    const grad = ctx.createLinearGradient(0, 0, 256, 256);
     if (lightTheme) {
       grad.addColorStop(0, '#e5e8ee');
       grad.addColorStop(0.55, '#f4f5f7');
@@ -261,22 +231,117 @@ export function mountCompanionOrbShowcase(
       grad.addColorStop(1, '#1e212a');
     }
     ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 512, 512);
-    const rad = ctx.createRadialGradient(256, 360, 20, 256, 360, 260);
+    ctx.fillRect(0, 0, 256, 256);
+    const rad = ctx.createRadialGradient(128, 180, 10, 128, 180, 130);
     rad.addColorStop(0, lightTheme ? 'rgba(255,255,255,0.85)' : 'rgba(180,196,220,0.22)');
     rad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = rad;
-    ctx.fillRect(0, 0, 512, 512);
+    ctx.fillRect(0, 0, 256, 256);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = lightTheme ? 'rgba(20,22,28,0.58)' : 'rgba(244,245,248,0.66)';
-    ctx.font = '600 64px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
-    ctx.fillText('Superspace', 256, 378);
+    ctx.font = '600 32px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
+    ctx.fillText('Superspace', 128, 189);
     ctx.fillStyle = lightTheme ? 'rgba(40,44,54,0.34)' : 'rgba(210,216,228,0.28)';
-    ctx.font = '500 22px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
-    ctx.fillText('Companion Orb', 256, 146);
+    ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
+    ctx.fillText('Companion Orb', 128, 73);
     gl.bindTexture(gl.TEXTURE_2D, bgTex);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 512, 512, gl.RGBA, gl.UNSIGNED_BYTE, bgCanvas);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 256, gl.RGBA, gl.UNSIGNED_BYTE, bgCanvas);
+  };
+
+  const cleanupProgramRefs = () => {
+    if (!gl) return;
+    if (vsShader) gl.deleteShader(vsShader);
+    if (fsShader) gl.deleteShader(fsShader);
+    vsShader = null;
+    fsShader = null;
+  };
+
+  const startWebGLInit = () => {
+    if (glState === 'compiling' || glState === 'ready') return;
+    try {
+      gl =
+        gl ||
+        canvas.getContext('webgl2', {
+          alpha: true,
+          premultipliedAlpha: true,
+          antialias: false,
+          depth: false,
+          stencil: false,
+          powerPreference: 'default',
+        });
+      if (!gl) {
+        glState = 'failed';
+        return;
+      }
+      parallelExt = gl.getExtension('KHR_parallel_shader_compile') as KHRParallelShaderCompile | null;
+      vsShader = gl.createShader(gl.VERTEX_SHADER);
+      fsShader = gl.createShader(gl.FRAGMENT_SHADER);
+      prog = gl.createProgram();
+      if (!vsShader || !fsShader || !prog) {
+        glState = 'failed';
+        return;
+      }
+      gl.shaderSource(vsShader, COMPANION_ORB_VS);
+      gl.compileShader(vsShader);
+      gl.shaderSource(fsShader, COMPANION_ORB_FS);
+      gl.compileShader(fsShader);
+      gl.attachShader(prog, vsShader);
+      gl.attachShader(prog, fsShader);
+      gl.linkProgram(prog);
+      glState = 'compiling';
+    } catch {
+      glState = 'failed';
+    }
+  };
+
+  const finalizeWebGLInit = (): boolean => {
+    if (!gl || !prog) {
+      glState = 'failed';
+      return false;
+    }
+    try {
+      if (parallelExt && !gl.getProgramParameter(prog, parallelExt.COMPLETION_STATUS_KHR)) {
+        return false;
+      }
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        cleanupProgramRefs();
+        gl.deleteProgram(prog);
+        prog = null;
+        glState = 'failed';
+        return false;
+      }
+      cleanupProgramRefs();
+      gl.useProgram(prog);
+      vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.clearColor(0, 0, 0, 0);
+
+      U = {} as Record<UniformName, WebGLUniformLocation | null>;
+      for (const name of uniformNames) {
+        U[name] = gl.getUniformLocation(prog, name);
+      }
+
+      bgTex = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, bgTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 256, 256);
+      gl.uniform1i(U.uBackdrop, 0);
+
+      glState = 'ready';
+      paintBackdrop(day);
+      root.dataset.orbReady = 'true';
+      return true;
+    } catch {
+      glState = 'failed';
+      return false;
+    }
   };
 
   let targetProj = 7; // Start on expressive Eyes so visitors immediately feel Ari react to their cursor
@@ -338,7 +403,14 @@ export function mountCompanionOrbShowcase(
 
   const railBtns: HTMLButtonElement[] = [];
   const stripNodes: HTMLButtonElement[] = [];
-  const stripSlots: Array<{ el: HTMLElement; fixedProj: number }> = [];
+  const stripSlots: Array<{ canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D | null; fixedProj: number }> = [];
+
+  const capCanvas = document.createElement('canvas');
+  capCanvas.width = 40;
+  capCanvas.height = 40;
+  capCanvas.setAttribute('aria-hidden', 'true');
+  capEl.appendChild(capCanvas);
+  const capCtx = capCanvas.getContext('2d');
 
   const audioPos = new Float32Array(4);
   const audioVel = new Float32Array(4);
@@ -447,6 +519,11 @@ export function mountCompanionOrbShowcase(
     nb.className = 'orb-node';
     const orb = document.createElement('span');
     orb.className = 'orb-mini';
+    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = 72;
+    thumbCanvas.height = 72;
+    thumbCanvas.setAttribute('aria-hidden', 'true');
+    orb.appendChild(thumbCanvas);
     nb.append(orb, p.name);
     nb.addEventListener('click', () => {
       stopJourney();
@@ -455,7 +532,7 @@ export function mountCompanionOrbShowcase(
     });
     strip.appendChild(nb);
     stripNodes.push(nb);
-    stripSlots.push({ el: orb, fixedProj: idx });
+    stripSlots.push({ canvas: thumbCanvas, ctx: thumbCanvas.getContext('2d'), fixedProj: idx });
   });
 
   const emoteBtns: HTMLButtonElement[] = [];
@@ -490,8 +567,10 @@ export function mountCompanionOrbShowcase(
   });
 
   heroEl.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch') return;
     pointerHovering = true;
     const r = heroEl.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
     const nx = ((e.clientX - r.left) / r.width) * 2 - 1;
     const ny = -(((e.clientY - r.top) / r.height) * 2 - 1);
     const dx = Math.abs(nx - lastPtrX);
@@ -677,41 +756,53 @@ export function mountCompanionOrbShowcase(
 
   let simTime = 1.25;
   let lastNow: number | null = null;
+  let lastRenderNow = 0;
+  let lastCapBlitNow = 0;
   let initialized = false;
   let isVisible = true;
   let rafId = 0;
+  let heroCssSize = Math.max(160, heroEl.clientWidth || 240);
+  let pendingStripIdx = 0;
+  let dirtyFrames = 2;
 
-  const drawOrb = (
-    el: HTMLElement,
+  const updateHeroSize = (cssWidth: number) => {
+    if (cssWidth > 20) {
+      heroCssSize = cssWidth;
+      dirtyFrames = Math.max(dirtyFrames, 2);
+    }
+  };
+
+  if ('ResizeObserver' in window) {
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (entry && entry.contentRect.width > 20) {
+        updateHeroSize(entry.contentRect.width);
+      }
+    });
+    ro.observe(heroEl);
+  }
+
+  const drawSingleOrb = (
+    vw: number,
+    vh: number,
+    vx: number,
+    vy: number,
+    sizeCss: number,
     pA: number,
     pB: number,
     morph: number,
     refr: number,
     useTilt: boolean,
     aud: Float32Array | number[],
-    hPx: number,
-    sx: number,
-    sy: number,
-    bounds: DOMRect,
   ) => {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return;
-    if (r.bottom < bounds.top - 2 || r.top > bounds.bottom + 2) return;
-    const x0 = Math.round((r.left - bounds.left) * sx);
-    const x1 = Math.round((r.right - bounds.left) * sx);
-    const y0 = hPx - Math.round((r.bottom - bounds.top) * sy);
-    const y1 = hPx - Math.round((r.top - bounds.top) * sy);
-    const vw = x1 - x0;
-    const vh = y1 - y0;
-    if (vw < 1 || vh < 1) return;
-
-    gl.viewport(x0, y0, vw, vh);
-    gl.scissor(x0, y0, vw, vh);
+    if (!gl) return;
+    gl.viewport(vx, vy, vw, vh);
+    gl.scissor(vx, vy, vw, vh);
     gl.uniform1i(U.uProjA, pA);
     gl.uniform1i(U.uProjB, pB);
     gl.uniform1f(U.uMorph, morph);
     gl.uniform1f(U.uRefract, refr);
-    gl.uniform1f(U.uSizePx, Math.min(r.width, r.height));
+    gl.uniform1f(U.uSizePx, sizeCss);
     gl.uniform2f(U.uTilt, useTilt ? tilt.x : 0, useTilt ? tilt.y : 0);
     gl.uniform3f(
       U.uHeadRot,
@@ -729,14 +820,52 @@ export function mountCompanionOrbShowcase(
 
   const frame = (now: number) => {
     rafId = 0;
-    if (!isVisible || document.hidden) {
+    if (!isVisible || document.hidden || glState === 'failed') {
       lastNow = null;
       return;
     }
 
+    if (glState === 'idle') {
+      startWebGLInit();
+      if (glState === 'compiling') {
+        rafId = window.requestAnimationFrame(frame);
+      }
+      return;
+    }
+
+    if (glState === 'compiling') {
+      if (!finalizeWebGLInit()) {
+        if (glState === 'compiling') {
+          rafId = window.requestAnimationFrame(frame);
+        }
+        return;
+      }
+      pendingStripIdx = 0;
+      dirtyFrames = Math.max(dirtyFrames, 2);
+    }
+
+    const activeInteraction =
+      morphPos < 0.999 ||
+      emoteMorph < 0.999 ||
+      Math.abs(heroScaleVel) > 0.02 ||
+      Math.abs(renderedDay - Number(day)) > 0.001 ||
+      Math.abs(renderedRefract - Number(refractOn)) > 0.001 ||
+      pendingStripIdx < stripSlots.length ||
+      Boolean(micStream);
+
+    const reduced = prefersReducedMotion();
+    const minIntervalMs = isMobileTier() && !activeInteraction ? 32 : 0;
+    if (minIntervalMs > 0 && lastRenderNow > 0 && now - lastRenderNow < minIntervalMs) {
+      rafId = window.requestAnimationFrame(frame);
+      return;
+    }
+    lastRenderNow = now;
+
     const dt = lastNow === null ? 1 / 60 : Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
     lastNow = now;
-    simTime += dt;
+    if (!reduced || activeInteraction) {
+      simTime += dt;
+    }
 
     const themeF = 1 - Math.exp(-dt / 0.085);
     renderedDay += (Number(day) - renderedDay) * themeF;
@@ -853,53 +982,117 @@ export function mountCompanionOrbShowcase(
     stepAudio(simTime, dt, !initialized);
     initialized = true;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const bounds = canvas.getBoundingClientRect();
-    if (bounds.width > 1 && bounds.height > 1) {
-      const wPx = Math.max(1, Math.round(bounds.width * dpr));
-      const hPx = Math.max(1, Math.round(bounds.height * dpr));
-      if (canvas.width !== wPx || canvas.height !== hPx) {
-        canvas.width = wPx;
-        canvas.height = hPx;
+    if (gl && glState === 'ready') {
+      const maxDpr = isMobileTier() ? 1.5 : 2;
+      const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+      const heroPx = Math.max(72, Math.min(576, Math.round(heroCssSize * dpr)));
+      if (canvas.width !== heroPx || canvas.height !== heroPx) {
+        canvas.width = heroPx;
+        canvas.height = heroPx;
       }
-      const sx = wPx / bounds.width;
-      const sy = hPx / bounds.height;
-
-      gl.disable(gl.SCISSOR_TEST);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.enable(gl.SCISSOR_TEST);
 
       gl.uniform1f(U.uTime, simTime);
+      gl.uniform1i(U.uEyeColor, activeEyeColor);
+
+      // Incrementally populate static 36px strip thumbnails (1/frame mobile, 2/frame desktop)
+      // using a tiny top-left scissor pass before drawing the hero orb, eliminating 13 draw calls/frame.
+      if (pendingStripIdx < stripSlots.length) {
+        const batch = isMobileTier() ? 1 : 2;
+        const thumbPx = Math.min(72, heroPx);
+        gl.uniform1f(U.uDay, Number(day));
+        gl.uniform1i(U.uEmoteA, 0);
+        gl.uniform1i(U.uEmoteB, 0);
+        gl.uniform1f(U.uEmoteMorph, 1.0);
+        gl.uniform2f(U.uBlinkLR, 0.0, 0.0);
+        gl.uniform2f(U.uEyeSquash, 1.0, 1.0);
+        gl.enable(gl.SCISSOR_TEST);
+        for (let i = 0; i < batch && pendingStripIdx < stripSlots.length; i++, pendingStripIdx++) {
+          const sl = stripSlots[pendingStripIdx];
+          if (!sl.ctx) continue;
+          gl.viewport(0, heroPx - thumbPx, thumbPx, thumbPx);
+          gl.scissor(0, heroPx - thumbPx, thumbPx, thumbPx);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          drawSingleOrb(thumbPx, thumbPx, 0, heroPx - thumbPx, 36, sl.fixedProj, sl.fixedProj, 1.0, 0, false, previewAud);
+          sl.ctx.clearRect(0, 0, sl.canvas.width, sl.canvas.height);
+          sl.ctx.drawImage(canvas, 0, 0, thumbPx, thumbPx, 0, 0, sl.canvas.width, sl.canvas.height);
+        }
+        gl.disable(gl.SCISSOR_TEST);
+      }
+
+      // Single hero orb draw call per frame
       gl.uniform1f(U.uDay, renderedDay);
       gl.uniform1i(U.uEmoteA, emoteAId);
       gl.uniform1i(U.uEmoteB, emoteBId);
       gl.uniform1f(U.uEmoteMorph, Math.max(0, Math.min(1, emoteMorph)));
-      gl.uniform1i(U.uEyeColor, activeEyeColor);
       gl.uniform2f(U.uBlinkLR, blinkL, blinkR);
       const sqRoot = Math.sqrt(Math.max(0.68, Math.min(1.32, squashVal)));
       gl.uniform2f(U.uEyeSquash, 1.0 / sqRoot, sqRoot);
-
-      const clampedMorph = Math.max(0, Math.min(1, morphPos));
-      drawOrb(heroEl, projA, projB, clampedMorph, renderedRefract, true, audioPos, hPx, sx, sy, bounds);
-      drawOrb(capEl, projA, projB, clampedMorph, 0, false, audioPos, hPx, sx, sy, bounds);
-
-      for (const sl of stripSlots) {
-        const aud = sl.fixedProj === targetProj ? audioPos : previewAud;
-        drawOrb(sl.el, sl.fixedProj, sl.fixedProj, 1.0, 0, false, aud, hPx, sx, sy, bounds);
-      }
-
       gl.disable(gl.SCISSOR_TEST);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.SCISSOR_TEST);
+      const clampedMorph = Math.max(0, Math.min(1, morphPos));
+      drawSingleOrb(
+        heroPx,
+        heroPx,
+        0,
+        0,
+        heroCssSize,
+        projA,
+        projB,
+        clampedMorph,
+        renderedRefract,
+        true,
+        audioPos,
+      );
+      gl.disable(gl.SCISSOR_TEST);
+
+      // Mirror the rendered hero orb into the 20px capsule mini orb with zero extra WebGL draw calls
+      if (capCtx && (activeInteraction || now - lastCapBlitNow >= 66 || dirtyFrames > 0)) {
+        lastCapBlitNow = now;
+        capCtx.clearRect(0, 0, capCanvas.width, capCanvas.height);
+        capCtx.drawImage(canvas, 0, 0, heroPx, heroPx, 0, 0, capCanvas.width, capCanvas.height);
+      }
     }
 
-    rafId = window.requestAnimationFrame(frame);
+    if (dirtyFrames > 0) dirtyFrames -= 1;
+
+    if (!reduced || activeInteraction || dirtyFrames > 0) {
+      rafId = window.requestAnimationFrame(frame);
+    }
   };
 
   const ensureRunning = () => {
-    if (isVisible && !document.hidden && rafId === 0) {
+    if (isVisible && !document.hidden && glState !== 'failed' && rafId === 0) {
       lastNow = null;
       rafId = window.requestAnimationFrame(frame);
     }
   };
+
+  const wakeForInteraction = () => {
+    dirtyFrames = Math.max(dirtyFrames, 2);
+    ensureRunning();
+  };
+
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    if (rafId) {
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    glState = 'idle';
+    prog = null;
+    vao = null;
+    bgTex = null;
+    delete root.dataset.orbReady;
+  });
+
+  canvas.addEventListener('webglcontextrestored', () => {
+    pendingStripIdx = 0;
+    wakeForInteraction();
+  });
+
+  root.addEventListener('click', wakeForInteraction, { passive: true });
+  heroEl.addEventListener('pointerdown', wakeForInteraction, { passive: true });
 
   if ('IntersectionObserver' in window) {
     const observer = new IntersectionObserver(
@@ -916,16 +1109,17 @@ export function mountCompanionOrbShowcase(
     ensureRunning();
   });
 
-  paintBackdrop(day);
   syncRefract();
   syncUI();
+  startWebGLInit();
   ensureRunning();
 
   return {
     setTheme(theme: 'dark' | 'light') {
       day = theme === 'light';
       paintBackdrop(day);
-      ensureRunning();
+      pendingStripIdx = 0;
+      wakeForInteraction();
     },
   };
 }

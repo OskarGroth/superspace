@@ -1,5 +1,5 @@
 import './styles.css';
-import { mountCompanionOrbShowcase, type CompanionOrbController } from './companion-orb';
+import type { CompanionOrbController } from './companion-orb';
 
 const themeBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-theme-btn]'));
 const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
@@ -72,6 +72,7 @@ for (const btn of stageTabs) {
 }
 
 const THEME_STORAGE_KEY = 'superspace-site-theme';
+let currentTheme: 'dark' | 'light' = 'dark';
 let orbShowcase: CompanionOrbController | null = null;
 
 function readStoredTheme(): 'dark' | 'light' {
@@ -83,6 +84,7 @@ function readStoredTheme(): 'dark' | 'light' {
 }
 
 function applyTheme(theme: 'dark' | 'light', syncStage = false, persist = false) {
+  currentTheme = theme;
   document.documentElement.dataset.theme = theme;
   orbShowcase?.setTheme(theme);
   if (persist) {
@@ -185,8 +187,49 @@ for (const block of Array.from(document.querySelectorAll<HTMLElement>('[data-cmd
   setTab('demo');
 }
 
-// Mount live interactive WebGL2 Ari Companion Orb showcase
+// Lazy-mount the WebGL2 Ari Companion Orb only once the showcase approaches the viewport
+// so initial page load has zero shader download/compile overhead on mobile browsers.
 const showcaseRoot = document.querySelector<HTMLElement>('[data-companion-showcase]');
 if (showcaseRoot) {
-  orbShowcase = mountCompanionOrbShowcase(showcaseRoot, readStoredTheme());
+  let mountStarted = false;
+  let showcaseObserver: IntersectionObserver | null = null;
+
+  const startMount = () => {
+    if (mountStarted) return;
+    mountStarted = true;
+    showcaseObserver?.disconnect();
+    showcaseObserver = null;
+
+    const load = () => {
+      void import('./companion-orb')
+        .then(({ mountCompanionOrbShowcase }) => {
+          orbShowcase = mountCompanionOrbShowcase(showcaseRoot, currentTheme);
+        })
+        .catch(() => {
+          // Keep clean CSS fallback orb if dynamic import or WebGL2 fails
+        });
+    };
+
+    if ('requestIdleCallback' in window) {
+      window.requestIdleCallback(load, { timeout: 160 });
+    } else {
+      window.setTimeout(load, 0);
+    }
+  };
+
+  if ('IntersectionObserver' in window) {
+    showcaseObserver = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          startMount();
+        }
+      },
+      { rootMargin: '240px 0px' },
+    );
+    showcaseObserver.observe(showcaseRoot);
+  } else {
+    startMount();
+  }
+
+  showcaseRoot.addEventListener('pointerdown', startMount, { once: true, passive: true });
 }
