@@ -656,9 +656,13 @@ final class WorkspaceAccessibilityBridge {
         var controlKeyCollisions: [String: Int] = [:]
         var nextButtonsByControlKey: [String: HitRegionAccessibilityElement] = [:]
 
-        for region in scene.hitRegions {
+        for (regionIdx, region) in scene.hitRegions.enumerated() {
             // Single source of truth: delegate scope filtering to KeyboardFocusNavigator!
             guard KeyboardFocusNavigator.isRegionAllowed(region, in: scope, scene: scene, windowSizePt: windowSizePt) else {
+                continue
+            }
+            let effectiveRectPt = region.effectiveClickableRectPt
+            guard effectiveRectPt.width > 0.5 && effectiveRectPt.height > 0.5 else {
                 continue
             }
             guard let descriptor = describeButton(
@@ -709,7 +713,7 @@ final class WorkspaceAccessibilityBridge {
 
             elem.update(
                 title: descriptor.title,
-                rectPt: region.rectPt,
+                rectPt: effectiveRectPt,
                 action: region.action,
                 semantics: region.semantics,
                 region: region.region,
@@ -719,6 +723,7 @@ final class WorkspaceAccessibilityBridge {
                 modalEpoch: liveEpoch,
                 approvalSnapshot: descriptor.approvalSnapshot,
                 controlKey: uniqueControlKey,
+                zOrder: region.zOrder ?? regionIdx,
                 parent: parentObj
             )
             if let ck = uniqueControlKey {
@@ -784,9 +789,20 @@ final class WorkspaceAccessibilityBridge {
         _ = children()
         let scope = currentModalScope(for: host)
 
-        // Exact reverse painter order across ALL interactive controls matching `RenderScene.topHitRegion(at:)`
-        for btn in orderedHitTargets.reversed() where btn.isValid && btn.accessibilityFrame().contains(screenPoint) {
-            return btn
+        // Exact z-order + painter-order winner matching `RenderScene.topHitRegion(at:)`
+        var winningBtn: HitRegionAccessibilityElement? = nil
+        var winningZ = Int.min
+        var winningIdx = -1
+        for (idx, btn) in orderedHitTargets.enumerated() where btn.isValid && btn.accessibilityFrame().contains(screenPoint) {
+            let z = btn.zOrder
+            if winningBtn == nil || z > winningZ || (z == winningZ && idx > winningIdx) {
+                winningBtn = btn
+                winningZ = z
+                winningIdx = idx
+            }
+        }
+        if let winningBtn {
+            return winningBtn
         }
 
         // Text inputs (secondary fields + composer)
@@ -2395,6 +2411,7 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
     private(set) var modalEpoch: UInt64 = 0
     private(set) var approvalSnapshot: WorkspaceAccessibilityBridge.ApprovalSnapshot?
     private(set) var controlKey: String?
+    private(set) var zOrder: Int = 0
     private(set) var isValid: Bool = false
 
     init(bridge: WorkspaceAccessibilityBridge, identifier: String) {
@@ -2416,6 +2433,7 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
         modalEpoch: UInt64,
         approvalSnapshot: WorkspaceAccessibilityBridge.ApprovalSnapshot?,
         controlKey: String? = nil,
+        zOrder: Int = 0,
         parent: AnyObject?
     ) {
         self.title = title
@@ -2429,6 +2447,7 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
         self.modalEpoch = modalEpoch
         self.approvalSnapshot = approvalSnapshot
         self.controlKey = controlKey
+        self.zOrder = zOrder
         self.parentElement = parent
         self.isValid = true
 

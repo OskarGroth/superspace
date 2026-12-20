@@ -813,9 +813,9 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         let pt = gesture.location(in: canvasView)
         guard let scene = renderer.lastScene else { return }
 
-        // 1. Always evaluate top-most HitRegion in reverse painter order FIRST so overlay buttons
+        // 1. Always evaluate top-most HitRegion via shared clip/z-order winner resolver FIRST so overlay buttons
         // (`Scan QR`, `Cancel`, `×`, Settings search clear button) win over underlying text field rects!
-        if let hit = scene.hitRegions.last(where: { $0.rectPt.contains(pt) && $0.isEnabled }) {
+        if let hit = scene.topHitRegion(at: pt, enabledOnly: true) {
             // If the top-most hit is just a passive background area AND the tap landed inside a secondary text field, focus that field
             if hit.action == .artifactArea,
                let field = scene.secondaryTextFields.last(where: { $0.frameRectPt.insetBy(dx: -4, dy: -4).contains(pt) }) {

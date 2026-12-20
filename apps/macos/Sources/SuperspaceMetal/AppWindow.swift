@@ -5909,51 +5909,57 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
         }
 
-        if let region = topHitRegion(at: pt) {
-            // While `⌘K` Command Palette is open, allow clicking inside search bar, executing palette items, breadcrumb back, or dismissing outside
-            if renderer.commandPalette.isOpen {
-                if case .executePaletteItem(let cmd) = region.action {
-                    updatePreviewIntent(forPaletteCommand: cmd)
-                    controller.executePaletteCommand(cmd)
-                    return
-                }
-                if case .exitPaletteActionPanel = region.action {
-                    controller.handle(action: .exitPaletteActionPanel)
-                    return
-                }
+        let docReviewActive = KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette) == .documentReview
+        if let scene = renderer.lastScene {
+            switch scene.resolveScopedClick(
+                at: pt,
+                commandPaletteOpen: renderer.commandPalette.isOpen,
+                documentReviewActive: docReviewActive
+            ) {
+            case .interceptedByOverlay(_, let dismissesOverlay):
                 if handleSecondaryTextFieldClickIfHit(at: pt, event: event, regionAction: nil) {
                     return
                 }
-                if !paletteRect.contains(pt) {
+                if dismissesOverlay {
                     controller.dismissActiveOverlay()
                 }
                 return
-            }
 
-            guard region.isEnabled else { return }
+            case .none:
+                break
 
-            // While Document Review feedback form is open, block clicks to background Composer / Send / non-review controls
-            if KeyboardFocusNavigator.activeScope(state: state, commandPalette: renderer.commandPalette) == .documentReview {
-                if handleSecondaryTextFieldClickIfHit(at: pt, event: event, regionAction: region.action) {
+            case .hit(_, let region):
+                if renderer.commandPalette.isOpen {
+                    if case .executePaletteItem(let cmd) = region.action {
+                        updatePreviewIntent(forPaletteCommand: cmd)
+                        controller.executePaletteCommand(cmd)
+                        return
+                    }
+                    if case .exitPaletteActionPanel = region.action {
+                        controller.handle(action: .exitPaletteActionPanel)
+                        return
+                    }
                     return
                 }
-                switch region.action {
-                case .submitDocumentReview, .openDocumentReviewFeedback, .cancelDocumentReviewFeedback, .retryDocumentReviewDelivery:
+
+                guard region.isEnabled else { return }
+
+                if docReviewActive {
+                    if handleSecondaryTextFieldClickIfHit(at: pt, event: event, regionAction: region.action) {
+                        return
+                    }
                     pendingInlineClickAction = nil
                     controller.handle(action: region.action)
                     return
-                default:
+                }
+
+                // Check if the hit region is a secondary text field focus well (click-to-caret / double-click / drag-select)
+                if handleSecondaryTextFieldClickIfHit(at: pt, event: event, regionAction: region.action) {
                     return
                 }
-            }
 
-            // Check if the hit region is a secondary text field focus well (click-to-caret / double-click / drag-select)
-            if handleSecondaryTextFieldClickIfHit(at: pt, event: event, regionAction: region.action) {
-                return
-            }
-
-            // Platform-specific pointer interactions (OSR forwarding, drag-selection, frameless window drag)
-            switch region.action {
+                // Platform-specific pointer interactions (OSR forwarding, drag-selection, frameless window drag)
+                switch region.action {
             case .focusComposer:
                 controller.setFocus(.composer)
                 if let scene = renderer.lastScene, let layout = scene.composerLayout {
@@ -6026,6 +6032,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 updatePreviewIntent(forAction: region.action)
                 controller.handle(action: region.action)
                 return
+            }
             }
         }
 

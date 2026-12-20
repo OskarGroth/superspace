@@ -3039,7 +3039,10 @@ public struct AccessibilitySnapshot: Equatable, Sendable {
 }
 
 public struct HitRegion: Equatable {
+    public let id: String?
     public let rectPt: CGRect // top-left origin in points
+    public let clipRectPt: CGRect?
+    public let zOrder: Int?
     public let action: HitAction
     public let accessibilityLabel: String?
     public let isEnabled: Bool
@@ -3048,7 +3051,10 @@ public struct HitRegion: Equatable {
     public let semantics: ControlSemantics
 
     public init(
+        id: String? = nil,
         rectPt: CGRect,
+        clipRectPt: CGRect? = nil,
+        zOrder: Int? = nil,
         action: HitAction,
         accessibilityLabel: String? = nil,
         isEnabled: Bool = true,
@@ -3056,7 +3062,10 @@ public struct HitRegion: Equatable {
         region: FocusRegion = .chatBody,
         semantics: ControlSemantics = .button
     ) {
+        self.id = id
         self.rectPt = rectPt
+        self.clipRectPt = clipRectPt
+        self.zOrder = zOrder
         self.action = action
         self.accessibilityLabel = accessibilityLabel
         self.isEnabled = isEnabled
@@ -3307,13 +3316,25 @@ public struct RenderScene {
         self.shaderSceneIndex = shaderSceneIndex
     }
 
-    public func topHitRegion(at pt: CGPoint) -> HitRegion? {
-        for region in hitRegions.reversed() {
-            if region.rectPt.contains(pt) {
-                return region
+    public func topHitRegionIndex(at pt: CGPoint, enabledOnly: Bool = false) -> Int? {
+        var bestIdx: Int = -1
+        var bestZ: Int = Int.min
+        for (idx, region) in hitRegions.enumerated() {
+            if enabledOnly && !region.isEnabled { continue }
+            if let clip = region.clipRectPt, !clip.contains(pt) { continue }
+            guard region.rectPt.contains(pt) else { continue }
+            let effZ = region.zOrder ?? idx
+            if bestIdx < 0 || effZ > bestZ || (effZ == bestZ && idx > bestIdx) {
+                bestIdx = idx
+                bestZ = effZ
             }
         }
-        return nil
+        return bestIdx >= 0 ? bestIdx : nil
+    }
+
+    public func topHitRegion(at pt: CGPoint, enabledOnly: Bool = false) -> HitRegion? {
+        guard let idx = topHitRegionIndex(at: pt, enabledOnly: enabledOnly) else { return nil }
+        return hitRegions[idx]
     }
 
     public func secondaryTextField(_ id: SecondaryTextFieldID) -> RenderedSecondaryTextField? {
