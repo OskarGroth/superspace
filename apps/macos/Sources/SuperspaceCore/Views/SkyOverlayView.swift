@@ -2594,7 +2594,7 @@ public enum SkyOverlayView {
                 if case .toggleFollowProof = row.action {
                     return .switchToggle(isOn: state.followProofEnabled)
                 }
-                return .button
+                return .menuItem(checked: false)
             }()
             ctx.hitRegions.append(HitRegion(
                 rectPt: rowRect,

@@ -578,6 +578,12 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         if scope != .main {
             return
         }
+        // Foreign viewport isolation: never copy unrelated chat/composer text when SwiftUI Preview or Web OSR owns focus.
+        if state.keyboardFocusTarget == nil
+            && ((state.swiftuiSlotFocused && state.companionSlots.contains(.swiftui))
+                || (state.webSlotFocused && state.hasWebSlotOpen)) {
+            return
+        }
         let toCopy: String
         if state.composerFocused && state.composerEditor.hasSelection {
             toCopy = state.composerEditor.selectedText
@@ -675,6 +681,10 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             if !pasteStr.isEmpty {
                 osrBridge.sendPaste(pasteStr)
             }
+            return
+        }
+        // Foreign viewport isolation: never leak Cmd+V paste into Composer while SwiftUI Preview owns focus.
+        if state.keyboardFocusTarget == nil && state.swiftuiSlotFocused && state.companionSlots.contains(.swiftui) {
             return
         }
         if tryPasteAttachmentsFromGeneralPasteboard() {
@@ -1167,9 +1177,15 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             cmd = .insertNewline
         case #selector(NSResponder.cancelOperation(_:)):
             if case .composer = target {
-                handleEscapeAction()
+                if state.composerEditor.hasMarkedText {
+                    state.composerEditor.cancelMarkedText()
+                    resetCaretBlinkTimer()
+                    state.markDirty()
+                } else {
+                    handleEscapeAction()
+                }
             } else if case .secondary(let fid) = target, fid != .pairHostCode {
-                mutateSecondaryEditor(for: fid) { $0.unmarkText() }
+                mutateSecondaryEditor(for: fid) { $0.cancelMarkedText() }
             }
             return
         default:

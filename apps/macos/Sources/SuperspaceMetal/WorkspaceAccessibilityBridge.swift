@@ -1597,6 +1597,10 @@ final class SemanticContainerAccessibilityElement: NSAccessibilityElement {
         case .group: setAccessibilityRole(.group)
         case .scrollArea: setAccessibilityRole(.scrollArea)
         case .list: setAccessibilityRole(.list)
+        case .menu: setAccessibilityRole(.menu)
+        case .table: setAccessibilityRole(.table)
+        case .row: setAccessibilityRole(.row)
+        case .cell: setAccessibilityRole(.cell)
         }
     }
 
@@ -2471,6 +2475,22 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
         case .link:
             setAccessibilityRole(.link)
             setAccessibilitySubrole(nil)
+        case .slider:
+            setAccessibilityRole(.slider)
+            setAccessibilitySubrole(nil)
+        case .popUpButton:
+            setAccessibilityRole(.popUpButton)
+            setAccessibilitySubrole(nil)
+        case .menuItem(let checked):
+            setAccessibilityRole(.menuItem)
+            setAccessibilitySubrole(nil)
+            setAccessibilitySelected(checked)
+        case .progressIndicator:
+            setAccessibilityRole(.progressIndicator)
+            setAccessibilitySubrole(nil)
+        case .image:
+            setAccessibilityRole(.image)
+            setAccessibilitySubrole(nil)
         }
     }
 
@@ -2496,15 +2516,42 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
             if case .disclosure = semantics { return true }
             return false
         }
-        if selector == #selector(NSAccessibilityElement.accessibilityValue) {
+        if selector == #selector(NSAccessibilityElement.accessibilityMinValue)
+            || selector == #selector(NSAccessibilityElement.accessibilityMaxValue) {
             switch semantics {
-            case .switchToggle, .radioOption, .disclosure, .tab:
+            case .slider, .progressIndicator:
                 return true
-            case .button, .link:
+            default:
                 return false
             }
         }
+        if selector == #selector(NSAccessibilityElement.accessibilityValue) {
+            switch semantics {
+            case .switchToggle, .radioOption, .disclosure, .tab, .slider, .popUpButton, .progressIndicator:
+                return true
+            case .button, .link, .menuItem, .image:
+                return false
+            }
+        }
+        if selector == #selector(NSAccessibilityElement.isAccessibilitySelected) {
+            if case .menuItem = semantics { return true }
+            return false
+        }
+        if selector == #selector(NSAccessibilityElement.accessibilityPerformPress) {
+            switch semantics {
+            case .image, .progressIndicator:
+                return false
+            default:
+                return true
+            }
+        }
         return super.isAccessibilitySelectorAllowed(selector)
+    }
+
+    override func isAccessibilitySelected() -> Bool {
+        guard bridge?.validateHitRegionElement(self, requireEnabled: false) ?? false else { return false }
+        if case .menuItem(let checked) = semantics { return checked }
+        return false
     }
 
     override func accessibilityValue() -> Any? {
@@ -2514,7 +2561,30 @@ final class HitRegionAccessibilityElement: NSAccessibilityElement {
         case .radioOption(let selected, _): return NSNumber(value: selected ? 1 : 0)
         case .disclosure(let expanded): return NSNumber(value: expanded ? 1 : 0)
         case .tab(let selected, _): return NSNumber(value: selected ? 1 : 0)
-        case .button, .link: return nil
+        case .slider(let value, _, _): return NSNumber(value: value)
+        case .popUpButton(let selectedValue): return selectedValue
+        case .progressIndicator(let value, _, _): return NSNumber(value: value)
+        case .button, .link, .menuItem, .image: return nil
+        }
+    }
+
+    override func accessibilityMinValue() -> Any? {
+        guard bridge?.validateHitRegionElement(self, requireEnabled: false) ?? false else { return nil }
+        switch semantics {
+        case .slider(_, let minVal, _), .progressIndicator(_, let minVal, _):
+            return NSNumber(value: minVal)
+        default:
+            return nil
+        }
+    }
+
+    override func accessibilityMaxValue() -> Any? {
+        guard bridge?.validateHitRegionElement(self, requireEnabled: false) ?? false else { return nil }
+        switch semantics {
+        case .slider(_, _, let maxVal), .progressIndicator(_, _, let maxVal):
+            return NSNumber(value: maxVal)
+        default:
+            return nil
         }
     }
 
@@ -2602,12 +2672,18 @@ final class StaticTextAccessibilityElement: NSAccessibilityElement {
         self.isError = isError
         self.parentElement = parent
         self.isValid = true
-        setAccessibilityRole(.staticText)
         if isError {
+            setAccessibilityRole(.staticText)
             setAccessibilityRoleDescription("error message")
         } else if isHeading {
+            if #available(macOS 26.0, *) {
+                setAccessibilityRole(NSAccessibility.Role(rawValue: "AXHeading"))
+            } else {
+                setAccessibilityRole(.staticText)
+            }
             setAccessibilityRoleDescription("heading")
         } else {
+            setAccessibilityRole(.staticText)
             setAccessibilityRoleDescription(nil)
         }
     }

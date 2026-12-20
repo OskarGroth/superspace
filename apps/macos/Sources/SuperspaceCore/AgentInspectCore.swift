@@ -12,6 +12,11 @@ public extension ControlSemantics {
         case .disclosure: return "disclosure"
         case .tab: return "tab"
         case .link: return "link"
+        case .slider: return "slider"
+        case .popUpButton: return "popUpButton"
+        case .menuItem: return "menuItem"
+        case .progressIndicator: return "progressIndicator"
+        case .image: return "image"
         }
     }
 }
