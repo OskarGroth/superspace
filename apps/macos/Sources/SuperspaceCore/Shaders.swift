@@ -80,6 +80,12 @@ struct UIPassUniforms {
     float2 sceneMaxUV;
 };
 
+struct TextPassUniforms {
+    float2 resolution;
+    float isR8Page;         // 1.0 = .r8Unorm monochrome coverage in .r, 0.0 = .rgba8Unorm color/symbol page
+    float vibrancyMode;     // 0.0 = standard, 1.0 = plusLighter, 2.0 = plusDarker (disables dark-mode gamma)
+};
+
 struct CloudRegion {
     float4 rect;            // x, y, w, h in framebuffer pixels (top-left origin, unclipped)
     float4 params;          // x: cornerRadiusPx, y: opacity, z: 0, w: 0
@@ -3240,12 +3246,13 @@ fragment float4 uiSurfaceFragment(
 vertex TextVertexOut textVertex(
     uint vid [[vertex_id]],
     const device TextVertex *verts [[buffer(0)]],
-    constant float2 &resolution [[buffer(1)]]
+    constant TextPassUniforms &u [[buffer(1)]]
 ) {
     TextVertex v = verts[vid];
+    float2 resolution = max(u.resolution, float2(1.0));
     float2 ndc = float2(
-        (v.pos.x / max(resolution.x, 1.0)) * 2.0 - 1.0,
-        1.0 - (v.pos.y / max(resolution.y, 1.0)) * 2.0
+        (v.pos.x / resolution.x) * 2.0 - 1.0,
+        1.0 - (v.pos.y / resolution.y) * 2.0
     );
     TextVertexOut out;
     out.position = float4(ndc, 0.0, 1.0);
@@ -3258,7 +3265,8 @@ vertex TextVertexOut textVertex(
 
 fragment float4 textFragment(
     TextVertexOut in [[stage_in]],
-    texture2d<float> atlasTex [[texture(0)]]
+    texture2d<float> atlasTex [[texture(0)]],
+    constant TextPassUniforms &u [[buffer(0)]]
 ) {
     if (in.clipRect.z > 0.0 && in.clipRect.w > 0.0) {
         if (in.pixelPos.x < in.clipRect.x || in.pixelPos.x > in.clipRect.x + in.clipRect.z ||
@@ -3267,16 +3275,40 @@ fragment float4 textFragment(
         }
     }
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float4 sampleVal = atlasTex.sample(s, in.uv);
-    // Atlas stores RGBA premultiplied glyphs: monochrome glyphs are white with crisp alpha,
-    // color glyphs (Apple Color Emoji) carry full RGB!
-    float alpha = sampleVal.a * in.color.a;
+    float2 atlasSz = float2(float(max(1u, atlasTex.get_width())), float(max(1u, atlasTex.get_height())));
+    float2 uvDeriv = fwidth(in.uv) * atlasSz;
+    float4 sampleVal;
+    // 4-tap rotated-box minification supersampling only when glyph texels are minified (> 1.25 texels/px)
+    if (max(uvDeriv.x, uvDeriv.y) > 1.25) {
+        float2 d = fwidth(in.uv) * 0.25;
+        sampleVal = 0.25 * (
+            atlasTex.sample(s, in.uv + float2(-d.x, -d.y)) +
+            atlasTex.sample(s, in.uv + float2( d.x, -d.y)) +
+            atlasTex.sample(s, in.uv + float2(-d.x,  d.y)) +
+            atlasTex.sample(s, in.uv + float2( d.x,  d.y))
+        );
+    } else {
+        sampleVal = atlasTex.sample(s, in.uv);
+    }
+
+    // Negative vertex RGB explicitly marks native full-color emoji glyphs on .rgba8Unorm pages.
+    if (u.isR8Page < 0.5 && in.color.r < 0.0) {
+        float alpha = sampleVal.a * in.color.a;
+        if (alpha < 0.004) discard_fragment();
+        float3 rgb = sampleVal.rgb / max(sampleVal.a, 0.0001);
+        return float4(rgb, alpha);
+    }
+
+    float rawAlpha = (u.isR8Page > 0.5) ? sampleVal.r : sampleVal.a;
+    // Adaptive dark-mode optical gamma: restores CoreGraphics stem weight for light-on-dark ink
+    // without bloating dark-on-light ink (and disabled on vibrant plusDarker ink).
+    float lum = dot(in.color.rgb, float3(0.2126, 0.7152, 0.0722));
+    float isDarkerVibrant = step(1.5, u.vibrancyMode);
+    float gamma = mix(mix(1.0, 0.80, smoothstep(0.20, 0.82, lum)), 1.0, isDarkerVibrant);
+    float cov = pow(saturate(rawAlpha), gamma);
+    float alpha = cov * in.color.a;
     if (alpha < 0.004) discard_fragment();
-    float3 rgb = sampleVal.rgb / max(sampleVal.a, 0.0001);
-    // Negative vertex RGB explicitly marks native full-color emoji glyphs (Apple Color Emoji),
-    // preserving neutral/dark shading (e.g. 🔍 handle, 🔭 tripod, 😀 eyes) instead of tinting them.
-    float3 finalRGB = (in.color.r < 0.0) ? rgb : in.color.rgb;
-    return float4(finalRGB, alpha);
+    return float4(in.color.rgb, alpha);
 }
 
 // ============================================================================

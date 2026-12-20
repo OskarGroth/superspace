@@ -4862,7 +4862,7 @@ final class SuperspaceCoreTests: XCTestCase {
             params: .steady(.eureka, headPitch: 0.06, audioLevel: 0.35)
         )
 
-        var resPx = SIMD2<Float>(Float(widthPx), Float(heightPx))
+        let resPx = SIMD2<Float>(Float(widthPx), Float(heightPx))
 
         func encodeUI(instances: [UIInstanceGPU], textVerts: [TextVertexGPU], into target: MTLTexture, readScene: MTLTexture, readBlur: MTLTexture, clear: Bool, cmdBuf: MTLCommandBuffer) {
             let rp = MTLRenderPassDescriptor()
@@ -4883,11 +4883,13 @@ final class SuperspaceCoreTests: XCTestCase {
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
             }
             if !textVerts.isEmpty {
+                var textU = TextPassUniformsGPU(resolution: resPx, isR8Page: atlas.texture.pixelFormat == .r8Unorm ? 1.0 : 0.0)
                 enc.setRenderPipelineState(textPipe)
                 let tbuf = device.makeBuffer(bytes: textVerts, length: MemoryLayout<TextVertexGPU>.stride * textVerts.count, options: .storageModeShared)
                 enc.setVertexBuffer(tbuf, offset: 0, index: 0)
-                enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
                 enc.setFragmentTexture(atlas.texture, index: 0)
+                enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: textVerts.count)
             }
             enc.endEncoding()
@@ -5006,7 +5008,7 @@ final class SuperspaceCoreTests: XCTestCase {
                     XCTFail("Failed to allocate Metal render encoder for motion reel frame")
                     return
                 }
-                var resPx = SIMD2<Float>(Float(mW), Float(mH))
+                let resPx = SIMD2<Float>(Float(mW), Float(mH))
                 if !instances.isEmpty {
                     guard let ibuf = device.makeBuffer(
                         bytes: instances,
@@ -5036,10 +5038,12 @@ final class SuperspaceCoreTests: XCTestCase {
                         enc.endEncoding()
                         return
                     }
+                    var textU = TextPassUniformsGPU(resolution: resPx, isR8Page: atlas.texture.pixelFormat == .r8Unorm ? 1.0 : 0.0)
                     enc.setRenderPipelineState(textPipe)
                     enc.setVertexBuffer(tbuf, offset: 0, index: 0)
-                    enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                    enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
                     enc.setFragmentTexture(atlas.texture, index: 0)
+                    enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
                     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: textVerts.count)
                 }
                 enc.endEncoding()
@@ -5304,7 +5308,7 @@ final class SuperspaceCoreTests: XCTestCase {
                 XCTAssertTrue(ctx.hitRegions.contains(where: { if case .voiceModeToggleMute = $0.action { return true }; return false }))
                 XCTAssertTrue(ctx.hitRegions.contains(where: { if case .exitVoiceMode = $0.action { return true }; return false }))
 
-                var resPx = SIMD2<Float>(Float(widthPx), Float(heightPx))
+                let resPx = SIMD2<Float>(Float(widthPx), Float(heightPx))
                 let clearCol = (light > 0.5)
                     ? MTLClearColorMake(0.955, 0.960, 0.972, 1.0)
                     : MTLClearColorMake(0.032, 0.035, 0.045, 1.0)
@@ -5338,11 +5342,13 @@ final class SuperspaceCoreTests: XCTestCase {
                         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: uiInst.count)
                     }
                     if !textVerts.isEmpty {
+                        var textU = TextPassUniformsGPU(resolution: resPx, isR8Page: atlas.texture.pixelFormat == .r8Unorm ? 1.0 : 0.0)
                         enc.setRenderPipelineState(textPipe)
                         let tbuf = device.makeBuffer(bytes: textVerts, length: MemoryLayout<TextVertexGPU>.stride * textVerts.count, options: .storageModeShared)
                         enc.setVertexBuffer(tbuf, offset: 0, index: 0)
-                        enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                        enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
                         enc.setFragmentTexture(atlas.texture, index: 0)
+                        enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
                         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: textVerts.count)
                     }
                     enc.endEncoding()
