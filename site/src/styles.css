@@ -469,11 +469,20 @@ html[data-theme='light'] .seg-btn.active {
   pointer-events: none;
   z-index: 2;
   opacity: 0;
-  transition: opacity 260ms ease;
+  transition: opacity 240ms ease;
 }
 
-.companion-showcase[data-orb-ready='true'] .orb-canvas {
+.companion-showcase[data-orb-ready='true'] .orb-canvas-2d {
   opacity: 1;
+}
+
+.companion-showcase[data-orb-gl='true'] .orb-canvas-gl {
+  z-index: 3;
+  opacity: 1;
+}
+
+.companion-showcase[data-orb-gl='true'] .orb-canvas-2d {
+  opacity: 0;
 }
 
 .orb-shell {
@@ -1189,6 +1198,19 @@ html[data-theme='light'] .seg-btn.active {
 }
 
 /* ── Responsive ── */
+@media (max-width: 860px), (pointer: coarse) {
+  .nav {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--bg);
+    border-bottom: 1px solid var(--viewport-hairline);
+  }
+
+  .stage-frame {
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+  }
+}
+
 @media (max-width: 860px) {
   .pillars-grid {
     grid-template-columns: 1fr;
