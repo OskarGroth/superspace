@@ -105,6 +105,39 @@ public struct CloudRegionGPU {
     }
 }
 
+/// Configuration for the analytical `erfc` top scroll-edge optical blur pocket (macOS 26/27 NSScrollPocket optics),
+/// composited strictly between open-canvas `.base` content and floating `.sky*` Liquid Glass chrome.
+public struct ScrollEdgePocketConfig: Equatable, Sendable {
+    public var leadingInsetPt: Float
+    public var trailingInsetPt: Float
+    public var topInsetPt: Float
+    public var barHeightPt: Float
+    public var pocketExtentPt: Float
+    public var maskSigmaPt: Float
+    public var intensity: Float
+    public var tintColor: SIMD4<Float>
+
+    public init(
+        leadingInsetPt: Float,
+        trailingInsetPt: Float,
+        topInsetPt: Float = 0.0,
+        barHeightPt: Float = 44.0,
+        pocketExtentPt: Float = 84.0,
+        maskSigmaPt: Float = 18.0,
+        intensity: Float = 1.0,
+        tintColor: SIMD4<Float>
+    ) {
+        self.leadingInsetPt = leadingInsetPt
+        self.trailingInsetPt = trailingInsetPt
+        self.topInsetPt = topInsetPt
+        self.barHeightPt = barHeightPt
+        self.pocketExtentPt = pocketExtentPt
+        self.maskSigmaPt = maskSigmaPt
+        self.intensity = intensity
+        self.tintColor = tintColor
+    }
+}
+
 public struct ImageQuadCommand {
     public let texture: MTLTexture
     public let rectPx: SIMD4<Float>
@@ -387,6 +420,7 @@ public final class RenderContext {
     public var imageQuads: [[ImageQuadCommand]]
     public var glassRectsPx: [CGRect]
     public var cloudRegions: [CloudRegionGPU]
+    public var scrollEdgePocket: ScrollEdgePocketConfig? = nil
     public var hitRegions: [HitRegion]
     public var secondaryTextFields: [RenderedSecondaryTextField]
     public var axStaticTexts: [AXStaticTextDescriptor]
@@ -463,6 +497,7 @@ public final class RenderContext {
         }
         glassRectsPx.removeAll(keepingCapacity: true)
         cloudRegions.removeAll(keepingCapacity: true)
+        scrollEdgePocket = nil
         hitRegions.removeAll(keepingCapacity: true)
         secondaryTextFields.removeAll(keepingCapacity: true)
         axStaticTexts.removeAll(keepingCapacity: true)
@@ -585,7 +620,7 @@ public final class RenderContext {
             fillColor: fill,
             borderColor: border,
             params0: SIMD4<Float>(radius * scale, borderWidth * scale, 1, opacity),
-            params1: SIMD4<Float>(lm, glassStrength, 0, 0)
+            params1: SIMD4<Float>(lm, glassStrength, max(1.0, scale), 0)
         ))
     }
 
@@ -613,7 +648,7 @@ public final class RenderContext {
             fillColor: fill,
             borderColor: .zero,
             params0: SIMD4<Float>(radius * scale, feather * scale, 4, opacity),
-            params1: SIMD4<Float>(light, smokeIntensity, 0, 0)
+            params1: SIMD4<Float>(light, smokeIntensity, max(1.0, scale), 0)
         ))
     }
 
@@ -713,7 +748,8 @@ public final class RenderContext {
         sizePt: CGFloat,
         color: SIMD4<Float>,
         opacity: Float,
-        clipPx: SIMD4<Float> = .zero
+        clipPx: SIMD4<Float> = .zero,
+        vibrancy: GlyphVibrancy = .none
     ) -> Float {
         guard !text.isEmpty, opacity > 0.005 else { return 0 }
         let c = SIMD4<Float>(color.x, color.y, color.z, color.w * opacity)
@@ -727,6 +763,7 @@ public final class RenderContext {
             color: c,
             clipPx: clipPx,
             scale: scale,
+            vibrancy: vibrancy,
             into: &layerText[idx],
             pageRuns: &layerTextPageRuns[idx]
         )
@@ -743,7 +780,8 @@ public final class RenderContext {
         color: SIMD4<Float>,
         opacity: Float = 1.0,
         drawScale: Float = 1.0,
-        clipPx: SIMD4<Float> = .zero
+        clipPx: SIMD4<Float> = .zero,
+        vibrancy: GlyphVibrancy = .none
     ) -> Bool {
         guard opacity > 0.005, drawScale > 0.01,
               let sym = atlas.symbolEntry(name: name, pointSize: pointSize, role: role, scale: scale) else {
@@ -765,10 +803,12 @@ public final class RenderContext {
         layerText[idx].append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(sym.u1, sym.v1), color: c, clipRect: clipPx))
         layerText[idx].append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(sym.u0, sym.v1), color: c, clipRect: clipPx))
 
-        if let lastIdx = layerTextPageRuns[idx].indices.last, layerTextPageRuns[idx][lastIdx].pageIndex == sym.pageIndex {
+        if let lastIdx = layerTextPageRuns[idx].indices.last,
+           layerTextPageRuns[idx][lastIdx].pageIndex == sym.pageIndex,
+           layerTextPageRuns[idx][lastIdx].vibrancy == vibrancy {
             layerTextPageRuns[idx][lastIdx].vertexCount &+= 6
         } else {
-            layerTextPageRuns[idx].append(TextPageRun(pageIndex: sym.pageIndex, vertexCount: 6))
+            layerTextPageRuns[idx].append(TextPageRun(pageIndex: sym.pageIndex, vertexCount: 6, vibrancy: vibrancy))
         }
         return true
     }

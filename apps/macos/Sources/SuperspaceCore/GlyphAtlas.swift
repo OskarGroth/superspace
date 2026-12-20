@@ -14,15 +14,64 @@ public typealias SymbolRasterizer = (
     _ scale: CGFloat
 ) -> CGImage?
 
-/// Run-length encoded atlas page batch parallel to `layerText` vertices so multi-page `.r8Unorm` + `.rgba8Unorm`
-/// text rendering draws each contiguous page run in a single Metal draw call.
+/// Hardware Metal blend vibrancy mode for glyph & symbol runs resting over Liquid Glass.
+/// - `.plusLighter`: Dark Obsidian Liquid Glass vibrancy (`clamp(dst + rgb * cov, 0, 1)`).
+/// - `.plusDarker`: Light Opal Liquid Glass vibrancy (`clamp(dst - rgb * cov, 0, 1)`).
+public enum GlyphVibrancy: UInt8, Equatable, Hashable, Sendable {
+    case none = 0
+    case plusLighter = 1
+    case plusDarker = 2
+
+    public static func glassPrimary(isLightMode: Bool) -> (color: SIMD4<Float>, vibrancy: GlyphVibrancy) {
+        if isLightMode {
+            return (SIMD4<Float>(1.0, 1.0, 1.0, 1.0), .plusDarker)
+        } else {
+            return (SIMD4<Float>(0.95, 0.95, 0.95, 1.0), .plusLighter)
+        }
+    }
+
+    public static func glassSecondary(
+        isLightMode: Bool,
+        contrastFactor: Float = 1.0
+    ) -> (color: SIMD4<Float>, vibrancy: GlyphVibrancy) {
+        let boost = max(1.0, min(1.45, contrastFactor))
+        if isLightMode {
+            let v = min(0.82, 0.42 * boost)
+            return (SIMD4<Float>(v, v, min(0.84, v + 0.02), 1.0), .plusDarker)
+        } else {
+            let v = min(0.76, 0.34 * boost)
+            return (SIMD4<Float>(v, min(0.78, v + 0.01), min(0.80, v + 0.04), 1.0), .plusLighter)
+        }
+    }
+
+    /// Resolves vibrant glass-secondary ink cleanly when theme spring is settled in Dark Obsidian or Light Opal,
+    /// preserving `PaletteContrast` adjustments (`.standard` / `.crisp` / `.high`) and falling back smoothly
+    /// during mid-transition theme morphs.
+    public static func resolvedGlassSecondary(
+        lightMode: Float,
+        contrastFactor: Float = 1.0,
+        fallbackColor: SIMD4<Float>
+    ) -> (color: SIMD4<Float>, vibrancy: GlyphVibrancy) {
+        if lightMode <= 0.05 {
+            return glassSecondary(isLightMode: false, contrastFactor: contrastFactor)
+        } else if lightMode >= 0.95 {
+            return glassSecondary(isLightMode: true, contrastFactor: contrastFactor)
+        }
+        return (fallbackColor, .none)
+    }
+}
+
+/// Run-length encoded atlas page + vibrancy batch parallel to `layerText` vertices so multi-page
+/// `.r8Unorm` + `.rgba8Unorm` text rendering draws each contiguous `(page, vibrancy)` run in one draw call.
 public struct TextPageRun: Equatable, Sendable {
     public var pageIndex: Int
     public var vertexCount: Int
+    public var vibrancy: GlyphVibrancy
 
-    public init(pageIndex: Int, vertexCount: Int) {
+    public init(pageIndex: Int, vertexCount: Int, vibrancy: GlyphVibrancy = .none) {
         self.pageIndex = pageIndex
         self.vertexCount = vertexCount
+        self.vibrancy = vibrancy
     }
 }
 
@@ -1072,11 +1121,17 @@ public final class CoreTextAtlas {
     // MARK: - Shaped `(CTFont, CGGlyph)` Multi-Page Glyph-ID Atlas
 
     @inline(__always)
-    private static func recordPageQuad(_ pageIndex: Int, into pageRuns: inout [TextPageRun]) {
-        if let lastIdx = pageRuns.indices.last, pageRuns[lastIdx].pageIndex == pageIndex {
+    private static func recordPageQuad(
+        _ pageIndex: Int,
+        vibrancy: GlyphVibrancy,
+        into pageRuns: inout [TextPageRun]
+    ) {
+        if let lastIdx = pageRuns.indices.last,
+           pageRuns[lastIdx].pageIndex == pageIndex,
+           pageRuns[lastIdx].vibrancy == vibrancy {
             pageRuns[lastIdx].vertexCount &+= 6
         } else {
-            pageRuns.append(TextPageRun(pageIndex: pageIndex, vertexCount: 6))
+            pageRuns.append(TextPageRun(pageIndex: pageIndex, vertexCount: 6, vibrancy: vibrancy))
         }
     }
 
@@ -1121,6 +1176,7 @@ public final class CoreTextAtlas {
         color: SIMD4<Float>,
         clipPx: SIMD4<Float>,
         scale: Float,
+        vibrancy: GlyphVibrancy = .none,
         into verts: inout [TextVertexGPU],
         pageRuns: inout [TextPageRun]
     ) -> Float {
@@ -1146,6 +1202,7 @@ public final class CoreTextAtlas {
                 color: color,
                 clipPx: clipPx,
                 scale: scaleF,
+                vibrancy: vibrancy,
                 into: &verts,
                 pageRuns: &pageRuns
             )
@@ -1173,6 +1230,7 @@ public final class CoreTextAtlas {
                 color: color,
                 clipPx: clipPx,
                 scale: scaleF,
+                vibrancy: vibrancy,
                 into: &verts,
                 pageRuns: &pageRuns
             )
@@ -1197,6 +1255,7 @@ public final class CoreTextAtlas {
                 scale: scaleF,
                 backingScale: backingScale,
                 scaleTenths: scaleTenths,
+                vibrancy: vibrancy,
                 into: &verts,
                 pageRuns: &pageRuns
             )
@@ -1236,6 +1295,7 @@ public final class CoreTextAtlas {
         color: SIMD4<Float>,
         clipPx: SIMD4<Float>,
         scale: Float,
+        vibrancy: GlyphVibrancy,
         into verts: inout [TextVertexGPU],
         pageRuns: inout [TextPageRun]
     ) {
@@ -1250,6 +1310,7 @@ public final class CoreTextAtlas {
             let x1 = x0 + q.widthPt * scale
             let y1 = y0 + q.heightPt * scale
             let vertColor = q.isColorEmoji ? emojiColor : color
+            let quadVibrancy: GlyphVibrancy = q.isColorEmoji ? .none : vibrancy
 
             verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y0), uv: SIMD2<Float>(q.u0, q.v0), color: vertColor, clipRect: clipPx))
             verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(q.u1, q.v0), color: vertColor, clipRect: clipPx))
@@ -1258,7 +1319,7 @@ public final class CoreTextAtlas {
             verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(q.u1, q.v0), color: vertColor, clipRect: clipPx))
             verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(q.u1, q.v1), color: vertColor, clipRect: clipPx))
             verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(q.u0, q.v1), color: vertColor, clipRect: clipPx))
-            Self.recordPageQuad(Int(q.pageIndex), into: &pageRuns)
+            Self.recordPageQuad(Int(q.pageIndex), vibrancy: quadVibrancy, into: &pageRuns)
         }
     }
 
@@ -1404,6 +1465,7 @@ public final class CoreTextAtlas {
         scale: Float,
         backingScale: CGFloat,
         scaleTenths: Int,
+        vibrancy: GlyphVibrancy,
         into verts: inout [TextVertexGPU],
         pageRuns: inout [TextPageRun]
     ) {
@@ -1500,7 +1562,7 @@ public final class CoreTextAtlas {
                 verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(entry.u1, entry.v0), color: vertColor, clipRect: clipPx))
                 verts.append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(entry.u1, entry.v1), color: vertColor, clipRect: clipPx))
                 verts.append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(entry.u0, entry.v1), color: vertColor, clipRect: clipPx))
-                Self.recordPageQuad(entry.pageIndex, into: &pageRuns)
+                Self.recordPageQuad(entry.pageIndex, vibrancy: entry.isColorEmoji ? .none : vibrancy, into: &pageRuns)
             }
         }
     }

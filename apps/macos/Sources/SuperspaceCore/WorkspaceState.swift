@@ -3150,6 +3150,7 @@ public struct RenderScene {
     public let swiftuiSlotGeo: Pass0SlotGeometry?
     public let glassBandsPx: [CGRect]
     public let cloudRegions: [CloudRegionGPU]
+    public let scrollEdgePocket: ScrollEdgePocketConfig?
     public let fullyCoveredByOpaqueSlot: Bool
     public let webSlotSizePt: CGSize?
     public let terminalGridSize: (cols: Int, rows: Int)?
@@ -3219,6 +3220,7 @@ public struct RenderScene {
         swiftuiSlotGeo: Pass0SlotGeometry? = nil,
         glassBandsPx: [CGRect],
         cloudRegions: [CloudRegionGPU] = [],
+        scrollEdgePocket: ScrollEdgePocketConfig? = nil,
         fullyCoveredByOpaqueSlot: Bool,
         webSlotSizePt: CGSize?,
         terminalGridSize: (cols: Int, rows: Int)?,
@@ -3287,6 +3289,7 @@ public struct RenderScene {
         self.swiftuiSlotGeo = swiftuiSlotGeo
         self.glassBandsPx = glassBandsPx
         self.cloudRegions = cloudRegions
+        self.scrollEdgePocket = scrollEdgePocket
         self.fullyCoveredByOpaqueSlot = fullyCoveredByOpaqueSlot
         self.webSlotSizePt = webSlotSizePt
         self.terminalGridSize = terminalGridSize
