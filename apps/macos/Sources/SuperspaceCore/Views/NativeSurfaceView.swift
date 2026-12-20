@@ -1261,6 +1261,213 @@ public enum NativeSurfaceView {
                 interactive: true
             )
             cursorY += consumed + 12
+        } else if art.content.utf8.count >= LargeDocumentVirtualizer.activationThresholdBytes {
+            // Large Markdown document artifact: zero-copy `LargeDocumentVirtualizer` with
+            // O(N/256) live resize reflow, exact revision-bound invalidation, two-pass MVCP
+            // measurement + draw, and line-virtualized code blocks.
+            let digestKey = "\(art.id):rev\(art.revision):\(art.updatedAt):\(art.content.utf8.count)"
+            let docVirt = state.surfaceDocumentVirtualizer
+            docVirt.loadStringIfNeeded(art.content, key: digestKey, displayName: art.title)
+
+            let docBaseY = cursorY
+            let localPrevScroll = max(0.0, state.artifactScrollY - Double(docBaseY))
+            if let reflowedLocalY = docVirt.ensureLayout(
+                widthPt: contentW,
+                fontScale: 1.0,
+                preserveAnchorScrollY: localPrevScroll > 1.0 ? localPrevScroll : nil
+            ) {
+                let nextScroll = max(0.0, Double(docBaseY) + reflowedLocalY)
+                state.artifactScrollY = nextScroll
+                state.artifactScrollSpring.snap(to: nextScroll)
+                scrollVP.scrollOffset = Float(nextScroll)
+            }
+
+            var localScroll = max(0.0, Double(scrollVP.scrollOffset - docBaseY))
+            // Capture the TRUE viewport top anchor BEFORE measuring overscanned blocks above the fold!
+            let topAnchorIdx = docVirt.locateBlock(atY: Float(localScroll))
+            let visRange = docVirt.visibleBlockRange(
+                scrollY: Float(localScroll),
+                viewportHeight: scrollVP.viewportHeight,
+                overscan: 160
+            )
+
+            struct PreparedDocBlock {
+                let blockIndex: Int
+                let kind: LargeDocumentVirtualizer.BlockKind
+                let text: String
+                let wrappedLines: [String]
+                let lang: String
+                let totalCodeLines: Int
+                let measuredH: Float
+            }
+
+            // Pass 1: Measure visible blocks and patch prefix sums + MVCP scroll BEFORE drawing.
+            var prepared: [PreparedDocBlock] = []
+            prepared.reserveCapacity(visRange.count)
+            for bIdx in visRange {
+                let blk = docVirt.blocks[bIdx]
+                let measuredH: Float
+                let entry: PreparedDocBlock
+
+                switch blk.kind {
+                case .h1, .h2, .h3:
+                    let sz: CGFloat = blk.kind == .h1 ? 16 : (blk.kind == .h2 ? 14.5 : 13.5)
+                    let txt = docVirt.displayText(at: bIdx)
+                    let lines = atlas.wrapLines(text: txt, role: .semibold, sizePt: sz, maxWidthPt: CGFloat(contentW), maxLines: 16)
+                    let lineH = Float(sz + 7)
+                    measuredH = Float(max(1, lines.count)) * lineH + 4
+                    entry = PreparedDocBlock(blockIndex: bIdx, kind: blk.kind, text: txt, wrappedLines: lines, lang: "", totalCodeLines: 0, measuredH: measuredH)
+
+                case .paragraph:
+                    let txt = docVirt.displayText(at: bIdx)
+                    let lines = atlas.wrapLines(text: txt, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(contentW), maxLines: 128)
+                    measuredH = Float(max(1, lines.count)) * 20 + 8
+                    entry = PreparedDocBlock(blockIndex: bIdx, kind: blk.kind, text: txt, wrappedLines: lines, lang: "", totalCodeLines: 0, measuredH: measuredH)
+
+                case .bullet:
+                    let txt = docVirt.displayText(at: bIdx)
+                    let lines = atlas.wrapLines(text: txt, role: .regular, sizePt: 13.5, maxWidthPt: CGFloat(max(40, contentW - 20)), maxLines: 128)
+                    measuredH = Float(max(1, lines.count)) * 20 + 4
+                    entry = PreparedDocBlock(blockIndex: bIdx, kind: blk.kind, text: txt, wrappedLines: lines, lang: "", totalCodeLines: 0, measuredH: measuredH)
+
+                case .quote:
+                    let txt = docVirt.displayText(at: bIdx)
+                    let lines = atlas.wrapLines(text: txt, role: .regular, sizePt: 13.0, maxWidthPt: CGFloat(max(40, contentW - 18)), maxLines: 128)
+                    measuredH = Float(max(1, lines.count)) * 20 + 8
+                    entry = PreparedDocBlock(blockIndex: bIdx, kind: blk.kind, text: txt, wrappedLines: lines, lang: "", totalCodeLines: 0, measuredH: measuredH)
+
+                case .divider:
+                    measuredH = 16
+                    entry = PreparedDocBlock(blockIndex: bIdx, kind: .divider, text: "", wrappedLines: [], lang: "", totalCodeLines: 0, measuredH: measuredH)
+
+                case .codeBlock:
+                    let lang = docVirt.languageName(for: blk)
+                    let totalCodeLines = max(1, Int(blk.lineCount))
+                    let boxH = 24 + Float(totalCodeLines) * 16.5 + 10
+                    measuredH = boxH + 12
+                    entry = PreparedDocBlock(blockIndex: bIdx, kind: .codeBlock, text: "", wrappedLines: [], lang: lang, totalCodeLines: totalCodeLines, measuredH: measuredH)
+                }
+
+                prepared.append(entry)
+                localScroll = docVirt.patchMeasuredHeight(
+                    blockIndex: bIdx,
+                    measuredHeight: measuredH,
+                    currentScrollY: localScroll,
+                    topVisibleBlockIndex: topAnchorIdx
+                )
+            }
+
+            let reconciledScroll = max(0.0, Double(docBaseY) + localScroll)
+            if abs(reconciledScroll - state.artifactScrollY) > 0.25 {
+                state.artifactScrollY = reconciledScroll
+                state.artifactScrollSpring.snap(to: reconciledScroll)
+                scrollVP.scrollOffset = Float(reconciledScroll)
+            }
+
+            // Pass 2: Draw using exact post-patch coordinates (and line-virtualized code blocks!).
+            for item in prepared {
+                let bIdx = item.blockIndex
+                let blockContentY = docBaseY + docVirt.blockTopY(at: bIdx)
+                guard scrollVP.isVisible(y: blockContentY, height: item.measuredH) else { continue }
+                let startY = drawY(blockContentY)
+
+                switch item.kind {
+                case .h1, .h2, .h3:
+                    let sz: CGFloat = item.kind == .h1 ? 16 : (item.kind == .h2 ? 14.5 : 13.5)
+                    let lineH = Float(sz + 7)
+                    var ly = startY
+                    for ln in item.wrappedLines {
+                        ctx.drawLine(ln, x: leftX, y: ly, role: .semibold, sizePt: sz, color: pal.textPrimary, opacity: alpha, clipPx: artClip)
+                        ly += lineH
+                    }
+                    let clipped = CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(contentW), height: CGFloat(item.measuredH)).intersection(rectPt)
+                    if !clipped.isNull {
+                        ctx.addAXStaticText(id: "surface-md-\(art.id)-\(bIdx)", region: .slot, text: item.text, rectPt: clipped, isHeading: true)
+                    }
+
+                case .paragraph:
+                    var ly = startY
+                    for ln in item.wrappedLines {
+                        ctx.drawLine(ln, x: leftX, y: ly, role: .regular, sizePt: 13.5, color: pal.textPrimary, opacity: alpha * 0.93, clipPx: artClip)
+                        ly += 20
+                    }
+                    let clipped = CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(contentW), height: CGFloat(item.measuredH)).intersection(rectPt)
+                    if !clipped.isNull {
+                        ctx.addAXStaticText(id: "surface-md-\(art.id)-\(bIdx)", region: .slot, text: item.text, rectPt: clipped)
+                    }
+
+                case .bullet:
+                    var ly = startY
+                    ctx.drawLine("•", x: leftX + 2, y: ly, role: .semibold, sizePt: 13.5, color: pal.accentBlue, opacity: alpha, clipPx: artClip)
+                    for ln in item.wrappedLines {
+                        ctx.drawLine(ln, x: leftX + 18, y: ly, role: .regular, sizePt: 13.5, color: pal.textPrimary, opacity: alpha * 0.93, clipPx: artClip)
+                        ly += 20
+                    }
+                    let clipped = CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(contentW), height: CGFloat(item.measuredH)).intersection(rectPt)
+                    if !clipped.isNull {
+                        ctx.addAXStaticText(id: "surface-md-\(art.id)-\(bIdx)", region: .slot, text: "• \(item.text)", rectPt: clipped)
+                    }
+
+                case .quote:
+                    ctx.addSolidRect(x: leftX + 2, y: startY + 2, w: 2.0, h: max(12, item.measuredH - 10), radius: 1.0, fill: pal.textMuted, opacity: alpha * 0.45, clipPx: artClip)
+                    var ly = startY
+                    for ln in item.wrappedLines {
+                        ctx.drawLine(ln, x: leftX + 14, y: ly, role: .regular, sizePt: 13.0, color: pal.textSecondary, opacity: alpha * 0.92, clipPx: artClip)
+                        ly += 20
+                    }
+                    let clipped = CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(contentW), height: CGFloat(item.measuredH)).intersection(rectPt)
+                    if !clipped.isNull {
+                        ctx.addAXStaticText(id: "surface-md-\(art.id)-\(bIdx)", region: .slot, text: item.text, rectPt: clipped)
+                    }
+
+                case .divider:
+                    ctx.addSolidRect(x: leftX, y: startY + 7.5, w: contentW, h: 0.75, radius: 0, fill: pal.hairlineColor, opacity: alpha, clipPx: artClip)
+
+                case .codeBlock:
+                    let boxH = item.measuredH - 12
+                    let codeBg = mixColor(SIMD4<Float>(0.02, 0.03, 0.06, 0.54), SIMD4<Float>(0.07, 0.10, 0.18, 0.055), pal.light)
+                    ctx.addSolidRect(x: leftX, y: startY, w: contentW, h: boxH, radius: 10, fill: codeBg, border: .zero, borderWidth: 0, opacity: alpha, clipPx: artClip)
+                    ctx.drawLine(Self.formatCodeLanguageLabel(item.lang), x: leftX + 12, y: startY + 6, role: .monoMedium, sizePt: 9.5, color: pal.textMuted, opacity: alpha * 0.85, clipPx: artClip)
+
+                    // Virtualize code lines so even a 100,000-line fenced code block decodes & highlights ONLY visible lines!
+                    let codeContentStartY = blockContentY + 23
+                    let visTopInCode = max(0, scrollVP.scrollOffset - codeContentStartY)
+                    let visBotInCode = max(visTopInCode + 16.5, (scrollVP.scrollOffset + scrollVP.viewportHeight) - codeContentStartY)
+                    let firstLine = max(0, min(item.totalCodeLines - 1, Int(floor(visTopInCode / 16.5))))
+                    let lastLineExclusive = max(firstLine + 1, min(item.totalCodeLines, Int(ceil(visBotInCode / 16.5)) + 1))
+                    let visibleCodeLines = docVirt.decodedCodeLines(at: bIdx, lineRange: firstLine..<lastLineExclusive)
+                    var ly = startY + 23 + Float(firstLine) * 16.5
+                    for ln in visibleCodeLines {
+                        let trunc = atlas.truncateSingleLine(text: ln, role: .mono, sizePt: 11.5, maxWidthPt: CGFloat(max(40, contentW - 24)))
+                        ctx.drawSyntaxHighlightedLine(trunc, fileExtension: item.lang, x: leftX + 12, y: ly, sizePt: 11.5, opacity: alpha * 0.94, clipPx: artClip)
+                        ly += 16.5
+                    }
+                    let clipped = CGRect(x: CGFloat(leftX), y: CGFloat(startY), width: CGFloat(contentW), height: CGFloat(boxH)).intersection(rectPt)
+                    if !clipped.isNull {
+                        ctx.addAXStaticText(id: "surface-md-\(art.id)-\(bIdx)", region: .slot, text: visibleCodeLines.joined(separator: "\n"), rectPt: clipped)
+                    }
+                }
+            }
+
+            cursorY = docBaseY + docVirt.totalContentHeight
+
+            // Calm borderless monochrome Document & Plan Review Bar (`Proceed` / `Request changes`)
+            if Self.isDocumentReviewable(art) {
+                cursorY += 8
+                let reviewConsumed = Self.renderDocumentReviewBar(
+                    ctx: ctx,
+                    state: state,
+                    artifact: art,
+                    x: leftX,
+                    y: drawY(cursorY),
+                    width: contentW,
+                    alpha: alpha,
+                    clipPx: artClip,
+                    hitClipRect: rectPt,
+                    interactive: true
+                )
+                cursorY += reviewConsumed
+            }
         } else {
             // Markdown `document` artifact (or fallback when decision JSON is absent)
             let mdBlocks = MarkdownParser.parse(art.content.isEmpty ? "Empty artifact." : art.content)
@@ -1364,7 +1571,13 @@ public enum NativeSurfaceView {
         ctx.addCloudRegion(x: leftX - 10, y: ay + topOffset - 4, w: contentW + 20, h: visibleSurfaceH, radius: 28, opacity: cloudOpacity)
 
         scrollVP.contentHeight = cursorY + 84
-        if scrollVP.maxOffset > 2 {
+        let isLargeMarkdownDocument = (
+            art.surfacePayload == nil
+            && !(art.kind == "decision" && DecisionPayloadModel.parse(from: art.content) != nil)
+            && art.content.utf8.count >= LargeDocumentVirtualizer.activationThresholdBytes
+        )
+        let effectiveMaxScroll: Float = (isLargeMarkdownDocument ? state.surfaceDocumentVirtualizer.dragFrozenMaxOffset : nil) ?? scrollVP.maxOffset
+        if effectiveMaxScroll > 2 {
             let sbAlpha = state.scrollbarAlpha(lastActivityTime: state.surfaceScrollActivityTime) * alpha
             UIPrimitives.drawOverlayScrollbar(
                 ctx: ctx,
@@ -1372,12 +1585,12 @@ public enum NativeSurfaceView {
                 viewportY: ay + topOffset,
                 viewportW: aw,
                 viewportH: max(60, ah - topOffset),
-                maxScroll: scrollVP.maxOffset,
-                scrollFraction: scrollVP.scrollOffset / max(1, scrollVP.maxOffset),
+                maxScroll: effectiveMaxScroll,
+                scrollFraction: max(0, min(1, scrollVP.scrollOffset / max(1, effectiveMaxScroll))),
                 activityAlpha: sbAlpha,
                 clipPx: artClip
             )
         }
-        return Double(scrollVP.maxOffset)
+        return Double(effectiveMaxScroll)
     }
 }
