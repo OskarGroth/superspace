@@ -164,6 +164,18 @@ public enum VirtualBlockKind: Equatable, Sendable {
         activeTools: [LiveActiveToolModel],
         toolOutputLines: [String]
     )
+
+    /// Returns true for stable reading content (prose, headings, code, tables, user turns, notices, images)
+    /// that should be preferred as a viewport scroll anchor over collapsible/volatile tool and activity cards
+    /// (ZeroKit Lab3 streaming-transcript zero-drift invariant).
+    public var isPreferredScrollAnchor: Bool {
+        switch self {
+        case .paragraph, .heading, .bullet, .taskItem, .blockquote, .codeBlock, .table, .user, .notice, .image:
+            return true
+        case .activityGroup, .tool, .childWorker, .turnFooter, .horizontalRule, .liveStatus:
+            return false
+        }
+    }
 }
 
 /// A pre-measured, prefix-summed chat block positioned in content-space Y coordinates.
@@ -929,6 +941,12 @@ public final class ChatVirtualizer {
 
     // MARK: - Public Metrics & Backwards-Compatible Accessors
 
+    /// Currently locked scroll-viewport anchor entry ID when scrolled up (nil when pinned to bottom).
+    public var currentAnchorEntryId: String? { savedAnchor?.entryId }
+
+    /// Currently locked scroll-viewport anchor block ID when scrolled up (nil when pinned to bottom).
+    public var currentAnchorBlockId: String? { savedAnchor?.blockId }
+
     public var totalContentHeight: Float {
         max(Self.topPaddingPt, Self.topPaddingPt + settledTotalHeight + liveTailHeight)
     }
@@ -1597,11 +1615,12 @@ public final class ChatVirtualizer {
             lastResolvedViewportHeight = -1
             lastResolvedScrollY = -1
             layoutEpoch &+= 1
-        } else if (widthChanged || (overflowOrExpandChanged && lastResolvedScrollY > 2.0)) && savedAnchor != nil {
+        } else if (widthChanged || ((overflowOrExpandChanged || !entriesUnchanged) && lastResolvedScrollY > 2.0)) && savedAnchor != nil {
             pendingResizeAnchorRestore = true
-            // Use exact pixel offset within block for same-width overflow/tool toggles so expanding
-            // a prompt/drawer keeps the reader's top visible lines locked instead of jumping down!
-            pendingAnchorUsesPixelOffset = !widthChanged && overflowOrExpandChanged
+            // Use exact pixel offset within block for same-width tool/activity toggles, streaming
+            // entry appends, tool-output growth, and history pagination so the reader's visible
+            // prose stays locked with 0.0 pt drift.
+            pendingAnchorUsesPixelOffset = !widthChanged
             if widthChanged || overflowOrExpandChanged {
                 layoutEpoch &+= 1
             }
@@ -1951,16 +1970,28 @@ public final class ChatVirtualizer {
             return max(0, min(maxScroll, desired))
         }
 
-        // Path A: Width, viewport height, or overflow state changed while scrolled up -> restore locked reading anchor
+        // Path A: Width, viewport height, or overflow/entries changed while scrolled up -> restore locked reading anchor,
+        // preserving any concurrent user scroll displacement that arrived on the same frame!
         if (pendingResizeAnchorRestore || heightChanged),
            !isPinnedToBottom,
            let anchor = savedAnchor,
            anchor.sessionId == lastSessionId,
            let anchorEntryIdx = entryIndexById[anchor.entryId] {
             let usePixelOffset = pendingAnchorUsesPixelOffset && !heightChanged
+            let userScrollDelta: Float = (lastResolvedScrollY >= 0 && !heightChanged)
+                ? (scrollYFromBottom - lastResolvedScrollY)
+                : 0
             pendingResizeAnchorRestore = false
             pendingAnchorUsesPixelOffset = false
-            var effectiveScrollY = computeScrollY(for: anchor, entryIdx: anchorEntryIdx, usePixelOffset: usePixelOffset) ?? scrollYFromBottom
+
+            func applyUserDelta(_ baseScroll: Float) -> Float {
+                let maxScroll = max(0, totalContentHeight - viewportHeight + 16)
+                return max(0, min(maxScroll, baseScroll + userScrollDelta))
+            }
+
+            var effectiveScrollY = applyUserDelta(
+                computeScrollY(for: anchor, entryIdx: anchorEntryIdx, usePixelOffset: usePixelOffset) ?? scrollYFromBottom
+            )
 
             for _ in 0..<6 {
                 let curTotalH = totalContentHeight
@@ -1971,7 +2002,7 @@ public final class ChatVirtualizer {
 
                 let didMaterialize = materializeEntriesInRange(minBottom: minBottom, maxTop: maxTop)
                 if let updatedScroll = computeScrollY(for: anchor, entryIdx: anchorEntryIdx, usePixelOffset: usePixelOffset) {
-                    effectiveScrollY = updatedScroll
+                    effectiveScrollY = applyUserDelta(updatedScroll)
                 }
                 if !didMaterialize {
                     break
@@ -1984,6 +2015,48 @@ public final class ChatVirtualizer {
             let minBottom = viewportTopContentY - overscan
             let maxTop = viewportBottomContentY + overscan
             let visible = collectStampedBlocksInRange(minBottom: minBottom, maxTop: maxTop)
+
+            // If the user scrolled concurrently with a streaming/tool update, immediately recapture
+            // the reading anchor at their new scroll position so subsequent updates lock onto it!
+            if effectiveScrollY <= 2.0 {
+                savedAnchor = nil
+            } else if abs(userScrollDelta) > 0.25 {
+                let probeOffset: Float = 12.0
+                let probeY = viewportTopContentY + probeOffset
+                let isNonLive: (MeasuredBlock) -> Bool = { blk in
+                    blk.entryId != "live-partial" && blk.entryId != "live-status"
+                }
+                let targetBlock = visible.first(where: {
+                    isNonLive($0)
+                        && $0.kind.isPreferredScrollAnchor
+                        && ($0.yOffset + $0.height) >= probeY
+                        && $0.yOffset <= viewportBottomContentY
+                })
+                    ?? visible.first(where: { isNonLive($0) && ($0.yOffset + $0.height) >= probeY })
+                    ?? visible.first(where: isNonLive)
+                if let blk = targetBlock {
+                    let frac: Float
+                    let pixelOffset: Float
+                    let offsetFromTop: Float
+                    if blk.yOffset > probeY {
+                        frac = 0
+                        pixelOffset = 0
+                        offsetFromTop = blk.yOffset - viewportTopContentY
+                    } else {
+                        pixelOffset = max(0, min(blk.height, probeY - blk.yOffset))
+                        frac = max(0, min(1, pixelOffset / max(1, blk.height)))
+                        offsetFromTop = probeOffset
+                    }
+                    savedAnchor = ViewportAnchor(
+                        sessionId: lastSessionId,
+                        entryId: blk.entryId,
+                        blockId: blk.id,
+                        fractionInBlock: frac,
+                        pixelOffsetInBlock: pixelOffset,
+                        offsetFromViewportTop: offsetFromTop
+                    )
+                }
+            }
 
             lastResolvedScrollY = effectiveScrollY
             return ResolvedVisibleLayout(
@@ -2049,8 +2122,20 @@ public final class ChatVirtualizer {
         } else if savedAnchor == nil || savedAnchor?.sessionId != lastSessionId || userScrolled {
             let probeOffset: Float = 12.0
             let probeY = viewportTopContentY + probeOffset
-            let targetBlock = visible.first(where: { $0.entryId != "live-partial" && $0.entryId != "live-status" && ($0.yOffset + $0.height) >= probeY })
-                ?? visible.first(where: { $0.entryId != "live-partial" && $0.entryId != "live-status" })
+            let isNonLive: (MeasuredBlock) -> Bool = { blk in
+                blk.entryId != "live-partial" && blk.entryId != "live-status"
+            }
+            // ZeroKit Lab3 zero-drift anchor priority: prefer a visible stable content block
+            // (prose, heading, code, table, user turn) over collapsible `.activityGroup`/`.tool`
+            // cards at the fold so expanding/collapsing tools above or at the fold causes 0.0 pt drift.
+            let targetBlock = visible.first(where: {
+                isNonLive($0)
+                    && $0.kind.isPreferredScrollAnchor
+                    && ($0.yOffset + $0.height) >= probeY
+                    && $0.yOffset <= viewportBottomContentY
+            })
+                ?? visible.first(where: { isNonLive($0) && ($0.yOffset + $0.height) >= probeY })
+                ?? visible.first(where: isNonLive)
             if let blk = targetBlock {
                 let frac: Float
                 let pixelOffset: Float

@@ -219,6 +219,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var isMovingOverlayAcrossDisplays: Bool = false
     private var ambientMagneticSnapTracker = AmbientMagneticSnapTracker()
     private var trackpadSwipeBackRecognizer = TrackpadSwipeBackRecognizer()
+    private var scrollAxisLock = ScrollAxisLockTracker()
     private var forceTouchLatch = ForceTouchStageLatch()
     private var forceTouchTargetWorkId: String? = nil
     private var forceTouchPressedWorkRowHadDetailBefore: Bool = false
@@ -6805,6 +6806,18 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
         }
 
+        // Dominant-axis trackpad scroll lock (ZeroKit Phase 2): suppresses orthogonal vertical
+        // jitter during horizontal swipes across 1D pure-Metal scroll panes while preserving
+        // native 2D panning inside embedded `.web` and `.swiftui` slots.
+        let axisFiltered = scrollAxisLock.filter(
+            deltaX: Double(event.scrollingDeltaX),
+            deltaY: Double(event.scrollingDeltaY),
+            hasPreciseDeltas: isPrecise,
+            phase: scrollGesturePhase,
+            isMomentum: !event.momentumPhase.isEmpty
+        )
+        let lockedDeltaY = axisFiltered.deltaY
+
         // Route scroll wheel to the exact hovered companion slot
         if let hit = slotKindAndRect(at: pt) {
             switch hit.kind {
@@ -6823,31 +6836,36 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
 
             case .flow:
-                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                guard abs(lockedDeltaY) > 0.001 else { return }
+                let delta = -lockedDeltaY * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.flowScrollSpring, currentValue: &state.flowScrollY, maxScroll: state.flowMaxScrollY)
                 state.flowScrollActivityTime = state.elapsedTime
                 return
 
             case .diffs:
-                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                guard abs(lockedDeltaY) > 0.001 else { return }
+                let delta = -lockedDeltaY * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.diffScrollSpring, currentValue: &state.diffScrollY, maxScroll: state.diffMaxScrollY)
                 state.diffScrollActivityTime = state.elapsedTime
                 return
 
             case .fileViewer:
-                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                guard abs(lockedDeltaY) > 0.001 else { return }
+                let delta = -lockedDeltaY * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.fileViewerScrollSpring, currentValue: &state.fileViewerScrollY, maxScroll: state.fileViewerMaxScrollY)
                 state.fileViewerScrollActivityTime = state.elapsedTime
                 return
 
             case .surface:
-                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                guard abs(lockedDeltaY) > 0.001 else { return }
+                let delta = -lockedDeltaY * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.artifactScrollSpring, currentValue: &state.artifactScrollY, maxScroll: state.artifactMaxScrollY)
                 state.surfaceScrollActivityTime = state.elapsedTime
                 return
 
             case .terminal:
-                let linesDelta = Int((event.scrollingDeltaY * (isPrecise ? 0.25 : 2.0)).rounded())
+                guard abs(lockedDeltaY) > 0.001 else { return }
+                let linesDelta = Int((lockedDeltaY * (isPrecise ? 0.25 : 2.0)).rounded())
                 if linesDelta != 0 {
                     let maxScroll = terminalPTY.snapshot().scrollbackCount
                     state.terminalScrollLines = max(0, min(maxScroll, state.terminalScrollLines + linesDelta))
@@ -6858,13 +6876,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 return
 
             case .settings:
-                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                guard abs(lockedDeltaY) > 0.001 else { return }
+                let delta = -lockedDeltaY * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.settingsScrollSpring, currentValue: &state.settingsScrollY, maxScroll: state.settingsMaxScrollY)
                 state.settingsScrollActivityTime = state.elapsedTime
                 return
 
             case .orchestration:
-                let delta = -Double(event.scrollingDeltaY) * scrollScale
+                guard abs(lockedDeltaY) > 0.001 else { return }
+                let delta = -lockedDeltaY * scrollScale
                 applyScrollDelta(delta, precise: isPrecise, spring: &state.orchestrationScrollSpring, currentValue: &state.orchestrationScrollY, maxScroll: state.orchestrationMaxScrollY)
                 return
 
@@ -6881,7 +6901,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         dy: CGFloat(Double(event.scrollingDeltaY) * scrollScale)
                     )
                 } else {
-                    let delta = -Double(event.scrollingDeltaY) * scrollScale
+                    guard abs(lockedDeltaY) > 0.001 else { return }
+                    let delta = -lockedDeltaY * scrollScale
                     state.swiftuiScrollY = max(0, min(state.swiftuiMaxScrollY, state.swiftuiScrollY + delta))
                     state.markDirty()
                 }
@@ -6898,7 +6919,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                         deltaY: CGFloat(Double(event.scrollingDeltaY) * scrollScale)
                     )
                 } else {
-                    let delta = -Float(event.scrollingDeltaY) * Float(scrollScale)
+                    guard abs(lockedDeltaY) > 0.001 else { return }
+                    let delta = -Float(lockedDeltaY) * Float(scrollScale)
                     state.appWindowScrollY = max(0, min(state.appWindowMaxScrollY, state.appWindowScrollY + delta))
                     state.markDirty()
                 }
@@ -6911,10 +6933,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             controller.handle(action: .dismissOrbQuickMenu)
             return
         }
+        guard abs(lockedDeltaY) > 0.001 else { return }
         if state.expansionSpring.position < 0.5,
            let scene = renderer.lastScene,
            pt.x >= 0 && pt.x < CGFloat(scene.sidebarWidthPt) {
-            let delta = -Double(event.scrollingDeltaY) * scrollScale
+            let delta = -lockedDeltaY * scrollScale
             applyScrollDelta(delta, precise: isPrecise, spring: &state.sidebarScrollSpring, currentValue: &state.sidebarScrollY, maxScroll: state.sidebarMaxScrollY)
             state.sidebarScrollActivityTime = state.elapsedTime
             return
@@ -6922,10 +6945,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Direct 1:1 trackpad scroll (or crisp critically-damped wheel scroll) + lazy `/api/sessions/:id/earlier` pagination
         if state.expansionSpring.position < 0.5 {
-            if state.scrollReviewForwardChecklist(deltaY: -Float(event.scrollingDeltaY) * Float(scrollScale), at: pt) {
+            if state.scrollReviewForwardChecklist(deltaY: -Float(lockedDeltaY) * Float(scrollScale), at: pt) {
                 return
             }
-            let delta = Double(event.scrollingDeltaY) * scrollScale
+            let delta = lockedDeltaY * scrollScale
             applyScrollDelta(delta, precise: isPrecise, spring: &state.scrollSpring, currentValue: &state.threadScrollY, maxScroll: state.threadMaxScrollY)
             state.chatScrollActivityTime = state.elapsedTime
             if state.threadMaxScrollY > 0 &&

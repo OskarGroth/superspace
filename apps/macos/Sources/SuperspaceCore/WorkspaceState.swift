@@ -5001,6 +5001,8 @@ public final class WorkspaceState: @unchecked Sendable {
     public var threadMaxScrollY: Double = 0
     public var artifactScrollY: Double = 0
     public var artifactMaxScrollY: Double = 0
+    /// Zero-copy, 256-block chunked virtualizer used by `NativeSurfaceView` for large Markdown artifacts.
+    public let surfaceDocumentVirtualizer = LargeDocumentVirtualizer()
     public var settingsScrollY: Double = 0
     public var settingsMaxScrollY: Double = 0
     public var sidebarScrollY: Double = 0

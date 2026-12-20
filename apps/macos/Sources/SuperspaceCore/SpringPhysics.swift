@@ -1,4 +1,6 @@
 import Foundation
+import CoreGraphics
+import simd
 
 /// Interruptible 120Hz velocity-preserving damped harmonic spring (`F = -k(x - target) - c*v`).
 ///
@@ -122,5 +124,172 @@ public struct Spring1D {
             position = target
             velocity = 0
         }
+    }
+}
+
+// MARK: - Dominant-Axis Trackpad Scroll Lock (ZeroKit Phase 2)
+
+/// Dominant-axis lock for trackpad scroll gestures so diagonal swipes never jitter an orthogonal axis.
+public enum ScrollAxisLock: Equatable, Sendable {
+    case undecided
+    case vertical
+    case horizontal(zoneID: String)
+}
+
+/// Stateful, AppKit-free gesture axis-lock filter for trackpad scroll streams.
+///
+/// Behavior:
+/// - Resets to `.undecided` on `.began`, `.cancelled`, or non-momentum discrete mouse-wheel events.
+/// - Preserves the committed axis across `.ended` into macOS momentum (`isMomentum == true`).
+/// - Once accumulated displacement crosses `thresholdPt` (default `4 pt`), locks to `.horizontal`
+///   if `accumX >= accumY * dominanceRatio` (default `1.25`), or `.vertical` otherwise.
+/// - Suppresses orthogonal jitter once locked (`vertical` zeroes `deltaX`, `horizontal` zeroes `deltaY`).
+public struct ScrollAxisLockTracker: Equatable, Sendable {
+    public private(set) var lock: ScrollAxisLock = .undecided
+    private var accumX: Double = 0
+    private var accumY: Double = 0
+    public let thresholdPt: Double
+    public let dominanceRatio: Double
+
+    public init(thresholdPt: Double = 4.0, dominanceRatio: Double = 1.25) {
+        self.thresholdPt = max(0.5, thresholdPt)
+        self.dominanceRatio = max(1.0, dominanceRatio)
+    }
+
+    public mutating func reset() {
+        lock = .undecided
+        accumX = 0
+        accumY = 0
+    }
+
+    public mutating func filter(
+        deltaX: Double,
+        deltaY: Double,
+        hasPreciseDeltas: Bool,
+        phase: TrackpadScrollGesturePhase,
+        isMomentum: Bool,
+        horizontalZoneID: String = "workspace"
+    ) -> (deltaX: Double, deltaY: Double, lock: ScrollAxisLock) {
+        // Discrete mouse wheels do not carry a multi-event touch gesture — pass straight through.
+        if !hasPreciseDeltas {
+            reset()
+            return (deltaX, deltaY, .undecided)
+        }
+
+        if phase == .began {
+            reset()
+        } else if phase == .cancelled {
+            reset()
+            return (0, 0, .undecided)
+        } else if phase == .none && !isMomentum {
+            // Standalone non-momentum synthetic or scroll-wheel event: evaluate statelessly.
+            reset()
+        }
+
+        if lock == .undecided {
+            accumX += abs(deltaX)
+            accumY += abs(deltaY)
+            if max(accumX, accumY) >= thresholdPt {
+                if accumX >= accumY * dominanceRatio {
+                    lock = .horizontal(zoneID: horizontalZoneID)
+                } else if accumY >= accumX * dominanceRatio || (accumX + accumY) >= thresholdPt * 2.5 {
+                    // Require genuine horizontal dominance (>= dominanceRatio) before locking horizontal;
+                    // ambiguous diagonal gestures (e.g. 5.1, 5.0) bias vertical so 1D vertical panes never stall.
+                    lock = .vertical
+                }
+            }
+        }
+
+        switch lock {
+        case .vertical:
+            return (0, deltaY, .vertical)
+        case .horizontal(let zoneID):
+            return (deltaX, 0, .horizontal(zoneID: zoneID))
+        case .undecided:
+            // Before crossing the 4pt lock threshold, suppress minor cross-axis wobble if one axis leads.
+            if abs(deltaX) > abs(deltaY) * dominanceRatio {
+                return (deltaX, 0, .undecided)
+            }
+            return (0, deltaY, .undecided)
+        }
+    }
+}
+
+// MARK: - Spring-Damped Hover & Subtle Tilt Bank with 0 Hz Idle Pruning (ZeroKit Phase 2)
+
+/// Per-element damped spring hover & subtle 2D pointer-tilt bank that automatically prunes
+/// settled entries once they return to `0`, guaranteeing zero wasted CPU/GPU frames at idle (0 Hz).
+public final class HoverAnimator {
+    public struct ElementState {
+        public var hover = Spring1D.apple(response: 0.16, dampingFraction: 0.88, initial: 0)
+        public var tiltX = Spring1D.apple(response: 0.24, dampingFraction: 0.90, initial: 0)
+        public var tiltY = Spring1D.apple(response: 0.24, dampingFraction: 0.90, initial: 0)
+
+        public init() {}
+    }
+
+    private var states: [String: ElementState] = [:]
+
+    public init() {}
+
+    /// Number of currently tracked non-idle hover entries (returns `0` once all springs settle at rest).
+    public var activeCount: Int { states.count }
+
+    /// Updates targets for the currently hovered element (`hoveredID`) and returns all others to rest.
+    public func update(hoveredID: String?, pointerPt: CGPoint?, rectsByID: [String: CGRect]) {
+        for key in states.keys where key != hoveredID {
+            states[key]?.hover.animate(to: 0)
+            states[key]?.tiltX.animate(to: 0)
+            states[key]?.tiltY.animate(to: 0)
+        }
+        if let id = hoveredID, let rect = rectsByID[id], rect.width > 1, rect.height > 1 {
+            var st = states[id] ?? ElementState()
+            st.hover.animate(to: 1)
+            if let pt = pointerPt {
+                let nx = max(-1.0, min(1.0, Double((pt.x - rect.midX) / (rect.width * 0.5))))
+                let ny = max(-1.0, min(1.0, Double((pt.y - rect.midY) / (rect.height * 0.5))))
+                st.tiltX.animate(to: nx)
+                st.tiltY.animate(to: ny)
+            }
+            states[id] = st
+        }
+    }
+
+    /// Advances all active springs by `dt` seconds, pruning settled rest-state entries for 0 Hz silence.
+    /// Returns `true` if any spring is still animating and another frame is needed.
+    @discardableResult
+    public func step(dt: Double) -> Bool {
+        guard !states.isEmpty else { return false }
+        var anyActive = false
+        var deadKeys: [String] = []
+        for (key, var st) in states {
+            st.hover.step(dt: dt)
+            st.tiltX.step(dt: dt)
+            st.tiltY.step(dt: dt)
+            states[key] = st
+            let settled = st.hover.isSettled && st.tiltX.isSettled && st.tiltY.isSettled
+            if !settled {
+                anyActive = true
+            } else if st.hover.position < 0.001 {
+                deadKeys.append(key)
+            }
+        }
+        for k in deadKeys {
+            states.removeValue(forKey: k)
+        }
+        return anyActive
+    }
+
+    public func hoverAmount(for id: String) -> Float {
+        Float(states[id]?.hover.position ?? 0)
+    }
+
+    public func tiltNorm(for id: String) -> SIMD2<Float> {
+        guard let st = states[id] else { return .zero }
+        return SIMD2<Float>(Float(st.tiltX.position), Float(st.tiltY.position))
+    }
+
+    public func reset() {
+        states.removeAll(keepingCapacity: false)
     }
 }
