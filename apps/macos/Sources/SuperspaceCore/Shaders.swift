@@ -69,6 +69,15 @@ struct BlurUniforms {
     float2 texelSize;
     float offset;
     float pad;
+    float2 maxUV;
+};
+
+struct UIPassUniforms {
+    float2 resolution;
+    float2 blurUVScale;
+    float2 sceneUVScale;
+    float2 blurMaxUV;
+    float2 sceneMaxUV;
 };
 
 struct CloudRegion {
@@ -1330,13 +1339,14 @@ fragment float4 kawaseDownFragment(
     constant BlurUniforms &u [[buffer(0)]]
 ) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float2 uv = in.uv;
+    float2 maxUV = max(u.maxUV, float2(0.001));
+    float2 uv = clamp(in.uv, float2(0.0), maxUV);
     float2 hp = u.texelSize * u.offset;
     float4 sum = srcTex.sample(s, uv) * 4.0;
-    sum += srcTex.sample(s, uv - hp);
-    sum += srcTex.sample(s, uv + hp);
-    sum += srcTex.sample(s, uv + float2(hp.x, -hp.y));
-    sum += srcTex.sample(s, uv - float2(hp.x, -hp.y));
+    sum += srcTex.sample(s, clamp(uv - hp, float2(0.0), maxUV));
+    sum += srcTex.sample(s, clamp(uv + hp, float2(0.0), maxUV));
+    sum += srcTex.sample(s, clamp(uv + float2(hp.x, -hp.y), float2(0.0), maxUV));
+    sum += srcTex.sample(s, clamp(uv - float2(hp.x, -hp.y), float2(0.0), maxUV));
     return sum * 0.125;
 }
 
@@ -1346,17 +1356,18 @@ fragment float4 kawaseUpFragment(
     constant BlurUniforms &u [[buffer(0)]]
 ) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float2 uv = in.uv;
+    float2 maxUV = max(u.maxUV, float2(0.001));
+    float2 uv = clamp(in.uv, float2(0.0), maxUV);
     float2 hp = u.texelSize * u.offset;
     float4 sum = float4(0.0);
-    sum += srcTex.sample(s, uv + float2(-hp.x * 2.0, 0.0));
-    sum += srcTex.sample(s, uv + float2(-hp.x, hp.y)) * 2.0;
-    sum += srcTex.sample(s, uv + float2(0.0, hp.y * 2.0));
-    sum += srcTex.sample(s, uv + float2(hp.x, hp.y)) * 2.0;
-    sum += srcTex.sample(s, uv + float2(hp.x * 2.0, 0.0));
-    sum += srcTex.sample(s, uv + float2(hp.x, -hp.y)) * 2.0;
-    sum += srcTex.sample(s, uv + float2(0.0, -hp.y * 2.0));
-    sum += srcTex.sample(s, uv + float2(-hp.x, -hp.y)) * 2.0;
+    sum += srcTex.sample(s, clamp(uv + float2(-hp.x * 2.0, 0.0), float2(0.0), maxUV));
+    sum += srcTex.sample(s, clamp(uv + float2(-hp.x, hp.y), float2(0.0), maxUV)) * 2.0;
+    sum += srcTex.sample(s, clamp(uv + float2(0.0, hp.y * 2.0), float2(0.0), maxUV));
+    sum += srcTex.sample(s, clamp(uv + float2(hp.x, hp.y), float2(0.0), maxUV)) * 2.0;
+    sum += srcTex.sample(s, clamp(uv + float2(hp.x * 2.0, 0.0), float2(0.0), maxUV));
+    sum += srcTex.sample(s, clamp(uv + float2(hp.x, -hp.y), float2(0.0), maxUV)) * 2.0;
+    sum += srcTex.sample(s, clamp(uv + float2(0.0, -hp.y * 2.0), float2(0.0), maxUV));
+    sum += srcTex.sample(s, clamp(uv + float2(-hp.x, -hp.y), float2(0.0), maxUV)) * 2.0;
     return sum / 12.0;
 }
 
@@ -2415,8 +2426,9 @@ vertex UIVertexOut uiSurfaceVertex(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     const device UIInstance *instances [[buffer(0)]],
-    constant float2 &resolution [[buffer(1)]]
+    constant UIPassUniforms &passU [[buffer(1)]]
 ) {
+    float2 resolution = passU.resolution;
     UIInstance inst = instances[iid];
     // Expand quad dynamically for soft Gaussian shadows (mode == 3), Sky Smoke halos (mode == 4),
     // and feathered ContentBlurLayer (mode == 5) so falloff reaches exact 0.0 well inside the quad.
@@ -2462,7 +2474,8 @@ vertex UIVertexOut uiSurfaceVertex(
 fragment float4 uiSurfaceFragment(
     UIVertexOut in [[stage_in]],
     texture2d<float> blurTex [[texture(0)]],
-    texture2d<float> sceneTex [[texture(1)]]
+    texture2d<float> sceneTex [[texture(1)]],
+    constant UIPassUniforms &passU [[buffer(0)]]
 ) {
     if (in.clipRect.z > 0.0 && in.clipRect.w > 0.0) {
         if (in.pixelPos.x < in.clipRect.x || in.pixelPos.x > in.clipRect.x + in.clipRect.z ||
@@ -2501,13 +2514,14 @@ fragment float4 uiSurfaceFragment(
         if (blurMask <= 0.002) discard_fragment();
 
         constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-        float2 uv = in.screenUV;
-        float2 dUV = float2(0.0028, 0.0044);
+        float2 bMax = max(passU.blurMaxUV, float2(0.001));
+        float2 uv = clamp(in.screenUV * passU.blurUVScale, float2(0.0), bMax);
+        float2 dUV = float2(0.0028, 0.0044) * passU.blurUVScale;
         float3 col = blurTex.sample(s, uv).rgb * 0.36;
-        col += blurTex.sample(s, uv + float2( dUV.x,  dUV.y)).rgb * 0.16;
-        col += blurTex.sample(s, uv + float2(-dUV.x,  dUV.y)).rgb * 0.16;
-        col += blurTex.sample(s, uv + float2( dUV.x, -dUV.y)).rgb * 0.16;
-        col += blurTex.sample(s, uv + float2(-dUV.x, -dUV.y)).rgb * 0.16;
+        col += blurTex.sample(s, clamp(uv + float2( dUV.x,  dUV.y), float2(0.0), bMax)).rgb * 0.16;
+        col += blurTex.sample(s, clamp(uv + float2(-dUV.x,  dUV.y), float2(0.0), bMax)).rgb * 0.16;
+        col += blurTex.sample(s, clamp(uv + float2( dUV.x, -dUV.y), float2(0.0), bMax)).rgb * 0.16;
+        col += blurTex.sample(s, clamp(uv + float2(-dUV.x, -dUV.y), float2(0.0), bMax)).rgb * 0.16;
         col += (ignDither(in.pixelPos) - 0.5) * (1.2 / 255.0);
         return float4(clamp(col, 0.0, 1.0), blurMask);
     }
@@ -2528,7 +2542,8 @@ fragment float4 uiSurfaceFragment(
         constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
         float lightMode = in.params1.x;
         float smokeIntensity = clamp(in.params1.y, 0.0, 1.0);
-        float3 blurred = blurTex.sample(s, in.screenUV).rgb;
+        float2 bUV = clamp(in.screenUV * passU.blurUVScale, float2(0.0), max(passU.blurMaxUV, float2(0.001)));
+        float3 blurred = blurTex.sample(s, bUV).rgb;
 
         // Perceptual luminance + rich jewel vibrancy
         float3 sq = blurred * blurred;
@@ -3116,20 +3131,23 @@ fragment float4 uiSurfaceFragment(
         // Inward optical pull along true SDF normal (convex lens bends background into curved glass rim)
         float2 pixelToUV = in.invRes;
         float bendPx = mix(10.0, 20.0, glassStrength) * profile;
-        float2 refractUV = clamp(in.screenUV - normal * bendPx * pixelToUV, float2(0.001), float2(0.999));
+        float2 refractNormUV = clamp(in.screenUV - normal * bendPx * pixelToUV, float2(0.001), float2(0.999));
 
         // Tangential RGB chromatic dispersion along the curved glass lip
         float2 tang = float2(normal.y, -normal.x);
         float fringePx = 2.4 * profile * glassStrength;
-        float2 uvR = clamp(refractUV + tang * fringePx * pixelToUV, float2(0.001), float2(0.999));
-        float2 uvB = clamp(refractUV - tang * fringePx * pixelToUV, float2(0.001), float2(0.999));
+        float2 sMax = max(passU.sceneMaxUV, float2(0.001));
+        float2 bMax = max(passU.blurMaxUV, float2(0.001));
+        float2 uvR = clamp((refractNormUV + tang * fringePx * pixelToUV) * passU.sceneUVScale, float2(0.0), sMax);
+        float2 uvG = clamp(refractNormUV * passU.sceneUVScale, float2(0.0), sMax);
+        float2 uvB = clamp((refractNormUV - tang * fringePx * pixelToUV) * passU.sceneUVScale, float2(0.0), sMax);
 
         float3 sharpRefracted;
         sharpRefracted.r = sceneTex.sample(s, uvR).r;
-        sharpRefracted.g = sceneTex.sample(s, refractUV).g;
+        sharpRefracted.g = sceneTex.sample(s, uvG).g;
         sharpRefracted.b = sceneTex.sample(s, uvB).b;
 
-        float3 blurSample = blurTex.sample(s, refractUV).rgb;
+        float3 blurSample = blurTex.sample(s, clamp(refractNormUV * passU.blurUVScale, float2(0.0), bMax)).rgb;
 
         // Crisp refracted `sceneTex` dominates the curved optical lip; slim pills stay ultra-clear
         // while larger text-bearing cards/modals softly frost their flat interior for effortless legibility.
@@ -3254,6 +3272,83 @@ fragment float4 textFragment(
     // preserving neutral/dark shading (e.g. 🔍 handle, 🔭 tripod, 😀 eyes) instead of tinting them.
     float3 finalRGB = (in.color.r < 0.0) ? rgb : in.color.rgb;
     return float4(finalRGB, alpha);
+}
+
+// ============================================================================
+// Liquid Desktop Ink Overlay Shader (Precompiled in shared .metallib)
+// ============================================================================
+
+struct InkVertex {
+    float2 position;
+    float2 uv;
+    float alpha;
+    float mode; // 0 = ribbon, 1 = rounded cap/dot, 2 = orb ripple ring
+};
+
+struct InkUniforms {
+    float4 coreColor;
+    float4 glowColor;
+    float4 haloColor;
+    float2 viewportSize;
+    float2 pad0;
+};
+
+struct InkVertexOut {
+    float4 position [[position]];
+    float2 uv;
+    float alpha;
+    float mode;
+};
+
+vertex InkVertexOut ink_ribbon_vertex(
+    const device InkVertex* vertices [[buffer(0)]],
+    constant InkUniforms& u [[buffer(1)]],
+    uint vid [[vertex_id]]
+) {
+    InkVertex v = vertices[vid];
+    float2 safeSize = max(u.viewportSize, float2(1.0, 1.0));
+    float ndcX = (v.position.x / safeSize.x) * 2.0 - 1.0;
+    float ndcY = 1.0 - (v.position.y / safeSize.y) * 2.0;
+
+    InkVertexOut out;
+    out.position = float4(ndcX, ndcY, 0.0, 1.0);
+    out.uv = v.uv;
+    out.alpha = v.alpha;
+    out.mode = v.mode;
+    return out;
+}
+
+fragment float4 ink_ribbon_fragment(
+    InkVertexOut in [[stage_in]],
+    constant InkUniforms& u [[buffer(1)]]
+) {
+    if (in.mode > 1.5) {
+        // Analytic luminous orb-absorption ripple ring
+        float r = length(in.uv);
+        float ringDist = abs(r - 0.72);
+        float ringCore = 1.0 - smoothstep(0.035, 0.085, ringDist);
+        float ringGlow = exp(-ringDist * ringDist * 42.0) * 0.42;
+        float a = saturate((ringCore * 0.90 + ringGlow) * in.alpha);
+        float3 rgb = mix(u.glowColor.rgb, u.coreColor.rgb, ringCore);
+        return float4(rgb * a, a);
+    }
+
+    // Ribbon (mode == 0) uses transverse |uv.y|; rounded cap (mode == 1) uses radial length(uv)
+    float d = (in.mode > 0.5) ? length(in.uv) : abs(in.uv.y);
+    if (d >= 1.0) {
+        discard_fragment();
+    }
+
+    // Crisp antialiased calligraphic core + subtle contrast halo + luminous monochrome mist
+    float core = 1.0 - smoothstep(0.27, 0.41, d);
+    float contrastRing = (1.0 - smoothstep(0.38, 0.62, d)) * (1.0 - core);
+    float mist = exp(-d * d * 4.6) * 0.36;
+
+    float3 rgb = u.haloColor.rgb * contrastRing * u.haloColor.a
+               + u.glowColor.rgb * mist * u.glowColor.a
+               + u.coreColor.rgb * core * u.coreColor.a;
+    float a = saturate((core * u.coreColor.a + contrastRing * u.haloColor.a * 0.72 + mist * u.glowColor.a) * in.alpha);
+    return float4(rgb * in.alpha, a);
 }
 """#
 }

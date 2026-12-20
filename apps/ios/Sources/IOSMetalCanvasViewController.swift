@@ -409,12 +409,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             }
         }
 
-        renderer.onFramePresented = { [weak self] intervalMs in
-            self?.state.recordPresentedInterval(intervalMs)
-        }
-        renderer.onGpuCompleted = { [weak self] gpuMs in
-            self?.state.recordGpuTime(gpuMs)
-        }
+        // Presentation & GPU telemetry are recorded in `renderer.timingRing` and drained on the main thread in `drawFrame`.
         renderer.onRequestSessionImage = { [weak self] sessionId, imageKey in
             guard let self, !sessionId.isEmpty, !imageKey.isEmpty else { return }
             let cacheKey = "\(sessionId)/\(imageKey)"
@@ -701,6 +696,13 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         // to 0 Hz with a hidden caret stuck on screen.
         syncCaretBlinkTimer()
         renderer.atlas.beginFrame()
+        let pendingTiming = renderer.timingRing.drainPendingMetrics()
+        for intervalMs in pendingTiming.presentedIntervalsMs {
+            state.recordPresentedInterval(intervalMs)
+        }
+        for gpuMs in pendingTiming.gpuTimesMs {
+            state.recordGpuTime(gpuMs)
+        }
 
         let scene = renderer.prepareScene(
             state: state,

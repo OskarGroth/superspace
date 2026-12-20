@@ -12165,10 +12165,13 @@ final class SuperspaceCoreTests: XCTestCase {
             XCTAssertEqual(Int(metalLayer.drawableSize.height), expectedH)
             XCTAssertEqual(renderer.currentTargetSizePx.width, expectedW)
             XCTAssertEqual(renderer.currentTargetSizePx.height, expectedH)
-            XCTAssertEqual(renderer.sceneTextureSizePx?.width, expectedW)
-            XCTAssertEqual(renderer.sceneTextureSizePx?.height, expectedH)
-            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.width, max(2, expectedW / 4))
-            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.height, max(2, expectedH / 4))
+            let sceneSize = try XCTUnwrap(renderer.sceneTextureSizePx)
+            XCTAssertGreaterThanOrEqual(sceneSize.width, expectedW)
+            XCTAssertGreaterThanOrEqual(sceneSize.height, expectedH)
+            XCTAssertEqual(sceneSize.width % 256, 0)
+            XCTAssertEqual(sceneSize.height % 256, 0)
+            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.width, max(2, sceneSize.width / 4))
+            XCTAssertEqual(renderer.blurQuarterTextureSizePx?.height, max(2, sceneSize.height / 4))
 
             // 2. Offscreen capture path at the exact same pixel dimensions
             let outTex = renderer.renderToTexture(

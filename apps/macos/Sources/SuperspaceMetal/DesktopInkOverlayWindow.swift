@@ -56,7 +56,8 @@ private final class DesktopInkCanvasView: NSView {
     }
 }
 
-/// Shared Metal pipeline compiling a lightweight analytic antialiased Liquid Ink ribbon & orb-ripple shader.
+/// Shared Metal pipeline consuming the precompiled Liquid Ink ribbon & orb-ripple shader
+/// from `MetalPipelineLibrary` (zero runtime MSL compiler heap).
 /// Falls back cleanly to `nil` in headless CI environments where `MTLCreateSystemDefaultDevice()` is unavailable.
 private final class DesktopInkMetalEngine {
     struct Uniforms {
@@ -71,114 +72,18 @@ private final class DesktopInkMetalEngine {
     let commandQueue: MTLCommandQueue
     let pipelineState: MTLRenderPipelineState
 
-    private static let shaderSource = """
-    #include <metal_stdlib>
-    using namespace metal;
-
-    struct InkVertex {
-        float2 position;
-        float2 uv;
-        float alpha;
-        float mode; // 0 = ribbon, 1 = rounded cap/dot, 2 = orb ripple ring
-    };
-
-    struct InkUniforms {
-        float4 coreColor;
-        float4 glowColor;
-        float4 haloColor;
-        float2 viewportSize;
-        float2 pad0;
-    };
-
-    struct VertexOut {
-        float4 position [[position]];
-        float2 uv;
-        float alpha;
-        float mode;
-    };
-
-    vertex VertexOut ink_ribbon_vertex(
-        const device InkVertex* vertices [[buffer(0)]],
-        constant InkUniforms& u [[buffer(1)]],
-        uint vid [[vertex_id]]
-    ) {
-        InkVertex v = vertices[vid];
-        float2 safeSize = max(u.viewportSize, float2(1.0, 1.0));
-        float ndcX = (v.position.x / safeSize.x) * 2.0 - 1.0;
-        float ndcY = 1.0 - (v.position.y / safeSize.y) * 2.0;
-
-        VertexOut out;
-        out.position = float4(ndcX, ndcY, 0.0, 1.0);
-        out.uv = v.uv;
-        out.alpha = v.alpha;
-        out.mode = v.mode;
-        return out;
-    }
-
-    fragment float4 ink_ribbon_fragment(
-        VertexOut in [[stage_in]],
-        constant InkUniforms& u [[buffer(1)]]
-    ) {
-        if (in.mode > 1.5) {
-            // Analytic luminous orb-absorption ripple ring
-            float r = length(in.uv);
-            float ringDist = abs(r - 0.72);
-            float ringCore = 1.0 - smoothstep(0.035, 0.085, ringDist);
-            float ringGlow = exp(-ringDist * ringDist * 42.0) * 0.42;
-            float a = saturate((ringCore * 0.90 + ringGlow) * in.alpha);
-            float3 rgb = mix(u.glowColor.rgb, u.coreColor.rgb, ringCore);
-            return float4(rgb * a, a);
-        }
-
-        // Ribbon (mode == 0) uses transverse |uv.y|; rounded cap (mode == 1) uses radial length(uv)
-        float d = (in.mode > 0.5) ? length(in.uv) : abs(in.uv.y);
-        if (d >= 1.0) {
-            discard_fragment();
-        }
-
-        // Crisp antialiased calligraphic core + subtle contrast halo + luminous monochrome mist
-        float core = 1.0 - smoothstep(0.27, 0.41, d);
-        float contrastRing = (1.0 - smoothstep(0.38, 0.62, d)) * (1.0 - core);
-        float mist = exp(-d * d * 4.6) * 0.36;
-
-        float3 rgb = u.haloColor.rgb * contrastRing * u.haloColor.a
-                   + u.glowColor.rgb * mist * u.glowColor.a
-                   + u.coreColor.rgb * core * u.coreColor.a;
-        float a = saturate((core * u.coreColor.a + contrastRing * u.haloColor.a * 0.72 + mist * u.glowColor.a) * in.alpha);
-        return float4(rgb * in.alpha, a);
-    }
-    """
-
     static let shared: DesktopInkMetalEngine? = DesktopInkMetalEngine()
 
     private init?() {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue(),
-              let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
-              let vertexFn = library.makeFunction(name: "ink_ribbon_vertex"),
-              let fragmentFn = library.makeFunction(name: "ink_ribbon_fragment") else {
-            return nil
-        }
-
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = vertexFn
-        desc.fragmentFunction = fragmentFn
-        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        desc.colorAttachments[0].isBlendingEnabled = true
-        desc.colorAttachments[0].rgbBlendOperation = .add
-        desc.colorAttachments[0].alphaBlendOperation = .add
-        desc.colorAttachments[0].sourceRGBBlendFactor = .one
-        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        desc.colorAttachments[0].sourceAlphaBlendFactor = .one
-        desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-
-        guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc) else {
+              let pipelines = try? MetalPipelineLibrary.shared(for: device) else {
             return nil
         }
 
         self.device = device
         self.commandQueue = queue
-        self.pipelineState = pipeline
+        self.pipelineState = pipelines.inkRibbonPipeline
     }
 }
 

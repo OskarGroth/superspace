@@ -960,10 +960,11 @@ final class MetalEnduranceBenchTests: XCTestCase {
         state.backdropConfig = BackdropConfig(style: .fold, environment: .obsidian, speed: 0.0, zoom: 1.55, ribbonIntensity: 1.0)
         stepAndEncode(dt: 0.0, w: 1000, h: 700)
         let afterFold = renderer.contoursPassRenderCount
-        // Collapse backdrop via transparent OS-plane mode (backdropAlpha == 0) and resize away + back so sharp target is discarded
+        // Collapse backdrop via transparent OS-plane mode (backdropAlpha == 0) and resize across a 256px bucket boundary
+        // so the sharp target is discarded, then return to original size.
         state.presentationMode = .osPlane
         state.spaceSummonSpring.snap(to: 0.0)
-        stepAndEncode(dt: 0.0, w: 1001, h: 700)
+        stepAndEncode(dt: 0.0, w: 1100, h: 700)
         stepAndEncode(dt: 0.0, w: 1000, h: 700)
         XCTAssertEqual(renderer.contoursPassRenderCount, afterFold, "Hidden OS-plane frames must skip Pass 0A")
         // Reveal backdrop again at original 1000x700 -> MUST render newly allocated sharp texture

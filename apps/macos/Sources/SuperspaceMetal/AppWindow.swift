@@ -388,13 +388,8 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             }
         }
 
-        // Wire GPU presentation & completion telemetry callbacks cleanly outside `encode`
-        renderer.onFramePresented = { [weak self] intervalMs in
-            self?.state.recordPresentedInterval(intervalMs)
-        }
-        renderer.onGpuCompleted = { [weak self] gpuMs in
-            self?.state.recordGpuTime(gpuMs)
-        }
+        // Frame presentation & GPU telemetry are recorded lock-free in `renderer.timingRing`
+        // and drained on the main thread during `renderSingleFrame` (zero per-frame DispatchQueue.main.async wakeups).
 
         // Wire lazy authenticated inline chat image texture fetching
         renderer.onRequestSessionImage = { [weak self] sessionId, imageKey in
@@ -4409,6 +4404,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         metalLayer.maximumDrawableCount = 2
         guard wasResizing else { return }
         syncMetalLayerGeometry()
+        renderer.trimOversizedTargets(
+            currentPxW: max(4, Int(metalLayer.drawableSize.width.rounded())),
+            currentPxH: max(4, Int(metalLayer.drawableSize.height.rounded()))
+        )
+        renderer.timingRing.resetPresentedBaseline()
         preSizeOSRForTargetLayout(immediate: true)
         syncAppWindowTargetSize()
         let chatH = chatViewportHeightPt()
@@ -5137,6 +5137,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         isRenderingFrame = true
         defer { isRenderingFrame = false }
         renderer.atlas.beginFrame()
+        let pendingTiming = renderer.timingRing.drainPendingMetrics()
+        for intervalMs in pendingTiming.presentedIntervalsMs {
+            state.recordPresentedInterval(intervalMs)
+        }
+        for gpuMs in pendingTiming.gpuTimesMs {
+            state.recordGpuTime(gpuMs)
+        }
 
         let rawDt = lastFrameTimestamp > 0 ? max(0.0, now - lastFrameTimestamp) : (1.0 / 120.0)
         if now > lastFrameTimestamp {
