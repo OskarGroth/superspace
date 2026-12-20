@@ -40,6 +40,43 @@ public struct TextPassUniformsGPU: Sendable {
     }
 }
 
+public struct ScrollEdgePocketUniformsGPU: Sendable {
+    public var resolution: SIMD2<Float>
+    public var uvScale: SIMD2<Float>
+    public var boundsX: SIMD2<Float>
+    public var cutoffPt: Float
+    public var maskSigmaPt: Float
+    public var backingScale: Float
+    public var intensity: Float
+    public var isLightMode: Float
+    public var topYPt: Float
+    public var tintColor: SIMD4<Float>
+
+    public init(
+        resolution: SIMD2<Float>,
+        uvScale: SIMD2<Float>,
+        boundsX: SIMD2<Float>,
+        cutoffPt: Float,
+        maskSigmaPt: Float,
+        backingScale: Float,
+        intensity: Float,
+        isLightMode: Float,
+        topYPt: Float = 0.0,
+        tintColor: SIMD4<Float>
+    ) {
+        self.resolution = resolution
+        self.uvScale = uvScale
+        self.boundsX = boundsX
+        self.cutoffPt = cutoffPt
+        self.maskSigmaPt = maskSigmaPt
+        self.backingScale = backingScale
+        self.intensity = intensity
+        self.isLightMode = isLightMode
+        self.topYPt = topYPt
+        self.tintColor = tintColor
+    }
+}
+
 // MARK: - Zero-Allocation 128-Frame Compositor Timing Ring
 
 public struct FrameTimingSample: Sendable {
@@ -333,6 +370,15 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
     public var kawaseUpPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "kawaseUp", vertex: "fullscreenVertex", fragment: "kawaseUpFragment", blending: false)
     }
+    public var appleBlurCopyPipeline: MTLRenderPipelineState {
+        lazyPipeline(key: "appleBlurCopy", vertex: "fullscreenVertex", fragment: "appleBlurCopyFragment", pixelFormat: .rgba16Float, blending: false)
+    }
+    public var appleBlurDownsamplePipeline: MTLRenderPipelineState {
+        lazyPipeline(key: "appleBlurDownsample", vertex: "fullscreenVertex", fragment: "appleBlurDownsampleFragment", pixelFormat: .rgba16Float, blending: false)
+    }
+    public var scrollEdgePocketPipeline: MTLRenderPipelineState {
+        lazyPipeline(key: "scrollEdgePocket", vertex: "fullscreenVertex", fragment: "scrollEdgePocketFragment", blending: true)
+    }
     public var cloudMaskRegionPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "cloudMaskRegion", vertex: "cloudMaskRegionVertex", fragment: "cloudMaskRegionFragment", pixelFormat: .r8Unorm, blending: true, maxBlend: true)
     }
@@ -350,6 +396,12 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
     }
     public var textPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "text", vertex: "textVertex", fragment: "textFragment", blending: true)
+    }
+    public var textVibrantLighterPipeline: MTLRenderPipelineState {
+        lazyPipeline(key: "textVibrantLighter", vertex: "textVertex", fragment: "textFragment", blending: true, blendPreset: .plusLighter)
+    }
+    public var textVibrantDarkerPipeline: MTLRenderPipelineState {
+        lazyPipeline(key: "textVibrantDarker", vertex: "textVertex", fragment: "textFragment", blending: true, blendPreset: .plusDarker)
     }
     public var inkRibbonPipeline: MTLRenderPipelineState {
         lazyPipeline(key: "inkRibbon", vertex: "ink_ribbon_vertex", fragment: "ink_ribbon_fragment", blending: true, premultipliedBlend: true)
@@ -412,6 +464,12 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         #endif
     }
 
+    private enum BlendPreset {
+        case standard
+        case plusLighter
+        case plusDarker
+    }
+
     private func makeDescriptor(
         library: MTLLibrary,
         vertex: String,
@@ -419,7 +477,8 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         pixelFormat: MTLPixelFormat,
         blending: Bool,
         maxBlend: Bool,
-        premultipliedBlend: Bool
+        premultipliedBlend: Bool,
+        blendPreset: BlendPreset
     ) -> MTLRenderPipelineDescriptor? {
         guard let vf = library.makeFunction(name: vertex),
               let ff = library.makeFunction(name: fragment) else {
@@ -446,6 +505,22 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
             att.destinationRGBBlendFactor = .oneMinusSourceAlpha
             att.sourceAlphaBlendFactor = .one
             att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        } else if blending && blendPreset == .plusLighter {
+            att.isBlendingEnabled = true
+            att.rgbBlendOperation = .add
+            att.alphaBlendOperation = .add
+            att.sourceRGBBlendFactor = .sourceAlpha
+            att.destinationRGBBlendFactor = .one
+            att.sourceAlphaBlendFactor = .zero
+            att.destinationAlphaBlendFactor = .one
+        } else if blending && blendPreset == .plusDarker {
+            att.isBlendingEnabled = true
+            att.rgbBlendOperation = .reverseSubtract
+            att.alphaBlendOperation = .add
+            att.sourceRGBBlendFactor = .sourceAlpha
+            att.destinationRGBBlendFactor = .one
+            att.sourceAlphaBlendFactor = .zero
+            att.destinationAlphaBlendFactor = .one
         } else if blending {
             att.isBlendingEnabled = true
             att.rgbBlendOperation = .add
@@ -465,7 +540,8 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         pixelFormat: MTLPixelFormat = .bgra8Unorm,
         blending: Bool,
         maxBlend: Bool = false,
-        premultipliedBlend: Bool = false
+        premultipliedBlend: Bool = false,
+        blendPreset: BlendPreset = .standard
     ) -> MTLRenderPipelineState {
         psoLock.lock()
         if let existing = pipelinesByKey[key] {
@@ -482,7 +558,8 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
             pixelFormat: pixelFormat,
             blending: blending,
             maxBlend: maxBlend,
-            premultipliedBlend: premultipliedBlend
+            premultipliedBlend: premultipliedBlend,
+            blendPreset: blendPreset
         )
         if desc == nil, usingPrecompiledLibrary, let runtimeLib = try? Self.compileRuntimeLibrary(device: device) {
             activeLibrary = runtimeLib
@@ -494,7 +571,8 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
                 pixelFormat: pixelFormat,
                 blending: blending,
                 maxBlend: maxBlend,
-                premultipliedBlend: premultipliedBlend
+                premultipliedBlend: premultipliedBlend,
+                blendPreset: blendPreset
             )
         }
         guard let resolvedDesc = desc else {
@@ -528,7 +606,8 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
                           pixelFormat: pixelFormat,
                           blending: blending,
                           maxBlend: maxBlend,
-                          premultipliedBlend: premultipliedBlend
+                          premultipliedBlend: premultipliedBlend,
+                          blendPreset: blendPreset
                       ),
                       let fresh = try? device.makeRenderPipelineState(descriptor: retryDesc) {
                 activeLibrary = runtimeLib

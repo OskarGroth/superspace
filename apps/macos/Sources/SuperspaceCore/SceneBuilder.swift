@@ -1259,6 +1259,44 @@ public enum SceneBuilder {
             readOnlyTextAreas: ctx.axReadOnlyTextAreas
         )
 
+        // Analytical erfc top scroll-edge optical blur pocket over scrolled open-canvas Chat thread.
+        // `threadScrollY` is measured from the bottom (0 = newest at bottom, `maxScrollY` = oldest at top),
+        // so `overflowAboveTop = max(0, maxScrollY - effectiveScrollY)` is positive strictly when transcript
+        // content actually overflows above `chatResult.viewportRectPt.minY` (keeping the Chat Header 100% crisp!).
+        if workspaceAlpha > 0.25,
+           !isCompactPhone,
+           expClamped < 0.45,
+           splitChatAlpha > 0.2,
+           chatResult.viewportRectPt.height > 80 {
+            let effectiveScrollY = max(0.0, min(chatResult.maxScrollY, chatResult.anchoredScrollY ?? state.threadScrollY))
+            let overflowAboveTop = max(0.0, chatResult.maxScrollY - effectiveScrollY)
+            if overflowAboveTop > 2.0 {
+                let scrollFade = smoothstep(2.0, 28.0, Float(overflowAboveTop))
+                let pocketIntensity = scrollFade * splitChatAlpha * workspaceAlpha * (1.0 - smoothstep(0.05, 0.45, expClamped))
+                if pocketIntensity > 0.004 {
+                    let pocketTint = mixColor(
+                        SIMD4<Float>(0.024, 0.028, 0.036, 0.34),
+                        SIMD4<Float>(0.935, 0.942, 0.955, 0.36),
+                        light
+                    )
+                    let pocketMinX = max(0.0, Float(chatResult.viewportRectPt.minX))
+                    let pocketMaxX = min(W, Float(chatResult.viewportRectPt.maxX))
+                    if pocketMaxX > pocketMinX + 4.0 {
+                        ctx.scrollEdgePocket = ScrollEdgePocketConfig(
+                            leadingInsetPt: pocketMinX,
+                            trailingInsetPt: max(0.0, W - pocketMaxX),
+                            topInsetPt: max(0.0, Float(chatResult.viewportRectPt.minY)),
+                            barHeightPt: 10.0,
+                            pocketExtentPt: 44.0,
+                            maskSigmaPt: 10.0,
+                            intensity: pocketIntensity,
+                            tintColor: pocketTint
+                        )
+                    }
+                }
+            }
+        }
+
         let scene = RenderScene(
             hitRegions: ctx.hitRegions,
             secondaryTextFields: ctx.secondaryTextFields,
@@ -1300,6 +1338,7 @@ public enum SceneBuilder {
             swiftuiSlotGeo: swiftuiSlotGeo,
             glassBandsPx: glassBandsPx,
             cloudRegions: ctx.cloudRegions,
+            scrollEdgePocket: ctx.scrollEdgePocket,
             fullyCoveredByOpaqueSlot: fullyCoveredByOpaqueSlot,
             webSlotSizePt: desiredWebSlotSizePt,
             terminalGridSize: desiredTerminalGrid,

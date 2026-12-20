@@ -95,7 +95,8 @@ public final class MetalRenderer {
     private var contoursHalfTex: MTLTexture?
     private var contoursSharpTex: MTLTexture?
     private var contoursBlurTex: MTLTexture?
-    private var blurQuarter: MTLTexture?
+    private var glassMipTex: MTLTexture?
+    private var glassMipViews: [MTLTexture] = []
     private var blurEighth: MTLTexture?
     private var blurSixteenth: MTLTexture?
     private var blur32nd: MTLTexture?
@@ -104,6 +105,15 @@ public final class MetalRenderer {
     private var captureTex: MTLTexture?
     private var cachedTexSize: (Int, Int) = (0, 0)
     private var bucketSizePx: (Int, Int) = (0, 0)
+    /// Records whether the most recent frame's 6-mip `.rgba16Float` blur pyramid completed cleanly
+    /// (`false` if skipped or if any encoder creation failed and fell back to `fallbackGlassTex`).
+    public private(set) var lastGlassPyramidValid: Bool = false
+    /// Records whether the most recent frame fell back to `fallbackGlassTex` due to a blur encoder failure.
+    public private(set) var lastGlassPyramidUsedFallback: Bool = false
+    /// Internal test hook to deterministically simulate a failed `makeRenderCommandEncoder` at a specific mip level
+    /// (`-1` = Pass 1 `sceneTex`, `0..5` = `glassMipTex` mip level) or allocation failure (`-2` = `glassMipTex` alloc)
+    /// and verify the ZeroKit `417ce8e` fallback invariant.
+    internal var debugFailGlassEncoderAtStage: Int? = nil
 
     /// Current active viewport pixel dimensions (`(0, 0)` before first frame).
     public var currentTargetSizePx: (width: Int, height: Int) {
@@ -120,9 +130,14 @@ public final class MetalRenderer {
         sceneTex.map { ($0.width, $0.height) }
     }
 
-    /// Backing pixel dimensions of the current quarter-resolution Kawase `blurQuarter` texture, if allocated.
+    /// Backing pixel dimensions of the current 0.25x 6-mip `.rgba16Float` Liquid Glass pyramid base (`glassMipTex`), if allocated.
     public var blurQuarterTextureSizePx: (width: Int, height: Int)? {
-        blurQuarter.map { ($0.width, $0.height) }
+        glassMipTex.map { ($0.width, $0.height) }
+    }
+
+    /// Detailed metadata for the 6-mip `.rgba16Float` Liquid Glass blur pyramid (`glassMipTex`), if allocated.
+    public var glassMipTextureInfo: (width: Int, height: Int, mipCount: Int, pixelFormat: MTLPixelFormat)? {
+        glassMipTex.map { ($0.width, $0.height, $0.mipmapLevelCount, $0.pixelFormat) }
     }
 
     /// Exact pixel dimensions of the lazily allocated 1/8-res `R8Unorm` content cloud mask, if allocated.
@@ -180,7 +195,8 @@ public final class MetalRenderer {
         contoursHalfTex = nil
         contoursSharpTex = nil
         contoursBlurTex = nil
-        blurQuarter = nil
+        glassMipTex = nil
+        glassMipViews.removeAll(keepingCapacity: false)
         blurEighth = nil
         blurSixteenth = nil
         blur32nd = nil
@@ -242,7 +258,7 @@ public final class MetalRenderer {
             _ = contoursHalfTex?.setPurgeableState(.volatile)
             _ = contoursSharpTex?.setPurgeableState(.volatile)
             _ = contoursBlurTex?.setPurgeableState(.volatile)
-            _ = blurQuarter?.setPurgeableState(.volatile)
+            _ = glassMipTex?.setPurgeableState(.volatile)
             _ = blurEighth?.setPurgeableState(.volatile)
             _ = blurSixteenth?.setPurgeableState(.volatile)
             _ = blur32nd?.setPurgeableState(.volatile)
@@ -270,7 +286,7 @@ public final class MetalRenderer {
             offscreenTargetsVolatile = false
             let targets: [MTLTexture?] = [
                 sceneTex, contoursHalfTex, contoursSharpTex, contoursBlurTex,
-                blurQuarter, blurEighth, blurSixteenth, blur32nd,
+                glassMipTex, blurEighth, blurSixteenth, blur32nd,
                 contentCloudMaskA, contentCloudMaskB
             ]
             for tex in targets {
@@ -351,7 +367,6 @@ public final class MetalRenderer {
         let bW = bucketDimension(w)
         let bH = bucketDimension(h)
         let hasCoreTargets = sceneTex != nil &&
-            blurQuarter != nil &&
             contoursHalfTex != nil &&
             contoursBlurTex != nil &&
             blurEighth != nil &&
@@ -370,12 +385,53 @@ public final class MetalRenderer {
             return device.makeTexture(descriptor: d)
         }
 
+        func makeGlassMipPyramid(_ tw: Int, _ th: Int) -> (MTLTexture, [MTLTexture])? {
+            if debugFailGlassEncoderAtStage == -2 { return nil }
+            let mip0W = max(tw, 2)
+            let mip0H = max(th, 2)
+            let maxDim = max(mip0W, mip0H)
+            let mipCount = min(6, max(1, Int(floor(log2(Double(maxDim)))) + 1))
+            let d = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float,
+                width: mip0W,
+                height: mip0H,
+                mipmapped: mipCount > 1
+            )
+            d.mipmapLevelCount = mipCount
+            d.usage = [.renderTarget, .shaderRead]
+            d.storageMode = .private
+            guard let tex = device.makeTexture(descriptor: d) else { return nil }
+            var views: [MTLTexture] = []
+            views.reserveCapacity(mipCount)
+            for lvl in 0..<mipCount {
+                guard let view = tex.makeTextureView(
+                    pixelFormat: .rgba16Float,
+                    textureType: .type2D,
+                    levels: lvl..<(lvl + 1),
+                    slices: 0..<1
+                ) else { return nil }
+                views.append(view)
+            }
+            return (tex, views)
+        }
+
         // Reuse 256px-bucketed `.private` offscreen targets with ZERO VRAM allocations across intra-bucket
         // live-resize drags (hysteresis of 512px before shrinking avoids thrashing around bucket boundaries).
         if hasCoreTargets &&
             bucketSizePx.0 >= w && bucketSizePx.1 >= h &&
             bucketSizePx.0 - bW <= 512 && bucketSizePx.1 - bH <= 512 {
             cachedTexSize = (w, h)
+            if glassMipTex == nil {
+                let desiredMipW = max(bucketSizePx.0 / 4, 2)
+                let desiredMipH = max(bucketSizePx.1 / 4, 2)
+                if let created = makeGlassMipPyramid(desiredMipW, desiredMipH) {
+                    glassMipTex = created.0
+                    glassMipViews = created.1
+                }
+            } else if debugFailGlassEncoderAtStage == -2 {
+                glassMipTex = nil
+                glassMipViews.removeAll(keepingCapacity: false)
+            }
             if let maskA = contentCloudMaskA,
                (maskA.width != max(1, w / 8) || maskA.height != max(1, h / 8)) {
                 contentCloudMaskA = nil
@@ -399,10 +455,25 @@ public final class MetalRenderer {
             return makeTex(ew, eh, shared: shared)
         }
 
+        let desiredMipW = max(bW / 4, 2)
+        let desiredMipH = max(bH / 4, 2)
+        // Glass pyramid allocation is intentionally optional: if VRAM pressure prevents allocating `.rgba16Float`
+        // or its mip views, Pass 1/2 cleanly falls back to `fallbackGlassTex` instead of dropping the whole frame.
+        let nextGlassMipPair: (MTLTexture, [MTLTexture])?
+        if debugFailGlassEncoderAtStage == -2 {
+            nextGlassMipPair = nil
+        } else if let existing = glassMipTex,
+                  existing.width == desiredMipW,
+                  existing.height == desiredMipH,
+                  glassMipViews.count == existing.mipmapLevelCount {
+            nextGlassMipPair = (existing, glassMipViews)
+        } else {
+            nextGlassMipPair = makeGlassMipPyramid(desiredMipW, desiredMipH)
+        }
+
         guard let nextScene = reuseOrMakeTex(sceneTex, bW, bH),
               let nextContoursHalf = reuseOrMakeTex(contoursHalfTex, bW / 4, bH / 4),
               let nextContoursBlur = reuseOrMakeTex(contoursBlurTex, bW / 4, bH / 4),
-              let nextBlurQuarter = reuseOrMakeTex(blurQuarter, bW / 4, bH / 4),
               let nextBlurEighth = reuseOrMakeTex(blurEighth, bW / 8, bH / 8),
               let nextBlurSixteenth = reuseOrMakeTex(blurSixteenth, bW / 16, bH / 16),
               let nextBlur32nd = reuseOrMakeTex(blur32nd, max(2, bW / 32), max(2, bH / 32)) else {
@@ -421,7 +492,7 @@ public final class MetalRenderer {
             || (blurEighth !== nextBlurEighth)
             || (blurSixteenth !== nextBlurSixteenth)
             || (blur32nd !== nextBlur32nd)
-        let didAllocateCore = (sceneTex !== nextScene) || contoursTargetChanged
+        let didAllocateCore = (sceneTex !== nextScene) || (glassMipTex !== nextGlassMipPair?.0) || contoursTargetChanged
         cachedTexSize = (w, h)
         bucketSizePx = (bW, bH)
         sceneTex = nextScene
@@ -431,7 +502,8 @@ public final class MetalRenderer {
             contoursTargetChanged = true
         }
         contoursBlurTex = nextContoursBlur
-        blurQuarter = nextBlurQuarter
+        glassMipTex = nextGlassMipPair?.0
+        glassMipViews = nextGlassMipPair?.1 ?? []
         blurEighth = nextBlurEighth
         blurSixteenth = nextBlurSixteenth
         blur32nd = nextBlur32nd
@@ -588,8 +660,7 @@ public final class MetalRenderer {
 
         let encodeStart = CACurrentMediaTime()
         guard ensureTargets(width: pxW, height: pxH, needCapture: wantCapture),
-              let cmdBuf = commandQueue.makeCommandBuffer(),
-              let blurQuarter = blurQuarter else {
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
             inflightSemaphore.signal()
             return false
         }
@@ -601,7 +672,7 @@ public final class MetalRenderer {
             scene: scene,
             pxW: pxW,
             pxH: pxH,
-            blurQuarter: blurQuarter,
+            glassMip: glassMipTex,
             primaryDstTex: targetTex,
             secondaryPresentTex: wantCapture ? drawable.texture : nil,
             forceContoursRefresh: wantCapture,
@@ -741,7 +812,6 @@ public final class MetalRenderer {
 
         guard ensureTargets(width: pxW, height: pxH, needCapture: true),
               let cmdBuf = commandQueue.makeCommandBuffer(),
-              let blurQuarter = blurQuarter,
               let dstTex = captureTex else {
             inflightSemaphore.signal()
             return nil
@@ -752,7 +822,7 @@ public final class MetalRenderer {
             scene: scene,
             pxW: pxW,
             pxH: pxH,
-            blurQuarter: blurQuarter,
+            glassMip: glassMipTex,
             primaryDstTex: dstTex,
             secondaryPresentTex: nil,
             forceContoursRefresh: forceContoursRefresh,
@@ -880,7 +950,7 @@ public final class MetalRenderer {
         scene: RenderScene,
         pxW: Int,
         pxH: Int,
-        blurQuarter: MTLTexture,
+        glassMip: MTLTexture?,
         primaryDstTex: MTLTexture,
         secondaryPresentTex: MTLTexture?,
         forceContoursRefresh: Bool,
@@ -1180,120 +1250,121 @@ public final class MetalRenderer {
             }
         }
 
-        // === PASS 1 & 2: 256px-Bucketed Scissored Scene Snapshot (`sceneTex`) + Dual-Kawase Blur Pyramid ===
+        // === PASS 1 & 2: Full-Viewport Scene Snapshot (`sceneTex`) + 6-Mip `.rgba16Float` 13-Tap Gaussian Pyramid ===
+        // Strictly honors ZeroKit commit `417ce8e`:
+        // 1. Always render full active viewport into `sceneTex` and fill 100% of every mip level (no per-band scissoring
+        //    with `.dontCare` so uninitialized `.rgba16Float` texels can NEVER poison downstream 13-tap Gaussian taps).
+        // 2. Abort early on ANY failed `makeRenderCommandEncoder` and fall back to `fallbackGlassTex` so uninitialized
+        //    `.rgba16Float` texels are NEVER sampled downstream.
         var activeBlurTex: MTLTexture = contoursHalfTex ?? fallbackGlassTex
         var activeSceneTex: MTLTexture = contoursHalfTex ?? fallbackGlassTex
         var overlayUVScale = SIMD2<Float>(1.0, 1.0)
         var overlayBlurMaxUV = SIMD2<Float>(1.0, 1.0)
         var overlaySceneMaxUV = SIMD2<Float>(1.0, 1.0)
-        if backdropAlpha >= 0.005 && !glassBandsPx.isEmpty, let blurEighth = blurEighth, let blurSixteenth = blurSixteenth {
-            let sharpTarget: MTLTexture = sceneTex ?? blurQuarter
-            let isFullResScene = (sceneTex != nil)
-            let targetBucketW = max(1, isFullResScene ? sharpTarget.width : bW)
-            let targetBucketH = max(1, isFullResScene ? sharpTarget.height : bH)
-            let bucketUVScale = SIMD2<Float>(Float(pxW) / Float(targetBucketW), Float(pxH) / Float(targetBucketH))
-            let activePass1W = isFullResScene ? pxW : max(1, Int((Float(pxW) * Float(sharpTarget.width) / Float(bW)).rounded(.up)))
-            let activePass1H = isFullResScene ? pxH : max(1, Int((Float(pxH) * Float(sharpTarget.height) / Float(bH)).rounded(.up)))
+        lastGlassPyramidValid = false
+        lastGlassPyramidUsedFallback = false
 
+        let hasScrollPocket = (scene.scrollEdgePocket?.intensity ?? 0) > 0.002
+        if backdropAlpha >= 0.005 && (!glassBandsPx.isEmpty || hasScrollPocket), let sTex = sceneTex {
+            let bucketUVScale = SIMD2<Float>(
+                Float(pxW) / Float(max(1, sTex.width)),
+                Float(pxH) / Float(max(1, sTex.height))
+            )
             let brp = MTLRenderPassDescriptor()
-            brp.colorAttachments[0].texture = sharpTarget
-            let opaqueBackdropCoversBand = (backdropAlpha >= 1.0 && !fullyCoveredByOpaqueSlot && activeBackdropTex != nil)
-            brp.colorAttachments[0].loadAction = opaqueBackdropCoversBand ? .dontCare : .clear
+            brp.colorAttachments[0].texture = sTex
+            let opaqueBackdropCoversScene = (backdropAlpha >= 1.0 && !fullyCoveredByOpaqueSlot && activeBackdropTex != nil)
+            brp.colorAttachments[0].loadAction = opaqueBackdropCoversScene ? .dontCare : .clear
             brp.colorAttachments[0].clearColor = lightMode > 0.5
                 ? MTLClearColor(red: 0.90, green: 0.93, blue: 0.97, alpha: 1.0)
                 : MTLClearColor(red: 0.024, green: 0.031, blue: 0.052, alpha: 1.0)
             brp.colorAttachments[0].storeAction = .store
-            if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: brp) {
-                enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(activePass1W), height: Double(activePass1H), znear: 0, zfar: 1))
-                let scaleX = CGFloat(activePass1W) / CGFloat(max(1, pxW))
-                let scaleY = CGFloat(activePass1H) / CGFloat(max(1, pxH))
-                let pad = isFullResScene ? 192 : 45
+
+            var pass1OK = false
+            if debugFailGlassEncoderAtStage != -1, let enc = cmdBuf.makeRenderCommandEncoder(descriptor: brp) {
+                enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(pxW), height: Double(pxH), znear: 0, zfar: 1))
+                let fullScissor = MTLScissorRect(x: 0, y: 0, width: pxW, height: pxH)
+                enc.setScissorRect(fullScissor)
+                encodeBackdropContent(enc, pxW, pxH, fullScissor)
+                var res = SIMD2<Float>(Float(pxW), Float(pxH))
                 let baseLayerBlurTex = contoursBlurTex ?? contoursHalfTex ?? fallbackGlassTex
                 let baseLayerSceneTex = contoursHalfTex ?? baseLayerBlurTex
                 let fullUnit = SIMD2<Float>(1.0, 1.0)
-                for band in glassBandsPx {
-                    let x = max(0, min(activePass1W - 1, Int(floor(band.minX * scaleX)) - pad))
-                    let y = max(0, min(activePass1H - 1, Int(floor(band.minY * scaleY)) - pad))
-                    let maxX = max(x + 1, min(activePass1W, Int(ceil(band.maxX * scaleX)) + pad))
-                    let maxY = max(y + 1, min(activePass1H, Int(ceil(band.maxY * scaleY)) + pad))
-                    let bandScissor = MTLScissorRect(x: x, y: y, width: max(1, maxX - x), height: max(1, maxY - y))
-                    enc.setScissorRect(bandScissor)
-                    encodeBackdropContent(enc, activePass1W, activePass1H, bandScissor)
-                    var res = SIMD2<Float>(Float(pxW), Float(pxH))
-                    encodeLayerDraw(
-                        enc: enc,
-                        layerIndex: RenderLayer.base.rawValue,
-                        ranges: batchRanges,
-                        slot: currentSlot,
-                        res: &res,
-                        blurTex: baseLayerBlurTex,
-                        sceneTex: baseLayerSceneTex,
-                        blurUVScale: fullUnit,
-                        sceneUVScale: fullUnit,
-                        blurMaxUV: fullUnit,
-                        sceneMaxUV: fullUnit,
-                        targetW: activePass1W,
-                        targetH: activePass1H,
-                        restoreScissor: bandScissor,
-                        scale: scale,
-                        lightMode: lightMode
+                encodeLayerDraw(
+                    enc: enc,
+                    layerIndex: RenderLayer.base.rawValue,
+                    ranges: batchRanges,
+                    slot: currentSlot,
+                    res: &res,
+                    blurTex: baseLayerBlurTex,
+                    sceneTex: baseLayerSceneTex,
+                    blurUVScale: fullUnit,
+                    sceneUVScale: fullUnit,
+                    blurMaxUV: fullUnit,
+                    sceneMaxUV: fullUnit,
+                    targetW: pxW,
+                    targetH: pxH,
+                    restoreScissor: fullScissor,
+                    scale: scale,
+                    lightMode: lightMode
+                )
+                enc.endEncoding()
+                pass1OK = true
+            }
+
+            if pass1OK {
+                if let glassMip {
+                    let pyramid = encodeGlassBlurPyramid(
+                        cmdBuf: cmdBuf,
+                        sceneTex: sTex,
+                        glassMipTex: glassMip,
+                        mipViews: glassMipViews,
+                        maxUV: bucketUVScale
                     )
+                    if pyramid.valid {
+                        activeBlurTex = glassMip
+                        activeSceneTex = sTex
+                        overlayUVScale = bucketUVScale
+                        overlayBlurMaxUV = SIMD2<Float>(
+                            max(0.001, bucketUVScale.x - 0.5 / Float(max(1, glassMip.width))),
+                            max(0.001, bucketUVScale.y - 0.5 / Float(max(1, glassMip.height)))
+                        )
+                        overlaySceneMaxUV = SIMD2<Float>(
+                            max(0.001, bucketUVScale.x - 0.5 / Float(max(1, sTex.width))),
+                            max(0.001, bucketUVScale.y - 0.5 / Float(max(1, sTex.height)))
+                        )
+                        lastGlassPyramidValid = true
+                    } else {
+                        // Commit 417ce8e invariant: never sample a partially encoded `.rgba16Float` pyramid.
+                        activeBlurTex = fallbackGlassTex
+                        activeSceneTex = sTex
+                        overlayUVScale = SIMD2<Float>(1.0, 1.0)
+                        overlayBlurMaxUV = SIMD2<Float>(1.0, 1.0)
+                        overlaySceneMaxUV = SIMD2<Float>(
+                            max(0.001, bucketUVScale.x - 0.5 / Float(max(1, sTex.width))),
+                            max(0.001, bucketUVScale.y - 0.5 / Float(max(1, sTex.height)))
+                        )
+                        lastGlassPyramidUsedFallback = true
+                    }
+                } else {
+                    // Allocation fallback: glass pyramid unavailable under VRAM pressure -> use safe initialized fallback.
+                    activeBlurTex = fallbackGlassTex
+                    activeSceneTex = sTex
+                    overlayUVScale = SIMD2<Float>(1.0, 1.0)
+                    overlayBlurMaxUV = SIMD2<Float>(1.0, 1.0)
+                    overlaySceneMaxUV = SIMD2<Float>(
+                        max(0.001, bucketUVScale.x - 0.5 / Float(max(1, sTex.width))),
+                        max(0.001, bucketUVScale.y - 0.5 / Float(max(1, sTex.height)))
+                    )
+                    lastGlassPyramidUsedFallback = true
                 }
-                enc.endEncoding()
+            } else {
+                activeBlurTex = fallbackGlassTex
+                activeSceneTex = fallbackGlassTex
+                overlayUVScale = SIMD2<Float>(1.0, 1.0)
+                overlayBlurMaxUV = SIMD2<Float>(1.0, 1.0)
+                overlaySceneMaxUV = SIMD2<Float>(1.0, 1.0)
+                lastGlassPyramidUsedFallback = true
             }
-
-            func encodeScissoredKawase(pipeline: MTLRenderPipelineState, src: MTLTexture, dst: MTLTexture, offset: Float, padTexels: Int) {
-                let krp = MTLRenderPassDescriptor()
-                krp.colorAttachments[0].texture = dst
-                krp.colorAttachments[0].loadAction = .dontCare
-                krp.colorAttachments[0].storeAction = .store
-                guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: krp) else { return }
-                let srcTexel = SIMD2<Float>(1.0 / Float(max(1, src.width)), 1.0 / Float(max(1, src.height)))
-                let clampMaxUV = SIMD2<Float>(
-                    max(0.001, bucketUVScale.x - 0.5 * srcTexel.x),
-                    max(0.001, bucketUVScale.y - 0.5 * srcTexel.y)
-                )
-                var u = BlurUniformsGPU(
-                    texelSize: srcTexel,
-                    offset: offset,
-                    maxUV: clampMaxUV
-                )
-                enc.setRenderPipelineState(pipeline)
-                enc.setFragmentTexture(src, index: 0)
-                enc.setFragmentBytes(&u, length: MemoryLayout<BlurUniformsGPU>.stride, index: 0)
-                let sx = CGFloat(dst.width) / CGFloat(max(1, targetBucketW))
-                let sy = CGFloat(dst.height) / CGFloat(max(1, targetBucketH))
-                for band in glassBandsPx {
-                    let x = max(0, min(dst.width - 1, Int(floor(band.minX * sx)) - padTexels))
-                    let y = max(0, min(dst.height - 1, Int(floor(band.minY * sy)) - padTexels))
-                    let maxX = max(x + 1, min(dst.width, Int(ceil(band.maxX * sx)) + padTexels))
-                    let maxY = max(y + 1, min(dst.height, Int(ceil(band.maxY * sy)) + padTexels))
-                    enc.setScissorRect(MTLScissorRect(x: x, y: y, width: max(1, maxX - x), height: max(1, maxY - y)))
-                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-                }
-                enc.endEncoding()
-            }
-
-            // Monotonically shrinking scissor padding guarantees every Kawase tap stays strictly inside freshly written texels
-            // and `maxUV` clamps taps inside the active `(pxW, pxH)` sub-region of the 256px-bucketed textures.
-            if isFullResScene {
-                encodeScissoredKawase(pipeline: pipelines.kawaseDownPipeline, src: sharpTarget, dst: blurQuarter, offset: 1.0, padTexels: 45)
-            }
-            encodeScissoredKawase(pipeline: pipelines.kawaseDownPipeline, src: blurQuarter, dst: blurEighth, offset: 1.6, padTexels: 21)
-            encodeScissoredKawase(pipeline: pipelines.kawaseDownPipeline, src: blurEighth, dst: blurSixteenth, offset: 2.0, padTexels: 9)
-            encodeScissoredKawase(pipeline: pipelines.kawaseUpPipeline, src: blurSixteenth, dst: blurEighth, offset: 2.0, padTexels: 8)
-            encodeScissoredKawase(pipeline: pipelines.kawaseUpPipeline, src: blurEighth, dst: blurQuarter, offset: 2.4, padTexels: 4)
-            activeBlurTex = blurQuarter
-            activeSceneTex = isFullResScene ? sharpTarget : blurQuarter
-            overlayUVScale = bucketUVScale
-            overlayBlurMaxUV = SIMD2<Float>(
-                max(0.001, bucketUVScale.x - 0.5 / Float(max(1, blurQuarter.width))),
-                max(0.001, bucketUVScale.y - 0.5 / Float(max(1, blurQuarter.height)))
-            )
-            overlaySceneMaxUV = SIMD2<Float>(
-                max(0.001, bucketUVScale.x - 0.5 / Float(max(1, activeSceneTex.width))),
-                max(0.001, bucketUVScale.y - 0.5 / Float(max(1, activeSceneTex.height)))
-            )
         }
 
         // === PASS 3: Unified Full-Res Retina Composite ===
@@ -1301,9 +1372,10 @@ public final class MetalRenderer {
         let baseContentSceneTex = backdropAlpha >= 0.005 ? (contoursHalfTex ?? baseContentBlurTex) : fallbackGlassTex
         let overlayBlurForPass3 = backdropAlpha >= 0.005 ? activeBlurTex : fallbackGlassTex
         let overlaySceneForPass3 = backdropAlpha >= 0.005 ? activeSceneTex : fallbackGlassTex
-        let effectiveOverlayUVScale = backdropAlpha >= 0.005 ? overlayUVScale : SIMD2<Float>(1.0, 1.0)
-        let effectiveOverlayBlurMaxUV = backdropAlpha >= 0.005 ? overlayBlurMaxUV : SIMD2<Float>(1.0, 1.0)
-        let effectiveOverlaySceneMaxUV = backdropAlpha >= 0.005 ? overlaySceneMaxUV : SIMD2<Float>(1.0, 1.0)
+        let effectiveOverlayBlurUVScale = (backdropAlpha >= 0.005 && activeBlurTex !== fallbackGlassTex) ? overlayUVScale : SIMD2<Float>(1.0, 1.0)
+        let effectiveOverlaySceneUVScale = (backdropAlpha >= 0.005 && activeSceneTex !== fallbackGlassTex && activeSceneTex === sceneTex) ? SIMD2<Float>(Float(pxW) / Float(max(1, activeSceneTex.width)), Float(pxH) / Float(max(1, activeSceneTex.height))) : SIMD2<Float>(1.0, 1.0)
+        let effectiveOverlayBlurMaxUV = (backdropAlpha >= 0.005 && activeBlurTex !== fallbackGlassTex) ? overlayBlurMaxUV : SIMD2<Float>(1.0, 1.0)
+        let effectiveOverlaySceneMaxUV = (backdropAlpha >= 0.005 && activeSceneTex !== fallbackGlassTex) ? overlaySceneMaxUV : SIMD2<Float>(1.0, 1.0)
         let primaryCompositeOK = encodeUnifiedCompositePass(
             cmdBuf: cmdBuf,
             dstTex: primaryDstTex,
@@ -1311,9 +1383,11 @@ public final class MetalRenderer {
             baseSceneTex: baseContentSceneTex,
             overlayBlurTex: overlayBlurForPass3,
             overlaySceneTex: overlaySceneForPass3,
-            overlayUVScale: effectiveOverlayUVScale,
+            overlayBlurUVScale: effectiveOverlayBlurUVScale,
+            overlaySceneUVScale: effectiveOverlaySceneUVScale,
             overlayBlurMaxUV: effectiveOverlayBlurMaxUV,
             overlaySceneMaxUV: effectiveOverlaySceneMaxUV,
+            scrollEdgePocket: backdropAlpha >= 0.005 ? scene.scrollEdgePocket : nil,
             pxW: Float(pxW),
             pxH: Float(pxH),
             scale: scale,
@@ -1336,9 +1410,11 @@ public final class MetalRenderer {
                 baseSceneTex: baseContentSceneTex,
                 overlayBlurTex: overlayBlurForPass3,
                 overlaySceneTex: overlaySceneForPass3,
-                overlayUVScale: effectiveOverlayUVScale,
+                overlayBlurUVScale: effectiveOverlayBlurUVScale,
+                overlaySceneUVScale: effectiveOverlaySceneUVScale,
                 overlayBlurMaxUV: effectiveOverlayBlurMaxUV,
                 overlaySceneMaxUV: effectiveOverlaySceneMaxUV,
+                scrollEdgePocket: backdropAlpha >= 0.005 ? scene.scrollEdgePocket : nil,
                 pxW: Float(pxW),
                 pxH: Float(pxH),
                 scale: scale,
@@ -1372,6 +1448,80 @@ public final class MetalRenderer {
         }
         ringSlot = (ringSlot + 1) % 3
         return (true, pendingContoursCommit != nil)
+    }
+
+    /// Encodes the 6-mip `.rgba16Float` 13-tap Gaussian blur pyramid (0.25x box copy + mips 1..<mipCount).
+    /// ZeroKit commit `417ce8e` invariant: fills 100% of every mip level without scissoring and aborts
+    /// immediately on ANY failed `makeRenderCommandEncoder` so uninitialized `.rgba16Float` texels are
+    /// never sampled downstream.
+    private func encodeGlassBlurPyramid(
+        cmdBuf: MTLCommandBuffer,
+        sceneTex: MTLTexture,
+        glassMipTex: MTLTexture,
+        mipViews: [MTLTexture],
+        maxUV: SIMD2<Float>
+    ) -> (draws: Int, valid: Bool) {
+        var draws = 0
+        let mipCount = glassMipTex.mipmapLevelCount
+        guard mipCount >= 1, mipViews.count == mipCount else { return (0, false) }
+
+        // Mip 0: 4x4 box-averaged 0.25x capture from full-res sceneTex (clamping bucket border!)
+        do {
+            let desc = MTLRenderPassDescriptor()
+            desc.colorAttachments[0].texture = mipViews[0]
+            desc.colorAttachments[0].loadAction = .dontCare
+            desc.colorAttachments[0].storeAction = .store
+            if debugFailGlassEncoderAtStage == 0 {
+                return (draws, false)
+            }
+            guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: desc) else {
+                return (draws, false)
+            }
+            enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(glassMipTex.width), height: Double(glassMipTex.height), znear: 0, zfar: 1))
+            enc.setRenderPipelineState(pipelines.appleBlurCopyPipeline)
+            var u = BlurUniformsGPU(
+                texelSize: SIMD2<Float>(1.0 / Float(max(1, sceneTex.width)), 1.0 / Float(max(1, sceneTex.height))),
+                offset: 1.0,
+                maxUV: maxUV
+            )
+            enc.setFragmentBytes(&u, length: MemoryLayout<BlurUniformsGPU>.stride, index: 0)
+            enc.setFragmentTexture(sceneTex, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+            draws += 1
+        }
+
+        // Mips 1..<mipCount: 13-tap Gaussian mipmap downsample pyramid
+        for dstMip in 1..<mipCount {
+            let srcW = max(1, glassMipTex.width >> (dstMip - 1))
+            let srcH = max(1, glassMipTex.height >> (dstMip - 1))
+            let dstW = max(1, glassMipTex.width >> dstMip)
+            let dstH = max(1, glassMipTex.height >> dstMip)
+            let desc = MTLRenderPassDescriptor()
+            desc.colorAttachments[0].texture = mipViews[dstMip]
+            desc.colorAttachments[0].loadAction = .dontCare
+            desc.colorAttachments[0].storeAction = .store
+            if debugFailGlassEncoderAtStage == dstMip {
+                return (draws, false)
+            }
+            guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: desc) else {
+                return (draws, false)
+            }
+            enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(dstW), height: Double(dstH), znear: 0, zfar: 1))
+            enc.setRenderPipelineState(pipelines.appleBlurDownsamplePipeline)
+            var u = BlurUniformsGPU(
+                texelSize: SIMD2<Float>(1.0 / Float(srcW), 1.0 / Float(srcH)),
+                offset: 1.0,
+                maxUV: maxUV
+            )
+            enc.setFragmentBytes(&u, length: MemoryLayout<BlurUniformsGPU>.stride, index: 0)
+            enc.setFragmentTexture(mipViews[dstMip - 1], index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            enc.endEncoding()
+            draws += 1
+        }
+
+        return (draws, true)
     }
 
     // MARK: - Triple-Buffered GPU Ring Upload & Encoding
@@ -1507,7 +1657,7 @@ public final class MetalRenderer {
                     for run in rawRuns where rem > 0 {
                         let take = min(rem, run.vertexCount)
                         if take > 0 {
-                            pageRuns.append(TextPageRun(pageIndex: run.pageIndex, vertexCount: take))
+                            pageRuns.append(TextPageRun(pageIndex: run.pageIndex, vertexCount: take, vibrancy: run.vibrancy))
                             rem -= take
                         }
                     }
@@ -1605,9 +1755,9 @@ public final class MetalRenderer {
             }
         }
         if r.textCount > 0 && ctx.builtAtlasGeneration == atlas.resetCount {
-            enc.setRenderPipelineState(pipelines.textPipeline)
             let textStride = MemoryLayout<TextVertexGPU>.stride
             let pages = atlas.pages
+            var activeVibrancy: GlyphVibrancy? = nil
             var cursor = 0
             for run in r.textPageRuns {
                 guard run.vertexCount > 0 else { continue }
@@ -1615,11 +1765,22 @@ public final class MetalRenderer {
                     cursor += run.vertexCount
                     continue
                 }
+                if activeVibrancy != run.vibrancy {
+                    switch run.vibrancy {
+                    case .none:
+                        enc.setRenderPipelineState(pipelines.textPipeline)
+                    case .plusLighter:
+                        enc.setRenderPipelineState(pipelines.textVibrantLighterPipeline)
+                    case .plusDarker:
+                        enc.setRenderPipelineState(pipelines.textVibrantDarkerPipeline)
+                    }
+                    activeVibrancy = run.vibrancy
+                }
                 let pageTex = pages[run.pageIndex]
                 var textU = TextPassUniformsGPU(
                     resolution: res,
                     isR8Page: (pageTex.pixelFormat == .r8Unorm) ? 1.0 : 0.0,
-                    vibrancyMode: 0.0
+                    vibrancyMode: Float(run.vibrancy.rawValue)
                 )
                 enc.setVertexBuffer(textBuffers[slot], offset: (r.textOffset + cursor) * textStride, index: 0)
                 enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
@@ -1638,9 +1799,11 @@ public final class MetalRenderer {
         baseSceneTex: MTLTexture,
         overlayBlurTex: MTLTexture,
         overlaySceneTex: MTLTexture,
-        overlayUVScale: SIMD2<Float>,
+        overlayBlurUVScale: SIMD2<Float>,
+        overlaySceneUVScale: SIMD2<Float>,
         overlayBlurMaxUV: SIMD2<Float>,
         overlaySceneMaxUV: SIMD2<Float>,
+        scrollEdgePocket: ScrollEdgePocketConfig?,
         pxW: Float,
         pxH: Float,
         scale: Float,
@@ -1681,8 +1844,8 @@ public final class MetalRenderer {
                 res: &res,
                 blurTex: isBase ? baseBlurTex : overlayBlurTex,
                 sceneTex: isBase ? baseSceneTex : overlaySceneTex,
-                blurUVScale: isBase ? fullUnit : overlayUVScale,
-                sceneUVScale: isBase ? fullUnit : overlayUVScale,
+                blurUVScale: isBase ? fullUnit : overlayBlurUVScale,
+                sceneUVScale: isBase ? fullUnit : overlaySceneUVScale,
                 blurMaxUV: isBase ? fullUnit : overlayBlurMaxUV,
                 sceneMaxUV: isBase ? fullUnit : overlaySceneMaxUV,
                 targetW: dstW,
@@ -1691,6 +1854,37 @@ public final class MetalRenderer {
                 scale: scale,
                 lightMode: lightMode
             )
+            // Render analytical erfc ScrollEdgePocket strictly between `.base` content and `.sky*` Liquid Glass chrome
+            // so scrolled transcript rows melt softly into the top stage edge while floating pills stay razor-crisp.
+            if isBase, let pocket = scrollEdgePocket, pocket.intensity > 0.002 {
+                let s = max(1.0, scale)
+                let viewportWPt = pxW / s
+                let minXPx = max(0, min(dstW, Int(floorf(pocket.leadingInsetPt * s))))
+                let maxXPx = max(minXPx, min(dstW, Int(ceilf((viewportWPt - pocket.trailingInsetPt) * s))))
+                let minYPx = max(0, min(dstH, Int(floorf(pocket.topInsetPt * s))))
+                let maxYPx = max(minYPx, min(dstH, Int(ceilf((pocket.topInsetPt + pocket.pocketExtentPt) * s))))
+                if maxXPx > minXPx && maxYPx > minYPx {
+                    enc.setScissorRect(MTLScissorRect(x: minXPx, y: minYPx, width: maxXPx - minXPx, height: maxYPx - minYPx))
+                    var edgeU = ScrollEdgePocketUniformsGPU(
+                        resolution: res,
+                        uvScale: overlayBlurUVScale,
+                        boundsX: SIMD2<Float>(Float(minXPx), Float(maxXPx)),
+                        cutoffPt: pocket.barHeightPt * 0.72,
+                        maskSigmaPt: pocket.maskSigmaPt,
+                        backingScale: s,
+                        intensity: pocket.intensity,
+                        isLightMode: lightMode,
+                        topYPt: pocket.topInsetPt,
+                        tintColor: pocket.tintColor
+                    )
+                    enc.setRenderPipelineState(pipelines.scrollEdgePocketPipeline)
+                    enc.setFragmentTexture(overlayBlurTex, index: 0)
+                    enc.setFragmentTexture(overlaySceneTex, index: 1)
+                    enc.setFragmentBytes(&edgeU, length: MemoryLayout<ScrollEdgePocketUniformsGPU>.stride, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                    enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: dstW, height: dstH))
+                }
+            }
         }
 
         enc.endEncoding()

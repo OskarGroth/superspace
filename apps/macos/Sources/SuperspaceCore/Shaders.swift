@@ -86,6 +86,19 @@ struct TextPassUniforms {
     float vibrancyMode;     // 0.0 = standard, 1.0 = plusLighter, 2.0 = plusDarker (disables dark-mode gamma)
 };
 
+struct ScrollEdgePocketUniforms {
+    float2 resolution;
+    float2 uvScale;
+    float2 boundsX;
+    float cutoffPt;
+    float maskSigmaPt;
+    float backingScale;
+    float intensity;
+    float isLightMode;
+    float topYPt;
+    float4 tintColor;
+};
+
 struct CloudRegion {
     float4 rect;            // x, y, w, h in framebuffer pixels (top-left origin, unclipped)
     float4 params;          // x: cornerRadiusPx, y: opacity, z: 0, w: 0
@@ -1377,6 +1390,130 @@ fragment float4 kawaseUpFragment(
     return sum / 12.0;
 }
 
+// 4-tap bilinear 4x4 box-average downsample from full-res sceneTex into 0.25x .rgba16Float mip 0.
+// Sanitizes non-finite float16 values so NaN can never propagate into downstream Gaussian mips.
+fragment float4 appleBlurCopyFragment(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> srcTex [[texture(0)]],
+    constant BlurUniforms &u [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 lo = u.texelSize * 0.5;
+    float2 hi = max(u.maxUV - u.texelSize * 0.5, lo);
+    float2 d = u.texelSize;
+    float4 avg = 0.25 * (
+        srcTex.sample(s, clamp(in.uv + float2(-d.x, -d.y), lo, hi)) +
+        srcTex.sample(s, clamp(in.uv + float2( d.x, -d.y), lo, hi)) +
+        srcTex.sample(s, clamp(in.uv + float2(-d.x,  d.y), lo, hi)) +
+        srcTex.sample(s, clamp(in.uv + float2( d.x,  d.y), lo, hi))
+    );
+    return select(float4(0.0, 0.0, 0.0, 1.0), avg, isfinite(avg));
+}
+
+// 13-tap Gaussian mipmap downsample kernel (calibrated to macOS Liquid Glass 6-mip .rgba16Float pyramid).
+fragment float4 appleBlurDownsampleFragment(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> srcTex [[texture(0)]],
+    constant BlurUniforms &u [[buffer(0)]]
+) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 lo = u.texelSize * 0.5;
+    float2 hi = max(u.maxUV - u.texelSize * 0.5, lo);
+    float2 uv = in.uv;
+    float2 o1 = u.texelSize * 1.960085;
+    float2 o2 = u.texelSize * 3.920676;
+
+    float4 sum = srcTex.sample(s, clamp(uv, lo, hi)) * 0.105497;
+    sum += (
+        srcTex.sample(s, clamp(uv + float2(-o1.x, 0.0), lo, hi)) +
+        srcTex.sample(s, clamp(uv + float2( o1.x, 0.0), lo, hi)) +
+        srcTex.sample(s, clamp(uv + float2(0.0, -o1.y), lo, hi)) +
+        srcTex.sample(s, clamp(uv + float2(0.0,  o1.y), lo, hi))
+    ) * 0.090186;
+    sum += (
+        srcTex.sample(s, clamp(uv + float2(-o1.x, -o1.y), lo, hi)) +
+        srcTex.sample(s, clamp(uv + float2( o1.x, -o1.y), lo, hi)) +
+        srcTex.sample(s, clamp(uv + float2(-o1.x,  o1.y), lo, hi)) +
+        srcTex.sample(s, clamp(uv + float2( o1.x,  o1.y), lo, hi))
+    ) * 0.077098;
+    sum += (
+        srcTex.sample(s, clamp(uv + float2(-o2.x, 0.0), lo, hi)) +
+        srcTex.sample(s, clamp(uv + float2( o2.x, 0.0), lo, hi)) +
+        srcTex.sample(s, clamp(uv + float2(0.0, -o2.y), lo, hi)) +
+        srcTex.sample(s, clamp(uv + float2(0.0,  o2.y), lo, hi))
+    ) * 0.056341;
+    return select(float4(0.0, 0.0, 0.0, 1.0), sum, isfinite(sum));
+}
+
+// High-precision Abramowitz & Stegun 7.1.26 complementary error function (|err| < 1.5e-7).
+inline float approxErfc(float x) {
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    float erfcPos = poly * exp(-ax * ax);
+    return x >= 0.0 ? erfcPos : (2.0 - erfcPos);
+}
+
+// Converts logical point blur radius to continuous LOD on the 0.25x 6-mip Gaussian pyramid,
+// normalized across 1x, 2x, and 3x backing scales (`0.40 * backing` == `0.80` at 2x Retina).
+inline float appleBlurRadiusToLod(float rPt, float backingScale = 2.0) {
+    float r = rPt * (0.40 * max(backingScale, 1.0));
+    float eff = (r < 2.0) ? (r * 0.5 + 1.0) : r;
+    return max(0.0, log2(max(eff, 1e-6)));
+}
+
+// Soft analytical erfc top scroll-edge optical blur pocket (macOS 26/27 NSScrollPocket optics),
+// preserving Dark Obsidian / Light Opal atmospheric quiet with IGN micro-dither.
+fragment float4 scrollEdgePocketFragment(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> glassMipTex [[texture(0)]],
+    texture2d<float> sceneTex [[texture(1)]],
+    constant ScrollEdgePocketUniforms &u [[buffer(0)]]
+) {
+    (void)sceneTex;
+    float2 px = in.uv * u.resolution;
+    if (px.x < u.boundsX.x || px.x > u.boundsX.y) {
+        discard_fragment();
+    }
+    float backing = max(u.backingScale, 1.0);
+    float yPt = px.y / backing;
+    if (yPt < u.topYPt) {
+        discard_fragment();
+    }
+    float localYPt = yPt - u.topYPt;
+    float z = (localYPt - u.cutoffPt) / (1.41421356 * max(u.maskSigmaPt, 1.0));
+    float pocketMask = 0.5 * approxErfc(z);
+    if (pocketMask <= 0.002) {
+        discard_fragment();
+    }
+
+    float blurAlpha = clamp(1.25 * pocketMask - 0.25, 0.0, 1.0) * u.intensity;
+
+    constexpr sampler sMip(mag_filter::linear, min_filter::linear, mip_filter::linear, address::clamp_to_edge);
+    float2 ht = 0.5 / float2(float(max(1u, glassMipTex.get_width())), float(max(1u, glassMipTex.get_height())));
+    float2 uv = clamp(in.uv * u.uvScale, ht, max(u.uvScale - ht, ht));
+    float lod8 = appleBlurRadiusToLod(4.4, backing);
+    float lod20 = appleBlurRadiusToLod(8.8, backing);
+    float3 blur8 = glassMipTex.sample(sMip, uv, level(lod8)).rgb;
+    float3 blur20 = glassMipTex.sample(sMip, uv, level(lod20)).rgb;
+    float3 blurredRGB = mix(blur8, blur20, 0.35 * blurAlpha);
+
+    float luma = dot(blur20, float3(0.2126, 0.7152, 0.0722));
+    // Strictly ascending smoothstep edges (MSL defines reversed edge0 >= edge1 as UB).
+    float adaptiveBoost = u.isLightMode > 0.5
+        ? (1.0 - smoothstep(0.15, 0.68, luma)) * 0.22
+        : smoothstep(0.32, 0.85, luma) * 0.24;
+    float scrimAlpha = clamp(u.tintColor.a + adaptiveBoost, 0.0, 0.88) * pocketMask * u.intensity;
+
+    float outAlpha = scrimAlpha + blurAlpha * (1.0 - scrimAlpha);
+    if (outAlpha <= 0.002) {
+        discard_fragment();
+    }
+    float3 outRGB = (scrimAlpha * u.tintColor.rgb + (1.0 - scrimAlpha) * blurAlpha * blurredRGB) / max(outAlpha, 1e-4);
+    outRGB = saturate(outRGB + (ignDither(px) - 0.5) / 255.0);
+    return float4(outRGB, saturate(outAlpha));
+}
+
 // ============================================================================
 // Pass 2.5 — Unified Content-Column Mist Compositing Blur (`R8Unorm`)
 // ============================================================================
@@ -2545,11 +2682,12 @@ fragment float4 uiSurfaceFragment(
         float smokeMask = exp(-t * t * 1.85) * window * opacity;
         if (smokeMask <= 0.002) discard_fragment();
 
-        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        constexpr sampler sMip(mag_filter::linear, min_filter::linear, mip_filter::linear, address::clamp_to_edge);
         float lightMode = in.params1.x;
         float smokeIntensity = clamp(in.params1.y, 0.0, 1.0);
-        float2 bUV = clamp(in.screenUV * passU.blurUVScale, float2(0.0), max(passU.blurMaxUV, float2(0.001)));
-        float3 blurred = blurTex.sample(s, bUV).rgb;
+        float smokeBacking = (in.params1.z > 0.5) ? in.params1.z : 2.0;
+        float2 bUV = clamp(in.screenUV * passU.blurUVScale, float2(0.0005), max(passU.blurMaxUV, float2(0.001)));
+        float3 blurred = blurTex.sample(sMip, bUV, level(appleBlurRadiusToLod(14.0, smokeBacking))).rgb;
 
         // Perceptual luminance + rich jewel vibrancy
         float3 sq = blurred * blurred;
@@ -2760,6 +2898,7 @@ fragment float4 uiSurfaceFragment(
         float3 envAbsorb = float3(0.0);
         if (liveRefract > 0.001) {
             constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+            constexpr sampler sMip(mag_filter::linear, min_filter::linear, mip_filter::linear, address::clamp_to_edge);
             float bendPx = radPx * (0.14 * r * z + 0.32 * lip);
             float dispPx = radPx * (0.004 + 0.014 * lip + 0.007 * fr);
             float2 screenN = float2(n.x, -n.y);
@@ -2776,7 +2915,7 @@ fragment float4 uiSurfaceFragment(
                 sceneTex.sample(s, uvG).g,
                 sceneTex.sample(s, uvB).b
             );
-            float3 blurBg = blurTex.sample(s, clamp(normG * passU.blurUVScale, float2(0.0), bMax)).rgb;
+            float3 blurBg = blurTex.sample(sMip, clamp(normG * passU.blurUVScale, float2(0.0005), bMax), level(1.4)).rgb;
             float3 bg = mix(blurBg, sharpBg, 0.76 + 0.24 * lip);
             float clarityMask = mix(0.54, 0.82, bowl) * (0.76 + 0.24 * z);
             float3 refractedTarget = mix(bg * (0.92 + 0.14 * bowl) + 0.04 * fr, bg * 0.96 + float3(0.025), uDay);
@@ -2785,7 +2924,7 @@ fragment float4 uiSurfaceFragment(
             // Live backdrop environmental color absorption: sample coarse blurred scene at orb center
             // so the glass rim & lower bowl gently adopt the real surrounding hue without muddying Light Opal
             float2 centerNormUV = clamp((in.rect.xy + halfSize) * in.invRes, float2(0.001), float2(0.999));
-            float3 envRaw = blurTex.sample(s, clamp(centerNormUV * passU.blurUVScale, float2(0.0), bMax)).rgb;
+            float3 envRaw = blurTex.sample(sMip, clamp(centerNormUV * passU.blurUVScale, float2(0.0005), bMax), level(2.8)).rgb;
             float envLum = dot(envRaw, float3(0.2126, 0.7152, 0.0722));
             envAbsorb = clamp(mix(float3(envLum), envRaw, 1.35), 0.0, 1.0);
             clearGlass += envAbsorb * (bowl * (1.0 - uDay) * 0.065 * liveRefract);
@@ -3120,12 +3259,15 @@ fragment float4 uiSurfaceFragment(
         return float4(clamp(col, 0.0, 1.0), alpha * opacity);
     }
 
-    // Mode 1: True Optical Apple Liquid Glass (iOS 26 / macOS Tahoe + glassen/orb.h physical optics)
+    // Mode 1: True Optical Liquid Glass powered by ZeroKit's 6-mip .rgba16Float 13-tap Gaussian pyramid,
+    // tuned to Superspace's Dark Obsidian & Light Opal smoked-crystal identity.
     // Exact analytical SDF outward normal, convex inward lens refraction of full-res `sceneTex` with
-    // tangential RGB chromatic dispersion around the curved lip, airy lightly-frosted interior,
-    // subtle perpendicular optical rim depth, and razor-thin diagonal corner specular catchlights (ZERO emboss!).
+    // tangential RGB chromatic dispersion around the curved lip, continuous multi-LOD optical frost
+    // (jewel-clear on slim pills, velvety frosted on large text-bearing cards with zero text bleed),
+    // wide-LOD ambient edge bleed, subtle perpendicular rim depth, and diagonal corner catchlights.
     if (mode == 1) {
         constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        constexpr sampler sMip(mag_filter::linear, min_filter::linear, mip_filter::linear, address::clamp_to_edge);
         float lightMode = in.params1.x;
         float glassStrength = clamp(in.params1.y, 0.0, 1.0);
 
@@ -3133,7 +3275,7 @@ fragment float4 uiSurfaceFragment(
         float2 normal = sdfN.yz;
         float depth = max(-sdfN.x, 0.0);
 
-        // Convex lens bezel slope (glassen/orb.h): peaks sharply at 1.0 at outer lip, drops smoothly to 0.0 across flat center
+        // Convex lens bezel slope: peaks sharply at 1.0 at outer lip, drops smoothly to 0.0 across flat center
         float minHalf = max(min(halfSize.x, halfSize.y), 1.0);
         float bezelW = clamp(minHalf * 0.42, 8.0, 26.0);
         float t = clamp(depth / bezelW, 0.0, 1.0);
@@ -3149,6 +3291,7 @@ fragment float4 uiSurfaceFragment(
         float fringePx = 2.4 * profile * glassStrength;
         float2 sMax = max(passU.sceneMaxUV, float2(0.001));
         float2 bMax = max(passU.blurMaxUV, float2(0.001));
+        float2 bMin = float2(0.0005);
         float2 uvR = clamp((refractNormUV + tang * fringePx * pixelToUV) * passU.sceneUVScale, float2(0.0), sMax);
         float2 uvG = clamp(refractNormUV * passU.sceneUVScale, float2(0.0), sMax);
         float2 uvB = clamp((refractNormUV - tang * fringePx * pixelToUV) * passU.sceneUVScale, float2(0.0), sMax);
@@ -3158,14 +3301,34 @@ fragment float4 uiSurfaceFragment(
         sharpRefracted.g = sceneTex.sample(s, uvG).g;
         sharpRefracted.b = sceneTex.sample(s, uvB).b;
 
-        float3 blurSample = blurTex.sample(s, clamp(refractNormUV * passU.blurUVScale, float2(0.0), bMax)).rgb;
+        // Continuous multi-LOD optical frost from the 6-mip .rgba16Float 13-tap Gaussian pyramid,
+        // normalized in logical points across 1x/2x/3x displays: slim pills stay jewel-clear
+        // (`rPt ≈ 4.5..12`) while large cards/modals frost cleanly (`rPt ≈ 16..34`).
+        float backing = (in.params1.z > 0.5) ? in.params1.z : 2.0;
+        float minHalfPt = minHalf / backing;
+        float largeCardFrost = smoothstep(21.0, 48.0, minHalfPt);
+        float innerLod = appleBlurRadiusToLod(mix(4.5, 16.0, largeCardFrost), backing);
+        float deepLod = appleBlurRadiusToLod(mix(12.0, 34.0, largeCardFrost), backing);
+        float2 refrBlurUV = clamp(refractNormUV * passU.blurUVScale, bMin, bMax);
+        float2 centerBlurUV = clamp(in.screenUV * passU.blurUVScale, bMin, bMax);
+        float3 innerBlur = blurTex.sample(sMip, refrBlurUV, level(innerLod)).rgb;
+        float3 deepBlur = blurTex.sample(sMip, centerBlurUV, level(deepLod)).rgb;
+        float3 blurSample = mix(innerBlur, deepBlur, mix(0.24, 0.54, largeCardFrost));
 
-        // Crisp refracted `sceneTex` dominates the curved optical lip; slim pills stay ultra-clear
-        // while larger text-bearing cards/modals softly frost their flat interior for effortless legibility.
-        float largeCardFrost = smoothstep(48.0, 96.0, minHalf);
-        float centerSharp = mix(mix(0.26, 0.38, lightMode), mix(0.03, 0.08, lightMode), largeCardFrost);
-        float sharpWeight = clamp(centerSharp + profile * (0.90 - centerSharp), 0.0, 0.90);
+        // Crisp refracted `sceneTex` accents the curved optical lip & slim pills; large cards keep pure optical frost in center.
+        float centerSharp = mix(mix(0.20, 0.28, lightMode), 0.0, largeCardFrost);
+        float rimSharp = mix(0.88, 0.62, largeCardFrost);
+        float sharpWeight = clamp(centerSharp + profile * (rimSharp - centerSharp), 0.0, 0.90);
         float3 opticalBg = mix(blurSample, sharpRefracted, sharpWeight);
+
+        // Wide-LOD ambient edge bleed (ZeroKit optical depth): lets surrounding tones breathe into large glass edges
+        if (largeCardFrost > 0.01) {
+            float bleedLod = appleBlurRadiusToLod(56.0, backing);
+            float2 bleedNormUV = clamp(in.screenUV + normal * (18.0 * profile) * pixelToUV, float2(0.001), float2(0.999));
+            float3 bleedRGB = blurTex.sample(sMip, clamp(bleedNormUV * passU.blurUVScale, bMin, bMax), level(bleedLod)).rgb;
+            float bleedW = largeCardFrost * (0.14 + 0.14 * profile) * glassStrength;
+            opticalBg = mix(opticalBg, bleedRGB, bleedW);
+        }
 
         float3 sqBg = opticalBg * opticalBg;
         float rawLum = sqrt(max(dot(sqBg, float3(0.2126, 0.7152, 0.0722)), 0.0));
@@ -3182,11 +3345,11 @@ fragment float4 uiSurfaceFragment(
         float blackLift = (1.0 - smoothstep(0.0, 0.14, rawLum)) * 0.036;
         darkGlassBase += float3(0.95, 0.96, 0.98) * blackLift;
 
-        // Nordic Daylight Liquid Glass: ultra-clear airy Apple crystal (~18-22% veil, zero opaque white paint!)
+        // Light Opal Liquid Glass: airy frosted alabaster crystal (translucent on pills, subtly veiled on large cards)
         float3 lightTint = in.fillColor.rgb;
         float darkBehind = 1.0 - smoothstep(0.08, 0.62, rawLum);
-        float baseLightVeil = clamp(in.fillColor.a, 0.14, 0.24);
-        float lightTintAmt = mix(baseLightVeil, 0.44, darkBehind) * (1.0 - profile * 0.40);
+        float baseLightVeil = clamp(in.fillColor.a, 0.16, 0.26) + largeCardFrost * 0.12;
+        float lightTintAmt = mix(baseLightVeil, 0.50, darkBehind) * (1.0 - profile * 0.40);
         float3 lightGlassBase = mix(vibrant, lightTint, lightTintAmt);
 
         float3 col = mix(darkGlassBase, lightGlassBase, lightMode);

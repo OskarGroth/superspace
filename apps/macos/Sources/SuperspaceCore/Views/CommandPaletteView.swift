@@ -239,6 +239,11 @@ public enum CommandPaletteView {
                 }
 
                 var rightEdge = palX + palW - 18
+                let glassSec = GlyphVibrancy.resolvedGlassSecondary(
+                    lightMode: pal.light,
+                    contrastFactor: pal.contrastFactor,
+                    fallbackColor: pal.skyTextMuted
+                )
 
                 // Subtle right-aligned quiet `›` chevron indicator for root items that support Stage-2 actions (zero keycap badges!)
                 if !isActionPanel && palette.supportsActionPanel(for: item) {
@@ -249,7 +254,8 @@ public enum CommandPaletteView {
                         chev,
                         x: chevX, y: ry + 11.5,
                         role: .medium, sizePt: 13.5,
-                        color: pal.skyTextMuted, opacity: isSelected ? 0.90 : 0.48, clipPx: palClip
+                        color: glassSec.color, opacity: isSelected ? 0.96 : 0.62, clipPx: palClip,
+                        vibrancy: glassSec.vibrancy
                     )
                     rightEdge = chevX - 8
                 }
@@ -266,7 +272,8 @@ public enum CommandPaletteView {
                         item.category,
                         x: catX + 6, y: ry + 13.5,
                         role: .medium, sizePt: 9.8,
-                        color: pal.skyTextMuted, opacity: 0.80, clipPx: palClip
+                        color: glassSec.color, opacity: 0.92, clipPx: palClip,
+                        vibrancy: glassSec.vibrancy
                     )
                     rightEdge = catX - 10
                 }
