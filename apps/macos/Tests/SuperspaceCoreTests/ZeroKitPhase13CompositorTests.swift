@@ -90,20 +90,21 @@ final class ZeroKitPhase13CompositorTests: XCTestCase {
     }
 
     func testFrameTimingRingSummaryAndDrain() {
-        let ring = FrameTimingRing(capacity: 32)
-        ring.recordSubmission(cpuMs: 0.8, gpuMs: 1.4, drawableWaitMs: 0.2)
-        ring.recordPresented(time: 100.000, expectedVsyncMs: 8.333)
-        ring.recordSubmission(cpuMs: 0.9, gpuMs: 1.5, drawableWaitMs: 0.4)
-        ring.recordPresented(time: 100.0083, expectedVsyncMs: 8.333)
-        ring.recordCompletedGpu(gpuMs: 1.6)
-        ring.recordSubmission(cpuMs: 1.1, gpuMs: 1.7, drawableWaitMs: 0.3)
-        ring.recordPresented(time: 100.0333, expectedVsyncMs: 8.333) // 25ms -> dropped
+        let ring = FrameTimingRing(capacity: 16)
+        let t0 = ring.beginFrameSlot(cpuMs: 0.8, drawableWaitMs: 0.2)
+        ring.recordPresented(token: t0, time: 100.000, expectedVsyncMs: 8.333)
+        let t1 = ring.beginFrameSlot(cpuMs: 0.9, drawableWaitMs: 0.4)
+        ring.recordPresented(token: t1, time: 100.0083, expectedVsyncMs: 8.333)
+        ring.recordCompletedGpu(token: t1, gpuMs: 1.6)
+        let t2 = ring.beginFrameSlot(cpuMs: 1.1, drawableWaitMs: 0.3)
+        // 16.67ms at 120Hz (expectedVsyncMs=8.333) MUST count as a dropped frame (no 18ms floor hiding 120Hz drops!)
+        ring.recordPresented(token: t2, time: 100.0250, expectedVsyncMs: 8.333)
 
         let summary = ring.summary()
         XCTAssertEqual(summary.sampleCount, 3)
-        XCTAssertEqual(summary.droppedFrames, 1)
+        XCTAssertEqual(summary.droppedFrames, 1, "16.67ms interval at 120Hz must be flagged as a dropped frame")
         XCTAssertEqual(summary.maxDrawableWaitMs, 0.4, accuracy: 0.001)
-        XCTAssertGreaterThan(summary.p95PresentedMs, 20.0)
+        XCTAssertGreaterThan(summary.p95PresentedMs, 15.0)
 
         let drained1 = ring.drainPendingMetrics()
         XCTAssertEqual(drained1.presentedIntervalsMs.count, 2)

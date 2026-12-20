@@ -5137,13 +5137,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         isRenderingFrame = true
         defer { isRenderingFrame = false }
         renderer.atlas.beginFrame()
-        let pendingTiming = renderer.timingRing.drainPendingMetrics()
-        for intervalMs in pendingTiming.presentedIntervalsMs {
-            state.recordPresentedInterval(intervalMs)
-        }
-        for gpuMs in pendingTiming.gpuTimesMs {
-            state.recordGpuTime(gpuMs)
-        }
+        renderer.timingRing.drainPendingMetrics(
+            onInterval: { state.recordPresentedInterval($0) },
+            onGpuTime: { state.recordGpuTime($0) }
+        )
 
         let rawDt = lastFrameTimestamp > 0 ? max(0.0, now - lastFrameTimestamp) : (1.0 / 120.0)
         if now > lastFrameTimestamp {
@@ -5309,6 +5306,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         )
 
         // Phase 2: Read-only GPU command encoding
+        let expectedVsyncMs: Double = {
+            if let screen = window?.screen ?? NSScreen.main {
+                let maxFps = max(60, screen.maximumFramesPerSecond)
+                return 1000.0 / Double(maxFps)
+            }
+            return 8.333
+        }()
         var drawableWaitMs: Double = 0
         let presented: Bool = autoreleasepool {
             let tDrawable0 = CACurrentMediaTime()
@@ -5320,7 +5324,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 drawable: drawable,
                 captureToPNGPath: capturePath,
                 appWindowProvider: appWindowBridge,
-                presentsWithTransaction: synchronousTransaction
+                presentsWithTransaction: synchronousTransaction,
+                drawableWaitMs: drawableWaitMs,
+                expectedVsyncMs: expectedVsyncMs
             )
         }
 

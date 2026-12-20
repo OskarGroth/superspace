@@ -2,10 +2,36 @@ import Darwin
 import Foundation
 import Metal
 import QuartzCore
+import simd
+
+// MARK: - Shared UI Pass Uniforms (40-byte Swift/MSL Parity)
+
+public struct UIPassUniformsGPU: Sendable {
+    public var resolution: SIMD2<Float>
+    public var blurUVScale: SIMD2<Float>
+    public var sceneUVScale: SIMD2<Float>
+    public var blurMaxUV: SIMD2<Float>
+    public var sceneMaxUV: SIMD2<Float>
+
+    public init(
+        resolution: SIMD2<Float>,
+        blurUVScale: SIMD2<Float> = SIMD2<Float>(1.0, 1.0),
+        sceneUVScale: SIMD2<Float> = SIMD2<Float>(1.0, 1.0),
+        blurMaxUV: SIMD2<Float> = SIMD2<Float>(1.0, 1.0),
+        sceneMaxUV: SIMD2<Float> = SIMD2<Float>(1.0, 1.0)
+    ) {
+        self.resolution = resolution
+        self.blurUVScale = blurUVScale
+        self.sceneUVScale = sceneUVScale
+        self.blurMaxUV = blurMaxUV
+        self.sceneMaxUV = sceneMaxUV
+    }
+}
 
 // MARK: - Zero-Allocation 128-Frame Compositor Timing Ring
 
 public struct FrameTimingSample: Sendable {
+    public var generation: UInt64 = 0
     public var cpuMs: Double = 0
     public var gpuMs: Double = 0
     public var drawableWaitMs: Double = 0
@@ -13,18 +39,25 @@ public struct FrameTimingSample: Sendable {
     public var dropped: Bool = false
 
     public init(
+        generation: UInt64 = 0,
         cpuMs: Double = 0,
         gpuMs: Double = 0,
         drawableWaitMs: Double = 0,
         presentedIntervalMs: Double = 0,
         dropped: Bool = false
     ) {
+        self.generation = generation
         self.cpuMs = cpuMs
         self.gpuMs = gpuMs
         self.drawableWaitMs = drawableWaitMs
         self.presentedIntervalMs = presentedIntervalMs
         self.dropped = dropped
     }
+}
+
+public struct FrameTimingSlotToken: Equatable, Sendable {
+    public let slotIndex: Int
+    public let generation: UInt64
 }
 
 public struct FrameTimingSummary: Sendable {
@@ -46,58 +79,107 @@ public final class FrameTimingRing: @unchecked Sendable {
     private var samples: [FrameTimingSample]
     private var writeIndex: Int = 0
     private var count: Int = 0
+    private var nextGeneration: UInt64 = 1
     private var lastPresentedTime: CFTimeInterval = 0
-    private var totalDropped: Int = 0
-    private var pendingPresentedIntervalsMs: [Double] = []
-    private var pendingGpuTimesMs: [Double] = []
+
+    // Double-buffered producer/consumer queues swapped under lock (zero heap allocation inside NSLock).
+    private var producerPresentedIntervalsMs: [Double] = []
+    private var consumerPresentedIntervalsMs: [Double] = []
+    private var producerGpuTimesMs: [Double] = []
+    private var consumerGpuTimesMs: [Double] = []
 
     public init(capacity: Int = 128) {
         let cap = max(16, capacity)
         self.samples = Array(repeating: FrameTimingSample(), count: cap)
-        self.pendingPresentedIntervalsMs.reserveCapacity(16)
-        self.pendingGpuTimesMs.reserveCapacity(16)
+        self.producerPresentedIntervalsMs.reserveCapacity(64)
+        self.consumerPresentedIntervalsMs.reserveCapacity(64)
+        self.producerGpuTimesMs.reserveCapacity(64)
+        self.consumerGpuTimesMs.reserveCapacity(64)
     }
 
-    public func recordSubmission(cpuMs: Double, gpuMs: Double, drawableWaitMs: Double) {
+    /// Reserves and clears a fresh generation-tagged slot BEFORE committing a Metal command buffer.
+    /// Capture the returned token in `addPresentedHandler` and `addCompletedHandler` so async callbacks
+    /// always update their originating frame slot even across overlapping in-flight frames.
+    @discardableResult
+    public func beginFrameSlot(cpuMs: Double = 0, drawableWaitMs: Double = 0) -> FrameTimingSlotToken {
         lock.lock()
         let idx = writeIndex
-        samples[idx].cpuMs = cpuMs
-        samples[idx].gpuMs = gpuMs
-        samples[idx].drawableWaitMs = drawableWaitMs
+        let gen = nextGeneration
+        nextGeneration &+= 1
+        samples[idx] = FrameTimingSample(
+            generation: gen,
+            cpuMs: cpuMs,
+            gpuMs: 0,
+            drawableWaitMs: drawableWaitMs,
+            presentedIntervalMs: 0,
+            dropped: false
+        )
         writeIndex = (writeIndex + 1) % samples.count
         if count < samples.count { count += 1 }
         lock.unlock()
+        return FrameTimingSlotToken(slotIndex: idx, generation: gen)
     }
 
-    public func recordCompletedGpu(gpuMs: Double) {
-        guard gpuMs > 0 else { return }
+    public func updateSubmissionCpuMs(token: FrameTimingSlotToken, cpuMs: Double) {
         lock.lock()
-        if count > 0 {
-            let prevIdx = (writeIndex + samples.count - 1) % samples.count
-            samples[prevIdx].gpuMs = gpuMs
-        }
-        if pendingGpuTimesMs.count < 128 {
-            pendingGpuTimesMs.append(gpuMs)
+        if token.slotIndex < samples.count && samples[token.slotIndex].generation == token.generation {
+            samples[token.slotIndex].cpuMs = cpuMs
         }
         lock.unlock()
     }
 
-    public func recordPresented(time: CFTimeInterval, expectedVsyncMs: Double = 8.333) {
+    /// Convenience helper for synchronous callers / unit tests.
+    @discardableResult
+    public func recordSubmission(cpuMs: Double, gpuMs: Double, drawableWaitMs: Double) -> FrameTimingSlotToken {
+        let token = beginFrameSlot(cpuMs: cpuMs, drawableWaitMs: drawableWaitMs)
+        if gpuMs > 0 {
+            lock.lock()
+            if samples[token.slotIndex].generation == token.generation {
+                samples[token.slotIndex].gpuMs = gpuMs
+            }
+            lock.unlock()
+        }
+        return token
+    }
+
+    public func recordCompletedGpu(token: FrameTimingSlotToken? = nil, gpuMs: Double) {
+        guard gpuMs > 0 else { return }
+        lock.lock()
+        if let token, token.slotIndex < samples.count, samples[token.slotIndex].generation == token.generation {
+            samples[token.slotIndex].gpuMs = gpuMs
+        } else if token == nil, count > 0 {
+            let prevIdx = (writeIndex + samples.count - 1) % samples.count
+            samples[prevIdx].gpuMs = gpuMs
+        }
+        if producerGpuTimesMs.count < 128 {
+            producerGpuTimesMs.append(gpuMs)
+        }
+        lock.unlock()
+    }
+
+    public func recordPresented(
+        token: FrameTimingSlotToken? = nil,
+        time: CFTimeInterval,
+        expectedVsyncMs: Double = 8.333
+    ) {
         guard time > 0 else { return }
         lock.lock()
         defer { lock.unlock() }
         if lastPresentedTime > 0 {
             let deltaMs = (time - lastPresentedTime) * 1000.0
             if deltaMs > 0.5 && deltaMs < 250.0 {
-                if count > 0 {
+                let thresholdMs = max(4.0, expectedVsyncMs * 1.65)
+                let isDrop = deltaMs > thresholdMs
+                if let token, token.slotIndex < samples.count, samples[token.slotIndex].generation == token.generation {
+                    samples[token.slotIndex].presentedIntervalMs = deltaMs
+                    samples[token.slotIndex].dropped = isDrop
+                } else if token == nil, count > 0 {
                     let prevIdx = (writeIndex + samples.count - 1) % samples.count
                     samples[prevIdx].presentedIntervalMs = deltaMs
-                    let isDrop = deltaMs > max(18.0, expectedVsyncMs * 1.65)
                     samples[prevIdx].dropped = isDrop
-                    if isDrop { totalDropped += 1 }
                 }
-                if pendingPresentedIntervalsMs.count < 128 {
-                    pendingPresentedIntervalsMs.append(deltaMs)
+                if producerPresentedIntervalsMs.count < 128 {
+                    producerPresentedIntervalsMs.append(deltaMs)
                 }
             }
         }
@@ -111,17 +193,38 @@ public final class FrameTimingRing: @unchecked Sendable {
     }
 
     /// Drains newly recorded presentation intervals and GPU execution times onto the caller's thread
-    /// (called on the main thread during frame rendering to update HUD telemetry with zero per-frame GCD dispatches).
-    public func drainPendingMetrics() -> (presentedIntervalsMs: [Double], gpuTimesMs: [Double]) {
+    /// by swapping pre-allocated producer/consumer buffers (zero heap allocation under `NSLock`).
+    public func drainPendingMetrics(
+        onInterval: (Double) -> Void,
+        onGpuTime: (Double) -> Void
+    ) {
+        consumerPresentedIntervalsMs.removeAll(keepingCapacity: true)
+        consumerGpuTimesMs.removeAll(keepingCapacity: true)
         lock.lock()
-        defer { lock.unlock() }
-        if pendingPresentedIntervalsMs.isEmpty && pendingGpuTimesMs.isEmpty {
-            return ([], [])
+        if !producerPresentedIntervalsMs.isEmpty {
+            swap(&producerPresentedIntervalsMs, &consumerPresentedIntervalsMs)
         }
-        let intervals = pendingPresentedIntervalsMs
-        let gpus = pendingGpuTimesMs
-        pendingPresentedIntervalsMs.removeAll(keepingCapacity: true)
-        pendingGpuTimesMs.removeAll(keepingCapacity: true)
+        if !producerGpuTimesMs.isEmpty {
+            swap(&producerGpuTimesMs, &consumerGpuTimesMs)
+        }
+        lock.unlock()
+
+        for ms in consumerPresentedIntervalsMs {
+            onInterval(ms)
+        }
+        for ms in consumerGpuTimesMs {
+            onGpuTime(ms)
+        }
+    }
+
+    /// Convenience array-returning drain (used by tests & inspect snapshots).
+    public func drainPendingMetrics() -> (presentedIntervalsMs: [Double], gpuTimesMs: [Double]) {
+        var intervals: [Double] = []
+        var gpus: [Double] = []
+        drainPendingMetrics(
+            onInterval: { intervals.append($0) },
+            onGpuTime: { gpus.append($0) }
+        )
         return (intervals, gpus)
     }
 
@@ -129,22 +232,23 @@ public final class FrameTimingRing: @unchecked Sendable {
         lock.lock()
         let n = count
         let snapshot = Array(samples.prefix(n))
-        let drops = totalDropped
         lock.unlock()
 
         var out = FrameTimingSummary()
         out.sampleCount = n
-        out.droppedFrames = drops
         guard n > 0 else { return out }
 
         var intervals: [Double] = []
         intervals.reserveCapacity(n)
         var maxWait: Double = 0
+        var windowDrops = 0
         for s in snapshot {
             if s.drawableWaitMs > maxWait { maxWait = s.drawableWaitMs }
             if s.presentedIntervalMs > 0.5 { intervals.append(s.presentedIntervalMs) }
+            if s.dropped { windowDrops += 1 }
         }
         out.maxDrawableWaitMs = maxWait
+        out.droppedFrames = windowDrops
         if !intervals.isEmpty {
             intervals.sort()
             func pct(_ p: Double) -> Double {
@@ -161,88 +265,88 @@ public final class FrameTimingRing: @unchecked Sendable {
 
 // MARK: - Shared Device-Keyed Metal Pipeline Library (Embedded .metallib + Lazy PSOs + MTLBinaryArchive)
 
+private final class PipelineLibraryCacheBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var byDeviceID: [UInt64: MetalPipelineLibrary] = [:]
+
+    func getOrCreate(for device: MTLDevice, builder: () throws -> MetalPipelineLibrary) throws -> MetalPipelineLibrary {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = byDeviceID[device.registryID] {
+            return existing
+        }
+        let created = try builder()
+        byDeviceID[device.registryID] = created
+        return created
+    }
+}
+
 /// Device-keyed singleton sharing the precompiled Metal library, lazily created `MTLRenderPipelineState`s,
 /// and disk-cached `MTLBinaryArchive` across `MetalRenderer` and `DesktopInkOverlayWindow`.
 public final class MetalPipelineLibrary: @unchecked Sendable {
-    private static let cacheLock = NSLock()
-    private static var cache: [UInt64: MetalPipelineLibrary] = [:]
+    private static let sharedCache = PipelineLibraryCacheBox()
 
     public let device: MTLDevice
-    public let library: MTLLibrary
     public let precompiledMetallibLoaded: Bool
     public let psoArchiveLoadedFromDisk: Bool
 
     private let psoLock = NSLock()
+    private var activeLibrary: MTLLibrary
+    private var usingPrecompiledLibrary: Bool
     private var loadedArchive: MTLBinaryArchive?
     private let archiveURL: URL?
+    private let archiveQueue = DispatchQueue(label: "dev.superspace.pso-archive", qos: .utility)
     private var archiveSaveScheduled = false
+    private var pipelinesByKey: [String: MTLRenderPipelineState] = [:]
     private var compiledDescriptors: [String: MTLRenderPipelineDescriptor] = [:]
-
-    private var _contoursPipeline: MTLRenderPipelineState?
-    private var _artifactPipeline: MTLRenderPipelineState?
-    private var _artifactTexturePipeline: MTLRenderPipelineState?
-    private var _kawaseDownPipeline: MTLRenderPipelineState?
-    private var _kawaseUpPipeline: MTLRenderPipelineState?
-    private var _cloudMaskRegionPipeline: MTLRenderPipelineState?
-    private var _cloudMaskBlurPipeline: MTLRenderPipelineState?
-    private var _contentCloudCompositePipeline: MTLRenderPipelineState?
-    private var _blitPipeline: MTLRenderPipelineState?
-    private var _uiPipeline: MTLRenderPipelineState?
-    private var _textPipeline: MTLRenderPipelineState?
-    private var _inkRibbonPipeline: MTLRenderPipelineState?
 
     public var compiledPipelineCount: Int {
         psoLock.lock()
         defer { psoLock.unlock() }
-        return compiledDescriptors.count
+        return pipelinesByKey.count
     }
 
     public var contoursPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_contoursPipeline, key: "contours", vertex: "fullscreenVertex", fragment: "contoursFragment", blending: false)
+        lazyPipeline(key: "contours", vertex: "fullscreenVertex", fragment: "contoursFragment", blending: false)
     }
     public var artifactPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_artifactPipeline, key: "artifact", vertex: "artifactVertex", fragment: "artifactSceneFragment", blending: true)
+        lazyPipeline(key: "artifact", vertex: "artifactVertex", fragment: "artifactSceneFragment", blending: true)
     }
     public var artifactTexturePipeline: MTLRenderPipelineState {
-        lazyPipeline(&_artifactTexturePipeline, key: "artifactTexture", vertex: "artifactVertex", fragment: "artifactTextureFragment", blending: true)
+        lazyPipeline(key: "artifactTexture", vertex: "artifactVertex", fragment: "artifactTextureFragment", blending: true)
     }
     public var kawaseDownPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_kawaseDownPipeline, key: "kawaseDown", vertex: "fullscreenVertex", fragment: "kawaseDownFragment", blending: false)
+        lazyPipeline(key: "kawaseDown", vertex: "fullscreenVertex", fragment: "kawaseDownFragment", blending: false)
     }
     public var kawaseUpPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_kawaseUpPipeline, key: "kawaseUp", vertex: "fullscreenVertex", fragment: "kawaseUpFragment", blending: false)
+        lazyPipeline(key: "kawaseUp", vertex: "fullscreenVertex", fragment: "kawaseUpFragment", blending: false)
     }
     public var cloudMaskRegionPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_cloudMaskRegionPipeline, key: "cloudMaskRegion", vertex: "cloudMaskRegionVertex", fragment: "cloudMaskRegionFragment", pixelFormat: .r8Unorm, blending: true, maxBlend: true)
+        lazyPipeline(key: "cloudMaskRegion", vertex: "cloudMaskRegionVertex", fragment: "cloudMaskRegionFragment", pixelFormat: .r8Unorm, blending: true, maxBlend: true)
     }
     public var cloudMaskBlurPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_cloudMaskBlurPipeline, key: "cloudMaskBlur", vertex: "fullscreenVertex", fragment: "cloudMaskBlurFragment", pixelFormat: .r8Unorm, blending: false)
+        lazyPipeline(key: "cloudMaskBlur", vertex: "fullscreenVertex", fragment: "cloudMaskBlurFragment", pixelFormat: .r8Unorm, blending: false)
     }
     public var contentCloudCompositePipeline: MTLRenderPipelineState {
-        lazyPipeline(&_contentCloudCompositePipeline, key: "contentCloudComposite", vertex: "fullscreenVertex", fragment: "contentCloudCompositeFragment", blending: true)
+        lazyPipeline(key: "contentCloudComposite", vertex: "fullscreenVertex", fragment: "contentCloudCompositeFragment", blending: true)
     }
     public var blitPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_blitPipeline, key: "blit", vertex: "fullscreenVertex", fragment: "blitSceneFragment", blending: true)
+        lazyPipeline(key: "blit", vertex: "fullscreenVertex", fragment: "blitSceneFragment", blending: true)
     }
     public var uiPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_uiPipeline, key: "ui", vertex: "uiSurfaceVertex", fragment: "uiSurfaceFragment", blending: true)
+        lazyPipeline(key: "ui", vertex: "uiSurfaceVertex", fragment: "uiSurfaceFragment", blending: true)
     }
     public var textPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_textPipeline, key: "text", vertex: "textVertex", fragment: "textFragment", blending: true)
+        lazyPipeline(key: "text", vertex: "textVertex", fragment: "textFragment", blending: true)
     }
     public var inkRibbonPipeline: MTLRenderPipelineState {
-        lazyPipeline(&_inkRibbonPipeline, key: "inkRibbon", vertex: "ink_ribbon_vertex", fragment: "ink_ribbon_fragment", blending: true, premultipliedBlend: true)
+        lazyPipeline(key: "inkRibbon", vertex: "ink_ribbon_vertex", fragment: "ink_ribbon_fragment", blending: true, premultipliedBlend: true)
     }
 
     public static func shared(for device: MTLDevice) throws -> MetalPipelineLibrary {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        if let existing = cache[device.registryID] {
-            return existing
+        try sharedCache.getOrCreate(for: device) {
+            try MetalPipelineLibrary(device: device)
         }
-        let created = try MetalPipelineLibrary(device: device)
-        cache[device.registryID] = created
-        return created
     }
 
     /// Creates an isolated non-cached instance (useful for unit tests verifying lazy PSO allocation).
@@ -250,13 +354,19 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         try MetalPipelineLibrary(device: device)
     }
 
+    private static func compileRuntimeLibrary(device: MTLDevice) throws -> MTLLibrary {
+        let compileOpts = MTLCompileOptions()
+        compileOpts.fastMathEnabled = true
+        return try device.makeLibrary(source: MetalShaderSource.source, options: compileOpts)
+    }
+
     private init(device: MTLDevice) throws {
         self.device = device
         let srcHash = Self.shaderSourceFNV64()
 
-        // 1. Prefer embedded hash-verified precompiled `.metallib` (0 runtime MSL compiler heap, ~120ms faster cold launch).
-        // 2. Fall back to sibling/bundle `Shaders.metallib` if present.
-        // 3. Fall back to runtime MSL compilation if `Shaders.swift` was edited without regenerating `SuperspaceCompiledShaders.swift`.
+        // Prefer embedded FNV-1a-verified precompiled `.metallib` (0 runtime MSL compiler heap, ~120ms faster cold launch).
+        // Never load unverified on-disk `.metallib` files; fall back directly to runtime MSL compilation if `Shaders.swift`
+        // was edited without running `compile-metallib.sh`.
         let loadedLib: MTLLibrary
         var usedPrecompiled = false
         if let embedded = SuperspaceCompiledShaders.makeDispatchDataIfCurrent(expectedSourceHash: srcHash),
@@ -264,25 +374,10 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
             loadedLib = preLib
             usedPrecompiled = true
         } else {
-            let execURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-            let siblingMetallib = execURL.deletingLastPathComponent().appendingPathComponent("Shaders.metallib")
-            let bundleMetallib = Bundle.main.resourceURL?.appendingPathComponent("Shaders.metallib")
-
-            if FileManager.default.fileExists(atPath: siblingMetallib.path),
-               let preLib = try? device.makeLibrary(URL: siblingMetallib) {
-                loadedLib = preLib
-                usedPrecompiled = true
-            } else if let bURL = bundleMetallib, FileManager.default.fileExists(atPath: bURL.path),
-                      let preLib = try? device.makeLibrary(URL: bURL) {
-                loadedLib = preLib
-                usedPrecompiled = true
-            } else {
-                let compileOpts = MTLCompileOptions()
-                compileOpts.fastMathEnabled = true
-                loadedLib = try device.makeLibrary(source: MetalShaderSource.source, options: compileOpts)
-            }
+            loadedLib = try Self.compileRuntimeLibrary(device: device)
         }
-        self.library = loadedLib
+        self.activeLibrary = loadedLib
+        self.usingPrecompiledLibrary = usedPrecompiled
         self.precompiledMetallibLoaded = usedPrecompiled
 
         // Disk-cached MTLBinaryArchive keyed by (shader source hash, GPU registryID, OS version).
@@ -305,25 +400,18 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         #endif
     }
 
-    private func lazyPipeline(
-        _ slot: inout MTLRenderPipelineState?,
-        key: String,
+    private func makeDescriptor(
+        library: MTLLibrary,
         vertex: String,
         fragment: String,
-        pixelFormat: MTLPixelFormat = .bgra8Unorm,
+        pixelFormat: MTLPixelFormat,
         blending: Bool,
-        maxBlend: Bool = false,
-        premultipliedBlend: Bool = false
-    ) -> MTLRenderPipelineState {
-        psoLock.lock()
-        if let existing = slot {
-            psoLock.unlock()
-            return existing
-        }
+        maxBlend: Bool,
+        premultipliedBlend: Bool
+    ) -> MTLRenderPipelineDescriptor? {
         guard let vf = library.makeFunction(name: vertex),
               let ff = library.makeFunction(name: fragment) else {
-            psoLock.unlock()
-            fatalError("Superspace missing Metal shader function \(vertex)/\(fragment)")
+            return nil
         }
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vf
@@ -355,68 +443,155 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
             att.sourceAlphaBlendFactor = .one
             att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         }
+        return desc
+    }
 
-        let pso: MTLRenderPipelineState
+    private func lazyPipeline(
+        key: String,
+        vertex: String,
+        fragment: String,
+        pixelFormat: MTLPixelFormat = .bgra8Unorm,
+        blending: Bool,
+        maxBlend: Bool = false,
+        premultipliedBlend: Bool = false
+    ) -> MTLRenderPipelineState {
+        psoLock.lock()
+        if let existing = pipelinesByKey[key] {
+            psoLock.unlock()
+            return existing
+        }
+
+        // Resolve descriptor from active library; if the precompiled library somehow failed or lacked a symbol,
+        // transparently recompile from canonical `MetalShaderSource.source` once and recover.
+        var desc = makeDescriptor(
+            library: activeLibrary,
+            vertex: vertex,
+            fragment: fragment,
+            pixelFormat: pixelFormat,
+            blending: blending,
+            maxBlend: maxBlend,
+            premultipliedBlend: premultipliedBlend
+        )
+        if desc == nil, usingPrecompiledLibrary, let runtimeLib = try? Self.compileRuntimeLibrary(device: device) {
+            activeLibrary = runtimeLib
+            usingPrecompiledLibrary = false
+            desc = makeDescriptor(
+                library: runtimeLib,
+                vertex: vertex,
+                fragment: fragment,
+                pixelFormat: pixelFormat,
+                blending: blending,
+                maxBlend: maxBlend,
+                premultipliedBlend: premultipliedBlend
+            )
+        }
+        guard let resolvedDesc = desc else {
+            psoLock.unlock()
+            preconditionFailure("Superspace missing Metal shader function \(vertex)/\(fragment)")
+        }
+
         var missedArchive = false
+        var compiledPSO: MTLRenderPipelineState? = nil
         if let arch = loadedArchive {
-            desc.binaryArchives = [arch]
-            if let cached = try? device.makeRenderPipelineState(descriptor: desc, options: [.failOnBinaryArchiveMiss], reflection: nil) {
-                pso = cached
+            resolvedDesc.binaryArchives = [arch]
+            if let cached = try? device.makeRenderPipelineState(descriptor: resolvedDesc, options: [.failOnBinaryArchiveMiss], reflection: nil) {
+                compiledPSO = cached
             } else {
                 missedArchive = true
-                desc.binaryArchives = nil
-                pso = try! device.makeRenderPipelineState(descriptor: desc)
+                resolvedDesc.binaryArchives = nil
             }
         } else {
             missedArchive = true
-            pso = try! device.makeRenderPipelineState(descriptor: desc)
         }
-        slot = pso
-        if let copyDesc = desc.copy() as? MTLRenderPipelineDescriptor {
+
+        if compiledPSO == nil {
+            if let fresh = try? device.makeRenderPipelineState(descriptor: resolvedDesc) {
+                compiledPSO = fresh
+            } else if usingPrecompiledLibrary,
+                      let runtimeLib = try? Self.compileRuntimeLibrary(device: device),
+                      let retryDesc = makeDescriptor(
+                          library: runtimeLib,
+                          vertex: vertex,
+                          fragment: fragment,
+                          pixelFormat: pixelFormat,
+                          blending: blending,
+                          maxBlend: maxBlend,
+                          premultipliedBlend: premultipliedBlend
+                      ),
+                      let fresh = try? device.makeRenderPipelineState(descriptor: retryDesc) {
+                activeLibrary = runtimeLib
+                usingPrecompiledLibrary = false
+                compiledPSO = fresh
+                if let copyDesc = retryDesc.copy() as? MTLRenderPipelineDescriptor {
+                    copyDesc.binaryArchives = nil
+                    compiledDescriptors[key] = copyDesc
+                }
+            }
+        }
+
+        guard let pso = compiledPSO else {
+            psoLock.unlock()
+            preconditionFailure("Superspace failed to build Metal pipeline '\(key)' (\(vertex)/\(fragment))")
+        }
+
+        pipelinesByKey[key] = pso
+        if compiledDescriptors[key] == nil, let copyDesc = resolvedDesc.copy() as? MTLRenderPipelineDescriptor {
             copyDesc.binaryArchives = nil
             compiledDescriptors[key] = copyDesc
         }
+
         if missedArchive, let dstURL = archiveURL, !archiveSaveScheduled {
             archiveSaveScheduled = true
-            let dev = device
-            let existingArchive = loadedArchive
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self else { return }
-                self.psoLock.lock()
-                let descs = Array(self.compiledDescriptors.values)
-                self.archiveSaveScheduled = false
-                self.psoLock.unlock()
-                guard !descs.isEmpty else { return }
-                let arch: MTLBinaryArchive
-                if let existingArchive {
-                    arch = existingArchive
-                } else {
-                    let bad = MTLBinaryArchiveDescriptor()
-                    guard let created = try? dev.makeBinaryArchive(descriptor: bad) else { return }
-                    arch = created
-                }
-                var addedAny = false
-                for pd in descs {
-                    pd.binaryArchives = nil
-                    if (try? arch.addRenderPipelineFunctions(descriptor: pd)) != nil {
-                        addedAny = true
-                    }
-                }
-                guard addedAny else { return }
-                let tmpURL = dstURL.appendingPathExtension("tmp.\(getpid())")
-                do {
-                    try arch.serialize(to: tmpURL)
-                    _ = rename(tmpURL.path, dstURL.path)
-                    self.psoLock.lock()
-                    self.loadedArchive = arch
-                    self.psoLock.unlock()
-                } catch {
-                    try? FileManager.default.removeItem(at: tmpURL)
-                }
+            archiveQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.persistArchiveSnapshotOnSerialQueue(to: dstURL)
             }
         }
         psoLock.unlock()
         return pso
+    }
+
+    /// Runs strictly on `archiveQueue` (serial): copies descriptors under `psoLock`, builds a fresh
+    /// independent `MTLBinaryArchive` snapshot (never mutating a live archive used by readers), writes to a
+    /// unique temp file, verifies `rename()` succeeded, and publishes the fresh read-only archive handle.
+    private func persistArchiveSnapshotOnSerialQueue(to dstURL: URL) {
+        psoLock.lock()
+        let descCopies: [MTLRenderPipelineDescriptor] = compiledDescriptors.values.compactMap { pd in
+            guard let copy = pd.copy() as? MTLRenderPipelineDescriptor else { return nil }
+            copy.binaryArchives = nil
+            return copy
+        }
+        archiveSaveScheduled = false
+        psoLock.unlock()
+
+        guard !descCopies.isEmpty else { return }
+        let bad = MTLBinaryArchiveDescriptor()
+        guard let freshArchive = try? device.makeBinaryArchive(descriptor: bad) else { return }
+
+        var addedAny = false
+        for pd in descCopies {
+            if (try? freshArchive.addRenderPipelineFunctions(descriptor: pd)) != nil {
+                addedAny = true
+            }
+        }
+        guard addedAny else { return }
+
+        let tmpURL = dstURL.appendingPathExtension("tmp.\(getpid()).\(UUID().uuidString)")
+        do {
+            try freshArchive.serialize(to: tmpURL)
+            if rename(tmpURL.path, dstURL.path) == 0 {
+                let reloadDesc = MTLBinaryArchiveDescriptor()
+                reloadDesc.url = dstURL
+                if let reloaded = try? device.makeBinaryArchive(descriptor: reloadDesc) {
+                    psoLock.lock()
+                    self.loadedArchive = reloaded
+                    psoLock.unlock()
+                }
+            } else {
+                try? FileManager.default.removeItem(at: tmpURL)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tmpURL)
+        }
     }
 
     public static func shaderSourceFNV64() -> UInt64 {

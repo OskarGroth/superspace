@@ -4872,12 +4872,14 @@ final class SuperspaceCoreTests: XCTestCase {
             rp.colorAttachments[0].clearColor = MTLClearColorMake(0.024, 0.025, 0.032, 1.0)
             guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: rp) else { return }
             if !instances.isEmpty {
+                var passU = UIPassUniformsGPU(resolution: resPx)
                 enc.setRenderPipelineState(uiPipe)
                 let buf = device.makeBuffer(bytes: instances, length: MemoryLayout<UIInstanceGPU>.stride * instances.count, options: .storageModeShared)
                 enc.setVertexBuffer(buf, offset: 0, index: 0)
-                enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                enc.setVertexBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 1)
                 enc.setFragmentTexture(readBlur, index: 0)
                 enc.setFragmentTexture(readScene, index: 1)
+                enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
             }
             if !textVerts.isEmpty {
@@ -5015,11 +5017,13 @@ final class SuperspaceCoreTests: XCTestCase {
                         enc.endEncoding()
                         return
                     }
+                    var passU = UIPassUniformsGPU(resolution: resPx)
                     enc.setRenderPipelineState(uiPipe)
                     enc.setVertexBuffer(ibuf, offset: 0, index: 0)
-                    enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                    enc.setVertexBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 1)
                     enc.setFragmentTexture(readBlur, index: 0)
                     enc.setFragmentTexture(readScene, index: 1)
+                    enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
                     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
                 }
                 if !textVerts.isEmpty {
@@ -5323,12 +5327,14 @@ final class SuperspaceCoreTests: XCTestCase {
                 rp.colorAttachments[0].storeAction = .store
                 if let enc = cmd.makeRenderCommandEncoder(descriptor: rp) {
                     if !uiInst.isEmpty {
+                        var passU = UIPassUniformsGPU(resolution: resPx)
                         enc.setRenderPipelineState(uiPipe)
                         let buf = device.makeBuffer(bytes: uiInst, length: MemoryLayout<UIInstanceGPU>.stride * uiInst.count, options: .storageModeShared)
                         enc.setVertexBuffer(buf, offset: 0, index: 0)
-                        enc.setVertexBytes(&resPx, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+                        enc.setVertexBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 1)
                         enc.setFragmentTexture(blurTex, index: 0)
                         enc.setFragmentTexture(sceneTex, index: 1)
+                        enc.setFragmentBytes(&passU, length: MemoryLayout<UIPassUniformsGPU>.stride, index: 0)
                         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: uiInst.count)
                     }
                     if !textVerts.isEmpty {

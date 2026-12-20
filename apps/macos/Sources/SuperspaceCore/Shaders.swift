@@ -2757,15 +2757,20 @@ fragment float4 uiSurfaceFragment(
             float bendPx = radPx * (0.14 * r * z + 0.32 * lip);
             float dispPx = radPx * (0.004 + 0.014 * lip + 0.007 * fr);
             float2 screenN = float2(n.x, -n.y);
-            float2 uvR = clamp(in.screenUV - screenN * (bendPx + dispPx) * in.invRes, float2(0.001), float2(0.999));
-            float2 uvG = clamp(in.screenUV - screenN * (bendPx         ) * in.invRes, float2(0.001), float2(0.999));
-            float2 uvB = clamp(in.screenUV - screenN * (bendPx - dispPx) * in.invRes, float2(0.001), float2(0.999));
+            float2 sMax = max(passU.sceneMaxUV, float2(0.001));
+            float2 bMax = max(passU.blurMaxUV, float2(0.001));
+            float2 normR = clamp(in.screenUV - screenN * (bendPx + dispPx) * in.invRes, float2(0.001), float2(0.999));
+            float2 normG = clamp(in.screenUV - screenN * (bendPx         ) * in.invRes, float2(0.001), float2(0.999));
+            float2 normB = clamp(in.screenUV - screenN * (bendPx - dispPx) * in.invRes, float2(0.001), float2(0.999));
+            float2 uvR = clamp(normR * passU.sceneUVScale, float2(0.0), sMax);
+            float2 uvG = clamp(normG * passU.sceneUVScale, float2(0.0), sMax);
+            float2 uvB = clamp(normB * passU.sceneUVScale, float2(0.0), sMax);
             float3 sharpBg = float3(
                 sceneTex.sample(s, uvR).r,
                 sceneTex.sample(s, uvG).g,
                 sceneTex.sample(s, uvB).b
             );
-            float3 blurBg = blurTex.sample(s, uvG).rgb;
+            float3 blurBg = blurTex.sample(s, clamp(normG * passU.blurUVScale, float2(0.0), bMax)).rgb;
             float3 bg = mix(blurBg, sharpBg, 0.76 + 0.24 * lip);
             float clarityMask = mix(0.54, 0.82, bowl) * (0.76 + 0.24 * z);
             float3 refractedTarget = mix(bg * (0.92 + 0.14 * bowl) + 0.04 * fr, bg * 0.96 + float3(0.025), uDay);
@@ -2773,8 +2778,8 @@ fragment float4 uiSurfaceFragment(
 
             // Live backdrop environmental color absorption: sample coarse blurred scene at orb center
             // so the glass rim & lower bowl gently adopt the real surrounding hue without muddying Light Opal
-            float2 centerUV = clamp((in.rect.xy + halfSize) * in.invRes, float2(0.001), float2(0.999));
-            float3 envRaw = blurTex.sample(s, centerUV).rgb;
+            float2 centerNormUV = clamp((in.rect.xy + halfSize) * in.invRes, float2(0.001), float2(0.999));
+            float3 envRaw = blurTex.sample(s, clamp(centerNormUV * passU.blurUVScale, float2(0.0), bMax)).rgb;
             float envLum = dot(envRaw, float3(0.2126, 0.7152, 0.0722));
             envAbsorb = clamp(mix(float3(envLum), envRaw, 1.35), 0.0, 1.0);
             clearGlass += envAbsorb * (bowl * (1.0 - uDay) * 0.065 * liveRefract);

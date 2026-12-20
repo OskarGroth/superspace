@@ -137,14 +137,6 @@ public final class MetalRenderer {
         var maxUV: SIMD2<Float> = SIMD2<Float>(1.0, 1.0)
     }
 
-    private struct UIPassUniformsGPU {
-        var resolution: SIMD2<Float>
-        var blurUVScale: SIMD2<Float>
-        var sceneUVScale: SIMD2<Float>
-        var blurMaxUV: SIMD2<Float>
-        var sceneMaxUV: SIMD2<Float>
-    }
-
     private struct CloudMaskRegionUniformsGPU {
         var resolution: SIMD2<Float>
         var pad: SIMD2<Float> = .zero
@@ -582,7 +574,9 @@ public final class MetalRenderer {
         drawable: CAMetalDrawable,
         captureToPNGPath: String? = nil,
         appWindowProvider: AppWindowTextureProvider? = nil,
-        presentsWithTransaction: Bool = false
+        presentsWithTransaction: Bool = false,
+        drawableWaitMs: Double = 0,
+        expectedVsyncMs: Double = 8.333
     ) -> Bool {
         let pxW = max(4, drawable.texture.width)
         let pxH = max(4, drawable.texture.height)
@@ -618,6 +612,10 @@ public final class MetalRenderer {
             return false
         }
 
+        // Reserve a generation-tagged ring slot BEFORE committing so both presented & completed handlers
+        // always update their exact originating frame slot even with overlapping in-flight command buffers.
+        let timingToken = timingRing.beginFrameSlot(cpuMs: 0, drawableWaitMs: drawableWaitMs)
+
         // Skip attaching `addPresentedHandler` on synchronous live-resize frames so drawables recycle immediately.
         // Record directly into zero-allocation `timingRing` with ZERO per-frame `DispatchQueue.main.async` unless an explicit callback is attached.
         if !presentsWithTransaction {
@@ -627,7 +625,7 @@ public final class MetalRenderer {
             drawable.addPresentedHandler { [weak self] presentedDrawable in
                 let t = presentedDrawable.presentedTime
                 guard t > 0 else { return }
-                ring.recordPresented(time: t)
+                ring.recordPresented(token: timingToken, time: t, expectedVsyncMs: expectedVsyncMs)
                 if let presentedCb {
                     DispatchQueue.main.async {
                         guard let self else { return }
@@ -641,7 +639,7 @@ public final class MetalRenderer {
             }
             #else
             let now = CACurrentMediaTime()
-            ring.recordPresented(time: now)
+            ring.recordPresented(token: timingToken, time: now, expectedVsyncMs: expectedVsyncMs)
             if let presentedCb {
                 let prev = self.lastPresentedHostTime
                 self.lastPresentedHostTime = now
@@ -668,7 +666,7 @@ public final class MetalRenderer {
             let validGpu = (cb.status == .completed && cb.gpuEndTime > cb.gpuStartTime)
             let gpuMs = validGpu ? (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 : 0.0
             if validGpu {
-                ring.recordCompletedGpu(gpuMs: gpuMs)
+                ring.recordCompletedGpu(token: timingToken, gpuMs: gpuMs)
             }
             var deferredGen: UInt64? = nil
             if let self {
@@ -705,7 +703,7 @@ public final class MetalRenderer {
         }
         let cpuMs = (CACurrentMediaTime() - encodeStart) * 1000.0
         lastCpuEncodeMs = cpuMs
-        timingRing.recordSubmission(cpuMs: cpuMs, gpuMs: lastGpuExecMs, drawableWaitMs: 0)
+        timingRing.updateSubmissionCpuMs(token: timingToken, cpuMs: cpuMs)
 
         if let outPath = captureToPNGPath, let cap = captureTex {
             cmdBuf.waitUntilCompleted()

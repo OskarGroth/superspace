@@ -696,13 +696,10 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         // to 0 Hz with a hidden caret stuck on screen.
         syncCaretBlinkTimer()
         renderer.atlas.beginFrame()
-        let pendingTiming = renderer.timingRing.drainPendingMetrics()
-        for intervalMs in pendingTiming.presentedIntervalsMs {
-            state.recordPresentedInterval(intervalMs)
-        }
-        for gpuMs in pendingTiming.gpuTimesMs {
-            state.recordGpuTime(gpuMs)
-        }
+        renderer.timingRing.drainPendingMetrics(
+            onInterval: { state.recordPresentedInterval($0) },
+            onGpuTime: { state.recordGpuTime($0) }
+        )
 
         let scene = renderer.prepareScene(
             state: state,
@@ -714,11 +711,21 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         )
         state.applyScrollMetrics(from: scene)
 
+        let tDrawable0 = CACurrentMediaTime()
         guard let drawable = canvasView.metalLayer.nextDrawable() else {
             // Keep CADisplayLink active so we retry cleanly on the next vsync without publishing stale geometry
             return
         }
-        let encoded = renderer.encode(scene: scene, state: state, drawable: drawable)
+        let drawableWaitMs = (CACurrentMediaTime() - tDrawable0) * 1000.0
+        let maxFps = max(60, view.window?.screen.maximumFramesPerSecond ?? UIScreen.main.maximumFramesPerSecond)
+        let expectedVsyncMs = 1000.0 / Double(maxFps)
+        let encoded = renderer.encode(
+            scene: scene,
+            state: state,
+            drawable: drawable,
+            drawableWaitMs: drawableWaitMs,
+            expectedVsyncMs: expectedVsyncMs
+        )
         guard encoded else {
             return
         }
