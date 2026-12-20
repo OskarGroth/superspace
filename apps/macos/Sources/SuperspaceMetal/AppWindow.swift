@@ -90,7 +90,16 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     private var windowDidEndLiveResizeObserver: NSObjectProtocol?
     private var windowDidBecomeKeyObserver: NSObjectProtocol?
     private var windowDidResignKeyObserver: NSObjectProtocol?
+    private var windowWillMiniaturizeObserver: NSObjectProtocol?
+    private var windowDidDeminiaturizeObserver: NSObjectProtocol?
     private var caretBlinkTimer: Timer?
+    private var caretBlinkStartTime: CFTimeInterval = CACurrentMediaTime()
+    private let caretBlinkSettleSeconds: CFTimeInterval = 10.6
+    private var appNapActivityToken: NSObjectProtocol?
+    private var idleReclaimWorkItem: DispatchWorkItem?
+    private var pendingDrawableDrainSkip: Bool = false
+    private var isRenderingFrame: Bool = false
+    private var needsImmediateColdWakeSubmit: Bool = false
     private var menuBarHideTimer: Timer?
     private var menuBarClockTimer: Timer?
     private var isWindowOccluded: Bool = false
@@ -319,7 +328,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
-        metalLayer.maximumDrawableCount = 3
+        // Keep 2 drawables at rest (saves an extra full-res Retina IOSurface: ~15–45 MB),
+        // dynamically latching to 3 during live resize so `presentsWithTransaction = true` never stalls `nextDrawable()`.
+        metalLayer.maximumDrawableCount = 2
         metalLayer.displaySyncEnabled = true
         metalLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
         // Disable implicit Core Animation property animations so resize frames snap atomically with zero wobble.
@@ -1629,23 +1640,51 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         return state.composerFocused && !state.composerEditor.hasSelection && !hasBlockingModalOpen && !state.showOrbQuickMenu
     }
 
+    private func activeCaretLastEditWallTime() -> TimeInterval {
+        if let fid = activeFocusedSecondaryFieldID() {
+            return secondaryEditorSnapshot(for: fid).lastEditWallTime
+        }
+        return state.composerEditor.lastEditWallTime
+    }
+
+    private func isCaretBlinkSettled() -> Bool {
+        let sinceEdit = CFAbsoluteTimeGetCurrent() - activeCaretLastEditWallTime()
+        let sinceFocus = CACurrentMediaTime() - caretBlinkStartTime
+        return min(sinceEdit, sinceFocus) >= caretBlinkSettleSeconds
+    }
+
     private func ensureCaretBlinkTimerState() {
-        if hasVisibleBlinkingCaret() {
+        if hasVisibleBlinkingCaret() && !isCaretBlinkSettled() {
             if caretBlinkTimer == nil && !inHarnessMode {
-                resetCaretBlinkTimer()
+                armCaretBlinkTimer()
             }
-        } else if caretBlinkTimer != nil {
-            caretBlinkTimer?.invalidate()
-            caretBlinkTimer = nil
-            state.caretBlinkVisible = true
+        } else {
+            if caretBlinkTimer != nil {
+                caretBlinkTimer?.invalidate()
+                caretBlinkTimer = nil
+            }
+            if !state.caretBlinkVisible {
+                state.caretBlinkVisible = true
+                if isRenderingFrame {
+                    // Boundary race: settle elapsed mid-frame after scene build; keep displayLink awake 1 more frame to present solid caret.
+                    state.markDirty()
+                }
+            }
         }
     }
 
     func resetCaretBlinkTimer() {
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
+        caretBlinkStartTime = CACurrentMediaTime()
         state.caretBlinkVisible = true
         guard hasVisibleBlinkingCaret(), !inHarnessMode else { return }
+        armCaretBlinkTimer()
+    }
+
+    private func armCaretBlinkTimer() {
+        caretBlinkTimer?.invalidate()
+        caretBlinkTimer = nil
         caretBlinkTimer = Timer.scheduledTimer(withTimeInterval: 0.56, repeats: true) { [weak self] _ in
             guard let self else { return }
             guard self.hasVisibleBlinkingCaret() else {
@@ -1654,14 +1693,20 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 self.state.caretBlinkVisible = true
                 return
             }
-            let activeSecondary = self.activeFocusedSecondaryFieldID()
-            let lastEditTime: TimeInterval = {
-                if let fid = activeSecondary {
-                    return self.secondaryEditorSnapshot(for: fid).lastEditWallTime
+            let lastEditTime = self.activeCaretLastEditWallTime()
+            let sinceEdit = CFAbsoluteTimeGetCurrent() - lastEditTime
+            let sinceFocus = CACurrentMediaTime() - self.caretBlinkStartTime
+            if min(sinceEdit, sinceFocus) >= self.caretBlinkSettleSeconds {
+                // Settle solid-visible and stop waking Metal so Apple's AGX driver releases its ~193 MB idle heap!
+                self.caretBlinkTimer?.invalidate()
+                self.caretBlinkTimer = nil
+                if !self.state.caretBlinkVisible {
+                    self.state.caretBlinkVisible = true
+                    self.requestRender()
                 }
-                return self.state.composerEditor.lastEditWallTime
-            }()
-            if CFAbsoluteTimeGetCurrent() - lastEditTime < 0.50 {
+                return
+            }
+            if sinceEdit < 0.50 {
                 if !self.state.caretBlinkVisible {
                     self.state.caretBlinkVisible = true
                     self.requestRender()
@@ -4016,14 +4061,27 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             NotificationCenter.default.removeObserver(resignObs)
             windowDidResignKeyObserver = nil
         }
+        if let minObs = windowWillMiniaturizeObserver {
+            NotificationCenter.default.removeObserver(minObs)
+            windowWillMiniaturizeObserver = nil
+        }
+        if let deminObs = windowDidDeminiaturizeObserver {
+            NotificationCenter.default.removeObserver(deminObs)
+            windowDidDeminiaturizeObserver = nil
+        }
         isWindowLiveResizing = false
         needsSynchronousResizeDraw = false
+        pendingDrawableDrainSkip = false
         metalLayer.presentsWithTransaction = false
+        metalLayer.maximumDrawableCount = 2
 
         guard let win = window else {
             spaceSurfaceController.detachWindow()
             caretBlinkTimer?.invalidate()
             caretBlinkTimer = nil
+            cancelIdleMemoryReclaim()
+            endAppNapOptOut()
+            renderer.enterIdleMemoryReclaim()
             menuBarHideTimer?.invalidate()
             menuBarHideTimer = nil
             menuBarClockTimer?.invalidate()
@@ -4101,11 +4159,44 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if occluded && !self.inHarnessMode && !isOSSpaceOverlay {
                 self.displayLink?.isPaused = true
                 self.state.isDisplaySuspended = true
+                self.pendingDrawableDrainSkip = false
                 self.ensureCaretBlinkTimerState()
+                self.cancelIdleMemoryReclaim()
+                self.endAppNapOptOut()
+                self.renderer.enterIdleMemoryReclaim()
             } else {
+                self.beginAppNapOptOutIfNeeded()
                 self.ensureCaretBlinkTimerState()
                 self.requestRender()
             }
+        }
+
+        windowWillMiniaturizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willMiniaturizeNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.inHarnessMode else { return }
+            self.displayLink?.isPaused = true
+            self.state.isDisplaySuspended = true
+            self.pendingDrawableDrainSkip = false
+            self.caretBlinkTimer?.invalidate()
+            self.caretBlinkTimer = nil
+            self.cancelIdleMemoryReclaim()
+            self.endAppNapOptOut()
+            self.renderer.enterIdleMemoryReclaim()
+        }
+
+        windowDidDeminiaturizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didDeminiaturizeNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.beginAppNapOptOutIfNeeded()
+            self.caretBlinkStartTime = CACurrentMediaTime()
+            self.ensureCaretBlinkTimerState()
+            self.requestRender()
         }
 
         windowDidBecomeKeyObserver = NotificationCenter.default.addObserver(
@@ -4114,6 +4205,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            self.caretBlinkStartTime = CACurrentMediaTime()
             self.ensureCaretBlinkTimerState()
             self.requestRender()
         }
@@ -4176,8 +4268,60 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         }
 
         lastCommittedExpansionTarget = state.expansionSpring.target
+        beginAppNapOptOutIfNeeded()
         startDisplayLink()
         startMenuBarClockTimer()
+    }
+
+    private func beginAppNapOptOutIfNeeded() {
+        guard !inHarnessMode, appNapActivityToken == nil else { return }
+        appNapActivityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Superspace 120Hz interactive Metal UI"
+        )
+    }
+
+    private func endAppNapOptOut() {
+        if let token = appNapActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            appNapActivityToken = nil
+        }
+    }
+
+    private func cancelIdleMemoryReclaim() {
+        idleReclaimWorkItem?.cancel()
+        idleReclaimWorkItem = nil
+    }
+
+    private func scheduleIdleMemoryReclaim() {
+        guard !inHarnessMode else { return }
+        idleReclaimWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.state.isDisplaySuspended, self.displayLink?.isPaused == true else { return }
+            self.endAppNapOptOut()
+            self.renderer.enterIdleMemoryReclaim()
+        }
+        idleReclaimWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        guard !inHarnessMode else { return }
+        displayLink?.isPaused = true
+        state.isDisplaySuspended = true
+        pendingDrawableDrainSkip = false
+        caretBlinkTimer?.invalidate()
+        caretBlinkTimer = nil
+        cancelIdleMemoryReclaim()
+        endAppNapOptOut()
+        renderer.enterIdleMemoryReclaim()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        beginAppNapOptOutIfNeeded()
+        requestRender()
     }
 
     /// Completes OS Space / DisplayLink activation cleanly AFTER `NSWindow` is ordered on screen.
@@ -4250,7 +4394,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         guard !isWindowLiveResizing else { return }
         isWindowLiveResizing = true
         state.isLiveResizing = true
+        cancelIdleMemoryReclaim()
         if !inHarnessMode {
+            metalLayer.maximumDrawableCount = 3
             metalLayer.presentsWithTransaction = true
         }
     }
@@ -4260,6 +4406,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         isWindowLiveResizing = false
         state.isLiveResizing = false
         metalLayer.presentsWithTransaction = false
+        metalLayer.maximumDrawableCount = 2
         guard wasResizing else { return }
         syncMetalLayerGeometry()
         preSizeOSRForTargetLayout(immediate: true)
@@ -4304,8 +4451,12 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         now: CFTimeInterval = CACurrentMediaTime(),
         preferredScale: CGFloat? = nil
     ) -> Bool {
+        cancelIdleMemoryReclaim()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if metalLayer.maximumDrawableCount < 3 {
+            metalLayer.maximumDrawableCount = 3
+        }
         metalLayer.presentsWithTransaction = true
         syncMetalLayerGeometry(preferredScale: preferredScale)
         let presented = renderSingleFrame(now: now, synchronousTransaction: true, preferredScale: preferredScale)
@@ -4318,6 +4469,7 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                   !self.isWindowLiveResizing,
                   !self.inLiveResize else { return }
             self.metalLayer.presentsWithTransaction = false
+            self.metalLayer.maximumDrawableCount = 2
         }
         return presented
     }
@@ -4494,11 +4646,24 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             NotificationCenter.default.removeObserver(resignObs)
             windowDidResignKeyObserver = nil
         }
+        if let minObs = windowWillMiniaturizeObserver {
+            NotificationCenter.default.removeObserver(minObs)
+            windowWillMiniaturizeObserver = nil
+        }
+        if let deminObs = windowDidDeminiaturizeObserver {
+            NotificationCenter.default.removeObserver(deminObs)
+            windowDidDeminiaturizeObserver = nil
+        }
         isWindowLiveResizing = false
         needsSynchronousResizeDraw = false
+        pendingDrawableDrainSkip = false
         metalLayer.presentsWithTransaction = false
+        metalLayer.maximumDrawableCount = 2
         caretBlinkTimer?.invalidate()
         caretBlinkTimer = nil
+        cancelIdleMemoryReclaim()
+        endAppNapOptOut()
+        renderer.enterIdleMemoryReclaim()
         menuBarHideTimer?.invalidate()
         menuBarHideTimer = nil
         menuBarClockTimer?.invalidate()
@@ -4876,12 +5041,30 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         displayLink = nil
     }
 
+    private var isHiddenOrOccludedForSuspension: Bool {
+        guard !inHarnessMode else { return false }
+        if isHiddenOrHasHiddenAncestor { return true }
+        guard let win = window else { return true }
+        if win.isMiniaturized { return true }
+        let isOSSpaceOverlay = (state.presentationMode == .osPlane)
+        return isWindowOccluded && !isOSSpaceOverlay
+    }
+
     /// Wakes the 120Hz ProMotion `CADisplayLink` in `<1ms` whenever user input, SSE state,
     /// PTY output, resize, or a new Chromium `IOSurface` frame arrives.
-    func requestRender() {
+    /// When `immediateWake` is `true` after waking from `0Hz` idle, submits one frame immediately
+    /// instead of waiting up to one full vsync for the next `CADisplayLink` callback.
+    func requestRender(immediateWake: Bool = false) {
         let wake = { [weak self] in
             guard let self else { return }
             self.syncLocalMotorContextGate()
+            // Do not undo idle reclamation or reacquire latency-critical App Nap exemption
+            // when background PTY/SSE updates arrive while the window is hidden, occluded, or miniaturized.
+            if self.isHiddenOrOccludedForSuspension {
+                return
+            }
+            self.cancelIdleMemoryReclaim()
+            self.beginAppNapOptOutIfNeeded()
             guard let link = self.displayLink else {
                 if self.window != nil {
                     self.startDisplayLink()
@@ -4891,8 +5074,21 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             if link.isPaused {
                 link.isPaused = false
                 self.state.isDisplaySuspended = false
+                self.pendingDrawableDrainSkip = false
                 self.lastFrameTimestamp = CACurrentMediaTime()
                 self.justWokeFromIdle = true
+                self.needsImmediateColdWakeSubmit = true
+            }
+            if immediateWake && self.needsImmediateColdWakeSubmit
+                && self.window != nil
+                && !self.isRenderingFrame
+                && !self.isWindowLiveResizing
+                && !self.inLiveResize
+                && !self.metalLayer.presentsWithTransaction
+                && !self.inHarnessMode
+                && self.bounds.width >= 1 && self.bounds.height >= 1 {
+                self.needsImmediateColdWakeSubmit = false
+                _ = self.renderSingleFrame(now: CACurrentMediaTime(), synchronousTransaction: false)
             }
         }
         if Thread.isMainThread {
@@ -4908,6 +5104,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     /// 3. Apply scroll metrics, AX notifications, and debounced OSR / PTY resize notifications outside GPU encoding.
     /// 4. `renderer.encode(scene: ...)` submits read-only Metal commands (transaction-synchronized during resize).
     func drawFrame(_ link: CADisplayLink) {
+        needsImmediateColdWakeSubmit = false
+        if pendingDrawableDrainSkip {
+            pendingDrawableDrainSkip = false
+            return
+        }
         let now = CACurrentMediaTime()
         let targetScale = backingScaleOverride ?? window?.backingScaleFactor ?? metalLayer.contentsScale
         let scaleChanged = abs(metalLayer.contentsScale - targetScale) > 0.0001
@@ -4932,6 +5133,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         synchronousTransaction: Bool,
         preferredScale: CGFloat? = nil
     ) -> Bool {
+        guard !isRenderingFrame else { return false }
+        isRenderingFrame = true
+        defer { isRenderingFrame = false }
+        renderer.atlas.beginFrame()
+
         let rawDt = lastFrameTimestamp > 0 ? max(0.0, now - lastFrameTimestamp) : (1.0 / 120.0)
         if now > lastFrameTimestamp {
             lastFrameTimestamp = now
@@ -4971,6 +5177,10 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         let geom = syncMetalLayerGeometry(preferredScale: preferredScale)
         let sizePt = geom.sizePt
         let scale = geom.scale
+
+        // Settle caret visibility BEFORE building scene geometry so a settling frame never suspends
+        // to 0 Hz with a hidden caret stuck on screen.
+        ensureCaretBlinkTimerState()
 
         // Phase 1: Pure CPU scene preparation (100% pure-Metal composer — zero AppKit overlay!)
         // Pass `selectionDragUpdatePt` as a pure read-only highlight preview while keeping `SceneBuilder`
@@ -5092,8 +5302,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         )
 
         // Phase 2: Read-only GPU command encoding
+        var drawableWaitMs: Double = 0
         let presented: Bool = autoreleasepool {
+            let tDrawable0 = CACurrentMediaTime()
             guard let drawable = metalLayer.nextDrawable() else { return false }
+            drawableWaitMs = (CACurrentMediaTime() - tDrawable0) * 1000.0
             return renderer.encode(
                 scene: scene,
                 state: state,
@@ -5102,6 +5315,22 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
                 appWindowProvider: appWindowBridge,
                 presentsWithTransaction: synchronousTransaction
             )
+        }
+
+        // Drawable-queue drain recovery: if `nextDrawable()` stalled > 0.5*vsync while frame work
+        // was fast (< 0.7*vsync), skip 1 display-link tick to drain the 2-drawable queue immediately.
+        if presented && !synchronousTransaction && !inHarnessMode {
+            let vsyncMs: Double = {
+                if let screen = window?.screen ?? NSScreen.main, screen.maximumFramesPerSecond > 0 {
+                    return 1000.0 / Double(screen.maximumFramesPerSecond)
+                }
+                return 8.333
+            }()
+            let gpuSnap = renderer.latestGpuTimingSnapshot()
+            let frameWorkMs = renderer.lastCpuEncodeMs + (gpuSnap.valid ? gpuSnap.gpuMs : 0.0)
+            if drawableWaitMs > (0.5 * vsyncMs) && frameWorkMs < (0.7 * vsyncMs) {
+                pendingDrawableDrainSkip = true
+            }
         }
 
         if presented && synchronousTransaction {
@@ -5121,7 +5350,9 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if !inHarnessMode && !pinchActive && !isWindowLiveResizing && !inLiveResize && !didAutoScrollSelection && state.canSuspendTo0Hz {
             displayLink?.isPaused = true
             state.isDisplaySuspended = true
+            pendingDrawableDrainSkip = false
             state.idleSuspensionCount += 1
+            scheduleIdleMemoryReclaim()
         }
         return presented
     }
@@ -5609,8 +5840,14 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
         if hasMarkedText(), inputContext?.handleEvent(event) == true {
             return
         }
+        defer {
+            if needsImmediateColdWakeSubmit {
+                requestRender(immediateWake: true)
+            }
+        }
         discardIMEIfNeeded()
         state.noteUserInput()
+        caretBlinkStartTime = CACurrentMediaTime()
         state.clearKeyboardFocus()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
@@ -6404,6 +6641,11 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func scrollWheel(with event: NSEvent) {
+        defer {
+            if needsImmediateColdWakeSubmit {
+                requestRender(immediateWake: true)
+            }
+        }
         state.noteUserInput()
         state.markDirty()
         let pt = convert(event.locationInWindow, from: nil)
@@ -8307,7 +8549,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
     }
 
     override func keyDown(with event: NSEvent) {
+        defer {
+            if needsImmediateColdWakeSubmit {
+                requestRender(immediateWake: true)
+            }
+        }
         state.noteUserInput()
+        caretBlinkStartTime = CACurrentMediaTime()
         state.markDirty()
         let keyEvent = Self.translateKeyEvent(event)
         let res = KeyEventRouter.route(

@@ -885,7 +885,9 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         syncIMETarget(target)
         switch target {
         case .none:
-            return NSRange(location: NSNotFound, length: 0)
+            // Never return NSNotFound from selectedRange(): third-party CJK IMEs (Sogou, WeType, Rime,
+            // and occasionally Apple Pinyin) drop candidate windows across focus transitions when NSNotFound is returned.
+            return NSRange(location: 0, length: 0)
         case .composer:
             return state.composerEditor.selectedNSRange
         case .secondary(.pairHostCode):

@@ -3198,12 +3198,14 @@ fragment float4 uiSurfaceFragment(
         return float4(clamp(col, 0.0, 1.0), shapeMask * opacity);
     }
 
-    // Mode 0: Clean Solid / Translucent Surface + Crisp Border
+    // Mode 0: Clean Solid / Translucent Surface + Crisp Border (Porter-Duff straight-alpha composite)
     float4 col = in.fillColor;
-    if (borderW > 0.0) {
+    if (borderW > 0.0 && in.borderColor.a > 0.001) {
         float borderMask = 1.0 - smoothstep(0.0, aa, abs(d + borderW * 0.5) - borderW * 0.5);
-        col.rgb = mix(col.rgb, in.borderColor.rgb, borderMask * in.borderColor.a);
-        col.a = max(col.a, borderMask * in.borderColor.a);
+        float bA = borderMask * in.borderColor.a;
+        float outA = bA + col.a * (1.0 - bA);
+        col.rgb = (outA > 1e-5) ? (in.borderColor.rgb * bA + col.rgb * col.a * (1.0 - bA)) / outA : float3(0.0);
+        col.a = outA;
     }
     return float4(col.rgb, col.a * shapeMask * opacity);
 }

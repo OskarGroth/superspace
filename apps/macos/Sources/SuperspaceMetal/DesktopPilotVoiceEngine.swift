@@ -897,9 +897,10 @@ final class DesktopPilotVoiceEngine: @unchecked Sendable {
                let out = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: rawBuf.frameLength + 32) {
                 var err: NSError?
                 var done = false
+                let rawBox = PilotSendableBox(value: rawBuf)
                 conv.convert(to: out, error: &err) { _, st in
                     if done { st.pointee = .noDataNow; return nil }
-                    done = true; st.pointee = .haveData; return rawBuf
+                    done = true; st.pointee = .haveData; return rawBox.value
                 }
                 monoBuf = out
             } else {
