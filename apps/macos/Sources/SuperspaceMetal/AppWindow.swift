@@ -390,6 +390,43 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
 
         // Frame presentation & GPU telemetry are recorded lock-free in `renderer.timingRing`
         // and drained on the main thread during `renderSingleFrame` (zero per-frame DispatchQueue.main.async wakeups).
+        renderer.atlas.symbolRasterizer = { name, pointSize, role, scale in
+            let weight: NSFont.Weight = {
+                switch role {
+                case .regular, .italic, .mono: return .regular
+                case .medium, .monoMedium: return .medium
+                case .semibold: return .semibold
+                case .bold: return .bold
+                }
+            }()
+            let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+            guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else {
+                return nil
+            }
+            let sz = img.size
+            let pxW = max(1, Int((sz.width * scale).rounded(.up)))
+            let pxH = max(1, Int((sz.height * scale).rounded(.up)))
+            let rect = CGRect(x: 0, y: 0, width: CGFloat(pxW) / scale, height: CGFloat(pxH) / scale)
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pxW,
+                pixelsHigh: pxH,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: pxW * 4,
+                bitsPerPixel: 32
+            )
+            guard let rep else { return nil }
+            rep.size = rect.size
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            NSGraphicsContext.restoreGraphicsState()
+            return rep.cgImage
+        }
 
         // Wire lazy authenticated inline chat image texture fetching
         renderer.onRequestSessionImage = { [weak self] sessionId, imageKey in

@@ -382,6 +382,8 @@ public final class RenderContext {
 
     public var layerUI: [[UIInstanceGPU]]
     public var layerText: [[TextVertexGPU]]
+    public var layerTextPageRuns: [[TextPageRun]]
+    public var builtAtlasGeneration: UInt64 = 0
     public var imageQuads: [[ImageQuadCommand]]
     public var glassRectsPx: [CGRect]
     public var cloudRegions: [CloudRegionGPU]
@@ -404,6 +406,7 @@ public final class RenderContext {
         let layerCount = RenderLayer.allCases.count
         self.layerUI = Array(repeating: [], count: layerCount)
         self.layerText = Array(repeating: [], count: layerCount)
+        self.layerTextPageRuns = Array(repeating: [], count: layerCount)
         self.imageQuads = Array(repeating: [], count: layerCount)
         self.textLowUsageStreak = Array(repeating: 0, count: layerCount)
         self.uiLowUsageStreak = Array(repeating: 0, count: layerCount)
@@ -454,6 +457,7 @@ public final class RenderContext {
                 textLowUsageStreak[i] = 0
                 layerText[i].removeAll(keepingCapacity: true)
             }
+            layerTextPageRuns[i].removeAll(keepingCapacity: true)
 
             imageQuads[i].removeAll(keepingCapacity: true)
         }
@@ -463,6 +467,7 @@ public final class RenderContext {
         secondaryTextFields.removeAll(keepingCapacity: true)
         axStaticTexts.removeAll(keepingCapacity: true)
         axReadOnlyTextAreas.removeAll(keepingCapacity: true)
+        builtAtlasGeneration = atlas.resetCount
     }
 
     public func addAXStaticText(
@@ -722,8 +727,50 @@ public final class RenderContext {
             color: c,
             clipPx: clipPx,
             scale: scale,
-            into: &layerText[idx]
+            into: &layerText[idx],
+            pageRuns: &layerTextPageRuns[idx]
         )
+    }
+
+    /// Draws a cached SF Symbol centered at `(cx, cy)` with GPU `drawScale` (zero re-rasterization during animations).
+    @discardableResult
+    public func drawSymbol(
+        _ name: String,
+        cx: Float,
+        cy: Float,
+        pointSize: CGFloat,
+        role: FontRole = .medium,
+        color: SIMD4<Float>,
+        opacity: Float = 1.0,
+        drawScale: Float = 1.0,
+        clipPx: SIMD4<Float> = .zero
+    ) -> Bool {
+        guard opacity > 0.005, drawScale > 0.01,
+              let sym = atlas.symbolEntry(name: name, pointSize: pointSize, role: role, scale: scale) else {
+            return false
+        }
+        let idx = activeLayer.rawValue
+        let wPx = sym.widthPt * drawScale * scale
+        let hPx = sym.heightPt * drawScale * scale
+        let x0 = cx * scale - wPx * 0.5
+        let y0 = cy * scale - hPx * 0.5
+        let x1 = x0 + wPx
+        let y1 = y0 + hPx
+        let c = SIMD4<Float>(color.x, color.y, color.z, color.w * opacity)
+
+        layerText[idx].append(TextVertexGPU(pos: SIMD2<Float>(x0, y0), uv: SIMD2<Float>(sym.u0, sym.v0), color: c, clipRect: clipPx))
+        layerText[idx].append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(sym.u1, sym.v0), color: c, clipRect: clipPx))
+        layerText[idx].append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(sym.u0, sym.v1), color: c, clipRect: clipPx))
+        layerText[idx].append(TextVertexGPU(pos: SIMD2<Float>(x1, y0), uv: SIMD2<Float>(sym.u1, sym.v0), color: c, clipRect: clipPx))
+        layerText[idx].append(TextVertexGPU(pos: SIMD2<Float>(x1, y1), uv: SIMD2<Float>(sym.u1, sym.v1), color: c, clipRect: clipPx))
+        layerText[idx].append(TextVertexGPU(pos: SIMD2<Float>(x0, y1), uv: SIMD2<Float>(sym.u0, sym.v1), color: c, clipRect: clipPx))
+
+        if let lastIdx = layerTextPageRuns[idx].indices.last, layerTextPageRuns[idx][lastIdx].pageIndex == sym.pageIndex {
+            layerTextPageRuns[idx][lastIdx].vertexCount &+= 6
+        } else {
+            layerTextPageRuns[idx].append(TextPageRun(pageIndex: sym.pageIndex, vertexCount: 6))
+        }
+        return true
     }
 
     public func drawSyntaxHighlightedLine(

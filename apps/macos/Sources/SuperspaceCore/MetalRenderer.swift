@@ -653,6 +653,7 @@ public final class MetalRenderer {
         let sem = inflightSemaphore
         let gpuCb = self.onGpuCompleted
         let ring = self.timingRing
+        let retainedAtlasPages = atlas.pages
         let didRenderContours = encodeResult.renderedContours
         gpuMetricsLock.lock()
         inflightGPUFrames += 1
@@ -660,6 +661,7 @@ public final class MetalRenderer {
         reclaimGeneration &+= 1
         gpuMetricsLock.unlock()
         cmdBuf.addCompletedHandler { [weak self] cb in
+            _ = retainedAtlasPages
             if didRenderContours && cb.status == .error {
                 self?.markContoursGPUError()
             }
@@ -1379,6 +1381,7 @@ public final class MetalRenderer {
         let uiCount: Int
         let textOffset: Int
         let textCount: Int
+        let textPageRuns: [TextPageRun]
     }
 
     private func uploadLayerBuffers(slot: Int) -> [LayerRange]? {
@@ -1493,7 +1496,28 @@ public final class MetalRenderer {
             let tStart = textCursor
             textCursor += tCount
 
-            ranges.append(LayerRange(uiOffset: uStart, uiCount: uCount, textOffset: tStart, textCount: tCount))
+            var pageRuns: [TextPageRun] = []
+            if tCount > 0 {
+                let rawRuns = idx < ctx.layerTextPageRuns.count ? ctx.layerTextPageRuns[idx] : []
+                if rawRuns.isEmpty {
+                    pageRuns = [TextPageRun(pageIndex: 0, vertexCount: tCount)]
+                } else {
+                    var rem = tCount
+                    pageRuns.reserveCapacity(rawRuns.count)
+                    for run in rawRuns where rem > 0 {
+                        let take = min(rem, run.vertexCount)
+                        if take > 0 {
+                            pageRuns.append(TextPageRun(pageIndex: run.pageIndex, vertexCount: take))
+                            rem -= take
+                        }
+                    }
+                    if rem > 0 {
+                        pageRuns.append(TextPageRun(pageIndex: 0, vertexCount: rem))
+                    }
+                }
+            }
+
+            ranges.append(LayerRange(uiOffset: uStart, uiCount: uCount, textOffset: tStart, textCount: tCount, textPageRuns: pageRuns))
         }
         return ranges
     }
@@ -1580,12 +1604,30 @@ public final class MetalRenderer {
                 enc.setScissorRect(restoreScissor ?? MTLScissorRect(x: 0, y: 0, width: targetW, height: targetH))
             }
         }
-        if r.textCount > 0 {
+        if r.textCount > 0 && ctx.builtAtlasGeneration == atlas.resetCount {
             enc.setRenderPipelineState(pipelines.textPipeline)
-            enc.setVertexBuffer(textBuffers[slot], offset: r.textOffset * MemoryLayout<TextVertexGPU>.stride, index: 0)
-            enc.setVertexBytes(&res, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
-            enc.setFragmentTexture(atlas.texture, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: r.textCount)
+            let textStride = MemoryLayout<TextVertexGPU>.stride
+            let pages = atlas.pages
+            var cursor = 0
+            for run in r.textPageRuns {
+                guard run.vertexCount > 0 else { continue }
+                guard run.pageIndex >= 0 && run.pageIndex < pages.count else {
+                    cursor += run.vertexCount
+                    continue
+                }
+                let pageTex = pages[run.pageIndex]
+                var textU = TextPassUniformsGPU(
+                    resolution: res,
+                    isR8Page: (pageTex.pixelFormat == .r8Unorm) ? 1.0 : 0.0,
+                    vibrancyMode: 0.0
+                )
+                enc.setVertexBuffer(textBuffers[slot], offset: (r.textOffset + cursor) * textStride, index: 0)
+                enc.setVertexBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 1)
+                enc.setFragmentTexture(pageTex, index: 0)
+                enc.setFragmentBytes(&textU, length: MemoryLayout<TextPassUniformsGPU>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: run.vertexCount)
+                cursor += run.vertexCount
+            }
         }
     }
 

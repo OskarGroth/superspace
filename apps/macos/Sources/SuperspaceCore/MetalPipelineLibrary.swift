@@ -28,6 +28,18 @@ public struct UIPassUniformsGPU: Sendable {
     }
 }
 
+public struct TextPassUniformsGPU: Sendable {
+    public var resolution: SIMD2<Float>
+    public var isR8Page: Float
+    public var vibrancyMode: Float
+
+    public init(resolution: SIMD2<Float>, isR8Page: Float = 1.0, vibrancyMode: Float = 0.0) {
+        self.resolution = resolution
+        self.isR8Page = isR8Page
+        self.vibrancyMode = vibrancyMode
+    }
+}
+
 // MARK: - Zero-Allocation 128-Frame Compositor Timing Ring
 
 public struct FrameTimingSample: Sendable {

@@ -410,6 +410,26 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         }
 
         // Presentation & GPU telemetry are recorded in `renderer.timingRing` and drained on the main thread in `drawFrame`.
+        renderer.atlas.symbolRasterizer = { name, pointSize, role, scale in
+            let weight: UIImage.SymbolWeight = {
+                switch role {
+                case .regular, .italic, .mono: return .regular
+                case .medium, .monoMedium: return .medium
+                case .semibold: return .semibold
+                case .bold: return .bold
+                }
+            }()
+            let cfg = UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+            guard let img = UIImage(systemName: name, withConfiguration: cfg) else { return nil }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            format.opaque = false
+            let uiRenderer = UIGraphicsImageRenderer(size: img.size, format: format)
+            let rendered = uiRenderer.image { _ in
+                img.withTintColor(.white, renderingMode: .alwaysOriginal).draw(in: CGRect(origin: .zero, size: img.size))
+            }
+            return rendered.cgImage
+        }
         renderer.onRequestSessionImage = { [weak self] sessionId, imageKey in
             guard let self, !sessionId.isEmpty, !imageKey.isEmpty else { return }
             let cacheKey = "\(sessionId)/\(imageKey)"
