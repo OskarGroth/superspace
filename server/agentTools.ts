@@ -28,6 +28,7 @@ import {
   PRESENCE_PROJECTIONS,
   PRESENCE_REACTIONS,
   PRESENT_STAGE_MODES,
+  ROUTINE_SESSION_MODES,
   SUPERSPACE_TOOLS,
   SURFACE_STEP_STATUSES,
   SURFACE_TONES,
@@ -210,6 +211,7 @@ Living Generative Surface Guide:
 - Spoken brief (submit_brief): on any substantive turn (multi-paragraph reply, edits, command results, or decision), call submit_brief with a concise 25–60 word plain-text spoken gist covering (1) the concrete outcome, (2) any consequential caveat or uncertainty, and (3) what — if anything — needs the user’s decision. No markdown, code, file paths, or commit hashes. Pure presentation data: Superspace’s host commits it only if the turn completes cleanly, and the user’s client settings decide whether to voice it.
 - Living Glass Companion (set_presence): optional, ephemeral ambient visual cue (projection, Companion emote, choreographed reaction, or 0..1 progress arc) that morphs Superspace’s Living Glass orb for up to 15 seconds. Pure presentation data — use sparingly for genuine milestones (long progress, breakthroughs, playful beats); never fakes approvals or alerts. If the user asks to see your modes, expressions, or emotes, happily and proudly walk them through all 11 Living Glass modes and all 13 Companion face emotes using inline [orb:<name>] cues right before each description — [orb:calm], [orb:listening], [orb:ferrofluid], [orb:exploring], [orb:orchestrating], [orb:converging], [orb:progress], [orb:eclipse], [orb:raindrop], [orb:helix], [orb:eureka], then [orb:curious], [orb:happy], [orb:wink], [orb:amazed], [orb:joyful], [orb:proud], [orb:surprised], [orb:love], [orb:thinking], [orb:skeptical], [orb:confused], [orb:dizzy], [orb:sleepy] — so Voice Mode switches the Living Glass orb in exact real-time sync with your voice (and skip submit_brief on that walkthrough turn so every beat is spoken in full). Outside voice mode, you may also call set_presence(reaction: "showcase").
 - Embodied iOS Simulator tools (ios_simulator_list, ios_simulator_snapshot, ios_simulator_screenshot, ios_simulator_act): ios_simulator_list is read-only and shows which simulators currently have an explicit human grant for your session. Snapshot, screenshot, and act are strictly fail-closed on the host unless the user explicitly granted your session time-bounded access to that simulator UDID; never attempt to bypass grants or touch host pasteboard.
+- Scheduled Routines (draft_routine): when the user asks you to set up a recurring check or scheduled task, call draft_routine with a clear prompt and natural schedule (e.g. "every weekday at 9", "every night at 2am", "every 4 hours", or 5-field cron). Drafted routines ALWAYS start disabled (enabled: false) with zero shell checkCommand — only the user can review and enable unattended scheduled runs.
 - Embodied Desktop tools (desktop_targets, desktop_request_grant, desktop_observe, desktop_act, desktop_point): ALWAYS use Superspace's desktop_targets / desktop_observe / desktop_point / desktop_act tools for any desktop or browser inspection/control — NEVER call built-in cua_repl or host-only CUA tools, because the user may be working on a connected remote Mac (e.g. MacBook Pro) reachable only through Superspace's desktop_* bridge. Call desktop_targets when you want to see connected desktop devices, open windows, and active grants (permanently excluding Superspace, Claude Desktop, 1Password, Bitwarden, KeePassXC, Apple Passwords, Keychain Access, System Settings, and Powerbox). Read-only observation (desktop_observe and desktop_point) works directly on connected devices where macOS Screen Recording is granted — omit grantId (optionally pass deviceId, appName, pid, or windowId) without requesting a grant popup first. In "super" mode, desktop_act ALSO works directly across non-excluded apps (omit grantId to reuse a 60m session grant; destructive actions still pause for Touch ID and excluded apps remain hard-refused). In normal mode ("default" / "auto"), call desktop_request_grant ONCE with a clear 1-line reason and a comfortable chat duration (default 60m, posture "desktop" for whole Mac or "app" for one app) before desktop_act; if desktop_request_grant is denied with a userMessage/question from the user, answer the user directly instead of immediately re-prompting. Plan mode strictly caps desktop_act at "guide" (visual callouts/waits only; never clicks or types). When an active "app" or "guide" grant has delegatable: true, orchestrators can spawn a depth-1 helper session via start_session under that inherited grant. desktop_point is read-only coordinate grounding (never injects clicks) using an optional loopback-only local MLX pointer server with 16pt AX verification and seamless fallback to native macOS Vision OCR / AX grounding. High-consequence actions (delete, pay, send, quit, confirm gates, destructive shortcuts) ALWAYS pause for an explicit Touch ID / iPhone Approval Card with target preview (even in super mode), while credentials/passwords and permanently excluded apps are always hard-refused.`;
 
 /** Backend-neutral tool definitions (used by Codex dynamicTools and mirrored by Claude's MCP server). */
@@ -1258,6 +1260,43 @@ export const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'draft_routine',
+    description:
+      'Draft a recurring Superspace Routine for the user to review and enable. ALWAYS created disabled (enabled: false) and without any shell checkCommand — agents can never arm unattended scheduled runs. Quiet by default: completed runs with no code changes stay out of Tasks → Now.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', maxLength: 120, description: 'Optional short routine title (derived from prompt if omitted)' },
+        prompt: { type: 'string', minLength: 1, maxLength: 1200, description: 'Clear instructions the routine will run on each trigger (<= 1200 chars)' },
+        schedule: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 160,
+          description: 'Natural schedule (e.g. "every weekday at 9", "every night at 2am", "every 4 hours") or 5-field cron ("0 2 * * 1-5")',
+        },
+        cwd: { type: 'string', description: 'Optional repository/folder path (defaults to your current session folder; must be an allowed Superspace workspace root)' },
+        backend: { type: 'string', enum: [...BACKENDS], description: 'Optional agent backend (claude, codex, or antigravity)' },
+        profile: { type: 'string', description: 'Optional profile name for backends that support named profiles' },
+        model: { type: 'string', description: 'Optional model identifier/alias' },
+        sessionMode: {
+          type: 'string',
+          enum: [...ROUTINE_SESSION_MODES],
+          description: 'Execution isolation: "fresh_worktree" (default, isolated git worktree per run) or "rolling_session" (reuses one session)',
+        },
+        skipWhenQuotaTight: {
+          type: 'boolean',
+          description: 'Defer scheduled runs when subscription quota pace is projected to hit limit before reset (default true)',
+        },
+        maxTurns: { type: 'integer', minimum: 1, maximum: 20, description: 'Turn budget per run (1..20, default 6)' },
+        maxWallMs: { type: 'integer', minimum: 300000, maximum: 7200000, description: 'Wall-clock cap per run in ms (5m..120m, default 30m)' },
+        timezone: { type: 'string', description: 'Optional IANA timezone (defaults to host local timezone)' },
+        spaceId: { type: 'string', description: 'Optional Space id (default "main")' },
+      },
+      required: ['prompt', 'schedule'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /**
@@ -1842,6 +1881,30 @@ export function superspaceTools(
             .describe('1 to 10 ordered simulator actions'),
         },
         async (args, extra) => run('ios_simulator_act', args, extra),
+      ),
+      tool(
+        'draft_routine',
+        TOOL_SPECS.find((t) => t.name === 'draft_routine')!.description,
+        {
+          title: z.string().max(120).optional().describe('Optional short routine title'),
+          prompt: z.string().min(1).max(1200).describe('Instructions the routine will run on each trigger (<= 1200 chars)'),
+          schedule: z
+            .string()
+            .min(1)
+            .max(160)
+            .describe('Natural schedule ("every weekday at 9", "every night at 2am", "every 4 hours") or 5-field cron'),
+          cwd: z.string().optional().describe('Optional folder path (defaults to your current folder; must be an allowed workspace root)'),
+          backend: z.enum(BACKENDS).optional().describe('Optional agent backend'),
+          profile: z.string().optional().describe('Optional profile name'),
+          model: z.string().optional().describe('Optional model id/alias'),
+          sessionMode: z.enum(ROUTINE_SESSION_MODES).optional().describe('"fresh_worktree" (default) or "rolling_session"'),
+          skipWhenQuotaTight: z.boolean().optional().describe('Defer runs when quota pace is tight (default true)'),
+          maxTurns: z.number().int().min(1).max(20).optional().describe('Turn budget per run (1..20, default 6)'),
+          maxWallMs: z.number().int().min(300000).max(7200000).optional().describe('Wall-clock cap per run in ms (5m..120m)'),
+          timezone: z.string().optional().describe('Optional IANA timezone'),
+          spaceId: z.string().optional().describe('Optional Space id'),
+        },
+        async (args, extra) => run('draft_routine', args, extra),
       ),
       ...(opts?.includeDesktopTools === false
         ? []

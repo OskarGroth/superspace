@@ -6,7 +6,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
-import { createReadStream, existsSync, realpathSync, statSync, watch } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, realpathSync, statSync, watch } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { BACKENDS, EFFORTS, MISSION_TASK_STATUSES, PERMISSION_MODES, permissionModeRank, PRIMARY_PERMISSION_MODES, sanitizeModelId, WIDGET_SCOPES, WORK_KINDS, WORK_STATUSES, type Answer, type BackendId, type BackendOption, type ConversationEvent, type CouncilLaunchResult, type CouncilMemberResult, type CreateGoalRequest, type Entry, type GoalVerifyChoice, type LiveState, type MissionTaskStatus, type ModelOption, type Page, type PendingRequest, type PermissionMode, type PrimaryPermissionMode, type ProviderQuota, type SessionSettings, type SessionSummary, type StartOptions, type TerminalStreamEvent, type UpdateGoalRequest, type WidgetScope, type WorkItem, type WorkKind, type WorkStatus } from '../shared/types.ts';
 import { GoalEngine, runHostGoalCheckCommand } from './goals.ts';
+import { dispatchRoutinesHttp, RoutineScheduler } from './routines.ts';
 import { isHeldDecisionScope, parseApprovalPayload, parseSandboxRequestId, SandboxHost } from './sandboxHost.ts';
 import { deriveFlow, FlowSnoozeStore } from './flow.ts';
 import { normalizeProfile } from '../shared/profiles.ts';
@@ -442,6 +443,17 @@ function scheduleMissionBroadcast(spaceId?: string): void {
   missionBroadcastTimer.unref();
 }
 
+let routinesBroadcastTimer: NodeJS.Timeout | undefined;
+function scheduleRoutinesBroadcast(): void {
+  if (routinesBroadcastTimer) return;
+  routinesBroadcastTimer = setTimeout(() => {
+    routinesBroadcastTimer = undefined;
+    const raw = JSON.stringify({ type: 'routines_updated', at: Date.now() });
+    for (const res of listClients) send(res, 'routines_updated', raw);
+  }, 50);
+  routinesBroadcastTimer.unref();
+}
+
 // Host-owned Multi-Agent Orchestration log & Constellation projection.
 let orchestrationBroadcastTimer: NodeJS.Timeout | undefined;
 const pendingOrchestrationRoots = new Set<string>();
@@ -680,6 +692,32 @@ const messaging = new Messaging(driver, {
   workspaces,
   onWorkspaceChange: (spaceId) => scheduleWorkspaceBroadcast(spaceId),
   handleGoalTool: (caller, args) => goals.handleGoalTool(caller, args),
+  draftRoutine: async (caller, args) => {
+    try {
+      const callerMeta = driver.meta(caller);
+      const drafted = await routines.draftRoutine(caller, args, {
+        defaultCwd: callerMeta?.cwd,
+        defaultBackend: callerMeta?.backend,
+        defaultProfile: callerMeta?.profile,
+      });
+      return {
+        text: JSON.stringify(
+          {
+            id: drafted.id,
+            title: drafted.title,
+            schedule: drafted.scheduleSpec.label,
+            enabled: false,
+            draftedBy: drafted.draftedBy,
+            note: 'Draft saved (disabled). The user must review and enable it in Tasks → Routines before it can run automatically.',
+          },
+          null,
+          2,
+        ),
+      };
+    } catch (err) {
+      return { text: err instanceof Error ? err.message : String(err), error: true };
+    }
+  },
   listClientApps: (caller, opts) => clientDevices.formatListForAgent(caller, opts?.query),
   presentClientApp: (caller, args) =>
     clientDevices.dispatchPresentApp({
@@ -2056,7 +2094,302 @@ const goals = new GoalEngine({
   },
   onChange: (sessionId) => scheduleGoalBroadcast(sessionId),
   onGoalTransition: (goal) => {
+    // P2 #11: Recognize routine-owned Goals even before `routine_runs.goal_id` is persisted so an
+    // early-completing quiet Goal never fires `goalPush.notify` prematurely (push notifications for
+    // routine runs are emitted strictly from `routines.onRunSettled` after quiet/surfaced classification).
+    if (routines.hasRunForGoal(goal.id) || goal.createdBy.startsWith('routine:')) {
+      void routines.handleGoalTransition(goal).catch(() => {});
+      return;
+    }
     void goalPush.notify(goal).catch(() => {});
+  },
+});
+
+/** Host-owned scheduled Routines engine (15s timer, Quota-Pace Guard, wall-clock cap, quiet-by-default surfacing). */
+const routines = new RoutineScheduler({
+  db,
+  isAllowedCwd: async (realCwd, ctx) => {
+    const home = realpathSync(homedir());
+    const insideHome = realCwd === home || realCwd.startsWith(`${home}/`);
+    const folders = await knownFolders().catch(() => []);
+    // P1 #2: NEVER authorize a replaced symlink folder via `realpathSync(f)`! Only match genuine
+    // non-symlink workspace roots (skipping any folder entry that is itself a symlink).
+    const matchesKnownNonSymlink = folders.some((f) => {
+      try {
+        if (lstatSync(f).isSymbolicLink()) return false;
+        const rf = realpathSync(f);
+        return realCwd === rf || realCwd.startsWith(`${rf}/`);
+      } catch {
+        return false;
+      }
+    });
+    if (matchesKnownNonSymlink) return true;
+    if (ctx.callerSessionId) {
+      const callerCwd = driver.meta(ctx.callerSessionId)?.cwd;
+      if (callerCwd && existsSync(callerCwd)) {
+        try {
+          if (lstatSync(callerCwd).isSymbolicLink()) return false;
+          const callerRoot = resolveProjectKey(callerCwd);
+          if (callerRoot && !lstatSync(callerRoot).isSymbolicLink() && (realCwd === callerRoot || realCwd.startsWith(`${callerRoot}/`))) {
+            return true;
+          }
+        } catch {
+          // Ignore resolution failure.
+        }
+      }
+      return false;
+    }
+    return insideHome;
+  },
+  quotaProvider: (backend, profile) => quotaTracker.get(backend, profile),
+  isSessionBusy: (sessionId) => {
+    const live = liveOf(sessionId);
+    if (live && (live.phase === 'working' || live.phase === 'starting')) return true;
+    const latestGoal = goals.getLatestGoalForSession(sessionId);
+    return Boolean(
+      latestGoal &&
+        (latestGoal.status === 'active' ||
+          latestGoal.status === 'verifying' ||
+          latestGoal.status === 'paused' ||
+          latestGoal.status === 'needs_human'),
+    );
+  },
+  getGoal: (goalId) => goals.getGoal(goalId),
+  isSessionAlive: (sessionId) => {
+    if (!driver.has(sessionId)) return false;
+    const live = liveOf(sessionId);
+    return Boolean(live && live.phase !== 'exited');
+  },
+  hasSession: (sessionId) => driver.has(sessionId),
+  stopRun: async ({ routine, run, reason }) => {
+    const actor = `routine:${routine.id}`;
+    if (run.goalId) {
+      const g = goals.getGoal(run.goalId);
+      if (g && (g.status === 'active' || g.status === 'verifying')) {
+        await goals.stopGoal(run.goalId, actor, g.revision).catch(() => {});
+      }
+    }
+    if (run.sessionId && driver.has(run.sessionId)) {
+      const live = liveOf(run.sessionId);
+      if (live && live.phase !== 'exited') {
+        await driver.interrupt(run.sessionId, actor).catch(() => {});
+      }
+    }
+    if (run.workId) {
+      try {
+        missions.work.updateWorkItem(run.workId, {
+          status: 'blocked',
+          blockedNote: reason || `Routine exceeded wall-clock budget (${Math.round(routine.maxWallMs / 60_000)}m).`,
+          force: true,
+          actor,
+        });
+        scheduleMissionBroadcast(routine.spaceId);
+      } catch {
+        // Ignore if work item was already archived.
+      }
+    }
+  },
+  launchRun: async ({ routine, runId, resolvedCwd }) => {
+    const actor = `routine:${routine.id}`;
+    // P1 #5: Fail closed when fresh_worktree mode targets a non-Git directory — never mutate original folder silently!
+    if (routine.sessionMode === 'fresh_worktree' && !inGitRepo(resolvedCwd)) {
+      throw new DriveError(400, 'Fresh worktree mode requires a Git repository.');
+    }
+
+    const { data: work } = missions.work.createWorkItem({
+      spaceId: routine.spaceId,
+      projectKey: resolveProjectKey(resolvedCwd) || routine.projectKey,
+      cwd: resolvedCwd,
+      title: routine.title,
+      description: routine.prompt,
+      creatorSession: actor,
+      actor,
+    });
+
+    const configuredMode = readDefaultPermissionMode();
+    const routinePermMode: PermissionMode = configuredMode === 'super' ? 'auto' : configuredMode;
+    const settings: SessionSettings = {
+      permissionMode: routinePermMode,
+      ...(routine.model ? { model: routine.model } : {}),
+    };
+
+    let sessionId: string | undefined;
+    let isFreshSession = false;
+    let worktreePath: string | undefined;
+
+    // P1 #3: Verify live rolling-session metadata (cwd, backend, profile, model, safe mode) before reusing.
+    let canReuseRolling = false;
+    if (
+      routine.sessionMode === 'rolling_session' &&
+      routine.rollingSessionId &&
+      driver.has(routine.rollingSessionId) &&
+      !archive.has(routine.rollingSessionId)
+    ) {
+      const rm = driver.meta(routine.rollingSessionId);
+      const rmLive = liveOf(routine.rollingSessionId);
+      if (rm && rm.cwd && existsSync(rm.cwd)) {
+        try {
+          const rmRealCwd = realpathSync(rm.cwd);
+          const sameCwd = rmRealCwd === resolvedCwd;
+          const sameBackend = (rm.backend ?? 'claude') === routine.backend;
+          const sameProfile = (rm.profile ?? undefined) === (routine.profile ?? undefined);
+          // P1 #3: Verify live model (`live.model` & `live.settings.model`) AND queued/live permission mode (never reuse `super`).
+          const configuredModel = rmLive?.settings?.model ?? rm.settings?.model ?? undefined;
+          const liveModel = rmLive?.model ?? configuredModel;
+          const sameModel =
+            routine.model === undefined
+              ? configuredModel === undefined
+              : configuredModel === routine.model || liveModel === routine.model;
+          const safePerm =
+            rm.settings?.permissionMode !== 'super' &&
+            rmLive?.permissionMode !== 'super' &&
+            rmLive?.settings?.permissionMode !== 'super';
+          canReuseRolling = sameCwd && sameBackend && sameProfile && sameModel && safePerm;
+        } catch {
+          canReuseRolling = false;
+        }
+      }
+    }
+
+    if (canReuseRolling && routine.rollingSessionId) {
+      sessionId = routine.rollingSessionId;
+      missions.work.addLink({ workId: work.id, kind: 'thread', target: sessionId, role: 'builder', actor });
+      missions.work.updateWorkItem(work.id, { delegateThread: sessionId, status: 'active', force: true, actor });
+    } else {
+      const wantsWorktree = routine.sessionMode === 'fresh_worktree';
+      const attemptId = `rtn-${runId}`;
+      missions.work.reserveForLaunch(work.id, attemptId);
+      let committed = false;
+      try {
+        sessionId = await driver.start({
+          cwd: resolvedCwd,
+          backend: routine.backend,
+          title: routine.title.slice(0, 120),
+          by: actor,
+          settings,
+          worktree: wantsWorktree,
+          profile: routine.profile,
+          clientId: attemptId,
+        });
+        isFreshSession = true;
+        const startedMeta = driver.meta(sessionId);
+        if (startedMeta?.cwd && (startedMeta.worktree || isLinkedGitWorktreeSync(startedMeta.cwd))) {
+          worktreePath = resolveWorktreeRootSync(startedMeta.cwd);
+        }
+        missions.work.commitLaunchReservation(work.id, attemptId, sessionId, {
+          worktreePath,
+          actor,
+        });
+        committed = true;
+      } finally {
+        if (!committed) {
+          missions.work.releaseLaunchReservation(work.id, attemptId);
+          missions.work.rollbackUncommittedWorkShell(work.id);
+        }
+      }
+    }
+
+    let goal;
+    try {
+      goal = await goals.createGoal(
+        sessionId,
+        routine.spaceId,
+        {
+          objective: routine.prompt,
+          ...(routine.checkCommand ? { checkCommand: routine.checkCommand } : {}),
+          maxTurns: routine.maxTurns,
+          maxWallMs: routine.maxWallMs,
+          workId: work.id,
+          clientId: `rtn-goal-${runId}`,
+        },
+        actor,
+        { allowFreshStarting: isFreshSession },
+      );
+    } catch (err) {
+      // Surface failure cleanly on the linked WorkItem if a session was already committed.
+      try {
+        missions.work.updateWorkItem(work.id, {
+          status: 'blocked',
+          blockedNote: err instanceof Error ? err.message : String(err),
+          force: true,
+          actor,
+        });
+        scheduleMissionBroadcast(routine.spaceId);
+      } catch {
+        // Ignore secondary work update failure.
+      }
+      throw err;
+    }
+
+    scheduleMissionBroadcast(routine.spaceId);
+    scheduleList(0);
+    return {
+      sessionId,
+      goalId: goal.id,
+      workId: work.id,
+      ...(worktreePath ? { worktreePath } : {}),
+    };
+  },
+  detectChanges: async ({ routine, run, goal }) => {
+    // P1 #7: Prefer the session's live adopted `driver.meta(sessionId)?.cwd` over initial pre-adoption worktreePath.
+    const liveMeta = driver.meta(goal.sessionId);
+    const liveCwd = liveMeta?.cwd;
+    const targetCwd = liveCwd ?? run.worktreePath ?? routine.cwd;
+    if (!targetCwd || !existsSync(targetCwd)) {
+      throw new Error(`Routine working directory unavailable: ${targetCwd || '(empty)'}`);
+    }
+
+    const resolvedWorktreePath =
+      liveCwd && (liveMeta?.worktree || isLinkedGitWorktreeSync(liveCwd))
+        ? resolveWorktreeRootSync(liveCwd)
+        : run.worktreePath;
+
+    // P1 #8: Fail closed (throw) on git inspection failure rather than silently auto-archiving!
+    const uncommitted = await changesIn(targetCwd);
+    if (!uncommitted.git) {
+      if (routine.sessionMode === 'fresh_worktree') {
+        throw new Error(uncommitted.note || 'Working directory is no longer a valid Git worktree.');
+      }
+      // For non-git rolling_session folders, surface conservatively rather than claiming zero changes.
+      throw new Error(uncommitted.note || 'Cannot verify changes outside a Git repository.');
+    }
+    if (uncommitted.files.length > 0) {
+      return { hasChanges: true, ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}) };
+    }
+    // P1 #4: Any git warning/failure `note` alongside zero files fails conservatively (never auto-archive as clean).
+    if (uncommitted.note && uncommitted.note.trim()) {
+      throw new Error(uncommitted.note.trim());
+    }
+
+    // P2 #18: Pass storedBaseBranch so switching the main checkout branch never skews ahead-commit detection.
+    const branch = await branchDiffIn(targetCwd, {
+      ...(liveMeta?.baseBranch ? { storedBaseBranch: liveMeta.baseBranch } : {}),
+    });
+    if (!branch.git) {
+      throw new Error(branch.note || 'Could not inspect branch diff for routine worktree.');
+    }
+    if (branch.isWorktree && branch.ahead > 0) {
+      return { hasChanges: true, ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}) };
+    }
+    if (branch.note && branch.note.trim()) {
+      throw new Error(branch.note.trim());
+    }
+    return { hasChanges: false, ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}) };
+  },
+  archiveWorkItem: (workId, actor) => {
+    missions.work.archiveWorkItem(workId, { actor });
+    scheduleMissionBroadcast();
+    scheduleFlowBroadcast();
+  },
+  onRunSettled: (settled, goal) => {
+    // Quiet-by-default: ONLY push-notify routine runs that actually surfaced or need the human!
+    if (settled.status !== 'completed_quiet' && settled.status !== 'cancelled') {
+      void goalPush.notify(goal).catch(() => {});
+    }
+  },
+  onChange: () => {
+    scheduleRoutinesBroadcast();
+    scheduleFlowBroadcast();
   },
 });
 
@@ -2959,6 +3292,18 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
       return json(res, { ok: true });
     }
     return notFound(res);
+  }
+  if (parts[1] === 'routines') {
+    const result = await dispatchRoutinesHttp({
+      scheduler: routines,
+      method: 'POST',
+      parts,
+      searchParams: new URLSearchParams(),
+      body: body ?? {},
+      actor: by,
+    });
+    if (!result) return notFound(res);
+    return json(res, result.body, result.status);
   }
   if (parts[1] === 'work') {
     const SAFE_WORK_ID = /^[\w:.-]{1,80}$/;
@@ -4725,6 +5070,28 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       throw err;
     }
   }
+  if (req.method === 'PATCH' && parts[1] === 'routines' && parts.length === 3) {
+    if (!ready) {
+      res.setHeader('Retry-After', '1');
+      return json(res, { error: 'Superspace is starting; try again in a moment' }, 503);
+    }
+    try {
+      const body = await readJson(req);
+      const result = await dispatchRoutinesHttp({
+        scheduler: routines,
+        method: 'PATCH',
+        parts,
+        searchParams: url.searchParams,
+        body: body ?? {},
+        actor: contextOf(req).by,
+      });
+      if (!result) return notFound(res);
+      return json(res, result.body, result.status);
+    } catch (err) {
+      if (err instanceof DriveError) return json(res, { error: err.message }, err.status);
+      throw err;
+    }
+  }
   if (req.method === 'PATCH' && parts[1] === 'desktop' && parts[2] === 'settings' && parts.length === 3) {
     if (!ready) {
       res.setHeader('Retry-After', '1');
@@ -5058,6 +5425,17 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       subscribed: endpoint ? push.hasEndpoint(endpoint) : false,
     });
   }
+  if (parts[1] === 'routines') {
+    const result = await dispatchRoutinesHttp({
+      scheduler: routines,
+      method: 'GET',
+      parts,
+      searchParams: url.searchParams,
+      actor: 'human',
+    });
+    if (!result) return notFound(res);
+    return json(res, result.body, result.status);
+  }
   if (parts[1] === 'work' && parts.length === 2) {
     await refreshList();
     missions.work.archiveStaleTerminalItems(DEFAULT_WORK_AUTO_ARCHIVE_MS);
@@ -5093,6 +5471,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       artifacts: spaces.listAllArtifacts(),
       cohorts: missions.listCohorts(),
       goals: goals.listGoals(),
+      suppressedGoalIds: routines.listQuietGoalIds(),
       workItems: rawItems,
       resolveWorkItemById: (id) => missions.work.getWorkItem(id),
       ...(foreignSessionIds ? { foreignSessionIds } : {}),
@@ -5132,6 +5511,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       artifacts: spaces.listAllArtifacts(),
       cohorts: missions.listCohorts(),
       goals: goals.listGoals(),
+      suppressedGoalIds: routines.listQuietGoalIds(),
       workItems: missions.work.listWorkItems({ includeLinks: true }),
       resolveWorkItemById: (id) => missions.work.getWorkItem(id),
       dirtySessionIds,
@@ -5892,6 +6272,7 @@ attached = new Promise((r) => setTimeout(r, initDelay))
       }, 15 * 60_000);
       workArchiveTimer.unref();
       void backfillWorkProjectKeys(db, (sid) => driver.meta(sid)?.cwd).catch(() => {});
+      routines.start();
     }
   });
 // Until then the list waits (the page says "Loading…"), rather than showing none of them.
@@ -5941,12 +6322,14 @@ if (previewProxy) {
     },
   );
   process.on('exit', () => {
+    routines.stop();
     tts.shutdown();
     terminals.closeAll();
     void previewProxy.close();
   });
 } else {
   process.on('exit', () => {
+    routines.stop();
     tts.shutdown();
     terminals.closeAll();
   });

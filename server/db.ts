@@ -798,6 +798,60 @@ const DATA_MIGRATIONS: DataMigration[] = [
       sql.exec('ALTER TABLE goals ADD COLUMN quota_pace_warning TEXT');
     }
   },
+  // 32: Host-owned scheduled Routines (`routines`, `routine_runs`) with quiet-by-default surfacing.
+  `
+    CREATE TABLE IF NOT EXISTS routines (
+      id TEXT PRIMARY KEY,
+      space_id TEXT NOT NULL DEFAULT 'main',
+      title TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      cwd TEXT NOT NULL,
+      project_key TEXT,
+      backend TEXT NOT NULL DEFAULT 'claude',
+      profile TEXT,
+      model TEXT,
+      session_mode TEXT NOT NULL DEFAULT 'fresh_worktree',
+      schedule_text TEXT NOT NULL,
+      schedule_spec_json TEXT NOT NULL,
+      timezone TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      drafted_by TEXT,
+      skip_when_quota_tight INTEGER NOT NULL DEFAULT 1,
+      check_command TEXT,
+      max_turns INTEGER NOT NULL DEFAULT 6,
+      max_wall_ms INTEGER NOT NULL DEFAULT 1800000,
+      rolling_session_id TEXT,
+      next_run_at INTEGER,
+      last_run_at INTEGER,
+      last_run_id TEXT,
+      last_run_status TEXT,
+      last_summary TEXT,
+      revision INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      archived_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_routines_next_run ON routines (enabled, archived_at, next_run_at);
+
+    CREATE TABLE IF NOT EXISTS routine_runs (
+      id TEXT PRIMARY KEY,
+      routine_id TEXT NOT NULL REFERENCES routines(id) ON DELETE CASCADE,
+      trigger TEXT NOT NULL,
+      status TEXT NOT NULL,
+      started_at INTEGER NOT NULL,
+      finished_at INTEGER,
+      session_id TEXT,
+      goal_id TEXT,
+      work_id TEXT,
+      worktree_path TEXT,
+      summary TEXT,
+      reason TEXT,
+      has_changes INTEGER,
+      surfaced_to_now INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_routine_runs_routine_started ON routine_runs (routine_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_routine_runs_goal ON routine_runs (goal_id) WHERE goal_id IS NOT NULL;
+  `,
 ];
 
 /** Bump to rebuild the index (its tables are dropped and made again). */
