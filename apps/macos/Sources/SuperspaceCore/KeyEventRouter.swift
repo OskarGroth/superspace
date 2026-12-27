@@ -319,6 +319,17 @@ public enum KeyEventRouter {
         if event.keyCode == keyTab
             && event.noMeaningfulMods
             && !env.hasMarkedText {
+            // Strictly gated `@` mention autocomplete `Tab` acceptance ONLY when composer is focused & popup is actually rendered
+            if activeScope == .main
+                && !flags.contains(.shift)
+                && !palette.isOpen
+                && state.focusTarget == .composer
+                && state.isMentionPopupEffectivelyVisible
+                && !state.composerEditor.hasMarkedText {
+                if controller.acceptSelectedMentionAutocomplete() {
+                    return .handled(resetCaret: true)
+                }
+            }
             let foreignViewportFocused = !hasBlockingModalOpen
                 && !state.showOrbQuickMenu
                 && !state.voiceModeActive
@@ -953,6 +964,34 @@ public enum KeyEventRouter {
                     return .handled(resetCaret: false)
                 }
                 controller.setFocus(.composer)
+            }
+            // Strictly gated `@` mention autocomplete keyboard navigation (`↑`/`↓`/`Return`/`Escape`)
+            // ONLY when composer is focused AND mention popup is effectively visible (never hijacking ⌘K, Settings, Flow, ambient, or normal multiline typing!).
+            if state.focusTarget == .composer
+                && !palette.isOpen
+                && state.isMentionPopupEffectivelyVisible
+                && !state.composerEditor.hasMarkedText
+                && !env.hasMarkedText {
+                if event.keyCode == keyUp && event.noMeaningfulMods && !flags.contains(.shift) {
+                    _ = controller.stepMentionAutocompleteSelection(delta: -1)
+                    return .handled(resetCaret: false)
+                }
+                if event.keyCode == keyDown && event.noMeaningfulMods && !flags.contains(.shift) {
+                    _ = controller.stepMentionAutocompleteSelection(delta: 1)
+                    return .handled(resetCaret: false)
+                }
+                if (event.keyCode == keyReturn || event.keyCode == keyKeypadEnter)
+                    && event.noMeaningfulMods
+                    && !flags.contains(.shift)
+                    && !flags.contains(.option) {
+                    if controller.acceptSelectedMentionAutocomplete() {
+                        return .handled(resetCaret: true)
+                    }
+                }
+                if event.keyCode == keyEscape && event.noMeaningfulMods {
+                    controller.dismissMentionPopup()
+                    return .handled(resetCaret: false)
+                }
             }
             if !state.composerEditor.hasMarkedText && (event.keyCode == keyReturn || event.keyCode == keyKeypadEnter) {
                 if flags.contains(.shift) || flags.contains(.option) {

@@ -58,6 +58,9 @@ final class WorkspaceAccessibilityBridge {
 
     init(hostView: MetalWorkspaceView) {
         self.hostView = hostView
+        hostView.state.onVoiceOverAnnouncement = { [weak self] msg in
+            self?.postAnnouncement(msg)
+        }
     }
 
     // MARK: - Helpers
@@ -790,6 +793,55 @@ final class WorkspaceAccessibilityBridge {
         _ = children()
         let scope = currentModalScope(for: host)
 
+        // P0 #1: Strict AX hit-test occlusion for foreground mention autocomplete popover & whisper/recovery strip.
+        // Never allow AX hit-testing on popup/strip padding or background to fall through to approval cards or chat controls!
+        if let scene = host.renderer.lastScene {
+            if let popRectPt = scene.mentionPopupRectPt, !popRectPt.isEmpty {
+                let popScreenRect = screenRect(forViewRectPt: popRectPt)
+                if popScreenRect.contains(screenPoint) {
+                    var winningPopoverBtn: HitRegionAccessibilityElement? = nil
+                    var winningZ = Int.min
+                    var winningIdx = -1
+                    for (idx, btn) in orderedHitTargets.enumerated()
+                        where btn.isValid && btn.region == .popover && btn.accessibilityFrame().contains(screenPoint) {
+                        let z = btn.zOrder
+                        if winningPopoverBtn == nil || z > winningZ || (z == winningZ && idx > winningIdx) {
+                            winningPopoverBtn = btn
+                            winningZ = z
+                            winningIdx = idx
+                        }
+                    }
+                    if let winningPopoverBtn { return winningPopoverBtn }
+                    if let popCont = containerElementsById["container:popover:mention-autocomplete"], popCont.isValid {
+                        return popCont
+                    }
+                    return host
+                }
+            }
+            if let whisperRectPt = scene.mentionWhisperRectPt, !whisperRectPt.isEmpty {
+                let whisperScreenRect = screenRect(forViewRectPt: whisperRectPt)
+                if whisperScreenRect.contains(screenPoint) {
+                    var winningStripBtn: HitRegionAccessibilityElement? = nil
+                    var winningZ = Int.min
+                    var winningIdx = -1
+                    for (idx, btn) in orderedHitTargets.enumerated()
+                        where btn.isValid && btn.region == .composer && btn.accessibilityFrame().contains(screenPoint) {
+                        let z = btn.zOrder
+                        if winningStripBtn == nil || z > winningZ || (z == winningZ && idx > winningIdx) {
+                            winningStripBtn = btn
+                            winningZ = z
+                            winningIdx = idx
+                        }
+                    }
+                    if let winningStripBtn { return winningStripBtn }
+                    if let compCont = containerElementsById["container:composer"], compCont.isValid {
+                        return compCont
+                    }
+                    return host
+                }
+            }
+        }
+
         // Exact z-order + painter-order winner matching `RenderScene.topHitRegion(at:)`
         var winningBtn: HitRegionAccessibilityElement? = nil
         var winningZ = Int.min
@@ -1380,6 +1432,24 @@ final class WorkspaceAccessibilityBridge {
             if case .focusComposerField = rAct { return nil }
             let key = KeyboardFocusNavigator.baseControlKey(for: action, rectPt: .zero, windowSizePt: .zero) ?? "routine-action"
             return ButtonDescriptor(key: key, title: explicit ?? "Routine action", approvalSnapshot: nil)
+        case .inlineMentionAction(let mAct):
+            if case .consumeBackdrop = mAct { return nil }
+            let key = KeyboardFocusNavigator.baseControlKey(for: action, rectPt: .zero, windowSizePt: .zero) ?? "inline-mention-action"
+            let fallbackTitle: String = {
+                switch mAct {
+                case .selectAutocomplete(let h): return "Mention \(h)"
+                case .dismissAutocomplete: return "Dismiss mention menu"
+                case .consumeBackdrop: return ""
+                case .toggleBypass: return "Toggle inline mention bypass"
+                case .retryFailedDraft: return "Retry failed mention"
+                case .restoreFailedDraft: return "Restore failed mention draft"
+                case .dismissFailedDraft: return "Dismiss failed mention notice"
+                case .forward(_, let allowResume): return allowResume ? "Resume and send reply" : "Send reply to thread"
+                case .openThread: return "Open mention thread"
+                case .dismiss: return "Dismiss mention"
+                }
+            }()
+            return ButtonDescriptor(key: key, title: explicit ?? fallbackTitle, approvalSnapshot: nil)
         }
     }
 

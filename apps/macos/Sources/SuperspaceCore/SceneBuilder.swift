@@ -744,12 +744,24 @@ public enum SceneBuilder {
                 height: CGFloat(pendingAttachmentStripH)
             ))
         }
-        var approvalTopY = Float(capsuleRect.minY) - pendingAttachmentStripH
+        let usesTouchTargets = state.usesTouchTargets || isCompactPhone
+        let wantsMentionWhisperOrRecovery = !state.isMentionPopupEffectivelyVisible
+            && (state.activeLeadingMentionParse != nil || state.activeFailedMentionDraft != nil)
+        let whisperStripH: Float = usesTouchTargets ? 48.0 : 36.0
+        // P1 #6: On tight vertical viewports (e.g. 844x390 landscape iPhone + 162pt keyboard), approval safety
+        // always wins over the whisper hint — suppress whisper strip whenever clearance cannot fit both without overlap!
+        let hasPendingApproval = (state.pendingRequests.first != nil)
+        let clearanceForApprovalAndWhisper = Float(capsuleRect.minY) - pendingAttachmentStripH - whisperStripH
+        var suppressMentionWhisperForApproval = hasPendingApproval && wantsMentionWhisperOrRecovery && (clearanceForApprovalAndWhisper < 190.0)
+        let mentionWhisperReserveH: Float = (wantsMentionWhisperOrRecovery && !suppressMentionWhisperForApproval) ? whisperStripH : 0.0
+        let proposedWhisperTopY: Float = Float(capsuleRect.minY) - pendingAttachmentStripH - whisperStripH
+        var approvalTopY = Float(capsuleRect.minY) - pendingAttachmentStripH - mentionWhisperReserveH
         var approvalCardRectPt: CGRect? = nil
         if let pendingReq = state.pendingRequests.first {
             let prevTop = approvalTopY
-            // When Voice Mode is active, anchor ApprovalCard cleanly above Voice Mode's 56pt bottom dock
-            // so approval buttons and the Voice Mode dock never overlap at any window height.
+            // When Voice Mode is active, anchor ApprovalCard cleanly above Voice Mode's 56pt bottom dock;
+            // otherwise lift `approvalAnchorRect` strictly ABOVE pending attachments AND any mention whisper/recovery strip
+            // so the whisper chip can NEVER overlap or conceal an interactive Allow/Deny button!
             let approvalAnchorRect: CGRect
             if voiceT > 0.05 {
                 let voiceDockTopY = CGFloat(H) - CGFloat(96 + safeBottomPt)
@@ -762,7 +774,12 @@ public enum SceneBuilder {
                     height: 44
                 )
             } else {
-                approvalAnchorRect = capsuleRect
+                approvalAnchorRect = CGRect(
+                    x: capsuleRect.minX,
+                    y: capsuleRect.minY - CGFloat(pendingAttachmentStripH + mentionWhisperReserveH),
+                    width: capsuleRect.width,
+                    height: capsuleRect.height
+                )
             }
             let approvalOut = ApprovalCardView.render(
                 ctx: ctx,
@@ -773,6 +790,13 @@ public enum SceneBuilder {
             )
             approvalTopY = approvalOut.topY
             approvalCardRectPt = approvalOut.cardRectPt
+            // Hard mathematical post-render safety invariant: if ApprovalCard clamped top at 44pt and still
+            // reached down into the proposed whisper strip, suppress the whisper strip completely!
+            if let cardRect = approvalCardRectPt,
+               wantsMentionWhisperOrRecovery,
+               cardRect.maxY > CGFloat(proposedWhisperTopY) - 2.0 {
+                suppressMentionWhisperForApproval = true
+            }
             if let cardRect = approvalCardRectPt {
                 ambientInteractiveRectsPt.append(cardRect.insetBy(dx: -10, dy: -10))
             } else if approvalTopY < prevTop {
@@ -1060,6 +1084,52 @@ public enum SceneBuilder {
             ctx.activeLayer = prevLayer
         }
 
+        // 5G3. Live `@` Mention Autocomplete Popover & Whisper Indicator / Failed-Draft Strip above Sky Capsule
+        var mentionPopupRectPt: CGRect? = nil
+        var mentionWhisperRectPt: CGRect? = nil
+        state.mentionPopupRectPt = .zero
+        state.mentionPopupMaxScrollY = 0
+        // P2 #11: Share the exact same `effectiveMentionOverlayAlpha()` curve as `WorkspaceState.isMentionPopupEffectivelyVisible`.
+        let mentionOverlayAlpha = state.effectiveMentionOverlayAlpha()
+        if !hideCompactSettingsCapsule && mentionOverlayAlpha > 0.5 && !commandPalette.isOpen && !state.showOrbQuickMenu {
+            if let mentionPopRect = SkyOverlayView.renderMentionAutocompletePopover(
+                ctx: ctx,
+                state: state,
+                capsuleRect: capsuleRect,
+                pendingAttachmentStripH: pendingAttachmentStripH,
+                windowW: W,
+                windowH: H,
+                safeTopPt: isCompactPhone ? compactStageTopPt : safeTopPt,
+                isCompactPhone: isCompactPhone,
+                isTouchLayout: usesTouchTargets,
+                workspaceAlpha: mentionOverlayAlpha
+            ) {
+                mentionPopupRectPt = mentionPopRect
+                state.mentionPopupRectPt = mentionPopRect
+                ambientInteractiveRectsPt.append(mentionPopRect.insetBy(dx: -6, dy: -6))
+            } else if !suppressMentionWhisperForApproval,
+                      let whisperRect = SkyOverlayView.renderMentionWhisperChip(
+                ctx: ctx,
+                state: state,
+                capsuleRect: capsuleRect,
+                pendingAttachmentStripH: pendingAttachmentStripH,
+                windowW: W,
+                isCompactPhone: isCompactPhone,
+                isTouchLayout: usesTouchTargets,
+                workspaceAlpha: mentionOverlayAlpha
+            ) {
+                mentionWhisperRectPt = whisperRect
+                ambientInteractiveRectsPt.append(whisperRect.insetBy(dx: -4, dy: -4))
+            }
+        }
+        // P0 #1: Enforce strict pointer & AX occlusion — strip ANY approval/question hit region (both floating
+        // `.approval` cards AND inline `.slot` approval cards in Flow/Constellation!) plus occluded `.approval`/`.slot`
+        // AX static texts whenever their rect intersects the foreground mention autocomplete popup or whisper strip!
+        let occludingMentionRects = [mentionPopupRectPt, mentionWhisperRectPt].compactMap { $0 }.filter { !$0.isEmpty }
+        if !occludingMentionRects.isEmpty {
+            Self.stripOccludedApprovalControls(ctx: ctx, occludingRects: occludingMentionRects)
+        }
+
         // 5G4. Compact Apple Liquid Glass Living Companion Orb Quick-Actions Popover
         // Anchored beside the orb, strictly clamped inside window viewport (`inset 12pt`), with a click-absorbing backdrop.
         var orbQuickMenuRectPt: CGRect? = nil
@@ -1259,6 +1329,7 @@ public enum SceneBuilder {
             approvalCardRectPt: approvalCardRectPt,
             commandPaletteRectPt: commandPaletteRectPt,
             orbQuickMenuRectPt: orbQuickMenuRectPt,
+            mentionPopupRectPt: mentionPopupRectPt,
             slotRectsPt: slotRectsPt,
             activeArtifactRectPt: activeArtifactRectPt,
             staticTexts: ctx.axStaticTexts,
@@ -1319,6 +1390,8 @@ public enum SceneBuilder {
             commandPaletteRectPt: commandPaletteRectPt,
             settingsSheetRectPt: settingsSheetRectPt,
             orbQuickMenuRectPt: orbQuickMenuRectPt,
+            mentionPopupRectPt: mentionPopupRectPt,
+            mentionWhisperRectPt: mentionWhisperRectPt,
             webSlotRectPt: webSlotRectPt,
             terminalSlotRectPt: terminalSlotRectPt,
             diffsSlotRectPt: diffsSlotRectPt,
@@ -1446,6 +1519,7 @@ public enum SceneBuilder {
         approvalCardRectPt: CGRect?,
         commandPaletteRectPt: CGRect,
         orbQuickMenuRectPt: CGRect?,
+        mentionPopupRectPt: CGRect? = nil,
         slotRectsPt: [CGRect],
         activeArtifactRectPt: CGRect,
         staticTexts: [AXStaticTextDescriptor],
@@ -1596,6 +1670,15 @@ public enum SceneBuilder {
                     role: .group,
                     label: "Composer",
                     rectPt: compContainerRect
+                ))
+            }
+            if let mPopRect = mentionPopupRectPt, !mPopRect.isEmpty {
+                containers.append(AXContainerDescriptor(
+                    id: "container:popover:mention-autocomplete",
+                    region: .popover,
+                    role: .popover,
+                    label: "Mention models",
+                    rectPt: mPopRect
                 ))
             }
             let combinedSlotRect = slotRectsPt.reduce(CGRect.null) { $0.union($1) }
@@ -1898,5 +1981,35 @@ public enum SceneBuilder {
 
         ctx.activeLayer = prevLayer
         return (drawerRectPt: drawerRect, maxScrollY: maxScrollY)
+    }
+
+    /// True for any approval/permission/question/plan-decision hit action regardless of whether it was emitted
+    /// by a floating `.approval` card or an inline `.slot` approval card (`ApprovalCardView.renderInline`).
+    public static func isApprovalOrQuestionAction(_ action: HitAction) -> Bool {
+        switch action {
+        case .approveRequest, .denyRequest, .selectQuestionOption, .submitQuestionAnswers:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// P0 #1: Strips any approval/question hit region (both `.approval` AND inline `.slot` cards) and any
+    /// occluded `.approval`/`.slot` AX static text intersecting the foreground mention popup or whisper strip.
+    public static func stripOccludedApprovalControls(ctx: RenderContext, occludingRects: [CGRect]) {
+        guard !occludingRects.isEmpty else { return }
+        ctx.hitRegions.removeAll { region in
+            guard region.region == .approval || isApprovalOrQuestionAction(region.action) else { return false }
+            let rect = region.effectiveClickableRectPt
+            return occludingMentionRectsIntersect(occludingRects, rect: rect)
+        }
+        ctx.axStaticTexts.removeAll { st in
+            guard st.region == .approval || st.region == .slot else { return false }
+            return occludingMentionRectsIntersect(occludingRects, rect: st.rectPt)
+        }
+    }
+
+    private static func occludingMentionRectsIntersect(_ rects: [CGRect], rect: CGRect) -> Bool {
+        rects.contains(where: { $0.intersects(rect) })
     }
 }
