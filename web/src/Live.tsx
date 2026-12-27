@@ -959,7 +959,6 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
     const d = failedMentionDraft();
     return d && composerText().trim() !== d.text.trim() ? d : undefined;
   });
-  const mentionClientIdFor = requestIds();
   const ready = () => hasText() || input.files().length > 0;
   let draftSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const flushDraftSave = () => {
@@ -1160,26 +1159,21 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
     if (mentionParsed && !input.files().length) {
       if (hostActionBusy()) return;
       const rawPrompt = field.value;
-      const parentBackend = props.session.backend ?? 'claude';
-      // Only inherit parent profile when ALL resolved targets use the same backend as the parent.
-      const inheritProfile =
-        props.session.profile && mentionParsed.targets.every((target) => target.backend === parentBackend)
-          ? props.session.profile
-          : undefined;
+      // P1-6: Host resolves per-target profile inheritance (same-backend inherits parent profile,
+      // cross-backend uses target backend's default profile), so mixed mentions like `@Codex @Opus`
+      // on a `work`-profile Claude parent give `@Opus` `work` and `@Codex` default!
+      // P1-7: Reuse `clientId` ONLY when retrying a failed submission; every intentional new submit gets a fresh UUID.
       const pendingFailed = failedMentionDraft();
       const clientId =
         pendingFailed && pendingFailed.text === rawPrompt
           ? pendingFailed.clientId
-          : mentionClientIdFor({ text: rawPrompt.trim(), profile: inheritProfile ?? '' });
+          : crypto.randomUUID();
       clearFieldAndDraft();
       setFailedMentionDraft(undefined);
       setHostActionBusy(true);
       setHostActionError(undefined);
       void mentionsFor(sessionId)
-        .submit(rawPrompt, {
-          clientId,
-          ...(inheritProfile ? { profile: inheritProfile } : {}),
-        })
+        .submit(rawPrompt, { clientId })
         .catch((err) => {
           setHostActionError((err as Error).message || 'Could not send inline mention');
           if (field && !field.value.trim()) {

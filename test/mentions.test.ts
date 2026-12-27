@@ -17,12 +17,12 @@ import {
   resolveMentionModel,
   type MentionSourceContext,
 } from '../server/mentions.ts';
-import { mergeMentionMonotonic } from '../web/src/state/mentions.ts';
+import { mergeMentionMonotonic, SessionMentionsStore } from '../web/src/state/mentions.ts';
 
 interface FakeSession {
   meta: DrivenMeta;
   live: LiveState;
-  lastTurn: { at?: number; reply?: string; oskarAt?: number };
+  lastTurn: { at?: number; reply?: string; oskarAt?: number; interrupted?: boolean };
   sent: Array<{ text: string; clientId?: string; opts?: SendOptions }>;
   lostCids: Set<string>;
   interrupted: number;
@@ -30,6 +30,7 @@ interface FakeSession {
   stopped: number;
   sendFailWith?: Error;
   onBeforeSend?: () => Promise<void> | void;
+  onAfterSend?: () => Promise<void> | void;
 }
 
 function createFakeDriver() {
@@ -130,6 +131,7 @@ function createFakeDriver() {
         phase: 'working',
       });
       s.meta.clientId = req.clientId;
+      req.onRegistered?.(id);
       if (req.prompt) {
         s.sent.push({ text: req.prompt, clientId: req.clientId });
       }
@@ -157,6 +159,11 @@ function createFakeDriver() {
       }
       s.live.phase = 'working';
       s.sent.push({ text, clientId, opts });
+      if (s.onAfterSend) {
+        const afterHook = s.onAfterSend;
+        s.onAfterSend = undefined;
+        await afterHook();
+      }
     }),
     interrupt: vi.fn(async (id: string) => {
       const s = sessions.get(id);
@@ -1322,5 +1329,316 @@ describe('Blind Audit Hardening Regressions (P1 #1-#9 & P2 #11-#20)', () => {
     fake.sessions.delete('parent-1');
     await expect(coordinator.dismissMention('parent-1', mCodex!.id)).rejects.toMatchObject({ status: 404 });
     await expect(coordinator.forwardMention('parent-1', mCodex!.id)).rejects.toMatchObject({ status: 404 });
+  });
+});
+
+describe('Pass-2 Blind Audit Regressions (All 7 P1s & P2-2..P2-6)', () => {
+  it('P1-1: mid-turn reply mutation WITHOUT lastTurnAt advancing NEVER marks mention completed', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_500_000_000;
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Turn 1 done' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Turn 1 done' });
+
+    // Turn 2 starts: reducer mutates `reply` mid-turn WITHOUT advancing `lastTurnAt` (`at` stays equal to baseline!),
+    // then child exits abnormally before turn 2 finishes.
+    const { mentions: [m2] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 2 partial' });
+    child.lastTurn = { at: clock, reply: 'Mid-turn partial text before crash' };
+    child.live.phase = 'exited';
+    coordinator.onChildSessionUpdate(m1!.childSessionId);
+
+    const settled = coordinator.listMentions('parent-1').find((x) => x.id === m2!.id)!;
+    expect(settled.status).toBe('failed');
+  });
+
+  it('P1-2: fast synchronous interruption during dispatch and lastTurnInterrupted ALWAYS settle as failed', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_510_000_000;
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Turn 1 ok' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Turn 1 ok' });
+
+    // Simulate synchronous `turn-interrupted` firing DURING `driver.send()` before DB row insert!
+    child.onAfterSend = () => {
+      coordinator.onChildTurnInterrupted(m1!.childSessionId);
+      child.live.phase = 'idle';
+    };
+    const { mentions: [m2] } = await coordinator.createMentions('parent-1', { text: '@Codex fast interrupt' });
+    expect(m2!.status).toBe('failed');
+
+    // Simulate `lastTurn().interrupted === true` (even when live `isTurnInterrupted` was cleared on result)!
+    clock += 500;
+    const { mentions: [m3] } = await coordinator.createMentions('parent-1', { text: '@Codex lastTurnInterrupted' });
+    clock += 200;
+    child.isTurnInterruptedFlag = false;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Truncated interrupted output', interrupted: true };
+    coordinator.onChildSessionUpdate(m1!.childSessionId);
+    expect(coordinator.listMentions('parent-1').find((x) => x.id === m3!.id)?.status).toBe('failed');
+  });
+
+  it('P1-3: retrying uncertain delivery reconciles against original child and original baseline', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_520_000_000;
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Turn 1 answer' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Turn 1 answer' });
+
+    // Turn 2 fails with uncertain delivery (`beforeWrite: false`), AND the runner actually processed & finished it!
+    child.sendFailWith = new DriveError(502, 'Disconnect after write', { beforeWrite: false });
+    await expect(
+      coordinator.createMentions('parent-1', { text: '@Codex turn 2 uncertain', clientId: 'uncertain-cid-1' }),
+    ).rejects.toMatchObject({ status: 502 });
+
+    // Original turn 2 completes on child BEFORE the client retries with the same `clientId`.
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Original turn 2 reply' };
+
+    // Retrying with same `clientId` reconciles against original baseline and IMMEDIATELY settles with turn 2's reply!
+    const retry = await coordinator.createMentions('parent-1', {
+      text: '@Codex turn 2 uncertain',
+      clientId: 'uncertain-cid-1',
+    });
+    expect(retry.mentions).toHaveLength(1);
+    expect(retry.mentions[0]!.childSessionId).toBe(m1!.childSessionId);
+    expect(retry.mentions[0]!.status).toBe('completed');
+    expect(retry.mentions[0]!.replyText).toBe('Original turn 2 reply');
+    expect(fake.startedCalls).toHaveLength(1); // Never spawned a duplicate child!
+  });
+
+  it('P1-4: startedBy(deliveryCid) with undelivered prompt re-dispatches prompt cleanly', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+    });
+    openCoords.push(coordinator);
+
+    // Pre-create an idle child session registered under the exact deliveryCid, but with NO prompt sent (`delivery === 'unknown'`).
+    const deliveryCid = 'mnt:parent-1:recover-cid-1:codex';
+    const orphanChild = fake.addSession('orphan-child', {
+      backend: 'codex',
+      reviewOf: 'parent-1',
+      phase: 'idle',
+    });
+    orphanChild.meta.clientId = deliveryCid;
+
+    const res = await coordinator.createMentions('parent-1', {
+      text: '@Codex recover undelivered prompt',
+      clientId: 'recover-cid-1',
+    });
+    expect(res.mentions[0]!.childSessionId).toBe('orphan-child');
+    expect(orphanChild.sent).toHaveLength(1);
+    expect(orphanChild.sent[0]!.text).toContain('recover undelivered prompt');
+  });
+
+  it('P1-5: redacts YAML-indented multiline private key blocks across diff hunks', () => {
+    const redacted = redactDiffLines(
+      [
+        ' tls:',
+        '+  key: |',
+        '+    -----BEGIN RSA PRIVATE KEY-----',
+        '+    MIIEowIBAAKCAQEAindentedline1',
+        '+    MIIEowIBAAKCAQEAindentedline2',
+        '+    -----END RSA PRIVATE KEY-----',
+        '+  cert: public.crt',
+      ],
+      'BOUNDARY',
+    ).join('\n');
+    expect(redacted).not.toContain('MIIEowIBAAKCAQEAindentedline1');
+    expect(redacted).not.toContain('MIIEowIBAAKCAQEAindentedline2');
+    expect(redacted).toContain('+[redacted private key]');
+    expect(redacted).toContain('+  cert: public.crt');
+  });
+
+  it('P1-6: mixed-backend @Codex @Opus on work-profile Claude parent inherits work for @Opus and default for @Codex even when req.profile is omitted', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-work', { backend: 'claude', profile: 'work', phase: 'idle' });
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }, { value: 'opus', label: 'Opus' }],
+    });
+    openCoords.push(coordinator);
+
+    const res = await coordinator.createMentions('parent-work', {
+      text: '@Codex @Opus check mixed profile inheritance',
+    });
+    const codexMention = res.mentions.find((m) => m.handle === '@Codex')!;
+    const opusMention = res.mentions.find((m) => m.handle === '@Opus')!;
+    expect(codexMention.profile).toBeUndefined();
+    expect(opusMention.profile).toBe('work');
+  });
+
+  it('P2-2, P2-3, P2-4: assertBeforeWrite catches sticky child drift, concurrent parent delete leaves no orphan, and lost forward delivery does not stamp forwardedAt', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    const parent = fake.addSession('parent-1', { backend: 'claude', cwd: '/tmp/repo-a', phase: 'idle' });
+    let clock = 1_700_530_000_000;
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Answer 1' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Answer 1' });
+
+    // P2-2: Sticky child's model mutates right before socket write -> assertBeforeWrite triggers fresh spawn!
+    child.onBeforeSend = () => {
+      child.meta.settings = { permissionMode: 'plan', model: 'some-other-model' };
+    };
+    const { mentions: [m2] } = await coordinator.createMentions('parent-1', { text: '@Codex drift before write' });
+    expect(m2!.childSessionId).not.toBe(m1!.childSessionId);
+
+    // P2-4: forwardMention whose delivery immediately reports `lost` MUST throw 409 and NOT stamp `forwardedAt`!
+    parent.onAfterSend = () => {
+      const lastCid = parent.sent[parent.sent.length - 1]?.clientId;
+      if (lastCid) parent.lostCids.add(lastCid);
+    };
+    await expect(coordinator.forwardMention('parent-1', m1!.id)).rejects.toMatchObject({
+      status: 409,
+      code: 'forward_lost',
+    });
+    expect(coordinator.listMentions('parent-1').find((x) => x.id === m1!.id)?.forwardedAt).toBeUndefined();
+
+    // P2-3: Parent deleted concurrently during child start leaves ZERO orphan row!
+    const parent2 = fake.addSession('parent-del', { backend: 'claude', phase: 'idle' });
+    fake.setStartHook(() => {
+      fake.sessions.delete(parent2.meta.id);
+    });
+    await expect(
+      coordinator.createMentions('parent-del', { text: '@Codex deleted parent race' }),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(coordinator.listMentions('parent-del', { includeDismissed: true })).toEqual([]);
+  });
+
+  it('P2-5 & P2-6: SessionMentionsStore guards GET vs mutation generations and rolls back tombstone on failed dismiss', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      const m1 = {
+        id: 'mnt_1111111111111111',
+        parentSessionId: 'p1',
+        childSessionId: 'c1',
+        handle: '@Codex',
+        backend: 'codex' as const,
+        prompt: 'q1',
+        rawInput: '@Codex q1',
+        status: 'completed' as const,
+        replyText: 'r1',
+        createdAt: 100,
+        updatedAt: 200,
+      };
+      const m2 = {
+        ...m1,
+        id: 'mnt_2222222222222222',
+        prompt: 'q2',
+        rawInput: '@Codex q2',
+        createdAt: 300,
+        updatedAt: 300,
+      };
+
+      let resolveSlowGet!: (val: Response) => void;
+      const slowGetPromise = new Promise<Response>((r) => {
+        resolveSlowGet = r;
+      });
+      let fetchMode: 'slow-get' | 'fail-dismiss' | 'get-both' = 'slow-get';
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === 'POST' && url.endsWith('/mentions')) {
+          return new Response(JSON.stringify({ mentions: [m2] }), { status: 201 });
+        }
+        if (init?.method === 'POST' && url.endsWith('/dismiss')) {
+          if (fetchMode === 'fail-dismiss') {
+            return new Response(JSON.stringify({ error: 'Server busy' }), { status: 500 });
+          }
+          return new Response(JSON.stringify({ mention: { ...m1, status: 'dismissed', dismissedAt: 400 } }), {
+            status: 200,
+          });
+        }
+        if (fetchMode === 'slow-get') {
+          return slowGetPromise;
+        }
+        return new Response(JSON.stringify({ mentions: [m1, m2] }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const store = new SessionMentionsStore('p1');
+      // Start an older GET that will return only [m1].
+      const getPromise = store.refresh();
+      // While GET is in flight, submit m2!
+      await store.submit('@Codex q2', { clientId: 'c-2' });
+      expect(store.store.get().mentions.map((x) => x.id)).toEqual([m2.id]);
+
+      // Now older GET finishes with only [m1] -> P2-5: MUST NOT drop newly submitted m2!
+      resolveSlowGet(new Response(JSON.stringify({ mentions: [m1] }), { status: 200 }));
+      await getPromise;
+      expect(store.store.get().mentions.map((x) => x.id)).toEqual([m1.id, m2.id]);
+
+      // P2-6: Failed dismiss MUST roll back its local tombstone so refresh still shows m1!
+      fetchMode = 'fail-dismiss';
+      await expect(store.dismiss(m1.id)).rejects.toThrow();
+      fetchMode = 'get-both';
+      await store.refresh();
+      expect(store.store.get().mentions.map((x) => x.id)).toEqual([m1.id, m2.id]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

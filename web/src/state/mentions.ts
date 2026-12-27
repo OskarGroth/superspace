@@ -1,7 +1,7 @@
 // Plain TypeScript state store for host-owned inline cross-model @mentions per parent session.
 // Subscribes to global SSE `mentions_updated` events and reconnect snapshots without coupling to Solid.
-// Uses monotonic state merging & dismissal tombstones so delayed POST/GET responses can never regress
-// a completed, failed, forwarded, or dismissed mention card.
+// Uses monotonic state merging, fetch-vs-mutation generation tracking, and rollback-safe dismissal
+// tombstones so delayed POST/GET responses can never regress, drop, or resurrect mention cards.
 
 import type { InlineMentionRecord, InlineMentionStatus } from '../../../shared/types.ts';
 import {
@@ -20,6 +20,7 @@ export interface SessionMentionsState {
 }
 
 const MAX_CACHED_SESSIONS = 32;
+const MAX_TOMBSTONES = 256;
 
 function statusRank(status: InlineMentionStatus): number {
   if (status === 'dismissed') return 2;
@@ -60,12 +61,24 @@ export class SessionMentionsStore {
   private refs = 0;
   private unsubUpdates?: () => void;
   private fetchGen = 0;
+  /** Monotonic counter incremented on every local mutation (`submit`, `forward`, `dismiss`). */
+  private mutationGen = 0;
+  /** Tracks which `mutationGen` last locally wrote each mention id (so an older GET never drops a newer local create). */
+  private localWriteGen = new Map<string, number>();
   private controller?: AbortController;
-  /** Local tombstones preventing an overlapping GET/POST from resurrecting a dismissed card. */
+  /** Local & remote dismissal tombstones preventing delayed POST/GET responses from resurrecting dismissed cards. */
   private dismissedIds = new Set<string>();
 
   constructor(sessionId: string) {
     this.sessionId = sessionId;
+  }
+
+  private rememberDismissed(id: string): void {
+    this.dismissedIds.add(id);
+    if (this.dismissedIds.size > MAX_TOMBSTONES) {
+      const oldest = this.dismissedIds.values().next().value;
+      if (oldest) this.dismissedIds.delete(oldest);
+    }
   }
 
   /** Opens live sync for this session; returns a cleanup callback for `onSettled` / `createEffect`. */
@@ -96,6 +109,7 @@ export class SessionMentionsStore {
 
   async refresh(): Promise<void> {
     const gen = ++this.fetchGen;
+    const startMutGen = this.mutationGen;
     this.controller?.abort();
     const ctrl = new AbortController();
     this.controller = ctrl;
@@ -105,14 +119,29 @@ export class SessionMentionsStore {
         signal: ctrl.signal,
       });
       if (gen !== this.fetchGen) return;
+      const incomingIds = new Set(mentions.map((m) => m.id));
       this.store.update((cur) => {
         const prevById = new Map(cur.mentions.map((m) => [m.id, m]));
-        const next: InlineMentionRecord[] = [];
+        const nextById = new Map<string, InlineMentionRecord>();
+
         for (const rec of mentions) {
           if (rec.status === 'dismissed' || this.dismissedIds.has(rec.id)) continue;
-          next.push(mergeMentionMonotonic(prevById.get(rec.id), rec));
+          nextById.set(rec.id, mergeMentionMonotonic(prevById.get(rec.id), rec));
         }
-        return { mentions: sortMentions(next), loaded: true };
+
+        // P2-5: Preserve any mentions written by a local mutation AFTER this GET started,
+        // and tombstone previously-visible mentions omitted by an authoritative clean GET (remote dismissal).
+        for (const [id, prev] of prevById) {
+          if (incomingIds.has(id) || this.dismissedIds.has(id)) continue;
+          const wroteAt = this.localWriteGen.get(id) ?? 0;
+          if (wroteAt > startMutGen) {
+            nextById.set(id, prev);
+          } else {
+            this.rememberDismissed(id);
+          }
+        }
+
+        return { mentions: sortMentions([...nextById.values()]), loaded: true };
       });
     } catch (err) {
       if (gen !== this.fetchGen) return;
@@ -125,16 +154,17 @@ export class SessionMentionsStore {
     }
   }
 
-  private upsert(records: InlineMentionRecord[]): void {
+  private upsert(records: InlineMentionRecord[], mutGen: number): void {
     if (!records.length) return;
     this.store.update((cur) => {
       const byId = new Map(cur.mentions.map((m) => [m.id, m]));
       for (const rec of records) {
         if (rec.status === 'dismissed' || this.dismissedIds.has(rec.id)) {
-          this.dismissedIds.add(rec.id);
+          this.rememberDismissed(rec.id);
           byId.delete(rec.id);
           continue;
         }
+        this.localWriteGen.set(rec.id, mutGen);
         byId.set(rec.id, mergeMentionMonotonic(byId.get(rec.id), rec));
       }
       return { mentions: sortMentions([...byId.values()]), loaded: true };
@@ -152,7 +182,8 @@ export class SessionMentionsStore {
       ...(opts?.profile ? { profile: opts.profile } : {}),
       ...(opts?.fresh ? { fresh: true } : {}),
     });
-    this.upsert(res.mentions);
+    const mutGen = ++this.mutationGen;
+    this.upsert(res.mentions, mutGen);
     return res.mentions;
   }
 
@@ -161,15 +192,26 @@ export class SessionMentionsStore {
     opts?: { allowResume?: boolean; clientId?: string },
   ): Promise<{ mention: InlineMentionRecord; delivered: boolean }> {
     const res = await postForwardMentionApi(this.sessionId, mentionId, opts);
-    this.upsert([res.mention]);
+    const mutGen = ++this.mutationGen;
+    this.upsert([res.mention], mutGen);
     return res;
   }
 
   async dismiss(mentionId: string): Promise<InlineMentionRecord> {
-    this.dismissedIds.add(mentionId);
-    const res = await postDismissMentionApi(this.sessionId, mentionId);
-    this.upsert([res.mention]);
-    return res.mention;
+    const hadTombstone = this.dismissedIds.has(mentionId);
+    this.rememberDismissed(mentionId);
+    try {
+      const res = await postDismissMentionApi(this.sessionId, mentionId);
+      const mutGen = ++this.mutationGen;
+      this.upsert([res.mention], mutGen);
+      return res.mention;
+    } catch (err) {
+      // P2-6: Roll back optimistic tombstone if server rejected dismissal so card isn't permanently hidden!
+      if (!hadTombstone) {
+        this.dismissedIds.delete(mentionId);
+      }
+      throw err;
+    }
   }
 }
 

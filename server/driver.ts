@@ -1417,9 +1417,14 @@ export class Driver extends EventEmitter {
   }
 
   /** When the session's latest turn ended (ms) and what it said then, and when Oskar last wrote to or answered it. */
-  lastTurn(id: string): { at?: number; reply?: string; oskarAt?: number } {
+  lastTurn(id: string): { at?: number; reply?: string; oskarAt?: number; interrupted?: boolean } {
     const s = this.sessions.get(id)?.state;
-    return { at: s?.lastTurnAt, reply: s?.reply, oskarAt: s?.oskarAt };
+    return {
+      at: s?.lastTurnAt,
+      reply: s?.reply,
+      oskarAt: s?.oskarAt,
+      ...(s?.lastTurnInterrupted ? { interrupted: true } : {}),
+    };
   }
 
   /** Whether a message sent with this client id has been read: echoed back, kept as not read, or still waiting. */
