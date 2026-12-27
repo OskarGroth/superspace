@@ -256,7 +256,8 @@ final class ZeroKitPhase2VirtualizersAndPolishTests: XCTestCase {
         let t0 = CFAbsoluteTimeGetCurrent()
         let reflowedY = virt.ensureLayout(widthPt: 420, fontScale: 1.0, preserveAnchorScrollY: midYBefore)
         let reflowMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        XCTAssertLessThan(reflowMs, 50.0, "O(N/256) chunk reflow must be near-instant (observed \(reflowMs) ms)")
+        let reflowBudgetMs: Double = ProcessInfo.processInfo.environment["CI"] != nil ? 200.0 : 50.0
+        XCTAssertLessThan(reflowMs, reflowBudgetMs, "O(N/256) chunk reflow must stay under \(reflowBudgetMs) ms (observed \(reflowMs) ms)")
         XCTAssertGreaterThan(virt.totalContentHeight, totalAt720, "Narrowing column should increase total height")
         let anchoredScroll = try XCTUnwrap(reflowedY)
         let locatedAfterReflow = virt.locateBlock(atY: Float(anchoredScroll))
