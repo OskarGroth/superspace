@@ -25,6 +25,7 @@ interface FakeSession {
   lastTurn: { at?: number; reply?: string; oskarAt?: number; interrupted?: boolean };
   sent: Array<{ text: string; clientId?: string; opts?: SendOptions }>;
   lostCids: Set<string>;
+  unreadCids: Set<string>;
   interrupted: number;
   isTurnInterruptedFlag: boolean;
   stopped: number;
@@ -83,6 +84,7 @@ function createFakeDriver() {
       lastTurn: {},
       sent: [],
       lostCids: new Set(),
+      unreadCids: new Set(),
       interrupted: 0,
       isTurnInterruptedFlag: false,
       stopped: 0,
@@ -110,6 +112,7 @@ function createFakeDriver() {
       const s = sessions.get(id);
       if (!s) return 'unknown' as const;
       if (s.lostCids.has(clientId)) return 'lost' as const;
+      if (s.unreadCids.has(clientId)) return 'unread' as const;
       return s.sent.some((m) => m.clientId === clientId) ? ('read' as const) : ('unknown' as const);
     },
     start: vi.fn(async (req: StartRequest) => {
@@ -2070,6 +2073,25 @@ describe('Pass-4 Final Surgical Regressions (P1-2 onWritten, P1-3 transcript mat
     expect(recovered.mentions[0]!.status).toBe('failed');
     expect(recovered.mentions[0]!.replyText).toBeUndefined();
     expect(recovered.mentions[0]!.error).toBe('Could not verify reply attribution after uncertain delivery');
+
+    // Same guard for `'unread'` delivery when child is ALREADY idle with an unrelated `lastTurn`!
+    child.sendFailWith = new DriveError(502, 'Disconnect after write', { beforeWrite: false });
+    await expect(
+      coordinator.createMentions('parent-1', { text: '@Codex inspect unread race', clientId: 'p13-unread-idle-cid' }),
+    ).rejects.toMatchObject({ status: 502 });
+
+    child.unreadCids.add('mnt:parent-1:p13-unread-idle-cid:codex');
+    clock += 1_000;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'UNVERIFIED UNRELATED REPLY ON UNREAD' };
+
+    const recoveredUnread = await coordinator.createMentions('parent-1', {
+      text: '@Codex inspect unread race',
+      clientId: 'p13-unread-idle-cid',
+    });
+    expect(recoveredUnread.mentions[0]!.status).toBe('failed');
+    expect(recoveredUnread.mentions[0]!.replyText).toBeUndefined();
+    expect(recoveredUnread.mentions[0]!.error).toBe('Could not verify reply attribution after uncertain delivery');
   });
 
   it('P1-4: startedBy(deliveryCid) with unknown delivery AND a pre-existing unrelated turn ALWAYS re-dispatches with :r1 and does not steal the unrelated reply', async () => {

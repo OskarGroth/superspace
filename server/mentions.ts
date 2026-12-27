@@ -1349,37 +1349,35 @@ export class MentionCoordinator {
             baselineError = origBaselineError;
             effectiveCursorSnap = origCursor;
 
-            // If delivery is `'read'`, require verified child-transcript attribution (matching our
+            // For BOTH `'read'` and `'unread'`, require verified child-transcript attribution (matching our
             // `uncertainBoundary`) before settling as `completed` whenever the child is already idle/exited;
             // never fall through to `onChildSessionUpdate()` (which could adopt an unrelated later `lastTurn`)!
-            if (dState === 'read') {
-              const origLive = this.driver.live(origChildId);
-              const isChildActive = origLive?.phase === 'working' || origLive?.phase === 'starting';
-              const childCtx = await this.loadSource(origChildId).catch(() => undefined);
-              const childEntries = childCtx?.entries ?? [];
-              const matched = origBoundary
-                ? extractMatchedMentionReply(childEntries, origBoundary)
-                : { matched: false, hasLaterUserTurn: false };
+            const origLive = this.driver.live(origChildId);
+            const isChildActive = origLive?.phase === 'working' || origLive?.phase === 'starting';
+            const childCtx = await this.loadSource(origChildId).catch(() => undefined);
+            const childEntries = childCtx?.entries ?? [];
+            const matched = origBoundary
+              ? extractMatchedMentionReply(childEntries, origBoundary)
+              : { matched: false, hasLaterUserTurn: false };
 
-              if (matched.matched) {
-                if (matched.hasLaterUserTurn) {
-                  // A later user turn already ran on the child! Use ONLY our matched turn's reply (never `lastTurn`).
-                  recoveredOutcome = matched.reply
-                    ? { status: 'completed', reply: matched.reply }
-                    : { status: 'failed', error: 'Mention turn did not produce a reply before a later turn ran' };
-                } else if (!isChildActive) {
-                  recoveredOutcome = matched.reply
-                    ? { status: 'completed', reply: matched.reply }
-                    : { status: 'failed', error: 'Could not verify reply attribution after uncertain delivery' };
-                }
+            if (matched.matched) {
+              if (matched.hasLaterUserTurn) {
+                // A later user turn already ran on the child! Use ONLY our matched turn's reply (never `lastTurn`).
+                recoveredOutcome = matched.reply
+                  ? { status: 'completed', reply: matched.reply }
+                  : { status: 'failed', error: 'Mention turn did not produce a reply before a later turn ran' };
               } else if (!isChildActive) {
-                // Child is already idle/exited and transcript is unavailable, empty, or missing our boundary:
-                // refuse to adopt an unverified `lastTurn` via `onChildSessionUpdate()`.
-                recoveredOutcome = {
-                  status: 'failed',
-                  error: 'Could not verify reply attribution after uncertain delivery',
-                };
+                recoveredOutcome = matched.reply
+                  ? { status: 'completed', reply: matched.reply }
+                  : { status: 'failed', error: 'Could not verify reply attribution after uncertain delivery' };
               }
+            } else if (!isChildActive) {
+              // Child is already idle/exited and transcript is unavailable, empty, or missing our boundary:
+              // refuse to adopt an unverified `lastTurn` via `onChildSessionUpdate()`.
+              recoveredOutcome = {
+                status: 'failed',
+                error: 'Could not verify reply attribution after uncertain delivery',
+              };
             }
           } else {
             // Delivery was `'lost'` or `'unknown'` (never confirmed): NEVER bind an unrelated subsequent turn!
