@@ -17,8 +17,8 @@ jobs:
     name: Host, Web & Site
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -52,12 +52,20 @@ jobs:
           test/briefs.test.ts
           test/clientDevices.test.ts
           test/orchestration.test.ts
+          test/routines.test.ts
 
   macos:
     name: Native macOS (Swift + Metal)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - name: Cache SwiftPM repositories
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('apps/macos/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-
       - name: Enforce zero AppKit/SwiftUI imports in SuperspaceCore
         run: |
           if grep -rn "import AppKit\|import SwiftUI" apps/macos/Sources/SuperspaceCore/; then

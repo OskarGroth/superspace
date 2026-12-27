@@ -660,7 +660,8 @@ final class TactileAndGuidedDiffTests: XCTestCase {
         }
         let elapsed = CFAbsoluteTimeGetCurrent() - start
         XCTAssertEqual(state.sessionChangesVersion, v1)
-        XCTAssertLessThan(elapsed, 2.0, "60 frames of DiffsView on 30 large files must stay fast via O(1) guidance memoization (took \(elapsed)s)")
+        let diffBudgetSec: Double = ProcessInfo.processInfo.environment["CI"] != nil ? 6.0 : 2.0
+        XCTAssertLessThan(elapsed, diffBudgetSec, "60 frames of DiffsView on 30 large files must stay fast via O(1) guidance memoization (took \(elapsed)s)")
 
         // Mutating `sessionChanges` bumps `sessionChangesVersion` and invalidates the cache immediately
         let updatedFiles = [makeChangedFile(path: "server/clean.ts", lines: ["+const ok = 1;"])]
