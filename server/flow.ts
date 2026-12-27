@@ -816,11 +816,29 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   }
 
   // 3. Completed recent outcomes (non-archived idle sessions with committed TurnBrief or outcome within 12h).
+  // P2 #10: Exclude quiet-by-default suppressed routine sessions (when their latest Goal is suppressed and
+  // they have no other actionable state) so clean quiet runs never emit ready streams or review highlights!
+  const suppressedQuietSessionIds = new Set<string>();
+  if (inputs.suppressedGoalIds && inputs.suppressedGoalIds.size > 0) {
+    for (const s of activeSessions) {
+      const latestGoal = goalBySession.get(s.id);
+      if (!latestGoal || !inputs.suppressedGoalIds.has(latestGoal.id)) continue;
+      if ((runtimeNeedsYouBySession.get(s.id) ?? 0) > 0) continue;
+      if ((openDecisionIdsBySession.get(s.id)?.size ?? 0) > 0) continue;
+      const settledAt = latestGoal.completedAt ?? latestGoal.updatedAt;
+      // Only suppress if there was no fresh post-routine human/agent activity well after the quiet Goal settled.
+      if (s.lastActivity <= settledAt + 5_000) {
+        suppressedQuietSessionIds.add(s.id);
+      }
+    }
+  }
+
   const outcomes: FlowItem[] = [];
   const recentOutcomeSessions = new Set<string>();
   for (const s of activeSessions) {
     if (s.status !== 'idle' && s.status !== 'not-running') continue;
     if ((runtimeNeedsYouBySession.get(s.id) ?? 0) > 0) continue;
+    if (suppressedQuietSessionIds.has(s.id)) continue;
 
     const brief = latestBriefBySession.get(s.id);
     const briefTs = brief ? (brief.turnAt ?? brief.createdAt) : undefined;

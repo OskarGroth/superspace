@@ -6,7 +6,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { execFileSync, spawn } from 'node:child_process';
-import { createReadStream, existsSync, realpathSync, statSync, watch } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, realpathSync, statSync, watch } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { chmod, mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { extname, isAbsolute, join, normalize, dirname } from 'node:path';
@@ -2094,17 +2094,11 @@ const goals = new GoalEngine({
   },
   onChange: (sessionId) => scheduleGoalBroadcast(sessionId),
   onGoalTransition: (goal) => {
-    if (routines.hasRunForGoal(goal.id)) {
-      void routines
-        .handleGoalTransition(goal)
-        .then((settled) => {
-          // Quiet-by-default: NEVER push-notify clean quiet or cancelled routine runs.
-          if (settled && settled.status !== 'completed_quiet' && settled.status !== 'cancelled') {
-            return goalPush.notify(goal);
-          }
-          return undefined;
-        })
-        .catch(() => {});
+    // P2 #11: Recognize routine-owned Goals even before `routine_runs.goal_id` is persisted so an
+    // early-completing quiet Goal never fires `goalPush.notify` prematurely (push notifications for
+    // routine runs are emitted strictly from `routines.onRunSettled` after quiet/surfaced classification).
+    if (routines.hasRunForGoal(goal.id) || goal.createdBy.startsWith('routine:')) {
+      void routines.handleGoalTransition(goal).catch(() => {});
       return;
     }
     void goalPush.notify(goal).catch(() => {});
@@ -2115,30 +2109,37 @@ const goals = new GoalEngine({
 const routines = new RoutineScheduler({
   db,
   isAllowedCwd: async (realCwd, ctx) => {
+    const home = realpathSync(homedir());
+    const insideHome = realCwd === home || realCwd.startsWith(`${home}/`);
     const folders = await knownFolders().catch(() => []);
-    const matchesKnown = folders.some((f) => {
+    // P1 #2: NEVER authorize a replaced symlink folder via `realpathSync(f)`! Only match genuine
+    // non-symlink workspace roots (skipping any folder entry that is itself a symlink).
+    const matchesKnownNonSymlink = folders.some((f) => {
       try {
+        if (lstatSync(f).isSymbolicLink()) return false;
         const rf = realpathSync(f);
         return realCwd === rf || realCwd.startsWith(`${rf}/`);
       } catch {
-        return realCwd === f;
+        return false;
       }
     });
-    if (matchesKnown) return true;
+    if (matchesKnownNonSymlink) return true;
     if (ctx.callerSessionId) {
       const callerCwd = driver.meta(ctx.callerSessionId)?.cwd;
       if (callerCwd && existsSync(callerCwd)) {
         try {
+          if (lstatSync(callerCwd).isSymbolicLink()) return false;
           const callerRoot = resolveProjectKey(callerCwd);
-          if (callerRoot && (realCwd === callerRoot || realCwd.startsWith(`${callerRoot}/`))) return true;
+          if (callerRoot && !lstatSync(callerRoot).isSymbolicLink() && (realCwd === callerRoot || realCwd.startsWith(`${callerRoot}/`))) {
+            return true;
+          }
         } catch {
           // Ignore resolution failure.
         }
       }
       return false;
     }
-    const home = realpathSync(homedir());
-    return realCwd === home || realCwd.startsWith(`${home}/`);
+    return insideHome;
   },
   quotaProvider: (backend, profile) => quotaTracker.get(backend, profile),
   isSessionBusy: (sessionId) => {
@@ -2160,7 +2161,7 @@ const routines = new RoutineScheduler({
     return Boolean(live && live.phase !== 'exited');
   },
   hasSession: (sessionId) => driver.has(sessionId),
-  stopRun: async ({ routine, run }) => {
+  stopRun: async ({ routine, run, reason }) => {
     const actor = `routine:${routine.id}`;
     if (run.goalId) {
       const g = goals.getGoal(run.goalId);
@@ -2169,13 +2170,16 @@ const routines = new RoutineScheduler({
       }
     }
     if (run.sessionId && driver.has(run.sessionId)) {
-      await driver.interrupt(run.sessionId, actor).catch(() => {});
+      const live = liveOf(run.sessionId);
+      if (live && live.phase !== 'exited') {
+        await driver.interrupt(run.sessionId, actor).catch(() => {});
+      }
     }
     if (run.workId) {
       try {
         missions.work.updateWorkItem(run.workId, {
           status: 'blocked',
-          blockedNote: `Routine exceeded wall-clock budget (${Math.round(routine.maxWallMs / 60_000)}m).`,
+          blockedNote: reason || `Routine exceeded wall-clock budget (${Math.round(routine.maxWallMs / 60_000)}m).`,
           force: true,
           actor,
         });
@@ -2229,10 +2233,17 @@ const routines = new RoutineScheduler({
           const sameCwd = rmRealCwd === resolvedCwd;
           const sameBackend = (rm.backend ?? 'claude') === routine.backend;
           const sameProfile = (rm.profile ?? undefined) === (routine.profile ?? undefined);
-          const sameModel = (rm.settings?.model ?? undefined) === (routine.model ?? undefined);
+          // P1 #3: Verify live model (`live.model` & `live.settings.model`) AND queued/live permission mode (never reuse `super`).
+          const configuredModel = rmLive?.settings?.model ?? rm.settings?.model ?? undefined;
+          const liveModel = rmLive?.model ?? configuredModel;
+          const sameModel =
+            routine.model === undefined
+              ? configuredModel === undefined
+              : configuredModel === routine.model || liveModel === routine.model;
           const safePerm =
             rm.settings?.permissionMode !== 'super' &&
-            rmLive?.permissionMode !== 'super';
+            rmLive?.permissionMode !== 'super' &&
+            rmLive?.settings?.permissionMode !== 'super';
           canReuseRolling = sameCwd && sameBackend && sameProfile && sameModel && safePerm;
         } catch {
           canReuseRolling = false;
@@ -2345,6 +2356,10 @@ const routines = new RoutineScheduler({
     if (uncommitted.files.length > 0) {
       return { hasChanges: true, ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}) };
     }
+    // P1 #4: Any git warning/failure `note` alongside zero files fails conservatively (never auto-archive as clean).
+    if (uncommitted.note && uncommitted.note.trim()) {
+      throw new Error(uncommitted.note.trim());
+    }
 
     // P2 #18: Pass storedBaseBranch so switching the main checkout branch never skews ahead-commit detection.
     const branch = await branchDiffIn(targetCwd, {
@@ -2356,12 +2371,21 @@ const routines = new RoutineScheduler({
     if (branch.isWorktree && branch.ahead > 0) {
       return { hasChanges: true, ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}) };
     }
+    if (branch.note && branch.note.trim()) {
+      throw new Error(branch.note.trim());
+    }
     return { hasChanges: false, ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}) };
   },
   archiveWorkItem: (workId, actor) => {
     missions.work.archiveWorkItem(workId, { actor });
     scheduleMissionBroadcast();
     scheduleFlowBroadcast();
+  },
+  onRunSettled: (settled, goal) => {
+    // Quiet-by-default: ONLY push-notify routine runs that actually surfaced or need the human!
+    if (settled.status !== 'completed_quiet' && settled.status !== 'cancelled') {
+      void goalPush.notify(goal).catch(() => {});
+    }
   },
   onChange: () => {
     scheduleRoutinesBroadcast();

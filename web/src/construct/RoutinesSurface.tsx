@@ -74,6 +74,9 @@ function RoutineForm(props: RoutineFormProps) {
   const [skipWhenQuotaTight, setSkipWhenQuotaTight] = createSignal(true);
   const [checkCommand, setCheckCommand] = createSignal('');
   const [enabled, setEnabled] = createSignal(true);
+  // Snapshot `props.initial.revision` ONCE when opening edit mode so concurrent SSE refreshes
+  // never mask a real 409 conflict and silently clobber remote edits/pauses!
+  const [initialRevision, setInitialRevision] = createSignal<number | undefined>(undefined);
 
   const [parseState, setParseState] = createSignal<ParseRoutineScheduleResult | null>(null);
   const [parsing, setParsing] = createSignal(false);
@@ -97,6 +100,7 @@ function RoutineForm(props: RoutineFormProps) {
       setSkipWhenQuotaTight(init.skipWhenQuotaTight);
       setCheckCommand(init.checkCommand ?? '');
       setEnabled(init.enabled);
+      setInitialRevision(init.revision);
     } else {
       const firstFolder = props.folders[0]?.path ?? '';
       if (firstFolder) setCwd(firstFolder);
@@ -193,7 +197,7 @@ function RoutineForm(props: RoutineFormProps) {
           enabled: enabled(),
           skipWhenQuotaTight: skipWhenQuotaTight(),
           checkCommand: cleanCheck || null,
-          expectedRevision: props.initial.revision,
+          expectedRevision: initialRevision() ?? props.initial.revision,
         });
       } else {
         await createRoutine({

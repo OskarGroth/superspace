@@ -1227,7 +1227,7 @@ describe('PR #74 Blind Audit Regressions (P1 #1-#15 & P2 #16-#27)', () => {
       const escaped = await scheduler.runNow(symRoutine.id);
       expect(escaped.run.status).toBe('failed');
       expect(escaped.run.surfacedToNow).toBe(true);
-      expect(escaped.run.reason).toMatch(/allowed Superspace workspace root/i);
+      expect(escaped.run.reason).toMatch(/symlink|allowed Superspace workspace root/i);
     } finally {
       ws.cleanup();
       rmSync(outsideDir, { recursive: true, force: true });
@@ -1245,5 +1245,238 @@ describe('PR #74 Blind Audit Regressions (P1 #1-#15 & P2 #16-#27)', () => {
       ],
     );
     expect(merged?.map((r) => `${r.id}:${r.status}`)).toEqual(['r1:surfaced', 'r0:completed_quiet']);
+  });
+});
+
+describe('PR #74 Pass-2 Audit Regressions (P1 #1-#7 & P2 #8-#12)', () => {
+  it('P1 #5, #6 & P2 #11: explicit stopGoal transitions run to cancelled (never later wall-clock stopped), dead-runner recovery cleans orphaned Goal via stopRun, and onRunSettled gates quiet pushes', async () => {
+    const ws = tempWorkspace();
+    try {
+      let now = Date.UTC(2026, 4, 15, 10, 0, 0);
+      const goalStore = new Map<string, GoalRecord>();
+      const stoppedGoals: string[] = [];
+      const settledEvents: Array<{ status: string; goalId: string }> = [];
+      let alive = true;
+
+      const scheduler = new RoutineScheduler({
+        db: ws.db,
+        now: () => now,
+        getGoal: (id) => goalStore.get(id),
+        isSessionAlive: () => alive,
+        stopRun: ({ run }) => {
+          if (run.goalId) stoppedGoals.push(run.goalId);
+          // Simulate GoalEngine firing onGoalTransition('stopped') when stopGoal runs!
+          const g = run.goalId ? goalStore.get(run.goalId) : undefined;
+          if (g) {
+            const stopped = { ...g, status: 'stopped' as const };
+            goalStore.set(g.id, stopped);
+            void scheduler.handleGoalTransition(stopped);
+          }
+        },
+        launchRun: async ({ runId }) => {
+          const gid = `goal-${runId}`;
+          const sid = `sess-${runId}`;
+          goalStore.set(gid, makeGoal({ id: gid, sessionId: sid, status: 'active' }));
+          return { sessionId: sid, goalId: gid };
+        },
+        detectChanges: async () => false,
+        archiveWorkItem: () => {},
+        onRunSettled: (run, goal) => {
+          settledEvents.push({ status: run.status, goalId: goal.id });
+        },
+      });
+
+      const routine = await scheduler.createRoutine(
+        {
+          title: 'Stoppable routine',
+          prompt: 'Watch build',
+          cwd: ws.dir,
+          scheduleText: 'every 1 hour',
+          maxWallMs: MIN_ROUTINE_WALL_MS,
+          enabled: true,
+        },
+        'human',
+      );
+
+      // P1 #5: Explicit human stopGoal -> transitions run immediately to `'cancelled'`,
+      // so advancing past `maxWallMs` NEVER later calls `stopRun` on unrelated work in that session!
+      const run1 = await scheduler.runNow(routine.id);
+      expect(run1.run.status).toBe('running');
+      const g1 = { ...goalStore.get(run1.run.goalId!)!, status: 'stopped' as const, pauseReason: 'Stopped by user' };
+      goalStore.set(g1.id, g1);
+      await scheduler.handleGoalTransition(g1);
+      expect(scheduler.getRun(run1.run.id)?.status).toBe('cancelled');
+      expect(settledEvents).toEqual([{ status: 'cancelled', goalId: g1.id }]);
+
+      now += MIN_ROUTINE_WALL_MS + 60_000;
+      await scheduler.tick();
+      expect(stoppedGoals).toEqual([]); // Must NOT interrupt session after explicit stop!
+
+      // P1 #6: Startup dead-runner recovery marks run `'failed'` AND invokes `stopRun` to clear orphaned active Goal
+      // without letting stopGoal's transition downgrade `'failed'` to `'cancelled'`.
+      const run2 = await scheduler.runNow(routine.id);
+      expect(run2.run.status).toBe('running');
+      alive = false;
+      const recovered = await scheduler.recoverStaleRuns();
+      expect(recovered).toBe(1);
+      expect(stoppedGoals).toEqual([run2.run.goalId!]);
+      expect(scheduler.getRun(run2.run.id)?.status).toBe('failed');
+      expect(scheduler.getRun(run2.run.id)?.surfacedToNow).toBe(true);
+    } finally {
+      ws.cleanup();
+    }
+  });
+
+  it('P1 #1 & #2: re-validates when cwd changes concurrently during dispatch and blocks execution-time symlink redirection even if isAllowedCwd returns true', async () => {
+    const ws = tempWorkspace();
+    const dirB = mkdtempSync(join(tmpdir(), 'ss-routines-dirb-'));
+    const outsideDir = mkdtempSync(join(tmpdir(), 'ss-routines-symtarget-'));
+    try {
+      const realDirB = realpathSync(dirB);
+      let switchedOnce = false;
+      const launchedCwds: string[] = [];
+
+      const scheduler = new RoutineScheduler({
+        db: ws.db,
+        isAllowedCwd: async (_cwd, ctx) => {
+          if (ctx.isExecution && !switchedOnce) {
+            switchedOnce = true;
+            // Concurrent cwd edit during async validation!
+            ws.db.sql.prepare('UPDATE routines SET cwd = ? WHERE id = ?').run(realDirB, r.id);
+          }
+          return true;
+        },
+        launchRun: async ({ resolvedCwd, runId }) => {
+          launchedCwds.push(resolvedCwd);
+          return { sessionId: `s-${runId}`, goalId: `g-${runId}` };
+        },
+        detectChanges: async () => false,
+        archiveWorkItem: () => {},
+      });
+
+      const r = await scheduler.createRoutine(
+        { title: 'Concurrent cwd', prompt: 'Check', cwd: ws.dir, scheduleText: 'every 1 hour', enabled: true },
+        'human',
+      );
+      const res = await scheduler.runNow(r.id);
+      expect(res.run.status).toBe('running');
+      // Must have launched against the updated `realDirB`, NEVER the stale `ws.dir`!
+      expect(launchedCwds).toEqual([realDirB]);
+
+      // P1 #2: Replacing approved folder with symlink fails closed EVEN when `isAllowedCwd` returns true!
+      const subDir = mkdtempSync(join(realpathSync(ws.dir), 'approved-'));
+      const symR = await scheduler.createRoutine(
+        { title: 'Sym escape', prompt: 'Check', cwd: subDir, scheduleText: 'every 1 hour', enabled: true },
+        'human',
+      );
+      rmSync(subDir, { recursive: true, force: true });
+      symlinkSync(outsideDir, subDir);
+      const symRun = await scheduler.runNow(symR.id);
+      expect(symRun.run.status).toBe('failed');
+      expect(symRun.run.reason).toMatch(/symlink/i);
+    } finally {
+      ws.cleanup();
+      rmSync(dirB, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P2 #8 & #9: unchanged scheduleText preserves nextRunAt on PATCH and concurrent PATCH prevents stale rollingSessionId writeback', async () => {
+    const ws = tempWorkspace();
+    try {
+      let now = Date.UTC(2026, 4, 15, 10, 0, 0);
+      let releaseLaunch!: () => void;
+
+      const scheduler = new RoutineScheduler({
+        db: ws.db,
+        now: () => now,
+        launchRun: async () => {
+          await new Promise<void>((resolve) => {
+            releaseLaunch = resolve;
+          });
+          return { sessionId: 'stale-rolling-sess', goalId: 'g-roll' };
+        },
+        detectChanges: async () => false,
+        archiveWorkItem: () => {},
+      });
+
+      const r = await scheduler.createRoutine(
+        {
+          title: 'Interval routine',
+          prompt: 'Check',
+          cwd: ws.dir,
+          sessionMode: 'rolling_session',
+          scheduleText: 'every 1 hour',
+          enabled: true,
+        },
+        'human',
+      );
+      const originalNextRun = r.nextRunAt!;
+
+      // Advance clock 25 minutes and submit PATCH with the SAME scheduleText (like the Edit form).
+      now += 25 * 60_000;
+      const edited = await scheduler.updateRoutine(
+        r.id,
+        { title: 'Renamed interval routine', scheduleText: 'every 1 hour', expectedRevision: r.revision },
+        'human',
+      );
+      // P2 #9: Must preserve `originalNextRun` instead of resetting to `now + 1h`!
+      expect(edited.nextRunAt).toBe(originalNextRun);
+
+      // P2 #8: Start launch, then concurrently PATCH model while launch is in flight -> stale rollingSessionId must NOT overwrite!
+      const runPromise = scheduler.runNow(r.id);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await scheduler.updateRoutine(r.id, { model: 'opus', expectedRevision: edited.revision }, 'human');
+      releaseLaunch();
+      await runPromise;
+      expect(scheduler.getRoutine(r.id)?.rollingSessionId).toBeUndefined();
+    } finally {
+      ws.cleanup();
+    }
+  });
+
+  it('P2 #10 & P1 #7: deriveFlow suppresses quiet routine outcomes & ready streams, and RoutinesSurface snapshots initialRevision on edit open', () => {
+    const now = Date.UTC(2026, 4, 15, 12, 0, 0);
+    const quietGoal = makeGoal({
+      id: 'goal-quiet-1',
+      sessionId: 'sess-quiet-1',
+      status: 'met',
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+      summary: 'No issues found.',
+    });
+    const quietSession: SessionSummary = {
+      id: 'sess-quiet-1',
+      backend: 'claude',
+      project: { key: '/repo', name: 'repo', path: '/repo' },
+      cwd: '/repo',
+      title: 'Nightly lint',
+      lastActivity: now - 4_000,
+      size: 200,
+      status: 'idle',
+      outcome: 'All lint checks passed with zero changes.',
+    };
+
+    const snap = deriveFlow({
+      sessions: [quietSession],
+      pendingBySession: new Map(),
+      artifacts: [],
+      cohorts: [],
+      goals: [quietGoal],
+      suppressedGoalIds: new Set(['goal-quiet-1']),
+      workItems: [],
+      latestBriefBySession: new Map(),
+      snoozes: [],
+      now,
+    });
+
+    expect(snap.decisions).toHaveLength(0);
+    expect(snap.outcomes).toHaveLength(0);
+    expect(snap.streams.find((s) => s.sessionId === 'sess-quiet-1')?.state).toBe('idle');
+
+    // P1 #7: Edit form snapshots `initialRevision` once instead of reading reactive `props.initial.revision` on submit.
+    const routinesTsx = readFileSync(fileURLToPath(new URL('../web/src/construct/RoutinesSurface.tsx', import.meta.url)), 'utf8');
+    expect(routinesTsx).toContain('setInitialRevision(init.revision)');
+    expect(routinesTsx).toContain('expectedRevision: initialRevision() ?? props.initial.revision');
   });
 });

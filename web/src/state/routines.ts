@@ -74,6 +74,13 @@ export function initialRoutinesState(): RoutinesState {
 export const routinesStore = new Store<RoutinesState>(initialRoutinesState());
 
 let refreshSeq = 0;
+const runsFetchSeq = new Map<string, number>();
+
+function bumpRunsFetchSeq(routineId: string): number {
+  const next = (runsFetchSeq.get(routineId) ?? 0) + 1;
+  runsFetchSeq.set(routineId, next);
+  return next;
+}
 
 function setBusy(id: string, busy: boolean): void {
   routinesStore.update((s) => {
@@ -126,6 +133,7 @@ export async function refreshRoutines(opts?: { includeArchived?: boolean; space?
     routinesStore.update((s) => {
       const nextExpandedRuns: Record<string, RoutineRunRecord[]> = {};
       for (const r of data.routines) {
+        bumpRunsFetchSeq(r.id);
         const merged = mergeFreshRunsIntoExpanded(s.expandedRuns[r.id], data.recentRuns[r.id]);
         if (merged) nextExpandedRuns[r.id] = merged;
         if (s.expandedIds[r.id]) expandedToRefresh.push(r.id);
@@ -210,6 +218,7 @@ export async function runRoutineNow(
   setBusy(id, true);
   try {
     const res = await postRunRoutineApi(id, opts);
+    bumpRunsFetchSeq(id);
     routinesStore.update((s) => {
       const prevRecent = s.recentRuns[id] ?? [];
       const nextRecent = [res.run, ...prevRecent.filter((r) => r.id !== res.run.id)].slice(0, 5);
@@ -242,6 +251,7 @@ export async function archiveRoutine(routine: RoutineRecord): Promise<RoutineRec
     const { routine: archived } = await postArchiveRoutineApi(routine.id, {
       expectedRevision: routine.revision,
     });
+    bumpRunsFetchSeq(archived.id);
     routinesStore.update((s) => {
       const nextExpandedIds = { ...s.expandedIds };
       delete nextExpandedIds[archived.id];
@@ -267,9 +277,13 @@ export async function archiveRoutine(routine: RoutineRecord): Promise<RoutineRec
   }
 }
 
-/** Loads up to 20 historical runs for an expanded Routine (`GET /api/routines/:id/runs`). */
+/** Loads up to 20 historical runs for an expanded Routine (`GET /api/routines/:id/runs`), discarding out-of-order stale responses. */
 export async function loadRoutineRuns(routineId: string, limit = 20): Promise<RoutineRunRecord[]> {
+  const seq = bumpRunsFetchSeq(routineId);
   const { runs } = await fetchRoutineRunsApi(routineId, limit);
+  if (runsFetchSeq.get(routineId) !== seq) {
+    return routinesStore.get().expandedRuns[routineId] ?? runs;
+  }
   routinesStore.update((s) => ({
     ...s,
     expandedRuns: { ...s.expandedRuns, [routineId]: runs },

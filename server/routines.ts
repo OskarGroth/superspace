@@ -1055,7 +1055,10 @@ export interface RoutineSchedulerDeps {
   now?: () => number;
   pollMs?: number;
   /** Optional validator ensuring `cwd` is inside allowed workspace folders (enforced at create, update, AND launch!). */
-  isAllowedCwd?: (cwd: string, context: { actor: string; callerSessionId?: string }) => boolean | Promise<boolean>;
+  isAllowedCwd?: (
+    cwd: string,
+    context: { actor: string; callerSessionId?: string; isExecution?: boolean },
+  ) => boolean | Promise<boolean>;
   /** Reads live ToS-safe provider quota for the routine's backend + profile. */
   quotaProvider?: (backend: BackendId, profile?: string) => ProviderQuota | undefined;
   /** True when a rolling session currently has an active turn or open/paused/needs_human Goal. */
@@ -1086,6 +1089,8 @@ export interface RoutineSchedulerDeps {
   }) => Promise<RoutineChangeInspectionResult>;
   /** Auto-archives the temporary WorkItem when a routine run finishes quietly with verified zero changes. */
   archiveWorkItem: (workId: string, actor: string) => void;
+  /** Called whenever a routine run settles via `handleGoalTransition` (e.g. for push gating on surfaced/needs_human runs). */
+  onRunSettled?: (run: RoutineRunRecord, goal: GoalRecord) => void;
   /** Called whenever routines or runs mutate so the host broadcasts `{ type: 'routines_updated' }` over SSE. */
   onChange?: (routineId?: string) => void;
 }
@@ -1205,7 +1210,10 @@ export class RoutineScheduler {
 
   // ---- Mutations (Human + Agent Draft) ----------------------------------------------------
 
-  private async validateCwd(rawCwd: unknown, context: { actor: string; callerSessionId?: string }): Promise<string> {
+  private async validateCwd(
+    rawCwd: unknown,
+    context: { actor: string; callerSessionId?: string; isExecution?: boolean },
+  ): Promise<string> {
     if (typeof rawCwd !== 'string' || !rawCwd.trim()) {
       throw new DriveError(400, 'Choose a valid project folder (cwd) for this routine.');
     }
@@ -1226,6 +1234,11 @@ export class RoutineScheduler {
       throw new DriveError(400, `Path is not a directory: ${trimmed}`);
     }
     const real = realpathSync(trimmed);
+    // At execution time, `routines.cwd` already stores the canonical realpath approved at create/update.
+    // If `trimmed` was replaced with a symlink redirecting anywhere else, fail closed immediately!
+    if (context.isExecution && real !== trimmed) {
+      throw new DriveError(403, 'Routine folder was redirected via symlink outside its approved path.');
+    }
     if (this.deps.isAllowedCwd) {
       const ok = await this.deps.isAllowedCwd(real, context);
       if (!ok) {
@@ -1519,7 +1532,8 @@ export class RoutineScheduler {
         if (!parsed.ok) throw new DriveError(400, parsed.error);
         nextScheduleText = parsed.scheduleText;
         nextScheduleSpec = parsed.scheduleSpec;
-        scheduleChanged = true;
+        // Only treat schedule as changed when the parsed spec actually differs from existing!
+        scheduleChanged = JSON.stringify(nextScheduleSpec) !== JSON.stringify(existing.scheduleSpec);
       }
 
       const nextEnabled = patch.enabled !== undefined ? patch.enabled === true : existing.enabled;
@@ -1684,6 +1698,8 @@ export class RoutineScheduler {
           const sessionAlive = run.sessionId ? (aliveChecker ? aliveChecker(run.sessionId) : true) : false;
           if (sessionAlive) continue;
           const reason = 'Routine session exited unexpectedly while run was in progress.';
+          // Finalize run as 'failed' FIRST so stopRun -> stopGoal won't overwrite it with 'cancelled',
+          // and still stop/clear the orphaned active Goal so rolling-session reuse is never blocked!
           this.finishRun(run.id, run.routineId, {
             status: 'failed',
             finishedAt: now,
@@ -1691,6 +1707,14 @@ export class RoutineScheduler {
             summary: reason,
             surfacedToNow: true,
           });
+          const routine = this.getRoutine(run.routineId);
+          if (routine) {
+            try {
+              await this.deps.stopRun?.({ routine, run, reason });
+            } catch {
+              // Best-effort orphaned Goal cleanup.
+            }
+          }
           reconciled++;
           continue;
         }
@@ -1737,21 +1761,19 @@ export class RoutineScheduler {
       if (!routine) continue;
       const mins = Math.round(routine.maxWallMs / 60_000);
       const reason = `Routine exceeded wall-clock budget (${mins}m) and was stopped.`;
+      // Finalize run as 'failed' FIRST so stopRun -> goals.stopGoal -> handleGoalTransition
+      // never overwrites this wall-clock timeout with 'cancelled'.
+      this.finishRun(run.id, routine.id, {
+        status: 'failed',
+        finishedAt: this.now(),
+        reason,
+        summary: reason,
+        surfacedToNow: true,
+      });
       try {
         await this.deps.stopRun?.({ routine, run, reason });
       } catch {
-        // Still mark the run failed so it never stalls indefinitely.
-      }
-      // Only finalize if stopRun didn't already transition the run out of 'running'.
-      const freshRun = this.getRun(run.id);
-      if (freshRun && freshRun.status === 'running') {
-        this.finishRun(run.id, routine.id, {
-          status: 'failed',
-          finishedAt: this.now(),
-          reason,
-          summary: reason,
-          surfacedToNow: true,
-        });
+        // Run is already finalized as failed.
       }
       oplog('routine-wall-clock-timeout', { routineId: routine.id, runId: run.id, maxWallMs: routine.maxWallMs });
       this.deps.onChange?.(routine.id);
@@ -2011,31 +2033,71 @@ export class RoutineScheduler {
     }
 
     // 4. Re-validate `cwd` realpath boundary right at execution time (prevents post-approval symlink escape!).
-    let resolvedCwd: string;
-    try {
-      resolvedCwd = await this.validateCwd(routine.cwd, { actor: `routine:${routine.id}` });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      oplog('routine-cwd-rejected', { id: routine.id, trigger, error: msg });
-      return this.recordImmediateRun(routine.id, trigger, 'failed', {
-        reason: msg,
-        summary: msg,
-        surfacedToNow: true,
-      });
+    // Also re-validate if `cwd` changes concurrently while awaiting `isAllowedCwd` (at most 1 retry, else abort).
+    let expectedCwd = routine.cwd;
+    let resolvedCwd = '';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        resolvedCwd = await this.validateCwd(expectedCwd, {
+          actor: `routine:${routine.id}`,
+          isExecution: true,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        oplog('routine-cwd-rejected', { id: routine.id, trigger, error: msg });
+        return this.recordImmediateRun(routine.id, trigger, 'failed', {
+          reason: msg,
+          summary: msg,
+          surfacedToNow: true,
+        });
+      }
+      const postValidate = this.getRoutine(routine.id);
+      if (!postValidate || postValidate.archivedAt != null || (opts.requireEnabled && !postValidate.enabled)) {
+        const latest = postValidate ?? routine;
+        return {
+          routine: latest,
+          run: this.listRuns(routine.id, 1)[0] ?? {
+            id: `rrun_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
+            routineId: routine.id,
+            trigger,
+            status: 'cancelled',
+            startedAt: now,
+            finishedAt: this.now(),
+            reason: 'Routine was disabled or archived before launch.',
+          },
+        };
+      }
+      if (postValidate.cwd === expectedCwd && postValidate.cwd === resolvedCwd) {
+        break;
+      }
+      expectedCwd = postValidate.cwd;
+      if (attempt === 1) {
+        const msg = 'Routine folder changed concurrently during launch validation.';
+        oplog('routine-cwd-concurrent-change', { id: routine.id, trigger });
+        return this.recordImmediateRun(routine.id, trigger, 'failed', {
+          reason: msg,
+          summary: msg,
+          surfacedToNow: true,
+        });
+      }
     }
 
-    // 5. Atomically re-check live routine state + reserve durable `'running'` row inside SQLite!
+    // 5. Atomically re-check live routine state (including exact validated cwd) + reserve durable `'running'` row inside SQLite!
     this.inFlightRoutines.add(routine.id);
     const runId = `rrun_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
     let liveRoutine: RoutineRecord | undefined;
     let skippedOverlap = false;
     let abortedDisabled = false;
+    let abortedCwdDrift = false;
 
     this.db.sql.exec('BEGIN IMMEDIATE');
     try {
       const cur = this.getRoutine(routine.id);
       if (!cur || cur.archivedAt != null || (opts.requireEnabled && !cur.enabled)) {
         abortedDisabled = true;
+        this.db.sql.exec('ROLLBACK');
+      } else if (cur.cwd !== resolvedCwd) {
+        abortedCwdDrift = true;
         this.db.sql.exec('ROLLBACK');
       } else if (this.getActiveRunForRoutine(cur.id)) {
         skippedOverlap = true;
@@ -2068,6 +2130,14 @@ export class RoutineScheduler {
       }
       this.inFlightRoutines.delete(routine.id);
       throw err;
+    }
+
+    if (abortedCwdDrift) {
+      this.inFlightRoutines.delete(routine.id);
+      return this.recordImmediateRun(routine.id, trigger, 'failed', {
+        reason: 'Routine folder changed concurrently before launch.',
+        surfacedToNow: true,
+      });
     }
 
     if (abortedDisabled) {
@@ -2120,15 +2190,33 @@ export class RoutineScheduler {
           runId,
         );
 
-      // Update rolling_session_id ONLY if the routine is still in rolling_session mode with matching cwd/backend.
+      // P2 #8: Only persist rolling_session_id if the routine's execution identity AND revision/rolling_session_id
+      // were NOT concurrently modified or reset while `launchRun()` was in flight!
       if (liveRoutine!.sessionMode === 'rolling_session') {
         this.db.sql
           .prepare(
             `UPDATE routines
              SET rolling_session_id = ?, updated_at = ?
-             WHERE id = ? AND session_mode = 'rolling_session' AND cwd = ? AND backend = ?`,
+             WHERE id = ?
+               AND revision = ?
+               AND session_mode = 'rolling_session'
+               AND cwd = ?
+               AND backend = ?
+               AND COALESCE(profile, '') = ?
+               AND COALESCE(model, '') = ?
+               AND COALESCE(rolling_session_id, '') = ?`,
           )
-          .run(launched.sessionId, this.now(), liveRoutine!.id, liveRoutine!.cwd, liveRoutine!.backend);
+          .run(
+            launched.sessionId,
+            this.now(),
+            liveRoutine!.id,
+            liveRoutine!.revision,
+            liveRoutine!.cwd,
+            liveRoutine!.backend,
+            liveRoutine!.profile ?? '',
+            liveRoutine!.model ?? '',
+            liveRoutine!.rollingSessionId ?? '',
+          );
       }
 
       oplog('routine-dispatched', {
@@ -2313,7 +2401,9 @@ export class RoutineScheduler {
       }
 
       this.deps.onChange?.(routine.id);
-      return this.getRun(run.id);
+      const settled = this.getRun(run.id);
+      if (settled) this.deps.onRunSettled?.(settled, goal);
+      return settled;
     }
 
     if (goal.status === 'needs_human' || goal.status === 'paused' || goal.status === 'exhausted') {
@@ -2335,7 +2425,9 @@ export class RoutineScheduler {
         goalStatus: goal.status,
       });
       this.deps.onChange?.(routine.id);
-      return this.getRun(run.id);
+      const settled = this.getRun(run.id);
+      if (settled) this.deps.onRunSettled?.(settled, goal);
+      return settled;
     }
 
     if (goal.status === 'stopped') {
@@ -2349,7 +2441,9 @@ export class RoutineScheduler {
       });
       oplog('routine-run-cancelled', { routineId: routine.id, runId: run.id, goalId: goal.id });
       this.deps.onChange?.(routine.id);
-      return this.getRun(run.id);
+      const settled = this.getRun(run.id);
+      if (settled) this.deps.onRunSettled?.(settled, goal);
+      return settled;
     }
 
     return undefined;
