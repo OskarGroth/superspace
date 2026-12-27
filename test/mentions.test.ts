@@ -1432,8 +1432,9 @@ describe('Pass-2 Blind Audit Regressions (All 7 P1s & P2-2..P2-6)', () => {
       coordinator.createMentions('parent-1', { text: '@Codex turn 2 uncertain', clientId: 'uncertain-cid-1' }),
     ).rejects.toMatchObject({ status: 502 });
 
-    // Original turn 2 completes on child BEFORE the client retries with the same `clientId`.
+    // Original turn 2 completes on child AND driver confirms delivery (`read`) BEFORE the client retries with the same `clientId`.
     clock += 500;
+    child.sent.push({ text: 'delivered-before-disconnect', clientId: 'mnt:parent-1:uncertain-cid-1:codex' });
     child.live.phase = 'idle';
     child.lastTurn = { at: clock, reply: 'Original turn 2 reply' };
 
@@ -1637,6 +1638,255 @@ describe('Pass-2 Blind Audit Regressions (All 7 P1s & P2-2..P2-6)', () => {
       fetchMode = 'get-both';
       await store.refresh();
       expect(store.store.get().mentions.map((x) => x.id)).toEqual([m1.id, m2.id]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe('Pass-3 Surgical Edge-Case Regressions (P1-2, P1-3, P1-4, P1-5, P2-6)', () => {
+  it('P1-2: catch-up turn-ended arriving BEFORE writeApproved does NOT complete the new mention with an unrelated reply', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_600_000_000;
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Turn 1 answer' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Turn 1 answer' });
+
+    // During turn 2 send, BEFORE assertBeforeWrite approves our write, an unrelated catch-up turn ends on child!
+    child.onBeforeSend = () => {
+      clock += 100;
+      child.lastTurn = { at: clock, reply: 'Unrelated catch-up reply' };
+      coordinator.onChildTurnEnded(m1!.childSessionId, {
+        phase: 'idle',
+        lastTurnAt: clock,
+        reply: 'Unrelated catch-up reply',
+      });
+    };
+
+    const { mentions: [m2] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 2 real' });
+    // MUST stay running (NOT falsely completed with 'Unrelated catch-up reply')!
+    expect(m2!.status).toBe('running');
+    expect(m2!.replyText).toBeUndefined();
+  });
+
+  it('P1-3: uncertain recovery preserves original attempt context cursor AND refuses to bind an unrelated turn when delivery is unknown', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_610_000_000;
+    const entries: Entry[] = [
+      { id: 'e1', kind: 'user', text: 'Parent turn 1', images: 0, ts: '2026-01-01T10:00:00.000Z' },
+    ];
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries, isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    // Turn 1 completes.
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'T1' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'T1' });
+
+    // Add e2 BEFORE attempt 1 of turn 2 (uncertain failure).
+    entries.push({ id: 'e2', kind: 'user', text: 'Parent turn 2 before attempt 1', images: 0, ts: '2026-01-01T10:01:00.000Z' });
+    child.sendFailWith = new DriveError(502, 'Socket drop', { beforeWrite: false });
+    await expect(
+      coordinator.createMentions('parent-1', { text: '@Codex turn 2', clientId: 'p13-cursor-cid' }),
+    ).rejects.toMatchObject({ status: 502 });
+
+    // Now parent gets e3 AFTER attempt 1 failed, BEFORE retry!
+    entries.push({ id: 'e3', kind: 'user', text: 'Parent turn 3 added during retry window', images: 0, ts: '2026-01-01T10:02:00.000Z' });
+    // Delivery of attempt 1 IS confirmed (`read`) and completes!
+    clock += 500;
+    child.sent.push({ text: 'attempt-1-prompt', clientId: 'mnt:parent-1:p13-cursor-cid:codex' });
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'T2 recovered' };
+
+    const rec = await coordinator.createMentions('parent-1', { text: '@Codex turn 2', clientId: 'p13-cursor-cid' });
+    expect(rec.mentions[0]!.status).toBe('completed');
+    expect(rec.mentions[0]!.replyText).toBe('T2 recovered');
+
+    // Turn 3 MUST still include `e3` (because recovered Turn 2 consumed ONLY up to `e2`, never `e3`)!
+    clock += 500;
+    await coordinator.createMentions('parent-1', { text: '@Codex turn 3 checks e3' });
+    const turn3Prompt = child.sent[child.sent.length - 1]!.text;
+    expect(turn3Prompt).toContain('Parent turn 3 added during retry window');
+    expect(turn3Prompt).not.toContain('Parent turn 2 before attempt 1');
+
+    // Now settle Turn 3, then test case (b): uncertain failure where delivery stays `'unknown'`
+    // while an UNRELATED user turn advances `lastTurn` on the child!
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'T3' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'T3' });
+
+    child.sendFailWith = new DriveError(502, 'Socket drop before delivery', { beforeWrite: false });
+    await expect(
+      coordinator.createMentions('parent-1', { text: '@Codex turn 4 unknown', clientId: 'p13-unknown-cid' }),
+    ).rejects.toMatchObject({ status: 502 });
+
+    // An unrelated direct user turn completes on `child` while our `deliveryCid` remains `'unknown'`.
+    clock += 500;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'UNRELATED DIRECT TURN REPLY' };
+
+    // Retrying with same `clientId` MUST NOT bind 'UNRELATED DIRECT TURN REPLY' — must re-dispatch cleanly!
+    const retry4 = await coordinator.createMentions('parent-1', {
+      text: '@Codex turn 4 unknown',
+      clientId: 'p13-unknown-cid',
+    });
+    expect(retry4.mentions[0]!.status).toBe('running');
+    expect(retry4.mentions[0]!.replyText).toBeUndefined();
+    expect(child.sent[child.sent.length - 1]!.clientId).toBe('mnt:parent-1:p13-unknown-cid:codex:r1');
+  });
+
+  it('P1-4: startedBy(deliveryCid) with child in starting state and unknown delivery re-dispatches and persists retry delivery ID', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+    });
+    openCoords.push(coordinator);
+
+    const origCid = 'mnt:parent-1:p14-starting-cid:codex';
+    const startingChild = fake.addSession('starting-child', {
+      backend: 'codex',
+      reviewOf: 'parent-1',
+      phase: 'starting',
+    });
+    startingChild.meta.clientId = origCid;
+    // Note: `startingChild.sent` is empty (`delivery === 'unknown'`), and `startingChild.live.phase === 'starting'`.
+    // Simulate driver transitioning child to idle right before our retry send so idleOnly allows dispatch,
+    // OR test with `phase: 'starting'` only blocking if driver rejects — first verify `promptReached` is false!
+    startingChild.live.phase = 'starting';
+    // Even if `send` throws 409 because runner is still starting, it MUST attempt send (NOT silently skip!).
+    await expect(
+      coordinator.createMentions('parent-1', { text: '@Codex recover starting', clientId: 'p14-starting-cid' }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    // Once runner finishes starting -> idle, retry dispatches with `:r1` and persists `:r1` on DB row!
+    startingChild.live.phase = 'idle';
+    const res = await coordinator.createMentions('parent-1', {
+      text: '@Codex recover starting',
+      clientId: 'p14-starting-cid',
+    });
+    expect(res.mentions[0]!.childSessionId).toBe('starting-child');
+    expect(startingChild.sent).toHaveLength(1);
+    expect(startingChild.sent[0]!.clientId).toBe(`${origCid}:r1`);
+    const persisted = db.sql
+      .prepare('SELECT delivery_client_id FROM inline_mentions WHERE id = ?')
+      .get(res.mentions[0]!.id) as { delivery_client_id: string };
+    expect(persisted.delivery_client_id).toBe(`${origCid}:r1`);
+  });
+
+  it('P1-5: multi-hunk indented YAML private key redacts the entire file diff so hunk 2 continuation lines cannot leak', () => {
+    const changes: Changes = {
+      git: true,
+      branch: 'main',
+      files: [
+        {
+          path: 'deploy/tls.yaml',
+          status: 'modified',
+          added: 5,
+          removed: 0,
+          hunks: [
+            {
+              oldStart: 1,
+              oldLines: 1,
+              newStart: 1,
+              newLines: 3,
+              lines: [' tls:', '+  key: |', '+    -----BEGIN RSA PRIVATE KEY-----'],
+            },
+            {
+              oldStart: 20,
+              oldLines: 1,
+              newStart: 22,
+              newLines: 3,
+              lines: ['+    MIIEowIBAAKCAQEAleakedHunk2Body', '+    -----END RSA PRIVATE KEY-----'],
+            },
+          ],
+        },
+      ],
+    };
+
+    const built = buildMentionPrompt({
+      cwd: '/tmp/repo',
+      question: 'Check deploy config',
+      entries: [],
+      changes,
+    });
+    expect(built.prompt).not.toContain('MIIEowIBAAKCAQEAleakedHunk2Body');
+    expect(built.prompt).toContain('[redacted: private key content]');
+  });
+
+  it('P2-6: failed dismiss with an overlapping refresh() restores the snapshotted card cleanly', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      const m1 = {
+        id: 'mnt_aaaaaaaaaaaaaaaa',
+        parentSessionId: 'p1',
+        childSessionId: 'c1',
+        handle: '@Codex',
+        backend: 'codex' as const,
+        prompt: 'q1',
+        rawInput: '@Codex q1',
+        status: 'completed' as const,
+        replyText: 'r1',
+        createdAt: 100,
+        updatedAt: 200,
+      };
+
+      let rejectDismiss!: (err: Error) => void;
+      const dismissPending = new Promise<Response>((_res, rej) => {
+        rejectDismiss = rej;
+      });
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === 'POST' && url.endsWith('/dismiss')) {
+          return dismissPending;
+        }
+        return new Response(JSON.stringify({ mentions: [m1] }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const store = new SessionMentionsStore('p1');
+      await store.refresh();
+      expect(store.store.get().mentions.map((x) => x.id)).toEqual([m1.id]);
+
+      // Start dismiss (sets local tombstone), then run an overlapping refresh() which hides m1!
+      const dismissPromise = store.dismiss(m1.id);
+      await store.refresh();
+      expect(store.store.get().mentions).toEqual([]);
+
+      // Now dismiss FAILS -> rollback MUST restore m1 immediately!
+      rejectDismiss(new Error('Network timeout'));
+      await expect(dismissPromise).rejects.toThrow('Network timeout');
+      expect(store.store.get().mentions.map((x) => x.id)).toEqual([m1.id]);
     } finally {
       globalThis.fetch = origFetch;
     }

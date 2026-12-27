@@ -199,6 +199,7 @@ export class SessionMentionsStore {
 
   async dismiss(mentionId: string): Promise<InlineMentionRecord> {
     const hadTombstone = this.dismissedIds.has(mentionId);
+    const snapshotBefore = this.store.get().mentions.find((m) => m.id === mentionId);
     this.rememberDismissed(mentionId);
     try {
       const res = await postDismissMentionApi(this.sessionId, mentionId);
@@ -206,10 +207,16 @@ export class SessionMentionsStore {
       this.upsert([res.mention], mutGen);
       return res.mention;
     } catch (err) {
-      // P2-6: Roll back optimistic tombstone if server rejected dismissal so card isn't permanently hidden!
+      // P2-6: Roll back optimistic tombstone AND restore snapshotted card if an overlapping refresh()
+      // hid it while dismiss was in flight, then re-sync in the background!
       if (!hadTombstone) {
         this.dismissedIds.delete(mentionId);
       }
+      if (snapshotBefore) {
+        const mutGen = ++this.mutationGen;
+        this.upsert([snapshotBefore], mutGen);
+      }
+      void this.refresh();
       throw err;
     }
   }

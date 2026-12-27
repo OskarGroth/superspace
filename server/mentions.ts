@@ -88,17 +88,20 @@ export function isSensitiveMentionFile(file: Pick<ChangedFile, 'path' | 'oldPath
 }
 
 /** Redacts inline credentials, tokens, passwords, URL auth, and multi-line private key blocks from diff hunk lines. */
-export function redactDiffLines(lines: string[], boundary: string): string[] {
+export function redactDiffLines(
+  lines: string[],
+  boundary: string,
+  state: { inPemBlock: boolean } = { inPemBlock: false },
+): string[] {
   const out: string[] = [];
-  let inPemBlock = false;
 
   for (const rawLine of lines) {
     const prefix = rawLine.startsWith('+') || rawLine.startsWith('-') || rawLine.startsWith(' ') ? rawLine[0]! : '';
     const content = prefix ? rawLine.slice(1) : rawLine;
 
-    if (inPemBlock) {
+    if (state.inPemBlock) {
       if (DIFF_PEM_END_RE.test(content)) {
-        inPemBlock = false;
+        state.inPemBlock = false;
       }
       continue;
     }
@@ -106,7 +109,7 @@ export function redactDiffLines(lines: string[], boundary: string): string[] {
     if (DIFF_PEM_BEGIN_RE.test(content)) {
       out.push(`${prefix}[redacted private key]`);
       if (!DIFF_PEM_END_RE.test(content)) {
-        inPemBlock = true;
+        state.inPemBlock = true;
       }
       continue;
     }
@@ -219,15 +222,21 @@ interface PlannedRequestTarget {
   backend: BackendId;
   model?: string;
   profile?: string;
-  /** Recorded on uncertain sticky delivery (`beforeWrite: false`) so retries reconcile against original child + baseline. */
+  /** Recorded on uncertain sticky delivery (`beforeWrite: false`) so retries reconcile against original child + baseline + context cursor. */
   uncertainChildId?: string;
   uncertainBaselineTurnAt?: number | null;
   uncertainBaselineReplyDigest?: string | null;
   uncertainBaselineError?: string | null;
+  uncertainContextWatermarkMs?: number | null;
+  uncertainContextEntryId?: string | null;
+  uncertainContextEntryCount?: number | null;
 }
 
 interface PendingChildDispatch {
   mentionId: string;
+  baselineTurnAt: number | null;
+  /** Flipped to true only once `assertBeforeWrite` approves our actual send/start write (ignores catch-up turns before write). */
+  writeApproved: boolean;
   turnStartedAt?: number;
   interrupted?: boolean;
   turnEnded?: ChildTurnEndedEvent;
@@ -500,10 +509,32 @@ function extractRecentTurns(
   return { lines: picked, truncated, isDelta };
 }
 
+function fileDiffContainsPrivateKey(file: ChangedFile): boolean {
+  if (!file.hunks?.length) return false;
+  for (const hunk of file.hunks) {
+    for (const rawLine of hunk.lines) {
+      const content =
+        rawLine.startsWith('+') || rawLine.startsWith('-') || rawLine.startsWith(' ')
+          ? rawLine.slice(1)
+          : rawLine;
+      if (DIFF_PEM_BEGIN_RE.test(content) || DIFF_PEM_END_RE.test(content)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function formatMentionFileDiff(file: ChangedFile, boundary: string, maxChars: number): string | undefined {
   if (!file.hunks || file.hunks.length === 0) return undefined;
+  // P1-5: If ANY hunk in this file contains a private key header/footer (even indented across multi-hunk YAML/JSON),
+  // redact the entire file diff so continuation lines in other hunks can never leak!
+  if (fileDiffContainsPrivateKey(file)) {
+    return '[redacted: private key content]';
+  }
   const lines: string[] = [];
   let used = 0;
+  const pemState = { inPemBlock: false };
   for (const hunk of file.hunks) {
     const header = `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`;
     if (used + header.length + 1 > maxChars) {
@@ -512,7 +543,7 @@ function formatMentionFileDiff(file: ChangedFile, boundary: string, maxChars: nu
     }
     lines.push(header);
     used += header.length + 1;
-    const redactedLines = redactDiffLines(hunk.lines, boundary);
+    const redactedLines = redactDiffLines(hunk.lines, boundary, pemState);
     for (const text of redactedLines) {
       if (used + text.length + 1 > maxChars) {
         lines.push('… [file diff truncated]');
@@ -1213,7 +1244,8 @@ export class MentionCoordinator {
       for (const plan of launchPlans) {
         const { target } = plan;
         const mentionId = target.mentionId;
-        const deliveryCid = target.deliveryClientId;
+        let effectiveDeliveryCid = target.deliveryClientId;
+        let effectiveCursorSnap: EntriesCursorSnapshot = cursorSnap;
         const mentionCreatedAt = this.now();
         const shortQuestion = parsed.question.replace(/\s+/g, ' ').trim().slice(0, 64) || 'Question';
 
@@ -1234,103 +1266,57 @@ export class MentionCoordinator {
           return liveMeta;
         };
 
-        // P1-3: Reconcile a previously uncertain sticky delivery (`beforeWrite: false`) against its ORIGINAL
-        // child and ORIGINAL pre-dispatch baseline instead of capturing a newer turn as baseline!
+        const persistRequestPlan = () => {
+          if (!clientId) return;
+          this.db.sql
+            .prepare(
+              `UPDATE inline_mention_requests
+               SET targets_json = ?
+               WHERE parent_session_id = ? AND client_id = ?`,
+            )
+            .run(JSON.stringify(plannedTargets), parentSessionId, clientId);
+        };
+
+        // P1-3: Reconcile a previously uncertain sticky delivery (`beforeWrite: false`) ONLY when
+        // `driver.delivery(origChildId, deliveryCid)` confirms `'read'` or `'unread'`, preserving BOTH
+        // the original pre-dispatch baseline AND the original attempt's context cursor!
         if (target.uncertainChildId) {
           const origChildId = target.uncertainChildId;
           const origBaselineAt = target.uncertainBaselineTurnAt ?? null;
           const origBaselineDigest = target.uncertainBaselineReplyDigest ?? null;
           const origBaselineError = target.uncertainBaselineError ?? null;
+          const origCursor: EntriesCursorSnapshot = {
+            watermarkMs: target.uncertainContextWatermarkMs ?? null,
+            entryId: target.uncertainContextEntryId ?? null,
+            entryCount: target.uncertainContextEntryCount ?? null,
+          };
 
-          if (this.driver.has(origChildId) && !ctx.isArchived(origChildId)) {
-            const dState = this.driver.delivery(origChildId, deliveryCid);
-            const origTurn = this.driver.lastTurn(origChildId);
-            const origLive = this.driver.live(origChildId);
-            const turnAdvanced =
-              origTurn.at !== undefined && (origBaselineAt === null || origTurn.at > origBaselineAt);
-            const freshError = Boolean(origLive?.error && origLive.error !== origBaselineError);
+          const dState =
+            this.driver.has(origChildId) && !ctx.isArchived(origChildId)
+              ? this.driver.delivery(origChildId, effectiveDeliveryCid)
+              : 'unknown';
 
-            if (
-              dState === 'read' ||
-              dState === 'unread' ||
-              origLive?.phase === 'working' ||
-              origLive?.phase === 'starting' ||
-              turnAdvanced ||
-              freshError
-            ) {
-              // The original send DID reach `origChildId`: bind the mention row to the original child & baseline!
-              childSessionId = origChildId;
-              reusedSession = true;
-              baselineTurnAt = origBaselineAt;
-              baselineReplyDigest = origBaselineDigest;
-              baselineError = origBaselineError;
-            } else if (dState === 'unknown') {
-              // Runner still has no record and never advanced past original baseline: retry same `deliveryCid`
-              // into `origChildId` while keeping the original baseline!
-              this.inflightChildren.add(origChildId);
-              this.pendingDispatches.set(origChildId, { mentionId });
-              try {
-                const liveParent = liveAfterParentCheck();
-                const assertOrigChild = () => {
-                  const pMeta = liveAfterParentCheck();
-                  const cMeta = this.driver.meta(origChildId);
-                  if (
-                    !cMeta ||
-                    ctx.isArchived(origChildId) ||
-                    cMeta.reviewOf !== parentSessionId ||
-                    (cMeta.backend ?? 'claude') !== target.backend ||
-                    (cMeta.profile ?? '') !== (target.profile ?? '') ||
-                    cMeta.cwd !== pMeta.cwd ||
-                    (cMeta.settings?.model ?? '') !== (target.model ?? '')
-                  ) {
-                    throw new DriveError(412, 'Sticky sidekick changed before send', { beforeWrite: true });
-                  }
-                };
-                const builtPrompt = buildMentionPrompt({
-                  cwd: liveParent.cwd,
-                  question: parsed.question,
-                  entries: ctx.entries,
-                  changes: ctx.changes,
-                  ...(plan.sticky?.lastConsumedCursor ? { deltaCursor: plan.sticky.lastConsumedCursor } : {}),
-                });
-                screenedCount = builtPrompt.screenedSecrets.length;
-                await this.driver.send(origChildId, builtPrompt.prompt, req.by, deliveryCid, [], {
-                  idleOnly: true,
-                  allowResume: true,
-                  assertBeforeWrite: assertOrigChild,
-                });
-                childSessionId = origChildId;
-                reusedSession = true;
-                baselineTurnAt = origBaselineAt;
-                baselineReplyDigest = origBaselineDigest;
-                baselineError = origBaselineError;
-              } catch (err) {
-                this.pendingDispatches.delete(origChildId);
-                assertParentStillActive();
-                const dAfter = this.driver.delivery(origChildId, deliveryCid);
-                if (dAfter === 'read' || dAfter === 'unread') {
-                  childSessionId = origChildId;
-                  reusedSession = true;
-                  baselineTurnAt = origBaselineAt;
-                  baselineReplyDigest = origBaselineDigest;
-                  baselineError = origBaselineError;
-                } else {
-                  const provenPreWrite =
-                    !this.driver.has(origChildId) ||
-                    (err instanceof DriveError &&
-                      (err.beforeWrite === true || err.status === 404 || err.status === 412));
-                  if (!provenPreWrite) {
-                    throw new DriveError(
-                      502,
-                      `Could not confirm whether the follow-up reached ${target.handle} — retry or start a fresh sidekick.`,
-                    );
-                  }
-                }
-              } finally {
-                this.inflightChildren.delete(origChildId);
-              }
-            }
-            // If `dState === 'lost'`, clear uncertain tracking and allow clean re-dispatch below.
+          if (dState === 'read' || dState === 'unread') {
+            // Confirmed delivery of our original message: bind row to original child, baseline, and context cursor!
+            childSessionId = origChildId;
+            reusedSession = true;
+            baselineTurnAt = origBaselineAt;
+            baselineReplyDigest = origBaselineDigest;
+            baselineError = origBaselineError;
+            effectiveCursorSnap = origCursor;
+          } else {
+            // Delivery was `'lost'` or `'unknown'` (never confirmed): NEVER bind an unrelated subsequent turn!
+            // Clear uncertain markers, mint a distinct retry delivery ID, and re-dispatch cleanly with current baseline & cursor.
+            delete target.uncertainChildId;
+            delete target.uncertainBaselineTurnAt;
+            delete target.uncertainBaselineReplyDigest;
+            delete target.uncertainBaselineError;
+            delete target.uncertainContextWatermarkMs;
+            delete target.uncertainContextEntryId;
+            delete target.uncertainContextEntryCount;
+            effectiveDeliveryCid = `${effectiveDeliveryCid}:r1`;
+            target.deliveryClientId = effectiveDeliveryCid;
+            persistRequestPlan();
           }
         }
 
@@ -1356,8 +1342,14 @@ export class MentionCoordinator {
           const candidateBaselineError = liveNow?.error ?? null;
 
           this.inflightChildren.add(candidateId);
-          // P1-2: Register synchronous turn-event buffer BEFORE awaiting driver.send()!
-          this.pendingDispatches.set(candidateId, { mentionId });
+          // P1-2: Register synchronous turn-event buffer BEFORE awaiting driver.send(), gated by
+          // `writeApproved` (flipped true inside `assertBeforeWrite`) so catch-up turns before write are ignored!
+          const pendingEntry: PendingChildDispatch = {
+            mentionId,
+            baselineTurnAt: candidateBaselineAt,
+            writeApproved: false,
+          };
+          this.pendingDispatches.set(candidateId, pendingEntry);
           try {
             assertParentStillActive();
             // P2-2: Revalidate BOTH parent AND sticky child eligibility inside `assertBeforeWrite`!
@@ -1375,6 +1367,10 @@ export class MentionCoordinator {
               ) {
                 throw new DriveError(412, 'Sticky sidekick changed before send', { beforeWrite: true });
               }
+              // Refresh baseline right at write approval in case an unrelated turn caught up before our write.
+              const latestPrevTurn = this.driver.lastTurn(candidateId);
+              pendingEntry.baselineTurnAt = latestPrevTurn.at ?? candidateBaselineAt;
+              pendingEntry.writeApproved = true;
             };
 
             const builtPrompt = buildMentionPrompt({
@@ -1386,7 +1382,7 @@ export class MentionCoordinator {
             });
             screenedCount = builtPrompt.screenedSecrets.length;
 
-            await this.driver.send(candidateId, builtPrompt.prompt, req.by, deliveryCid, [], {
+            await this.driver.send(candidateId, builtPrompt.prompt, req.by, effectiveDeliveryCid, [], {
               idleOnly: true,
               allowResume: true,
               assertBeforeWrite: assertStickyChildStillEligible,
@@ -1394,7 +1390,7 @@ export class MentionCoordinator {
 
             childSessionId = candidateId;
             reusedSession = true;
-            baselineTurnAt = candidateBaselineAt;
+            baselineTurnAt = pendingEntry.baselineTurnAt;
             baselineReplyDigest = candidateBaselineDigest;
             baselineError = candidateBaselineError;
           } catch (err) {
@@ -1421,12 +1417,12 @@ export class MentionCoordinator {
             // CRITICAL: Only fall back to spawning a fresh child when we KNOW nothing was written
             // (`beforeWrite === true`, or session missing/unusable 404/412). Never spawn a duplicate
             // sidekick on uncertain delivery (`beforeWrite === false`)!
-            const deliveryState = this.driver.delivery(candidateId, deliveryCid);
+            const deliveryState = this.driver.delivery(candidateId, effectiveDeliveryCid);
             if (deliveryState === 'read' || deliveryState === 'unread') {
               // Message DID reach the sticky child — reconcile against the original child without duplicating!
               childSessionId = candidateId;
               reusedSession = true;
-              baselineTurnAt = candidateBaselineAt;
+              baselineTurnAt = pendingEntry.baselineTurnAt;
               baselineReplyDigest = candidateBaselineDigest;
               baselineError = candidateBaselineError;
             } else {
@@ -1437,20 +1433,17 @@ export class MentionCoordinator {
                   (err.beforeWrite === true || err.status === 404 || err.status === 412));
 
               if (!provenPreWrite) {
-                // P1-3: Persist original child + original baseline on the request plan so retry with same clientId
-                // reconciles against THIS attempt rather than starting a fresh baseline!
+                // P1-3: Persist original child + original baseline + original context cursor on the request plan
+                // so retry with same clientId reconciles cleanly without skipping new parent turns!
                 if (clientId) {
                   target.uncertainChildId = candidateId;
-                  target.uncertainBaselineTurnAt = candidateBaselineAt;
+                  target.uncertainBaselineTurnAt = pendingEntry.baselineTurnAt;
                   target.uncertainBaselineReplyDigest = candidateBaselineDigest;
                   target.uncertainBaselineError = candidateBaselineError;
-                  this.db.sql
-                    .prepare(
-                      `UPDATE inline_mention_requests
-                       SET targets_json = ?
-                       WHERE parent_session_id = ? AND client_id = ?`,
-                    )
-                    .run(JSON.stringify(plannedTargets), parentSessionId, clientId);
+                  target.uncertainContextWatermarkMs = cursorSnap.watermarkMs;
+                  target.uncertainContextEntryId = cursorSnap.entryId;
+                  target.uncertainContextEntryCount = cursorSnap.entryCount;
+                  persistRequestPlan();
                 }
                 throw new DriveError(
                   502,
@@ -1480,32 +1473,39 @@ export class MentionCoordinator {
           });
           screenedCount = builtInitial.screenedSecrets.length;
 
-          // P1-4: If `startedBy(deliveryCid)` finds an existing child, verify whether its initial prompt
-          // actually reached it (`delivery`, `working`, or completed turn); if NOT, re-dispatch cleanly!
+          // P1-4: If `startedBy(deliveryCid)` finds an existing child, verify PROVEN prompt delivery
+          // (`delivery === 'read' | 'unread'` or `lastTurn.at !== undefined`); NEVER treat `starting` with
+          // `delivery === 'unknown'` as delivered! Re-dispatch with a distinct retry ID and persist it.
           const alreadyStarted = typeof this.driver.startedBy === 'function'
-            ? this.driver.startedBy(deliveryCid)
+            ? this.driver.startedBy(effectiveDeliveryCid)
             : undefined;
           if (alreadyStarted && alreadyStarted.reviewOf === parentSessionId) {
             const existingId = alreadyStarted.id;
-            const dState = this.driver.delivery(existingId, deliveryCid);
-            const liveExisting = this.driver.live(existingId);
+            const dState = this.driver.delivery(existingId, effectiveDeliveryCid);
             const turnExisting = this.driver.lastTurn(existingId);
             const promptReached =
-              dState === 'read' ||
-              dState === 'unread' ||
-              liveExisting?.phase === 'working' ||
-              liveExisting?.phase === 'starting' ||
-              turnExisting.at !== undefined;
+              dState === 'read' || dState === 'unread' || turnExisting.at !== undefined;
 
             if (!promptReached) {
-              const retryDeliveryCid = dState === 'lost' ? `${deliveryCid}:retry` : deliveryCid;
-              this.pendingDispatches.set(existingId, { mentionId });
+              const retryDeliveryCid = `${effectiveDeliveryCid}:r1`;
+              const pendingRetry: PendingChildDispatch = {
+                mentionId,
+                baselineTurnAt: null,
+                writeApproved: false,
+              };
+              this.pendingDispatches.set(existingId, pendingRetry);
               try {
                 await this.driver.send(existingId, builtInitial.prompt, req.by, retryDeliveryCid, [], {
                   idleOnly: true,
                   allowResume: true,
-                  assertBeforeWrite: assertParentStillActive,
+                  assertBeforeWrite: () => {
+                    assertParentStillActive();
+                    pendingRetry.writeApproved = true;
+                  },
                 });
+                effectiveDeliveryCid = retryDeliveryCid;
+                target.deliveryClientId = retryDeliveryCid;
+                persistRequestPlan();
               } catch (err) {
                 this.pendingDispatches.delete(existingId);
                 throw err;
@@ -1530,13 +1530,17 @@ export class MentionCoordinator {
                 },
                 title: `${target.handle} · ${shortQuestion}`,
                 prompt: builtInitial.prompt,
-                clientId: deliveryCid,
+                clientId: effectiveDeliveryCid,
                 by: req.by,
                 assertBeforeWrite: assertParentStillActive,
-                // P1-2: Register synchronous turn-event buffer right after child attach, BEFORE initial prompt write!
+                // P1-2: Register synchronous turn-event buffer right after brand-new child attach (zero prior turns).
                 onRegistered: (newId) => {
                   registeredChildId = newId;
-                  this.pendingDispatches.set(newId, { mentionId });
+                  this.pendingDispatches.set(newId, {
+                    mentionId,
+                    baselineTurnAt: null,
+                    writeApproved: true,
+                  });
                 },
               });
             } catch (err) {
@@ -1591,11 +1595,11 @@ export class MentionCoordinator {
             replyToExcerpt ?? null,
             clientId ?? null,
             reusedSession ? 1 : 0,
-            deliveryCid,
+            effectiveDeliveryCid,
             initialTurnStartedAt,
-            cursorSnap.watermarkMs,
-            cursorSnap.entryId,
-            cursorSnap.entryCount,
+            effectiveCursorSnap.watermarkMs,
+            effectiveCursorSnap.entryId,
+            effectiveCursorSnap.entryCount,
             baselineTurnAt,
             baselineReplyDigest,
             baselineError,
@@ -1732,7 +1736,7 @@ export class MentionCoordinator {
     const row = this.getRunningMentionForChild(childSessionId);
     if (!row) {
       const pending = this.pendingDispatches.get(childSessionId);
-      if (pending && pending.turnStartedAt === undefined) {
+      if (pending && pending.writeApproved && pending.turnStartedAt === undefined) {
         pending.turnStartedAt = ev.turnStartedAt ?? this.now();
       }
       return;
@@ -1753,7 +1757,7 @@ export class MentionCoordinator {
     const row = this.getRunningMentionForChild(childSessionId);
     if (!row) {
       const pending = this.pendingDispatches.get(childSessionId);
-      if (pending) pending.interrupted = true;
+      if (pending && pending.writeApproved) pending.interrupted = true;
       return;
     }
     this.settleMentionFailed(row, 'Interrupted before finishing', this.now());
@@ -1768,7 +1772,18 @@ export class MentionCoordinator {
     const row = this.getRunningMentionForChild(childSessionId);
     if (!row) {
       const pending = this.pendingDispatches.get(childSessionId);
-      if (pending) pending.turnEnded = ev;
+      if (pending && pending.writeApproved) {
+        // Ignore stale catch-up turn-ended events whose lastTurnAt did not advance past baseline (unless error/interrupted).
+        const staleCatchUp =
+          !ev.error &&
+          !ev.interrupted &&
+          pending.baselineTurnAt !== null &&
+          ev.lastTurnAt !== undefined &&
+          ev.lastTurnAt <= pending.baselineTurnAt;
+        if (!staleCatchUp) {
+          pending.turnEnded = ev;
+        }
+      }
       return;
     }
     const now = this.now();
