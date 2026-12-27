@@ -4123,7 +4123,6 @@ public final class WorkspaceController {
         let checkCommand = state.routineComposer.checkCommandText.trimmingCharacters(in: .whitespacesAndNewlines)
         let editingId = state.routineComposer.editingRoutineId
         let editingRev = state.routineComposer.editingExpectedRevision
-        let origCheck = state.routineComposer.originalCheckCommand
         let origProfile = state.routineComposer.originalProfile
         let origCwd = state.routineComposer.originalCwd
         let origBackend = state.routineComposer.originalBackend
@@ -4154,15 +4153,16 @@ public final class WorkspaceController {
                     "sessionMode": sessionMode,
                     "skipWhenQuotaTight": skipWhenQuotaTight
                 ]
-                // Explicit JSON `null` when clearing profile or checkCommand so PATCH actually clears them on host!
+                // Always serialize explicit JSON `null` when profile or checkCommand is empty/Main on PATCH,
+                // so clearing (including after a 409 recovery where another client added one) clears on host!
                 if let profile, !profile.isEmpty {
                     patch["profile"] = profile
-                } else if origProfile != nil {
+                } else {
                     patch["profile"] = NSNull()
                 }
                 if !checkCommand.isEmpty {
                     patch["checkCommand"] = checkCommand
-                } else if origCheck != nil {
+                } else {
                     patch["checkCommand"] = NSNull()
                 }
                 // Clear stale rollingSessionId whenever execution context (cwd/backend/profile/sessionMode) changes or switches to fresh_worktree
@@ -4215,6 +4215,11 @@ public final class WorkspaceController {
                     if res.statusCode == 409, let editingId,
                        let refreshed = ctrl.state.routines.first(where: { $0.id == editingId }) {
                         ctrl.state.routineComposer.editingExpectedRevision = refreshed.revision
+                        ctrl.state.routineComposer.originalCwd = refreshed.cwd
+                        ctrl.state.routineComposer.originalBackend = refreshed.backend
+                        ctrl.state.routineComposer.originalProfile = refreshed.profile
+                        ctrl.state.routineComposer.originalSessionMode = refreshed.sessionMode
+                        ctrl.state.routineComposer.originalCheckCommand = refreshed.checkCommand
                         ctrl.state.routineComposer.errorMessage = "This routine changed on the host — click Save changes again to apply."
                     } else {
                         ctrl.state.routineComposer.errorMessage = res.message

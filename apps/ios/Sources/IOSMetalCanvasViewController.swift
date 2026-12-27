@@ -852,9 +852,15 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         // 1. Always evaluate top-most HitRegion via shared clip/z-order winner resolver FIRST so overlay buttons
         // (`Scan QR`, `Cancel`, `×`, Settings search clear button) win over underlying text field rects!
         if let hit = scene.topHitRegion(at: pt, enabledOnly: true) {
-            // If the top-most hit is just a passive background area AND the tap landed inside a secondary text field, focus that field
+            // If the top-most hit is just a passive background area AND the tap landed inside a secondary text field, focus that field.
+            // Routine Composer fields enforce exact >= 44pt clipped frames so off-edge slivers never intercept taps outside the visible well.
             if hit.action == .artifactArea,
-               let field = scene.secondaryTextFields.last(where: { $0.frameRectPt.insetBy(dx: -4, dy: -4).contains(pt) }) {
+               let field = scene.secondaryTextFields.last(where: { f in
+                   if f.id == .routinePrompt || f.id == .routineSchedule || f.id == .routineCheckCommand {
+                       return f.frameRectPt.height >= 43.9 && f.frameRectPt.width >= 43.9 && f.frameRectPt.contains(pt)
+                   }
+                   return f.frameRectPt.insetBy(dx: -4, dy: -4).contains(pt)
+               }) {
                 controller.focusSecondaryTextField(field.id, fromKeyboard: false)
                 textInputBridge.focus(target: .secondary(field.id))
                 impactLight.impactOccurred()

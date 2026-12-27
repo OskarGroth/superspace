@@ -127,6 +127,7 @@ public enum UIPrimitives {
         opacity: Float = 1.0,
         fontSizePt: CGFloat = 12,
         subtleInkOverride: SIMD4<Float>? = nil,
+        dangerInkOverride: SIMD4<Float>? = nil,
         clipPx: SIMD4<Float> = .zero
     ) -> CGRect {
         let pal = ctx.pal
@@ -164,12 +165,17 @@ public enum UIPrimitives {
                 SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, effectiveHover ? 0.18 : 0.11),
                 pal.light
             )
-            ink = mixColor(
-                SIMD4<Float>(0.98, 0.54, 0.56, 0.96),
-                pal.badRose,
-                pal.light
-            )
-            baseInkOpacity = 0.98
+            if let override = dangerInkOverride {
+                ink = override
+                baseInkOpacity = 1.0
+            } else {
+                ink = mixColor(
+                    SIMD4<Float>(0.98, 0.54, 0.56, 0.96),
+                    pal.badRose,
+                    pal.light
+                )
+                baseInkOpacity = 0.98
+            }
         case .amber:
             fill = mixColor(
                 SIMD4<Float>(pal.warnAmber.x, pal.warnAmber.y, pal.warnAmber.z, effectiveHover ? 0.24 : 0.18),

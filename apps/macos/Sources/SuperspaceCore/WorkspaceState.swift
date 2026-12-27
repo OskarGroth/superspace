@@ -4574,14 +4574,26 @@ public final class WorkspaceState: @unchecked Sendable {
         isRoutinesTabActive && routineComposer.isOpen && routineComposer.focusedField != nil
     }
 
-    /// Upserts a single routine record strictly if its revision is at least as fresh as any existing local copy,
-    /// ensuring older mutation responses NEVER clobber fresher list/SSE refreshes.
+    /// Upserts a single routine record strictly if it is at least as fresh as any existing local copy,
+    /// ensuring older mutation responses NEVER clobber fresher list/SSE refreshes or regress a terminal run back to `running`.
     public func upsertRoutineIfFresh(_ updated: RoutineRecordModel) {
         if let ov = optimisticRoutineOverridesById[updated.id], ov.archived {
             return
         }
         if let idx = routines.firstIndex(where: { $0.id == updated.id }) {
-            guard updated.revision >= routines[idx].revision else { return }
+            let existing = routines[idx]
+            guard updated.revision >= existing.revision else { return }
+            if updated.revision == existing.revision {
+                if existing.updatedAt > updated.updatedAt {
+                    return
+                }
+                if let existingRunId = existing.lastRunId,
+                   existingRunId == updated.lastRunId,
+                   existing.lastRunStatus != "running",
+                   updated.lastRunStatus == "running" {
+                    return
+                }
+            }
             routines[idx] = updated
         } else {
             routines.insert(updated, at: 0)

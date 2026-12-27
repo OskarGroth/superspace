@@ -40,6 +40,16 @@ public enum RoutinesSurfaceView {
         )
     }
 
+    /// High-contrast WCAG-AA (`>= 4.5:1`) danger button ink (e.g. `Archive`) across BOTH normal and hovered
+    /// danger fills in Dark Obsidian and Light Opal.
+    public static func dangerControlInk(pal: ThemePalette) -> SIMD4<Float> {
+        mixColor(
+            SIMD4<Float>(0.98, 0.56, 0.58, 0.98),
+            SIMD4<Float>(0.58, 0.11, 0.14, 1.00),
+            pal.light
+        )
+    }
+
     /// Renders the complete Routines tab body (on-demand composer, drafts banner, active/paused list,
     /// expandable recent-runs timeline, and calm empty/loading/error states). Returns final content `cursorY`.
     @discardableResult
@@ -978,13 +988,16 @@ public enum RoutinesSurfaceView {
             outerClipPx: clipPx
         )
         let clippedWell = wellRect.intersection(hitClipRect)
-        if !disabled && !clippedWell.isNull && clippedWell.height >= 12 {
+        let allowSecondaryField = isTouch
+            ? (!clippedWell.isNull && clippedWell.height >= 43.9 && clippedWell.width >= 43.9)
+            : (!clippedWell.isNull && clippedWell.height >= 12)
+        if !disabled && allowSecondaryField {
             ctx.secondaryTextFields.append(RenderedSecondaryTextField(
                 id: field.secondaryFieldID,
                 kind: .standard,
                 title: title,
                 placeholder: placeholder,
-                frameRectPt: wellRect,
+                frameRectPt: clippedWell,
                 textRectPt: textRect,
                 caretRectPt: sr.caretRectPt,
                 role: field == .checkCommand ? .mono : .regular,
@@ -1738,6 +1751,7 @@ public enum RoutinesSurfaceView {
             enabled: !isInFlight,
             opacity: alpha,
             fontSizePt: 11.6,
+            dangerInkOverride: dangerControlInk(pal: pal),
             clipPx: clipPx
         )
         let archiveHit = isTouch

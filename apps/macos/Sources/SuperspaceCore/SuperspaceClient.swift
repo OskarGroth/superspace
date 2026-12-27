@@ -536,7 +536,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var lastAppliedFlowFetchGen: UInt64 = 0
     internal var routinesFetchGen: UInt64 = 0
     internal var lastAppliedRoutinesFetchGen: UInt64 = 0
-    internal var routineRunsFetchGenById: [String: UInt64] = [:]
+    internal var routineRunsFetchSeq: UInt64 = 0
     internal var lastAppliedRoutineRunsFetchGenById: [String: UInt64] = [:]
     internal var workWithDoneFetchGen: UInt64 = 0
     internal var lastAppliedWorkWithDoneFetchGen: UInt64 = 0
@@ -924,7 +924,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         lastAppliedFlowFetchGen = flowFetchGen
         routinesFetchGen &+= 1
         lastAppliedRoutinesFetchGen = routinesFetchGen
-        routineRunsFetchGenById.removeAll()
+        routineRunsFetchSeq &+= 1
         lastAppliedRoutineRunsFetchGenById.removeAll()
         workWithDoneFetchGen &+= 1
         lastAppliedWorkWithDoneFetchGen = workWithDoneFetchGen

@@ -488,36 +488,43 @@ public enum RoutineScheduleHelper {
     ]
 
     /// Splits natural-language routine phrasing such as `"every weekday at 9, check flaky tests"`,
-    /// `"Weekdays at 9:30 — run tests"`, `"nightly at 2:30am: audit open PRs"`, or
-    /// `"every mon, wed, fri at 8:30, run tests"` into schedule text, prompt, and a clean sentence-case title.
-    /// Never splits inside clock colons (`\d:\d`) or commas inside multi-day lists (`mon, wed, fri`).
+    /// `"Weekdays at 9:30 — run tests"`, `"Weekdays at 9:30, check https://example.com"`,
+    /// `"nightly at 2:30am: audit open PRs"`, `"every mon, wed, fri at 8:30, run tests"`, or
+    /// `"0 9 * * 1,3,5, run tests"` into schedule text, prompt, and a clean sentence-case title.
+    /// Scans in earliest-position order so URL colons (`://`), clock colons (`\d:\d`), multi-day commas,
+    /// cron-field commas (`1,3,5`), and colons inside prompts never mis-split.
     public static func splitNaturalLanguage(_ rawInput: String) -> RoutineNaturalLanguageSplit? {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        // 1. Prefer explicit dash delimiters (` — `, ` – `, ` - `) first so clock colons (`9:30`) and day commas never mis-split.
-        for dashSep in [" — ", " – ", " - "] {
-            if let range = trimmed.range(of: dashSep) {
-                let left = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let right = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !left.isEmpty, !right.isEmpty, looksLikeSchedulePhrase(left) {
-                    return RoutineNaturalLanguageSplit(
-                        scheduleText: left,
-                        prompt: right,
-                        title: deriveTitle(from: right)
-                    )
-                }
-            }
-        }
-
-        // 2. Scan for a non-clock colon delimiter (explicitly rejecting `\d:\d` like `9:30` or `08:45`).
+        let dashDelimiters = [" — ", " – ", " - "]
         var idx = trimmed.startIndex
         while idx < trimmed.endIndex {
-            if trimmed[idx] == ":" {
+            // 1. Dash delimiters (` — `, ` – `, ` - `)
+            for dashSep in dashDelimiters {
+                if trimmed[idx...].hasPrefix(dashSep) {
+                    let left = String(trimmed[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let afterDash = trimmed.index(idx, offsetBy: dashSep.count)
+                    let right = String(trimmed[afterDash...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !left.isEmpty, !right.isEmpty, looksLikeSchedulePhrase(left) {
+                        return RoutineNaturalLanguageSplit(
+                            scheduleText: left,
+                            prompt: right,
+                            title: deriveTitle(from: right)
+                        )
+                    }
+                }
+            }
+
+            let ch = trimmed[idx]
+
+            // 2. Colon delimiter (skip clock colons `\d:\d` and URL scheme colons `://`)
+            if ch == ":" {
                 let prevIsDigit = idx > trimmed.startIndex && trimmed[trimmed.index(before: idx)].isNumber
                 let nextIdx = trimmed.index(after: idx)
                 let nextIsDigit = nextIdx < trimmed.endIndex && trimmed[nextIdx].isNumber
-                if !(prevIsDigit && nextIsDigit) {
+                let isURLColon = trimmed[idx...].hasPrefix("://")
+                if !(prevIsDigit && nextIsDigit) && !isURLColon {
                     let left = String(trimmed[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
                     let right = String(trimmed[nextIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !left.isEmpty, !right.isEmpty, looksLikeSchedulePhrase(left) {
@@ -529,22 +536,27 @@ public enum RoutineScheduleHelper {
                     }
                 }
             }
-            idx = trimmed.index(after: idx)
-        }
 
-        // 3. Scan comma positions left-to-right, skipping commas that separate weekday tokens (`mon, wed, fri`).
-        idx = trimmed.startIndex
-        while idx < trimmed.endIndex {
-            if trimmed[idx] == "," {
+            // 3. Comma delimiter (skip weekday list commas `mon, wed, fri` and 5-field cron internal commas `0 9 * * 1,3,5`)
+            if ch == "," {
                 let nextIdx = trimmed.index(after: idx)
                 let left = String(trimmed[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let right = String(trimmed[nextIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !left.isEmpty, !right.isEmpty, looksLikeSchedulePhrase(left) {
+                    let nextCharIsNonWhitespace = nextIdx < trimmed.endIndex && !trimmed[nextIdx].isWhitespace
                     let firstRightWord = right
                         .split { !$0.isLetter && $0 != "&" }
                         .first
                         .map { String($0).lowercased() } ?? ""
-                    if !dayContinuationTokens.contains(firstRightWord) {
+                    let isCronInternalComma: Bool = {
+                        guard isFiveFieldCron(left), nextCharIsNonWhitespace else { return false }
+                        let immediateChar = trimmed[nextIdx]
+                        if immediateChar.isNumber || immediateChar == "*" || immediateChar == "?" {
+                            return true
+                        }
+                        return dayContinuationTokens.contains(firstRightWord)
+                    }()
+                    if !isCronInternalComma && !dayContinuationTokens.contains(firstRightWord) {
                         return RoutineNaturalLanguageSplit(
                             scheduleText: left,
                             prompt: right,
@@ -553,10 +565,28 @@ public enum RoutineScheduleHelper {
                     }
                 }
             }
+
             idx = trimmed.index(after: idx)
         }
 
         return nil
+    }
+
+    private static func isFiveFieldCron(_ text: String) -> Bool {
+        let parts = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+        guard parts.count == 5 else { return false }
+        for (i, part) in parts.enumerated() {
+            let valid = part.allSatisfy { ch in
+                if ch.isNumber || ch == "*" || ch == "/" || ch == "," || ch == "-" || ch == "?" {
+                    return true
+                }
+                // Month (field 3) and day-of-week (field 4) allow short names like MON,WED,FRI or JAN-DEC
+                return i >= 3 && ch.isLetter
+            }
+            if !valid { return false }
+        }
+        return true
     }
 
     /// Derives a crisp, concise sentence-case title from a routine prompt.
@@ -583,13 +613,7 @@ public enum RoutineScheduleHelper {
             return true
         }
         // Standard 5-field cron expression
-        let parts = lower.split(whereSeparator: { $0.isWhitespace })
-        if parts.count == 5 && parts.allSatisfy({ part in
-            part.allSatisfy { ch in ch.isNumber || ch == "*" || ch == "/" || ch == "," || ch == "-" }
-        }) {
-            return true
-        }
-        return false
+        return isFiveFieldCron(lower)
     }
 
     /// Lightweight local schedule preview (0ms feedback before `/api/routines/parse-schedule` responds).
@@ -900,9 +924,10 @@ public extension SuperspaceClient {
         let captured = snapshotRequestContextWithHostGen()
         let ctx = captured.context
         let myHostGen = captured.hostGen
-        let myFetchGen: UInt64 = stateLock.withLock {
+        let (myFetchGen, myListRunsSeq): (UInt64, UInt64) = stateLock.withLock {
             routinesFetchGen &+= 1
-            return routinesFetchGen
+            routineRunsFetchSeq &+= 1
+            return (routinesFetchGen, routineRunsFetchSeq)
         }
         guard var comps = URLComponents(url: ctx.baseURL.appendingPathComponent("api/routines"), resolvingAgainstBaseURL: false) else {
             return nil
@@ -968,20 +993,22 @@ public extension SuperspaceClient {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.currentHostSwitchGen == myHostGen, self.originString == ctx.origin, let s = self.state else { return }
+                var freshRecentRuns: [String: [RoutineRunRecordModel]] = [:]
                 let allowed = self.stateLock.withLock { () -> Bool in
                     guard self.hostSwitchGen == myHostGen, myFetchGen > self.lastAppliedRoutinesFetchGen else { return false }
                     self.lastAppliedRoutinesFetchGen = myFetchGen
-                    // Bump per-routine run history gens for every routine included in this fresher list snapshot
-                    // so older in-flight `GET /api/routines/:id/runs` calls cannot overwrite fresher history!
+                    // Only apply per-routine `recentRuns` whose list-start sequence is newer than the last applied
+                    // `/runs` or list fetch for that routine — preventing an older list fetch from clobbering a newer `/runs` fetch!
                     for (rid, runs) in decoded.recentRuns where !runs.isEmpty {
-                        let nextGen = (self.routineRunsFetchGenById[rid] ?? 0) &+ 1
-                        self.routineRunsFetchGenById[rid] = nextGen
-                        self.lastAppliedRoutineRunsFetchGenById[rid] = nextGen
+                        if myListRunsSeq > (self.lastAppliedRoutineRunsFetchGenById[rid] ?? 0) {
+                            self.lastAppliedRoutineRunsFetchGenById[rid] = myListRunsSeq
+                            freshRecentRuns[rid] = runs
+                        }
                     }
                     return true
                 }
                 guard allowed else { return }
-                s.applyFetchedRoutines(decoded.routines, recentRuns: decoded.recentRuns, fetchGen: myFetchGen)
+                s.applyFetchedRoutines(decoded.routines, recentRuns: freshRecentRuns, fetchGen: myFetchGen)
             }
             return decoded
         } catch {
@@ -1215,6 +1242,10 @@ public extension SuperspaceClient {
         if ignoreQuotaPace {
             body["ignoreQuotaPace"] = true
         }
+        let myRunStartSeq: UInt64 = stateLock.withLock {
+            routineRunsFetchSeq &+= 1
+            return routineRunsFetchSeq
+        }
         let req = Self.makeAuthenticatedPost(url: url, body: body, context: snap.context)
         do {
             let (data, resp) = try await snap.context.session.data(for: req)
@@ -1225,9 +1256,9 @@ public extension SuperspaceClient {
                 let updatedRoutine = decoded?.routine
                 if runRecord != nil {
                     stateLock.withLock {
-                        let nextGen = (routineRunsFetchGenById[routineId] ?? 0) &+ 1
-                        routineRunsFetchGenById[routineId] = nextGen
-                        lastAppliedRoutineRunsFetchGenById[routineId] = nextGen
+                        if myRunStartSeq > (lastAppliedRoutineRunsFetchGenById[routineId] ?? 0) {
+                            lastAppliedRoutineRunsFetchGenById[routineId] = myRunStartSeq
+                        }
                     }
                 }
                 if updatedRoutine != nil || runRecord != nil {
@@ -1238,8 +1269,13 @@ public extension SuperspaceClient {
                         }
                         if let r = runRecord {
                             var runs = s.routineRecentRunsById[routineId] ?? []
-                            runs.removeAll { $0.id == r.id }
-                            runs.insert(r, at: 0)
+                            if let existingIdx = runs.firstIndex(where: { $0.id == r.id }) {
+                                if runs[existingIdx].status == "running" || r.status != "running" {
+                                    runs[existingIdx] = r
+                                }
+                            } else {
+                                runs.insert(r, at: 0)
+                            }
                             s.routineRecentRunsById[routineId] = runs
                             s.markDirty()
                         }
@@ -1319,9 +1355,8 @@ public extension SuperspaceClient {
         let snap = snapshotRequestContextWithHostGen()
         let hostGen = snap.hostGen
         let myRunsGen: UInt64 = stateLock.withLock {
-            let next = (routineRunsFetchGenById[routineId] ?? 0) &+ 1
-            routineRunsFetchGenById[routineId] = next
-            return next
+            routineRunsFetchSeq &+= 1
+            return routineRunsFetchSeq
         }
         guard let encodedId = Self.encodePathSegment(routineId),
               var comps = URLComponents(url: snap.context.baseURL.appendingPathComponent("api/routines/\(encodedId)/runs"), resolvingAgainstBaseURL: false) else {

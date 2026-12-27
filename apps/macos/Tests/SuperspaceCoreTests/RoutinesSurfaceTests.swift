@@ -315,6 +315,19 @@ final class RoutinesSurfaceTests: XCTestCase {
         XCTAssertEqual(splitClockColon.scheduleText, "nightly at 2:30am")
         XCTAssertEqual(splitClockColon.prompt, "audit open PRs")
 
+        // Codex Astra Pass-2 #4 & #5: URL colons (`https://`), colons after comma schedule, & 5-field cron commas (`1,3,5`)!
+        let splitURLPrompt = try XCTUnwrap(RoutineScheduleHelper.splitNaturalLanguage("Weekdays at 9:30, check https://example.com"))
+        XCTAssertEqual(splitURLPrompt.scheduleText, "Weekdays at 9:30")
+        XCTAssertEqual(splitURLPrompt.prompt, "check https://example.com")
+
+        let splitPromptColon = try XCTUnwrap(RoutineScheduleHelper.splitNaturalLanguage("Weekdays at 9:30, check auth: fix token expiry"))
+        XCTAssertEqual(splitPromptColon.scheduleText, "Weekdays at 9:30")
+        XCTAssertEqual(splitPromptColon.prompt, "check auth: fix token expiry")
+
+        let splitCronList = try XCTUnwrap(RoutineScheduleHelper.splitNaturalLanguage("0 9 * * 1,3,5, run tests"))
+        XCTAssertEqual(splitCronList.scheduleText, "0 9 * * 1,3,5")
+        XCTAssertEqual(splitCronList.prompt, "run tests")
+
         // Non-schedule prefix should not falsely split
         XCTAssertNil(RoutineScheduleHelper.splitNaturalLanguage("check auth middleware, fix token expiry"))
 
@@ -660,6 +673,21 @@ final class RoutinesSurfaceTests: XCTestCase {
                 Self.contrastRatio(fg: inactiveInk, over: bg), 4.5,
                 "\(name) Open thread subtle link ink must meet WCAG AA >= 4.5:1"
             )
+
+            // Codex Astra Pass-2 #7: Archive danger button ink must meet WCAG AA >= 4.5:1 in BOTH normal AND hovered states!
+            let dangerInk = RoutinesSurfaceView.dangerControlInk(pal: pal)
+            for (hoverLabel, isHovered) in [("normal", false), ("hovered", true)] {
+                let dangerFill = mixColor(
+                    SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, isHovered ? 0.22 : 0.14),
+                    SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, isHovered ? 0.18 : 0.11),
+                    pal.light
+                )
+                let dangerBg = Self.composite(fg: dangerFill, over: bg)
+                XCTAssertGreaterThanOrEqual(
+                    Self.contrastRatio(fg: dangerInk, over: dangerBg), 4.5,
+                    "\(name) Archive button (\(hoverLabel)) composited contrast must meet WCAG AA >= 4.5:1"
+                )
+            }
         }
 
         // Codex Astra #21: Verify EVERY interactive hit target on real iPhone viewport (390×844) is >= 44pt (zero clipped slivers!)
@@ -701,6 +729,34 @@ final class RoutinesSurfaceTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(
                 hit.rectPt.width, 43.9,
                 "iPhone touch target '\(hit.accessibilityLabel ?? "\(hit.action)")' width \(hit.rectPt.width)pt must be >= 44pt"
+            )
+        }
+
+        // Codex Astra Pass-2 #6: On iPhone, scrolled routine secondaryTextFields clipped to < 44pt must NOT be registered!
+        state.routinesScrollY = 30
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 390, height: 844),
+            isFullscreenSlot: true,
+            expClamped: 1.0,
+            safeTopInset: 54,
+            alpha: 1.0,
+            isCompactPhone: true
+        )
+        let routineFields = ctx.secondaryTextFields.filter {
+            $0.id == .routinePrompt || $0.id == .routineSchedule || $0.id == .routineCheckCommand
+        }
+        for f in routineFields {
+            XCTAssertGreaterThanOrEqual(
+                f.frameRectPt.height, 43.9,
+                "iPhone secondary text field '\(f.title)' clipped height \(f.frameRectPt.height)pt must be >= 44pt"
+            )
+            XCTAssertGreaterThanOrEqual(
+                f.frameRectPt.width, 43.9,
+                "iPhone secondary text field '\(f.title)' clipped width \(f.frameRectPt.width)pt must be >= 44pt"
             )
         }
 
@@ -818,7 +874,38 @@ final class RoutinesSurfaceTests: XCTestCase {
 
         let secondPatch = try XCTUnwrap(server.recordedRequests().last(where: { $0.method == "PATCH" }))
         XCTAssertEqual(secondPatch.body["expectedRevision"] as? Int, 5)
+        XCTAssertTrue(secondPatch.body["checkCommand"] is NSNull, "PATCH after 409 must still send explicit null when checkCommand is empty")
+        XCTAssertTrue(secondPatch.body["profile"] is NSNull, "PATCH after 409 must still send explicit null when profile is Main/empty")
         XCTAssertFalse(state.routineComposer.isOpen, "Successful retry Save must close composer")
+
+        // Codex Astra Pass-2 #1: Editing a routine that ORIGINALLY had nil checkCommand & nil profile still sends explicit JSON null on PATCH!
+        let bareRoutine = RoutineRecordModel(
+            id: "rt-bare-1",
+            title: "Bare routine",
+            prompt: "Run checks",
+            cwd: "/Users/oskar/superspace",
+            backend: "claude",
+            profile: nil,
+            scheduleText: "Every 4 hours",
+            enabled: true,
+            checkCommand: nil,
+            revision: 1
+        )
+        _ = state.applyFetchedRoutines([bareRoutine], recentRuns: [:], fetchGen: 2)
+        controller.handle(action: .routineSurfaceAction(.editRoutine(routineId: "rt-bare-1")))
+        server.setHandler { method, path, _ in
+            if method == "PATCH" && path == "/api/routines/rt-bare-1" {
+                return (200, Data("{\"routine\":{\"id\":\"rt-bare-1\",\"title\":\"Bare routine\",\"prompt\":\"Run checks\",\"revision\":2}}".utf8))
+            }
+            return (200, Data("{\"routines\":[],\"recentRuns\":{}}".utf8))
+        }
+        controller.handle(action: .routineSurfaceAction(.submitComposer))
+        let expBare = expectation(description: "bare PATCH sends explicit nulls")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { expBare.fulfill() }
+        wait(for: [expBare], timeout: 2.0)
+        let barePatch = try XCTUnwrap(server.recordedRequests().last(where: { $0.method == "PATCH" && $0.path == "/api/routines/rt-bare-1" }))
+        XCTAssertTrue(barePatch.body["checkCommand"] is NSNull, "PATCH must always send explicit null for empty checkCommand even when original was nil")
+        XCTAssertTrue(barePatch.body["profile"] is NSNull, "PATCH must always send explicit null for empty profile even when original was nil")
     }
 
     func testFocusRestorationAfterCommandPaletteCloseTasksChatUnblockAndKeyboardNav() throws {
@@ -926,13 +1013,77 @@ final class RoutinesSurfaceTests: XCTestCase {
         let state = WorkspaceState(hostURL: baseURL, demoMode: false)
         let client = try SuperspaceClient(baseURL: baseURL, stateDir: tmpDir.path, state: state, offlineOnly: false)
 
-        // Codex Astra #5: `upsertRoutineIfFresh` never lets an older revision overwrite a fresher one!
-        let newer = RoutineRecordModel(id: "rt-fresh", title: "Fresher Title", revision: 5)
-        let older = RoutineRecordModel(id: "rt-fresh", title: "Stale Title", revision: 4)
+        // Codex Astra #5 & Pass-2 #2: `upsertRoutineIfFresh` never lets an older revision, older updatedAt,
+        // or stale `running` run status overwrite a fresher / terminal routine state!
+        let newer = RoutineRecordModel(
+            id: "rt-fresh",
+            title: "Fresher Title",
+            lastRunId: "run-10",
+            lastRunStatus: "completed_quiet",
+            revision: 5,
+            updatedAt: 2000
+        )
+        let older = RoutineRecordModel(id: "rt-fresh", title: "Stale Title", revision: 4, updatedAt: 1900)
         _ = state.applyFetchedRoutines([newer], recentRuns: [:], fetchGen: 1)
         state.upsertRoutineIfFresh(older)
         XCTAssertEqual(state.routines.first(where: { $0.id == "rt-fresh" })?.title, "Fresher Title")
         XCTAssertEqual(state.routines.first(where: { $0.id == "rt-fresh" })?.revision, 5)
+
+        let staleRunning = RoutineRecordModel(
+            id: "rt-fresh",
+            title: "Fresher Title",
+            lastRunId: "run-10",
+            lastRunStatus: "running",
+            revision: 5,
+            updatedAt: 2000
+        )
+        state.upsertRoutineIfFresh(staleRunning)
+        XCTAssertEqual(
+            state.routines.first(where: { $0.id == "rt-fresh" })?.lastRunStatus,
+            "completed_quiet",
+            "Equal-revision stale runNow response must NOT regress a terminal run back to running"
+        )
+
+        let olderTimestamp = RoutineRecordModel(
+            id: "rt-fresh",
+            title: "Older UpdatedAt",
+            lastRunId: "run-10",
+            lastRunStatus: "completed_quiet",
+            revision: 5,
+            updatedAt: 1500
+        )
+        state.upsertRoutineIfFresh(olderTimestamp)
+        XCTAssertEqual(
+            state.routines.first(where: { $0.id == "rt-fresh" })?.title,
+            "Fresher Title",
+            "Equal-revision payload with older updatedAt must NOT overwrite fresher record"
+        )
+
+        // Codex Astra Pass-2 #3: Older list fetch completing AFTER a newer `/runs` fetch must NOT clobber newer run history!
+        server.setHandler { method, path, _ in
+            if method == "GET" && path.hasPrefix("/api/routines?") {
+                Thread.sleep(forTimeInterval: 0.18)
+                return (200, Data("""
+                {"routines":[{"id":"rt-race","title":"Race","revision":2}],"recentRuns":{"rt-race":[{"id":"run-old","routineId":"rt-race","trigger":"schedule","status":"running","startedAt":1000}]}}
+                """.utf8))
+            }
+            if method == "GET" && path.hasPrefix("/api/routines/rt-race/runs") {
+                return (200, Data("""
+                {"runs":[{"id":"run-new","routineId":"rt-race","trigger":"manual","status":"completed_quiet","startedAt":2000}]}
+                """.utf8))
+            }
+            return (200, Data("{}".utf8))
+        }
+        async let slowList = client.fetchRoutines()
+        try await Task.sleep(nanoseconds: 35_000_000)
+        _ = await client.fetchRoutineRuns(routineId: "rt-race", limit: 20)
+        _ = await slowList
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(
+            state.routineRecentRunsById["rt-race"]?.first?.id,
+            "run-new",
+            "Older list fetch completing after a newer /runs fetch must NOT overwrite newer run history"
+        )
 
         // Codex Astra #19: Non-404 HTTP 500 clears loading state and surfaces user-facing error!
         server.setHandler { _, _, _ in
