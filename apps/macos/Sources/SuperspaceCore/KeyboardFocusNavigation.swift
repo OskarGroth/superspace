@@ -570,6 +570,19 @@ public enum KeyboardFocusNavigator {
             return "work:\(workActionKey(wAct))"
         case .routineSurfaceAction(let rAct):
             return "routine:\(routineActionKey(rAct))"
+        case .inlineMentionAction(let mAct):
+            return "mention:\(inlineMentionActionKey(mAct))"
+        }
+    }
+
+    private static func inlineMentionActionKey(_ act: InlineMentionHitAction) -> String {
+        switch act {
+        case .selectAutocomplete(let handle): return "autocomplete:\(handle.lowercased())"
+        case .dismissAutocomplete: return "autocomplete-dismiss"
+        case .toggleBypass: return "bypass-toggle"
+        case .forward(let mid, _): return "forward:\(mid)"
+        case .openThread(let cid): return "open:\(cid)"
+        case .dismiss(let mid): return "dismiss:\(mid)"
         }
     }
 

@@ -282,6 +282,9 @@ public enum ChatView {
         // Reserve bottom dock space for optional Live Error/Limit banner, Queued notice & collapsible Steps strip above composer
         let threadTop: Float = (isCompactPhone ? 38 : 56) + headerExtraH + topInset
         var dockCursorY: Float = windowH - composerH - bottomInset - (isCompactPhone ? 20 : 28)
+        if !state.isMentionPopupVisible && state.pendingAttachments.isEmpty && state.activeLeadingMentionParse != nil {
+            dockCursorY -= (isCompactPhone ? 48.0 : 36.0)
+        }
         let dockPad: Float = isCompactPhone ? 12 : 20
         let dockW = max(80, cw - dockPad * 2)
         let dockX = cx + dockPad
@@ -1622,6 +1625,11 @@ public enum ChatView {
             return "Thinking…"
         }()
 
+        let activeStatusLower = state.activeSession?.status.lowercased() ?? ""
+        let isParentExited = (activeStatusLower == "exited" || activeStatusLower == "ended" || activeStatusLower == "stopped" || activeStatusLower == "dead")
+        let parentBackendLabel = InlineMentionHelper.backendDisplayName(state.activeSession?.backend)
+        let visibleMentions = state.visibleInlineMentions
+
         // True lazy O(visible + log N) virtualized chat layout
         virtualizer.update(
             entries: state.entries,
@@ -1649,7 +1657,14 @@ public enum ChatView {
                 ? [:]
                 : Dictionary(uniqueKeysWithValues: state.sessions.map { ($0.id, $0) }),
             expandedOverflowIds: state.expandedOverflowIds,
-            toolMetadataVersion: state.toolMetadataVersion
+            toolMetadataVersion: state.toolMetadataVersion,
+            inlineMentions: visibleMentions,
+            inlineMentionErrorsById: state.inlineMentionErrorsById,
+            inlineMentionActionInFlightIds: state.inlineMentionActionInFlightIds,
+            inlineMentionNeedsResumeIds: state.inlineMentionNeedsResumeIds,
+            parentBackendLabel: parentBackendLabel,
+            isParentExited: isParentExited,
+            isCompactPhone: isCompactPhone
         )
         let resolvedVisible = virtualizer.resolveVisibleBlocks(
             viewportHeight: threadH,
@@ -2676,6 +2691,263 @@ public enum ChatView {
                         rectPt: CGRect(x: CGFloat(rowX), y: CGFloat(curY), width: CGFloat(rowW), height: CGFloat(h)),
                         action: .selectSession(childSessionId)
                     ))
+                }
+
+            case .inlineMention(let card):
+                let mention = card.mention
+                let mPal = InlineMentionVisualPalette.resolve(light: light)
+                let cardX = cx + 20
+                let cardW = max(120, cw - 40)
+                let contentX = cardX + 16
+                let contentW = max(80, cardW - 30)
+                let cardAlpha = splitChatAlpha * threadEdgeFade(yMid: curY + min(h * 0.5, 48))
+
+                // Borderless flat tonal surface (`borderWidth: 0`) + crisp 2pt vertical left accent hairline
+                ctx.addSolidRect(
+                    x: cardX, y: curY, w: cardW, h: h,
+                    radius: 10, fill: mPal.cardFill, border: .zero, borderWidth: 0,
+                    opacity: splitChatAlpha, clipPx: threadClipPx
+                )
+                let accentCol = InlineMentionVisualPalette.accentHairlineColor(
+                    for: mention.backend,
+                    status: mention.status,
+                    light: light
+                )
+                ctx.addSolidRect(
+                    x: cardX + 3, y: curY + 10, w: 2.0, h: max(12, h - 20),
+                    radius: 1.0, fill: accentCol, border: .zero, borderWidth: 0,
+                    opacity: splitChatAlpha, clipPx: threadClipPx
+                )
+
+                var my = curY + 12.0
+
+                // 1. Header row: `@Codex` (or `@Claude · Opus`, `@Gemini`) + status (`Thinking…` / `Done` / `Failed` / `Forwarded`)
+                let hdrTitle = mention.headerTitle
+                let hdrW = Float(atlas.measureWidth(text: hdrTitle, role: .semibold, sizePt: 12.2))
+                ctx.drawLine(
+                    hdrTitle,
+                    x: contentX, y: my + 1.5,
+                    role: .semibold, sizePt: 12.2,
+                    color: mPal.primaryInk, opacity: cardAlpha, clipPx: threadClipPx
+                )
+                var statusX = contentX + hdrW + 8.0
+                ctx.drawLine(
+                    "·",
+                    x: statusX, y: my + 1.5,
+                    role: .regular, sizePt: 11.2,
+                    color: mPal.mutedInk, opacity: cardAlpha * 0.78, clipPx: threadClipPx
+                )
+                statusX += 9.0
+
+                if mention.isRunning {
+                    let pulse = 0.42 + 0.54 * Float(0.5 + 0.5 * sin(state.elapsedTime * 4.4))
+                    ctx.addSolidRect(
+                        x: statusX, y: my + 6.0, w: 5.0, h: 5.0,
+                        radius: 2.5, fill: accentCol, border: .zero, borderWidth: 0,
+                        opacity: cardAlpha * pulse, clipPx: threadClipPx
+                    )
+                    statusX += 9.0
+                }
+
+                let statusColor: SIMD4<Float> = {
+                    if mention.isFailed { return mPal.badInk }
+                    if mention.isCompleted { return mPal.goodInk }
+                    return mPal.mutedInk
+                }()
+                ctx.drawLine(
+                    mention.statusDisplayLabel,
+                    x: statusX, y: my + 2.0,
+                    role: .medium, sizePt: 11.2,
+                    color: statusColor, opacity: cardAlpha, clipPx: threadClipPx
+                )
+
+                if let prof = mention.profile, !prof.isEmpty, prof != "main" {
+                    let pW = Float(atlas.measureWidth(text: prof, role: .medium, sizePt: 10.6))
+                    if contentX + contentW - pW > statusX + 56 {
+                        ctx.drawLine(
+                            prof,
+                            x: contentX + contentW - pW, y: my + 2.5,
+                            role: .medium, sizePt: 10.6,
+                            color: mPal.mutedInk, opacity: cardAlpha, clipPx: threadClipPx
+                        )
+                    }
+                }
+                my += 18.0
+
+                // 2. Compact muted prompt strip
+                if !card.promptLines.isEmpty {
+                    my += 5.0
+                    for pLine in card.promptLines {
+                        if my + 15 >= threadTop - 24 && my <= threadBottom + 24 {
+                            let la = splitChatAlpha * threadEdgeFade(yMid: my + 7.5)
+                            ctx.drawLine(
+                                pLine,
+                                x: contentX, y: my,
+                                role: .regular, sizePt: 11.2,
+                                color: mPal.mutedInk, opacity: la, clipPx: threadClipPx
+                            )
+                        }
+                        my += 15.0
+                    }
+                }
+
+                // 3. Optional 1-line quoted `Replying to: ...` excerpt
+                if let excerpt = card.excerptLine {
+                    my += 4.0
+                    if my + 15 >= threadTop - 24 && my <= threadBottom + 24 {
+                        let la = splitChatAlpha * threadEdgeFade(yMid: my + 7.5)
+                        ctx.addSolidRect(
+                            x: contentX, y: my + 2.0, w: 1.5, h: 11.0,
+                            radius: 0.75, fill: mPal.mutedInk, border: .zero, borderWidth: 0,
+                            opacity: la * 0.55, clipPx: threadClipPx
+                        )
+                        ctx.drawLine(
+                            excerpt,
+                            x: contentX + 8.0, y: my + 0.5,
+                            role: .regular, sizePt: 10.6,
+                            color: mPal.mutedInk, opacity: la, clipPx: threadClipPx
+                        )
+                    }
+                    my += 15.0
+                }
+
+                // 4. Clean wrapped Markdown / prose reply body (or failure reason)
+                if !card.replyLines.isEmpty {
+                    my += 8.0
+                    for (lineIdx, richLine) in card.replyLines.enumerated() {
+                        if my + 18 >= threadTop - 24 && my <= threadBottom + 24 {
+                            let la = splitChatAlpha * threadEdgeFade(yMid: my + 9.0)
+                            if la > 0.01 {
+                                if la > 0.4 && my + 18 >= threadTop && my <= threadBottom {
+                                    let lw = max(12, atlas.measureWidth(text: richLine.plainText, role: .regular, sizePt: 12.8))
+                                    selection.registerLine(
+                                        surface: "chat",
+                                        blockId: blk.id,
+                                        lineOrdinal: lineIdx,
+                                        text: richLine.plainText,
+                                        rectPt: CGRect(x: CGFloat(contentX), y: CGFloat(my), width: lw, height: 17.5),
+                                        role: .regular,
+                                        sizePt: 12.8,
+                                        trailingJoin: richLine.trailingJoin
+                                    )
+                                }
+                                for seg in richLine.segments {
+                                    let sx = contentX + seg.xOffsetPt
+                                    if seg.kind == .code {
+                                        ctx.addSolidRect(
+                                            x: sx, y: my + 0.5, w: seg.widthPt, h: 16.0,
+                                            radius: 4.5, fill: inlineCodePillFill, border: .zero, borderWidth: 0,
+                                            opacity: la, clipPx: threadClipPx
+                                        )
+                                        ctx.drawLine(
+                                            seg.text,
+                                            x: sx + 4.0, y: my + 1.5,
+                                            role: .mono, sizePt: 11.4,
+                                            color: mPal.primaryInk, opacity: la, clipPx: threadClipPx
+                                        )
+                                    } else {
+                                        let isLinkSegment: Bool = {
+                                            if case .link = seg.kind { return true }
+                                            return false
+                                        }()
+                                        let segCol: SIMD4<Float> = card.replyIsError
+                                            ? mPal.badInk
+                                            : (isLinkSegment ? extLinkTextCol : mPal.primaryInk)
+                                        ctx.drawLine(
+                                            seg.text,
+                                            x: sx, y: my + 1.0,
+                                            role: seg.role, sizePt: 12.8,
+                                            color: segCol, opacity: la, clipPx: threadClipPx
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        my += 18.0
+                    }
+                }
+
+                // 5. Inline action error line (e.g. forward / dismiss failure)
+                if !card.actionErrorLines.isEmpty {
+                    my += 6.0
+                    for errLine in card.actionErrorLines {
+                        if my + 15 >= threadTop - 24 && my <= threadBottom + 24 {
+                            let la = splitChatAlpha * threadEdgeFade(yMid: my + 7.5)
+                            ctx.drawLine(
+                                errLine,
+                                x: contentX, y: my,
+                                role: .medium, sizePt: 11.0,
+                                color: mPal.badInk, opacity: la, clipPx: threadClipPx
+                            )
+                        }
+                        my += 15.0
+                    }
+                }
+
+                // 6. Quiet borderless footer actions (`Send to <ParentBackend>`, `Open thread`, `Dismiss`)
+                if card.footerHeight > 0 {
+                    my += 10.0
+                    let btnFontPt: CGFloat = card.isCompactPhone ? 12.0 : 11.2
+                    let threadViewportCGRect = CGRect(x: CGFloat(cx), y: CGFloat(threadTop), width: CGFloat(cw), height: CGFloat(threadH))
+
+                    for btn in card.footerButtons {
+                        let bx = contentX + btn.relX
+                        let by = my + btn.relY
+                        let btnRect = CGRect(x: CGFloat(bx), y: CGFloat(by), width: CGFloat(btn.width), height: CGFloat(btn.height))
+                        let btnAlpha = splitChatAlpha * threadEdgeFade(yMid: by + btn.height * 0.5)
+                        guard btnAlpha > 0.01 else { continue }
+
+                        if btn.isForwardedBadge {
+                            ctx.drawLine(
+                                btn.label,
+                                x: bx, y: by + (btn.height - Float(btnFontPt) - 2.0) * 0.5,
+                                role: .medium, sizePt: btnFontPt,
+                                color: mPal.goodInk, opacity: btnAlpha, clipPx: threadClipPx
+                            )
+                        } else {
+                            let isHovered = state.hoverPointPt.map { btnRect.contains($0) } ?? false
+                            let visualH: Float = card.isCompactPhone ? 34.0 : btn.height
+                            let visualY: Float = by + (btn.height - visualH) * 0.5
+                            if btn.isLifted || isHovered {
+                                let fill = isHovered ? mPal.buttonHoverFill : mPal.buttonFill
+                                ctx.addSolidRect(
+                                    x: bx, y: visualY, w: btn.width, h: visualH,
+                                    radius: 8.0, fill: fill, border: .zero, borderWidth: 0,
+                                    opacity: btnAlpha * (btn.isEnabled ? 1.0 : 0.55), clipPx: threadClipPx
+                                )
+                            } else {
+                                // Subtle flat tonal backing on secondary actions for clean visual anchoring
+                                ctx.addSolidRect(
+                                    x: bx, y: visualY, w: btn.width, h: visualH,
+                                    radius: 8.0, fill: mPal.promptWellFill, border: .zero, borderWidth: 0,
+                                    opacity: btnAlpha * (btn.isEnabled ? 1.0 : 0.55), clipPx: threadClipPx
+                                )
+                            }
+                            let lblW = Float(atlas.measureWidth(text: btn.label, role: .medium, sizePt: btnFontPt))
+                            let lblInk = btn.isLifted ? mPal.primaryInk : mPal.secondaryInk
+                            ctx.drawLine(
+                                btn.label,
+                                x: bx + (btn.width - lblW) * 0.5,
+                                y: visualY + (visualH - Float(btnFontPt) - 2.4) * 0.5,
+                                role: .medium, sizePt: btnFontPt,
+                                color: lblInk,
+                                opacity: btnAlpha * (btn.isEnabled ? 1.0 : 0.55),
+                                clipPx: threadClipPx
+                            )
+                            if let act = btn.action, splitChatAlpha > 0.5 {
+                                let clipped = btnRect.intersection(threadViewportCGRect)
+                                if !clipped.isNull && clipped.width >= 4 && clipped.height >= 4 {
+                                    ctx.hitRegions.append(HitRegion(
+                                        rectPt: clipped,
+                                        action: .inlineMentionAction(act),
+                                        accessibilityLabel: "\(btn.label) (\(mention.headerTitle))",
+                                        isEnabled: btn.isEnabled,
+                                        region: .chatBody
+                                    ))
+                                }
+                            }
+                        }
+                    }
                 }
 
             case .image(let sid, let imageKey):

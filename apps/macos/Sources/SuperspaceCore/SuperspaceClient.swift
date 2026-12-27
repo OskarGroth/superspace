@@ -525,12 +525,12 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var _sessionInvalidated: Bool = false
     private var _verifiedSecret: String?
     private var _streamedSessionId: String?
-    private var _activeSessionId: String?
+    internal var _activeSessionId: String?
     private var _firstSessionId: String?
     private var _allowDemoFallback: Bool = false
     private var _endedRequestIds: Set<String> = []
     private var _needsLiveBaselineForSession: String? = nil
-    private var sessionSelectionGen: UInt64 = 0
+    internal var sessionSelectionGen: UInt64 = 0
     private var orchestrationFetchGen: UInt64 = 0
     internal var flowFetchGen: UInt64 = 0
     internal var lastAppliedFlowFetchGen: UInt64 = 0
@@ -538,6 +538,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var lastAppliedRoutinesFetchGen: UInt64 = 0
     internal var routineRunsFetchSeq: UInt64 = 0
     internal var lastAppliedRoutineRunsFetchGenById: [String: UInt64] = [:]
+    internal var mentionsFetchGen: UInt64 = 0
+    internal var lastAppliedMentionsFetchGenBySession: [String: UInt64] = [:]
     internal var workWithDoneFetchGen: UInt64 = 0
     internal var lastAppliedWorkWithDoneFetchGen: UInt64 = 0
     internal var hostSwitchGen: UInt64 = 0
@@ -547,6 +549,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var inFlightThreadSwitchSessionIds: Set<String> = []
     internal var flowDebounceTask: Task<Void, Never>?
     internal var routinesDebounceTask: Task<Void, Never>?
+    internal var mentionsDebounceTask: Task<Void, Never>?
     private var sessionFilesFetchGen: UInt64 = 0
     private var filePreviewFetchGen: UInt64 = 0
     private var changesFetchGen: UInt64 = 0
@@ -926,6 +929,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         lastAppliedRoutinesFetchGen = routinesFetchGen
         routineRunsFetchSeq &+= 1
         lastAppliedRoutineRunsFetchGenById.removeAll()
+        mentionsFetchGen &+= 1
+        lastAppliedMentionsFetchGenBySession.removeAll()
         workWithDoneFetchGen &+= 1
         lastAppliedWorkWithDoneFetchGen = workWithDoneFetchGen
         hostSwitchGen &+= 1
@@ -939,9 +944,11 @@ public final class SuperspaceClient: @unchecked Sendable {
         activeChangesSource = .workingTree
         let prevFlowTask = flowDebounceTask
         let prevRoutinesTask = routinesDebounceTask
+        let prevMentionsTask = mentionsDebounceTask
         let prevFilesTask = sessionFilesDebounceTask
         flowDebounceTask = nil
         routinesDebounceTask = nil
+        mentionsDebounceTask = nil
         sessionFilesDebounceTask = nil
         allowDemo = _allowDemoFallback
         stateLock.unlock()
@@ -951,6 +958,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevSpaces?.cancel()
         prevFlowTask?.cancel()
         prevRoutinesTask?.cancel()
+        prevMentionsTask?.cancel()
         prevFilesTask?.cancel()
         oldSession.invalidateAndCancel()
 
@@ -1000,6 +1008,7 @@ public final class SuperspaceClient: @unchecked Sendable {
             s.blindAuditLaunchingSessionIds.removeAll()
             s.councilLaunchingSessionIds.removeAll()
             s.resetReviewForwardPanelState()
+            s.resetInlineMentionsStateForHostSwitch()
             s.reviewForwardSentDigestBySession.removeAll()
             s.reviewForwardClientIdByOpKey.removeAll()
             s.pendingPeekOffer = nil
@@ -1383,7 +1392,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         return sessionSelectionGen
     }
 
-    private func isCurrentSelection(generation: UInt64) -> Bool {
+    internal func isCurrentSelection(generation: UInt64) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return sessionSelectionGen == generation
@@ -1415,6 +1424,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         activeChangesSource = .workingTree
         reviewForwardInfoGen &+= 1
         reviewForwardSendGen &+= 1
+        mentionsFetchGen &+= 1
         inFlightCouncilSessionIds.removeAll()
         let myGen = sessionSelectionGen
         _streamedSessionId = sessionId
@@ -1422,12 +1432,15 @@ public final class SuperspaceClient: @unchecked Sendable {
         _endedRequestIds.removeAll()
         let prevStream = sessionStreamTask
         let prevFilesDebounce = sessionFilesDebounceTask
+        let prevMentionsDebounce = mentionsDebounceTask
         sessionStreamTask = nil
         sessionFilesDebounceTask = nil
+        mentionsDebounceTask = nil
         stateLock.unlock()
 
         prevStream?.cancel()
         prevFilesDebounce?.cancel()
+        prevMentionsDebounce?.cancel()
 
         // Synchronously apply on main thread so calling `sendMessage` in the same runloop turn
         // always observes the newly selected `state.activeSessionId`.
@@ -1443,6 +1456,9 @@ public final class SuperspaceClient: @unchecked Sendable {
             fetchChanges(sessionId: sessionId)
             fetchCheckpoints(for: sessionId)
             fetchOrchestration(sessionId: sessionId)
+            Task { [weak self] in
+                _ = await self?.fetchInlineMentions(sessionId: sessionId)
+            }
             let newTask = Task<Void, Never> { [weak self] in
                 guard let self else { return }
                 await self.runConversationStreamLoop(sessionId: sessionId, generation: myGen)
@@ -1516,6 +1532,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         s.liveThoughtExpanded = false
         s.checklistExpanded = false
         s.resetReviewForwardPanelState()
+        s.resetInlineMentionsForSessionSwitch(nextSessionId: sessionId)
         s.turnCheckpoints = []
         s.pendingRequests = []
         s.questionDraftAnswers = [:]
@@ -6619,6 +6636,9 @@ public final class SuperspaceClient: @unchecked Sendable {
                     await self?.performFetchPreviews()
                     _ = await self?.fetchFlowSnapshot()
                     _ = await self?.fetchRoutines()
+                    if let sid = self?.currentActiveSessionId, !sid.hasPrefix("offline-") {
+                        _ = await self?.fetchInlineMentions(sessionId: sid)
+                    }
                 }
 
                 try await consumeSSE(bytes: bytes) { [weak self] eventName, payload in
@@ -6675,7 +6695,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    private func handleListEvent(name: String, payload: String) {
+    internal func handleListEvent(name: String, payload: String) {
         guard let data = payload.data(using: .utf8) else { return }
         if name == "sessions" {
             guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
@@ -6847,12 +6867,19 @@ public final class SuperspaceClient: @unchecked Sendable {
             scheduleDebouncedFlowRefresh()
         } else if name == "routines_updated" || name == "routines" {
             scheduleDebouncedRoutinesRefresh()
+        } else if name == "mentions_updated" {
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let evSid = obj?["sessionId"] as? String
+            scheduleDebouncedMentionsRefresh(forSessionId: evSid)
         } else if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let evType = obj["type"] as? String
             if evType == "flow" {
                 scheduleDebouncedFlowRefresh()
             } else if evType == "routines_updated" {
                 scheduleDebouncedRoutinesRefresh()
+            } else if evType == "mentions_updated" {
+                let evSid = obj["sessionId"] as? String
+                scheduleDebouncedMentionsRefresh(forSessionId: evSid)
             }
         }
     }

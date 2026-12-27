@@ -1800,6 +1800,15 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             return true
         }
 
+        // Route valid leading `@Handle <question>` prompts (when not bypassed) to inline cross-model mentions
+        // without interrupting the active parent session.
+        if controller.trySubmitComposerAsInlineMention(fromVoice: fromVoice) {
+            resetCaretBlinkTimer()
+            state.markDirty()
+            requestRender()
+            return true
+        }
+
         guard client.sendMessage(text: payload, attachments: attachments, voicePrompt: fromVoice) else {
             // Durable enqueue failed or host has no active session — keep draft, undo stack, and attachments intact.
             state.markDirty()

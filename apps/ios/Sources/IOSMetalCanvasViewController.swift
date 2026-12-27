@@ -931,6 +931,13 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             return wAct.isQuickCaptureAction
         case .routineSurfaceAction(let rAct):
             return rAct.isComposerAction
+        case .inlineMentionAction(let mAct):
+            switch mAct {
+            case .selectAutocomplete, .dismissAutocomplete, .toggleBypass:
+                return true
+            case .forward, .openThread, .dismiss:
+                return false
+            }
         case .modalSheetAction(let m):
             switch m {
             case .focusNewSessionPrompt, .focusNewSessionFolderSearch, .focusPairHostURL, .focusPairCode,
@@ -1228,6 +1235,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             if state.routineComposer.isOpen && !state.routineComposer.isSubmitting {
                 textInputBridge.focus(target: .secondary(.routinePrompt))
             }
+        case .inlineMentionAction(.selectAutocomplete):
+            textInputBridge.syncFromCoreToTextView()
         default:
             break
         }
@@ -1397,8 +1406,24 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
     func submitComposer() {
         textInputBridge.commitMarkedTextIfNeeded()
+        if state.isMentionPopupVisible && controller.acceptSelectedMentionAutocomplete() {
+            textInputBridge.syncFromCoreToTextView()
+            impactLight.impactOccurred()
+            state.markDirty()
+            requestRender()
+            return
+        }
         let draft = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !draft.isEmpty || !state.pendingAttachments.isEmpty else { return }
+        if controller.trySubmitComposerAsInlineMention(fromVoice: false) {
+            textInputBridge.syncFromCoreToTextView()
+            textInputBridge.blur()
+            controller.setFocus(.none)
+            impactLight.impactOccurred()
+            state.markDirty()
+            requestRender()
+            return
+        }
         let attachments = state.pendingAttachments
         if client.sendMessage(text: draft, attachments: attachments, clearComposer: true) {
             state.pendingAttachments.removeAll()

@@ -2700,6 +2700,17 @@ public enum HitAction: Equatable {
     case workSurfaceAction(WorkSurfaceHitAction)
     // Pure-Metal Routines Surface actions (`Tasks · Routines`)
     case routineSurfaceAction(RoutineSurfaceHitAction)
+    // Pure-Metal Inline @Mentions actions (autocomplete, composer bypass, reply card footer)
+    case inlineMentionAction(InlineMentionHitAction)
+}
+
+public enum InlineMentionHitAction: Equatable, Sendable {
+    case selectAutocomplete(handle: String)
+    case dismissAutocomplete
+    case toggleBypass
+    case forward(mentionId: String, allowResume: Bool)
+    case openThread(childSessionId: String)
+    case dismiss(mentionId: String)
 }
 
 public enum WorkSurfaceHitAction: Equatable, Sendable {
@@ -3692,6 +3703,7 @@ public final class WorkspaceState: @unchecked Sendable {
                     pendingAttachments = []
                 }
                 resetReviewForwardPanelState()
+                resetInlineMentionsForSessionSwitch(nextSessionId: activeSessionId)
                 fileViewerHighlightPath = nil
                 fileViewerHighlightLine = nil
                 onSwiftUISessionChanged?()
@@ -4347,6 +4359,7 @@ public final class WorkspaceState: @unchecked Sendable {
         pendingQuickCaptureSignature = nil
         workQuickCaptureError = nil
         resetRoutinesStateForHostSwitch()
+        resetInlineMentionsStateForHostSwitch()
         sessionChangesSource = .workingTree
         sessionChangesLoadedSource = nil
         sessionChangesRequestGen &+= 1
@@ -4562,6 +4575,227 @@ public final class WorkspaceState: @unchecked Sendable {
         routinesMaxScrollY = 0
         routinesScrollSpring.snap(to: 0)
         routineComposer.reset()
+    }
+
+    // MARK: - Canonical Inline @Mentions State (100% AppKit-Free)
+
+    public var inlineMentions: [InlineMentionRecordModel] = []
+    public var inlineMentionsSessionId: String? = nil
+    public var inlineMentionsSupported: Bool = true
+    public var inlineMentionsLoading: Bool = false
+    public var inlineMentionDismissedIds: Set<String> = []
+    public var inlineMentionActionInFlightIds: Set<String> = []
+    public var inlineMentionErrorsById: [String: String] = [:]
+    public var inlineMentionNeedsResumeIds: Set<String> = []
+    public var inlineMentionOptimisticByClientId: [String: [InlineMentionRecordModel]] = [:]
+    public var lastAppliedMentionsFetchGen: UInt64 = 0
+    public var mentionPopupDismissedForQuery: String? = nil
+    public var mentionPopupSelectedIndex: Int = 0
+    public var mentionBypassActive: Bool = false
+
+    public func resetInlineMentionsForSessionSwitch(nextSessionId: String?) {
+        if inlineMentionsSessionId != nextSessionId {
+            inlineMentions = []
+            inlineMentionsSessionId = nextSessionId
+            inlineMentionsLoading = false
+            inlineMentionDismissedIds.removeAll()
+            inlineMentionActionInFlightIds.removeAll()
+            inlineMentionErrorsById.removeAll()
+            inlineMentionNeedsResumeIds.removeAll()
+            inlineMentionOptimisticByClientId.removeAll()
+            lastAppliedMentionsFetchGen = 0
+        }
+        mentionPopupDismissedForQuery = nil
+        mentionPopupSelectedIndex = 0
+        mentionBypassActive = false
+    }
+
+    public func resetInlineMentionsStateForHostSwitch() {
+        inlineMentions = []
+        inlineMentionsSessionId = nil
+        inlineMentionsSupported = true
+        inlineMentionsLoading = false
+        inlineMentionDismissedIds.removeAll()
+        inlineMentionActionInFlightIds.removeAll()
+        inlineMentionErrorsById.removeAll()
+        inlineMentionNeedsResumeIds.removeAll()
+        inlineMentionOptimisticByClientId.removeAll()
+        lastAppliedMentionsFetchGen = 0
+        mentionPopupDismissedForQuery = nil
+        mentionPopupSelectedIndex = 0
+        mentionBypassActive = false
+    }
+
+    /// True when the active session is eligible for inline cross-model `@mentions`
+    /// (live non-review session and host has not returned 404/501).
+    public var activeSessionSupportsInlineMentions: Bool {
+        guard inlineMentionsSupported else { return false }
+        guard let sid = activeSessionId, !sid.isEmpty else { return false }
+        if let rev = activeSession?.reviewOf?.trimmingCharacters(in: .whitespacesAndNewlines), !rev.isEmpty {
+            return false
+        }
+        return true
+    }
+
+    /// Composer text strictly preceding the current caret head (UTF-16 safe).
+    public var composerTextBeforeCaret: String {
+        let caret = max(0, min(composerEditor.utf16Length, composerEditor.caretUTF16))
+        guard caret > 0 else { return "" }
+        let idx = composerEditor.stringIndex(forUTF16: caret)
+        return String(composerEditor.text[..<idx])
+    }
+
+    /// Active `@` mention autocomplete match right before the caret, or `nil` when suppressed/dismissed/ineligible.
+    public var activeMentionAutocomplete: MentionAutocompleteMatch? {
+        guard activeSessionSupportsInlineMentions else { return nil }
+        guard !voiceModeActive, !desktopPilotActive else { return nil }
+        guard !composerEditor.hasMarkedText else { return nil }
+        let prefix = composerTextBeforeCaret
+        guard let match = InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: prefix) else {
+            return nil
+        }
+        if mentionPopupDismissedForQuery == match.fullPrefixBeforeCaret {
+            return nil
+        }
+        return match
+    }
+
+    /// Strict gating predicate used by `KeyEventRouter` and `SkyOverlayView`:
+    /// true ONLY when the chat composer is focused, a matching `@` query is active, and no blocking modal/menu is open.
+    public var isMentionPopupVisible: Bool {
+        guard focusTarget == .composer else { return false }
+        guard !showOrbQuickMenu,
+              !newSessionSheet.isOpen,
+              !pairHostSheet.isOpen,
+              !goalLauncherSheet.isOpen,
+              !voiceModeActive,
+              !desktopPilotActive,
+              !blocksComposerForWorkQuickCapture,
+              !blocksComposerForRoutines else {
+            return false
+        }
+        return activeMentionAutocomplete != nil
+    }
+
+    /// Parsed leading `@Handle <question>` from the current composer draft (when eligible).
+    public var activeLeadingMentionParse: ParsedLeadingMentions? {
+        guard activeSessionSupportsInlineMentions else { return nil }
+        guard !voiceModeActive, !desktopPilotActive else { return nil }
+        return InlineMentionHelper.parseLeadingMentions(composerEditor.text)
+    }
+
+    /// Non-dismissed inline mentions for the active session (combining server records with any
+    /// in-flight optimistic placeholders, sorted chronologically by `createdAt`).
+    public var visibleInlineMentions: [InlineMentionRecordModel] {
+        guard let activeSid = activeSessionId, !activeSid.isEmpty else { return [] }
+        var combined: [InlineMentionRecordModel] = []
+        var seenIds = Set<String>()
+        for m in inlineMentions {
+            guard !m.isDismissed, !inlineMentionDismissedIds.contains(m.id) else { continue }
+            if !m.parentSessionId.isEmpty && m.parentSessionId != activeSid { continue }
+            seenIds.insert(m.id)
+            combined.append(m)
+        }
+        for (_, list) in inlineMentionOptimisticByClientId {
+            for m in list {
+                guard !m.isDismissed, !inlineMentionDismissedIds.contains(m.id) else { continue }
+                if !m.parentSessionId.isEmpty && m.parentSessionId != activeSid { continue }
+                if !seenIds.contains(m.id) {
+                    seenIds.insert(m.id)
+                    combined.append(m)
+                }
+            }
+        }
+        combined.sort { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            return lhs.id < rhs.id
+        }
+        return combined
+    }
+
+    /// Reconciles a fresh server fetch for `sessionId`, protecting against:
+    /// - stale/out-of-order fetch generations
+    /// - resurrecting optimistically dismissed mentions
+    /// - regressing terminal (`completed`/`failed`/`dismissed`) or `forwarded` mentions back to `running` / unforwarded.
+    @discardableResult
+    public func applyFetchedInlineMentions(
+        _ fetched: [InlineMentionRecordModel],
+        sessionId: String,
+        fetchGen: UInt64
+    ) -> Bool {
+        guard activeSessionId == sessionId else { return false }
+        guard fetchGen >= lastAppliedMentionsFetchGen else { return false }
+        lastAppliedMentionsFetchGen = fetchGen
+        inlineMentionsSessionId = sessionId
+        inlineMentionsLoading = false
+
+        let existingById = Dictionary(uniqueKeysWithValues: inlineMentions.map { ($0.id, $0) })
+        var merged: [InlineMentionRecordModel] = []
+        merged.reserveCapacity(fetched.count)
+
+        for incoming in fetched {
+            if inlineMentionDismissedIds.contains(incoming.id) || incoming.isDismissed {
+                continue
+            }
+            if let existing = existingById[incoming.id] {
+                merged.append(Self.reconcileInlineMention(existing: existing, incoming: incoming))
+            } else {
+                merged.append(incoming)
+            }
+        }
+
+        // Preserve any freshly-created local server mention (non-optimistic) that may not yet appear in an older snapshot
+        // only if its id wasn't in `fetched` AND it was dismissed nowhere — wait: if server omitted it and it's not optimistic,
+        // server is authoritative for non-dismissed list, so `merged` is clean and never resurrects server-dismissed items.
+        merged.sort { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            return lhs.id < rhs.id
+        }
+        inlineMentions = merged
+        markDirty()
+        return true
+    }
+
+    /// Upserts a single inline mention from a create/forward/dismiss response without regressing terminal states
+    /// or resurrecting locally dismissed records.
+    public func upsertInlineMentionIfFresh(_ incoming: InlineMentionRecordModel) {
+        if inlineMentionDismissedIds.contains(incoming.id) || incoming.isDismissed {
+            inlineMentions.removeAll { $0.id == incoming.id }
+            markDirty()
+            return
+        }
+        if let activeSid = activeSessionId, !incoming.parentSessionId.isEmpty, incoming.parentSessionId != activeSid {
+            return
+        }
+        if let idx = inlineMentions.firstIndex(where: { $0.id == incoming.id }) {
+            inlineMentions[idx] = Self.reconcileInlineMention(existing: inlineMentions[idx], incoming: incoming)
+        } else {
+            inlineMentions.append(incoming)
+            inlineMentions.sort { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id < rhs.id
+            }
+        }
+        markDirty()
+    }
+
+    private static func reconcileInlineMention(
+        existing: InlineMentionRecordModel,
+        incoming: InlineMentionRecordModel
+    ) -> InlineMentionRecordModel {
+        // Never regress a terminal mention back to `running`.
+        if existing.isSettled && incoming.isRunning {
+            return existing
+        }
+        // Never overwrite with strictly older `updatedAt`.
+        if existing.updatedAt > incoming.updatedAt && existing.status == incoming.status {
+            return existing
+        }
+        // Never clear `forwardedAt` once forwarded locally.
+        if existing.isForwarded && !incoming.isForwarded && incoming.updatedAt <= existing.updatedAt {
+            return existing
+        }
+        return incoming
     }
 
     public var isRoutinesTabActive: Bool {
@@ -5130,7 +5364,26 @@ public final class WorkspaceState: @unchecked Sendable {
     public var inlineVisualHTML: (title: String, html: String)? = nil
 
     // Pure-Metal composer text editor state (driven by NSTextInputClient — zero NSTextView!)
-    public var composerEditor = TextEditorState()
+    public var composerEditor = TextEditorState() {
+        didSet {
+            if composerEditor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if mentionBypassActive { mentionBypassActive = false }
+                if mentionPopupDismissedForQuery != nil { mentionPopupDismissedForQuery = nil }
+                if mentionPopupSelectedIndex != 0 { mentionPopupSelectedIndex = 0 }
+            } else if let dismissed = mentionPopupDismissedForQuery,
+                      dismissed != composerTextBeforeCaret {
+                mentionPopupDismissedForQuery = nil
+                mentionPopupSelectedIndex = 0
+            }
+            if let match = activeMentionAutocomplete {
+                if mentionPopupSelectedIndex >= match.candidates.count {
+                    mentionPopupSelectedIndex = max(0, match.candidates.count - 1)
+                }
+            } else if mentionPopupSelectedIndex != 0 {
+                mentionPopupSelectedIndex = 0
+            }
+        }
+    }
     public var caretBlinkVisible: Bool = true
     public var composerText: String {
         get { composerEditor.text }
@@ -6687,6 +6940,7 @@ public final class WorkspaceState: @unchecked Sendable {
     public var canSuspendTo0Hz: Bool {
         if !allSpringsSettled { return false }
         if livePhase == "working" || livePhase == "starting" { return false }
+        if visibleInlineMentions.contains(where: { $0.isRunning }) { return false }
         if companionSlots.contains(.swiftui) && (swiftuiBuildPhase == .compiling || macAppBuildPhase == .compiling) { return false }
         // Keep 120Hz active for the live coral audio-reactive ring during active recording
         // or while the monumental Voice Mode companion orb is breathing on stage;

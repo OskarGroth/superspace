@@ -148,6 +148,7 @@ public enum VirtualBlockKind: Equatable, Sendable {
     case codeBlock(language: String, lines: [String], fullCode: String, highlighted: [[SyntaxSpan]])
     case notice(lines: [String], lineJoins: [LineJoinSeparator], isError: Bool)
     case childWorker(sessionId: String, title: String, backendBadge: String, status: String, isReview: Bool)
+    case inlineMention(InlineMentionCardData)
     case image(sessionId: String, imageKey: String)
     case turnFooter(
         turnId: String,
@@ -170,11 +171,81 @@ public enum VirtualBlockKind: Equatable, Sendable {
     /// (ZeroKit Lab3 streaming-transcript zero-drift invariant).
     public var isPreferredScrollAnchor: Bool {
         switch self {
-        case .paragraph, .heading, .bullet, .taskItem, .blockquote, .codeBlock, .table, .user, .notice, .image:
+        case .paragraph, .heading, .bullet, .taskItem, .blockquote, .codeBlock, .table, .user, .notice, .image, .inlineMention:
             return true
         case .activityGroup, .tool, .childWorker, .turnFooter, .horizontalRule, .liveStatus:
             return false
         }
+    }
+}
+
+/// Pre-measured layout data for a single rendered inline cross-model `@mention` reply card
+/// inside the virtualized chat timeline.
+public struct InlineMentionFooterButtonLayout: Equatable, Sendable {
+    public let label: String
+    public let action: InlineMentionHitAction?
+    public let isLifted: Bool
+    public let isForwardedBadge: Bool
+    public let isEnabled: Bool
+    public let relX: Float
+    public let relY: Float
+    public let width: Float
+    public let height: Float
+
+    public init(
+        label: String,
+        action: InlineMentionHitAction?,
+        isLifted: Bool,
+        isForwardedBadge: Bool,
+        isEnabled: Bool,
+        relX: Float,
+        relY: Float,
+        width: Float,
+        height: Float
+    ) {
+        self.label = label
+        self.action = action
+        self.isLifted = isLifted
+        self.isForwardedBadge = isForwardedBadge
+        self.isEnabled = isEnabled
+        self.relX = relX
+        self.relY = relY
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct InlineMentionCardData: Equatable, Sendable {
+    public let mention: InlineMentionRecordModel
+    public let promptLines: [String]
+    public let excerptLine: String?
+    public let replyLines: [WrappedRichLine]
+    public let replyIsError: Bool
+    public let actionErrorLines: [String]
+    public let footerButtons: [InlineMentionFooterButtonLayout]
+    public let footerHeight: Float
+    public let isCompactPhone: Bool
+
+    public init(
+        mention: InlineMentionRecordModel,
+        promptLines: [String],
+        excerptLine: String?,
+        replyLines: [WrappedRichLine],
+        replyIsError: Bool,
+        actionErrorLines: [String],
+        footerButtons: [InlineMentionFooterButtonLayout],
+        footerHeight: Float,
+        isCompactPhone: Bool
+    ) {
+        self.mention = mention
+        self.promptLines = promptLines
+        self.excerptLine = excerptLine
+        self.replyLines = replyLines
+        self.replyIsError = replyIsError
+        self.actionErrorLines = actionErrorLines
+        self.footerButtons = footerButtons
+        self.footerHeight = footerHeight
+        self.isCompactPhone = isCompactPhone
     }
 }
 
@@ -697,12 +768,22 @@ public final class ChatVirtualizer {
             status: String,
             isReview: Bool
         )
+        case inlineMention(
+            mention: InlineMentionRecordModel,
+            actionError: String?,
+            isInFlight: Bool,
+            needsResume: Bool,
+            parentBackendLabel: String,
+            isParentExited: Bool,
+            isCompactPhone: Bool
+        )
 
         var slotId: String {
             switch self {
             case .single(let entry, _, _): return entry.id
             case .activityGroup(let groupId, _, _, _): return groupId
             case .childWorker(let entryId, _, _, _, _, _): return entryId
+            case .inlineMention(let mention, _, _, _, _, _, _): return "inline-mention-\(mention.id)"
             }
         }
     }
@@ -858,6 +939,13 @@ public final class ChatVirtualizer {
     private var lastLivePartialText: String? = nil
     private var lastExpandedToolIds: Set<String> = []
     private var lastExpandedActivityGroupIds: Set<String> = []
+    private var lastInlineMentions: [InlineMentionRecordModel] = []
+    private var lastInlineMentionErrorsById: [String: String] = [:]
+    private var lastInlineMentionInFlightIds: Set<String> = []
+    private var lastInlineMentionNeedsResumeIds: Set<String> = []
+    private var lastParentBackendLabel: String = "Claude"
+    private var lastIsParentExited: Bool = false
+    private var lastIsCompactPhone: Bool = false
     private var lastExpandedOverflowIds: Set<String> = []
     private var lastToolMetadataVersion: UInt64 = 0
     private var lastToolOutputsById: [String: String] = [:]
@@ -1049,6 +1137,11 @@ public final class ChatVirtualizer {
                         order += 1
                     }
                 }
+            case .inlineMention(let card):
+                if !card.replyLines.isEmpty {
+                    meta[blk.id] = BlockLineMeta(order: order, lineCount: card.replyLines.count)
+                    order += 1
+                }
             case .tool, .horizontalRule, .childWorker, .image, .turnFooter, .liveStatus:
                 break
             }
@@ -1126,6 +1219,10 @@ public final class ChatVirtualizer {
                 }
             }
             return out
+        case .inlineMention(let card):
+            return card.replyLines.enumerated().map {
+                VirtualSelectableLine(blockId: block.id, lineOrdinal: $0.offset, text: $0.element.plainText, trailingJoin: $0.element.trailingJoin)
+            }
         case .tool, .horizontalRule, .childWorker, .image, .turnFooter, .liveStatus:
             return []
         }
@@ -1355,6 +1452,9 @@ public final class ChatVirtualizer {
                 }
             case .childWorker(_, _, let title, _, _, _):
                 return title.isEmpty ? nil : title
+            case .inlineMention(let mention, _, _, _, _, _, _):
+                let body = mention.replyText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return body.isEmpty ? mention.rawInput : body
             case .activityGroup:
                 break
             }
@@ -1446,7 +1546,14 @@ public final class ChatVirtualizer {
         toolChildSessionIdsById: [String: String] = [:],
         sessionsById: [String: SessionItem] = [:],
         expandedOverflowIds: Set<String> = [],
-        toolMetadataVersion: UInt64 = 0
+        toolMetadataVersion: UInt64 = 0,
+        inlineMentions: [InlineMentionRecordModel] = [],
+        inlineMentionErrorsById: [String: String] = [:],
+        inlineMentionActionInFlightIds: Set<String> = [],
+        inlineMentionNeedsResumeIds: Set<String> = [],
+        parentBackendLabel: String = "Claude",
+        isParentExited: Bool = false,
+        isCompactPhone: Bool = false
     ) {
         let clampedWidth = max(60, maxWidthPt)
         let widthBucket = max(1, Int(clampedWidth / 4))
@@ -1488,7 +1595,14 @@ public final class ChatVirtualizer {
             toolPatchStatsById == lastToolPatchStatsById &&
             turnCheckpoints == lastTurnCheckpoints &&
             isWorking == lastIsWorking &&
-            (normalizedPartial != nil) == lastHasPartial
+            (normalizedPartial != nil) == lastHasPartial &&
+            inlineMentions == lastInlineMentions &&
+            inlineMentionErrorsById == lastInlineMentionErrorsById &&
+            inlineMentionActionInFlightIds == lastInlineMentionInFlightIds &&
+            inlineMentionNeedsResumeIds == lastInlineMentionNeedsResumeIds &&
+            parentBackendLabel == lastParentBackendLabel &&
+            isParentExited == lastIsParentExited &&
+            isCompactPhone == lastIsCompactPhone
         )
         let sessionUnchanged = (sessionId == lastSessionId)
         let entriesUnchanged: Bool
@@ -1635,7 +1749,14 @@ public final class ChatVirtualizer {
             hasPartial: normalizedPartial != nil,
             sessionId: sessionId,
             toolChildSessionIdsById: effectiveChildIds,
-            sessionsById: sessionsById
+            sessionsById: sessionsById,
+            inlineMentions: inlineMentions,
+            inlineMentionErrorsById: inlineMentionErrorsById,
+            inlineMentionActionInFlightIds: inlineMentionActionInFlightIds,
+            inlineMentionNeedsResumeIds: inlineMentionNeedsResumeIds,
+            parentBackendLabel: parentBackendLabel,
+            isParentExited: isParentExited,
+            isCompactPhone: isCompactPhone
         )
 
         let prevSlotsById: [String: EntrySlot] = sessionUnchanged
@@ -1670,6 +1791,8 @@ public final class ChatVirtualizer {
                 case .single(let entry, _, _):
                     return expandedOverflowIds.contains(entry.id) == lastExpandedOverflowIds.contains(entry.id)
                 case .childWorker:
+                    return true
+                case .inlineMention:
                     return true
                 case .activityGroup(let gid, let groupEntries, _, let isLiveTail):
                     guard toolMetadataUnchanged else { return false }
@@ -1753,6 +1876,13 @@ public final class ChatVirtualizer {
         lastTurnCheckpoints = turnCheckpoints
         lastIsWorking = isWorking
         lastHasPartial = (normalizedPartial != nil)
+        lastInlineMentions = inlineMentions
+        lastInlineMentionErrorsById = inlineMentionErrorsById
+        lastInlineMentionInFlightIds = inlineMentionActionInFlightIds
+        lastInlineMentionNeedsResumeIds = inlineMentionNeedsResumeIds
+        lastParentBackendLabel = parentBackendLabel
+        lastIsParentExited = isParentExited
+        lastIsCompactPhone = isCompactPhone
 
         let prevLiveTailH = liveTailHeight
         rebuildLiveTail(
@@ -1782,6 +1912,29 @@ public final class ChatVirtualizer {
     /// Groups contiguous `tool` and `thinking` entries into `.activityGroup` rows, computes
     /// generous vertical spacing (`18pt` before user turns, `10pt` between activity group and assistant reply),
     /// and attaches quiet per-turn micro-footers to the final assistant entry of each completed turn.
+    private static func parseTimestampMs(_ raw: String?) -> Double? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let num = Double(raw), num > 1_000_000_000 {
+            return num > 10_000_000_000 ? num : (num * 1000.0)
+        }
+        isoDateCacheLock.lock()
+        let cached = isoDateCache[raw]
+        isoDateCacheLock.unlock()
+        if let hit = cached {
+            return hit.timeIntervalSince1970 * 1000.0
+        }
+        guard let parsed = isoFormatterWithFractional.date(from: raw) ?? isoFormatterBasic.date(from: raw) else {
+            return nil
+        }
+        isoDateCacheLock.lock()
+        if isoDateCache.count >= 2048 {
+            isoDateCache.removeAll(keepingCapacity: true)
+        }
+        isoDateCache[raw] = parsed
+        isoDateCacheLock.unlock()
+        return parsed.timeIntervalSince1970 * 1000.0
+    }
+
     private static func buildVirtualRows(
         from entries: [ChatEntry],
         turnCheckpoints: [TurnCheckpointModel],
@@ -1789,9 +1942,16 @@ public final class ChatVirtualizer {
         hasPartial: Bool = false,
         sessionId: String = "",
         toolChildSessionIdsById: [String: String] = [:],
-        sessionsById: [String: SessionItem] = [:]
+        sessionsById: [String: SessionItem] = [:],
+        inlineMentions: [InlineMentionRecordModel] = [],
+        inlineMentionErrorsById: [String: String] = [:],
+        inlineMentionActionInFlightIds: Set<String> = [],
+        inlineMentionNeedsResumeIds: Set<String> = [],
+        parentBackendLabel: String = "Claude",
+        isParentExited: Bool = false,
+        isCompactPhone: Bool = false
     ) -> [VirtualRow] {
-        guard !entries.isEmpty else { return [] }
+        guard !entries.isEmpty || !inlineMentions.isEmpty else { return [] }
 
         // Index turn checkpoints by turn number for O(1) lookup
         var checkpointsByTurn: [Int: TurnCheckpointModel] = [:]
@@ -1911,6 +2071,56 @@ public final class ChatVirtualizer {
             let topGap: Float = (e.kind == "user" && !rows.isEmpty) ? 18.0 : 0.0
             rows.append(.single(entry: e, topGapPt: topGap, footer: footerByEntryIndex[i]))
             i += 1
+        }
+
+        // Chronologically interleave inline cross-model `@mention` cards by `createdAt`
+        // (or append neatly at the live thread tail when newer than all entries or timestamps are absent).
+        if !inlineMentions.isEmpty {
+            let sortedMentions = inlineMentions.sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id < rhs.id
+            }
+            func makeMentionRow(_ m: InlineMentionRecordModel) -> VirtualRow {
+                .inlineMention(
+                    mention: m,
+                    actionError: inlineMentionErrorsById[m.id],
+                    isInFlight: inlineMentionActionInFlightIds.contains(m.id),
+                    needsResume: inlineMentionNeedsResumeIds.contains(m.id),
+                    parentBackendLabel: parentBackendLabel,
+                    isParentExited: isParentExited,
+                    isCompactPhone: isCompactPhone
+                )
+            }
+            func rowTimestampMs(_ row: VirtualRow) -> Double? {
+                switch row {
+                case .single(let entry, _, _):
+                    return parseTimestampMs(entry.ts)
+                case .activityGroup(_, let groupEntries, _, _):
+                    return groupEntries.last.flatMap { parseTimestampMs($0.ts) }
+                case .childWorker:
+                    return nil
+                case .inlineMention(let m, _, _, _, _, _, _):
+                    return m.createdAt > 0 ? m.createdAt : nil
+                }
+            }
+
+            var merged: [VirtualRow] = []
+            merged.reserveCapacity(rows.count + sortedMentions.count)
+            var mIdx = 0
+            for row in rows {
+                if let rowTs = rowTimestampMs(row) {
+                    while mIdx < sortedMentions.count && sortedMentions[mIdx].createdAt > 0 && sortedMentions[mIdx].createdAt < rowTs {
+                        merged.append(makeMentionRow(sortedMentions[mIdx]))
+                        mIdx += 1
+                    }
+                }
+                merged.append(row)
+            }
+            while mIdx < sortedMentions.count {
+                merged.append(makeMentionRow(sortedMentions[mIdx]))
+                mIdx += 1
+            }
+            return merged
         }
 
         return rows
@@ -2878,7 +3088,257 @@ public final class ChatVirtualizer {
                 bottomSpacing: gap
             )
             return CachedEntryLayout(blocks: [blk], totalHeight: h + gap, fixedHeight: h + gap, wrappingArea: 0)
+        case .inlineMention(let mention, let actionError, let isInFlight, let needsResume, let parentBackendLabel, let isParentExited, let isCompactPhone):
+            return buildInlineMentionLayout(
+                mention: mention,
+                actionError: actionError,
+                isInFlight: isInFlight,
+                needsResume: needsResume,
+                parentBackendLabel: parentBackendLabel,
+                isParentExited: isParentExited,
+                isCompactPhone: isCompactPhone,
+                maxWidthPt: lastBucketWidthPt,
+                atlas: atlas
+            )
         }
+    }
+
+    private func buildInlineMentionLayout(
+        mention: InlineMentionRecordModel,
+        actionError: String?,
+        isInFlight: Bool,
+        needsResume: Bool,
+        parentBackendLabel: String,
+        isParentExited: Bool,
+        isCompactPhone: Bool,
+        maxWidthPt: CGFloat,
+        atlas: CoreTextAtlas
+    ) -> CachedEntryLayout {
+        // Card spans `cx + 20 ... cx + cw - 20`; `maxWidthPt = cw - 46`, so `cardW = maxWidthPt + 6`.
+        let cardW = Float(max(120, maxWidthPt + 6))
+        let innerW = max(80.0, cardW - 30.0) // 16pt left inset past 2pt accent hairline + 14pt right padding
+
+        let promptLines: [String] = {
+            let src = mention.rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !src.isEmpty else { return [] }
+            return atlas.wrapLines(
+                text: src,
+                role: .regular,
+                sizePt: 11.2,
+                maxWidthPt: CGFloat(innerW),
+                maxLines: 2,
+                ellipsisOnTruncate: true
+            )
+        }()
+
+        let excerptLine: String? = {
+            guard let ex = mention.replyToExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines), !ex.isEmpty else {
+                return nil
+            }
+            let cleaned = ex.replacingOccurrences(of: "\n", with: " ")
+            return atlas.truncateSingleLine(
+                text: "Replying to: \(cleaned)",
+                role: .regular,
+                sizePt: 10.6,
+                maxWidthPt: CGFloat(max(40, innerW - 10))
+            )
+        }()
+
+        var replyLines: [WrappedRichLine] = []
+        var replyIsError = false
+        if let rawReply = mention.replyText?.trimmingCharacters(in: .whitespacesAndNewlines), !rawReply.isEmpty {
+            let parsedBlocks = MarkdownParser.parseRich(rawReply)
+            for mdBlk in parsedBlocks {
+                if replyLines.count >= 40 { break }
+                switch mdBlk {
+                case .heading(_, _, let plainText):
+                    let wrapped = Self.wrapRichRuns([InlineRun(text: plainText, kind: .bold)], maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 13.0, maxLines: 4)
+                    replyLines.append(contentsOf: wrapped)
+                case .paragraph(let runs, _):
+                    let wrapped = Self.wrapRichRuns(runs, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.8, maxLines: 20)
+                    replyLines.append(contentsOf: wrapped)
+                case .bullet(let rawMarker, let runs, _):
+                    let (_, glyph) = MarkdownParser.bulletIndentAndGlyph(from: rawMarker)
+                    var prefixed = [InlineRun(text: "\(glyph) ", kind: .plain)]
+                    prefixed.append(contentsOf: runs)
+                    let wrapped = Self.wrapRichRuns(prefixed, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.8, maxLines: 12)
+                    replyLines.append(contentsOf: wrapped)
+                case .taskItem(let checked, _, let runs, _):
+                    var prefixed = [InlineRun(text: checked ? "✓ " : "○ ", kind: .plain)]
+                    prefixed.append(contentsOf: runs)
+                    let wrapped = Self.wrapRichRuns(prefixed, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.8, maxLines: 12)
+                    replyLines.append(contentsOf: wrapped)
+                case .blockquote(let runs, _):
+                    let wrapped = Self.wrapRichRuns(runs, maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.5, maxLines: 12)
+                    replyLines.append(contentsOf: wrapped)
+                case .codeBlock(_, let codeLines):
+                    for cl in codeLines.prefix(12) {
+                        let wrapped = atlas.wrapLines(text: cl, role: .mono, sizePt: 11.4, maxWidthPt: CGFloat(innerW), maxLines: 2, ellipsisOnTruncate: true)
+                        for wl in wrapped {
+                            let w = Float(atlas.measureWidth(text: wl, role: .mono, sizePt: 11.4))
+                            replyLines.append(WrappedRichLine(
+                                plainText: wl,
+                                segments: [StyledSegment(text: wl, role: .mono, kind: .code, xOffsetPt: 0, widthPt: w)]
+                            ))
+                        }
+                    }
+                case .table(let headers, _, let rows):
+                    let hdr = headers.map { MarkdownParser.plainText(from: $0) }.joined(separator: " · ")
+                    if !hdr.isEmpty {
+                        replyLines.append(contentsOf: Self.wrapRichRuns([InlineRun(text: hdr, kind: .bold)], maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.0, maxLines: 2))
+                    }
+                    for r in rows.prefix(6) {
+                        let line = r.map { MarkdownParser.plainText(from: $0) }.joined(separator: " · ")
+                        replyLines.append(contentsOf: Self.wrapRichRuns([InlineRun(text: line, kind: .plain)], maxWidthPt: CGFloat(innerW), atlas: atlas, baseSizePt: 12.0, maxLines: 2))
+                    }
+                case .thinking, .horizontalRule:
+                    break
+                }
+            }
+            if replyLines.count > 40 {
+                replyLines = Array(replyLines.prefix(40))
+            }
+        } else if mention.isFailed {
+            replyIsError = true
+            let errText = mention.error ?? "Inline mention failed."
+            let wrapped = atlas.wrapLines(text: errText, role: .regular, sizePt: 12.2, maxWidthPt: CGFloat(innerW), maxLines: 4, ellipsisOnTruncate: true)
+            for wl in wrapped {
+                let w = Float(atlas.measureWidth(text: wl, role: .regular, sizePt: 12.2))
+                replyLines.append(WrappedRichLine(
+                    plainText: wl,
+                    segments: [StyledSegment(text: wl, role: .regular, kind: .plain, xOffsetPt: 0, widthPt: w)]
+                ))
+            }
+        }
+
+        let actionErrorLines: [String] = {
+            guard let err = actionError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty else {
+                return []
+            }
+            return atlas.wrapLines(text: err, role: .medium, sizePt: 11.0, maxWidthPt: CGFloat(innerW), maxLines: 2, ellipsisOnTruncate: true)
+        }()
+
+        // Layout quiet footer buttons with automatic multi-row wrapping (`>= 44pt` tall & wide on iPhone!).
+        struct FooterSpec {
+            let label: String
+            let action: InlineMentionHitAction?
+            let isLifted: Bool
+            let isForwardedBadge: Bool
+            let isEnabled: Bool
+        }
+        var specs: [FooterSpec] = []
+        if mention.isCompleted && (mention.replyText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) {
+            if mention.isForwarded {
+                specs.append(FooterSpec(
+                    label: "Sent to \(parentBackendLabel)",
+                    action: nil,
+                    isLifted: false,
+                    isForwardedBadge: true,
+                    isEnabled: false
+                ))
+            } else {
+                let useResume = isParentExited || needsResume
+                let lbl = useResume ? "Resume & send to \(parentBackendLabel)" : "Send to \(parentBackendLabel)"
+                specs.append(FooterSpec(
+                    label: isInFlight ? "Sending…" : lbl,
+                    action: .forward(mentionId: mention.id, allowResume: useResume),
+                    isLifted: true,
+                    isForwardedBadge: false,
+                    isEnabled: !isInFlight
+                ))
+            }
+        }
+        if !mention.childSessionId.isEmpty {
+            specs.append(FooterSpec(
+                label: "Open thread",
+                action: .openThread(childSessionId: mention.childSessionId),
+                isLifted: false,
+                isForwardedBadge: false,
+                isEnabled: true
+            ))
+        }
+        specs.append(FooterSpec(
+            label: "Dismiss",
+            action: .dismiss(mentionId: mention.id),
+            isLifted: false,
+            isForwardedBadge: false,
+            isEnabled: !isInFlight
+        ))
+
+        let btnH: Float = isCompactPhone ? 44.0 : 26.0
+        let btnMinW: Float = isCompactPhone ? 44.0 : 48.0
+        let hGap: Float = 8.0
+        let rowGap: Float = 6.0
+        let fontSize: CGFloat = isCompactPhone ? 12.0 : 11.2
+        var curX: Float = 0
+        var curY: Float = 0
+        var footerButtons: [InlineMentionFooterButtonLayout] = []
+        footerButtons.reserveCapacity(specs.count)
+
+        for spec in specs {
+            let tw = Float(atlas.measureWidth(text: spec.label, role: .medium, sizePt: fontSize))
+            let padX: Float = spec.isForwardedBadge ? 4.0 : (isCompactPhone ? 24.0 : 18.0)
+            let w = min(innerW, max(spec.isForwardedBadge ? tw + padX : btnMinW, tw + padX))
+            if curX > 0 && curX + w > innerW {
+                curX = 0
+                curY += btnH + rowGap
+            }
+            footerButtons.append(InlineMentionFooterButtonLayout(
+                label: spec.label,
+                action: spec.action,
+                isLifted: spec.isLifted,
+                isForwardedBadge: spec.isForwardedBadge,
+                isEnabled: spec.isEnabled,
+                relX: curX,
+                relY: curY,
+                width: w,
+                height: btnH
+            ))
+            curX += w + hGap
+        }
+        let footerH: Float = footerButtons.isEmpty ? 0 : (curY + btnH)
+
+        // Exact vertical sum matching ChatView rendering 1:1
+        var cardH: Float = 12.0 // topPad
+        cardH += 18.0 // header row
+        if !promptLines.isEmpty {
+            cardH += 5.0 + Float(promptLines.count) * 15.0
+        }
+        if excerptLine != nil {
+            cardH += 4.0 + 15.0
+        }
+        if !replyLines.isEmpty {
+            cardH += 8.0 + Float(replyLines.count) * 18.0
+        }
+        if !actionErrorLines.isEmpty {
+            cardH += 6.0 + Float(actionErrorLines.count) * 15.0
+        }
+        if footerH > 0 {
+            cardH += 10.0 + footerH
+        }
+        cardH += 12.0 // bottomPad
+
+        let cardData = InlineMentionCardData(
+            mention: mention,
+            promptLines: promptLines,
+            excerptLine: excerptLine,
+            replyLines: replyLines,
+            replyIsError: replyIsError,
+            actionErrorLines: actionErrorLines,
+            footerButtons: footerButtons,
+            footerHeight: footerH,
+            isCompactPhone: isCompactPhone
+        )
+        let gap: Float = 10.0
+        let blk = MeasuredBlock(
+            id: "inline-mention-\(mention.id)",
+            entryId: "inline-mention-\(mention.id)",
+            kind: .inlineMention(cardData),
+            yOffset: 0,
+            height: cardH,
+            bottomSpacing: gap
+        )
+        return CachedEntryLayout(blocks: [blk], totalHeight: cardH + gap, fixedHeight: cardH + gap, wrappingArea: 0)
     }
 
     private func materializeEntry(at index: Int) {
@@ -2994,6 +3454,21 @@ public final class ChatVirtualizer {
                 blocks: [],
                 fixedHeightHint: 40,
                 wrappingAreaHint: 0,
+                isZeroHeight: false
+            )
+
+        case .inlineMention(let mention, _, _, _, _, _, let isCompactPhone):
+            let estReplyChars = mention.replyText?.utf8.count ?? 0
+            let estLines = estReplyChars > 0 ? min(40, max(1, estReplyChars / max(24, Int(widthPt / 7.2)))) : 0
+            let fixedH: Float = 66.0 + (isCompactPhone ? 44.0 : 26.0)
+            let wrapH: Float = Float(estLines) * 18.0
+            return EntrySlot(
+                row: row,
+                measuredWidthBucket: -1,
+                height: fixedH + wrapH,
+                blocks: [],
+                fixedHeightHint: fixedH,
+                wrappingAreaHint: wrapH * widthPt,
                 isZeroHeight: false
             )
 

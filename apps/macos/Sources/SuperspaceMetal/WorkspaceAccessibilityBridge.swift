@@ -1380,6 +1380,9 @@ final class WorkspaceAccessibilityBridge {
             if case .focusComposerField = rAct { return nil }
             let key = KeyboardFocusNavigator.baseControlKey(for: action, rectPt: .zero, windowSizePt: .zero) ?? "routine-action"
             return ButtonDescriptor(key: key, title: explicit ?? "Routine action", approvalSnapshot: nil)
+        case .inlineMentionAction:
+            let key = KeyboardFocusNavigator.baseControlKey(for: action, rectPt: .zero, windowSizePt: .zero) ?? "inline-mention-action"
+            return ButtonDescriptor(key: key, title: explicit ?? "Inline mention action", approvalSnapshot: nil)
         }
     }
 

@@ -1,0 +1,928 @@
+import XCTest
+import Foundation
+import CoreGraphics
+import Metal
+import Darwin
+import simd
+@testable import SuperspaceCore
+
+final class InlineMentionsTests: XCTestCase {
+    private static let testHostURL = URL(string: "http://127.0.0.1:4317")!
+
+    private static func makeSession(
+        id: String,
+        title: String,
+        backend: String = "claude",
+        status: String = "idle",
+        cwd: String = "/Users/oskar/superspace",
+        parent: String? = nil,
+        reviewOf: String? = nil
+    ) -> SessionItem {
+        SessionItem(
+            id: id,
+            title: title,
+            projectName: "superspace",
+            cwd: cwd,
+            backend: backend,
+            status: status,
+            attention: nil,
+            outcome: nil,
+            glance: nil,
+            lastActivity: 1798373520000,
+            pendingCount: 0,
+            parent: parent,
+            reviewOf: reviewOf
+        )
+    }
+
+    // MARK: - Minimal Loopback HTTP Test Server
+
+    private final class LoopbackHTTPStubServer {
+        let port: UInt16
+        private let listenFD: Int32
+        private let lock = NSLock()
+        private var stopped = false
+        private var handler: ((String, String, [String: Any]) -> (status: Int, body: Data))?
+        private var requests: [(method: String, path: String, body: [String: Any])] = []
+
+        init() throws {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw NSError(domain: "LoopbackHTTPStubServer", code: 1) }
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+            let bindRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bindRes == 0, listen(fd, 16) == 0 else {
+                close(fd)
+                throw NSError(domain: "LoopbackHTTPStubServer", code: 2)
+            }
+
+            var boundAddr = sockaddr_in()
+            var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &addrLen)
+                }
+            }
+            guard nameRes == 0 else {
+                close(fd)
+                throw NSError(domain: "LoopbackHTTPStubServer", code: 3)
+            }
+
+            self.listenFD = fd
+            self.port = UInt16(bigEndian: boundAddr.sin_port)
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.acceptLoop()
+            }
+        }
+
+        func setHandler(_ fn: @escaping (String, String, [String: Any]) -> (status: Int, body: Data)) {
+            lock.lock()
+            handler = fn
+            requests.removeAll()
+            lock.unlock()
+        }
+
+        func recordedRequests() -> [(method: String, path: String, body: [String: Any])] {
+            lock.lock()
+            defer { lock.unlock() }
+            return requests
+        }
+
+        func stop() {
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                return
+            }
+            stopped = true
+            lock.unlock()
+            shutdown(listenFD, SHUT_RDWR)
+            close(listenFD)
+        }
+
+        deinit { stop() }
+
+        private func acceptLoop() {
+            while true {
+                var clientAddr = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &clientAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        accept(listenFD, $0, &len)
+                    }
+                }
+                if cfd < 0 {
+                    lock.lock()
+                    let done = stopped
+                    lock.unlock()
+                    if done { return }
+                    continue
+                }
+                handleClient(cfd)
+            }
+        }
+
+        private func handleClient(_ fd: Int32) {
+            defer { close(fd) }
+            var tv = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var raw = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            var headerEnd: Range<Data.Index>? = nil
+            var contentLength = 0
+            while true {
+                let n = recv(fd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                raw.append(buf, count: n)
+                if headerEnd == nil, let range = raw.range(of: Data("\r\n\r\n".utf8)) {
+                    headerEnd = range
+                    if let headerStr = String(data: raw.subdata(in: 0..<range.lowerBound), encoding: .utf8) {
+                        for line in headerStr.split(separator: "\r\n") {
+                            if line.lowercased().hasPrefix("content-length:") {
+                                contentLength = Int(line.split(separator: ":").last?.trimmingCharacters(in: .whitespaces) ?? "0") ?? 0
+                            }
+                        }
+                    }
+                }
+                if let range = headerEnd, raw.count - range.upperBound >= contentLength {
+                    break
+                }
+            }
+
+            guard let range = headerEnd,
+                  let headerStr = String(data: raw.subdata(in: 0..<range.lowerBound), encoding: .utf8),
+                  let firstLine = headerStr.split(separator: "\r\n").first else { return }
+            let parts = firstLine.split(separator: " ")
+            guard parts.count >= 2 else { return }
+            let method = String(parts[0])
+            let path = String(parts[1])
+            let bodyData = raw.subdata(in: range.upperBound..<raw.count)
+            let bodyObj = (try? JSONSerialization.jsonObject(with: bodyData)) as? [String: Any] ?? [:]
+
+            lock.lock()
+            requests.append((method: method, path: path, body: bodyObj))
+            let fn = handler
+            lock.unlock()
+
+            let (status, respBody) = fn?(method, path, bodyObj) ?? (200, Data("{}".utf8))
+            let header = "HTTP/1.1 \(status) OK\r\nContent-Type: application/json\r\nContent-Length: \(respBody.count)\r\nConnection: close\r\n\r\n"
+            var wire = Data(header.utf8)
+            wire.append(respBody)
+            wire.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    _ = send(fd, base, wire.count, 0)
+                }
+            }
+        }
+    }
+
+    // MARK: - 1. InlineMentionHelper Parsing & Autocomplete
+
+    func testCanonicalCatalogAndLeadingMentionParser() throws {
+        // Verify exact canonical 10-handle catalog matching PR 1
+        let expectedHandles: [(String, String, String?)] = [
+            ("@Claude", "claude", nil),
+            ("@Opus", "claude", "opus"),
+            ("@Sonnet", "claude", "sonnet"),
+            ("@Codex", "codex", nil),
+            ("@Astra", "codex", "astra"),
+            ("@Sol", "codex", "sol"),
+            ("@Gemini", "antigravity", nil),
+            ("@Antigravity", "antigravity", nil),
+            ("@Pro", "antigravity", "pro"),
+            ("@Flash", "antigravity", "flash")
+        ]
+        XCTAssertEqual(InlineMentionHelper.catalog.count, expectedHandles.count)
+        for (handle, backend, model) in expectedHandles {
+            let spec = try XCTUnwrap(InlineMentionHelper.lookupHandle(handle), "Missing \(handle)")
+            XCTAssertEqual(spec.backend, backend)
+            XCTAssertEqual(spec.model, model)
+        }
+
+        // Single handle + case-insensitivity + optional punctuation separators
+        let p1 = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@Codex check auth.ts"))
+        XCTAssertEqual(p1.targets.map(\.handle), ["@Codex"])
+        XCTAssertEqual(p1.prompt, "check auth.ts")
+
+        let p2 = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("  @cOdEx:   verify JWT expiry  "))
+        XCTAssertEqual(p2.targets.map(\.handle), ["@Codex"])
+        XCTAssertEqual(p2.prompt, "verify JWT expiry")
+
+        let p3 = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@opus, review concurrency safety"))
+        XCTAssertEqual(p3.targets.map(\.handle), ["@Opus"])
+        XCTAssertEqual(p3.targets[0].backend, "claude")
+        XCTAssertEqual(p3.targets[0].model, "opus")
+        XCTAssertEqual(p3.prompt, "review concurrency safety")
+
+        // Dual handles
+        let dual = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@Codex @Gemini compare these two approaches"))
+        XCTAssertEqual(dual.targets.map(\.handle), ["@Codex", "@Gemini"])
+        XCTAssertEqual(dual.targetHandlesLabel, "@Codex & @Gemini")
+        XCTAssertEqual(dual.prompt, "compare these two approaches")
+
+        let dualPunct = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@Astra, @Pro: audit SQLite locking"))
+        XCTAssertEqual(dualPunct.targets.map(\.handle), ["@Astra", "@Pro"])
+        XCTAssertEqual(dualPunct.prompt, "audit SQLite locking")
+
+        // Deduplication (case-insensitive & alias-equivalent)
+        let dedup1 = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@Codex @codex double-check this"))
+        XCTAssertEqual(dedup1.targets.map(\.handle), ["@Codex"])
+        XCTAssertEqual(dedup1.prompt, "double-check this")
+
+        let dedupAlias = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@Gemini @Antigravity inspect layout"))
+        XCTAssertEqual(dedupAlias.targets.map(\.handle), ["@Gemini"])
+        XCTAssertEqual(dedupAlias.prompt, "inspect layout")
+
+        // 2-target cap
+        let capped = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@Codex @Gemini @Claude compare all"))
+        XCTAssertEqual(capped.targets.map(\.handle), ["@Codex", "@Gemini"])
+        XCTAssertEqual(capped.prompt, "compare all")
+
+        // Mid-prompt unknown `@` preserved cleanly inside question
+        let midUnknown = try XCTUnwrap(InlineMentionHelper.parseLeadingMentions("@Codex check @MainActor isolation in Foo.swift"))
+        XCTAssertEqual(midUnknown.targets.map(\.handle), ["@Codex"])
+        XCTAssertEqual(midUnknown.prompt, "check @MainActor isolation in Foo.swift")
+
+        // Reject emails, mid-sentence, unknown handles, and bare handles
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("foo@codex.com hello"))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("@codex.com hello"))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("Can you ask @Codex about this?"))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("Check @MainActor on this class"))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("@MainActor func render() {}"))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("@Codex"))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("@Codex   "))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("@Codex:"))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("@Codex @Gemini"))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions("@Codex@Gemini hi"))
+        XCTAssertNil(InlineMentionHelper.parseLeadingMentions(""))
+    }
+
+    func testMentionAutocompleteMatching() throws {
+        // Bare `@` returns full catalog
+        let bare = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@"))
+        XCTAssertEqual(bare.query, "")
+        XCTAssertEqual(bare.replaceRangeUTF16, 0..<1)
+        XCTAssertEqual(bare.candidates.count, InlineMentionHelper.catalog.count)
+
+        // Prefix filtering: `@co` -> `@Codex`, `@op` -> `@Opus`, `@ge` -> `@Gemini`, `@c` -> `@Codex`, `@Claude`
+        let co = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@co"))
+        XCTAssertEqual(co.candidates.first?.handle, "@Codex")
+        XCTAssertEqual(co.replaceRangeUTF16, 0..<3)
+
+        let op = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@op"))
+        XCTAssertEqual(op.candidates.map(\.handle), ["@Opus"])
+
+        let ge = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@ge"))
+        XCTAssertEqual(ge.candidates.map(\.handle), ["@Gemini"])
+
+        let cMatch = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@c"))
+        XCTAssertTrue(cMatch.candidates.contains(where: { $0.handle == "@Codex" }))
+        XCTAssertTrue(cMatch.candidates.contains(where: { $0.handle == "@Claude" }))
+
+        // Second handle autocomplete excludes first selected handle
+        let second = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex @g"))
+        XCTAssertEqual(second.existingTargets.map(\.handle), ["@Codex"])
+        XCTAssertEqual(second.candidates.map(\.handle), ["@Gemini"])
+        XCTAssertEqual(second.replaceRangeUTF16, 7..<9)
+
+        let secondAll = try XCTUnwrap(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex @"))
+        XCTAssertFalse(secondAll.candidates.contains(where: { $0.handle == "@Codex" }))
+
+        // 2-target cap: no 3rd handle popup
+        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex @Gemini @"))
+
+        // Non-triggers: emails, mid-sentence, unknown query, multiline
+        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "foo@co"))
+        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "please ask @co"))
+        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex check @Ma"))
+        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@xyz"))
+        XCTAssertNil(InlineMentionHelper.matchMentionAutocomplete(textBeforeCaret: "@Codex\n@ge"))
+    }
+
+    // MARK: - 2. Resilient Codable Decoding & Live Loopback HTTP Endpoints + 404 Degradation
+
+    func testResilientCodableDecoding() throws {
+        let json = """
+        {
+          "mentions": [
+            {
+              "id": "m-1",
+              "parentSessionId": "sess-parent",
+              "childSessionId": "sess-codex-1",
+              "handle": "@Codex",
+              "backend": "codex",
+              "profile": "work",
+              "model": "astra",
+              "prompt": "check auth.ts for race conditions",
+              "rawInput": "@Codex check auth.ts for race conditions",
+              "replyToExcerpt": "Using mutex around token refresh",
+              "status": "completed",
+              "replyText": "Token refresh looks safe, except `refreshLock` is released before writing the cookie.",
+              "error": null,
+              "forwardedAt": 1798000010000,
+              "createdAt": 1798000000000,
+              "updatedAt": 1798000010000,
+              "finishedAt": 1798000008000,
+              "dismissedAt": null
+            },
+            {
+              "id": "m-minimal"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(InlineMentionsListResponseModel.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.mentions.count, 2)
+
+        let full = decoded.mentions[0]
+        XCTAssertEqual(full.id, "m-1")
+        XCTAssertEqual(full.headerTitle, "@Codex · Astra")
+        XCTAssertEqual(full.statusDisplayLabel, "Forwarded")
+        XCTAssertTrue(full.isCompleted)
+        XCTAssertTrue(full.isForwarded)
+        XCTAssertEqual(full.profile, "work")
+        XCTAssertEqual(full.replyToExcerpt, "Using mutex around token refresh")
+
+        let minimal = decoded.mentions[1]
+        XCTAssertEqual(minimal.id, "m-minimal")
+        XCTAssertEqual(minimal.status, "running")
+        XCTAssertTrue(minimal.isRunning)
+        XCTAssertEqual(minimal.statusDisplayLabel, "Thinking…")
+    }
+
+    func testLiveLoopbackHTTPEndpointsSSEAnd404Degradation() async throws {
+        let server = try LoopbackHTTPStubServer()
+        defer { server.stop() }
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ss-mentions-http-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let state = WorkspaceState(hostURL: baseURL, demoMode: false)
+        state.sessions = [
+            Self.makeSession(id: "sess-1", title: "Auth refactor", backend: "claude", status: "idle", cwd: "/repo")
+        ]
+        state.activeSessionId = "sess-1"
+        let client = try SuperspaceClient(baseURL: baseURL, stateDir: tmpDir.path, state: state, offlineOnly: false)
+        client._activeSessionId = "sess-1"
+        let controller = WorkspaceController(state: state, client: client)
+
+        // 1. GET /api/sessions/:id/mentions?includeDismissed=0
+        server.setHandler { method, path, _ in
+            if method == "GET" && path == "/api/sessions/sess-1/mentions?includeDismissed=0" {
+                return (200, Data("""
+                {"mentions":[{"id":"m-10","parentSessionId":"sess-1","childSessionId":"child-codex","handle":"@Codex","backend":"codex","prompt":"check auth.ts","rawInput":"@Codex check auth.ts","status":"completed","replyText":"Looks solid — add a nil check on line 42.","createdAt":1000,"updatedAt":2000}]}
+                """.utf8))
+            }
+            return (404, Data("{\"error\":\"not found\"}".utf8))
+        }
+        let fetched = await client.fetchInlineMentions(sessionId: "sess-1")
+        XCTAssertEqual(fetched?.count, 1)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(state.visibleInlineMentions.map(\.id), ["m-10"])
+        XCTAssertTrue(state.inlineMentionsSupported)
+
+        // 2. POST /api/sessions/:id/mentions (via controller composer submission)
+        server.setHandler { method, path, _ in
+            if method == "POST" && path == "/api/sessions/sess-1/mentions" {
+                return (200, Data("""
+                {"mentions":[{"id":"m-11","parentSessionId":"sess-1","childSessionId":"child-gemini","handle":"@Gemini","backend":"antigravity","prompt":"compare diff","rawInput":"@Gemini compare diff","status":"running","createdAt":3000,"updatedAt":3000}]}
+                """.utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        state.composerEditor.reset(text: "@Gemini compare diff")
+        XCTAssertTrue(controller.trySubmitComposerAsInlineMention())
+        XCTAssertTrue(state.composerEditor.isEmpty, "Composer must clear immediately on inline mention submit")
+        XCTAssertTrue(
+            state.visibleInlineMentions.contains(where: { $0.isOptimisticPlaceholder && $0.handle == "@Gemini" }),
+            "Optimistic inline mention card must appear immediately"
+        )
+        try await Task.sleep(nanoseconds: 180_000_000)
+        let createReq = try XCTUnwrap(server.recordedRequests().first(where: { $0.method == "POST" && $0.path == "/api/sessions/sess-1/mentions" }))
+        XCTAssertEqual(createReq.body["text"] as? String, "@Gemini compare diff")
+        XCTAssertNotNil(createReq.body["clientId"] as? String)
+        XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == "m-11" }))
+        XCTAssertFalse(state.visibleInlineMentions.contains(where: { $0.isOptimisticPlaceholder }))
+
+        // 3. POST /api/sessions/:id/mentions/:mentionId/forward (including needsResume 409 -> retry allowResume: true)
+        var forwardAttempts = 0
+        server.setHandler { method, path, body in
+            if method == "POST" && path == "/api/sessions/sess-1/mentions/m-10/forward" {
+                forwardAttempts += 1
+                if (body["allowResume"] as? Bool) != true {
+                    return (409, Data("{\"error\":\"Parent session exited\",\"needsResume\":true}".utf8))
+                }
+                return (200, Data("""
+                {"mention":{"id":"m-10","parentSessionId":"sess-1","childSessionId":"child-codex","handle":"@Codex","backend":"codex","prompt":"check auth.ts","rawInput":"@Codex check auth.ts","status":"completed","replyText":"Looks solid — add a nil check on line 42.","forwardedAt":4000,"createdAt":1000,"updatedAt":4000},"delivered":true}
+                """.utf8))
+            }
+            return (200, Data("{}".utf8))
+        }
+        controller.handle(action: .inlineMentionAction(.forward(mentionId: "m-10", allowResume: false)))
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(forwardAttempts, 1)
+        XCTAssertTrue(state.inlineMentionNeedsResumeIds.contains("m-10"))
+
+        controller.handle(action: .inlineMentionAction(.forward(mentionId: "m-10", allowResume: false)))
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(forwardAttempts, 2)
+        XCTAssertFalse(state.inlineMentionNeedsResumeIds.contains("m-10"))
+        XCTAssertTrue(state.visibleInlineMentions.first(where: { $0.id == "m-10" })?.isForwarded == true)
+
+        // 4. POST /api/sessions/:id/mentions/:mentionId/dismiss (failure rollback, then success)
+        server.setHandler { method, path, _ in
+            if method == "POST" && path == "/api/sessions/sess-1/mentions/m-11/dismiss" {
+                return (500, Data("{\"error\":\"Database busy\"}".utf8))
+            }
+            return (200, Data("{}".utf8))
+        }
+        controller.handle(action: .inlineMentionAction(.dismiss(mentionId: "m-11")))
+        XCTAssertFalse(state.visibleInlineMentions.contains(where: { $0.id == "m-11" }), "Optimistic dismiss hides card immediately")
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == "m-11" }), "Failed dismiss must rollback optimistic removal")
+        XCTAssertEqual(state.inlineMentionErrorsById["m-11"], "Database busy")
+
+        server.setHandler { method, path, _ in
+            if method == "POST" && path == "/api/sessions/sess-1/mentions/m-11/dismiss" {
+                return (200, Data("{\"mention\":{\"id\":\"m-11\",\"status\":\"dismissed\",\"dismissedAt\":5000}}".utf8))
+            }
+            return (200, Data("{}".utf8))
+        }
+        controller.handle(action: .inlineMentionAction(.dismiss(mentionId: "m-11")))
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertFalse(state.visibleInlineMentions.contains(where: { $0.id == "m-11" }))
+
+        // 5. SSE `mentions_updated` debounced refresh (fires for active session, ignores other session)
+        server.setHandler { method, path, _ in
+            if method == "GET" && path == "/api/sessions/sess-1/mentions?includeDismissed=0" {
+                return (200, Data("""
+                {"mentions":[{"id":"m-sse","parentSessionId":"sess-1","childSessionId":"c-sse","handle":"@Opus","backend":"claude","model":"opus","prompt":"sse test","rawInput":"@Opus sse test","status":"completed","replyText":"Updated via SSE.","createdAt":6000,"updatedAt":6000}]}
+                """.utf8))
+            }
+            return (200, Data("{\"mentions\":[]}".utf8))
+        }
+        client.handleListEvent(name: "mentions_updated", payload: "{\"type\":\"mentions_updated\",\"sessionId\":\"other-sess\"}")
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertTrue(server.recordedRequests().isEmpty, "SSE for a different session must NOT fetch")
+
+        client.handleListEvent(name: "mentions_updated", payload: "{\"type\":\"mentions_updated\",\"sessionId\":\"sess-1\",\"mentionId\":\"m-sse\"}")
+        try await Task.sleep(nanoseconds: 240_000_000)
+        XCTAssertTrue(state.visibleInlineMentions.contains(where: { $0.id == "m-sse" }))
+
+        // 6. Silent 404 degradation on older hosts
+        server.setHandler { _, _, _ in
+            return (404, Data("{\"error\":\"Not found\"}".utf8))
+        }
+        _ = await client.fetchInlineMentions(sessionId: "sess-1")
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertFalse(state.inlineMentionsSupported)
+        XCTAssertFalse(state.inlineMentionsLoading)
+        XCTAssertNil(state.liveError, "404 degradation must be completely silent")
+    }
+
+    // MARK: - 3. KeyEventRouter Gating & Bypass Lifecycle
+
+    func testKeyEventRouterStrictGatingAndBypassLifecycle() throws {
+        let state = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        state.sessions = [
+            Self.makeSession(id: "sess-a", title: "Main thread", backend: "claude", status: "idle", cwd: "/repo"),
+            Self.makeSession(id: "sess-review", title: "Blind audit", backend: "codex", status: "idle", cwd: "/repo", reviewOf: "sess-a")
+        ]
+        state.activeSessionId = "sess-a"
+        let controller = WorkspaceController(state: state)
+
+        // Focus composer and type `@c` -> popup visible
+        controller.setFocus(.composer)
+        state.composerEditor.reset(text: "@c")
+        XCTAssertTrue(state.isMentionPopupVisible)
+        XCTAssertEqual(state.mentionPopupSelectedIndex, 0)
+
+        // Down arrow moves selection
+        let downEv = KeyEvent(keyCode: KeyEventRouter.keyDown)
+        XCTAssertEqual(KeyEventRouter.route(event: downEv, controller: controller, scene: nil), .handled(resetCaret: false))
+        XCTAssertEqual(state.mentionPopupSelectedIndex, 1)
+
+        // Up arrow moves back
+        let upEv = KeyEvent(keyCode: KeyEventRouter.keyUp)
+        XCTAssertEqual(KeyEventRouter.route(event: upEv, controller: controller, scene: nil), .handled(resetCaret: false))
+        XCTAssertEqual(state.mentionPopupSelectedIndex, 0)
+
+        // ⌘K MUST NOT be hijacked by mention popup!
+        let cmdK = KeyEvent(keyCode: 40, characters: "k", charactersIgnoringModifiers: "k", modifiers: .command)
+        XCTAssertEqual(KeyEventRouter.route(event: cmdK, controller: controller, scene: nil), .handled(resetCaret: true))
+        XCTAssertTrue(controller.commandPalette.isOpen)
+        controller.dismissActiveOverlay()
+        controller.setFocus(.composer)
+
+        // Escape dismisses popup WITHOUT clearing composer text and WITHOUT blurring composer
+        let escEv = KeyEvent(keyCode: KeyEventRouter.keyEscape)
+        XCTAssertEqual(KeyEventRouter.route(event: escEv, controller: controller, scene: nil), .handled(resetCaret: false))
+        XCTAssertFalse(state.isMentionPopupVisible)
+        XCTAssertEqual(state.composerEditor.text, "@c")
+        XCTAssertEqual(state.focusTarget, .composer)
+
+        // Editing text re-opens popup, Tab accepts selected handle
+        state.composerEditor.insertText("o")
+        XCTAssertEqual(state.composerEditor.text, "@co")
+        XCTAssertTrue(state.isMentionPopupVisible)
+        let tabEv = KeyEvent(keyCode: KeyEventRouter.keyTab)
+        XCTAssertEqual(KeyEventRouter.route(event: tabEv, controller: controller, scene: nil), .handled(resetCaret: true))
+        XCTAssertEqual(state.composerEditor.text, "@Codex ")
+        XCTAssertFalse(state.isMentionPopupVisible)
+
+        // Return accepts second handle
+        state.composerEditor.insertText("@ge")
+        XCTAssertTrue(state.isMentionPopupVisible)
+        let retEv = KeyEvent(keyCode: KeyEventRouter.keyReturn)
+        XCTAssertEqual(KeyEventRouter.route(event: retEv, controller: controller, scene: nil), .handled(resetCaret: true))
+        XCTAssertEqual(state.composerEditor.text, "@Codex @Gemini ")
+        XCTAssertFalse(state.isMentionPopupVisible)
+
+        // Shift+Return inserts newline normally (never hijacked)
+        let shiftRet = KeyEvent(keyCode: KeyEventRouter.keyReturn, modifiers: .shift)
+        XCTAssertEqual(KeyEventRouter.route(event: shiftRet, controller: controller, scene: nil), .handled(resetCaret: true))
+        XCTAssertTrue(state.composerEditor.text.contains("\n"))
+
+        // Read-only `reviewOf` session NEVER activates mention popup or whisper parse
+        state.activeSessionId = "sess-review"
+        controller.setFocus(.composer)
+        state.composerEditor.reset(text: "@co")
+        XCTAssertFalse(state.isMentionPopupVisible)
+        state.composerEditor.reset(text: "@Codex check this")
+        XCTAssertNil(state.activeLeadingMentionParse)
+
+        // Bypass toggle resets automatically when composer clears or session switches
+        state.activeSessionId = "sess-a"
+        state.composerEditor.reset(text: "@Codex check this")
+        controller.handle(action: .inlineMentionAction(.toggleBypass))
+        XCTAssertTrue(state.mentionBypassActive)
+        state.composerEditor.clear()
+        XCTAssertFalse(state.mentionBypassActive, "Clearing composer must reset bypass toggle")
+
+        state.composerEditor.reset(text: "@Codex check this")
+        controller.handle(action: .inlineMentionAction(.toggleBypass))
+        XCTAssertTrue(state.mentionBypassActive)
+        state.activeSessionId = "sess-review"
+        XCTAssertFalse(state.mentionBypassActive, "Switching sessions must reset bypass toggle")
+
+        // When focusTarget != .composer (e.g. Flow), arrows are NEVER hijacked by mention popup
+        state.activeSessionId = "sess-a"
+        state.composerEditor.reset(text: "@co")
+        controller.setFocus(.none)
+        XCTAssertFalse(state.isMentionPopupVisible)
+    }
+
+    // MARK: - 4. Stale-Fetch, Terminal Anti-Regression & Dismiss Invariants
+
+    func testStaleFetchAndAntiRegressionInvariants() {
+        let state = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        state.activeSessionId = "sess-1"
+
+        let completedForwarded = InlineMentionRecordModel(
+            id: "m-1",
+            parentSessionId: "sess-1",
+            childSessionId: "c-1",
+            handle: "@Codex",
+            backend: "codex",
+            prompt: "audit",
+            rawInput: "@Codex audit",
+            status: "completed",
+            replyText: "All good.",
+            forwardedAt: 5000,
+            createdAt: 1000,
+            updatedAt: 5000,
+            finishedAt: 4000
+        )
+        XCTAssertTrue(state.applyFetchedInlineMentions([completedForwarded], sessionId: "sess-1", fetchGen: 5))
+        XCTAssertEqual(state.visibleInlineMentions.count, 1)
+
+        // Older fetchGen is rejected outright
+        XCTAssertFalse(state.applyFetchedInlineMentions([], sessionId: "sess-1", fetchGen: 4))
+        XCTAssertEqual(state.visibleInlineMentions.count, 1)
+
+        // Wrong session is rejected outright
+        XCTAssertFalse(state.applyFetchedInlineMentions([], sessionId: "sess-other", fetchGen: 9))
+        XCTAssertEqual(state.visibleInlineMentions.count, 1)
+
+        // Newer fetch carrying stale `running` state must NOT regress terminal completed mention
+        let staleRunning = InlineMentionRecordModel(
+            id: "m-1",
+            parentSessionId: "sess-1",
+            childSessionId: "c-1",
+            handle: "@Codex",
+            backend: "codex",
+            prompt: "audit",
+            rawInput: "@Codex audit",
+            status: "running",
+            createdAt: 1000,
+            updatedAt: 2000
+        )
+        XCTAssertTrue(state.applyFetchedInlineMentions([staleRunning], sessionId: "sess-1", fetchGen: 6))
+        XCTAssertEqual(state.visibleInlineMentions.first?.status, "completed")
+        XCTAssertTrue(state.visibleInlineMentions.first?.isForwarded == true)
+
+        // Optimistically dismissed mention is NEVER resurrected by subsequent fetches
+        state.inlineMentionDismissedIds.insert("m-1")
+        XCTAssertTrue(state.applyFetchedInlineMentions([completedForwarded], sessionId: "sess-1", fetchGen: 7))
+        XCTAssertTrue(state.visibleInlineMentions.isEmpty, "Dismissed mention must never be resurrected")
+    }
+
+    // MARK: - 5. WCAG AA Composited Contrast (>= 4.5:1) & iPhone >= 44pt Touch Targets
+
+    private static func srgbToLinear(_ c: Double) -> Double {
+        c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    private static func relativeLuminance(_ rgb: SIMD3<Double>) -> Double {
+        0.2126 * srgbToLinear(rgb.x) + 0.7152 * srgbToLinear(rgb.y) + 0.0722 * srgbToLinear(rgb.z)
+    }
+
+    private static func composite(_ fg: SIMD4<Float>, over bg: SIMD3<Double>) -> SIMD3<Double> {
+        let a = Double(max(0, min(1, fg.w)))
+        return SIMD3<Double>(
+            Double(fg.x) * a + bg.x * (1.0 - a),
+            Double(fg.y) * a + bg.y * (1.0 - a),
+            Double(fg.z) * a + bg.z * (1.0 - a)
+        )
+    }
+
+    private static func contrastRatio(_ fg: SIMD4<Float>, over bg: SIMD3<Double>) -> Double {
+        let comp = composite(fg, over: bg)
+        let l1 = relativeLuminance(comp)
+        let l2 = relativeLuminance(bg)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    func testCompositedWCAGAAContrastDarkObsidianAndLightOpal() {
+        let darkCanvas = SIMD3<Double>(0.04, 0.042, 0.05)
+        let lightCanvas = SIMD3<Double>(0.965, 0.968, 0.978)
+
+        for (name, lightVal, baseCanvas) in [("Dark Obsidian", Float(0.0), darkCanvas), ("Light Opal", Float(1.0), lightCanvas)] {
+            let mPal = InlineMentionVisualPalette.resolve(light: lightVal)
+            let pal = ThemePalette.resolve(lightMode: lightVal)
+            let cardBg = Self.composite(mPal.cardFill, over: baseCanvas)
+            let btnBg = Self.composite(mPal.buttonFill, over: cardBg)
+            let chipBg = Self.composite(mPal.chipFill, over: baseCanvas)
+            let glassBg = Self.composite(pal.glassFill, over: baseCanvas)
+
+            for (bgName, bg) in [("card", cardBg), ("button", btnBg), ("chip", chipBg), ("glass", glassBg)] {
+                XCTAssertGreaterThanOrEqual(Self.contrastRatio(mPal.primaryInk, over: bg), 4.5, "\(name) primaryInk over \(bgName)")
+                XCTAssertGreaterThanOrEqual(Self.contrastRatio(mPal.secondaryInk, over: bg), 4.5, "\(name) secondaryInk over \(bgName)")
+                XCTAssertGreaterThanOrEqual(Self.contrastRatio(mPal.mutedInk, over: bg), 4.5, "\(name) mutedInk over \(bgName)")
+                XCTAssertGreaterThanOrEqual(Self.contrastRatio(mPal.goodInk, over: bg), 4.5, "\(name) goodInk over \(bgName)")
+                XCTAssertGreaterThanOrEqual(Self.contrastRatio(mPal.badInk, over: bg), 4.5, "\(name) badInk over \(bgName)")
+            }
+        }
+    }
+
+    func testIPhoneTouchTargetsAt390x844() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let selection = NativeTextSelectionController()
+        let virtualizer = ChatVirtualizer()
+        let imageCache = ChatImageTextureCache(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: selection)
+
+        // Scenario A: Autocomplete popup open on iPhone -> every row >= 44pt tall & wide
+        let statePopup = makePopulatedVisualState(lightMode: false, composerMode: .autocompletePopup)
+        statePopup.supportsLocalDesktopPreviews = false
+        statePopup.safeArea = SafeAreaInsets(top: 54, left: 0, bottom: 34, right: 0)
+        let scenePopup = SceneBuilder.build(
+            ctx: ctx,
+            state: statePopup,
+            chatVirtualizer: virtualizer,
+            commandPalette: CommandPaletteController(),
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: imageCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 390,
+            windowH: 844,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let popupHits = scenePopup.hitRegions.filter {
+            if case .inlineMentionAction(.selectAutocomplete) = $0.action { return true }
+            return false
+        }
+        XCTAssertGreaterThanOrEqual(popupHits.count, 3, "Autocomplete popup must render selectable rows on iPhone")
+        for hit in popupHits {
+            XCTAssertGreaterThanOrEqual(hit.rectPt.height, 43.9, "Autocomplete row height must be >= 44pt on iPhone")
+            XCTAssertGreaterThanOrEqual(hit.rectPt.width, 44.0, "Autocomplete row width must be >= 44pt on iPhone")
+        }
+
+        // Scenario B: Inline reply card footer actions + whisper bypass chip on iPhone -> all >= 44pt tall & wide
+        let stateCard = makePopulatedVisualState(lightMode: true, composerMode: .whisperChip)
+        stateCard.supportsLocalDesktopPreviews = false
+        stateCard.safeArea = SafeAreaInsets(top: 54, left: 0, bottom: 34, right: 0)
+        let sceneCard = SceneBuilder.build(
+            ctx: ctx,
+            state: stateCard,
+            chatVirtualizer: virtualizer,
+            commandPalette: CommandPaletteController(),
+            webProvider: StubWebProvider(),
+            terminalProvider: StubTerminalProvider(),
+            imageCache: imageCache,
+            isRemoteTerminalConnected: false,
+            remoteTerminalStatusLabel: nil,
+            windowW: 390,
+            windowH: 844,
+            scale: 2.0,
+            useNativeOverlayComposer: false,
+            onRequestSessionImage: nil
+        )
+        let cardAndWhisperHits = sceneCard.hitRegions.filter {
+            if case .inlineMentionAction = $0.action { return true }
+            return false
+        }
+        XCTAssertTrue(cardAndWhisperHits.contains(where: { $0.action == .inlineMentionAction(.toggleBypass) }))
+        XCTAssertTrue(cardAndWhisperHits.contains(where: {
+            if case .inlineMentionAction(.forward) = $0.action { return true }
+            return false
+        }))
+        XCTAssertTrue(cardAndWhisperHits.contains(where: {
+            if case .inlineMentionAction(.openThread) = $0.action { return true }
+            return false
+        }))
+        XCTAssertTrue(cardAndWhisperHits.contains(where: {
+            if case .inlineMentionAction(.dismiss) = $0.action { return true }
+            return false
+        }))
+        for hit in cardAndWhisperHits {
+            XCTAssertGreaterThanOrEqual(hit.rectPt.height, 43.9, "iPhone mention touch target height must be >= 44pt (\(hit.action))")
+            XCTAssertGreaterThanOrEqual(hit.rectPt.width, 43.9, "iPhone mention touch target width must be >= 44pt (\(hit.action))")
+        }
+    }
+
+    // MARK: - 6. Headless Metal Retina Screenshot Proof Generator (Env-Gated)
+
+    private enum VisualComposerMode {
+        case autocompletePopup
+        case whisperChip
+    }
+
+    private func makePopulatedVisualState(lightMode: Bool, composerMode: VisualComposerMode) -> WorkspaceState {
+        let state = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        state.connected = true
+        state.setLightMode(lightMode, immediate: true)
+        state.companionSlots = []
+        state.sessions = [
+            Self.makeSession(id: "sess-claude-main", title: "Session token refresh hardening", backend: "claude", status: "idle"),
+            Self.makeSession(id: "sess-codex-child", title: "Audit auth.ts refresh lock", backend: "codex", status: "idle", parent: "sess-claude-main"),
+            Self.makeSession(id: "sess-gemini-child", title: "Compare token rotation edge cases", backend: "antigravity", status: "idle", parent: "sess-claude-main")
+        ]
+        state.activeSessionId = "sess-claude-main"
+        state.activeSessionCwd = "/Users/oskar/superspace"
+        state.liveModel = "claude-opus-4-6"
+        state.inlineMentionsSupported = true
+
+        state.entries = [
+            ChatEntry(
+                id: "e-user-1",
+                kind: "user",
+                text: "Let's harden the refresh-token mutex in auth.ts so concurrent requests can't race on token rotation.",
+                toolName: nil,
+                isError: false,
+                ts: "2026-12-27T12:10:00Z"
+            ),
+            ChatEntry(
+                id: "e-asst-1",
+                kind: "assistant",
+                text: "I added an in-flight promise coalescer in `server/auth.ts` so parallel requests share a single refresh cycle and clear the slot in `finally`.",
+                toolName: nil,
+                isError: false,
+                ts: "2026-12-27T12:11:00Z"
+            )
+        ]
+
+        let tBase: Double = 1798373520000 // after 12:11:00Z
+        state.inlineMentions = [
+            InlineMentionRecordModel(
+                id: "mention-codex-1",
+                parentSessionId: "sess-claude-main",
+                childSessionId: "sess-codex-child",
+                handle: "@Codex",
+                backend: "codex",
+                model: nil,
+                prompt: "check auth.ts for race conditions on token rotation",
+                rawInput: "@Codex check auth.ts for race conditions on token rotation",
+                replyToExcerpt: "parallel requests share a single refresh cycle and clear the slot in finally",
+                status: "completed",
+                replyText: "Two quick findings in `server/auth.ts`:\n- Release `inFlightRefresh` only **after** persisting the rotated token, otherwise a second caller can read the stale cookie.\n- Guard against an aborted first caller cancelling the shared refresh promise.",
+                error: nil,
+                forwardedAt: nil,
+                createdAt: tBase,
+                updatedAt: tBase + 5000,
+                finishedAt: tBase + 5000
+            ),
+            InlineMentionRecordModel(
+                id: "mention-gemini-2",
+                parentSessionId: "sess-claude-main",
+                childSessionId: "sess-gemini-child",
+                handle: "@Gemini",
+                backend: "antigravity",
+                model: "pro",
+                prompt: "double-check clock skew handling on refresh expiry",
+                rawInput: "@Pro double-check clock skew handling on refresh expiry",
+                replyToExcerpt: nil,
+                status: "completed",
+                replyText: "Add a `30s` leeway buffer on `expiresAt` comparison so minor NTP drift doesn't trigger a spurious logout.",
+                error: nil,
+                forwardedAt: tBase + 9000,
+                createdAt: tBase + 6000,
+                updatedAt: tBase + 9000,
+                finishedAt: tBase + 8500
+            )
+        ]
+
+        switch composerMode {
+        case .autocompletePopup:
+            state.focusTarget = .composer
+            state.composerEditor.reset(text: "@")
+            state.mentionPopupSelectedIndex = 0
+        case .whisperChip:
+            state.focusTarget = .composer
+            state.composerEditor.reset(text: "@Codex check the cookie SameSite flags")
+            state.mentionBypassActive = false
+        }
+
+        state.snapSpaceSlotTransitions()
+        return state
+    }
+
+    private final class StubWebProvider: WebTextureProvider {
+        var latestTexture: MTLTexture? { nil }
+        var isAvailable: Bool { false }
+        var isRunning: Bool { false }
+        var frameCount: UInt64 { 0 }
+        var statusNote: String { "Stub" }
+    }
+
+    private final class StubTerminalProvider: TerminalSurfaceProvider {
+        var isRunning: Bool { false }
+        var title: String { "Terminal" }
+        func snapshot() -> TerminalSnapshot {
+            TerminalSnapshot(cols: 80, rows: 24, lines: [], cursorRow: 0, cursorCol: 0, cursorVisible: false, title: "Terminal", scrollbackCount: 0)
+        }
+        func resize(cols: Int, rows: Int) {}
+    }
+
+    func testCaptureInlineMentionsVisualProofsWhenEnvSet() throws {
+        guard let outDir = ProcessInfo.processInfo.environment["SUPERSPACE_MENTIONS_CAPTURE_DIR"], !outDir.isEmpty else {
+            return
+        }
+        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try MetalRenderer(device: device, webProvider: StubWebProvider(), terminalProvider: StubTerminalProvider())
+
+        let desktopSize = CGSize(width: 1220, height: 840)
+        let phoneSize = CGSize(width: 390, height: 844)
+
+        let captures: [(filename: String, light: Bool, mode: VisualComposerMode, size: CGSize, isPhone: Bool)] = [
+            ("mentions_mac_popup_dark_obsidian.png", false, .autocompletePopup, desktopSize, false),
+            ("mentions_mac_popup_light_opal.png", true, .autocompletePopup, desktopSize, false),
+            ("mentions_mac_whisper_dark_obsidian.png", false, .whisperChip, desktopSize, false),
+            ("mentions_mac_whisper_light_opal.png", true, .whisperChip, desktopSize, false),
+            ("mentions_iphone_popup_dark_obsidian.png", false, .autocompletePopup, phoneSize, true),
+            ("mentions_iphone_cards_light_opal.png", true, .whisperChip, phoneSize, true)
+        ]
+
+        for cap in captures {
+            let s = makePopulatedVisualState(lightMode: cap.light, composerMode: cap.mode)
+            if cap.isPhone {
+                s.supportsLocalDesktopPreviews = false
+                s.safeArea = SafeAreaInsets(top: 54, left: 0, bottom: 34, right: 0)
+            }
+            let path = (outDir as NSString).appendingPathComponent(cap.filename)
+            // Warmup frame settles multiline composer height cleanly just like the live 120Hz render loop.
+            _ = renderer.renderToTexture(state: s, sizePt: cap.size, backingScale: 2.0, captureToPNGPath: nil)
+            if let desiredH = renderer.lastScene?.composerDesiredHeightPt {
+                s.composerHeightPt = desiredH
+            }
+            let tex = renderer.renderToTexture(state: s, sizePt: cap.size, backingScale: 2.0, captureToPNGPath: path)
+            XCTAssertNotNil(tex, "Failed to render \(cap.filename)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path), "Missing screenshot \(path)")
+        }
+    }
+}

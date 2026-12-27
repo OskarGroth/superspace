@@ -745,6 +745,9 @@ public enum SceneBuilder {
             ))
         }
         var approvalTopY = Float(capsuleRect.minY) - pendingAttachmentStripH
+        if state.pendingAttachments.isEmpty && !state.isMentionPopupVisible && state.activeLeadingMentionParse != nil {
+            approvalTopY -= (isCompactPhone ? 48.0 : 36.0)
+        }
         var approvalCardRectPt: CGRect? = nil
         if let pendingReq = state.pendingRequests.first {
             let prevTop = approvalTopY
@@ -1058,6 +1061,33 @@ public enum SceneBuilder {
                 ctx.hitRegions.append(HitRegion(rectPt: closeRect, action: .dismissPendingPeekOffer, accessibilityLabel: "Dismiss peek offer", region: .topBar))
             }
             ctx.activeLayer = prevLayer
+        }
+
+        // 5G3. Live `@` Mention Autocomplete Popover & Whisper Indicator Chip above Sky Capsule
+        if !hideCompactSettingsCapsule && voiceWorkspaceReveal > 0.2 && !commandPalette.isOpen && !state.showOrbQuickMenu {
+            if let mentionPopRect = SkyOverlayView.renderMentionAutocompletePopover(
+                ctx: ctx,
+                state: state,
+                capsuleRect: capsuleRect,
+                pendingAttachmentStripH: pendingAttachmentStripH,
+                windowW: W,
+                windowH: H,
+                safeTopPt: isCompactPhone ? compactStageTopPt : safeTopPt,
+                isCompactPhone: isCompactPhone,
+                workspaceAlpha: workspaceAlpha * voiceWorkspaceReveal
+            ) {
+                ambientInteractiveRectsPt.append(mentionPopRect.insetBy(dx: -6, dy: -6))
+            } else if let whisperRect = SkyOverlayView.renderMentionWhisperChip(
+                ctx: ctx,
+                state: state,
+                capsuleRect: capsuleRect,
+                pendingAttachmentStripH: pendingAttachmentStripH,
+                windowW: W,
+                isCompactPhone: isCompactPhone,
+                workspaceAlpha: workspaceAlpha * voiceWorkspaceReveal
+            ) {
+                ambientInteractiveRectsPt.append(whisperRect.insetBy(dx: -4, dy: -4))
+            }
         }
 
         // 5G4. Compact Apple Liquid Glass Living Companion Orb Quick-Actions Popover
