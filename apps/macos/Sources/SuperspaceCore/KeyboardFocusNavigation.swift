@@ -593,6 +593,7 @@ public enum KeyboardFocusNavigator {
         case .dismissRoutineDraft(let rid, _): return "dismiss-draft:\(rid)"
         case .openRoutineRunSession(let sid): return "open-session:\(sid)"
         case .dismissRoutineError(let rid): return "dismiss-err:\(rid ?? "global")"
+        case .retryFetchRoutines: return "retry-fetch"
         }
     }
 

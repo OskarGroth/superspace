@@ -73,6 +73,14 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
         onDidChange?()
     }
 
+    /// Discards any active UIKit IME composition WITHOUT writing stale buffer text into a newly replaced Core editor.
+    func discardMarkedTextWithoutWriteback() {
+        guard hiddenTextView.markedTextRange != nil else { return }
+        isSyncingFromCore = true
+        hiddenTextView.unmarkText()
+        isSyncingFromCore = false
+    }
+
     func blur() {
         commitMarkedTextIfNeeded()
         let prev = activeTarget
@@ -394,9 +402,7 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                     return
                 }
                 let prev = state.routineComposer.promptEditor.text
-                let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: true, selectionUTF16: selection, markedRangeUTF16: markedRange)
-                state.routineComposer.promptEditor.syncFromPlatformTextWithMarkedRange(s.text, selectedRangeUTF16: s.selectionUTF16, markedRangeUTF16: s.markedRangeUTF16, recordUndo: s.markedRangeUTF16 == nil)
-                if markedRange == nil && s.text != text { syncFromCoreToTextView() }
+                state.routineComposer.promptEditor.syncFromPlatformTextWithMarkedRange(text, selectedRangeUTF16: selection, markedRangeUTF16: markedRange, recordUndo: markedRange == nil)
                 if state.routineComposer.promptEditor.text != prev {
                     controller.noteRoutineComposerTextEdited()
                 }
@@ -417,9 +423,7 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                     syncFromCoreToTextView(forceDuringMarkedText: true)
                     return
                 }
-                let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: true, selectionUTF16: selection, markedRangeUTF16: markedRange)
-                state.routineComposer.checkCommandEditor.syncFromPlatformTextWithMarkedRange(s.text, selectedRangeUTF16: s.selectionUTF16, markedRangeUTF16: s.markedRangeUTF16, recordUndo: s.markedRangeUTF16 == nil)
-                if markedRange == nil && s.text != text { syncFromCoreToTextView() }
+                state.routineComposer.checkCommandEditor.syncFromPlatformTextWithMarkedRange(text, selectedRangeUTF16: selection, markedRangeUTF16: markedRange, recordUndo: markedRange == nil)
                 state.routineComposer.errorMessage = nil
             }
         }

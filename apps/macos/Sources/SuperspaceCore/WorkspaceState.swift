@@ -1183,8 +1183,18 @@ public enum RoutineComposerField: String, CaseIterable, Equatable, Sendable {
 
 public struct RoutineComposerState {
     public var isOpen: Bool = false
+    public var composerGen: UInt64 = 0
     public var editingRoutineId: String? = nil
     public var editingExpectedRevision: Int? = nil
+    public var originalTitle: String? = nil
+    public var originalPrompt: String? = nil
+    public var originalScheduleText: String? = nil
+    public var originalCheckCommand: String? = nil
+    public var originalCwd: String? = nil
+    public var originalBackend: String? = nil
+    public var originalProfile: String? = nil
+    public var originalSessionMode: String? = nil
+    public var originalSkipWhenQuotaTight: Bool? = nil
     public var focusedField: RoutineComposerField? = nil
     public var promptEditor = TextEditorState()
     public var scheduleEditor = TextEditorState()
@@ -1205,7 +1215,7 @@ public struct RoutineComposerState {
 
     public var promptText: String {
         get { promptEditor.text }
-        set { promptEditor.setText(TextEditorState.sanitizeSingleLine(newValue), selectEnd: true, recordUndo: false) }
+        set { promptEditor.setText(newValue, selectEnd: true, recordUndo: false) }
     }
 
     public var scheduleText: String {
@@ -1215,19 +1225,31 @@ public struct RoutineComposerState {
 
     public var checkCommandText: String {
         get { checkCommandEditor.text }
-        set { checkCommandEditor.setText(TextEditorState.sanitizeSingleLine(newValue), selectEnd: true, recordUndo: false) }
+        set { checkCommandEditor.setText(newValue, selectEnd: true, recordUndo: false) }
     }
 
     /// Resolves effective `(title, prompt, scheduleText)` honoring either dedicated Schedule + Prompt inputs
-    /// OR a natural-language prompt like `"every weekday at 9, check flaky tests"`.
+    /// OR a natural-language prompt like `"every weekday at 9, check flaky tests"`, while preserving explicit
+    /// titles and multiline prompts when editing an existing routine.
     public func resolvedSubmissionFields() -> (title: String, prompt: String, scheduleText: String) {
         let rawPrompt = promptEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawSchedule = scheduleEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if rawSchedule.isEmpty, let split = RoutineScheduleHelper.splitNaturalLanguage(rawPrompt) {
+        if editingRoutineId == nil, rawSchedule.isEmpty, let split = RoutineScheduleHelper.splitNaturalLanguage(rawPrompt) {
             return (title: split.title, prompt: split.prompt, scheduleText: split.scheduleText)
         }
-        let title = RoutineScheduleHelper.deriveTitle(from: rawPrompt)
-        return (title: title, prompt: rawPrompt, scheduleText: rawSchedule)
+        let resolvedTitle: String = {
+            if editingRoutineId != nil,
+               let origTitle = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !origTitle.isEmpty {
+                let origPromptTrimmed = (originalPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let wasExplicitCustomTitle = (origTitle != RoutineScheduleHelper.deriveTitle(from: origPromptTrimmed))
+                if rawPrompt == origPromptTrimmed || wasExplicitCustomTitle {
+                    return origTitle
+                }
+            }
+            return RoutineScheduleHelper.deriveTitle(from: rawPrompt)
+        }()
+        return (title: resolvedTitle, prompt: rawPrompt, scheduleText: rawSchedule)
     }
 
     /// The schedule text currently being previewed (explicit Schedule field, or natural-language prefix).
@@ -1248,9 +1270,19 @@ public struct RoutineComposerState {
     }
 
     public mutating func reset(defaultCwd: String? = nil, defaultBackend: String = "claude") {
+        composerGen &+= 1
         isOpen = false
         editingRoutineId = nil
         editingExpectedRevision = nil
+        originalTitle = nil
+        originalPrompt = nil
+        originalScheduleText = nil
+        originalCheckCommand = nil
+        originalCwd = nil
+        originalBackend = nil
+        originalProfile = nil
+        originalSessionMode = nil
+        originalSkipWhenQuotaTight = nil
         focusedField = nil
         promptEditor.reset(text: "")
         scheduleEditor.reset(text: "")
@@ -1269,18 +1301,31 @@ public struct RoutineComposerState {
     }
 
     public mutating func populateForEditing(_ routine: RoutineRecordModel) {
+        composerGen &+= 1
         isOpen = true
         editingRoutineId = routine.id
         editingExpectedRevision = routine.revision
-        focusedField = .prompt
         let displayPrompt = routine.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? routine.title : routine.prompt
-        promptEditor.reset(text: TextEditorState.sanitizeSingleLine(displayPrompt))
-        scheduleEditor.reset(text: TextEditorState.sanitizeSingleLine(routine.scheduleText.isEmpty ? routine.scheduleLabel : routine.scheduleText))
-        checkCommandEditor.reset(text: TextEditorState.sanitizeSingleLine(routine.checkCommand ?? ""))
+        let displaySchedule = routine.scheduleText.isEmpty ? routine.scheduleLabel : routine.scheduleText
+        let displayCheck = routine.checkCommand ?? ""
+        originalTitle = routine.title
+        originalPrompt = displayPrompt
+        originalScheduleText = displaySchedule
+        originalCheckCommand = routine.checkCommand
+        originalCwd = routine.cwd
+        originalBackend = routine.backend.isEmpty ? "claude" : routine.backend.lowercased()
+        originalProfile = routine.profile
+        originalSessionMode = (routine.sessionMode == "rolling_session") ? "rolling_session" : "fresh_worktree"
+        originalSkipWhenQuotaTight = routine.skipWhenQuotaTight
+        focusedField = .prompt
+        // Preserve exact multiline prompt & checkCommand without flattening newlines!
+        promptEditor.reset(text: displayPrompt)
+        scheduleEditor.reset(text: TextEditorState.sanitizeSingleLine(displaySchedule))
+        checkCommandEditor.reset(text: displayCheck)
         selectedCwd = routine.cwd.isEmpty ? nil : routine.cwd
-        selectedBackend = routine.backend.isEmpty ? "claude" : routine.backend.lowercased()
+        selectedBackend = originalBackend ?? "claude"
         selectedProfile = routine.profile
-        sessionMode = (routine.sessionMode == "rolling_session") ? "rolling_session" : "fresh_worktree"
+        sessionMode = originalSessionMode ?? "fresh_worktree"
         skipWhenQuotaTight = routine.skipWhenQuotaTight
         parsedSchedulePreview = ParseRoutineScheduleResponseModel(
             ok: true,
@@ -1293,6 +1338,7 @@ public struct RoutineComposerState {
         isParsingSchedule = false
         isSubmitting = false
         errorMessage = nil
+        scheduleParseSeq &+= 1
     }
 }
 
@@ -1337,6 +1383,7 @@ public enum RoutineSurfaceHitAction: Equatable, Sendable {
     case dismissRoutineDraft(routineId: String, expectedRevision: Int)
     case openRoutineRunSession(sessionId: String)
     case dismissRoutineError(routineId: String?)
+    case retryFetchRoutines
 
     public var isComposerAction: Bool {
         switch self {
@@ -4479,10 +4526,13 @@ public final class WorkspaceState: @unchecked Sendable {
     public var routines: [RoutineRecordModel] = []
     public var routineRecentRunsById: [String: [RoutineRunRecordModel]] = [:]
     public var routinesLoaded: Bool = false
+    public var routinesLoading: Bool = false
     public var routinesSupported: Bool = true
     public var routinesError: String? = nil
     public var expandedRoutineId: String? = nil
     public var selectedRoutineId: String? = nil
+    public var routineRowFramesById: [String: (minY: Float, maxY: Float)] = [:]
+    public var routinesViewportHeightPt: Float = 0
     public var routineActionInFlightIds: Set<String> = []
     public var routineErrorsById: [String: String] = [:]
     public var optimisticRoutineOverridesById: [String: OptimisticRoutineOverride] = [:]
@@ -4495,10 +4545,13 @@ public final class WorkspaceState: @unchecked Sendable {
         routines = []
         routineRecentRunsById.removeAll()
         routinesLoaded = false
+        routinesLoading = false
         routinesSupported = true
         routinesError = nil
         expandedRoutineId = nil
         selectedRoutineId = nil
+        routineRowFramesById.removeAll()
+        routinesViewportHeightPt = 0
         routineActionInFlightIds.removeAll()
         routineErrorsById.removeAll()
         optimisticRoutineOverridesById.removeAll()
@@ -4515,10 +4568,25 @@ public final class WorkspaceState: @unchecked Sendable {
         companionSlots.contains(.flow) && flowDisplayMode == .routines
     }
 
-    /// True ONLY when the Routines tab is active AND the inline Routine Composer is open with an active field
-    /// or submission in flight — guaranteeing closed composer never steals main chat composer typing.
+    /// True ONLY when the Routines tab is active AND the inline Routine Composer is open with an actively focused field,
+    /// so clicking the chat composer even during an in-flight save immediately restores chat typing/paste!
     public var blocksComposerForRoutines: Bool {
-        isRoutinesTabActive && routineComposer.isOpen && (routineComposer.focusedField != nil || routineComposer.isSubmitting)
+        isRoutinesTabActive && routineComposer.isOpen && routineComposer.focusedField != nil
+    }
+
+    /// Upserts a single routine record strictly if its revision is at least as fresh as any existing local copy,
+    /// ensuring older mutation responses NEVER clobber fresher list/SSE refreshes.
+    public func upsertRoutineIfFresh(_ updated: RoutineRecordModel) {
+        if let ov = optimisticRoutineOverridesById[updated.id], ov.archived {
+            return
+        }
+        if let idx = routines.firstIndex(where: { $0.id == updated.id }) {
+            guard updated.revision >= routines[idx].revision else { return }
+            routines[idx] = updated
+        } else {
+            routines.insert(updated, at: 0)
+        }
+        markDirty()
     }
 
     public var effectiveRoutines: [RoutineRecordModel] {
@@ -4569,6 +4637,7 @@ public final class WorkspaceState: @unchecked Sendable {
         lastAppliedRoutinesFetchGen = fetchGen
         routinesSupported = true
         routinesLoaded = true
+        routinesLoading = false
         routinesError = nil
         routines = fetched
 

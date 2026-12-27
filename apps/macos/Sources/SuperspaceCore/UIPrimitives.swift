@@ -126,6 +126,7 @@ public enum UIPrimitives {
         enabled: Bool = true,
         opacity: Float = 1.0,
         fontSizePt: CGFloat = 12,
+        subtleInkOverride: SIMD4<Float>? = nil,
         clipPx: SIMD4<Float> = .zero
     ) -> CGRect {
         let pal = ctx.pal
@@ -147,8 +148,16 @@ public enum UIPrimitives {
             fill = effectiveHover
                 ? mixColor(SIMD4<Float>(1, 1, 1, 0.075), SIMD4<Float>(0.07, 0.07, 0.08, 0.060), pal.light)
                 : .zero
-            ink = effectiveHover ? pal.skyTextPrimary : pal.skyTextMuted
-            baseInkOpacity = effectiveHover ? 0.94 : 0.90
+            if effectiveHover {
+                ink = pal.skyTextPrimary
+                baseInkOpacity = 0.94
+            } else if let override = subtleInkOverride {
+                ink = override
+                baseInkOpacity = 1.0
+            } else {
+                ink = pal.skyTextMuted
+                baseInkOpacity = 0.90
+            }
         case .danger:
             fill = mixColor(
                 SIMD4<Float>(pal.badRose.x, pal.badRose.y, pal.badRose.z, effectiveHover ? 0.22 : 0.14),
@@ -267,6 +276,7 @@ public enum UIPrimitives {
         y: Float,
         w: Float,
         h: Float = 30,
+        inactiveInkOverride: SIMD4<Float>? = nil,
         clipPx: SIMD4<Float> = .zero
     ) -> [CGRect] {
         guard !labels.isEmpty else { return [] }
@@ -344,8 +354,8 @@ public enum UIPrimitives {
             let role: FontRole = isSelected ? .semibold : .medium
             let ink: SIMD4<Float> = isAmberSelected
                 ? activeAmberInk
-                : (isSelected ? pal.skyTextPrimary : pal.skyTextMuted)
-            let inkOpacity: Float = isSelected ? 1.0 : 0.84
+                : (isSelected ? pal.skyTextPrimary : (inactiveInkOverride ?? pal.skyTextMuted))
+            let inkOpacity: Float = isSelected ? 1.0 : (inactiveInkOverride != nil ? 1.0 : 0.84)
 
             let maxLabelW = CGFloat(max(8, segW - 10))
             let fitted = ctx.atlas.truncateSingleLine(text: rawLabel, role: role, sizePt: sizePt, maxWidthPt: maxLabelW)

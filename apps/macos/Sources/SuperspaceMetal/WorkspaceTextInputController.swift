@@ -673,7 +673,7 @@ extension MetalWorkspaceView: NSMenuItemValidation {
                 state.pairHostSheet.handleInput(pasteStr)
                 resetCaretBlinkTimer()
                 state.markDirty()
-            case .documentReviewNote, .newSessionPrompt, .goalObjective:
+            case .documentReviewNote, .newSessionPrompt, .goalObjective, .routinePrompt, .routineCheckCommand:
                 mutateSecondaryEditor(for: fid) { $0.paste(pasteStr) }
             default:
                 let maxLen = secondaryMaxLength(for: fid)

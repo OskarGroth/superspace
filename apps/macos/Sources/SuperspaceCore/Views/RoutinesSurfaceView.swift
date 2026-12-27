@@ -8,9 +8,9 @@ import simd
 /// - 100% borderless open-canvas routine rows separated strictly by whisper `0.5pt` hairlines
 /// - Strict 1-dot semantic color budget (amber = surfaced/needs-you/draft, muted coral = failed,
 ///   emerald ring = quiet healthy enabled, monochrome = running/paused/deferred)
-/// - Full Dark Obsidian & Light Opal WCAG AA (`>= 4.5:1`) contrast parity
+/// - Full Dark Obsidian & Light Opal WCAG AA (`>= 4.5:1`) contrast parity across ALL inks, inactive segments, & subtle actions
 /// - On-demand inline Routine Composer (unfolded via `+` or `⌘K → New Routine`, hidden at rest)
-/// - Touch-first `>= 44pt` hit targets for every interactive control on iPhone.
+/// - Touch-first `>= 44pt` unclipped hit targets for every interactive control on iPhone.
 public enum RoutinesSurfaceView {
     /// High-contrast rose ink for validation/API errors (`>= 4.5:1` WCAG AA in Dark Obsidian & Light Opal).
     public static func errorInk(pal: ThemePalette) -> SIMD4<Float> {
@@ -30,8 +30,18 @@ public enum RoutinesSurfaceView {
         )
     }
 
+    /// High-contrast WCAG-AA (`>= 4.5:1`) ink for inactive segmented control labels and quiet `Open thread` links
+    /// in BOTH Dark Obsidian and Light Opal (never washed out by compounded low alpha).
+    public static func inactiveControlInk(pal: ThemePalette) -> SIMD4<Float> {
+        mixColor(
+            SIMD4<Float>(0.78, 0.78, 0.82, 0.94),
+            SIMD4<Float>(0.22, 0.22, 0.26, 0.96),
+            pal.light
+        )
+    }
+
     /// Renders the complete Routines tab body (on-demand composer, drafts banner, active/paused list,
-    /// expandable recent-runs timeline, and calm empty/loading states). Returns final content `cursorY`.
+    /// expandable recent-runs timeline, and calm empty/loading/error states). Returns final content `cursorY`.
     @discardableResult
     public static func render(
         ctx: RenderContext,
@@ -56,6 +66,9 @@ public enum RoutinesSurfaceView {
         let nowDate = Date(timeIntervalSince1970: nowMs / 1000.0)
         var cursorY = startCursorY
 
+        state.routineRowFramesById.removeAll(keepingCapacity: true)
+        state.routinesViewportHeightPt = bodyH
+
         func drawY(_ cy: Float) -> Float { bodyTopY + cy - scrollOffset }
 
         func appendHit(
@@ -68,6 +81,10 @@ public enum RoutinesSurfaceView {
             guard canHit else { return }
             let clipped = rect.intersection(hitClipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            // On touch-first iPhone, never register tiny partially-scrolled slivers (< 44pt) as accidental hit targets!
+            if isTouch && (clipped.height < 43.9 || clipped.width < 43.9) {
+                return
+            }
             ctx.hitRegions.append(HitRegion(
                 rectPt: clipped,
                 action: action,
@@ -78,68 +95,11 @@ public enum RoutinesSurfaceView {
             ))
         }
 
-        // 1. On-demand inline Routine Composer (unfolded via `+`, `⌘K → New Routine`, or `Edit`)
-        if state.routineComposer.isOpen {
-            let compH = renderComposer(
-                ctx: ctx,
-                state: state,
-                x: x,
-                y: drawY(cursorY),
-                width: width,
-                alpha: alpha,
-                clipPx: clipPx,
-                hitClipRect: hitClipRect,
-                canHit: canHit,
-                isCompactPhone: isCompactPhone,
-                nowDate: nowDate
-            )
-            cursorY += compH + 18
-        }
-
-        // 2. Scoped surface error banner (never shown for 404 unsupported hosts)
-        if let rawErr = state.routinesError?.trimmingCharacters(in: .whitespacesAndNewlines), !rawErr.isEmpty {
-            let bannerH: Float = isTouch ? 44 : 32
-            let by = drawY(cursorY)
-            let fitErr = atlas.truncateSingleLine(
-                text: rawErr,
-                role: .medium,
-                sizePt: 12.0,
-                maxWidthPt: CGFloat(max(60, width - 44))
-            )
-            ctx.drawLine(
-                fitErr,
-                x: x + 4,
-                y: by + (bannerH - 14.4) * 0.5,
-                role: .medium,
-                sizePt: 12.0,
-                color: errorInk(pal: pal),
-                opacity: alpha,
-                clipPx: clipPx
-            )
-            let dismissSz: Float = isTouch ? 44 : 24
-            let dismissX = x + width - dismissSz
-            let dismissY = by + (bannerH - dismissSz) * 0.5
-            let xW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 13.0))
-            ctx.drawLine(
-                "×",
-                x: dismissX + (dismissSz - xW) * 0.5,
-                y: dismissY + (dismissSz - 15.6) * 0.5,
-                role: .medium,
-                sizePt: 13.0,
-                color: WorkSurfaceView.quietReadableInk(pal: pal),
-                opacity: alpha,
-                clipPx: clipPx
-            )
-            appendHit(
-                CGRect(x: CGFloat(dismissX), y: CGFloat(dismissY), width: CGFloat(dismissSz), height: CGFloat(dismissSz)),
-                action: .routineSurfaceAction(.dismissRoutineError(routineId: nil)),
-                label: "Dismiss routines error"
-            )
-            cursorY += bannerH + 8
-        }
-
-        // 3. Unsupported host graceful degradation (older hosts returning 404)
+        // 0. Unsupported host graceful degradation FIRST (never show composer or creation chrome on older 404 hosts!)
         if !state.routinesSupported {
+            if state.routineComposer.isOpen {
+                state.routineComposer.reset()
+            }
             let emptyY = drawY(max(cursorY + 28, (bodyH - 64) * 0.34))
             let title = "Routines unavailable on this host"
             let tw = Float(atlas.measureWidth(text: title, role: .medium, sizePt: 14.5))
@@ -169,17 +129,107 @@ public enum RoutinesSurfaceView {
             return cursorY + 120
         }
 
+        // 1. On-demand inline Routine Composer (unfolded via `+`, `⌘K → New Routine`, or `Edit`)
+        if state.routineComposer.isOpen {
+            let compH = renderComposer(
+                ctx: ctx,
+                state: state,
+                x: x,
+                y: drawY(cursorY),
+                width: width,
+                alpha: alpha,
+                clipPx: clipPx,
+                hitClipRect: hitClipRect,
+                canHit: canHit,
+                isCompactPhone: isCompactPhone,
+                nowDate: nowDate
+            )
+            cursorY += compH + 18
+        }
+
+        // 2. Scoped surface error banner with 1-click Retry + Dismiss (never shown for 404 unsupported hosts)
+        if let rawErr = state.routinesError?.trimmingCharacters(in: .whitespacesAndNewlines), !rawErr.isEmpty {
+            let bannerH: Float = isTouch ? 44 : 32
+            let by = drawY(cursorY)
+            let dismissSz: Float = isTouch ? 44 : 24
+            let retryW: Float = isTouch ? 68 : 54
+            let retryVisualH: Float = isTouch ? 34 : 24
+            let controlsReserve = retryW + 6 + dismissSz + 8
+            let fitErr = atlas.truncateSingleLine(
+                text: rawErr,
+                role: .medium,
+                sizePt: 12.0,
+                maxWidthPt: CGFloat(max(60, width - controlsReserve - 8))
+            )
+            ctx.drawLine(
+                fitErr,
+                x: x + 4,
+                y: by + (bannerH - 14.4) * 0.5,
+                role: .medium,
+                sizePt: 12.0,
+                color: errorInk(pal: pal),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+
+            let dismissX = x + width - dismissSz
+            let dismissY = by + (bannerH - dismissSz) * 0.5
+            let retryX = dismissX - 6 - retryW
+            let retryVisualY = by + (bannerH - retryVisualH) * 0.5
+            let retryRect = CGRect(x: CGFloat(retryX), y: CGFloat(retryVisualY), width: CGFloat(retryW), height: CGFloat(retryVisualH))
+            let retryHovered = !isTouch && (state.hoverPointPt.map { retryRect.contains($0) } ?? false)
+            _ = UIPrimitives.drawQuietButton(
+                ctx: ctx,
+                label: "Retry",
+                x: retryX,
+                y: retryVisualY,
+                w: retryW,
+                h: retryVisualH,
+                tone: .neutral,
+                hovered: retryHovered,
+                opacity: alpha,
+                fontSizePt: 11.6,
+                clipPx: clipPx
+            )
+            let retryHit = isTouch
+                ? CGRect(x: CGFloat(retryX), y: CGFloat(by), width: CGFloat(max(44, retryW)), height: CGFloat(max(44, bannerH)))
+                : retryRect
+            appendHit(
+                retryHit,
+                action: .routineSurfaceAction(.retryFetchRoutines),
+                label: "Retry loading routines"
+            )
+
+            let xW = Float(atlas.measureWidth(text: "×", role: .medium, sizePt: 13.0))
+            ctx.drawLine(
+                "×",
+                x: dismissX + (dismissSz - xW) * 0.5,
+                y: dismissY + (dismissSz - 15.6) * 0.5,
+                role: .medium,
+                sizePt: 13.0,
+                color: WorkSurfaceView.quietReadableInk(pal: pal),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            appendHit(
+                CGRect(x: CGFloat(dismissX), y: CGFloat(dismissY), width: CGFloat(dismissSz), height: CGFloat(dismissSz)),
+                action: .routineSurfaceAction(.dismissRoutineError(routineId: nil)),
+                label: "Dismiss routines error"
+            )
+            cursorY += bannerH + 8
+        }
+
         let drafts = state.draftRoutines
         let routines = state.nonDraftRoutines
 
-        // 4. Loading / disconnected / empty states
+        // 3. Loading / disconnected / empty states
         if drafts.isEmpty && routines.isEmpty {
             if !state.routineComposer.isOpen {
                 let emptyY = drawY(max(cursorY + 28, (bodyH - 80) * 0.34))
+                let isLoading = state.routinesLoading || (!state.routinesLoaded && state.connected)
                 let headline: String = {
-                    if !state.routinesLoaded {
-                        return state.connected ? "Loading routines…" : "Not connected"
-                    }
+                    if isLoading { return "Loading routines…" }
+                    if !state.routinesLoaded && !state.connected { return "Not connected" }
                     return "No routines yet"
                 }()
                 let hw = Float(atlas.measureWidth(text: headline, role: .medium, sizePt: 14.8))
@@ -189,11 +239,11 @@ public enum RoutinesSurfaceView {
                     y: emptyY,
                     role: .medium,
                     sizePt: 14.8,
-                    color: state.routinesLoaded ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                    color: (!isLoading && state.routinesLoaded) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
                     opacity: alpha * 0.94,
                     clipPx: clipPx
                 )
-                if state.routinesLoaded {
+                if state.routinesLoaded && !isLoading {
                     let sub = "Schedule quiet background checks across your repos."
                     let fitSub = atlas.truncateSingleLine(text: sub, role: .regular, sizePt: 12.4, maxWidthPt: CGFloat(width))
                     let sw = Float(atlas.measureWidth(text: fitSub, role: .regular, sizePt: 12.4))
@@ -233,7 +283,8 @@ public enum RoutinesSurfaceView {
             return cursorY
         }
 
-        // 5. Drafts awaiting explicit human approval (`draftedBy != nil && !enabled`)
+        // 4. Drafts awaiting explicit human approval (`draftedBy != nil && !enabled`)
+        // Always displays the actual prompt + Edit action BEFORE Enable so users inspect unattended instructions!
         if !drafts.isEmpty {
             let sectionY = drawY(cursorY)
             let headingText = drafts.count == 1 ? "Draft awaiting approval" : "Drafts awaiting approval"
@@ -275,16 +326,19 @@ public enum RoutinesSurfaceView {
             cursorY += 18
         }
 
-        // 6. Active & Paused Routines List (borderless open-canvas rows separated by whisper hairlines)
+        // 5. Active & Paused Routines List (borderless open-canvas rows separated by whisper hairlines)
         for (idx, routine) in routines.enumerated() {
             let isExpanded = (state.expandedRoutineId == routine.id)
+            let isSelected = (state.selectedRoutineId == routine.id)
             let runs = state.routineRecentRunsById[routine.id] ?? []
+            let rowStartCursorY = cursorY
             let rowH = renderRoutineRow(
                 ctx: ctx,
                 state: state,
                 routine: routine,
                 recentRuns: runs,
                 isExpanded: isExpanded,
+                isSelected: isSelected,
                 x: x,
                 y: drawY(cursorY),
                 width: width,
@@ -297,6 +351,7 @@ public enum RoutinesSurfaceView {
                 nowMs: nowMs,
                 nowDate: nowDate
             )
+            state.routineRowFramesById[routine.id] = (minY: rowStartCursorY, maxY: rowStartCursorY + rowH)
             cursorY += rowH
             if idx + 1 < routines.count {
                 drawWhisperHairline(ctx: ctx, x: x + 22, y: drawY(cursorY), width: max(20, width - 22), alpha: alpha, clipPx: clipPx)
@@ -341,6 +396,9 @@ public enum RoutinesSurfaceView {
             guard canHit else { return }
             let clipped = rect.intersection(hitClipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            if isTouch && (clipped.height < 43.9 || clipped.width < 43.9) {
+                return
+            }
             ctx.hitRegions.append(HitRegion(
                 rectPt: clipped,
                 action: action,
@@ -351,8 +409,8 @@ public enum RoutinesSurfaceView {
             ))
         }
 
-        // Pre-measure vertical height so we can paint a single calm flat tonal group underneath (zero card-in-card!)
-        let headerH: Float = isTouch ? 34 : 26
+        // Pre-measure Config Row 1 (Repo + Profile + Backend segmented control) accurately so backend NEVER overlaps chips!
+        let headerH: Float = isTouch ? 44 : 26
         let wellH: Float = isTouch ? 44 : 36
         let chipH: Float = isTouch ? 30 : 24
         let chipRowH: Float = isTouch ? 44 : 28
@@ -365,8 +423,43 @@ public enum RoutinesSurfaceView {
         let errText = composer.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasErr = (errText?.isEmpty == false)
         let errH: Float = hasErr ? 22 : 0
-        let isNarrow = innerW < 420
-        let metaRowH: Float = isNarrow ? (chipRowH + 8 + segH) : max(chipRowH, segH)
+
+        let repoOptions = state.routineRepoOptions()
+        let activeCwd = state.resolvedRoutineComposerCwd()
+        let activeRepoLabel: String = {
+            if let matched = repoOptions.first(where: { $0.path == activeCwd }) {
+                return matched.label
+            }
+            let leaf = (activeCwd as NSString).lastPathComponent
+            return leaf.isEmpty ? "Workspace" : leaf
+        }()
+        let canCycleRepo = repoOptions.count > 1
+        let repoChipLabel = canCycleRepo ? "\(activeRepoLabel) ▾" : activeRepoLabel
+
+        let profiles = state.availableProfilesForRoutineBackend(composer.selectedBackend)
+        let activeProfileLabel: String? = {
+            if profiles.count > 1 {
+                let pName = composer.selectedProfile ?? profiles.first?.name ?? "main"
+                return "\(pName) ▾"
+            }
+            if let explicit = composer.selectedProfile, !explicit.isEmpty, explicit != "main" {
+                return explicit
+            }
+            return nil
+        }()
+
+        let chipPadX: Float = chipH >= 30 ? 24 : 20
+        let chipFontPt: CGFloat = chipH >= 30 ? 12.2 : 11.5
+        let estRepoW = min(min(168, innerW * 0.55), max(isTouch ? 44 : 24, Float(atlas.measureWidth(text: repoChipLabel, role: .medium, sizePt: chipFontPt)) + chipPadX))
+        let estProfW: Float = {
+            guard let profLabel = activeProfileLabel else { return 0 }
+            let role: FontRole = (composer.selectedProfile != nil && composer.selectedProfile != "main") ? .semibold : .medium
+            let w = min(116, max(isTouch ? 44 : 24, Float(atlas.measureWidth(text: profLabel, role: role, sizePt: chipFontPt)) + chipPadX))
+            return w + 6
+        }()
+        let minBackendSegW: Float = 186
+        let wrapBackendRow = (innerW < 420) || (estRepoW + estProfW + 10 + minBackendSegW > innerW)
+        let metaRowH: Float = wrapBackendRow ? (chipRowH + 8 + segH) : max(chipRowH, segH)
 
         let totalH: Float = padY
             + headerH + 10
@@ -374,7 +467,7 @@ public enum RoutinesSurfaceView {
             + wellH + 6          // Schedule well
             + chipRowH + 4       // Preset chips
             + (hasPreview ? previewH + 6 : 0)
-            + metaRowH + 10      // Repo + Backend + Profile
+            + metaRowH + 10      // Repo + Profile + Backend
             + segH + 10          // Session mode (`Fresh worktree` | `Rolling session`)
             + toggleRowH + 8     // Skip when quota tight toggle
             + wellH + 12         // Optional check command well
@@ -446,7 +539,8 @@ public enum RoutinesSurfaceView {
             clipPx: clipPx,
             hitClipRect: hitClipRect,
             canHit: canHit,
-            isCompactPhone: isCompactPhone
+            isCompactPhone: isCompactPhone,
+            isTouch: isTouch
         )
         cy += wellH + 8
 
@@ -468,7 +562,8 @@ public enum RoutinesSurfaceView {
             clipPx: clipPx,
             hitClipRect: hitClipRect,
             canHit: canHit,
-            isCompactPhone: isCompactPhone
+            isCompactPhone: isCompactPhone,
+            isTouch: isTouch
         )
         cy += wellH + 6
 
@@ -554,31 +649,7 @@ public enum RoutinesSurfaceView {
             cy += previewH + 6
         }
 
-        // Config Row 1: Repo selector + Profile selector + Backend segmented control
-        let repoOptions = state.routineRepoOptions()
-        let activeCwd = state.resolvedRoutineComposerCwd()
-        let activeRepoLabel: String = {
-            if let matched = repoOptions.first(where: { $0.path == activeCwd }) {
-                return matched.label
-            }
-            let leaf = (activeCwd as NSString).lastPathComponent
-            return leaf.isEmpty ? "Workspace" : leaf
-        }()
-        let canCycleRepo = repoOptions.count > 1
-        let repoChipLabel = canCycleRepo ? "\(activeRepoLabel) ▾" : activeRepoLabel
-
-        let profiles = state.availableProfilesForRoutineBackend(composer.selectedBackend)
-        let activeProfileLabel: String? = {
-            if profiles.count > 1 {
-                let pName = composer.selectedProfile ?? profiles.first?.name ?? "main"
-                return "\(pName) ▾"
-            }
-            if let explicit = composer.selectedProfile, !explicit.isEmpty, explicit != "main" {
-                return explicit
-            }
-            return nil
-        }()
-
+        // Config Row 1: Repo selector + Profile selector + Backend segmented control (zero overlap at ALL widths!)
         var leftChipX = innerX
         let repoChipY = cy + (chipRowH - chipH) * 0.5
         let repoChip = UIPrimitives.drawQuietChip(
@@ -624,14 +695,19 @@ public enum RoutinesSurfaceView {
                 label: "Account profile: \(profLabel)",
                 isEnabled: profiles.count > 1 && !composer.isSubmitting
             )
+            leftChipX += Float(max(isTouch ? 44 : 0, profChip.width)) + 6
         }
 
         let backendIds = ["claude", "codex", "antigravity"]
         let backendLabels = ["Claude", "Codex", "Gemini"]
         let selectedBackendIdx = backendIds.firstIndex(of: composer.selectedBackend.lowercased()) ?? 0
-        let backendSegW: Float = isNarrow ? innerW : min(226, max(168, innerW - (leftChipX - innerX) - 10))
-        let backendSegX: Float = isNarrow ? innerX : (innerX + innerW - backendSegW)
-        let backendSegY: Float = isNarrow ? (cy + chipRowH + 8) : (cy + (metaRowH - segH) * 0.5)
+        let actualWrapBackend = wrapBackendRow || (leftChipX + minBackendSegW + 4 > innerX + innerW)
+        let backendSegW: Float = actualWrapBackend
+            ? innerW
+            : min(226, max(minBackendSegW, (innerX + innerW) - leftChipX - 4))
+        let backendSegX: Float = actualWrapBackend ? innerX : (innerX + innerW - backendSegW)
+        let backendSegY: Float = actualWrapBackend ? (cy + chipRowH + 8) : (cy + (metaRowH - segH) * 0.5)
+        let segInactiveInk = inactiveControlInk(pal: pal)
         let backendRects = UIPrimitives.drawSegmentedControl(
             ctx: ctx,
             labels: backendLabels,
@@ -641,6 +717,7 @@ public enum RoutinesSurfaceView {
             y: backendSegY,
             w: backendSegW,
             h: segH,
+            inactiveInkOverride: segInactiveInk,
             clipPx: clipPx
         )
         for (idx, rect) in backendRects.enumerated() where idx < backendIds.count {
@@ -658,7 +735,7 @@ public enum RoutinesSurfaceView {
         let modeIds = ["fresh_worktree", "rolling_session"]
         let modeLabels = ["Fresh worktree", "Rolling session"]
         let selectedModeIdx = (composer.sessionMode == "rolling_session") ? 1 : 0
-        let modeSegW: Float = isNarrow ? innerW : min(286, innerW)
+        let modeSegW: Float = (innerW < 420) ? innerW : min(286, innerW)
         let modeRects = UIPrimitives.drawSegmentedControl(
             ctx: ctx,
             labels: modeLabels,
@@ -668,6 +745,7 @@ public enum RoutinesSurfaceView {
             y: cy,
             w: modeSegW,
             h: segH,
+            inactiveInkOverride: segInactiveInk,
             clipPx: clipPx
         )
         for (idx, rect) in modeRects.enumerated() where idx < modeIds.count {
@@ -762,7 +840,8 @@ public enum RoutinesSurfaceView {
             clipPx: clipPx,
             hitClipRect: hitClipRect,
             canHit: canHit,
-            isCompactPhone: isCompactPhone
+            isCompactPhone: isCompactPhone,
+            isTouch: isTouch
         )
         cy += wellH + 12
 
@@ -859,7 +938,8 @@ public enum RoutinesSurfaceView {
         clipPx: SIMD4<Float>,
         hitClipRect: CGRect,
         canHit: Bool,
-        isCompactPhone: Bool
+        isCompactPhone: Bool,
+        isTouch: Bool
     ) {
         let pal = ctx.pal
         let wellRect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
@@ -918,17 +998,19 @@ public enum RoutinesSurfaceView {
         if canHit && !disabled {
             let clippedHit = wellRect.intersection(hitClipRect)
             if !clippedHit.isNull && clippedHit.width >= 4 && clippedHit.height >= 4 {
-                ctx.hitRegions.append(HitRegion(
-                    rectPt: clippedHit,
-                    action: .routineSurfaceAction(.focusComposerField(field)),
-                    accessibilityLabel: title,
-                    region: .slot
-                ))
+                if !isTouch || (clippedHit.height >= 43.9 && clippedHit.width >= 43.9) {
+                    ctx.hitRegions.append(HitRegion(
+                        rectPt: clippedHit,
+                        action: .routineSurfaceAction(.focusComposerField(field)),
+                        accessibilityLabel: title,
+                        region: .slot
+                    ))
+                }
             }
         }
     }
 
-    // MARK: - Draft Approval Row
+    // MARK: - Draft Approval Row (Shows Full Prompt Preview + Edit + Enable + Dismiss + Inline Errors)
 
     @discardableResult
     private static func renderDraftRow(
@@ -948,18 +1030,21 @@ public enum RoutinesSurfaceView {
         let pal = ctx.pal
         let atlas = ctx.atlas
         let isInFlight = state.routineActionInFlightIds.contains(routine.id)
-        let stackedControls = isCompactPhone || width < 430
+        let stackedControls = isCompactPhone || width < 490
         let enableW: Float = isTouch ? 80 : 68
+        let editW: Float = isTouch ? 64 : 52
         let dismissW: Float = isTouch ? 80 : 68
         let btnVisualH: Float = isTouch ? 36 : 28
         let btnRowH: Float = isTouch ? 44 : 28
-        let rightControlsW: Float = stackedControls ? 0 : (enableW + 8 + dismissW + 10)
-        let rowH: Float = stackedControls ? 104 : 64
+        let rightControlsW: Float = stackedControls ? 0 : (enableW + 8 + editW + 8 + dismissW + 12)
 
         func appendHit(_ rect: CGRect, action: HitAction, label: String, isEnabled: Bool = true) {
             guard canHit else { return }
             let clipped = rect.intersection(hitClipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            if isTouch && (clipped.height < 43.9 || clipped.width < 43.9) {
+                return
+            }
             ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, isEnabled: isEnabled, region: .slot))
         }
 
@@ -1008,7 +1093,7 @@ public enum RoutinesSurfaceView {
         ctx.drawLine(
             fitSub,
             x: textX,
-            y: y + 33,
+            y: y + 32,
             role: .regular,
             sizePt: 11.8,
             color: WorkSurfaceView.quietReadableInk(pal: pal),
@@ -1016,9 +1101,40 @@ public enum RoutinesSurfaceView {
             clipPx: clipPx
         )
 
-        let enableX: Float = stackedControls ? textX : (x + width - dismissW - 8 - enableW)
-        let dismissX: Float = stackedControls ? (textX + enableW + 8) : (x + width - dismissW)
-        let btnTopY: Float = stackedControls ? (y + 56) : (y + (rowH - btnRowH) * 0.5)
+        // Always display the actual prompt preview BEFORE Enable so users review what will run unattended!
+        var textBottomY: Float = y + 50
+        let promptPreview = routine.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !promptPreview.isEmpty {
+            let promptMaxW = CGFloat(max(80, width - 26 - (stackedControls ? 0 : rightControlsW)))
+            let wrapped = wrapWithEllipsis(
+                text: promptPreview,
+                atlas: atlas,
+                role: .regular,
+                sizePt: 11.8,
+                maxWidthPt: promptMaxW,
+                maxLines: 3
+            )
+            var py = y + 50
+            for line in wrapped {
+                ctx.drawLine(
+                    line,
+                    x: textX,
+                    y: py,
+                    role: .regular,
+                    sizePt: 11.8,
+                    color: WorkSurfaceView.quietReadableInk(pal: pal),
+                    opacity: alpha,
+                    clipPx: clipPx
+                )
+                py += 16.0
+            }
+            textBottomY = py + 4
+        }
+
+        let enableX: Float = stackedControls ? textX : (x + width - dismissW - 8 - editW - 8 - enableW)
+        let editX: Float = stackedControls ? (enableX + enableW + 8) : (x + width - dismissW - 8 - editW)
+        let dismissX: Float = stackedControls ? (editX + editW + 8) : (x + width - dismissW)
+        let btnTopY: Float = stackedControls ? (textBottomY + 4) : (y + 14)
         let btnVisualY = btnTopY + (btnRowH - btnVisualH) * 0.5
 
         let enableRect = UIPrimitives.drawPrimaryButton(
@@ -1039,6 +1155,31 @@ public enum RoutinesSurfaceView {
             enableHit,
             action: .routineSurfaceAction(.toggleRoutineEnabled(routineId: routine.id, enabled: true, expectedRevision: routine.revision)),
             label: "Enable draft routine \(routine.title)",
+            isEnabled: !isInFlight
+        )
+
+        let editRect = CGRect(x: CGFloat(editX), y: CGFloat(btnVisualY), width: CGFloat(editW), height: CGFloat(btnVisualH))
+        let editHovered = !isTouch && (state.hoverPointPt.map { editRect.contains($0) } ?? false)
+        _ = UIPrimitives.drawQuietButton(
+            ctx: ctx,
+            label: "Edit",
+            x: editX,
+            y: btnVisualY,
+            w: editW,
+            h: btnVisualH,
+            tone: .neutral,
+            hovered: editHovered,
+            enabled: !isInFlight,
+            opacity: alpha,
+            clipPx: clipPx
+        )
+        let editHit = isTouch
+            ? CGRect(x: CGFloat(editX), y: CGFloat(btnTopY), width: CGFloat(max(44, editW)), height: CGFloat(max(44, btnRowH)))
+            : editRect
+        appendHit(
+            editHit,
+            action: .routineSurfaceAction(.editRoutine(routineId: routine.id)),
+            label: "Edit draft routine \(routine.title)",
             isEnabled: !isInFlight
         )
 
@@ -1067,7 +1208,30 @@ public enum RoutinesSurfaceView {
             isEnabled: !isInFlight
         )
 
-        return rowH
+        var totalH = max(stackedControls ? (btnTopY + btnRowH + 8 - y) : (textBottomY + 8 - y), 64)
+
+        // Surface failed Enable/Dismiss errors inline on the Draft row too!
+        if let draftErr = state.routineErrorsById[routine.id]?.trimmingCharacters(in: .whitespacesAndNewlines), !draftErr.isEmpty {
+            let fitErr = atlas.truncateSingleLine(
+                text: draftErr,
+                role: .medium,
+                sizePt: 11.4,
+                maxWidthPt: CGFloat(max(80, width - 28))
+            )
+            ctx.drawLine(
+                fitErr,
+                x: textX,
+                y: y + totalH,
+                role: .medium,
+                sizePt: 11.4,
+                color: errorInk(pal: pal),
+                opacity: alpha,
+                clipPx: clipPx
+            )
+            totalH += 20
+        }
+
+        return totalH
     }
 
     // MARK: - Active / Paused Routine Row + Expandable Recent Runs Timeline
@@ -1079,6 +1243,7 @@ public enum RoutinesSurfaceView {
         routine: RoutineRecordModel,
         recentRuns: [RoutineRunRecordModel],
         isExpanded: Bool,
+        isSelected: Bool,
         x: Float,
         y: Float,
         width: Float,
@@ -1114,6 +1279,9 @@ public enum RoutinesSurfaceView {
             guard canHit else { return }
             let clipped = rect.intersection(hitClipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            if isTouch && (clipped.height < 43.9 || clipped.width < 43.9) {
+                return
+            }
             ctx.hitRegions.append(HitRegion(
                 rectPt: clipped,
                 action: action,
@@ -1126,14 +1294,15 @@ public enum RoutinesSurfaceView {
 
         let headerRowRect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(baseRowH))
         let isHovered = !isTouch && (state.hoverPointPt.map { headerRowRect.contains($0) } ?? false)
-        if isHovered || (isExpanded && !isTouch) {
+        let showSelectedWash = !isTouch && (isExpanded || isSelected)
+        if isHovered || showSelectedWash {
             ctx.addSolidRect(
                 x: x,
                 y: y + 1,
                 w: width,
                 h: max(4, baseRowH - 2),
                 radius: 8,
-                fill: WorkSurfaceView.calmRowWashFill(pal: pal, selected: isExpanded),
+                fill: WorkSurfaceView.calmRowWashFill(pal: pal, selected: showSelectedWash),
                 border: .zero,
                 borderWidth: 0,
                 opacity: alpha,
@@ -1356,32 +1525,23 @@ public enum RoutinesSurfaceView {
             guard canHit else { return }
             let clipped = rect.intersection(hitClipRect)
             guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4 else { return }
+            if isTouch && (clipped.height < 43.9 || clipped.width < 43.9) {
+                return
+            }
             ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, isEnabled: isEnabled, region: .slot))
         }
 
         // Prompt preview (up to 2 lines with clean ellipsis if longer)
         let promptText = routine.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !promptText.isEmpty && promptText != routine.title {
-            let rawWrapped = atlas.wrapLines(
+            let wrapped = wrapWithEllipsis(
                 text: promptText,
+                atlas: atlas,
                 role: .regular,
                 sizePt: 12.0,
                 maxWidthPt: CGFloat(width),
-                maxLines: 3
+                maxLines: 2
             )
-            let wrapped: [String]
-            if rawWrapped.count <= 2 {
-                wrapped = rawWrapped
-            } else {
-                let tail = rawWrapped[1...].joined(separator: " ")
-                let fitLine2 = atlas.truncateSingleLine(
-                    text: tail,
-                    role: .regular,
-                    sizePt: 12.0,
-                    maxWidthPt: CGFloat(width)
-                )
-                wrapped = [rawWrapped[0], fitLine2]
-            }
             for line in wrapped {
                 ctx.drawLine(
                     line,
@@ -1451,6 +1611,7 @@ public enum RoutinesSurfaceView {
             )
             cy += 22
         } else {
+            let subtleLinkInk = inactiveControlInk(pal: pal)
             for run in visibleRuns {
                 let runRowH: Float = isTouch ? 44 : 28
                 drawRoutineStatusGlyph(
@@ -1500,7 +1661,7 @@ public enum RoutinesSurfaceView {
                     let btnHovered = !isTouch && (state.hoverPointPt.map { btnRect.contains($0) } ?? false)
                     _ = UIPrimitives.drawQuietButton(
                         ctx: ctx,
-                        label: "Open thread",
+                        label: openLabel,
                         x: btnX,
                         y: btnVisualY,
                         w: openBtnW,
@@ -1509,6 +1670,7 @@ public enum RoutinesSurfaceView {
                         hovered: btnHovered,
                         opacity: alpha,
                         fontSizePt: 11.4,
+                        subtleInkOverride: subtleLinkInk,
                         clipPx: clipPx
                     )
                     let btnHit = isTouch
@@ -1533,9 +1695,10 @@ public enum RoutinesSurfaceView {
         let editW: Float = isTouch ? 68 : 54
         let archiveW: Float = isTouch ? 82 : 68
         let isInFlight = state.routineActionInFlightIds.contains(routine.id)
+        let isEditingThisWhileSubmitting = state.routineComposer.isSubmitting && state.routineComposer.editingRoutineId == routine.id
 
         let editRect = CGRect(x: CGFloat(x), y: CGFloat(actVisualY), width: CGFloat(editW), height: CGFloat(actVisualH))
-        let editHovered = !isTouch && (state.hoverPointPt.map { editRect.contains($0) } ?? false)
+        let editHovered = !isTouch && !isInFlight && !isEditingThisWhileSubmitting && (state.hoverPointPt.map { editRect.contains($0) } ?? false)
         _ = UIPrimitives.drawQuietButton(
             ctx: ctx,
             label: "Edit",
@@ -1545,7 +1708,7 @@ public enum RoutinesSurfaceView {
             h: actVisualH,
             tone: .neutral,
             hovered: editHovered,
-            enabled: !isInFlight,
+            enabled: !isInFlight && !isEditingThisWhileSubmitting,
             opacity: alpha,
             fontSizePt: 11.6,
             clipPx: clipPx
@@ -1557,7 +1720,7 @@ public enum RoutinesSurfaceView {
             editHit,
             action: .routineSurfaceAction(.editRoutine(routineId: routine.id)),
             label: "Edit \(routine.title)",
-            isEnabled: !isInFlight
+            isEnabled: !isInFlight && !isEditingThisWhileSubmitting
         )
 
         let archiveX = x + editW + 8
@@ -1592,6 +1755,35 @@ public enum RoutinesSurfaceView {
     }
 
     // MARK: - Helpers
+
+    private static func wrapWithEllipsis(
+        text: String,
+        atlas: CoreTextAtlas,
+        role: FontRole,
+        sizePt: CGFloat,
+        maxWidthPt: CGFloat,
+        maxLines: Int
+    ) -> [String] {
+        guard maxLines > 0 else { return [] }
+        let singleLineNormalized = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawWrapped = atlas.wrapLines(
+            text: singleLineNormalized,
+            role: role,
+            sizePt: sizePt,
+            maxWidthPt: maxWidthPt,
+            maxLines: maxLines + 1
+        )
+        if rawWrapped.count <= maxLines {
+            return rawWrapped
+        }
+        var out = Array(rawWrapped.prefix(maxLines - 1))
+        let tail = rawWrapped[(maxLines - 1)...].joined(separator: " ")
+        out.append(atlas.truncateSingleLine(text: tail, role: role, sizePt: sizePt, maxWidthPt: maxWidthPt))
+        return out
+    }
 
     private static func drawWhisperHairline(
         ctx: RenderContext,

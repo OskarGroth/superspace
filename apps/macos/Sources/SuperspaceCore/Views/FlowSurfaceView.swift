@@ -320,8 +320,8 @@ public enum FlowSurfaceView {
                 rightCursorX = closeX - 8
             }
 
-            // Quiet borderless `+` button (toggles Routine Composer on `Routines`, or Quick Capture on `Now`/`Milestones`)
-            if !isInDetail {
+            // Quiet borderless `+` button (toggles Routine Composer on `Routines` when supported, or Quick Capture on `Now`/`Milestones`)
+            if !isInDetail && (!isRoutinesActive || state.routinesSupported) {
                 let plusBtnW: Float = isTouch ? 44 : 26
                 let plusBtnH: Float = isTouch ? 44 : 26
                 let plusX = rightCursorX - plusBtnW

@@ -302,6 +302,19 @@ final class RoutinesSurfaceTests: XCTestCase {
         XCTAssertEqual(split3.scheduleText, "every 4h")
         XCTAssertEqual(split3.prompt, "run integration suite")
 
+        // Codex Astra #7: Must NOT split on clock colons (`9:30`) or commas inside multi-day lists (`mon, wed, fri`)!
+        let splitClockDash = try XCTUnwrap(RoutineScheduleHelper.splitNaturalLanguage("Weekdays at 9:30 — run tests"))
+        XCTAssertEqual(splitClockDash.scheduleText, "Weekdays at 9:30")
+        XCTAssertEqual(splitClockDash.prompt, "run tests")
+
+        let splitMultiDay = try XCTUnwrap(RoutineScheduleHelper.splitNaturalLanguage("every mon, wed, fri at 8:30, run tests"))
+        XCTAssertEqual(splitMultiDay.scheduleText, "every mon, wed, fri at 8:30")
+        XCTAssertEqual(splitMultiDay.prompt, "run tests")
+
+        let splitClockColon = try XCTUnwrap(RoutineScheduleHelper.splitNaturalLanguage("nightly at 2:30am: audit open PRs"))
+        XCTAssertEqual(splitClockColon.scheduleText, "nightly at 2:30am")
+        XCTAssertEqual(splitClockColon.prompt, "audit open PRs")
+
         // Non-schedule prefix should not falsely split
         XCTAssertNil(RoutineScheduleHelper.splitNaturalLanguage("check auth middleware, fix token expiry"))
 
@@ -630,9 +643,26 @@ final class RoutinesSurfaceTests: XCTestCase {
                 Self.contrastRatio(fg: RoutinesSurfaceView.errorInk(pal: pal), over: bg), 4.5,
                 "\(name) error ink must meet WCAG AA >= 4.5:1"
             )
+            // Codex Astra #22: Actual composited contrast of inactive segmented control labels over the segmented track fill
+            // AND subtle `Open thread` links must exceed 4.5:1 in BOTH Dark Obsidian and Light Opal!
+            let segTrackFill = mixColor(
+                SIMD4<Float>(1, 1, 1, 0.052),
+                SIMD4<Float>(0.07, 0.07, 0.08, 0.055),
+                pal.light
+            )
+            let segTrackBg = Self.composite(fg: segTrackFill, over: bg)
+            let inactiveInk = RoutinesSurfaceView.inactiveControlInk(pal: pal)
+            XCTAssertGreaterThanOrEqual(
+                Self.contrastRatio(fg: inactiveInk, over: segTrackBg), 4.5,
+                "\(name) inactive segmented control ink over track fill must meet WCAG AA >= 4.5:1"
+            )
+            XCTAssertGreaterThanOrEqual(
+                Self.contrastRatio(fg: inactiveInk, over: bg), 4.5,
+                "\(name) Open thread subtle link ink must meet WCAG AA >= 4.5:1"
+            )
         }
 
-        // Verify EVERY interactive hit target on compact iPhone (390×844) is >= 44pt!
+        // Codex Astra #21: Verify EVERY interactive hit target on real iPhone viewport (390×844) is >= 44pt (zero clipped slivers!)
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("Metal device unavailable")
         }
@@ -645,7 +675,7 @@ final class RoutinesSurfaceTests: XCTestCase {
         FlowSurfaceView.render(
             ctx: ctx,
             state: state,
-            rectPt: CGRect(x: 0, y: 0, width: 390, height: 1400),
+            rectPt: CGRect(x: 0, y: 0, width: 390, height: 844),
             isFullscreenSlot: true,
             expClamped: 1.0,
             safeTopInset: 54,
@@ -673,6 +703,248 @@ final class RoutinesSurfaceTests: XCTestCase {
                 "iPhone touch target '\(hit.accessibilityLabel ?? "\(hit.action)")' width \(hit.rectPt.width)pt must be >= 44pt"
             )
         }
+
+        // Codex Astra #20: Intermediate desktop width (`innerW == 420` -> slot width `452pt`) must have ZERO overlap
+        // between repo chip, profile chip, and backend segmented control!
+        let midState = makePopulatedVisualState(lightMode: true, composerOpen: true)
+        midState.supportsLocalDesktopPreviews = true
+        let midCtx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        midCtx.beginFrame(scale: 2.0, light: 1.0)
+        FlowSurfaceView.render(
+            ctx: midCtx,
+            state: midState,
+            rectPt: CGRect(x: 0, y: 0, width: 480, height: 900),
+            isFullscreenSlot: false,
+            expClamped: 0,
+            alpha: 1.0,
+            isCompactPhone: false
+        )
+        let repoRect = try XCTUnwrap(midCtx.hitRegions.first(where: { $0.action == .routineSurfaceAction(.cycleComposerRepo) })?.rectPt)
+        let profRect = try XCTUnwrap(midCtx.hitRegions.first(where: { $0.action == .routineSurfaceAction(.cycleComposerProfile) })?.rectPt)
+        let backendRects = midCtx.hitRegions.filter {
+            if case .routineSurfaceAction(.selectComposerBackend) = $0.action { return true }
+            return false
+        }.map(\.rectPt)
+        XCTAssertEqual(backendRects.count, 3)
+        XCTAssertFalse(repoRect.intersects(profRect), "Repo chip and profile chip must never overlap")
+        for bRect in backendRects {
+            XCTAssertFalse(repoRect.intersects(bRect), "Repo chip must not overlap backend segment at intermediate width")
+            XCTAssertFalse(profRect.intersects(bRect), "Profile chip must not overlap backend segment at intermediate width")
+        }
+    }
+
+    // MARK: - 5B. Codex Astra Audit Regression Tests (PATCH nulls, Multiline Edit, Focus Restore, 409, Runs Gen, J/K & Space)
+
+    func testPatchNullsMultilineEditPreservationAnd409RevisionRecovery() throws {
+        let server = try LoopbackHTTPStubServer()
+        defer { server.stop() }
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ss-routines-audit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let state = WorkspaceState(hostURL: baseURL, demoMode: false)
+        let client = try SuperspaceClient(baseURL: baseURL, stateDir: tmpDir.path, state: state, offlineOnly: false)
+        let controller = WorkspaceController(state: state, client: client)
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .routines
+
+        let multilinePrompt = "Line one: run unit tests\nLine two: check warnings"
+        let existing = RoutineRecordModel(
+            id: "rt-edit-1",
+            title: "Custom Explicit Title",
+            prompt: multilinePrompt,
+            cwd: "/Users/oskar/superspace",
+            backend: "claude",
+            profile: "work",
+            sessionMode: "rolling_session",
+            scheduleText: "Weekdays at 9:00",
+            enabled: true,
+            checkCommand: "swift test",
+            rollingSessionId: "sess-rolling-1",
+            revision: 4
+        )
+        _ = state.applyFetchedRoutines([existing], recentRuns: [:], fetchGen: 1)
+
+        // Open Edit -> multiline prompt & explicit title are preserved verbatim!
+        controller.handle(action: .routineSurfaceAction(.editRoutine(routineId: "rt-edit-1")))
+        XCTAssertEqual(state.routineComposer.promptText, multilinePrompt, "Editing must preserve multiline prompt newlines")
+        XCTAssertEqual(state.routineComposer.resolvedSubmissionFields().title, "Custom Explicit Title", "Editing must preserve custom explicit title")
+
+        // Clear checkCommand & profile, switch backend -> PATCH must send explicit JSON null for checkCommand, profile, and rollingSessionId!
+        state.routineComposer.checkCommandText = ""
+        state.routineComposer.selectedProfile = nil
+        state.routineComposer.selectedBackend = "codex"
+
+        var patchCount = 0
+        server.setHandler { method, path, _ in
+            if method == "PATCH" && path == "/api/routines/rt-edit-1" {
+                patchCount += 1
+                if patchCount == 1 {
+                    return (409, Data("{\"error\":\"Revision mismatch\"}".utf8))
+                }
+                return (200, Data("{\"routine\":{\"id\":\"rt-edit-1\",\"title\":\"Custom Explicit Title\",\"prompt\":\"Line one: run unit tests\\nLine two: check warnings\",\"backend\":\"codex\",\"revision\":6}}".utf8))
+            }
+            if method == "GET" && path.hasPrefix("/api/routines?") {
+                return (200, Data("{\"routines\":[{\"id\":\"rt-edit-1\",\"title\":\"Custom Explicit Title\",\"prompt\":\"Line one: run unit tests\\nLine two: check warnings\",\"revision\":5}],\"recentRuns\":{}}".utf8))
+            }
+            return (200, Data("{}".utf8))
+        }
+
+        // First Save hits 409 -> updates `editingExpectedRevision` from refreshed rev 5 while keeping edits!
+        controller.handle(action: .routineSurfaceAction(.submitComposer))
+        let exp409 = expectation(description: "409 conflict refreshes expectedRevision")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { exp409.fulfill() }
+        wait(for: [exp409], timeout: 2.0)
+
+        let firstPatch = try XCTUnwrap(server.recordedRequests().first(where: { $0.method == "PATCH" }))
+        XCTAssertTrue(firstPatch.body["checkCommand"] is NSNull, "Clearing checkCommand on PATCH must send explicit JSON null")
+        XCTAssertTrue(firstPatch.body["profile"] is NSNull, "Clearing profile on PATCH must send explicit JSON null")
+        XCTAssertTrue(firstPatch.body["rollingSessionId"] is NSNull, "Changing backend must explicitly clear rollingSessionId")
+        XCTAssertEqual(firstPatch.body["title"] as? String, "Custom Explicit Title")
+        XCTAssertEqual(firstPatch.body["prompt"] as? String, multilinePrompt)
+        XCTAssertEqual(firstPatch.body["expectedRevision"] as? Int, 4)
+
+        XCTAssertTrue(state.routineComposer.isOpen, "409 conflict must keep composer open with user's edits")
+        XCTAssertEqual(state.routineComposer.editingExpectedRevision, 5, "409 conflict must update editingExpectedRevision to refreshed revision")
+        XCTAssertEqual(state.routineComposer.selectedBackend, "codex", "409 conflict must keep local form edits")
+
+        // Second Save uses updated expectedRevision 5 and succeeds!
+        controller.handle(action: .routineSurfaceAction(.submitComposer))
+        let expRetry = expectation(description: "retry save succeeds with rev 5")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { expRetry.fulfill() }
+        wait(for: [expRetry], timeout: 2.0)
+
+        let secondPatch = try XCTUnwrap(server.recordedRequests().last(where: { $0.method == "PATCH" }))
+        XCTAssertEqual(secondPatch.body["expectedRevision"] as? Int, 5)
+        XCTAssertFalse(state.routineComposer.isOpen, "Successful retry Save must close composer")
+    }
+
+    func testFocusRestorationAfterCommandPaletteCloseTasksChatUnblockAndKeyboardNav() throws {
+        let state = WorkspaceState(hostURL: Self.testHostURL, demoMode: false)
+        let controller = WorkspaceController(state: state)
+        state.companionSlots = [.flow]
+        state.flowDisplayMode = .routines
+
+        let r1 = RoutineRecordModel(id: "rt-1", title: "First routine", prompt: "First", enabled: true, revision: 1)
+        let r2 = RoutineRecordModel(id: "rt-2", title: "Second routine", prompt: "Second", enabled: true, revision: 1)
+        let draft = RoutineRecordModel(id: "rt-draft", title: "Draft routine", prompt: "Inspect logs before deploy", enabled: false, draftedBy: "Claude", revision: 1)
+        _ = state.applyFetchedRoutines([draft, r1, r2], recentRuns: [:], fetchGen: 1)
+
+        // 1. Codex Astra #6: Opening & dismissing ⌘K restores routineComposer.focusedField cleanly!
+        controller.handle(action: .routineSurfaceAction(.toggleComposerOpen))
+        controller.focusSecondaryTextField(.routineSchedule, fromKeyboard: false)
+        XCTAssertEqual(state.routineComposer.focusedField, .schedule)
+
+        controller.toggleCommandPalette()
+        XCTAssertTrue(controller.commandPalette.isOpen)
+        XCTAssertNil(state.routineComposer.focusedField)
+        controller.dismissActiveOverlay()
+        XCTAssertFalse(controller.commandPalette.isOpen)
+        XCTAssertEqual(state.routineComposer.focusedField, .schedule, "Dismissing ⌘K must restore Routine Composer focusedField")
+
+        // 2. Codex Astra #12: Explicit setFocus(.composer) during in-flight save immediately unblocks typing in chat!
+        state.routineComposer.isSubmitting = true
+        controller.setFocus(.composer)
+        XCTAssertNil(state.routineComposer.focusedField)
+        XCTAssertFalse(state.blocksComposerForRoutines, "Explicit chat composer focus during save must not block chat typing")
+        let typeA = KeyEvent(keyCode: 0, characters: "a", charactersIgnoringModifiers: "a")
+        XCTAssertEqual(KeyEventRouter.route(event: typeA, controller: controller, scene: nil), .interpretTextInput(.composer))
+        state.routineComposer.isSubmitting = false
+
+        // 3. Codex Astra #11: Closing Tasks slot via ⌘1 clears routineComposer.focusedField!
+        controller.focusSecondaryTextField(.routinePrompt, fromKeyboard: false)
+        XCTAssertEqual(state.routineComposer.focusedField, .prompt)
+        controller.handle(action: .toggleSlot(.flow))
+        XCTAssertFalse(state.companionSlots.contains(.flow))
+        XCTAssertNil(state.routineComposer.focusedField, "Closing Tasks slot must clear routineComposer.focusedField")
+
+        // 4. Codex Astra #23 & #24: J/K steps selectedRoutineId & Space (.peekProof) toggles expand on Routines tab!
+        controller.handle(action: .toggleSlot(.flow))
+        state.flowDisplayMode = .routines
+        state.routineComposer.isOpen = false
+        controller.setFocus(.none)
+        state.selectedRoutineId = "rt-1"
+        XCTAssertTrue(controller.handleFlowKeyCommand(.nextItem))
+        XCTAssertEqual(state.selectedRoutineId, "rt-2")
+        XCTAssertTrue(controller.handleFlowKeyCommand(.peekProof))
+        XCTAssertEqual(state.expandedRoutineId, "rt-2", "Space on Routines tab must expand selectedRoutineId instead of falling through to Now")
+
+        // 5. Codex Astra #3 & #17: Draft row exposes Edit hit region & renders inline draft error!
+        state.routineErrorsById["rt-draft"] = "Could not enable draft"
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let atlas = CoreTextAtlas(device: device)
+        let ctx = RenderContext(atlas: atlas, selection: NativeTextSelectionController())
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 780, height: 700),
+            isFullscreenSlot: false,
+            expClamped: 0,
+            alpha: 1.0,
+            isCompactPhone: false
+        )
+        XCTAssertTrue(
+            ctx.hitRegions.contains(where: { $0.action == .routineSurfaceAction(.editRoutine(routineId: "rt-draft")) }),
+            "Draft awaiting approval must expose Edit button before Enable"
+        )
+
+        // 6. Codex Astra #18: Unsupported host hides header `+` and closes composer!
+        state.routinesSupported = false
+        state.routineComposer.isOpen = true
+        ctx.clearFrameLists()
+        ctx.beginFrame(scale: 2.0, light: 0.0)
+        FlowSurfaceView.render(
+            ctx: ctx,
+            state: state,
+            rectPt: CGRect(x: 0, y: 0, width: 780, height: 700),
+            isFullscreenSlot: false,
+            expClamped: 0,
+            alpha: 1.0,
+            isCompactPhone: false
+        )
+        XCTAssertFalse(state.routineComposer.isOpen, "Unsupported host must close Routine Composer")
+        XCTAssertFalse(
+            ctx.hitRegions.contains(where: { $0.action == .routineSurfaceAction(.toggleComposerOpen) }),
+            "Unsupported host must hide header `+` creation button on Routines tab"
+        )
+    }
+
+    func testFresherRevisionNotOverwrittenAndFetchFailureSurfacesRetry() async throws {
+        let server = try LoopbackHTTPStubServer()
+        defer { server.stop() }
+        let baseURL = URL(string: "http://127.0.0.1:\(server.port)")!
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("ss-routines-fresh-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let state = WorkspaceState(hostURL: baseURL, demoMode: false)
+        let client = try SuperspaceClient(baseURL: baseURL, stateDir: tmpDir.path, state: state, offlineOnly: false)
+
+        // Codex Astra #5: `upsertRoutineIfFresh` never lets an older revision overwrite a fresher one!
+        let newer = RoutineRecordModel(id: "rt-fresh", title: "Fresher Title", revision: 5)
+        let older = RoutineRecordModel(id: "rt-fresh", title: "Stale Title", revision: 4)
+        _ = state.applyFetchedRoutines([newer], recentRuns: [:], fetchGen: 1)
+        state.upsertRoutineIfFresh(older)
+        XCTAssertEqual(state.routines.first(where: { $0.id == "rt-fresh" })?.title, "Fresher Title")
+        XCTAssertEqual(state.routines.first(where: { $0.id == "rt-fresh" })?.revision, 5)
+
+        // Codex Astra #19: Non-404 HTTP 500 clears loading state and surfaces user-facing error!
+        server.setHandler { _, _, _ in
+            return (500, Data("{\"error\":\"Database unavailable\"}".utf8))
+        }
+        state.routinesLoaded = false
+        state.routinesLoading = true
+        _ = await client.fetchRoutines()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertFalse(state.routinesLoading, "HTTP 500 must clear routinesLoading")
+        XCTAssertTrue(state.routinesLoaded, "HTTP 500 must exit initial loading state")
+        XCTAssertEqual(state.routinesError, "Database unavailable")
     }
 
     // MARK: - 6. Headless Metal Retina Screenshot Proof Generator (Env-Gated)

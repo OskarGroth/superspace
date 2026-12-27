@@ -866,6 +866,11 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
                 textInputBridge.commitMarkedTextIfNeeded()
             } else if hit.action == .workSurfaceAction(.submitQuickCapture) || hit.action == .settingsSurfaceAction(.submitSettingsNewProfile) || hit.action == .routineSurfaceAction(.submitComposer) {
                 textInputBridge.commitMarkedTextIfNeeded()
+            } else if case .routineSurfaceAction(.editRoutine) = hit.action {
+                textInputBridge.discardMarkedTextWithoutWriteback()
+                textInputBridge.blur()
+            } else if hit.action == .routineSurfaceAction(.toggleComposerOpen) || hit.action == .routineSurfaceAction(.closeComposer) {
+                textInputBridge.discardMarkedTextWithoutWriteback()
             } else if case .modalSheetAction(let modalAction) = hit.action {
                 switch modalAction {
                 case .submitNewSession, .submitPairCode, .submitGoalLauncher:
@@ -1244,7 +1249,18 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case .commandPaletteQuery, .commandPaletteSubAction:
             if let selected = renderer.commandPalette.selectedItem() {
                 controller.executePaletteCommand(selected.action)
-                textInputBridge.blur()
+                if state.isRoutinesTabActive && state.routineComposer.isOpen,
+                   let rField = state.routineComposer.focusedField {
+                    textInputBridge.focus(target: .secondary(rField.secondaryFieldID))
+                } else if state.newSessionSheet.isOpen {
+                    textInputBridge.focus(target: .secondary(.newSessionPrompt))
+                } else if state.goalLauncherSheet.isOpen {
+                    textInputBridge.focus(target: .secondary(.goalObjective))
+                } else if state.pairHostSheet.isOpen {
+                    textInputBridge.focus(target: .secondary(.pairHostCode))
+                } else {
+                    textInputBridge.blur()
+                }
             } else {
                 controller.dismissActiveOverlay()
                 textInputBridge.blur()
@@ -1316,7 +1332,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     }
 
     func discardIMEIfNeeded() {
-        textInputBridge.commitMarkedTextIfNeeded()
+        textInputBridge.discardMarkedTextWithoutWriteback()
     }
 
     func toggleVoiceRecording() {
