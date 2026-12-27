@@ -14,7 +14,6 @@ import {
   type BackendId,
   type ParseRoutineScheduleResult,
   type RoutineRecord,
-  type RoutineRunRecord,
   type RoutineSessionMode,
   type SessionSummary,
   type StartOptions,
@@ -37,6 +36,7 @@ import {
   runStatusTone,
   setEditingRoutineId,
   setRoutineComposerOpen,
+  setRoutineExpanded,
   toggleRoutineEnabled,
   updateRoutine,
 } from '../state/routines.ts';
@@ -310,7 +310,7 @@ function RoutineForm(props: RoutineFormProps) {
           id="routine-prompt-input"
           class="routine-textarea"
           rows={3}
-          maxlength={4000}
+          maxlength={1200}
           placeholder="Check flaky tests and fix any regressions cleanly…"
           value={prompt()}
           disabled={submitting() || !props.connected}
@@ -506,11 +506,7 @@ function RoutineForm(props: RoutineFormProps) {
 }
 
 interface RoutineRowProps {
-  routine: RoutineRecord;
-  recentRuns: RoutineRunRecord[];
-  expandedRuns?: RoutineRunRecord[];
-  busy: boolean;
-  editing: boolean;
+  routineId: string;
   folders: Array<{ name: string; path: string }>;
   startOptions: StartOptions | null;
   spaceId: string;
@@ -521,209 +517,227 @@ interface RoutineRowProps {
 }
 
 function RoutineRow(props: RoutineRowProps) {
-  const [historyOpen, setHistoryOpen] = createSignal(false);
+  const ui = fromStore(routinesStore);
   const [loadingRuns, setLoadingRuns] = createSignal(false);
 
-  const status = createMemo(() => describeRoutineStatus(props.routine));
-  const runsToShow = createMemo(() => props.expandedRuns ?? props.recentRuns);
+  const routine = createMemo(() => ui().routines.find((r) => r.id === props.routineId));
+  const recentRuns = createMemo(() => ui().recentRuns[props.routineId] ?? []);
+  const expandedRuns = createMemo(() => ui().expandedRuns[props.routineId]);
+  const historyOpen = createMemo(() => Boolean(ui().expandedIds[props.routineId]));
+  const busy = createMemo(() => Boolean(ui().busyIds[props.routineId]));
+  const editing = createMemo(() => ui().editingId === props.routineId);
+
+  const status = createMemo(() => {
+    const r = routine();
+    return r ? describeRoutineStatus(r) : { label: '', tone: 'neutral' as const, isDraft: false };
+  });
+  const runsToShow = createMemo(() => expandedRuns() ?? recentRuns());
   const modeLabel = createMemo(() =>
-    props.routine.sessionMode === 'fresh_worktree' ? 'Worktree' : 'Rolling',
+    routine()?.sessionMode === 'fresh_worktree' ? 'Worktree' : 'Rolling',
   );
   const backendDisplay = createMemo(() => {
-    const base = backendLabel(props.routine.backend);
-    return props.routine.profile ? `${base} · ${props.routine.profile}` : base;
+    const r = routine();
+    if (!r) return '';
+    const base = backendLabel(r.backend);
+    return r.profile ? `${base} · ${r.profile}` : base;
   });
 
   const handleToggleHistory = () => {
     const next = !historyOpen();
-    setHistoryOpen(next);
+    setRoutineExpanded(props.routineId, next);
     if (next && props.connected) {
       setLoadingRuns(true);
-      void loadRoutineRuns(props.routine.id, 20)
+      void loadRoutineRuns(props.routineId, 20)
         .catch(() => {})
         .finally(() => setLoadingRuns(false));
     }
   };
 
   const handleToggleEnabled = () => {
-    if (props.busy || !props.connected) return;
-    void toggleRoutineEnabled(props.routine).catch((err) => {
+    const r = routine();
+    if (!r || busy() || !props.connected) return;
+    void toggleRoutineEnabled(r).catch((err) => {
       props.onError(err instanceof Error ? err.message : 'Could not update routine.');
     });
   };
 
   const handleRunNow = () => {
-    if (props.busy || !props.connected) return;
-    void runRoutineNow(props.routine.id).catch((err) => {
+    if (busy() || !props.connected) return;
+    void runRoutineNow(props.routineId).catch((err) => {
       props.onError(err instanceof Error ? err.message : 'Could not run routine.');
     });
   };
 
   const handleArchive = () => {
-    if (props.busy || !props.connected) return;
-    void archiveRoutine(props.routine).catch((err) => {
+    const r = routine();
+    if (!r || busy() || !props.connected) return;
+    void archiveRoutine(r).catch((err) => {
       props.onError(err instanceof Error ? err.message : 'Could not archive routine.');
     });
   };
 
   return (
-    <div class="routine-row-wrap" data-routine-id={props.routine.id}>
-      <Show
-        when={!props.editing}
-        fallback={
-          <RoutineForm
-            mode="edit"
-            initial={props.routine}
-            folders={props.folders}
-            startOptions={props.startOptions}
-            spaceId={props.spaceId}
-            now={props.now}
-            connected={props.connected}
-            onCancel={() => setEditingRoutineId(null)}
-            onSaved={() => setEditingRoutineId(null)}
-          />
-        }
-      >
-        <div class={['routine-row', { 'is-paused': !props.routine.enabled }]}>
-          <span
-            class={['routine-dot', `is-tone-${status().tone}`]}
-            aria-hidden="true"
-          />
+    <Show when={routine()}>
+      {(r) => (
+        <div class="routine-row-wrap" data-routine-id={props.routineId}>
+          <Show
+            when={!editing()}
+            fallback={
+              <RoutineForm
+                mode="edit"
+                initial={r()}
+                folders={props.folders}
+                startOptions={props.startOptions}
+                spaceId={props.spaceId}
+                now={props.now}
+                connected={props.connected}
+                onCancel={() => setEditingRoutineId(null)}
+                onSaved={() => setEditingRoutineId(null)}
+              />
+            }
+          >
+            <div class={['routine-row', { 'is-paused': !r().enabled }]}>
+              <span
+                class={['routine-dot', `is-tone-${status().tone}`]}
+                aria-hidden="true"
+              />
 
-          <div class="routine-row-body">
-            <div class="routine-row-top">
-              <span class="routine-row-title" title={props.routine.title}>
-                {props.routine.title}
-              </span>
-              <span class={['routine-status-copy', `is-tone-${status().tone}`]}>
-                {status().label}
-              </span>
-            </div>
+              <div class="routine-row-body">
+                <div class="routine-row-top">
+                  <span class="routine-row-title" title={r().title}>
+                    {r().title}
+                  </span>
+                  <span class={['routine-status-copy', `is-tone-${status().tone}`]}>
+                    {status().label}
+                  </span>
+                </div>
 
-            <div class="routine-row-meta">
-              <span>{props.routine.scheduleSpec.label}</span>
-              <span class="routine-meta-sep" aria-hidden="true">·</span>
-              <span>
-                {props.routine.enabled
-                  ? formatNextRunTime(props.routine.nextRunAt, props.now)
-                  : status().isDraft
-                    ? 'Draft'
-                    : 'Paused'}
-              </span>
-              <span class="routine-meta-sep" aria-hidden="true">·</span>
-              <span>{backendDisplay()}</span>
-              <span class="routine-meta-sep" aria-hidden="true">·</span>
-              <span class="routine-mode-tag">{modeLabel()}</span>
-              <span class="routine-meta-sep" aria-hidden="true">·</span>
-              <span title={props.routine.cwd}>{basenameOfPath(props.routine.cwd)}</span>
-            </div>
+                <div class="routine-row-meta">
+                  <span>{r().scheduleSpec.label}</span>
+                  <span class="routine-meta-sep" aria-hidden="true">·</span>
+                  <span>
+                    {r().enabled
+                      ? formatNextRunTime(r().nextRunAt, props.now)
+                      : status().isDraft
+                        ? 'Draft'
+                        : 'Paused'}
+                  </span>
+                  <span class="routine-meta-sep" aria-hidden="true">·</span>
+                  <span>{backendDisplay()}</span>
+                  <span class="routine-meta-sep" aria-hidden="true">·</span>
+                  <span class="routine-mode-tag">{modeLabel()}</span>
+                  <span class="routine-meta-sep" aria-hidden="true">·</span>
+                  <span title={r().cwd}>{basenameOfPath(r().cwd)}</span>
+                </div>
 
-            <Show when={props.routine.lastSummary}>
-              {(summary) => (
-                <p class="routine-row-summary" title={summary()}>
-                  {summary()}
-                </p>
-              )}
-            </Show>
-
-            <div class="routine-row-actions">
-              <button
-                type="button"
-                class="routine-action-btn"
-                disabled={props.busy || !props.connected || props.routine.lastRunStatus === 'running'}
-                onClick={handleRunNow}
-              >
-                Run now
-              </button>
-              <button
-                type="button"
-                class={['routine-action-btn', { 'is-arm': !props.routine.enabled }]}
-                disabled={props.busy || !props.connected}
-                onClick={handleToggleEnabled}
-              >
-                {props.routine.enabled ? 'Pause' : 'Enable'}
-              </button>
-              <button
-                type="button"
-                class="routine-action-btn"
-                aria-expanded={historyOpen() ? 'true' : 'false'}
-                onClick={handleToggleHistory}
-              >
-                {historyOpen()
-                  ? 'Hide runs'
-                  : props.recentRuns.length > 0
-                    ? `Runs (${props.recentRuns.length})`
-                    : 'Runs'}
-              </button>
-              <button
-                type="button"
-                class="routine-action-btn"
-                disabled={props.busy || !props.connected}
-                onClick={() => setEditingRoutineId(props.routine.id)}
-              >
-                Edit
-              </button>
-              <button
-                type="button"
-                class="routine-action-btn is-muted"
-                disabled={props.busy || !props.connected}
-                onClick={handleArchive}
-              >
-                Archive
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <Show when={historyOpen()}>
-          <div class="routine-runs-panel" aria-label="Recent runs">
-            <Show
-              when={!loadingRuns() || runsToShow().length > 0}
-              fallback={<p class="routine-runs-empty">Loading runs…</p>}
-            >
-              <Show
-                when={runsToShow().length > 0}
-                fallback={<p class="routine-runs-empty">No runs yet.</p>}
-              >
-                <For each={runsToShow()}>
-                  {(run) => (
-                    <div class="routine-run-item">
-                      <span
-                        class={['routine-dot', 'is-sm', `is-tone-${runStatusTone(run.status)}`]}
-                        aria-hidden="true"
-                      />
-                      <div class="routine-run-info">
-                        <div class="routine-run-top">
-                          <span class="routine-run-status">{formatRunStatusLabel(run.status)}</span>
-                          <span class="routine-meta-sep" aria-hidden="true">·</span>
-                          <span class="routine-run-trigger">{run.trigger}</span>
-                          <span class="routine-meta-sep" aria-hidden="true">·</span>
-                          <span class="routine-run-time">{ago(run.startedAt, props.now)}</span>
-                        </div>
-                        <Show when={run.summary || run.reason}>
-                          <p class="routine-run-note">{run.summary || run.reason}</p>
-                        </Show>
-                      </div>
-                      <Show when={run.sessionId}>
-                        {(sid) => (
-                          <button
-                            type="button"
-                            class="routine-thread-btn"
-                            onClick={() => props.onOpenThread(sid())}
-                          >
-                            Open thread
-                          </button>
-                        )}
-                      </Show>
-                    </div>
+                <Show when={r().lastSummary}>
+                  {(summary) => (
+                    <p class="routine-row-summary" title={summary()}>
+                      {summary()}
+                    </p>
                   )}
-                </For>
-              </Show>
+                </Show>
+
+                <div class="routine-row-actions">
+                  <button
+                    type="button"
+                    class="routine-action-btn"
+                    disabled={busy() || !props.connected || r().lastRunStatus === 'running'}
+                    onClick={handleRunNow}
+                  >
+                    Run now
+                  </button>
+                  <button
+                    type="button"
+                    class={['routine-action-btn', { 'is-arm': !r().enabled }]}
+                    disabled={busy() || !props.connected}
+                    onClick={handleToggleEnabled}
+                  >
+                    {r().enabled ? 'Pause' : 'Enable'}
+                  </button>
+                  <button
+                    type="button"
+                    class="routine-action-btn"
+                    aria-expanded={historyOpen() ? 'true' : 'false'}
+                    onClick={handleToggleHistory}
+                  >
+                    {historyOpen()
+                      ? 'Hide runs'
+                      : recentRuns().length > 0
+                        ? `Runs (${recentRuns().length})`
+                        : 'Runs'}
+                  </button>
+                  <button
+                    type="button"
+                    class="routine-action-btn"
+                    disabled={busy() || !props.connected}
+                    onClick={() => setEditingRoutineId(props.routineId)}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    class="routine-action-btn is-muted"
+                    disabled={busy() || !props.connected}
+                    onClick={handleArchive}
+                  >
+                    Archive
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <Show when={historyOpen()}>
+              <div class="routine-runs-panel" aria-label="Recent runs">
+                <Show
+                  when={!loadingRuns() || runsToShow().length > 0}
+                  fallback={<p class="routine-runs-empty">Loading runs…</p>}
+                >
+                  <Show
+                    when={runsToShow().length > 0}
+                    fallback={<p class="routine-runs-empty">No runs yet.</p>}
+                  >
+                    <For each={runsToShow()}>
+                      {(run) => (
+                        <div class="routine-run-item">
+                          <span
+                            class={['routine-dot', 'is-sm', `is-tone-${runStatusTone(run.status)}`]}
+                            aria-hidden="true"
+                          />
+                          <div class="routine-run-info">
+                            <div class="routine-run-top">
+                              <span class="routine-run-status">{formatRunStatusLabel(run.status)}</span>
+                              <span class="routine-meta-sep" aria-hidden="true">·</span>
+                              <span class="routine-run-trigger">{run.trigger}</span>
+                              <span class="routine-meta-sep" aria-hidden="true">·</span>
+                              <span class="routine-run-time">{ago(run.startedAt, props.now)}</span>
+                            </div>
+                            <Show when={run.summary || run.reason}>
+                              <p class="routine-run-note">{run.summary || run.reason}</p>
+                            </Show>
+                          </div>
+                          <Show when={run.sessionId}>
+                            {(sid) => (
+                              <button
+                                type="button"
+                                class="routine-thread-btn"
+                                onClick={() => props.onOpenThread(sid())}
+                              >
+                                Open thread
+                              </button>
+                            )}
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                </Show>
+              </div>
             </Show>
-          </div>
-        </Show>
-      </Show>
-    </div>
+          </Show>
+        </div>
+      )}
+    </Show>
   );
 }
 
@@ -733,9 +747,12 @@ export function RoutinesSurface(props: RoutinesSurfaceProps) {
   const [startOptions, setStartOptions] = createSignal<StartOptions | null>(null);
   const [actionError, setActionError] = createSignal<string | null>(null);
 
+  // Stable string ID list so SSE refreshes NEVER unmount RoutineRow / RoutineForm or wipe unsaved edits!
+  const routineIds = createMemo(() => ui().routines.map((r) => r.id));
+
   onSettled(() => {
     void refreshRoutines({ space: props.spaceId });
-    void fetch('/api/start-options', { cache: 'no-store' })
+    void fetch('/api/options', { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: StartOptions | null) => {
         if (data) setStartOptions(data);
@@ -753,7 +770,7 @@ export function RoutinesSurface(props: RoutinesSurfaceProps) {
     },
   );
 
-  // Merge known folders from `/api/start-options` and active sessions for the repo picker.
+  // Merge known folders from `/api/options` and active sessions for the repo picker.
   const folderChoices = createMemo<Array<{ name: string; path: string }>>(() => {
     const seen = new Map<string, { name: string; path: string }>();
     const opts = startOptions();
@@ -861,14 +878,10 @@ export function RoutinesSurface(props: RoutinesSurfaceProps) {
           </div>
 
           <div class="routines-list">
-            <For each={ui().routines}>
-              {(routine) => (
+            <For each={routineIds()}>
+              {(id) => (
                 <RoutineRow
-                  routine={routine}
-                  recentRuns={ui().recentRuns[routine.id] ?? []}
-                  expandedRuns={ui().expandedRuns[routine.id]}
-                  busy={Boolean(ui().busyIds[routine.id])}
-                  editing={ui().editingId === routine.id}
+                  routineId={id}
                   folders={folderChoices()}
                   startOptions={startOptions()}
                   spaceId={props.spaceId}

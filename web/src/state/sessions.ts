@@ -102,8 +102,10 @@ export function followSessions(): () => void {
     '/api/events',
     {
       // The whole list on every (re)connect, then only what changed.
-      sessions: (list: SessionSummary[]) =>
-        sessions.update((s) => ({ sessions: list, connected: true, snapshotSeq: s.snapshotSeq + 1 })),
+      sessions: (list: SessionSummary[]) => {
+        sessions.update((s) => ({ sessions: list, connected: true, snapshotSeq: s.snapshotSeq + 1 }));
+        routinesUpdates.update((cur) => ({ seq: cur.seq + 1, at: Date.now() }));
+      },
       // A change only means something on top of a whole list.
       'sessions-delta': (d: { upsert: SessionSummary[]; remove: string[] }) => sessions.update((s) => (s.sessions ? { ...s, sessions: applyDelta(s.sessions, d) } : s)),
       // Live Space artifact updates (e.g., an agent called superspace.present_artifact or another device edited a Space).

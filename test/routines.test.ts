@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,14 +8,17 @@ import {
   type GoalRecord,
   type ProviderQuota,
   type RoutineRecord,
+  type SessionSummary,
 } from '../shared/types.ts';
 import { TOOL_SPECS, superspaceTools } from '../server/agentTools.ts';
 import { Db } from '../server/db.ts';
 import { DriveError } from '../server/driver.ts';
+import { deriveFlow } from '../server/flow.ts';
 import { buildMcpBridgeSource } from '../server/mcpBridge.ts';
 import {
   computeNextRunAt,
   dispatchRoutinesHttp,
+  MAX_ROUTINE_PROMPT_CHARS,
   MAX_ROUTINE_TURNS,
   MAX_ROUTINE_WALL_MS,
   MIN_ROUTINE_TURNS,
@@ -25,10 +28,12 @@ import {
   splitNaturalRoutineInput,
 } from '../server/routines.ts';
 import { WorkLedger } from '../server/work.ts';
+import { flowStore, openFlow, setFlowDisplayMode } from '../web/src/state/flow.ts';
 import {
   describeRoutineStatus,
   formatNextRunTime,
   formatRunStatusLabel,
+  mergeFreshRunsIntoExpanded,
   ROUTINE_QUICK_PRESETS,
 } from '../web/src/state/routines.ts';
 
@@ -281,6 +286,7 @@ describe('SQLite schema, RoutineScheduler, safety & REST endpoints', () => {
           prompt: 'Find and fix flaky tests',
           cwd: ws.dir,
           scheduleText: 'every 1 hour',
+          maxWallMs: 120 * 60_000, // 2h cap so the 1h slot triggers overlap guard rather than wall-clock timeout
           enabled: true,
         },
         'human',
@@ -843,8 +849,401 @@ describe('Web Routines store helpers & Solid 2 UI hygiene', () => {
     expect(routinesTsx).toContain('Rolling session');
     expect(routinesTsx).toContain('Skip when quota tight');
     expect(routinesTsx).toContain('Open thread');
+    expect(routinesTsx).toContain("'/api/options'");
+    expect(routinesTsx).not.toContain('/api/start-options');
     expect(routinesTsx).not.toContain('<kbd');
     expect(css).toContain(":root[data-theme='light'] .routine-composer");
     expect(css).toContain(":root[data-theme='light'] .routine-primary-btn");
+  });
+});
+
+describe('PR #74 Blind Audit Regressions (P1 #1-#15 & P2 #16-#27)', () => {
+  it('P1 #2: preserves "routines" displayMode in openFlow() and setFlowDisplayMode()', () => {
+    openFlow('focus');
+    expect(flowStore.get().displayMode).toBe('focus');
+
+    setFlowDisplayMode('routines');
+    expect(flowStore.get().displayMode).toBe('routines');
+
+    openFlow('routines');
+    expect(flowStore.get().open).toBe(true);
+    expect(flowStore.get().displayMode).toBe('routines');
+
+    setFlowDisplayMode('work');
+    expect(flowStore.get().displayMode).toBe('work');
+  });
+
+  it('P1 #15 & P2 #20/#21/#22: honors IANA timezone (America/New_York 09:00 Dec -> 14:00 UTC), handles DST transitions, cron */1 & fri-sun, and rejects prototype keys', () => {
+    // America/New_York in December is EST (UTC-5): 09:00 EST == 14:00 UTC!
+    const decFromUtc = Date.UTC(2026, 11, 15, 12, 0, 0); // Tue Dec 15 2026 07:00 EST
+    const parsedNy = parseRoutineSchedule('every weekday at 9', decFromUtc, 'America/New_York');
+    expect(parsedNy.ok).toBe(true);
+    if (parsedNy.ok) {
+      expect(new Date(parsedNy.nextRunAt).toISOString()).toBe('2026-12-15T14:00:00.000Z');
+    }
+
+    // P2 #20: `*/1` is wildcard so `0 0 */1 * mon` ONLY fires on Mondays (not every day!).
+    const tueUtc = Date.UTC(2026, 4, 12, 10, 0, 0); // Tue May 12 2026
+    const monOnly = parseRoutineSchedule('0 0 */1 * mon', tueUtc, 'UTC');
+    expect(monOnly.ok).toBe(true);
+    if (monOnly.ok) {
+      const next = new Date(monOnly.nextRunAt);
+      expect(next.getUTCDay()).toBe(1); // Monday May 18 2026
+      expect(next.toISOString()).toBe('2026-05-18T00:00:00.000Z');
+    }
+
+    // P2 #20: `fri-sun` wrap-around DOW range matches Fri (5), Sat (6), Sun (0).
+    const satBefore = Date.UTC(2026, 4, 16, 8, 0, 0); // Sat May 16 2026 08:00 UTC
+    const friSun = parseRoutineSchedule('0 9 * * fri-sun', satBefore, 'UTC');
+    expect(friSun.ok).toBe(true);
+    if (friSun.ok) {
+      expect(new Date(friSun.nextRunAt).toISOString()).toBe('2026-05-16T09:00:00.000Z');
+      const nextSun = computeNextRunAt(friSun.scheduleSpec, friSun.nextRunAt, 'UTC');
+      expect(new Date(nextSun).toISOString()).toBe('2026-05-17T09:00:00.000Z');
+      const nextFri = computeNextRunAt(friSun.scheduleSpec, nextSun, 'UTC');
+      expect(new Date(nextFri).toISOString()).toBe('2026-05-22T09:00:00.000Z');
+    }
+
+    // P2 #21: Autumn fall-back in America/New_York (2026-11-01): `*/30 * * * *` walks strictly across both 01:30 EDT and 01:30 EST!
+    const fallStart = Date.UTC(2026, 10, 1, 5, 10, 0); // 01:10 EDT (UTC-4)
+    const cron30 = parseRoutineSchedule('*/30 * * * *', fallStart, 'America/New_York');
+    expect(cron30.ok).toBe(true);
+    if (cron30.ok) {
+      expect(new Date(cron30.nextRunAt).toISOString()).toBe('2026-11-01T05:30:00.000Z'); // 01:30 EDT
+      const t2 = computeNextRunAt(cron30.scheduleSpec, cron30.nextRunAt, 'America/New_York');
+      expect(new Date(t2).toISOString()).toBe('2026-11-01T06:00:00.000Z'); // 01:00 EST (repeated hour!)
+      const t3 = computeNextRunAt(cron30.scheduleSpec, t2, 'America/New_York');
+      expect(new Date(t3).toISOString()).toBe('2026-11-01T06:30:00.000Z'); // 01:30 EST
+    }
+
+    // P2 #21: Spring-forward gap in America/New_York (2026-03-08 02:30 nonexistent -> lands cleanly at 03:00 EDT = 07:00 UTC).
+    const springStart = Date.UTC(2026, 2, 8, 6, 0, 0); // 01:00 EST
+    const springNext = computeNextRunAt(
+      { kind: 'daily', hour: 2, minute: 30, label: 'Daily 02:30' },
+      springStart,
+      'America/New_York',
+    );
+    expect(springNext).toBeGreaterThan(springStart);
+    expect(new Date(springNext).toISOString()).toBe('2026-03-08T07:00:00.000Z');
+
+    // P2 #22: Prototype keys (`constructor`, `toString`, `__proto__`) fail cleanly with `{ ok: false }`.
+    expect(parseRoutineSchedule('every constructor at 9')).toMatchObject({ ok: false });
+    expect(parseRoutineSchedule('every toString at 9')).toMatchObject({ ok: false });
+    expect(parseRoutineSchedule('every __proto__ at 9')).toMatchObject({ ok: false });
+  });
+
+  it('P1 #1: atomic tick claim aborts if routine is concurrently disabled or archived before launch', async () => {
+    const ws = tempWorkspace();
+    try {
+      let now = Date.UTC(2026, 4, 15, 10, 0, 0);
+      const launched: string[] = [];
+      let disableOnValidateId: string | undefined;
+
+      const scheduler = new RoutineScheduler({
+        db: ws.db,
+        now: () => now,
+        isAllowedCwd: async () => {
+          // Simulate routine being disabled concurrently while async cwd validation runs right before launch!
+          if (disableOnValidateId) {
+            ws.db.sql.prepare('UPDATE routines SET enabled = 0 WHERE id = ?').run(disableOnValidateId);
+          }
+          return true;
+        },
+        launchRun: async ({ routine }) => {
+          launched.push(routine.id);
+          return { sessionId: `s-${routine.id}`, goalId: `g-${routine.id}` };
+        },
+        detectChanges: async () => false,
+        archiveWorkItem: () => {},
+      });
+
+      const r1 = await scheduler.createRoutine(
+        { title: 'R1', prompt: 'Check 1', cwd: ws.dir, scheduleText: 'every 1 hour', enabled: true },
+        'human',
+      );
+      const r2 = await scheduler.createRoutine(
+        { title: 'R2', prompt: 'Check 2', cwd: ws.dir, scheduleText: 'every 1 hour', enabled: true },
+        'human',
+      );
+
+      // Disable r1 before tick starts; r2 gets disabled mid-tick during async cwd validation!
+      await scheduler.updateRoutine(r1.id, { enabled: false, expectedRevision: r1.revision }, 'human');
+      disableOnValidateId = r2.id;
+      now = r2.nextRunAt! + 1_000;
+      await scheduler.tick();
+      expect(launched).toEqual([]);
+    } finally {
+      ws.cleanup();
+    }
+  });
+
+  it('P1 #3, #6, #13, #14: enforces rollingSessionId ownership & auto-reset, preserves scheduler nextRunAt across PATCH, caps prompt at 1200 chars, and clears checkCommand/profile via null or ""', async () => {
+    const ws = tempWorkspace();
+    const dir2 = mkdtempSync(join(tmpdir(), 'ss-routines-dir2-'));
+    try {
+      let now = Date.UTC(2026, 4, 15, 10, 0, 0);
+      let releaseValidate!: () => void;
+      let blockNextValidate = false;
+
+      const scheduler = new RoutineScheduler({
+        db: ws.db,
+        now: () => now,
+        isAllowedCwd: async () => {
+          if (blockNextValidate) {
+            blockNextValidate = false;
+            await new Promise<void>((resolve) => {
+              releaseValidate = resolve;
+            });
+          }
+          return true;
+        },
+        launchRun: async () => ({ sessionId: 'roll-1', goalId: 'g-roll-1' }),
+        detectChanges: async () => false,
+        archiveWorkItem: () => {},
+      });
+
+      // P1 #13: Reject prompt > 1200 chars.
+      expect(MAX_ROUTINE_PROMPT_CHARS).toBe(1200);
+      await expect(
+        scheduler.createRoutine(
+          { prompt: 'x'.repeat(1201), cwd: ws.dir, scheduleText: 'every 1 hour' },
+          'human',
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+
+      const routine = await scheduler.createRoutine(
+        {
+          title: 'Rolling test',
+          prompt: 'Check build',
+          cwd: ws.dir,
+          backend: 'claude',
+          profile: 'work',
+          sessionMode: 'rolling_session',
+          scheduleText: 'every 1 hour',
+          checkCommand: 'npm test',
+          enabled: true,
+        },
+        'human',
+      );
+
+      // P1 #3: Client cannot set arbitrary rollingSessionId via PATCH.
+      await expect(
+        dispatchRoutinesHttp({
+          scheduler,
+          method: 'PATCH',
+          parts: ['api', 'routines', routine.id],
+          searchParams: new URLSearchParams(),
+          body: { rollingSessionId: 'attacker-session', expectedRevision: routine.revision },
+          actor: 'human',
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+
+      // Launch once so host records rollingSessionId = 'roll-1'.
+      await scheduler.runNow(routine.id);
+      expect(scheduler.getRoutine(routine.id)?.rollingSessionId).toBe('roll-1');
+
+      // P1 #6: Concurrent scheduler advance to next_run_at while PATCH awaits async cwd validation MUST NOT be clobbered!
+      blockNextValidate = true;
+      const patchPromise = scheduler.updateRoutine(
+        routine.id,
+        { cwd: dir2, expectedRevision: routine.revision },
+        'human',
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      const schedulerAdvancedNext = now + 5 * 3_600_000;
+      ws.db.sql.prepare('UPDATE routines SET next_run_at = ? WHERE id = ?').run(schedulerAdvancedNext, routine.id);
+      releaseValidate();
+      const afterCwdPatch = await patchPromise;
+      expect(afterCwdPatch.nextRunAt).toBe(schedulerAdvancedNext);
+      // P1 #3: Changing cwd MUST auto-clear rollingSessionId!
+      expect(afterCwdPatch.rollingSessionId).toBeUndefined();
+
+      // P1 #14: Clear checkCommand & profile via explicit "" AND via explicit null.
+      const clearedEmpty = await scheduler.updateRoutine(
+        routine.id,
+        { checkCommand: '', profile: '', expectedRevision: afterCwdPatch.revision },
+        'human',
+      );
+      expect(clearedEmpty.checkCommand).toBeUndefined();
+      expect(clearedEmpty.profile).toBeUndefined();
+
+      const restored = await scheduler.updateRoutine(
+        routine.id,
+        { checkCommand: 'npm run lint', profile: 'work', expectedRevision: clearedEmpty.revision },
+        'human',
+      );
+      expect(restored.checkCommand).toBe('npm run lint');
+      expect(restored.profile).toBe('work');
+
+      const clearedNull = await scheduler.updateRoutine(
+        routine.id,
+        { checkCommand: null, profile: null, expectedRevision: restored.revision },
+        'human',
+      );
+      expect(clearedNull.checkCommand).toBeUndefined();
+      expect(clearedNull.profile).toBeUndefined();
+    } finally {
+      ws.cleanup();
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
+  it('P1 #4, #8, #9, #10, #11, #12 & P2 #19: execution-time symlink re-validation, conservative change errors, deriveFlow quiet suppression, immediate goal reconciliation, liveness recovery, wall-clock timeout, and skipped_overlap preservation', async () => {
+    const ws = tempWorkspace();
+    const outsideDir = mkdtempSync(join(tmpdir(), 'ss-routines-escape-'));
+    try {
+      const realWsDir = realpathSync(ws.dir);
+      let now = Date.UTC(2026, 4, 15, 10, 0, 0);
+      const goalStore = new Map<string, GoalRecord>();
+      let detectShouldThrow = false;
+      let stoppedWallRuns: string[] = [];
+      let aliveSessions = new Set<string>();
+
+      const scheduler = new RoutineScheduler({
+        db: ws.db,
+        now: () => now,
+        isAllowedCwd: (cwd) => cwd === realWsDir || cwd.startsWith(`${realWsDir}/`),
+        getGoal: (id) => goalStore.get(id),
+        isSessionAlive: (sid) => aliveSessions.has(sid),
+        stopRun: ({ run }) => {
+          stoppedWallRuns.push(run.id);
+        },
+        launchRun: async ({ routine, runId }) => {
+          const { data: workItem } = ws.work.createWorkItem({
+            spaceId: routine.spaceId,
+            cwd: routine.cwd,
+            title: routine.title,
+            description: routine.prompt,
+            creatorSession: `routine:${routine.id}`,
+            actor: `routine:${routine.id}`,
+          });
+          const goalId = `goal-${runId}`;
+          const sessionId = `sess-${runId}`;
+          // For "immediate" routine, Goal is ALREADY `met` before launchRun returns (P1 #10)!
+          if (routine.title === 'Immediate goal') {
+            goalStore.set(goalId, makeGoal({ id: goalId, sessionId, workId: workItem.id, status: 'met', summary: 'Instant clean check.' }));
+          } else {
+            goalStore.set(goalId, makeGoal({ id: goalId, sessionId, workId: workItem.id, status: 'active' }));
+          }
+          return { sessionId, goalId, workId: workItem.id };
+        },
+        detectChanges: async () => {
+          if (detectShouldThrow) throw new Error('git status failed');
+          return false;
+        },
+        archiveWorkItem: (workId, actor) => {
+          ws.work.archiveWorkItem(workId, { actor });
+        },
+      });
+
+      // P1 #10 + P1 #9: Immediate Goal completion reconciles right after launch AND deriveFlow suppresses quiet Goal + archived WorkItem!
+      const immediateRoutine = await scheduler.createRoutine(
+        { title: 'Immediate goal', prompt: 'Quick check', cwd: ws.dir, scheduleText: 'every 1 hour', enabled: true },
+        'human',
+      );
+      const immRes = await scheduler.runNow(immediateRoutine.id);
+      expect(immRes.run.status).toBe('completed_quiet');
+      expect(immRes.run.surfacedToNow).toBe(false);
+      const quietGoalId = immRes.run.goalId!;
+      expect(scheduler.listQuietGoalIds().has(quietGoalId)).toBe(true);
+
+      const quietSession: SessionSummary = {
+        id: immRes.run.sessionId!,
+        backend: 'claude',
+        project: { key: realWsDir, name: 'repo', path: realWsDir },
+        cwd: realWsDir,
+        title: 'Immediate goal',
+        lastActivity: now,
+        size: 100,
+        status: 'idle',
+      };
+      const flowSnap = deriveFlow({
+        sessions: [quietSession],
+        pendingBySession: new Map(),
+        artifacts: [],
+        cohorts: [],
+        goals: [goalStore.get(quietGoalId)!],
+        suppressedGoalIds: scheduler.listQuietGoalIds(),
+        workItems: ws.work.listWorkItems({ includeLinks: true }),
+        latestBriefBySession: new Map(),
+        snoozes: [],
+        now,
+      });
+      expect(flowSnap.decisions.some((d) => d.goalId === quietGoalId)).toBe(false);
+      expect(flowSnap.workItems?.some((w) => w.id === immRes.run.workId)).toBe(false);
+
+      // P1 #8: Change-inspection failure fails CONSERVATIVELY (surfaces, NEVER auto-archives!).
+      detectShouldThrow = true;
+      const errRes = await scheduler.runNow(immediateRoutine.id);
+      expect(errRes.run.status).toBe('surfaced');
+      expect(errRes.run.surfacedToNow).toBe(true);
+      expect(ws.work.getWorkItem(errRes.run.workId!)?.archivedAt).toBeUndefined();
+      detectShouldThrow = false;
+
+      // P2 #19 + P1 #12: While a run is active, skipped_overlap MUST NOT clobber last_run_id/last_run_status,
+      // and exceeding maxWallMs stops & surfaces it!
+      const longRoutine = await scheduler.createRoutine(
+        {
+          title: 'Long check',
+          prompt: 'Run long sweep',
+          cwd: ws.dir,
+          scheduleText: 'every 1 hour',
+          maxWallMs: MIN_ROUTINE_WALL_MS, // 5m
+          enabled: true,
+        },
+        'human',
+      );
+      const activeRun = await scheduler.runNow(longRoutine.id);
+      expect(activeRun.run.status).toBe('running');
+      const overlapRes = await scheduler.runNow(longRoutine.id);
+      expect(overlapRes.run.status).toBe('skipped_overlap');
+      expect(scheduler.getRoutine(longRoutine.id)?.lastRunStatus).toBe('running');
+      expect(scheduler.getRoutine(longRoutine.id)?.lastRunId).toBe(activeRun.run.id);
+
+      // Advance past maxWallMs (5m) -> tick() enforces wall-clock cap!
+      now += MIN_ROUTINE_WALL_MS + 1_000;
+      await scheduler.tick();
+      expect(stoppedWallRuns).toContain(activeRun.run.id);
+      expect(scheduler.getRun(activeRun.run.id)?.status).toBe('failed');
+      expect(scheduler.getRun(activeRun.run.id)?.surfacedToNow).toBe(true);
+
+      // P1 #11: Startup recovery checks live runner liveness (`isSessionAlive` false -> reconciled to `'failed'`).
+      const deadRun = await scheduler.runNow(longRoutine.id);
+      expect(deadRun.run.status).toBe('running');
+      aliveSessions.clear(); // session exited even though goal status is still 'active'
+      const rec = await scheduler.recoverStaleRuns();
+      expect(rec).toBe(1);
+      expect(scheduler.getRun(deadRun.run.id)?.status).toBe('failed');
+      expect(scheduler.getRun(deadRun.run.id)?.surfacedToNow).toBe(true);
+
+      // P1 #4: Post-approval symlink replacement escaping workspace root fails closed at execution time!
+      const subDir = mkdtempSync(join(realWsDir, 'sub-'));
+      const symRoutine = await scheduler.createRoutine(
+        { title: 'Symlink guard', prompt: 'Check', cwd: subDir, scheduleText: 'every 1 hour', enabled: true },
+        'human',
+      );
+      rmSync(subDir, { recursive: true, force: true });
+      symlinkSync(outsideDir, subDir);
+      const escaped = await scheduler.runNow(symRoutine.id);
+      expect(escaped.run.status).toBe('failed');
+      expect(escaped.run.surfacedToNow).toBe(true);
+      expect(escaped.run.reason).toMatch(/allowed Superspace workspace root/i);
+    } finally {
+      ws.cleanup();
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P2 #27: mergeFreshRunsIntoExpanded replaces stale running entries with freshly settled runs', () => {
+    const merged = mergeFreshRunsIntoExpanded(
+      [
+        { id: 'r1', routineId: 'rtn', trigger: 'manual', status: 'running', startedAt: 2000 },
+        { id: 'r0', routineId: 'rtn', trigger: 'schedule', status: 'completed_quiet', startedAt: 1000, finishedAt: 1500 },
+      ],
+      [
+        { id: 'r1', routineId: 'rtn', trigger: 'manual', status: 'surfaced', startedAt: 2000, finishedAt: 2500 },
+      ],
+    );
+    expect(merged?.map((r) => `${r.id}:${r.status}`)).toEqual(['r1:surfaced', 'r0:completed_quiet']);
   });
 });

@@ -1268,7 +1268,7 @@ export const TOOL_SPECS: ToolSpec[] = [
       type: 'object',
       properties: {
         title: { type: 'string', maxLength: 120, description: 'Optional short routine title (derived from prompt if omitted)' },
-        prompt: { type: 'string', minLength: 1, maxLength: 4000, description: 'Clear instructions the routine will run on each trigger' },
+        prompt: { type: 'string', minLength: 1, maxLength: 1200, description: 'Clear instructions the routine will run on each trigger (<= 1200 chars)' },
         schedule: {
           type: 'string',
           minLength: 1,
@@ -1887,7 +1887,7 @@ export function superspaceTools(
         TOOL_SPECS.find((t) => t.name === 'draft_routine')!.description,
         {
           title: z.string().max(120).optional().describe('Optional short routine title'),
-          prompt: z.string().min(1).max(4000).describe('Instructions the routine will run on each trigger'),
+          prompt: z.string().min(1).max(1200).describe('Instructions the routine will run on each trigger (<= 1200 chars)'),
           schedule: z
             .string()
             .min(1)

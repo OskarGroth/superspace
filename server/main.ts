@@ -2094,12 +2094,24 @@ const goals = new GoalEngine({
   },
   onChange: (sessionId) => scheduleGoalBroadcast(sessionId),
   onGoalTransition: (goal) => {
+    if (routines.hasRunForGoal(goal.id)) {
+      void routines
+        .handleGoalTransition(goal)
+        .then((settled) => {
+          // Quiet-by-default: NEVER push-notify clean quiet or cancelled routine runs.
+          if (settled && settled.status !== 'completed_quiet' && settled.status !== 'cancelled') {
+            return goalPush.notify(goal);
+          }
+          return undefined;
+        })
+        .catch(() => {});
+      return;
+    }
     void goalPush.notify(goal).catch(() => {});
-    void routines.handleGoalTransition(goal).catch(() => {});
   },
 });
 
-/** Host-owned scheduled Routines engine (15s timer, Quota-Pace Guard, quiet-by-default surfacing). */
+/** Host-owned scheduled Routines engine (15s timer, Quota-Pace Guard, wall-clock cap, quiet-by-default surfacing). */
 const routines = new RoutineScheduler({
   db,
   isAllowedCwd: async (realCwd, ctx) => {
@@ -2125,7 +2137,6 @@ const routines = new RoutineScheduler({
       }
       return false;
     }
-    // For authenticated human actions, also permit existing directories inside the user's home folder.
     const home = realpathSync(homedir());
     return realCwd === home || realCwd.startsWith(`${home}/`);
   },
@@ -2133,16 +2144,58 @@ const routines = new RoutineScheduler({
   isSessionBusy: (sessionId) => {
     const live = liveOf(sessionId);
     if (live && (live.phase === 'working' || live.phase === 'starting')) return true;
-    return Boolean(goals.activeGoalForSession(sessionId));
+    const latestGoal = goals.getLatestGoalForSession(sessionId);
+    return Boolean(
+      latestGoal &&
+        (latestGoal.status === 'active' ||
+          latestGoal.status === 'verifying' ||
+          latestGoal.status === 'paused' ||
+          latestGoal.status === 'needs_human'),
+    );
   },
   getGoal: (goalId) => goals.getGoal(goalId),
+  isSessionAlive: (sessionId) => {
+    if (!driver.has(sessionId)) return false;
+    const live = liveOf(sessionId);
+    return Boolean(live && live.phase !== 'exited');
+  },
   hasSession: (sessionId) => driver.has(sessionId),
-  launchRun: async ({ routine, runId }) => {
+  stopRun: async ({ routine, run }) => {
     const actor = `routine:${routine.id}`;
+    if (run.goalId) {
+      const g = goals.getGoal(run.goalId);
+      if (g && (g.status === 'active' || g.status === 'verifying')) {
+        await goals.stopGoal(run.goalId, actor, g.revision).catch(() => {});
+      }
+    }
+    if (run.sessionId && driver.has(run.sessionId)) {
+      await driver.interrupt(run.sessionId, actor).catch(() => {});
+    }
+    if (run.workId) {
+      try {
+        missions.work.updateWorkItem(run.workId, {
+          status: 'blocked',
+          blockedNote: `Routine exceeded wall-clock budget (${Math.round(routine.maxWallMs / 60_000)}m).`,
+          force: true,
+          actor,
+        });
+        scheduleMissionBroadcast(routine.spaceId);
+      } catch {
+        // Ignore if work item was already archived.
+      }
+    }
+  },
+  launchRun: async ({ routine, runId, resolvedCwd }) => {
+    const actor = `routine:${routine.id}`;
+    // P1 #5: Fail closed when fresh_worktree mode targets a non-Git directory — never mutate original folder silently!
+    if (routine.sessionMode === 'fresh_worktree' && !inGitRepo(resolvedCwd)) {
+      throw new DriveError(400, 'Fresh worktree mode requires a Git repository.');
+    }
+
     const { data: work } = missions.work.createWorkItem({
       spaceId: routine.spaceId,
-      projectKey: routine.projectKey,
-      cwd: routine.cwd,
+      projectKey: resolveProjectKey(resolvedCwd) || routine.projectKey,
+      cwd: resolvedCwd,
       title: routine.title,
       description: routine.prompt,
       creatorSession: actor,
@@ -2156,27 +2209,49 @@ const routines = new RoutineScheduler({
       ...(routine.model ? { model: routine.model } : {}),
     };
 
-    let sessionId: string;
+    let sessionId: string | undefined;
     let isFreshSession = false;
     let worktreePath: string | undefined;
 
+    // P1 #3: Verify live rolling-session metadata (cwd, backend, profile, model, safe mode) before reusing.
+    let canReuseRolling = false;
     if (
       routine.sessionMode === 'rolling_session' &&
       routine.rollingSessionId &&
       driver.has(routine.rollingSessionId) &&
       !archive.has(routine.rollingSessionId)
     ) {
+      const rm = driver.meta(routine.rollingSessionId);
+      const rmLive = liveOf(routine.rollingSessionId);
+      if (rm && rm.cwd && existsSync(rm.cwd)) {
+        try {
+          const rmRealCwd = realpathSync(rm.cwd);
+          const sameCwd = rmRealCwd === resolvedCwd;
+          const sameBackend = (rm.backend ?? 'claude') === routine.backend;
+          const sameProfile = (rm.profile ?? undefined) === (routine.profile ?? undefined);
+          const sameModel = (rm.settings?.model ?? undefined) === (routine.model ?? undefined);
+          const safePerm =
+            rm.settings?.permissionMode !== 'super' &&
+            rmLive?.permissionMode !== 'super';
+          canReuseRolling = sameCwd && sameBackend && sameProfile && sameModel && safePerm;
+        } catch {
+          canReuseRolling = false;
+        }
+      }
+    }
+
+    if (canReuseRolling && routine.rollingSessionId) {
       sessionId = routine.rollingSessionId;
       missions.work.addLink({ workId: work.id, kind: 'thread', target: sessionId, role: 'builder', actor });
       missions.work.updateWorkItem(work.id, { delegateThread: sessionId, status: 'active', force: true, actor });
     } else {
-      const wantsWorktree = routine.sessionMode === 'fresh_worktree' && inGitRepo(routine.cwd);
+      const wantsWorktree = routine.sessionMode === 'fresh_worktree';
       const attemptId = `rtn-${runId}`;
       missions.work.reserveForLaunch(work.id, attemptId);
       let committed = false;
       try {
         sessionId = await driver.start({
-          cwd: routine.cwd,
+          cwd: resolvedCwd,
           backend: routine.backend,
           title: routine.title.slice(0, 120),
           by: actor,
@@ -2203,20 +2278,37 @@ const routines = new RoutineScheduler({
       }
     }
 
-    const goal = await goals.createGoal(
-      sessionId,
-      routine.spaceId,
-      {
-        objective: routine.prompt,
-        ...(routine.checkCommand ? { checkCommand: routine.checkCommand } : {}),
-        maxTurns: routine.maxTurns,
-        maxWallMs: routine.maxWallMs,
-        workId: work.id,
-        clientId: `rtn-goal-${runId}`,
-      },
-      actor,
-      { allowFreshStarting: isFreshSession },
-    );
+    let goal;
+    try {
+      goal = await goals.createGoal(
+        sessionId,
+        routine.spaceId,
+        {
+          objective: routine.prompt,
+          ...(routine.checkCommand ? { checkCommand: routine.checkCommand } : {}),
+          maxTurns: routine.maxTurns,
+          maxWallMs: routine.maxWallMs,
+          workId: work.id,
+          clientId: `rtn-goal-${runId}`,
+        },
+        actor,
+        { allowFreshStarting: isFreshSession },
+      );
+    } catch (err) {
+      // Surface failure cleanly on the linked WorkItem if a session was already committed.
+      try {
+        missions.work.updateWorkItem(work.id, {
+          status: 'blocked',
+          blockedNote: err instanceof Error ? err.message : String(err),
+          force: true,
+          actor,
+        });
+        scheduleMissionBroadcast(routine.spaceId);
+      } catch {
+        // Ignore secondary work update failure.
+      }
+      throw err;
+    }
 
     scheduleMissionBroadcast(routine.spaceId);
     scheduleList(0);
@@ -2228,13 +2320,43 @@ const routines = new RoutineScheduler({
     };
   },
   detectChanges: async ({ routine, run, goal }) => {
-    const targetCwd = run.worktreePath ?? driver.meta(goal.sessionId)?.cwd ?? routine.cwd;
-    if (!targetCwd || !existsSync(targetCwd)) return false;
-    const uncommitted = await changesIn(targetCwd).catch(() => ({ git: false, files: [] }));
-    if (uncommitted.git && uncommitted.files.length > 0) return true;
-    const branch = await branchDiffIn(targetCwd).catch(() => ({ git: false, isWorktree: false, ahead: 0 }));
-    if (branch.git && branch.isWorktree && branch.ahead > 0) return true;
-    return false;
+    // P1 #7: Prefer the session's live adopted `driver.meta(sessionId)?.cwd` over initial pre-adoption worktreePath.
+    const liveMeta = driver.meta(goal.sessionId);
+    const liveCwd = liveMeta?.cwd;
+    const targetCwd = liveCwd ?? run.worktreePath ?? routine.cwd;
+    if (!targetCwd || !existsSync(targetCwd)) {
+      throw new Error(`Routine working directory unavailable: ${targetCwd || '(empty)'}`);
+    }
+
+    const resolvedWorktreePath =
+      liveCwd && (liveMeta?.worktree || isLinkedGitWorktreeSync(liveCwd))
+        ? resolveWorktreeRootSync(liveCwd)
+        : run.worktreePath;
+
+    // P1 #8: Fail closed (throw) on git inspection failure rather than silently auto-archiving!
+    const uncommitted = await changesIn(targetCwd);
+    if (!uncommitted.git) {
+      if (routine.sessionMode === 'fresh_worktree') {
+        throw new Error(uncommitted.note || 'Working directory is no longer a valid Git worktree.');
+      }
+      // For non-git rolling_session folders, surface conservatively rather than claiming zero changes.
+      throw new Error(uncommitted.note || 'Cannot verify changes outside a Git repository.');
+    }
+    if (uncommitted.files.length > 0) {
+      return { hasChanges: true, ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}) };
+    }
+
+    // P2 #18: Pass storedBaseBranch so switching the main checkout branch never skews ahead-commit detection.
+    const branch = await branchDiffIn(targetCwd, {
+      ...(liveMeta?.baseBranch ? { storedBaseBranch: liveMeta.baseBranch } : {}),
+    });
+    if (!branch.git) {
+      throw new Error(branch.note || 'Could not inspect branch diff for routine worktree.');
+    }
+    if (branch.isWorktree && branch.ahead > 0) {
+      return { hasChanges: true, ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}) };
+    }
+    return { hasChanges: false, ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}) };
   },
   archiveWorkItem: (workId, actor) => {
     missions.work.archiveWorkItem(workId, { actor });
@@ -2243,6 +2365,7 @@ const routines = new RoutineScheduler({
   },
   onChange: () => {
     scheduleRoutinesBroadcast();
+    scheduleFlowBroadcast();
   },
 });
 
@@ -5324,6 +5447,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       artifacts: spaces.listAllArtifacts(),
       cohorts: missions.listCohorts(),
       goals: goals.listGoals(),
+      suppressedGoalIds: routines.listQuietGoalIds(),
       workItems: rawItems,
       resolveWorkItemById: (id) => missions.work.getWorkItem(id),
       ...(foreignSessionIds ? { foreignSessionIds } : {}),
@@ -5363,6 +5487,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       artifacts: spaces.listAllArtifacts(),
       cohorts: missions.listCohorts(),
       goals: goals.listGoals(),
+      suppressedGoalIds: routines.listQuietGoalIds(),
       workItems: missions.work.listWorkItems({ includeLinks: true }),
       resolveWorkItemById: (id) => missions.work.getWorkItem(id),
       dirtySessionIds,

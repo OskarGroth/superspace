@@ -44,6 +44,10 @@ export interface RoutinesState {
   routines: RoutineRecord[];
   recentRuns: Record<string, RoutineRunRecord[]>;
   expandedRuns: Record<string, RoutineRunRecord[]>;
+  /** Stable map of expanded routine history drawers keyed by `routine.id` (survives SSE refreshes). */
+  expandedIds: Record<string, boolean>;
+  /** Last Space filter used for `/api/routines` so 409 conflict & SSE refreshes preserve Space scoping. */
+  lastSpaceId?: string;
   loaded: boolean;
   loading: boolean;
   error: string | null;
@@ -57,6 +61,7 @@ export function initialRoutinesState(): RoutinesState {
     routines: [],
     recentRuns: {},
     expandedRuns: {},
+    expandedIds: {},
     loaded: false,
     loading: false,
     error: null,
@@ -88,21 +93,57 @@ function upsertRoutineInList(list: RoutineRecord[], updated: RoutineRecord): Rou
   return next.sort((a, b) => Number(b.enabled) - Number(a.enabled) || b.updatedAt - a.updatedAt);
 }
 
-/** Fetches all active routines and their recent runs (`GET /api/routines`). */
+/** Merges fresher `recentRuns` entries into an existing expanded run list without losing older history. */
+export function mergeFreshRunsIntoExpanded(
+  existing: RoutineRunRecord[] | undefined,
+  freshRecent: RoutineRunRecord[] | undefined,
+): RoutineRunRecord[] | undefined {
+  if (!existing) return undefined;
+  if (!freshRecent || freshRecent.length === 0) return existing;
+  const byId = new Map<string, RoutineRunRecord>();
+  for (const run of existing) byId.set(run.id, run);
+  for (const run of freshRecent) byId.set(run.id, run);
+  return [...byId.values()].sort((a, b) => b.startedAt - a.startedAt).slice(0, 20);
+}
+
+/** Fetches all active routines and their recent runs (`GET /api/routines`), preserving Space filter and merging fresh runs into expanded history. */
 export async function refreshRoutines(opts?: { includeArchived?: boolean; space?: string }): Promise<void> {
   const seq = ++refreshSeq;
-  routinesStore.update((s) => ({ ...s, loading: true, error: null }));
+  const effectiveSpace = opts?.space !== undefined ? opts.space : routinesStore.get().lastSpaceId;
+  routinesStore.update((s) => ({
+    ...s,
+    ...(opts?.space !== undefined ? { lastSpaceId: opts.space } : {}),
+    loading: true,
+    error: null,
+  }));
   try {
-    const data = await fetchRoutinesApi(opts);
+    const data = await fetchRoutinesApi({
+      ...(opts?.includeArchived ? { includeArchived: true } : {}),
+      ...(effectiveSpace ? { space: effectiveSpace } : {}),
+    });
     if (seq !== refreshSeq) return;
-    routinesStore.update((s) => ({
-      ...s,
-      routines: data.routines,
-      recentRuns: data.recentRuns,
-      loaded: true,
-      loading: false,
-      error: null,
-    }));
+    const expandedToRefresh: string[] = [];
+    routinesStore.update((s) => {
+      const nextExpandedRuns: Record<string, RoutineRunRecord[]> = {};
+      for (const r of data.routines) {
+        const merged = mergeFreshRunsIntoExpanded(s.expandedRuns[r.id], data.recentRuns[r.id]);
+        if (merged) nextExpandedRuns[r.id] = merged;
+        if (s.expandedIds[r.id]) expandedToRefresh.push(r.id);
+      }
+      return {
+        ...s,
+        routines: data.routines,
+        recentRuns: data.recentRuns,
+        expandedRuns: nextExpandedRuns,
+        loaded: true,
+        loading: false,
+        error: null,
+      };
+    });
+    // Also refresh full 20-item history for any currently expanded routine rows so nothing stays stale.
+    for (const rid of expandedToRefresh) {
+      void loadRoutineRuns(rid, 20).catch(() => {});
+    }
   } catch (err) {
     if (seq !== refreshSeq) return;
     routinesStore.update((s) => ({
@@ -131,7 +172,7 @@ export async function createRoutine(req: CreateRoutineRequest): Promise<RoutineR
   return routine;
 }
 
-/** Updates a Routine (`PATCH /api/routines/:id`), refreshing cleanly on 409 revision conflict. */
+/** Updates a Routine (`PATCH /api/routines/:id`), refreshing cleanly with preserved Space filter on 409 revision conflict. */
 export async function updateRoutine(id: string, patch: UpdateRoutineRequest): Promise<RoutineRecord> {
   setBusy(id, true);
   try {
@@ -145,7 +186,7 @@ export async function updateRoutine(id: string, patch: UpdateRoutineRequest): Pr
     return routine;
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
-      void refreshRoutines();
+      void refreshRoutines({ space: routinesStore.get().lastSpaceId });
     }
     throw err;
   } finally {
@@ -201,16 +242,24 @@ export async function archiveRoutine(routine: RoutineRecord): Promise<RoutineRec
     const { routine: archived } = await postArchiveRoutineApi(routine.id, {
       expectedRevision: routine.revision,
     });
-    routinesStore.update((s) => ({
-      ...s,
-      routines: s.routines.filter((r) => r.id !== archived.id),
-      editingId: s.editingId === archived.id ? null : s.editingId,
-      error: null,
-    }));
+    routinesStore.update((s) => {
+      const nextExpandedIds = { ...s.expandedIds };
+      delete nextExpandedIds[archived.id];
+      const nextExpandedRuns = { ...s.expandedRuns };
+      delete nextExpandedRuns[archived.id];
+      return {
+        ...s,
+        routines: s.routines.filter((r) => r.id !== archived.id),
+        expandedIds: nextExpandedIds,
+        expandedRuns: nextExpandedRuns,
+        editingId: s.editingId === archived.id ? null : s.editingId,
+        error: null,
+      };
+    });
     return archived;
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
-      void refreshRoutines();
+      void refreshRoutines({ space: routinesStore.get().lastSpaceId });
     }
     throw err;
   } finally {
@@ -227,6 +276,15 @@ export async function loadRoutineRuns(routineId: string, limit = 20): Promise<Ro
     recentRuns: { ...s.recentRuns, [routineId]: runs.slice(0, 5) },
   }));
   return runs;
+}
+
+export function setRoutineExpanded(routineId: string, expanded: boolean): void {
+  routinesStore.update((s) => {
+    const next = { ...s.expandedIds };
+    if (expanded) next[routineId] = true;
+    else delete next[routineId];
+    return { ...s, expandedIds: next };
+  });
 }
 
 export function setRoutineComposerOpen(open: boolean): void {

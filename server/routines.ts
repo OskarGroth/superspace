@@ -1,12 +1,13 @@
 // Host-owned Scheduled Autonomous Routines (`RoutineScheduler`, zero-dependency schedule parser,
-// Quota-Pace Guard, overlap & sleep catch-up safety, and Quiet-by-default ADHD surfacing).
+// Quota-Pace Guard, overlap & sleep catch-up safety, wall-clock enforcement, and Quiet-by-default ADHD surfacing).
 //
 // Security & reliability invariants (AGENTS.md):
 // - Only authenticated human HTTP actions can enable/arm a routine or set `checkCommand`.
 // - Agents may ONLY draft routines (`enabled: false`, `draftedBy: 'agent:<sessionId>'`,
 //   zero `checkCommand`, validated `cwd`) via MCP `draft_routine` — never arming unattended runs.
-// - Quiet by default: completed runs with zero code changes auto-archive their temporary WorkItem
-//   so `Tasks → Now` stays 100% uncluttered, while runs with changes or blockers surface cleanly.
+// - `cwd` realpath boundary is re-validated at execution time right before every launch.
+// - Quiet by default: completed runs with verified zero code changes auto-archive their temporary
+//   WorkItem and suppress Goal push/Now projection; inspection failures fail conservatively (surface).
 
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
@@ -47,7 +48,8 @@ export const ROUTINE_POLL_MS = 15_000;
 export const ROUTINE_CATCHUP_WINDOW_MS = 12 * 60 * 60_000; // 12 hours
 export const ROUTINE_CATCHUP_LAG_THRESHOLD_MS = 60_000; // > 1m behind scheduled slot -> catchup
 export const MAX_ROUTINE_TITLE_CHARS = 120;
-export const MAX_ROUTINE_PROMPT_CHARS = 4000;
+/** Aligned with `GoalEngine`'s `MAX_OBJECTIVE_CHARS` (1200) and `<= WorkLedger`'s 2000-char description cap. */
+export const MAX_ROUTINE_PROMPT_CHARS = 1200;
 export const MAX_ROUTINE_SCHEDULE_CHARS = 160;
 export const MAX_ROUTINE_SUMMARY_CHARS = 500;
 export const MAX_ROUTINE_REASON_CHARS = 300;
@@ -55,58 +57,69 @@ export const SAFE_ROUTINE_ID_RE = /^[\w:.-]{1,80}$/;
 
 const DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
-const DAY_NAME_MAP: Record<string, number> = {
-  sun: 0,
-  sunday: 0,
-  sundays: 0,
-  mon: 1,
-  monday: 1,
-  mondays: 1,
-  tue: 2,
-  tues: 2,
-  tuesday: 2,
-  tuesdays: 2,
-  wed: 3,
-  weds: 3,
-  wednesday: 3,
-  wednesdays: 3,
-  thu: 4,
-  thur: 4,
-  thurs: 4,
-  thursday: 4,
-  thursdays: 4,
-  fri: 5,
-  friday: 5,
-  fridays: 5,
-  sat: 6,
-  saturday: 6,
-  saturdays: 6,
-};
+// Prototype-safe Maps prevent Object.prototype keys (`constructor`, `toString`, etc.) from matching!
+const DAY_NAME_MAP = new Map<string, number>([
+  ['sun', 0],
+  ['sunday', 0],
+  ['sundays', 0],
+  ['mon', 1],
+  ['monday', 1],
+  ['mondays', 1],
+  ['tue', 2],
+  ['tues', 2],
+  ['tuesday', 2],
+  ['tuesdays', 2],
+  ['wed', 3],
+  ['weds', 3],
+  ['wednesday', 3],
+  ['wednesdays', 3],
+  ['thu', 4],
+  ['thur', 4],
+  ['thurs', 4],
+  ['thursday', 4],
+  ['thursdays', 4],
+  ['fri', 5],
+  ['friday', 5],
+  ['fridays', 5],
+  ['sat', 6],
+  ['saturday', 6],
+  ['saturdays', 6],
+]);
 
-const MONTH_NAME_MAP: Record<string, number> = {
-  jan: 1,
-  feb: 2,
-  mar: 3,
-  apr: 4,
-  may: 5,
-  jun: 6,
-  jul: 7,
-  aug: 8,
-  sep: 9,
-  oct: 10,
-  nov: 11,
-  dec: 12,
-};
+const MONTH_NAME_MAP = new Map<string, number>([
+  ['jan', 1],
+  ['feb', 2],
+  ['mar', 3],
+  ['apr', 4],
+  ['may', 5],
+  ['jun', 6],
+  ['jul', 7],
+  ['aug', 8],
+  ['sep', 9],
+  ['oct', 10],
+  ['nov', 11],
+  ['dec', 12],
+]);
 
-const CRON_DOW_NAME_MAP: Record<string, number> = {
-  sun: 0,
-  mon: 1,
-  tue: 2,
-  wed: 3,
-  thu: 4,
-  fri: 5,
-  sat: 6,
-};
+const CRON_DOW_NAME_MAP = new Map<string, number>([
+  ['sun', 0],
+  ['mon', 1],
+  ['tue', 2],
+  ['wed', 3],
+  ['thu', 4],
+  ['fri', 5],
+  ['sat', 6],
+]);
+
+const WEEKDAY_SHORT_TO_INDEX = new Map<string, number>([
+  ['Sun', 0],
+  ['Mon', 1],
+  ['Tue', 2],
+  ['Wed', 3],
+  ['Thu', 4],
+  ['Fri', 5],
+  ['Sat', 6],
+]);
 
 function pad2(n: number): string {
   return String(Math.floor(n)).padStart(2, '0');
@@ -130,6 +143,131 @@ function formatIntervalLabel(intervalMinutes: number): string {
     return `Every ${h}h ${m}m`;
   }
   return `Every ${intervalMinutes}m`;
+}
+
+// ---- IANA Timezone Wall-Clock Utilities (Zero Dependencies, DST-Aware) --------------------
+
+interface ZonedWallParts {
+  year: number;
+  month: number; // 1..12
+  day: number; // 1..31
+  weekday: number; // 0=Sun..6=Sat
+  hour: number; // 0..23
+  minute: number; // 0..59
+}
+
+const dtfCache = new Map<string, Intl.DateTimeFormat>();
+
+function defaultHostTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+function getZonedFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = dtfCache.get(timeZone);
+  if (!fmt) {
+    if (dtfCache.size >= 64) dtfCache.clear();
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
+    dtfCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function getZonedParts(epochMs: number, timeZone: string): ZonedWallParts {
+  const parts = getZonedFormatter(timeZone).formatToParts(new Date(epochMs));
+  let year = 1970;
+  let month = 1;
+  let day = 1;
+  let weekday = 0;
+  let hour = 0;
+  let minute = 0;
+  for (const p of parts) {
+    if (p.type === 'year') year = Number(p.value);
+    else if (p.type === 'month') month = Number(p.value);
+    else if (p.type === 'day') day = Number(p.value);
+    else if (p.type === 'weekday') weekday = WEEKDAY_SHORT_TO_INDEX.get(p.value) ?? 0;
+    else if (p.type === 'hour') hour = Number(p.value) % 24;
+    else if (p.type === 'minute') minute = Number(p.value);
+  }
+  return { year, month, day, weekday, hour, minute };
+}
+
+/**
+ * Resolves a local wall-clock `(year, month, day, hour, minute)` in `timeZone` to an exact UTC epoch ms.
+ * - Normal times: exact matching UTC epoch ms.
+ * - Autumn fall-back (ambiguous repeated hour): deterministically returns the earliest valid UTC instant.
+ * - Spring-forward (nonexistent gap time): lands cleanly at the first valid instant after the DST gap.
+ */
+function zonedWallTimeToEpochMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): number {
+  const desiredUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  let guess = desiredUtcMs;
+  for (let i = 0; i < 4; i++) {
+    const obs = getZonedParts(guess, timeZone);
+    const obsUtcMs = Date.UTC(obs.year, obs.month - 1, obs.day, obs.hour, obs.minute, 0, 0);
+    const diff = desiredUtcMs - obsUtcMs;
+    if (diff === 0) break;
+    guess += diff;
+  }
+
+  // Check if we landed in a spring-forward gap or autumn fall-back duplicate.
+  const finalParts = getZonedParts(guess, timeZone);
+  const matchesWall =
+    finalParts.year === year &&
+    finalParts.month === month &&
+    finalParts.day === day &&
+    finalParts.hour === hour &&
+    finalParts.minute === minute;
+
+  if (matchesWall) {
+    // On autumn fall-back, if `guess - 3600_000` (or `- 1800_000` for 30m zones) maps to the exact
+    // same wall time, prefer the earlier (first) occurrence deterministically.
+    for (const backMs of [3_600_000, 1_800_000]) {
+      const earlier = guess - backMs;
+      const ep = getZonedParts(earlier, timeZone);
+      if (
+        ep.year === year &&
+        ep.month === month &&
+        ep.day === day &&
+        ep.hour === hour &&
+        ep.minute === minute
+      ) {
+        return earlier;
+      }
+    }
+    return guess;
+  }
+
+  // Spring-forward nonexistent wall time (e.g. 02:30 America/New_York on spring-forward Sunday):
+  // scan forward minute-by-minute from before the gap until wall clock >= desired wall time.
+  const scanStart = Math.floor((guess - 2 * 3_600_000) / 60_000) * 60_000;
+  for (let m = 0; m <= 240; m++) {
+    const t = scanStart + m * 60_000;
+    const p = getZonedParts(t, timeZone);
+    const pUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0);
+    if (pUtc >= desiredUtcMs) {
+      return t;
+    }
+  }
+  return guess;
 }
 
 function parseTimeOfDay(raw: string): { hour: number; minute: number } | undefined {
@@ -176,14 +314,14 @@ function parseCronField(
   token: string,
   min: number,
   max: number,
-  opts?: { names?: Record<string, number>; wrap7To0?: boolean },
+  opts?: { names?: Map<string, number>; wrap7To0?: boolean },
 ): { values: Set<number>; wildcard: boolean } | undefined {
   const trimmed = token.trim().toLowerCase();
   if (!trimmed) return undefined;
 
   const parseAtom = (raw: string): number | undefined => {
-    if (opts?.names && Object.prototype.hasOwnProperty.call(opts.names, raw)) {
-      return opts.names[raw];
+    if (opts?.names?.has(raw)) {
+      return opts.names.get(raw);
     }
     if (!/^\d+$/.test(raw)) return undefined;
     const n = Number(raw);
@@ -197,7 +335,9 @@ function parseCronField(
 
   const values = new Set<number>();
   const parts = trimmed.split(',');
-  let wildcard = parts.length === 1 && (trimmed === '*' || trimmed.startsWith('*/'));
+  // Standard Vixie cron: `*` and `*/1` cover every value as an unrestricted wildcard;
+  // stepped forms like `*/2` are restricted filters.
+  const wildcard = parts.length === 1 && (trimmed === '*' || trimmed === '*/1');
 
   for (const part of parts) {
     if (!part) return undefined;
@@ -231,10 +371,19 @@ function parseCronField(
 
     if (dashParts.length === 2) {
       const start = parseAtom(dashParts[0]!);
-      const end = parseAtom(dashParts[1]!);
+      let end = parseAtom(dashParts[1]!);
       if (start === undefined || end === undefined) return undefined;
-      // Allow 5-7 or fri-sun (where 7 means Sunday) in dow fields.
-      if (start > end) return undefined;
+      // Allow wrap-around DOW ranges like `fri-sun` (5-0 -> 5..7) or `sat-mon` (6-1 -> 6,0,1).
+      if (start > end) {
+        if (opts?.wrap7To0) {
+          const wrappedEnd = end === 0 ? 7 : end + 7;
+          for (let v = start; v <= wrappedEnd; v += step) {
+            addVal(values, v % 7);
+          }
+          continue;
+        }
+        return undefined;
+      }
       for (let v = start; v <= end; v += step) addVal(values, v);
       continue;
     }
@@ -243,7 +392,6 @@ function parseCronField(
   }
 
   if (values.size === 0) return undefined;
-  if (trimmed !== '*') wildcard = false;
   return { values, wildcard };
 }
 
@@ -268,7 +416,6 @@ function parseCronExpression(expr: string): ParsedCronFields | undefined {
 }
 
 function formatCronLabel(normalizedCron: string, parsed: ParsedCronFields): string {
-  // Recognize common friendly cron patterns while preserving exact cron semantics.
   if (parsed.domWild && parsed.months.size === 12 && parsed.minutes.size === 1 && parsed.hours.size === 1) {
     const h = [...parsed.hours][0]!;
     const m = [...parsed.minutes][0]!;
@@ -299,7 +446,7 @@ function parseDayList(raw: string): number[] | undefined {
 
   const days = new Set<number>();
   for (const tok of tokens) {
-    const mapped = DAY_NAME_MAP[tok];
+    const mapped = DAY_NAME_MAP.get(tok);
     if (mapped === undefined) return undefined;
     days.add(mapped);
   }
@@ -307,11 +454,12 @@ function parseDayList(raw: string): number[] | undefined {
 }
 
 /**
- * Deterministic next-fire timestamp (epoch ms) strictly greater than `fromMs`.
- * Handles `interval`, `daily`, `weekdays`, `weekly`, and standard 5-field `cron`.
+ * Deterministic next-fire timestamp (epoch ms) strictly greater than `fromMs`, honoring
+ * the configured IANA `timeZone` (defaults to host local timezone) and DST transitions.
  */
-export function computeNextRunAt(spec: RoutineScheduleSpec, fromMs: number): number {
+export function computeNextRunAt(spec: RoutineScheduleSpec, fromMs: number, timeZone?: string): number {
   const baseMs = Number.isFinite(fromMs) ? Math.floor(fromMs) : Date.now();
+  const tz = timeZone && timeZone.trim() ? timeZone.trim() : defaultHostTimezone();
 
   if (spec.kind === 'interval') {
     const mins = Math.max(
@@ -335,20 +483,19 @@ export function computeNextRunAt(spec: RoutineScheduleSpec, fromMs: number): num
       throw new Error('Weekly schedule must include at least one day of the week.');
     }
 
-    const baseDate = new Date(baseMs);
+    const baseParts = getZonedParts(baseMs, tz);
     for (let dayOffset = 0; dayOffset <= 14; dayOffset++) {
-      const candidate = new Date(
-        baseDate.getFullYear(),
-        baseDate.getMonth(),
-        baseDate.getDate() + dayOffset,
-        hour,
-        minute,
-        0,
-        0,
-      );
-      if (candidate.getTime() <= baseMs) continue;
-      if (allowedDays && !allowedDays.has(candidate.getDay())) continue;
-      return candidate.getTime();
+      // Calendar-day arithmetic in UTC preserves exact YYYY-MM-DD rollover without local DST bias.
+      const cal = new Date(Date.UTC(baseParts.year, baseParts.month - 1, baseParts.day + dayOffset, 12, 0, 0));
+      const y = cal.getUTCFullYear();
+      const m = cal.getUTCMonth() + 1;
+      const d = cal.getUTCDate();
+      const dow = cal.getUTCDay();
+      if (allowedDays && !allowedDays.has(dow)) continue;
+
+      const candidateMs = zonedWallTimeToEpochMs(y, m, d, hour, minute, tz);
+      if (candidateMs <= baseMs) continue;
+      return candidateMs;
     }
     throw new Error(`Could not compute next run for schedule: ${spec.label}`);
   }
@@ -358,26 +505,36 @@ export function computeNextRunAt(spec: RoutineScheduleSpec, fromMs: number): num
     if (!parsed) {
       throw new Error(`Invalid cron expression: ${spec.cron ?? ''}`);
     }
-    // Start at the next whole minute strictly > baseMs.
-    const startMs = Math.floor(baseMs / 60_000) * 60_000 + 60_000;
-    const cursor = new Date(startMs);
-    cursor.setSeconds(0, 0);
-    const maxYear = cursor.getFullYear() + 5;
+
+    // Walk strictly forward in real UTC epoch minutes so autumn fall-back repeated hours are
+    // never skipped and spring-forward gaps never stall or loop.
+    let cursorMs = Math.floor(baseMs / 60_000) * 60_000 + 60_000;
+    const startYear = getZonedParts(cursorMs, tz).year;
+    const maxYear = startYear + 5;
 
     let guard = 0;
-    while (cursor.getFullYear() <= maxYear && guard < 100_000) {
+    while (guard < 250_000) {
       guard++;
-      const month = cursor.getMonth() + 1; // 1..12
-      if (!parsed.months.has(month)) {
-        cursor.setMonth(cursor.getMonth() + 1, 1);
-        cursor.setHours(0, 0, 0, 0);
+      const p = getZonedParts(cursorMs, tz);
+      if (p.year > maxYear) break;
+
+      if (!parsed.months.has(p.month)) {
+        // Safely jump to the 1st of next month 00:00 in `tz` (guaranteed strictly > cursorMs).
+        const nextMonthCal = new Date(Date.UTC(p.year, p.month, 1, 12, 0, 0));
+        const nextMonthMs = zonedWallTimeToEpochMs(
+          nextMonthCal.getUTCFullYear(),
+          nextMonthCal.getUTCMonth() + 1,
+          1,
+          0,
+          0,
+          tz,
+        );
+        cursorMs = nextMonthMs > cursorMs ? nextMonthMs : cursorMs + 3_600_000;
         continue;
       }
 
-      const dom = cursor.getDate();
-      const dow = cursor.getDay();
-      const domMatch = parsed.doms.has(dom);
-      const dowMatch = parsed.dows.has(dow);
+      const domMatch = parsed.doms.has(p.day);
+      const dowMatch = parsed.dows.has(p.weekday);
       const dayMatches =
         parsed.domWild && parsed.dowWild
           ? true
@@ -388,27 +545,36 @@ export function computeNextRunAt(spec: RoutineScheduleSpec, fromMs: number): num
               : domMatch || dowMatch;
 
       if (!dayMatches) {
-        cursor.setDate(cursor.getDate() + 1);
-        cursor.setHours(0, 0, 0, 0);
+        const nextDayCal = new Date(Date.UTC(p.year, p.month - 1, p.day + 1, 12, 0, 0));
+        const nextDayMs = zonedWallTimeToEpochMs(
+          nextDayCal.getUTCFullYear(),
+          nextDayCal.getUTCMonth() + 1,
+          nextDayCal.getUTCDate(),
+          0,
+          0,
+          tz,
+        );
+        cursorMs = nextDayMs > cursorMs ? nextDayMs : cursorMs + 3_600_000;
         continue;
       }
 
-      const hour = cursor.getHours();
-      if (!parsed.hours.has(hour)) {
-        cursor.setHours(hour + 1, 0, 0, 0);
+      if (!parsed.hours.has(p.hour)) {
+        // Step strictly forward by the remaining minutes in this UTC-aligned hour (1..60m)
+        // so an autumn fall-back repeated hour is NEVER skipped!
+        const minsToNextHour = Math.max(1, 60 - p.minute);
+        cursorMs += minsToNextHour * 60_000;
         continue;
       }
 
-      const minute = cursor.getMinutes();
-      if (!parsed.minutes.has(minute)) {
-        cursor.setMinutes(minute + 1, 0, 0);
+      if (!parsed.minutes.has(p.minute)) {
+        cursorMs += 60_000;
         continue;
       }
 
-      if (cursor.getTime() > baseMs) {
-        return cursor.getTime();
+      if (cursorMs > baseMs) {
+        return cursorMs;
       }
-      cursor.setMinutes(cursor.getMinutes() + 1, 0, 0);
+      cursorMs += 60_000;
     }
 
     throw new Error(`Cron schedule never matches within 5 years: ${spec.cron}`);
@@ -421,7 +587,11 @@ export function computeNextRunAt(spec: RoutineScheduleSpec, fromMs: number): num
  * Parses natural-language schedule expressions and standard 5-field cron into a canonical
  * `RoutineScheduleSpec` + deterministic `nextRunAt`. Zero external npm dependencies.
  */
-export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRoutineScheduleResult {
+export function parseRoutineSchedule(
+  input: string,
+  nowMs = Date.now(),
+  timeZone?: string,
+): ParseRoutineScheduleResult {
   if (typeof input !== 'string') {
     return { ok: false, error: 'Enter a schedule like "every weekday at 9" or "0 2 * * 1-5".' };
   }
@@ -446,13 +616,12 @@ export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRo
         label: formatCronLabel(lower, parsedCron),
       };
       try {
-        const nextRunAt = computeNextRunAt(spec, nowMs);
+        const nextRunAt = computeNextRunAt(spec, nowMs, timeZone);
         return { ok: true, scheduleText: normalized, scheduleSpec: spec, nextRunAt };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'Invalid cron schedule.' };
       }
     }
-    // If all 5 tokens look like cron syntax (contain digits, *, /, -), return a clear cron error.
     if (cronTokens.every((t) => /^[\d*,/-]+$/.test(t))) {
       return { ok: false, error: `Invalid 5-field cron expression: "${normalized}".` };
     }
@@ -465,7 +634,12 @@ export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRo
       intervalMinutes: 60,
       label: formatIntervalLabel(60),
     };
-    return { ok: true, scheduleText: normalized, scheduleSpec: spec, nextRunAt: computeNextRunAt(spec, nowMs) };
+    return {
+      ok: true,
+      scheduleText: normalized,
+      scheduleSpec: spec,
+      nextRunAt: computeNextRunAt(spec, nowMs, timeZone),
+    };
   }
 
   const intervalMatch = /^every\s+(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/.exec(lower);
@@ -474,7 +648,11 @@ export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRo
     const unit = intervalMatch[2]!;
     const mult = unit.startsWith('d') ? 1440 : unit.startsWith('h') ? 60 : 1;
     const totalMinutes = amount * mult;
-    if (!Number.isFinite(totalMinutes) || totalMinutes < MIN_ROUTINE_INTERVAL_MINUTES || totalMinutes > MAX_ROUTINE_INTERVAL_MINUTES) {
+    if (
+      !Number.isFinite(totalMinutes) ||
+      totalMinutes < MIN_ROUTINE_INTERVAL_MINUTES ||
+      totalMinutes > MAX_ROUTINE_INTERVAL_MINUTES
+    ) {
       return {
         ok: false,
         error: `Interval must be between ${MIN_ROUTINE_INTERVAL_MINUTES} minutes and ${MAX_ROUTINE_INTERVAL_MINUTES / 60} hours.`,
@@ -485,7 +663,12 @@ export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRo
       intervalMinutes: totalMinutes,
       label: formatIntervalLabel(totalMinutes),
     };
-    return { ok: true, scheduleText: normalized, scheduleSpec: spec, nextRunAt: computeNextRunAt(spec, nowMs) };
+    return {
+      ok: true,
+      scheduleText: normalized,
+      scheduleSpec: spec,
+      nextRunAt: computeNextRunAt(spec, nowMs, timeZone),
+    };
   }
 
   // 3. Shorthand daily phrases: "every morning", "every night", "nightly", "every evening".
@@ -509,7 +692,12 @@ export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRo
       minute: parsedTime.minute,
       label: `Daily ${formatHm(parsedTime.hour, parsedTime.minute)}`,
     };
-    return { ok: true, scheduleText: normalized, scheduleSpec: spec, nextRunAt: computeNextRunAt(spec, nowMs) };
+    return {
+      ok: true,
+      scheduleText: normalized,
+      scheduleSpec: spec,
+      nextRunAt: computeNextRunAt(spec, nowMs, timeZone),
+    };
   }
 
   // 4. Daily phrases: "every day at 2am", "daily at 02:00", "daily", "every day".
@@ -525,7 +713,12 @@ export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRo
       minute: parsedTime.minute,
       label: `Daily ${formatHm(parsedTime.hour, parsedTime.minute)}`,
     };
-    return { ok: true, scheduleText: normalized, scheduleSpec: spec, nextRunAt: computeNextRunAt(spec, nowMs) };
+    return {
+      ok: true,
+      scheduleText: normalized,
+      scheduleSpec: spec,
+      nextRunAt: computeNextRunAt(spec, nowMs, timeZone),
+    };
   }
 
   // 5. Weekdays phrases: "every weekday at 9", "weekdays at 9:30", "every weekday at 5pm", "weekdays".
@@ -542,7 +735,12 @@ export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRo
       days: [1, 2, 3, 4, 5],
       label: `Weekdays ${formatHm(parsedTime.hour, parsedTime.minute)}`,
     };
-    return { ok: true, scheduleText: normalized, scheduleSpec: spec, nextRunAt: computeNextRunAt(spec, nowMs) };
+    return {
+      ok: true,
+      scheduleText: normalized,
+      scheduleSpec: spec,
+      nextRunAt: computeNextRunAt(spec, nowMs, timeZone),
+    };
   }
 
   // 6. Weekends phrases: "every weekend at 10", "weekends at 10:30".
@@ -559,7 +757,12 @@ export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRo
       days: [0, 6],
       label: `Sun, Sat ${formatHm(parsedTime.hour, parsedTime.minute)}`,
     };
-    return { ok: true, scheduleText: normalized, scheduleSpec: spec, nextRunAt: computeNextRunAt(spec, nowMs) };
+    return {
+      ok: true,
+      scheduleText: normalized,
+      scheduleSpec: spec,
+      nextRunAt: computeNextRunAt(spec, nowMs, timeZone),
+    };
   }
 
   // 7. Weekly day lists: "every monday at 10", "every mon, wed and fri at 8:30", "mon, wed, fri at 9am".
@@ -595,7 +798,12 @@ export function parseRoutineSchedule(input: string, nowMs = Date.now()): ParseRo
               days,
               label: `${days.map((d) => DAY_SHORT[d]).join(', ')} ${formatHm(parsedTime.hour, parsedTime.minute)}`,
             };
-      return { ok: true, scheduleText: normalized, scheduleSpec: spec, nextRunAt: computeNextRunAt(spec, nowMs) };
+      return {
+        ok: true,
+        scheduleText: normalized,
+        scheduleSpec: spec,
+        nextRunAt: computeNextRunAt(spec, nowMs, timeZone),
+      };
     }
   }
 
@@ -615,15 +823,12 @@ export function splitNaturalRoutineInput(raw: string): { scheduleText: string; p
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  // 1. Check explicit delimiters (`,`, `:`, `—`, `–`, ` - `) from longest valid schedule prefix
-  // so multi-day lists like "every mon, wed and fri at 8:30, run lint" never split mid-schedule.
   const splitPositions: number[] = [];
   for (let i = 1; i < trimmed.length - 1; i++) {
     const ch = trimmed[i]!;
     if (ch === ',' || ch === '—' || ch === '–') {
       splitPositions.push(i);
     } else if (ch === ':') {
-      // Skip HH:MM colons between digits (e.g. "9:30").
       const prev = trimmed[i - 1] ?? '';
       const next = trimmed[i + 1] ?? '';
       if (!(/\d/.test(prev) && /\d/.test(next))) {
@@ -645,7 +850,6 @@ export function splitNaturalRoutineInput(raw: string): { scheduleText: string; p
     }
   }
 
-  // 2. Fallback: unpunctuated leading schedule clause (e.g. "every weekday at 9 check flaky tests").
   const words = trimmed.split(/\s+/);
   if (words.length >= 3) {
     const maxPrefixWords = Math.min(words.length - 1, 10);
@@ -714,14 +918,6 @@ interface RoutineRunDbRow {
   surfaced_to_now: number | null;
 }
 
-function defaultHostTimezone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-}
-
 function validateTimezone(raw: unknown): string {
   if (raw === undefined || raw === null || raw === '') return defaultHostTimezone();
   if (typeof raw !== 'string') throw new DriveError(400, 'Timezone must be a string.');
@@ -739,10 +935,11 @@ function deriveRoutineTitle(rawTitle: unknown, prompt: string): string {
   if (typeof rawTitle === 'string' && rawTitle.trim()) {
     return rawTitle.trim().slice(0, MAX_ROUTINE_TITLE_CHARS);
   }
-  const firstLine = prompt
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find(Boolean) ?? 'Routine';
+  const firstLine =
+    prompt
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) ?? 'Routine';
   return firstLine.slice(0, 72);
 }
 
@@ -846,33 +1043,48 @@ export interface RoutineLaunchResult {
   worktreePath?: string;
 }
 
+export type RoutineChangeInspectionResult =
+  | boolean
+  | {
+      hasChanges: boolean;
+      resolvedWorktreePath?: string;
+    };
+
 export interface RoutineSchedulerDeps {
   db: Db;
   now?: () => number;
   pollMs?: number;
-  /** Optional validator ensuring `cwd` is inside allowed workspace folders (for human + agent safety). */
+  /** Optional validator ensuring `cwd` is inside allowed workspace folders (enforced at create, update, AND launch!). */
   isAllowedCwd?: (cwd: string, context: { actor: string; callerSessionId?: string }) => boolean | Promise<boolean>;
   /** Reads live ToS-safe provider quota for the routine's backend + profile. */
   quotaProvider?: (backend: BackendId, profile?: string) => ProviderQuota | undefined;
-  /** True when a rolling session currently has an active turn or open Goal in progress. */
+  /** True when a rolling session currently has an active turn or open/paused/needs_human Goal. */
   isSessionBusy?: (sessionId: string) => boolean;
   /** Launches a routine run via GoalEngine + WorkLedger (fresh CoW worktree or rolling session). */
   launchRun: (input: {
     routine: RoutineRecord;
     runId: string;
     trigger: RoutineRunTrigger;
+    resolvedCwd: string;
   }) => Promise<RoutineLaunchResult>;
-  /** Inspects a Goal by ID (used during startup recovery). */
+  /** Inspects a Goal by ID (used for startup recovery & immediate post-launch reconciliation). */
   getGoal?: (goalId: string) => GoalRecord | undefined;
-  /** True when a session is still alive/known in the driver (used during startup recovery). */
+  /** True when a session has an actually live (non-exited) runner process on startup recovery. */
+  isSessionAlive?: (sessionId: string) => boolean;
+  /** Legacy fallback for `isSessionAlive`. */
   hasSession?: (sessionId: string) => boolean;
-  /** Returns whether the routine's worktree/repo has uncommitted changes or commits ahead of base. */
+  /** Stops a running routine's Goal/session when wall-clock budget `maxWallMs` is exceeded. */
+  stopRun?: (input: { routine: RoutineRecord; run: RoutineRunRecord; reason: string }) => Promise<void> | void;
+  /**
+   * Returns whether the routine's worktree/repo has uncommitted changes or commits ahead of base.
+   * Throwing an error fails conservatively (surfaces run for review rather than auto-archiving).
+   */
   detectChanges: (input: {
     routine: RoutineRecord;
     run: RoutineRunRecord;
     goal: GoalRecord;
-  }) => Promise<boolean>;
-  /** Auto-archives the temporary WorkItem when a routine run finishes quietly with zero changes. */
+  }) => Promise<RoutineChangeInspectionResult>;
+  /** Auto-archives the temporary WorkItem when a routine run finishes quietly with verified zero changes. */
   archiveWorkItem: (workId: string, actor: string) => void;
   /** Called whenever routines or runs mutate so the host broadcasts `{ type: 'routines_updated' }` over SSE. */
   onChange?: (routineId?: string) => void;
@@ -963,6 +1175,27 @@ export class RoutineScheduler {
     return row ? rowToRun(row) : undefined;
   }
 
+  /** True when `goalId` is linked to any routine run (used to gate push notifications). */
+  hasRunForGoal(goalId: string): boolean {
+    const row = this.db.sql
+      .prepare('SELECT 1 AS ok FROM routine_runs WHERE goal_id = ? LIMIT 1')
+      .get(goalId) as { ok?: number } | undefined;
+    return row?.ok === 1;
+  }
+
+  /**
+   * Returns Goal IDs belonging to quiet/cancelled routine runs so `deriveFlow()` suppresses them
+   * from `Tasks → Now` without cluttering the human's focus queue.
+   */
+  listQuietGoalIds(): Set<string> {
+    const rows = this.db.sql
+      .prepare(
+        "SELECT goal_id FROM routine_runs WHERE status IN ('completed_quiet', 'cancelled') AND goal_id IS NOT NULL",
+      )
+      .all() as Array<{ goal_id: string }>;
+    return new Set(rows.map((r) => r.goal_id));
+  }
+
   private getActiveRunForRoutine(routineId: string): RoutineRunRecord | undefined {
     const row = this.db.sql
       .prepare("SELECT * FROM routine_runs WHERE routine_id = ? AND status = 'running' ORDER BY started_at DESC LIMIT 1")
@@ -1020,19 +1253,19 @@ export class RoutineScheduler {
 
     const backend = normalizeBackend(req.backend, 'claude');
     const profile = normalizeProfile(backend, req.profile);
-    const model = req.model !== undefined ? sanitizeModelId(req.model, backend) : undefined;
+    const model = req.model !== undefined && req.model !== '' ? sanitizeModelId(req.model, backend) : undefined;
     if (req.model !== undefined && req.model !== '' && !model) {
       throw new DriveError(400, `Invalid model identifier: ${String(req.model)}`);
     }
 
     const sessionMode = normalizeSessionMode(req.sessionMode, 'fresh_worktree');
+    const timezone = validateTimezone(req.timezone);
     const now = this.now();
-    const parsedSchedule = parseRoutineSchedule(req.scheduleText, now);
+    const parsedSchedule = parseRoutineSchedule(req.scheduleText, now, timezone);
     if (!parsedSchedule.ok) {
       throw new DriveError(400, parsedSchedule.error);
     }
 
-    const timezone = validateTimezone(req.timezone);
     const enabled = req.enabled === true;
     const skipWhenQuotaTight = req.skipWhenQuotaTight !== false;
     const checkCommand = sanitizeCheckCommand(req.checkCommand);
@@ -1108,13 +1341,15 @@ export class RoutineScheduler {
       throw new DriveError(400, `prompt must be ${MAX_ROUTINE_PROMPT_CHARS} characters or fewer.`);
     }
 
-    const rawSchedule = typeof args.schedule === 'string'
-      ? args.schedule
-      : typeof args.scheduleText === 'string'
-        ? args.scheduleText
-        : '';
+    const rawSchedule =
+      typeof args.schedule === 'string'
+        ? args.schedule
+        : typeof args.scheduleText === 'string'
+          ? args.scheduleText
+          : '';
+    const timezone = validateTimezone(args.timezone);
     const now = this.now();
-    const parsedSchedule = parseRoutineSchedule(rawSchedule, now);
+    const parsedSchedule = parseRoutineSchedule(rawSchedule, now, timezone);
     if (!parsedSchedule.ok) {
       throw new DriveError(400, parsedSchedule.error);
     }
@@ -1138,7 +1373,6 @@ export class RoutineScheduler {
     );
     const model = typeof args.model === 'string' && args.model.trim() ? sanitizeModelId(args.model, backend) : undefined;
     const sessionMode = normalizeSessionMode(args.sessionMode, 'fresh_worktree');
-    const timezone = validateTimezone(args.timezone);
     const skipWhenQuotaTight = args.skipWhenQuotaTight !== false;
     const maxTurns = clampTurns(args.maxTurns, DEFAULT_ROUTINE_TURNS);
     const maxWallMs = clampWallMs(args.maxWallMs, DEFAULT_ROUTINE_WALL_MS);
@@ -1186,164 +1420,213 @@ export class RoutineScheduler {
     return created;
   }
 
-  /** Updates a Routine on behalf of an authenticated human with optimistic concurrency (`expectedRevision`). */
+  /**
+   * Updates a Routine on behalf of an authenticated human with optimistic concurrency (`expectedRevision`).
+   * - Validates async `cwd` BEFORE entering the SQLite write transaction.
+   * - Re-reads live row inside `BEGIN IMMEDIATE` so concurrent scheduler mutations to `next_run_at`
+   *   or `rolling_session_id` are never clobbered by stale pre-await reads.
+   * - Rejects non-null client-supplied `rollingSessionId` (host-owned; only `null` reset is allowed)
+   *   and auto-clears `rolling_session_id` whenever `cwd`/`backend`/`profile`/`model`/`sessionMode` changes.
+   * - Accepts explicit `null` OR empty string `""` to clear `checkCommand` and `profile`.
+   */
   async updateRoutine(id: string, patch: UpdateRoutineRequest, actor: string): Promise<RoutineRecord> {
-    const existing = this.getRoutine(id);
-    if (!existing) throw new DriveError(404, `Routine not found: ${id}`);
-    if (existing.archivedAt != null) {
-      throw new DriveError(409, 'Archived routines cannot be edited.');
-    }
-    if (patch.expectedRevision !== undefined && patch.expectedRevision !== existing.revision) {
-      throw new DriveError(
-        409,
-        `Routine revision conflict for ${id}: expected ${patch.expectedRevision}, current is ${existing.revision}.`,
-      );
+    if (patch.rollingSessionId !== undefined && patch.rollingSessionId !== null) {
+      throw new DriveError(400, 'rollingSessionId is host-owned and may only be cleared with null.');
     }
 
-    const now = this.now();
-    let nextPrompt = existing.prompt;
-    if (patch.prompt !== undefined) {
-      const trimmed = patch.prompt.trim();
-      if (!trimmed) throw new DriveError(400, 'Prompt cannot be empty.');
-      if (trimmed.length > MAX_ROUTINE_PROMPT_CHARS) {
-        throw new DriveError(400, `Prompt must be ${MAX_ROUTINE_PROMPT_CHARS} characters or fewer.`);
-      }
-      nextPrompt = trimmed;
-    }
-
-    const nextTitle =
-      patch.title !== undefined ? deriveRoutineTitle(patch.title, nextPrompt) : existing.title;
-
-    let nextCwd = existing.cwd;
-    let nextProjectKey = existing.projectKey;
+    // Perform async cwd validation BEFORE acquiring the SQLite write transaction!
+    let validatedNewCwd: string | undefined;
     if (patch.cwd !== undefined) {
-      nextCwd = await this.validateCwd(patch.cwd, { actor });
-      nextProjectKey = resolveProjectKey(nextCwd);
-    }
-    if (patch.projectKey !== undefined) {
-      nextProjectKey = patch.projectKey === null ? undefined : patch.projectKey.trim() || undefined;
+      validatedNewCwd = await this.validateCwd(patch.cwd, { actor });
     }
 
-    const nextBackend = patch.backend !== undefined ? normalizeBackend(patch.backend, existing.backend) : existing.backend;
-    const rawProfile = patch.profile !== undefined ? (patch.profile ?? undefined) : existing.profile;
-    const nextProfile = normalizeProfile(nextBackend, rawProfile);
-
-    let nextModel = existing.model;
-    if (patch.model !== undefined) {
-      if (patch.model === null || patch.model === '') {
-        nextModel = undefined;
-      } else {
-        const sanitized = sanitizeModelId(patch.model, nextBackend);
-        if (!sanitized) throw new DriveError(400, `Invalid model identifier: ${String(patch.model)}`);
-        nextModel = sanitized;
+    this.db.sql.exec('BEGIN IMMEDIATE');
+    let updated: RoutineRecord;
+    try {
+      const existing = this.getRoutine(id);
+      if (!existing) throw new DriveError(404, `Routine not found: ${id}`);
+      if (existing.archivedAt != null) {
+        throw new DriveError(409, 'Archived routines cannot be edited.');
       }
+      if (patch.expectedRevision !== undefined && patch.expectedRevision !== existing.revision) {
+        throw new DriveError(
+          409,
+          `Routine revision conflict for ${id}: expected ${patch.expectedRevision}, current is ${existing.revision}.`,
+        );
+      }
+
+      const now = this.now();
+      let nextPrompt = existing.prompt;
+      if (patch.prompt !== undefined) {
+        const trimmed = patch.prompt.trim();
+        if (!trimmed) throw new DriveError(400, 'Prompt cannot be empty.');
+        if (trimmed.length > MAX_ROUTINE_PROMPT_CHARS) {
+          throw new DriveError(400, `Prompt must be ${MAX_ROUTINE_PROMPT_CHARS} characters or fewer.`);
+        }
+        nextPrompt = trimmed;
+      }
+
+      const nextTitle =
+        patch.title !== undefined ? deriveRoutineTitle(patch.title, nextPrompt) : existing.title;
+
+      let nextCwd = existing.cwd;
+      let nextProjectKey = existing.projectKey;
+      if (validatedNewCwd !== undefined) {
+        nextCwd = validatedNewCwd;
+        nextProjectKey = resolveProjectKey(nextCwd);
+      }
+      if (patch.projectKey !== undefined) {
+        nextProjectKey = patch.projectKey === null ? undefined : patch.projectKey.trim() || undefined;
+      }
+
+      const nextBackend =
+        patch.backend !== undefined ? normalizeBackend(patch.backend, existing.backend) : existing.backend;
+
+      let nextProfile: string | undefined;
+      if (patch.profile !== undefined) {
+        nextProfile =
+          patch.profile === null || patch.profile.trim() === ''
+            ? undefined
+            : normalizeProfile(nextBackend, patch.profile);
+      } else {
+        nextProfile = normalizeProfile(nextBackend, existing.profile);
+      }
+
+      let nextModel = existing.model;
+      if (patch.model !== undefined) {
+        if (patch.model === null || patch.model === '') {
+          nextModel = undefined;
+        } else {
+          const sanitized = sanitizeModelId(patch.model, nextBackend);
+          if (!sanitized) throw new DriveError(400, `Invalid model identifier: ${String(patch.model)}`);
+          nextModel = sanitized;
+        }
+      }
+
+      const nextSessionMode =
+        patch.sessionMode !== undefined
+          ? normalizeSessionMode(patch.sessionMode, existing.sessionMode)
+          : existing.sessionMode;
+
+      const nextTimezone = patch.timezone !== undefined ? validateTimezone(patch.timezone) : existing.timezone;
+      const timezoneChanged = nextTimezone !== existing.timezone;
+
+      let nextScheduleText = existing.scheduleText;
+      let nextScheduleSpec = existing.scheduleSpec;
+      let scheduleChanged = false;
+      if (patch.scheduleText !== undefined) {
+        const parsed = parseRoutineSchedule(patch.scheduleText, now, nextTimezone);
+        if (!parsed.ok) throw new DriveError(400, parsed.error);
+        nextScheduleText = parsed.scheduleText;
+        nextScheduleSpec = parsed.scheduleSpec;
+        scheduleChanged = true;
+      }
+
+      const nextEnabled = patch.enabled !== undefined ? patch.enabled === true : existing.enabled;
+      const nextSkipQuota =
+        patch.skipWhenQuotaTight !== undefined ? patch.skipWhenQuotaTight === true : existing.skipWhenQuotaTight;
+
+      let nextCheckCommand = existing.checkCommand;
+      if (patch.checkCommand !== undefined) {
+        nextCheckCommand =
+          patch.checkCommand === null || patch.checkCommand.trim() === ''
+            ? undefined
+            : sanitizeCheckCommand(patch.checkCommand);
+      }
+
+      const nextMaxTurns =
+        patch.maxTurns !== undefined ? clampTurns(patch.maxTurns, existing.maxTurns) : existing.maxTurns;
+      const nextMaxWallMs =
+        patch.maxWallMs !== undefined ? clampWallMs(patch.maxWallMs, existing.maxWallMs) : existing.maxWallMs;
+
+      // Auto-reset rolling session whenever execution identity changes or explicit `null` reset is requested.
+      const executionIdentityChanged =
+        nextCwd !== existing.cwd ||
+        nextBackend !== existing.backend ||
+        (nextProfile ?? undefined) !== (existing.profile ?? undefined) ||
+        (nextModel ?? undefined) !== (existing.model ?? undefined) ||
+        nextSessionMode !== existing.sessionMode;
+      const nextRollingSessionId =
+        patch.rollingSessionId === null || executionIdentityChanged ? undefined : existing.rollingSessionId;
+
+      // Preserve live scheduler-owned `next_run_at` unless schedule/timezone/enabled actually changed!
+      let nextRunAt: number | null;
+      if (!nextEnabled) {
+        nextRunAt = null;
+      } else if (!existing.enabled || scheduleChanged || timezoneChanged || existing.nextRunAt === undefined) {
+        nextRunAt = computeNextRunAt(nextScheduleSpec, now, nextTimezone);
+      } else {
+        nextRunAt = existing.nextRunAt;
+      }
+
+      const nextDraftedBy = nextEnabled ? null : (existing.draftedBy ?? null);
+
+      const res = this.db.sql
+        .prepare(
+          `UPDATE routines SET
+            title = ?,
+            prompt = ?,
+            cwd = ?,
+            project_key = ?,
+            backend = ?,
+            profile = ?,
+            model = ?,
+            session_mode = ?,
+            schedule_text = ?,
+            schedule_spec_json = ?,
+            timezone = ?,
+            enabled = ?,
+            drafted_by = ?,
+            skip_when_quota_tight = ?,
+            check_command = ?,
+            max_turns = ?,
+            max_wall_ms = ?,
+            rolling_session_id = ?,
+            next_run_at = ?,
+            revision = revision + 1,
+            updated_at = ?
+          WHERE id = ? AND revision = ? AND archived_at IS NULL`,
+        )
+        .run(
+          nextTitle,
+          nextPrompt,
+          nextCwd,
+          nextProjectKey ?? null,
+          nextBackend,
+          nextProfile ?? null,
+          nextModel ?? null,
+          nextSessionMode,
+          nextScheduleText,
+          JSON.stringify(nextScheduleSpec),
+          nextTimezone,
+          nextEnabled ? 1 : 0,
+          nextDraftedBy,
+          nextSkipQuota ? 1 : 0,
+          nextCheckCommand ?? null,
+          nextMaxTurns,
+          nextMaxWallMs,
+          nextRollingSessionId ?? null,
+          nextRunAt,
+          now,
+          id,
+          existing.revision,
+        );
+
+      if (res.changes === 0) {
+        throw new DriveError(409, `Routine revision conflict for ${id}.`);
+      }
+
+      updated = this.getRoutine(id)!;
+      this.db.sql.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.sql.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
     }
 
-    const nextSessionMode =
-      patch.sessionMode !== undefined
-        ? normalizeSessionMode(patch.sessionMode, existing.sessionMode)
-        : existing.sessionMode;
-
-    let nextScheduleText = existing.scheduleText;
-    let nextScheduleSpec = existing.scheduleSpec;
-    let scheduleChanged = false;
-    if (patch.scheduleText !== undefined) {
-      const parsed = parseRoutineSchedule(patch.scheduleText, now);
-      if (!parsed.ok) throw new DriveError(400, parsed.error);
-      nextScheduleText = parsed.scheduleText;
-      nextScheduleSpec = parsed.scheduleSpec;
-      scheduleChanged = true;
-    }
-
-    const nextTimezone = patch.timezone !== undefined ? validateTimezone(patch.timezone) : existing.timezone;
-    const nextEnabled = patch.enabled !== undefined ? patch.enabled === true : existing.enabled;
-    const nextSkipQuota =
-      patch.skipWhenQuotaTight !== undefined ? patch.skipWhenQuotaTight === true : existing.skipWhenQuotaTight;
-
-    let nextCheckCommand = existing.checkCommand;
-    if (patch.checkCommand !== undefined) {
-      nextCheckCommand = patch.checkCommand === null ? undefined : sanitizeCheckCommand(patch.checkCommand);
-    }
-
-    const nextMaxTurns = patch.maxTurns !== undefined ? clampTurns(patch.maxTurns, existing.maxTurns) : existing.maxTurns;
-    const nextMaxWallMs =
-      patch.maxWallMs !== undefined ? clampWallMs(patch.maxWallMs, existing.maxWallMs) : existing.maxWallMs;
-
-    const nextRollingSessionId =
-      patch.rollingSessionId !== undefined
-        ? patch.rollingSessionId === null
-          ? undefined
-          : patch.rollingSessionId.trim() || undefined
-        : existing.rollingSessionId;
-
-    let nextRunAt: number | null;
-    if (!nextEnabled) {
-      nextRunAt = null;
-    } else if (!existing.enabled || scheduleChanged || existing.nextRunAt === undefined) {
-      nextRunAt = computeNextRunAt(nextScheduleSpec, now);
-    } else {
-      nextRunAt = existing.nextRunAt;
-    }
-
-    // Clear draftedBy once human explicitly enables/arms the draft.
-    const nextDraftedBy = nextEnabled ? null : (existing.draftedBy ?? null);
-
-    const res = this.db.sql
-      .prepare(
-        `UPDATE routines SET
-          title = ?,
-          prompt = ?,
-          cwd = ?,
-          project_key = ?,
-          backend = ?,
-          profile = ?,
-          model = ?,
-          session_mode = ?,
-          schedule_text = ?,
-          schedule_spec_json = ?,
-          timezone = ?,
-          enabled = ?,
-          drafted_by = ?,
-          skip_when_quota_tight = ?,
-          check_command = ?,
-          max_turns = ?,
-          max_wall_ms = ?,
-          rolling_session_id = ?,
-          next_run_at = ?,
-          revision = revision + 1,
-          updated_at = ?
-        WHERE id = ? AND revision = ? AND archived_at IS NULL`,
-      )
-      .run(
-        nextTitle,
-        nextPrompt,
-        nextCwd,
-        nextProjectKey ?? null,
-        nextBackend,
-        nextProfile ?? null,
-        nextModel ?? null,
-        nextSessionMode,
-        nextScheduleText,
-        JSON.stringify(nextScheduleSpec),
-        nextTimezone,
-        nextEnabled ? 1 : 0,
-        nextDraftedBy,
-        nextSkipQuota ? 1 : 0,
-        nextCheckCommand ?? null,
-        nextMaxTurns,
-        nextMaxWallMs,
-        nextRollingSessionId ?? null,
-        nextRunAt,
-        now,
-        id,
-        existing.revision,
-      );
-
-    if (res.changes === 0) {
-      throw new DriveError(409, `Routine revision conflict for ${id}.`);
-    }
-
-    const updated = this.getRoutine(id)!;
     oplog('routine-updated', { id, actor, enabled: updated.enabled, revision: updated.revision });
     this.deps.onChange?.(id);
     return updated;
@@ -1380,9 +1663,9 @@ export class RoutineScheduler {
     return archived;
   }
 
-  // ---- Scheduler Tick, Recovery, Quota-Pace Guard & Execution -----------------------------
+  // ---- Scheduler Tick, Recovery, Wall-Clock Enforcement & Execution -----------------------
 
-  /** Reconciles any `routine_runs` left in `'running'` after a host restart. */
+  /** Reconciles any `routine_runs` left in `'running'` after a host restart (verifying actual runner liveness). */
   async recoverStaleRuns(): Promise<number> {
     const rows = this.db.sql
       .prepare("SELECT * FROM routine_runs WHERE status = 'running' ORDER BY started_at ASC")
@@ -1397,13 +1680,23 @@ export class RoutineScheduler {
       const goal = run.goalId ? this.deps.getGoal?.(run.goalId) : undefined;
       if (goal) {
         if (goal.status === 'active' || goal.status === 'verifying') {
-          const sessionAlive = run.sessionId ? (this.deps.hasSession?.(run.sessionId) ?? true) : false;
+          const aliveChecker = this.deps.isSessionAlive ?? this.deps.hasSession;
+          const sessionAlive = run.sessionId ? (aliveChecker ? aliveChecker(run.sessionId) : true) : false;
           if (sessionAlive) continue;
-        } else {
-          await this.handleGoalTransition(goal);
+          const reason = 'Routine session exited unexpectedly while run was in progress.';
+          this.finishRun(run.id, run.routineId, {
+            status: 'failed',
+            finishedAt: now,
+            reason,
+            summary: reason,
+            surfacedToNow: true,
+          });
           reconciled++;
           continue;
         }
+        await this.handleGoalTransition(goal);
+        reconciled++;
+        continue;
       }
 
       const reason = 'Host restarted while routine run was in progress.';
@@ -1412,7 +1705,7 @@ export class RoutineScheduler {
         finishedAt: now,
         reason,
         summary: reason,
-        surfacedToNow: false,
+        surfacedToNow: true,
       });
       reconciled++;
     }
@@ -1424,43 +1717,150 @@ export class RoutineScheduler {
     return reconciled;
   }
 
-  /** Evaluates due routines once; safe under re-entrancy and host sleep/wake cycles. */
+  /** Enforces `maxWallMs` wall-clock cap on all currently `'running'` routine runs. */
+  async enforceWallClockBudgets(): Promise<number> {
+    const now = this.now();
+    const activeRows = this.db.sql
+      .prepare(
+        `SELECT rr.*
+         FROM routine_runs rr
+         JOIN routines r ON r.id = rr.routine_id
+         WHERE rr.status = 'running' AND (rr.started_at + r.max_wall_ms) <= ?
+         ORDER BY rr.started_at ASC`,
+      )
+      .all(now) as unknown as RoutineRunDbRow[];
+
+    let timedOut = 0;
+    for (const raw of activeRows) {
+      const run = rowToRun(raw);
+      const routine = this.getRoutine(run.routineId);
+      if (!routine) continue;
+      const mins = Math.round(routine.maxWallMs / 60_000);
+      const reason = `Routine exceeded wall-clock budget (${mins}m) and was stopped.`;
+      try {
+        await this.deps.stopRun?.({ routine, run, reason });
+      } catch {
+        // Still mark the run failed so it never stalls indefinitely.
+      }
+      // Only finalize if stopRun didn't already transition the run out of 'running'.
+      const freshRun = this.getRun(run.id);
+      if (freshRun && freshRun.status === 'running') {
+        this.finishRun(run.id, routine.id, {
+          status: 'failed',
+          finishedAt: this.now(),
+          reason,
+          summary: reason,
+          surfacedToNow: true,
+        });
+      }
+      oplog('routine-wall-clock-timeout', { routineId: routine.id, runId: run.id, maxWallMs: routine.maxWallMs });
+      this.deps.onChange?.(routine.id);
+      timedOut++;
+    }
+    return timedOut;
+  }
+
+  /**
+   * Evaluates wall-clock budgets and due routines once; safe under re-entrancy, concurrent PATCH/archive,
+   * and host sleep/wake cycles.
+   */
   async tick(): Promise<number> {
     if (this.ticking) return 0;
     this.ticking = true;
     let processed = 0;
     try {
+      await this.enforceWallClockBudgets();
+
       const now = this.now();
-      const dueRows = this.db.sql
+      const dueCandidates = this.db.sql
         .prepare(
-          `SELECT * FROM routines
+          `SELECT id, next_run_at FROM routines
            WHERE enabled = 1 AND archived_at IS NULL AND next_run_at IS NOT NULL AND next_run_at <= ?
            ORDER BY next_run_at ASC`,
         )
-        .all(now) as unknown as RoutineDbRow[];
+        .all(now) as Array<{ id: string; next_run_at: number }>;
 
-      for (const row of dueRows) {
-        const routine = rowToRoutine(row);
-        if (routine.nextRunAt === undefined) continue;
-        const lagMs = now - routine.nextRunAt;
-        const nextSlot = computeNextRunAt(routine.scheduleSpec, now);
+      for (const candidate of dueCandidates) {
+        // Atomically re-read & claim this exact scheduled slot inside SQLite so a concurrent
+        // pause/archive/PATCH or duplicate tick can NEVER launch a disabled or double-claimed routine!
+        let claimedRoutine: RoutineRecord | undefined;
+        let trigger: RoutineRunTrigger | undefined;
+        let staleSkipped = false;
+        let overlapSkipped = false;
 
-        // Advance `next_run_at` immediately so slow launches or subsequent ticks never storm-fire.
-        this.db.sql
-          .prepare('UPDATE routines SET next_run_at = ?, updated_at = ? WHERE id = ? AND enabled = 1 AND archived_at IS NULL')
-          .run(nextSlot, now, routine.id);
+        this.db.sql.exec('BEGIN IMMEDIATE');
+        try {
+          const live = this.getRoutine(candidate.id);
+          const tickNow = this.now();
+          if (
+            !live ||
+            !live.enabled ||
+            live.archivedAt != null ||
+            live.nextRunAt === undefined ||
+            live.nextRunAt !== candidate.next_run_at ||
+            live.nextRunAt > tickNow
+          ) {
+            this.db.sql.exec('ROLLBACK');
+            continue;
+          }
 
-        if (lagMs > ROUTINE_CATCHUP_WINDOW_MS) {
-          oplog('routine-stale-skip', { id: routine.id, lagMs, nextRunAt: nextSlot });
-          this.deps.onChange?.(routine.id);
+          const lagMs = tickNow - live.nextRunAt;
+          const nextSlot = computeNextRunAt(live.scheduleSpec, tickNow, live.timezone);
+
+          const claim = this.db.sql
+            .prepare(
+              `UPDATE routines
+               SET next_run_at = ?, updated_at = ?
+               WHERE id = ? AND enabled = 1 AND archived_at IS NULL AND next_run_at = ?`,
+            )
+            .run(nextSlot, tickNow, live.id, live.nextRunAt);
+
+          if (claim.changes !== 1) {
+            this.db.sql.exec('ROLLBACK');
+            continue;
+          }
+
+          if (lagMs > ROUTINE_CATCHUP_WINDOW_MS) {
+            staleSkipped = true;
+            oplog('routine-stale-skip', { id: live.id, lagMs, nextRunAt: nextSlot });
+          } else {
+            trigger = lagMs > ROUTINE_CATCHUP_LAG_THRESHOLD_MS ? 'catchup' : 'schedule';
+            if (this.inFlightRoutines.has(live.id) || this.getActiveRunForRoutine(live.id)) {
+              overlapSkipped = true;
+              this.insertSkippedOverlapRunTx(live.id, trigger, 'Previous run is still in progress.', tickNow);
+            } else {
+              claimedRoutine = this.getRoutine(live.id);
+            }
+          }
+          this.db.sql.exec('COMMIT');
+        } catch (err) {
+          try {
+            this.db.sql.exec('ROLLBACK');
+          } catch {
+            // Ignore rollback failure.
+          }
+          throw err;
+        }
+
+        if (staleSkipped) {
+          this.deps.onChange?.(candidate.id);
           processed++;
           continue;
         }
-
-        const trigger: RoutineRunTrigger = lagMs > ROUTINE_CATCHUP_LAG_THRESHOLD_MS ? 'catchup' : 'schedule';
-        const fresh = this.getRoutine(routine.id) ?? routine;
-        await this.dispatchRun(fresh, trigger, { ignoreQuotaPace: false, forceExhausted: false });
-        processed++;
+        if (overlapSkipped) {
+          oplog('routine-skipped-overlap', { id: candidate.id, trigger });
+          this.deps.onChange?.(candidate.id);
+          processed++;
+          continue;
+        }
+        if (claimedRoutine && trigger) {
+          await this.dispatchRun(claimedRoutine, trigger, {
+            ignoreQuotaPace: false,
+            forceExhausted: false,
+            requireEnabled: true,
+          });
+          processed++;
+        }
       }
     } finally {
       this.ticking = false;
@@ -1481,27 +1881,77 @@ export class RoutineScheduler {
     return this.dispatchRun(routine, 'manual', {
       ignoreQuotaPace: opts?.ignoreQuotaPace === true,
       forceExhausted: opts?.forceExhausted === true,
+      requireEnabled: false,
     });
+  }
+
+  /**
+   * Inserts a `'skipped_overlap'` audit run row WITHOUT clobbering `routines.last_run_id` /
+   * `routines.last_run_status` while an active `'running'` run is still in progress!
+   */
+  private insertSkippedOverlapRunTx(
+    routineId: string,
+    trigger: RoutineRunTrigger,
+    reason: string,
+    now: number,
+  ): string {
+    const runId = `rrun_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const cappedReason = reason.slice(0, MAX_ROUTINE_REASON_CHARS);
+    this.db.sql
+      .prepare(
+        `INSERT INTO routine_runs (
+          id, routine_id, trigger, status, started_at, finished_at, summary, reason, surfaced_to_now
+        ) VALUES (?, ?, ?, 'skipped_overlap', ?, ?, ?, ?, 0)`,
+      )
+      .run(runId, routineId, trigger, now, now, cappedReason, cappedReason);
+
+    // Only update routine summary if NO active `'running'` run currently owns `last_run_status`.
+    const active = this.getActiveRunForRoutine(routineId);
+    if (!active) {
+      this.db.sql
+        .prepare(
+          `UPDATE routines
+           SET last_run_at = ?, last_run_id = ?, last_run_status = 'skipped_overlap', last_summary = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, runId, cappedReason, now, routineId);
+    }
+    return runId;
   }
 
   private recordImmediateRun(
     routineId: string,
     trigger: RoutineRunTrigger,
     status: RoutineRunStatus,
-    details: { reason?: string; summary?: string },
+    details: { reason?: string; summary?: string; surfacedToNow?: boolean },
   ): { routine: RoutineRecord; run: RoutineRunRecord } {
     const now = this.now();
+    if (status === 'skipped_overlap') {
+      const runId = this.insertSkippedOverlapRunTx(
+        routineId,
+        trigger,
+        details.reason ?? 'Previous run is still in progress.',
+        now,
+      );
+      this.deps.onChange?.(routineId);
+      return {
+        routine: this.getRoutine(routineId)!,
+        run: this.getRun(runId)!,
+      };
+    }
+
     const runId = `rrun_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
     const reason = details.reason ? details.reason.slice(0, MAX_ROUTINE_REASON_CHARS) : null;
     const summary = (details.summary ?? details.reason)?.slice(0, MAX_ROUTINE_SUMMARY_CHARS) ?? null;
+    const surfaced = details.surfacedToNow === true ? 1 : 0;
 
     this.db.sql
       .prepare(
         `INSERT INTO routine_runs (
           id, routine_id, trigger, status, started_at, finished_at, summary, reason, surfaced_to_now
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(runId, routineId, trigger, status, now, now, summary, reason);
+      .run(runId, routineId, trigger, status, now, now, summary, reason, surfaced);
 
     this.db.sql
       .prepare(
@@ -1521,9 +1971,9 @@ export class RoutineScheduler {
   private async dispatchRun(
     routine: RoutineRecord,
     trigger: RoutineRunTrigger,
-    opts: { ignoreQuotaPace: boolean; forceExhausted: boolean },
+    opts: { ignoreQuotaPace: boolean; forceExhausted: boolean; requireEnabled: boolean },
   ): Promise<{ routine: RoutineRecord; run: RoutineRunRecord }> {
-    // 1. Overlap guard (in-flight lock + DB active run check).
+    // 1. Fast overlap check before any async work.
     if (this.inFlightRoutines.has(routine.id) || this.getActiveRunForRoutine(routine.id)) {
       oplog('routine-skipped-overlap', { id: routine.id, trigger });
       return this.recordImmediateRun(routine.id, trigger, 'skipped_overlap', {
@@ -1531,7 +1981,7 @@ export class RoutineScheduler {
       });
     }
 
-    // 2. Rolling session busy check (never interrupt the user typing or an active turn).
+    // 2. Rolling session busy check (includes active turns AND active/verifying/paused/needs_human Goals).
     if (
       routine.sessionMode === 'rolling_session' &&
       routine.rollingSessionId &&
@@ -1560,27 +2010,102 @@ export class RoutineScheduler {
       return this.recordImmediateRun(routine.id, trigger, 'deferred_quota', { reason });
     }
 
-    // 4. Reserve a durable `'running'` row before launching async work.
+    // 4. Re-validate `cwd` realpath boundary right at execution time (prevents post-approval symlink escape!).
+    let resolvedCwd: string;
+    try {
+      resolvedCwd = await this.validateCwd(routine.cwd, { actor: `routine:${routine.id}` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      oplog('routine-cwd-rejected', { id: routine.id, trigger, error: msg });
+      return this.recordImmediateRun(routine.id, trigger, 'failed', {
+        reason: msg,
+        summary: msg,
+        surfacedToNow: true,
+      });
+    }
+
+    // 5. Atomically re-check live routine state + reserve durable `'running'` row inside SQLite!
     this.inFlightRoutines.add(routine.id);
     const runId = `rrun_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    this.db.sql
-      .prepare(
-        `INSERT INTO routine_runs (id, routine_id, trigger, status, started_at)
-         VALUES (?, ?, ?, 'running', ?)`,
-      )
-      .run(runId, routine.id, trigger, now);
+    let liveRoutine: RoutineRecord | undefined;
+    let skippedOverlap = false;
+    let abortedDisabled = false;
 
-    this.db.sql
-      .prepare(
-        `UPDATE routines
-         SET last_run_at = ?, last_run_id = ?, last_run_status = 'running', updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(now, runId, now, routine.id);
+    this.db.sql.exec('BEGIN IMMEDIATE');
+    try {
+      const cur = this.getRoutine(routine.id);
+      if (!cur || cur.archivedAt != null || (opts.requireEnabled && !cur.enabled)) {
+        abortedDisabled = true;
+        this.db.sql.exec('ROLLBACK');
+      } else if (this.getActiveRunForRoutine(cur.id)) {
+        skippedOverlap = true;
+        this.insertSkippedOverlapRunTx(cur.id, trigger, 'Previous run is still in progress.', this.now());
+        this.db.sql.exec('COMMIT');
+      } else {
+        const startAt = this.now();
+        this.db.sql
+          .prepare(
+            `INSERT INTO routine_runs (id, routine_id, trigger, status, started_at)
+             VALUES (?, ?, ?, 'running', ?)`,
+          )
+          .run(runId, cur.id, trigger, startAt);
+
+        this.db.sql
+          .prepare(
+            `UPDATE routines
+             SET last_run_at = ?, last_run_id = ?, last_run_status = 'running', updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(startAt, runId, startAt, cur.id);
+        liveRoutine = cur;
+        this.db.sql.exec('COMMIT');
+      }
+    } catch (err) {
+      try {
+        this.db.sql.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure.
+      }
+      this.inFlightRoutines.delete(routine.id);
+      throw err;
+    }
+
+    if (abortedDisabled) {
+      this.inFlightRoutines.delete(routine.id);
+      const latest = this.getRoutine(routine.id) ?? routine;
+      return {
+        routine: latest,
+        run: this.listRuns(routine.id, 1)[0] ?? {
+          id: runId,
+          routineId: routine.id,
+          trigger,
+          status: 'cancelled',
+          startedAt: now,
+          finishedAt: this.now(),
+          reason: 'Routine was disabled or archived before launch.',
+        },
+      };
+    }
+
+    if (skippedOverlap) {
+      this.inFlightRoutines.delete(routine.id);
+      this.deps.onChange?.(routine.id);
+      return {
+        routine: this.getRoutine(routine.id)!,
+        run: this.listRuns(routine.id, 1)[0]!,
+      };
+    }
+
     this.deps.onChange?.(routine.id);
 
     try {
-      const launched = await this.deps.launchRun({ routine, runId, trigger });
+      const launched = await this.deps.launchRun({
+        routine: liveRoutine!,
+        runId,
+        trigger,
+        resolvedCwd,
+      });
+
       this.db.sql
         .prepare(
           `UPDATE routine_runs
@@ -1595,23 +2120,36 @@ export class RoutineScheduler {
           runId,
         );
 
-      if (routine.sessionMode === 'rolling_session' && launched.sessionId !== routine.rollingSessionId) {
+      // Update rolling_session_id ONLY if the routine is still in rolling_session mode with matching cwd/backend.
+      if (liveRoutine!.sessionMode === 'rolling_session') {
         this.db.sql
-          .prepare('UPDATE routines SET rolling_session_id = ?, updated_at = ? WHERE id = ?')
-          .run(launched.sessionId, this.now(), routine.id);
+          .prepare(
+            `UPDATE routines
+             SET rolling_session_id = ?, updated_at = ?
+             WHERE id = ? AND session_mode = 'rolling_session' AND cwd = ? AND backend = ?`,
+          )
+          .run(launched.sessionId, this.now(), liveRoutine!.id, liveRoutine!.cwd, liveRoutine!.backend);
       }
 
       oplog('routine-dispatched', {
-        id: routine.id,
+        id: liveRoutine!.id,
         runId,
         trigger,
         sessionId: launched.sessionId,
         goalId: launched.goalId,
         workId: launched.workId,
       });
-      this.deps.onChange?.(routine.id);
+
+      // Reconcile immediately if the Goal ALREADY reached a terminal/paused state during launch!
+      const immediateGoal = this.deps.getGoal?.(launched.goalId);
+      if (immediateGoal && immediateGoal.status !== 'active' && immediateGoal.status !== 'verifying') {
+        await this.handleGoalTransition(immediateGoal);
+      } else {
+        this.deps.onChange?.(liveRoutine!.id);
+      }
+
       return {
-        routine: this.getRoutine(routine.id)!,
+        routine: this.getRoutine(liveRoutine!.id)!,
         run: this.getRun(runId)!,
       };
     } catch (err) {
@@ -1621,7 +2159,7 @@ export class RoutineScheduler {
         finishedAt: this.now(),
         reason: msg,
         summary: msg,
-        surfacedToNow: false,
+        surfacedToNow: true,
       });
       oplog('routine-dispatch-failed', { id: routine.id, runId, error: msg });
       this.deps.onChange?.(routine.id);
@@ -1644,6 +2182,7 @@ export class RoutineScheduler {
       reason?: string;
       hasChanges?: boolean;
       surfacedToNow?: boolean;
+      resolvedWorktreePath?: string;
     },
   ): void {
     const summary = update.summary ? update.summary.slice(0, MAX_ROUTINE_SUMMARY_CHARS) : null;
@@ -1651,7 +2190,13 @@ export class RoutineScheduler {
     this.db.sql
       .prepare(
         `UPDATE routine_runs
-         SET status = ?, finished_at = ?, summary = ?, reason = ?, has_changes = ?, surfaced_to_now = ?
+         SET status = ?,
+             finished_at = ?,
+             summary = ?,
+             reason = ?,
+             has_changes = ?,
+             surfaced_to_now = ?,
+             worktree_path = COALESCE(?, worktree_path)
          WHERE id = ?`,
       )
       .run(
@@ -1661,22 +2206,28 @@ export class RoutineScheduler {
         reason,
         update.hasChanges === undefined ? null : update.hasChanges ? 1 : 0,
         update.surfacedToNow === undefined ? null : update.surfacedToNow ? 1 : 0,
+        update.resolvedWorktreePath ?? null,
         runId,
       );
 
+    // Always synchronize BOTH `last_run_id` and `last_run_status` with the finishing run.
     this.db.sql
       .prepare(
         `UPDATE routines
-         SET last_run_status = ?, last_summary = COALESCE(?, last_summary), updated_at = ?
+         SET last_run_id = ?,
+             last_run_status = ?,
+             last_summary = COALESCE(?, last_summary),
+             updated_at = ?
          WHERE id = ?`,
       )
-      .run(update.status, summary ?? reason, update.finishedAt, routineId);
+      .run(runId, update.status, summary ?? reason, update.finishedAt, routineId);
   }
 
   /**
    * Quiet-by-default ADHD surfacing hook called when `GoalEngine` transitions a Goal's status.
+   * - `met` + verified `hasChanges === false` -> `'completed_quiet'`, `surfacedToNow: false`, auto-archives WorkItem!
    * - `met` + `hasChanges === true` -> `'surfaced'`, `surfacedToNow: true`, WorkItem stays in `Tasks → Now`.
-   * - `met` + `hasChanges === false` -> `'completed_quiet'`, `surfacedToNow: false`, auto-archives WorkItem!
+   * - `met` + change inspection error -> fails CONSERVATIVELY (`'surfaced'`, `surfacedToNow: true`, NEVER auto-archives!).
    * - `needs_human` | `paused` | `exhausted` -> `'needs_human'`, `surfacedToNow: true`, WorkItem stays in `Tasks → Now`.
    * - `stopped` -> `'cancelled'`, `surfacedToNow: false`.
    */
@@ -1695,24 +2246,47 @@ export class RoutineScheduler {
     const now = this.now();
 
     if (goal.status === 'met') {
-      let hasChanges = false;
+      let hasChanges: boolean | undefined;
+      let resolvedWorktreePath: string | undefined;
+      let inspectionError: string | undefined;
       try {
-        hasChanges = await this.deps.detectChanges({ routine, run, goal });
-      } catch {
-        // Conservative fallback: if change inspection fails, surface rather than hiding potential work.
-        hasChanges = true;
+        const res = await this.deps.detectChanges({ routine, run, goal });
+        if (typeof res === 'boolean') {
+          hasChanges = res;
+        } else {
+          hasChanges = res.hasChanges;
+          resolvedWorktreePath = res.resolvedWorktreePath;
+        }
+      } catch (err) {
+        inspectionError = err instanceof Error ? err.message : String(err);
+        oplog('routine-change-inspect-failed', {
+          routineId: routine.id,
+          runId: run.id,
+          goalId: goal.id,
+          error: inspectionError,
+        });
       }
 
-      if (hasChanges) {
-        const summary = goal.summary?.trim() || 'Completed with changes ready for review.';
+      if (inspectionError !== undefined || hasChanges === true) {
+        const summary =
+          inspectionError !== undefined
+            ? goal.summary?.trim() || 'Completed (could not verify git changes — surfaced for review).'
+            : goal.summary?.trim() || 'Completed with changes ready for review.';
         this.finishRun(run.id, routine.id, {
           status: 'surfaced',
           finishedAt: now,
           summary,
-          hasChanges: true,
+          ...(inspectionError !== undefined ? { reason: `Change inspection failed: ${inspectionError}` } : {}),
+          ...(hasChanges !== undefined ? { hasChanges } : {}),
           surfacedToNow: true,
+          ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}),
         });
-        oplog('routine-run-surfaced', { routineId: routine.id, runId: run.id, goalId: goal.id });
+        oplog('routine-run-surfaced', {
+          routineId: routine.id,
+          runId: run.id,
+          goalId: goal.id,
+          inspectionFailed: inspectionError !== undefined,
+        });
       } else {
         const summary = goal.summary?.trim() || 'Completed quietly with no code changes.';
         this.finishRun(run.id, routine.id, {
@@ -1721,6 +2295,7 @@ export class RoutineScheduler {
           summary,
           hasChanges: false,
           surfacedToNow: false,
+          ...(resolvedWorktreePath ? { resolvedWorktreePath } : {}),
         });
         if (run.workId) {
           try {
@@ -1729,7 +2304,12 @@ export class RoutineScheduler {
             // Best-effort archive if WorkItem was already archived or modified.
           }
         }
-        oplog('routine-run-quiet', { routineId: routine.id, runId: run.id, goalId: goal.id, archivedWorkId: run.workId });
+        oplog('routine-run-quiet', {
+          routineId: routine.id,
+          runId: run.id,
+          goalId: goal.id,
+          archivedWorkId: run.workId,
+        });
       }
 
       this.deps.onChange?.(routine.id);
@@ -1748,7 +2328,12 @@ export class RoutineScheduler {
         reason,
         surfacedToNow: true,
       });
-      oplog('routine-run-needs-human', { routineId: routine.id, runId: run.id, goalId: goal.id, goalStatus: goal.status });
+      oplog('routine-run-needs-human', {
+        routineId: routine.id,
+        runId: run.id,
+        goalId: goal.id,
+        goalStatus: goal.status,
+      });
       this.deps.onChange?.(routine.id);
       return this.getRun(run.id);
     }
@@ -1827,12 +2412,17 @@ export async function dispatchRoutinesHttp(input: {
   // POST /api/routines/parse-schedule
   if (method === 'POST' && parts.length === 3 && parts[2] === 'parse-schedule') {
     const text = typeof body?.text === 'string' ? body.text : '';
-    const result = parseRoutineSchedule(text);
+    const tz = typeof body?.timezone === 'string' && body.timezone.trim() ? body.timezone.trim() : undefined;
+    if (tz) validateTimezone(tz);
+    const result = parseRoutineSchedule(text, Date.now(), tz);
     return { status: 200, body: result };
   }
 
   // POST /api/routines
   if (method === 'POST' && parts.length === 2) {
+    if (body?.rollingSessionId !== undefined && body.rollingSessionId !== null) {
+      throw new DriveError(400, 'rollingSessionId is host-owned and cannot be set by clients.');
+    }
     const reqPayload: CreateRoutineRequest = {
       ...(typeof body?.spaceId === 'string' ? { spaceId: body.spaceId } : {}),
       ...(typeof body?.title === 'string' ? { title: body.title } : {}),
@@ -1871,6 +2461,9 @@ export async function dispatchRoutinesHttp(input: {
       if (rawExpected !== undefined && (typeof rawExpected !== 'number' || !Number.isInteger(rawExpected))) {
         throw new DriveError(400, 'expectedRevision must be an integer.');
       }
+      if (body?.rollingSessionId !== undefined && body.rollingSessionId !== null) {
+        throw new DriveError(400, 'rollingSessionId is host-owned and may only be cleared with null.');
+      }
       const patch: UpdateRoutineRequest = {
         ...(body?.title !== undefined ? { title: typeof body.title === 'string' ? body.title : '' } : {}),
         ...(body?.prompt !== undefined ? { prompt: typeof body.prompt === 'string' ? body.prompt : '' } : {}),
@@ -1879,8 +2472,12 @@ export async function dispatchRoutinesHttp(input: {
           ? { projectKey: body.projectKey === null ? null : String(body.projectKey) }
           : {}),
         ...(body?.backend !== undefined ? { backend: body.backend as BackendId } : {}),
-        ...(body?.profile !== undefined ? { profile: body.profile === null ? null : String(body.profile) } : {}),
-        ...(body?.model !== undefined ? { model: body.model === null ? null : String(body.model) } : {}),
+        ...(body?.profile !== undefined
+          ? { profile: body.profile === null ? null : typeof body.profile === 'string' ? body.profile : '' }
+          : {}),
+        ...(body?.model !== undefined
+          ? { model: body.model === null ? null : typeof body.model === 'string' ? body.model : '' }
+          : {}),
         ...(body?.sessionMode !== undefined ? { sessionMode: body.sessionMode as RoutineSessionMode } : {}),
         ...(body?.scheduleText !== undefined
           ? { scheduleText: typeof body.scheduleText === 'string' ? body.scheduleText : '' }
@@ -1904,9 +2501,7 @@ export async function dispatchRoutinesHttp(input: {
           : {}),
         ...(body?.maxTurns !== undefined ? { maxTurns: body.maxTurns as number } : {}),
         ...(body?.maxWallMs !== undefined ? { maxWallMs: body.maxWallMs as number } : {}),
-        ...(body?.rollingSessionId !== undefined
-          ? { rollingSessionId: body.rollingSessionId === null ? null : String(body.rollingSessionId) }
-          : {}),
+        ...(body?.rollingSessionId === null ? { rollingSessionId: null } : {}),
         ...(rawExpected !== undefined ? { expectedRevision: rawExpected } : {}),
       };
       const routine = await scheduler.updateRoutine(routineId, patch, actor);

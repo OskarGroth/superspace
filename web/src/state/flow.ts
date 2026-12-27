@@ -732,7 +732,7 @@ let latestArtifactsForRefresh: ReadonlyMap<string, Artifact> | undefined;
 
 export function openFlow(mode?: FlowDisplayMode): void {
   const normalized: FlowDisplayMode | undefined =
-    mode === 'focus' || mode === 'work' ? mode : mode ? 'work' : undefined;
+    mode === 'focus' || mode === 'work' || mode === 'routines' ? mode : mode ? 'work' : undefined;
   flowStore.update((cur) => ({
     ...cur,
     open: true,
@@ -765,7 +765,8 @@ export function closeFlow(): void {
 }
 
 export function setFlowDisplayMode(displayMode: FlowDisplayMode): void {
-  const normalized: FlowDisplayMode = displayMode === 'focus' ? 'focus' : 'work';
+  const normalized: FlowDisplayMode =
+    displayMode === 'focus' ? 'focus' : displayMode === 'routines' ? 'routines' : 'work';
   flowStore.update((cur) => (cur.displayMode === normalized ? cur : { ...cur, displayMode: normalized }));
 }
 

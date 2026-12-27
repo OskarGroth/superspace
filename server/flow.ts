@@ -91,6 +91,8 @@ export interface DeriveFlowInputs {
   resolveWorkItemById?: (id: string) => WorkItem | undefined;
   /** Optional set of session IDs owned by work items / goals in OTHER spaces when `workItems` is space-filtered (prevents cross-space presence/ephemeralStep leaks). */
   foreignSessionIds?: ReadonlySet<string>;
+  /** Optional set of Goal IDs to suppress from `Tasks → Now` (e.g. quiet-by-default clean routine runs). */
+  suppressedGoalIds?: ReadonlySet<string>;
 }
 
 function cleanText(raw: string | undefined | null, max = 280): string {
@@ -619,6 +621,7 @@ export function deriveFlow(inputs: DeriveFlowInputs): FlowSnapshot {
   for (const s of activeSessions) {
     const g = goalBySession.get(s.id);
     if (!g) continue;
+    if (inputs.suppressedGoalIds?.has(g.id)) continue;
     if (g.status !== 'needs_human' && g.status !== 'exhausted' && g.status !== 'paused' && g.status !== 'met') {
       continue;
     }
