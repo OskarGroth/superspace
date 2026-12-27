@@ -534,6 +534,8 @@ public final class SuperspaceClient: @unchecked Sendable {
     private var orchestrationFetchGen: UInt64 = 0
     internal var flowFetchGen: UInt64 = 0
     internal var lastAppliedFlowFetchGen: UInt64 = 0
+    internal var routinesFetchGen: UInt64 = 0
+    internal var lastAppliedRoutinesFetchGen: UInt64 = 0
     internal var workWithDoneFetchGen: UInt64 = 0
     internal var lastAppliedWorkWithDoneFetchGen: UInt64 = 0
     internal var hostSwitchGen: UInt64 = 0
@@ -542,6 +544,7 @@ public final class SuperspaceClient: @unchecked Sendable {
     internal var inFlightCouncilSessionIds: Set<String> = []
     internal var inFlightThreadSwitchSessionIds: Set<String> = []
     internal var flowDebounceTask: Task<Void, Never>?
+    internal var routinesDebounceTask: Task<Void, Never>?
     private var sessionFilesFetchGen: UInt64 = 0
     private var filePreviewFetchGen: UInt64 = 0
     private var changesFetchGen: UInt64 = 0
@@ -917,6 +920,8 @@ public final class SuperspaceClient: @unchecked Sendable {
         _endedRequestIds.removeAll()
         flowFetchGen &+= 1
         lastAppliedFlowFetchGen = flowFetchGen
+        routinesFetchGen &+= 1
+        lastAppliedRoutinesFetchGen = routinesFetchGen
         workWithDoneFetchGen &+= 1
         lastAppliedWorkWithDoneFetchGen = workWithDoneFetchGen
         hostSwitchGen &+= 1
@@ -929,8 +934,10 @@ public final class SuperspaceClient: @unchecked Sendable {
         changesFetchGen &+= 1
         activeChangesSource = .workingTree
         let prevFlowTask = flowDebounceTask
+        let prevRoutinesTask = routinesDebounceTask
         let prevFilesTask = sessionFilesDebounceTask
         flowDebounceTask = nil
+        routinesDebounceTask = nil
         sessionFilesDebounceTask = nil
         allowDemo = _allowDemoFallback
         stateLock.unlock()
@@ -939,6 +946,7 @@ public final class SuperspaceClient: @unchecked Sendable {
         prevSession?.cancel()
         prevSpaces?.cancel()
         prevFlowTask?.cancel()
+        prevRoutinesTask?.cancel()
         prevFilesTask?.cancel()
         oldSession.invalidateAndCancel()
 
@@ -6606,6 +6614,7 @@ public final class SuperspaceClient: @unchecked Sendable {
                     await self?.performFetchStartOptions()
                     await self?.performFetchPreviews()
                     _ = await self?.fetchFlowSnapshot()
+                    _ = await self?.fetchRoutines()
                 }
 
                 try await consumeSSE(bytes: bytes) { [weak self] eventName, payload in
@@ -6832,9 +6841,15 @@ public final class SuperspaceClient: @unchecked Sendable {
             scheduleDebouncedFlowRefresh()
         } else if name == "flow" {
             scheduleDebouncedFlowRefresh()
-        } else if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (obj["type"] as? String) == "flow" {
-            scheduleDebouncedFlowRefresh()
+        } else if name == "routines_updated" || name == "routines" {
+            scheduleDebouncedRoutinesRefresh()
+        } else if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let evType = obj["type"] as? String
+            if evType == "flow" {
+                scheduleDebouncedFlowRefresh()
+            } else if evType == "routines_updated" {
+                scheduleDebouncedRoutinesRefresh()
+            }
         }
     }
 

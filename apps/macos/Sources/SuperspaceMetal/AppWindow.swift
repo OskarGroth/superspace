@@ -6838,8 +6838,13 @@ final class MetalWorkspaceView: NSView, NSTextInputClient, WorkspaceHostDelegate
             case .flow:
                 guard abs(lockedDeltaY) > 0.001 else { return }
                 let delta = -lockedDeltaY * scrollScale
-                applyScrollDelta(delta, precise: isPrecise, spring: &state.flowScrollSpring, currentValue: &state.flowScrollY, maxScroll: state.flowMaxScrollY)
-                state.flowScrollActivityTime = state.elapsedTime
+                if state.flowDisplayMode == .routines {
+                    applyScrollDelta(delta, precise: isPrecise, spring: &state.routinesScrollSpring, currentValue: &state.routinesScrollY, maxScroll: state.routinesMaxScrollY)
+                    state.routinesScrollActivityTime = state.elapsedTime
+                } else {
+                    applyScrollDelta(delta, precise: isPrecise, spring: &state.flowScrollSpring, currentValue: &state.flowScrollY, maxScroll: state.flowMaxScrollY)
+                    state.flowScrollActivityTime = state.elapsedTime
+                }
                 return
 
             case .diffs:

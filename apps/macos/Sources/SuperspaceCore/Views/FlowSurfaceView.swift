@@ -126,10 +126,11 @@ public enum FlowSurfaceView {
 
         let isTouch = isCompactPhone || !state.supportsLocalDesktopPreviews
         let isNarrowSlot = fw < 500
-        let maxStageW: Float = (state.flowDisplayMode == .overview) ? 760 : 700
+        let maxStageW: Float = (state.flowDisplayMode == .overview || state.flowDisplayMode == .routines) ? 760 : 700
         let contentW = min(max(200, fw - (isNarrowSlot ? 28 : 48)), maxStageW)
         let leftX = fx + (fw - contentW) * 0.5
-        let isInDetail = (state.activeWorkDetailId != nil || state.activeNowTriageFlowItemId != nil)
+        let isRoutinesActive = (state.flowDisplayMode == .routines)
+        let isInDetail = !isRoutinesActive && (state.activeWorkDetailId != nil || state.activeNowTriageFlowItemId != nil)
         let isCompactDetail = isCompactPhone && isInDetail
         let topOffset: Float = (isFullscreenSlot && expClamped > 0.4)
             ? (16 + safeTopInset)
@@ -142,20 +143,25 @@ public enum FlowSurfaceView {
         let canHit = (alpha > 0.5)
 
         // ONE Single Calm Borderless Typographic Header Row:
-        // Left: `Now`   `Milestones` (1.5pt bottom hairline underline on active tab, ZERO grey box!)
+        // Left: `Now`   `Milestones`   `Routines` (1.5pt bottom hairline underline on active tab, ZERO grey box!)
         // Right: [All repos ▾ ONLY on Milestones when >1 repo]  [+]  [× desktop only]
         if !isCompactDetail {
-            let tabFontPt: CGFloat = isCompactPhone ? 15.5 : 15.0
+            let tabFontPt: CGFloat = isCompactPhone ? 15.0 : 15.0
             let isNowActive = (state.flowDisplayMode == .focus)
+            let isMilestonesActive = (state.flowDisplayMode == .overview)
             let nowLabel = "Now"
             let mileLabel = "Milestones"
+            let routLabel = "Routines"
             let nowRole: FontRole = isNowActive ? .semibold : .medium
-            let mileRole: FontRole = isNowActive ? .medium : .semibold
+            let mileRole: FontRole = isMilestonesActive ? .semibold : .medium
+            let routRole: FontRole = isRoutinesActive ? .semibold : .medium
             let nowW = Float(atlas.measureWidth(text: nowLabel, role: nowRole, sizePt: tabFontPt))
             let mileW = Float(atlas.measureWidth(text: mileLabel, role: mileRole, sizePt: tabFontPt))
-            let tabGap: Float = isCompactPhone ? 22 : 20
+            let routW = Float(atlas.measureWidth(text: routLabel, role: routRole, sizePt: tabFontPt))
+            let tabGap: Float = isCompactPhone ? 18 : 20
             let nowX = leftX + 2
             let mileX = nowX + nowW + tabGap
+            let routX = mileX + mileW + tabGap
             let tabTextY = headerY + (headerH - Float(tabFontPt) * 1.2) * 0.5 - 1.0
             let underlineY = tabTextY + Float(tabFontPt) * 1.2 + 3.5
 
@@ -171,8 +177,16 @@ public enum FlowSurfaceView {
                 width: CGFloat(max(44, mileW + 12)),
                 height: CGFloat(max(44, headerH))
             )
+            let routDotReserve: Float = state.hasQuietRoutinesDot ? 10 : 0
+            let routHitRect = CGRect(
+                x: CGFloat(routX - 6),
+                y: CGFloat(headerY),
+                width: CGFloat(max(44, routW + routDotReserve + 12)),
+                height: CGFloat(max(44, headerH))
+            )
             let nowHovered = !isCompactPhone && !isNowActive && (state.hoverPointPt.map { nowHitRect.contains($0) } ?? false)
-            let mileHovered = !isCompactPhone && isNowActive && (state.hoverPointPt.map { mileHitRect.contains($0) } ?? false)
+            let mileHovered = !isCompactPhone && !isMilestonesActive && (state.hoverPointPt.map { mileHitRect.contains($0) } ?? false)
+            let routHovered = !isCompactPhone && !isRoutinesActive && (state.hoverPointPt.map { routHitRect.contains($0) } ?? false)
 
             ctx.drawLine(
                 nowLabel,
@@ -186,14 +200,39 @@ public enum FlowSurfaceView {
                 mileLabel,
                 x: mileX, y: tabTextY,
                 role: mileRole, sizePt: tabFontPt,
-                color: (!isNowActive || mileHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
-                opacity: !isNowActive ? alpha : (mileHovered ? alpha * 0.88 : alpha * 0.86),
+                color: (isMilestonesActive || mileHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                opacity: isMilestonesActive ? alpha : (mileHovered ? alpha * 0.88 : alpha * 0.86),
                 clipPx: clip
             )
+            ctx.drawLine(
+                routLabel,
+                x: routX, y: tabTextY,
+                role: routRole, sizePt: tabFontPt,
+                color: (isRoutinesActive || routHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal),
+                opacity: isRoutinesActive ? alpha : (routHovered ? alpha * 0.88 : alpha * 0.86),
+                clipPx: clip
+            )
+            // Tiny quiet dot beside `Routines` ONLY when a routine is currently running or a draft awaits approval
+            if state.hasQuietRoutinesDot {
+                let dotSz: Float = 5.5
+                let dotColor = state.hasPendingRoutineDrafts ? pal.warnAmber : WorkSurfaceView.quietReadableInk(pal: pal)
+                ctx.addSolidRect(
+                    x: routX + routW + 5,
+                    y: tabTextY + Float(tabFontPt) * 0.44,
+                    w: dotSz,
+                    h: dotSz,
+                    radius: dotSz * 0.5,
+                    fill: dotColor,
+                    border: .zero,
+                    borderWidth: 0,
+                    opacity: alpha * 0.94,
+                    clipPx: clip
+                )
+            }
 
             // Crisp 1.5pt bottom hairline underline strictly on the active tab (zero grey pill box!)
-            let activeTabX = isNowActive ? nowX : mileX
-            let activeTabW = isNowActive ? nowW : mileW
+            let activeTabX: Float = isNowActive ? nowX : (isMilestonesActive ? mileX : routX)
+            let activeTabW: Float = isNowActive ? nowW : (isMilestonesActive ? mileW : routW)
             ctx.addSolidRect(
                 x: activeTabX,
                 y: underlineY,
@@ -211,7 +250,7 @@ public enum FlowSurfaceView {
                 id: "tasks:heading",
                 region: .slot,
                 text: "Tasks",
-                rectPt: CGRect(x: CGFloat(nowX), y: CGFloat(headerY), width: CGFloat(nowW + tabGap + mileW), height: CGFloat(headerH)),
+                rectPt: CGRect(x: CGFloat(nowX), y: CGFloat(headerY), width: CGFloat(nowW + tabGap + mileW + tabGap + routW), height: CGFloat(headerH)),
                 isHeading: true
             )
 
@@ -228,7 +267,14 @@ public enum FlowSurfaceView {
                     action: .setFlowDisplayMode(.milestones),
                     accessibilityLabel: "Tasks Milestones",
                     region: .slot,
-                    semantics: .tab(selected: !isNowActive, groupId: "tasks-mode")
+                    semantics: .tab(selected: isMilestonesActive, groupId: "tasks-mode")
+                ))
+                ctx.hitRegions.append(HitRegion(
+                    rectPt: routHitRect,
+                    action: .setFlowDisplayMode(.routines),
+                    accessibilityLabel: "Tasks Routines",
+                    region: .slot,
+                    semantics: .tab(selected: isRoutinesActive, groupId: "tasks-mode")
                 ))
             }
 
@@ -274,7 +320,7 @@ public enum FlowSurfaceView {
                 rightCursorX = closeX - 8
             }
 
-            // Quiet borderless `+` button (toggles on-demand Quick Capture drawer cleanly)
+            // Quiet borderless `+` button (toggles Routine Composer on `Routines`, or Quick Capture on `Now`/`Milestones`)
             if !isInDetail {
                 let plusBtnW: Float = isTouch ? 44 : 26
                 let plusBtnH: Float = isTouch ? 44 : 26
@@ -282,13 +328,14 @@ public enum FlowSurfaceView {
                 let plusY = headerY + (headerH - plusBtnH) * 0.5
                 let plusRect = CGRect(x: CGFloat(plusX), y: CGFloat(plusY), width: CGFloat(plusBtnW), height: CGFloat(plusBtnH))
                 let plusHovered = !isTouch && (state.hoverPointPt.map { plusRect.contains($0) } ?? false)
-                if state.workQuickCaptureOpen || plusHovered {
+                let plusActive = isRoutinesActive ? state.routineComposer.isOpen : state.workQuickCaptureOpen
+                if plusActive || plusHovered {
                     let bgSz: Float = isTouch ? 32 : 26
                     let bgX = plusX + (plusBtnW - bgSz) * 0.5
                     let bgY = plusY + (plusBtnH - bgSz) * 0.5
                     let plusFill = mixColor(
-                        SIMD4<Float>(1, 1, 1, state.workQuickCaptureOpen ? 0.095 : 0.055),
-                        SIMD4<Float>(0.07, 0.07, 0.08, state.workQuickCaptureOpen ? 0.082 : 0.048),
+                        SIMD4<Float>(1, 1, 1, plusActive ? 0.095 : 0.055),
+                        SIMD4<Float>(0.07, 0.07, 0.08, plusActive ? 0.082 : 0.048),
                         pal.light
                     )
                     ctx.addSolidRect(
@@ -303,33 +350,43 @@ public enum FlowSurfaceView {
                 let plusCY = plusY + plusBtnH * 0.5
                 let barLen: Float = isTouch ? 12.5 : 10.5
                 let barThick: Float = 1.35
-                let plusColor = (state.workQuickCaptureOpen || plusHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal)
+                let plusColor = (plusActive || plusHovered) ? pal.textPrimary : WorkSurfaceView.quietReadableInk(pal: pal)
                 ctx.addSolidRect(
                     x: plusCX - barLen * 0.5, y: plusCY - barThick * 0.5,
                     w: barLen, h: barThick, radius: barThick * 0.5,
                     fill: plusColor, border: .zero, borderWidth: 0,
-                    opacity: alpha * (state.workQuickCaptureOpen || plusHovered ? 0.96 : 0.88), clipPx: clip
+                    opacity: alpha * (plusActive || plusHovered ? 0.96 : 0.88), clipPx: clip
                 )
                 ctx.addSolidRect(
                     x: plusCX - barThick * 0.5, y: plusCY - barLen * 0.5,
                     w: barThick, h: barLen, radius: barThick * 0.5,
                     fill: plusColor, border: .zero, borderWidth: 0,
-                    opacity: alpha * (state.workQuickCaptureOpen || plusHovered ? 0.96 : 0.88), clipPx: clip
+                    opacity: alpha * (plusActive || plusHovered ? 0.96 : 0.88), clipPx: clip
                 )
                 if canHit {
-                    ctx.hitRegions.append(HitRegion(
-                        rectPt: plusRect,
-                        action: .workSurfaceAction(.toggleQuickCaptureOpen),
-                        accessibilityLabel: state.workQuickCaptureOpen ? "Close quick capture" : "New task or milestone",
-                        region: .slot,
-                        semantics: .switchToggle(isOn: state.workQuickCaptureOpen)
-                    ))
+                    if isRoutinesActive {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: plusRect,
+                            action: .routineSurfaceAction(.toggleComposerOpen),
+                            accessibilityLabel: state.routineComposer.isOpen ? "Close routine composer" : "New routine",
+                            region: .slot,
+                            semantics: .switchToggle(isOn: state.routineComposer.isOpen)
+                        ))
+                    } else {
+                        ctx.hitRegions.append(HitRegion(
+                            rectPt: plusRect,
+                            action: .workSurfaceAction(.toggleQuickCaptureOpen),
+                            accessibilityLabel: state.workQuickCaptureOpen ? "Close quick capture" : "New task or milestone",
+                            region: .slot,
+                            semantics: .switchToggle(isOn: state.workQuickCaptureOpen)
+                        ))
+                    }
                 }
                 rightCursorX = plusX - (isTouch ? 4 : 10)
             }
 
             // Quiet borderless `All repos ▾` text filter — ONLY on `Milestones` when `> 1` distinct repo has active items!
-            if !isNowActive && !isInDetail, let snap = state.effectiveFlowSnapshot {
+            if isMilestonesActive && !isInDetail, let snap = state.effectiveFlowSnapshot {
                 let distinctRepos = state.buildMilestonesProjection(in: snap).distinctRepos
                 if distinctRepos.count > 1 {
                     let activeRepoLabel: String = {
@@ -341,7 +398,7 @@ public enum FlowSurfaceView {
                     }()
                     let filterText = "\(activeRepoLabel) ▾"
                     let filterFontPt: CGFloat = isCompactPhone ? 12.6 : 12.0
-                    let tabsEndX = mileX + mileW + 14
+                    let tabsEndX = routX + routW + routDotReserve + 14
                     let maxFilterW = max(0, rightCursorX - tabsEndX)
                     if maxFilterW >= 54 {
                         let fitFilter = atlas.truncateSingleLine(
@@ -414,9 +471,52 @@ public enum FlowSurfaceView {
             ctx.hitRegions.append(HitRegion(rectPt: clipped, action: action, accessibilityLabel: label, region: .slot, semantics: resolvedSemantics))
         }
 
-        var scrollVP = ScrollViewport(contentHeight: 0, viewportHeight: bodyH, scrollOffset: Float(state.flowScrollY))
+        var scrollVP = ScrollViewport(
+            contentHeight: 0,
+            viewportHeight: bodyH,
+            scrollOffset: Float(isRoutinesActive ? state.routinesScrollY : state.flowScrollY)
+        )
         var cursorY: Float = isCompactPhone ? 2 : 6
         func drawY(_ cy: Float) -> Float { bodyTopY + cy - scrollVP.scrollOffset }
+
+        // 3rd Quiet Tab: `Routines` (independent of `/api/flow` so it renders immediately from `/api/routines`!)
+        if isRoutinesActive {
+            state.workQuickCaptureFrameY = nil
+            cursorY = RoutinesSurfaceView.render(
+                ctx: ctx,
+                state: state,
+                x: leftX,
+                bodyTopY: bodyTopY,
+                bodyH: bodyH,
+                width: contentW,
+                scrollOffset: scrollVP.scrollOffset,
+                startCursorY: cursorY,
+                alpha: alpha,
+                clipPx: bodyClip,
+                hitClipRect: bodyViewportRect,
+                canHit: canHit,
+                isCompactPhone: isCompactPhone
+            )
+            let bottomScrollPad: Float = isCompactPhone
+                ? max(108, state.safeArea.bottom + 76)
+                : 48
+            scrollVP.contentHeight = cursorY + bottomScrollPad
+            if scrollVP.maxOffset > 2 {
+                let sbAlpha = state.scrollbarAlpha(lastActivityTime: state.routinesScrollActivityTime) * alpha
+                UIPrimitives.drawOverlayScrollbar(
+                    ctx: ctx,
+                    viewportX: fx,
+                    viewportY: bodyTopY,
+                    viewportW: fw,
+                    viewportH: bodyH,
+                    maxScroll: scrollVP.maxOffset,
+                    scrollFraction: scrollVP.scrollOffset / max(1, scrollVP.maxOffset),
+                    activityAlpha: sbAlpha,
+                    clipPx: bodyClip
+                )
+            }
+            return Double(scrollVP.maxOffset)
+        }
 
         // On-demand Quick Capture drawer directly below the calm header (hidden by default; revealed via `+` or `C`!)
         if state.workQuickCaptureOpen && !isInDetail {
@@ -568,6 +668,8 @@ public enum FlowSurfaceView {
                         cursorY += laneH + 16
                     }
                 }
+            case .routines:
+                break
             }
         }
 

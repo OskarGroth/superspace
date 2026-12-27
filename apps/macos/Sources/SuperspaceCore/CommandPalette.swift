@@ -47,6 +47,8 @@ public enum PaletteAction: Equatable {
     case openDesktopPermissionsCoach
     case triggerDesktopEmergencyStop
     case openFlowWork
+    case openFlowRoutines
+    case newRoutine
     case openWorkItem(String)
     case peekWorkItemProof(String)
     case startWorkItemGoalInWorktree(String)
@@ -922,6 +924,24 @@ public final class CommandPaletteController {
                 .openFlowWork,
                 "tasks milestones now flow work ledger items inbox overview queue",
                 86
+            ),
+            (
+                "cmd:flow-routines",
+                "Tasks · Routines",
+                "View and manage scheduled background routines",
+                nil,
+                .openFlowRoutines,
+                "tasks routines schedule cron recurring background automation jobs",
+                86
+            ),
+            (
+                "cmd:new-routine",
+                "New Routine",
+                "Schedule a recurring background agent check",
+                nil,
+                .newRoutine,
+                "new routine create schedule cron recurring background automation",
+                85
             ),
             (
                 "cmd:start-goal",

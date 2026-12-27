@@ -46,6 +46,10 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             if state.companionSlots.contains(.flow) && state.activeWorkDetailId == nil && state.activeNowTriageFlowItemId == nil && state.workQuickCaptureFocused && !state.workQuickCaptureSubmitting {
                 return .workQuickCapture
             }
+            if state.isRoutinesTabActive && state.routineComposer.isOpen && !state.routineComposer.isSubmitting,
+               let rField = state.routineComposer.focusedField {
+                return rField.secondaryFieldID
+            }
             if state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil && state.appWindowFilterFocused {
                 return .appWindowFilter
             }
@@ -81,6 +85,9 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         case .goalObjective: return state.goalLauncherSheet.objectiveEditor
         case .goalCheckCommand: return state.goalLauncherSheet.checkCommandEditor
         case .workQuickCapture: return state.workQuickCaptureEditor
+        case .routinePrompt: return state.routineComposer.promptEditor
+        case .routineSchedule: return state.routineComposer.scheduleEditor
+        case .routineCheckCommand: return state.routineComposer.checkCommandEditor
         }
     }
 
@@ -203,6 +210,27 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             body(&state.workQuickCaptureEditor)
             if state.workQuickCaptureEditor.text != prev {
                 state.invalidateQuickCaptureOperation()
+            }
+        case .routinePrompt:
+            guard !state.routineComposer.isSubmitting else { return }
+            let prev = state.routineComposer.promptEditor.text
+            body(&state.routineComposer.promptEditor)
+            if state.routineComposer.promptEditor.text != prev {
+                controller.noteRoutineComposerTextEdited()
+            }
+        case .routineSchedule:
+            guard !state.routineComposer.isSubmitting else { return }
+            let prev = state.routineComposer.scheduleEditor.text
+            body(&state.routineComposer.scheduleEditor)
+            if state.routineComposer.scheduleEditor.text != prev {
+                controller.noteRoutineComposerTextEdited()
+            }
+        case .routineCheckCommand:
+            guard !state.routineComposer.isSubmitting else { return }
+            let prev = state.routineComposer.checkCommandEditor.text
+            body(&state.routineComposer.checkCommandEditor)
+            if state.routineComposer.checkCommandEditor.text != prev {
+                state.routineComposer.errorMessage = nil
             }
         }
         resetCaretBlinkTimer()
@@ -409,8 +437,8 @@ extension MetalWorkspaceView: NSMenuItemValidation {
         if activeScope != .main || hasBlockingModalOpen || state.showOrbQuickMenu {
             return .none
         }
-        // Defense-in-depth: never route IME/typing into the active chat composer while Quick Capture owns focus or is mid-submission!
-        if state.blocksComposerForWorkQuickCapture {
+        // Defense-in-depth: never route IME/typing into the active chat composer while Quick Capture or Routine Composer owns focus!
+        if state.blocksComposerForWorkQuickCapture || state.blocksComposerForRoutines {
             return .none
         }
         return .composer
@@ -654,8 +682,8 @@ extension MetalWorkspaceView: NSMenuItemValidation {
             return
         }
         // PRIVACY INVARIANT (P1): Never let Cmd+V paste leak into the active chat composer
-        // while Tasks Quick Capture owns focus or is mid-submission (swallow safely while submitting!).
-        if state.blocksComposerForWorkQuickCapture {
+        // while Tasks Quick Capture or Routine Composer owns focus or is mid-submission!
+        if state.blocksComposerForWorkQuickCapture || state.blocksComposerForRoutines {
             return
         }
         // SECURITY INVARIANT (P0): NEVER fall through to Composer paste when a blocking modal, popover,

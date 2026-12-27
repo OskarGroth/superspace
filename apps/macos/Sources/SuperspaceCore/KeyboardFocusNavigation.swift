@@ -153,7 +153,8 @@ public enum KeyboardFocusNavigator {
              .modalSheetAction(.focusPairCode),
              .modalSheetAction(.focusGoalObjective),
              .modalSheetAction(.focusGoalCheckCommand),
-             .workSurfaceAction(.focusQuickCapture):
+             .workSurfaceAction(.focusQuickCapture),
+             .routineSurfaceAction(.focusComposerField):
             return true
         default:
             return false
@@ -567,6 +568,31 @@ public enum KeyboardFocusNavigator {
             return "pair-open-qr-scanner"
         case .workSurfaceAction(let wAct):
             return "work:\(workActionKey(wAct))"
+        case .routineSurfaceAction(let rAct):
+            return "routine:\(routineActionKey(rAct))"
+        }
+    }
+
+    private static func routineActionKey(_ act: RoutineSurfaceHitAction) -> String {
+        switch act {
+        case .toggleComposerOpen: return "composer-toggle"
+        case .closeComposer: return "composer-close"
+        case .focusComposerField(let f): return "composer-field:\(f.rawValue)"
+        case .applySchedulePreset(let p): return "preset:\(p)"
+        case .cycleComposerRepo: return "composer-repo"
+        case .selectComposerBackend(let b): return "composer-backend:\(b)"
+        case .cycleComposerProfile: return "composer-profile"
+        case .setComposerSessionMode(let m): return "composer-mode:\(m)"
+        case .toggleComposerSkipWhenQuotaTight: return "composer-quota-skip"
+        case .submitComposer: return "composer-submit"
+        case .toggleExpandRoutine(let rid): return "expand:\(rid)"
+        case .toggleRoutineEnabled(let rid, let en, _): return "toggle:\(rid):\(en ? "on" : "off")"
+        case .runRoutineNow(let rid): return "run:\(rid)"
+        case .editRoutine(let rid): return "edit:\(rid)"
+        case .archiveRoutine(let rid, _): return "archive:\(rid)"
+        case .dismissRoutineDraft(let rid, _): return "dismiss-draft:\(rid)"
+        case .openRoutineRunSession(let sid): return "open-session:\(sid)"
+        case .dismissRoutineError(let rid): return "dismiss-err:\(rid ?? "global")"
         }
     }
 
@@ -823,7 +849,7 @@ public enum KeyboardFocusNavigator {
         case .documentReview:
             return id == .documentReviewNote
         case .main:
-            return id == .findInThread || id == .appWindowFilter || id == .documentReviewNote || id == .workQuickCapture
+            return id == .findInThread || id == .appWindowFilter || id == .documentReviewNote || id == .workQuickCapture || id == .routinePrompt || id == .routineSchedule || id == .routineCheckCommand
         }
     }
 
@@ -890,7 +916,8 @@ public enum KeyboardFocusNavigator {
                  .goalObjective, .goalCheckCommand,
                  .commandPaletteQuery, .commandPaletteSubAction:
                 return .modal
-            case .settingsSearch, .settingsNewProfileName, .appWindowFilter, .documentReviewNote, .workQuickCapture:
+            case .settingsSearch, .settingsNewProfileName, .appWindowFilter, .documentReviewNote, .workQuickCapture,
+                 .routinePrompt, .routineSchedule, .routineCheckCommand:
                 return .slot
             case .findInThread:
                 return .chatHeader
@@ -1080,9 +1107,18 @@ public enum KeyboardFocusNavigator {
             }
             ordered.append(contentsOf: capsuleControls.sorted { $0.rectPt.minX < $1.rectPt.minX })
 
-            // 6. Active slot secondary text fields (Work Quick Capture, AppWindow filter, Document Review note) + slot controls
+            // 6. Active slot secondary text fields (Work Quick Capture, Routine Composer, AppWindow filter, Document Review note) + slot controls
             if let workCap = fieldItem(.workQuickCapture, radius: 10) {
                 ordered.append(workCap)
+            }
+            if let rPrompt = fieldItem(.routinePrompt, radius: 10) {
+                ordered.append(rPrompt)
+            }
+            if let rSched = fieldItem(.routineSchedule, radius: 10) {
+                ordered.append(rSched)
+            }
+            if let rCheck = fieldItem(.routineCheckCommand, radius: 10) {
+                ordered.append(rCheck)
             }
             if let appFilter = fieldItem(.appWindowFilter, radius: 10) {
                 ordered.append(appFilter)
@@ -1144,6 +1180,10 @@ public enum KeyboardFocusNavigator {
         }
         if state.workQuickCaptureOpen && state.workQuickCaptureFocused && state.companionSlots.contains(.flow) && state.activeWorkDetailId == nil && state.activeNowTriageFlowItemId == nil {
             return .secondaryTextField(.workQuickCapture)
+        }
+        if state.isRoutinesTabActive && state.routineComposer.isOpen,
+           let rField = state.routineComposer.focusedField {
+            return .secondaryTextField(rField.secondaryFieldID)
         }
         if state.appWindowFilterFocused && state.companionSlots.contains(.appWindow) && state.selectedAppWindowID == nil {
             return .secondaryTextField(.appWindowFilter)

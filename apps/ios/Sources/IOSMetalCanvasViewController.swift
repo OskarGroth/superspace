@@ -518,6 +518,13 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             state.activeNowTriageFlowItemId = nil
             state.snapSpaceSlotTransitions()
             controller.refreshFlowAndWorkSnapshot()
+        case "routines":
+            state.setPrimarySlot(.flow)
+            state.flowDisplayMode = .routines
+            state.activeWorkDetailId = nil
+            state.activeNowTriageFlowItemId = nil
+            state.snapSpaceSlotTransitions()
+            Task { _ = await client.fetchRoutines() }
         case "work-detail", "workdetail":
             state.setPrimarySlot(.flow)
             state.flowDisplayMode = .work
@@ -857,7 +864,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
             if hit.action == .sendPrompt {
                 textInputBridge.commitMarkedTextIfNeeded()
-            } else if hit.action == .workSurfaceAction(.submitQuickCapture) || hit.action == .settingsSurfaceAction(.submitSettingsNewProfile) {
+            } else if hit.action == .workSurfaceAction(.submitQuickCapture) || hit.action == .settingsSurfaceAction(.submitSettingsNewProfile) || hit.action == .routineSurfaceAction(.submitComposer) {
                 textInputBridge.commitMarkedTextIfNeeded()
             } else if case .modalSheetAction(let modalAction) = hit.action {
                 switch modalAction {
@@ -911,6 +918,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             return true
         case .workSurfaceAction(let wAct):
             return wAct.isQuickCaptureAction
+        case .routineSurfaceAction(let rAct):
+            return rAct.isComposerAction
         case .modalSheetAction(let m):
             switch m {
             case .focusNewSessionPrompt, .focusNewSessionFolderSearch, .focusPairHostURL, .focusPairCode,
@@ -1104,10 +1113,17 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             let next = max(0, min(state.reviewForwardMaxScrollY, state.reviewForwardScrollY + Float(deltaY)))
             state.reviewForwardScrollY = next
         case .flow:
-            let next = max(0, min(state.flowMaxScrollY, state.flowScrollY + deltaY))
-            state.flowScrollY = next
-            state.flowScrollSpring.snap(to: next)
-            state.flowScrollActivityTime = state.elapsedTime
+            if state.flowDisplayMode == .routines {
+                let next = max(0, min(state.routinesMaxScrollY, state.routinesScrollY + deltaY))
+                state.routinesScrollY = next
+                state.routinesScrollSpring.snap(to: next)
+                state.routinesScrollActivityTime = state.elapsedTime
+            } else {
+                let next = max(0, min(state.flowMaxScrollY, state.flowScrollY + deltaY))
+                state.flowScrollY = next
+                state.flowScrollSpring.snap(to: next)
+                state.flowScrollActivityTime = state.elapsedTime
+            }
         case .diffs:
             let next = max(0, min(state.diffMaxScrollY, state.diffScrollY + deltaY))
             state.diffScrollY = next
@@ -1177,6 +1193,30 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             } else {
                 textInputBridge.syncFromCoreToTextView()
             }
+        case .routineSurfaceAction(.toggleComposerOpen), .routineSurfaceAction(.editRoutine):
+            if state.routineComposer.isOpen && !state.routineComposer.isSubmitting {
+                textInputBridge.focus(target: .secondary(.routinePrompt))
+            } else {
+                textInputBridge.blur()
+            }
+        case .routineSurfaceAction(.closeComposer):
+            textInputBridge.blur()
+        case .routineSurfaceAction(.focusComposerField(let field)):
+            if !state.routineComposer.isSubmitting {
+                textInputBridge.focus(target: .secondary(field.secondaryFieldID))
+            }
+        case .routineSurfaceAction(.applySchedulePreset):
+            if case .secondary(.routineSchedule) = textInputBridge.activeTarget {
+                textInputBridge.syncFromCoreToTextView()
+            }
+        case .routineSurfaceAction(.submitComposer):
+            if state.routineComposer.isSubmitting || !state.routineComposer.isOpen {
+                textInputBridge.blur()
+            }
+        case .executePaletteItem(.newRoutine):
+            if state.routineComposer.isOpen && !state.routineComposer.isSubmitting {
+                textInputBridge.focus(target: .secondary(.routinePrompt))
+            }
         default:
             break
         }
@@ -1221,6 +1261,30 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             if !state.workQuickCaptureExceedsUTF16Limit {
                 textInputBridge.blur()
             }
+        case .routinePrompt:
+            textInputBridge.commitMarkedTextIfNeeded()
+            if state.routineComposer.canSubmit {
+                controller.handle(action: .routineSurfaceAction(.submitComposer))
+                textInputBridge.blur()
+            } else {
+                controller.focusSecondaryTextField(.routineSchedule, fromKeyboard: false)
+                textInputBridge.focus(target: .secondary(.routineSchedule))
+            }
+        case .routineSchedule:
+            textInputBridge.commitMarkedTextIfNeeded()
+            if state.routineComposer.canSubmit {
+                controller.handle(action: .routineSurfaceAction(.submitComposer))
+                textInputBridge.blur()
+            } else {
+                controller.focusSecondaryTextField(.routinePrompt, fromKeyboard: false)
+                textInputBridge.focus(target: .secondary(.routinePrompt))
+            }
+        case .routineCheckCommand:
+            textInputBridge.commitMarkedTextIfNeeded()
+            if state.routineComposer.canSubmit {
+                controller.handle(action: .routineSurfaceAction(.submitComposer))
+            }
+            textInputBridge.blur()
         }
         requestRender()
     }
