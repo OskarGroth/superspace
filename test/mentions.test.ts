@@ -11,19 +11,25 @@ import {
   buildMentionPrompt,
   dispatchMentionsHttp,
   extractReplyToExcerpt,
+  isSensitiveMentionFile,
   MentionCoordinator,
+  redactDiffLines,
   resolveMentionModel,
   type MentionSourceContext,
 } from '../server/mentions.ts';
+import { mergeMentionMonotonic } from '../web/src/state/mentions.ts';
 
 interface FakeSession {
   meta: DrivenMeta;
   live: LiveState;
   lastTurn: { at?: number; reply?: string; oskarAt?: number };
   sent: Array<{ text: string; clientId?: string; opts?: SendOptions }>;
+  lostCids: Set<string>;
   interrupted: number;
+  isTurnInterruptedFlag: boolean;
   stopped: number;
   sendFailWith?: Error;
+  onBeforeSend?: () => Promise<void> | void;
 }
 
 function createFakeDriver() {
@@ -74,34 +80,56 @@ function createFakeDriver() {
       },
       lastTurn: {},
       sent: [],
+      lostCids: new Set(),
       interrupted: 0,
+      isTurnInterruptedFlag: false,
       stopped: 0,
     };
     sessions.set(id, sess);
     return sess;
   };
 
+  let startHook: ((req: StartRequest) => Promise<void> | void) | undefined;
+  let failStartForBackend: Map<BackendId, Error> = new Map();
+
   const driver = {
     has: (id: string) => sessions.has(id),
     meta: (id: string) => sessions.get(id)?.meta,
     live: (id: string) => sessions.get(id)?.live,
     lastTurn: (id: string) => sessions.get(id)?.lastTurn ?? {},
+    isTurnInterrupted: (id: string) => Boolean(sessions.get(id)?.isTurnInterruptedFlag),
+    startedBy: (clientId: string) => {
+      for (const s of sessions.values()) {
+        if (s.meta.clientId === clientId) return s.meta;
+      }
+      return undefined;
+    },
     delivery: (id: string, clientId: string) => {
       const s = sessions.get(id);
       if (!s) return 'unknown' as const;
+      if (s.lostCids.has(clientId)) return 'lost' as const;
       return s.sent.some((m) => m.clientId === clientId) ? ('read' as const) : ('unknown' as const);
     },
     start: vi.fn(async (req: StartRequest) => {
       startedCalls.push(req);
+      if (startHook) await startHook(req);
+      const b = req.backend ?? 'claude';
+      const forcedErr = failStartForBackend.get(b);
+      if (forcedErr) {
+        failStartForBackend.delete(b);
+        throw forcedErr;
+      }
+      req.assertBeforeWrite?.();
       const id = `child-${++seq}`;
       const s = addSession(id, {
         cwd: req.cwd,
-        backend: req.backend ?? 'claude',
+        backend: b,
         reviewOf: req.reviewOf,
         profile: req.profile,
         model: req.settings?.model,
         phase: 'working',
       });
+      s.meta.clientId = req.clientId;
       if (req.prompt) {
         s.sent.push({ text: req.prompt, clientId: req.clientId });
       }
@@ -110,11 +138,17 @@ function createFakeDriver() {
     send: vi.fn(async (id: string, text: string, _by?: string, clientId?: string, _attachments?: unknown[], opts?: SendOptions) => {
       const s = sessions.get(id);
       if (!s) throw new DriveError(404, 'Session not found');
+      if (s.onBeforeSend) {
+        const hook = s.onBeforeSend;
+        s.onBeforeSend = undefined;
+        await hook();
+      }
       if (s.sendFailWith) {
         const err = s.sendFailWith;
         s.sendFailWith = undefined;
         throw err;
       }
+      opts?.assertBeforeWrite?.();
       if (opts?.idleOnly && (s.live.phase === 'working' || s.live.phase === 'starting' || s.live.pending.length > 0)) {
         throw new DriveError(409, 'Session is currently working');
       }
@@ -138,7 +172,16 @@ function createFakeDriver() {
     }),
   } as unknown as Driver;
 
-  return { driver, sessions, startedCalls, addSession };
+  return {
+    driver,
+    sessions,
+    startedCalls,
+    addSession,
+    setStartHook: (fn: typeof startHook) => {
+      startHook = fn;
+    },
+    failStartForBackend,
+  };
 }
 
 const tempDirs: string[] = [];
@@ -637,7 +680,7 @@ describe('MentionCoordinator: read-only isolation, sticky reuse, streaming, forw
     expect(parent.sent).toHaveLength(1);
     expect(parent.sent[0]!.text).toMatch(/<<<SUPERSPACE_MENTION_REPLY_[a-f0-9]{12}>>>/);
     expect(parent.sent[0]!.text).toContain('Use constant-time comparison.');
-    expect(parent.sent[0]!.clientId).toBe(`mention-fwd:${m1!.id}`);
+    expect(parent.sent[0]!.clientId).toBe(`mention-fwd:parent-1:${m1!.id}`);
 
     // Idempotent second forward does not double-send.
     const fwdReplay = await coordinator.forwardMention('parent-1', m1!.id, { allowResume: true });
@@ -795,5 +838,489 @@ describe('MentionCoordinator: read-only isolation, sticky reuse, streaming, forw
     expect(flow.unlinkedActiveSessions?.some((s) => s.sessionId === childId)).toBe(false);
     expect(flow.decisions.some((i) => i.sessionId === childId)).toBe(false);
     expect(flow.outcomes.some((i) => i.sessionId === childId)).toBe(false);
+  });
+});
+
+describe('Blind Audit Hardening Regressions (P1 #1-#9 & P2 #11-#20)', () => {
+  it('P1 #1 & #2: failed second turn never returns turn 1 reply, and Codex/Gemini errors without lastTurnAt fail cleanly', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_100_000_000;
+
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    // Turn 1 succeeds.
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    clock += 1_000;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: clock, reply: 'Turn 1 original answer' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, {
+      phase: 'idle',
+      lastTurnAt: clock,
+      reply: 'Turn 1 original answer',
+    });
+    expect(coordinator.listMentions('parent-1')[0]!.status).toBe('completed');
+
+    // P1 #1: Turn 2 fails with live.error while lastTurnAt advances and reply STILL holds turn 1's answer!
+    clock += 1_000;
+    const { mentions: [m2] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 2 fails' });
+    clock += 500;
+    child.live.phase = 'idle';
+    child.live.error = 'Rate limit exceeded';
+    child.lastTurn = { at: clock, reply: 'Turn 1 original answer' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, {
+      phase: 'idle',
+      error: 'Rate limit exceeded',
+      lastTurnAt: clock,
+      reply: 'Turn 1 original answer',
+    });
+
+    const afterM2 = coordinator.listMentions('parent-1').find((x) => x.id === m2!.id)!;
+    expect(afterM2.status).toBe('failed');
+    expect(afterM2.error).toBe('Rate limit exceeded');
+    expect(afterM2.replyText).toBeUndefined(); // MUST NOT inherit turn 1's answer!
+
+    // P1 #2: Turn 3 fails like Codex/ACP (`error` set, phase `idle`, `lastTurnAt` does NOT advance!).
+    // Clear stale error before turn 3 starts (simulating new dispatch).
+    clock += 1_000;
+    const { mentions: [m3] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 3 codex error' });
+    // Even if `live.error` was stale pre-dispatch, a NEW error string fails immediately without advancing `lastTurnAt`!
+    child.live.phase = 'idle';
+    child.live.error = 'Codex turn failed: sandbox denied';
+    coordinator.onChildSessionUpdate(m1!.childSessionId);
+
+    const afterM3 = coordinator.listMentions('parent-1').find((x) => x.id === m3!.id)!;
+    expect(afterM3.status).toBe('failed');
+    expect(afterM3.error).toBe('Codex turn failed: sandbox denied');
+
+    // Sticky sidekick is unblocked — Turn 4 can now run cleanly (no permanent 409 lock!).
+    child.live.error = undefined;
+    clock += 1_000;
+    const { mentions: [m4] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 4 recovers' });
+    expect(m4!.status).toBe('running');
+    expect(m4!.childSessionId).toBe(m1!.childSessionId);
+  });
+
+  it('P1 #3: interrupted or incomplete streaming output NEVER becomes completed (live or on startup reconcile)', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex partial stream exit' });
+    const child1 = fake.sessions.get(m1!.childSessionId)!;
+    child1.live.partial = { text: 'Half-written answer before crash…', thinking: false };
+    coordinator.onChildSessionUpdate(m1!.childSessionId);
+    expect(coordinator.listMentions('parent-1')[0]!.replyText).toBe('Half-written answer before crash…');
+
+    // Child exits cleanly or abnormally WITHOUT completing a definitive turn (`lastTurn.at === undefined`).
+    child1.live.phase = 'exited';
+    child1.live.partial = undefined;
+    coordinator.onChildSessionUpdate(m1!.childSessionId);
+
+    const settled1 = coordinator.listMentions('parent-1')[0]!;
+    expect(settled1.status).toBe('failed');
+    expect(settled1.replyText).toBe('Half-written answer before crash…'); // preserved for display
+    // Must NOT be forwardable!
+    await expect(coordinator.forwardMention('parent-1', m1!.id)).rejects.toMatchObject({ status: 409 });
+
+    // Same invariant on startup `reconcileStaleRunning()`!
+    const { mentions: [m2] } = await coordinator.createMentions('parent-1', { text: '@Opus partial restart' });
+    const child2 = fake.sessions.get(m2!.childSessionId)!;
+    child2.live.partial = { text: 'Partial before host restart', thinking: false };
+    coordinator.onChildSessionUpdate(m2!.childSessionId);
+    child2.live.phase = 'exited';
+    child2.live.partial = undefined;
+
+    expect(coordinator.reconcileStaleRunning()).toBe(1);
+    const settled2 = coordinator.listMentions('parent-1').find((x) => x.id === m2!.id)!;
+    expect(settled2.status).toBe('failed');
+    expect(settled2.replyText).toBe('Partial before host restart');
+  });
+
+  it('P1 #4: synchronous turn-ended isolates unrelated child turns, and dismiss never interrupts unrelated turns', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_200_000_000;
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex quick check' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    child.live.turnStartedAt = clock;
+    coordinator.onChildTurnStarted(m1!.childSessionId, { turnStartedAt: clock });
+
+    // Authoritative turn-ended settles m1 immediately, BEFORE user starts an unrelated direct turn on child.
+    clock += 500;
+    coordinator.onChildTurnEnded(m1!.childSessionId, {
+      phase: 'idle',
+      lastTurnAt: clock,
+      reply: 'Mention answer only',
+    });
+
+    // User immediately starts a direct follow-up in the child thread within the 80ms coalescing window.
+    clock += 20;
+    child.live.phase = 'working';
+    child.live.turnStartedAt = clock;
+    child.lastTurn = { at: clock + 100, reply: 'Direct user follow-up answer' };
+    coordinator.onChildSessionUpdate(m1!.childSessionId);
+
+    // m1 keeps ONLY its own answer!
+    expect(coordinator.listMentions('parent-1')[0]!.replyText).toBe('Mention answer only');
+
+    // Also verify dismiss of a running mention does NOT interrupt if child's active turnStartedAt belongs to another turn.
+    child.live.phase = 'idle';
+    clock += 1_000;
+    const { mentions: [m2] } = await coordinator.createMentions('parent-1', { text: '@Codex turn with mismatch' });
+    const t2Start = clock + 10;
+    child.live.turnStartedAt = t2Start;
+    coordinator.onChildTurnStarted(m1!.childSessionId, { turnStartedAt: t2Start });
+    // Simulate a different active turnStartedAt on child.
+    child.live.turnStartedAt = t2Start + 999;
+    await coordinator.dismissMention('parent-1', m2!.id, 'human');
+    expect(child.interrupted).toBe(0);
+  });
+
+  it('P1 #5: uncertain delivery (beforeWrite: false) NEVER spawns a duplicate fresh child; proven pre-write falls back cleanly', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    let clock = 1_700_300_000_000;
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex turn 1' });
+    const child1 = fake.sessions.get(m1!.childSessionId)!;
+    clock += 500;
+    child1.live.phase = 'idle';
+    child1.lastTurn = { at: clock, reply: 'Done 1' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Done 1' });
+
+    // Simulate uncertain delivery failure (`beforeWrite: false`): MUST NOT spawn a second child!
+    child1.sendFailWith = new DriveError(502, 'Socket closed after write', { beforeWrite: false });
+    await expect(
+      coordinator.createMentions('parent-1', { text: '@Codex uncertain turn 2' }),
+    ).rejects.toMatchObject({ status: 502 });
+    expect(fake.startedCalls).toHaveLength(1); // Zero duplicate child spawned!
+
+    // Simulate actionable non-busy 409 from driver: MUST preserve original driver error message!
+    child1.sendFailWith = new DriveError(409, 'Checkout lock held by git revert', { beforeWrite: true });
+    await expect(
+      coordinator.createMentions('parent-1', { text: '@Codex non-busy 409' }),
+    ).rejects.toMatchObject({ status: 409, message: 'Checkout lock held by git revert' });
+    expect(fake.startedCalls).toHaveLength(1);
+
+    // Simulate proven pre-write failure (e.g. broken runner 500 with beforeWrite: true): cleanly spawns fresh child!
+    child1.sendFailWith = new DriveError(500, 'Runner failed before write', { beforeWrite: true });
+    const recovered = await coordinator.createMentions('parent-1', { text: '@Codex fresh fallback' });
+    expect(recovered.mentions[0]!.childSessionId).not.toBe(m1!.childSessionId);
+    expect(fake.startedCalls).toHaveLength(2);
+  });
+
+  it('P1 #6 & P2 #13: partial multi-target failure recovers cleanly on retry with same clientId and enforces strict canonical sig', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+    });
+    openCoords.push(coordinator);
+
+    // Force Gemini to fail on attempt 1 while Codex succeeds.
+    fake.failStartForBackend.set('antigravity', new DriveError(412, 'Antigravity auth expired'));
+    await expect(
+      coordinator.createMentions('parent-1', {
+        text: '@Codex @Gemini compare these',
+        clientId: 'dual-cid-1',
+      }),
+    ).rejects.toMatchObject({ status: 412 });
+
+    // Codex was created once; Gemini was not.
+    expect(coordinator.listMentions('parent-1')).toHaveLength(1);
+    expect(coordinator.listMentions('parent-1')[0]!.handle).toBe('@Codex');
+
+    // Conflicting retry with same clientId (`fresh: true`) MUST return 409!
+    await expect(
+      coordinator.createMentions('parent-1', {
+        text: '@Codex @Gemini compare these',
+        clientId: 'dual-cid-1',
+        fresh: true,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    // Retry with exact same clientId launches ONLY Gemini and does NOT duplicate Codex!
+    const retry = await coordinator.createMentions('parent-1', {
+      text: '@Codex @Gemini compare these',
+      clientId: 'dual-cid-1',
+    });
+    expect(retry.replayed).toBe(false);
+    expect(retry.mentions.map((m) => m.handle)).toEqual(['@Codex', '@Gemini']);
+    expect(fake.startedCalls.filter((c) => c.backend === 'codex')).toHaveLength(1);
+
+    // Third retry replays both idempotently (replayed: true).
+    const replay = await coordinator.createMentions('parent-1', {
+      text: '@Codex @Gemini compare these',
+      clientId: 'dual-cid-1',
+    });
+    expect(replay.replayed).toBe(true);
+    expect(replay.mentions).toHaveLength(2);
+
+    // Invalid/overlong clientId is rejected with 400 (never silently truncated).
+    await expect(
+      coordinator.createMentions('parent-1', {
+        text: '@Codex bad cid',
+        clientId: 'x'.repeat(200),
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('P1 #7: concurrent first mentions reserve sticky key (no duplicate children) and post-resolution dedupes @Codex @Astra', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      // Default-only Codex catalog so @Astra falls back to default Codex model!
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+    });
+    openCoords.push(coordinator);
+
+    // Post-resolution dedupe: `@Codex @Astra` when Astra resolves to default Codex launches only ONE target.
+    const deduped = await coordinator.createMentions('parent-1', { text: '@Codex @Astra check' });
+    expect(deduped.mentions).toHaveLength(1);
+    expect(fake.startedCalls).toHaveLength(1);
+
+    // Concurrent first mentions on a brand-new backend (`@Gemini`): second gets 409, never spawns 2 children!
+    let releaseStart!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseStart = r;
+    });
+    fake.setStartHook(async (req) => {
+      if (req.backend === 'antigravity') await gate;
+    });
+
+    const p1 = coordinator.createMentions('parent-1', { text: '@Gemini race 1' });
+    // Yield once so p1 reaches driver.start() with its sticky reservation held.
+    await Promise.resolve();
+    await Promise.resolve();
+    const p2 = coordinator.createMentions('parent-1', { text: '@Gemini race 2' });
+    await expect(p2).rejects.toMatchObject({ status: 409 });
+    releaseStart();
+    await p1;
+    expect(fake.startedCalls.filter((c) => c.backend === 'antigravity')).toHaveLength(1);
+  });
+
+  it('P1 #8: screens .envrc/.npmrc/.pypirc/.netrc/credentials* and redacts inline secrets in diff additions, deletions, and context lines', () => {
+    expect(isSensitiveMentionFile({ path: '.envrc' })).toBe(true);
+    expect(isSensitiveMentionFile({ path: '.npmrc' })).toBe(true);
+    expect(isSensitiveMentionFile({ path: '.pypirc' })).toBe(true);
+    expect(isSensitiveMentionFile({ path: '.netrc' })).toBe(true);
+    expect(isSensitiveMentionFile({ path: 'config/gcp-credentials.json' })).toBe(true);
+    expect(isSensitiveMentionFile({ path: 'safe.txt', oldPath: '.npmrc' })).toBe(true);
+
+    const redacted = redactDiffLines(
+      [
+        ' const header = "Authorization: Bearer super_secret_token_1234567890";',
+        '-const API_KEY = "old-secret-value-999";',
+        '+const PASSWORD = "new-password-abc";',
+        '+-----BEGIN RSA PRIVATE KEY-----',
+        '+MIIEowIBAAKCAQEAtmpkeybodyline1',
+        '+MIIEowIBAAKCAQEAtmpkeybodyline2',
+        '+-----END RSA PRIVATE KEY-----',
+        '+const safe = 42;',
+      ],
+      'BOUNDARY',
+    );
+    const joined = redacted.join('\n');
+    expect(joined).not.toContain('super_secret_token_1234567890');
+    expect(joined).not.toContain('old-secret-value-999');
+    expect(joined).not.toContain('new-password-abc');
+    expect(joined).not.toContain('MIIEowIBAAKCAQEAtmpkeybodyline1');
+    expect(joined).toContain('[redacted private key]');
+    expect(joined).toContain('+const safe = 42;');
+  });
+
+  it('P1 #9 & P2 #15: forwardMention aborts on concurrent dismiss/archive via assertBeforeWrite and retries lost delivery', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    const parent = fake.addSession('parent-1', { backend: 'claude', phase: 'idle' });
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries: [], isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }],
+    });
+    openCoords.push(coordinator);
+
+    const { mentions: [m1] } = await coordinator.createMentions('parent-1', { text: '@Codex check' });
+    const child = fake.sessions.get(m1!.childSessionId)!;
+    child.live.phase = 'idle';
+    child.lastTurn = { at: Date.now() + 10, reply: 'Verified safe.' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: Date.now() + 10, reply: 'Verified safe.' });
+
+    // P1 #9: Concurrent dismiss fires right before socket write -> assertBeforeWrite blocks delivery!
+    parent.onBeforeSend = async () => {
+      await coordinator.dismissMention('parent-1', m1!.id, 'human');
+    };
+    await expect(coordinator.forwardMention('parent-1', m1!.id)).rejects.toMatchObject({ status: 409 });
+    expect(parent.sent).toHaveLength(0);
+
+    // P2 #15: Lost delivery retries with bumped server-owned delivery ID, and conflicting clientId gets 409!
+    const { mentions: [m2] } = await coordinator.createMentions('parent-1', { text: '@Codex check 2' });
+    child.live.phase = 'idle';
+    child.lastTurn = { at: Date.now() + 50, reply: 'Second verified reply.' };
+    coordinator.onChildTurnEnded(m1!.childSessionId, { phase: 'idle', lastTurnAt: Date.now() + 50, reply: 'Second verified reply.' });
+
+    const fwd1 = await coordinator.forwardMention('parent-1', m2!.id, { clientId: 'fwd-cid-a' });
+    expect(fwd1.delivered).toBe(true);
+    const firstDeliveryId = parent.sent[0]!.clientId!;
+    expect(firstDeliveryId).toBe(`mention-fwd:parent-1:${m2!.id}`);
+
+    // Conflicting clientId rejected with 409.
+    await expect(
+      coordinator.forwardMention('parent-1', m2!.id, { clientId: 'fwd-cid-other' }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    // Simulate lost delivery: retrying with same clientId bumps delivery attempt and re-delivers!
+    parent.lostCids.add(firstDeliveryId);
+    parent.live.phase = 'idle';
+    const fwdRetry = await coordinator.forwardMention('parent-1', m2!.id, { clientId: 'fwd-cid-a' });
+    expect(fwdRetry.delivered).toBe(true);
+    expect(parent.sent).toHaveLength(2);
+    expect(parent.sent[1]!.clientId).toBe(`mention-fwd:parent-1:${m2!.id}:a1`);
+  });
+
+  it('P2 #11, #12, #16, #19, #20: unconsumed watermark on failed turn, live cwd/model drift revalidation, profile isolation, monotonic web merge, and parent delete cleanup', async () => {
+    const db = createTestDb();
+    const fake = createFakeDriver();
+    const parent = fake.addSession('parent-1', {
+      backend: 'claude',
+      profile: 'work',
+      cwd: '/tmp/repo-main',
+      phase: 'idle',
+    });
+
+    let clock = 1_700_400_000_000;
+    const entries: Entry[] = [
+      // Equal timestamps to verify entry-id cursor handles equal timestamps cleanly!
+      { id: 'e1', kind: 'user', text: 'Turn 1 prompt', images: 0, ts: '2026-01-01T12:00:00.000Z' },
+      { id: 'e2', kind: 'assistant', text: 'Turn 1 reply', ts: '2026-01-01T12:00:00.000Z' },
+    ];
+
+    const coordinator = new MentionCoordinator({
+      driver: fake.driver,
+      db,
+      loadSource: async () => ({ title: 'P', entries, isArchived: () => false }),
+      modelsForBackend: () => [{ value: 'default', label: 'Default' }, { value: 'opus', label: 'Opus' }],
+      now: () => clock,
+    });
+    openCoords.push(coordinator);
+
+    // P2 #16: Parent's Claude profile (`work`) is NOT leaked onto cross-backend `@Codex`,
+    // while same-backend `@Opus` DOES inherit `work`.
+    const { mentions: [mCodex, mOpus] } = await coordinator.createMentions('parent-1', {
+      text: '@Codex @Opus check profile inheritance',
+      profile: 'work',
+    });
+    expect(mCodex!.profile).toBeUndefined();
+    expect(mOpus!.profile).toBe('work');
+
+    const codexChild = fake.sessions.get(mCodex!.childSessionId)!;
+    // Complete turn 1 on Codex.
+    clock += 500;
+    codexChild.live.phase = 'idle';
+    codexChild.lastTurn = { at: clock, reply: 'Codex 1' };
+    coordinator.onChildTurnEnded(mCodex!.childSessionId, { phase: 'idle', lastTurnAt: clock, reply: 'Codex 1' });
+
+    // Add Turn 2 with the EXACT SAME timestamp as Turn 1 (tests entry-id cursor!).
+    entries.push({ id: 'e3', kind: 'user', text: 'Turn 2 same-ms prompt', images: 0, ts: '2026-01-01T12:00:00.000Z' });
+
+    // P2 #11: Mention 2 FAILS -> must NOT advance consumed watermark!
+    clock += 500;
+    const { mentions: [mFail] } = await coordinator.createMentions('parent-1', { text: '@Codex will fail' });
+    expect(codexChild.sent[1]!.text).toContain('Turn 2 same-ms prompt');
+    expect(codexChild.sent[1]!.text).not.toContain('Turn 1 prompt');
+    codexChild.live.phase = 'idle';
+    codexChild.live.error = 'Transient failure';
+    coordinator.onChildTurnEnded(mCodex!.childSessionId, { phase: 'idle', error: 'Transient failure' });
+    expect(coordinator.listMentions('parent-1').find((x) => x.id === mFail!.id)?.status).toBe('failed');
+
+    // Mention 3 after failed Mention 2 MUST STILL include `Turn 2 same-ms prompt` (because failed Mention 2 never consumed it)!
+    codexChild.live.error = undefined;
+    entries.push({ id: 'e4', kind: 'assistant', text: 'Turn 2 reply', ts: '2026-01-01T12:00:00.000Z' });
+    clock += 500;
+    await coordinator.createMentions('parent-1', { text: '@Codex retry after fail' });
+    expect(codexChild.sent[2]!.text).toContain('Turn 2 same-ms prompt');
+    expect(codexChild.sent[2]!.text).toContain('Turn 2 reply');
+    codexChild.live.phase = 'idle';
+    codexChild.lastTurn = { at: clock + 100, reply: 'Codex 3' };
+    coordinator.onChildTurnEnded(mCodex!.childSessionId, { phase: 'idle', lastTurnAt: clock + 100, reply: 'Codex 3' });
+
+    // P2 #12: Parent adopts a worktree (`cwd` changes) -> MUST NOT reuse stale child in old cwd!
+    parent.meta.cwd = '/tmp/repo-worktree-2';
+    clock += 500;
+    const { mentions: [mDrifted] } = await coordinator.createMentions('parent-1', { text: '@Codex in new worktree' });
+    expect(mDrifted!.childSessionId).not.toBe(mCodex!.childSessionId);
+    expect(mDrifted!.reusedSession).toBeUndefined();
+
+    // P2 #19: Monotonic web merge never regresses completed card back to running on delayed POST response.
+    const completedCard = {
+      ...mCodex!,
+      status: 'completed' as const,
+      replyText: 'Final',
+      forwardedAt: 12345,
+      updatedAt: 200,
+    };
+    const delayedRunning = {
+      ...mCodex!,
+      status: 'running' as const,
+      replyText: undefined,
+      forwardedAt: undefined,
+      updatedAt: 100,
+    };
+    const merged = mergeMentionMonotonic(completedCard, delayedRunning);
+    expect(merged.status).toBe('completed');
+    expect(merged.replyText).toBe('Final');
+    expect(merged.forwardedAt).toBe(12345);
+
+    // P2 #20: Deleting parent cleans up DB rows and rejects subsequent mutations with 404.
+    coordinator.deleteForSession('parent-1');
+    expect(coordinator.listMentions('parent-1', { includeDismissed: true })).toEqual([]);
+    fake.sessions.delete('parent-1');
+    await expect(coordinator.dismissMention('parent-1', mCodex!.id)).rejects.toMatchObject({ status: 404 });
+    await expect(coordinator.forwardMention('parent-1', mCodex!.id)).rejects.toMatchObject({ status: 404 });
   });
 });

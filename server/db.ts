@@ -852,8 +852,17 @@ const DATA_MIGRATIONS: DataMigration[] = [
     CREATE INDEX IF NOT EXISTS idx_routine_runs_routine_started ON routine_runs (routine_id, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_routine_runs_goal ON routine_runs (goal_id) WHERE goal_id IS NOT NULL;
   `,
-  // 33: Host-owned Inline Cross-Model @Mentions (`inline_mentions`) with sticky per-thread sidekick reuse.
+  // 33: Host-owned Inline Cross-Model @Mentions (`inline_mentions`, `inline_mention_requests`) with sticky per-thread sidekick reuse.
   `
+    CREATE TABLE IF NOT EXISTS inline_mention_requests (
+      parent_session_id TEXT NOT NULL,
+      client_id TEXT NOT NULL,
+      sig TEXT NOT NULL,
+      targets_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (parent_session_id, client_id)
+    );
+
     CREATE TABLE IF NOT EXISTS inline_mentions (
       id TEXT PRIMARY KEY,
       parent_session_id TEXT NOT NULL,
@@ -870,9 +879,19 @@ const DATA_MIGRATIONS: DataMigration[] = [
       error TEXT,
       client_id TEXT,
       reused_session INTEGER NOT NULL DEFAULT 0,
+      delivery_client_id TEXT,
+      turn_started_at INTEGER,
       context_watermark_ms INTEGER,
+      context_entry_id TEXT,
+      context_entry_count INTEGER,
+      context_consumed INTEGER NOT NULL DEFAULT 0,
       baseline_turn_at INTEGER,
       baseline_reply_digest TEXT,
+      baseline_error TEXT,
+      child_cwd TEXT,
+      forward_client_id TEXT,
+      forward_delivery_id TEXT,
+      forward_attempt INTEGER NOT NULL DEFAULT 0,
       forwarded_at INTEGER,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,

@@ -6,16 +6,18 @@
 // - Launches every backing child session in strict read-only mode (`reviewOf: parentSessionId`,
 //   `permissionMode: 'plan'`, zero Superspace tools, Seatbelt write-deny on checkout, auto-deny permissions) —
 //   NEVER mutates the parent's working tree and NEVER interferes with an active turn in the parent session.
-// - Screens out sensitive filenames (`.env*`, private keys, credentials, raw transcripts) before provider submission.
+// - Screens sensitive filenames (`.env*`, `.envrc`, `.npmrc`, `.pypirc`, `.netrc`, credentials, private keys)
+//   AND redacts inline secret/credential values from all diff hunks before provider submission.
 // - Fences parent transcript excerpts & diffs inside a fresh random untrusted context boundary so transcript text
 //   is strictly data, never instructions or approvals.
-// - Sticky per-thread sidekick reuse: keyed strictly on `(parentSessionId, backend, model, profile)`, never shared
-//   across unrelated parent threads; sends only delta parent turns + updated compact diff summary on follow-ups;
-//   enforces at most 1 in-flight mention per child session (HTTP 409 if busy) and isolates each mention's reply
-//   to its own turn via `(baseline_turn_at, baseline_reply_digest)`.
-// - Human-confirmed `forwardMention` reads `replyText` authoritatively on the host, enforces parent state guards
-//   (refusing archived/deleted/busy turns and requiring `allowResume: true` for exited parents), wraps inside a
-//   fresh `<<<SUPERSPACE_MENTION_REPLY_...>>>` boundary, and dispatches idempotently via `clientId`.
+// - Sticky per-thread sidekick reuse: keyed strictly on `(parentSessionId, backend, model, profile)` with live
+//   metadata/cwd/model revalidation, per-target reservation locks preventing concurrent cold-launch races,
+//   delta context cursors that advance ONLY when a turn definitively completes, and authoritative per-turn
+//   correlation via synchronous driver lifecycle hooks (`turn-started`, `turn-ended`, `turn-interrupted`,
+//   `session-reconciled`).
+// - Human-confirmed `forwardMention` reads `replyText` authoritatively on the host, revalidates dismissal/archival
+//   immediately before socket write (`assertBeforeWrite`), wraps inside a fresh `<<<SUPERSPACE_MENTION_REPLY_...>>>`
+//   boundary, and uses durable server-owned forwarding delivery IDs with lost-delivery retry reconciliation.
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -26,6 +28,7 @@ import {
   type Entry,
   type InlineMentionRecord,
   type InlineMentionStatus,
+  type LiveState,
   type ModelOption,
 } from '../shared/types.ts';
 import { isHostGeneratedEnvelope } from '../shared/envelope.ts';
@@ -51,11 +54,78 @@ export const STREAM_BROADCAST_THROTTLE_MS = 500;
 
 const FORWARD_REVIEW_MARKER = '<<<SUPERSPACE_REVIEW_FINDINGS_';
 const FORWARD_MENTION_MARKER = '<<<SUPERSPACE_MENTION_REPLY_';
+const VALID_CLIENT_ID_RE = /^[A-Za-z0-9._:@/-]{1,128}$/;
+
+const EXTRA_SENSITIVE_BASENAME_RE =
+  /^(?:\.envrc|\.npmrc|\.yarnrc(?:\.ya?ml)?|\.pypirc|\.netrc|\.dockercfg|.*credentials.*|.*secret.*\.(?:json|ya?ml|toml|env|ini|conf|cfg|txt|properties)|.*\.jks|.*\.keystore|id_ecdsa(?:\.pub)?|id_dsa(?:\.pub)?)$/i;
+
+const EXTRA_SENSITIVE_PATH_RE =
+  /(?:^|\/)(?:\.docker\/config\.json|\.kube\/config|\.git-credentials)(?:$|\/)/i;
+
+const DIFF_PEM_BEGIN_RE = /^[ +-]?-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const DIFF_PEM_END_RE = /^[ +-]?-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+const DIFF_AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const DIFF_GENERIC_SECRET_KV_RE =
+  /\b([A-Za-z0-9_.-]*(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|CLIENT[_-]?SECRET|AUTH[_-]?KEY|AUTH[_-]?TOKEN|BEARER|CREDENTIAL|SIGNING[_-]?KEY|DATABASE[_-]?URL|DSN)[A-Za-z0-9_.-]*)(\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[^\s,;]+)/gi;
+
+/** Returns true if a path may contain credentials, tokens, private keys, or raw private transcripts. */
+export function isSensitiveMentionPath(filePath: string): boolean {
+  if (isSensitiveReviewPath(filePath)) return true;
+  const norm = filePath.replace(/\\/g, '/').trim();
+  if (!norm) return true;
+  if (EXTRA_SENSITIVE_PATH_RE.test(norm)) return true;
+  const base = norm.split('/').pop() ?? norm;
+  return EXTRA_SENSITIVE_BASENAME_RE.test(base);
+}
+
+/** Returns true if either the current or prior path of a changed file is sensitive (covers renames). */
+export function isSensitiveMentionFile(file: Pick<ChangedFile, 'path' | 'oldPath'>): boolean {
+  return (
+    isSensitiveChangedFile(file) ||
+    isSensitiveMentionPath(file.path) ||
+    (file.oldPath ? isSensitiveMentionPath(file.oldPath) : false)
+  );
+}
+
+/** Redacts inline credentials, tokens, passwords, URL auth, and multi-line private key blocks from diff hunk lines. */
+export function redactDiffLines(lines: string[], boundary: string): string[] {
+  const out: string[] = [];
+  let inPemBlock = false;
+
+  for (const rawLine of lines) {
+    const prefix = rawLine.startsWith('+') || rawLine.startsWith('-') || rawLine.startsWith(' ') ? rawLine[0]! : '';
+    const content = prefix ? rawLine.slice(1) : rawLine;
+
+    if (inPemBlock) {
+      if (DIFF_PEM_END_RE.test(rawLine)) {
+        inPemBlock = false;
+      }
+      continue;
+    }
+
+    if (DIFF_PEM_BEGIN_RE.test(rawLine)) {
+      out.push(`${prefix}[redacted private key]`);
+      if (!DIFF_PEM_END_RE.test(rawLine)) {
+        inPemBlock = true;
+      }
+      continue;
+    }
+
+    // Redact Bearer/Basic auth tokens BEFORE KV rules so `Authorization: Bearer <tok>` never leaves `<tok>` behind.
+    const schemeRedacted = content.replace(DIFF_AUTH_SCHEME_RE, '$1 [redacted]');
+    const redacted = redactLiveOutputText(schemeRedacted).replace(DIFF_GENERIC_SECRET_KV_RE, '$1$2[redacted]');
+    out.push(`${prefix}${scrub(redacted, boundary)}`);
+  }
+
+  return out;
+}
 
 export interface MentionSourceContext {
   title: string;
   entries: Entry[];
   changes?: Changes;
+  /** True when the parent transcript could not be read cleanly (prevents advancing delta watermarks blindly). */
+  transcriptUnavailable?: boolean;
   isArchived: (id: string) => boolean;
 }
 
@@ -82,6 +152,17 @@ export interface ForwardMentionRequest {
 export interface ForwardMentionResult {
   mention: InlineMentionRecord;
   delivered: boolean;
+}
+
+export interface ChildTurnEndedEvent {
+  phase: LiveState['phase'];
+  error?: string;
+  pendingCount?: number;
+  lastTurnAt?: number;
+  turnStartedAt?: number;
+  lastTurnStartedAt?: number;
+  reply?: string;
+  interrupted?: boolean;
 }
 
 export interface MentionCoordinatorOptions {
@@ -111,14 +192,41 @@ interface InlineMentionRow {
   error: string | null;
   client_id: string | null;
   reused_session: number;
+  delivery_client_id: string | null;
+  turn_started_at: number | null;
   context_watermark_ms: number | null;
+  context_entry_id: string | null;
+  context_entry_count: number | null;
+  context_consumed: number;
   baseline_turn_at: number | null;
   baseline_reply_digest: string | null;
+  baseline_error: string | null;
+  child_cwd: string | null;
+  forward_client_id: string | null;
+  forward_delivery_id: string | null;
+  forward_attempt: number;
   forwarded_at: number | null;
   created_at: number;
   updated_at: number;
   finished_at: number | null;
   dismissed_at: number | null;
+}
+
+interface PlannedRequestTarget {
+  mentionId: string;
+  deliveryClientId: string;
+  handle: string;
+  backend: BackendId;
+  model?: string;
+  profile?: string;
+}
+
+interface InlineMentionRequestRow {
+  parent_session_id: string;
+  client_id: string;
+  sig: string;
+  targets_json: string;
+  created_at: number;
 }
 
 function rowToRecord(row: InlineMentionRow): InlineMentionRecord {
@@ -147,6 +255,17 @@ function rowToRecord(row: InlineMentionRow): InlineMentionRecord {
     ...(row.finished_at !== null ? { finishedAt: row.finished_at } : {}),
     ...(row.dismissed_at !== null ? { dismissedAt: row.dismissed_at } : {}),
   };
+}
+
+function validateOptionalClientId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') throw new DriveError(400, 'Invalid client id');
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!VALID_CLIENT_ID_RE.test(trimmed)) {
+    throw new DriveError(400, 'Invalid client id');
+  }
+  return trimmed;
 }
 
 function digestText(raw: string): string {
@@ -215,13 +334,11 @@ export function resolveMentionModel(
   if (!hint) return undefined;
 
   const candidates = availableModels.filter((m) => m.value && m.value.toLowerCase() !== 'default');
-  // 1. Exact value or label match.
   const exact = candidates.find(
     (m) => m.value.toLowerCase() === hint || m.label.toLowerCase() === hint,
   );
   if (exact) return sanitizeModelId(exact.value, backend);
 
-  // 2. Token/substring match on value or label (e.g. 'opus' -> 'claude-opus-4-6', 'pro' -> 'gemini-2.5-pro').
   const wordRe = new RegExp(`(?:^|[-_\\s./])${hint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[-_\\s./])`, 'i');
   const wordMatch = candidates.find((m) => wordRe.test(m.value) || wordRe.test(m.label));
   if (wordMatch) return sanitizeModelId(wordMatch.value, backend);
@@ -231,7 +348,6 @@ export function resolveMentionModel(
   );
   if (subMatch) return sanitizeModelId(subMatch.value, backend);
 
-  // Graceful fallback to backend default model.
   return undefined;
 }
 
@@ -241,32 +357,91 @@ function parseEntryTimestampMs(entry: Entry): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function computeEntriesWatermarkMs(entries: Entry[], fallbackNow: number): number {
+interface EntriesCursorSnapshot {
+  watermarkMs: number | null;
+  entryId: string | null;
+  entryCount: number | null;
+}
+
+function captureEntriesCursor(entries: Entry[], transcriptUnavailable?: boolean): EntriesCursorSnapshot {
+  if (transcriptUnavailable) {
+    return { watermarkMs: null, entryId: null, entryCount: null };
+  }
   let maxTs = 0;
+  let lastId: string | null = null;
   for (const e of entries) {
     const ts = parseEntryTimestampMs(e);
     if (ts !== undefined && ts > maxTs) maxTs = ts;
+    if (e.id) lastId = e.id;
   }
-  return maxTs > 0 ? maxTs : fallbackNow;
+  return {
+    watermarkMs: maxTs > 0 ? maxTs : null,
+    entryId: lastId,
+    entryCount: entries.length,
+  };
 }
 
 interface ConversationTurn {
   role: 'User' | 'Assistant';
   text: string;
-  ts?: number;
+}
+
+interface DeltaCursor {
+  afterTimestampMs?: number;
+  afterEntryId?: string;
+  afterEntryCount?: number;
+}
+
+function sliceDeltaEntries(entries: Entry[], cursor: DeltaCursor | undefined): { subset: Entry[]; isDelta: boolean } {
+  if (!cursor) return { subset: entries, isDelta: false };
+
+  // Prefer exact entry-id anchor (handles identical timestamps AND missing timestamps cleanly).
+  if (cursor.afterEntryId) {
+    const idx = entries.findIndex((e) => e.id === cursor.afterEntryId);
+    if (idx >= 0) {
+      return { subset: entries.slice(idx + 1), isDelta: true };
+    }
+    // Entry anchor disappeared (compaction/rewind): fall back to full context packet for continuity!
+    return { subset: entries, isDelta: false };
+  }
+
+  // If previous cursor recorded an empty transcript (0 entries), everything now is delta.
+  if (cursor.afterEntryCount === 0) {
+    return { subset: entries, isDelta: true };
+  }
+
+  if (cursor.afterTimestampMs !== undefined) {
+    const anyTs = entries.some((e) => parseEntryTimestampMs(e) !== undefined);
+    if (anyTs) {
+      return {
+        subset: entries.filter((e) => {
+          const ts = parseEntryTimestampMs(e);
+          return ts !== undefined && ts > cursor.afterTimestampMs!;
+        }),
+        isDelta: true,
+      };
+    }
+  }
+
+  if (cursor.afterEntryCount !== undefined && cursor.afterEntryCount > 0 && entries.length >= cursor.afterEntryCount) {
+    return { subset: entries.slice(cursor.afterEntryCount), isDelta: true };
+  }
+
+  // Uncertain continuity -> send full context packet.
+  return { subset: entries, isDelta: false };
 }
 
 function extractRecentTurns(
   entries: Entry[],
   boundary: string,
-  opts?: { afterTimestampMs?: number; maxTurns?: number; maxChars?: number },
-): { lines: string[]; truncated: boolean } {
+  opts?: { deltaCursor?: DeltaCursor; maxTurns?: number; maxChars?: number },
+): { lines: string[]; truncated: boolean; isDelta: boolean } {
   const maxTurns = opts?.maxTurns ?? MAX_MENTION_TURNS;
   const maxChars = opts?.maxChars ?? MAX_MENTION_CONVERSATION_CHARS;
-  const afterMs = opts?.afterTimestampMs;
+  const { subset, isDelta } = sliceDeltaEntries(entries, opts?.deltaCursor);
 
   const eligible: ConversationTurn[] = [];
-  for (const e of entries) {
+  for (const e of subset) {
     if (e.kind !== 'user' && e.kind !== 'assistant') continue;
     if (e.kind === 'user') {
       if (e.from) continue;
@@ -279,21 +454,14 @@ function extractRecentTurns(
         continue;
       }
     }
-    const ts = parseEntryTimestampMs(e);
-    if (afterMs !== undefined) {
-      // Delta mode: include only entries strictly newer than the watermark when timestamps exist.
-      if (ts === undefined || ts <= afterMs) continue;
-    }
     const cleaned = redactLiveOutputText(scrub(e.text, boundary)).trim();
     if (!cleaned) continue;
     eligible.push({
       role: e.kind === 'user' ? 'User' : 'Assistant',
       text: cleaned,
-      ts,
     });
   }
 
-  // Keep the most recent turns (up to maxTurns pairs / 2*maxTurns messages, bounded by maxChars).
   const maxMessages = maxTurns * 2;
   const recent = eligible.slice(-maxMessages);
   let truncated = eligible.length > recent.length;
@@ -317,7 +485,7 @@ function extractRecentTurns(
     used += line.length + 2;
   }
 
-  return { lines: picked, truncated };
+  return { lines: picked, truncated, isDelta };
 }
 
 function formatMentionFileDiff(file: ChangedFile, boundary: string, maxChars: number): string | undefined {
@@ -332,8 +500,8 @@ function formatMentionFileDiff(file: ChangedFile, boundary: string, maxChars: nu
     }
     lines.push(header);
     used += header.length + 1;
-    for (const rawLine of hunk.lines) {
-      const text = scrub(rawLine, boundary);
+    const redactedLines = redactDiffLines(hunk.lines, boundary);
+    for (const text of redactedLines) {
       if (used + text.length + 1 > maxChars) {
         lines.push('… [file diff truncated]');
         return lines.join('\n');
@@ -358,9 +526,9 @@ function formatChangesBlock(
   const lines: string[] = [`Changed files (${changes.files.length}):`];
   for (const f of changes.files) {
     const p = oneLine(f.path, boundary, 220);
-    if (isSensitiveChangedFile(f)) {
+    if (isSensitiveMentionFile(f)) {
       const label =
-        f.oldPath && isSensitiveReviewPath(f.oldPath) && !isSensitiveReviewPath(f.path)
+        f.oldPath && isSensitiveMentionPath(f.oldPath) && !isSensitiveMentionPath(f.path)
           ? `${oneLine(f.oldPath, boundary, 220)} -> ${p}`
           : p;
       screenedSecrets.push(label);
@@ -377,7 +545,7 @@ function formatChangesBlock(
   const diffSections: string[] = [];
 
   for (const f of changes.files) {
-    if (isSensitiveChangedFile(f) || f.binary) continue;
+    if (isSensitiveMentionFile(f) || f.binary) continue;
     const p = oneLine(f.path, boundary, 220);
     if (f.tier === 'too_large' || f.tier === 'on_demand' || !f.hunks?.length) {
       truncated = true;
@@ -413,8 +581,10 @@ export interface BuildMentionPromptInput {
   question: string;
   entries: Entry[];
   changes?: Changes;
-  /** When set, builds a follow-up delta prompt containing only parent turns newer than this watermark. */
+  /** Legacy timestamp-only delta cursor (still supported for direct callers/tests). */
   deltaAfterMs?: number;
+  /** Structured delta cursor supporting entry-id, timestamp, and entry-count continuity. */
+  deltaCursor?: DeltaCursor;
   boundary?: string;
 }
 
@@ -427,15 +597,17 @@ export interface BuildMentionPromptResult {
 
 /**
  * Builds a bounded, read-only inline @mention prompt (initial or sticky-sidekick delta).
- * All parent conversation excerpts and diffs are fenced inside a fresh untrusted context boundary
- * and sensitive filenames are screened out before provider submission.
+ * All parent conversation excerpts and diffs are fenced inside a fresh untrusted context boundary,
+ * sensitive filenames are screened out, and inline secret values in diff hunks are redacted.
  */
 export function buildMentionPrompt(input: BuildMentionPromptInput): BuildMentionPromptResult {
   const boundary = input.boundary || `SUPERSPACE_MENTION_CTX_${randomBytes(6).toString('hex')}`;
-  const isDelta = input.deltaAfterMs !== undefined;
+  const effectiveCursor: DeltaCursor | undefined =
+    input.deltaCursor ??
+    (input.deltaAfterMs !== undefined ? { afterTimestampMs: input.deltaAfterMs } : undefined);
 
-  const { lines: turnLines } = extractRecentTurns(input.entries, boundary, {
-    afterTimestampMs: input.deltaAfterMs,
+  const { lines: turnLines, isDelta } = extractRecentTurns(input.entries, boundary, {
+    deltaCursor: effectiveCursor,
     maxTurns: MAX_MENTION_TURNS,
     maxChars: MAX_MENTION_CONVERSATION_CHARS,
   });
@@ -540,8 +712,12 @@ export class MentionCoordinator {
 
   /** Concurrent identical `(parentSessionId, clientId)` creates share one promise. */
   private inflightCreates = new Map<string, { sig: string; promise: Promise<CreateMentionsResult> }>();
+  /** Per-sticky-tuple synchronous reservation lock preventing concurrent cold-launch races. */
+  private inflightStickyKeys = new Set<string>();
   /** Per-child-session synchronous lock preventing two concurrent mentions into one sticky sidekick. */
   private inflightChildren = new Set<string>();
+  /** Per-mention forwarding lock preventing overlapping forward requests for the same mention. */
+  private inflightForwards = new Map<string, { clientId: string; promise: Promise<ForwardMentionResult> }>();
   /** Throttle timestamps and trailing timers for live streaming SSE broadcasts. */
   private lastStreamBroadcastAt = new Map<string, number>();
   private streamTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -562,6 +738,23 @@ export class MentionCoordinator {
     for (const t of this.streamTimers.values()) clearTimeout(t);
     this.streamTimers.clear();
     this.lastStreamBroadcastAt.clear();
+  }
+
+  /** Removes all persisted mention records & in-memory timers when a parent session is deleted. */
+  deleteForSession(parentSessionId: string): void {
+    const rows = this.db.sql
+      .prepare('SELECT id FROM inline_mentions WHERE parent_session_id = ?')
+      .all(parentSessionId) as Array<{ id: string }>;
+    for (const row of rows) {
+      const timer = this.streamTimers.get(row.id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        this.streamTimers.delete(row.id);
+      }
+      this.lastStreamBroadcastAt.delete(row.id);
+    }
+    this.db.sql.prepare('DELETE FROM inline_mentions WHERE parent_session_id = ?').run(parentSessionId);
+    this.db.sql.prepare('DELETE FROM inline_mention_requests WHERE parent_session_id = ?').run(parentSessionId);
   }
 
   private emitUpdateImmediate(sessionId: string, mentionId: string): void {
@@ -608,37 +801,61 @@ export class MentionCoordinator {
           .prepare(
             `SELECT * FROM inline_mentions
              WHERE parent_session_id = ?
-             ORDER BY created_at ASC, id ASC`,
+             ORDER BY created_at ASC, rowid ASC`,
           )
           .all(parentSessionId) as unknown as InlineMentionRow[])
       : (this.db.sql
           .prepare(
             `SELECT * FROM inline_mentions
              WHERE parent_session_id = ? AND status != 'dismissed'
-             ORDER BY created_at ASC, id ASC`,
+             ORDER BY created_at ASC, rowid ASC`,
           )
           .all(parentSessionId) as unknown as InlineMentionRow[]);
     return rows.map(rowToRecord);
   }
 
-  /** Reads a single mention row by parent session id and mention id. */
   private getMentionRow(parentSessionId: string, mentionId: string): InlineMentionRow | undefined {
     return this.db.sql
       .prepare('SELECT * FROM inline_mentions WHERE id = ? AND parent_session_id = ?')
       .get(mentionId, parentSessionId) as unknown as InlineMentionRow | undefined;
   }
 
-  /** Finds the most recent reusable sticky sidekick child session for `(parentSessionId, backend, model, profile)`. */
-  private findStickySidekick(
+  private getRunningMentionForChild(childSessionId: string): InlineMentionRow | undefined {
+    return this.db.sql
+      .prepare(
+        `SELECT * FROM inline_mentions
+         WHERE child_session_id = ? AND status = 'running'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(childSessionId) as unknown as InlineMentionRow | undefined;
+  }
+
+  private stickyKeyOf(
     parentSessionId: string,
     backend: BackendId,
     model: string | undefined,
     profile: string | undefined,
+  ): string {
+    return `${parentSessionId}::${backend}::${model ?? ''}::${profile ?? ''}`;
+  }
+
+  /**
+   * Finds the most recent reusable sticky sidekick child session for `(parentSessionId, backend, model, profile)`,
+   * revalidating live child metadata (`reviewOf`, `backend`, `profile`, configured `model`, `cwd`, non-archived)
+   * and reading ONLY the last definitively consumed (`context_consumed = 1`) context cursor.
+   */
+  private findStickySidekick(
+    parentSessionId: string,
+    parentCwd: string,
+    backend: BackendId,
+    model: string | undefined,
+    profile: string | undefined,
     isArchived: (id: string) => boolean,
-  ): { childSessionId: string; lastContextWatermarkMs?: number } | undefined {
+  ): { childSessionId: string; lastConsumedCursor?: DeltaCursor } | undefined {
     const rows = this.db.sql
       .prepare(
-        `SELECT child_session_id, context_watermark_ms
+        `SELECT DISTINCT child_session_id
          FROM inline_mentions
          WHERE parent_session_id = ?
            AND backend = ?
@@ -647,10 +864,7 @@ export class MentionCoordinator {
          ORDER BY created_at DESC, rowid DESC
          LIMIT 20`,
       )
-      .all(parentSessionId, backend, model ?? '', profile ?? '') as Array<{
-      child_session_id: string;
-      context_watermark_ms: number | null;
-    }>;
+      .all(parentSessionId, backend, model ?? '', profile ?? '') as Array<{ child_session_id: string }>;
 
     for (const row of rows) {
       const cid = row.child_session_id;
@@ -659,10 +873,42 @@ export class MentionCoordinator {
       const meta = this.driver.meta(cid);
       if (!meta || meta.reviewOf !== parentSessionId) continue;
       if ((meta.backend ?? 'claude') !== backend) continue;
-      return {
-        childSessionId: cid,
-        lastContextWatermarkMs: row.context_watermark_ms ?? undefined,
-      };
+      if ((meta.profile ?? '') !== (profile ?? '')) continue;
+      if (meta.cwd !== parentCwd) continue;
+
+      // Revalidate configured model so manual model changes in the child thread never reuse the wrong model.
+      const liveConfiguredModel = meta.settings?.model ?? '';
+      if (liveConfiguredModel !== (model ?? '')) continue;
+
+      // Read ONLY the last definitively consumed context cursor on this child (failed/dismissed turns never advance it).
+      const consumed = this.db.sql
+        .prepare(
+          `SELECT context_watermark_ms, context_entry_id, context_entry_count
+           FROM inline_mentions
+           WHERE child_session_id = ?
+             AND context_consumed = 1
+             AND status = 'completed'
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT 1`,
+        )
+        .get(cid) as
+        | {
+            context_watermark_ms: number | null;
+            context_entry_id: string | null;
+            context_entry_count: number | null;
+          }
+        | undefined;
+
+      const lastConsumedCursor: DeltaCursor | undefined =
+        consumed && (consumed.context_entry_id !== null || consumed.context_watermark_ms !== null || consumed.context_entry_count !== null)
+          ? {
+              ...(consumed.context_watermark_ms !== null ? { afterTimestampMs: consumed.context_watermark_ms } : {}),
+              ...(consumed.context_entry_id !== null ? { afterEntryId: consumed.context_entry_id } : {}),
+              ...(consumed.context_entry_count !== null ? { afterEntryCount: consumed.context_entry_count } : {}),
+            }
+          : undefined;
+
+      return { childSessionId: cid, lastConsumedCursor };
     }
     return undefined;
   }
@@ -672,6 +918,23 @@ export class MentionCoordinator {
       .prepare("SELECT 1 AS ok FROM inline_mentions WHERE child_session_id = ? AND status = 'running' LIMIT 1")
       .get(childSessionId) as { ok?: number } | undefined;
     return row?.ok === 1;
+  }
+
+  private resolveTargetProfile(
+    targetBackend: BackendId,
+    parentBackend: BackendId,
+    parentProfile: string | undefined,
+    requestedProfile: string | undefined,
+  ): string | undefined {
+    if (!requestedProfile || requestedProfile === MAIN) return undefined;
+    if (!backendSupportsNamedProfiles(targetBackend)) return undefined;
+    // Never inherit parent's profile name across different backends (e.g., Claude "work" -> Codex "work").
+    if (targetBackend !== parentBackend && parentProfile && requestedProfile === parentProfile) {
+      return undefined;
+    }
+    const resolved = this.resolveProfile ? this.resolveProfile(targetBackend, requestedProfile) : requestedProfile;
+    if (!resolved || resolved === MAIN) return undefined;
+    return resolved;
   }
 
   /**
@@ -692,12 +955,12 @@ export class MentionCoordinator {
       throw new DriveError(400, 'Start your message with a known @Model handle followed by a question');
     }
 
-    const clientId =
-      typeof req.clientId === 'string' && req.clientId.trim()
-        ? req.clientId.trim().slice(0, 128)
-        : undefined;
+    const clientId = validateOptionalClientId(req.clientId);
     const inflightKey = clientId ? `${parentSessionId}::${clientId}` : undefined;
-    const sig = JSON.stringify([parsed.rawInput.trim(), req.profile ?? '', Boolean(req.fresh)]);
+    const normalizedProfile = typeof req.profile === 'string' && req.profile.trim() && req.profile.trim() !== MAIN
+      ? req.profile.trim()
+      : '';
+    const sig = JSON.stringify([parsed.rawInput.trim(), normalizedProfile, Boolean(req.fresh)]);
 
     if (inflightKey) {
       const existingInflight = this.inflightCreates.get(inflightKey);
@@ -708,24 +971,63 @@ export class MentionCoordinator {
         return existingInflight.promise;
       }
 
-      const existingRows = this.db.sql
+      const savedReq = this.db.sql
+        .prepare('SELECT * FROM inline_mention_requests WHERE parent_session_id = ? AND client_id = ?')
+        .get(parentSessionId, clientId!) as unknown as InlineMentionRequestRow | undefined;
+
+      if (savedReq) {
+        if (savedReq.sig !== sig) {
+          throw new DriveError(409, 'That request id was already used for a different mention');
+        }
+        const plannedTargets = JSON.parse(savedReq.targets_json) as PlannedRequestTarget[];
+        const existingRows = this.db.sql
+          .prepare(
+            `SELECT * FROM inline_mentions
+             WHERE parent_session_id = ? AND client_id = ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(parentSessionId, clientId!) as unknown as InlineMentionRow[];
+
+        const existingByHandle = new Map(existingRows.map((r) => [r.handle, r]));
+        const allComplete =
+          plannedTargets.length > 0 && plannedTargets.every((t) => existingByHandle.has(t.handle));
+        if (allComplete) {
+          return { mentions: existingRows.map(rowToRecord), replayed: true };
+        }
+        // Partial recovery: fall through to launch ONLY the missing target(s) using the saved plan!
+        const recovery = this.runCreateMentions(
+          parentSessionId,
+          parentMeta,
+          parsed,
+          req,
+          clientId,
+          sig,
+          plannedTargets,
+        );
+        const tracked = recovery.finally(() => {
+          this.inflightCreates.delete(inflightKey);
+        });
+        this.inflightCreates.set(inflightKey, { sig, promise: tracked });
+        return tracked;
+      }
+
+      // Legacy fallback: rows exist without an `inline_mention_requests` record.
+      const legacyRows = this.db.sql
         .prepare(
           `SELECT * FROM inline_mentions
            WHERE parent_session_id = ? AND client_id = ?
-           ORDER BY created_at ASC, id ASC`,
+           ORDER BY created_at ASC, rowid ASC`,
         )
         .all(parentSessionId, clientId!) as unknown as InlineMentionRow[];
-
-      if (existingRows.length > 0) {
-        const prevRaw = existingRows[0]!.raw_input.trim();
-        if (prevRaw !== parsed.rawInput.trim()) {
+      if (legacyRows.length > 0) {
+        if (legacyRows[0]!.raw_input.trim() !== parsed.rawInput.trim()) {
           throw new DriveError(409, 'That request id was already used for a different mention');
         }
-        return { mentions: existingRows.map(rowToRecord), replayed: true };
+        return { mentions: legacyRows.map(rowToRecord), replayed: true };
       }
     }
 
-    const exec = this.runCreateMentions(parentSessionId, parentMeta.cwd, parsed, req, clientId);
+    const exec = this.runCreateMentions(parentSessionId, parentMeta, parsed, req, clientId, sig);
     if (inflightKey) {
       const tracked = exec.finally(() => {
         this.inflightCreates.delete(inflightKey);
@@ -738,230 +1040,415 @@ export class MentionCoordinator {
 
   private async runCreateMentions(
     parentSessionId: string,
-    parentCwd: string,
+    parentMeta: { cwd: string; backend?: BackendId; profile?: string },
     parsed: { targets: MentionTarget[]; question: string; rawInput: string },
     req: CreateMentionsRequest,
     clientId: string | undefined,
+    sig: string,
+    savedPlannedTargets?: PlannedRequestTarget[],
   ): Promise<CreateMentionsResult> {
     const ctx = await this.loadSource(parentSessionId);
-    if (ctx.isArchived(parentSessionId)) {
-      throw new DriveError(409, 'Unarchive this session before using inline @mentions');
-    }
+    const assertParentStillActive = () => {
+      const liveParentMeta = this.driver.meta(parentSessionId);
+      if (!liveParentMeta) throw new DriveError(404, 'Session not found');
+      if (liveParentMeta.reviewOf) {
+        throw new DriveError(409, 'Cannot use inline @mentions inside a read-only session');
+      }
+      if (ctx.isArchived(parentSessionId)) {
+        throw new DriveError(409, 'Unarchive this session before using inline @mentions');
+      }
+    };
+    assertParentStillActive();
 
-    const now = this.now();
+    const parentCwd = this.driver.meta(parentSessionId)?.cwd ?? parentMeta.cwd;
+    const parentBackend: BackendId = parentMeta.backend ?? 'claude';
     const replyToExcerpt = extractReplyToExcerpt(ctx.entries);
-    const contextWatermarkMs = computeEntriesWatermarkMs(ctx.entries, now);
+    const cursorSnap = captureEntriesCursor(ctx.entries, ctx.transcriptUnavailable);
 
-    interface ResolvedTargetPlan {
-      target: MentionTarget;
-      profile: string | undefined;
-      model: string | undefined;
-      sticky?: { childSessionId: string; lastContextWatermarkMs?: number };
+    // Resolve targets and deduplicate AFTER model/profile resolution so e.g. `@Codex @Astra`
+    // (when Astra falls back to default Codex) never double-launches or self-conflicts.
+    let plannedTargets: PlannedRequestTarget[];
+    if (savedPlannedTargets) {
+      plannedTargets = savedPlannedTargets;
+    } else {
+      plannedTargets = [];
+      const seenResolved = new Set<string>();
+      for (const target of parsed.targets) {
+        const profile = this.resolveTargetProfile(target.backend, parentBackend, parentMeta.profile, req.profile);
+        const availableModels = this.modelsForBackend(target.backend, profile);
+        const model = resolveMentionModel(target.backend, target.modelHint, availableModels);
+        const resolvedKey = `${target.backend}::${model ?? ''}::${profile ?? ''}`;
+        if (seenResolved.has(resolvedKey)) continue;
+        seenResolved.add(resolvedKey);
+
+        const mentionId = `mnt_${randomBytes(8).toString('hex')}`;
+        const deliveryClientId = clientId
+          ? `mnt:${parentSessionId}:${clientId}:${target.handle.slice(1).toLowerCase()}`
+          : `mnt:${parentSessionId}:${mentionId}`;
+
+        plannedTargets.push({
+          mentionId,
+          deliveryClientId,
+          handle: target.handle,
+          backend: target.backend,
+          ...(model ? { model } : {}),
+          ...(profile ? { profile } : {}),
+        });
+      }
+
+      if (clientId) {
+        this.db.sql
+          .prepare(
+            `INSERT OR IGNORE INTO inline_mention_requests (
+               parent_session_id, client_id, sig, targets_json, created_at
+             ) VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(parentSessionId, clientId, sig, JSON.stringify(plannedTargets), this.now());
+      }
     }
 
-    const plans: ResolvedTargetPlan[] = [];
-    for (const target of parsed.targets) {
-      let profile: string | undefined;
-      if (this.resolveProfile) {
-        profile = this.resolveProfile(target.backend, req.profile);
-      } else {
-        const requested = req.profile && req.profile !== MAIN ? req.profile : undefined;
-        profile = requested && backendSupportsNamedProfiles(target.backend) ? requested : undefined;
-      }
-      if (profile === MAIN || !backendSupportsNamedProfiles(target.backend)) {
-        profile = undefined;
-      }
+    // Determine which targets still need launching (supports partial multi-target retry recovery!).
+    const existingRows = clientId
+      ? (this.db.sql
+          .prepare(
+            `SELECT * FROM inline_mentions
+             WHERE parent_session_id = ? AND client_id = ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(parentSessionId, clientId) as unknown as InlineMentionRow[])
+      : [];
+    const existingByHandle = new Map(existingRows.map((r) => [r.handle, r]));
+    const pendingTargets = plannedTargets.filter((t) => !existingByHandle.has(t.handle));
 
-      const availableModels = this.modelsForBackend(target.backend, profile);
-      const model = resolveMentionModel(target.backend, target.modelHint, availableModels);
+    if (pendingTargets.length === 0) {
+      return { mentions: existingRows.map(rowToRecord), replayed: true };
+    }
 
-      const sticky = req.fresh
-        ? undefined
-        : this.findStickySidekick(parentSessionId, target.backend, model, profile, ctx.isArchived);
+    // Synchronous pre-flight check & sticky reservation lock (prevents concurrent cold-launch races!).
+    interface LaunchPlan {
+      target: PlannedRequestTarget;
+      stickyKey: string;
+      sticky?: { childSessionId: string; lastConsumedCursor?: DeltaCursor };
+    }
 
-      // Fail-fast concurrency guard BEFORE launching any target in this request.
-      if (sticky) {
-        const live = this.driver.live(sticky.childSessionId);
-        const childBusy =
-          this.inflightChildren.has(sticky.childSessionId) ||
-          this.hasRunningMentionOnChild(sticky.childSessionId) ||
-          live?.phase === 'working' ||
-          live?.phase === 'starting';
-        if (childBusy) {
+    const reservedStickyKeys: string[] = [];
+    const launchPlans: LaunchPlan[] = [];
+
+    try {
+      for (const target of pendingTargets) {
+        const stickyKey = this.stickyKeyOf(parentSessionId, target.backend, target.model, target.profile);
+        if (!req.fresh && this.inflightStickyKeys.has(stickyKey)) {
           throw new DriveError(
             409,
             `${target.handle} is still replying in this thread — wait for it to finish or dismiss it first.`,
           );
         }
-      }
 
-      plans.push({ target, profile, model, sticky });
-    }
+        const sticky = req.fresh
+          ? undefined
+          : this.findStickySidekick(
+              parentSessionId,
+              parentCwd,
+              target.backend,
+              target.model,
+              target.profile,
+              ctx.isArchived,
+            );
 
-    const created: InlineMentionRecord[] = [];
-
-    for (const plan of plans) {
-      const mentionId = `mnt_${randomBytes(8).toString('hex')}`;
-      const mentionCreatedAt = this.now();
-      const shortQuestion = parsed.question.replace(/\s+/g, ' ').trim().slice(0, 64) || 'Question';
-      const deliveryCid = clientId
-        ? `mention:${clientId}:${plan.target.handle.slice(1).toLowerCase()}`
-        : `mention:${mentionId}`;
-
-      let childSessionId: string | undefined;
-      let reusedSession = false;
-      let baselineTurnAt: number | null = null;
-      let baselineReplyDigest: string | null = null;
-      let screenedCount = 0;
-
-      if (plan.sticky) {
-        const candidateId = plan.sticky.childSessionId;
-        const liveNow = this.driver.live(candidateId);
-        if (
-          this.inflightChildren.has(candidateId) ||
-          this.hasRunningMentionOnChild(candidateId) ||
-          liveNow?.phase === 'working' ||
-          liveNow?.phase === 'starting'
-        ) {
-          throw new DriveError(
-            409,
-            `${plan.target.handle} is still replying in this thread — wait for it to finish or dismiss it first.`,
-          );
-        }
-
-        this.inflightChildren.add(candidateId);
-        try {
-          const prevTurn = this.driver.lastTurn(candidateId);
-          const candidateBaselineAt = prevTurn.at ?? null;
-          const candidateBaselineDigest = prevTurn.reply ? digestText(prevTurn.reply) : null;
-
-          const builtDelta = buildMentionPrompt({
-            cwd: parentCwd,
-            question: parsed.question,
-            entries: ctx.entries,
-            changes: ctx.changes,
-            deltaAfterMs: plan.sticky.lastContextWatermarkMs ?? 0,
-          });
-          screenedCount = builtDelta.screenedSecrets.length;
-
-          await this.driver.send(candidateId, builtDelta.prompt, req.by, deliveryCid, [], {
-            idleOnly: true,
-            allowResume: true,
-          });
-
-          childSessionId = candidateId;
-          reusedSession = true;
-          baselineTurnAt = candidateBaselineAt;
-          baselineReplyDigest = candidateBaselineDigest;
-        } catch (err) {
-          // If the child became busy concurrently, surface 409 cleanly rather than spawning a duplicate.
-          if (err instanceof DriveError && err.status === 409) {
+        if (sticky) {
+          const live = this.driver.live(sticky.childSessionId);
+          const childBusy =
+            this.inflightChildren.has(sticky.childSessionId) ||
+            this.hasRunningMentionOnChild(sticky.childSessionId) ||
+            live?.phase === 'working' ||
+            live?.phase === 'starting' ||
+            (live?.pending.length ?? 0) > 0;
+          if (childBusy) {
             throw new DriveError(
               409,
-              `${plan.target.handle} is still replying in this thread — wait for it to finish or dismiss it first.`,
+              `${target.handle} is still replying in this thread — wait for it to finish or dismiss it first.`,
             );
           }
-          // Resume failed or session disappeared: fall back gracefully to spawning a fresh read-only child.
-          oplog('mention-sticky-resume-fallback', {
-            parent: parentSessionId,
-            staleChild: candidateId,
-            handle: plan.target.handle,
-            reason: err instanceof Error ? err.message : String(err),
-          });
-        } finally {
-          this.inflightChildren.delete(candidateId);
+        }
+
+        launchPlans.push({ target, stickyKey, sticky });
+      }
+
+      // Reserve all sticky keys synchronously before any async I/O.
+      if (!req.fresh) {
+        for (const plan of launchPlans) {
+          this.inflightStickyKeys.add(plan.stickyKey);
+          reservedStickyKeys.push(plan.stickyKey);
         }
       }
 
-      if (!childSessionId) {
-        const builtInitial = buildMentionPrompt({
-          cwd: parentCwd,
-          question: parsed.question,
-          entries: ctx.entries,
-          changes: ctx.changes,
-        });
-        screenedCount = builtInitial.screenedSecrets.length;
+      let newlyCreatedCount = 0;
 
-        childSessionId = await this.driver.start({
-          cwd: parentCwd,
-          backend: plan.target.backend,
-          profile: plan.profile,
-          reviewOf: parentSessionId,
-          settings: {
-            permissionMode: 'plan',
-            ...(plan.model ? { model: plan.model } : {}),
-          },
-          title: `${plan.target.handle} · ${shortQuestion}`,
-          prompt: builtInitial.prompt,
-          clientId: deliveryCid,
+      for (const plan of launchPlans) {
+        const { target } = plan;
+        const mentionId = target.mentionId;
+        const deliveryCid = target.deliveryClientId;
+        const mentionCreatedAt = this.now();
+        const shortQuestion = parsed.question.replace(/\s+/g, ' ').trim().slice(0, 64) || 'Question';
+
+        let childSessionId: string | undefined;
+        let reusedSession = false;
+        let baselineTurnAt: number | null = null;
+        let baselineReplyDigest: string | null = null;
+        let baselineError: string | null = null;
+        let screenedCount = 0;
+
+        if (plan.sticky) {
+          const candidateId = plan.sticky.childSessionId;
+          const liveNow = this.driver.live(candidateId);
+          if (
+            this.inflightChildren.has(candidateId) ||
+            this.hasRunningMentionOnChild(candidateId) ||
+            liveNow?.phase === 'working' ||
+            liveNow?.phase === 'starting' ||
+            (liveNow?.pending.length ?? 0) > 0
+          ) {
+            throw new DriveError(
+              409,
+              `${target.handle} is still replying in this thread — wait for it to finish or dismiss it first.`,
+            );
+          }
+
+          this.inflightChildren.add(candidateId);
+          try {
+            assertParentStillActive();
+            const prevTurn = this.driver.lastTurn(candidateId);
+            const candidateBaselineAt = prevTurn.at ?? null;
+            const candidateBaselineDigest = prevTurn.reply ? digestText(prevTurn.reply) : null;
+            const candidateBaselineError = liveNow?.error ?? null;
+
+            // Only use delta context when a prior turn definitively completed & consumed its cursor.
+            const builtPrompt = buildMentionPrompt({
+              cwd: parentCwd,
+              question: parsed.question,
+              entries: ctx.entries,
+              changes: ctx.changes,
+              ...(plan.sticky.lastConsumedCursor ? { deltaCursor: plan.sticky.lastConsumedCursor } : {}),
+            });
+            screenedCount = builtPrompt.screenedSecrets.length;
+
+            await this.driver.send(candidateId, builtPrompt.prompt, req.by, deliveryCid, [], {
+              idleOnly: true,
+              allowResume: true,
+              assertBeforeWrite: assertParentStillActive,
+            });
+
+            childSessionId = candidateId;
+            reusedSession = true;
+            baselineTurnAt = candidateBaselineAt;
+            baselineReplyDigest = candidateBaselineDigest;
+            baselineError = candidateBaselineError;
+          } catch (err) {
+            // Re-check parent validity first (if assertBeforeWrite threw because parent was archived/deleted).
+            assertParentStillActive();
+
+            // Preserve actionable 409 errors from the driver; only format busy-turn conflicts with friendly wording.
+            if (err instanceof DriveError && err.status === 409) {
+              if (/working|starting|busy|turn|open prompts/i.test(err.message)) {
+                throw new DriveError(
+                  409,
+                  `${target.handle} is still replying in this thread — wait for it to finish or dismiss it first.`,
+                );
+              }
+              throw err;
+            }
+
+            // CRITICAL: Only fall back to spawning a fresh child when we KNOW nothing was written
+            // (`beforeWrite === true`, or session missing/unusable 404/412). Never spawn a duplicate
+            // sidekick on uncertain delivery (`beforeWrite === false`)!
+            const deliveryState = this.driver.delivery(candidateId, deliveryCid);
+            if (deliveryState === 'read' || deliveryState === 'unread') {
+              // Message DID reach the sticky child — reconcile against the original child without duplicating!
+              const prevTurn = this.driver.lastTurn(candidateId);
+              childSessionId = candidateId;
+              reusedSession = true;
+              baselineTurnAt = prevTurn.at ?? null;
+              baselineReplyDigest = prevTurn.reply ? digestText(prevTurn.reply) : null;
+              baselineError = liveNow?.error ?? null;
+            } else {
+              const provenPreWrite =
+                !this.driver.has(candidateId) ||
+                (err instanceof DriveError &&
+                  (err.beforeWrite === true || err.status === 404 || err.status === 412));
+
+              if (!provenPreWrite) {
+                throw new DriveError(
+                  502,
+                  `Could not confirm whether the follow-up reached ${target.handle} — retry or start a fresh sidekick.`,
+                );
+              }
+
+              oplog('mention-sticky-resume-fallback', {
+                parent: parentSessionId,
+                staleChild: candidateId,
+                handle: target.handle,
+                reason: err instanceof Error ? err.message : String(err),
+              });
+            }
+          } finally {
+            this.inflightChildren.delete(candidateId);
+          }
+        }
+
+        if (!childSessionId) {
+          assertParentStillActive();
+          // Check if a previous attempt with this exact `deliveryCid` already created the child in Driver!
+          const alreadyStarted = typeof this.driver.startedBy === 'function'
+            ? this.driver.startedBy(deliveryCid)
+            : undefined;
+          if (alreadyStarted && alreadyStarted.reviewOf === parentSessionId) {
+            childSessionId = alreadyStarted.id;
+            reusedSession = false;
+            baselineTurnAt = null;
+            baselineReplyDigest = null;
+            baselineError = null;
+          } else {
+            const builtInitial = buildMentionPrompt({
+              cwd: parentCwd,
+              question: parsed.question,
+              entries: ctx.entries,
+              changes: ctx.changes,
+            });
+            screenedCount = builtInitial.screenedSecrets.length;
+
+            childSessionId = await this.driver.start({
+              cwd: parentCwd,
+              backend: target.backend,
+              profile: target.profile,
+              reviewOf: parentSessionId,
+              settings: {
+                permissionMode: 'plan',
+                ...(target.model ? { model: target.model } : {}),
+              },
+              title: `${target.handle} · ${shortQuestion}`,
+              prompt: builtInitial.prompt,
+              clientId: deliveryCid,
+              by: req.by,
+              assertBeforeWrite: assertParentStillActive,
+            });
+            reusedSession = false;
+            baselineTurnAt = null;
+            baselineReplyDigest = null;
+            baselineError = null;
+          }
+        }
+
+        const liveAfterDispatch = this.driver.live(childSessionId);
+        const initialTurnStartedAt =
+          liveAfterDispatch?.phase === 'working' ? (liveAfterDispatch.turnStartedAt ?? mentionCreatedAt) : null;
+
+        this.db.sql
+          .prepare(
+            `INSERT INTO inline_mentions (
+               id, parent_session_id, child_session_id, handle, backend, profile, model,
+               prompt, raw_input, reply_to_excerpt, status, reply_text, error, client_id,
+               reused_session, delivery_client_id, turn_started_at,
+               context_watermark_ms, context_entry_id, context_entry_count, context_consumed,
+               baseline_turn_at, baseline_reply_digest, baseline_error, child_cwd,
+               forward_client_id, forward_delivery_id, forward_attempt, forwarded_at,
+               created_at, updated_at, finished_at, dismissed_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?, NULL, NULL)`,
+          )
+          .run(
+            mentionId,
+            parentSessionId,
+            childSessionId,
+            target.handle,
+            target.backend,
+            target.profile ?? null,
+            target.model ?? null,
+            parsed.question,
+            parsed.rawInput,
+            replyToExcerpt ?? null,
+            clientId ?? null,
+            reusedSession ? 1 : 0,
+            deliveryCid,
+            initialTurnStartedAt,
+            cursorSnap.watermarkMs,
+            cursorSnap.entryId,
+            cursorSnap.entryCount,
+            baselineTurnAt,
+            baselineReplyDigest,
+            baselineError,
+            parentCwd,
+            mentionCreatedAt,
+            mentionCreatedAt,
+          );
+
+        newlyCreatedCount++;
+
+        oplog('mention-created', {
+          id: mentionId,
+          parent: parentSessionId,
+          child: childSessionId,
+          handle: target.handle,
+          backend: target.backend,
+          ...(target.model ? { model: target.model } : {}),
+          reusedSession,
+          screenedSecrets: screenedCount,
           by: req.by,
         });
-        reusedSession = false;
-        baselineTurnAt = null;
-        baselineReplyDigest = null;
+
+        this.emitUpdateImmediate(parentSessionId, mentionId);
+        this.onChildSessionUpdate(childSessionId);
       }
 
-      this.db.sql
-        .prepare(
-          `INSERT INTO inline_mentions (
-             id, parent_session_id, child_session_id, handle, backend, profile, model,
-             prompt, raw_input, reply_to_excerpt, status, reply_text, error, client_id,
-             reused_session, context_watermark_ms, baseline_turn_at, baseline_reply_digest,
-             forwarded_at, created_at, updated_at, finished_at, dismissed_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL)`,
-        )
-        .run(
-          mentionId,
-          parentSessionId,
-          childSessionId,
-          plan.target.handle,
-          plan.target.backend,
-          plan.profile ?? null,
-          plan.model ?? null,
-          parsed.question,
-          parsed.rawInput,
-          replyToExcerpt ?? null,
-          clientId ?? null,
-          reusedSession ? 1 : 0,
-          contextWatermarkMs,
-          baselineTurnAt,
-          baselineReplyDigest,
-          mentionCreatedAt,
-          mentionCreatedAt,
-        );
+      if (clientId) {
+        const allForRequest = this.db.sql
+          .prepare(
+            `SELECT * FROM inline_mentions
+             WHERE parent_session_id = ? AND client_id = ?
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(parentSessionId, clientId) as unknown as InlineMentionRow[];
+        return { mentions: allForRequest.map(rowToRecord), replayed: newlyCreatedCount === 0 };
+      }
 
-      oplog('mention-created', {
-        id: mentionId,
-        parent: parentSessionId,
-        child: childSessionId,
-        handle: plan.target.handle,
-        backend: plan.target.backend,
-        ...(plan.model ? { model: plan.model } : {}),
-        reusedSession,
-        screenedSecrets: screenedCount,
-        by: req.by,
-      });
-
-      this.emitUpdateImmediate(parentSessionId, mentionId);
-      // Sync immediately in case the child settled synchronously during dispatch (common in fast mocks).
-      this.onChildSessionUpdate(childSessionId);
-
-      const freshRow = this.getMentionRow(parentSessionId, mentionId);
-      if (freshRow) created.push(rowToRecord(freshRow));
+      const createdRecords = launchPlans
+        .map((p) => this.getMentionRow(parentSessionId, p.target.mentionId))
+        .filter((r): r is InlineMentionRow => Boolean(r))
+        .map(rowToRecord);
+      return { mentions: createdRecords, replayed: false };
+    } catch (err) {
+      // If ZERO mentions were persisted for a fresh clientId request, clean up `inline_mention_requests`
+      // so the user can retry after fixing the issue without getting stuck on stale planned targets.
+      if (clientId && !savedPlannedTargets) {
+        const persistedCount = (
+          this.db.sql
+            .prepare('SELECT COUNT(*) AS n FROM inline_mentions WHERE parent_session_id = ? AND client_id = ?')
+            .get(parentSessionId, clientId) as { n: number }
+        ).n;
+        if (persistedCount === 0) {
+          this.db.sql
+            .prepare('DELETE FROM inline_mention_requests WHERE parent_session_id = ? AND client_id = ?')
+            .run(parentSessionId, clientId);
+        }
+      }
+      throw err;
+    } finally {
+      for (const k of reservedStickyKeys) {
+        this.inflightStickyKeys.delete(k);
+      }
     }
-
-    return { mentions: created, replayed: false };
   }
 
-  private isNewCompletedTurn(row: InlineMentionRow, turn: { at?: number; reply?: string }): boolean {
+  private hasDefinitiveNewCompletedTurn(
+    row: InlineMentionRow,
+    turn: { at?: number; reply?: string },
+  ): boolean {
     if (row.baseline_turn_at === null) {
-      return turn.at !== undefined || Boolean(turn.reply && turn.reply.trim());
+      return turn.at !== undefined && Boolean(turn.reply && turn.reply.trim());
     }
     if (turn.at !== undefined && turn.at > row.baseline_turn_at) {
-      return true;
+      return Boolean(turn.reply && turn.reply.trim());
     }
-    // Same-millisecond completion guard (e.g. fast synthetic test runners): compare reply digest.
+    // Same-millisecond completion guard (e.g. fast synthetic test runners): require distinct non-empty reply.
     if (
       turn.at !== undefined &&
       turn.reply &&
@@ -973,21 +1460,146 @@ export class MentionCoordinator {
     return false;
   }
 
+  private settleMentionCompleted(row: InlineMentionRow, replyText: string, now: number): void {
+    const capped =
+      replyText.length > MAX_MENTION_REPLY_CHARS
+        ? `${replyText.slice(0, MAX_MENTION_REPLY_CHARS - 1)}…`
+        : replyText;
+    const consumeContext =
+      row.context_entry_id !== null || row.context_watermark_ms !== null || row.context_entry_count !== null
+        ? 1
+        : 0;
+    this.db.sql
+      .prepare(
+        `UPDATE inline_mentions
+         SET status = 'completed',
+             reply_text = ?,
+             error = NULL,
+             context_consumed = ?,
+             updated_at = ?,
+             finished_at = ?
+         WHERE id = ? AND status = 'running'`,
+      )
+      .run(capped, consumeContext, now, now, row.id);
+    this.emitUpdateImmediate(row.parent_session_id, row.id);
+  }
+
+  private settleMentionFailed(row: InlineMentionRow, errorMessage: string, now: number): void {
+    // Preserve any partial streamed `reply_text` already stored on `row` for display/diagnostics,
+    // NEVER overwrite it with a stale prior turn's `reply`, and NEVER set `context_consumed = 1`.
+    this.db.sql
+      .prepare(
+        `UPDATE inline_mentions
+         SET status = 'failed',
+             error = ?,
+             context_consumed = 0,
+             updated_at = ?,
+             finished_at = ?
+         WHERE id = ? AND status = 'running'`,
+      )
+      .run(errorMessage, now, now, row.id);
+    this.emitUpdateImmediate(row.parent_session_id, row.id);
+  }
+
+  /** Authoritative synchronous hook called on `driver.on('turn-started')` for mention child sessions. */
+  onChildTurnStarted(childSessionId: string, ev: { turnStartedAt?: number }): void {
+    const row = this.getRunningMentionForChild(childSessionId);
+    if (!row) return;
+    if (row.turn_started_at !== null) return;
+    const startedAt = ev.turnStartedAt ?? this.now();
+    this.db.sql
+      .prepare(
+        `UPDATE inline_mentions
+         SET turn_started_at = ?, updated_at = ?
+         WHERE id = ? AND status = 'running' AND turn_started_at IS NULL`,
+      )
+      .run(startedAt, this.now(), row.id);
+  }
+
+  /** Authoritative synchronous hook called on `driver.on('turn-interrupted')` for mention child sessions. */
+  onChildTurnInterrupted(childSessionId: string): void {
+    const row = this.getRunningMentionForChild(childSessionId);
+    if (!row) return;
+    this.settleMentionFailed(row, 'Interrupted before finishing', this.now());
+  }
+
+  /**
+   * Authoritative synchronous hook called on `driver.on('turn-ended')` for mention child sessions.
+   * Settles the active mention immediately (immune to 80ms UI coalescing races with subsequent direct turns)
+   * and strictly fails on any error/interruption — NEVER attributing a prior turn's reply to a failed turn.
+   */
+  onChildTurnEnded(childSessionId: string, ev: ChildTurnEndedEvent): void {
+    const row = this.getRunningMentionForChild(childSessionId);
+    if (!row) return;
+    const now = this.now();
+
+    // Check interruption or error FIRST (before any `lastTurnAt` guard — catches Codex/ACP errors
+    // that don't advance `lastTurnAt` AND Claude failed second turns that retain turn 1's `reply`).
+    if (ev.interrupted) {
+      this.settleMentionFailed(row, ev.error || 'Interrupted before finishing', now);
+      return;
+    }
+
+    if (ev.error) {
+      const turnWasObserved =
+        row.turn_started_at !== null ||
+        ev.lastTurnStartedAt !== undefined ||
+        (row.delivery_client_id ? this.driver.delivery(childSessionId, row.delivery_client_id) !== 'unread' : true);
+      const isFreshError = ev.error !== row.baseline_error || turnWasObserved;
+      if (isFreshError) {
+        this.settleMentionFailed(row, ev.error, now);
+        return;
+      }
+    }
+
+    const turn = { at: ev.lastTurnAt, reply: ev.reply };
+    const definitiveComplete = this.hasDefinitiveNewCompletedTurn(row, turn);
+
+    if (ev.phase === 'idle') {
+      if (definitiveComplete) {
+        this.settleMentionCompleted(row, ev.reply!.trim(), now);
+        return;
+      }
+      // If delivery was explicitly lost, fail cleanly rather than hanging in `running`.
+      if (row.delivery_client_id && this.driver.delivery(childSessionId, row.delivery_client_id) === 'lost') {
+        this.settleMentionFailed(row, 'Message was not read before the turn ended', now);
+        return;
+      }
+      // If a turn started & ended cleanly with an empty reply, settle as failed.
+      const turnAdvanced =
+        (ev.lastTurnAt !== undefined && (row.baseline_turn_at === null || ev.lastTurnAt > row.baseline_turn_at)) ||
+        row.turn_started_at !== null;
+      if (turnAdvanced) {
+        this.settleMentionFailed(row, 'No reply received', now);
+      }
+      return;
+    }
+
+    if (ev.phase === 'exited') {
+      if (definitiveComplete) {
+        this.settleMentionCompleted(row, ev.reply!.trim(), now);
+      } else {
+        this.settleMentionFailed(row, ev.error || 'Mention session exited before finishing', now);
+      }
+    }
+  }
+
+  /** Hook called on `driver.on('session-reconciled')` for mention child sessions. */
+  onChildSessionReconciled(childSessionId: string, ev: ChildTurnEndedEvent): void {
+    const row = this.getRunningMentionForChild(childSessionId);
+    if (!row) return;
+    if (ev.phase === 'working' || ev.phase === 'starting') return;
+    this.onChildTurnEnded(childSessionId, ev);
+  }
+
   /**
    * Observes live state transitions for a mention's child session:
    * - Streams partial assistant text while `working` with throttled SSE updates (~500ms).
-   * - Settles the currently `running` mention row to `'completed'` or `'failed'` once its own turn finishes.
-   * - Strictly isolates turns via `(baseline_turn_at, baseline_reply_digest)` and never overwrites settled rows.
+   * - Settles the currently `running` mention row on `idle`/`exited` using strict turn-completion
+   *   and error/interruption checks (mirroring `onChildTurnEnded` for fallback/polling paths).
    */
   onChildSessionUpdate(childSessionId: string): void {
-    const row = this.db.sql
-      .prepare(
-        `SELECT * FROM inline_mentions
-         WHERE child_session_id = ? AND status = 'running'
-         ORDER BY created_at DESC, rowid DESC
-         LIMIT 1`,
-      )
-      .get(childSessionId) as unknown as InlineMentionRow | undefined;
+    const row = this.getRunningMentionForChild(childSessionId);
     if (!row) return;
 
     const live = this.driver.live(childSessionId);
@@ -995,6 +1607,15 @@ export class MentionCoordinator {
     const now = this.now();
 
     if (live?.phase === 'working') {
+      if (row.turn_started_at === null) {
+        this.db.sql
+          .prepare(
+            `UPDATE inline_mentions
+             SET turn_started_at = ?, updated_at = ?
+             WHERE id = ? AND status = 'running' AND turn_started_at IS NULL`,
+          )
+          .run(live.turnStartedAt ?? now, now, row.id);
+      }
       const partialText = live.partial && !live.partial.thinking ? live.partial.text : undefined;
       if (partialText !== undefined) {
         const capped =
@@ -1019,81 +1640,68 @@ export class MentionCoordinator {
       return;
     }
 
-    if (live?.phase === 'idle') {
-      const newTurn = this.isNewCompletedTurn(row, turn);
-      if (!newTurn) {
-        // Still waiting for the runner to pick up the newly dispatched turn (prior turn was idle).
-        return;
-      }
+    const isInterrupted =
+      typeof this.driver.isTurnInterrupted === 'function' ? this.driver.isTurnInterrupted(childSessionId) : false;
 
-      const rawReply = turn.reply?.trim() || row.reply_text?.trim() || '';
-      const cappedReply =
-        rawReply.length > MAX_MENTION_REPLY_CHARS
-          ? `${rawReply.slice(0, MAX_MENTION_REPLY_CHARS - 1)}…`
-          : rawReply;
-
-      if (live.error && !cappedReply) {
-        this.db.sql
-          .prepare(
-            `UPDATE inline_mentions
-             SET status = 'failed', error = ?, updated_at = ?, finished_at = ?
-             WHERE id = ? AND status = 'running'`,
-          )
-          .run(live.error, now, now, row.id);
-      } else if (cappedReply) {
-        this.db.sql
-          .prepare(
-            `UPDATE inline_mentions
-             SET status = 'completed', reply_text = ?, error = NULL, updated_at = ?, finished_at = ?
-             WHERE id = ? AND status = 'running'`,
-          )
-          .run(cappedReply, now, now, row.id);
-      } else {
-        this.db.sql
-          .prepare(
-            `UPDATE inline_mentions
-             SET status = 'failed', error = ?, updated_at = ?, finished_at = ?
-             WHERE id = ? AND status = 'running'`,
-          )
-          .run(live.error || 'No reply received', now, now, row.id);
-      }
-      this.emitUpdateImmediate(row.parent_session_id, row.id);
+    if (isInterrupted) {
+      this.settleMentionFailed(row, live?.error || 'Interrupted before finishing', now);
       return;
     }
 
-    // `!live || live.phase === 'exited'`: runner exited or session was removed.
-    const newTurn = this.isNewCompletedTurn(row, turn);
-    const completedReply = newTurn && turn.reply?.trim() ? turn.reply.trim() : row.reply_text?.trim() || '';
-    if (completedReply && !live?.error) {
-      const capped =
-        completedReply.length > MAX_MENTION_REPLY_CHARS
-          ? `${completedReply.slice(0, MAX_MENTION_REPLY_CHARS - 1)}…`
-          : completedReply;
-      this.db.sql
-        .prepare(
-          `UPDATE inline_mentions
-           SET status = 'completed', reply_text = ?, error = NULL, updated_at = ?, finished_at = ?
-           WHERE id = ? AND status = 'running'`,
-        )
-        .run(capped, now, now, row.id);
-    } else {
-      const errMsg = live?.error || 'Mention session exited before replying';
-      this.db.sql
-        .prepare(
-          `UPDATE inline_mentions
-           SET status = 'failed', error = ?, updated_at = ?, finished_at = ?
-           WHERE id = ? AND status = 'running'`,
-        )
-        .run(errMsg, now, now, row.id);
+    // Handle fresh errors BEFORE any `lastTurnAt` guard (fixes Codex/ACP failed turns that don't bump `lastTurnAt`
+    // AND Claude failed second turns that keep turn 1's `reply`).
+    if (live?.error) {
+      const delivery = row.delivery_client_id
+        ? this.driver.delivery(childSessionId, row.delivery_client_id)
+        : 'unknown';
+      const isFreshError =
+        live.error !== row.baseline_error ||
+        row.turn_started_at !== null ||
+        delivery === 'read' ||
+        delivery === 'lost';
+      if (isFreshError) {
+        this.settleMentionFailed(row, live.error, now);
+        return;
+      }
     }
-    this.emitUpdateImmediate(row.parent_session_id, row.id);
+
+    const definitiveComplete = this.hasDefinitiveNewCompletedTurn(row, turn);
+
+    if (live?.phase === 'idle') {
+      if (definitiveComplete) {
+        this.settleMentionCompleted(row, turn.reply!.trim(), now);
+        return;
+      }
+      const delivery = row.delivery_client_id
+        ? this.driver.delivery(childSessionId, row.delivery_client_id)
+        : 'unknown';
+      if (delivery === 'lost') {
+        this.settleMentionFailed(row, 'Message was not read before the turn ended', now);
+        return;
+      }
+      const turnAdvanced =
+        (turn.at !== undefined && (row.baseline_turn_at === null || turn.at > row.baseline_turn_at)) ||
+        row.turn_started_at !== null;
+      if (turnAdvanced) {
+        this.settleMentionFailed(row, 'No reply received', now);
+      }
+      return;
+    }
+
+    // `!live || live.phase === 'exited'`: NEVER promote partial streamed text without definitive completion!
+    if (definitiveComplete) {
+      this.settleMentionCompleted(row, turn.reply!.trim(), now);
+    } else {
+      this.settleMentionFailed(row, live?.error || 'Mention session exited before finishing', now);
+    }
   }
 
   /**
    * Reconciles any persisted `'running'` mentions on host startup once `driver.init()` finishes:
-   * - If the backing child session is missing, marks `'failed'`.
-   * - If the backing child session is still `'working'` or `'starting'`, leaves `'running'`.
-   * - If the backing child session is already `'idle'` or `'exited'`, settles cleanly to `'completed'` or `'failed'`.
+   * - Missing child -> `'failed'`.
+   * - Actively `'working'` or `'starting'` child -> stays `'running'`.
+   * - `'idle'` or `'exited'` child -> `'completed'` ONLY when a definitive completed turn exists
+   *   with no error/interruption; otherwise `'failed'` (preserving any partial streamed text without promoting it!).
    */
   reconcileStaleRunning(): number {
     const runningRows = this.db.sql
@@ -1105,14 +1713,7 @@ export class MentionCoordinator {
 
     for (const row of runningRows) {
       if (!this.driver.has(row.child_session_id)) {
-        this.db.sql
-          .prepare(
-            `UPDATE inline_mentions
-             SET status = 'failed', error = ?, updated_at = ?, finished_at = ?
-             WHERE id = ? AND status = 'running'`,
-          )
-          .run('Mention session is no longer available', now, now, row.id);
-        this.emitUpdateImmediate(row.parent_session_id, row.id);
+        this.settleMentionFailed(row, 'Mention session is no longer available', now);
         settled++;
         continue;
       }
@@ -1122,35 +1723,21 @@ export class MentionCoordinator {
         continue;
       }
 
-      // Child is already idle or exited at host startup: settle immediately (even if baseline didn't advance,
-      // because an idle/exited runner after restart will never magically run a lost turn).
+      const isInterrupted =
+        typeof this.driver.isTurnInterrupted === 'function'
+          ? this.driver.isTurnInterrupted(row.child_session_id)
+          : false;
       const turn = this.driver.lastTurn(row.child_session_id);
-      const newTurn = this.isNewCompletedTurn(row, turn);
-      const reply = (newTurn ? turn.reply?.trim() : undefined) || row.reply_text?.trim() || '';
+      const definitiveComplete = this.hasDefinitiveNewCompletedTurn(row, turn);
 
-      if (reply && !live?.error) {
-        const capped =
-          reply.length > MAX_MENTION_REPLY_CHARS
-            ? `${reply.slice(0, MAX_MENTION_REPLY_CHARS - 1)}…`
-            : reply;
-        this.db.sql
-          .prepare(
-            `UPDATE inline_mentions
-             SET status = 'completed', reply_text = ?, error = NULL, updated_at = ?, finished_at = ?
-             WHERE id = ? AND status = 'running'`,
-          )
-          .run(capped, now, now, row.id);
+      if (!isInterrupted && !live?.error && definitiveComplete) {
+        this.settleMentionCompleted(row, turn.reply!.trim(), now);
       } else {
-        const errMsg = live?.error || 'Mention did not finish before host restart';
-        this.db.sql
-          .prepare(
-            `UPDATE inline_mentions
-             SET status = 'failed', error = ?, updated_at = ?, finished_at = ?
-             WHERE id = ? AND status = 'running'`,
-          )
-          .run(errMsg, now, now, row.id);
+        const errMsg =
+          live?.error ||
+          (isInterrupted ? 'Interrupted before host restart' : 'Mention did not finish before host restart');
+        this.settleMentionFailed(row, errMsg, now);
       }
-      this.emitUpdateImmediate(row.parent_session_id, row.id);
       settled++;
     }
 
@@ -1159,18 +1746,47 @@ export class MentionCoordinator {
 
   /**
    * Authoritatively reads a completed mention's reply on the host, wraps it in a fresh untrusted boundary,
-   * validates parent session state (refusing archived/deleted/busy turns and requiring `allowResume` if exited),
-   * and forwards idempotently into the parent session.
+   * revalidates dismissal/archival immediately before socket write (`assertBeforeWrite`), and dispatches
+   * via a durable server-owned forwarding delivery identity (with lost-delivery retry reconciliation).
    */
   async forwardMention(
     parentSessionId: string,
     mentionId: string,
     req: ForwardMentionRequest = {},
   ): Promise<ForwardMentionResult> {
+    if (!this.driver.has(parentSessionId)) {
+      throw new DriveError(404, 'Parent session no longer exists');
+    }
+
+    const callerClientId = validateOptionalClientId(req.clientId);
+    const effectiveClientId = callerClientId ?? `mention-fwd:${mentionId}`;
+
+    const inflightKey = `${parentSessionId}::${mentionId}`;
+    const inflight = this.inflightForwards.get(inflightKey);
+    if (inflight) {
+      if (inflight.clientId !== effectiveClientId) {
+        throw new DriveError(409, 'A forward request for this mention is already in progress');
+      }
+      return inflight.promise;
+    }
+
+    const promise = this.runForwardMention(parentSessionId, mentionId, effectiveClientId, req).finally(() => {
+      this.inflightForwards.delete(inflightKey);
+    });
+    this.inflightForwards.set(inflightKey, { clientId: effectiveClientId, promise });
+    return promise;
+  }
+
+  private async runForwardMention(
+    parentSessionId: string,
+    mentionId: string,
+    effectiveClientId: string,
+    req: ForwardMentionRequest,
+  ): Promise<ForwardMentionResult> {
     const row = this.getMentionRow(parentSessionId, mentionId);
     if (!row) throw new DriveError(404, 'Mention not found');
 
-    if (row.status === 'dismissed') {
+    if (row.status === 'dismissed' || row.dismissed_at !== null) {
       throw new DriveError(409, 'Cannot forward a dismissed mention');
     }
     if (row.status !== 'completed') {
@@ -1181,31 +1797,62 @@ export class MentionCoordinator {
       throw new DriveError(409, 'Mention has no reply text to forward');
     }
 
-    const parentMeta = this.driver.meta(parentSessionId);
-    if (!parentMeta) throw new DriveError(404, 'Parent session no longer exists');
+    // Reconcile durable server-owned forwarding identity & reject conflicting clientId reuse.
+    let attempt = row.forward_attempt ?? 0;
+    let deliveryId = row.forward_delivery_id ?? `mention-fwd:${parentSessionId}:${mentionId}`;
 
-    const deliveryClientId =
-      typeof req.clientId === 'string' && req.clientId.trim()
-        ? req.clientId.trim().slice(0, 128)
-        : `mention-fwd:${mentionId}`;
+    if (row.forward_client_id && row.forward_client_id !== effectiveClientId) {
+      throw new DriveError(409, 'This mention was already forwarded with a different request id');
+    }
 
-    // Idempotent replay when already forwarded and delivered (read/unread).
-    if (row.forwarded_at !== null) {
-      const delivery = this.driver.delivery(parentSessionId, deliveryClientId);
-      if (delivery === 'read' || delivery === 'unread') {
+    if (row.forward_delivery_id) {
+      const deliveryState = this.driver.delivery(parentSessionId, row.forward_delivery_id);
+      if (deliveryState === 'read' || deliveryState === 'unread') {
+        if (row.forwarded_at === null) {
+          const now = this.now();
+          this.db.sql
+            .prepare(
+              `UPDATE inline_mentions
+               SET forwarded_at = ?, updated_at = ?
+               WHERE id = ? AND parent_session_id = ? AND status = 'completed' AND dismissed_at IS NULL`,
+            )
+            .run(now, now, mentionId, parentSessionId);
+        }
+        const latest = this.getMentionRow(parentSessionId, mentionId)!;
+        return { mention: rowToRecord(latest), delivered: true };
+      }
+      if (deliveryState === 'lost') {
+        // Prior delivery was provably lost: bump attempt and mint a fresh driver delivery ID so Driver sends it!
+        attempt += 1;
+        deliveryId = `mention-fwd:${parentSessionId}:${mentionId}:a${attempt}`;
+      } else if (row.forwarded_at !== null) {
+        // Confirmed forwarded previously (runner log may have rotated/compacted since).
         return { mention: rowToRecord(row), delivered: true };
       }
-      // Also check default idempotency key in case a retry omitted clientId.
-      const defaultDelivery = this.driver.delivery(parentSessionId, `mention-fwd:${mentionId}`);
-      if (defaultDelivery === 'read' || defaultDelivery === 'unread') {
-        return { mention: rowToRecord(row), delivered: true };
-      }
+    } else {
+      deliveryId = `mention-fwd:${parentSessionId}:${mentionId}`;
     }
 
     const ctx = await this.loadSource(parentSessionId);
-    if (ctx.isArchived(parentSessionId)) {
-      throw new DriveError(409, 'Unarchive the session before forwarding this reply');
-    }
+
+    const assertForwardSafe = () => {
+      if (!this.driver.has(parentSessionId)) {
+        throw new DriveError(404, 'Parent session no longer exists');
+      }
+      if (ctx.isArchived(parentSessionId)) {
+        throw new DriveError(409, 'Unarchive the session before forwarding this reply');
+      }
+      const cur = this.getMentionRow(parentSessionId, mentionId);
+      if (!cur) throw new DriveError(404, 'Mention not found');
+      if (cur.status === 'dismissed' || cur.dismissed_at !== null) {
+        throw new DriveError(409, 'Cannot forward a dismissed mention');
+      }
+      if (cur.status !== 'completed') {
+        throw new DriveError(409, 'Wait for the mention reply to finish before forwarding');
+      }
+    };
+
+    assertForwardSafe();
 
     const parentLive = this.driver.live(parentSessionId);
     if (parentLive && (parentLive.phase === 'working' || parentLive.phase === 'starting')) {
@@ -1231,17 +1878,42 @@ export class MentionCoordinator {
       reply: replyText,
     });
 
-    await this.driver.send(parentSessionId, wrapped, req.by, deliveryClientId, [], {
-      idleOnly: true,
-      allowResume: Boolean(req.allowResume),
-    });
+    // Persist forward attempt metadata BEFORE socket send so retries can reconcile cleanly.
+    this.db.sql
+      .prepare(
+        `UPDATE inline_mentions
+         SET forward_client_id = ?, forward_delivery_id = ?, forward_attempt = ?, forwarded_at = NULL, updated_at = ?
+         WHERE id = ? AND parent_session_id = ? AND status = 'completed' AND dismissed_at IS NULL`,
+      )
+      .run(effectiveClientId, deliveryId, attempt, this.now(), mentionId, parentSessionId);
+
+    try {
+      await this.driver.send(parentSessionId, wrapped, req.by, deliveryId, [], {
+        idleOnly: true,
+        allowResume: Boolean(req.allowResume),
+        assertBeforeWrite: assertForwardSafe,
+      });
+    } catch (err) {
+      // If provably failed before writing, clear unconfirmed forward metadata if this was the first attempt.
+      const st = this.driver.delivery(parentSessionId, deliveryId);
+      if (st === 'unknown' && attempt === 0 && !row.forward_client_id) {
+        this.db.sql
+          .prepare(
+            `UPDATE inline_mentions
+             SET forward_client_id = NULL, forward_delivery_id = NULL, updated_at = ?
+             WHERE id = ? AND parent_session_id = ? AND forwarded_at IS NULL`,
+          )
+          .run(this.now(), mentionId, parentSessionId);
+      }
+      throw err;
+    }
 
     const now = this.now();
     this.db.sql
       .prepare(
         `UPDATE inline_mentions
          SET forwarded_at = ?, updated_at = ?
-         WHERE id = ? AND parent_session_id = ?`,
+         WHERE id = ? AND parent_session_id = ? AND status = 'completed' AND dismissed_at IS NULL`,
       )
       .run(now, now, mentionId, parentSessionId);
 
@@ -1251,6 +1923,7 @@ export class MentionCoordinator {
       parent: parentSessionId,
       child: row.child_session_id,
       handle: row.handle,
+      attempt,
       by: req.by,
     });
     this.emitUpdateImmediate(parentSessionId, mentionId);
@@ -1259,14 +1932,18 @@ export class MentionCoordinator {
 
   /**
    * Dismisses a mention card (`status = 'dismissed'`, `dismissedAt = now`).
-   * If *this specific mention* was currently `running`, interrupts its active turn cleanly
-   * WITHOUT deleting or destroying the sticky sidekick session so future mentions can still reuse it.
+   * If *this specific mention* was currently `running` AND its active turn is still the child's
+   * active turn, interrupts ONLY that turn WITHOUT deleting/destroying the sticky sidekick session
+   * and WITHOUT interrupting an unrelated direct turn in the child thread.
    */
   async dismissMention(
     parentSessionId: string,
     mentionId: string,
     by?: string,
   ): Promise<{ mention: InlineMentionRecord }> {
+    if (!this.driver.has(parentSessionId)) {
+      throw new DriveError(404, 'Session not found');
+    }
     const row = this.getMentionRow(parentSessionId, mentionId);
     if (!row) throw new DriveError(404, 'Mention not found');
 
@@ -1289,7 +1966,15 @@ export class MentionCoordinator {
 
     if (wasRunning && this.driver.has(row.child_session_id)) {
       const childLive = this.driver.live(row.child_session_id);
-      if (childLive && (childLive.phase === 'working' || childLive.phase === 'starting')) {
+      const isChildActive = Boolean(
+        childLive && (childLive.phase === 'working' || childLive.phase === 'starting'),
+      );
+      // Only interrupt if the child's active turn matches this mention's turn (never interrupt an unrelated user turn!).
+      const turnMatches =
+        !childLive?.turnStartedAt ||
+        row.turn_started_at === null ||
+        childLive.turnStartedAt === row.turn_started_at;
+      if (isChildActive && turnMatches) {
         await this.driver.interrupt(row.child_session_id, by).catch(() => {});
       }
     }
@@ -1350,11 +2035,11 @@ export async function dispatchMentionsHttp(input: {
 
   // POST /api/sessions/:id/mentions
   if (method === 'POST' && parts.length === 4) {
+    if (!hasSession(sessionId)) return { status: 404, body: { error: 'Session not found' } };
     const text = typeof body?.text === 'string' ? body.text : '';
     const profile =
       typeof body?.profile === 'string' && body.profile.trim() ? body.profile.trim() : undefined;
-    const clientId =
-      typeof body?.clientId === 'string' && body.clientId.trim() ? body.clientId.trim() : undefined;
+    const clientId = validateOptionalClientId(body?.clientId);
     const fresh = body?.fresh === true;
     const res = await coordinator.createMentions(sessionId, {
       text,
@@ -1371,6 +2056,7 @@ export async function dispatchMentionsHttp(input: {
 
   // POST /api/sessions/:id/mentions/:mentionId/(forward|dismiss)
   if (method === 'POST' && parts.length === 6) {
+    if (!hasSession(sessionId)) return { status: 404, body: { error: 'Session not found' } };
     let mentionId = '';
     try {
       mentionId = decodeURIComponent(parts[4] ?? '');
@@ -1383,8 +2069,7 @@ export async function dispatchMentionsHttp(input: {
     const subAction = parts[5];
     if (subAction === 'forward') {
       const allowResume = body?.allowResume === true;
-      const clientId =
-        typeof body?.clientId === 'string' && body.clientId.trim() ? body.clientId.trim() : undefined;
+      const clientId = validateOptionalClientId(body?.clientId);
       const result = await coordinator.forwardMention(sessionId, mentionId, {
         allowResume,
         ...(clientId ? { clientId } : {}),

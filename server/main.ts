@@ -1381,19 +1381,35 @@ messaging.on('attention', liveChanged);
 driver.on('sessions', () => scheduleList(0));
 // Authoritative synchronous turn lifecycle hooks (before tool dispatch & independent of 80ms UI coalescing).
 driver.on('turn-started', (id: string, ev: { turnStartedAt?: number }) => {
+  if (mentions.isMentionChildSession(id)) {
+    mentions.onChildTurnStarted(id, ev);
+    return;
+  }
   if (driver.meta(id)?.reviewOf) return;
   briefs.onTurnStarted(id, ev);
 });
 driver.on('turn-ended', (id: string, ev: { phase: LiveState['phase']; error?: string; pendingCount: number; lastTurnAt?: number; turnStartedAt?: number; lastTurnStartedAt?: number; reply?: string; interrupted?: boolean }) => {
   invalidateDirtyCache(driver.meta(id)?.cwd);
+  if (mentions.isMentionChildSession(id)) {
+    mentions.onChildTurnEnded(id, ev);
+    return;
+  }
   if (driver.meta(id)?.reviewOf) return;
   briefs.onTurnEnded(id, ev);
 });
 driver.on('turn-interrupted', (id: string) => {
+  if (mentions.isMentionChildSession(id)) {
+    mentions.onChildTurnInterrupted(id);
+    return;
+  }
   if (driver.meta(id)?.reviewOf) return;
   briefs.markInterrupted(id);
 });
 driver.on('session-reconciled', (id: string, ev: { phase: LiveState['phase']; error?: string; pendingCount: number; lastTurnAt?: number; turnStartedAt?: number; lastTurnStartedAt?: number; reply?: string; interrupted?: boolean }) => {
+  if (mentions.isMentionChildSession(id)) {
+    mentions.onChildSessionReconciled(id, ev);
+    return;
+  }
   if (driver.meta(id)?.reviewOf) return;
   briefs.reconcileOnAttach(id, ev);
 });
@@ -1946,22 +1962,44 @@ const mentions = new MentionCoordinator({
     const meta = driver.meta(id);
     if (!meta) throw new DriveError(404, 'Session not found');
     const usesItems = meta.backend === 'codex' || meta.backend === 'antigravity';
-    const loadEntries = async (): Promise<{ title: string; entries: Entry[] }> => {
+    const loadEntries = async (): Promise<{ title: string; entries: Entry[]; transcriptUnavailable?: boolean }> => {
       if (usesItems) {
+        let transcriptUnavailable = false;
         const [page, summary] = await Promise.all([
-          new CodexTranscript(driver.sessionDir(id), { pageSize: 200 }).load().catch(() => ({ entries: [] as Entry[] })),
+          new CodexTranscript(driver.sessionDir(id), { pageSize: 200 }).load().catch(() => {
+            transcriptUnavailable = true;
+            return { entries: [] as Entry[] };
+          }),
           readCodexSummary(driver.sessionDir(id)).catch(() => undefined),
         ]);
-        return { title: meta.title || summary?.title || meta.firstPrompt || 'Session', entries: page.entries };
+        return {
+          title: meta.title || summary?.title || meta.firstPrompt || 'Session',
+          entries: page.entries,
+          ...(transcriptUnavailable ? { transcriptUnavailable: true } : {}),
+        };
       }
-      const path = await transcriptOf(id);
+      const ownPath = await transcriptOf(id);
+      const resolvedPath =
+        ownPath && existsSync(ownPath) ? ownPath : await originalOf(meta);
+      if (!resolvedPath || !existsSync(resolvedPath)) {
+        return {
+          title: meta.title || meta.firstPrompt || 'Session',
+          entries: [],
+        };
+      }
+      let transcriptUnavailable = false;
       const [page, summary] = await Promise.all([
-        path && existsSync(path)
-          ? new Transcript(path, { pageSize: 200 }).load().catch(() => ({ entries: [] as Entry[] }))
-          : Promise.resolve({ entries: [] as Entry[] }),
-        path && existsSync(path) ? own.read(path).catch(() => undefined) : Promise.resolve(undefined),
+        new Transcript(resolvedPath, { pageSize: 200 }).load().catch(() => {
+          transcriptUnavailable = true;
+          return { entries: [] as Entry[] };
+        }),
+        own.read(resolvedPath).catch(() => undefined),
       ]);
-      return { title: meta.title || summary?.title || meta.firstPrompt || 'Session', entries: page.entries };
+      return {
+        title: meta.title || summary?.title || meta.firstPrompt || 'Session',
+        entries: page.entries,
+        ...(transcriptUnavailable ? { transcriptUnavailable: true } : {}),
+      };
     };
     const [loaded, changes] = await Promise.all([
       loadEntries(),
@@ -1970,6 +2008,7 @@ const mentions = new MentionCoordinator({
     return {
       title: loaded.title,
       entries: loaded.entries,
+      ...(loaded.transcriptUnavailable ? { transcriptUnavailable: true } : {}),
       changes,
       isArchived: (sid) => archive.has(sid),
     };
@@ -4601,6 +4640,7 @@ async function handlePost(req: IncomingMessage, res: ServerResponse, parts: stri
     driver.cancelHostApprovals(id, 'session_deleted');
     orchestration.deleteForSession(id);
     await driver.remove(id, by);
+    mentions.deleteForSession(id);
     scheduleList(0);
     if (parentOrTarget) scheduleOrchestrationBroadcast(parentOrTarget);
     return json(res, { ok: true });

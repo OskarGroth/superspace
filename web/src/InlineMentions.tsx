@@ -2,13 +2,12 @@
 // Solid 2 strict: never destructure props, never write signals inside reactive compute scopes,
 // and always render reply markdown through the sanitized `<Markdown>` island.
 
-import { createMemo, createSignal, For, onSettled, Show, untrack } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
 import type { BackendId, InlineMentionRecord, LiveState } from '../../shared/types.ts';
-import { fromStore } from './adapter.ts';
 import { ApiError } from './api.ts';
 import { backendLabel } from './format.ts';
 import { Markdown } from './Markdown.tsx';
-import { mentionsFor } from './state/mentions.ts';
+import { mentionsFor, type SessionMentionsState } from './state/mentions.ts';
 import { select } from './state/route.ts';
 
 function statusLabel(status: InlineMentionRecord['status']): string {
@@ -29,7 +28,6 @@ function MentionCard(props: {
   const [error, setError] = createSignal<string>();
   const [needsResumeConfirm, setNeedsResumeConfirm] = createSignal(false);
 
-  const store = mentionsFor(untrack(() => props.sessionId));
   const parentName = createMemo(() => backendLabel(props.parentBackend));
   const subtitle = createMemo(() => {
     const parts: string[] = [backendLabel(props.mention.backend)];
@@ -47,6 +45,7 @@ function MentionCard(props: {
 
   const doForward = async (allowResume: boolean) => {
     if (busy()) return;
+    const store = mentionsFor(props.sessionId);
     setBusy(true);
     setError(undefined);
     try {
@@ -65,6 +64,7 @@ function MentionCard(props: {
 
   const doDismiss = async () => {
     if (busy()) return;
+    const store = mentionsFor(props.sessionId);
     setBusy(true);
     setError(undefined);
     try {
@@ -196,10 +196,22 @@ export function InlineMentions(props: {
   parentPhase?: LiveState['phase'];
   onOpenSession?: (sessionId: string) => void;
 }) {
-  const initialSessionId = untrack(() => props.sessionId);
-  const store = mentionsFor(initialSessionId);
-  onSettled(() => store.open());
-  const state = fromStore(store.store);
+  const [state, setState] = createSignal<SessionMentionsState>({ mentions: [], loaded: false });
+
+  createEffect(
+    () => props.sessionId,
+    (sid) => {
+      const store = mentionsFor(sid);
+      setState(store.store.get());
+      const unsub = store.store.subscribe(() => setState(store.store.get()));
+      const close = store.open();
+      return () => {
+        unsub();
+        close();
+      };
+    },
+  );
+
   const visible = createMemo(() => state().mentions.filter((m) => m.status !== 'dismissed'));
 
   return (

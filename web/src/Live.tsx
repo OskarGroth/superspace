@@ -935,7 +935,7 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
     mentions: () => !props.session.reviewOf,
   });
   const parsedMention = createMemo(() =>
-    !props.session.reviewOf && input.files().length === 0 ? parseLeadingMentions(composerText()) : null,
+    !props.session.reviewOf ? parseLeadingMentions(composerText()) : null,
   );
   const parsedMentionHandlesKey = createMemo(
     () => parsedMention()?.targets.map((t) => t.handle).join(' ') ?? '',
@@ -947,12 +947,19 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
     },
     { defer: true },
   );
-  const activeMention = createMemo(() => (bypassMention() ? null : parsedMention()));
+  const mentionHasAttachments = createMemo(() => Boolean(parsedMention() && input.files().length > 0 && !bypassMention()));
+  const activeMention = createMemo(() => (bypassMention() || input.files().length > 0 ? null : parsedMention()));
   const mentionHandlesSummary = createMemo(() => {
     const m = parsedMention();
     if (!m) return '';
     return m.targets.map((t) => t.handle).join(' & ');
   });
+  const [failedMentionDraft, setFailedMentionDraft] = createSignal<{ text: string; clientId: string }>();
+  const restorableFailedDraft = createMemo(() => {
+    const d = failedMentionDraft();
+    return d && composerText().trim() !== d.text.trim() ? d : undefined;
+  });
+  const mentionClientIdFor = requestIds();
   const ready = () => hasText() || input.files().length > 0;
   let draftSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const flushDraftSave = () => {
@@ -1143,20 +1150,45 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
         return;
       }
     }
+    // Do NOT silently reroute a leading @Model mention with attachments to the parent session.
+    if (mentionHasAttachments()) {
+      setHostActionError('Inline @mentions don’t support attachments yet — remove attachments or click "Send normally ×".');
+      return;
+    }
     // Inline cross-model @mention submission (strict read-only sidekick, unless user toggled "Send normally ×").
-    if (activeMention() && !input.files().length) {
+    const mentionParsed = activeMention();
+    if (mentionParsed && !input.files().length) {
       if (hostActionBusy()) return;
       const rawPrompt = field.value;
+      const parentBackend = props.session.backend ?? 'claude';
+      // Only inherit parent profile when ALL resolved targets use the same backend as the parent.
+      const inheritProfile =
+        props.session.profile && mentionParsed.targets.every((target) => target.backend === parentBackend)
+          ? props.session.profile
+          : undefined;
+      const pendingFailed = failedMentionDraft();
+      const clientId =
+        pendingFailed && pendingFailed.text === rawPrompt
+          ? pendingFailed.clientId
+          : mentionClientIdFor({ text: rawPrompt.trim(), profile: inheritProfile ?? '' });
       clearFieldAndDraft();
+      setFailedMentionDraft(undefined);
       setHostActionBusy(true);
       setHostActionError(undefined);
       void mentionsFor(sessionId)
-        .submit(rawPrompt, props.session.profile ? { profile: props.session.profile } : undefined)
+        .submit(rawPrompt, {
+          clientId,
+          ...(inheritProfile ? { profile: inheritProfile } : {}),
+        })
         .catch((err) => {
           setHostActionError((err as Error).message || 'Could not send inline mention');
           if (field && !field.value.trim()) {
             field.value = rawPrompt;
             setComposerText(rawPrompt);
+            setFailedMentionDraft({ text: rawPrompt, clientId });
+          } else {
+            // Preserve failed draft non-destructively when the user already began typing a new message.
+            setFailedMentionDraft({ text: rawPrompt, clientId });
           }
         })
         .finally(() => {
@@ -1348,6 +1380,34 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
       <Show when={hostActionError()}>
         <div class="composer-host-err">{hostActionError()}</div>
       </Show>
+      <Show when={restorableFailedDraft()}>
+        {(draft) => (
+          <div class="composer-mention-failed" role="status">
+            <span>Previous inline mention failed to send.</span>
+            <span class="composer-mention-failed-actions">
+              <button
+                type="button"
+                class="composer-mention-hint-toggle"
+                onClick={() => {
+                  if (!field) return;
+                  field.value = draft().text;
+                  setComposerText(draft().text);
+                  field.focus();
+                }}
+              >
+                Restore draft
+              </button>
+              <button
+                type="button"
+                class="composer-mention-hint-toggle"
+                onClick={() => setFailedMentionDraft(undefined)}
+              >
+                Dismiss
+              </button>
+            </span>
+          </div>
+        )}
+      </Show>
       <Show when={parsedMention()}>
         <div class="composer-mention-hint" role="status">
           <Show
@@ -1369,9 +1429,14 @@ export function Composer(props: { session: SessionSummary; live?: LiveState }) {
           >
             <span class="composer-mention-hint-main">
               <span class="composer-mention-hint-dot" aria-hidden="true" />
-              <span>
-                Asking <span class="composer-mention-hint-handles">{mentionHandlesSummary()}</span> · Read-only inline
-              </span>
+              <Show
+                when={!mentionHasAttachments()}
+                fallback={<span>Inline @mentions don’t support attachments — remove them or send normally</span>}
+              >
+                <span>
+                  Asking <span class="composer-mention-hint-handles">{mentionHandlesSummary()}</span> · Read-only inline
+                </span>
+              </Show>
             </span>
             <button
               type="button"

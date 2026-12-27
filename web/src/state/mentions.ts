@@ -1,7 +1,9 @@
 // Plain TypeScript state store for host-owned inline cross-model @mentions per parent session.
 // Subscribes to global SSE `mentions_updated` events and reconnect snapshots without coupling to Solid.
+// Uses monotonic state merging & dismissal tombstones so delayed POST/GET responses can never regress
+// a completed, failed, forwarded, or dismissed mention card.
 
-import type { InlineMentionRecord } from '../../../shared/types.ts';
+import type { InlineMentionRecord, InlineMentionStatus } from '../../../shared/types.ts';
 import {
   fetchSessionMentionsApi,
   postDismissMentionApi,
@@ -19,6 +21,39 @@ export interface SessionMentionsState {
 
 const MAX_CACHED_SESSIONS = 32;
 
+function statusRank(status: InlineMentionStatus): number {
+  if (status === 'dismissed') return 2;
+  if (status === 'completed' || status === 'failed') return 1;
+  return 0;
+}
+
+/** Monotonically merges `incoming` onto `existing` so delayed responses never regress state. */
+export function mergeMentionMonotonic(
+  existing: InlineMentionRecord | undefined,
+  incoming: InlineMentionRecord,
+): InlineMentionRecord {
+  if (!existing) return incoming;
+  const prevRank = statusRank(existing.status);
+  const nextRank = statusRank(incoming.status);
+  if (nextRank < prevRank) {
+    return existing;
+  }
+  if (nextRank === prevRank && incoming.updatedAt < existing.updatedAt) {
+    return existing;
+  }
+  // Preserve monotonic `forwardedAt` once confirmed.
+  if (existing.forwardedAt && !incoming.forwardedAt) {
+    return { ...incoming, forwardedAt: existing.forwardedAt };
+  }
+  return incoming;
+}
+
+function sortMentions(list: InlineMentionRecord[]): InlineMentionRecord[] {
+  return list.sort((a, b) =>
+    a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id),
+  );
+}
+
 export class SessionMentionsStore {
   readonly sessionId: string;
   readonly store = new Store<SessionMentionsState>({ mentions: [], loaded: false });
@@ -26,12 +61,14 @@ export class SessionMentionsStore {
   private unsubUpdates?: () => void;
   private fetchGen = 0;
   private controller?: AbortController;
+  /** Local tombstones preventing an overlapping GET/POST from resurrecting a dismissed card. */
+  private dismissedIds = new Set<string>();
 
   constructor(sessionId: string) {
     this.sessionId = sessionId;
   }
 
-  /** Opens live sync for this session; returns a cleanup callback for `onSettled`. */
+  /** Opens live sync for this session; returns a cleanup callback for `onSettled` / `createEffect`. */
   open(): () => void {
     this.refs++;
     if (this.refs === 1) {
@@ -68,13 +105,21 @@ export class SessionMentionsStore {
         signal: ctrl.signal,
       });
       if (gen !== this.fetchGen) return;
-      this.store.set({ mentions, loaded: true });
+      this.store.update((cur) => {
+        const prevById = new Map(cur.mentions.map((m) => [m.id, m]));
+        const next: InlineMentionRecord[] = [];
+        for (const rec of mentions) {
+          if (rec.status === 'dismissed' || this.dismissedIds.has(rec.id)) continue;
+          next.push(mergeMentionMonotonic(prevById.get(rec.id), rec));
+        }
+        return { mentions: sortMentions(next), loaded: true };
+      });
     } catch (err) {
       if (gen !== this.fetchGen) return;
       if ((err as Error)?.name === 'AbortError') return;
+      // Preserve last valid mentions snapshot if hydration fails.
       this.store.update((cur) => ({
         ...cur,
-        loaded: true,
         error: (err as Error)?.message || 'Could not load mentions',
       }));
     }
@@ -85,13 +130,14 @@ export class SessionMentionsStore {
     this.store.update((cur) => {
       const byId = new Map(cur.mentions.map((m) => [m.id, m]));
       for (const rec of records) {
-        if (rec.status === 'dismissed') byId.delete(rec.id);
-        else byId.set(rec.id, rec);
+        if (rec.status === 'dismissed' || this.dismissedIds.has(rec.id)) {
+          this.dismissedIds.add(rec.id);
+          byId.delete(rec.id);
+          continue;
+        }
+        byId.set(rec.id, mergeMentionMonotonic(byId.get(rec.id), rec));
       }
-      const next = [...byId.values()].sort((a, b) =>
-        a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id),
-      );
-      return { mentions: next, loaded: true };
+      return { mentions: sortMentions([...byId.values()]), loaded: true };
     });
   }
 
@@ -120,6 +166,7 @@ export class SessionMentionsStore {
   }
 
   async dismiss(mentionId: string): Promise<InlineMentionRecord> {
+    this.dismissedIds.add(mentionId);
     const res = await postDismissMentionApi(this.sessionId, mentionId);
     this.upsert([res.mention]);
     return res.mention;

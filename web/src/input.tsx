@@ -3,7 +3,7 @@
 
 import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
 import type { Attachment, CommandOption } from '../../shared/types.ts';
-import { matchMentionQuery } from '../../shared/mentions.ts';
+import { lookupMentionHandle, matchMentionQuery } from '../../shared/mentions.ts';
 
 export interface PendingFile extends Attachment {
   id: string;
@@ -44,6 +44,7 @@ function refusal(file: File): string | undefined {
 }
 
 interface Suggestion {
+  id: string;
   kind: 'command' | 'mention' | 'file';
   label: string;
   detail?: string;
@@ -170,6 +171,7 @@ export function messageInput(opts: {
         .sort((a, b) => a.score - b.score || a.c.name.localeCompare(b.c.name))
         .slice(0, 14)
         .map(({ c }) => ({
+          id: `cmd:${c.name}`,
           kind: 'command' as const,
           label: `/${c.name}`,
           detail: c.argumentHint ? `${c.argumentHint}${c.description ? ` · ${c.description}` : ''}` : c.description,
@@ -182,6 +184,7 @@ export function messageInput(opts: {
 
     const mentionItems: Suggestion[] = mentionMatch
       ? mentionMatch.candidates.map((spec) => ({
+          id: `mention:${spec.alias}`,
           kind: 'mention' as const,
           label: spec.handle.slice(1),
           detail: spec.description,
@@ -189,10 +192,11 @@ export function messageInput(opts: {
         }))
       : [];
 
-    if (mentionItems.length > 0) {
-      setSuggestions(mentionItems);
-      setActive(0);
-    }
+    // Synchronously replace suggestions with current-mode items (clears stale command/model rows while files fetch).
+    const prevActiveId = suggestions()[active()]?.id;
+    setSuggestions(mentionItems);
+    const preservedIdx = prevActiveId ? mentionItems.findIndex((s) => s.id === prevActiveId) : -1;
+    setActive(preservedIdx >= 0 ? preservedIdx : 0);
 
     const fileQuery = token?.kind === 'file' ? token.query : undefined;
     if (fileQuery === undefined) return;
@@ -201,18 +205,25 @@ export function messageInput(opts: {
       (paths) => {
         if (mine !== lookup) return;
         const fileLimit = mentionItems.length > 0 ? Math.max(4, 14 - mentionItems.length) : 14;
-        // Claude Code reads a quoted path for names with spaces.
+        // Claude Code reads a quoted path for names with spaces; prefix root filenames colliding with
+        // model handles as `@./<file>` so picking a file is never misparsed as an inline @Model mention.
         const fileItems: Suggestion[] = paths.slice(0, fileLimit).map((p) => {
           const { name, dir } = splitFileDisplay(p);
+          const safePath = !dir && lookupMentionHandle(p) ? `./${p}` : p;
           return {
+            id: `file:${p}`,
             kind: 'file' as const,
             label: name,
             detail: dir,
-            insert: /\s/.test(p) ? `@"${p}" ` : `@${p} `,
+            insert: /\s/.test(safePath) ? `@"${safePath}" ` : `@${safePath} `,
           };
         });
-        setSuggestions([...mentionItems, ...fileItems]);
-        setActive(0);
+        const merged = [...mentionItems, ...fileItems];
+        // Preserve the user's keyboard selection by stable item id across async file results.
+        const currentSelectedId = suggestions()[active()]?.id;
+        const nextIdx = currentSelectedId ? merged.findIndex((s) => s.id === currentSelectedId) : -1;
+        setSuggestions(merged);
+        setActive(nextIdx >= 0 ? nextIdx : 0);
       },
       () => mine === lookup && setSuggestions(mentionItems),
     );
@@ -224,13 +235,14 @@ export function messageInput(opts: {
     let start: number | undefined;
     if (s.kind === 'mention') {
       const m = matchMentionQuery(el.value.slice(0, caret));
-      start = m?.startIndex;
-    }
-    if (start === undefined) {
+      // Reject stale model picks if caret is no longer at a valid leading @mention slot.
+      if (!m) return close();
+      start = m.startIndex;
+    } else {
       token = tokenAt(el.value, caret);
-      start = token?.start;
+      if (!token || token.kind !== s.kind) return close();
+      start = token.start;
     }
-    if (start === undefined) return close();
     el.value = el.value.slice(0, start) + s.insert + el.value.slice(caret);
     const at = start + s.insert.length;
     el.setSelectionRange(at, at);
