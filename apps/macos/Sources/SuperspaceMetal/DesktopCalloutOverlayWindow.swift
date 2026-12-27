@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import QuartzCore
 import SuperspaceCore
+import ZeroKitMac
 
 /// Lightweight, strictly non-activating borderless floating panel used exclusively for
 /// Embodied Desktop `guide` posture visual callouts (one panel per `NSScreen`).
@@ -10,7 +11,7 @@ private final class NonActivatingCalloutPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// Top-left flipped content view hosting both 120Hz vector `CALayer`s and real `NSVisualEffectView` pills.
+/// Top-left flipped content view hosting both 120Hz vector `CALayer`s and `ZeroKitBackdropBlurView` pills.
 private final class FlippedCalloutContentView: NSView {
     override var isFlipped: Bool { true }
 }
@@ -28,43 +29,37 @@ private final class WeakCalloutDisplayLinkProxy: NSObject {
     }
 }
 
-/// Real AppKit Liquid Glass vibrancy pill (`NSVisualEffectView`, `.hudWindow`, `.behindWindow`)
-/// with a gossamer specular hairline rim, ambient elevation shadow, and crisp Dark Obsidian / Light Opal parity.
+/// Behind-window Liquid Glass vibrancy pill powered by `ZeroKitBackdropBlurView` (`CABackdropLayer` +
+/// `SuperspaceMaterials.calloutPill` + live `tracksLuma` adaptive polarity with hysteresis/deadband,
+/// zero Screen Recording permissions, and automatic Reduce Transparency fallback to preferred theme).
 private final class LiquidGlassCalloutPillView: NSView {
-    private let effectView = NSVisualEffectView()
-    private let tintOverlay = NSView()
-    private let borderOverlay = NSView()
+    private let backdropView = ZeroKitBackdropBlurView()
     private let labelField = NSTextField(labelWithString: "")
+    private var preferredLightMode: Bool
+    private var liveBackdropIsLight: Bool?
+    private var lastAppliedEffectiveLight: Bool?
+    private var lastAppliedCornerRadius: CGFloat = -1
+    private var accessibilityObserver: NSObjectProtocol?
 
     override var isFlipped: Bool { true }
 
     init(frame: CGRect, text: String, lightMode: Bool) {
+        self.preferredLightMode = lightMode
         super.init(frame: frame)
         wantsLayer = true
         layer?.masksToBounds = false
 
-        effectView.frame = bounds
-        effectView.autoresizingMask = [.width, .height]
-        effectView.material = .hudWindow
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = frame.height * 0.5
-        effectView.layer?.masksToBounds = true
-        addSubview(effectView)
-
-        tintOverlay.frame = bounds
-        tintOverlay.autoresizingMask = [.width, .height]
-        tintOverlay.wantsLayer = true
-        effectView.addSubview(tintOverlay)
-
-        borderOverlay.frame = bounds
-        borderOverlay.autoresizingMask = [.width, .height]
-        borderOverlay.wantsLayer = true
-        borderOverlay.layer?.cornerRadius = frame.height * 0.5
-        borderOverlay.layer?.borderWidth = 0.75
-        borderOverlay.layer?.backgroundColor = NSColor.clear.cgColor
-        effectView.addSubview(borderOverlay)
+        backdropView.frame = bounds
+        backdropView.autoresizingMask = [.width, .height]
+        backdropView.windowServerAware = true
+        backdropView.onLumaChanged = { [weak self] _, isLightBackdrop in
+            guard let self, !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency else { return }
+            if self.liveBackdropIsLight != isLightBackdrop {
+                self.liveBackdropIsLight = isLightBackdrop
+                self.applyEffectiveAppearance()
+            }
+        }
+        addSubview(backdropView)
 
         let font = NSFont.systemFont(ofSize: 12.0, weight: .medium)
         labelField.font = font
@@ -76,10 +71,26 @@ private final class LiquidGlassCalloutPillView: NSView {
         labelField.isSelectable = false
         labelField.drawsBackground = false
         labelField.isBezeled = false
-        effectView.addSubview(labelField)
+        addSubview(labelField)
+
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncLumaTrackingForWindowAndAccessibility(hasWindow: self?.window != nil)
+            }
+        }
 
         layoutLabel()
-        applyTheme(lightMode: lightMode)
+        applyEffectiveAppearance(force: true)
+    }
+
+    deinit {
+        if let obs = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
     }
 
     @available(*, unavailable)
@@ -87,42 +98,72 @@ private final class LiquidGlassCalloutPillView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        syncLumaTrackingForWindowAndAccessibility(hasWindow: newWindow != nil)
+    }
+
+    private func syncLumaTrackingForWindowAndAccessibility(hasWindow: Bool) {
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let shouldTrack = hasWindow && !reduceTransparency
+        backdropView.tracksLuma = shouldTrack
+        if !shouldTrack {
+            liveBackdropIsLight = nil
+            applyEffectiveAppearance()
+        }
+    }
+
     override func layout() {
         super.layout()
-        effectView.layer?.cornerRadius = bounds.height * 0.5
-        borderOverlay.layer?.cornerRadius = bounds.height * 0.5
+        backdropView.frame = bounds
+        let radius = bounds.height * 0.5
+        if abs(radius - lastAppliedCornerRadius) > 0.25 {
+            lastAppliedCornerRadius = radius
+            backdropView.cornerRadius = radius
+        }
         layoutLabel()
     }
 
     func update(text: String, frame: CGRect, lightMode: Bool) {
         self.frame = frame
         labelField.stringValue = text
-        effectView.layer?.cornerRadius = frame.height * 0.5
-        borderOverlay.layer?.cornerRadius = frame.height * 0.5
+        preferredLightMode = lightMode
+        backdropView.frame = bounds
         layoutLabel()
-        applyTheme(lightMode: lightMode)
+        applyEffectiveAppearance()
     }
 
     func applyTheme(lightMode: Bool) {
-        effectView.appearance = NSAppearance(named: lightMode ? .aqua : .darkAqua)
-        effectView.material = lightMode ? .popover : .hudWindow
+        preferredLightMode = lightMode
+        applyEffectiveAppearance()
+    }
 
-        // Subtle optical glass wash (never an opaque flat box!)
-        tintOverlay.layer?.backgroundColor = (lightMode
-            ? NSColor(calibratedWhite: 0.99, alpha: 0.34)
-            : NSColor(calibratedWhite: 0.08, alpha: 0.28)).cgColor
+    private func applyEffectiveAppearance(force: Bool = false) {
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let effectiveLight = SuperspaceMaterials.resolveEffectiveLightMode(
+            themeIsLight: preferredLightMode,
+            backdropIsLight: liveBackdropIsLight,
+            respectsBackdropLuma: !reduceTransparency
+        )
+        let radius = bounds.height * 0.5
+        let radiusChanged = abs(radius - lastAppliedCornerRadius) > 0.25
+        guard force || effectiveLight != lastAppliedEffectiveLight || radiusChanged else { return }
 
-        // Gossamer monochrome specular hairline rim
-        borderOverlay.layer?.borderColor = (lightMode
-            ? NSColor(calibratedWhite: 0.08, alpha: 0.14)
-            : NSColor(calibratedWhite: 1.0, alpha: 0.22)).cgColor
+        lastAppliedEffectiveLight = effectiveLight
+        lastAppliedCornerRadius = radius
 
-        labelField.textColor = lightMode
+        backdropView.apply(
+            SuperspaceMaterials.calloutPill(isLight: effectiveLight),
+            cornerRadius: radius,
+            isWindowActive: true
+        )
+
+        labelField.textColor = effectiveLight
             ? NSColor(calibratedWhite: 0.08, alpha: 0.96)
             : NSColor(calibratedWhite: 0.97, alpha: 0.96)
 
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = lightMode ? 0.16 : 0.34
+        layer?.shadowOpacity = effectiveLight ? 0.16 : 0.34
         layer?.shadowRadius = 11.0
         layer?.shadowOffset = CGSize(width: 0, height: -3)
     }

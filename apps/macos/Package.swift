@@ -107,6 +107,7 @@ let package = Package(
             dependencies: [
                 "SuperspaceCore",
                 .product(name: "ZeroKitCore", package: "ZeroKit"),
+                .product(name: "ZeroKitMac", package: "ZeroKit", condition: .when(platforms: [.macOS])),
                 .product(name: "ZeroKitTestKit", package: "ZeroKit")
             ],
             path: "Tests/SuperspaceCoreTests"
