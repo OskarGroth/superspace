@@ -3,6 +3,9 @@ import Metal
 import simd
 import ZeroKitCore
 import ZeroKitTestKit
+#if os(macOS)
+import ZeroKitMac
+#endif
 @testable import SuperspaceCore
 
 final class ZeroKitV12AdoptionTests: XCTestCase {
@@ -259,4 +262,115 @@ final class ZeroKitV12AdoptionTests: XCTestCase {
         XCTAssertEqual(list.totalHeight, 232, accuracy: 0.01)
         XCTAssertEqual(list.topY(for: 2), 148, accuracy: 0.01)
     }
+
+    // MARK: - 6. ZeroKitCore Navigation Gesture Deduplication
+
+    func testNavigationGestureRecognizersForwardCanonicallyToZeroKitCore() {
+        XCTAssertTrue(SuperspaceCore.ForceTouchStageLatch.self == ZeroKitCore.ForceTouchStageLatch.self)
+        XCTAssertTrue(SuperspaceCore.TrackpadScrollGesturePhase.self == ZeroKitCore.TrackpadScrollGesturePhase.self)
+        XCTAssertTrue(SuperspaceCore.TrackpadSwipeBackRecognizer.self == ZeroKitCore.TrackpadSwipeBackRecognizer.self)
+
+        var rec = TrackpadSwipeBackRecognizer(triggerThresholdPt: 50.0, horizontalDominanceRatio: 1.5)
+        XCTAssertEqual(rec.progress, 0.0, accuracy: 0.001)
+        XCTAssertFalse(rec.processScroll(
+            deltaX: 25.0,
+            deltaY: 0.0,
+            isDirectionInvertedFromDevice: true,
+            hasPreciseDeltas: true,
+            phase: .began,
+            isMomentum: false,
+            isEligibleSurface: true
+        ))
+        XCTAssertEqual(rec.progress, 0.5, accuracy: 0.001, "ZeroKitCore recognizer exposes normalized swipe-back progress")
+        XCTAssertTrue(rec.processScroll(
+            deltaX: 30.0,
+            deltaY: 0.0,
+            isDirectionInvertedFromDevice: true,
+            hasPreciseDeltas: true,
+            phase: .changed,
+            isMomentum: false,
+            isEligibleSurface: true
+        ))
+        XCTAssertEqual(rec.progress, 1.0, accuracy: 0.001)
+    }
+
+    // MARK: - 7. Superspace SurfaceMaterial Calibration & Adaptive Luma Polarity
+
+    func testSuperspaceMaterialsPreserveObsidianAndLightOpalCalibrationAndFallbacks() {
+        let pairs: [(SurfaceMaterial, SurfaceMaterial)] = [
+            (SuperspaceMaterials.floatingCoach(isLight: false), SuperspaceMaterials.floatingCoach(isLight: true)),
+            (SuperspaceMaterials.calloutPill(isLight: false), SuperspaceMaterials.calloutPill(isLight: true)),
+            (SuperspaceMaterials.ambientOrbCapsule(isLight: false), SuperspaceMaterials.ambientOrbCapsule(isLight: true))
+        ]
+
+        for (dark, light) in pairs {
+            XCTAssertGreaterThan(dark.blurRadiusPt, 16)
+            XCTAssertGreaterThan(light.blurRadiusPt, 16)
+            // Dark Obsidian stays deep dark; Light Opal stays airy light
+            XCTAssertLessThan(dark.tintFill.x, 0.12)
+            XCTAssertGreaterThan(light.tintFill.x, 0.90)
+            // Reduce Transparency fallbacks must always be 100% opaque
+            XCTAssertEqual(dark.reduceTransparencyFill.w, 1.0, accuracy: 0.001)
+            XCTAssertEqual(light.reduceTransparencyFill.w, 1.0, accuracy: 0.001)
+            // Inactive window fallbacks must stay legible and calm
+            XCTAssertGreaterThanOrEqual(dark.inactiveFill.w, 0.94)
+            XCTAssertGreaterThanOrEqual(light.inactiveFill.w, 0.94)
+            XCTAssertTrue(dark.continuousCorners)
+            XCTAssertTrue(light.continuousCorners)
+
+            // 120 Hz interpolation must stay finite and smooth
+            let mid = SurfaceMaterial.lerp(dark, light, t: 0.5)
+            XCTAssertTrue(mid.blurRadiusPt.isFinite)
+            XCTAssertGreaterThan(mid.tintFill.x, dark.tintFill.x)
+            XCTAssertLessThan(mid.tintFill.x, light.tintFill.x)
+        }
+
+        // Adaptive luma polarity resolution
+        XCTAssertFalse(SuperspaceMaterials.resolveEffectiveLightMode(themeIsLight: false, backdropIsLight: nil))
+        XCTAssertTrue(SuperspaceMaterials.resolveEffectiveLightMode(themeIsLight: true, backdropIsLight: nil))
+        XCTAssertTrue(SuperspaceMaterials.resolveEffectiveLightMode(themeIsLight: false, backdropIsLight: true))
+        XCTAssertFalse(SuperspaceMaterials.resolveEffectiveLightMode(themeIsLight: true, backdropIsLight: false))
+        XCTAssertFalse(SuperspaceMaterials.resolveEffectiveLightMode(themeIsLight: false, backdropIsLight: true, respectsBackdropLuma: false))
+        XCTAssertTrue(SuperspaceMaterials.resolveEffectiveLightMode(themeIsLight: true, backdropIsLight: false, respectsBackdropLuma: false))
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testZeroKitBackdropBlurViewWithSuperspaceMaterialsAndReduceTransparency() {
+        let view = ZeroKitBackdropBlurView(frame: NSRect(x: 0, y: 0, width: 220, height: 34))
+        view.windowServerAware = true
+        view.reduceTransparencyOverride = false
+
+        let darkPill = SuperspaceMaterials.calloutPill(isLight: false)
+        view.apply(darkPill, cornerRadius: 17, isWindowActive: true)
+        XCTAssertEqual(view.appliedMaterial, darkPill)
+        XCTAssertEqual(view.cornerRadius, 17, accuracy: 0.01)
+        XCTAssertTrue(view.continuousCorners)
+        XCTAssertNil(view.hitTest(NSPoint(x: 40, y: 17)), "Backdrop view must remain strictly pass-through")
+
+        // Reduce Transparency must immediately disable live blur in favor of opaque fallback
+        view.reduceTransparencyOverride = true
+        XCTAssertFalse(view.isLiveBlurActive)
+
+        // Hysteresis + deadband luma observer preserves 0 Hz idle and prevents mid-tone flicker
+        var callbackCount = 0
+        var lastLight = false
+        let observer = ZeroKitBackdropLumaObserver(initialIsLight: false) { _, isLight in
+            callbackCount += 1
+            lastLight = isLight
+        }
+        observer.ingestLuma(0.20)
+        XCTAssertEqual(callbackCount, 1)
+        XCTAssertFalse(lastLight)
+        observer.ingestLuma(0.205) // inside 0.015 deadband -> suppressed
+        XCTAssertEqual(callbackCount, 1)
+        observer.ingestLuma(0.65) // above 0.58 threshold -> flips to light
+        XCTAssertEqual(callbackCount, 2)
+        XCTAssertTrue(lastLight)
+        observer.ingestLuma(0.50) // hysteresis band (0.46...0.58) -> remains light
+        XCTAssertTrue(lastLight)
+        observer.ingestLuma(0.35) // below 0.46 -> flips back to dark
+        XCTAssertFalse(lastLight)
+    }
+    #endif
 }

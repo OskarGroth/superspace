@@ -5,6 +5,7 @@ import AVFoundation
 import CoreGraphics
 import IOKit.hid
 import SuperspaceCore
+import ZeroKitMac
 
 /// Safe draggable `Superspace.app` icon tile providing a verified `.app` bundle URL as
 /// `NSPasteboard.PasteboardType.fileURL` so users can drag Superspace directly into macOS System Settings
@@ -91,7 +92,7 @@ private final class DraggableAppIconView: NSView, NSDraggingSource {
 /// Calm, floating Liquid Glass macOS Guided TCC Permission Coach window matching Dark Obsidian / Light Opal craft.
 ///
 /// Features:
-/// - True `NSVisualEffectView` Liquid Glass backdrop (`.hudWindow`, `.behindWindow`) with gossamer specular inner rim.
+/// - True `ZeroKitBackdropBlurView` (`CABackdropLayer` + `SurfaceMaterial`) glass backdrop with dual specular rims and automatic Reduce Transparency fallback.
 /// - Automatic System Settings sidecar docking beside `com.apple.systempreferences` (right side preferred,
 ///   left fallback, clamped cleanly inside that screen's `visibleFrame`, centered fallback when closed).
 /// - Live-polls Screen Recording, Accessibility, Microphone, Input Monitoring, and Automation (AppleEvents)
@@ -132,9 +133,7 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
     var onWillOpenSystemSettings: (() -> Void)?
 
     // UI references updated on live poll & theme change
-    private var glassEffectView: NSVisualEffectView?
-    private var glassTintView: NSView?
-    private var specularRimView: NSView?
+    private var backdropBlurView: ZeroKitBackdropBlurView?
     private var titleLabel: NSTextField?
     private var summaryLabel: NSTextField?
     private var dragWellView: NSView?
@@ -219,9 +218,7 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
-        glassEffectView = nil
-        glassTintView = nil
-        specularRimView = nil
+        backdropBlurView = nil
         rowViews.removeAll()
         automationRow = nil
         lastDockedFrame = nil
@@ -622,31 +619,24 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
         p.isReleasedWhenClosed = false
         p.delegate = self
 
-        // True Liquid Glass vibrancy backdrop (`.hudWindow`, `.behindWindow`)
-        let glass = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        glass.material = .hudWindow
-        glass.blendingMode = .behindWindow
-        glass.state = .active
+        // Non-flipped container hosting interactive subviews over a single `ZeroKitBackdropBlurView`
+        // (`CABackdropLayer` + `CAFilter` + dual `RimLayer` strokes + automatic Reduce Transparency fallback).
+        let glass = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         glass.wantsLayer = true
         glass.layer?.cornerRadius = 16
+        glass.layer?.cornerCurve = .continuous
         glass.layer?.masksToBounds = true
         p.contentView = glass
-        self.glassEffectView = glass
 
-        // Subtle optical glass tint layer (gives calm depth without opaque flat fill)
-        let tint = NSView(frame: glass.bounds)
-        tint.wantsLayer = true
-        glass.addSubview(tint)
-        self.glassTintView = tint
-
-        // Gossamer neutral specular inner rim (never colored)
-        let rim = NSView(frame: glass.bounds.insetBy(dx: 0.5, dy: 0.5))
-        rim.wantsLayer = true
-        rim.layer?.cornerRadius = 15.5
-        rim.layer?.borderWidth = 0.75
-        rim.layer?.backgroundColor = NSColor.clear.cgColor
-        glass.addSubview(rim)
-        self.specularRimView = rim
+        let backdrop: ZeroKitBackdropBlurView = MainActor.assumeIsolated {
+            let view = ZeroKitBackdropBlurView(frame: glass.bounds)
+            view.autoresizingMask = [.width, .height]
+            view.windowServerAware = true
+            view.apply(SuperspaceMaterials.floatingCoach(isLight: lightMode), cornerRadius: 16, isWindowActive: true)
+            return view
+        }
+        glass.addSubview(backdrop)
+        self.backdropBlurView = backdrop
 
         let padX: CGFloat = 22
         let contentW = width - padX * 2
@@ -850,16 +840,16 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
         guard let panel else { return }
         let appearance = NSAppearance(named: lightMode ? .aqua : .darkAqua)
         panel.appearance = appearance
-        glassEffectView?.appearance = appearance
-        glassEffectView?.material = .hudWindow
+        let active = panel.isKeyWindow || !panel.isVisible
+        let material = SuperspaceMaterials.floatingCoach(isLight: lightMode)
+        MainActor.assumeIsolated {
+            backdropBlurView?.apply(
+                material,
+                cornerRadius: 16,
+                isWindowActive: active
+            )
+        }
 
-        // Calm optical glass wash (never harsh flat opaque fill)
-        let tintBg = lightMode
-            ? NSColor(calibratedWhite: 0.99, alpha: 0.36)
-            : NSColor(calibratedWhite: 0.06, alpha: 0.32)
-        let rimColor = lightMode
-            ? NSColor(calibratedWhite: 0.08, alpha: 0.12)
-            : NSColor(calibratedWhite: 1.0, alpha: 0.16)
         let cardBg = lightMode
             ? NSColor(calibratedWhite: 0.07, alpha: 0.048)
             : NSColor(calibratedWhite: 1.0, alpha: 0.062)
@@ -879,8 +869,6 @@ final class PermissionCoachWindow: NSObject, NSWindowDelegate {
             ? NSColor(calibratedWhite: 0.30, alpha: 0.88)
             : NSColor(calibratedWhite: 0.72, alpha: 0.82)
 
-        glassTintView?.layer?.backgroundColor = tintBg.cgColor
-        specularRimView?.layer?.borderColor = rimColor.cgColor
         titleLabel?.textColor = textPrimary
         summaryLabel?.textColor = textMuted
         dragWellView?.layer?.backgroundColor = cardBg.cgColor
