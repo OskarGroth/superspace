@@ -27,6 +27,13 @@
   - Decoupled host + web UI architecture (which Superspace pairs with its pure Swift + Metal native macOS flagship in `apps/macos/` and Solid 2 web/iPhone remote).
 - **Superspace's design choice:** Self-hosted Tailscale Serve with `tailscale whois` device verification, single-use 60-second QR pairing, and zero telemetry.
 
+### 4. ZeroKit (`OskarGroth/ZeroKit`)
+- **Role:** Direct SwiftPM dependency (`ZeroKitCore`, `ZeroKitMac`, `ZeroKitTestKit`) pinned in `apps/macos/Package.swift` for direct-to-Metal macOS & iOS UI primitives.
+- **Adopted directly & adapted:**
+  - `ZeroKitCore.SurfaceMaterial`, `ZeroKitCore.NavigationGestureRecognizers` (`ForceTouchStageLatch`, `TrackpadScrollGesturePhase`, `TrackpadSwipeBackRecognizer`), and `ZeroKitMac.ZeroKitBackdropBlurView` (`CABackdropLayer` + `tracksLuma` adaptive polarity + Reduce Transparency fallback) on floating macOS overlays.
+  - IEEE-safe `-fno-fast-math` Metal shader compilation + `zkSanitize4` 6-mip `.rgba16Float` optics, zero-texture `uiSolidPipeline`, `ZeroKitTestKit` (`ShaderProbe` & `PixelOracle`), and `1 UIView` iOS `UITextInput` / persistent VoiceOver / `PrivacyInfo.xcprivacy` host patterns.
+- **Superspace's design choice:** Preserves Dark Obsidian / Light Opal visual restraint and bespoke agentic engines (`ChatVirtualizer`, `LargeDocumentVirtualizer`, SkyLight OS Space, Chromium OSR, SwiftUI Preview, PTY Terminal, Living Orb).
+
 ## Official local agent harnesses
 
 Superspace drives official local CLIs and protocols strictly via their documented interfaces (Agent SDK, `app-server --stdio`, ACP `--stdio --sandbox`, MCP) on the user's own accounts — never bypassing official harnesses, scraping credentials, or mutating private app state ([AGENTS.md](../AGENTS.md#hard-limits-non-negotiable)):

@@ -15,4 +15,5 @@ dist/
 *.log
 tools/tts-helper/.build*/
 tools/tts-helper/dist/
+apps/ios/Superspace.xcodeproj/project.xcworkspace/
 .vercel/
