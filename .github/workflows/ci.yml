@@ -78,3 +78,8 @@ jobs:
       - name: Run SuperspaceCoreTests (warnings as errors)
         working-directory: apps/macos
         run: swift test -Xswiftc -warnings-as-errors
+      - name: Build Native iOS Simulator (Xcode) & validate PrivacyInfo
+        run: |
+          set -o pipefail
+          plutil -lint apps/ios/PrivacyInfo.xcprivacy
+          xcodebuild -project apps/ios/Superspace.xcodeproj -scheme Superspace -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build | tail -n 30
