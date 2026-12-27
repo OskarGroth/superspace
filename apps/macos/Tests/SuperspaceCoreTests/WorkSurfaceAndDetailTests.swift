@@ -3590,7 +3590,7 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         XCTAssertFalse(state.workQuickCaptureOpen)
         XCTAssertFalse(state.workQuickCaptureFocused)
 
-        // 5. Render iPhone `Now` header check: ONLY 3 header controls (`Now`, `Milestones`, `+`), zero `[Status|Project]`, zero `Show done` switch!
+        // 5. Render iPhone `Now` header check: ONLY 4 header controls (`Now`, `Milestones`, `Routines`, `+`), zero `[Status|Project]`, zero `Show done` switch!
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal GPU available")
         }
@@ -3602,7 +3602,7 @@ final class WorkSurfaceAndDetailTests: XCTestCase {
         ctx.beginFrame(scale: 3.0, light: 0.0)
         FlowSurfaceView.render(ctx: ctx, state: state, rectPt: CGRect(x: 0, y: 0, width: 390, height: 760), isFullscreenSlot: true, expClamped: 0, alpha: 1.0, isCompactPhone: true)
         let phoneNowHeaderHits = ctx.hitRegions.filter { $0.rectPt.minY < 46 }
-        XCTAssertEqual(phoneNowHeaderHits.count, 3, "iPhone Now header must have ONLY 3 controls (`Now`, `Milestones`, `+`)")
+        XCTAssertEqual(phoneNowHeaderHits.count, 4, "iPhone Now header must have ONLY 4 controls (`Now`, `Milestones`, `Routines`, `+`)")
         XCTAssertTrue(ctx.hitRegions.contains(where: { $0.action == .workSurfaceAction(.toggleNowRunningExpanded) }), "Now must render collapsed `N running quietly ▸` footer")
         XCTAssertTrue(ctx.hitRegions.contains(where: { $0.action == .toggleFlowCatchUp }), "Now must render ephemeral 1-line Brief whisper")
         XCTAssertFalse(ctx.secondaryTextFields.contains(where: { $0.id == .workQuickCapture }), "Quick Capture must stay hidden by default")

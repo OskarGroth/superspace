@@ -302,6 +302,7 @@ public enum KeyEventRouter {
                 && !state.webSlotFocused
                 && !state.swiftuiSlotFocused
                 && !state.workQuickCaptureFocused
+                && !state.blocksComposerForRoutines
                 && !state.settingsSearchFocused
                 && state.companionSlots.contains(.flow)
                 && state.activeWorkUndoToastIfVisible != nil {
@@ -826,6 +827,49 @@ public enum KeyEventRouter {
             return .handled(resetCaret: false)
         }
 
+        // 10C. Active Routine Composer fields (strictly gated by `routinesTabActive && composerOpen && focusedField != nil`
+        // so typing NEVER steals chat composer focus when the Routine Composer is closed or another tab is active!)
+        if state.isRoutinesTabActive
+            && state.routineComposer.isOpen,
+           let activeField = state.routineComposer.focusedField {
+            let fieldId = activeField.secondaryFieldID
+            let composing: Bool = {
+                switch activeField {
+                case .prompt: return state.routineComposer.promptEditor.hasMarkedText
+                case .schedule: return state.routineComposer.scheduleEditor.hasMarkedText
+                case .checkCommand: return state.routineComposer.checkCommandEditor.hasMarkedText
+                }
+            }()
+            if !composing {
+                if event.keyCode == keyEscape {
+                    if !state.routineComposer.isSubmitting {
+                        controller.handle(action: .routineSurfaceAction(.closeComposer))
+                    } else {
+                        state.routineComposer.focusedField = nil
+                        state.clearKeyboardFocus()
+                        state.markDirty()
+                    }
+                    return .handled(resetCaret: false)
+                }
+                if event.keyCode == keyReturn || event.keyCode == keyKeypadEnter {
+                    if !state.routineComposer.isSubmitting {
+                        if state.routineComposer.canSubmit {
+                            controller.handle(action: .routineSurfaceAction(.submitComposer))
+                        } else if activeField == .prompt {
+                            controller.focusSecondaryTextField(.routineSchedule, fromKeyboard: false)
+                        } else if activeField == .schedule {
+                            controller.focusSecondaryTextField(.routinePrompt, fromKeyboard: false)
+                        }
+                    }
+                    return .handled(resetCaret: false)
+                }
+            }
+            if !state.routineComposer.isSubmitting {
+                return .interpretTextInput(.secondary(fieldId))
+            }
+            return .handled(resetCaret: false)
+        }
+
         // 11. Active Find-in-Thread search bar
         if selection.searchOpen && !state.composerFocused {
             let composing = selection.searchEditor.hasMarkedText
@@ -898,8 +942,8 @@ public enum KeyEventRouter {
             }
         }
 
-        // 17. Composer typing & auto-focus in `.main` scope (NEVER hijack while Quick Capture owns focus or is submitting!)
-        if !flags.contains(.command) && activeScope == .main && !state.blocksComposerForWorkQuickCapture {
+        // 17. Composer typing & auto-focus in `.main` scope (NEVER hijack while Quick Capture or Routine Composer owns focus!)
+        if !flags.contains(.command) && activeScope == .main && !state.blocksComposerForWorkQuickCapture && !state.blocksComposerForRoutines {
             if !state.composerFocused {
                 if event.keyCode == keyEscape {
                     return routeEscape(controller: controller, env: env)
@@ -1162,7 +1206,8 @@ public enum KeyEventRouter {
                   state.focusTarget != .findBar,
                   state.focusTarget != .documentReviewNote,
                   !state.settingsSearchFocused,
-                  !state.workQuickCaptureFocused else {
+                  !state.workQuickCaptureFocused,
+                  !state.blocksComposerForRoutines else {
                 return nil
             }
             controller.handle(action: .toggleSlot(.orchestration))
@@ -1174,7 +1219,8 @@ public enum KeyEventRouter {
                   state.focusTarget != .findBar,
                   state.focusTarget != .documentReviewNote,
                   !state.settingsSearchFocused,
-                  !state.workQuickCaptureFocused else {
+                  !state.workQuickCaptureFocused,
+                  !state.blocksComposerForRoutines else {
                 return nil
             }
             return controller.stepRootSession(direction: -1) ? .handled(resetCaret: false) : nil
@@ -1185,7 +1231,8 @@ public enum KeyEventRouter {
                   state.focusTarget != .findBar,
                   state.focusTarget != .documentReviewNote,
                   !state.settingsSearchFocused,
-                  !state.workQuickCaptureFocused else {
+                  !state.workQuickCaptureFocused,
+                  !state.blocksComposerForRoutines else {
                 return nil
             }
             return controller.stepRootSession(direction: 1) ? .handled(resetCaret: false) : nil

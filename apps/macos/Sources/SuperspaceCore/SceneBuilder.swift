@@ -318,6 +318,7 @@ public enum SceneBuilder {
         var appWindowMaxScrollY: Double? = nil
         var orchestrationMaxScrollY: Double? = nil
         var flowMaxScrollY: Double? = nil
+        var routinesMaxScrollY: Double? = nil
         var swiftuiMaxScrollY: Double? = nil
         var fileViewerMaxScrollY: Double? = nil
         var desiredTerminalGrid: (cols: Int, rows: Int)? = nil
@@ -367,7 +368,7 @@ public enum SceneBuilder {
             switch kind {
             case .flow:
                 flowSlotRectPt = rectPt
-                flowMaxScrollY = FlowSurfaceView.render(
+                let flowScrollResult = FlowSurfaceView.render(
                     ctx: ctx,
                     state: state,
                     rectPt: rectPt,
@@ -377,6 +378,11 @@ public enum SceneBuilder {
                     alpha: slotAlpha,
                     isCompactPhone: isCompactPhone
                 )
+                if state.flowDisplayMode == .routines {
+                    routinesMaxScrollY = flowScrollResult
+                } else {
+                    flowMaxScrollY = flowScrollResult
+                }
             case .diffs:
                 diffsSlotRectPt = rectPt
                 diffSlotClipPx = slotRectPx
@@ -1351,6 +1357,7 @@ public enum SceneBuilder {
             appWindowMaxScrollY: appWindowMaxScrollY,
             orchestrationMaxScrollY: orchestrationMaxScrollY,
             flowMaxScrollY: flowMaxScrollY,
+            routinesMaxScrollY: routinesMaxScrollY,
             swiftuiMaxScrollY: swiftuiMaxScrollY,
             fileViewerMaxScrollY: fileViewerMaxScrollY,
             clampedTerminalScrollLines: clampedTerminalScrollLines,

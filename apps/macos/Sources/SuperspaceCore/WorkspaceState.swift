@@ -1149,6 +1149,7 @@ public struct DocumentReviewPendingRetry: Equatable, Sendable {
 public enum FlowDisplayMode: String, CaseIterable, Equatable, Sendable {
     case focus
     case overview
+    case routines
 
     /// Canonical alias for the ADHD-calm tactical `Now` view.
     public static let now: FlowDisplayMode = .focus
@@ -1161,6 +1162,244 @@ public enum FlowDisplayMode: String, CaseIterable, Equatable, Sendable {
         switch self {
         case .focus: return "Now"
         case .overview: return "Milestones"
+        case .routines: return "Routines"
+        }
+    }
+}
+
+public enum RoutineComposerField: String, CaseIterable, Equatable, Sendable {
+    case prompt
+    case schedule
+    case checkCommand
+
+    public var secondaryFieldID: SecondaryTextFieldID {
+        switch self {
+        case .prompt: return .routinePrompt
+        case .schedule: return .routineSchedule
+        case .checkCommand: return .routineCheckCommand
+        }
+    }
+}
+
+public struct RoutineComposerState {
+    public var isOpen: Bool = false
+    public var composerGen: UInt64 = 0
+    public var editingRoutineId: String? = nil
+    public var editingExpectedRevision: Int? = nil
+    public var originalTitle: String? = nil
+    public var originalPrompt: String? = nil
+    public var originalScheduleText: String? = nil
+    public var originalCheckCommand: String? = nil
+    public var originalCwd: String? = nil
+    public var originalBackend: String? = nil
+    public var originalProfile: String? = nil
+    public var originalSessionMode: String? = nil
+    public var originalSkipWhenQuotaTight: Bool? = nil
+    public var focusedField: RoutineComposerField? = nil
+    public var promptEditor = TextEditorState()
+    public var scheduleEditor = TextEditorState()
+    public var checkCommandEditor = TextEditorState()
+    public var selectedCwd: String? = nil
+    public var selectedBackend: String = "claude"
+    public var selectedProfile: String? = nil
+    public var sessionMode: String = "fresh_worktree" // fresh_worktree | rolling_session
+    public var skipWhenQuotaTight: Bool = true
+    public var parsedSchedulePreview: ParseRoutineScheduleResponseModel? = nil
+    public var parsedScheduleSourceText: String = ""
+    public var isParsingSchedule: Bool = false
+    public var isSubmitting: Bool = false
+    public var errorMessage: String? = nil
+    public var scheduleParseSeq: UInt64 = 0
+
+    public init() {}
+
+    public var promptText: String {
+        get { promptEditor.text }
+        set { promptEditor.setText(newValue, selectEnd: true, recordUndo: false) }
+    }
+
+    public var scheduleText: String {
+        get { scheduleEditor.text }
+        set { scheduleEditor.setText(TextEditorState.sanitizeSingleLine(newValue), selectEnd: true, recordUndo: false) }
+    }
+
+    public var checkCommandText: String {
+        get { checkCommandEditor.text }
+        set { checkCommandEditor.setText(newValue, selectEnd: true, recordUndo: false) }
+    }
+
+    /// Resolves effective `(title, prompt, scheduleText)` honoring either dedicated Schedule + Prompt inputs
+    /// OR a natural-language prompt like `"every weekday at 9, check flaky tests"`, while preserving explicit
+    /// titles and multiline prompts when editing an existing routine.
+    public func resolvedSubmissionFields() -> (title: String, prompt: String, scheduleText: String) {
+        let rawPrompt = promptEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSchedule = scheduleEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if editingRoutineId == nil, rawSchedule.isEmpty, let split = RoutineScheduleHelper.splitNaturalLanguage(rawPrompt) {
+            return (title: split.title, prompt: split.prompt, scheduleText: split.scheduleText)
+        }
+        let resolvedTitle: String = {
+            if editingRoutineId != nil,
+               let origTitle = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !origTitle.isEmpty {
+                let origPromptTrimmed = (originalPrompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let wasExplicitCustomTitle = (origTitle != RoutineScheduleHelper.deriveTitle(from: origPromptTrimmed))
+                if rawPrompt == origPromptTrimmed || wasExplicitCustomTitle {
+                    return origTitle
+                }
+            }
+            return RoutineScheduleHelper.deriveTitle(from: rawPrompt)
+        }()
+        return (title: resolvedTitle, prompt: rawPrompt, scheduleText: rawSchedule)
+    }
+
+    /// The schedule text currently being previewed (explicit Schedule field, or natural-language prefix).
+    public var effectiveScheduleInputForPreview: String {
+        let rawSchedule = scheduleEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawSchedule.isEmpty { return rawSchedule }
+        let rawPrompt = promptEditor.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let split = RoutineScheduleHelper.splitNaturalLanguage(rawPrompt) {
+            return split.scheduleText
+        }
+        return ""
+    }
+
+    public var canSubmit: Bool {
+        guard !isSubmitting else { return false }
+        let fields = resolvedSubmissionFields()
+        return !fields.prompt.isEmpty && !fields.scheduleText.isEmpty
+    }
+
+    public mutating func reset(defaultCwd: String? = nil, defaultBackend: String = "claude") {
+        composerGen &+= 1
+        isOpen = false
+        editingRoutineId = nil
+        editingExpectedRevision = nil
+        originalTitle = nil
+        originalPrompt = nil
+        originalScheduleText = nil
+        originalCheckCommand = nil
+        originalCwd = nil
+        originalBackend = nil
+        originalProfile = nil
+        originalSessionMode = nil
+        originalSkipWhenQuotaTight = nil
+        focusedField = nil
+        promptEditor.reset(text: "")
+        scheduleEditor.reset(text: "")
+        checkCommandEditor.reset(text: "")
+        selectedCwd = defaultCwd
+        selectedBackend = defaultBackend
+        selectedProfile = nil
+        sessionMode = "fresh_worktree"
+        skipWhenQuotaTight = true
+        parsedSchedulePreview = nil
+        parsedScheduleSourceText = ""
+        isParsingSchedule = false
+        isSubmitting = false
+        errorMessage = nil
+        scheduleParseSeq &+= 1
+    }
+
+    public mutating func populateForEditing(_ routine: RoutineRecordModel) {
+        composerGen &+= 1
+        isOpen = true
+        editingRoutineId = routine.id
+        editingExpectedRevision = routine.revision
+        let displayPrompt = routine.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? routine.title : routine.prompt
+        let displaySchedule = routine.scheduleText.isEmpty ? routine.scheduleLabel : routine.scheduleText
+        let displayCheck = routine.checkCommand ?? ""
+        originalTitle = routine.title
+        originalPrompt = displayPrompt
+        originalScheduleText = displaySchedule
+        originalCheckCommand = routine.checkCommand
+        originalCwd = routine.cwd
+        originalBackend = routine.backend.isEmpty ? "claude" : routine.backend.lowercased()
+        originalProfile = routine.profile
+        originalSessionMode = (routine.sessionMode == "rolling_session") ? "rolling_session" : "fresh_worktree"
+        originalSkipWhenQuotaTight = routine.skipWhenQuotaTight
+        focusedField = .prompt
+        // Preserve exact multiline prompt & checkCommand without flattening newlines!
+        promptEditor.reset(text: displayPrompt)
+        scheduleEditor.reset(text: TextEditorState.sanitizeSingleLine(displaySchedule))
+        checkCommandEditor.reset(text: displayCheck)
+        selectedCwd = routine.cwd.isEmpty ? nil : routine.cwd
+        selectedBackend = originalBackend ?? "claude"
+        selectedProfile = routine.profile
+        sessionMode = originalSessionMode ?? "fresh_worktree"
+        skipWhenQuotaTight = routine.skipWhenQuotaTight
+        parsedSchedulePreview = ParseRoutineScheduleResponseModel(
+            ok: true,
+            scheduleText: routine.scheduleLabel,
+            scheduleSpec: routine.scheduleSpec,
+            nextRunAt: routine.nextRunAt,
+            error: nil
+        )
+        parsedScheduleSourceText = scheduleEditor.text
+        isParsingSchedule = false
+        isSubmitting = false
+        errorMessage = nil
+        scheduleParseSeq &+= 1
+    }
+}
+
+public struct OptimisticRoutineOverride: Equatable, Sendable {
+    public var enabled: Bool?
+    public var archived: Bool
+    public var running: Bool
+    public var baseRevision: Int
+    public var mutationSeq: UInt64
+
+    public init(
+        enabled: Bool? = nil,
+        archived: Bool = false,
+        running: Bool = false,
+        baseRevision: Int = 0,
+        mutationSeq: UInt64 = 0
+    ) {
+        self.enabled = enabled
+        self.archived = archived
+        self.running = running
+        self.baseRevision = baseRevision
+        self.mutationSeq = mutationSeq
+    }
+}
+
+public enum RoutineSurfaceHitAction: Equatable, Sendable {
+    case toggleComposerOpen
+    case closeComposer
+    case focusComposerField(RoutineComposerField)
+    case applySchedulePreset(String)
+    case cycleComposerRepo
+    case selectComposerBackend(String)
+    case cycleComposerProfile
+    case setComposerSessionMode(String)
+    case toggleComposerSkipWhenQuotaTight
+    case submitComposer
+    case toggleExpandRoutine(routineId: String)
+    case toggleRoutineEnabled(routineId: String, enabled: Bool, expectedRevision: Int)
+    case runRoutineNow(routineId: String)
+    case editRoutine(routineId: String)
+    case archiveRoutine(routineId: String, expectedRevision: Int)
+    case dismissRoutineDraft(routineId: String, expectedRevision: Int)
+    case openRoutineRunSession(sessionId: String)
+    case dismissRoutineError(routineId: String?)
+    case retryFetchRoutines
+
+    public var isComposerAction: Bool {
+        switch self {
+        case .toggleComposerOpen,
+             .focusComposerField,
+             .applySchedulePreset,
+             .cycleComposerRepo,
+             .selectComposerBackend,
+             .cycleComposerProfile,
+             .setComposerSessionMode,
+             .toggleComposerSkipWhenQuotaTight,
+             .submitComposer,
+             .editRoutine:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -2459,6 +2698,8 @@ public enum HitAction: Equatable {
 
     // Work Surface & Proof-First Work Detail actions (Wave 2A-Mac)
     case workSurfaceAction(WorkSurfaceHitAction)
+    // Pure-Metal Routines Surface actions (`Tasks · Routines`)
+    case routineSurfaceAction(RoutineSurfaceHitAction)
 }
 
 public enum WorkSurfaceHitAction: Equatable, Sendable {
@@ -3174,6 +3415,7 @@ public struct RenderScene {
     public let appWindowMaxScrollY: Double?
     public let orchestrationMaxScrollY: Double?
     public let flowMaxScrollY: Double?
+    public let routinesMaxScrollY: Double?
     public let swiftuiMaxScrollY: Double?
     public let fileViewerMaxScrollY: Double?
     public let clampedTerminalScrollLines: Int?
@@ -3244,6 +3486,7 @@ public struct RenderScene {
         appWindowMaxScrollY: Double? = nil,
         orchestrationMaxScrollY: Double? = nil,
         flowMaxScrollY: Double? = nil,
+        routinesMaxScrollY: Double? = nil,
         swiftuiMaxScrollY: Double? = nil,
         fileViewerMaxScrollY: Double? = nil,
         clampedTerminalScrollLines: Int? = nil,
@@ -3313,6 +3556,7 @@ public struct RenderScene {
         self.appWindowMaxScrollY = appWindowMaxScrollY
         self.orchestrationMaxScrollY = orchestrationMaxScrollY
         self.flowMaxScrollY = flowMaxScrollY
+        self.routinesMaxScrollY = routinesMaxScrollY
         self.swiftuiMaxScrollY = swiftuiMaxScrollY
         self.fileViewerMaxScrollY = fileViewerMaxScrollY
         self.clampedTerminalScrollLines = clampedTerminalScrollLines
@@ -4102,6 +4346,7 @@ public final class WorkspaceState: @unchecked Sendable {
         pendingQuickCaptureOperationId = nil
         pendingQuickCaptureSignature = nil
         workQuickCaptureError = nil
+        resetRoutinesStateForHostSwitch()
         sessionChangesSource = .workingTree
         sessionChangesLoadedSource = nil
         sessionChangesRequestGen &+= 1
@@ -4272,6 +4517,222 @@ public final class WorkspaceState: @unchecked Sendable {
     public var flowMaxScrollY: Double = 0
     public var flowScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
     public var flowScrollActivityTime: Double = -10
+    public var routinesScrollY: Double = 0
+    public var routinesMaxScrollY: Double = 0
+    public var routinesScrollSpring = Spring1D.apple(response: 0.13, dampingFraction: 1.0, initial: 0.0)
+    public var routinesScrollActivityTime: Double = -10
+
+    // Canonical Routines Surface state (`Tasks · Routines`)
+    public var routines: [RoutineRecordModel] = []
+    public var routineRecentRunsById: [String: [RoutineRunRecordModel]] = [:]
+    public var routinesLoaded: Bool = false
+    public var routinesLoading: Bool = false
+    public var routinesSupported: Bool = true
+    public var routinesError: String? = nil
+    public var expandedRoutineId: String? = nil
+    public var selectedRoutineId: String? = nil
+    public var routineRowFramesById: [String: (minY: Float, maxY: Float)] = [:]
+    public var routinesViewportHeightPt: Float = 0
+    public var routineActionInFlightIds: Set<String> = []
+    public var routineErrorsById: [String: String] = [:]
+    public var optimisticRoutineOverridesById: [String: OptimisticRoutineOverride] = [:]
+    public var routineMutationSeq: UInt64 = 0
+    public var lastRoutineMutationSeqById: [String: UInt64] = [:]
+    public var lastAppliedRoutinesFetchGen: UInt64 = 0
+    public var routineComposer = RoutineComposerState()
+
+    public func resetRoutinesStateForHostSwitch() {
+        routines = []
+        routineRecentRunsById.removeAll()
+        routinesLoaded = false
+        routinesLoading = false
+        routinesSupported = true
+        routinesError = nil
+        expandedRoutineId = nil
+        selectedRoutineId = nil
+        routineRowFramesById.removeAll()
+        routinesViewportHeightPt = 0
+        routineActionInFlightIds.removeAll()
+        routineErrorsById.removeAll()
+        optimisticRoutineOverridesById.removeAll()
+        routineMutationSeq = 0
+        lastRoutineMutationSeqById.removeAll()
+        lastAppliedRoutinesFetchGen = 0
+        routinesScrollY = 0
+        routinesMaxScrollY = 0
+        routinesScrollSpring.snap(to: 0)
+        routineComposer.reset()
+    }
+
+    public var isRoutinesTabActive: Bool {
+        companionSlots.contains(.flow) && flowDisplayMode == .routines
+    }
+
+    /// True ONLY when the Routines tab is active AND the inline Routine Composer is open with an actively focused field,
+    /// so clicking the chat composer even during an in-flight save immediately restores chat typing/paste!
+    public var blocksComposerForRoutines: Bool {
+        isRoutinesTabActive && routineComposer.isOpen && routineComposer.focusedField != nil
+    }
+
+    /// Upserts a single routine record strictly if it is at least as fresh as any existing local copy,
+    /// ensuring older mutation responses NEVER clobber fresher list/SSE refreshes or regress a terminal run back to `running`.
+    public func upsertRoutineIfFresh(_ updated: RoutineRecordModel) {
+        if let ov = optimisticRoutineOverridesById[updated.id], ov.archived {
+            return
+        }
+        if let idx = routines.firstIndex(where: { $0.id == updated.id }) {
+            let existing = routines[idx]
+            guard updated.revision >= existing.revision else { return }
+            if updated.revision == existing.revision {
+                if existing.updatedAt > updated.updatedAt {
+                    return
+                }
+                if let existingRunId = existing.lastRunId,
+                   existingRunId == updated.lastRunId,
+                   existing.lastRunStatus != "running",
+                   updated.lastRunStatus == "running" {
+                    return
+                }
+            }
+            routines[idx] = updated
+        } else {
+            routines.insert(updated, at: 0)
+        }
+        markDirty()
+    }
+
+    public var effectiveRoutines: [RoutineRecordModel] {
+        var out: [RoutineRecordModel] = []
+        out.reserveCapacity(routines.count)
+        for r in routines {
+            if let ov = optimisticRoutineOverridesById[r.id] {
+                if ov.archived { continue }
+                let nextStatus: String? = ov.running ? "running" : r.lastRunStatus
+                out.append(r.withOverrides(
+                    enabled: ov.enabled,
+                    archivedAt: nil,
+                    lastRunStatus: nextStatus
+                ))
+            } else {
+                if r.archivedAt != nil { continue }
+                out.append(r)
+            }
+        }
+        return out
+    }
+
+    public var draftRoutines: [RoutineRecordModel] {
+        effectiveRoutines.filter { $0.isDraft }
+    }
+
+    public var nonDraftRoutines: [RoutineRecordModel] {
+        effectiveRoutines.filter { !$0.isDraft && $0.archivedAt == nil }
+    }
+
+    public var hasPendingRoutineDrafts: Bool {
+        effectiveRoutines.contains { $0.isDraft }
+    }
+
+    /// Quiet dot indicator on the `Routines` tab ONLY when a routine is actively running or a draft awaits approval.
+    public var hasQuietRoutinesDot: Bool {
+        effectiveRoutines.contains { $0.isRunning || $0.isDraft }
+    }
+
+    /// Monotonically applies a fetched routines list without overwriting in-flight mutations or resurrecting archived routines.
+    @discardableResult
+    public func applyFetchedRoutines(
+        _ fetched: [RoutineRecordModel],
+        recentRuns: [String: [RoutineRunRecordModel]],
+        fetchGen: UInt64
+    ) -> Bool {
+        guard fetchGen >= lastAppliedRoutinesFetchGen else { return false }
+        lastAppliedRoutinesFetchGen = fetchGen
+        routinesSupported = true
+        routinesLoaded = true
+        routinesLoading = false
+        routinesError = nil
+        routines = fetched
+
+        // Merge recent runs so individually fetched run histories aren't unnecessarily wiped when empty
+        for (rid, runs) in recentRuns {
+            routineRecentRunsById[rid] = runs
+        }
+        let fetchedById = Dictionary(uniqueKeysWithValues: fetched.map { ($0.id, $0) })
+
+        // Reconcile optimistic overrides: keep overrides for in-flight mutations or where server revision hasn't caught up yet
+        if !optimisticRoutineOverridesById.isEmpty {
+            var nextOverrides = optimisticRoutineOverridesById
+            for (rid, ov) in optimisticRoutineOverridesById {
+                guard !routineActionInFlightIds.contains(rid) else { continue }
+                if let server = fetchedById[rid] {
+                    if ov.archived {
+                        if server.archivedAt != nil {
+                            nextOverrides.removeValue(forKey: rid)
+                        }
+                    } else if server.revision > ov.baseRevision {
+                        nextOverrides.removeValue(forKey: rid)
+                    } else if let targetEnabled = ov.enabled, server.enabled == targetEnabled {
+                        nextOverrides.removeValue(forKey: rid)
+                    } else if ov.running && server.isRunning {
+                        nextOverrides.removeValue(forKey: rid)
+                    }
+                } else if ov.archived {
+                    nextOverrides.removeValue(forKey: rid)
+                }
+            }
+            optimisticRoutineOverridesById = nextOverrides
+        }
+
+        if let expanded = expandedRoutineId,
+           !effectiveRoutines.contains(where: { $0.id == expanded }) {
+            expandedRoutineId = nil
+        }
+        if let sel = selectedRoutineId,
+           !effectiveRoutines.contains(where: { $0.id == sel }) {
+            selectedRoutineId = nonDraftRoutines.first?.id
+        }
+        markDirty()
+        return true
+    }
+
+    /// Available repository/folder choices for the Routine Composer.
+    public func routineRepoOptions() -> [(path: String, label: String)] {
+        var seen = Set<String>()
+        var out: [(path: String, label: String)] = []
+        func appendPath(_ raw: String?) {
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+            let norm = Self.normalizedCanonicalPath(raw)
+            guard !norm.isEmpty, seen.insert(norm).inserted else { return }
+            let leaf = (norm as NSString).lastPathComponent
+            out.append((path: norm, label: leaf.isEmpty ? norm : leaf))
+        }
+        appendPath(activeSessionCwd)
+        for folder in startOptions.folders {
+            appendPath(folder)
+        }
+        for s in sessions {
+            appendPath(s.cwd)
+        }
+        for r in routines {
+            appendPath(r.cwd)
+        }
+        return out
+    }
+
+    public func resolvedRoutineComposerCwd() -> String {
+        if let explicit = routineComposer.selectedCwd?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        if let first = routineRepoOptions().first {
+            return first.path
+        }
+        return activeSessionCwd ?? ""
+    }
+
+    public func availableProfilesForRoutineBackend(_ backend: String) -> [ProfileOptionModel] {
+        let lower = backend.lowercased()
+        return startOptions.profiles.filter { $0.backend.lowercased() == lower }
+    }
     public var flowBannerSpring = Spring1D.apple(response: 0.30, dampingFraction: 0.88, initial: 0.0)
     /// Stable Flow item IDs explicitly acted on locally so local snooze/submit advances cleanly without flashing "Resolved by worker".
     public var recentlyActedFlowItemIds: Set<String> = []
@@ -5265,6 +5726,10 @@ public final class WorkspaceState: @unchecked Sendable {
             flowMaxScrollY = maxFlow
             flowScrollY = max(0, min(flowMaxScrollY, flowScrollY))
         }
+        if let maxRoutines = scene.routinesMaxScrollY {
+            routinesMaxScrollY = maxRoutines
+            routinesScrollY = max(0, min(routinesMaxScrollY, routinesScrollY))
+        }
         if let maxSwiftUI = scene.swiftuiMaxScrollY {
             swiftuiMaxScrollY = maxSwiftUI
             swiftuiScrollY = max(0, min(swiftuiMaxScrollY, swiftuiScrollY))
@@ -5307,6 +5772,12 @@ public final class WorkspaceState: @unchecked Sendable {
                 goalLauncherSheet.checkCommandEditor.scrollX = field.scrollX
             case .workQuickCapture:
                 workQuickCaptureEditor.scrollX = field.scrollX
+            case .routinePrompt:
+                routineComposer.promptEditor.scrollX = field.scrollX
+            case .routineSchedule:
+                routineComposer.scheduleEditor.scrollX = field.scrollX
+            case .routineCheckCommand:
+                routineComposer.checkCommandEditor.scrollX = field.scrollX
             case .commandPaletteQuery, .commandPaletteSubAction, .findInThread, .pairHostCode:
                 break
             }
@@ -5487,6 +5958,7 @@ public final class WorkspaceState: @unchecked Sendable {
         sidebarScrollSpring.isSettled &&
         orchestrationScrollSpring.isSettled &&
         flowScrollSpring.isSettled &&
+        routinesScrollSpring.isSettled &&
         flowBannerSpring.isSettled &&
         workUndoToastSpring.isSettled &&
         sidebarHandleYSpring.isSettled &&
@@ -6835,6 +7307,7 @@ public final class WorkspaceState: @unchecked Sendable {
         sidebarScrollSpring.step(dt: dt)
         orchestrationScrollSpring.step(dt: dt)
         flowScrollSpring.step(dt: dt)
+        routinesScrollSpring.step(dt: dt)
         if let banner = withdrawnBannerItem {
             if elapsedTime - banner.shownAt >= 2.4 && flowBannerSpring.target > 0.5 {
                 flowBannerSpring.animate(to: 0.0)
@@ -6975,6 +7448,7 @@ public final class WorkspaceState: @unchecked Sendable {
         sidebarScrollY = max(0, min(sidebarMaxScrollY, sidebarScrollSpring.position))
         orchestrationScrollY = max(0, min(orchestrationMaxScrollY, orchestrationScrollSpring.position))
         flowScrollY = max(0, min(flowMaxScrollY, flowScrollSpring.position))
+        routinesScrollY = max(0, min(routinesMaxScrollY, routinesScrollSpring.position))
     }
 
     /// Extracts the latest 1–2 turns for the Wallet-style Sky Turn Card Deck in O(recent entries)
@@ -9661,6 +10135,8 @@ public final class WorkspaceState: @unchecked Sendable {
                 return ordered.map(\.sessionId)
             }
             return visibleStreams.map(\.sessionId)
+        case .routines:
+            return nonDraftRoutines.map(\.id)
         }
     }
 

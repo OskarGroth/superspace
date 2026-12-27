@@ -159,19 +159,22 @@ public final class WorkspaceController {
         public let settingsSearchFocused: Bool
         public let appWindowFilterFocused: Bool
         public let workQuickCaptureFocused: Bool
+        public let routineComposerFocusedField: RoutineComposerField?
 
         public init(
             focusTarget: FocusTarget,
             keyboardFocusTarget: KeyboardFocusTarget?,
             settingsSearchFocused: Bool = false,
             appWindowFilterFocused: Bool = false,
-            workQuickCaptureFocused: Bool = false
+            workQuickCaptureFocused: Bool = false,
+            routineComposerFocusedField: RoutineComposerField? = nil
         ) {
             self.focusTarget = focusTarget
             self.keyboardFocusTarget = keyboardFocusTarget
             self.settingsSearchFocused = settingsSearchFocused
             self.appWindowFilterFocused = appWindowFilterFocused
             self.workQuickCaptureFocused = workQuickCaptureFocused
+            self.routineComposerFocusedField = routineComposerFocusedField
         }
     }
 
@@ -184,7 +187,8 @@ public final class WorkspaceController {
             keyboardFocusTarget: state.keyboardFocusTarget,
             settingsSearchFocused: state.settingsSearchFocused,
             appWindowFilterFocused: state.appWindowFilterFocused,
-            workQuickCaptureFocused: state.workQuickCaptureFocused
+            workQuickCaptureFocused: state.workQuickCaptureFocused,
+            routineComposerFocusedField: state.isRoutinesTabActive && state.routineComposer.isOpen ? state.routineComposer.focusedField : nil
         )
         if focusRestorationStack.last != snapshot {
             focusRestorationStack.append(snapshot)
@@ -237,6 +241,12 @@ public final class WorkspaceController {
                         && state.activeNowTriageFlowItemId == nil
                         && !state.workQuickCaptureSubmitting {
                         state.workQuickCaptureFocused = true
+                    }
+                    if let savedRoutineField = saved.routineComposerFocusedField,
+                       state.isRoutinesTabActive,
+                       state.routineComposer.isOpen,
+                       !state.routineComposer.isSubmitting {
+                        state.routineComposer.focusedField = savedRoutineField
                     }
                     state.keyboardFocusTarget = saved.keyboardFocusTarget
                 case .commandPalette, .newSessionSheet, .pairHostSheet, .goalLauncherSheet:
@@ -368,6 +378,9 @@ public final class WorkspaceController {
         }
         if state.workQuickCaptureFocused {
             state.workQuickCaptureFocused = false
+        }
+        if state.routineComposer.focusedField != nil {
+            state.routineComposer.focusedField = nil
         }
         if target != .newSessionSheet && state.newSessionSheet.isOpen {
             state.newSessionSheet.isOpen = false
@@ -511,6 +524,18 @@ public final class WorkspaceController {
             state.workQuickCaptureFocused = true
             if state.isCompactPhoneLayout || !state.supportsLocalDesktopPreviews {
                 revealQuickCaptureInViewport()
+            }
+            hostDelegate?.makeWorkspaceFirstResponder()
+        case .routinePrompt, .routineSchedule, .routineCheckCommand:
+            guard state.isRoutinesTabActive,
+                  state.routineComposer.isOpen,
+                  !state.routineComposer.isSubmitting else { return }
+            setFocus(.none, preserveKeyboardFocus: fromKeyboard, keepFindBarOpen: true)
+            switch id {
+            case .routinePrompt: state.routineComposer.focusedField = .prompt
+            case .routineSchedule: state.routineComposer.focusedField = .schedule
+            case .routineCheckCommand: state.routineComposer.focusedField = .checkCommand
+            default: break
             }
             hostDelegate?.makeWorkspaceFirstResponder()
         }
@@ -935,6 +960,7 @@ public final class WorkspaceController {
             || state.settingsSearchFocused
             || state.appWindowFilterFocused
             || state.workQuickCaptureFocused
+            || (state.isRoutinesTabActive && state.routineComposer.isOpen && state.routineComposer.focusedField != nil)
             || state.focusTarget == .documentReviewNote
             || state.focusTarget == .findBar
         // NEVER restore a previous control after an action transitions navigation scope or focuses a text field!
@@ -1588,6 +1614,10 @@ public final class WorkspaceController {
             }
             if !state.companionSlots.contains(.diffs) && state.focusTarget == .diffs {
                 setFocus(.none)
+            }
+            if !state.companionSlots.contains(.flow) {
+                state.workQuickCaptureFocused = false
+                state.routineComposer.focusedField = nil
             }
             // Clear stale Flow proof ownership whenever that slot leaves the layout
             if let peeked = state.flowPeekedSlotKind, !state.companionSlots.contains(peeked) {
@@ -2643,11 +2673,20 @@ public final class WorkspaceController {
                 state.flowDisplayMode = mode
                 state.workQuickCaptureFocused = false
                 state.workQuickCaptureOpen = false
+                state.routineComposer.focusedField = nil
                 state.activeNowTriageFlowItemId = nil
                 state.activeWorkDetailId = nil
                 state.workDetailFinishConfirmOpen = false
-                state.flowScrollSpring.snap(to: 0)
-                state.flowScrollY = 0
+                if mode == .routines {
+                    state.routinesScrollSpring.snap(to: 0)
+                    state.routinesScrollY = 0
+                    if let client {
+                        Task { _ = await client.fetchRoutines() }
+                    }
+                } else {
+                    state.flowScrollSpring.snap(to: 0)
+                    state.flowScrollY = 0
+                }
                 if let snap = state.effectiveFlowSnapshot {
                     let ids = state.navigableFlowIds(in: snap)
                     if mode == .work && state.shouldRenderWorkSurface(in: snap) {
@@ -2657,11 +2696,15 @@ public final class WorkspaceController {
                             state.selectedWorkId = ids.first
                             state.selectedFlowItemId = ids.first
                         }
+                    } else if mode == .routines {
+                        state.selectedRoutineId = state.nonDraftRoutines.first?.id
                     } else if let cur = state.selectedFlowItemId, ids.contains(cur) {
                         // Keep stable ID
                     } else {
                         state.selectedFlowItemId = ids.first
                     }
+                } else if mode == .routines {
+                    state.selectedRoutineId = state.nonDraftRoutines.first?.id
                 }
                 state.markDirty()
             } else if state.activeNowTriageFlowItemId != nil || state.activeWorkDetailId != nil {
@@ -3679,7 +3722,12 @@ public final class WorkspaceController {
             case .flow:
                 state.setPrimarySlot(.flow)
                 if let client {
-                    Task { _ = await client.fetchFlowSnapshot() }
+                    Task {
+                        _ = await client.fetchFlowSnapshot()
+                        if state.flowDisplayMode == .routines {
+                            _ = await client.fetchRoutines()
+                        }
+                    }
                 }
             case .diffs:
                 state.setPrimarySlot(.diffs)
@@ -3699,10 +3747,485 @@ public final class WorkspaceController {
         case .workSurfaceAction(let workAction):
             handleWorkSurfaceAction(workAction)
 
+        case .routineSurfaceAction(let routineAction):
+            handleRoutineSurfaceAction(routineAction)
+
         case .artifactArea:
             if state.workQuickCaptureFocused {
                 state.workQuickCaptureFocused = false
                 state.markDirty()
+            }
+            if state.routineComposer.focusedField != nil {
+                state.routineComposer.focusedField = nil
+                state.markDirty()
+            }
+        }
+    }
+
+    // MARK: - Routines Surface Actions & Live Schedule Parsing
+
+    public func noteRoutineComposerTextEdited() {
+        state.routineComposer.errorMessage = nil
+        scheduleRoutineSchedulePreviewParse()
+        state.markDirty()
+    }
+
+    private func scheduleRoutineSchedulePreviewParse() {
+        let source = state.routineComposer.effectiveScheduleInputForPreview
+        state.routineComposer.scheduleParseSeq &+= 1
+        let mySeq = state.routineComposer.scheduleParseSeq
+        guard !source.isEmpty else {
+            state.routineComposer.parsedSchedulePreview = nil
+            state.routineComposer.parsedScheduleSourceText = ""
+            state.routineComposer.isParsingSchedule = false
+            return
+        }
+        guard let client else {
+            state.routineComposer.isParsingSchedule = false
+            return
+        }
+        let captured = client.snapshotRequestContextWithHostGen()
+        let pinnedHostGen = captured.hostGen
+        let pinnedOrigin = captured.context.origin
+        state.routineComposer.isParsingSchedule = true
+        let controllerBox = WeakControllerBox(self)
+        Task {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            guard client.currentHostSwitchGen == pinnedHostGen,
+                  client.originString == pinnedOrigin else { return }
+            let result = await client.parseRoutineSchedule(text: source, expectedHostGen: pinnedHostGen)
+            DispatchQueue.main.async {
+                guard let ctrl = controllerBox.controller,
+                      client.currentHostSwitchGen == pinnedHostGen,
+                      client.originString == pinnedOrigin,
+                      ctrl.state.routineComposer.scheduleParseSeq == mySeq else { return }
+                ctrl.state.routineComposer.isParsingSchedule = false
+                if let result {
+                    ctrl.state.routineComposer.parsedSchedulePreview = result
+                    ctrl.state.routineComposer.parsedScheduleSourceText = source
+                }
+                ctrl.state.markDirty()
+            }
+        }
+    }
+
+    private func handleRoutineSurfaceAction(_ action: RoutineSurfaceHitAction) {
+        switch action {
+        case .toggleComposerOpen:
+            guard state.routinesSupported, !state.routineComposer.isSubmitting else { return }
+            hostDelegate?.discardIMEIfNeeded()
+            if state.routineComposer.isOpen {
+                state.routineComposer.reset(
+                    defaultCwd: state.resolvedRoutineComposerCwd(),
+                    defaultBackend: state.activeSession?.backend ?? "claude"
+                )
+                state.clearKeyboardFocus()
+                state.markDirty()
+            } else {
+                let defaultCwd = state.resolvedRoutineComposerCwd()
+                let defaultBackend = state.activeSession?.backend ?? "claude"
+                state.routineComposer.reset(defaultCwd: defaultCwd.isEmpty ? nil : defaultCwd, defaultBackend: defaultBackend)
+                state.routineComposer.isOpen = true
+                state.routinesScrollSpring.snap(to: 0)
+                state.routinesScrollY = 0
+                focusSecondaryTextField(.routinePrompt, fromKeyboard: false)
+            }
+
+        case .closeComposer:
+            guard !state.routineComposer.isSubmitting else { return }
+            hostDelegate?.discardIMEIfNeeded()
+            state.routineComposer.reset(
+                defaultCwd: state.resolvedRoutineComposerCwd(),
+                defaultBackend: state.activeSession?.backend ?? "claude"
+            )
+            state.clearKeyboardFocus()
+            state.markDirty()
+
+        case .focusComposerField(let field):
+            focusSecondaryTextField(field.secondaryFieldID, fromKeyboard: false)
+
+        case .applySchedulePreset(let preset):
+            guard !state.routineComposer.isSubmitting else { return }
+            state.routineComposer.scheduleText = preset
+            state.routineComposer.errorMessage = nil
+            scheduleRoutineSchedulePreviewParse()
+            state.markDirty()
+
+        case .cycleComposerRepo:
+            guard !state.routineComposer.isSubmitting else { return }
+            let options = state.routineRepoOptions()
+            guard options.count > 1 else { return }
+            let cur = state.resolvedRoutineComposerCwd()
+            if let idx = options.firstIndex(where: { $0.path == cur }) {
+                let next = options[(idx + 1) % options.count]
+                state.routineComposer.selectedCwd = next.path
+            } else {
+                state.routineComposer.selectedCwd = options.first?.path
+            }
+            state.markDirty()
+
+        case .selectComposerBackend(let backend):
+            guard !state.routineComposer.isSubmitting else { return }
+            let lower = backend.lowercased()
+            state.routineComposer.selectedBackend = lower
+            let profiles = state.availableProfilesForRoutineBackend(lower)
+            if let curProf = state.routineComposer.selectedProfile,
+               !profiles.contains(where: { $0.name == curProf }) {
+                state.routineComposer.selectedProfile = nil
+            }
+            state.markDirty()
+
+        case .cycleComposerProfile:
+            guard !state.routineComposer.isSubmitting else { return }
+            let profiles = state.availableProfilesForRoutineBackend(state.routineComposer.selectedBackend)
+            guard profiles.count > 1 else { return }
+            let cur = state.routineComposer.selectedProfile ?? profiles.first?.name ?? "main"
+            if let idx = profiles.firstIndex(where: { $0.name == cur }) {
+                let next = profiles[(idx + 1) % profiles.count]
+                state.routineComposer.selectedProfile = (next.name == "main") ? nil : next.name
+            } else {
+                state.routineComposer.selectedProfile = profiles.first?.name
+            }
+            state.markDirty()
+
+        case .setComposerSessionMode(let mode):
+            guard !state.routineComposer.isSubmitting else { return }
+            state.routineComposer.sessionMode = (mode == "rolling_session") ? "rolling_session" : "fresh_worktree"
+            state.markDirty()
+
+        case .toggleComposerSkipWhenQuotaTight:
+            guard !state.routineComposer.isSubmitting else { return }
+            state.routineComposer.skipWhenQuotaTight.toggle()
+            state.markDirty()
+
+        case .submitComposer:
+            submitRoutineComposer()
+
+        case .toggleExpandRoutine(let routineId):
+            if state.expandedRoutineId == routineId {
+                state.expandedRoutineId = nil
+            } else {
+                state.expandedRoutineId = routineId
+                state.selectedRoutineId = routineId
+                if let client {
+                    Task { _ = await client.fetchRoutineRuns(routineId: routineId, limit: 20) }
+                }
+            }
+            state.markDirty()
+
+        case .toggleRoutineEnabled(let routineId, let enabled, let expectedRevision):
+            guard !state.routineActionInFlightIds.contains(routineId) else { return }
+            state.routineMutationSeq &+= 1
+            let mySeq = state.routineMutationSeq
+            state.lastRoutineMutationSeqById[routineId] = mySeq
+            state.routineErrorsById.removeValue(forKey: routineId)
+            var ov = state.optimisticRoutineOverridesById[routineId] ?? OptimisticRoutineOverride(baseRevision: expectedRevision, mutationSeq: mySeq)
+            ov.enabled = enabled
+            ov.baseRevision = expectedRevision
+            ov.mutationSeq = mySeq
+            state.optimisticRoutineOverridesById[routineId] = ov
+            state.markDirty()
+
+            guard let client else { return }
+            state.routineActionInFlightIds.insert(routineId)
+            let pinnedHostGen = client.currentHostSwitchGen
+            let controllerBox = WeakControllerBox(self)
+            Task {
+                let res = await client.updateRoutine(
+                    routineId: routineId,
+                    fields: ["enabled": enabled],
+                    expectedRevision: expectedRevision,
+                    expectedHostGen: pinnedHostGen
+                )
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller,
+                          client.currentHostSwitchGen == pinnedHostGen else { return }
+                    ctrl.state.routineActionInFlightIds.remove(routineId)
+                    if res.ok {
+                        if let updated = res.routine {
+                            ctrl.state.upsertRoutineIfFresh(updated)
+                        }
+                        if ctrl.state.lastRoutineMutationSeqById[routineId] == mySeq {
+                            ctrl.state.optimisticRoutineOverridesById.removeValue(forKey: routineId)
+                        }
+                    } else {
+                        if ctrl.state.lastRoutineMutationSeqById[routineId] == mySeq {
+                            ctrl.state.optimisticRoutineOverridesById.removeValue(forKey: routineId)
+                        }
+                        ctrl.state.routineErrorsById[routineId] = res.message
+                    }
+                    ctrl.state.markDirty()
+                }
+            }
+
+        case .runRoutineNow(let routineId):
+            guard !state.routineActionInFlightIds.contains(routineId) else { return }
+            state.routineMutationSeq &+= 1
+            let mySeq = state.routineMutationSeq
+            state.lastRoutineMutationSeqById[routineId] = mySeq
+            state.routineErrorsById.removeValue(forKey: routineId)
+            let baseRev = state.routines.first(where: { $0.id == routineId })?.revision ?? 0
+            var ov = state.optimisticRoutineOverridesById[routineId] ?? OptimisticRoutineOverride(baseRevision: baseRev, mutationSeq: mySeq)
+            ov.running = true
+            ov.baseRevision = baseRev
+            ov.mutationSeq = mySeq
+            state.optimisticRoutineOverridesById[routineId] = ov
+            state.markDirty()
+
+            guard let client else { return }
+            state.routineActionInFlightIds.insert(routineId)
+            let pinnedHostGen = client.currentHostSwitchGen
+            let controllerBox = WeakControllerBox(self)
+            Task {
+                let res = await client.runRoutineNow(
+                    routineId: routineId,
+                    ignoreQuotaPace: false,
+                    expectedHostGen: pinnedHostGen
+                )
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller,
+                          client.currentHostSwitchGen == pinnedHostGen else { return }
+                    ctrl.state.routineActionInFlightIds.remove(routineId)
+                    if res.ok {
+                        if let updated = res.routine {
+                            ctrl.state.upsertRoutineIfFresh(updated)
+                        }
+                        if let newRun = res.run {
+                            var runs = ctrl.state.routineRecentRunsById[routineId] ?? []
+                            if !runs.contains(where: { $0.id == newRun.id }) {
+                                runs.insert(newRun, at: 0)
+                                ctrl.state.routineRecentRunsById[routineId] = runs
+                            }
+                        }
+                        if ctrl.state.lastRoutineMutationSeqById[routineId] == mySeq {
+                            ctrl.state.optimisticRoutineOverridesById.removeValue(forKey: routineId)
+                        }
+                    } else {
+                        if ctrl.state.lastRoutineMutationSeqById[routineId] == mySeq {
+                            ctrl.state.optimisticRoutineOverridesById.removeValue(forKey: routineId)
+                        }
+                        ctrl.state.routineErrorsById[routineId] = res.message
+                    }
+                    ctrl.state.markDirty()
+                }
+            }
+
+        case .editRoutine(let routineId):
+            guard state.routinesSupported,
+                  !(state.routineComposer.isSubmitting && state.routineComposer.editingRoutineId == routineId),
+                  let routine = state.effectiveRoutines.first(where: { $0.id == routineId }) else { return }
+            hostDelegate?.discardIMEIfNeeded()
+            state.routineComposer.populateForEditing(routine)
+            state.routinesScrollSpring.snap(to: 0)
+            state.routinesScrollY = 0
+            focusSecondaryTextField(.routinePrompt, fromKeyboard: false)
+
+        case .archiveRoutine(let routineId, let expectedRevision),
+             .dismissRoutineDraft(let routineId, let expectedRevision):
+            guard !state.routineActionInFlightIds.contains(routineId) else { return }
+            state.routineMutationSeq &+= 1
+            let mySeq = state.routineMutationSeq
+            state.lastRoutineMutationSeqById[routineId] = mySeq
+            state.routineErrorsById.removeValue(forKey: routineId)
+            state.optimisticRoutineOverridesById[routineId] = OptimisticRoutineOverride(
+                archived: true,
+                baseRevision: expectedRevision,
+                mutationSeq: mySeq
+            )
+            if state.expandedRoutineId == routineId {
+                state.expandedRoutineId = nil
+            }
+            if state.routineComposer.editingRoutineId == routineId {
+                state.routineComposer.reset(
+                    defaultCwd: state.resolvedRoutineComposerCwd(),
+                    defaultBackend: state.activeSession?.backend ?? "claude"
+                )
+            }
+            state.markDirty()
+
+            guard let client else { return }
+            state.routineActionInFlightIds.insert(routineId)
+            let pinnedHostGen = client.currentHostSwitchGen
+            let controllerBox = WeakControllerBox(self)
+            Task {
+                let res = await client.archiveRoutine(
+                    routineId: routineId,
+                    expectedRevision: expectedRevision,
+                    expectedHostGen: pinnedHostGen
+                )
+                DispatchQueue.main.async {
+                    guard let ctrl = controllerBox.controller,
+                          client.currentHostSwitchGen == pinnedHostGen else { return }
+                    ctrl.state.routineActionInFlightIds.remove(routineId)
+                    if res.ok {
+                        ctrl.state.routines.removeAll { $0.id == routineId }
+                        if ctrl.state.lastRoutineMutationSeqById[routineId] == mySeq {
+                            ctrl.state.optimisticRoutineOverridesById.removeValue(forKey: routineId)
+                        }
+                    } else {
+                        if ctrl.state.lastRoutineMutationSeqById[routineId] == mySeq {
+                            ctrl.state.optimisticRoutineOverridesById.removeValue(forKey: routineId)
+                        }
+                        ctrl.state.routineErrorsById[routineId] = res.message
+                    }
+                    ctrl.state.markDirty()
+                }
+            }
+
+        case .openRoutineRunSession(let sessionId):
+            guard !sessionId.isEmpty else { return }
+            handle(action: .selectSession(sessionId))
+            if state.isCompactPhoneLayout {
+                state.companionSlots = []
+                state.activeFullscreenSlotIndex = 0
+                state.markDirty()
+            } else if state.isFullscreenTarget {
+                state.setFullscreen(false)
+            }
+
+        case .dismissRoutineError(let routineId):
+            if let rid = routineId {
+                state.routineErrorsById.removeValue(forKey: rid)
+            } else {
+                state.routinesError = nil
+            }
+            state.markDirty()
+
+        case .retryFetchRoutines:
+            state.routinesError = nil
+            state.routinesLoading = true
+            state.markDirty()
+            if let client {
+                Task { _ = await client.fetchRoutines() }
+            }
+        }
+    }
+
+    private func submitRoutineComposer() {
+        guard state.routinesSupported, !state.routineComposer.isSubmitting else { return }
+        let fields = state.routineComposer.resolvedSubmissionFields()
+        guard !fields.prompt.isEmpty else {
+            state.routineComposer.errorMessage = "Enter what this routine should do."
+            state.markDirty()
+            return
+        }
+        guard !fields.scheduleText.isEmpty else {
+            state.routineComposer.errorMessage = "Enter a schedule (e.g. Weekdays at 9:00 or Every 4h)."
+            state.markDirty()
+            return
+        }
+        let cwd = state.resolvedRoutineComposerCwd()
+        let backend = state.routineComposer.selectedBackend
+        let profile = state.routineComposer.selectedProfile?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sessionMode = state.routineComposer.sessionMode
+        let skipWhenQuotaTight = state.routineComposer.skipWhenQuotaTight
+        let checkCommand = state.routineComposer.checkCommandText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let editingId = state.routineComposer.editingRoutineId
+        let editingRev = state.routineComposer.editingExpectedRevision
+        let origProfile = state.routineComposer.originalProfile
+        let origCwd = state.routineComposer.originalCwd
+        let origBackend = state.routineComposer.originalBackend
+        let origSessionMode = state.routineComposer.originalSessionMode
+        let myComposerGen = state.routineComposer.composerGen
+
+        guard let client else {
+            state.routineComposer.errorMessage = "Not connected to host."
+            state.markDirty()
+            return
+        }
+
+        state.routineComposer.isSubmitting = true
+        state.routineComposer.errorMessage = nil
+        state.markDirty()
+
+        let pinnedHostGen = client.currentHostSwitchGen
+        let controllerBox = WeakControllerBox(self)
+        Task {
+            let res: RoutineMutationResult
+            if let editingId {
+                var patch: [String: Any] = [
+                    "title": fields.title,
+                    "prompt": fields.prompt,
+                    "cwd": cwd,
+                    "backend": backend,
+                    "scheduleText": fields.scheduleText,
+                    "sessionMode": sessionMode,
+                    "skipWhenQuotaTight": skipWhenQuotaTight
+                ]
+                // Always serialize explicit JSON `null` when profile or checkCommand is empty/Main on PATCH,
+                // so clearing (including after a 409 recovery where another client added one) clears on host!
+                if let profile, !profile.isEmpty {
+                    patch["profile"] = profile
+                } else {
+                    patch["profile"] = NSNull()
+                }
+                if !checkCommand.isEmpty {
+                    patch["checkCommand"] = checkCommand
+                } else {
+                    patch["checkCommand"] = NSNull()
+                }
+                // Clear stale rollingSessionId whenever execution context (cwd/backend/profile/sessionMode) changes or switches to fresh_worktree
+                let normalizedProfile = (profile?.isEmpty == false) ? profile : nil
+                let contextChanged = (origCwd != nil && origCwd != cwd)
+                    || (origBackend != nil && origBackend != backend)
+                    || (origProfile != normalizedProfile)
+                    || (origSessionMode != nil && origSessionMode != sessionMode)
+                if contextChanged || sessionMode == "fresh_worktree" {
+                    patch["rollingSessionId"] = NSNull()
+                }
+                res = await client.updateRoutine(
+                    routineId: editingId,
+                    fields: patch,
+                    expectedRevision: editingRev,
+                    expectedHostGen: pinnedHostGen
+                )
+            } else {
+                res = await client.createRoutine(
+                    title: fields.title,
+                    prompt: fields.prompt,
+                    cwd: cwd,
+                    backend: backend,
+                    profile: (profile?.isEmpty == false) ? profile : nil,
+                    scheduleText: fields.scheduleText,
+                    sessionMode: sessionMode,
+                    enabled: true,
+                    skipWhenQuotaTight: skipWhenQuotaTight,
+                    checkCommand: checkCommand.isEmpty ? nil : checkCommand,
+                    expectedHostGen: pinnedHostGen
+                )
+            }
+            DispatchQueue.main.async {
+                guard let ctrl = controllerBox.controller,
+                      client.currentHostSwitchGen == pinnedHostGen else { return }
+                // Guard against an earlier in-flight Save mutating a newer composer session or edit!
+                guard ctrl.state.routineComposer.composerGen == myComposerGen else { return }
+                ctrl.state.routineComposer.isSubmitting = false
+                if res.ok {
+                    if let saved = res.routine {
+                        ctrl.state.upsertRoutineIfFresh(saved)
+                        ctrl.state.selectedRoutineId = saved.id
+                    }
+                    ctrl.state.routineComposer.reset(
+                        defaultCwd: cwd.isEmpty ? nil : cwd,
+                        defaultBackend: backend
+                    )
+                    ctrl.state.clearKeyboardFocus()
+                } else {
+                    if res.statusCode == 409, let editingId,
+                       let refreshed = ctrl.state.routines.first(where: { $0.id == editingId }) {
+                        ctrl.state.routineComposer.editingExpectedRevision = refreshed.revision
+                        ctrl.state.routineComposer.originalCwd = refreshed.cwd
+                        ctrl.state.routineComposer.originalBackend = refreshed.backend
+                        ctrl.state.routineComposer.originalProfile = refreshed.profile
+                        ctrl.state.routineComposer.originalSessionMode = refreshed.sessionMode
+                        ctrl.state.routineComposer.originalCheckCommand = refreshed.checkCommand
+                        ctrl.state.routineComposer.errorMessage = "This routine changed on the host — click Save changes again to apply."
+                    } else {
+                        ctrl.state.routineComposer.errorMessage = res.message
+                    }
+                }
+                ctrl.state.markDirty()
             }
         }
     }
@@ -4495,6 +5018,9 @@ public final class WorkspaceController {
         let controllerBox = WeakControllerBox(self)
         Task {
             let freshSnap = await client.fetchFlowSnapshot()
+            if state.flowDisplayMode == .routines {
+                _ = await client.fetchRoutines()
+            }
             guard freshSnap != nil, let wid = openLandWorkId else { return }
             DispatchQueue.main.async {
                 guard let ctrl = controllerBox.controller,
@@ -5696,6 +6222,27 @@ public final class WorkspaceController {
             state.activeWorkDetailId = nil
             state.markDirty()
 
+        case .openFlowRoutines:
+            ensureFlowOpenInRoutinesMode()
+            if let client {
+                Task { _ = await client.fetchRoutines() }
+            }
+            state.markDirty()
+
+        case .newRoutine:
+            ensureFlowOpenInRoutinesMode()
+            if state.routinesSupported {
+                if !state.routineComposer.isOpen {
+                    handleRoutineSurfaceAction(.toggleComposerOpen)
+                } else {
+                    focusSecondaryTextField(.routinePrompt, fromKeyboard: false)
+                }
+            }
+            if let client {
+                Task { _ = await client.fetchRoutines() }
+            }
+            state.markDirty()
+
         case .openWorkItem(let wid):
             ensureFlowOpenInWorkMode()
             openWorkDetail(workId: wid)
@@ -5736,6 +6283,21 @@ public final class WorkspaceController {
         }
         state.flowDisplayMode = .work
         state.activeNowTriageFlowItemId = nil
+        state.workQuickCaptureFocused = false
+        state.workQuickCaptureOpen = false
+        state.routineComposer.focusedField = nil
+    }
+
+    private func ensureFlowOpenInRoutinesMode() {
+        if !state.companionSlots.contains(.flow) {
+            handle(action: .toggleSlot(.flow))
+        }
+        if let idx = state.companionSlots.firstIndex(of: .flow) {
+            state.activeFullscreenSlotIndex = idx
+        }
+        state.flowDisplayMode = .routines
+        state.activeNowTriageFlowItemId = nil
+        state.activeWorkDetailId = nil
         state.workQuickCaptureFocused = false
         state.workQuickCaptureOpen = false
     }
@@ -6185,6 +6747,7 @@ public final class WorkspaceController {
     private func closeFlowSlot() {
         let hadWeb = state.hasWebSlotOpen
         state.workQuickCaptureFocused = false
+        state.routineComposer.focusedField = nil
         state.activeWorkDetailId = nil
         state.workDetailFinishConfirmOpen = false
         state.companionSlots.removeAll { $0 == .flow }
@@ -7000,6 +7563,10 @@ public final class WorkspaceController {
             if !state.companionSlots.contains(.diffs) && state.focusTarget == .diffs {
                 setFocus(.none)
             }
+            if !state.companionSlots.contains(.flow) {
+                state.workQuickCaptureFocused = false
+                state.routineComposer.focusedField = nil
+            }
             if let peeked = state.flowPeekedSlotKind, !state.companionSlots.contains(peeked) {
                 state.flowPeekedSlotKind = nil
             }
@@ -7195,6 +7762,7 @@ public final class WorkspaceController {
         guard state.companionSlots.contains(.flow) else { return false }
         guard state.focusTarget == .none,
               !state.workQuickCaptureFocused,
+              !state.blocksComposerForRoutines,
               !commandPalette.isOpen,
               !state.newSessionSheet.isOpen,
               !state.pairHostSheet.isOpen,
@@ -7206,6 +7774,14 @@ public final class WorkspaceController {
 
         switch command {
         case .openQuickCapture:
+            if state.flowDisplayMode == .routines {
+                if !state.routineComposer.isOpen {
+                    handleRoutineSurfaceAction(.toggleComposerOpen)
+                } else {
+                    focusSecondaryTextField(.routinePrompt, fromKeyboard: false)
+                }
+                return true
+            }
             guard state.activeWorkDetailId == nil,
                   state.activeNowTriageFlowItemId == nil,
                   !state.workQuickCaptureSubmitting else { return true }
@@ -7217,6 +7793,17 @@ public final class WorkspaceController {
             return true
 
         case .escape:
+            if state.flowDisplayMode == .routines {
+                if state.routineComposer.isOpen {
+                    handleRoutineSurfaceAction(.closeComposer)
+                } else if state.expandedRoutineId != nil {
+                    state.expandedRoutineId = nil
+                    state.markDirty()
+                } else {
+                    closeFlowSlot()
+                }
+                return true
+            }
             // Unwind in strict layered order:
             // 1. Open Quick Capture well
             // 2. Flow-owned peeked proof slot (restoring exact Work selection & scroll)
@@ -7287,6 +7874,22 @@ public final class WorkspaceController {
             return true
 
         case .nextItem, .prevItem:
+            if state.flowDisplayMode == .routines {
+                let ids = state.nonDraftRoutines.map(\.id)
+                guard !ids.isEmpty else { return true }
+                let delta = (command == .nextItem) ? 1 : -1
+                let nextId: String
+                if let cur = state.selectedRoutineId, let idx = ids.firstIndex(of: cur) {
+                    nextId = ids[(idx + delta + ids.count) % ids.count]
+                } else {
+                    nextId = ((delta > 0) ? ids.first : ids.last) ?? ids[0]
+                }
+                state.selectedRoutineId = nextId
+                revealRoutineRowIfNeeded(routineId: nextId)
+                state.clearKeyboardFocus()
+                state.markDirty()
+                return true
+            }
             guard let snap = state.effectiveFlowSnapshot else { return true }
             if state.activeWorkDetailId != nil || state.activeNowTriageFlowItemId != nil {
                 return true
@@ -7324,6 +7927,12 @@ public final class WorkspaceController {
             return true
 
         case .peekProof:
+            if state.flowDisplayMode == .routines {
+                if let targetId = state.selectedRoutineId ?? state.nonDraftRoutines.first?.id {
+                    handleRoutineSurfaceAction(.toggleExpandRoutine(routineId: targetId))
+                }
+                return true
+            }
             guard let snap = state.effectiveFlowSnapshot else { return true }
             if state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap) {
                 let visibleIds = state.navigableMilestonesWorkIds(in: snap)
@@ -7362,6 +7971,9 @@ public final class WorkspaceController {
             return true
 
         case .snooze:
+            if state.flowDisplayMode == .routines {
+                return true
+            }
             guard let snap = state.effectiveFlowSnapshot else { return true }
             if state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap) {
                 let visibleIds = state.navigableMilestonesWorkIds(in: snap)
@@ -7401,6 +8013,12 @@ public final class WorkspaceController {
             return true
 
         case .openThread:
+            if state.flowDisplayMode == .routines {
+                if let targetId = state.selectedRoutineId ?? state.nonDraftRoutines.first?.id {
+                    handleRoutineSurfaceAction(.toggleExpandRoutine(routineId: targetId))
+                }
+                return true
+            }
             guard let snap = state.effectiveFlowSnapshot else { return true }
             if state.flowDisplayMode == .work && state.shouldRenderWorkSurface(in: snap) {
                 if state.activeWorkDetailId == nil {
@@ -7459,6 +8077,30 @@ public final class WorkspaceController {
             state.flowScrollY = targetScroll
             state.flowScrollSpring.target = targetScroll
             state.flowScrollActivityTime = state.elapsedTime
+        }
+    }
+
+    /// Adjusts `routinesScrollSpring` & `routinesScrollY` when `J`/`K` selects a Routine row outside the visible viewport.
+    public func revealRoutineRowIfNeeded(routineId: String) {
+        guard let span = state.routineRowFramesById[routineId], state.routinesViewportHeightPt > 40 else { return }
+        let margin: Double = 16
+        let topY = Double(span.minY)
+        let bottomY = Double(span.maxY)
+        let viewH = Double(state.routinesViewportHeightPt)
+        let curScroll = state.routinesScrollY
+        var targetScroll = curScroll
+        if topY - margin < curScroll {
+            targetScroll = max(0, topY - margin)
+        } else if bottomY + margin > curScroll + viewH {
+            targetScroll = max(0, bottomY + margin - viewH)
+        }
+        if state.routinesMaxScrollY > 0 {
+            targetScroll = min(state.routinesMaxScrollY, targetScroll)
+        }
+        if abs(targetScroll - curScroll) > 0.5 {
+            state.routinesScrollY = targetScroll
+            state.routinesScrollSpring.target = targetScroll
+            state.routinesScrollActivityTime = state.elapsedTime
         }
     }
 

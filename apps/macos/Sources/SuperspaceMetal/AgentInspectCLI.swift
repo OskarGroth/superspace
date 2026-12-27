@@ -288,9 +288,15 @@ enum AgentInspectCLI {
                         state.artifactScrollY = next
                         state.artifactScrollSpring.snap(to: next)
                     case "flow":
-                        let next = max(0, min(state.flowMaxScrollY, state.flowScrollY + dy))
-                        state.flowScrollY = next
-                        state.flowScrollSpring.snap(to: next)
+                        if state.flowDisplayMode == .routines {
+                            let next = max(0, min(state.routinesMaxScrollY, state.routinesScrollY + dy))
+                            state.routinesScrollY = next
+                            state.routinesScrollSpring.snap(to: next)
+                        } else {
+                            let next = max(0, min(state.flowMaxScrollY, state.flowScrollY + dy))
+                            state.flowScrollY = next
+                            state.flowScrollSpring.snap(to: next)
+                        }
                     default:
                         let next = max(0, min(state.threadMaxScrollY, state.threadScrollY - dy))
                         state.threadScrollY = next

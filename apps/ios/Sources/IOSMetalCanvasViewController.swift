@@ -518,6 +518,13 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             state.activeNowTriageFlowItemId = nil
             state.snapSpaceSlotTransitions()
             controller.refreshFlowAndWorkSnapshot()
+        case "routines":
+            state.setPrimarySlot(.flow)
+            state.flowDisplayMode = .routines
+            state.activeWorkDetailId = nil
+            state.activeNowTriageFlowItemId = nil
+            state.snapSpaceSlotTransitions()
+            Task { _ = await client.fetchRoutines() }
         case "work-detail", "workdetail":
             state.setPrimarySlot(.flow)
             state.flowDisplayMode = .work
@@ -845,9 +852,15 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         // 1. Always evaluate top-most HitRegion via shared clip/z-order winner resolver FIRST so overlay buttons
         // (`Scan QR`, `Cancel`, `×`, Settings search clear button) win over underlying text field rects!
         if let hit = scene.topHitRegion(at: pt, enabledOnly: true) {
-            // If the top-most hit is just a passive background area AND the tap landed inside a secondary text field, focus that field
+            // If the top-most hit is just a passive background area AND the tap landed inside a secondary text field, focus that field.
+            // Routine Composer fields enforce exact >= 44pt clipped frames so off-edge slivers never intercept taps outside the visible well.
             if hit.action == .artifactArea,
-               let field = scene.secondaryTextFields.last(where: { $0.frameRectPt.insetBy(dx: -4, dy: -4).contains(pt) }) {
+               let field = scene.secondaryTextFields.last(where: { f in
+                   if f.id == .routinePrompt || f.id == .routineSchedule || f.id == .routineCheckCommand {
+                       return f.frameRectPt.height >= 43.9 && f.frameRectPt.width >= 43.9 && f.frameRectPt.contains(pt)
+                   }
+                   return f.frameRectPt.insetBy(dx: -4, dy: -4).contains(pt)
+               }) {
                 controller.focusSecondaryTextField(field.id, fromKeyboard: false)
                 textInputBridge.focus(target: .secondary(field.id))
                 impactLight.impactOccurred()
@@ -857,8 +870,13 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
 
             if hit.action == .sendPrompt {
                 textInputBridge.commitMarkedTextIfNeeded()
-            } else if hit.action == .workSurfaceAction(.submitQuickCapture) || hit.action == .settingsSurfaceAction(.submitSettingsNewProfile) {
+            } else if hit.action == .workSurfaceAction(.submitQuickCapture) || hit.action == .settingsSurfaceAction(.submitSettingsNewProfile) || hit.action == .routineSurfaceAction(.submitComposer) {
                 textInputBridge.commitMarkedTextIfNeeded()
+            } else if case .routineSurfaceAction(.editRoutine) = hit.action {
+                textInputBridge.discardMarkedTextWithoutWriteback()
+                textInputBridge.blur()
+            } else if hit.action == .routineSurfaceAction(.toggleComposerOpen) || hit.action == .routineSurfaceAction(.closeComposer) {
+                textInputBridge.discardMarkedTextWithoutWriteback()
             } else if case .modalSheetAction(let modalAction) = hit.action {
                 switch modalAction {
                 case .submitNewSession, .submitPairCode, .submitGoalLauncher:
@@ -911,6 +929,8 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             return true
         case .workSurfaceAction(let wAct):
             return wAct.isQuickCaptureAction
+        case .routineSurfaceAction(let rAct):
+            return rAct.isComposerAction
         case .modalSheetAction(let m):
             switch m {
             case .focusNewSessionPrompt, .focusNewSessionFolderSearch, .focusPairHostURL, .focusPairCode,
@@ -1104,10 +1124,17 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             let next = max(0, min(state.reviewForwardMaxScrollY, state.reviewForwardScrollY + Float(deltaY)))
             state.reviewForwardScrollY = next
         case .flow:
-            let next = max(0, min(state.flowMaxScrollY, state.flowScrollY + deltaY))
-            state.flowScrollY = next
-            state.flowScrollSpring.snap(to: next)
-            state.flowScrollActivityTime = state.elapsedTime
+            if state.flowDisplayMode == .routines {
+                let next = max(0, min(state.routinesMaxScrollY, state.routinesScrollY + deltaY))
+                state.routinesScrollY = next
+                state.routinesScrollSpring.snap(to: next)
+                state.routinesScrollActivityTime = state.elapsedTime
+            } else {
+                let next = max(0, min(state.flowMaxScrollY, state.flowScrollY + deltaY))
+                state.flowScrollY = next
+                state.flowScrollSpring.snap(to: next)
+                state.flowScrollActivityTime = state.elapsedTime
+            }
         case .diffs:
             let next = max(0, min(state.diffMaxScrollY, state.diffScrollY + deltaY))
             state.diffScrollY = next
@@ -1177,6 +1204,30 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             } else {
                 textInputBridge.syncFromCoreToTextView()
             }
+        case .routineSurfaceAction(.toggleComposerOpen), .routineSurfaceAction(.editRoutine):
+            if state.routineComposer.isOpen && !state.routineComposer.isSubmitting {
+                textInputBridge.focus(target: .secondary(.routinePrompt))
+            } else {
+                textInputBridge.blur()
+            }
+        case .routineSurfaceAction(.closeComposer):
+            textInputBridge.blur()
+        case .routineSurfaceAction(.focusComposerField(let field)):
+            if !state.routineComposer.isSubmitting {
+                textInputBridge.focus(target: .secondary(field.secondaryFieldID))
+            }
+        case .routineSurfaceAction(.applySchedulePreset):
+            if case .secondary(.routineSchedule) = textInputBridge.activeTarget {
+                textInputBridge.syncFromCoreToTextView()
+            }
+        case .routineSurfaceAction(.submitComposer):
+            if state.routineComposer.isSubmitting || !state.routineComposer.isOpen {
+                textInputBridge.blur()
+            }
+        case .executePaletteItem(.newRoutine):
+            if state.routineComposer.isOpen && !state.routineComposer.isSubmitting {
+                textInputBridge.focus(target: .secondary(.routinePrompt))
+            }
         default:
             break
         }
@@ -1204,7 +1255,18 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
         case .commandPaletteQuery, .commandPaletteSubAction:
             if let selected = renderer.commandPalette.selectedItem() {
                 controller.executePaletteCommand(selected.action)
-                textInputBridge.blur()
+                if state.isRoutinesTabActive && state.routineComposer.isOpen,
+                   let rField = state.routineComposer.focusedField {
+                    textInputBridge.focus(target: .secondary(rField.secondaryFieldID))
+                } else if state.newSessionSheet.isOpen {
+                    textInputBridge.focus(target: .secondary(.newSessionPrompt))
+                } else if state.goalLauncherSheet.isOpen {
+                    textInputBridge.focus(target: .secondary(.goalObjective))
+                } else if state.pairHostSheet.isOpen {
+                    textInputBridge.focus(target: .secondary(.pairHostCode))
+                } else {
+                    textInputBridge.blur()
+                }
             } else {
                 controller.dismissActiveOverlay()
                 textInputBridge.blur()
@@ -1221,6 +1283,30 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
             if !state.workQuickCaptureExceedsUTF16Limit {
                 textInputBridge.blur()
             }
+        case .routinePrompt:
+            textInputBridge.commitMarkedTextIfNeeded()
+            if state.routineComposer.canSubmit {
+                controller.handle(action: .routineSurfaceAction(.submitComposer))
+                textInputBridge.blur()
+            } else {
+                controller.focusSecondaryTextField(.routineSchedule, fromKeyboard: false)
+                textInputBridge.focus(target: .secondary(.routineSchedule))
+            }
+        case .routineSchedule:
+            textInputBridge.commitMarkedTextIfNeeded()
+            if state.routineComposer.canSubmit {
+                controller.handle(action: .routineSurfaceAction(.submitComposer))
+                textInputBridge.blur()
+            } else {
+                controller.focusSecondaryTextField(.routinePrompt, fromKeyboard: false)
+                textInputBridge.focus(target: .secondary(.routinePrompt))
+            }
+        case .routineCheckCommand:
+            textInputBridge.commitMarkedTextIfNeeded()
+            if state.routineComposer.canSubmit {
+                controller.handle(action: .routineSurfaceAction(.submitComposer))
+            }
+            textInputBridge.blur()
         }
         requestRender()
     }
@@ -1252,7 +1338,7 @@ final class IOSMetalCanvasViewController: UIViewController, WorkspaceHostDelegat
     }
 
     func discardIMEIfNeeded() {
-        textInputBridge.commitMarkedTextIfNeeded()
+        textInputBridge.discardMarkedTextWithoutWriteback()
     }
 
     func toggleVoiceRecording() {

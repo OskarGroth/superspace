@@ -345,7 +345,8 @@ final class WorkspaceAccessibilityBridge {
         switch fieldId {
         case .commandPaletteQuery, .commandPaletteSubAction, .newSessionFolderSearch, .newSessionPrompt, .pairHostURL, .pairHostCode, .goalObjective, .goalCheckCommand:
             return .modal
-        case .settingsSearch, .settingsNewProfileName, .appWindowFilter, .documentReviewNote, .workQuickCapture:
+        case .settingsSearch, .settingsNewProfileName, .appWindowFilter, .documentReviewNote, .workQuickCapture,
+             .routinePrompt, .routineSchedule, .routineCheckCommand:
             return .slot
         case .findInThread:
             return .chatBody
@@ -1375,6 +1376,10 @@ final class WorkspaceAccessibilityBridge {
             if case .focusQuickCapture = wAct { return nil }
             let key = KeyboardFocusNavigator.baseControlKey(for: action, rectPt: .zero, windowSizePt: .zero) ?? "work-action"
             return ButtonDescriptor(key: key, title: explicit ?? "Work action", approvalSnapshot: nil)
+        case .routineSurfaceAction(let rAct):
+            if case .focusComposerField = rAct { return nil }
+            let key = KeyboardFocusNavigator.baseControlKey(for: action, rectPt: .zero, windowSizePt: .zero) ?? "routine-action"
+            return ButtonDescriptor(key: key, title: explicit ?? "Routine action", approvalSnapshot: nil)
         }
     }
 
@@ -1494,6 +1499,8 @@ final class WorkspaceAccessibilityBridge {
         case .openDesktopPermissionsCoach: return "Desktop Permissions"
         case .triggerDesktopEmergencyStop: return "Stop Desktop Control"
         case .openFlowWork: return "Flow · Work"
+        case .openFlowRoutines: return "Tasks · Routines"
+        case .newRoutine: return "New Routine"
         case .openWorkItem(let wid):
             let title = state.effectiveFlowSnapshot.flatMap { state.findWorkItem(id: wid, in: $0)?.title } ?? wid
             return "Open Work: \(title)"
@@ -1870,6 +1877,7 @@ final class TextInputAccessibilityElement: NSAccessibilityElement {
                 case .settingsNewProfileName: host.state.settingsNewProfileFocused = false
                 case .appWindowFilter: host.state.appWindowFilterFocused = false
                 case .workQuickCapture: host.state.workQuickCaptureFocused = false
+                case .routinePrompt, .routineSchedule, .routineCheckCommand: host.state.routineComposer.focusedField = nil
                 case .documentReviewNote:
                     if host.state.focusTarget == .documentReviewNote {
                         host.controller.setFocus(.none)
@@ -2270,6 +2278,9 @@ final class TextInputAccessibilityElement: NSAccessibilityElement {
                 return true
             case .workQuickCapture:
                 host.controller.handle(action: .workSurfaceAction(.submitQuickCapture))
+                return true
+            case .routinePrompt, .routineSchedule, .routineCheckCommand:
+                host.controller.handle(action: .routineSurfaceAction(.submitComposer))
                 return true
             }
         }

@@ -73,6 +73,14 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
         onDidChange?()
     }
 
+    /// Discards any active UIKit IME composition WITHOUT writing stale buffer text into a newly replaced Core editor.
+    func discardMarkedTextWithoutWriteback() {
+        guard hiddenTextView.markedTextRange != nil else { return }
+        isSyncingFromCore = true
+        hiddenTextView.unmarkText()
+        isSyncingFromCore = false
+    }
+
     func blur() {
         commitMarkedTextIfNeeded()
         let prev = activeTarget
@@ -82,6 +90,13 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
         activeTarget = .none
         if prev == .secondary(.workQuickCapture), let state, state.workQuickCaptureFocused {
             state.workQuickCaptureFocused = false
+            state.markDirty()
+            onDidChange?()
+        } else if case .secondary(let fid) = prev,
+                  (fid == .routinePrompt || fid == .routineSchedule || fid == .routineCheckCommand),
+                  let state,
+                  state.routineComposer.focusedField != nil {
+            state.routineComposer.focusedField = nil
             state.markDirty()
             onDidChange?()
         }
@@ -147,19 +162,19 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 hiddenTextView.autocapitalizationType = .none
                 hiddenTextView.isSecureTextEntry = false
                 hiddenTextView.returnKeyType = .go
-            case .goalCheckCommand, .settingsNewProfileName:
+            case .goalCheckCommand, .settingsNewProfileName, .routineCheckCommand:
                 hiddenTextView.keyboardType = .asciiCapable
                 hiddenTextView.autocorrectionType = .no
                 hiddenTextView.autocapitalizationType = .none
                 hiddenTextView.isSecureTextEntry = false
-                hiddenTextView.returnKeyType = .go
+                hiddenTextView.returnKeyType = .done
             case .commandPaletteQuery, .commandPaletteSubAction, .settingsSearch, .findInThread, .newSessionFolderSearch, .appWindowFilter:
                 hiddenTextView.keyboardType = .default
                 hiddenTextView.autocorrectionType = .no
                 hiddenTextView.autocapitalizationType = .none
                 hiddenTextView.isSecureTextEntry = false
                 hiddenTextView.returnKeyType = .search
-            case .newSessionPrompt, .goalObjective, .documentReviewNote, .workQuickCapture:
+            case .newSessionPrompt, .goalObjective, .documentReviewNote, .workQuickCapture, .routinePrompt, .routineSchedule:
                 hiddenTextView.keyboardType = .default
                 hiddenTextView.autocorrectionType = .default
                 hiddenTextView.autocapitalizationType = .sentences
@@ -174,6 +189,11 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
         guard !isSyncingFromCore, activeTarget != .none else { return true }
         if activeTarget == .secondary(.workQuickCapture), state?.workQuickCaptureSubmitting == true {
+            return false
+        }
+        if case .secondary(let fid) = activeTarget,
+           (fid == .routinePrompt || fid == .routineSchedule || fid == .routineCheckCommand),
+           state?.routineComposer.isSubmitting == true {
             return false
         }
         // Never treat Return as submit while an IME composition (e.g. CJK / kana / accent dead-key) is active!
@@ -198,6 +218,13 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
         activeTarget = .none
         if prev == .secondary(.workQuickCapture), let state, state.workQuickCaptureFocused {
             state.workQuickCaptureFocused = false
+            state.markDirty()
+            onDidChange?()
+        } else if case .secondary(let fid) = prev,
+                  (fid == .routinePrompt || fid == .routineSchedule || fid == .routineCheckCommand),
+                  let state,
+                  state.routineComposer.focusedField != nil {
+            state.routineComposer.focusedField = nil
             state.markDirty()
             onDidChange?()
         }
@@ -273,6 +300,12 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 return (state.goalLauncherSheet.checkCommandEditor.text, state.goalLauncherSheet.checkCommandEditor.selectedNSRange)
             case .workQuickCapture:
                 return (state.workQuickCaptureEditor.text, state.workQuickCaptureEditor.selectedNSRange)
+            case .routinePrompt:
+                return (state.routineComposer.promptEditor.text, state.routineComposer.promptEditor.selectedNSRange)
+            case .routineSchedule:
+                return (state.routineComposer.scheduleEditor.text, state.routineComposer.scheduleEditor.selectedNSRange)
+            case .routineCheckCommand:
+                return (state.routineComposer.checkCommandEditor.text, state.routineComposer.checkCommandEditor.selectedNSRange)
             }
         }
     }
@@ -363,6 +396,35 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
                 if state.workQuickCaptureEditor.text != prev {
                     state.invalidateQuickCaptureOperation()
                 }
+            case .routinePrompt:
+                guard !state.routineComposer.isSubmitting else {
+                    syncFromCoreToTextView(forceDuringMarkedText: true)
+                    return
+                }
+                let prev = state.routineComposer.promptEditor.text
+                state.routineComposer.promptEditor.syncFromPlatformTextWithMarkedRange(text, selectedRangeUTF16: selection, markedRangeUTF16: markedRange, recordUndo: markedRange == nil)
+                if state.routineComposer.promptEditor.text != prev {
+                    controller.noteRoutineComposerTextEdited()
+                }
+            case .routineSchedule:
+                guard !state.routineComposer.isSubmitting else {
+                    syncFromCoreToTextView(forceDuringMarkedText: true)
+                    return
+                }
+                let prev = state.routineComposer.scheduleEditor.text
+                let s = TextEditorState.sanitizeSingleLinePreservingRanges(text, stripNewlines: true, selectionUTF16: selection, markedRangeUTF16: markedRange)
+                state.routineComposer.scheduleEditor.syncFromPlatformTextWithMarkedRange(s.text, selectedRangeUTF16: s.selectionUTF16, markedRangeUTF16: s.markedRangeUTF16, recordUndo: s.markedRangeUTF16 == nil)
+                if markedRange == nil && s.text != text { syncFromCoreToTextView() }
+                if state.routineComposer.scheduleEditor.text != prev {
+                    controller.noteRoutineComposerTextEdited()
+                }
+            case .routineCheckCommand:
+                guard !state.routineComposer.isSubmitting else {
+                    syncFromCoreToTextView(forceDuringMarkedText: true)
+                    return
+                }
+                state.routineComposer.checkCommandEditor.syncFromPlatformTextWithMarkedRange(text, selectedRangeUTF16: selection, markedRangeUTF16: markedRange, recordUndo: markedRange == nil)
+                state.routineComposer.errorMessage = nil
             }
         }
         state.caretBlinkVisible = true
@@ -410,6 +472,15 @@ final class IOSTextInputBridge: NSObject, UITextViewDelegate {
             case .workQuickCapture:
                 guard !state.workQuickCaptureSubmitting else { return }
                 state.workQuickCaptureEditor.setSelection(utf16Range: lo..<hi)
+            case .routinePrompt:
+                guard !state.routineComposer.isSubmitting else { return }
+                state.routineComposer.promptEditor.setSelection(utf16Range: lo..<hi)
+            case .routineSchedule:
+                guard !state.routineComposer.isSubmitting else { return }
+                state.routineComposer.scheduleEditor.setSelection(utf16Range: lo..<hi)
+            case .routineCheckCommand:
+                guard !state.routineComposer.isSubmitting else { return }
+                state.routineComposer.checkCommandEditor.setSelection(utf16Range: lo..<hi)
             }
         }
         state.markDirty()
